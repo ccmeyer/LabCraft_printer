@@ -1210,18 +1210,25 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           return homeOk && !_selfTestAbortRequested;
                         };
 
-                        auto waitFreshStressSample = [&](uint8_t channel, uint32_t timeoutMs) -> bool {
+                        auto waitFreshStressPair = [&](uint8_t channel, uint32_t timeoutMs) -> bool {
                           PressureSensor* sensor = PressureSensor::instance();
                           if (sensor == nullptr) {
                             return false;
                           }
-                          const uint32_t priorTick = sensor->getControlSample(channel).tickMs;
+                          // Preroll focuses the trace channel. Refresh every valve involved
+                          // in the paired pulse, then resume focus for the pulse trace.
+                          sensor->endDiagnosticFocus();
+                          const uint32_t priorPrint = sensor->getControlSample(0u).tickMs;
+                          const uint32_t priorRefuel = sensor->getControlSample(1u).tickMs;
                           const uint32_t startTick = HAL_GetTick();
                           while (!_selfTestAbortRequested && ((HAL_GetTick() - startTick) < timeoutMs)) {
                             Watchdog_CheckIn(CRASH_TASK_ORCH);
-                            const auto sample = sensor->getControlSample(channel);
-                            if (sample.valid && sample.tickMs != priorTick) {
-                              return true;
+                            const auto print = sensor->getControlSample(0u);
+                            const auto refuel = sensor->getControlSample(1u);
+                            const uint32_t now = HAL_GetTick();
+                            if (print.freshAt(now) && print.tickMs != priorPrint &&
+                                (sensor->numPorts() == 1u || (refuel.freshAt(now) && refuel.tickMs != priorRefuel))) {
+                              return sensor->beginDiagnosticFocus(channel);
                             }
                             vTaskDelay(msToAtLeast1Tick(1u));
                           }
@@ -1393,32 +1400,35 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           bool timeout = !delayWithWatchdog(traceCfg.preRollMs, stage);
                           bool freshOk = false;
                           if (!timeout && !_selfTestAbortRequested) {
-                            freshOk = waitFreshStressSample(channel, kStressFreshSampleTimeoutMs);
+                            freshOk = waitFreshStressPair(channel, kStressFreshSampleTimeoutMs);
                             if (!freshOk) {
                               row.freshTo++;
                             }
                           }
                           if (!timeout && freshOk && !_selfTestAbortRequested) {
                             const PressureTraceChannel traceChannel = traceCfg.channel;
-                            recordStressTraceEvent(traceChannel,
-                                                   PressureTraceEventType::PulseStart,
-                                                   static_cast<uint16_t>(kStressPulseMs),
-                                                   sensor->getLatestRaw(channel),
-                                                   traceStartTick);
                             const bool started = printer->beginDiagnosticLongPulse(PulseMode::BOTH,
                                                                                    kStressPulseMs,
                                                                                    kStressPulseTickUs);
                             if (!started) {
                               timeout = true;
                             } else {
+                              recordStressTraceEvent(traceChannel,
+                                                     PressureTraceEventType::PulseStart,
+                                                     static_cast<uint16_t>(kStressPulseMs),
+                                                     sensor->getLatestRaw(channel),
+                                                     traceStartTick);
+                              row.pulses++;
                               timeout = !delayWithWatchdog(kStressPulseMs, stage);
                             }
                             printer->endDiagnosticLongPulse();
-                            recordStressTraceEvent(traceChannel,
-                                                   PressureTraceEventType::PulseEnd,
-                                                   static_cast<uint16_t>(kStressPulseMs),
-                                                   sensor->getLatestRaw(channel),
-                                                   traceStartTick);
+                            if (started) {
+                              recordStressTraceEvent(traceChannel,
+                                                     PressureTraceEventType::PulseEnd,
+                                                     static_cast<uint16_t>(kStressPulseMs),
+                                                     sensor->getLatestRaw(channel),
+                                                     traceStartTick);
+                            }
                           }
                           if (!timeout && !_selfTestAbortRequested) {
                             timeout = !delayWithWatchdog(traceCfg.postRollMs, stage);
@@ -1426,7 +1436,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           recorder.stop(HAL_GetTick());
                           sensor->endDiagnosticFocus();
                           endStressQuiet("gripper_stress_quiet_release");
-                          row.pulses++;
+
                           if (timeout || _selfTestAbortRequested) {
                             row.timeout++;
                             row.pass = false;
@@ -1893,7 +1903,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                               bool timeout = !delayWithWatchdog(traceCfg.preRollMs, "gripper_motion_preroll");
                               bool freshOk = false;
                               if (!timeout && !_selfTestAbortRequested) {
-                                freshOk = waitFreshStressSample(channel, kStressFreshSampleTimeoutMs);
+                                freshOk = waitFreshStressPair(channel, kStressFreshSampleTimeoutMs);
                                 if (!freshOk) {
                                   row2512.freshTo++;
                                 }
@@ -1902,17 +1912,18 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                               int32_t pulseY = Stepper::stepperY()->getPosition();
                               if (!timeout && freshOk && !_selfTestAbortRequested) {
                                 const PressureTraceChannel traceChannel = traceCfg.channel;
-                                recordStressTraceEvent(traceChannel,
-                                                       PressureTraceEventType::PulseStart,
-                                                       static_cast<uint16_t>(kStressPulseMs),
-                                                       sensor->getLatestRaw(channel),
-                                                       traceStartTick);
                                 const bool started = printer->beginDiagnosticLongPulse(PulseMode::BOTH,
                                                                                        kStressPulseMs,
                                                                                        kStressPulseTickUs);
                                 if (!started) {
                                   timeout = true;
                                 } else {
+                                  recordStressTraceEvent(traceChannel,
+                                                         PressureTraceEventType::PulseStart,
+                                                         static_cast<uint16_t>(kStressPulseMs),
+                                                         sensor->getLatestRaw(channel),
+                                                         traceStartTick);
+                                  row2512.pulses++;
                                   const uint32_t pulseStartMs = HAL_GetTick();
                                   while (!_selfTestAbortRequested && ((HAL_GetTick() - pulseStartMs) < kStressPulseMs) && routeIndex < totalPoints) {
                                     if (!moveNextPoint()) {
@@ -1927,11 +1938,13 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                                 printer->endDiagnosticLongPulse();
                                 pulseX = Stepper::stepperX()->getPosition();
                                 pulseY = Stepper::stepperY()->getPosition();
-                                recordStressTraceEvent(traceChannel,
-                                                       PressureTraceEventType::PulseEnd,
-                                                       static_cast<uint16_t>(kStressPulseMs),
-                                                       sensor->getLatestRaw(channel),
-                                                       traceStartTick);
+                                if (started) {
+                                  recordStressTraceEvent(traceChannel,
+                                                         PressureTraceEventType::PulseEnd,
+                                                         static_cast<uint16_t>(kStressPulseMs),
+                                                         sensor->getLatestRaw(channel),
+                                                         traceStartTick);
+                                }
                               }
                               if (!timeout && !_selfTestAbortRequested) {
                                 timeout = !delayWithWatchdog(traceCfg.postRollMs, "gripper_motion_postroll");
@@ -1939,7 +1952,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                               recorder.stop(HAL_GetTick());
                               sensor->endDiagnosticFocus();
                               endStressQuiet("gripper_motion_quiet_release");
-                              row2512.pulses++;
+
                               if (timeout || _selfTestAbortRequested) {
                                 row2512.timeout++;
                                 row2512.pass = false;
@@ -8821,7 +8834,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           while (!_selfTestAbortRequested && ((HAL_GetTick() - startTick) < timeoutMs)) {
                             Watchdog_CheckIn(CRASH_TASK_ORCH);
                             const auto sample = sensor->getControlSample(channel);
-                            if (sample.valid && sample.tickMs != priorTick) {
+                            if (sample.freshAt(HAL_GetTick()) && sample.tickMs != priorTick) {
                               return true;
                             }
                             vTaskDelay(msToAtLeast1Tick(1u));
@@ -8937,6 +8950,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                               freshOk = waitFreshValveCharSample(channel, kValveCharFreshSampleTimeoutMs);
                               if (!freshOk) {
                                 row.freshTo++;
+                                timeout = true;
                               }
                             }
                             if (!timeout && freshOk && !_selfTestAbortRequested) {
@@ -8945,17 +8959,14 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                               ev.pulseWidthUs = pulseWidthUs;
                               ev.pressureAtTrigger = sensor->getLatestRaw(channel);
                               ev.tickMs = HAL_GetTick();
-                              reg.notifyPulseStart(ev);
-                              if (channel == 0u) {
-                                printer->pulsePrint();
-                              } else {
-                                printer->pulseRefuel();
-                              }
+                              freshOk = (channel == 0u) ? printer->pulsePrint() : printer->pulseRefuel();
+                              if (freshOk) reg.notifyPulseStart(ev);
+                              else ++row.freshTo;
                               const uint32_t pulseHoldMs = (static_cast<uint32_t>(pulseWidthUs) + 999u) / 1000u + 2u;
-                              timeout = !delayWithWatchdog(pulseHoldMs, "valve_char_pause_pulse");
+                              timeout = !freshOk || !delayWithWatchdog(pulseHoldMs, "valve_char_pause_pulse");
                               ev.tickMs = HAL_GetTick();
                               ev.pressureAtTrigger = sensor->getLatestRaw(channel);
-                              reg.notifyPulseEnd(ev);
+                              if (freshOk) reg.notifyPulseEnd(ev);
                             }
                             if (!timeout && !_selfTestAbortRequested) {
                               timeout = !delayWithWatchdog(traceCfg.postRollMs, "valve_char_pause_postroll");
@@ -8982,7 +8993,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             (void)exportTrace(testId, traceName, traceOk);
                             row.sc += recorder.sampleCount();
                             row.ec += recorder.eventCount();
-                            row.pulses++;
+                            if (freshOk) ++row.pulses;
                             if (timeout) {
                               row.timeout++;
                             }
@@ -9222,6 +9233,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                               freshOk = waitFreshValveCharSample(channel, kValveCharFreshSampleTimeoutMs);
                               if (!freshOk) {
                                 row.freshTo++;
+                                timeout = true;
                               }
                             }
                             uint32_t pulseStartTick = 0u;
@@ -9231,24 +9243,24 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                               ev.pulseWidthUs = pulseWidthUs;
                               ev.pressureAtTrigger = sensor->getLatestRaw(channel);
                               pulseStartTick = HAL_GetTick();
-                              const uint32_t intervalMs = (previousPulseStartTick == 0u) ? 0u : (pulseStartTick - previousPulseStartTick);
-                              recordGapEvent(traceCfg.channel,
-                                             PressureTraceEventType::ValveInterval,
-                                             static_cast<uint16_t>((intervalMs > 0xFFFFu) ? 0xFFFFu : intervalMs),
-                                             0u,
-                                             traceStartTick);
                               ev.tickMs = pulseStartTick;
-                              reg.notifyPulseStart(ev);
-                              if (channel == 0u) {
-                                printer->pulsePrint();
+                              freshOk = (channel == 0u) ? printer->pulsePrint() : printer->pulseRefuel();
+                              if (freshOk) {
+                                const uint32_t intervalMs = (previousPulseStartTick == 0u) ? 0u : (pulseStartTick - previousPulseStartTick);
+                                recordGapEvent(traceCfg.channel,
+                                               PressureTraceEventType::ValveInterval,
+                                               static_cast<uint16_t>((intervalMs > 0xFFFFu) ? 0xFFFFu : intervalMs),
+                                               0u,
+                                               traceStartTick);
+                                reg.notifyPulseStart(ev);
                               } else {
-                                printer->pulseRefuel();
+                                ++row.freshTo;
                               }
                               const uint32_t pulseHoldMs = (static_cast<uint32_t>(pulseWidthUs) + 999u) / 1000u + 2u;
-                              timeout = !delayWithWatchdog(pulseHoldMs, "valve_gap_pause_pulse");
+                              timeout = !freshOk || !delayWithWatchdog(pulseHoldMs, "valve_gap_pause_pulse");
                               ev.tickMs = HAL_GetTick();
                               ev.pressureAtTrigger = sensor->getLatestRaw(channel);
-                              reg.notifyPulseEnd(ev);
+                              if (freshOk) reg.notifyPulseEnd(ev);
                             }
                             if (!timeout && !_selfTestAbortRequested) {
                               timeout = !delayWithWatchdog(traceCfg.postRollMs, "valve_gap_pause_postroll");
@@ -9272,11 +9284,11 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             (void)exportTrace(testId, traceName, traceOk);
                             row.sc += recorder.sampleCount();
                             row.ec += recorder.eventCount();
-                            row.pulses++;
+                            if (freshOk) ++row.pulses;
                             if (timeout) {
                               row.timeout++;
                             }
-                            if (pulseStartTick != 0u) {
+                            if (freshOk && pulseStartTick != 0u) {
                               previousPulseStartTick = pulseStartTick;
                               previousWidthUs = pulseWidthUs;
                             }
@@ -10686,15 +10698,13 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 						        pulseWidthMinNs = (printPulseNs < refuelPulseNs) ? printPulseNs : refuelPulseNs;
 						        pulseWidthMaxNs = (printPulseNs > refuelPulseNs) ? printPulseNs : refuelPulseNs;
 
-						        printer->pulsePrint();
-						        pulseCount++;
+						        if (printer->pulsePrint()) ++pulseCount;
 						        vTaskDelay(pdMS_TO_TICKS(5));
 						#if (LC_PRESSURE_PORTS > 1)
-						        printer->pulseRefuel();
-						        pulseCount++;
+						        if (printer->pulseRefuel()) ++pulseCount;
 						        vTaskDelay(pdMS_TO_TICKS(5));
 						#endif
-						        pulsePass = (pulseCount >= 1u) && (pulseWidthMinNs > 0u) && (pulseWidthMaxNs >= pulseWidthMinNs);
+						        pulsePass = (pulseCount == LC_PRESSURE_PORTS) && (pulseWidthMinNs > 0u) && (pulseWidthMaxNs >= pulseWidthMinNs);
 						      }
 
 						      char metrics[96];

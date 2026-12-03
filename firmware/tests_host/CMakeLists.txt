@@ -18,6 +18,7 @@ add_executable(fw_tests
     tests/test_selftest_command_policy.cpp
     tests/test_nvm_codec.cpp
     tests/test_pressure_regulator_math.cpp
+    tests/test_pressure_pulse_freshness.cpp
     tests/test_regulator_profile_command_policy.cpp
     tests/test_pressure_qualification_math.cpp
     tests/test_gripper_seal_qualification_math.cpp

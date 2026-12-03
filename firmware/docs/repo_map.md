@@ -126,6 +126,8 @@ This document maps the `firmware/` directory, startup/runtime entry points, majo
 - Sensors:
   - `firmware/Core/Inc/PressureSensor.h`, `firmware/Core/Src/PressureSensor.cpp`
   - Functions: `PressureSensor::start`, `PressureSensor::taskLoop`, `getControlSample`, `getLatestRaw`, `getAverageRaw`
+  - `PressureChannel.h` tracks the last successful, current, plausible reading independently for print and refuel. A failed mux select or I²C receive, non-current sensor status, or plausibility rejection immediately inhibits new pulses on the affected channel. Cached pressure remains available for diagnostics.
+  - Pulse admission allows a sample age of up to 20 ms inclusive (two nominal visits per channel on a dual-port board). Queued dispensing also requires the configured number of distinct in-band readings. A simultaneous diagnostic pulse requires both selected channels to qualify before either timer starts. A denied manual one-shot is discarded.
 - Regulation:
   - `firmware/Core/Inc/PressureRegulator.h`, `firmware/Core/Src/PressureRegulator.cpp`
   - Functions: `PressureRegulator::start`, `PressureRegulator::controlLoop`, `notifyPulseStart`, `notifyPulseEnd`, `homeWithValve`, `openValve`, `closeValve`, `handleInnerLimitFromIsr`

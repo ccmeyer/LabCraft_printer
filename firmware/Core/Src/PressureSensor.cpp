@@ -15,7 +15,6 @@
 #include "WatchdogSupervisor.h"
 #include "PressureSensorWatchdogTelemetry.h"
 
-#include <cstring>
 
 extern "C" {
   #include "stm32f4xx_hal_i2c.h"    // <-- this declares HAL_I2C_Init(I2C_HandleTypeDef *hi2c)
@@ -50,27 +49,10 @@ PressureSensor::PressureSensor(I2C_HandleTypeDef* hi2c,
     _sensorAddr(sensorAddr),
     _readInterval(pdMS_TO_TICKS(readIntervalMs))
 {
-
-  // zero‐fill our smoothing buffers
-  std::memset(_readings, 0, sizeof(_readings));
-  _readIndex[0] = _readIndex[1] = 0;
-  _total[0] = _total[1] = 0;
-  _average[0] = _average[1] = 0;
-
   // Safety defaults: disabled until user sets a limit
   _safetyRawMax[0] = _safetyRawMax[1] = 0;
   _overCtr[0] = _overCtr[1] = 0;
   _faultLatched[0] = _faultLatched[1] = false;
-  for (uint8_t i = 0; i < MAX_PORTS; ++i) {
-    _controlSample[i].raw = 0;
-    _controlSample[i].avg = 0;
-    _controlSample[i].previousRaw = 0;
-    _controlSample[i].tickMs = 0;
-    _controlSample[i].valid = false;
-    _controlSample[i].lastReadRejected = false;
-    _controlSample[i].rejectReason = RejectReason::None;
-    _validationCfg[i] = ValidationConfig{};
-  }
 }
 
 PressureSensor* PressureSensor::instance() {
@@ -179,25 +161,32 @@ void PressureSensor::taskLoop() {
         taskEXIT_CRITICAL();
         port = PressureSensorFocusPolicy::portForRead(port, _numPorts, focusEnabled, focusPort);
         // 1) switch the I²C multiplexer
-    	HAL_StatusTypeDef st;
         setTelemetryPhase(PRESSURE_SENSOR_WDG_PHASE_SELECT_PORT);
-        st = selectPort(port);
-    	if (st != HAL_OK) {
-			PressureSensorWatchdogTelemetry_NoteSelectFailure(&g_pressureWatchdogTelemetry);
-			setTelemetryPhase(PRESSURE_SENSOR_WDG_PHASE_RECOVER_SELECT);
-			noteTelemetryRecovery();
-    		I2C1_BusRecovery();
-			setTelemetryPhase(PRESSURE_SENSOR_WDG_PHASE_DELAY);
-    		vTaskDelay(pdMS_TO_TICKS(2)); // small backoff
-    	  continue;
-    	}
+        if (selectPort(port) != HAL_OK) {
+            taskENTER_CRITICAL();
+            _channels[port].reject(RejectReason::Acquisition);
+            taskEXIT_CRITICAL();
+            PressureSensorWatchdogTelemetry_NoteSelectFailure(&g_pressureWatchdogTelemetry);
+            setTelemetryPhase(PRESSURE_SENSOR_WDG_PHASE_RECOVER_SELECT);
+            noteTelemetryRecovery();
+            I2C1_BusRecovery();
+            port = PressureSensorFocusPolicy::nextPortAfterRead(port, _numPorts, focusEnabled, focusPort);
+            setTelemetryPhase(PRESSURE_SENSOR_WDG_PHASE_DELAY);
+            vTaskDelay(pdMS_TO_TICKS(2));
+            continue;
+        }
 
         // 2) grab a raw reading and validate it for control use
-        HAL_StatusTypeDef readStatus = HAL_OK;
+        uint8_t frame[4]{};
         setTelemetryPhase(PRESSURE_SENSOR_WDG_PHASE_READ_SENSOR);
         const uint32_t readStartMs = HAL_GetTick();
-        uint16_t raw = readSensorRaw(port, &readStatus);
-        const uint32_t readElapsedMs = HAL_GetTick() - readStartMs;
+        const auto readStatus = HAL_I2C_Master_Receive(_hi2c, _sensorAddr << 1, frame, sizeof(frame), kPressureI2cTimeoutMs);
+        const uint32_t readTick = HAL_GetTick();
+        const uint32_t readElapsedMs = readTick - readStartMs;
+        const uint16_t word = (static_cast<uint16_t>(frame[0]) << 8) | frame[1];
+        taskENTER_CRITICAL();
+        const bool observation = _channels[port].observe(readStatus == HAL_OK, word, readTick, _validationCfg[port]);
+        taskEXIT_CRITICAL();
         if (readStatus != HAL_OK) {
           const uint32_t readHalError = HAL_I2C_GetError(_hi2c);
           PressureSensorWatchdogTelemetry_NoteReadFailure(
@@ -214,68 +203,14 @@ void PressureSensor::taskLoop() {
               &g_pressureWatchdogTelemetry, HAL_GetTick());
         }
         setTelemetryPhase(PRESSURE_SENSOR_WDG_PHASE_PROCESS_SAMPLE);
-        PressureRegulatorMath::ValidationConfig cfg{};
-        cfg.minRaw = _validationCfg[port].minRaw;
-        cfg.maxRaw = _validationCfg[port].maxRaw;
-        cfg.maxStepPerSample = _validationCfg[port].maxStepPerSample;
-        cfg.maxConsecutiveRejects = _validationCfg[port].maxConsecutiveRejects;
-        const auto validation = PressureRegulatorMath::validatePressureSample(
-            _controlSample[port].raw,
-            raw,
-            _rejectStreak[port],
-            cfg);
-
-        uint16_t committedRaw = _controlSample[port].raw;
-        if (validation.accept) {
-          committedRaw = validation.committedRaw;
-          _rejectStreak[port] = 0;
-        } else {
-          _rejectStreak[port]++;
-          _controlSample[port].rejectCount++;
-          if (validation.reason == PressureRegulatorMath::PressureRejectReason::RailLow ||
-              validation.reason == PressureRegulatorMath::PressureRejectReason::RailHigh) {
-            _controlSample[port].railRejectCount++;
-          } else if (validation.reason == PressureRegulatorMath::PressureRejectReason::Spike) {
-            _controlSample[port].spikeRejectCount++;
-          }
-        }
-
-        _controlSample[port].previousRaw = _controlSample[port].raw;
-        _controlSample[port].raw = committedRaw;
-        _controlSample[port].valid = true;
-        _controlSample[port].lastReadRejected = !validation.accept;
-        _controlSample[port].tickMs = HAL_GetTick();
-        switch (validation.reason) {
-          case PressureRegulatorMath::PressureRejectReason::RailLow:
-            _controlSample[port].rejectReason = RejectReason::RailLow;
-            break;
-          case PressureRegulatorMath::PressureRejectReason::RailHigh:
-            _controlSample[port].rejectReason = RejectReason::RailHigh;
-            break;
-          case PressureRegulatorMath::PressureRejectReason::Spike:
-            _controlSample[port].rejectReason = RejectReason::Spike;
-            break;
-          default:
-            _controlSample[port].rejectReason = RejectReason::None;
-            break;
-        }
-
-        // 3) smooth the committed value in the circular buffer for status/UI
-        _total[port] -= _readings[port][_readIndex[port]];
-        _readings[port][_readIndex[port]] = (int32_t)committedRaw;
-        _total[port] += (int32_t)committedRaw;
-        _readIndex[port] = (_readIndex[port] + 1) % NUM_READINGS;
-        _average[port] = _total[port] / NUM_READINGS;
-        _controlSample[port].avg = static_cast<uint16_t>(_average[port]);
-
-        if (_safetyEnabled && _safetyRawMax[port] != 0 && !_faultLatched[port]) {
-          if (_average[port] > (int32_t)_safetyRawMax[port]) {
+        if (observation && _safetyEnabled && _safetyRawMax[port] != 0 && !_faultLatched[port]) {
+          if (_channels[port].sample.avg > (int32_t)_safetyRawMax[port]) {
             if (++_overCtr[port] >= SAFETY_HITS) {
               _overCtr[port] = 0;
               _faultLatched[port] = true;
 
               Logger::instance()->log("[PS] Over-pressure trip on port %u: avg=%ld, limit=%u\r\n",
-                                      (unsigned)port, (long)_average[port], (unsigned)_safetyRawMax[port]);
+                                      (unsigned)port, (long)_channels[port].sample.avg, (unsigned)_safetyRawMax[port]);
 
               // Route the safety home onto the regulator task so the pressure task
               // does not block long enough to starve the watchdog.
@@ -314,19 +249,6 @@ HAL_StatusTypeDef PressureSensor::selectPort(uint8_t port) {
   (void)port;
   return HAL_OK;
 #endif
-}
-
-uint16_t PressureSensor::readSensorRaw(uint8_t port, HAL_StatusTypeDef* readStatus) {
-  uint8_t buf[4];
-  HAL_StatusTypeDef st = HAL_I2C_Master_Receive(_hi2c, _sensorAddr << 1, buf, 4, kPressureI2cTimeoutMs);
-  if (st != HAL_OK) {
-    if (readStatus != nullptr) *readStatus = st;
-    return _controlSample[port].raw;
-  }
-  if (readStatus != nullptr) *readStatus = HAL_OK;
-  uint8_t p1 = buf[0], p2 = buf[1];
-  uint16_t raw = (uint16_t(p1 & 0x3F) << 8) | p2;
-  return raw;
 }
 
 void PressureSensor::setSafetyRawMax(uint8_t port, uint16_t rawMax) {

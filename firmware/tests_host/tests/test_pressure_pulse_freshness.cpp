@@ -1,0 +1,160 @@
+#include "CppUTest/TestHarness.h"
+#include "PressureChannel.h"
+#include <initializer_list>
+
+TEST_GROUP(PressurePulseFreshness) {
+  PressureChannel channels[2]{};
+  PressurePulseReadiness ready[2]{};
+  PressureRegulatorMath::ValidationConfig config{};
+  unsigned starts[2]{};
+
+  void read(unsigned port, uint16_t word, uint32_t tick) {
+    channels[port].observe(true, word, tick, config);
+  }
+
+  bool poll(unsigned port, uint32_t now, uint8_t required = 1) {
+    const auto& s = channels[port].sample;
+    const bool inBand = PressureRegulatorMath::pressureReadyForRequestedTarget(s.raw, 3000, 10, false);
+    return ready[port].update(s, now, inBand, required);
+  }
+
+  bool pulse(bool print, bool refuel, uint32_t now, bool regulated = false, uint8_t required = 1) {
+    return startEligiblePressurePulses(print, refuel, [&](uint8_t port) {
+      const auto& s = channels[port].sample;
+      if (!regulated) return s.freshAt(now);
+      return ready[port].qualifiedFor(s, now, required) &&
+          PressureRegulatorMath::pressureReadyForRequestedTarget(s.raw, 3000, 10, false);
+    }, [&](uint8_t port) { ++starts[port]; return true; });
+  }
+
+  void verifyReceiveFailure(unsigned port) {
+    const unsigned other = 1u - port;
+    CHECK_FALSE(pulse(port == 0, port == 1, 99));
+    read(port, 3000, 100);
+    CHECK_TRUE(poll(port, 100));
+    CHECK_TRUE(pulse(port == 0, port == 1, 100, true));
+    const auto before = channels[port].sample;
+    // The HAL may leave plausible bytes behind even when it reports failure.
+    for (uint32_t now : {101u, 110u, 160u}) {
+      CHECK_FALSE(channels[port].observe(false, 3000, now, config));
+      read(other, 3000, now);
+      CHECK_TRUE(poll(other, now));
+      CHECK_FALSE(pulse(port == 0, port == 1, now));
+      CHECK_FALSE(pulse(port == 0, port == 1, now, true));
+      CHECK_FALSE(poll(port, now));
+      CHECK_TRUE(pulse(other == 0, other == 1, now, true));
+      UNSIGNED_LONGS_EQUAL(100, channels[port].sample.tickMs);
+      UNSIGNED_LONGS_EQUAL(before.raw, channels[port].sample.raw);
+      UNSIGNED_LONGS_EQUAL(before.avg, channels[port].sample.avg);
+      UNSIGNED_LONGS_EQUAL(1, starts[port]);
+    }
+    read(port, 3000, 165);  // An unchanged number from a new conversion is valid.
+    CHECK_FALSE(pulse(port == 0, port == 1, 165, true));
+    CHECK_TRUE(poll(port, 165));
+    CHECK_TRUE(pulse(port == 0, port == 1, 165, true));
+    UNSIGNED_LONGS_EQUAL(2, starts[port]);
+    UNSIGNED_LONGS_EQUAL(165, channels[port].sample.tickMs);
+  }
+};
+
+TEST(PressurePulseFreshness, PrintRequiresItsOwnGoodReadAfterReceiveFailure) { verifyReceiveFailure(0); }
+TEST(PressurePulseFreshness, RefuelRequiresItsOwnGoodReadAfterReceiveFailure) { verifyReceiveFailure(1); }
+
+TEST(PressurePulseFreshness, FailedReceiveCannotNewlyQualifyTheLastGoodReading) {
+  // Exact timeline from the failing baseline, with the first ready poll after failure.
+  for (unsigned port = 0; port < 2; ++port) {
+    read(port, 3000, 100);
+    channels[port].observe(false, 3000, 160, config);
+    UNSIGNED_LONGS_EQUAL(100, channels[port].sample.tickMs);
+    UNSIGNED_LONGS_EQUAL(3000, channels[port].sample.raw);
+    CHECK_FALSE(channels[port].sample.valid);
+    CHECK_FALSE(poll(port, 160));
+    CHECK_FALSE(pulse(port == 0, port == 1, 160, true));
+    UNSIGNED_LONGS_EQUAL(0, starts[port]);
+  }
+}
+
+TEST(PressurePulseFreshness, PairedPulseChecksBothBeforeStartingEitherTimer) {
+  for (unsigned failed = 0; failed < 2; ++failed) {
+    read(0, 3000, 100);
+    read(1, 3000, 100);
+    channels[failed].reject(PressureChannel::Reason::Acquisition);  // mux select failed
+    read(1 - failed, 3000, 105);
+    CHECK_FALSE(pulse(true, true, 105));
+    UNSIGNED_LONGS_EQUAL(failed, starts[0]);
+    UNSIGNED_LONGS_EQUAL(failed, starts[1]);
+    read(failed, 3000, 106);
+    CHECK_TRUE(pulse(true, true, 106));
+  }
+}
+
+TEST(PressurePulseFreshness, NonCurrentSensorStatusCannotRecoverEitherChannel) {
+  for (unsigned port = 0; port < 2; ++port) {
+    read(port, 3000, 10);
+    const auto before = channels[port].sample;
+    for (uint16_t status = 1; status <= 3; ++status) {
+      read(port, static_cast<uint16_t>((status << 14) | 3000), 10 + status);
+      CHECK_FALSE(pulse(port == 0, port == 1, 14));
+      UNSIGNED_LONGS_EQUAL(10, channels[port].sample.tickMs);
+      UNSIGNED_LONGS_EQUAL(before.avg, channels[port].sample.avg);
+    }
+    read(port, 3000, 15);
+    CHECK_TRUE(pulse(port == 0, port == 1, 15));
+  }
+}
+
+TEST(PressurePulseFreshness, SilenceExpiresAtPointOfUseIncludingClockRollover) {
+  const uint32_t good = UINT32_MAX - 10u;
+  for (unsigned port = 0; port < 2; ++port) {
+    read(port, 3000, good);
+    CHECK_TRUE(poll(port, good));
+    CHECK_TRUE(pulse(port == 0, port == 1, good + 20u, true));
+    CHECK_FALSE(pulse(port == 0, port == 1, good + 21u, true));
+    CHECK_FALSE(pulse(port == 0, port == 1, good + 21u));
+    read(port, 3000, good + 22u);
+    CHECK_FALSE(pulse(port == 0, port == 1, good + 22u, true));
+    CHECK_TRUE(poll(port, good + 22u));
+    CHECK_TRUE(pulse(port == 0, port == 1, good + 22u, true));
+  }
+}
+
+TEST(PressurePulseFreshness, ReadinessCountsDistinctGoodSamplesAndResetsAcrossUnpolledFailure) {
+  read(1, 3000, 100);
+  CHECK_FALSE(poll(1, 100, 2));
+  CHECK_FALSE(poll(1, 105, 2));
+  read(1, 3000, 110);
+  CHECK_TRUE(poll(1, 110, 2));
+  CHECK_TRUE(pulse(false, true, 111, true, 2));
+  channels[1].reject(PressureChannel::Reason::Acquisition);
+  read(1, 3000, 114);  // Failure and recovery between regulator iterations.
+  CHECK_FALSE(pulse(false, true, 114, true, 2));
+  CHECK_FALSE(poll(1, 114, 2));
+  read(1, 3000, 120);
+  CHECK_TRUE(poll(1, 120, 2));
+  CHECK_TRUE(pulse(false, true, 120, true, 2));
+  read(1, 3100, 122);  // Fresh but outside the regulated target band.
+  CHECK_FALSE(pulse(false, true, 122, true, 2));
+}
+
+TEST(PressurePulseFreshness, RailsAndForcedFilterRebaseDoNotCountAsFresh) {
+  for (uint16_t rejected : {100u, 9000u, 3600u}) {
+    PressureChannel sensor;
+    sensor.observe(true, 3000, 10, config);
+    for (uint32_t now = 11; now <= 14; ++now) {
+      sensor.observe(true, rejected, now, config);
+      CHECK_FALSE(sensor.sample.freshAt(now));
+      UNSIGNED_LONGS_EQUAL(10, sensor.sample.tickMs);
+    }
+    UNSIGNED_LONGS_EQUAL(rejected, sensor.sample.raw);  // Existing control filter rebased.
+    sensor.observe(true, rejected, 15, config);
+    CHECK_EQUAL(rejected == 3600, sensor.sample.freshAt(15));
+  }
+}
+
+TEST(PressurePulseFreshness, ZeroConfiguredStreakStillRequiresOneGoodInBandSample) {
+  CHECK_FALSE(poll(0, 0, 0));
+  read(0, 3000, 0);  // HAL tick zero is valid.
+  CHECK_FALSE(pulse(true, false, 0, true, 0));
+  CHECK_TRUE(poll(0, 0, 0));
+  CHECK_TRUE(pulse(true, false, 0, true, 0));
+}

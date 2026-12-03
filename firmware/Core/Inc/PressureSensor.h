@@ -12,37 +12,15 @@
 #include "FreeRTOS.h"
 #include "task.h"
 #include "BoardConfig.h"
+#include "PressureChannel.h"
 
 #include "cmsis_os.h"
 
 class PressureSensor {
 public:
-    enum class RejectReason : uint8_t {
-      None = 0,
-      RailLow,
-      RailHigh,
-      Spike
-    };
-
-    struct ValidationConfig {
-      uint16_t minRaw = 1200;
-      uint16_t maxRaw = 7000;
-      uint16_t maxStepPerSample = 250;
-      uint8_t maxConsecutiveRejects = 3;
-    };
-
-    struct ControlSample {
-      uint16_t raw = 0;
-      uint16_t avg = 0;
-      uint16_t previousRaw = 0;
-      uint32_t tickMs = 0;
-      bool valid = false;
-      bool lastReadRejected = false;
-      RejectReason rejectReason = RejectReason::None;
-      uint32_t rejectCount = 0;
-      uint32_t railRejectCount = 0;
-      uint32_t spikeRejectCount = 0;
-    };
+    using RejectReason = PressureRegulatorMath::PressureRejectReason;
+    using ValidationConfig = PressureRegulatorMath::ValidationConfig;
+    using ControlSample = PressureControlSample;
 
     /// Singleton accessor
     static PressureSensor* instance();
@@ -60,31 +38,34 @@ public:
     void start();
     void stop();
 
-    uint16_t getPrintPressure()  const { return (uint16_t)_average[0]; }
+    uint16_t getPrintPressure()  const { return (uint16_t)_channels[0].sample.avg; }
 
     // map refuel->print on legacy so older code doesn’t crash
     uint16_t getRefuelPressure() const {
-      return (uint16_t)_average[(_numPorts > 1) ? 1 : 0];
+      return (uint16_t)_channels[(_numPorts > 1) ? 1 : 0].sample.avg;
     }
 
     int32_t getPressure(uint8_t port) const {
-      if (port >= _numPorts) return _average[_numPorts - 1]; // or 0
-      return _average[port];
+      if (port >= _numPorts) return _channels[_numPorts - 1].sample.avg; // or 0
+      return _channels[port].sample.avg;
     }
 
     ControlSample getControlSample(uint8_t port) const {
-      if (port >= _numPorts) port = _numPorts - 1;
-      return _controlSample[port];
+      if (port >= _numPorts) return {};
+      taskENTER_CRITICAL();
+      const ControlSample sample = _channels[port].sample;
+      taskEXIT_CRITICAL();
+      return sample;
     }
 
     uint16_t getLatestRaw(uint8_t port) const {
       if (port >= _numPorts) port = _numPorts - 1;
-      return _controlSample[port].raw;
+      return _channels[port].sample.raw;
     }
 
     uint16_t getAverageRaw(uint8_t port) const {
       if (port >= _numPorts) port = _numPorts - 1;
-      return static_cast<uint16_t>(_average[port]);
+      return static_cast<uint16_t>(_channels[port].sample.avg);
     }
 
     void setValidationConfig(uint8_t port, const ValidationConfig& cfg);
@@ -117,11 +98,7 @@ private:
     static constexpr uint8_t MAX_PORTS = 2;
     uint8_t _numPorts = LC_PRESSURE_PORTS;
 
-    static constexpr size_t NUM_READINGS = 5;
-    int32_t   _readings[MAX_PORTS][NUM_READINGS];
-    size_t  _readIndex[MAX_PORTS];
-    int32_t   _total[MAX_PORTS];
-    int32_t   _average[MAX_PORTS];
+    PressureChannel _channels[MAX_PORTS]{};
 
     TickType_t _readInterval;
     TaskHandle_t _taskHandle = nullptr;
@@ -132,17 +109,12 @@ private:
     /// pick one of the two downstream ports on your TCA9548A
     HAL_StatusTypeDef selectPort(uint8_t port);
 
-    /// do the actual I2C read of 4 bytes into raw, decode into float
-    uint16_t readSensorRaw(uint8_t port, HAL_StatusTypeDef* readStatus);
-
     static constexpr uint8_t SAFETY_HITS = 3;   // consecutive samples over limit (~15 ms at 5 ms/sample)
     bool     _safetyEnabled = true;
     uint16_t _safetyRawMax[MAX_PORTS];      // 0 => disabled for that port
     uint8_t  _overCtr[MAX_PORTS];
     bool     _faultLatched[MAX_PORTS];
-    ControlSample _controlSample[MAX_PORTS];
     ValidationConfig _validationCfg[MAX_PORTS];
-    uint8_t _rejectStreak[MAX_PORTS] = {0, 0};
     bool _diagnosticFocusEnabled = false;
     uint8_t _diagnosticFocusPort = 0;
 };

@@ -1792,12 +1792,20 @@ void Orchestrator::executeCommand(const Command &cmd) {
       	  MX_GRIPPER_ForceOff();
   		  break;
   		}
-        case CMD_PRINT: {
-          Printer::instance()->pulsePrint();
-          break;
-        }
+        case CMD_PRINT:
         case CMD_REFUEL: {
-          Printer::instance()->pulseRefuel();
+#if (LC_PRESSURE_PORTS == 1)
+          if (cmd.cmd == CMD_REFUEL) break;  // Legacy command is a no-op.
+#endif
+          const bool started = (cmd.cmd == CMD_PRINT) ? Printer::instance()->pulsePrint()
+                                                       : Printer::instance()->pulseRefuel();
+          if (!started) {
+            // A manual one-shot must not fire later on an unrelated recovery.
+            Logger::instance()->log("[Pressure] one-shot withheld, cmd=%u\r\n", static_cast<unsigned>(cmd.cmd));
+            _lastRetiredCmdNum = _currentCmdNum;
+            _hasInFlightCommand = false;
+            return;
+          }
           break;
         }
         case CMD_DISPENSE: {

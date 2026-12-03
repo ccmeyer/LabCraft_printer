@@ -129,8 +129,8 @@ public:
   /// low-level pulse
 //  void pulsePrint(uint32_t width_us);
 //  void pulseRefuel(uint32_t width_us);
-  void pulsePrint();
-  void pulseRefuel();
+  bool pulsePrint(bool requireReady = false);
+  bool pulseRefuel(bool requireReady = false);
 
   /// Diagnostic-only: start a longer one-pulse valve burst using scaled timer ticks.
   bool beginDiagnosticLongPulse(PulseMode mode, uint32_t pulseMs, uint32_t tickUs = 100u);
@@ -139,6 +139,7 @@ public:
   void onCompareMatch(TIM_HandleTypeDef* htim);
 
 private:
+  bool startPressurePulses(bool print, bool refuel, bool requireReady);
   // hardware
   TIM_HandleTypeDef* _htimRefuel = nullptr;
   uint32_t           _refuelChannel = 0;

@@ -121,7 +121,7 @@ void PressureRegulator::begin(
   _recoveryCurrentBoostHz = 0;
   _recoveryTicksExtended = 0;
   _recoveryBypassRemaining = 0;
-  _readyConsecutiveCount = 0;
+  _pulseReadiness = {};
   _traceLastPressureOk = false;
 
   enable_gpio_clock(_valvePort);
@@ -324,7 +324,7 @@ void PressureRegulator::restoreRuntimeConfigSnapshot(const RuntimeConfigSnapshot
   _recoveryTicksRemaining = 0;
   _recoveryCurrentBoostHz = 0;
   _recoveryBypassRemaining = 0;
-  _readyConsecutiveCount = 0;
+  _pulseReadiness = {};
   taskEXIT_CRITICAL();
 }
 
@@ -335,7 +335,7 @@ void PressureRegulator::restoreDefaultRuntimeConfig() {
   _recoveryTicksRemaining = 0;
   _recoveryCurrentBoostHz = 0;
   _recoveryBypassRemaining = 0;
-  _readyConsecutiveCount = 0;
+  _pulseReadiness = {};
   taskEXIT_CRITICAL();
 }
 
@@ -364,7 +364,7 @@ void PressureRegulator::applyRuntimeReadyConfig(const ReadyConfig& cfg) {
   taskENTER_CRITICAL();
   _readyCfg = cfg;
   _printTol = cfg.readyTolRaw;
-  _readyConsecutiveCount = 0;
+  _pulseReadiness = {};
   taskEXIT_CRITICAL();
 }
 
@@ -408,7 +408,7 @@ void PressureRegulator::updateRequestedTarget(int32_t requestedTarget) {
   const bool changed = (requestedTarget != _target);
   _target = requestedTarget;
   _pressureOk = false;
-  _readyConsecutiveCount = 0;
+  _pulseReadiness = {};
   if (changed && _active && (_stepper != nullptr)) {
     _targetTransitionMonitorActive = true;
     _targetTransitionTravelLogged = false;
@@ -463,7 +463,7 @@ void PressureRegulator::start() {
   _recoveryCurrentBoostHz = 0;
   _recoveryTicksExtended = 0;
   _recoveryBypassRemaining = 0;
-  _readyConsecutiveCount = 0;
+  _pulseReadiness = {};
 
   if (_innerPort != nullptr && _innerPin != 0) {
     __HAL_GPIO_EXTI_CLEAR_FLAG(_innerPin);
@@ -528,7 +528,7 @@ bool PressureRegulator::enterMotionHold() {
   taskENTER_CRITICAL();
   _motionHoldActive = true;
   _pressureOk = false;
-  _readyConsecutiveCount = 0;
+  _pulseReadiness = {};
   _quietActive = false;
   _quietPreHold = false;
   _freezeI = false;
@@ -578,7 +578,7 @@ void PressureRegulator::exitMotionHold() {
   _integral = 0;
   _I_contrib = 0;
   _pressureOk = false;
-  _readyConsecutiveCount = 0;
+  _pulseReadiness = {};
   _quietActive = false;
   _quietPreHold = false;
   _freezeI = false;
@@ -1127,6 +1127,17 @@ void PressureRegulator::requestSafetyHome() {
 }
 
 
+bool PressureRegulator::isPressureOk() const {
+  const auto* sensor = PressureSensor::instance();
+  if (sensor == nullptr) return false;
+  taskENTER_CRITICAL();
+  const auto sample = sensor->getControlSample(_sensorPort);
+  const bool ready = _pressureOk && _pulseReadiness.qualifiedFor(sample, HAL_GetTick(), _readyCfg.consecutiveSamples) &&
+      PressureRegulatorMath::pressureReadyForRequestedTarget(sample.raw, _target, _printTol, isTargetRamping());
+  taskEXIT_CRITICAL();
+  return ready;
+}
+
 void PressureRegulator::controlLoop() {
   const TickType_t period = pdMS_TO_TICKS(5);  // 200 Hz tick
   _synchronizeWatchdogParticipation();
@@ -1214,9 +1225,6 @@ void PressureRegulator::controlLoop() {
       vTaskDelay(period);
       continue;
     }
-    const auto controlSample = sensor->getControlSample(_sensorPort);
-    int32_t pressure = static_cast<int32_t>(controlSample.raw);
-
     // sanity bounds on target
     const int32_t minTarget = activeMinTarget();
     if (_target < minTarget || _target > _maxTarget) {
@@ -1231,22 +1239,18 @@ void PressureRegulator::controlLoop() {
     }
 
     const int32_t controlTarget = advanceControlTarget(HAL_GetTick());
+    taskENTER_CRITICAL();
+    const auto controlSample = sensor->getControlSample(_sensorPort);
+    const int32_t pressure = controlSample.raw;
     const bool targetRamping = isTargetRamping();
-    int32_t error = pressure - controlTarget;
-
     const bool inReadyBand = PressureRegulatorMath::pressureReadyForRequestedTarget(
         pressure,
         _target,
         _printTol,
         targetRamping);
-    if (inReadyBand) {
-      if (_readyConsecutiveCount < _readyCfg.consecutiveSamples) {
-        _readyConsecutiveCount++;
-      }
-    } else {
-      _readyConsecutiveCount = 0;
-    }
-    _pressureOk = (_readyConsecutiveCount >= _readyCfg.consecutiveSamples);
+    _pressureOk = _pulseReadiness.update(controlSample, HAL_GetTick(), inReadyBand, _readyCfg.consecutiveSamples);
+    taskEXIT_CRITICAL();
+    const int32_t error = pressure - controlTarget;
     if (_pressureOk != _traceLastPressureOk) {
       recordTraceEvent(_pressureOk ? PressureTraceEventType::ReadyEnter : PressureTraceEventType::ReadyExit,
                        static_cast<uint16_t>((pressure > 0xFFFFL) ? 0xFFFFu : pressure));

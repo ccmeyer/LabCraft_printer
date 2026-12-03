@@ -157,12 +157,11 @@ public:
 #endif
   static PressureRegulator* tryGet(uint8_t sensorPort);
 
-  bool isPressureOk() const { return _pressureOk; }
+  bool isPressureOk() const;
   void setRecoveryConfig(const RecoveryConfig& cfg) { _recoveryCfg = cfg; }
   RecoveryConfig getRecoveryConfig() const { return _recoveryCfg; }
   void setReadyConfig(const ReadyConfig& cfg) {
-    _readyCfg = cfg;
-    _printTol = cfg.readyTolRaw;
+    applyRuntimeReadyConfig(cfg);
   }
   ReadyConfig getReadyConfig() const { return _readyCfg; }
   void notifyPulseStart(const DisturbanceEvent& ev);
@@ -335,7 +334,7 @@ private:
   uint32_t _recoveryTriggerTickMs = 0;
   uint16_t _recoveryTicksExtended = 0;
   uint8_t _recoveryBypassRemaining = 0;
-  uint8_t _readyConsecutiveCount = 0;
+  PressurePulseReadiness _pulseReadiness{};
   bool _traceLastPressureOk = false;
 
 	  static constexpr int64_t I_CAP = 20000;  // same cap used in the loop

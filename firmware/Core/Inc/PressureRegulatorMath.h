@@ -9,7 +9,9 @@ enum class PressureRejectReason : uint8_t {
   None = 0,
   RailLow,
   RailHigh,
-  Spike
+  Spike,
+  Acquisition,
+  SensorStatus
 };
 
 struct TargetLimits {

@@ -71,12 +71,16 @@ def test_pressure_stack_headroom_is_sampled_only_at_diagnostic_snapshot():
 def test_i2c_failure_timing_is_lightweight_and_failure_only():
     pressure = _read("firmware/Core/Src/PressureSensor.cpp")
     loop = pressure[pressure.index("void PressureSensor::taskLoop()"):
-                    pressure.index("uint16_t PressureSensor::readSensorRaw")]
-    receive = loop.index("readSensorRaw(port, &readStatus)")
+                    pressure.index("HAL_StatusTypeDef PressureSensor::selectPort")]
+    receive = loop.index("HAL_I2C_Master_Receive(")
     failure = loop.index("if (readStatus != HAL_OK)", receive)
     detail = loop.index("PressureSensorWatchdogTelemetry_NoteReadFailure", failure)
     assert "const uint32_t readStartMs = HAL_GetTick();" in loop[:receive]
-    assert "const uint32_t readElapsedMs = HAL_GetTick() - readStartMs;" in loop[receive:failure]
+    assert "const uint32_t readTick = HAL_GetTick();" in loop[receive:failure]
+    assert "const uint32_t readElapsedMs = readTick - readStartMs;" in loop[receive:failure]
+    assert "_channels[port].observe(readStatus == HAL_OK, word, readTick" in loop[receive:failure]
+    select_failure = loop.index("if (selectPort(port) != HAL_OK)")
+    assert "_channels[port].reject(RejectReason::Acquisition)" in loop[select_failure:loop.index("I2C1_BusRecovery()", select_failure)]
     assert receive < failure < detail
     assert "Logger::instance" not in loop[failure:detail]
 
