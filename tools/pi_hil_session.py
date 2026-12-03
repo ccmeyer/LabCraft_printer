@@ -32,10 +32,30 @@ class HilDfuPermit(NamedTuple):
     strict: bool
     kind: str
     digest: str
+    preimage: str | None = None
 
     def previous_target(self):
         return self.db.execute("SELECT serial,usb_path FROM dfu_permits "
                                "WHERE session=? AND serial IS NOT NULL LIMIT 1", (self.session,)).fetchone()
+
+    def previous_devnum(self):
+        row = self.db.execute("SELECT devnum FROM lc001_readbacks WHERE session=? AND devnum IS NOT NULL "
+                              "ORDER BY rowid DESC LIMIT 1", (self.session,)).fetchone()
+        return row[0] if row else None
+
+    def reject_target(self, reason):
+        with self.db:
+            self.db.execute("UPDATE lc001_readbacks SET refusal=? WHERE session=? AND request=?",
+                            (str(reason), self.session, self.request))
+
+    def record_readback(self, digest, devnum):
+        if digest != self.preimage or type(devnum) is not int or not 1 <= devnum <= 127:
+            raise HilMachineBusy("Missing the expected installed bytes or USB enumeration")
+        with self.db:
+            updated = self.db.execute("UPDATE lc001_readbacks SET observed=?,devnum=? WHERE session=? AND request=? "
+                                      "AND observed IS NULL AND refusal IS NULL", (digest, devnum, self.session, self.request))
+            if updated.rowcount != 1:
+                raise HilMachineBusy("Readback already recorded or refused")
 
     def admit_download(self, image, target):
         with self.db:
@@ -51,8 +71,16 @@ class HilDfuPermit(NamedTuple):
                 previous = self.previous_target()
                 if target is None or (previous and previous != target):
                     raise HilMachineBusy("ROM DFU serial or physical USB port changed during the grant")
-                self.db.execute("UPDATE dfu_permits SET serial=?,usb_path=? WHERE session=? AND request=?",
-                                (*target, self.session, self.request))
+                if self.preimage is not None:
+                    verified = self.db.execute("SELECT 1 FROM lc001_readbacks WHERE session=? AND request=? "
+                                               "AND observed=expected AND refusal IS NULL",
+                                               (self.session, self.request)).fetchone()
+                    if not verified:
+                        raise HilMachineBusy("Missing verified predecessor before download")
+                admitted = self.db.execute("UPDATE dfu_permits SET serial=?,usb_path=? WHERE session=? AND request=? "
+                                           "AND serial IS NULL", (*target, self.session, self.request))
+                if admitted.rowcount != 1:
+                    raise HilMachineBusy("Download already admitted for this request")
 
 
 @contextmanager
@@ -87,7 +115,10 @@ def hil_dfu_access(image=None):
                     or hashlib.sha256(path.read_bytes()).hexdigest() != row[3]):
                 raise HilMachineBusy("DFU permit is stale, consumed or bound to another operation")
             db.execute("UPDATE dfu_permits SET used=1 WHERE session=? AND request=?", row[:2])
-        yield HilDfuPermit(db, row[0], row[1], bool(row[4]), row[9], row[3])
+        preimage = None
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lc001_readbacks'").fetchone():
+            preimage = db.execute("SELECT expected FROM lc001_readbacks WHERE session=? AND request=?", row[:2]).fetchone()
+        yield HilDfuPermit(db, row[0], row[1], bool(row[4]), row[9], row[3], preimage[0] if preimage else None)
 
 
 def hil_boot_id():
@@ -231,6 +262,9 @@ class PiHilSession:
                     session TEXT NOT NULL, request TEXT NOT NULL, token TEXT NOT NULL UNIQUE,
                     path TEXT NOT NULL, sha TEXT NOT NULL, strict INTEGER NOT NULL, used INTEGER DEFAULT 0,
                     serial TEXT, usb_path TEXT, PRIMARY KEY(session,request))""")
+                conn.execute("""CREATE TABLE IF NOT EXISTS lc001_readbacks (
+                    session TEXT, request TEXT, expected TEXT NOT NULL, observed TEXT, devnum INTEGER,
+                    refusal TEXT, PRIMARY KEY(session,request))""")
             previous = conn.execute("SELECT binding FROM sessions WHERE id=?", (session_id,)).fetchone()
             if previous:
                 if previous[0] != hil_digest(grant):
@@ -253,9 +287,20 @@ class PiHilSession:
             owner.lock_acquire_ms = (acquired - started) * 1000
             yield owner
 
-    def dfu_permit(self, request_id, artifact, digest, *, strict):
+    def dfu_permit(self, request_id, artifact, digest, *, strict, lc001_wired=False):
         token = secrets.token_hex(32)
         with self.conn:
+            if lc001_wired:
+                if not strict or self.conn.execute("SELECT 1 FROM lc001_readbacks WHERE session=? AND refusal IS NOT NULL",
+                                                   (self.id,)).fetchone():
+                    raise HilMachineBusy("LC-001 target identity is unverified; attended recovery required")
+                # An admitted download can fail partway. The next transfer must prove its entire predecessor.
+                last = self.conn.execute("SELECT p.sha FROM dfu_permits p JOIN lc001_readbacks r "
+                                         "ON (p.session,p.request)=(r.session,r.request) WHERE p.session=? "
+                                         "AND p.serial IS NOT NULL AND r.devnum IS NOT NULL ORDER BY p.rowid DESC LIMIT 1",
+                                         (self.id,)).fetchone()
+                self.conn.execute("INSERT INTO lc001_readbacks(session,request,expected) VALUES(?,?,?)",
+                                  (self.id, request_id, last[0] if last else self.release[1]))
             self.conn.execute("INSERT INTO dfu_permits(session,request,token,path,sha,strict) VALUES(?,?,?,?,?,?)",
                               (self.id, request_id, hil_digest(token), str(artifact), digest, strict))
         return token

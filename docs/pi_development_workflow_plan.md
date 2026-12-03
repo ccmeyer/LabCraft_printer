@@ -826,8 +826,7 @@ and pinned release. It verifies the actual ROM node, reads back the exact image
 length and compares all bytes to v1.3.1 before permitting a single release
 download. USB port, descriptor and device number must agree across readback.
 The normal strict SAFE validation, UART build stamp and durable receipt precede
-journal reconciliation and bench exit. Candidate downloads use their original
-identity gate. To retire the idle policy, disable the installed service,
+journal reconciliation and bench exit. To retire the idle policy, disable the installed service,
 remove its matching unit, udev rules and helper, reload systemd and udev, and
 retire the unused group. The protected checkout uses its original installation
 throughout the operation.
@@ -860,6 +859,29 @@ previously witnessed serial and port. After each download, strict SAFE 30/30,
 correlated host teardown and UART result 1006 (`fw_build_info`) must agree with
 the image before the worker records an installed role. The build stamp
 distinguishes the approved images. Git and SHA-256 identify their full bytes.
+
+On LC-001, the ROM reports the shared descriptor `STM32FxSTM32`. The
+`Safe-Pilot -BenchMode` grant binds the LC-001 machine UUID, the attended
+Octopus on Pi port `3-1`, its wired BOOT/RESET and UART, and release `v1.3.1`.
+The operator keeps this fixture and cabling under observation. A physically
+substituted, identically programmed board on the same wiring cannot be
+distinguished by this descriptor or by matching firmware bytes.
+
+Candidate entry requires an empty STM32 ROM inventory before the wired reset.
+The worker then checks that exactly one ROM appears with the recorded port,
+bus, descriptor, revision and restricted usbfs access. It reads flash starting
+at `0x08000000` for the full length of the expected installed image.
+The expected predecessors for A, B, A and restoration are the release, A, B
+and A respectively. A crash after downloading A still permits this check.
+Both the read and the write select the DFU VID/PID, port, serial and USB
+device number. The worker rechecks the enumeration after readback and
+revalidates the live permit immediately before download. Device numbers can
+change at the next deliberate reset. A target refusal or ambiguous transfer is
+recorded in the Pi journal and prevents an automatic write to a replacement,
+including during closure. The stage receipt records the predecessor SHA-256
+and device number. The stage log records bytes read and elapsed milliseconds.
+During the earlier release-only recovery, 367,968 bytes matched v1.3.1 in
+6.45 seconds. The physical pilot will measure the cost on each candidate.
 
 The normal order is A, B, A, release. A captured in-test reset on the first A
 may proceed to B if the crash checkpoint matches the run, the controller is

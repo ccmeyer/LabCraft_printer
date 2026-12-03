@@ -419,14 +419,15 @@ def prepare_pilot(request, production, development, session, released_bytes):
         raise ValueError("Pi candidate provenance differs from Windows")
     for row in candidates:
         pin_image(session / "images", read_candidate(row["commit"]), row["sha256"])
-    return pin_runner(development, commit, session, bench=request.get("bench_mode"))
+    return pin_runner(development, commit, session, bench=request.get("bench_mode"), wired=request.get("bench_mode"))
 
 
-def pin_runner(development, commit, session, *, bench):
+def pin_runner(development, commit, session, *, bench, wired=False):
     trusted = session / "runner"
     for relative in ("firmware/hil/flash_and_test.sh", "FreeRTOS-interface/dfu_update.py", "tools/run_selftest.py",
                      "tools/firmware_state.py", "tools/firmware_safe_hil.py", "tools/__init__.py", "tools/pi_hil_session.py",
-                     *(("tools/lc001_bench.py",) if bench else ())):
+                     *(("tools/lc001_bench.py",) if bench else ()),
+                     *(("tools/lc001_restore_dfu.py",) if wired else ())):
         dest = trusted / relative.removeprefix("firmware/")
         dest.parent.mkdir(parents=True, exist_ok=True)
         with dest.open("xb") as out:
@@ -614,6 +615,7 @@ def execute_firmware(request, owner):
     remote_root = Path(request["remote_session_root"]).resolve()
     session_id = owner.id
     pilot = request["action"] == "safe-pilot"
+    wired = pilot and request.get("pilot_target_policy") == LC001_WIRED_POLICY
     bench_recovery = bool(request.get("recovery_of"))
     session = remote_root / session_id
     session.mkdir(parents=True, exist_ok=False)
@@ -792,13 +794,20 @@ def execute_firmware(request, owner):
                 report.setdefault("bench_stage_admission", []).append(bench_control(request, "status"))
             if sha_file(artifact) != digest:
                 raise RuntimeError("Staged image differs from the granted SHA-256")
-            token = owner.dfu_permit(request_id, artifact, digest, strict=pilot or bench_recovery)
+            token = owner.dfu_permit(request_id, artifact, digest, strict=pilot or bench_recovery, lc001_wired=wired)
             def witness():
                 row = owner.conn.execute("SELECT serial,usb_path FROM dfu_permits WHERE session=? AND request=? AND used=1",
                                          (owner.id, request_id)).fetchone()
                 if not row or not all(row):
                     raise ValueError("Missing bound ROM DFU identity")
-                return {"serial": row[0], "usb_path": row[1]}
+                identity = {"serial": row[0], "usb_path": row[1]}
+                if wired:
+                    readback = owner.conn.execute("SELECT expected,observed,devnum,refusal FROM lc001_readbacks "
+                                                  "WHERE session=? AND request=?", (owner.id, request_id)).fetchone()
+                    if not readback or readback[0] != readback[1] or not readback[2] or readback[3]:
+                        raise ValueError("Missing verified LC-001 predecessor readback")
+                    identity.update(policy=LC001_WIRED_POLICY, predecessor_sha256=readback[1], devnum=readback[2])
+                return identity
             return run_stage(stage_request, role=role, artifact=artifact, session=session, permit=token,
                              device_witness=witness, expected_stamp=pilot_build_stamp(artifact.read_bytes()) if pilot or bench_recovery else None)
 
@@ -834,8 +843,14 @@ def execute_firmware(request, owner):
             try:
                 if development_stage and development_stage.get("cleanup_unverified"):
                     raise RuntimeError("Unable to verify the previous HIL process group stopped")
-                if pilot and not owner.conn.execute("SELECT 1 FROM dfu_permits WHERE session=? AND serial IS NOT NULL",
-                                                    (owner.id,)).fetchone():
+                if wired:
+                    refusal = owner.conn.execute("SELECT refusal FROM lc001_readbacks WHERE session=? AND refusal IS NOT NULL",
+                                                 (owner.id,)).fetchone()
+                    if refusal:
+                        raise RuntimeError("LC-001 target lost; attended recovery required: " + refusal[0])
+                prior_identity = ("SELECT 1 FROM lc001_readbacks WHERE session=? AND observed=expected AND refusal IS NULL"
+                                  if wired else "SELECT 1 FROM dfu_permits WHERE session=? AND serial IS NOT NULL")
+                if pilot and not owner.conn.execute(prior_identity, (owner.id,)).fetchone():
                     raise RuntimeError("No verified controller identity for automated recovery")
                 verify_session_target(workflow_payload, request)
                 if relevant_processes() or sha_file(release_artifact) != request["released_artifact_sha256"]:
@@ -961,6 +976,12 @@ def execute_firmware(request, owner):
 
 def session_grant(request):
     if request["action"] == "safe-pilot":
+        if request.get("bench_mode"):
+            if (request.get("pilot_target_policy") != LC001_WIRED_POLICY or request.get("machine_uuid") != LC001_MACHINE_UUID
+                    or request.get("released_tag") != "v1.3.1"):
+                raise ValueError("LC-001 bench pilot requires the wired-target grant and v1.3.1")
+        elif request.get("pilot_target_policy") is not None:
+            raise ValueError("LC-001 wired identification requires bench custody")
         rows = request["pilot_candidates"]
         if (len(rows) != 2 or not request["operator"].strip()
                 or any(not re.fullmatch(r"[a-f0-9]{40}", row["commit"])
@@ -1347,6 +1368,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "Development activation requires --execute and exact attended confirmation."
             )
         if args.action == "safe-pilot":
+            if args.bench_mode and (args.pilot_machine_uuid != pilot_contract.LC001_MACHINE_UUID
+                                    or args.released_tag != "v1.3.1"):
+                raise FirmwareWorkflowError("Bench pilot requires the LC-001 UUID and v1.3.1 release")
             if len(args.candidate_commit) != 2 or (not args.dry_run and not args.execute):
                 raise FirmwareWorkflowError("SAFE pilot requires two reviewed commits and explicit execution authority.")
             if (not args.pilot_machine_uuid or str(UUID(args.pilot_machine_uuid)) != args.pilot_machine_uuid
@@ -1377,6 +1401,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(str(exc), file=sys.stderr)
                 return 1
             print(json.dumps({"action": "safe-pilot", "sequence": ["A", "B", "A", "release"],
+                              "target_policy": pilot_contract.LC001_WIRED_POLICY if args.bench_mode else "rom-serial-and-port",
                               "machine_uuid": args.pilot_machine_uuid, "candidates": plan,
                               "release": args.released_tag, "recovery_reserve_s": 600}, indent=2))
             return 0
@@ -1541,7 +1566,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.action == "safe-pilot":
             request.update(pilot_candidates=report["pilot_candidates"], pilot_expires_utc=args.pilot_expires_utc)
             if args.bench_mode:
-                request.update(bench_mode=True, bench_sha256=_sha256_bytes(_git_bytes(REPO_ROOT, "HEAD:tools/lc001_bench.py")))
+                request.update(bench_mode=True, pilot_target_policy=pilot_contract.LC001_WIRED_POLICY,
+                               bench_sha256=_sha256_bytes(_git_bytes(REPO_ROOT, "HEAD:tools/lc001_bench.py")))
         if recovery_parent:
             prior = recovery_parent["artifact_provenance"]
             original_sha = _sha256_bytes(_git_bytes(REPO_ROOT, f"{runner_commit}:{ARTIFACT_RELATIVE_PATH}"))

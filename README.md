@@ -562,7 +562,9 @@ candidate keeps its failed verdict after a successful release restore.
 One owner grant covers LC-001, two reviewed commits, at most three candidate
 flashes (A, B, A) and one verified release restoration. Confirm the inhibited
 motor supply, depressurized fixture, clear envelope and reachable emergency stop
-once at entry. Use the actual grant deadline, at most 45 minutes from approval.
+once at entry. On LC-001 also confirm the Octopus is the only STM32 target and
+its USB cable on Pi port `3-1` and its BOOT/RESET and UART wiring will stay in
+place throughout the session. Use the actual grant deadline, at most 45 minutes from approval.
 The Pi reserves the last ten minutes for closure.
 
 Preview the images locally. Check the installed app, updater, standalone DFU
@@ -578,7 +580,7 @@ $grant = @{
   CandidateCommit = @('0d6cf2b69f127335e6826bfbcc06efcf6a654ea1','6daeddb761e4931aec8d5ba5d56e7d7e616f1fa1')
   ReleasedTag = 'v1.3.1'
 }
-.\tools\run_pi_development_firmware.ps1 @pilot @grant -Action Safe-Pilot -DryRun
+.\tools\run_pi_development_firmware.ps1 @pilot @grant -Action Safe-Pilot -BenchMode -DryRun
 .\tools\run_pi_development_firmware.ps1 @pilot -Action Pilot-Lock-Status
 ```
 
@@ -593,7 +595,8 @@ the installed policy at the synced revision using the following command.
 
 This host-only check briefly reserves the printer, exercises standard and bench
 credentials on the actual paths and restores access. It reports entry, contention
-and exit times. Add `-BenchMode` to the pilot command below to use the same policy.
+and exit times. The LC-001 pilot uses this policy and checks the full expected
+firmware image on the wired target before each transfer.
 See the [LC-001 provisioning and recovery procedure](docs/pi_development_workflow_plan.md#lc-001-bench-mode).
 For an attended, pre-download identity stop on the confirmed LC-001 port, use
 the original report and a fresh recovery-only deadline:
@@ -608,7 +611,7 @@ to the absolute UTC deadline agreed at authorization and `$operator` to the
 attending operator. Start once from the same Windows worktree.
 
 ```powershell
-.\tools\run_pi_development_firmware.ps1 @pilot @grant -Action Safe-Pilot -Operator $operator -PilotExpiresUtc $expiresUtc -Execute
+.\tools\run_pi_development_firmware.ps1 @pilot @grant -Action Safe-Pilot -BenchMode -Operator $operator -PilotExpiresUtc $expiresUtc -Execute
 ```
 
 Use `-StatusOf` or `-CloseOf` with the original Windows report to inspect or

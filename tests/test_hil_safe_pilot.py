@@ -2,6 +2,7 @@
 
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -11,6 +12,7 @@ import time
 import pytest
 
 import dfu_update
+from tools import lc001_bench, lc001_restore_dfu as wired
 from tools import pi_hil_session as control
 from test_hil_crash_retest import OfflinePrinter, firmware
 
@@ -19,6 +21,68 @@ A, B = "a" * 40, "b" * 40
 DEVICE = ("012345ABCDEF", "1-1.2")
 OTHER = ("112345ABCDEF", "1-1.3")
 contract = firmware.pilot_contract
+
+
+class WiredTarget:
+    """Only USB/GPIO and the two dfu-util transfers are simulated."""
+
+    def __init__(self, printer):
+        self.printer = printer
+        self.image = printer.release
+        self.devnum = 15
+        self.readbacks = []
+        self.visible = False
+
+    def entries(self):
+        if not self.visible:
+            return []
+        changed = self.printer.fault if self.stage == "candidate-2" else None
+        port = "3-2" if changed == "wrong-port" else wired.PORT
+        entry = self.printer.root / "usb" / port
+        entry.mkdir(parents=True, exist_ok=True)
+        fields = {"serial": "OTHER" if changed == "wrong-descriptor" else wired.SERIAL,
+                  "busnum": "3", "devnum": str(self.devnum), "bcdDevice": "2201" if changed == "wrong-revision" else "2200"}
+        for field, value in fields.items():
+            (entry / field).write_text(value)
+        return [entry, entry.parent / "3-4"] if changed == "multiple" else [entry]
+
+    def enumerate(self, **kwargs):
+        if self.stage == "candidate-2" and self.printer.fault == "missing":
+            raise TimeoutError("ROM did not enumerate")
+        self.visible = True
+        self.devnum += 1
+
+    def run_dfu(self, cmd, **kwargs):
+        assert cmd[1:9] == ["-d", ",0483:df11", "--path", wired.PORT, "-S", wired.SERIAL,
+                             "--devnum", str(self.devnum)]
+        failure = self.printer.fault if self.stage == "candidate-2" else None
+        if "-U" in cmd:
+            assert cmd[9:12] == ["-a", "0", "-s"]
+            count = int(cmd[12].split(":")[1])
+            assert cmd[12] == f"0x08000000:{count}" and kwargs["check"] and kwargs["timeout"] > 0
+            if failure == "read-error":
+                raise subprocess.CalledProcessError(1, cmd)
+            image = self.image[:count]
+            if failure == "changed-image" or self.printer.fault == "foreign-release":
+                image = bytes([image[0] ^ 1]) + image[1:]
+            if failure == "short-read":
+                image = image[:-1]
+            Path(cmd[-1]).write_bytes(image)
+            self.readbacks.append(image)
+            if failure == "revoked-during-read":
+                control.hil_request_close(self.printer.root / "control", self.printer.last_request["windows_transaction_id"])
+            if failure == "swap-during-read":
+                self.devnum += 1
+        else:
+            assert cmd[9:-1] == ["-a", "0", "-s", "0x08000000:leave", "-D"]
+            if failure == "swap-at-write":
+                self.devnum += 1  # The simulated kernel assigned the replacement a new address.
+            if int(cmd[8]) != self.devnum:
+                return subprocess.CompletedProcess(cmd, 1)
+            self.printer.downloads.append(cmd)
+            self.image = Path(cmd[-1]).read_bytes()
+            self.visible = False
+        return subprocess.CompletedProcess(cmd, 0)
 
 
 class PilotPrinter(OfflinePrinter):
@@ -33,6 +97,7 @@ class PilotPrinter(OfflinePrinter):
         self.downloads = []
         self.permits = []
         self.fault = None
+        self.usb = WiredTarget(self)
         self.worker["HIL_PRODUCTION_CHECKOUT"] = self.prod
         self.worker["git_text"] = lambda repo, cmd, *args: args[0] if cmd == "merge-base" else "" if cmd == "diff" else "e" * 40
         for name in contract.PILOT_GUARD_FILES:
@@ -97,6 +162,13 @@ class PilotPrinter(OfflinePrinter):
                 failed = self.fault == "download-error" and stage == "candidate-1"
                 return subprocess.CompletedProcess(cmd, int(failed))
             patch.setattr(dfu_update.subprocess, "run", download)
+            if self.last_request.get("pilot_target_policy") == contract.LC001_WIRED_POLICY:
+                self.usb.stage = stage
+                if self.fault == "already-in-rom":
+                    self.usb.visible = True
+                patch.setattr(lc001_bench, "rom_entries", self.usb.entries)
+                patch.setattr(dfu_update, "_wait_for_dfu", self.usb.enumerate)
+                patch.setattr(dfu_update.subprocess, "run", self.usb.run_dfu)
             try:
                 dfu_update.main(["--bin", str(binary), "--timeout", "20"])
             except SystemExit as exc:
@@ -152,31 +224,90 @@ def test_one_grant_targets_each_download_and_verifies_each_running_build(pilot, 
                 pytest.fail("replayed token")
 
 
-@pytest.mark.parametrize("bad_usb", [False, True])
-def test_bench_session_checks_each_kernel_device_before_download(pilot, monkeypatch, bad_usb):
-    from tools import lc001_bench
+@pytest.fixture
+def bench(pilot, monkeypatch):
+    pilot.tag = "v1.3.1"
     policy = (firmware.REPO_ROOT / "tools/lc001_bench.py").read_bytes()
     monkeypatch.setattr(firmware, "_git_bytes", lambda *args: policy)
     monkeypatch.setitem(pilot.worker, "LC001_MACHINE_UUID", pilot.uuid)
+    monkeypatch.setattr(contract, "LC001_MACHINE_UUID", pilot.uuid)
     events, nodes = [], []
     def custody(request, action):
         events.append(action)
         return {"elapsed_ms": 1}
-    def usb(entry):
-        nodes.append(entry.name)
-        if bad_usb:
-            raise RuntimeError("Unexpected ROM access")
     monkeypatch.setitem(pilot.worker, "bench_control", custody)
-    monkeypatch.setattr(lc001_bench, "verify_download_node", usb)
+    monkeypatch.setattr(lc001_bench, "verify_download_node", lambda entry: nodes.append(entry.name))
     (pilot.prod / "tools/pi_hil_session.py").unlink()  # old installed release
+    return events, nodes
+
+
+def test_bench_session_checks_each_kernel_device_before_download(pilot, bench):
+    events, nodes = bench
     code, _, result = pilot.pilot("--bench-mode")
-    if bad_usb:
-        assert code == 2 and nodes == [DEVICE[1]] and not pilot.downloads
-        assert "leave" not in events
-    else:
-        assert code == 0 and nodes == [DEVICE[1]] * 4
-        assert events == ["enter"] + ["status"] * 5 + ["leave"]
-        assert result["remote_roundtrip"]["bench_exit"]["elapsed_ms"] == 1
+    remote = result["remote_roundtrip"]
+    assert code == 0, remote
+    assert nodes == [wired.PORT] * 8 and events == ["enter"] + ["status"] * 5 + ["leave"]
+    assert remote["bench_exit"]["elapsed_ms"] == 1 and remote["final_evidence_verified"]
+    assert pilot.usb.readbacks == [pilot.release, pilot.first, pilot.corrected, pilot.first]
+    assert pilot.dispatched == [pilot.first, pilot.corrected, pilot.first, pilot.release]
+    for number, (stage, previous) in enumerate(zip(remote["stages"], pilot.usb.readbacks, strict=True), 16):
+        assert stage["rom_identity"] == dict(serial=wired.SERIAL, usb_path=wired.PORT, devnum=number,
+                                             policy=contract.LC001_WIRED_POLICY,
+                                             predecessor_sha256=hashlib.sha256(previous).hexdigest())
+        assert stage["safe_validation"]["result_count"] == 30
+    assert pilot.dispatch(request=pilot.last_request)["stages"] == remote["stages"]
+    assert len(pilot.downloads) == 4
+
+
+@pytest.mark.parametrize("fault", ["foreign-release", "wrong-port", "wrong-descriptor", "wrong-revision", "multiple",
+                                   "missing", "changed-image", "short-read", "read-error", "swap-during-read", "swap-at-write"])
+def test_changed_wired_target_stops_before_another_download_or_rollback(pilot, bench, fault):
+    pilot.fault = fault
+    code, _, result = pilot.pilot("--bench-mode")
+    remote = result["remote_roundtrip"]
+    assert code == 2 and remote["final_firmware_role"] == "recovery-required"
+    assert "LC-001 target lost" in remote["stages"][-1]["error"]
+    assert pilot.dispatched == ([] if fault == "foreign-release" else [pilot.first])
+    assert len(pilot.downloads) == len(pilot.dispatched)
+    assert "leave" not in bench[0]
+
+
+def test_wired_bench_refuses_unqualified_usb_access(pilot, bench, monkeypatch):
+    def refuse(entry):
+        raise RuntimeError("Unexpected ROM access")
+    monkeypatch.setattr(lc001_bench, "verify_download_node", refuse)
+    code, _, result = pilot.pilot("--bench-mode")
+    assert code == 2 and not pilot.downloads and not pilot.usb.readbacks and "leave" not in bench[0]
+    assert "Unexpected ROM access" in result["remote_roundtrip"]["stages"][-1]["error"]
+
+
+def test_wired_bench_reads_crashed_candidate_before_corrected_candidate(pilot, bench):
+    pilot.broken = pilot.first
+    code, _, result = pilot.pilot("--bench-mode")
+    assert code == 2 and result["remote_roundtrip"]["final_evidence_verified"]
+    assert pilot.usb.readbacks == [pilot.release, pilot.first, pilot.corrected]
+    assert pilot.dispatched == [pilot.first, pilot.corrected, pilot.release]
+    assert result["fault_to_corrected_safe_ms"] >= 0
+
+
+def test_revoking_wired_grant_during_readback_only_permits_release(pilot, bench):
+    pilot.fault = "revoked-during-read"
+    code, _, result = pilot.pilot("--bench-mode")
+    assert code == 2 and pilot.dispatched == [pilot.first, pilot.release]
+    assert pilot.usb.readbacks == [pilot.release, pilot.first, pilot.first]
+    assert len(pilot.downloads) == 2 and bench[0][-1] == "leave"
+    assert result["remote_roundtrip"]["final_evidence_verified"]
+
+
+@pytest.mark.parametrize("field,wrong", [("machine_uuid", "different-machine"), ("released_tag", "v1.0"),
+                                         ("pilot_target_policy", None), ("bench_mode", False)])
+def test_wired_target_policy_requires_exact_grant(pilot, field, wrong):
+    grant = {"action": "safe-pilot", "bench_mode": True, "pilot_target_policy": contract.LC001_WIRED_POLICY,
+             "machine_uuid": contract.LC001_MACHINE_UUID, "released_tag": "v1.3.1", "operator": "attending operator",
+             "pilot_candidates": contract.pilot_images([A, B], pilot.images.__getitem__, pilot.release)}
+    grant[field] = wrong
+    with pytest.raises(ValueError, match="LC-001"):
+        pilot.worker["session_grant"](grant)
 
 
 def test_attended_release_recovers_only_the_original_undownloaded_candidate(pilot, monkeypatch):
@@ -293,6 +424,6 @@ def test_sysfs_rom_identity_uses_usb_device_and_physical_port(tmp_path):
             (directory / field).write_text(value + "\n")
     (tmp_path / "interface-without-device-attributes").mkdir()
     assert dfu_update._rom_devices(tmp_path) == [DEVICE]
-    (tmp_path / DEVICE[1] / "serial").write_text("unknown")
+    (tmp_path / DEVICE[1] / "serial").write_text(wired.SERIAL)
     with pytest.raises(RuntimeError, match="Invalid STM32 ROM serial"):
         dfu_update._rom_devices(tmp_path)
