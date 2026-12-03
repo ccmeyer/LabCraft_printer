@@ -23,6 +23,7 @@ param(
   [string[]]$CandidateCommit = @(),
   [string]$PilotExpiresUtc = "",
   [string]$PilotMachineUuid = "",
+  [switch]$BenchMode,
   [switch]$Execute,
   [switch]$DryRun
 )
@@ -70,6 +71,9 @@ if (-not [string]::IsNullOrWhiteSpace($SshIdentityFile)) {
 }
 if ($DryRun.IsPresent) {
   $arguments += "--dry-run"
+}
+if ($BenchMode.IsPresent) {
+  $arguments += "--bench-mode"
 }
 if (-not [string]::IsNullOrWhiteSpace($RetestOf)) {
   $arguments += @("--retest-of", (Resolve-Path -LiteralPath $RetestOf).Path)

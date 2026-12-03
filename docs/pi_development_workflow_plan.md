@@ -773,6 +773,53 @@ The offline tests kill the transport process during a simulated flash, kill a
 separate owner process during candidate and recovery requests, exercise idle
 expiry, and count each candidate and release dispatch.
 
+### LC-001 bench mode
+
+Use an exact pushed development commit for the Windows supervisor and detached
+Pi development checkout. Run Status, Sync and Validate before reserving the Pi.
+The dedicated Linux group `labcraft-hil` has no login members. The HIL owner
+retains UID `labcraft` for external evidence and explicitly selects this group.
+The installed operator account retains its existing administrator privileges.
+The isolation covers ordinary launches and device opens.
+
+Provision once on the authorized LC-001 host. Create the system group, install
+the reviewed bytes of `tools/lc001_bench.py` from that exact commit as root-owned
+`/usr/local/libexec/labcraft-lc001-bench.py` mode 0644, verify its SHA-256
+against the Git blob, then run
+`sudo /usr/bin/python3 -I -B /usr/local/libexec/labcraft-lc001-bench.py provision`.
+This installs a conditional udev rule and a boot service for outstanding reservations.
+The helper checks the Pi's OS machine ID on every administrative call.
+
+`Pilot-Lock-Status -BenchMode` takes the normal exclusive HIL lock for a
+host-only entry and exit trial. It verifies the existing v1.3.1 release evidence,
+checks device holders and saves kernel access metadata in a root-owned snapshot.
+A read-only overlay preserves the protected checkout's bytes. Its two writer
+directories allow traversal by the dedicated group. Ordinary app, updater and
+DFU processes cannot read their entry files. Device ownership and ACL checks
+cover the wired UART, BOOT/RESET chip and Pi GPIO memory nodes. The legacy GPIO
+export controls are restricted during custody. The STM32 ROM rule follows USB
+re-enumeration. Before each download the worker also checks the actual usbfs
+device against its sysfs identity, group, permissions and ACL.
+
+`Safe-Pilot -BenchMode` acquires this custody under the existing session lease,
+rechecks it before each stage and restores ordinary access after the pinned
+release and strict SAFE evidence verify. Entry, individual checks and exit have
+separate elapsed times. Reconnecting uses the original transaction receipt.
+Unresolved recovery leaves the reservation in place. After a disconnect query
+the original report first. A reboot invalidates the previous firmware grant
+and the boot service reapplies outstanding host restrictions.
+
+For an interrupted host-only trial, read the reservation UUID from the
+root-owned `/var/lib/labcraft-lc001-bench/active` record. Under the exclusive
+HIL lock, the operator can run the same helper with `leave <reservation-uuid>`.
+It verifies the exact release image, flash log and SAFE evidence and checks
+the journal before restoring the captured ACLs and removing its own mounts.
+An unsettled firmware operation needs attended release recovery before normal
+access can resume. To retire the idle policy, disable the installed service,
+remove its matching unit, udev rule and helper, reload systemd and udev, and
+retire the unused group. The protected checkout uses its original installation
+throughout the operation.
+
 ### Multi-candidate SAFE pilot
 
 The [Windows wrapper and session commands](../README.md#multi-candidate-safe-pilot)
@@ -785,7 +832,7 @@ HIL shell, collector, validator, state code and images outside both checkouts.
 Before requesting a physical grant, use `Pilot-Lock-Status` against the deployed
 checkout. Each result includes its installed and reviewed SHA-256. The pilot
 repeats that check under its exclusive lock before changing firmware state or
-opening GPIO. An old writer needs a normal reviewed deployment. The synced
+opening GPIO. LC-001 can also qualify the reversible host policy below. The synced
 development checkout and the protected deployment have independent revisions.
 Production app startup and the updater share the lock for their lifetimes.
 The repository's automatic DFU, manual DFU and reset entry points take the

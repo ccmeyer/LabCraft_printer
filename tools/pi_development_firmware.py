@@ -380,12 +380,30 @@ def pilot_guard_hashes(production):
             for name in PILOT_GUARD_FILES}
 
 
+def bench_control(request, action):
+    helper = Path("/usr/local/libexec/labcraft-lc001-bench.py")
+    info = helper.lstat()
+    if (not helper.is_file() or helper.is_symlink() or info.st_uid != 0 or info.st_mode & 0o022
+            or sha_file(helper) != request["bench_sha256"]):
+        raise RuntimeError("Installed LC-001 bench helper differs from the reviewed bytes")
+    result = run(["sudo", "-n", "/usr/bin/python3", "-I", "-B", str(helper), action,
+                  str(UUID(request["windows_transaction_id"]))], timeout=90)
+    if result.returncode:
+        raise RuntimeError(f"LC-001 bench {action} failed: {result.stderr.strip()}")
+    return json.loads(result.stdout)
+
+
 def prepare_pilot(request, production, development, session, released_bytes):
     commit = request["expected_commit"]
-    for relative, installed in pilot_guard_hashes(production).items():
-        expected = git_bytes(development, f"{commit}:{relative}")
-        if installed != sha_bytes(expected):
-            raise RuntimeError(f"Deployed lock coverage is unqualified: {relative}")
+    if request.get("bench_mode"):
+        if request["bench_sha256"] != sha_bytes(git_bytes(development, f"{commit}:tools/lc001_bench.py")):
+            raise RuntimeError("Bench policy differs from synced development commit")
+        bench_control(request, "status")
+    else:
+        for relative, installed in pilot_guard_hashes(production).items():
+            expected = git_bytes(development, f"{commit}:{relative}")
+            if installed != sha_bytes(expected):
+                raise RuntimeError(f"Deployed lock coverage is unqualified: {relative}")
     candidates = request["pilot_candidates"]
     commits = [row["commit"] for row in candidates]
     def read_candidate(revision):
@@ -400,7 +418,8 @@ def prepare_pilot(request, production, development, session, released_bytes):
         pin_image(session / "images", read_candidate(row["commit"]), row["sha256"])
     trusted = session / "runner"
     for relative in ("firmware/hil/flash_and_test.sh", "FreeRTOS-interface/dfu_update.py", "tools/run_selftest.py",
-                     "tools/firmware_state.py", "tools/firmware_safe_hil.py", "tools/__init__.py", "tools/pi_hil_session.py"):
+                     "tools/firmware_state.py", "tools/firmware_safe_hil.py", "tools/__init__.py", "tools/pi_hil_session.py",
+                     *(("tools/lc001_bench.py",) if request.get("bench_mode") else ())):
         dest = trusted / relative.removeprefix("firmware/")
         dest.parent.mkdir(parents=True, exist_ok=True)
         with dest.open("xb") as out:
@@ -498,6 +517,9 @@ def run_stage(request, *, role, artifact, session, permit=None, device_witness=N
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     if permit:
         env["LABCRAFT_DFU_PERMIT"] = permit
+    if request.get("bench_mode"):
+        env["LABCRAFT_LC001_BENCH"] = "1"
+        command = ["/usr/bin/setpriv", "--no-new-privs", "--", *command]
     runner_root = Path(request.get("trusted_root", request["development_repo"]))
     started = now()
     begin = time.monotonic_ns()
@@ -747,6 +769,8 @@ def execute_firmware(request, owner):
         released_stage = None
         action = request["action"]
         def stage(role, artifact, request_id, digest):
+            if request.get("bench_mode"):
+                report.setdefault("bench_stage_admission", []).append(bench_control(request, "status"))
             if sha_file(artifact) != digest:
                 raise RuntimeError("Staged image differs from the granted SHA-256")
             token = owner.dfu_permit(request_id, artifact, digest, strict=pilot)
@@ -955,7 +979,18 @@ def firmware_session(request):
                            duration=pilot_seconds_left(request["pilot_expires_utc"]) if pilot else 900,
                            reserve=600 if pilot else 400,
                            recovery_binding=recovery, recovery_only=request["action"] == "restore-released") as owner:
+        bench = request.get("bench_mode") is True
+        if bench:
+            if not pilot or request["machine_uuid"] != LC001_MACHINE_UUID:
+                raise ValueError("Bench custody requires the LC-001 SAFE pilot")
+            try:
+                entry = bench_control(request, "enter")
+            except Exception as exc:
+                owner.finish({"status": "failed", "error": str(exc)}, verified=True)  # no hardware dispatch
+                raise
         report = execute_firmware(request, owner)
+        if bench:
+            report["bench_entry"] = entry
         stages = report["stages"]
         post = report.get("postflight", {})
         pre = report.get("preflight", {})
@@ -965,6 +1000,13 @@ def firmware_session(request):
                     and report.get("final_firmware_role") == (
                         "development" if request["action"] == "activate-development" else "released"))
         touched = owner.conn.execute("SELECT 1 FROM requests WHERE session=?", (key,)).fetchone()
+        if bench and (verified or not touched):
+            try:
+                report["bench_exit"] = bench_control(request, "leave")
+            except Exception as exc:
+                report.update(status="failed", bench_exit_error=str(exc))
+                owner.finish(report, verified=False)
+                return report
         owner.finish(report, verified=bool(verified or not touched))
         return report
 
@@ -989,8 +1031,22 @@ def main():
         firmware_session(request)
         return
     if request["action"] == "pilot-lock-status":
-        result = {"production_head": git_text(HIL_PRODUCTION_CHECKOUT, "rev-parse", "HEAD"),
-                  "files": pilot_guard_hashes(HIL_PRODUCTION_CHECKOUT)}
+        if request.get("bench_mode"):
+            with hil_machine_lock(hil_control_root()):
+                hil_require_idle(hil_control_root())
+                result = {"entry": bench_control(request, "enter")}
+                try:
+                    result["contention"] = bench_control(request, "status")
+                    for path in (HIL_PRODUCTION_CHECKOUT, Path("/home/labcraft/LabCraft_printer-dev")):
+                        git = worktree_state(path)
+                        if git["status"]:
+                            raise RuntimeError("Bench view changed Git state")
+                        result[str(path)] = git
+                finally:
+                    result["exit"] = bench_control(request, "leave")
+        else:
+            result = {"production_head": git_text(HIL_PRODUCTION_CHECKOUT, "rev-parse", "HEAD"),
+                      "files": pilot_guard_hashes(HIL_PRODUCTION_CHECKOUT)}
     elif request["action"] in {"session-status", "session-close"}:
         result = firmware_session(request)
     else:
@@ -1021,7 +1077,10 @@ def run_remote_roundtrip(
     ]
     if identity_file is not None:
         command.extend(["-i", str(identity_file)])
-    command.extend([target, "python3", "-", encoded])
+    command.append(target)
+    if request.get("bench_mode"):
+        command.extend(["sudo", "-n", "/usr/bin/setpriv", "--reuid=labcraft", "--regid=labcraft-hil", "--init-groups", "--"])
+    command.extend(["python3", "-", encoded])
     try:
         completed = subprocess.run(
             command, input=("SESSION_WORKER_SOURCE = " + repr(REMOTE_FIRMWARE_ROUNDTRIP)
@@ -1167,6 +1226,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--candidate-commit", action="append", default=[])
     parser.add_argument("--pilot-expires-utc")
     parser.add_argument("--pilot-machine-uuid")
+    parser.add_argument("--bench-mode", action="store_true", help="Use qualified reversible LC-001 host isolation")
     parser.add_argument("--remote-session-root", default=DEFAULT_REMOTE_ROOT)
     parser.add_argument("--output-root", type=Path, default=DEFAULT_OUTPUT_ROOT)
     parser.add_argument("--retest-of", type=Path, help="Previous failed SAFE roundtrip report")
@@ -1198,6 +1258,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
         args.released_tag = DEFAULT_RELEASED_TAG
     try:
+        if args.bench_mode and (args.action not in {"safe-pilot", "pilot-lock-status"} or args.pi_user != "labcraft"
+                                or args.production_repo != workflow.DEFAULT_PRODUCTION_REPO):
+            raise FirmwareWorkflowError("Bench mode requires the LC-001 pilot or lock qualification")
         root = args.output_root.resolve()
         if (not args.output_root.is_absolute() or root in (Path(root.anchor), Path.home())
                 or any((parent / ".git").exists() for parent in (root, *root.parents))):
@@ -1250,7 +1313,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.dry_run:
         if args.action == "pilot-lock-status":
-            print("DRY RUN read-only installed app, updater, DFU and machine lock inventory")
+            print("DRY RUN LC-001 bench enter, contention check and verified exit" if args.bench_mode else
+                  "DRY RUN read-only installed app, updater, DFU and machine lock inventory")
             return 0
         if args.action == "safe-pilot":
             try:
@@ -1287,8 +1351,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.action == "pilot-lock-status":
         try:
+            inventory = {"action": args.action}
+            if args.bench_mode:
+                inventory.update(bench_mode=True, bench_sha256=_sha256_bytes(_git_bytes(REPO_ROOT, "HEAD:tools/lc001_bench.py")),
+                                 windows_transaction_id=str(uuid4()))
             result = run_remote_roundtrip(pi_host=args.pi_host, pi_user=args.pi_user, identity_file=identity,
-                                          request={"action": args.action}, timeout_seconds=40)
+                                          request=inventory, timeout_seconds=100)
+            if args.bench_mode:
+                print(json.dumps(result, indent=2))
+                return 0 if result["exit"]["result"]["restored"] else 2
             rows = {}
             for path in pilot_contract.PILOT_GUARD_FILES:
                 expected = _sha256_bytes(_git_bytes(REPO_ROOT, f"HEAD:{path}"))
@@ -1404,6 +1475,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         }
         if args.action == "safe-pilot":
             request.update(pilot_candidates=report["pilot_candidates"], pilot_expires_utc=args.pilot_expires_utc)
+            if args.bench_mode:
+                request.update(bench_mode=True, bench_sha256=_sha256_bytes(_git_bytes(REPO_ROOT, "HEAD:tools/lc001_bench.py")))
         with timing.phase("pi_firmware_transaction"):
             remote_result = run_remote_roundtrip(
                 pi_host=args.pi_host, pi_user=args.pi_user, identity_file=identity,

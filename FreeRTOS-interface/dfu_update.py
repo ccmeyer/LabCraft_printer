@@ -516,6 +516,9 @@ def _write_image(bin_path, boot_chip, boot_offset, rst_chip, rst_offset, boot_li
             if len(devices) != 1:
                 raise RuntimeError("The board reset must enumerate exactly one STM32 ROM DFU device")
             target = devices[0]
+            if os.environ.get("LABCRAFT_LC001_BENCH") == "1":
+                from tools.lc001_bench import verify_download_node
+                verify_download_node(Path("/sys/bus/usb/devices") / target[1])
             selectors = {"serial": target[0], "usb_path": target[1]}
         if permit:
             permit.admit_download(bin_abs, target)

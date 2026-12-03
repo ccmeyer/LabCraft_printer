@@ -55,6 +55,9 @@ class PilotPrinter(OfflinePrinter):
         return super().git_bytes(repo, spec)
 
     def run_command(self, args, **kwargs):
+        if args[:3] == ["/usr/bin/setpriv", "--no-new-privs", "--"]:
+            assert kwargs["env"]["LABCRAFT_LC001_BENCH"] == "1"
+            args = args[3:]
         if args[0] != "bash" or "runner" not in Path(args[1]).parts:
             return super().run_command(args, **kwargs)
         binary = Path(args[args.index("--bin") + 1])
@@ -74,6 +77,8 @@ class PilotPrinter(OfflinePrinter):
         usb = iter([pre, post])
         with self.monkeypatch.context() as patch, redirect_stdout(io.StringIO()):
             patch.setenv("LABCRAFT_DFU_PERMIT", token)
+            if kwargs["env"].get("LABCRAFT_LC001_BENCH"):
+                patch.setenv("LABCRAFT_LC001_BENCH", "1")
             patch.setattr(dfu_update, "_rom_devices", lambda: next(usb))
             def enumerate_device(**kwargs):
                 if stage == "candidate-1" and self.fault == "revoked":
@@ -108,10 +113,10 @@ class PilotPrinter(OfflinePrinter):
             report.write_text(json.dumps(raw), encoding="utf-8")
         return result
 
-    def pilot(self):
+    def pilot(self, *extra):
         expiry = (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()
         return self.attempt("--action", "safe-pilot", "--candidate-commit", A, "--candidate-commit", B,
-                            "--execute", "--pilot-expires-utc", expiry, "--pilot-machine-uuid", self.uuid)
+                            "--execute", "--pilot-expires-utc", expiry, "--pilot-machine-uuid", self.uuid, *extra)
 
 
 @pytest.fixture
@@ -145,6 +150,33 @@ def test_one_grant_targets_each_download_and_verifies_each_running_build(pilot, 
         with pytest.raises(control.HilMachineBusy):
             with control.hil_dfu_access(image):
                 pytest.fail("replayed token")
+
+
+@pytest.mark.parametrize("bad_usb", [False, True])
+def test_bench_session_checks_each_kernel_device_before_download(pilot, monkeypatch, bad_usb):
+    from tools import lc001_bench
+    policy = (firmware.REPO_ROOT / "tools/lc001_bench.py").read_bytes()
+    monkeypatch.setattr(firmware, "_git_bytes", lambda *args: policy)
+    monkeypatch.setitem(pilot.worker, "LC001_MACHINE_UUID", pilot.uuid)
+    events, nodes = [], []
+    def custody(request, action):
+        events.append(action)
+        return {"elapsed_ms": 1}
+    def usb(entry):
+        nodes.append(entry.name)
+        if bad_usb:
+            raise RuntimeError("Unexpected ROM access")
+    monkeypatch.setitem(pilot.worker, "bench_control", custody)
+    monkeypatch.setattr(lc001_bench, "verify_download_node", usb)
+    (pilot.prod / "tools/pi_hil_session.py").unlink()  # old installed release
+    code, _, result = pilot.pilot("--bench-mode")
+    if bad_usb:
+        assert code == 2 and nodes == [DEVICE[1]] and not pilot.downloads
+        assert "leave" not in events
+    else:
+        assert code == 0 and nodes == [DEVICE[1]] * 4
+        assert events == ["enter"] + ["status"] * 5 + ["leave"]
+        assert result["remote_roundtrip"]["bench_exit"]["elapsed_ms"] == 1
 
 
 @pytest.mark.parametrize("fault,downloads,final_role", [

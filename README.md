@@ -582,9 +582,20 @@ $grant = @{
 .\tools\run_pi_development_firmware.ps1 @pilot -Action Pilot-Lock-Status
 ```
 
-The lock check exits 0 for four matches, 2 for a missing or different file and
-1 for an unsuccessful inspection. A mismatch needs a reviewed deployment of
-the participating entry points through the normal release process. After an
+The installed-file check exits 0 for four matches, 2 for a missing or different
+file and 1 for an unsuccessful inspection. On the dedicated LC-001 bench, use
+the alternative host access policy for untagged development commits. Qualify
+the installed policy at the synced revision using the following command.
+
+```powershell
+.\tools\run_pi_development_firmware.ps1 @pilot -Action Pilot-Lock-Status -BenchMode
+```
+
+This host-only check briefly reserves the printer, exercises standard and bench
+credentials on the actual paths and restores access. It reports entry, contention
+and exit times. Add `-BenchMode` to the pilot command below to use the same policy.
+See the [LC-001 provisioning and recovery procedure](docs/pi_development_workflow_plan.md#lc-001-bench-mode).
+After an
 explicit session authorization, run the documented development Status, Sync
 and Validate workflow at the exact pushed supervisor commit. Set `$expiresUtc`
 to the absolute UTC deadline agreed at authorization and `$operator` to the
