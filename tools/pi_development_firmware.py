@@ -1050,6 +1050,13 @@ def execute_firmware(request, owner):
 def session_grant(request):
     comparison = request.get("comparison_id")
     leg = request.get("comparison_leg")
+    timed = request.get("timed_pilot_id")
+    if timed is not None and (
+        request["action"] != "safe-pilot" or request.get("bench_mode") is not True
+        or not isinstance(timed, str) or str(UUID(timed)) != timed or timed != request["windows_transaction_id"]
+        or comparison is not None or leg is not None or request.get("recovery_of") is not None
+    ):
+        raise ValueError("Invalid timed LC-001 SAFE grant")
     if comparison is not None or leg is not None:
         if (request["action"] != "safe-pilot" or request.get("bench_mode") is not True
                 or not isinstance(comparison, str) or comparison_session(comparison, leg) != request["windows_transaction_id"]):
@@ -1113,6 +1120,8 @@ def firmware_session(request):
     grant = session_grant(request)
     old = hil_lookup(root, key)
     if old["state"] != "unknown":
+        if request.get("timed_pilot_id"):
+            raise RuntimeError("Timed pilot already claimed; inspect the original session receipt")
         if old["request_digest"] != hil_digest(grant):
             raise RuntimeError("session ID already bound to different request")
         if old["report"] is not None:
@@ -1194,6 +1203,13 @@ def firmware_session(request):
         return report
 
 
+def verify_timed_journal(receipt):
+    requests = [(item["id"], item["stage"], item["state"]) for item in receipt["requests"]]
+    expected = [(f"candidate-{i}", "candidate", "complete") for i in (1, 2, 3)]
+    if receipt["state"] != "closed" or requests != [*expected, ("close", "restore", "complete")]:
+        raise RuntimeError("Timed pilot requires four completed requests and a closed Pi journal")
+
+
 def detached_firmware_session(request):
     # A lost SSH pipe must not take custody or released restoration down with it.
     # The child returns through the durable journal. It inherits no SSH stream.
@@ -1205,6 +1221,8 @@ def detached_firmware_session(request):
     receipt = hil_lookup(hil_control_root(), request["windows_transaction_id"])
     if status or receipt.get("report") is None:
         raise RuntimeError("Reconcile original Pi session (" + receipt["state"] + "): " + detail)
+    if request.get("timed_pilot_id") and receipt["report"].get("status") == "passed":
+        verify_timed_journal(receipt)
     return receipt["report"]
 
 
@@ -1408,6 +1426,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--candidate-commit", action="append", default=[])
     parser.add_argument("--comparison-id", help="Stable UUID for the three LC-001 legacy roundtrips")
+    parser.add_argument("--timed-pilot-id", help="Single-use transaction UUID for a timed LC-001 SAFE pilot")
     parser.add_argument("--comparison-leg", type=int, choices=(1, 2, 3))
     parser.add_argument("--pilot-expires-utc")
     parser.add_argument("--pilot-machine-uuid")
@@ -1446,6 +1465,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         recovery_parent = None
         comparison_key = None
+        if args.timed_pilot_id is not None:
+            if (args.action != "safe-pilot" or not args.bench_mode or args.comparison_id is not None
+                    or args.comparison_leg is not None or str(UUID(args.timed_pilot_id)) != args.timed_pilot_id):
+                raise FirmwareWorkflowError("Timed pilot requires one canonical UUID and the LC-001 bench SAFE action")
         if args.comparison_id is not None or args.comparison_leg is not None:
             if args.action != "safe-pilot" or not args.bench_mode or not args.comparison_id:
                 raise FirmwareWorkflowError("Legacy comparison requires an LC-001 bench SAFE grant")
@@ -1606,6 +1629,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
 
     report = build_local_report()
+    if args.timed_pilot_id:
+        report["transaction_id"] = args.timed_pilot_id
     if comparison_key:
         report.update(transaction_id=comparison_key, comparison_id=args.comparison_id, comparison_leg=args.comparison_leg)
     report["action"] = args.action
@@ -1705,6 +1730,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             request.update(pilot_candidates=report["pilot_candidates"], pilot_expires_utc=args.pilot_expires_utc)
             if comparison_key:
                 request.update(comparison_id=args.comparison_id, comparison_leg=args.comparison_leg)
+            if args.timed_pilot_id:
+                request["timed_pilot_id"] = args.timed_pilot_id
             if args.bench_mode:
                 request.update(bench_mode=True, pilot_target_policy=pilot_contract.LC001_WIRED_POLICY,
                                bench_sha256=_sha256_bytes(_git_bytes(REPO_ROOT, "HEAD:tools/lc001_bench.py")))

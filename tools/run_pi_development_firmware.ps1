@@ -23,6 +23,7 @@ param(
   [string]$RecoveryOf = "",
   [string[]]$CandidateCommit = @(),
   [string]$LegacyComparisonId = "",
+  [string]$TimedPilotId = "",
   [string]$PilotExpiresUtc = "",
   [string]$PilotMachineUuid = "",
   [switch]$BenchMode,
@@ -94,6 +95,9 @@ foreach ($revision in $CandidateCommit) {
 }
 if ($PilotExpiresUtc) {
   $arguments += @("--pilot-expires-utc", $PilotExpiresUtc)
+}
+if ($PSBoundParameters.ContainsKey("TimedPilotId")) {
+  $arguments += @("--timed-pilot-id", $TimedPilotId)
 }
 if ($PilotMachineUuid) {
   $arguments += @("--pilot-machine-uuid", $PilotMachineUuid)

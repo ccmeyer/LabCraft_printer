@@ -984,6 +984,33 @@ The tested comparison supervisor was `80f73144` and the campaign UUID was
 `e225d936-b3f9-40b8-9230-dc28840e62ab`. The raw evidence, timing breakdown
 and owner review are in [LAB-84](https://linear.app/labcraft-workspace/issue/LAB-84/validate-optimized-hil-loop-against-baseline-coverage-and-timing).
 
+#### Timed Windows rerun
+
+Use the [single Windows command](../README.md#single-command-timed-rerun-on-lc-001)
+on the same returning LC-001 fixture with the original prebuilt A and B.
+The primary interval runs between the first and final Windows Status receipt
+timestamps. The recorded net legacy interval is 422.443922851 s and a 25%
+reduction requires at most 316.83294213825 s. The secondary interval uses the
+firmware wrapper's own stopwatch against 395.533151851 s. The separate
+UART-only retest was already subtracted from both legacy figures.
+
+The command records elapsed time and start offset for every wrapper, including
+PowerShell startup and evidence collection. It also records its own elapsed
+time from argument handling through comparison and the primary interval's time
+outside the firmware wrapper. The command timer includes local image checks
+before the first Status receipt. Grant preparation and operator-active time
+are separate. A passing hardware run can miss the timing target.
+
+The wrappers retain their existing preflight, lock trial, wired predecessor
+readback, live build check, strict SAFE 30/30 and released restoration checks.
+The matched verdict requires four ordered downloads, complete host handshakes,
+equal protected invariants, normal access and an independent final released
+Status. A failed prerequisite stops the pilot. After a successful initial
+Status the runner attempts final Status even if a later phase fails. Windows
+claims the evidence directory once, and the Pi rejects a reused timed pilot ID
+even when launched from another evidence directory. Inspect the original
+receipt after a disconnect. Keep failed timing evidence for diagnosis.
+
 ### Concrete implementation plan
 
 1. Add a strict SAFE contract/report validator that requires profile `SAFE`, a

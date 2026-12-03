@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import subprocess
 import time
+from uuid import uuid4
 
 import pytest
 
@@ -261,6 +262,29 @@ def bench(pilot, monkeypatch):
     monkeypatch.setattr(lc001_bench, "verify_download_node", lambda entry: nodes.append(entry.name))
     (pilot.prod / "tools/pi_hil_session.py").unlink()  # old installed release
     return events, nodes
+
+
+def test_timed_pilot_cannot_reclaim_pi_receipt(pilot, bench):
+    key = str(uuid4())
+    code, path, result = pilot.pilot("--bench-mode", "--timed-pilot-id", key)
+    assert code == 0 and result["transaction_id"] == key
+    original = pilot.last_request.copy()
+    assert original["timed_pilot_id"] == key and len(pilot.downloads) == 4
+    receipt = control.hil_lookup(pilot.root / "control", key)
+    verify = pilot.worker["verify_timed_journal"]
+    verify(receipt)
+    for change in ({"state": "open"}, {"requests": receipt["requests"][:-1]}):
+        with pytest.raises(RuntimeError, match="four completed"):
+            verify({**receipt, **change})
+    with pytest.raises(RuntimeError, match="already claimed"):
+        pilot.dispatch(request=original)
+    for change in ({"timed_pilot_id": str(uuid4())}, {"timed_pilot_id": "bad"},
+                   {"bench_mode": False}, {"comparison_leg": 3}, {"recovery_of": key}):
+        with pytest.raises(ValueError):
+            pilot.dispatch(request={**original, **change})
+    for flag in ("--status-of", "--close-of"):
+        assert firmware.main(["--pi-host", "offline.invalid", flag, str(path)]) == 0
+    assert len(pilot.downloads) == 4
 
 
 def test_bench_session_checks_each_kernel_device_before_download(pilot, bench):

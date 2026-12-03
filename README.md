@@ -642,6 +642,32 @@ revokes the remaining campaign. Inspect a disconnected leg with `-StatusOf`
 and preserve the original timing evidence. See the
 [measurement boundaries and acceptance criteria](docs/pi_development_workflow_plan.md#lab-84-matched-legacy-comparison).
 
+#### Single-command timed rerun on LC-001
+
+Use the recorded 422.44 s legacy baseline. Save a fresh run ID with the grant
+and preview the pinned images and steps offline from the Windows worktree.
+
+```powershell
+$runId = [guid]::NewGuid().ToString()
+.\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host $pilot.PiHost --run-id $runId --dry-run
+```
+
+After one attended SAFE grant, use its operator and absolute UTC deadline
+(at most 45 minutes from approval, including the ten-minute recovery reserve).
+Reuse the previewed ID for this single command.
+
+```powershell
+.\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host $pilot.PiHost --ssh-identity-file $pilot.SshIdentityFile --run-id $runId --operator $operator --expires-utc $expiresUtc --execute
+```
+
+The command runs Status, Sync, Validate, the installed lock trial, A → B → A
+with one verified release restoration, and final Status. It prints the external
+evidence directory and writes `timing.json` with each phase, the complete
+command duration, and both matched comparisons. Use `--output-root` to choose
+an absolute evidence directory outside Git. On interruption, inspect that
+directory and use the original firmware receipt with `-StatusOf`. A run ID
+can start the physical pilot only once.
+
 Exercise the single-grant crash-to-retest sequence offline from the worktree root.
 
 ```powershell

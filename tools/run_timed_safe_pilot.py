@@ -1,0 +1,242 @@
+"""Run the matched LAB-84 SAFE pilot from Windows and measure its complete host workflow."""
+
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+from uuid import UUID
+
+import hil_pilot_contract as contract
+import lc001_bench as bench
+import lc001_restore_dfu as wired
+import pi_development_firmware as firmware
+import pi_development_workflow as workflow
+
+
+HOST = "run_pi_development.ps1"
+FIRMWARE = "run_pi_development_firmware.ps1"
+# From the verified LAB-84 legacy evidence, after subtracting the separate UART-only retest.
+LEGACY = {"campaign": "e225d936-b3f9-40b8-9230-dc28840e62ab", "receipt_s": 422.443922851,
+          "wrapper_s": 395.533151851, "summary_sha256": "4725c3525915d3c6256e522f946a938e292c65d8dfb6e5e6392e58bb65be4cbe"}
+CANDIDATES = {"0d6cf2b69f127335e6826bfbcc06efcf6a654ea1": "b928bf2e71a78d3f8a27ae4642fb473229a97920d647669cd59f5693e27d0bbd",
+              "6daeddb761e4931aec8d5ba5d56e7d7e616f1fa1": "aaa16f9d23b4fbf6ea693606aac3670c495a62aaf8d0bc192c8595a0219cffe9"}
+RELEASE_TAG = "v1.3.1"
+RELEASE_COMMIT = "7349a5492f096c2537ecc07a632016c1b625fbb9"
+PROTECTED_HEAD = "14ce4a976db859ed0d96baced399c195a3490c46"
+CONFIG_SHA = "51552307fc74dfa92bc9cfe3da672cd5475a2910af7cce3de033265a1ed7454f"
+STEPS = ("initial-status", "sync", "validate", "lock-check", "safe-pilot", "final-status")
+
+
+def invoke(script, parameters):
+    # Only the fixed wrapper name enters the PowerShell program. JSON preserves
+    # arrays, switches, Unicode paths and literal operator input across powershell.exe.
+    program = ("$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); "
+               "$p=@{}; (ConvertFrom-Json $env:LABCRAFT_WRAPPER_PARAMS).PSObject.Properties | "
+               "ForEach-Object { $p[$_.Name]=$_.Value }; "
+               f"& '.\\{script}' @p; exit $LASTEXITCODE")
+    return subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", program],
+                          env=dict(os.environ, LABCRAFT_WRAPPER_PARAMS=json.dumps(parameters)),
+                          cwd=Path(__file__).resolve().parent, capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", check=False)
+
+
+def receipt(directory, pattern):
+    files = list(directory.glob(pattern))
+    if len(files) != 1:
+        raise ValueError(f"Expected one fresh {pattern} receipt in {directory}")
+    return json.loads(files[0].read_bytes())
+
+
+def released_status(report):
+    pi = report["pi"]
+    state = pi["firmware_state"]
+    if (report["action"] != "status" or report["blockers"] or pi["processes"] != []
+            or pi["development_machine_data"]["selected"]["machine_uuid"] != contract.LC001_MACHINE_UUID
+            or pi["production_worktree"]["head"] != PROTECTED_HEAD
+            or workflow.canonical_sha256(pi["workflow_config"]["payload"]) != CONFIG_SHA
+            or state["valid"] is not True or state["production_ready"] is not True or state["role"] != "released"):
+        raise ValueError("Host status does not establish the matched LC-001 fixture and verified released state")
+    return state["sha256"]
+
+
+def verify_lock(output, release_state):
+    trial, _ = json.JSONDecoder().raw_decode(output.lstrip())
+    required = {(bench.PROD / name).as_posix() for name in bench.ENTRY_FILES} | {p.as_posix() for p in bench.NODES}
+    for name in ("entry", "contention"):
+        check = trial[name]["result"]
+        ordinary, worker = check["normal"], check["worker"]
+        if (check["read_only_checkout"] is not True or not required.issubset(ordinary)
+                or ordinary.keys() != worker.keys() or any(v is not False for v in ordinary.values())
+                or any(v is not True for v in worker.values())):
+            raise ValueError("Installed app, updater, standalone DFU or device exclusion failed")
+    exit_result = trial["exit"]["result"]
+    if exit_result["restored"] is not True or exit_result["released_state_sha256"] != release_state:
+        raise ValueError("Lock trial did not restore normal access on the original released state")
+
+
+def compare(legacy, observed):
+    if observed <= 0:
+        raise ValueError("Nonpositive timing interval")
+    return {"legacy_s": legacy, "observed_s": observed, "reduction_pct": 100 * (1 - observed / legacy),
+            "meets_25_percent": observed <= 0.75 * legacy}
+
+
+def verified_comparison(initial, final, pilot, run_id, wrapper_s):
+    pi = pilot["remote_roundtrip"]
+    stages = pi["stages"]
+    a, b = CANDIDATES.values()
+    commits = list(CANDIDATES)
+    release = pilot["artifact_provenance"]["released"]
+    if (release["tag"], release["tag_commit"], release["sha256"]) != (RELEASE_TAG, RELEASE_COMMIT, wired.RELEASE):
+        raise ValueError("Recovery release differs from the recorded legacy fixture")
+    if (pilot["transaction_id"] != run_id or pi["transaction_id"] != run_id or pilot["status"] != "passed"
+            or pi["status"] != "passed" or pi["final_evidence_verified"] is not True
+            or pi["final_firmware_role"] != "released" or pi["postflight"]["processes"] != []
+            or pilot["pre_invariant_sha256"] != pilot["post_invariant_sha256"]
+            or pi["firmware_state_before"]["sha256"] != released_status(initial)
+            or pi["bench_exit"]["result"].get("restored") is not True
+            or pi["firmware_state_after"]["sha256"] != released_status(final)
+            or pi["bench_exit"]["result"]["released_state_sha256"] != pi["firmware_state_after"]["sha256"]
+            or [s["role"] for s in stages] != ["candidate-1", "candidate-2", "candidate-3", "released-restore"]
+            or [s["source_commit"] for s in stages[:3]] != [commits[0], commits[1], commits[0]]
+            or [s["artifact_sha256"] for s in stages] != [a, b, a, wired.RELEASE]):
+        raise ValueError("The pilot receipts do not establish matched A/B/A, verified release and normal access")
+    expected_stamps = ["Dec  3 2026 11:02:52", "Dec  3 2026 11:25:19", "Dec  3 2026 11:02:52", "Oct 16 2026 13:41:34"]
+    for stage, predecessor, stamp in zip(stages, [wired.RELEASE, a, b, a], expected_stamps, strict=True):
+        rom, safe, collected = stage["rom_identity"], stage["safe_validation"], stage["collector_evidence"]
+        if (stage["status"] != "passed" or stage["live_build_stamp"] != stamp
+                or (rom["policy"], rom["usb_path"], rom["serial"], rom["predecessor_sha256"])
+                != (contract.LC001_WIRED_POLICY, wired.PORT, wired.SERIAL, predecessor)
+                or (safe["profile"], safe["status"], safe["result_count"]) != ("SAFE", "passed", 30)
+                or safe["report_sha256"] != collected["sha256"] or collected["host_handshake_complete"] is not True
+                or collected["failed_host_checks"] != [] or collected["aborted"] is not False):
+            raise ValueError(f"Missing matched target, live build or strict SAFE evidence for {stage['role']}")
+    start = datetime.fromisoformat(initial["collected_at_utc"])
+    elapsed = (datetime.fromisoformat(final["collected_at_utc"]) - start).total_seconds()
+    if elapsed < wrapper_s:
+        raise ValueError("Status receipt interval is shorter than the enclosed wrapper clock")
+    return {"primary": compare(LEGACY["receipt_s"], elapsed), "wrapper": compare(LEGACY["wrapper_s"], wrapper_s),
+            "outside_wrapper_s": elapsed - wrapper_s}
+
+
+def execute(args, parent, *, started, started_utc, run=invoke):
+    contract.pilot_seconds_left(args.expires_utc)
+    common = {"PiHost": args.pi_host, "Operator": args.operator}
+    if args.ssh_identity_file:
+        common["SshIdentityFile"] = str(args.ssh_identity_file.resolve(strict=True))
+    root = parent / args.run_id
+    root.mkdir(parents=True, exist_ok=False)  # Atomic claim. A disconnect must never restart the campaign.
+    record = {"run_id": args.run_id, "status": "running", "legacy": LEGACY, "phases": [],
+              "started_at_utc": started_utc, "expires_utc": args.expires_utc}
+    path = root / "timing.json"
+
+    def step(name, script, action, **extra):
+        begin = time.monotonic()
+        phase = {"name": name, "offset_ms": (begin - started) * 1000}
+        record["phases"].append(phase)
+        workflow._atomic_json(path, record)
+        print(f"{name} — {root / name}", flush=True)
+        try:
+            response = run(script, dict(common, Action=action, OutputRoot=str(root / name), **extra))
+            (root / (name + ".log")).write_text(response.stdout + response.stderr, encoding="utf-8")
+            phase["exit_code"] = response.returncode
+            if response.returncode:
+                raise ValueError(f"{name} exited {response.returncode}; see {name}.log")
+            return response.stdout
+        finally:
+            phase["duration_ms"] = (time.monotonic() - begin) * 1000
+            workflow._atomic_json(path, record)
+
+    print(f"Timed SAFE run {args.run_id}. Evidence: {path}", flush=True)
+    try:
+        step("initial-status", HOST, "Status")
+        initial = receipt(root / "initial-status", "*/status.json")
+        initial_state = released_status(initial)
+        try:
+            step("sync", HOST, "Sync")
+            step("validate", HOST, "Validate")
+            contract.pilot_seconds_left(args.expires_utc)
+            verify_lock(step("lock-check", FIRMWARE, "Pilot-Lock-Status", BenchMode=True), initial_state)
+            contract.pilot_seconds_left(args.expires_utc)
+            output = step("safe-pilot", FIRMWARE, "Safe-Pilot", BenchMode=True, Execute=True,
+                          TimedPilotId=args.run_id, PilotExpiresUtc=args.expires_utc, ReleasedTag=RELEASE_TAG,
+                          PilotMachineUuid=contract.LC001_MACHINE_UUID, CandidateCommit=list(CANDIDATES))
+        finally:
+            # Always collect the independent read-only postflight after attempted setup/firmware.
+            # Preserve the earlier error even if postflight also fails.
+            prior_failure = sys.exc_info()[0] is not None
+            try:
+                step("final-status", HOST, "Status")
+                final = receipt(root / "final-status", "*/status.json")
+                record["final_released_state_sha256"] = released_status(final)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                record["final_status_error"] = str(exc)
+                if not prior_failure:
+                    raise
+        durations = re.findall(r"^Firmware wrapper elapsed_ms=(\d+)\s*$", output, re.MULTILINE)
+        if len(durations) != 1:
+            raise ValueError("Missing unique firmware wrapper clock")
+        pilot = receipt(root / "safe-pilot", "*/roundtrip.json")
+        record["comparison"] = verified_comparison(initial, final, pilot, args.run_id, int(durations[0]) / 1000)
+        record["status"] = "passed"
+        print(json.dumps(record["comparison"], indent=2))
+        return 0
+    except (OSError, ValueError, KeyError, TypeError, KeyboardInterrupt) as exc:
+        record.update(status="failed", error=str(exc) or type(exc).__name__)
+        print(f"Timed run failed: {record['error']}. Inspect the original receipt before further work.", file=sys.stderr)
+        return 2
+    finally:
+        record["total_command_ms"] = (time.monotonic() - started) * 1000
+        workflow._atomic_json(path, record)
+
+
+def main(argv=None):
+    started = time.monotonic()
+    started_utc = datetime.now(timezone.utc).isoformat()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pi-host", required=True)
+    parser.add_argument("--ssh-identity-file", type=Path)
+    parser.add_argument("--run-id", required=True)
+    parser.add_argument("--operator")
+    parser.add_argument("--expires-utc")
+    parser.add_argument("--output-root", type=Path, default=firmware.DEFAULT_OUTPUT_ROOT.parent / "timed-pilots")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--dry-run", action="store_true")
+    mode.add_argument("--execute", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        parent = args.output_root.resolve()
+        if (str(UUID(args.run_id)) != args.run_id or not args.output_root.is_absolute()
+                or ".." in args.output_root.parts or parent in (Path(parent.anchor), Path.home())
+                or any((d / ".git").exists() for d in (parent, *parent.parents))):
+            raise ValueError("Use a canonical run UUID and a dedicated absolute evidence root outside Git")
+        if args.execute and (not (args.operator or "").strip() or not args.expires_utc):
+            raise ValueError("An attended operator and a current session deadline are required")
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.:-]*", args.pi_host):
+            raise ValueError("Expected a Pi hostname or address")
+        head = firmware._git_text(firmware.REPO_ROOT, "rev-parse", "HEAD")
+        images = firmware.local_pilot_images(list(CANDIDATES), RELEASE_TAG, head)
+        tag_commit = firmware._git_text(firmware.REPO_ROOT, "rev-parse", RELEASE_TAG + "^{commit}")
+        release = firmware._git_bytes(firmware.REPO_ROOT, f"{RELEASE_TAG}:{firmware.ARTIFACT_RELATIVE_PATH}")
+        if tag_commit != RELEASE_COMMIT or hashlib.sha256(release).hexdigest() != wired.RELEASE:
+            raise ValueError("The local release differs from the matched legacy fixture")
+        if {i["commit"]: i["sha256"] for i in images} != CANDIDATES:
+            raise ValueError("Candidate images differ from the recorded comparison")
+        if args.dry_run:
+            print(json.dumps({"run_id": args.run_id, "phases": STEPS, "images": images, "release": RELEASE_TAG,
+                              "legacy": LEGACY, "primary_limit_s": 0.75 * LEGACY["receipt_s"]}, indent=2))
+            return 0
+        return execute(args, parent, started=started, started_utc=started_utc)
+    except (ValueError, OSError, RuntimeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
