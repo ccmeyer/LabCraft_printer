@@ -5,10 +5,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import secrets
 import sqlite3
 import subprocess
 import sys
 import time
+from typing import NamedTuple
 from uuid import UUID
 
 HIL_IDLE = object()
@@ -17,6 +19,79 @@ HIL_PRODUCTION_CHECKOUT = Path("/home/labcraft/LabCraft_printer")
 
 class HilMachineBusy(RuntimeError):
     """An existing owner or unsettled firmware prevents a new hardware user."""
+
+
+def hil_is_printer_host():
+    return sys.platform == "linux" and HIL_PRODUCTION_CHECKOUT.parent.is_dir()
+
+
+class HilDfuPermit(NamedTuple):
+    db: sqlite3.Connection
+    session: str
+    request: str
+    strict: bool
+    kind: str
+    digest: str
+
+    def previous_target(self):
+        return self.db.execute("SELECT serial,usb_path FROM dfu_permits "
+                               "WHERE session=? AND serial IS NOT NULL LIMIT 1", (self.session,)).fetchone()
+
+    def admit_download(self, image, target):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            state, closing, expiry, boot = self.db.execute(
+                "SELECT state,close_requested,expires,boot FROM sessions WHERE id=?", (self.session,)).fetchone()
+            expected_state = "closing" if self.kind == "restore" else "open"
+            if (boot != hil_boot_id() or hil_clock() >= expiry or state != expected_state
+                    or (self.kind == "candidate" and closing)
+                    or hashlib.sha256(image.read_bytes()).hexdigest() != self.digest):
+                raise HilMachineBusy("DFU authorization or image changed before download")
+            if self.strict:
+                previous = self.previous_target()
+                if target is None or (previous and previous != target):
+                    raise HilMachineBusy("ROM DFU serial or physical USB port changed during the grant")
+                self.db.execute("UPDATE dfu_permits SET serial=?,usb_path=? WHERE session=? AND request=?",
+                                (*target, self.session, self.request))
+
+
+@contextmanager
+def hil_dfu_access(image=None):
+    """Serialize standalone GPIO/DFU, or redeem the owner's one-use exact-image permit."""
+    token = os.environ.get("LABCRAFT_DFU_PERMIT")
+    if not hil_is_printer_host():
+        if token is not None:
+            raise HilMachineBusy("Supervised DFU requires the dedicated printer")
+        yield None
+        return
+    root = hil_control_root()
+    if token is None:
+        with hil_machine_lock(root, shared=True):
+            hil_require_idle(root)
+            yield None
+        return
+    if image is None:
+        raise HilMachineBusy("A stage permit cannot authorize a standalone reset")
+    with closing(sqlite3.connect((root / "sessions.sqlite").as_uri() + "?mode=rw", uri=True)) as db:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("""SELECT p.session,p.request,p.path,p.sha,p.strict,s.boot,s.expires,
+                s.state,s.close_requested,r.kind,r.state FROM dfu_permits p
+                JOIN sessions s ON s.id=p.session JOIN requests r ON r.session=p.session AND r.id=p.request
+                WHERE p.token=? AND p.used=0""", (hil_digest(token),)).fetchone()
+            path = Path(image)
+            if (row is None or not path.is_absolute() or path.resolve() != Path(row[2])
+                    or row[5] != hil_boot_id() or hil_clock() >= row[6] or row[10] != "started"
+                    or (row[7], row[9]) not in {("open", "candidate"), ("closing", "restore")}
+                    or (row[9] == "candidate" and row[8])
+                    or hashlib.sha256(path.read_bytes()).hexdigest() != row[3]):
+                raise HilMachineBusy("DFU permit is stale, consumed or bound to another operation")
+            db.execute("UPDATE dfu_permits SET used=1 WHERE session=? AND request=?", row[:2])
+        yield HilDfuPermit(db, row[0], row[1], bool(row[4]), row[9], row[3])
+
+
+def hil_boot_id():
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 
 
 def start_hil_owner(source, encoded_request, errors):
@@ -75,10 +150,10 @@ def hil_machine_lock(root, *, shared=False):
 
 @contextmanager
 def hil_production_guard(checkout):
-    # Production code runs at this stable Pi path. Simulators and Windows
-    # checkouts have no physical device to reserve.
+    # On the printer, changing the working tree or updater target cannot
+    # change which machine a process might open.
     target = Path(checkout).resolve()
-    if target != HIL_PRODUCTION_CHECKOUT and HIL_PRODUCTION_CHECKOUT not in target.parents:
+    if not hil_is_printer_host() and target != HIL_PRODUCTION_CHECKOUT and HIL_PRODUCTION_CHECKOUT not in target.parents:
         yield
         return
     root = hil_control_root()
@@ -152,6 +227,10 @@ class PiHilSession:
                     session TEXT NOT NULL, id TEXT NOT NULL, kind TEXT NOT NULL,
                     binding TEXT NOT NULL, state TEXT NOT NULL, receipt TEXT, started REAL NOT NULL, completed REAL,
                     PRIMARY KEY(session,id))""")
+                conn.execute("""CREATE TABLE IF NOT EXISTS dfu_permits (
+                    session TEXT NOT NULL, request TEXT NOT NULL, token TEXT NOT NULL UNIQUE,
+                    path TEXT NOT NULL, sha TEXT NOT NULL, strict INTEGER NOT NULL, used INTEGER DEFAULT 0,
+                    serial TEXT, usb_path TEXT, PRIMARY KEY(session,request))""")
             previous = conn.execute("SELECT binding FROM sessions WHERE id=?", (session_id,)).fetchone()
             if previous:
                 if previous[0] != hil_digest(grant):
@@ -173,6 +252,13 @@ class PiHilSession:
             owner.release = recovery_binding["release"]
             owner.lock_acquire_ms = (acquired - started) * 1000
             yield owner
+
+    def dfu_permit(self, request_id, artifact, digest, *, strict):
+        token = secrets.token_hex(32)
+        with self.conn:
+            self.conn.execute("INSERT INTO dfu_permits(session,request,token,path,sha,strict) VALUES(?,?,?,?,?,?)",
+                              (self.id, request_id, hil_digest(token), str(artifact), digest, strict))
+        return token
 
     def execute(self, request_id, kind, binding, action, *, timeout_s):
         """A completed duplicate returns its receipt. An uncertain request never re-enters action."""

@@ -771,11 +771,51 @@ verified closure or explicit recovery.
 
 The offline tests kill the transport process during a simulated flash, kill a
 separate owner process during candidate and recovery requests, exercise idle
-expiry, and count each candidate and release dispatch. The physical pilot still
-requires a Windows entry point for the approved multi-candidate grant, a bound
-live MCU/build witness and verification that the deployed launch, update and
-standalone DFU paths respect exclusion. The protected release checkout has its
-own deployed revision. These changes in a Windows feature branch cannot update it.
+expiry, and count each candidate and release dispatch.
+
+### Multi-candidate SAFE pilot
+
+The [Windows wrapper and session commands](../README.md#multi-candidate-safe-pilot)
+bind the target UUID, absolute expiry, operator, two commit/image pairs and tagged
+release. Each candidate comes from an immutable ancestor of the pushed supervisor
+revision with the reviewed SAFE handlers. Both candidates and the release must
+have distinct embedded build stamps. The Pi pins the supervisor's DFU helper,
+HIL shell, collector, validator, state code and images outside both checkouts.
+
+Before requesting a physical grant, use `Pilot-Lock-Status` against the deployed
+checkout. Each result includes its installed and reviewed SHA-256. The pilot
+repeats that check under its exclusive lock before changing firmware state or
+opening GPIO. An old writer needs a normal reviewed deployment. The synced
+development checkout and the protected deployment have independent revisions.
+Production app startup and the updater share the lock for their lifetimes.
+The repository's automatic DFU, manual DFU and reset entry points take the
+same lock. The owner issues one single-use permit per request, bound to
+the exact staged image. It records the permit's digest before starting DFU.
+
+On the first candidate, the wired board's BOOT/RESET sequence must produce a
+single STM32 ROM device. Each download selects its serial, physical USB port,
+DFU-mode VID/PID (`-d ,0483:df11`) and flash address.
+See the [dfu-util device and serial selectors](https://dfu-util.sourceforge.net/dfu-util.1.html).
+A restore can recover a board still in ROM at the
+previously witnessed serial and port. After each download, strict SAFE 30/30,
+correlated host teardown and UART result 1006 (`fw_build_info`) must agree with
+the image before the worker records an installed role. The build stamp
+distinguishes the approved images. Git and SHA-256 identify their full bytes.
+
+The normal order is A, B, A, release. A captured in-test reset on the first A
+may proceed to B if the crash checkpoint matches the run, the controller is
+still identified, the physical setup remains inhibited and the worker has
+verified process cleanup. The owner then restores the release and preserves
+the failed A verdict. Identity loss, missing evidence or expiry ends candidate
+admission. A verified target and sufficient remaining authority are required
+for recovery. Otherwise the journal leaves the printer in recovery-required.
+
+Use the per-stage DFU, collector and validation timings, lock acquisition time,
+and `preflight.pilot_preparation_ms` to account for pilot overhead. The Windows
+report also records the observed crash-to-corrected-SAFE interval for an eligible
+retest. Record operator time, approval, first setup and sync separately for
+LAB-84. The first pilot exercises the optimized leg. The matched legacy controls
+and owner review are part of the later benchmark.
 
 ### Concrete implementation plan
 

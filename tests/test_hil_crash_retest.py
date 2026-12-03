@@ -129,7 +129,7 @@ class OfflinePrinter:
                 session = report.parent.parent
                 request = session / "request.json"
                 if not request.exists() or json.loads(request.read_bytes())["action"] != "restore-released":
-                    assert (session / "development" / "stage.json").is_file()
+                    assert (session / "development" / "stage.json").is_file() or list(session.glob("candidate-*/stage.json"))
             self.dispatched.append(image)
             payload = _safe_report()
             payload["run_id"] = len(self.dispatched)

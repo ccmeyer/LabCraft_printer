@@ -557,11 +557,52 @@ the active SAFE roundtrip to stop admitting candidates and finish its release
 restoration. Query status until the Pi receipt shows closure. A failed
 candidate keeps its failed verdict after a successful release restore.
 
-Exercise the proposed single-grant crash-to-retest sequence offline from the
-worktree root:
+### Multi-candidate SAFE pilot
+
+One owner grant covers LC-001, two reviewed commits, at most three candidate
+flashes (A, B, A) and one verified release restoration. Confirm the inhibited
+motor supply, depressurized fixture, clear envelope and reachable emergency stop
+once at entry. Use the actual grant deadline, at most 45 minutes from approval.
+The Pi reserves the last ten minutes for closure.
+
+Preview the images locally. Check the installed app, updater, standalone DFU
+helper and lock provider over SSH before requesting the physical session.
 
 ```powershell
-.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests/test_pi_hil_session.py','tests/test_hil_crash_retest.py')
+$pilot = @{
+  PiHost = '192.168.0.51'
+  SshIdentityFile = 'C:\Users\conar\source\LabCraft_printer\verification_reports\pi_sil_codex_network_ed25519'
+}
+$grant = @{
+  PilotMachineUuid = '29e9ecec-9fed-48e4-be7d-69d8e40bdea7'
+  CandidateCommit = @('0d6cf2b69f127335e6826bfbcc06efcf6a654ea1','6daeddb761e4931aec8d5ba5d56e7d7e616f1fa1')
+  ReleasedTag = 'v1.3.1'
+}
+.\tools\run_pi_development_firmware.ps1 @pilot @grant -Action Safe-Pilot -DryRun
+.\tools\run_pi_development_firmware.ps1 @pilot -Action Pilot-Lock-Status
+```
+
+The lock check exits 0 for four matches, 2 for a missing or different file and
+1 for an unsuccessful inspection. A mismatch needs a reviewed deployment of
+the participating entry points through the normal release process. After an
+explicit session authorization, run the documented development Status, Sync
+and Validate workflow at the exact pushed supervisor commit. Set `$expiresUtc`
+to the absolute UTC deadline agreed at authorization and `$operator` to the
+attending operator. Start once from the same Windows worktree.
+
+```powershell
+.\tools\run_pi_development_firmware.ps1 @pilot @grant -Action Safe-Pilot -Operator $operator -PilotExpiresUtc $expiresUtc -Execute
+```
+
+Use `-StatusOf` or `-CloseOf` with the original Windows report to inspect or
+close the session. On unresolved recovery, preserve the report and journal
+and re-establish physical custody before starting a separate recovery.
+See the [pilot identity and recovery contract](docs/pi_development_workflow_plan.md#multi-candidate-safe-pilot).
+
+Exercise the single-grant crash-to-retest sequence offline from the worktree root.
+
+```powershell
+.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests/test_hil_safe_pilot.py','tests/test_pi_hil_session.py','tests/test_hil_crash_retest.py')
 ```
 
 The offline suite uses fake transport for all DFU and serial calls. See the

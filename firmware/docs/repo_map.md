@@ -308,6 +308,8 @@ Script notes:
     - arm -> selected frame
     - end-to-end cycle
 - `firmware/hil/flash_and_test.sh`
+  - The protected SAFE pilot stages this shell, DFU helper and collector from
+    one supervisor commit. See the [pilot contract](../../docs/pi_development_workflow_plan.md#multi-candidate-safe-pilot).
   - Passes camera-benchmark and `--coordinated-xy-shallow-edge-suite` flags through to `run_selftest.py`.
   - Still returns non-zero on flash/selftest failure.
 - `firmware/scripts/run_fw_hil_windows.ps1`

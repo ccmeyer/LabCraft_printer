@@ -135,6 +135,7 @@ def test_production_and_development_guards_conflict_with_firmware_in_both_orders
     checkout = tmp_path / "production"
     root = tmp_path / "control"
     monkeypatch.setattr(session, "HIL_PRODUCTION_CHECKOUT", checkout)
+    monkeypatch.setattr(session, "hil_is_printer_host", lambda: False)
     monkeypatch.setattr(session, "hil_control_root", lambda: root)
     with session.hil_production_guard(checkout), session.hil_production_guard(checkout / "tools"):
         with pytest.raises(session.HilMachineBusy):
@@ -150,6 +151,7 @@ def test_production_and_development_guards_conflict_with_firmware_in_both_orders
 
 def test_normal_app_updater_and_attended_launch_entrypoints_refuse_active_owner(tmp_path, monkeypatch):
     import App
+    import dfu_update
     import pi_development_hardware as hardware
     from tools import pi_hil_session as production
     from tools import update_and_restart as updater
@@ -160,6 +162,8 @@ def test_normal_app_updater_and_attended_launch_entrypoints_refuse_active_owner(
     monkeypatch.setattr(App, "REPO_ROOT", checkout)
     monkeypatch.setattr(production, "HIL_PRODUCTION_CHECKOUT", checkout)
     monkeypatch.setattr(production, "hil_control_root", lambda: root)
+    monkeypatch.setattr(production, "hil_is_printer_host", lambda: True)
+    monkeypatch.setattr(dfu_update, "_write_image", lambda *args: pytest.fail("competing DFU reached writer"))
     monkeypatch.setattr(App, "run_application", lambda: pytest.fail("application started during HIL"))
     monkeypatch.setattr(updater, "run_configured_updater", lambda cfg: pytest.fail("updater started during HIL"))
     worker = {"__name__": "offline_attended_launcher"}
@@ -168,6 +172,15 @@ def test_normal_app_updater_and_attended_launch_entrypoints_refuse_active_owner(
     with session.hil_machine_lock(root):
         assert App.main() == App.EXIT_RECOVERY_REQUIRED
         assert updater.main(["--repo-root", str(checkout), "--no-relaunch"]) == updater.EXIT_CODES[updater.STATUS_RECOVERY_REQUIRED]
+        monkeypatch.setattr(App, "REPO_ROOT", tmp_path / "development")
+        assert App.main() == App.EXIT_RECOVERY_REQUIRED
+        assert updater.main(["--repo-root", str(tmp_path / "development"), "--no-relaunch"]) == updater.EXIT_CODES[updater.STATUS_RECOVERY_REQUIRED]
+        for args in ([], ["--manual"]):
+            with pytest.raises(SystemExit) as refused:
+                dfu_update.main(args)
+            assert refused.value.code == 2
+        with pytest.raises(production.HilMachineBusy):
+            dfu_update.reset_board()
         monkeypatch.setattr(sys, "argv", ["worker", base64.urlsafe_b64encode(b'{"action":"launch"}').decode()])
         with pytest.raises(RuntimeError, match="occupied"):
             worker["main"]()

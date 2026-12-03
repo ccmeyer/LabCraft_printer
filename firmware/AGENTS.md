@@ -120,6 +120,12 @@ and the non-actuating SAFE profile, use the repository-level wrapper:
 
 - `tools/run_pi_development_firmware.ps1 -Action Roundtrip`
 
+For an explicitly authorized multi-candidate session use `-Action Safe-Pilot`
+with the README grant. It repeats the development stages below for the approved
+images and performs released restoration once at close. Require deployed lock
+coverage, one ROM serial and USB port across downloads, and the image-specific
+UART build stamp on every passing SAFE run.
+
 Take current host, identity, operator, and known-good release arguments from
 `README.md` and `docs/pi_development_workflow_plan.md`; do not encode transient
 deployment values here.

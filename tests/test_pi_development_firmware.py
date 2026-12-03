@@ -65,14 +65,11 @@ def test_remote_supervisor_is_valid_python_and_has_mandatory_restore() -> None:
     source = firmware.REMOTE_FIRMWARE_ROUNDTRIP
     assert '"--profile", "SAFE"' in source
     assert '"--mode", "full"' in source
-    assert 'role="released-restore"' in source
     assert "finally:" in source
     assert "final_firmware_role" in source
     assert "development-safe" not in source
-    assert 'transition("recovery-required", dev_artifact' in source
-    assert 'transition("development", dev_artifact' in source
-    assert 'transition("recovery-required", release_artifact' in source
-    assert 'transition("released", release_artifact' in source
+    # Exact candidate/restore transitions and receipts are exercised through
+    # the public Windows and Pi entrypoints in the crash/retest and pilot tests.
     assert 'action in {"roundtrip", "restore-released"}' in source
 
 

@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-  [ValidateSet("Roundtrip", "Restore-Released", "Activate-Development")]
+  [ValidateSet("Roundtrip", "Safe-Pilot", "Pilot-Lock-Status", "Restore-Released", "Activate-Development")]
   [string]$Action = "Roundtrip",
   [Parameter(Mandatory = $true)]
   [string]$PiHost,
@@ -20,11 +20,17 @@ param(
   [string]$RetestOf = "",
   [string]$StatusOf = "",
   [string]$CloseOf = "",
+  [string[]]$CandidateCommit = @(),
+  [string]$PilotExpiresUtc = "",
+  [string]$PilotMachineUuid = "",
   [switch]$Execute,
   [switch]$DryRun
 )
 
 $ErrorActionPreference = "Stop"
+if ($Action -eq "Safe-Pilot" -and -not $PSBoundParameters.ContainsKey("ReleasedTag")) {
+  throw "Safe-Pilot requires the explicitly granted recovery release tag."
+}
 $wrapperClock = [Diagnostics.Stopwatch]::StartNew()
 Set-StrictMode -Version Latest
 
@@ -73,6 +79,15 @@ if (-not [string]::IsNullOrWhiteSpace($StatusOf)) {
 }
 if (-not [string]::IsNullOrWhiteSpace($CloseOf)) {
   $arguments += @("--close-of", (Resolve-Path -LiteralPath $CloseOf).Path)
+}
+foreach ($revision in $CandidateCommit) {
+  $arguments += @("--candidate-commit", $revision)
+}
+if ($PilotExpiresUtc) {
+  $arguments += @("--pilot-expires-utc", $PilotExpiresUtc)
+}
+if ($PilotMachineUuid) {
+  $arguments += @("--pilot-machine-uuid", $PilotMachineUuid)
 }
 if (-not [string]::IsNullOrWhiteSpace($AttendedConfirmation)) {
   $arguments += @("--attended-confirmation", $AttendedConfirmation)

@@ -25,6 +25,7 @@ from typing import Any, Mapping, Sequence
 from uuid import UUID, uuid4
 
 import firmware_safe_hil
+import hil_pilot_contract as pilot_contract
 import pi_development_workflow as workflow
 
 
@@ -109,6 +110,15 @@ def _git_text(repo: Path, *arguments: str) -> str:
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def local_pilot_images(commits, tag, head):
+    def read(revision):
+        if (_git_text(REPO_ROOT, "merge-base", revision, head) != revision
+                or _git_text(REPO_ROOT, "diff", "--name-only", revision, head, "--", *pilot_contract.PILOT_SAFE_SOURCES)):
+            raise FirmwareWorkflowError("Candidate must be in the synced history with the reviewed SAFE handlers")
+        return _git_bytes(REPO_ROOT, f"{revision}:{ARTIFACT_RELATIVE_PATH}")
+    return pilot_contract.pilot_images(commits, read, _git_bytes(REPO_ROOT, f"{tag}:{ARTIFACT_RELATIVE_PATH}"))
 
 
 def collect_local_artifact_provenance(
@@ -196,7 +206,7 @@ def validate_remote_session_root(
 
 
 SESSION_SUPPORT = Path(__file__).with_name("pi_hil_session.py").read_text(encoding="utf-8")
-REMOTE_FIRMWARE_ROUNDTRIP = SESSION_SUPPORT + r'''
+REMOTE_FIRMWARE_ROUNDTRIP = SESSION_SUPPORT + Path(pilot_contract.__file__).read_text(encoding="utf-8") + r'''
 
 import base64
 from datetime import datetime, timezone
@@ -329,9 +339,10 @@ def relevant_processes():
 
 
 def stage_command(request, *, artifact, stage_dir):
-    development = Path(request["development_repo"])
+    development = Path(request.get("trusted_root", request["development_repo"]))
+    shell = "hil/flash_and_test.sh" if "trusted_root" in request else "firmware/hil/flash_and_test.sh"
     return [
-        "bash", str(development / "firmware/hil/flash_and_test.sh"),
+        "bash", str(development / shell),
         "--bin", str(artifact),
         "--dfu-script", str(development / "FreeRTOS-interface/dfu_update.py"),
         "--port", request["port"],
@@ -360,6 +371,41 @@ def pin_image(directory, data, digest):
     if sha_file(path) != digest:
         raise RuntimeError("Pinned image does not match its digest")
     return path
+
+
+def pilot_guard_hashes(production):
+    if production.resolve() != HIL_PRODUCTION_CHECKOUT:
+        raise RuntimeError("Pilot lock inventory requires the protected printer checkout")
+    return {name: sha_file(production / name) if (production / name).is_file() else None
+            for name in PILOT_GUARD_FILES}
+
+
+def prepare_pilot(request, production, development, session, released_bytes):
+    commit = request["expected_commit"]
+    for relative, installed in pilot_guard_hashes(production).items():
+        expected = git_bytes(development, f"{commit}:{relative}")
+        if installed != sha_bytes(expected):
+            raise RuntimeError(f"Deployed lock coverage is unqualified: {relative}")
+    candidates = request["pilot_candidates"]
+    commits = [row["commit"] for row in candidates]
+    def read_candidate(revision):
+        # Only immutable ancestors of the exact synced commit are eligible.
+        if (git_text(development, "merge-base", revision, commit) != revision
+                or git_text(development, "diff", "--name-only", revision, commit, "--", *PILOT_SAFE_SOURCES)):
+            raise ValueError("Candidate is outside the synced pilot history")
+        return git_bytes(development, f'{revision}:{request["artifact_relative_path"]}')
+    if pilot_images(commits, read_candidate, released_bytes) != candidates:
+        raise ValueError("Pi candidate provenance differs from Windows")
+    for row in candidates:
+        pin_image(session / "images", read_candidate(row["commit"]), row["sha256"])
+    trusted = session / "runner"
+    for relative in ("firmware/hil/flash_and_test.sh", "FreeRTOS-interface/dfu_update.py", "tools/run_selftest.py",
+                     "tools/firmware_state.py", "tools/firmware_safe_hil.py", "tools/__init__.py", "tools/pi_hil_session.py"):
+        dest = trusted / relative.removeprefix("firmware/")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with dest.open("xb") as out:
+            out.write(git_bytes(development, f"{commit}:{relative}"))
+    return trusted
 
 
 def verify_session_target(config, request):
@@ -441,7 +487,7 @@ def pi_boot_id():
         return None
 
 
-def run_stage(request, *, role, artifact, session):
+def run_stage(request, *, role, artifact, session, permit=None, device_witness=None, expected_stamp=None):
     stage_dir = session / role
     stage_dir.mkdir(parents=True, exist_ok=False)
     command = stage_command(request, artifact=artifact, stage_dir=stage_dir)
@@ -450,6 +496,9 @@ def run_stage(request, *, role, artifact, session):
     env = dict(os.environ)
     env["PATH"] = str(Path(request["shared_python"]).parent) + os.pathsep + env.get("PATH", "")
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if permit:
+        env["LABCRAFT_DFU_PERMIT"] = permit
+    runner_root = Path(request.get("trusted_root", request["development_repo"]))
     started = now()
     begin = time.monotonic_ns()
     raw_path = stage_dir / "safe-report.json"
@@ -467,7 +516,7 @@ def run_stage(request, *, role, artifact, session):
         "safe_validation_error": None,
     }
     try:
-        result = run(command, cwd=Path(request["development_repo"]), timeout=300, env=env, owned_group=True)
+        result = run(command, cwd=runner_root, timeout=300, env=env, owned_group=True)
         stage["exit_code"] = result.returncode
         log_path.write_text(result.stdout + result.stderr, encoding="utf-8", newline="\n")
         stage["log_sha256"] = sha_file(log_path)
@@ -475,9 +524,9 @@ def run_stage(request, *, role, artifact, session):
         try:
             validation_result = run(
                 [request["shared_python"],
-                 str(Path(request["development_repo"]) / "tools/firmware_safe_hil.py"),
+                 str(runner_root / "tools/firmware_safe_hil.py"),
                  "--report", str(raw_path)],
-                cwd=Path(request["development_repo"]), timeout=30, env=env,
+                cwd=runner_root, timeout=30, env=env,
             )
             if validation_result.returncode == 0:
                 stage["safe_validation"] = json.loads(validation_result.stdout)
@@ -503,6 +552,18 @@ def run_stage(request, *, role, artifact, session):
             and captured["reset_report"] is None and captured["host_handshake_complete"]
             and not captured["failed_host_checks"]):
         stage["status"] = "passed"
+    if expected_stamp is not None:
+        try:
+            stage["rom_identity"] = device_witness()
+            raw = raw_path.read_bytes()
+            if sha_bytes(raw) != captured.get("sha256"):
+                raise ValueError("SAFE evidence changed before identity verification")
+            payload = json.loads(raw)
+            if payload.get("aborted") is True and not any(row.get("test_id") == 1006 for row in payload["results"]):
+                stage["build_witness_interrupted"] = True
+            stage["live_build_stamp"] = pilot_live_stamp(payload, expected_stamp)
+        except (ValueError, TypeError, KeyError, OSError) as exc:
+            stage.update(status="failed", identity_error=str(exc))
     try:
         stage["shell_phase_ms"] = shell_phase_ms(stage_dir / "phase-clock.tsv")
     except (OSError, ValueError, OverflowError) as exc:
@@ -523,6 +584,7 @@ def execute_firmware(request, owner):
     workflow_config = Path(request["workflow_config"]).resolve()
     remote_root = Path(request["remote_session_root"]).resolve()
     session_id = owner.id
+    pilot = request["action"] == "safe-pilot"
     session = remote_root / session_id
     session.mkdir(parents=True, exist_ok=False)
     report_path = session / "roundtrip.json"
@@ -624,7 +686,16 @@ def execute_firmware(request, owner):
         }
         request_path = session / "request.json"
         atomic_json(request_path, request)
-        sys.path.insert(0, str(development / "tools"))
+        if pilot:
+            started = time.monotonic_ns()
+            try:
+                runner = prepare_pilot(request, production, development, session, release_tag_bytes)
+            finally:
+                report["preflight"]["pilot_preparation_ms"] = (time.monotonic_ns() - started) / 1e6
+        else:
+            runner = development
+        stage_request = dict(request, trusted_root=str(runner)) if pilot else request
+        sys.path.insert(0, str(runner / "tools"))
         import firmware_state
 
         state_path = Path(request["firmware_state_path"]).resolve()
@@ -645,6 +716,16 @@ def execute_firmware(request, owner):
             report["firmware_state_before"] = {"status": "absent_or_invalid", "error": str(exc)}
 
         current_state = state_before
+        if pilot:
+            if state_before is None or state_before.role != "released":
+                raise RuntimeError("Pilot entry requires verified released firmware")
+            baseline = state_before.payload
+            if (baseline["machine_id"] != workflow_payload["machine_id"]
+                    or baseline["source_commit"] != tag_commit
+                    or baseline["artifact_sha256"] != sha_file(release_artifact)
+                    or any(sha_file(Path(baseline[k + "_path"])) != baseline[k + "_sha256"]
+                           for k in ("artifact", "safe_evidence", "flash_evidence"))):
+                raise RuntimeError("Released baseline identity or evidence differs")
 
         def transition(role, artifact, source_commit, flash_evidence, safe_evidence):
             nonlocal current_state
@@ -665,59 +746,108 @@ def execute_firmware(request, owner):
         development_stage = None
         released_stage = None
         action = request["action"]
-        def candidate():
+        def stage(role, artifact, request_id, digest):
+            if sha_file(artifact) != digest:
+                raise RuntimeError("Staged image differs from the granted SHA-256")
+            token = owner.dfu_permit(request_id, artifact, digest, strict=pilot)
+            def witness():
+                row = owner.conn.execute("SELECT serial,usb_path FROM dfu_permits WHERE session=? AND request=? AND used=1",
+                                         (owner.id, request_id)).fetchone()
+                if not row or not all(row):
+                    raise ValueError("Missing bound ROM DFU identity")
+                return {"serial": row[0], "usb_path": row[1]}
+            return run_stage(stage_request, role=role, artifact=artifact, session=session, permit=token,
+                             device_witness=witness, expected_stamp=pilot_build_stamp(artifact.read_bytes()) if pilot else None)
+
+        def publish_passed(result, role, artifact, commit, digest):
+            safe_report = session / result["role"] / "safe-report.json"
+            flash_log = Path(result["log_path"])
+            if (result["artifact_sha256"] != digest or sha_file(artifact) != digest
+                    or sha_file(safe_report) != result["collector_evidence"]["sha256"]
+                    or sha_file(flash_log) != result["log_sha256"]):
+                raise RuntimeError("Firmware or test evidence changed before installed-state publication")
+            transition(role, artifact, commit, flash_log, safe_report)
+
+        def candidate(binding, role):
             verify_session_target(workflow_payload, request)
-            transition("recovery-required", dev_artifact, request["expected_commit"], request_path, request_path)
+            commit, digest = binding
+            artifact = session / "images" / (digest + ".bin")
+            if (sha_file(artifact) != digest or relevant_processes()
+                    or (current_state and firmware_state.load_state(state_path).sha256 != current_state.sha256)):
+                raise RuntimeError("Candidate admission lost image, exclusive control or firmware-state continuity")
+            transition("recovery-required", artifact, commit, request_path, request_path)
+            development_stage = {"role": role}
             try:
-                development_stage = run_stage(
-                    request, role="development", artifact=dev_artifact, session=session
-                )
+                development_stage = stage(role, artifact, role if pilot else "candidate", digest)
                 if development_stage.get("status") == "passed":
-                    safe_report = session / "development" / "safe-report.json"
-                    transition("development", dev_artifact, request["expected_commit"],
-                               Path(development_stage["log_path"]), safe_report)
+                    publish_passed(development_stage, "development", artifact, commit, digest)
             except Exception as exc:
-                development_stage = {"role": "development", "status": "failed", "error": str(exc)}
+                development_stage.update(status="failed", error=str(exc))
             return development_stage
 
         def restore():
             nonlocal current_state
+            released_stage = {"role": "released-restore"}
             try:
                 if development_stage and development_stage.get("cleanup_unverified"):
                     raise RuntimeError("Unable to verify the previous HIL process group stopped")
+                if pilot and not owner.conn.execute("SELECT 1 FROM dfu_permits WHERE session=? AND serial IS NOT NULL",
+                                                    (owner.id,)).fetchone():
+                    raise RuntimeError("No verified controller identity for automated recovery")
                 verify_session_target(workflow_payload, request)
                 if relevant_processes() or sha_file(release_artifact) != request["released_artifact_sha256"]:
                     raise RuntimeError("Competing process or changed release artifact before restoration")
                 if current_state is not None and firmware_state.load_state(state_path).sha256 != current_state.sha256:
                     raise RuntimeError("Durable firmware state changed under the session lock")
                 transition("recovery-required", release_artifact, tag_commit, request_path, request_path)
-                released_stage = run_stage(
-                    request, role="released-restore", artifact=release_artifact, session=session
-                )
+                released_stage = stage("released-restore", release_artifact, "close", owner.release[1])
                 if released_stage.get("status") == "passed":
-                    safe_report = session / "released-restore" / "safe-report.json"
-                    transition("released", release_artifact, tag_commit,
-                               Path(released_stage["log_path"]), safe_report)
+                    publish_passed(released_stage, "released", release_artifact, tag_commit, owner.release[1])
             except Exception as exc:
-                released_stage = {"role": "released-restore", "status": "failed", "error": str(exc)}
+                released_stage.update(status="failed", error=str(exc))
             return released_stage
 
-        def dispatch_candidate(_):
+        def dispatch_candidate(index):
             nonlocal development_stage
+            binding = owner.candidates[index]
+            role = f"candidate-{len(report['stages']) + 1}" if pilot else "development"
             try:
-                development_stage = owner.execute("candidate", "candidate", owner.candidates[0], candidate, timeout_s=340)
+                development_stage = owner.execute(role if pilot else "candidate", "candidate", binding,
+                                                  lambda: candidate(binding, role), timeout_s=340)
             except Exception as exc:
-                development_stage = {"role": "development", "status": "failed", "error": str(exc)}
+                development_stage = {"role": role, "status": "failed", "error": str(exc)}
             report["stages"].append(development_stage)
+            development_stage["source_commit"] = binding[0]
 
         def close():
             nonlocal released_stage
-            if action in {"roundtrip", "restore-released"}:
+            if pilot and not owner.conn.execute("SELECT 1 FROM requests WHERE session=? AND kind='candidate'",
+                                                (owner.id,)).fetchone():
+                return
+            if pilot or action in {"roundtrip", "restore-released"}:
                 released_stage = owner.execute("close", "restore", owner.release, restore, timeout_s=340)
                 report["stages"].append(released_stage)
 
-        commands = iter(["candidate"] if action in {"roundtrip", "activate-development"} else [])
-        owner.serve(lambda remaining: next(commands, None), dispatch_candidate, close)
+        commands = iter([0, 1, 0] if pilot else [0] if action in {"roundtrip", "activate-development"} else [])
+        def receive(remaining):
+            if pilot and len(report["stages"]) == 2 and report["stages"][0].get("status") != "passed":
+                return None
+            if pilot and development_stage and development_stage.get("status") != "passed":
+                # A witnessed collector crash on A may progress to distinct, already-approved B.
+                evidence = development_stage.get("collector_evidence", {})
+                checkpoint = development_stage.get("reset_checkpoint", {})
+                if not (len(report["stages"]) == 1 and development_stage.get("exit_code") == 5
+                        and development_stage.get("rom_identity")
+                        and (development_stage.get("live_build_stamp") or development_stage.get("build_witness_interrupted"))
+                        and checkpoint.get("status") == "captured" and checkpoint.get("profile") == "SAFE"
+                        and type(evidence.get("run_id")) is int and checkpoint.get("run_id") == evidence["run_id"]
+                        and checkpoint.get("reset_report") == evidence.get("reset_report")
+                        and development_stage.get("pi_boot_id") == owner.boot
+                        and evidence.get("aborted") is True and evidence.get("reset_report")
+                        and not development_stage.get("cleanup_unverified")):
+                    return None
+            return next(commands, None)
+        owner.serve(receive, dispatch_candidate, close)
 
         post_production = worktree_state(production)
         post_development = worktree_state(development)
@@ -736,8 +866,8 @@ def execute_firmware(request, owner):
             "revision": final_state.payload["state_revision"],
         }
         report["final_firmware_role"] = final_state.role
-        last_stage = released_stage if action in {"roundtrip", "restore-released"} else development_stage
-        expected_role = "released" if action in {"roundtrip", "restore-released"} else "development"
+        last_stage = development_stage if action == "activate-development" else released_stage
+        expected_role = "development" if action == "activate-development" else "released"
         expected_image = owner.release if expected_role == "released" else owner.candidates[0]
         final = final_state.payload
         bound = bool(last_stage and last_stage.get("status") == "passed"
@@ -751,11 +881,14 @@ def execute_firmware(request, owner):
                      and sha_file(Path(final["flash_evidence_path"])) == final["flash_evidence_sha256"])
         report["final_evidence_verified"] = bound
         stage_success = (
-            restored and qualified if action == "roundtrip"
+            restored and len(report["stages"]) == 4 and all(s["status"] == "passed" for s in report["stages"]) if pilot
+            else restored and qualified if action == "roundtrip"
             else restored if action == "restore-released"
             else qualified and final_state.role == "development"
         )
         report["status"] = "passed" if stage_success and bound and unchanged and not post_processes else "failed"
+        if pilot and not stage_success:
+            report["failure"] = "The complete A/B/A and release SAFE sequence did not pass."
         if action in {"roundtrip", "restore-released"} and not restored:
             report["failure"] = "Released firmware could not be restored and SAFE-verified."
         elif action in {"roundtrip", "activate-development"} and not qualified:
@@ -784,6 +917,15 @@ def execute_firmware(request, owner):
 
 
 def session_grant(request):
+    if request["action"] == "safe-pilot":
+        rows = request["pilot_candidates"]
+        if (len(rows) != 2 or not request["operator"].strip()
+                or any(not re.fullmatch(r"[a-f0-9]{40}", row["commit"])
+                       or not re.fullmatch(r"[a-f0-9]{64}", row["sha256"]) for row in rows)
+                or len({row["sha256"] for row in rows}) != 2):
+            raise ValueError("Invalid two-image SAFE grant")
+        return {"request": request, "candidates": [[row["commit"], row["sha256"]] for row in rows],
+                "max_attempts": 3, "restore_on_close": True}
     return {"request": request, "candidates": [[request["expected_commit"], request["development_artifact_sha256"]]],
             "max_attempts": 1, "restore_on_close": request["action"] != "activate-development"}
 
@@ -795,7 +937,7 @@ def firmware_session(request):
         return hil_request_close(root, key)
     if request["action"] == "session-status":
         return hil_lookup(root, key)
-    if request["action"] not in {"roundtrip", "activate-development", "restore-released"}:
+    if request["action"] not in {"roundtrip", "safe-pilot", "activate-development", "restore-released"}:
         raise ValueError("unknown firmware action")
     grant = session_grant(request)
     old = hil_lookup(root, key)
@@ -808,7 +950,10 @@ def firmware_session(request):
     recovery = {k: request[k] for k in ("production_repo", "port", "firmware_state_path", "released_tag", "machine_uuid",
                                         "workflow_config_canonical_sha256")}
     recovery["release"] = [request["released_tag_commit"], request["released_artifact_sha256"]]
-    with PiHilSession.open(root, key, grant, boot=pi_boot_id(), clock=hil_clock, duration=900, reserve=400,
+    pilot = request["action"] == "safe-pilot"
+    with PiHilSession.open(root, key, grant, boot=pi_boot_id(), clock=hil_clock,
+                           duration=pilot_seconds_left(request["pilot_expires_utc"]) if pilot else 900,
+                           reserve=600 if pilot else 400,
                            recovery_binding=recovery, recovery_only=request["action"] == "restore-released") as owner:
         report = execute_firmware(request, owner)
         stages = report["stages"]
@@ -843,7 +988,10 @@ def main():
     if sys.argv[2:] == ["owner"]:
         firmware_session(request)
         return
-    if request["action"] in {"session-status", "session-close"}:
+    if request["action"] == "pilot-lock-status":
+        result = {"production_head": git_text(HIL_PRODUCTION_CHECKOUT, "rev-parse", "HEAD"),
+                  "files": pilot_guard_hashes(HIL_PRODUCTION_CHECKOUT)}
+    elif request["action"] in {"session-status", "session-close"}:
         result = firmware_session(request)
     else:
         result = detached_firmware_session(request)
@@ -943,7 +1091,7 @@ def fault_to_corrected_verdict_ms(parent: Mapping[str, Any], stage: Mapping[str,
     """Compare Pi CLOCK_MONOTONIC timestamps only within one boot and a passing candidate."""
     start = parent.get("fault_observed_monotonic_s")
     end = stage.get("completed_monotonic_s")
-    if (stage.get("role") != "development" or stage.get("status") != "passed"
+    if (stage.get("role") not in ("development", "candidate-2") or stage.get("status") != "passed"
             or not parent.get("pi_boot_id") or parent["pi_boot_id"] != stage.get("pi_boot_id")
             or type(start) not in (int, float) or type(end) not in (int, float)
             or not 0 <= start <= end < float("inf")):
@@ -994,7 +1142,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--action",
-        choices=("roundtrip", "restore-released", "activate-development"),
+        choices=("roundtrip", "safe-pilot", "pilot-lock-status", "restore-released", "activate-development"),
         default="roundtrip",
     )
     parser.add_argument("--pi-host", required=True)
@@ -1004,7 +1152,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--development-repo", default=workflow.DEFAULT_DEVELOPMENT_REPO)
     parser.add_argument("--shared-python", default=workflow.DEFAULT_SHARED_PYTHON)
     parser.add_argument("--workflow-config", default=workflow.DEFAULT_WORKFLOW_CONFIG)
-    parser.add_argument("--released-tag", default=DEFAULT_RELEASED_TAG)
+    parser.add_argument("--released-tag")
     parser.add_argument("--port", default="/dev/ttyAMA0")
     parser.add_argument("--operator", default=getpass.getuser())
     parser.add_argument(
@@ -1016,6 +1164,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--attended-confirmation")
     parser.add_argument("--execute", action="store_true")
+    parser.add_argument("--candidate-commit", action="append", default=[])
+    parser.add_argument("--pilot-expires-utc")
+    parser.add_argument("--pilot-machine-uuid")
     parser.add_argument("--remote-session-root", default=DEFAULT_REMOTE_ROOT)
     parser.add_argument("--output-root", type=Path, default=DEFAULT_OUTPUT_ROOT)
     parser.add_argument("--retest-of", type=Path, help="Previous failed SAFE roundtrip report")
@@ -1041,6 +1192,11 @@ def _identity(path: Path | None) -> Path | None:
 def main(argv: Sequence[str] | None = None) -> int:
     timing = SupervisorTiming()
     args = build_parser().parse_args(argv)
+    if not args.released_tag:
+        if args.action == "safe-pilot":
+            print("SAFE pilot requires the explicitly granted recovery release tag.", file=sys.stderr)
+            return 1
+        args.released_tag = DEFAULT_RELEASED_TAG
     try:
         root = args.output_root.resolve()
         if (not args.output_root.is_absolute() or root in (Path(root.anchor), Path.home())
@@ -1074,17 +1230,38 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise FirmwareWorkflowError(
                 "Development activation requires --execute and exact attended confirmation."
             )
-        if args.action != "activate-development" and args.execute:
-            raise FirmwareWorkflowError("Execute is valid only for development activation.")
+        if args.action == "safe-pilot":
+            if len(args.candidate_commit) != 2 or (not args.dry_run and not args.execute):
+                raise FirmwareWorkflowError("SAFE pilot requires two reviewed commits and explicit execution authority.")
+            if (not args.pilot_machine_uuid or str(UUID(args.pilot_machine_uuid)) != args.pilot_machine_uuid
+                    or args.port != "/dev/ttyAMA0" or args.production_repo != workflow.DEFAULT_PRODUCTION_REPO):
+                raise FirmwareWorkflowError("SAFE pilot requires the granted machine UUID, wired UART and protected checkout")
+            if not args.dry_run or args.pilot_expires_utc:
+                pilot_contract.pilot_seconds_left(args.pilot_expires_utc)
+        elif args.candidate_commit or args.pilot_expires_utc or args.pilot_machine_uuid or (args.action != "activate-development" and args.execute):
+            raise FirmwareWorkflowError("Pilot options require the SAFE pilot action.")
         if args.retest_of is not None and args.action != "roundtrip":
             raise FirmwareWorkflowError("Retest evidence is supported only for the fixed SAFE roundtrip.")
         if (args.status_of or args.close_of) and (args.action != "roundtrip" or args.retest_of or args.execute):
             raise FirmwareWorkflowError("Session control cannot be combined with a new firmware action.")
-    except (FirmwareWorkflowError, workflow.WorkflowError) as exc:
+    except (ValueError, FirmwareWorkflowError, workflow.WorkflowError) as exc:
         print(f"Firmware workflow failed: {exc}", file=sys.stderr)
         return 1
 
     if args.dry_run:
+        if args.action == "pilot-lock-status":
+            print("DRY RUN read-only installed app, updater, DFU and machine lock inventory")
+            return 0
+        if args.action == "safe-pilot":
+            try:
+                plan = local_pilot_images(args.candidate_commit, args.released_tag, _git_text(REPO_ROOT, "rev-parse", "HEAD"))
+            except (ValueError, FirmwareWorkflowError) as exc:
+                print(str(exc), file=sys.stderr)
+                return 1
+            print(json.dumps({"action": "safe-pilot", "sequence": ["A", "B", "A", "release"],
+                              "machine_uuid": args.pilot_machine_uuid, "candidates": plan,
+                              "release": args.released_tag, "recovery_reserve_s": 600}, indent=2))
+            return 0
         if args.status_of or args.close_of:
             print("DRY RUN Pi session close signal" if args.close_of else "DRY RUN read-only Pi session receipt lookup")
             return 0
@@ -1108,14 +1285,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("Firmware workflow failed: ssh is unavailable.", file=sys.stderr)
         return 1
 
+    if args.action == "pilot-lock-status":
+        try:
+            result = run_remote_roundtrip(pi_host=args.pi_host, pi_user=args.pi_user, identity_file=identity,
+                                          request={"action": args.action}, timeout_seconds=40)
+            rows = {}
+            for path in pilot_contract.PILOT_GUARD_FILES:
+                expected = _sha256_bytes(_git_bytes(REPO_ROOT, f"HEAD:{path}"))
+                actual = result["files"][path]
+                rows[path] = {"expected": expected, "installed": actual, "matches": actual == expected}
+            print(json.dumps({"production_head": result["production_head"], "files": rows}, indent=2))
+            return 0 if all(r["matches"] for r in rows.values()) else 2
+        except (OSError, KeyError, ValueError, FirmwareWorkflowError) as exc:
+            print(f"Pilot lock inventory failed: {exc}", file=sys.stderr)
+            return 1
+
     if args.status_of or args.close_of:
         try:
             original = json.loads((args.status_of or args.close_of).read_bytes())
             if original["schema_name"] != SCHEMA_NAME or original["pi_target"] != [args.pi_user, args.pi_host]:
                 raise ValueError("report target or schema differs")
             session_id = str(UUID(original["transaction_id"]))
-            if args.close_of and original.get("action") != "roundtrip":
-                raise ValueError("only a SAFE roundtrip can be closed through this interface")
+            if args.close_of and original.get("action") not in {"roundtrip", "safe-pilot"}:
+                raise ValueError("only a SAFE roundtrip or pilot can be closed through this interface")
             operation = "session-close" if args.close_of else "session-status"
             result = run_remote_roundtrip(pi_host=args.pi_host, pi_user=args.pi_user, identity_file=identity,
                                           request={"action": operation, "windows_transaction_id": session_id})
@@ -1163,6 +1355,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 REPO_ROOT, head=str(local["head"]), released_tag=args.released_tag
             )
             report["artifact_provenance"] = provenance
+            if args.action == "safe-pilot":
+                if pre_remote["development_machine_data"]["selected"]["machine_uuid"] != args.pilot_machine_uuid:
+                    raise FirmwareWorkflowError("Pi machine UUID differs from the operator grant")
+                report["pilot_candidates"] = local_pilot_images(args.candidate_commit, args.released_tag, str(local["head"]))
+                report["pilot_expires_utc"] = args.pilot_expires_utc
         if args.retest_of is not None:
             with timing.phase("crash_retest_evidence"):
                 report["retest_of"] = crash_retest_reference(
@@ -1205,10 +1402,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             "released_artifact_sha256": provenance["released"]["sha256"],
             "firmware_state_path": args.firmware_state_path,
         }
+        if args.action == "safe-pilot":
+            request.update(pilot_candidates=report["pilot_candidates"], pilot_expires_utc=args.pilot_expires_utc)
         with timing.phase("pi_firmware_transaction"):
             remote_result = run_remote_roundtrip(
                 pi_host=args.pi_host, pi_user=args.pi_user, identity_file=identity,
-                request=request,
+                request=request, timeout_seconds=2760 if args.action == "safe-pilot" else 720,
             )
         # Retain the Pi verdict even when the following inventory loses SSH.
         report["remote_roundtrip"] = remote_result
@@ -1217,6 +1416,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise FirmwareWorkflowError("Pi reply belongs to a different firmware request.")
         parent = report.get("retest_of")
         stages = remote_result.get("stages") or []
+        if args.action == "safe-pilot" and len(stages) >= 2 and stages[0].get("status") == "failed":
+            crash = stages[0]
+            capture = crash.get("collector_evidence", {}).get("reset_capture") or {}
+            elapsed = fault_to_corrected_verdict_ms({"pi_boot_id": crash.get("pi_boot_id"),
+                "fault_observed_monotonic_s": capture.get("observed_monotonic_s")}, stages[1])
+            if elapsed is not None:
+                report["fault_to_corrected_safe_ms"] = elapsed
         if parent and stages:
             elapsed = fault_to_corrected_verdict_ms(parent, stages[0])
             if elapsed is not None:

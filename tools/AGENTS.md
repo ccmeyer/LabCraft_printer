@@ -51,6 +51,9 @@ incompatible existing environments, and retain external test evidence.
   flashing. Once development flashing begins, released restoration is
   mandatory even if development flash, SAFE, state publication, or later
   qualification fails.
+- A separately authorized `Safe-Pilot` holds one exclusive lease across the
+  named candidates and restores once at close. Run `Pilot-Lock-Status` before
+  requesting authority and enforce the same guard inventory under the lease.
 - Never report production readiness unless durable firmware role is verified
   `released`.
 - Never add a manual state-bypass, checkout inference, arbitrary artifact, or
