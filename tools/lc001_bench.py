@@ -23,6 +23,8 @@ RUNTIME = Path("/run/labcraft-lc001-bench")
 MERGED = RUNTIME / "view"
 SOURCE = "labcraft-lc001-bench"
 RULE = Path("/etc/udev/rules.d/72-labcraft-lc001-bench.rules")
+SEAT_RULE = Path("/etc/udev/rules.d/71-labcraft-lc001-bench-seat.rules")
+SEAT = "seat-lc001-hil"
 UNIT = Path("/etc/systemd/system/labcraft-lc001-bench.service")
 UART = Path("/dev/ttyAMA0")
 CHIP = Path("/dev/gpiochip0")
@@ -34,6 +36,11 @@ SUBSYSTEM=="tty", KERNEL=="ttyAMA0", OWNER:="root", GROUP:="{GROUP}", MODE:="066
 KERNEL=="gpiochip0|gpiomem[0-4]", OWNER:="root", GROUP:="{GROUP}", MODE:="0660", TAG-="uaccess"
 SUBSYSTEM=="usb", ENV{{DEVTYPE}}=="usb_device", ATTR{{idVendor}}=="0483", ATTR{{idProduct}}=="df11", OWNER:="root", GROUP:="{GROUP}", MODE:="0660", TAG-="uaccess"
 LABEL="lc001_bench_end"
+'''
+SEAT_TEXT = f'''# The seat ACL builtin can be queued even after a tag is removed.
+TEST!="{ACTIVE}", ENV{{ID_SEAT}}=="{SEAT}", ENV{{ID_SEAT}}=""
+TEST=="{ACTIVE}", SUBSYSTEM=="gpio", KERNEL=="gpiochip0", ENV{{ID_SEAT}}="{SEAT}"
+TEST=="{ACTIVE}", SUBSYSTEM=="usb", ENV{{DEVTYPE}}=="usb_device", ATTR{{idVendor}}=="0483", ATTR{{idProduct}}=="df11", ENV{{ID_SEAT}}="{SEAT}"
 '''
 UNIT_TEXT = f'''[Unit]
 Description=Reapply outstanding LC-001 bench restrictions on boot
@@ -94,9 +101,20 @@ def verify_download_node(entry):
     call("/usr/bin/udevadm", "settle", "--timeout=5")
     path = rom_node(entry)
     verify_node(path, gid)
+    verify_seat(path)
     dev = path.stat().st_rdev
     require(os.major(dev) == 189 and (entry / "dev").read_text().strip() == f"{os.major(dev)}:{os.minor(dev)}",
             "Enumerated USB identity differs from usbfs node")
+
+
+def verify_seat(node):
+    properties = call("/usr/bin/udevadm", "info", "-q", "property", "-n", node).stdout.splitlines()
+    require(f"ID_SEAT={SEAT}" in properties and not any(s.startswith("CURRENT_TAGS=") and ":uaccess:" in s
+            for s in properties), "Device is available to a desktop seat")
+    seats = call("/usr/bin/loginctl", "list-seats", "--no-legend", "--no-pager").stdout.split()
+    if SEAT in seats:
+        require(not call("/usr/bin/loginctl", "show-seat", SEAT, "-p", "ActiveSession", "--value").stdout.strip(),
+                "Bench seat has an active login")
 
 
 def rom_entries():
@@ -266,7 +284,9 @@ def attest(reservation):
     gid = group_id()
     require(ACTIVE.is_file() and owner_view(), "Bench is inactive")
     require(json.loads(ACTIVE.read_bytes())["reservation"] == reservation, "Different bench reservation")
-    require(RULE.read_text() == RULE_TEXT and UNIT.read_text() == UNIT_TEXT, "Bench boot/device policy changed")
+    require(RULE.read_text() == RULE_TEXT and SEAT_RULE.read_text() == SEAT_TEXT and UNIT.read_text() == UNIT_TEXT,
+            "Bench boot/device policy changed")
+    verify_seat(CHIP)
     for node in (*NODES, *(rom_node(e) for e in rom_entries())):
         verify_node(node, gid)
         props = call("udevadm", "info", "-q", "property", "-n", node).stdout.splitlines()
@@ -286,7 +306,7 @@ def boot():
 def provision():
     group_id()
     STATE.mkdir(mode=0o700, exist_ok=True)
-    for dest, content in ((RULE, RULE_TEXT), (UNIT, UNIT_TEXT)):
+    for dest, content in ((RULE, RULE_TEXT), (SEAT_RULE, SEAT_TEXT), (UNIT, UNIT_TEXT)):
         if dest.exists():
             require(dest.read_text() == content, f"Existing policy differs: {dest}")
         else:
@@ -299,7 +319,7 @@ def provision():
 
 def enter(reservation):
     require(not ACTIVE.exists(), "An outstanding bench reservation needs reconciliation")
-    require(RULE.read_text() == RULE_TEXT and UNIT.read_text() == UNIT_TEXT and
+    require(RULE.read_text() == RULE_TEXT and SEAT_RULE.read_text() == SEAT_TEXT and UNIT.read_text() == UNIT_TEXT and
             call("systemctl", "is-enabled", UNIT.name).stdout.strip() == "enabled", "Boot/device policy is unavailable")
     check_holders()
     release_proof()
@@ -349,6 +369,8 @@ def leave(reservation):
     ACTIVE.unlink()
     try:
         refresh_gpio_access()
+        require(f"ID_SEAT={SEAT}" not in call("udevadm", "info", "-q", "property", "-n", CHIP).stdout.splitlines(),
+                "GPIO did not return to the normal seat")
         call("setfacl", "--set-file=-", CHIP, data=before[str(CHIP)][2])
         require(snapshot() == before, "Release permissions differ after restoring seat policy")
     except Exception:

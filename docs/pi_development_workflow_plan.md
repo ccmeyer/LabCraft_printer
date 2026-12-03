@@ -787,7 +787,7 @@ the reviewed bytes of `tools/lc001_bench.py` from that exact commit as root-owne
 `/usr/local/libexec/labcraft-lc001-bench.py` mode 0644, verify its SHA-256
 against the Git blob, then run
 `sudo /usr/bin/python3 -I -B /usr/local/libexec/labcraft-lc001-bench.py provision`.
-This installs a conditional udev rule and a boot service for outstanding reservations.
+This installs conditional udev rules and a boot service for outstanding reservations.
 The helper checks the Pi's OS machine ID on every administrative call.
 
 `Pilot-Lock-Status -BenchMode` takes the normal exclusive HIL lock for a
@@ -798,7 +798,8 @@ directories allow traversal by the dedicated group. Ordinary app, updater and
 DFU processes cannot read their entry files. Device ownership and ACL checks
 cover the wired UART, BOOT/RESET chip and Pi GPIO memory nodes. The legacy GPIO
 export controls are restricted during custody. The STM32 ROM rule follows USB
-re-enumeration. Before each download the worker also checks the actual usbfs
+re-enumeration. The GPIO chip and ROM device use a dedicated seat with no active
+login so a queued desktop ACL operation cannot grant access. Before each download the worker also checks the actual usbfs
 device against its sysfs identity, group, permissions and ACL.
 
 `Safe-Pilot -BenchMode` acquires this custody under the existing session lease,
@@ -816,7 +817,7 @@ It verifies the exact release image, flash log and SAFE evidence and checks
 the journal before restoring the captured ACLs and removing its own mounts.
 An unsettled firmware operation needs attended release recovery before normal
 access can resume. To retire the idle policy, disable the installed service,
-remove its matching unit, udev rule and helper, reload systemd and udev, and
+remove its matching unit, udev rules and helper, reload systemd and udev, and
 retire the unused group. The protected checkout uses its original installation
 throughout the operation.
 

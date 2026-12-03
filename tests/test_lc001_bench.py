@@ -40,3 +40,18 @@ def test_overlay_root_keeps_protected_checkout_ownership_and_mode(monkeypatch):
     monkeypatch.setattr(bench.os, "chown", lambda p, uid, gid: operations.append((uid, gid)), raising=False)
     bench.prepare_upper(upper, SimpleNamespace(st_uid=1000, st_gid=1000, st_mode=stat.S_IFDIR | 0o755))
     assert operations == [(1000, 1000), 0o755]
+
+
+@pytest.mark.parametrize("seat,active,allowed", [("seat0", "", False), (bench.SEAT, "", True),
+                                                  (bench.SEAT, "c1", False)])
+def test_queued_acl_requires_an_unoccupied_bench_seat(monkeypatch, seat, active, allowed):
+    def call(*args):
+        output = (f"ID_SEAT={seat}\nCURRENT_TAGS=:seat:" if "property" in args else
+                  bench.SEAT if "list-seats" in args else active)
+        return SimpleNamespace(stdout=output)
+    monkeypatch.setattr(bench, "call", call)
+    if allowed:
+        bench.verify_seat(bench.CHIP)
+    else:
+        with pytest.raises(RuntimeError):
+            bench.verify_seat(bench.CHIP)
