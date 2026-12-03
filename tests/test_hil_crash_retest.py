@@ -31,13 +31,23 @@ class OfflinePrinter:
         self.prod = tmp_path / "protected"
         self.dev = tmp_path / "development"
         self.config = tmp_path / "config.json"
-        self.payload = {"machine_id": "OFFLINE"}
+        self.uuid = "5b4592e4-e33a-4395-b17d-0cf649559e05"
+        store = tmp_path / "store"
+        metadata = store / "machines" / self.uuid / "metadata"
+        metadata.mkdir(parents=True, exist_ok=True)
+        self.payload = {"machine_id": "OFFLINE", "development_store_id": "test-store",
+                        "development_machine_data_root": str(store)}
+        (store / "development_store.json").write_text(json.dumps({"store_id": "test-store"}))
+        machine = {"machine_id": "OFFLINE", "machine_uuid": self.uuid}
+        (store / "active_machine.json").write_text(json.dumps(
+            dict(machine, schema_name="labcraft.active_machine", schema_version=2)))
+        (metadata / "machine_identity.json").write_text(json.dumps(
+            dict(machine, schema_name="labcraft.machine_identity", schema_version=1)))
         self.config.write_text(json.dumps(self.payload), encoding="utf-8")
         self.port = tmp_path / "fake-uart"
         self.port.touch()
         self.state = tmp_path / "workflow" / "state.json"
         self.dispatched = []
-        self.uuid = "offline-printer-1"
         self.conflicts = []
         self.lose_postflight = False
         self.interrupt_after_checkpoint = False
@@ -45,10 +55,12 @@ class OfflinePrinter:
         self.candidate = self.broken
         for repo, data in [(self.prod, self.release), (self.dev, self.candidate)]:
             path = repo / self.artifact
-            path.parent.mkdir(parents=True)
+            path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
         self.worker = {"__name__": "offline_firmware_worker"}
         exec(compile(firmware.REMOTE_FIRMWARE_ROUNDTRIP, "<worker>", "exec"), self.worker)
+        self.worker.update(hil_control_root=lambda: self.root / "control", hil_clock=time.monotonic,
+                           detached_firmware_session=self.worker["firmware_session"])
         self.worker.update(run=self.run_command, relevant_processes=lambda: [], pi_boot_id=lambda: "test-boot",
                            worktree_state=self.worktree_state, git_bytes=self.git_bytes,
                            git_text=lambda *args: "e" * 40)
@@ -114,7 +126,10 @@ class OfflinePrinter:
             report = Path(args[args.index("--report") + 1])
             if image == self.release:
                 # The attempted candidate must be sealed before the next reset.
-                assert (report.parent.parent / "development" / "stage.json").is_file()
+                session = report.parent.parent
+                request = session / "request.json"
+                if not request.exists() or json.loads(request.read_bytes())["action"] != "restore-released":
+                    assert (session / "development" / "stage.json").is_file()
             self.dispatched.append(image)
             payload = _safe_report()
             payload["run_id"] = len(self.dispatched)
@@ -157,6 +172,7 @@ class OfflinePrinter:
         request = dict(request, production_repo=str(self.prod), development_repo=str(self.dev),
                        workflow_config=str(self.config), shared_python=sys.executable, port=str(self.port),
                        remote_session_root=str(self.root / "pi-reports"), firmware_state_path=str(self.state))
+        self.last_request = request.copy()
         encoded = base64.urlsafe_b64encode(json.dumps(request).encode()).decode()
         out = io.StringIO()
         with self.monkeypatch.context() as patch, redirect_stdout(out):

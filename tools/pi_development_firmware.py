@@ -22,7 +22,7 @@ import subprocess
 import sys
 import time
 from typing import Any, Mapping, Sequence
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import firmware_safe_hil
 import pi_development_workflow as workflow
@@ -195,8 +195,8 @@ def validate_remote_session_root(
         )
 
 
-REMOTE_FIRMWARE_ROUNDTRIP = r'''
-from __future__ import annotations
+SESSION_SUPPORT = Path(__file__).with_name("pi_hil_session.py").read_text(encoding="utf-8")
+REMOTE_FIRMWARE_ROUNDTRIP = SESSION_SUPPORT + r'''
 
 import base64
 from datetime import datetime, timezone
@@ -205,8 +205,10 @@ import json
 import math
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 from uuid import uuid4
 
@@ -227,7 +229,39 @@ def sha_file(path):
     return digest.hexdigest()
 
 
-def run(args, *, cwd=None, timeout=30, env=None, text=True):
+class HilCleanupUnverified(subprocess.SubprocessError):
+    pass
+
+
+def run(args, *, cwd=None, timeout=30, env=None, text=True, owned_group=False):
+    if owned_group:
+        proc = subprocess.Popen(args, cwd=cwd, env=env, text=text, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, start_new_session=True)
+        try:
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                for sig in (signal.SIGTERM, signal.SIGKILL):
+                    try:
+                        os.killpg(proc.pid, sig)
+                    except ProcessLookupError:
+                        break
+                    try:
+                        proc.communicate(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        continue
+                    try:
+                        os.killpg(proc.pid, 0)
+                    except ProcessLookupError:
+                        break
+                else:
+                    raise HilCleanupUnverified(f"Owned HIL process group {proc.pid} did not stop")
+                raise
+            return subprocess.CompletedProcess(args, proc.returncode, stdout, stderr)
+        finally:
+            proc.stdout.close()
+            proc.stderr.close()
+            proc.poll()
     return subprocess.run(
         list(args), cwd=cwd, capture_output=True, text=text, check=False,
         timeout=timeout, env=env,
@@ -279,7 +313,7 @@ def relevant_processes():
     own = os.getpid()
     patterns = (
         "FreeRTOS-interface/App.py", "update_and_restart.py", "dfu_update.py",
-        "flash_and_test.sh", "run_selftest.py", "run_fw_hil_windows",
+        "flash_and_test.sh", "run_selftest.py", "run_fw_hil_windows", "dfu-util",
     )
     found = []
     for entry in Path("/proc").iterdir():
@@ -311,6 +345,37 @@ def stage_command(request, *, artifact, stage_dir):
         "--activity-timeout-ms", "120000",
         "--status-only-timeout-ms", "10000",
     ]
+
+
+def pin_image(directory, data, digest):
+    if sha_bytes(data) != digest:
+        raise RuntimeError("Firmware changed before immutable staging")
+    directory.mkdir(exist_ok=True)
+    path = directory / (digest + ".bin")
+    if not path.exists():
+        with path.open("xb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+    if sha_file(path) != digest:
+        raise RuntimeError("Pinned image does not match its digest")
+    return path
+
+
+def verify_session_target(config, request):
+    if json.loads(Path(request["workflow_config"]).read_bytes()) != config:
+        raise RuntimeError("Persisted development workflow binding changed during the session")
+    root = Path(config["development_machine_data_root"])
+    marker = json.loads((root / "development_store.json").read_bytes())
+    active = json.loads((root / "active_machine.json").read_bytes())
+    uid = str(UUID(request["machine_uuid"]))
+    identity = json.loads((root / "machines" / uid / "metadata/machine_identity.json").read_bytes())
+    if (marker["store_id"] != config["development_store_id"]
+            or (active["schema_name"], active["schema_version"]) != ("labcraft.active_machine", 2)
+            or (identity["schema_name"], identity["schema_version"]) != ("labcraft.machine_identity", 1)
+            or any(record["machine_uuid"] != uid or record["machine_id"] != config["machine_id"]
+                   for record in (active, identity))):
+        raise RuntimeError("Development printer identity differs from the session binding")
 
 
 def collector_evidence(path):
@@ -402,7 +467,7 @@ def run_stage(request, *, role, artifact, session):
         "safe_validation_error": None,
     }
     try:
-        result = run(command, cwd=Path(request["development_repo"]), timeout=300, env=env)
+        result = run(command, cwd=Path(request["development_repo"]), timeout=300, env=env, owned_group=True)
         stage["exit_code"] = result.returncode
         log_path.write_text(result.stdout + result.stderr, encoding="utf-8", newline="\n")
         stage["log_sha256"] = sha_file(log_path)
@@ -422,6 +487,8 @@ def run_stage(request, *, role, artifact, session):
             stage["validation_ms"] = (time.monotonic_ns() - validate_begin) / 1e6
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         stage["error"] = str(exc)
+        if isinstance(exc, HilCleanupUnverified):
+            stage["cleanup_unverified"] = True
     captured = collector_evidence(raw_path)
     stage["collector_evidence"] = captured
     checkpoint = stage_dir / "safe-report.json.reset.json"
@@ -449,14 +516,13 @@ def run_stage(request, *, role, artifact, session):
     return stage
 
 
-def main():
-    request = json.loads(base64.urlsafe_b64decode(sys.argv[1]).decode("utf-8"))
+def execute_firmware(request, owner):
     production = Path(request["production_repo"]).resolve()
     development = Path(request["development_repo"]).resolve()
     shared_python = Path(request["shared_python"]).resolve()
     workflow_config = Path(request["workflow_config"]).resolve()
     remote_root = Path(request["remote_session_root"]).resolve()
-    session_id = str(uuid4())
+    session_id = owner.id
     session = remote_root / session_id
     session.mkdir(parents=True, exist_ok=False)
     report_path = session / "roundtrip.json"
@@ -465,6 +531,8 @@ def main():
         "schema_version": 1,
         "transaction_id": session_id,
         "windows_transaction_id": request.get("windows_transaction_id"),
+        "lease": {"pi_boot_id": owner.boot, "expires_at_boottime_s": owner.expires,
+                  "recovery_reserve_s": owner.reserve, "lock_acquire_ms": owner.lock_acquire_ms},
         "retest_of_transaction_id": request.get("retest_of_transaction_id"),
         "operator": request["operator"],
         "started_at_utc": now(),
@@ -498,6 +566,7 @@ def main():
         )
         if workflow_canonical_sha256 != request["workflow_config_canonical_sha256"]:
             raise RuntimeError("Persisted development workflow configuration changed.")
+        verify_session_target(workflow_payload, request)
         if not Path(request["port"]).exists():
             raise RuntimeError("Configured SAFE serial port is unavailable.")
         if run(["which", "dfu-util"]).returncode != 0:
@@ -538,6 +607,8 @@ def main():
             raise RuntimeError("Protected-checkout recovery artifact differs from the released tag.")
         if sha_file(release_artifact) != request["released_artifact_sha256"]:
             raise RuntimeError("Windows/Pi released recovery artifact SHA-256 differs.")
+        dev_artifact = pin_image(session / "images", dev_tracked, request["development_artifact_sha256"])
+        release_artifact = pin_image(session / "images", release_tag_bytes, request["released_artifact_sha256"])
 
         report["preflight"] = {
             "production_worktree": production_state,
@@ -594,7 +665,8 @@ def main():
         development_stage = None
         released_stage = None
         action = request["action"]
-        if action in {"roundtrip", "activate-development"}:
+        def candidate():
+            verify_session_target(workflow_payload, request)
             transition("recovery-required", dev_artifact, request["expected_commit"], request_path, request_path)
             try:
                 development_stage = run_stage(
@@ -606,14 +678,18 @@ def main():
                                Path(development_stage["log_path"]), safe_report)
             except Exception as exc:
                 development_stage = {"role": "development", "status": "failed", "error": str(exc)}
-            report["stages"].append(development_stage)
+            return development_stage
 
-        if action in {"roundtrip", "restore-released"}:
+        def restore():
+            nonlocal current_state
             try:
-                try:
-                    current_state = firmware_state.load_state(state_path)
-                except Exception:
-                    current_state = None
+                if development_stage and development_stage.get("cleanup_unverified"):
+                    raise RuntimeError("Unable to verify the previous HIL process group stopped")
+                verify_session_target(workflow_payload, request)
+                if relevant_processes() or sha_file(release_artifact) != request["released_artifact_sha256"]:
+                    raise RuntimeError("Competing process or changed release artifact before restoration")
+                if current_state is not None and firmware_state.load_state(state_path).sha256 != current_state.sha256:
+                    raise RuntimeError("Durable firmware state changed under the session lock")
                 transition("recovery-required", release_artifact, tag_commit, request_path, request_path)
                 released_stage = run_stage(
                     request, role="released-restore", artifact=release_artifact, session=session
@@ -624,7 +700,24 @@ def main():
                                Path(released_stage["log_path"]), safe_report)
             except Exception as exc:
                 released_stage = {"role": "released-restore", "status": "failed", "error": str(exc)}
-            report["stages"].append(released_stage)
+            return released_stage
+
+        def dispatch_candidate(_):
+            nonlocal development_stage
+            try:
+                development_stage = owner.execute("candidate", "candidate", owner.candidates[0], candidate, timeout_s=340)
+            except Exception as exc:
+                development_stage = {"role": "development", "status": "failed", "error": str(exc)}
+            report["stages"].append(development_stage)
+
+        def close():
+            nonlocal released_stage
+            if action in {"roundtrip", "restore-released"}:
+                released_stage = owner.execute("close", "restore", owner.release, restore, timeout_s=340)
+                report["stages"].append(released_stage)
+
+        commands = iter(["candidate"] if action in {"roundtrip", "activate-development"} else [])
+        owner.serve(lambda remaining: next(commands, None), dispatch_candidate, close)
 
         post_production = worktree_state(production)
         post_development = worktree_state(development)
@@ -643,17 +736,31 @@ def main():
             "revision": final_state.payload["state_revision"],
         }
         report["final_firmware_role"] = final_state.role
+        last_stage = released_stage if action in {"roundtrip", "restore-released"} else development_stage
+        expected_role = "released" if action in {"roundtrip", "restore-released"} else "development"
+        expected_image = owner.release if expected_role == "released" else owner.candidates[0]
+        final = final_state.payload
+        bound = bool(last_stage and last_stage.get("status") == "passed"
+                     and final_state.role == expected_role and final["flash_transaction_id"] == owner.id
+                     and final["machine_id"] == workflow_payload["machine_id"]
+                     and [final["source_commit"], final["artifact_sha256"]] == expected_image
+                     and sha_file(Path(final["artifact_path"])) == final["artifact_sha256"]
+                     and final["safe_evidence_sha256"] == last_stage["collector_evidence"]["sha256"]
+                     and sha_file(Path(final["safe_evidence_path"])) == final["safe_evidence_sha256"]
+                     and final["flash_evidence_sha256"] == last_stage["log_sha256"]
+                     and sha_file(Path(final["flash_evidence_path"])) == final["flash_evidence_sha256"])
+        report["final_evidence_verified"] = bound
         stage_success = (
             restored and qualified if action == "roundtrip"
             else restored if action == "restore-released"
             else qualified and final_state.role == "development"
         )
-        report["status"] = "passed" if stage_success and unchanged and not post_processes else "failed"
+        report["status"] = "passed" if stage_success and bound and unchanged and not post_processes else "failed"
         if action in {"roundtrip", "restore-released"} and not restored:
             report["failure"] = "Released firmware could not be restored and SAFE-verified."
         elif action in {"roundtrip", "activate-development"} and not qualified:
             report["failure"] = "Development firmware did not pass SAFE; released firmware was restored."
-        elif not unchanged or post_processes:
+        elif not bound or not unchanged or post_processes:
             report["failure"] = "Protected postflight differs after released restoration."
     except Exception as exc:
         report["status"] = "failed"
@@ -673,7 +780,74 @@ def main():
     atomic_json(report_path, report)
     report["report_path"] = str(report_path)
     report["report_sha256"] = sha_file(report_path)
-    print(json.dumps(report, sort_keys=True, separators=(",", ":")))
+    return report
+
+
+def session_grant(request):
+    return {"request": request, "candidates": [[request["expected_commit"], request["development_artifact_sha256"]]],
+            "max_attempts": 1, "restore_on_close": request["action"] != "activate-development"}
+
+
+def firmware_session(request):
+    root = hil_control_root()
+    key = str(UUID(request["windows_transaction_id"]))
+    if request["action"] == "session-close":
+        return hil_request_close(root, key)
+    if request["action"] == "session-status":
+        return hil_lookup(root, key)
+    if request["action"] not in {"roundtrip", "activate-development", "restore-released"}:
+        raise ValueError("unknown firmware action")
+    grant = session_grant(request)
+    old = hil_lookup(root, key)
+    if old["state"] != "unknown":
+        if old["request_digest"] != hil_digest(grant):
+            raise RuntimeError("session ID already bound to different request")
+        if old["report"] is not None:
+            return old["report"]
+        raise RuntimeError("session already claimed; use session status to reconcile")
+    recovery = {k: request[k] for k in ("production_repo", "port", "firmware_state_path", "released_tag", "machine_uuid",
+                                        "workflow_config_canonical_sha256")}
+    recovery["release"] = [request["released_tag_commit"], request["released_artifact_sha256"]]
+    with PiHilSession.open(root, key, grant, boot=pi_boot_id(), clock=hil_clock, duration=900, reserve=400,
+                           recovery_binding=recovery, recovery_only=request["action"] == "restore-released") as owner:
+        report = execute_firmware(request, owner)
+        stages = report["stages"]
+        post = report.get("postflight", {})
+        pre = report.get("preflight", {})
+        verified = (post.get("processes") == [] and post.get("production_worktree") == pre.get("production_worktree")
+                    and post.get("development_worktree") == pre.get("development_worktree")
+                    and report.get("final_evidence_verified") is True and stages and stages[-1].get("status") == "passed"
+                    and report.get("final_firmware_role") == (
+                        "development" if request["action"] == "activate-development" else "released"))
+        touched = owner.conn.execute("SELECT 1 FROM requests WHERE session=?", (key,)).fetchone()
+        owner.finish(report, verified=bool(verified or not touched))
+        return report
+
+
+def detached_firmware_session(request):
+    # A lost SSH pipe must not take custody or released restoration down with it.
+    # The child returns through the durable journal. It inherits no SSH stream.
+    with tempfile.TemporaryFile() as errors:
+        child = start_hil_owner(SESSION_WORKER_SOURCE, sys.argv[1], errors)
+        status = child.wait()
+        errors.seek(0)
+        detail = errors.read(4096).decode("utf-8", errors="replace")
+    receipt = hil_lookup(hil_control_root(), request["windows_transaction_id"])
+    if status or receipt.get("report") is None:
+        raise RuntimeError("Reconcile original Pi session (" + receipt["state"] + "): " + detail)
+    return receipt["report"]
+
+
+def main():
+    request = json.loads(base64.urlsafe_b64decode(sys.argv[1]).decode("utf-8"))
+    if sys.argv[2:] == ["owner"]:
+        firmware_session(request)
+        return
+    if request["action"] in {"session-status", "session-close"}:
+        result = firmware_session(request)
+    else:
+        result = detached_firmware_session(request)
+    print(json.dumps(result, sort_keys=True, separators=(",", ":")))
 
 
 if __name__ == "__main__":
@@ -702,7 +876,8 @@ def run_remote_roundtrip(
     command.extend([target, "python3", "-", encoded])
     try:
         completed = subprocess.run(
-            command, input=REMOTE_FIRMWARE_ROUNDTRIP, capture_output=True,
+            command, input=("SESSION_WORKER_SOURCE = " + repr(REMOTE_FIRMWARE_ROUNDTRIP)
+                            + "\nexec(compile(SESSION_WORKER_SOURCE, '<firmware-owner>', 'exec'))\n"), capture_output=True,
             text=True, check=False, timeout=timeout_seconds,
         )
     except subprocess.TimeoutExpired as exc:
@@ -844,6 +1019,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--remote-session-root", default=DEFAULT_REMOTE_ROOT)
     parser.add_argument("--output-root", type=Path, default=DEFAULT_OUTPUT_ROOT)
     parser.add_argument("--retest-of", type=Path, help="Previous failed SAFE roundtrip report")
+    control = parser.add_mutually_exclusive_group()
+    control.add_argument("--status-of", type=Path, help="Read the Pi receipt for this Windows roundtrip.json")
+    control.add_argument("--close-of", type=Path, help="Signal the owner to close this SAFE roundtrip")
     parser.add_argument("--dry-run", action="store_true")
     return parser
 
@@ -900,11 +1078,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise FirmwareWorkflowError("Execute is valid only for development activation.")
         if args.retest_of is not None and args.action != "roundtrip":
             raise FirmwareWorkflowError("Retest evidence is supported only for the fixed SAFE roundtrip.")
+        if (args.status_of or args.close_of) and (args.action != "roundtrip" or args.retest_of or args.execute):
+            raise FirmwareWorkflowError("Session control cannot be combined with a new firmware action.")
     except (FirmwareWorkflowError, workflow.WorkflowError) as exc:
         print(f"Firmware workflow failed: {exc}", file=sys.stderr)
         return 1
 
     if args.dry_run:
+        if args.status_of or args.close_of:
+            print("DRY RUN Pi session close signal" if args.close_of else "DRY RUN read-only Pi session receipt lookup")
+            return 0
         target = args.pi_host if "@" in args.pi_host else f"{args.pi_user}@{args.pi_host}"
         print(f"DRY RUN action={args.action}")
         print(f"SSH target: {target}")
@@ -925,7 +1108,28 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("Firmware workflow failed: ssh is unavailable.", file=sys.stderr)
         return 1
 
+    if args.status_of or args.close_of:
+        try:
+            original = json.loads((args.status_of or args.close_of).read_bytes())
+            if original["schema_name"] != SCHEMA_NAME or original["pi_target"] != [args.pi_user, args.pi_host]:
+                raise ValueError("report target or schema differs")
+            session_id = str(UUID(original["transaction_id"]))
+            if args.close_of and original.get("action") != "roundtrip":
+                raise ValueError("only a SAFE roundtrip can be closed through this interface")
+            operation = "session-close" if args.close_of else "session-status"
+            result = run_remote_roundtrip(pi_host=args.pi_host, pi_user=args.pi_user, identity_file=identity,
+                                          request={"action": operation, "windows_transaction_id": session_id})
+            if result.get("session_id") != session_id:
+                raise ValueError("Pi session receipt identity differs")
+            print(json.dumps(result, indent=2))
+            return 0 if result.get("state") != "unknown" else 2
+        except (OSError, KeyError, TypeError, ValueError, FirmwareWorkflowError) as exc:
+            print(f"Firmware session lookup failed: {exc}", file=sys.stderr)
+            return 1
+
     report = build_local_report()
+    report["action"] = args.action
+    report["pi_target"] = [args.pi_user, args.pi_host]
     report_path: Path | None = None
     try:
         with timing.phase("local_inventory"):
@@ -970,6 +1174,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         report["started_at_utc"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         report["timing"] = timing.snapshot()
         report_path = write_report(report, args.output_root)
+        print(f"Session {report['transaction_id']} evidence: {report_path}", flush=True)
         workflow_config = pre_remote.get("workflow_config") or {}
         if not workflow_config.get("valid") or not isinstance(workflow_config.get("payload"), Mapping):
             raise FirmwareWorkflowError("Persisted workflow configuration is not valid/hash-bound.")
@@ -979,6 +1184,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "action": args.action,
             "windows_transaction_id": report["transaction_id"],
             "retest_of_transaction_id": report.get("retest_of", {}).get("transaction_id"),
+            "machine_uuid": pre_remote["development_machine_data"]["selected"]["machine_uuid"],
             "production_repo": args.production_repo,
             "development_repo": args.development_repo,
             "shared_python": args.shared_python,
@@ -1006,6 +1212,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         # Retain the Pi verdict even when the following inventory loses SSH.
         report["remote_roundtrip"] = remote_result
+        if (remote_result.get("transaction_id") != report["transaction_id"]
+                or remote_result.get("windows_transaction_id") != report["transaction_id"]):
+            raise FirmwareWorkflowError("Pi reply belongs to a different firmware request.")
         parent = report.get("retest_of")
         stages = remote_result.get("stages") or []
         if parent and stages:

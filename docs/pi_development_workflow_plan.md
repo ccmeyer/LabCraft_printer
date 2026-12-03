@@ -726,11 +726,56 @@ The offline test drives the production stage runner and strict validator with
 simulated transport. One in-memory SAFE grant admits the failed A and corrected B,
 then the fixture restores the release once. It also exercises refusal on loss of
 custody, unverified outputs, expiry, revocation and exhaustion of the recovery
-budget. The [grant checks](../tools/hil_safe_pilot.py) are offline code. The next
-slice must enforce the grant with machine-wide exclusion on the Pi, persist request
-identity across disconnects, pin candidate and recovery evidence, and prove
-verified close before requesting one physical SAFE session. Rollback of this
-instrumentation is a tooling revert. Retain the evidence for completed attempts.
+budget. The [capability checks](../tools/hil_safe_pilot.py) remain offline.
+
+### Pi session ownership, expiry and reconnect
+
+The protected firmware wrapper now runs its work in a detached Pi process.
+The [Pi owner](../tools/pi_hil_session.py) holds an exclusive SQLite file lock at
+`/home/labcraft/.local/share/LabCraft/LabCraft Printer/development-workflow/hil-control/machine.lock`.
+The lock is independent of the request's port, state path, evidence directory and
+checkout. The revised production app, updater and attended hardware launcher take
+compatible shared locks. For the app the guard runs before Qt startup, MVC
+construction and any serial connection. The separate SQLite journal persists
+across SSH disconnects, owner death and Pi reboot.
+
+The current fixed roundtrip admits one candidate and reserves one close operation.
+Its 900 s ceiling includes a 400 s recovery reserve. Both use the Pi boot clock,
+which includes suspend. The owner rejects a candidate whose bounded stage cannot
+fit before the reserve. Close or expiry stops new candidate admission, permits an
+already issued bounded stage to settle, then runs verified rollback while time
+remains. If the hard deadline cannot accommodate rollback, the journal keeps the
+machine blocked for separately authorized recovery. The proposed 45-minute pilot
+has its own duration and scope. The roundtrip ceiling confers no bench authority.
+
+Windows writes the transaction ID to its external report before sending a mutation.
+The Pi records each request ID and its binding before flash. A completed duplicate
+returns the stored result. An interrupted request stays unresolved. A status lookup
+or repeated close signal cannot dispatch a flash. The Pi stores lock acquisition time,
+boot ID, expiry, and the start and completion times of each issued stage.
+
+| Observation on reconnect | Action |
+| --- | --- |
+| `unknown` | Check the original report and target. There is no receipt proving execution. |
+| `open` or `closing` with a `started` request | Inspect the original session with `-StatusOf`. The journal describes the last durable state. A disconnected owner may still be running. |
+| `closed` | Inspect the original test verdict, final role and `final_evidence_verified`. A preflight refusal can also close without issuing a flash. |
+| `recovery-required` or an abandoned open request | Re-establish custody. An explicitly authorized `Restore-Released` with the same printer UUID, configuration and pinned release can reconcile it. An uncertain restore is never replayed by reconnect or close. |
+| `reconciled` | A separate verified release recovery settled the outstanding session. Its original test verdict and request records remain available. |
+
+Before publishing a verified close, the worker checks the release artifact, source
+commit, flash receipt, strict SAFE evidence, installed role, target identity, protected
+worktrees and process inventory. Content-addressed copies of the tagged release and
+candidate live in the external transaction directory. Keep that directory and the
+control journal with their firmware-state history. Revert the tooling only after
+verified closure or explicit recovery.
+
+The offline tests kill the transport process during a simulated flash, kill a
+separate owner process during candidate and recovery requests, exercise idle
+expiry, and count each candidate and release dispatch. The physical pilot still
+requires a Windows entry point for the approved multi-candidate grant, a bound
+live MCU/build witness and verification that the deployed launch, update and
+standalone DFU paths respect exclusion. The protected release checkout has its
+own deployed revision. These changes in a Windows feature branch cannot update it.
 
 ### Concrete implementation plan
 

@@ -18,6 +18,8 @@ param(
   [string]$RemoteSessionRoot = "/home/labcraft/.local/share/LabCraft/LabCraft Printer/development-workflow/firmware-sessions",
   [string]$OutputRoot = "",
   [string]$RetestOf = "",
+  [string]$StatusOf = "",
+  [string]$CloseOf = "",
   [switch]$Execute,
   [switch]$DryRun
 )
@@ -65,6 +67,12 @@ if ($DryRun.IsPresent) {
 }
 if (-not [string]::IsNullOrWhiteSpace($RetestOf)) {
   $arguments += @("--retest-of", (Resolve-Path -LiteralPath $RetestOf).Path)
+}
+if (-not [string]::IsNullOrWhiteSpace($StatusOf)) {
+  $arguments += @("--status-of", (Resolve-Path -LiteralPath $StatusOf).Path)
+}
+if (-not [string]::IsNullOrWhiteSpace($CloseOf)) {
+  $arguments += @("--close-of", (Resolve-Path -LiteralPath $CloseOf).Path)
 }
 if (-not [string]::IsNullOrWhiteSpace($AttendedConfirmation)) {
   $arguments += @("--attended-confirmation", $AttendedConfirmation)

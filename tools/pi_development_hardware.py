@@ -95,8 +95,7 @@ def build_remote_request(
     }
 
 
-REMOTE_WORKER = r'''
-from __future__ import annotations
+REMOTE_WORKER = firmware_workflow.SESSION_SUPPORT + r'''
 
 import base64
 from datetime import datetime, timezone
@@ -186,8 +185,7 @@ def atomic(path, payload):
         except FileNotFoundError: pass
 
 
-def main():
-    request = json.loads(base64.urlsafe_b64decode(sys.argv[1]).decode())
+def run_hardware_request(request):
     production = Path(request["production_repo"]).resolve()
     development = Path(request["development_repo"]).resolve()
     config_path = Path(request["workflow_config"]).resolve()
@@ -346,6 +344,17 @@ def main():
     report["report_path"] = str(report_path)
     report["report_sha256"] = sha(report_path)
     print(json.dumps(report, sort_keys=True, separators=(",", ":")))
+
+
+def main():
+    request = json.loads(base64.urlsafe_b64decode(sys.argv[1]).decode())
+    if request["action"] == "launch":
+        root = hil_control_root()
+        with hil_machine_lock(root, shared=True):
+            hil_require_idle(root)
+            run_hardware_request(request)
+    else:
+        run_hardware_request(request)
 
 
 if __name__ == "__main__": main()

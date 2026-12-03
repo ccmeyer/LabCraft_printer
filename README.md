@@ -543,11 +543,25 @@ For an authorized roundtrip with a corrected build, `-RetestOf` accepts the
 absolute path to the failed Windows `roundtrip.json` and links both attempts.
 The existing roundtrip restores the release after each candidate.
 
+If SSH drops, use the Windows report path printed before dispatch. The Pi
+owner continues its bounded operation and saves the original result. Query
+that receipt from a new Windows shell. A new roundtrip starts a new request.
+
+```powershell
+.\tools\run_pi_development_firmware.ps1 -PiHost 192.168.0.33 -StatusOf $roundtripReport
+```
+
+Set `$roundtripReport` to the absolute path of the original `roundtrip.json`
+and use the same SSH identity as at entry. `-CloseOf $roundtripReport` asks
+the active SAFE roundtrip to stop admitting candidates and finish its release
+restoration. Query status until the Pi receipt shows closure. A failed
+candidate keeps its failed verdict after a successful release restore.
+
 Exercise the proposed single-grant crash-to-retest sequence offline from the
 worktree root:
 
 ```powershell
-.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests/test_hil_crash_retest.py')
+.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests/test_pi_hil_session.py','tests/test_hil_crash_retest.py')
 ```
 
 The offline suite uses fake transport for all DFU and serial calls. See the

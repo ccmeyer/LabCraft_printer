@@ -1,0 +1,255 @@
+"""Pi-local HIL exclusion and durable, at-most-once SAFE session requests."""
+
+from contextlib import contextmanager, closing
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import time
+from uuid import UUID
+
+HIL_IDLE = object()
+HIL_PRODUCTION_CHECKOUT = Path("/home/labcraft/LabCraft_printer")
+
+
+class HilMachineBusy(RuntimeError):
+    """An existing owner or unsettled firmware prevents a new hardware user."""
+
+
+def start_hil_owner(source, encoded_request, errors):
+    """Send the trusted worker over a private pipe and detach it from the SSH process."""
+    detach = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
+              if os.name == "nt" else {"start_new_session": True})
+    child = subprocess.Popen([sys.executable, "-B", "-", encoded_request, "owner"], stdin=subprocess.PIPE,
+                             stdout=subprocess.DEVNULL, stderr=errors, close_fds=True, **detach)
+    with child.stdin:
+        child.stdin.write(source.encode("utf-8"))
+    return child
+
+
+def hil_control_root():
+    # One lock per dedicated Pi. Request paths, checkout, port and SSH account
+    # must never be able to select another lock for the same device.
+    return Path("/home/labcraft/.local/share/LabCraft/LabCraft Printer/development-workflow/hil-control")
+
+
+def hil_clock():
+    # CLOCK_BOOTTIME includes suspend. The owner compares only within one boot.
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def hil_digest(value):
+    raw = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    return hashlib.sha256(raw).hexdigest()
+
+
+def hil_require_idle(root):
+    db = root / "sessions.sqlite"
+    if db.exists():
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+            if conn.execute("SELECT 1 FROM sessions WHERE state NOT IN ('closed','reconciled') LIMIT 1").fetchone():
+                raise HilMachineBusy("a HIL session or its recovery remains outstanding")
+
+
+@contextmanager
+def hil_machine_lock(root, *, shared=False):
+    """HIL owns an exclusive kernel lock. Existing desktop and updater lifetimes may overlap."""
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with closing(sqlite3.connect(root / "machine.lock", timeout=0, isolation_level=None)) as lock:
+        try:
+            # An exclusive transaction in WAL mode would still admit readers.
+            if lock.execute("PRAGMA journal_mode").fetchone()[0] != "delete":
+                raise RuntimeError("unexpected HIL lock database journal mode")
+            lock.execute("BEGIN" if shared else "BEGIN EXCLUSIVE")
+            if shared:
+                lock.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        except sqlite3.OperationalError as exc:
+            if exc.sqlite_errorcode in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise HilMachineBusy("Pi HIL machine is occupied") from exc
+            raise
+        yield
+
+
+@contextmanager
+def hil_production_guard(checkout):
+    # Production code runs at this stable Pi path. Simulators and Windows
+    # checkouts have no physical device to reserve.
+    target = Path(checkout).resolve()
+    if target != HIL_PRODUCTION_CHECKOUT and HIL_PRODUCTION_CHECKOUT not in target.parents:
+        yield
+        return
+    root = hil_control_root()
+    with hil_machine_lock(root, shared=True):
+        hil_require_idle(root)
+        yield
+
+
+def hil_lookup(root, session_id):
+    """Read a durable receipt without creating a file, acquiring custody or dispatching."""
+    session_id = str(UUID(session_id))
+    db = root / "sessions.sqlite"
+    if not db.is_file():
+        return {"session_id": session_id, "state": "unknown"}
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.execute("BEGIN")
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='sessions'").fetchone():
+            return {"session_id": session_id, "state": "unknown"}
+        row = conn.execute("SELECT state,report,binding,boot,expires,close_requested FROM sessions WHERE id=?",
+                           (session_id,)).fetchone()
+        if row is None:
+            return {"session_id": session_id, "state": "unknown"}
+        requests = [dict(id=k, stage=kind, state=s, started_boottime_s=start, completed_boottime_s=end)
+                    for k, kind, s, start, end in conn.execute(
+            "SELECT id,kind,state,started,completed FROM requests WHERE session=? ORDER BY rowid", (session_id,))]
+        return {"session_id": session_id, "state": row[0], "requests": requests,
+                "report": json.loads(row[1]) if row[1] else None, "request_digest": row[2],
+                "boot_id": row[3], "expires_at_boottime_s": row[4], "close_requested": bool(row[5])}
+
+
+def hil_request_close(root, session_id):
+    """Signal the current owner. A retry only sets the same flag, even during rollback."""
+    receipt = hil_lookup(root, session_id)
+    if receipt["state"] != "open":
+        return receipt
+    with closing(sqlite3.connect((root / "sessions.sqlite").as_uri() + "?mode=rw", uri=True)) as conn, conn:
+        if not conn.execute("SELECT can_close FROM sessions WHERE id=?", (receipt["session_id"],)).fetchone()[0]:
+            raise RuntimeError("attended activation requires its separate released restoration")
+        conn.execute("UPDATE sessions SET close_requested=1 WHERE id=? AND state='open'", (receipt["session_id"],))
+    return hil_lookup(root, session_id)
+
+
+class PiHilSession:
+    """Used only while holding the fixed machine lock. Journal commits precede I/O."""
+
+    def __init__(self, conn, session_id, boot, clock, expires, reserve):
+        self.conn = conn
+        self.id = session_id
+        self.boot = boot
+        self.clock = clock
+        self.expires = expires
+        self.reserve = reserve
+
+    @classmethod
+    @contextmanager
+    def open(cls, root, session_id, grant, *, boot, clock, duration, reserve,
+             recovery_binding, recovery_only=False):
+        session_id = str(UUID(session_id))
+        if not boot or not 0 < reserve < duration <= 2700:
+            raise ValueError("invalid boot witness or session time budget")
+        started = clock()
+        with hil_machine_lock(root), closing(sqlite3.connect(root / "sessions.sqlite")) as conn:
+            acquired = clock()
+            conn.execute("PRAGMA synchronous=FULL")
+            with conn:
+                conn.execute("""CREATE TABLE IF NOT EXISTS sessions (
+                    id TEXT PRIMARY KEY, binding TEXT NOT NULL, boot TEXT NOT NULL,
+                    expires REAL NOT NULL, state TEXT NOT NULL, recovery TEXT NOT NULL,
+                    can_close INTEGER NOT NULL, close_requested INTEGER NOT NULL DEFAULT 0, report TEXT)""")
+                conn.execute("""CREATE TABLE IF NOT EXISTS requests (
+                    session TEXT NOT NULL, id TEXT NOT NULL, kind TEXT NOT NULL,
+                    binding TEXT NOT NULL, state TEXT NOT NULL, receipt TEXT, started REAL NOT NULL, completed REAL,
+                    PRIMARY KEY(session,id))""")
+            previous = conn.execute("SELECT binding FROM sessions WHERE id=?", (session_id,)).fetchone()
+            if previous:
+                if previous[0] != hil_digest(grant):
+                    raise RuntimeError("session ID is already bound to another request")
+                raise RuntimeError("session already exists; reconcile its original receipt")
+            unsettled = conn.execute("SELECT id,recovery FROM sessions WHERE state NOT IN ('closed','reconciled')").fetchall()
+            recovery = hil_digest(recovery_binding)
+            if unsettled and (not recovery_only or any(row[1] != recovery for row in unsettled)):
+                raise RuntimeError(f"prior HIL session requires reconciliation: {unsettled[0][0]}")
+            expires = started + duration
+            with conn:
+                conn.execute("INSERT INTO sessions(id,binding,boot,expires,state,recovery,can_close) VALUES(?,?,?,?,?,?,?)",
+                             (session_id, hil_digest(grant), boot, expires, "open", recovery, grant["restore_on_close"]))
+            owner = cls(conn, session_id, boot, clock, expires, reserve)
+            owner.recovery_only = recovery_only
+            owner.previous_sessions = [row[0] for row in unsettled]
+            owner.candidates = grant["candidates"]
+            owner.max_attempts = grant["max_attempts"]
+            owner.release = recovery_binding["release"]
+            owner.lock_acquire_ms = (acquired - started) * 1000
+            yield owner
+
+    def execute(self, request_id, kind, binding, action, *, timeout_s):
+        """A completed duplicate returns its receipt. An uncertain request never re-enters action."""
+        if kind not in ("candidate", "restore"):
+            raise ValueError("unknown HIL stage")
+        digest = hil_digest(binding)
+        row = self.conn.execute("SELECT kind,binding,state,receipt FROM requests WHERE session=? AND id=?",
+                                (self.id, request_id)).fetchone()
+        if row:
+            if row[:2] != (kind, digest):
+                raise RuntimeError("request ID already bound to different firmware or action")
+            if row[2] != "complete":
+                raise RuntimeError("uncertain flash; inspect the original request")
+            return json.loads(row[3])
+        state, must_close = self.conn.execute("SELECT state,close_requested FROM sessions WHERE id=?", (self.id,)).fetchone()
+        if state != "open":
+            raise RuntimeError("session no longer admits new requests")
+        if kind == "candidate":
+            if must_close:
+                raise RuntimeError("session close requested")
+            if self.recovery_only:
+                raise RuntimeError("recovery-only session cannot dispatch a candidate")
+            attempts, = self.conn.execute("SELECT COUNT(*) FROM requests WHERE session=? AND kind='candidate'",
+                                          (self.id,)).fetchone()
+            if binding not in self.candidates or attempts >= self.max_attempts:
+                raise RuntimeError("candidate or attempt count outside session grant")
+            if not 0 < timeout_s <= self.expires - self.reserve - self.clock():
+                raise RuntimeError("session expired or recovery time is reserved")
+            if self.conn.execute("SELECT 1 FROM requests WHERE session=? AND state='started'",
+                                 (self.id,)).fetchone():
+                raise RuntimeError("prior flash is unresolved")
+        elif binding != self.release:
+            raise RuntimeError("restore does not match the pinned release")
+        elif not 0 < timeout_s <= self.expires - self.clock():
+            raise RuntimeError("insufficient authorization time for verified recovery")
+        with self.conn:
+            # Serialize the final admission check with a concurrently requested close.
+            self.conn.execute("BEGIN IMMEDIATE")
+            if kind == "candidate" and self.closing():
+                raise RuntimeError("session close requested or recovery time is reserved")
+            self.conn.execute("INSERT INTO requests VALUES(?,?,?,?,?,NULL,?,NULL)",
+                              (self.id, request_id, kind, digest, "started", self.clock()))
+            if kind == "restore":
+                self.conn.execute("UPDATE sessions SET state='closing' WHERE id=?", (self.id,))
+        result = action()
+        with self.conn:
+            self.conn.execute("UPDATE requests SET state='complete',receipt=?,completed=? WHERE session=? AND id=?",
+                              (json.dumps(result, allow_nan=False), self.clock(), self.id, request_id))
+        return result
+
+    def finish(self, report, *, verified):
+        # Even a successfully restored failed candidate keeps its original failed verdict.
+        with self.conn:
+            self.conn.execute("UPDATE sessions SET state=?,report=? WHERE id=?",
+                              ("closed" if verified else "recovery-required", json.dumps(report), self.id))
+            if verified and self.recovery_only and report.get("final_firmware_role") == "released" and report.get("status") == "passed":
+                for previous in self.previous_sessions:
+                    self.conn.execute("UPDATE sessions SET state='reconciled' WHERE id=?", (previous,))
+
+    def closing(self):
+        flag, = self.conn.execute("SELECT close_requested FROM sessions WHERE id=?", (self.id,)).fetchone()
+        return bool(flag or self.clock() >= self.expires - self.reserve)
+
+    def serve(self, receive, dispatch, close):
+        """Let a Pi owner wait for requests through idle edits and close independently of the client.
+
+        receive(seconds) must return by its deadline, using HIL_IDLE for an idle
+        interval and None for end of input.
+        The close callback owns verified released restoration and final publication.
+        """
+        try:
+            while not self.closing():
+                # Check a durable close signal even when the client has disappeared.
+                request = receive(min(1.0, max(0.0, self.expires - self.reserve - self.clock())))
+                if request is None or self.closing():
+                    break
+                if request is not HIL_IDLE:
+                    dispatch(request)
+        finally:
+            close()
