@@ -103,6 +103,15 @@ def test_remote_evidence_root_accepts_declared_external_path() -> None:
     )
 
 
+def test_local_report_destination_must_be_external(tmp_path, capsys) -> None:
+    for path in ("relative-reports", str(REPO_ROOT / "verification_reports")):
+        assert firmware.main(["--pi-host", "offline.invalid", "--output-root", path, "--dry-run"]) == 1
+        assert "absolute directory outside Git worktrees" in capsys.readouterr().err
+    external = tmp_path / "firmware-reports"
+    assert firmware.main(["--pi-host", "offline.invalid", "--output-root", str(external), "--dry-run"]) == 0
+    assert not external.exists()
+
+
 def test_cli_dry_run_is_safe_and_nonmutating(capsys: pytest.CaptureFixture[str]) -> None:
     code = firmware.main(
         [

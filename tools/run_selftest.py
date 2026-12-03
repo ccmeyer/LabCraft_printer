@@ -1293,6 +1293,7 @@ def run(args: argparse.Namespace) -> int:
     next_seq32 = 1
     startup_reset_report = None
     reset_report_details = None
+    reset_capture = None
     with serial.Serial(args.port, args.baud, timeout=0.1) as ser:
         reader = FrameReader()
         frame_inbox = deque()
@@ -1649,6 +1650,18 @@ def run(args: argparse.Namespace) -> int:
                         recent_frames.append(frame_snapshot)
                         continue
                     reset_report_details = decode_reset_report(tlv)
+                    if getattr(args, "checkpoint_reset", False):
+                        observed = time.monotonic()
+                        reset_capture = {"observed_at_utc": now_iso(), "observed_monotonic_s": observed}
+                        try:
+                            write_json_atomic(os.path.abspath(args.out) + ".reset.json", {
+                                "run_id": run_id, "profile": profile,
+                                **reset_capture, "reset_report": reset_report_details,
+                            })
+                            reset_capture["checkpoint_ms"] = (time.monotonic() - observed) * 1000
+                        except OSError as exc:
+                            # Keep the reset verdict and continue the normal collector cleanup.
+                            reset_capture["write_error"] = str(exc)
                     frame_snapshot.update(reset_report_details)
                     recent_frames.append(frame_snapshot)
                     _emit_selftest_event(
@@ -2084,6 +2097,8 @@ def run(args: argparse.Namespace) -> int:
             "startup_reset_report": startup_reset_report,
             "reset_report": reset_report_details,
         }
+        if reset_capture is not None:
+            report["reset_capture"] = reset_capture
         write_json_atomic(args.out, report)
         if trace_chunks:
             result_name_by_id = {int(r["test_id"]): str(r.get("name") or "") for r in results}
@@ -2150,6 +2165,8 @@ def main() -> int:
     p.add_argument("--hello-timeout-ms", type=int, default=8000)
     p.add_argument("--hello-retry-ms", type=int, default=250)
     p.add_argument("--fast-fail-on-missing-hello", action="store_true")
+    p.add_argument("--checkpoint-reset", action="store_true",
+                   help="Save an unexpected in-test reset immediately beside the raw report")
     p.add_argument("--camera-benchmark", action="store_true")
     p.add_argument("--camera-benchmark-cycles", type=int, default=100)
     p.add_argument("--camera-benchmark-exposure-us", type=int, default=16500)

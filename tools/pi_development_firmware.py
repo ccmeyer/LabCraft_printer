@@ -9,15 +9,18 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import getpass
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shutil
 import subprocess
 import sys
+import time
 from typing import Any, Mapping, Sequence
 from uuid import uuid4
 
@@ -35,12 +38,43 @@ DEFAULT_REMOTE_ROOT = (
     "development-workflow/firmware-sessions"
 )
 DEFAULT_OUTPUT_ROOT = (
-    REPO_ROOT / "verification_reports/development-workflow/firmware"
+    Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local/share")
+    / "LabCraft/development-workflow/firmware"
 )
 
 
 class FirmwareWorkflowError(RuntimeError):
     """Raised when the exact, recoverable SAFE lane cannot be proven."""
+
+
+class SupervisorTiming:
+    def __init__(self) -> None:
+        self.start = time.monotonic_ns()
+        self.started_at_utc = datetime.now(timezone.utc).isoformat()
+        self.phases: list[dict[str, Any]] = []
+
+    @contextmanager
+    def phase(self, name: str):
+        begin = time.monotonic_ns()
+        span = {"phase": name, "offset_ms": (begin - self.start) / 1e6}
+        self.phases.append(span)
+        try:
+            yield
+        except Exception:
+            span["outcome"] = "error"
+            raise
+        else:
+            span["outcome"] = "returned"
+        finally:
+            span["duration_ms"] = (time.monotonic_ns() - begin) / 1e6
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "clock": "windows_monotonic",
+            "started_at_utc": self.started_at_utc,
+            "elapsed_ms": (time.monotonic_ns() - self.start) / 1e6,
+            "phases": self.phases,
+        }
 
 
 def file_sha256(path: Path) -> str:
@@ -168,10 +202,12 @@ import base64
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 from uuid import uuid4
 
 
@@ -269,11 +305,75 @@ def stage_command(request, *, artifact, stage_dir):
         "--mode", "full",
         "--report", str(stage_dir / "safe-report.json"),
         "--log-dir", str(stage_dir),
+        "--record-timing",
         "--selftest-timeout-ms", "120000",
         "--progress-timeout-ms", "30000",
         "--activity-timeout-ms", "120000",
         "--status-only-timeout-ms", "10000",
     ]
+
+
+def collector_evidence(path):
+    evidence = {"path": str(path)}
+    try:
+        raw = path.read_bytes()
+        evidence["sha256"] = sha_bytes(raw)
+        payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            raise ValueError("Collector report is not an object.")
+        evidence.update({key: payload.get(key) for key in (
+            "run_id", "profile", "aborted", "started_at", "finished_at",
+            "startup_reset_report", "reset_report", "reset_capture", "observed_at_utc", "observed_monotonic_s",
+        )})
+        checks = payload.get("host_checks", [])
+        evidence["failed_host_checks"] = [
+            check.get("name") if isinstance(check, dict) else "malformed check"
+            for check in checks if not isinstance(check, dict) or check.get("pass") is not True
+        ]
+        # The bare 30-row MCU inventory can pass even when host teardown failed.
+        required = {"hello_ack", "goodbye_ack", "goodbye_done"}
+        correlated = [
+            check.get("name") for check in checks
+            if isinstance(check, dict) and check.get("name") in required
+            and isinstance(check.get("details"), dict)
+            and check["details"].get("run_id") == evidence["run_id"]
+        ]
+        evidence["host_handshake_complete"] = (
+            type(evidence["run_id"]) is int and sorted(correlated) == sorted(required)
+        )
+        evidence["status"] = "captured"
+    except (OSError, ValueError, TypeError) as exc:
+        evidence.update(status="unavailable", error=str(exc))
+    return evidence
+
+
+def shell_phase_ms(path):
+    # Incomplete stages retain their start marker on disk. Report a duration
+    # only for a complete pair on the same boot clock.
+    if not path.exists():
+        return {}
+    marks = {}
+    expected = ("dfu_start", "dfu_end", "port_start", "port_end", "collector_start", "collector_end")
+    previous = 0.0
+    for index, line in enumerate(path.read_text(encoding="ascii").splitlines()):
+        name, seconds = line.split("\t")
+        stamp = float(seconds)
+        if (index >= len(expected) or expected[index] != name
+                or not math.isfinite(stamp) or stamp < previous):
+            raise ValueError("Invalid phase marker order or boot-clock value")
+        marks[name] = previous = stamp
+    return {
+        phase: round(1000 * (marks[phase + "_end"] - marks[phase + "_start"]))
+        for phase in ("dfu", "port", "collector")
+        if phase + "_start" in marks and phase + "_end" in marks
+    }
+
+
+def pi_boot_id():
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        return None
 
 
 def run_stage(request, *, role, artifact, session):
@@ -286,36 +386,67 @@ def run_stage(request, *, role, artifact, session):
     env["PATH"] = str(Path(request["shared_python"]).parent) + os.pathsep + env.get("PATH", "")
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     started = now()
-    result = run(
-        command, cwd=Path(request["development_repo"]), timeout=300, env=env
-    )
+    begin = time.monotonic_ns()
+    raw_path = stage_dir / "safe-report.json"
     log_path = stage_dir / "supervisor-output.log"
-    log_path.write_text(result.stdout + result.stderr, encoding="utf-8", newline="\n")
-    validation_result = run(
-        [
-            request["shared_python"],
-            str(Path(request["development_repo"]) / "tools/firmware_safe_hil.py"),
-            "--report", str(stage_dir / "safe-report.json"),
-        ],
-        cwd=Path(request["development_repo"]), timeout=30, env=env,
-    )
-    validation = None
-    if validation_result.returncode == 0:
-        validation = json.loads(validation_result.stdout)
-    return {
+    stage = {
         "role": role,
-        "status": "passed" if result.returncode == 0 and validation is not None else "failed",
+        "status": "failed",
         "started_at_utc": started,
-        "completed_at_utc": now(),
         "artifact_path": str(artifact),
         "artifact_sha256": sha_file(artifact),
         "command": command,
-        "exit_code": result.returncode,
+        "exit_code": None,
         "log_path": str(log_path),
-        "log_sha256": sha_file(log_path),
-        "safe_validation": validation,
-        "safe_validation_error": None if validation is not None else validation_result.stdout.strip(),
+        "safe_validation": None,
+        "safe_validation_error": None,
     }
+    try:
+        result = run(command, cwd=Path(request["development_repo"]), timeout=300, env=env)
+        stage["exit_code"] = result.returncode
+        log_path.write_text(result.stdout + result.stderr, encoding="utf-8", newline="\n")
+        stage["log_sha256"] = sha_file(log_path)
+        validate_begin = time.monotonic_ns()
+        try:
+            validation_result = run(
+                [request["shared_python"],
+                 str(Path(request["development_repo"]) / "tools/firmware_safe_hil.py"),
+                 "--report", str(raw_path)],
+                cwd=Path(request["development_repo"]), timeout=30, env=env,
+            )
+            if validation_result.returncode == 0:
+                stage["safe_validation"] = json.loads(validation_result.stdout)
+            else:
+                stage["safe_validation_error"] = (validation_result.stdout + validation_result.stderr).strip()
+        finally:
+            stage["validation_ms"] = (time.monotonic_ns() - validate_begin) / 1e6
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        stage["error"] = str(exc)
+    captured = collector_evidence(raw_path)
+    stage["collector_evidence"] = captured
+    checkpoint = stage_dir / "safe-report.json.reset.json"
+    if checkpoint.is_file():
+        # Available even if the collector lost serial before its final report.
+        stage["reset_checkpoint"] = collector_evidence(checkpoint)
+    validation = stage["safe_validation"]
+    if (stage["exit_code"] == 0 and captured["status"] == "captured"
+            and isinstance(validation, dict) and validation.get("status") == "passed"
+            and validation.get("report_sha256") == captured["sha256"]
+            and "reset_checkpoint" not in stage
+            and captured["reset_report"] is None and captured["host_handshake_complete"]
+            and not captured["failed_host_checks"]):
+        stage["status"] = "passed"
+    try:
+        stage["shell_phase_ms"] = shell_phase_ms(stage_dir / "phase-clock.tsv")
+    except (OSError, ValueError, OverflowError) as exc:
+        stage["timing_error"] = str(exc)
+    stage["duration_ms"] = (time.monotonic_ns() - begin) / 1e6
+    stage["completed_monotonic_s"] = time.monotonic()
+    stage["pi_boot_id"] = pi_boot_id()
+    stage["completed_at_utc"] = now()
+    # This attempt's evidence must outlive the next reset and the SSH client.
+    atomic_json(stage_dir / "stage.json", stage)
+    return stage
 
 
 def main():
@@ -333,6 +464,8 @@ def main():
         "schema_name": "labcraft.pi_development_firmware_remote_roundtrip",
         "schema_version": 1,
         "transaction_id": session_id,
+        "windows_transaction_id": request.get("windows_transaction_id"),
+        "retest_of_transaction_id": request.get("retest_of_transaction_id"),
         "operator": request["operator"],
         "started_at_utc": now(),
         "session_path": str(session),
@@ -590,18 +723,16 @@ def run_remote_roundtrip(
     return payload
 
 
-def build_local_report(
-    *, local: Mapping[str, Any], pre_remote: Mapping[str, Any], provenance: Mapping[str, Any]
-) -> dict[str, Any]:
+def build_local_report() -> dict[str, Any]:
     return {
         "schema_name": SCHEMA_NAME,
         "schema_version": SCHEMA_VERSION,
         "transaction_id": str(uuid4()),
         "started_at_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "status": "preflight",
-        "local": dict(local),
-        "preflight_pi": dict(pre_remote),
-        "artifact_provenance": dict(provenance),
+        "local": {},
+        "preflight_pi": {},
+        "artifact_provenance": {},
     }
 
 
@@ -611,6 +742,77 @@ def write_report(report: Mapping[str, Any], output_root: Path) -> Path:
     path = directory / "roundtrip.json"
     workflow._atomic_json(path, report)
     return path
+
+
+def corrected_safe_candidate(crash, previous, candidate):
+    """Extract a failed SAFE run's identity and bind it to distinct corrected bytes."""
+    evidence = crash["collector_evidence"]
+    if crash["status"] != "failed" or (evidence["status"], evidence["profile"]) != ("captured", "SAFE"):
+        raise ValueError("missing a failed SAFE collector report")
+    if evidence["aborted"] is not True or not isinstance(evidence["reset_report"], dict) or not evidence["reset_report"]:
+        raise ValueError("missing an unexpected in-test MCU reset")
+    if type(evidence["run_id"]) is not int or not 0 <= evidence["run_id"] <= 0xFFFFFFFF:
+        raise ValueError("invalid collector run ID")
+    for build in (previous, candidate):
+        if not re.fullmatch("[0-9a-f]{40}", build["commit"]) or not re.fullmatch("[0-9a-f]{64}", build["sha256"]):
+            raise ValueError("invalid candidate provenance")
+    if not re.fullmatch("[0-9a-f]{64}", evidence["sha256"]) or crash["artifact_sha256"] != previous["sha256"]:
+        raise ValueError("invalid failed report digest or artifact binding")
+    if previous["commit"] == candidate["commit"] or previous["sha256"] == candidate["sha256"]:
+        raise ValueError("a corrected source revision and artifact are required")
+    return {"source_commit": previous["commit"], "artifact_sha256": previous["sha256"],
+            "run_id": evidence["run_id"], "collector_sha256": evidence["sha256"]}
+
+
+def fault_to_corrected_verdict_ms(parent: Mapping[str, Any], stage: Mapping[str, Any]) -> float | None:
+    """Compare Pi CLOCK_MONOTONIC timestamps only within one boot and a passing candidate."""
+    start = parent.get("fault_observed_monotonic_s")
+    end = stage.get("completed_monotonic_s")
+    if (stage.get("role") != "development" or stage.get("status") != "passed"
+            or not parent.get("pi_boot_id") or parent["pi_boot_id"] != stage.get("pi_boot_id")
+            or type(start) not in (int, float) or type(end) not in (int, float)
+            or not 0 <= start <= end < float("inf")):
+        return None
+    return (end - start) * 1000
+
+
+def crash_retest_reference(
+    path: Path, current_pi: Mapping[str, Any], candidate: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Link a corrected roundtrip to its failed predecessor without granting a flash."""
+    raw = path.read_bytes()
+    try:
+        parent = json.loads(raw)
+        remote = parent["remote_roundtrip"]
+        if (parent["schema_name"], parent["schema_version"], parent["status"]) != (SCHEMA_NAME, 1, "failed"):
+            raise ValueError("expected a failed firmware report")
+        if (remote["action"], remote["status"], remote["final_firmware_role"]) != ("roundtrip", "failed", "released"):
+            raise ValueError("the previous roundtrip has no verified released recovery")
+        crash, restore = remote["stages"]
+        if (crash["role"], crash["status"], restore["role"], restore["status"]) != (
+            "development", "failed", "released-restore", "passed"
+        ):
+            raise ValueError("expected a failed candidate followed by a successful restore")
+        post = parent["postflight_pi"]
+        for key in ("machine_id", "machine_uuid"):
+            value = post["development_machine_data"]["selected"][key]
+            if not value or current_pi["development_machine_data"]["selected"][key] != value:
+                raise ValueError("development printer identity changed")
+        state = current_pi["firmware_state"]
+        if (state["valid"] is not True or state["role"] != "released"
+                or not re.fullmatch("[0-9a-f]{64}", state["sha256"])
+                or state["sha256"] != post["firmware_state"]["sha256"]):
+            raise ValueError("released firmware state differs from the previous postflight")
+        previous = parent["artifact_provenance"]["development"]
+        capture = crash["collector_evidence"].get("reset_capture") or {}
+        return {
+            "transaction_id": parent["transaction_id"], "report_path": str(path.resolve()),
+            "report_sha256": _sha256_bytes(raw), **corrected_safe_candidate(crash, previous, candidate),
+            "pi_boot_id": crash.get("pi_boot_id"),
+            "fault_observed_monotonic_s": capture.get("observed_monotonic_s"),
+        }
+    except (ValueError, TypeError, KeyError) as exc:
+        raise FirmwareWorkflowError(f"Invalid crash retest reference: {exc}") from exc
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -641,6 +843,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--remote-session-root", default=DEFAULT_REMOTE_ROOT)
     parser.add_argument("--output-root", type=Path, default=DEFAULT_OUTPUT_ROOT)
+    parser.add_argument("--retest-of", type=Path, help="Previous failed SAFE roundtrip report")
     parser.add_argument("--dry-run", action="store_true")
     return parser
 
@@ -658,8 +861,13 @@ def _identity(path: Path | None) -> Path | None:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    timing = SupervisorTiming()
     args = build_parser().parse_args(argv)
     try:
+        root = args.output_root.resolve()
+        if (not args.output_root.is_absolute() or root in (Path(root.anchor), Path.home())
+                or any((parent / ".git").exists() for parent in (root, *root.parents))):
+            raise FirmwareWorkflowError("Windows evidence requires an absolute directory outside Git worktrees.")
         identity = _identity(args.ssh_identity_file)
         workflow.validate_remote_paths(
             pi_user=args.pi_user,
@@ -690,6 +898,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         if args.action != "activate-development" and args.execute:
             raise FirmwareWorkflowError("Execute is valid only for development activation.")
+        if args.retest_of is not None and args.action != "roundtrip":
+            raise FirmwareWorkflowError("Retest evidence is supported only for the fixed SAFE roundtrip.")
     except (FirmwareWorkflowError, workflow.WorkflowError) as exc:
         print(f"Firmware workflow failed: {exc}", file=sys.stderr)
         return 1
@@ -715,16 +925,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("Firmware workflow failed: ssh is unavailable.", file=sys.stderr)
         return 1
 
-    report: dict[str, Any] | None = None
+    report = build_local_report()
     report_path: Path | None = None
     try:
-        local = workflow.collect_local_state(REPO_ROOT)
-        pre_remote = workflow.collect_remote_state(
-            pi_host=args.pi_host, pi_user=args.pi_user, identity_file=identity,
-            production_repo=args.production_repo, development_repo=args.development_repo,
-            shared_python=args.shared_python, development_machine_data_root=None,
-            workflow_config=args.workflow_config,
-        )
+        with timing.phase("local_inventory"):
+            local = workflow.collect_local_state(REPO_ROOT)
+            report["local"] = local
+        with timing.phase("pi_preflight"):
+            pre_remote = workflow.collect_remote_state(
+                pi_host=args.pi_host, pi_user=args.pi_user, identity_file=identity,
+                production_repo=args.production_repo, development_repo=args.development_repo,
+                shared_python=args.shared_python, development_machine_data_root=None,
+                workflow_config=args.workflow_config,
+            )
+            report["preflight_pi"] = pre_remote
         blockers, _warnings = workflow.classify_status(local, pre_remote)
         development = pre_remote.get("development_worktree") or {}
         if blockers:
@@ -740,14 +954,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise FirmwareWorkflowError(
                 "Pi development worktree is not clean/detached at exact Windows HEAD."
             )
-        provenance = collect_local_artifact_provenance(
-            REPO_ROOT, head=str(local["head"]), released_tag=args.released_tag
-        )
-        source_contract = firmware_safe_hil.validate_safe_source_contract(REPO_ROOT)
-        report = build_local_report(
-            local=local, pre_remote=pre_remote, provenance=provenance
-        )
-        report["safe_source_contract"] = source_contract
+        with timing.phase("artifact_provenance"):
+            provenance = collect_local_artifact_provenance(
+                REPO_ROOT, head=str(local["head"]), released_tag=args.released_tag
+            )
+            report["artifact_provenance"] = provenance
+        if args.retest_of is not None:
+            with timing.phase("crash_retest_evidence"):
+                report["retest_of"] = crash_retest_reference(
+                    args.retest_of, pre_remote, provenance["development"]
+                )
+        with timing.phase("safe_source"):
+            report["safe_source_contract"] = firmware_safe_hil.validate_safe_source_contract(REPO_ROOT)
+        # Preserve the historical report/stage interval for paired comparisons.
+        report["started_at_utc"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        report["timing"] = timing.snapshot()
         report_path = write_report(report, args.output_root)
         workflow_config = pre_remote.get("workflow_config") or {}
         if not workflow_config.get("valid") or not isinstance(workflow_config.get("payload"), Mapping):
@@ -756,6 +977,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         pre_invariant = workflow.canonical_sha256(workflow.launch_invariant_payload(pre_remote))
         request = {
             "action": args.action,
+            "windows_transaction_id": report["transaction_id"],
+            "retest_of_transaction_id": report.get("retest_of", {}).get("transaction_id"),
             "production_repo": args.production_repo,
             "development_repo": args.development_repo,
             "shared_python": args.shared_python,
@@ -776,18 +999,27 @@ def main(argv: Sequence[str] | None = None) -> int:
             "released_artifact_sha256": provenance["released"]["sha256"],
             "firmware_state_path": args.firmware_state_path,
         }
-        remote_result = run_remote_roundtrip(
-            pi_host=args.pi_host, pi_user=args.pi_user, identity_file=identity,
-            request=request,
-        )
-        post_remote = workflow.collect_remote_state(
-            pi_host=args.pi_host, pi_user=args.pi_user, identity_file=identity,
-            production_repo=args.production_repo, development_repo=args.development_repo,
-            shared_python=args.shared_python, development_machine_data_root=None,
-            workflow_config=args.workflow_config,
-        )
-        post_invariant = workflow.canonical_sha256(workflow.launch_invariant_payload(post_remote))
+        with timing.phase("pi_firmware_transaction"):
+            remote_result = run_remote_roundtrip(
+                pi_host=args.pi_host, pi_user=args.pi_user, identity_file=identity,
+                request=request,
+            )
+        # Retain the Pi verdict even when the following inventory loses SSH.
         report["remote_roundtrip"] = remote_result
+        parent = report.get("retest_of")
+        stages = remote_result.get("stages") or []
+        if parent and stages:
+            elapsed = fault_to_corrected_verdict_ms(parent, stages[0])
+            if elapsed is not None:
+                report["fault_to_corrected_safe_ms"] = elapsed
+        with timing.phase("pi_postflight"):
+            post_remote = workflow.collect_remote_state(
+                pi_host=args.pi_host, pi_user=args.pi_user, identity_file=identity,
+                production_repo=args.production_repo, development_repo=args.development_repo,
+                shared_python=args.shared_python, development_machine_data_root=None,
+                workflow_config=args.workflow_config,
+            )
+        post_invariant = workflow.canonical_sha256(workflow.launch_invariant_payload(post_remote))
         report["postflight_pi"] = post_remote
         report["pre_invariant_sha256"] = pre_invariant
         report["post_invariant_sha256"] = post_invariant
@@ -802,6 +1034,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             and pre_invariant == post_invariant
             else "failed"
         )
+        report["timing"] = timing.snapshot()
         workflow._atomic_json(report_path, report)
         print(f"Firmware {args.action}: {report['status'].upper()}")
         print(f"Final firmware role: {remote_result.get('final_firmware_role')}")
@@ -809,12 +1042,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if report["status"] == "passed" else 2
     except (OSError, ValueError, FirmwareWorkflowError, workflow.WorkflowError,
             firmware_safe_hil.SafeHilValidationError) as exc:
-        if report is not None and report_path is not None:
-            report["status"] = "failed"
-            report["failure"] = str(exc)
-            report["completed_at_utc"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-            workflow._atomic_json(report_path, report)
+        report["status"] = "failed"
+        report["failure"] = str(exc)
+        report["timing"] = timing.snapshot()
+        report["completed_at_utc"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        try:
+            if report_path is None:
+                report_path = write_report(report, args.output_root)
+            else:
+                workflow._atomic_json(report_path, report)
             print(f"Evidence: {report_path}", file=sys.stderr)
+        except OSError as evidence_error:
+            print(f"Could not write firmware evidence: {evidence_error}", file=sys.stderr)
         print(f"Firmware workflow failed: {exc}", file=sys.stderr)
         return 1
 

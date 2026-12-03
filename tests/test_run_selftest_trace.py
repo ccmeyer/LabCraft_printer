@@ -2057,13 +2057,16 @@ def test_startup_reset_report_trailing_hello_ack_in_same_read_is_retained(
     monkeypatch.setattr(mod, "serial", SimpleNamespace(Serial=lambda *args, **kwargs: serial))
 
     out_path = tmp_path / "selftest.json"
-    rc = mod.run(_basic_run_args(out_path, progress_jsonl=True))
+    args = _basic_run_args(out_path, progress_jsonl=True)
+    args.checkpoint_reset = True
+    rc = mod.run(args)
 
     assert rc == 0
     report = mod.json.loads(out_path.read_text(encoding="utf-8"))
     assert report["startup_reset_report"]["reset_seq32"] == run_id
     assert report["startup_reset_report"]["watchdog_late_task"] == 1
     assert report["reset_report"] is None
+    assert not (tmp_path / "selftest.json.reset.json").exists()
     checks = {entry["name"]: entry for entry in report["host_checks"]}
     assert checks["selftest_progress_watchdog"]["pass"] is True
     assert checks["selftest_progress_watchdog"]["details"]["timeout_reason"] is None
@@ -2191,6 +2194,7 @@ def test_reset_report_during_selftest_is_classified(monkeypatch, tmp_path, capsy
         out=str(out_path),
     )
 
+    args.checkpoint_reset = True
     rc = mod.run(args)
 
     assert rc == 3
@@ -2198,6 +2202,11 @@ def test_reset_report_during_selftest_is_classified(monkeypatch, tmp_path, capsy
     assert report["aborted"] is True
     assert report["startup_reset_report"] is None
     assert report["reset_report"]["reset_seq32"] == 4321
+    checkpoint = mod.json.loads((tmp_path / "selftest.json.reset.json").read_bytes())
+    assert checkpoint["run_id"] == report["run_id"] and checkpoint["profile"] == report["profile"]
+    assert checkpoint["reset_report"] == report["reset_report"]
+    assert checkpoint["observed_at_utc"] == report["reset_capture"]["observed_at_utc"]
+    assert report["reset_capture"]["checkpoint_ms"] >= 0
     checks = {c["name"]: c for c in report["host_checks"]}
     details = checks["selftest_progress_watchdog"]["details"]
     expected_regulator_context = {

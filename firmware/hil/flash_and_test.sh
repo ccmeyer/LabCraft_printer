@@ -35,6 +35,7 @@ REPORT_PATH=""  # default resolved below
 LOG_DIR=""      # default resolved below
 SELFTEST_CMD="" # optional explicit command
 WAIT_PORT_S=20
+RECORD_TIMING=0
 BAUD=115200
 HELLO_TIMEOUT_MS=""
 SELFTEST_TIMEOUT_MS=""
@@ -67,6 +68,16 @@ need_cmd() {
 }
 
 now_ts() { date +"%Y%m%d_%H%M%S"; }
+
+# Linux boot-time seconds have 10 ms resolution. Use shell builtins so timing
+# a short port wait does not start an extra interpreter. Keep markers separate
+# from the serial stream and from the command's stdout.
+mark_phase() {
+  local boot_seconds ignored
+  if [[ "$RECORD_TIMING" == 1 ]] && read -r boot_seconds ignored < /proc/uptime; then
+    printf '%s\t%s\n' "$1" "$boot_seconds" >> "$LOG_DIR/phase-clock.tsv" || echo "Missing timing marker $1" >&2
+  fi
+}
 
 # Find repo root (script can be run from anywhere)
 find_repo_root() {
@@ -203,6 +214,9 @@ run_selftest() {
     if [[ -n "$SELFTEST_TIMEOUT_MS" ]]; then
       cmd+=(--timeout-ms "$SELFTEST_TIMEOUT_MS")
     fi
+    if [[ "$RECORD_TIMING" == 1 ]]; then
+      cmd+=(--checkpoint-reset)
+    fi
     if [[ -n "$PROGRESS_TIMEOUT_MS" ]]; then
       cmd+=(--progress-timeout-ms "$PROGRESS_TIMEOUT_MS")
     fi
@@ -280,6 +294,7 @@ Options:
   --mode NAME           Runner mode (full or bisect). Default: full
   --report PATH         JSON report output path (default: hil_reports/selftest_<ts>.json)
   --log-dir PATH        Log directory (default: hil_reports/)
+  --record-timing       Record DFU, port and collector boundaries in a fresh log directory
   --selftest-cmd CMD    Explicit self-test command to run (overrides tools/run_selftest.py)
   --wait-port SEC       How long to wait for serial port after flashing (default: 20)
   --baud BAUD           Baud rate for self-test runner (default: 115200)
@@ -322,6 +337,7 @@ while [[ $# -gt 0 ]]; do
     --mode) MODE="$2"; shift 2 ;;
     --report) REPORT_PATH="$2"; shift 2 ;;
     --log-dir) LOG_DIR="$2"; shift 2 ;;
+    --record-timing) RECORD_TIMING=1; shift ;;
     --selftest-cmd) SELFTEST_CMD="$2"; shift 2 ;;
     --wait-port) WAIT_PORT_S="$2"; shift 2 ;;
     --baud) BAUD="$2"; shift 2 ;;
@@ -394,6 +410,10 @@ else
   fi
 fi
 mkdir -p "$LOG_DIR"
+if [[ "$RECORD_TIMING" == 1 ]]; then
+  [[ -r /proc/uptime ]] || die "Boot-time clock unavailable"
+  ( set -o noclobber; : > "$LOG_DIR/phase-clock.tsv" ) || die "Timing output already exists or cannot be created"
+fi
 
 TS="$(now_ts)"
 if [[ -z "$REPORT_PATH" ]]; then
@@ -444,10 +464,12 @@ echo "" | tee -a "$LOG_PATH"
 
 # Flash firmware
 echo "--- Flashing via DFU ---" | tee -a "$LOG_PATH"
+mark_phase dfu_start
 set +e
 python3 -u "$DFU_SCRIPT" --bin "$BIN_PATH" --timeout 20 --vidpid 0483:df11 --addr 0x08000000 2>&1 | tee -a "$LOG_PATH"
 FLASH_RC="${PIPESTATUS[0]}"
 set -e
+mark_phase dfu_end
 
 if [[ "$FLASH_RC" -ne 0 ]]; then
   echo "FLASH FAILED (rc=$FLASH_RC)" | tee -a "$LOG_PATH"
@@ -457,20 +479,25 @@ echo "Flash OK" | tee -a "$LOG_PATH"
 
 # Wait for serial port to appear
 echo "--- Waiting for serial device ---" | tee -a "$LOG_PATH"
+mark_phase port_start
 if ! PORT_FOUND="$(wait_for_port "$WAIT_PORT_S")"; then
+  mark_phase port_end
   echo "ERROR: Serial port did not appear within ${WAIT_PORT_S}s" | tee -a "$LOG_PATH"
   echo "Tip: check dmesg/lsusb and ensure firmware enumerates as USB CDC (ttyACM*) or provide --port." | tee -a "$LOG_PATH"
   exit 4
 fi
 PORT="$PORT_FOUND"
+mark_phase port_end
 echo "Using port: $PORT" | tee -a "$LOG_PATH"
 
 # Run self-test (if available)
 echo "--- Running self-test ---" | tee -a "$LOG_PATH"
+mark_phase collector_start
 set +e
 run_selftest "$REPO_ROOT" "$PORT" "$REPORT_PATH" "$LOG_PATH"
 TEST_RC="$?"
 set -e
+mark_phase collector_end
 
 if [[ "$TEST_RC" -ne 0 ]]; then
   echo "SELF-TEST FAILED (rc=$TEST_RC)" | tee -a "$LOG_PATH"

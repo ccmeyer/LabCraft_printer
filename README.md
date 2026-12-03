@@ -524,8 +524,8 @@ release manifest/tag/protected-checkout recovery artifact with identical
 SHA-256, a valid persisted development-store binding, the shared interpreter,
 `dfu-util`, the serial port, and no conflicting process. Reports and logs are
 written only beneath the external `development-workflow/firmware-sessions`
-directory on the Pi and `verification_reports/development-workflow/firmware/`
-on Windows.
+directory on the Pi and `%LOCALAPPDATA%\LabCraft\development-workflow\firmware`
+on Windows. Use `-OutputRoot` for another absolute external directory.
 
 The fixed sequence is development flash, plain SAFE, released-artifact flash,
 and a second plain SAFE. The strict validator requires the exact 30-result SAFE
@@ -535,6 +535,23 @@ the development flash begins, released restoration is attempted even if its
 SAFE run fails. Success means both SAFE stages passed, protected invariants are
 unchanged, and the final role is released. A restore failure is
 `recovery-required`; preserve its evidence and do not launch either app.
+
+Each roundtrip records Windows preflight and postflight durations and Pi timings
+for DFU, serial-port readiness, collection and validation. On an unexpected MCU
+reset, the collector checkpoints the decoded crash before continuing teardown.
+For an authorized roundtrip with a corrected build, `-RetestOf` accepts the
+absolute path to the failed Windows `roundtrip.json` and links both attempts.
+The existing roundtrip restores the release after each candidate.
+
+Exercise the proposed single-grant crash-to-retest sequence offline from the
+worktree root:
+
+```powershell
+.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests/test_hil_crash_retest.py')
+```
+
+The offline suite uses fake transport for all DFU and serial calls. See the
+[timing fields and pilot readiness criteria](docs/pi_development_workflow_plan.md#lab-83-timing-and-offline-crash-retest).
 
 Preview the fixed path without SSH or flashing:
 

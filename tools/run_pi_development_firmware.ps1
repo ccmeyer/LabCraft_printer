@@ -16,12 +16,14 @@ param(
   [string]$FirmwareStatePath = "/home/labcraft/.local/share/LabCraft/LabCraft Printer/development-workflow/firmware-state.json",
   [string]$AttendedConfirmation = "",
   [string]$RemoteSessionRoot = "/home/labcraft/.local/share/LabCraft/LabCraft Printer/development-workflow/firmware-sessions",
-  [string]$OutputRoot = "verification_reports/development-workflow/firmware",
+  [string]$OutputRoot = "",
+  [string]$RetestOf = "",
   [switch]$Execute,
   [switch]$DryRun
 )
 
 $ErrorActionPreference = "Stop"
+$wrapperClock = [Diagnostics.Stopwatch]::StartNew()
 Set-StrictMode -Version Latest
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
@@ -50,14 +52,19 @@ $arguments = @(
   "--port", $Port,
   "--operator", $Operator,
   "--firmware-state-path", $FirmwareStatePath,
-  "--remote-session-root", $RemoteSessionRoot,
-  "--output-root", $OutputRoot
+  "--remote-session-root", $RemoteSessionRoot
 )
+if (-not [string]::IsNullOrWhiteSpace($OutputRoot)) {
+  $arguments += @("--output-root", $OutputRoot)
+}
 if (-not [string]::IsNullOrWhiteSpace($SshIdentityFile)) {
   $arguments += @("--ssh-identity-file", $SshIdentityFile)
 }
 if ($DryRun.IsPresent) {
   $arguments += "--dry-run"
+}
+if (-not [string]::IsNullOrWhiteSpace($RetestOf)) {
+  $arguments += @("--retest-of", (Resolve-Path -LiteralPath $RetestOf).Path)
 }
 if (-not [string]::IsNullOrWhiteSpace($AttendedConfirmation)) {
   $arguments += @("--attended-confirmation", $AttendedConfirmation)
@@ -72,4 +79,5 @@ try {
   exit $LASTEXITCODE
 } finally {
   Pop-Location
+  Write-Host ("Firmware wrapper elapsed_ms={0}" -f $wrapperClock.ElapsedMilliseconds)
 }

@@ -689,6 +689,49 @@ Windows development-firmware wrapper
   -> released-firmware postcondition and protected invariance
 ```
 
+### LAB-83 timing and offline crash retest
+
+The Windows `roundtrip.json` contains the historical post-preflight start time and a
+new `timing` object that starts at Python entry. Each phase has a start offset,
+duration in milliseconds and call outcome. A returned call can contain a failed
+test verdict. PowerShell also prints its elapsed time through Python exit, which
+includes report writing. The Windows transaction ID links the Pi report to the
+host inventory. Lock wait, operator input, build and sync occur outside these
+timers. The pilot must measure them before reporting end-to-end savings.
+
+Each Pi stage records its artifact digest, raw collector path and digest, runner
+exit, strict SAFE verdict, validation time and total stage duration.
+`phase-clock.tsv` contains Linux uptime markers for DFU (including its reset),
+serial-port readiness and the collector (including teardown). Resolution is 10 ms.
+An incomplete phase has no duration. Phase durations nest inside the parent
+transaction. Adding host and Pi totals would count the same work twice.
+
+The first unexpected in-test reset writes `safe-report.json.reset.json` immediately,
+even if serial communication subsequently fails. A HELLO-associated startup
+report stays separate. The final raw report records the time from observing the
+reset through its checkpoint write. The worker saves `stage.json` before the
+next flash. In a linked roundtrip the host reports `fault_to_corrected_safe_ms`
+only for a passing corrected candidate when both monotonic timestamps came from
+the same Pi boot. This interval includes time spent diagnosing, editing, building
+and waiting between the two observations. Raw evidence stays on the Pi with
+hashes and decoded crash details in the Windows report.
+
+The current roundtrip can take `-RetestOf <failed Windows roundtrip.json>`. It
+requires captured evidence of a mid-test crash, the same printer identity and
+verified released-state digest, and a distinct corrected commit and artifact.
+Every ordinary preflight and final restoration still applies. A checkpoint alone
+supports diagnosis when the final collector report is missing.
+
+The offline test drives the production stage runner and strict validator with
+simulated transport. One in-memory SAFE grant admits the failed A and corrected B,
+then the fixture restores the release once. It also exercises refusal on loss of
+custody, unverified outputs, expiry, revocation and exhaustion of the recovery
+budget. The [grant checks](../tools/hil_safe_pilot.py) are offline code. The next
+slice must enforce the grant with machine-wide exclusion on the Pi, persist request
+identity across disconnects, pin candidate and recovery evidence, and prove
+verified close before requesting one physical SAFE session. Rollback of this
+instrumentation is a tooling revert. Retain the evidence for completed attempts.
+
 ### Concrete implementation plan
 
 1. Add a strict SAFE contract/report validator that requires profile `SAFE`, a
