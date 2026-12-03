@@ -946,6 +946,44 @@ optimized status interval omits time before the first receipt, and its
 operator-active time was unmeasured. Report those limits with any speedup.
 Use the original receipts for timing. A replay measures receipt retrieval.
 
+#### Measured LC-001 result, 3 December 2026
+
+The optimized session saved **97.33 s (23.04%)** on the primary interval.
+It missed the proposed 25% target by 8.28 s of optimized elapsed time. The
+wrapper saved **135.75 s (34.32%)**. Both arms used one readiness grant.
+
+| Measurement | Legacy three roundtrips | Optimized session |
+| --- | ---: | ---: |
+| First to final status receipt, comparison time | 422.44 s | 325.11 s |
+| Firmware wrapper, comparison time | 395.53 s | 259.79 s |
+| Elapsed outside the wrapper | 26.91 s | 65.33 s |
+| First status receipt to first candidate verdict | 92.02 s | 119.11 s |
+| Candidate SAFE stage, median / worst | 63.52 / 63.53 s | 63.61 / 63.80 s |
+| Firmware downloads / verified restorations | 6 / 3 | 4 / 1 |
+
+The legacy A, B and A roundtrips took **131.67, 131.90 and 131.66 s**
+respectively (median 131.67 s, worst 131.90 s). The gross legacy status and
+wrapper intervals were 424.16 and 397.25 s. The separately timed UART retest
+accounted for 1.712 s. The optimized run spent 38.42 s longer outside the
+wrapper. The first status-to-Validate receipt interval alone accounted for
+27.37 s optimized and 9.35 s legacy. These intervals include time between
+commands. Operator-active seconds and cold first-use setup cannot be
+reconstructed from either set of receipts. Both runs reused built artifacts.
+Using the observed mean candidate and roundtrip times with each arm's
+remaining elapsed time held fixed gives an estimated break-even at two
+candidates for this returning, configured bench. Only the three-candidate
+case was measured.
+
+The retest of A produced a fresh run ID (1039656598 after 1039654889),
+the same MCU boot count (22) and the same UART build stamp. It passed strict
+SAFE 30/30, completed the host handshake and used zero firmware downloads.
+All six flash stages also passed the same 30 checks and matched their pinned
+predecessors. The three journals closed. LC-001 ended production-ready on
+`v1.3.1`, state revision 225, with normal access and zero related processes.
+The tested comparison supervisor was `80f73144` and the campaign UUID was
+`e225d936-b3f9-40b8-9230-dc28840e62ab`. The raw evidence, timing breakdown
+and owner review are in [LAB-84](https://linear.app/labcraft-workspace/issue/LAB-84/validate-optimized-hil-loop-against-baseline-coverage-and-timing).
+
 ### Concrete implementation plan
 
 1. Add a strict SAFE contract/report validator that requires profile `SAFE`, a
