@@ -1011,6 +1011,36 @@ claims the evidence directory once, and the Pi rejects a reused timed pilot ID
 even when launched from another evidence directory. Inspect the original
 receipt after a disconnect. Keep failed timing evidence for diagnosis.
 
+#### Single-command result on LC-001, 3 December 2026
+
+One attended A → B → A run with supervisor `c0afcd97` took **272.56 s**
+between Status receipts, saving **149.88 s (35.48%)** against the recorded
+legacy run. This met the 25% target. All four downloads, including the closing
+restoration, passed the same strict SAFE 30/30 inventory and host handshake.
+
+| Timing boundary | Legacy | Previous optimized pilot | Single command |
+| --- | ---: | ---: | ---: |
+| First to final Status receipt | 422.44 s | 325.11 s | 272.56 s |
+| Firmware wrapper | 395.53 s | 259.79 s | 259.52 s |
+| Time outside the firmware wrapper within the Status interval | 26.91 s | 65.33 s | 13.04 s |
+| First Status receipt to first candidate verdict | 92.02 s | 119.11 s | 78.08 s |
+
+The complete Windows command took 274.74 s. It spent 1.93 s on initial
+Status, 3.88 s on Sync, 5.54 s on Validate, 1.63 s on the lock trial,
+259.73 s on the SAFE pilot including PowerShell startup, and 1.76 s on
+final Status. Of the 52.56 s saved against the previous optimized pilot,
+52.29 s came from time outside the firmware wrapper.
+
+The three candidate stages took 63.53, 63.55 and 63.72 s (median 63.55 s,
+worst 63.72 s). Release restoration took 63.34 s. The four verified predecessor
+readbacks totaled 26.18 s. The session used one physical readiness grant and
+closed on production-ready `v1.3.1`, state revision 233, with normal access
+and zero related processes. These timings cover one returning, configured bench
+run with prebuilt images. First-use setup, build time and operator-active time
+were outside this measurement. The raw evidence and verifier for session
+`77c6c04f-a6d3-44ea-a898-f51018f29ab3` are in
+[LAB-84](https://linear.app/labcraft-workspace/issue/LAB-84/validate-optimized-hil-loop-against-baseline-coverage-and-timing).
+
 ### Concrete implementation plan
 
 1. Add a strict SAFE contract/report validator that requires profile `SAFE`, a
