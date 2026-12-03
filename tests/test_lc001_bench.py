@@ -32,3 +32,11 @@ def test_wrong_session_cannot_reopen_access(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="Different bench reservation"):
         bench.leave("someone-else")
     assert marker.exists()
+
+
+def test_overlay_root_keeps_protected_checkout_ownership_and_mode(monkeypatch):
+    operations = []
+    upper = SimpleNamespace(chmod=lambda mode: operations.append(mode))
+    monkeypatch.setattr(bench.os, "chown", lambda p, uid, gid: operations.append((uid, gid)), raising=False)
+    bench.prepare_upper(upper, SimpleNamespace(st_uid=1000, st_gid=1000, st_mode=stat.S_IFDIR | 0o755))
+    assert operations == [(1000, 1000), 0o755]

@@ -174,7 +174,12 @@ def check_holders():
             continue
 
 
-def release_proof(reservation=None):
+def release_proof(reservation=None, *, original_view=False):
+    if original_view and owner_view():
+        # Validate rollback against the underlying release even if the temporary
+        # view itself is broken. Only this short-lived verifier sees the unmount.
+        return call("unshare", "--mount", "--propagation", "private", "/usr/bin/python3",
+                    "-I", "-B", HELPER, "release-proof", reservation).stdout.strip()
     # Read user-controlled receipts and import project validators only after dropping root.
     checker = """import hashlib,json,pathlib,sys
 from contextlib import closing
@@ -207,6 +212,12 @@ print(state.sha256)"""
     return call(*credentials(True), "/usr/bin/python3", "-I", "-B", "-c", checker, reservation or "").stdout.strip()
 
 
+def prepare_upper(upper, original):
+    # OverlayFS exposes the upper directory's metadata at the mounted root.
+    os.chown(upper, original.st_uid, original.st_gid)
+    upper.chmod(stat.S_IMODE(original.st_mode))
+
+
 def create_view(gid):
     if owner_view():
         return
@@ -218,6 +229,7 @@ def create_view(gid):
     for p in (MERGED, RUNTIME / "upper", RUNTIME / "work"):
         p.mkdir(mode=0o700, exist_ok=True)
     if not os.path.ismount(MERGED):
+        prepare_upper(RUNTIME / "upper", PROD.stat())
         call("mount", "-t", "overlay", SOURCE, "-o",
              f"lowerdir={PROD},upperdir={RUNTIME}/upper,workdir={RUNTIME}/work,nosuid,nodev", MERGED)
         for name in ENTRY_DIRS:
@@ -315,7 +327,7 @@ def leave(reservation):
     require(record["reservation"] == reservation, "Different bench reservation")
     before = record["devices"]
     require(set(before) == set(map(str, (*NODES, *EXPORTS))), "Bench snapshot is incomplete")
-    digest = release_proof(reservation)
+    digest = release_proof(reservation, original_view=True)
     check_holders()
     for node in (*NODES, *EXPORTS):
         gid, mode, original_acl = before[str(node)]
@@ -372,7 +384,15 @@ def admin(action, reservation=None):
         raise ValueError("Unknown or inapplicable bench operation")
 
 
-if __name__ == "__main__":
+if __name__ == "__main__" and sys.argv[1:2] == ["release-proof"]:
+    require(os.geteuid() == 0 and os.readlink("/proc/self/ns/mnt") != os.readlink("/proc/1/ns/mnt") and
+            owner_view() and Path("/etc/machine-id").read_text().strip() == MACHINE_ID, "Private LC-001 verifier required")
+    require(json.loads(ACTIVE.read_bytes())["reservation"] == str(UUID(sys.argv[2])), "Reservation changed")
+    require(call("findmnt", "-rn", "-M", PROD, "-o", "PROPAGATION").stdout.strip() == "private",
+            "Verifier mount must be private")
+    call("umount", PROD)
+    print(release_proof(sys.argv[2]))
+elif __name__ == "__main__":
     start = time.monotonic_ns()
     result = admin(*sys.argv[1:])
     print(json.dumps({"result": result, "elapsed_ms": (time.monotonic_ns() - start) / 1e6}))
