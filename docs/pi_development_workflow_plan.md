@@ -816,7 +816,18 @@ HIL lock, the operator can run the same helper with `leave <reservation-uuid>`.
 It verifies the exact release image, flash log and SAFE evidence and checks
 the journal before restoring the captured ACLs and removing its own mounts.
 An unsettled firmware operation needs attended release recovery before normal
-access can resume. To retire the idle policy, disable the installed service,
+access can resume. For the LC-001 descriptor `STM32FxSTM32` on port `3-1`,
+`Restore-Released -BenchMode -RecoveryOf` requires the attending operator to
+confirm the only STM32 target, unchanged USB cable, inhibited motor power and
+depressurized machine. It accepts the original interrupted pilot on the same
+boot only when its first permit was consumed and no download was admitted.
+The pushed recovery controller uses the original clean, detached Pi revision
+and pinned release. It verifies the actual ROM node, reads back the exact image
+length and compares all bytes to v1.3.1 before permitting a single release
+download. USB port, descriptor and device number must agree across readback.
+The normal strict SAFE validation, UART build stamp and durable receipt precede
+journal reconciliation and bench exit. Candidate downloads use their original
+identity gate. To retire the idle policy, disable the installed service,
 remove its matching unit, udev rules and helper, reload systemd and udev, and
 retire the unused group. The protected checkout uses its original installation
 throughout the operation.

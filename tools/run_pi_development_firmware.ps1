@@ -20,6 +20,7 @@ param(
   [string]$RetestOf = "",
   [string]$StatusOf = "",
   [string]$CloseOf = "",
+  [string]$RecoveryOf = "",
   [string[]]$CandidateCommit = @(),
   [string]$PilotExpiresUtc = "",
   [string]$PilotMachineUuid = "",
@@ -83,6 +84,9 @@ if (-not [string]::IsNullOrWhiteSpace($StatusOf)) {
 }
 if (-not [string]::IsNullOrWhiteSpace($CloseOf)) {
   $arguments += @("--close-of", (Resolve-Path -LiteralPath $CloseOf).Path)
+}
+if (-not [string]::IsNullOrWhiteSpace($RecoveryOf)) {
+  $arguments += @("--recovery-of", (Resolve-Path -LiteralPath $RecoveryOf).Path)
 }
 foreach ($revision in $CandidateCommit) {
   $arguments += @("--candidate-commit", $revision)

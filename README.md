@@ -595,8 +595,14 @@ This host-only check briefly reserves the printer, exercises standard and bench
 credentials on the actual paths and restores access. It reports entry, contention
 and exit times. Add `-BenchMode` to the pilot command below to use the same policy.
 See the [LC-001 provisioning and recovery procedure](docs/pi_development_workflow_plan.md#lc-001-bench-mode).
-After an
-explicit session authorization, run the documented development Status, Sync
+For an attended, pre-download identity stop on the confirmed LC-001 port, use
+the original report and a fresh recovery-only deadline:
+
+```powershell
+.\tools\run_pi_development_firmware.ps1 @pilot -Action Restore-Released -BenchMode -RecoveryOf $originalReport -ReleasedTag v1.3.1 -PilotExpiresUtc $recoveryExpiry -Operator $operator -Execute
+```
+
+After an explicit pilot authorization, run the documented development Status, Sync
 and Validate workflow at the exact pushed supervisor commit. Set `$expiresUtc`
 to the absolute UTC deadline agreed at authorization and `$operator` to the
 attending operator. Start once from the same Windows worktree.

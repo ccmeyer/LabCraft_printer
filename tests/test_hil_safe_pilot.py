@@ -179,6 +179,36 @@ def test_bench_session_checks_each_kernel_device_before_download(pilot, monkeypa
         assert result["remote_roundtrip"]["bench_exit"]["elapsed_ms"] == 1
 
 
+def test_attended_release_recovers_only_the_original_undownloaded_candidate(pilot, monkeypatch):
+    from tools import lc001_bench
+    pilot.tag = "v1.3.1"
+    monkeypatch.setitem(pilot.worker, "LC001_MACHINE_UUID", pilot.uuid)
+    monkeypatch.setattr(contract, "LC001_MACHINE_UUID", pilot.uuid)
+    monkeypatch.setattr(firmware, "_git_text", lambda *unused: pilot.commit)
+    def local_blob(repo, spec):
+        name = spec.split(":", 1)[1]
+        return pilot.candidate if name == pilot.artifact else (firmware.REPO_ROOT / name).read_bytes()
+    monkeypatch.setattr(firmware, "_git_bytes", local_blob)
+    monkeypatch.setattr(lc001_bench, "verify_download_node", lambda entry: None)
+    events = []
+    def bench(request, action):
+        events.append((action, request.get("recovery_of") or request["windows_transaction_id"]))
+        return {"elapsed_ms": 1}
+    monkeypatch.setitem(pilot.worker, "bench_control", bench)
+    pilot.fault = "already-in-rom"
+    code, original, failed = pilot.pilot("--bench-mode")
+    assert code == 2 and not pilot.downloads
+    pilot.fault = None
+    expiry = (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()
+    code, _, result = pilot.attempt("--action", "restore-released", "--bench-mode", "--recovery-of", str(original),
+                                    "--pilot-expires-utc", expiry, "--execute")
+    assert code == 0, result
+    assert events[-1] == ("leave", failed["transaction_id"])
+    assert [s["role"] for s in result["remote_roundtrip"]["stages"]] == ["released-restore"]
+    assert len(pilot.downloads) == 1 and pilot.dispatched == [pilot.release]
+    assert control.hil_lookup(pilot.root / "control", failed["transaction_id"])["state"] == "reconciled"
+
+
 @pytest.mark.parametrize("fault,downloads,final_role", [
     ("wrong-build", 3, "released"), ("changed-board", 2, "released"),
     ("already-in-rom", 0, "recovery-required"), ("ambiguous", 0, "recovery-required"),

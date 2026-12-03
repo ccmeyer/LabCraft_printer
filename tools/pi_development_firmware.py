@@ -206,7 +206,9 @@ def validate_remote_session_root(
 
 
 SESSION_SUPPORT = Path(__file__).with_name("pi_hil_session.py").read_text(encoding="utf-8")
-REMOTE_FIRMWARE_ROUNDTRIP = SESSION_SUPPORT + Path(pilot_contract.__file__).read_text(encoding="utf-8") + r'''
+RECOVERY_DFU = Path(__file__).with_name("lc001_restore_dfu.py").read_text(encoding="utf-8")
+RECOVERY_PAYLOAD = base64.b64encode(RECOVERY_DFU.encode("utf-8")).decode("ascii")
+REMOTE_FIRMWARE_ROUNDTRIP = SESSION_SUPPORT + f"\nimport base64\nRECOVERY_DFU = base64.b64decode('{RECOVERY_PAYLOAD}').decode()\n" + Path(pilot_contract.__file__).read_text(encoding="utf-8") + r'''
 
 import base64
 from datetime import datetime, timezone
@@ -344,7 +346,8 @@ def stage_command(request, *, artifact, stage_dir):
     return [
         "bash", str(development / shell),
         "--bin", str(artifact),
-        "--dfu-script", str(development / "FreeRTOS-interface/dfu_update.py"),
+        "--dfu-script", str(development / "FreeRTOS-interface" /
+                            ("lc001_restore_dfu.py" if request.get("recovery_of") else "dfu_update.py")),
         "--port", request["port"],
         "--profile", "SAFE",
         "--mode", "full",
@@ -387,7 +390,7 @@ def bench_control(request, action):
             or sha_file(helper) != request["bench_sha256"]):
         raise RuntimeError("Installed LC-001 bench helper differs from the reviewed bytes")
     result = run(["sudo", "-n", "/usr/bin/python3", "-I", "-B", str(helper), action,
-                  str(UUID(request["windows_transaction_id"]))], timeout=90)
+                  str(UUID(request.get("recovery_of") or request["windows_transaction_id"]))], timeout=90)
     if result.returncode:
         raise RuntimeError(f"LC-001 bench {action} failed: {result.stderr.strip()}")
     return json.loads(result.stdout)
@@ -416,10 +419,14 @@ def prepare_pilot(request, production, development, session, released_bytes):
         raise ValueError("Pi candidate provenance differs from Windows")
     for row in candidates:
         pin_image(session / "images", read_candidate(row["commit"]), row["sha256"])
+    return pin_runner(development, commit, session, bench=request.get("bench_mode"))
+
+
+def pin_runner(development, commit, session, *, bench):
     trusted = session / "runner"
     for relative in ("firmware/hil/flash_and_test.sh", "FreeRTOS-interface/dfu_update.py", "tools/run_selftest.py",
                      "tools/firmware_state.py", "tools/firmware_safe_hil.py", "tools/__init__.py", "tools/pi_hil_session.py",
-                     *(("tools/lc001_bench.py",) if request.get("bench_mode") else ())):
+                     *(("tools/lc001_bench.py",) if bench else ())):
         dest = trusted / relative.removeprefix("firmware/")
         dest.parent.mkdir(parents=True, exist_ok=True)
         with dest.open("xb") as out:
@@ -607,6 +614,7 @@ def execute_firmware(request, owner):
     remote_root = Path(request["remote_session_root"]).resolve()
     session_id = owner.id
     pilot = request["action"] == "safe-pilot"
+    bench_recovery = bool(request.get("recovery_of"))
     session = remote_root / session_id
     session.mkdir(parents=True, exist_ok=False)
     report_path = session / "roundtrip.json"
@@ -714,9 +722,15 @@ def execute_firmware(request, owner):
                 runner = prepare_pilot(request, production, development, session, release_tag_bytes)
             finally:
                 report["preflight"]["pilot_preparation_ms"] = (time.monotonic_ns() - started) / 1e6
+        elif bench_recovery:
+            if sha_bytes(RECOVERY_DFU.encode()) != request["recovery_dfu_sha256"]:
+                raise RuntimeError("Attended recovery helper differs from the reviewed controller commit")
+            runner = pin_runner(development, request["expected_commit"], session, bench=True)
+            with (runner / "FreeRTOS-interface/lc001_restore_dfu.py").open("xb") as out:
+                out.write(RECOVERY_DFU.encode())
         else:
             runner = development
-        stage_request = dict(request, trusted_root=str(runner)) if pilot else request
+        stage_request = dict(request, trusted_root=str(runner)) if pilot or bench_recovery else request
         sys.path.insert(0, str(runner / "tools"))
         import firmware_state
 
@@ -738,6 +752,11 @@ def execute_firmware(request, owner):
             report["firmware_state_before"] = {"status": "absent_or_invalid", "error": str(exc)}
 
         current_state = state_before
+        if bench_recovery:
+            if (state_before is None or state_before.role != "recovery-required" or
+                    state_before.payload["flash_transaction_id"] != request["recovery_of"] or
+                    state_before.payload["previous_known_good_released"]["artifact_sha256"] != request["released_artifact_sha256"]):
+                raise RuntimeError("Recovery does not own the original failed firmware transition")
         if pilot:
             if state_before is None or state_before.role != "released":
                 raise RuntimeError("Pilot entry requires verified released firmware")
@@ -773,7 +792,7 @@ def execute_firmware(request, owner):
                 report.setdefault("bench_stage_admission", []).append(bench_control(request, "status"))
             if sha_file(artifact) != digest:
                 raise RuntimeError("Staged image differs from the granted SHA-256")
-            token = owner.dfu_permit(request_id, artifact, digest, strict=pilot)
+            token = owner.dfu_permit(request_id, artifact, digest, strict=pilot or bench_recovery)
             def witness():
                 row = owner.conn.execute("SELECT serial,usb_path FROM dfu_permits WHERE session=? AND request=? AND used=1",
                                          (owner.id, request_id)).fetchone()
@@ -781,7 +800,7 @@ def execute_firmware(request, owner):
                     raise ValueError("Missing bound ROM DFU identity")
                 return {"serial": row[0], "usb_path": row[1]}
             return run_stage(stage_request, role=role, artifact=artifact, session=session, permit=token,
-                             device_witness=witness, expected_stamp=pilot_build_stamp(artifact.read_bytes()) if pilot else None)
+                             device_witness=witness, expected_stamp=pilot_build_stamp(artifact.read_bytes()) if pilot or bench_recovery else None)
 
         def publish_passed(result, role, artifact, commit, digest):
             safe_report = session / result["role"] / "safe-report.json"
@@ -976,15 +995,31 @@ def firmware_session(request):
     recovery["release"] = [request["released_tag_commit"], request["released_artifact_sha256"]]
     pilot = request["action"] == "safe-pilot"
     with PiHilSession.open(root, key, grant, boot=pi_boot_id(), clock=hil_clock,
-                           duration=pilot_seconds_left(request["pilot_expires_utc"]) if pilot else 900,
+                           duration=pilot_seconds_left(request["pilot_expires_utc"]) if pilot or request.get("recovery_of") else 900,
                            reserve=600 if pilot else 400,
                            recovery_binding=recovery, recovery_only=request["action"] == "restore-released") as owner:
         bench = request.get("bench_mode") is True
-        if bench:
-            if not pilot or request["machine_uuid"] != LC001_MACHINE_UUID:
-                raise ValueError("Bench custody requires the LC-001 SAFE pilot")
+        old_session = request.get("recovery_of")
+        if bench or old_session:
             try:
-                entry = bench_control(request, "enter")
+                if not bench or request["machine_uuid"] != LC001_MACHINE_UUID:
+                    raise ValueError("Bench custody requires LC-001")
+                if old_session:
+                    if (request["action"] != "restore-released" or owner.previous_sessions != [old_session]
+                            or request["released_tag"] != "v1.3.1"):
+                        raise RuntimeError("Recovery grant or unsettled printer session differs")
+                    rows = owner.conn.execute("SELECT request,used,serial,usb_path FROM dfu_permits WHERE session=?",
+                                              (old_session,)).fetchall()
+                    if rows != [("candidate-1", 1, None, None)]:
+                        raise RuntimeError("A prior download was admitted or its outcome is uncertain")
+                    parent = hil_lookup(root, old_session)
+                    if parent["report"]["lease"]["pi_boot_id"] != owner.boot:
+                        raise RuntimeError("Pi rebooted since the physically identified pre-download stop")
+                    entry = bench_control(request, "status")
+                elif pilot:
+                    entry = bench_control(request, "enter")
+                else:
+                    raise ValueError("Bench custody requires an explicit pilot or attended recovery")
             except Exception as exc:
                 owner.finish({"status": "failed", "error": str(exc)}, verified=True)  # no hardware dispatch
                 raise
@@ -1000,7 +1035,10 @@ def firmware_session(request):
                     and report.get("final_firmware_role") == (
                         "development" if request["action"] == "activate-development" else "released"))
         touched = owner.conn.execute("SELECT 1 FROM requests WHERE session=?", (key,)).fetchone()
-        if bench and (verified or not touched):
+        if old_session and verified:
+            # Close the recovery journal and reconcile the old reservation before its OS gate opens.
+            owner.finish(report, verified=True)
+        if bench and (verified or (not old_session and not touched)):
             try:
                 report["bench_exit"] = bench_control(request, "leave")
             except Exception as exc:
@@ -1226,6 +1264,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--candidate-commit", action="append", default=[])
     parser.add_argument("--pilot-expires-utc")
     parser.add_argument("--pilot-machine-uuid")
+    parser.add_argument("--recovery-of", type=Path, help="Attended recovery of the original LC-001 pre-download stop")
     parser.add_argument("--bench-mode", action="store_true", help="Use qualified reversible LC-001 host isolation")
     parser.add_argument("--remote-session-root", default=DEFAULT_REMOTE_ROOT)
     parser.add_argument("--output-root", type=Path, default=DEFAULT_OUTPUT_ROOT)
@@ -1258,7 +1297,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
         args.released_tag = DEFAULT_RELEASED_TAG
     try:
-        if args.bench_mode and (args.action not in {"safe-pilot", "pilot-lock-status"} or args.pi_user != "labcraft"
+        recovery_parent = None
+        if args.recovery_of:
+            if (args.action != "restore-released" or not args.bench_mode or not args.execute or args.released_tag != "v1.3.1"
+                    or args.candidate_commit or args.close_of or args.status_of or args.retest_of or args.pilot_machine_uuid
+                    or args.port != "/dev/ttyAMA0"):
+                raise FirmwareWorkflowError("Attended LC-001 recovery requires release-only authority and the original report")
+            pilot_contract.pilot_seconds_left(args.pilot_expires_utc)
+            recovery_parent = json.loads(args.recovery_of.read_bytes())
+            remote = recovery_parent["remote_roundtrip"]
+            if (recovery_parent["schema_name"] != SCHEMA_NAME or recovery_parent["action"] != "safe-pilot"
+                    or recovery_parent["pi_target"] != [args.pi_user, args.pi_host] or not remote.get("bench_entry")
+                    or remote["final_firmware_role"] != "recovery-required" or
+                    str(UUID(recovery_parent["transaction_id"])) != remote["transaction_id"]):
+                raise FirmwareWorkflowError("Original report does not identify a stranded bench pilot on this target")
+        if args.bench_mode and ((args.action not in {"safe-pilot", "pilot-lock-status"} and not recovery_parent) or args.pi_user != "labcraft"
                                 or args.production_repo != workflow.DEFAULT_PRODUCTION_REPO):
             raise FirmwareWorkflowError("Bench mode requires the LC-001 pilot or lock qualification")
         root = args.output_root.resolve()
@@ -1301,13 +1354,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise FirmwareWorkflowError("SAFE pilot requires the granted machine UUID, wired UART and protected checkout")
             if not args.dry_run or args.pilot_expires_utc:
                 pilot_contract.pilot_seconds_left(args.pilot_expires_utc)
-        elif args.candidate_commit or args.pilot_expires_utc or args.pilot_machine_uuid or (args.action != "activate-development" and args.execute):
+        elif not recovery_parent and (args.candidate_commit or args.pilot_expires_utc or args.pilot_machine_uuid or
+                                      (args.action != "activate-development" and args.execute)):
             raise FirmwareWorkflowError("Pilot options require the SAFE pilot action.")
         if args.retest_of is not None and args.action != "roundtrip":
             raise FirmwareWorkflowError("Retest evidence is supported only for the fixed SAFE roundtrip.")
         if (args.status_of or args.close_of) and (args.action != "roundtrip" or args.retest_of or args.execute):
             raise FirmwareWorkflowError("Session control cannot be combined with a new firmware action.")
-    except (ValueError, FirmwareWorkflowError, workflow.WorkflowError) as exc:
+    except (OSError, KeyError, TypeError, ValueError, FirmwareWorkflowError, workflow.WorkflowError) as exc:
         print(f"Firmware workflow failed: {exc}", file=sys.stderr)
         return 1
 
@@ -1393,6 +1447,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     report = build_local_report()
     report["action"] = args.action
     report["pi_target"] = [args.pi_user, args.pi_host]
+    recovery_inventory = {"bench_inventory": True} if recovery_parent else {}
     report_path: Path | None = None
     try:
         with timing.phase("local_inventory"):
@@ -1404,6 +1459,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 production_repo=args.production_repo, development_repo=args.development_repo,
                 shared_python=args.shared_python, development_machine_data_root=None,
                 workflow_config=args.workflow_config,
+                **recovery_inventory,
             )
             report["preflight_pi"] = pre_remote
         blockers, _warnings = workflow.classify_status(local, pre_remote)
@@ -1413,9 +1469,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "General development preflight is blocked: "
                 + ", ".join(str(item["code"]) for item in blockers)
             )
+        runner_commit = str(local["head"])
+        if recovery_parent:
+            runner_commit = recovery_parent["artifact_provenance"]["development"]["commit"]
+            if (not re.fullmatch("[0-9a-f]{40}", runner_commit) or
+                    _git_text(REPO_ROOT, "merge-base", runner_commit, str(local["head"])) != runner_commit or
+                    pre_remote["development_machine_data"]["selected"]["machine_uuid"] != pilot_contract.LC001_MACHINE_UUID):
+                raise FirmwareWorkflowError("Recovery runner is outside the pushed history or printer identity differs")
+            report["recovery_of"] = recovery_parent["transaction_id"]
+            report["pinned_runner_commit"] = runner_commit
         if (
             development.get("state") != "registered_clean"
-            or development.get("head") != local.get("head")
+            or development.get("head") != runner_commit
             or not development.get("detached")
         ):
             raise FirmwareWorkflowError(
@@ -1463,7 +1528,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "remote_session_root": args.remote_session_root,
             "operator": str(args.operator).strip(),
             "port": args.port,
-            "expected_commit": local["head"],
+            "expected_commit": runner_commit,
             "expected_production_head": production["head"],
             "expected_production_branch": production["branch"],
             "artifact_relative_path": ARTIFACT_RELATIVE_PATH,
@@ -1477,6 +1542,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             request.update(pilot_candidates=report["pilot_candidates"], pilot_expires_utc=args.pilot_expires_utc)
             if args.bench_mode:
                 request.update(bench_mode=True, bench_sha256=_sha256_bytes(_git_bytes(REPO_ROOT, "HEAD:tools/lc001_bench.py")))
+        if recovery_parent:
+            prior = recovery_parent["artifact_provenance"]
+            original_sha = _sha256_bytes(_git_bytes(REPO_ROOT, f"{runner_commit}:{ARTIFACT_RELATIVE_PATH}"))
+            if original_sha != prior["development"]["sha256"] or provenance["released"] != prior["released"]:
+                raise FirmwareWorkflowError("Original runner or pinned recovery release provenance changed")
+            request.update(recovery_of=report["recovery_of"], bench_mode=True, pilot_expires_utc=args.pilot_expires_utc,
+                           development_artifact_sha256=original_sha, recovery_controller_commit=local["head"],
+                           bench_sha256=_sha256_bytes(_git_bytes(REPO_ROOT, f"{runner_commit}:tools/lc001_bench.py")),
+                           recovery_dfu_sha256=_sha256_bytes(_git_bytes(REPO_ROOT, "HEAD:tools/lc001_restore_dfu.py")))
         with timing.phase("pi_firmware_transaction"):
             remote_result = run_remote_roundtrip(
                 pi_host=args.pi_host, pi_user=args.pi_user, identity_file=identity,
@@ -1506,6 +1580,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 production_repo=args.production_repo, development_repo=args.development_repo,
                 shared_python=args.shared_python, development_machine_data_root=None,
                 workflow_config=args.workflow_config,
+                **recovery_inventory,
             )
         post_invariant = workflow.canonical_sha256(workflow.launch_invariant_payload(post_remote))
         report["postflight_pi"] = post_remote

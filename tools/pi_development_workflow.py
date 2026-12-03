@@ -1818,6 +1818,7 @@ def collect_remote_state(
     development_machine_data_root: str | None,
     workflow_config: str = DEFAULT_WORKFLOW_CONFIG,
     timeout_seconds: int = 20,
+    bench_inventory: bool = False,
 ) -> dict[str, Any]:
     if "@" in pi_host:
         target = pi_host
@@ -1848,7 +1849,11 @@ def collect_remote_state(
     ]
     if identity_file is not None:
         command.extend(["-i", str(identity_file)])
-    command.extend([target, "python3", "-", encoded])
+    command.append(target)
+    if bench_inventory:
+        command.extend(["sudo", "-n", "/usr/bin/setpriv", "--reuid=labcraft", "--regid=labcraft-hil",
+                        "--init-groups", "--no-new-privs", "--"])
+    command.extend(["python3", "-", encoded])
     completed = _run(command, input_text=REMOTE_COLLECTOR)
     try:
         payload = json.loads(completed.stdout)
