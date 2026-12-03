@@ -96,6 +96,7 @@ class PilotPrinter(OfflinePrinter):
         self.images = {A: self.first, B: self.corrected}
         self.downloads = []
         self.permits = []
+        self.uart_retests = []
         self.fault = None
         self.usb = WiredTarget(self)
         self.worker["HIL_PRODUCTION_CHECKOUT"] = self.prod
@@ -123,6 +124,25 @@ class PilotPrinter(OfflinePrinter):
         if args[:3] == ["/usr/bin/setpriv", "--no-new-privs", "--"]:
             assert kwargs["env"]["LABCRAFT_LC001_BENCH"] == "1"
             args = args[3:]
+        if args[1:2] == ["-u"] and Path(args[2]).name == "run_selftest.py":
+            assert "LABCRAFT_DFU_PERMIT" not in kwargs["env"] and "--checkpoint-reset" in args
+            assert args[args.index("--profile") + 1] == "SAFE" and "bash" not in args
+            out = Path(args[args.index("--out") + 1])
+            raw = json.loads((out.parent.parent / "candidate-1/safe-report.json").read_bytes())
+            self.uart_retests.append(self.usb.image)
+            if self.fault != "stale-run":
+                raw["run_id"] += 100
+            for item in raw["host_checks"]:
+                item["details"]["run_id"] = raw["run_id"]
+            raw["startup_reset_report"] = None
+            if self.fault == "retest-reboot":
+                next(r for r in raw["results"] if r["test_id"] == 1041)["metrics"]["boot"] += 1
+            if self.fault == "retest-wrong-build":
+                next(r for r in raw["results"] if r["test_id"] == 1006)["metrics"]["build_epoch"] = contract.pilot_build_stamp(self.corrected)
+            if self.fault == "retest-teardown":
+                raw["host_checks"][-1]["pass"] = False
+            out.write_text(json.dumps(raw))
+            return subprocess.CompletedProcess(args, 0, "simulated SAFE UART", "")
         if args[0] != "bash" or "runner" not in Path(args[1]).parts:
             return super().run_command(args, **kwargs)
         binary = Path(args[args.index("--bin") + 1])
@@ -177,6 +197,8 @@ class PilotPrinter(OfflinePrinter):
         result = super().run_command(args, **kwargs)
         raw = json.loads(report.read_bytes())
         if raw["results"]:
+            next(row for row in raw["results"] if row["test_id"] == 1041).update(
+                name="crash_record_retained_safe", metrics={"boot": len(self.downloads)})
             build = next(row for row in raw["results"] if row["test_id"] == 1006)
             stamp = contract.pilot_build_stamp(binary.read_bytes())
             if self.fault == "wrong-build" and stage == "candidate-2":
@@ -186,7 +208,7 @@ class PilotPrinter(OfflinePrinter):
         return result
 
     def pilot(self, *extra):
-        expiry = (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()
+        expiry = getattr(self, "grant_expiry", None) or (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()
         return self.attempt("--action", "safe-pilot", "--candidate-commit", A, "--candidate-commit", B,
                             "--execute", "--pilot-expires-utc", expiry, "--pilot-machine-uuid", self.uuid, *extra)
 
@@ -234,7 +256,7 @@ def bench(pilot, monkeypatch):
     events, nodes = [], []
     def custody(request, action):
         events.append(action)
-        return {"elapsed_ms": 1}
+        return {"elapsed_ms": 1, "result": {"restored": action == "leave"}}
     monkeypatch.setitem(pilot.worker, "bench_control", custody)
     monkeypatch.setattr(lc001_bench, "verify_download_node", lambda entry: nodes.append(entry.name))
     (pilot.prod / "tools/pi_hil_session.py").unlink()  # old installed release
@@ -257,6 +279,73 @@ def test_bench_session_checks_each_kernel_device_before_download(pilot, bench):
         assert stage["safe_validation"]["result_count"] == 30
     assert pilot.dispatch(request=pilot.last_request)["stages"] == remote["stages"]
     assert len(pilot.downloads) == 4
+
+
+CAMPAIGN = "8dba7eb1-7a09-4660-90f7-12c98d642dbc"
+
+
+@pytest.fixture
+def optimized(pilot, bench, monkeypatch):
+    code, _, result = pilot.pilot("--bench-mode")
+    assert code == 0
+    reference = result["remote_roundtrip"]
+    monkeypatch.setitem(pilot.worker, "LC001_OPTIMIZED_SESSION", reference["transaction_id"])
+    monkeypatch.setitem(pilot.worker, "LC001_OPTIMIZED_REPORT_SHA", reference["report_sha256"])
+    pilot.dispatched.clear()
+    pilot.downloads.clear()
+    return reference
+
+
+def comparison_leg(pilot, number):
+    if not hasattr(pilot, "grant_expiry"):
+        pilot.grant_expiry = (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()
+    return pilot.pilot("--bench-mode", "--comparison-id", CAMPAIGN, "--comparison-leg", str(number))
+
+
+@pytest.mark.parametrize("fault", [None, "retest-reboot", "stale-run", "retest-wrong-build", "retest-teardown"])
+def test_three_independent_roundtrips_and_uart_only_retest(pilot, optimized, fault):
+    pilot.fault = fault
+    for leg in (1, 2, 3):
+        code, _, result = comparison_leg(pilot, leg)
+        remote = result["remote_roundtrip"]
+        assert code == (2 if leg == 3 and fault else 0), remote
+        assert remote["final_evidence_verified"] and remote["bench_exit"]["result"]["restored"]
+        assert result["transaction_id"] == contract.comparison_session(CAMPAIGN, leg)
+        assert [s["status"] for s in remote["stages"]] == ["passed", "passed"]
+        assert len(pilot.downloads) == 2 * leg
+    assert pilot.dispatched == [pilot.first, pilot.release, pilot.corrected, pilot.release, pilot.first, pilot.release]
+    assert pilot.uart_retests == [pilot.first]
+    test = remote["same_image_retest"]
+    if fault:
+        assert test["status"] == "failed"
+    else:
+        assert test["flash_count"] == 0 and test["mcu_boot_count"] == 5 and test["elapsed_ms"] >= test["duration_ms"]
+        assert test["status"] == "passed" and test["safe_validation"]["result_count"] == 30
+    again = pilot.dispatch(request=pilot.last_request)
+    assert again["same_image_retest"] == test and len(pilot.downloads) == 6 and len(pilot.uart_retests) == 1
+
+
+def test_comparison_prevents_skipped_legs_scope_drift_and_revocation_between_legs(pilot, optimized):
+    assert comparison_leg(pilot, 1)[0] == 0
+    first = pilot.last_request.copy()
+    def next_leg(number, **changes):
+        return dict(first, windows_transaction_id=contract.comparison_session(CAMPAIGN, number),
+                    comparison_leg=number, **changes)
+    with pytest.raises(RuntimeError, match="Previous comparison"):
+        pilot.dispatch(request=next_leg(3))
+    with pytest.raises(RuntimeError, match="Previous comparison"):
+        pilot.dispatch(request=next_leg(2, operator="different"))
+    control.hil_request_close(pilot.root / "control", first["windows_transaction_id"])
+    with pytest.raises(RuntimeError, match="revoked"):
+        pilot.dispatch(request=next_leg(2))
+    assert len(pilot.downloads) == 2 and not pilot.uart_retests
+
+
+def test_comparison_refuses_changed_optimized_evidence_before_any_flash(pilot, optimized):
+    Path(optimized["report_path"]).write_bytes(b"unverified baseline")
+    code, _, result = comparison_leg(pilot, 1)
+    assert code == 1 and "evidence changed" in result["failure"]
+    assert not pilot.downloads
 
 
 @pytest.mark.parametrize("fault", ["foreign-release", "wrong-port", "wrong-descriptor", "wrong-revision", "multiple",

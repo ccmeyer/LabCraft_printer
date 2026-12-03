@@ -514,15 +514,25 @@ def pi_boot_id():
         return None
 
 
-def run_stage(request, *, role, artifact, session, permit=None, device_witness=None, expected_stamp=None):
+def run_stage(request, *, role, artifact, session, permit=None, device_witness=None, expected_stamp=None,
+              collector_only=False):
     stage_dir = session / role
     stage_dir.mkdir(parents=True, exist_ok=False)
-    command = stage_command(request, artifact=artifact, stage_dir=stage_dir)
+    if collector_only:
+        if permit is not None or role != "same-image-retest" or request.get("comparison_leg") != 3:
+            raise ValueError("Invalid collector-only stage")
+        command = [request["shared_python"], "-u", str(Path(request["trusted_root"]) / "tools/run_selftest.py"),
+                   "--port", request["port"], "--baud", "115200", "--profile", "SAFE", "--checkpoint-reset",
+                   "--timeout-ms", "120000", "--progress-timeout-ms", "30000", "--activity-timeout-ms", "120000",
+                   "--status-only-timeout-ms", "10000", "--out", str(stage_dir / "safe-report.json")]
+    else:
+        command = stage_command(request, artifact=artifact, stage_dir=stage_dir)
     if "FULL" in command or any("selector" in item or "camera" in item for item in command):
         raise RuntimeError("Internal refusal: generated command is not plain SAFE.")
     env = dict(os.environ)
     env["PATH"] = str(Path(request["shared_python"]).parent) + os.pathsep + env.get("PATH", "")
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env.pop("LABCRAFT_DFU_PERMIT", None)
     if permit:
         env["LABCRAFT_DFU_PERMIT"] = permit
     if request.get("bench_mode"):
@@ -584,7 +594,8 @@ def run_stage(request, *, role, artifact, session, permit=None, device_witness=N
         stage["status"] = "passed"
     if expected_stamp is not None:
         try:
-            stage["rom_identity"] = device_witness()
+            if not collector_only:
+                stage["rom_identity"] = device_witness()
             raw = raw_path.read_bytes()
             if sha_bytes(raw) != captured.get("sha256"):
                 raise ValueError("SAFE evidence changed before identity verification")
@@ -603,7 +614,8 @@ def run_stage(request, *, role, artifact, session, permit=None, device_witness=N
     stage["pi_boot_id"] = pi_boot_id()
     stage["completed_at_utc"] = now()
     # This attempt's evidence must outlive the next reset and the SSH client.
-    atomic_json(stage_dir / "stage.json", stage)
+    if not collector_only:
+        atomic_json(stage_dir / "stage.json", stage)
     return stage
 
 
@@ -615,6 +627,7 @@ def execute_firmware(request, owner):
     remote_root = Path(request["remote_session_root"]).resolve()
     session_id = owner.id
     pilot = request["action"] == "safe-pilot"
+    comparison_leg = request.get("comparison_leg")
     wired = pilot and request.get("pilot_target_policy") == LC001_WIRED_POLICY
     bench_recovery = bool(request.get("recovery_of"))
     session = remote_root / session_id
@@ -763,6 +776,8 @@ def execute_firmware(request, owner):
             if state_before is None or state_before.role != "released":
                 raise RuntimeError("Pilot entry requires verified released firmware")
             baseline = state_before.payload
+            if getattr(owner, "previous_comparison_state", None) and owner.previous_comparison_state != state_before.sha256:
+                raise RuntimeError("Released state changed between benchmark roundtrips")
             if (baseline["machine_id"] != workflow_payload["machine_id"]
                     or baseline["source_commit"] != tag_commit
                     or baseline["artifact_sha256"] != sha_file(release_artifact)
@@ -876,6 +891,58 @@ def execute_firmware(request, owner):
                 development_stage = {"role": role, "status": "failed", "error": str(exc)}
             report["stages"].append(development_stage)
             development_stage["source_commit"] = binding[0]
+            if comparison_leg == 3 and development_stage.get("status") == "passed":
+                retest_start = time.monotonic_ns()
+                report["same_image_retest"] = same_image_retest(binding)
+                report["retest_excluded_ms"] = (time.monotonic_ns() - retest_start) / 1e6
+
+        def same_image_retest(binding):
+            started = time.monotonic_ns()
+            previous = development_stage
+            result = {"role": "same-image-retest", "status": "failed"}
+            try:
+                def continuity(required_seconds):
+                    if owner.closing() or owner.expires - owner.reserve - owner.clock() < required_seconds or pi_boot_id() != owner.boot:
+                        raise ValueError("Same-image retest lost authority, Pi boot or recovery reserve")
+                    verify_session_target(workflow_payload, request)
+                    if relevant_processes() or firmware_state.load_state(state_path).sha256 != current_state.sha256:
+                        raise ValueError("Same-image retest lost custody or firmware-state continuity")
+                    state = current_state.payload
+                    if (current_state.role != "development" or state["flash_transaction_id"] != owner.id
+                            or [state["source_commit"], state["artifact_sha256"]] != list(binding)
+                            or any(sha_file(Path(state[k + "_path"])) != state[k + "_sha256"]
+                                   for k in ("artifact", "safe_evidence", "flash_evidence"))):
+                        raise ValueError("Same-image retest lacks a verified candidate and evidence")
+                    return owner.conn.execute("SELECT request,used,sha FROM dfu_permits WHERE session=? ORDER BY rowid",
+                                              (owner.id,)).fetchall()
+                bench_control(request, "status")
+                before = continuity(335)
+                if before != [(previous["role"], 1, binding[1])] or not previous.get("rom_identity"):
+                    raise ValueError("Missing original candidate download")
+                prior_raw = json.loads(Path(current_state.payload["safe_evidence_path"]).read_bytes())
+                boot = safe_boot_count(prior_raw)
+                artifact = Path(current_state.payload["artifact_path"])
+                result = run_stage(stage_request, role="same-image-retest", artifact=artifact, session=session,
+                                   expected_stamp=pilot_build_stamp(artifact.read_bytes()), collector_only=True)
+                if result.get("cleanup_unverified"):
+                    previous["cleanup_unverified"] = True
+                if result["status"] != "passed":
+                    raise ValueError("Collector-only SAFE or live build verification failed")
+                out = session / "same-image-retest/safe-report.json"
+                if sha_file(out) != result["collector_evidence"]["sha256"]:
+                    raise ValueError("Same-image SAFE evidence changed")
+                raw = json.loads(out.read_bytes())
+                if safe_boot_count(raw) != boot or raw["run_id"] == prior_raw["run_id"] or raw.get("startup_reset_report"):
+                    raise ValueError("MCU boot changed or SAFE run ID was reused")
+                if continuity(0) != before:
+                    raise ValueError("DFU permits changed during collector-only retest")
+                result.update(flash_count=0, mcu_boot_count=boot, prior_run_id=prior_raw["run_id"],
+                              firmware_state_sha256=current_state.sha256)
+            except Exception as exc:
+                result.update(status="failed", error=str(exc))
+            result["elapsed_ms"] = (time.monotonic_ns() - started) / 1e6
+            atomic_json(session / "same-image-retest.json", result)
+            return result
 
         def close():
             nonlocal released_stage
@@ -886,7 +953,10 @@ def execute_firmware(request, owner):
                 released_stage = owner.execute("close", "restore", owner.release, restore, timeout_s=340)
                 report["stages"].append(released_stage)
 
-        commands = iter([0, 1, 0] if pilot else [0] if action in {"roundtrip", "activate-development"} else [])
+        if pilot:
+            commands = iter([0] if comparison_leg else [0, 1, 0])
+        else:
+            commands = iter([0] if action in {"roundtrip", "activate-development"} else [])
         def receive(remaining):
             if pilot and len(report["stages"]) == 2 and report["stages"][0].get("status") != "passed":
                 return None
@@ -939,14 +1009,17 @@ def execute_firmware(request, owner):
                      and sha_file(Path(final["flash_evidence_path"])) == final["flash_evidence_sha256"])
         report["final_evidence_verified"] = bound
         stage_success = (
-            restored and len(report["stages"]) == 4 and all(s["status"] == "passed" for s in report["stages"]) if pilot
+            restored and len(report["stages"]) == (2 if comparison_leg else 4)
+            and all(s["status"] == "passed" for s in report["stages"])
+            and (comparison_leg != 3 or report.get("same_image_retest", {}).get("status") == "passed") if pilot
             else restored and qualified if action == "roundtrip"
             else restored if action == "restore-released"
             else qualified and final_state.role == "development"
         )
         report["status"] = "passed" if stage_success and bound and unchanged and not post_processes else "failed"
         if pilot and not stage_success:
-            report["failure"] = "The complete A/B/A and release SAFE sequence did not pass."
+            report["failure"] = ("The legacy roundtrip or same-image SAFE retest did not pass." if comparison_leg
+                                 else "The complete A/B/A and release SAFE sequence did not pass.")
         if action in {"roundtrip", "restore-released"} and not restored:
             report["failure"] = "Released firmware could not be restored and SAFE-verified."
         elif action in {"roundtrip", "activate-development"} and not qualified:
@@ -975,6 +1048,12 @@ def execute_firmware(request, owner):
 
 
 def session_grant(request):
+    comparison = request.get("comparison_id")
+    leg = request.get("comparison_leg")
+    if comparison is not None or leg is not None:
+        if (request["action"] != "safe-pilot" or request.get("bench_mode") is not True
+                or not isinstance(comparison, str) or comparison_session(comparison, leg) != request["windows_transaction_id"]):
+            raise ValueError("Invalid LC-001 legacy comparison grant")
     if request["action"] == "safe-pilot":
         if request.get("bench_mode"):
             if (request.get("pilot_target_policy") != LC001_WIRED_POLICY or request.get("machine_uuid") != LC001_MACHINE_UUID
@@ -988,10 +1067,38 @@ def session_grant(request):
                        or not re.fullmatch(r"[a-f0-9]{64}", row["sha256"]) for row in rows)
                 or len({row["sha256"] for row in rows}) != 2):
             raise ValueError("Invalid two-image SAFE grant")
+        if comparison:
+            row = rows[1 if leg == 2 else 0]
+            return {"request": request, "comparison_id": comparison, "candidates": [[row["commit"], row["sha256"]]],
+                    "max_attempts": 1, "restore_on_close": True}
         return {"request": request, "candidates": [[row["commit"], row["sha256"]] for row in rows],
                 "max_attempts": 3, "restore_on_close": True}
     return {"request": request, "candidates": [[request["expected_commit"], request["development_artifact_sha256"]]],
             "max_attempts": 1, "restore_on_close": request["action"] != "activate-development"}
+
+
+def check_optimized_reference(root, request):
+    baseline = hil_lookup(root, LC001_OPTIMIZED_SESSION)
+    receipt = baseline.get("report") or {}
+    if (baseline["state"] != "closed" or receipt.get("report_sha256") != LC001_OPTIMIZED_REPORT_SHA
+            or not receipt.get("bench_exit", {}).get("result", {}).get("restored")):
+        raise ValueError("Missing the closed optimized LC-001 pilot")
+    path = Path(receipt["report_path"])
+    data = path.read_bytes()
+    if sha_bytes(data) != LC001_OPTIMIZED_REPORT_SHA:
+        raise ValueError("Optimized pilot evidence changed")
+    report = json.loads(data)
+    candidates = request["pilot_candidates"]
+    expected = [(item["commit"], item["sha256"], item["build_stamp"]) for item in (candidates[0], candidates[1], candidates[0])]
+    observed = [(s["source_commit"], s["artifact_sha256"], s["live_build_stamp"]) for s in report["stages"][:-1]]
+    release = report["preflight"]
+    if (report["transaction_id"] != LC001_OPTIMIZED_SESSION or report["status"] != "passed" or observed != expected
+            or release["released_tag_commit"] != request["released_tag_commit"]
+            or release["released_artifact_sha256"] != request["released_artifact_sha256"]
+            or release["workflow_config_canonical_sha256"] != request["workflow_config_canonical_sha256"]
+            or release["production_worktree"] != {"branch": request["expected_production_branch"],
+                    "head": request["expected_production_head"], "status": []}):
+        raise ValueError("Comparison images, protected checkout or fixture differ from the optimized pilot")
 
 
 def firmware_session(request):
@@ -1015,10 +1122,27 @@ def firmware_session(request):
                                         "workflow_config_canonical_sha256")}
     recovery["release"] = [request["released_tag_commit"], request["released_artifact_sha256"]]
     pilot = request["action"] == "safe-pilot"
+    previous_state = None
+    duration = pilot_seconds_left(request["pilot_expires_utc"]) if pilot or request.get("recovery_of") else 900
+    if request.get("comparison_id"):
+        check_optimized_reference(root, request)
+    if request.get("comparison_leg", 1) > 1:
+        leg = request["comparison_leg"] - 1
+        prior_id = comparison_session(request["comparison_id"], leg)
+        prior = hil_lookup(root, prior_id)
+        expected = session_grant(dict(request, windows_transaction_id=prior_id, comparison_leg=leg))
+        previous_report = prior.get("report") or {}
+        if (prior["state"] != "closed" or prior["request_digest"] != hil_digest(expected)
+                or prior["boot_id"] != pi_boot_id() or prior["close_requested"]
+                or previous_report.get("status") != "passed" or not previous_report.get("final_evidence_verified")
+                or not previous_report.get("bench_exit", {}).get("result", {}).get("restored")):
+            raise RuntimeError("Previous comparison roundtrip is unverified, revoked or belongs to a different grant")
+        previous_state = previous_report["firmware_state_after"]["sha256"]
+        duration = min(duration, prior["expires_at_boottime_s"] - hil_clock())
     with PiHilSession.open(root, key, grant, boot=pi_boot_id(), clock=hil_clock,
-                           duration=pilot_seconds_left(request["pilot_expires_utc"]) if pilot or request.get("recovery_of") else 900,
-                           reserve=600 if pilot else 400,
+                           duration=duration, reserve=600 if pilot else 400,
                            recovery_binding=recovery, recovery_only=request["action"] == "restore-released") as owner:
+        owner.previous_comparison_state = previous_state
         bench = request.get("bench_mode") is True
         old_session = request.get("recovery_of")
         if bench or old_session:
@@ -1283,6 +1407,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--attended-confirmation")
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--candidate-commit", action="append", default=[])
+    parser.add_argument("--comparison-id", help="Stable UUID for the three LC-001 legacy roundtrips")
+    parser.add_argument("--comparison-leg", type=int, choices=(1, 2, 3))
     parser.add_argument("--pilot-expires-utc")
     parser.add_argument("--pilot-machine-uuid")
     parser.add_argument("--recovery-of", type=Path, help="Attended recovery of the original LC-001 pre-download stop")
@@ -1319,6 +1445,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.released_tag = DEFAULT_RELEASED_TAG
     try:
         recovery_parent = None
+        comparison_key = None
+        if args.comparison_id is not None or args.comparison_leg is not None:
+            if args.action != "safe-pilot" or not args.bench_mode or not args.comparison_id:
+                raise FirmwareWorkflowError("Legacy comparison requires an LC-001 bench SAFE grant")
+            comparison_key = pilot_contract.comparison_session(args.comparison_id, args.comparison_leg)
         if args.recovery_of:
             if (args.action != "restore-released" or not args.bench_mode or not args.execute or args.released_tag != "v1.3.1"
                     or args.candidate_commit or args.close_of or args.status_of or args.retest_of or args.pilot_machine_uuid
@@ -1400,7 +1531,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             except (ValueError, FirmwareWorkflowError) as exc:
                 print(str(exc), file=sys.stderr)
                 return 1
-            print(json.dumps({"action": "safe-pilot", "sequence": ["A", "B", "A", "release"],
+            sequence = ["A", "B", "A", "release"]
+            if comparison_key:
+                sequence = {1: ["A", "release"], 2: ["B", "release"], 3: ["A", "retest A (UART only)", "release"]}[args.comparison_leg]
+            print(json.dumps({"action": "safe-pilot", "sequence": sequence,
+                              **({"optimized_session": pilot_contract.LC001_OPTIMIZED_SESSION,
+                                  "leg_transaction": comparison_key} if comparison_key else {}),
                               "target_policy": pilot_contract.LC001_WIRED_POLICY if args.bench_mode else "rom-serial-and-port",
                               "machine_uuid": args.pilot_machine_uuid, "candidates": plan,
                               "release": args.released_tag, "recovery_reserve_s": 600}, indent=2))
@@ -1470,6 +1606,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
 
     report = build_local_report()
+    if comparison_key:
+        report.update(transaction_id=comparison_key, comparison_id=args.comparison_id, comparison_leg=args.comparison_leg)
     report["action"] = args.action
     report["pi_target"] = [args.pi_user, args.pi_host]
     recovery_inventory = {"bench_inventory": True} if recovery_parent else {}
@@ -1565,6 +1703,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         }
         if args.action == "safe-pilot":
             request.update(pilot_candidates=report["pilot_candidates"], pilot_expires_utc=args.pilot_expires_utc)
+            if comparison_key:
+                request.update(comparison_id=args.comparison_id, comparison_leg=args.comparison_leg)
             if args.bench_mode:
                 request.update(bench_mode=True, pilot_target_policy=pilot_contract.LC001_WIRED_POLICY,
                                bench_sha256=_sha256_bytes(_git_bytes(REPO_ROOT, "HEAD:tools/lc001_bench.py")))

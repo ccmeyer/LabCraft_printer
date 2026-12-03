@@ -218,12 +218,20 @@ def hil_lookup(root, session_id):
 def hil_request_close(root, session_id):
     """Signal the current owner. A retry only sets the same flag, even during rollback."""
     receipt = hil_lookup(root, session_id)
-    if receipt["state"] != "open":
+    if receipt["state"] == "unknown":
         return receipt
     with closing(sqlite3.connect((root / "sessions.sqlite").as_uri() + "?mode=rw", uri=True)) as conn, conn:
-        if not conn.execute("SELECT can_close FROM sessions WHERE id=?", (receipt["session_id"],)).fetchone()[0]:
-            raise RuntimeError("attended activation requires its separate released restoration")
-        conn.execute("UPDATE sessions SET close_requested=1 WHERE id=? AND state='open'", (receipt["session_id"],))
+        conn.execute("BEGIN IMMEDIATE")
+        campaign = None
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name='comparison_legs'").fetchone():
+            campaign = conn.execute("SELECT campaign FROM comparison_legs WHERE session=?", (receipt["session_id"],)).fetchone()
+        if campaign:
+            conn.execute("UPDATE sessions SET close_requested=1 WHERE id IN "
+                         "(SELECT session FROM comparison_legs WHERE campaign=?)", campaign)
+        elif receipt["state"] == "open":
+            if not conn.execute("SELECT can_close FROM sessions WHERE id=?", (receipt["session_id"],)).fetchone()[0]:
+                raise RuntimeError("attended activation requires its separate released restoration")
+            conn.execute("UPDATE sessions SET close_requested=1 WHERE id=? AND state='open'", (receipt["session_id"],))
     return hil_lookup(root, session_id)
 
 
@@ -276,6 +284,13 @@ class PiHilSession:
                 raise RuntimeError(f"prior HIL session requires reconciliation: {unsettled[0][0]}")
             expires = started + duration
             with conn:
+                if grant.get("comparison_id"):
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.execute("CREATE TABLE IF NOT EXISTS comparison_legs(session TEXT PRIMARY KEY, campaign TEXT NOT NULL)")
+                    if conn.execute("SELECT 1 FROM sessions JOIN comparison_legs ON sessions.id=comparison_legs.session "
+                                    "WHERE campaign=? AND close_requested=1", (grant["comparison_id"],)).fetchone():
+                        raise RuntimeError("Benchmark campaign was revoked")
+                    conn.execute("INSERT INTO comparison_legs VALUES(?,?)", (session_id, grant["comparison_id"]))
                 conn.execute("INSERT INTO sessions(id,binding,boot,expires,state,recovery,can_close) VALUES(?,?,?,?,?,?,?)",
                              (session_id, hil_digest(grant), boot, expires, "open", recovery, grant["restore_on_close"]))
             owner = cls(conn, session_id, boot, clock, expires, reserve)

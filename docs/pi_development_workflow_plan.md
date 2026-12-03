@@ -898,6 +898,54 @@ retest. Record operator time, approval, first setup and sync separately for
 LAB-84. The first pilot exercises the optimized leg. The matched legacy controls
 and owner review are part of the later benchmark.
 
+### LAB-84 matched legacy comparison
+
+The optimized reference on LC-001 is session
+`46a905c8-38b6-47ce-9a41-5c514cfa0f01` at supervisor `d2537f03`.
+It used A `0d6cf2b6`, B `6daeddb7`, A, and release `v1.3.1`. Four
+downloads passed strict SAFE 30/30. The wrapper measured 259.788 s. The
+first and final host status receipts were 325.114 s apart. The three
+candidate stages took 63.600, 63.607 and 63.804 s. The four wired
+identity/readback checks together took 26.174 s.
+
+The [comparison command](../README.md#lab-84-matched-legacy-comparison)
+runs the legacy restoration cadence on the same protected host, wired
+fixture, artifacts and SAFE inventory. Each of the three roundtrips starts
+from verified release and gives up custody after restoring release. The
+current host exclusion and generic-ROM readback apply in both arms, including
+the two additional legacy restorations. This controls for the fixture change
+since the historical unguarded timing records. The Pi verifies the archived
+optimized receipt and checks the inputs against it before bench entry.
+
+One campaign UUID and UTC deadline cover the six planned firmware downloads.
+Each leg has its own deterministic receipt, permits one candidate and closes
+on the release. The next leg requires the preceding successful closure on the
+same Pi boot, matching grant and exact released-state hash. Revocation on any
+existing leg also blocks subsequent legs. The last ten minutes remain
+reserved for recovery. Failed or ambiguous identity checks retain the
+existing attended recovery procedure.
+
+After SAFE passes on the final A, the separate timed retest uses the pinned
+UART collector with plain SAFE under uninterrupted custody. It opens no DFU
+permit and issues no BOOT/RESET command. Acceptance requires matching
+artifact and evidence hashes, fresh correlated HELLO/GOODBYE and run ID, the
+same MCU boot count in result 1041, the same build stamp in 1006, all 30
+SAFE results, and an unchanged Pi boot, state and permit ledger. A failed
+retest keeps its failed verdict through release restoration.
+
+Record all three roundtrip durations, median/worst, time to first verdict,
+per-stage DFU/readback and collector times, bench timings, and both gross
+elapsed time and elapsed time after subtracting the Pi's `retest_excluded_ms`.
+Use identical first-to-final status receipt boundaries for the primary
+comparison, plus wrapper-to-wrapper timings. Relative improvement is
+`1 - optimized / legacy`. The 25% target needs at least 433.486 s of
+matched legacy elapsed at the status boundary, or 346.384 s at the wrapper
+boundary. Retain orchestration gaps, count physical confirmations and record
+setup, approval and operator-active time separately when observable. The
+optimized status interval omits time before the first receipt, and its
+operator-active time was unmeasured. Report those limits with any speedup.
+Use the original receipts for timing. A replay measures receipt retrieval.
+
 ### Concrete implementation plan
 
 1. Add a strict SAFE contract/report validator that requires profile `SAFE`, a

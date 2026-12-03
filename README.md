@@ -619,6 +619,29 @@ close the session. On unresolved recovery, preserve the report and journal
 and re-establish physical custody before starting a separate recovery.
 See the [pilot identity and recovery contract](docs/pi_development_workflow_plan.md#multi-candidate-safe-pilot).
 
+### LAB-84 matched legacy comparison
+
+Use the LC-001 `$pilot` and `$grant` values above. Choose one campaign UUID
+while preparing the grant and retain it for reconciliation. Preview all three
+legs locally. After a single attended comparison grant, run Status, Sync,
+Validate and the same host lock check. Run the comparison once and finish
+with read-only Status. Keep evidence in the external output directory.
+
+```powershell
+$comparisonId = [guid]::NewGuid().ToString()  # save this value with the grant
+.\tools\run_pi_development_firmware.ps1 @pilot @grant -Action Safe-Pilot -BenchMode -LegacyComparisonId $comparisonId -DryRun
+# Within the authorized time window
+.\tools\run_pi_development_firmware.ps1 @pilot @grant -Action Safe-Pilot -BenchMode -LegacyComparisonId $comparisonId -Operator $operator -PilotExpiresUtc $expiresUtc -Execute
+```
+
+Each leg performs its own Windows/Pi preflight, flash, SAFE, exact release
+restoration, SAFE, postflight and bench exit. The third leg also runs the
+pinned SAFE UART collector on A under its existing lease. A repeat request
+uses the original leg receipt. `-CloseOf` with any existing leg report
+revokes the remaining campaign. Inspect a disconnected leg with `-StatusOf`
+and preserve the original timing evidence. See the
+[measurement boundaries and acceptance criteria](docs/pi_development_workflow_plan.md#lab-84-matched-legacy-comparison).
+
 Exercise the single-grant crash-to-retest sequence offline from the worktree root.
 
 ```powershell

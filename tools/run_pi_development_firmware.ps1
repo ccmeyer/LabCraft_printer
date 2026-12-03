@@ -22,6 +22,7 @@ param(
   [string]$CloseOf = "",
   [string]$RecoveryOf = "",
   [string[]]$CandidateCommit = @(),
+  [string]$LegacyComparisonId = "",
   [string]$PilotExpiresUtc = "",
   [string]$PilotMachineUuid = "",
   [switch]$BenchMode,
@@ -106,6 +107,16 @@ if ($Execute.IsPresent) {
 
 Push-Location $repoRoot
 try {
+  if ($PSBoundParameters.ContainsKey("LegacyComparisonId")) {
+    if ($Action -ne "Safe-Pilot" -or -not $BenchMode -or [string]::IsNullOrWhiteSpace($LegacyComparisonId)) {
+      throw "Legacy comparison requires Safe-Pilot, BenchMode and a fixed campaign UUID."
+    }
+    foreach ($leg in 1..3) {
+      & $python @arguments --comparison-id $LegacyComparisonId --comparison-leg $leg
+      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
+    exit 0
+  }
   & $python @arguments
   exit $LASTEXITCODE
 } finally {
