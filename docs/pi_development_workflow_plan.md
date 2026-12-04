@@ -773,6 +773,60 @@ The offline tests kill the transport process during a simulated flash, kill a
 separate owner process during candidate and recovery requests, exercise idle
 expiry, and count each candidate and release dispatch.
 
+### App-to-MCU transport qualification
+
+`app_mcu_transport_v1` exercises the production desktop Controller, Machine,
+SerialReader and Qt event loop through the wired command UART. The runner uses
+the marked development store and initializes only the peripherals needed for
+this suite. Its first two cases share one candidate flash and one session.
+
+| Case | Live action | Required evidence |
+| --- | --- | --- |
+| `app_reconnect_queued_wait` (LAB-20) | Connect to the idle MCU, observe empty and healthy status, disconnect cleanly, and reconnect. Queue a 10 ms WAIT in the HELLO acknowledgment callback. | Exactly one WAIT on the wire after the first complete healthy status and a matching MCU retirement. |
+| `app_clear_confirmation` (LAB-19) | After WAIT retires, invoke the Controller's confirmed Clear Queue action. | One matching CLEAR acknowledgment, one app confirmation inside a single unpaused, zero-depth status with matching current and retired counters, and completion in the Controller. |
+
+The report records whether a depth-less status actually arrived before the first
+healthy frame or between CLEAR acknowledgment and confirmation. A false value
+means that ordering has offline coverage only. A retained gantry fault is
+exercised offline. On the printer it stops this idle-fixture suite and preserves
+the fault evidence. No physical fault induction is required.
+
+**Running the suite.** Start with the README preview. Publish the reviewed
+untagged candidate to the development remote before requesting bench time.
+Obtain one fresh attended grant for the exact candidate, both handshakes and
+shutdowns, the WAIT, CLEAR, candidate and final SAFE checks, and released
+restoration. The operator confirms that LC-001 is idle, depressurized and
+motor-inhibited, shutdown and venting are safe, the envelope is clear and the
+emergency stop is reachable. The Octopus must be the only STM32, on Pi USB
+port 3-1 with BOOT/RESET and command UART wiring fixed. Use a fresh run UUID
+and the actual UTC grant expiry (at most 45 minutes, with 10 reserved).
+
+```powershell
+.\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host 192.168.0.51 --run-id $run --app-mcu-candidate $candidate --output-root $evidence --operator $operator --expires-utc $expiry --attended-confirmation "I authorize the attended app-to-MCU transport suite on idle LC-001" --execute
+```
+
+The Windows wrapper handles sync, validation, lock qualification, the Pi owner
+and final status. The Pi binds a single-use child permit to the owner, exact
+candidate, verified development firmware state and development store. The child
+checks the lease on every UART write. Only the planned HELLO, GOODBYE,
+10 ms WAIT and CLEAR frames are admitted in their respective phases.
+The owner runs a collector-only SAFE check after the two cases to corroborate
+build and MCU boot continuity, and restores the released image and normal access
+at close. Inspect the original transaction on interruption using the documented
+session status and recovery procedure.
+
+**Evidence and future cases.** The standard qualification report includes both
+named host checks. Its sibling `app-mcu.json` contains the ordered app events,
+receive sequence numbers, source commit and firmware digest. The Windows
+wrapper verifies the trace digest and re-evaluates the case assertions. The
+Pi retains partial evidence on failure. To extend this suite, add a named
+scenario and independent evidence check under `tools/qualification/`, register
+the name in the manifest, and exercise it with a byte-level offline exchange in
+`tests/test_app_mcu_suite.py`. Explicitly revise the session's allowed commands
+and grant when a case introduces a new physical capability. The generic
+qualification CLI can analyze saved results. Live execution uses the attended
+wrapper above.
+
 ### LC-001 bench mode
 
 Use an exact pushed development commit for the Windows supervisor and detached

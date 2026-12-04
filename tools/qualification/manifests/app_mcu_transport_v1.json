@@ -1,0 +1,12 @@
+{
+  "schema_version": "qualification_manifest_v0",
+  "manifest_id": "app_mcu_transport_v1",
+  "name": "App-to-MCU transport",
+  "profile": "SAFE",
+  "lifecycle": "active",
+  "description": "Attended host checks on the wired command UART, accompanied by the candidate SAFE inventory.",
+  "expected_test_ids": [1001,1002,1003,1004,1005,1006,1007,1010,1011,1012,1013,1020,1021,1030,1040,1041,1042,1043,1044,2001,2002,2003,2004,2005,2006,2007,2008,2201,2202,2203],
+  "enforce_expected_test_ids": true,
+  "required_host_checks": ["app_reconnect_queued_wait", "app_clear_confirmation"],
+  "fixtures": [{"fixture_id": "lc001_inhibited", "operator_note": "Idle, attended, depressurized machine with motor power inhibited and safe shutdown/venting."}]
+}

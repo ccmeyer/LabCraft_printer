@@ -85,9 +85,14 @@ def campaign(tmp_path, monkeypatch):
             assert params["BenchMode"]
             output = json.dumps(trial)
         elif name == "safe-pilot":
-            candidate = getattr(args, "pressure_candidate", None)
+            app_candidate = getattr(args, "app_mcu_candidate", None)
+            candidate = app_candidate or getattr(args, "pressure_candidate", None)
             assert params["BenchMode"] and params["Execute"]
-            assert params["PressureFreshnessId" if candidate else "TimedPilotId"] == key
+            if app_candidate:
+                assert params["AppMcuId"] == key and params["AttendedConfirmation"] == runner.contract.APP_MCU_CONFIRMATION
+                assert "PressureFreshnessId" not in params and "TimedPilotId" not in params
+            else:
+                assert params["PressureFreshnessId" if candidate else "TimedPilotId"] == key
             assert params["CandidateCommit"] == ([candidate] if candidate else list(runner.CANDIDATES))
             assert params["PilotExpiresUtc"] == args.expires_utc
             (directory / "roundtrip.json").write_text(json.dumps(pilot))

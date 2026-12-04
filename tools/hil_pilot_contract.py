@@ -12,6 +12,7 @@ PILOT_GUARD_FILES = ("FreeRTOS-interface/App.py", "tools/update_and_restart.py",
 PILOT_SAFE_SOURCES = ("firmware/Core/Src/Diagnostics.cpp", "firmware/Core/Src/Orchestrator.cpp")
 LC001_MACHINE_UUID = "29e9ecec-9fed-48e4-be7d-69d8e40bdea7"
 LC001_WIRED_POLICY = "lc001-wired-readback-v1"
+APP_MCU_CONFIRMATION = "I authorize the attended app-to-MCU transport suite on idle LC-001"
 ATTENDED_2104 = "I authorize one attended open-air 2104 on LC-001"
 LC001_UART = "/dev/ttyAMA0"
 # Immutable optimized leg of the matched LAB-84 measurement.
@@ -46,8 +47,8 @@ def pilot_build_stamp(image):
     return stamp
 
 
-def pilot_images(commits, read_image, release, *, pressure_freshness=False):
-    expected = 1 if pressure_freshness else 2
+def pilot_images(commits, read_image, release, *, single_candidate=False, pressure_freshness=False):
+    expected = 1 if single_candidate or pressure_freshness else 2
     if (len(commits) != expected or len(set(commits)) != expected
             or not all(re.fullmatch(r"[0-9a-f]{40}", item) for item in commits)):
         raise ValueError(f"Pilot requires {expected} distinct full candidate commit IDs")

@@ -574,6 +574,20 @@ For LAB-18, the [attended LC-001 pressure freshness diagnostic](docs/pi_developm
 
 The [attended open-air 2104 pilot](docs/pi_development_workflow_plan.md#lab-18-attended-open-air-2104) uses `--open-air-candidate` to home both pressure regulators and measure one queued print/refuel train under a single LC-001 grant. Its offline report reader is `tools/pressure_cadence_report.py`.
 
+The [app-to-MCU transport suite](docs/pi_development_workflow_plan.md#app-to-mcu-transport-qualification)
+uses the same session owner to run desktop reconnect and Clear Queue checks on
+the combined firmware and app candidate. Preview it from the feature worktree:
+
+```powershell
+$run = [guid]::NewGuid().ToString()
+$candidate = git rev-parse HEAD
+$evidence = Join-Path $env:LOCALAPPDATA 'LabCraft\qualification\app-mcu'
+.\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host 192.168.0.51 --run-id $run --app-mcu-candidate $candidate --output-root $evidence --dry-run
+```
+
+The preview is offline. The attended command, fixture conditions, evidence
+fields, and extension procedure are in the linked workflow.
+
 One owner grant covers LC-001, two reviewed commits, at most three candidate
 flashes (A, B, A) and one verified release restoration. Confirm the inhibited
 motor supply, depressurized fixture, clear envelope and reachable emergency stop

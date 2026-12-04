@@ -406,6 +406,8 @@ def run_qualification(
     production_path_runner: ProductionPathRunner = run_gripper_refresh_production_path,
 ) -> QualificationRunResult:
     manifest = load_manifest(manifest_ref)
+    if raw_report_path is None and manifest.manifest_id == "app_mcu_transport_v1":
+        raise ManifestError("Live app-to-MCU qualification requires the attended session wrapper.")
     if raw_report_path is None and manifest.lifecycle != "active":
         raise ManifestError(
             f"Qualification manifest '{manifest.manifest_id}' is archived and cannot launch hardware."

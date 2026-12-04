@@ -24,6 +24,7 @@ param(
   [string[]]$CandidateCommit = @(),
   [string]$LegacyComparisonId = "",
   [string]$TimedPilotId = "",
+  [string]$AppMcuId = "",
   [string]$PressureFreshnessId = "",
   [string]$Attended2104Id = "",
   [string]$PilotExpiresUtc = "",
@@ -76,6 +77,9 @@ if (-not [string]::IsNullOrWhiteSpace($SshIdentityFile)) {
 }
 if ($DryRun.IsPresent) {
   $arguments += "--dry-run"
+}
+if ($AppMcuId) {
+  $arguments += @("--app-mcu-id", $AppMcuId)
 }
 if ($PressureFreshnessId) {
   $arguments += @("--pressure-freshness-id", $PressureFreshnessId)
