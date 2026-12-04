@@ -6,6 +6,7 @@
  */
 
 #include "Gantry.h"
+#include "CoordinatedDoneSignal.h"
 #include "MotionLimitDebounceTimer.h"
 #include "MotionResumePolicy.h"
 #include "Stepper.h"
@@ -51,6 +52,9 @@ volatile uint32_t g_lcCoordinatedTim2IrqEntryTimerArr = 0u;
 #endif
 
 namespace {
+
+constexpr EventBits_t kXyDoneBits = BIT_STEPPER1_DONE | BIT_STEPPER2_DONE;
+CoordinatedDoneSignal xyDone;
 
 #if defined(__GNUC__) && !defined(UNIT_TEST)
 #define LC_COORDINATED_HW_OPTIMIZED __attribute__((optimize("O2"), hot))
@@ -162,6 +166,10 @@ Gantry* Gantry::_instance = nullptr;
 
 Gantry* Gantry::instance() {
   return _instance;
+}
+
+EventBits_t Gantry::waitForCoordinatedDone(BaseType_t clearOnExit, TickType_t ticks) {
+  return xyDone.wait(Orchestrator::getDoneEvents(), kXyDoneBits, clearOnExit, ticks);
 }
 
 Gantry::Gantry() {};
@@ -338,8 +346,7 @@ CoordinatedStartStatus Gantry::startCoordinatedXY(int64_t dx,
         _coordinatedTiming, gantryCycleNow(), false);
 #endif
     _coordinatedStartStatus = CoordinatedStartStatus::Immediate;
-    xEventGroupClearBits(Orchestrator::getDoneEvents(),
-                         BIT_STEPPER1_DONE | BIT_STEPPER2_DONE);
+    xyDone.clearForStart(Orchestrator::getDoneEvents(), kXyDoneBits);
     xEventGroupSetBits(Orchestrator::getDoneEvents(),
                        BIT_STEPPER1_DONE | BIT_STEPPER2_DONE);
     return _coordinatedStartStatus;
@@ -482,8 +489,7 @@ CoordinatedStartStatus Gantry::startCoordinatedXY(int64_t dx,
   _coordinatedY = sy;
   _coordinatedMasterTimer = sx->_htim;
   _resetCoordinatedInstrumentation(_coordinatedCursor.cachedEvent.arr);
-  xEventGroupClearBits(Orchestrator::getDoneEvents(),
-                       BIT_STEPPER1_DONE | BIT_STEPPER2_DONE);
+  xyDone.clearForStart(Orchestrator::getDoneEvents(), kXyDoneBits);
 
   __HAL_TIM_SET_PRESCALER(_coordinatedMasterTimer, sx->_prescaler);
   _coordinatedProgrammedArr = firstProgrammedArr;
@@ -605,9 +611,7 @@ void Gantry::_finishCoordinatedFromIsr(bool aborted,
   // Executor terminal transitions are accepted only after every active edge
   // has been accounted and both STEP outputs are known low.
   _finishCoordinatedHardware(aborted, true);
-  xEventGroupSetBitsFromISR(Orchestrator::getDoneEvents(),
-                            BIT_STEPPER1_DONE | BIT_STEPPER2_DONE,
-                            woken);
+  xyDone.postFromIsr(Orchestrator::getDoneEvents(), kXyDoneBits, woken);
 #if LC_COORDINATED_XY_ISR_INSTRUMENTATION_ENABLE != 0
   if (!timingSampleWillFollow) {
     CoordinatedXyIsrInstrumentation::finishWithoutSample(

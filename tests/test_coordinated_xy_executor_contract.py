@@ -114,6 +114,16 @@ def test_isr_accounts_each_physical_edge_before_conditional_rearm():
     assert "intentionalWait" not in handler
 
 
+def test_xy_terminal_irq_uses_the_host_tested_handoff_after_hardware_shutdown():
+    gantry = _read("firmware/Core/Src/Gantry.cpp")
+    terminal = gantry.split("void Gantry::_finishCoordinatedFromIsr(", 1)[1]
+    terminal = terminal.split("bool Gantry::_handleCoordinatedTimerFromIsr(", 1)[0]
+    assert terminal.index("_finishCoordinatedHardware(aborted, true)") < terminal.index(
+        "xyDone.postFromIsr("
+    )
+    assert "xEventGroupSetBitsFromISR" not in terminal
+
+
 def test_task_control_clears_stale_tim2_irq_before_a_fresh_edge_interval():
     gantry = _read("firmware/Core/Src/Gantry.cpp")
 

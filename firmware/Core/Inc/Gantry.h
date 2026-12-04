@@ -36,6 +36,10 @@ enum class MotionResumeStatus : uint8_t {
   Failed = 2u,
 };
 
+inline bool coordinatedStartAccepted(CoordinatedStartStatus status) {
+  return status == CoordinatedStartStatus::Started || status == CoordinatedStartStatus::Immediate;
+}
+
 struct CoordinatedXySnapshot {
   CoordinatedStartStatus startStatus = CoordinatedStartStatus::Disabled;
   CoordinatedXyExecutor::State state = CoordinatedXyExecutor::State::Idle;
@@ -112,6 +116,7 @@ public:
                                              int64_t dy,
                                              uint32_t requestedRateHz = 0u);
   CoordinatedXySnapshot coordinatedSnapshot() const;
+  static EventBits_t waitForCoordinatedDone(BaseType_t clearOnExit, TickType_t ticks);
   static bool dispatchCoordinatedTimerFromIsr(TIM_HandleTypeDef* htim);
   static void recordCoordinatedTim2IrqExitFromIsr(uint32_t irqExitCycle);
 

@@ -811,7 +811,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 							        return false;
 							      }
                                   if (cadenceFault()) return false;
-                                  const EventBits_t result = xEventGroupGetBits(_doneEvents);
+                                  const EventBits_t result = bits == (BIT_STEPPER1_DONE | BIT_STEPPER2_DONE)
+                                      ? Gantry::waitForCoordinatedDone(pdFALSE, 0)
+                                      : xEventGroupGetBits(_doneEvents);
 						      if ((result & bits) == bits) {
                                 sendProgressStage("wait_bits_set");
 						        return true;
@@ -936,8 +938,8 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             if (pos.x == x && pos.y == y) {
                               return true;
                             }
-                            xEventGroupClearBits(_doneEvents, BIT_STEPPER1_DONE | BIT_STEPPER2_DONE);
-                            Gantry::instance()->moveTo(x, y, feedHz);
+                            const auto start = Gantry::instance()->moveTo(x, y, feedHz);
+                            if (!coordinatedStartAccepted(start)) return false;
                             const bool reached = waitBitsWithTimeout(BIT_STEPPER1_DONE | BIT_STEPPER2_DONE, timeoutMs);
                             if (!reached) {
                               Gantry::cancelXYZMotors();
@@ -5562,15 +5564,15 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           observation.effectiveRateHz =
                               (xDistance >= yDistance) ? stepperX->maxSpeedHz() : stepperY->maxSpeedHz();
 
-                          xEventGroupClearBits(_doneEvents, BIT_STEPPER1_DONE | BIT_STEPPER2_DONE);
                           Comm::resetStatusMetrics();
                           comm->setStatusPaused(false);
-                          Gantry::instance()->moveTo(targetX, targetY, observation.effectiveRateHz);
+                          const auto moveStart = Gantry::instance()->moveTo(targetX, targetY, observation.effectiveRateHz);
+                          const bool started = coordinatedStartAccepted(moveStart);
 
                           const uint32_t waitStartMs = HAL_GetTick();
                           const TickType_t pollTicks = msToAtLeast1Tick(10u);
                           bool completed = false;
-                          while ((HAL_GetTick() - waitStartMs) < kMoveTimeoutMs) {
+                          while (started && (HAL_GetTick() - waitStartMs) < kMoveTimeoutMs) {
                             Watchdog_CheckIn(CRASH_TASK_ORCH);
                             uint32_t statusAgeMs = 0u;
                             if (Watchdog_GetTaskLastSeenAgeMs(CRASH_TASK_STATUS, &statusAgeMs) != 0u &&
@@ -5580,7 +5582,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             if (_selfTestAbortRequested) {
                               break;
                             }
-                            const EventBits_t doneBits = xEventGroupGetBits(_doneEvents);
+                            const EventBits_t doneBits = Gantry::waitForCoordinatedDone(pdFALSE, 0);
                             if ((doneBits & (BIT_STEPPER1_DONE | BIT_STEPPER2_DONE)) ==
                                 (BIT_STEPPER1_DONE | BIT_STEPPER2_DONE)) {
                               completed = true;
@@ -5599,7 +5601,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                               Comm::getStatusChunk0Count() + Comm::getStatusChunk1Count();
                           comm->setStatusPaused(true);
 
-                          if (!completed) {
+                          if (started && !completed) {
                             Gantry::cancelXYZMotors();
                           }
                           const GantryPosition end = Gantry::instance()->getPosition();
@@ -10107,9 +10109,12 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 						      bool boundViolation = false;
 						      uint32_t finalErrorSteps = 0u;
 
-						      xEventGroupClearBits(_doneEvents, BIT_STEPPER1_DONE | BIT_STEPPER2_DONE);
-						      Gantry::instance()->moveTo(kTargetX, kTargetY, kMoveFeedHz);
-						      const bool reachedTarget = waitForBit(BIT_STEPPER1_DONE) && waitForBit(BIT_STEPPER2_DONE);
+						      const auto moveAndWait = [&](int32_t x, int32_t y) {
+						        const auto start = Gantry::instance()->moveTo(x, y, kMoveFeedHz);
+						        return coordinatedStartAccepted(start) &&
+						            orchestrator.waitForBits(BIT_STEPPER1_DONE | BIT_STEPPER2_DONE);
+						      };
+						      const bool reachedTarget = moveAndWait(kTargetX, kTargetY);
 						      const GantryPosition targetPos = Gantry::instance()->getPosition();
 						      const uint32_t targetErrorX = absDiff32(targetPos.x, kTargetX);
 						      const uint32_t targetErrorY = absDiff32(targetPos.y, kTargetY);
@@ -10117,9 +10122,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 						      boundViolation = (targetPos.x < 0) || (targetPos.y < 0) ||
 						                       (targetPos.x > (kTargetX + 50)) || (targetPos.y > (kTargetY + 50));
 
-						      xEventGroupClearBits(_doneEvents, BIT_STEPPER1_DONE | BIT_STEPPER2_DONE);
-						      Gantry::instance()->moveTo(homeX, homeY, kMoveFeedHz);
-						      const bool returnedHome = waitForBit(BIT_STEPPER1_DONE) && waitForBit(BIT_STEPPER2_DONE);
+						      const bool returnedHome = reachedTarget && moveAndWait(homeX, homeY);
 						      const GantryPosition returnPos = Gantry::instance()->getPosition();
 						      const uint32_t returnErrorX = absDiff32(returnPos.x, homeX);
 						      const uint32_t returnErrorY = absDiff32(returnPos.y, homeY);

@@ -699,9 +699,7 @@ Orchestrator::AbsoluteXyExecutionResult Orchestrator::executeAbsoluteXy(
       ? Gantry::instance()->moveTo(actualTargetX, actualTargetY, feedHz)
       : CoordinatedStartStatus::PositionOutOfRange;
   sampleOrchStack(ORCH_STACK_PHASE_ABS_XY_AFTER_MOVE);
-  const bool startAccepted =
-      result.startStatus == CoordinatedStartStatus::Started ||
-      result.startStatus == CoordinatedStartStatus::Immediate;
+  const bool startAccepted = coordinatedStartAccepted(result.startStatus);
   if (startAccepted) {
     if (diagnosticTimeoutMs == 0u) {
       result.waitCompleted = waitForBits(BIT_STEPPER1_DONE | BIT_STEPPER2_DONE);
@@ -716,8 +714,7 @@ Orchestrator::AbsoluteXyExecutionResult Orchestrator::executeAbsoluteXy(
             _selfTestAbortRequested) {
           break;
         }
-        const EventBits_t bits = xEventGroupWaitBits(
-            _doneEvents, completionBits, pdTRUE, pdTRUE, pollTicks);
+        const EventBits_t bits = Gantry::waitForCoordinatedDone(pdTRUE, pollTicks);
         if ((bits & completionBits) == completionBits) {
           result.waitCompleted = true;
           break;
@@ -1334,13 +1331,9 @@ bool Orchestrator::waitForBits(EventBits_t bits)
 		  return false;
 	}
 	// Wait in small chunks
-	EventBits_t result = xEventGroupWaitBits(
-	  _doneEvents,
-	  bits,
-	  pdTRUE,  // clear on exit
-	  pdTRUE,  // wait for all bits (just one here)
-	  ticks
-	);
+    const EventBits_t result = bits == (BIT_STEPPER1_DONE | BIT_STEPPER2_DONE)
+        ? Gantry::waitForCoordinatedDone(pdTRUE, ticks)
+        : xEventGroupWaitBits(_doneEvents, bits, pdTRUE, pdTRUE, ticks);
     drainAckQueue();
 //	if ( (result & bits) != 0 ) {
 //	  return true;  // we got the signal, normal completion
