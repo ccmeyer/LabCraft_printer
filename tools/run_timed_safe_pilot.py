@@ -1,4 +1,4 @@
-"""Run the matched LAB-84 SAFE pilot or the opt-in LC-001 pressure freshness session."""
+"""Run the matched SAFE pilot or a scoped LC-001 pressure session."""
 
 import argparse
 from datetime import datetime, timezone
@@ -17,6 +17,7 @@ import lc001_bench as bench
 import lc001_restore_dfu as wired
 import pi_development_firmware as firmware
 import pi_development_workflow as workflow
+import pressure_cadence_report
 from qualification.artifacts import create_run_artifacts
 from qualification.manifest import load_manifest
 from qualification.report import write_qualification_artifacts
@@ -135,10 +136,13 @@ def execute(args, parent, *, started, started_utc, run=invoke):
         common["SshIdentityFile"] = str(args.ssh_identity_file.resolve(strict=True))
     root = parent / args.run_id
     root.mkdir(parents=True, exist_ok=False)  # Atomic claim. A disconnect must never restart the campaign.
-    candidate = getattr(args, "pressure_candidate", None)
+    open_air = getattr(args, "open_air_candidate", None)
+    candidate = open_air or getattr(args, "pressure_candidate", None)
+    measurement = "attended_2104" if open_air else "pressure_freshness"
+    pilot_step = "attended-2104" if open_air else "safe-pilot"
     record = {"run_id": args.run_id, "status": "running", "phases": [],
               "started_at_utc": started_utc, "expires_utc": args.expires_utc}
-    record.update({"pressure_candidate": candidate} if candidate else {"legacy": LEGACY})
+    record.update({("open_air_candidate" if open_air else "pressure_candidate"): candidate} if candidate else {"legacy": LEGACY})
     path = root / "timing.json"
 
     def step(name, script, action, **extra):
@@ -158,7 +162,7 @@ def execute(args, parent, *, started, started_utc, run=invoke):
             phase["duration_ms"] = (time.monotonic() - begin) * 1000
             workflow._atomic_json(path, record)
 
-    print(f"Timed SAFE run {args.run_id}. Evidence: {path}", flush=True)
+    print(f"Timed {pilot_step} run {args.run_id}. Evidence: {path}", flush=True)
     try:
         step("initial-status", HOST, "Status")
         initial = receipt(root / "initial-status", "*/status.json")
@@ -171,7 +175,10 @@ def execute(args, parent, *, started, started_utc, run=invoke):
             contract.pilot_seconds_left(args.expires_utc)
             scope = (dict(PressureFreshnessId=args.run_id, CandidateCommit=[candidate]) if candidate else
                      dict(TimedPilotId=args.run_id, CandidateCommit=list(CANDIDATES)))
-            output = step("safe-pilot", FIRMWARE, "Safe-Pilot", BenchMode=True, Execute=True,
+            if open_air:
+                scope = dict(Attended2104Id=args.run_id, CandidateCommit=[candidate],
+                             AttendedConfirmation=args.attended_confirmation)
+            output = step(pilot_step, FIRMWARE, "Attended-2104" if open_air else "Safe-Pilot", BenchMode=True, Execute=True,
                           PilotExpiresUtc=args.expires_utc, ReleasedTag=RELEASE_TAG,
                           PilotMachineUuid=contract.LC001_MACHINE_UUID, **scope)
         finally:
@@ -189,10 +196,10 @@ def execute(args, parent, *, started, started_utc, run=invoke):
         durations = re.findall(r"^Firmware wrapper elapsed_ms=(\d+)\s*$", output, re.MULTILINE)
         if len(durations) != 1:
             raise ValueError("Missing unique firmware wrapper clock")
-        pilot = receipt(root / "safe-pilot", "*/roundtrip.json")
+        pilot = receipt(root / pilot_step, "*/roundtrip.json")
         if candidate:
             remote = pilot["remote_roundtrip"]
-            probe = remote["pressure_freshness"]
+            probe = remote[measurement]
             stages = remote["stages"]
             if (pilot["transaction_id"] != args.run_id or remote["transaction_id"] != args.run_id
                     or pilot["status"] != "passed" or remote["status"] != "passed"
@@ -206,20 +213,26 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                     or probe["status"] != "passed" or probe["flash_count"] != 0
                     or probe["pressure_validation"]["report_sha256"] != probe["collector_evidence"]["sha256"]):
                 raise ValueError("Missing pressure diagnostic or verified release/host restoration")
-            record["pressure_freshness"] = probe["pressure_validation"]
-            artifacts = create_run_artifacts("LC-001", output_root=root / "qualification")
-            qualification = write_qualification_artifacts(
-                probe["pressure_report"], load_manifest("pressure_freshness_v1"),
-                {"machine_id": "LC-001", "machine_uuid": contract.LC001_MACHINE_UUID},
-                artifacts, fixture_id="lc001_inhibited",
-            )
-            record["qualification_report"] = str(artifacts.report_path)
-            if qualification["overall_status"] != "pass":
-                raise ValueError("The pressure qualification manifest rejected the measurements")
+            record[measurement] = probe["pressure_validation"]
+            if open_air:
+                checked = pressure_cadence_report.analyze(probe["pressure_report"])
+                if (dict(checked, report_sha256=probe["collector_evidence"]["sha256"]) != record[measurement]
+                        or type(checked["home_ms"]) is not int or checked["home_ms"] < 0):
+                    raise ValueError("Windows could not corroborate the Pi pressure timing report")
+            else:
+                artifacts = create_run_artifacts("LC-001", output_root=root / "qualification")
+                qualification = write_qualification_artifacts(
+                    probe["pressure_report"], load_manifest("pressure_freshness_v1"),
+                    {"machine_id": "LC-001", "machine_uuid": contract.LC001_MACHINE_UUID},
+                    artifacts, fixture_id="lc001_inhibited",
+                )
+                record["qualification_report"] = str(artifacts.report_path)
+                if qualification["overall_status"] != "pass":
+                    raise ValueError("The pressure qualification manifest rejected the measurements")
         else:
             record["comparison"] = verified_comparison(initial, final, pilot, args.run_id, int(durations[0]) / 1000)
         record["status"] = "passed"
-        print(json.dumps(record["pressure_freshness" if candidate else "comparison"], indent=2))
+        print(json.dumps(record[measurement if candidate else "comparison"], indent=2))
         return 0
     except (OSError, ValueError, KeyError, TypeError, KeyboardInterrupt) as exc:
         record.update(status="failed", error=str(exc) or type(exc).__name__)
@@ -237,7 +250,10 @@ def main(argv=None):
     parser.add_argument("--pi-host", required=True)
     parser.add_argument("--ssh-identity-file", type=Path)
     parser.add_argument("--run-id", required=True)
-    parser.add_argument("--pressure-candidate", help="Exact reviewed HEAD for the single-candidate pressure diagnostic")
+    candidates = parser.add_mutually_exclusive_group()
+    candidates.add_argument("--pressure-candidate", help="Exact reviewed HEAD for the count-only sensor diagnostic")
+    candidates.add_argument("--open-air-candidate", help="Exact reviewed HEAD for attended FULL 2104")
+    parser.add_argument("--attended-confirmation")
     parser.add_argument("--operator")
     parser.add_argument("--expires-utc")
     parser.add_argument("--output-root", type=Path, default=firmware.DEFAULT_OUTPUT_ROOT.parent / "timed-pilots")
@@ -253,18 +269,26 @@ def main(argv=None):
             raise ValueError("Use a canonical run UUID and a dedicated absolute evidence root outside Git")
         if args.execute and (not (args.operator or "").strip() or not args.expires_utc):
             raise ValueError("An attended operator and a current session deadline are required")
+        if args.open_air_candidate and args.execute and args.attended_confirmation != contract.ATTENDED_2104:
+            raise ValueError("A fresh attended open-air fixture confirmation is required")
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.:-]*", args.pi_host):
             raise ValueError("Expected a Pi hostname or address")
         head = firmware._git_text(firmware.REPO_ROOT, "rev-parse", "HEAD")
-        images = (firmware.local_pilot_images([args.pressure_candidate], RELEASE_TAG, head, pressure_freshness=True)
-                  if args.pressure_candidate else firmware.local_pilot_images(list(CANDIDATES), RELEASE_TAG, head))
+        candidate = args.open_air_candidate or args.pressure_candidate
+        images = (firmware.local_pilot_images([candidate], RELEASE_TAG, head, pressure_freshness=True)
+                  if candidate else firmware.local_pilot_images(list(CANDIDATES), RELEASE_TAG, head))
         tag_commit = firmware._git_text(firmware.REPO_ROOT, "rev-parse", RELEASE_TAG + "^{commit}")
         release = firmware._git_bytes(firmware.REPO_ROOT, f"{RELEASE_TAG}:{firmware.ARTIFACT_RELATIVE_PATH}")
         if tag_commit != RELEASE_COMMIT or hashlib.sha256(release).hexdigest() != wired.RELEASE:
             raise ValueError("The local release differs from the matched legacy fixture")
-        if not args.pressure_candidate and {i["commit"]: i["sha256"] for i in images} != CANDIDATES:
+        if not candidate and {i["commit"]: i["sha256"] for i in images} != CANDIDATES:
             raise ValueError("Candidate images differ from the recorded comparison")
         if args.dry_run:
+            if args.open_air_candidate:
+                print(json.dumps({"run_id": args.run_id, "action": "attended-2104", "images": images, "release": RELEASE_TAG,
+                    "selector": 2149, "train_count": 1, "sequence": ["candidate SAFE", "SAFE selector probe",
+                    "home both regulators and run open-air 2104", "release SAFE"], "recovery_reserve_s": 600}, indent=2))
+                return 0
             print(json.dumps({"run_id": args.run_id, "phases": STEPS, "images": images, "release": RELEASE_TAG,
                               **({"selector": 1049, "sequence": ["candidate SAFE", "count-only pressure diagnostic", "release SAFE"]}
                                  if args.pressure_candidate else {"legacy": LEGACY, "primary_limit_s": 0.75 * LEGACY["receipt_s"]})}, indent=2))

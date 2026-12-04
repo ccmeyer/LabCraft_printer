@@ -289,6 +289,10 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
 
 	    switch (cmd.cmd) {
 			case CMD_HELLO: {
+              if (_pressureSessionLease.active()) {
+                _pressureSessionLease.end();
+                _selfTestAbortRequested = true;
+              }
 			  CrashLog_SetBootStage(CRASH_BOOT_STAGE_HELLO_RX);
 			  // Timer APIs are not ISR-safe. The orchestrator task applies the
 			  // gripper session reset on its next pass.
@@ -331,6 +335,11 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
 		  _pauseRequested = true;
 		  return pdFALSE;
 		case CMD_RESUME:
+          if (cmd.seq8 == 0x7Cu && (_pressureSessionLease.active() ||
+              (cmd.hasSeq32 && _pressureSessionLease.handles(cmd.seq32)))) {
+            if (cmd.hasSeq32 && _pressureSessionLease.handles(cmd.seq32)) _pressureSessionLease.confirm(HAL_GetTick());
+            return pdFALSE;
+          }
 		  _resumeRequested = true;
 		  return pdFALSE;
 	      case CMD_CLEAR: {

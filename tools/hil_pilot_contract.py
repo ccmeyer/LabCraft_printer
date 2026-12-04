@@ -12,6 +12,8 @@ PILOT_GUARD_FILES = ("FreeRTOS-interface/App.py", "tools/update_and_restart.py",
 PILOT_SAFE_SOURCES = ("firmware/Core/Src/Diagnostics.cpp", "firmware/Core/Src/Orchestrator.cpp")
 LC001_MACHINE_UUID = "29e9ecec-9fed-48e4-be7d-69d8e40bdea7"
 LC001_WIRED_POLICY = "lc001-wired-readback-v1"
+ATTENDED_2104 = "I authorize one attended open-air 2104 on LC-001"
+LC001_UART = "/dev/ttyAMA0"
 # Immutable optimized leg of the matched LAB-84 measurement.
 LC001_OPTIMIZED_SESSION = "46a905c8-38b6-47ce-9a41-5c514cfa0f01"
 LC001_OPTIMIZED_REPORT_SHA = "340cdf3b86145faf5aa53ce3469a51fe5bbf18c5c9bef1eda3eae497626b5b13"

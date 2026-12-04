@@ -1260,7 +1260,7 @@ def _write_sweep_artifacts(base_out: str, run_id: int, results: list[dict]) -> t
     return json_path, csv_path
 
 
-def run(args: argparse.Namespace) -> int:
+def run(args: argparse.Namespace, *, attended_pressure=None) -> int:
     if serial is None:
         print("Missing dependency: pyserial (import serial failed).")
         return 3
@@ -1277,6 +1277,8 @@ def run(args: argparse.Namespace) -> int:
         return 3
 
     run_id = int(time.time() * 1000) & 0xFFFFFFFF
+    if attended_pressure is not None:
+        run_id = attended_pressure.new_run_id()
     effective_timeout_ms = int(args.timeout_ms)
     if getattr(args, "pressure_freshness_suite", False) and (
         profile != "SAFE" or custom_trace_config is not None
@@ -1300,7 +1302,8 @@ def run(args: argparse.Namespace) -> int:
     startup_reset_report = None
     reset_report_details = None
     reset_capture = None
-    with serial.Serial(args.port, args.baud, timeout=0.1) as ser:
+    write_options = {"write_timeout": 0.25} if attended_pressure is not None else {}
+    with serial.Serial(args.port, args.baud, timeout=0.1, **write_options) as ser:
         reader = FrameReader()
         frame_inbox = deque()
 
@@ -1480,6 +1483,10 @@ def run(args: argparse.Namespace) -> int:
         )
         if getattr(args, "pressure_freshness_suite", False):
             selector = 1049
+        if attended_pressure is not None:
+            if selector is not None or pressure_trace_requested or run_benchmark:
+                raise ValueError("Attended 2104 cannot be combined with another selection")
+            selector = 2149
         if selector is not None:
             tlvs += bytes([TAG_P3, 2]) + int(selector).to_bytes(2, "little")
         tlvs += _custom_trace_tlvs(custom_trace_config)
@@ -1487,7 +1494,13 @@ def run(args: argparse.Namespace) -> int:
         tlvs += bytes([TAG_RUN_ID, 4]) + run_id.to_bytes(4, "little")
         tlvs += bytes([TAG_TIMEOUT_MS, 4]) + effective_timeout_ms.to_bytes(4, "little")
         selftest_seq32 = next_seq32 if use_selftest_transport else run_id
-        ser.write(build_control(CMD_SELFTEST_START, 2, selftest_seq32, tlvs))
+        start_frame = build_control(CMD_SELFTEST_START, 2, selftest_seq32, tlvs)
+        if attended_pressure is None:
+            ser.write(start_frame)
+        else:
+            if not got_hello_ack or not use_selftest_transport or startup_reset_report:
+                raise ValueError("Pressure session lost its UART transport or boot continuity")
+            attended_pressure.start(ser.write, start_frame, run_id, profile)
 
         if use_selftest_transport:
             start_ack_timeout_ms = 2000
@@ -1507,6 +1520,9 @@ def run(args: argparse.Namespace) -> int:
                 while frame_inbox and not start_ack_pass:
                     frame = frame_inbox.popleft()
                     if capture_startup_reset_report(frame):
+                        if attended_pressure is not None:
+                            aborted = True
+                            return write_report_and_return(3)
                         continue
                     cmd = frame[0]
                     seq8 = frame[1]
@@ -1531,6 +1547,9 @@ def run(args: argparse.Namespace) -> int:
                         start_ack_details["reason"] = "malformed_ack"
                         break
                     if ack_result_code in (ACK_RESULT_ACCEPTED, ACK_RESULT_DUPLICATE):
+                        if attended_pressure is not None and ack_result_code != ACK_RESULT_ACCEPTED:
+                            aborted = True
+                            return write_report_and_return(3)
                         start_ack_pass = True
                         start_ack_details["reason"] = "ok"
                         break
@@ -1600,8 +1619,17 @@ def run(args: argparse.Namespace) -> int:
         status_gap_max_ms = 0
         status_gap_samples = 0
         selftest_frames_seen = 0
+        pressure_revoked = False
+        def stop_pressure_run():
+            nonlocal pressure_revoked, hard_deadline
+            pressure_revoked = True
+            ser.write(build_control(CMD_SELFTEST_ABORT, 0x7D, run_id))
+            hard_deadline = min(hard_deadline, time.monotonic() + 5)
+
         while True:
             now = time.monotonic()
+            if attended_pressure is not None and not pressure_revoked and not attended_pressure.allowed():
+                stop_pressure_run()
             if now >= hard_deadline:
                 timeout_reason = "hard_timeout"
                 break
@@ -1652,7 +1680,7 @@ def run(args: argparse.Namespace) -> int:
                     continue
 
                 if cmd == CMD_RESET_REPORT:
-                    if capture_startup_reset_report(frame):
+                    if capture_startup_reset_report(frame) and attended_pressure is None:
                         frame_snapshot.update(startup_reset_report or {})
                         frame_snapshot["startup"] = True
                         recent_frames.append(frame_snapshot)
@@ -1684,7 +1712,7 @@ def run(args: argparse.Namespace) -> int:
                     break
 
                 if cmd == CMD_SELFTEST_RESULT:
-                    if getattr(args, "pressure_freshness_suite", False) and _tlv_u32(tlv, TAG_RUN_ID) != run_id:
+                    if (attended_pressure is not None or getattr(args, "pressure_freshness_suite", False)) and _tlv_u32(tlv, TAG_RUN_ID) != run_id:
                         continue
                     # Status is enabled only within a measured motion window for
                     # motion timing diagnostics. Do not count the intentional
@@ -1703,6 +1731,9 @@ def run(args: argparse.Namespace) -> int:
                         metrics_raw = tlv.get(TAG_METRICS, b"").decode("utf-8", errors="replace")
                         last_progress = parse_metrics(metrics_raw)
                         stage = str(last_progress.get("stage", ""))
+                        if attended_pressure is not None and profile == "FULL" and not pressure_revoked:
+                            if not attended_pressure.progress(ser.write, run_id, stage, results):
+                                stop_pressure_run()
                         frame_snapshot["progress"] = True
                         frame_snapshot["stage"] = stage
                         recent_frames.append(frame_snapshot)
@@ -1895,6 +1926,9 @@ def run(args: argparse.Namespace) -> int:
             rc = 2
         else:
             rc = 0
+        if pressure_revoked:
+            aborted = True
+            rc = 3
 
         if done_seen and run_benchmark and bench_order == "post_selftest":
             # selftest_done path leaves status paused, so re-HELLO before post-selftest benchmark.
@@ -2145,7 +2179,7 @@ def run(args: argparse.Namespace) -> int:
         return rc
 
 
-def main() -> int:
+def build_parser():
     p = argparse.ArgumentParser(description="Run LabCraft firmware self-test and write JSON report.")
     p.add_argument("--port", default="/dev/ttyAMA0")
     p.add_argument("--baud", type=int, default=115200)
@@ -2223,7 +2257,11 @@ def main() -> int:
     p.add_argument("--trace-frequency-hz", type=int)
     p.add_argument("--skip-goodbye", action="store_true")
     p.add_argument("--out", required=True)
-    args = p.parse_args()
+    return p
+
+
+def main() -> int:
+    args = build_parser().parse_args()
     try:
         return run(args)
     except KeyboardInterrupt:

@@ -1,8 +1,8 @@
-"""Exact-commit, SAFE-only Pi development firmware round-trip workflow.
+"""Exact-commit Pi development firmware sessions and release recovery.
 
-The only Slice 5 mutation is a bounded development flash followed immediately
-by a prevalidated released-firmware restore. Both stages must pass the strict
-plain-SAFE contract. All logs and receipts live outside both Git worktrees.
+Candidate and release verification use strict plain SAFE. A separate attended
+action admits one open-air 2104 pressure test on LC-001. Logs and receipts
+live outside both Git worktrees.
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Mapping, Sequence
 from uuid import UUID, uuid4
@@ -221,9 +222,11 @@ import math
 import os
 from pathlib import Path
 import signal
+import select
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from uuid import uuid4
 
@@ -328,7 +331,7 @@ def relevant_processes():
     own = os.getpid()
     patterns = (
         "FreeRTOS-interface/App.py", "update_and_restart.py", "dfu_update.py",
-        "flash_and_test.sh", "run_selftest.py", "run_fw_hil_windows", "dfu-util",
+        "flash_and_test.sh", "run_selftest.py", "attended_pressure.py", "run_fw_hil_windows", "dfu-util",
     )
     found = []
     for entry in Path("/proc").iterdir():
@@ -418,17 +421,19 @@ def prepare_pilot(request, production, development, session, released_bytes):
                 or git_text(development, "diff", "--name-only", revision, commit, "--", *PILOT_SAFE_SOURCES)):
             raise ValueError("Candidate is outside the synced pilot history")
         return git_bytes(development, f'{revision}:{request["artifact_relative_path"]}')
-    if pilot_images(commits, read_candidate, released_bytes, pressure_freshness=bool(request.get("pressure_freshness_id"))) != candidates:
+    if pilot_images(commits, read_candidate, released_bytes, pressure_freshness=bool(request.get("pressure_freshness_id") or request.get("attended_2104_id"))) != candidates:
         raise ValueError("Pi candidate provenance differs from Windows")
     for row in candidates:
         pin_image(session / "images", read_candidate(row["commit"]), row["sha256"])
-    return pin_runner(development, commit, session, bench=request.get("bench_mode"), wired=request.get("bench_mode"))
+    return pin_runner(development, commit, session, bench=request.get("bench_mode"), wired=request.get("bench_mode"),
+                      attended=request["action"] == "attended-2104")
 
 
-def pin_runner(development, commit, session, *, bench, wired=False):
+def pin_runner(development, commit, session, *, bench, wired=False, attended=False):
     trusted = session / "runner"
     for relative in ("firmware/hil/flash_and_test.sh", "FreeRTOS-interface/dfu_update.py", "tools/run_selftest.py",
                      "tools/firmware_state.py", "tools/firmware_safe_hil.py", "tools/__init__.py", "tools/pi_hil_session.py",
+                     *(("tools/attended_pressure.py", "tools/pressure_cadence_report.py", "tools/hil_pilot_contract.py") if attended else ()),
                      *(("tools/lc001_bench.py",) if bench else ()),
                      *(("tools/lc001_restore_dfu.py",) if wired else ())):
         dest = trusted / relative.removeprefix("firmware/")
@@ -639,7 +644,8 @@ def execute_firmware(request, owner):
     workflow_config = Path(request["workflow_config"]).resolve()
     remote_root = Path(request["remote_session_root"]).resolve()
     session_id = owner.id
-    pilot = request["action"] == "safe-pilot"
+    attended = request["action"] == "attended-2104"
+    pilot = attended or request["action"] == "safe-pilot"
     comparison_leg = request.get("comparison_leg")
     wired = pilot and request.get("pilot_target_policy") == LC001_WIRED_POLICY
     bench_recovery = bool(request.get("recovery_of"))
@@ -904,16 +910,16 @@ def execute_firmware(request, owner):
                 development_stage = {"role": role, "status": "failed", "error": str(exc)}
             report["stages"].append(development_stage)
             development_stage["source_commit"] = binding[0]
-            if (comparison_leg == 3 or request.get("pressure_freshness_id")) and development_stage.get("status") == "passed":
+            if (comparison_leg == 3 or request.get("pressure_freshness_id") or attended) and development_stage.get("status") == "passed":
                 retest_start = time.monotonic_ns()
-                report["pressure_freshness" if request.get("pressure_freshness_id") else "same_image_retest"] = same_image_retest(binding)
+                report["attended_2104" if attended else "pressure_freshness" if request.get("pressure_freshness_id") else "same_image_retest"] = same_image_retest(binding)
                 report["retest_excluded_ms"] = (time.monotonic_ns() - retest_start) / 1e6
 
         def same_image_retest(binding):
             started = time.monotonic_ns()
             previous = development_stage
             pressure = bool(request.get("pressure_freshness_id"))
-            role = "pressure-freshness" if pressure else "same-image-retest"
+            role = "attended-2104" if attended else "pressure-freshness" if pressure else "same-image-retest"
             result = {"role": role, "status": "failed"}
             try:
                 def continuity(required_seconds):
@@ -937,13 +943,48 @@ def execute_firmware(request, owner):
                 prior_raw = json.loads(Path(current_state.payload["safe_evidence_path"]).read_bytes())
                 boot = safe_boot_count(prior_raw)
                 artifact = Path(current_state.payload["artifact_path"])
-                result = run_stage(stage_request, role=role, artifact=artifact, session=session,
-                                   expected_stamp=pilot_build_stamp(artifact.read_bytes()), collector_only=True)
+                if attended:
+                    import attended_pressure
+                    import pressure_cadence_report
+                    stamp = pilot_build_stamp(artifact.read_bytes())
+                    pilot_live_stamp(prior_raw, stamp)
+                    if not any(r["test_id"] == 1006 and r["metrics"].get("attended_2104") == 1 for r in prior_raw["results"]):
+                        raise ValueError("Candidate SAFE lacks the attended 2104 capability")
+                    folder = session / role
+                    folder.mkdir(exist_ok=False)
+                    token = attended_pressure.issue(owner, stamp, boot, prior_raw["run_id"])
+                    env = dict(os.environ, LABCRAFT_PRESSURE_PERMIT=token, PYTHONDONTWRITEBYTECODE="1")
+                    env.pop("LABCRAFT_DFU_PERMIT", None)
+                    try:
+                        proc = run(["/usr/bin/setpriv", "--no-new-privs", "--", request["shared_python"],
+                                    "-B", str(runner / "tools/attended_pressure.py"), owner.id, str(folder)],
+                                   env=env, cwd=runner, owned_group=True, timeout=200)
+                    except HilCleanupUnverified:
+                        previous["cleanup_unverified"] = True
+                        raise
+                    (folder / "collector.log").write_text(proc.stdout + proc.stderr, encoding="utf-8")
+                    out = folder / "pressure-report.json"
+                    result["collector_evidence"] = collector_evidence(out)
+                    if out.exists():
+                        result["pressure_report"] = json.loads(out.read_bytes())
+                    checkpoint = out.with_name(out.name + ".reset.json")
+                    if checkpoint.exists():
+                        result["reset_checkpoint"] = collector_evidence(checkpoint)
+                    if proc.returncode or not result["collector_evidence"]["host_handshake_complete"] or checkpoint.exists():
+                        raise ValueError("Attended 2104 stopped; inspect the collector evidence")
+                    raw = result["pressure_report"]
+                    result["pressure_validation"] = dict(pressure_cadence_report.analyze(raw),
+                        report_sha256=result["collector_evidence"]["sha256"])
+                    pilot_live_stamp(raw, stamp)
+                    result["status"] = "passed"
+                else:
+                    result = run_stage(stage_request, role=role, artifact=artifact, session=session,
+                                       expected_stamp=pilot_build_stamp(artifact.read_bytes()), collector_only=True)
                 if result.get("cleanup_unverified"):
                     previous["cleanup_unverified"] = True
                 if result["status"] != "passed":
                     raise ValueError("Collector-only SAFE or live build verification failed")
-                out = session / role / ("pressure-report.json" if pressure else "safe-report.json")
+                out = session / role / ("pressure-report.json" if pressure or attended else "safe-report.json")
                 if sha_file(out) != result["collector_evidence"]["sha256"]:
                     raise ValueError("Same-image SAFE evidence changed")
                 raw = json.loads(out.read_bytes())
@@ -955,6 +996,10 @@ def execute_firmware(request, owner):
                               firmware_state_sha256=current_state.sha256)
             except Exception as exc:
                 result.update(status="failed", error=str(exc))
+                # Allow the on-MCU 1.5 s lease and bounded home cancellation to
+                # finish even if the UART or collector vanished before GOODBYE.
+                if attended:
+                    time.sleep(4)
             result["elapsed_ms"] = (time.monotonic_ns() - started) / 1e6
             atomic_json(session / (role + ".json"), result)
             return result
@@ -969,7 +1014,7 @@ def execute_firmware(request, owner):
                 report["stages"].append(released_stage)
 
         if pilot:
-            commands = iter([0] if comparison_leg or request.get("pressure_freshness_id") else [0, 1, 0])
+            commands = iter([0] if comparison_leg or request.get("pressure_freshness_id") or attended else [0, 1, 0])
         else:
             commands = iter([0] if action in {"roundtrip", "activate-development"} else [])
         def receive(remaining):
@@ -1024,9 +1069,10 @@ def execute_firmware(request, owner):
                      and sha_file(Path(final["flash_evidence_path"])) == final["flash_evidence_sha256"])
         report["final_evidence_verified"] = bound
         stage_success = (
-            restored and len(report["stages"]) == (2 if comparison_leg or request.get("pressure_freshness_id") else 4)
+            restored and len(report["stages"]) == (2 if comparison_leg or request.get("pressure_freshness_id") or attended else 4)
             and all(s["status"] == "passed" for s in report["stages"])
             and (not request.get("pressure_freshness_id") or report.get("pressure_freshness", {}).get("status") == "passed")
+            and (not attended or report.get("attended_2104", {}).get("status") == "passed")
             and (comparison_leg != 3 or report.get("same_image_retest", {}).get("status") == "passed") if pilot
             else restored and qualified if action == "roundtrip"
             else restored if action == "restore-released"
@@ -1038,6 +1084,8 @@ def execute_firmware(request, owner):
                                  else "The complete A/B/A and release SAFE sequence did not pass.")
         if request.get("pressure_freshness_id") and not stage_success:
             report["failure"] = "Candidate SAFE, pressure diagnostic or released SAFE did not pass."
+        if attended and not stage_success:
+            report["failure"] = "Candidate SAFE, attended 2104 or release restoration failed."
         if action in {"roundtrip", "restore-released"} and not restored:
             report["failure"] = "Released firmware could not be restored and SAFE-verified."
         elif action in {"roundtrip", "activate-development"} and not qualified:
@@ -1070,6 +1118,14 @@ def session_grant(request):
     leg = request.get("comparison_leg")
     timed = request.get("timed_pilot_id")
     pressure = request.get("pressure_freshness_id")
+    attended = request["action"] == "attended-2104"
+    if attended or request.get("attended_2104_id") is not None:
+        key = request.get("attended_2104_id")
+        if (not attended or request.get("bench_mode") is not True or not isinstance(key, str)
+                or str(UUID(key)) != key or key != request["windows_transaction_id"]
+                or request.get("attended_confirmation") != ATTENDED_2104 or request.get("port") != LC001_UART
+                or any(value is not None for value in (pressure, comparison, leg, timed, request.get("recovery_of")))):
+            raise ValueError("Invalid attended open-air 2104 session grant")
     if pressure is not None and (
         request["action"] != "safe-pilot" or request.get("bench_mode") is not True or not isinstance(pressure, str)
         or str(UUID(pressure)) != pressure or pressure != request["windows_transaction_id"]
@@ -1086,7 +1142,7 @@ def session_grant(request):
         if (request["action"] != "safe-pilot" or request.get("bench_mode") is not True
                 or not isinstance(comparison, str) or comparison_session(comparison, leg) != request["windows_transaction_id"]):
             raise ValueError("Invalid LC-001 legacy comparison grant")
-    if request["action"] == "safe-pilot":
+    if attended or request["action"] == "safe-pilot":
         if request.get("bench_mode"):
             if (request.get("pilot_target_policy") != LC001_WIRED_POLICY or request.get("machine_uuid") != LC001_MACHINE_UUID
                     or request.get("released_tag") != "v1.3.1"):
@@ -1094,8 +1150,8 @@ def session_grant(request):
         elif request.get("pilot_target_policy") is not None:
             raise ValueError("LC-001 wired identification requires bench custody")
         rows = request["pilot_candidates"]
-        expected = 1 if pressure else 2
-        if pressure and (len(rows) != 1 or rows[0]["commit"] != request["expected_commit"]
+        expected = 1 if pressure or attended else 2
+        if (pressure or attended) and (len(rows) != 1 or rows[0]["commit"] != request["expected_commit"]
                          or rows[0]["sha256"] != request["development_artifact_sha256"]):
             raise ValueError("Pressure diagnostic requires the single bound development artifact")
         if (len(rows) != expected or not request["operator"].strip()
@@ -1108,7 +1164,7 @@ def session_grant(request):
             return {"request": request, "comparison_id": comparison, "candidates": [[row["commit"], row["sha256"]]],
                     "max_attempts": 1, "restore_on_close": True}
         return {"request": request, "candidates": [[row["commit"], row["sha256"]] for row in rows],
-                "max_attempts": 1 if pressure else 3, "restore_on_close": True}
+                "max_attempts": 1 if pressure or attended else 3, "restore_on_close": True}
     return {"request": request, "candidates": [[request["expected_commit"], request["development_artifact_sha256"]]],
             "max_attempts": 1, "restore_on_close": request["action"] != "activate-development"}
 
@@ -1137,19 +1193,37 @@ def check_optimized_reference(root, request):
         raise ValueError("Comparison images, protected checkout or fixture differ from the optimized pilot")
 
 
-def firmware_session(request):
+def watch_attendance(root, key, fd):
+    def receive():
+        ready, _, _ = select.select([fd], [], [], 3)
+        if not ready:
+            return False
+        data = os.read(fd, 4096)
+        return bool(data) and data.strip(b".") == b""
+    if fd is None or not receive():
+        raise RuntimeError("Attended session lacks a live Windows controller")
+    def monitor():
+        try:
+            while receive():
+                pass
+        finally:
+            hil_request_close(root, key)
+    threading.Thread(target=monitor, daemon=True).start()
+
+
+def firmware_session(request, attendance_fd=None):
     root = hil_control_root()
     key = str(UUID(request["windows_transaction_id"]))
     if request["action"] == "session-close":
         return hil_request_close(root, key)
     if request["action"] == "session-status":
         return hil_lookup(root, key)
-    if request["action"] not in {"roundtrip", "safe-pilot", "activate-development", "restore-released"}:
+    if request["action"] not in {"roundtrip", "safe-pilot", "attended-2104", "activate-development", "restore-released"}:
         raise ValueError("unknown firmware action")
     grant = session_grant(request)
     old = hil_lookup(root, key)
     if old["state"] != "unknown":
-        if request.get("timed_pilot_id") or request.get("pressure_freshness_id"):
+        if request.get("timed_pilot_id") or request.get("pressure_freshness_id") or request.get("attended_2104_id"):
             raise RuntimeError("Pilot already claimed; inspect the original session receipt")
         if old["request_digest"] != hil_digest(grant):
             raise RuntimeError("session ID already bound to different request")
@@ -1159,7 +1233,7 @@ def firmware_session(request):
     recovery = {k: request[k] for k in ("production_repo", "port", "firmware_state_path", "released_tag", "machine_uuid",
                                         "workflow_config_canonical_sha256")}
     recovery["release"] = [request["released_tag_commit"], request["released_artifact_sha256"]]
-    pilot = request["action"] == "safe-pilot"
+    pilot = request["action"] in {"safe-pilot", "attended-2104"}
     previous_state = None
     duration = pilot_seconds_left(request["pilot_expires_utc"]) if pilot or request.get("recovery_of") else 900
     if request.get("comparison_id"):
@@ -1181,6 +1255,12 @@ def firmware_session(request):
                            duration=duration, reserve=600 if pilot else 400,
                            recovery_binding=recovery, recovery_only=request["action"] == "restore-released") as owner:
         owner.previous_comparison_state = previous_state
+        if request["action"] == "attended-2104":
+            try:
+                watch_attendance(root, key, attendance_fd)
+            except Exception:
+                owner.finish({"status": "failed", "error": "attended link unavailable"}, verified=True)
+                raise
         bench = request.get("bench_mode") is True
         old_session = request.get("recovery_of")
         if bench or old_session:
@@ -1243,8 +1323,23 @@ def detached_firmware_session(request):
     # A lost SSH pipe must not take custody or released restoration down with it.
     # The child returns through the durable journal. It inherits no SSH stream.
     with tempfile.TemporaryFile() as errors:
-        child = start_hil_owner(SESSION_WORKER_SOURCE, sys.argv[1], errors)
-        status = child.wait()
+        if request["action"] == "attended-2104":
+            pid = os.fork()
+            if pid == 0:
+                os.setsid()
+                os.dup2(errors.fileno(), 1)
+                os.dup2(errors.fileno(), 2)
+                try:
+                    firmware_session(request, attendance_fd=0)
+                except BaseException:
+                    import traceback
+                    traceback.print_exc()
+                    os._exit(1)
+                os._exit(0)
+            status = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+        else:
+            child = start_hil_owner(SESSION_WORKER_SOURCE, sys.argv[1], errors)
+            status = child.wait()
         errors.seek(0)
         detail = errors.read(4096).decode("utf-8", errors="replace")
     receipt = hil_lookup(hil_control_root(), request["windows_transaction_id"])
@@ -1310,13 +1405,44 @@ def run_remote_roundtrip(
     command.append(target)
     if request.get("bench_mode"):
         command.extend(["sudo", "-n", "/usr/bin/setpriv", "--reuid=labcraft", "--regid=labcraft-hil", "--init-groups", "--"])
-    command.extend(["python3", "-", encoded])
+    source = ("SESSION_WORKER_SOURCE = " + repr(REMOTE_FIRMWARE_ROUNDTRIP)
+              + "\nexec(compile(SESSION_WORKER_SOURCE, '<firmware-owner>', 'exec'))\n")
+    attended = request.get("action") == "attended-2104"
+    if attended:
+        command.extend(["python3", "-u", "-c", "'import sys,base64;exec(base64.b64decode(sys.stdin.buffer.readline()))'", encoded])
+    else:
+        command.extend(["python3", "-", encoded])
     try:
-        completed = subprocess.run(
-            command, input=("SESSION_WORKER_SOURCE = " + repr(REMOTE_FIRMWARE_ROUNDTRIP)
-                            + "\nexec(compile(SESSION_WORKER_SOURCE, '<firmware-owner>', 'exec'))\n"), capture_output=True,
-            text=True, check=False, timeout=timeout_seconds,
-        )
+        if attended:
+            # Keep the same SSH stream alive. A killed client, EOF or silent
+            # connection revokes dispensing while the detached Pi owner recovers.
+            with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                writer = child.stdin
+                child.stdin = None
+                stopped = threading.Event()
+                def send_attendance():
+                    try:
+                        with writer:
+                            writer.write(base64.b64encode(source.encode()) + b"\n")
+                            writer.flush()
+                            while not stopped.wait(0.5):
+                                writer.write(b".")
+                                writer.flush()
+                    except (OSError, ValueError):
+                        pass
+                sender = threading.Thread(target=send_attendance, daemon=True)
+                sender.start()
+                try:
+                    stdout, stderr = child.communicate(timeout=timeout_seconds)
+                finally:
+                    stopped.set()
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait()
+                    sender.join(timeout=2)
+                completed = subprocess.CompletedProcess(command, child.returncode, stdout.decode(), stderr.decode(errors="replace"))
+        else:
+            completed = subprocess.run(command, input=source, capture_output=True, text=True, check=False, timeout=timeout_seconds)
     except subprocess.TimeoutExpired as exc:
         raise FirmwareWorkflowError(
             "Remote firmware round-trip timed out; released state must be inspected."
@@ -1431,7 +1557,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--action",
-        choices=("roundtrip", "safe-pilot", "pilot-lock-status", "restore-released", "activate-development"),
+        choices=("roundtrip", "safe-pilot", "attended-2104", "pilot-lock-status", "restore-released", "activate-development"),
         default="roundtrip",
     )
     parser.add_argument("--pi-host", required=True)
@@ -1456,6 +1582,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--candidate-commit", action="append", default=[])
     parser.add_argument("--comparison-id", help="Stable UUID for the three LC-001 legacy roundtrips")
     parser.add_argument("--pressure-freshness-id", help="Single-use attended LC-001 pressure diagnostic UUID")
+    parser.add_argument("--attended-2104-id", help="Single-use LC-001 open-air pressure train UUID")
     parser.add_argument("--timed-pilot-id", help="Single-use transaction UUID for a timed LC-001 SAFE pilot")
     parser.add_argument("--comparison-leg", type=int, choices=(1, 2, 3))
     parser.add_argument("--pilot-expires-utc")
@@ -1487,14 +1614,22 @@ def _identity(path: Path | None) -> Path | None:
 def main(argv: Sequence[str] | None = None) -> int:
     timing = SupervisorTiming()
     args = build_parser().parse_args(argv)
+    attended = args.action == "attended-2104"
+    pilot = attended or args.action == "safe-pilot"
     if not args.released_tag:
-        if args.action == "safe-pilot":
+        if pilot:
             print("SAFE pilot requires the explicitly granted recovery release tag.", file=sys.stderr)
             return 1
         args.released_tag = DEFAULT_RELEASED_TAG
     try:
         recovery_parent = None
         comparison_key = None
+        if attended or args.attended_2104_id is not None:
+            if (not attended or not args.attended_2104_id or str(UUID(args.attended_2104_id)) != args.attended_2104_id
+                    or not args.bench_mode or (not args.dry_run and args.attended_confirmation != pilot_contract.ATTENDED_2104)
+                    or any((args.pressure_freshness_id, args.timed_pilot_id, args.comparison_id, args.comparison_leg,
+                            args.recovery_of, args.retest_of, args.status_of, args.close_of))):
+                raise FirmwareWorkflowError("Attended 2104 requires its own fixture grant and single-use session UUID")
         if args.pressure_freshness_id is not None and (
                 args.action != "safe-pilot" or not args.bench_mode or args.timed_pilot_id or args.comparison_id
                 or args.comparison_leg or args.recovery_of or args.close_of or args.status_of or args.retest_of
@@ -1521,7 +1656,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     or remote["final_firmware_role"] != "recovery-required" or
                     str(UUID(recovery_parent["transaction_id"])) != remote["transaction_id"]):
                 raise FirmwareWorkflowError("Original report does not identify a stranded bench pilot on this target")
-        if args.bench_mode and ((args.action not in {"safe-pilot", "pilot-lock-status"} and not recovery_parent) or args.pi_user != "labcraft"
+        if args.bench_mode and ((not pilot and args.action != "pilot-lock-status" and not recovery_parent) or args.pi_user != "labcraft"
                                 or args.production_repo != workflow.DEFAULT_PRODUCTION_REPO):
             raise FirmwareWorkflowError("Bench mode requires the LC-001 pilot or lock qualification")
         root = args.output_root.resolve()
@@ -1556,11 +1691,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise FirmwareWorkflowError(
                 "Development activation requires --execute and exact attended confirmation."
             )
-        if args.action == "safe-pilot":
+        if pilot:
             if args.bench_mode and (args.pilot_machine_uuid != pilot_contract.LC001_MACHINE_UUID
                                     or args.released_tag != "v1.3.1"):
                 raise FirmwareWorkflowError("Bench pilot requires the LC-001 UUID and v1.3.1 release")
-            if len(args.candidate_commit) != (1 if args.pressure_freshness_id else 2) or (not args.dry_run and not args.execute):
+            if len(args.candidate_commit) != (1 if args.pressure_freshness_id or attended else 2) or (not args.dry_run and not args.execute):
                 raise FirmwareWorkflowError("Pilot requires the exact candidate count and explicit execution authority.")
             if (not args.pilot_machine_uuid or str(UUID(args.pilot_machine_uuid)) != args.pilot_machine_uuid
                     or args.port != "/dev/ttyAMA0" or args.production_repo != workflow.DEFAULT_PRODUCTION_REPO):
@@ -1583,9 +1718,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             print("DRY RUN LC-001 bench enter, contention check and verified exit" if args.bench_mode else
                   "DRY RUN read-only installed app, updater, DFU and machine lock inventory")
             return 0
-        if args.action == "safe-pilot":
+        if pilot:
             try:
-                plan = local_pilot_images(args.candidate_commit, args.released_tag, _git_text(REPO_ROOT, "rev-parse", "HEAD"), pressure_freshness=bool(args.pressure_freshness_id))
+                plan = local_pilot_images(args.candidate_commit, args.released_tag, _git_text(REPO_ROOT, "rev-parse", "HEAD"), pressure_freshness=bool(args.pressure_freshness_id or attended))
             except (ValueError, FirmwareWorkflowError) as exc:
                 print(str(exc), file=sys.stderr)
                 return 1
@@ -1593,7 +1728,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                         if args.pressure_freshness_id else ["A", "B", "A", "release"])
             if comparison_key:
                 sequence = {1: ["A", "release"], 2: ["B", "release"], 3: ["A", "retest A (UART only)", "release"]}[args.comparison_leg]
-            print(json.dumps({"action": "safe-pilot", "sequence": sequence,
+            if attended:
+                sequence = ["candidate SAFE", "SAFE capability probe", "FULL regulator homes and open-air 2104", "release SAFE"]
+            print(json.dumps({"action": args.action, "sequence": sequence,
                               **({"optimized_session": pilot_contract.LC001_OPTIMIZED_SESSION,
                                   "leg_transaction": comparison_key} if comparison_key else {}),
                               "target_policy": pilot_contract.LC001_WIRED_POLICY if args.bench_mode else "rom-serial-and-port",
@@ -1651,7 +1788,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if original["schema_name"] != SCHEMA_NAME or original["pi_target"] != [args.pi_user, args.pi_host]:
                 raise ValueError("report target or schema differs")
             session_id = str(UUID(original["transaction_id"]))
-            if args.close_of and original.get("action") not in {"roundtrip", "safe-pilot"}:
+            if args.close_of and original.get("action") not in {"roundtrip", "safe-pilot", "attended-2104"}:
                 raise ValueError("only a SAFE roundtrip or pilot can be closed through this interface")
             operation = "session-close" if args.close_of else "session-status"
             result = run_remote_roundtrip(pi_host=args.pi_host, pi_user=args.pi_user, identity_file=identity,
@@ -1665,6 +1802,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
 
     report = build_local_report()
+    if attended:
+        report.update(transaction_id=args.attended_2104_id, attended_2104_id=args.attended_2104_id)
     if args.pressure_freshness_id:
         report.update(transaction_id=args.pressure_freshness_id, pressure_freshness_id=args.pressure_freshness_id)
     if args.timed_pilot_id:
@@ -1717,10 +1856,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 REPO_ROOT, head=str(local["head"]), released_tag=args.released_tag
             )
             report["artifact_provenance"] = provenance
-            if args.action == "safe-pilot":
+            if pilot:
                 if pre_remote["development_machine_data"]["selected"]["machine_uuid"] != args.pilot_machine_uuid:
                     raise FirmwareWorkflowError("Pi machine UUID differs from the operator grant")
-                report["pilot_candidates"] = local_pilot_images(args.candidate_commit, args.released_tag, str(local["head"]), pressure_freshness=bool(args.pressure_freshness_id))
+                report["pilot_candidates"] = local_pilot_images(args.candidate_commit, args.released_tag, str(local["head"]), pressure_freshness=bool(args.pressure_freshness_id or attended))
                 report["pilot_expires_utc"] = args.pilot_expires_utc
         if args.retest_of is not None:
             with timing.phase("crash_retest_evidence"):
@@ -1764,8 +1903,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             "released_artifact_sha256": provenance["released"]["sha256"],
             "firmware_state_path": args.firmware_state_path,
         }
-        if args.action == "safe-pilot":
+        if pilot:
             request.update(pilot_candidates=report["pilot_candidates"], pilot_expires_utc=args.pilot_expires_utc)
+            if attended:
+                request.update(attended_2104_id=args.attended_2104_id, attended_confirmation=args.attended_confirmation)
             if comparison_key:
                 request.update(comparison_id=args.comparison_id, comparison_leg=args.comparison_leg)
             if args.pressure_freshness_id:
@@ -1787,7 +1928,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         with timing.phase("pi_firmware_transaction"):
             remote_result = run_remote_roundtrip(
                 pi_host=args.pi_host, pi_user=args.pi_user, identity_file=identity,
-                request=request, timeout_seconds=2760 if args.action == "safe-pilot" else 720,
+                request=request, timeout_seconds=2760 if pilot else 720,
             )
         # Retain the Pi verdict even when the following inventory loses SSH.
         report["remote_roundtrip"] = remote_result

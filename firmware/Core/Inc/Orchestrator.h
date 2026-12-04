@@ -9,6 +9,7 @@
 #include "semphr.h"
 #include "Stepper.h"
 #include "PressureRegulator.h"
+#include "PressureCadence.h"
 #include "BoardConfig.h"
 #include "FlashSafety.h"
 #include "FlashCyclePolicy.h"
@@ -49,6 +50,13 @@ class Orchestrator {
   friend class DiagnosticsRunner;
 
 public:
+  bool pressureSessionLive() const {
+    taskENTER_CRITICAL();
+    const bool live = _pressureSessionLease.live(HAL_GetTick()) && !_selfTestAbortRequested &&
+                      !_shutdownRequested && !_pauseRequested && !_clearRequested;
+    taskEXIT_CRITICAL();
+    return live;
+  }
   // the two command types we currently support
   enum CmdType : uint8_t {
     CMD_LED   = 0x01,  // flash LED
@@ -306,6 +314,7 @@ public:
 	  volatile bool _acknowledgeRequested = false;
 	  volatile bool _shutdownRequested = false;
 	  volatile bool _selfTestAbortRequested = false;
+  PressureSessionLease _pressureSessionLease;
 	  volatile bool _gripperRefreshResetRequested = false;
 
 

@@ -82,6 +82,29 @@ TEST(PressurePulseFreshness, OpenAirPressureRecoveryDoesNotCountAsStaleTime) {
   UNSIGNED_LONGS_EQUAL(4, row->startAge);
 }
 
+TEST(PressurePulseFreshness, AttendedHomeAndPulseLeaseCannotReviveAfterLossOrClose) {
+  PressureSessionLease lease;
+  const uint32_t start = UINT32_MAX - 100;
+  lease.begin(75, start);
+  CHECK_FALSE(lease.live(start));
+  CHECK_FALSE(lease.handles(74));
+  CHECK_TRUE(lease.handles(75));
+  lease.confirm(start + 250u);
+  CHECK_TRUE(lease.live(start + 1749u));
+  lease.confirm(start + 1750u);
+  CHECK_FALSE(lease.live(start + 1750u));
+  lease.begin(76, 2000);
+  lease.confirm(5000);
+  CHECK_FALSE(lease.live(5000));
+  lease.begin(77, 5000);
+  lease.confirm(5001);
+  lease.confirm(6100);
+  CHECK_TRUE(lease.live(7000));
+  lease.end();
+  lease.confirm(7001);
+  CHECK_FALSE(lease.live(7001));
+}
+
 TEST(PressurePulseFreshness, CadenceSeparatesLateReadFromUnknownPressureAndBoundsTrain) {
   PressureCadence trace{};
   trace.active = true;

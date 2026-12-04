@@ -848,7 +848,7 @@ Five measurement rows follow the build and boot witnesses. Rows 1050–1051 requ
 
 The owner closes by restoring v1.3.1, verifying strict SAFE 30/30 and returning normal host access. The Pi records `pressure-freshness/pressure-report.json`; the Windows roundtrip receipt includes the raw report and its digest. A failed diagnostic remains a failed session even when recovery succeeds. Reconcile an interruption with the existing session lookup/close and recovery procedure. Use the `pressure_freshness_v1` qualification manifest to normalize the raw report offline. LAB-11 covers per-port sample age and freshness-related pulse delays under representative load.
 
-### LAB-18 open-air timing, offline preparation
+### LAB-18 attended open-air 2104
 
 The open-air version of test 2104 uses the existing interleaved production dispense queue. The pressure-regulator home routine references the print and refuel syringes and checks both home outcomes. Targets are 1.0 psi print and 0.5 psi refuel. The train requests ten alternating cycles at 20 Hz, with print and refuel pulse widths of 1,300 and 3,000 microseconds. A head-free outlet vents to atmosphere on each pulse. Fresh pressure below the target band can legitimately delay subsequent pulses.
 
@@ -856,11 +856,21 @@ The optional FULL firmware selector 2149 enters these operations directly. It re
 
 Inspect a collected JSON report on Windows with `env\Scripts\python.exe tools\pressure_cadence_report.py <report.json>`. It checks the ordered result inventory, handshake, 20 successful alternating starts, per-start age and wait accounting. It reports lateness against both the current scheduled pulse and the original 25 ms spacing, so rebasing the scheduler after a slow recovery cannot hide accumulated delay. Times with fresh but unready pressure, times with a stale sample as the only observed blocker and times with overlapping or unknown conditions have distinct totals. A wholly healthy train can report zero freshness waits. Timer-start timestamps describe MCU command timing. Droplet delivery requires a separate physical measurement.
 
-The deployed SAFE session runner still accepts only its existing SAFE operations. Live use of this FULL diagnostic requires a separately qualified attended session path with explicit operations, expiry, cancellation and release recovery.
+The separate `Attended-2104` entry point admits one train on LC-001 per grant. At entry the attending operator confirms both pressure sensors are connected, no head is fitted, the unobstructed outlets can vent safely, pressure starts at ambient, the regulator drives can home, the gripper is empty, the envelope is clear and the emergency stop is within reach. The fixed Octopus, Pi USB port 3-1, BOOT/RESET and UART connections must stay in place. Reset and vent must be safe throughout. Grant at most 45 minutes and reserve the last ten for recovery.
 
-For the first attended FULL pilot, reuse the session lock, pinned images, strict SAFE build check, absolute expiry and recovery reserve. One grant should cover the approved fixture, homing, pressure regulation, pulse widths and count, permitted repeats, normal vent/shutdown and release restoration. Record setup, pressure settling, train and session close separately. The full machine capability list and the list of tests scheduled in that session are separate choices. See the [session capability and crash-recovery plan](hil_development_cycle_audit.md).
+Dry-run the exact untagged build with the existing Windows command:
 
-Before live use, exercise the actual dispatch path offline. It must identify the candidate and its supported selector before sending an actuating START, reject an unsupported or expired grant, and reconcile a reconnect without replaying a pulse train. Exercise expiry and revocation during homing and while waiting for pressure. Verify abort or safe recovery when UART is lost, followed by a single verified release restoration. After an unexpected reset, collect the crash record and re-establish the pressure references and fresh readings before resuming actuation within the grant.
+```powershell
+$candidate = git rev-parse HEAD
+$runId = [guid]::NewGuid().ToString()
+.\env\Scripts\python.exe tools\run_timed_safe_pilot.py --open-air-candidate $candidate --pi-host $piHost --run-id $runId --dry-run
+```
+
+For the approved session, use the same arguments with `--execute --operator $operator --expires-utc $expiresUtc --ssh-identity-file $key --output-root $evidenceRoot --attended-confirmation $confirmation`. Use the operator's current confirmation for this fixture. The accepted text is `I authorize one attended open-air 2104 on LC-001`. Take expiry from the grant time. Run the command once. It includes status, isolated sync and validation, installed writer exclusion, timing, one candidate flash and strict SAFE, a non-actuating probe, one FULL train, a verified v1.3.1 restoration and final status.
+
+The Pi consumes a SQLite permit before sending FULL START. A SAFE probe must first return the expected 2104 capability, build stamp and retained MCU boot count. The MCU emits build and boot again and waits for the first run-specific RESUME before homing. The Pi renews permission on correlated progress frames while the grant is active. A 1.5-second MCU deadline stops admission at the timer and cancels the diagnostic if renewals cease. The Windows command sends a heartbeat on the existing SSH connection. EOF or three seconds without a heartbeat requests closure. The Pi owner survives the client to perform recovery. A reset or fault ends this single-train attempt. A failed train keeps its failed verdict after successful restoration.
+
+Use the original roundtrip receipt with `-StatusOf` or `-CloseOf` for reconciliation or revocation. An emergency stop takes priority over software close. Raw probe, pressure results and any crash checkpoint are under the external Pi session's `attended-2104` directory. The Windows report includes the timing analysis and final released-state proof. The initial session qualifies only this fixture and workload. [Session capability design](hil_development_cycle_audit.md)
 
 ### Multi-candidate SAFE pilot
 

@@ -276,8 +276,13 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
         (request.selectedDiagnosticId != 0u) ? request.selectedDiagnosticId : request.selectedPressureTraceTest;
     const uint16_t selectedPressureTraceTest = request.selectedPressureTraceTest;
     const bool openAirCadence = selectedDiagnosticId == 2149u;
+    bool pressureGrantActive = false;
     const auto cadenceFault = [&]() {
       if (!openAirCadence) return false;
+      if (pressureGrantActive && !orchestrator.pressureSessionLive()) {
+        _selfTestAbortRequested = true;
+        return true;
+      }
       auto* sensor = PressureSensor::instance();
       return !sensor || sensor->numPorts() != 2 || sensor->isSafetyFaultLatched(0) ||
              sensor->isSafetyFaultLatched(1) || orchestrator._gantryMotionFailureLatched;
@@ -388,6 +393,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 				  };
 
                   auto finishSelfTestNow = [&]() -> DiagnosticsSummary {
+                    if (openAirCadence) orchestrator._pressureSessionLease.end();
                     // Every diagnostic exit is also a deferred-refresh teardown.
                     MX_GRIPPER_DisableDeferredRefresh();
                     comm->setStatusPaused(true);
@@ -414,7 +420,8 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
     auto emitBuild = [&]() {
       static const char stamp[] = __DATE__ " " __TIME__;
       char metrics[96];
-      snprintf(metrics, sizeof(metrics), "version_len=%u;build_epoch=%s", unsigned(strlen(stamp)), stamp);
+      snprintf(metrics, sizeof(metrics), "version_len=%u;build_epoch=%s;attended_2104=%u",
+               unsigned(strlen(stamp)), stamp, unsigned(LC_PRESSURE_PORTS == 2));
       return runOne(1006, "fw_build_info", true, metrics);
     };
     auto emitBoot = [&]() {
@@ -424,6 +431,11 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
       const bool pass = BuildCrashRecordSelfTestResult(snap, metrics, sizeof(metrics));
       return runOne(1041, "crash_record_retained_safe", pass, metrics);
     };
+    if (openAirCadence && !request.fullProfile && !request.runPressureDiagnostics && LC_PRESSURE_PORTS == 2) {
+      if (emitBuild() && emitBoot() && !failed)
+        runOne(2149, "pressure_session_probe", true, "selector=2149;actuated=0");
+      return finishSelfTestNow();
+    }
     if (openAirCadence && (!request.fullProfile || request.runPressureDiagnostics || LC_PRESSURE_PORTS != 2)) {
       runOne(2104, "pressure_recovery_trace_dual_interleaved", false, "gate=attended_dual_full");
       return finishSelfTestNow();
@@ -445,7 +457,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
     }
                   auto maybeSendProgress = [&](const char* stage) {
                     const uint32_t nowMs = HAL_GetTick();
-                    if ((nowMs - lastProgressEmitMs) < 1000u) {
+                    if ((nowMs - lastProgressEmitMs) < (openAirCadence ? 250u : 1000u)) {
                       return;
                     }
                     lastProgressEmitMs = nowMs;
@@ -9447,6 +9459,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 
                         if (openAirCadence) {
                           auto* printer = Printer::instance();
+#if (LC_PRESSURE_PORTS > 1)
                           auto& gripper = Gripper::instance();
                           if (!emitBuild() || !emitBoot() || failed || !printer || cadenceFault() ||
                               !PressureRegulator::tryGet(0) || !PressureRegulator::tryGet(1) || gripper.isRefreshing() ||
@@ -9456,12 +9469,34 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             runOne(2148, "pressure_home", false, "gate=idle_build_boot");
                             return finishSelfTestNow();
                           }
-                          selectedPressureHomePass = homeValveCharPressureRegulators();
+                          // Use the existing operator RESUME/ABORT frames. No motion is
+                          // admitted until the collector verifies this run's build and boot.
+                          taskENTER_CRITICAL();
+                          orchestrator._pressureSessionLease.begin(runId, HAL_GetTick());
+                          taskEXIT_CRITICAL();
+                          sendProgressStage("pressure_session_ready");
+                          const uint32_t grantWait = HAL_GetTick();
+                          while (!orchestrator.pressureSessionLive() && !_selfTestAbortRequested && HAL_GetTick() - grantWait < 3000u) {
+                            Watchdog_CheckIn(CRASH_TASK_ORCH);
+                            vTaskDelay(1);
+                          }
+                          if (!orchestrator.pressureSessionLive() || cadenceFault()) {
+                            runOne(2148, "pressure_home", false, "gate=session_grant");
+                            return finishSelfTestNow();
+                          }
+                          pressureGrantActive = true;
+                          const uint32_t homeStarted = HAL_GetTick();
+                          selectedPressureHomePass = homeValveCharPressureRegulators() &&
+                              orchestrator._argsHomeP.outcome == HomeInterruptionPolicy::Outcome::Succeeded &&
+                              orchestrator._argsHomeR.outcome == HomeInterruptionPolicy::Outcome::Succeeded;
+                          char homeMetrics[56];
+                          snprintf(homeMetrics, sizeof(homeMetrics), "channels=2;home_ms=%lu",
+                                   (unsigned long)(HAL_GetTick() - homeStarted));
                           if (!selectedPressureHomePass) {
                             cancelActiveHomesAndWait(BIT_HOME_P_DONE | BIT_HOME_R_DONE);
                             closeValveCharPressurePaths();
                           }
-                          if (!runOne(2148, "pressure_home", selectedPressureHomePass, "channels=2") ||
+                          if (!runOne(2148, "pressure_home", selectedPressureHomePass, homeMetrics) ||
                               !selectedPressureHomePass)
                             return finishSelfTestNow();
                           if (!printer->beginCadenceTrace()) {
@@ -9473,13 +9508,17 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           PressureTraceCaseMetrics result{};
                           runDualPressureTrace(&result, false, false);
                           if (!printer->idleForSensorDiagnostic()) printer->cancelDispense();
+                          // Regulation can itself have started a syringe home while recovering pressure.
+                          (void)PressureRegulator::regP().cancelActiveHome();
+                          (void)PressureRegulator::regR().cancelActiveHome();
                           closeValveCharPressurePaths();
+                          const bool homesSettled = orchestrator.waitForHomesSettled(1000u);
                           const uint32_t settleStart = HAL_GetTick();
                           while (!printer->idleForSensorDiagnostic() && HAL_GetTick() - settleStart < 1000u) {
                             Watchdog_CheckIn(CRASH_TASK_ORCH);
                             vTaskDelay(1);
                           }
-                          const bool idle = printer->idleForSensorDiagnostic() &&
+                          const bool idle = homesSettled && printer->idleForSensorDiagnostic() &&
                               PressureRegulator::regP().idleForSensorDiagnostic() &&
                               PressureRegulator::regR().idleForSensorDiagnostic() && areValvesClosed();
                           printer->setDispenseHz(savedRate);
@@ -9511,6 +9550,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                                 row.startAge <= PressureControlSample::MaxPulseAgeMs && row.port == i % 2u;
                             if (!runOne(2150u + i, "queued_pulse", pass, metrics)) break;
                           }
+#endif
                           return finishSelfTestNow();
                         }
                         selectedPressureHomePass = homeValveCharPressureRegulators();

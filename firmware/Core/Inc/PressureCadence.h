@@ -2,6 +2,30 @@
 
 #include <cstdint>
 
+class PressureSessionLease {
+public:
+  void begin(uint32_t run, uint32_t now) {
+    id = run;
+    renewed = now;
+    confirmed = false;
+    armed = true;
+  }
+  bool handles(uint32_t run) const { return id != 0 && id == run; }
+  bool active() const { return armed; }
+  void confirm(uint32_t now) {
+    if (armed && now - renewed < (confirmed ? 1500u : 3000u)) {
+      renewed = now;
+      confirmed = true;
+    }
+  }
+  bool live(uint32_t now) const { return armed && confirmed && now - renewed < 1500u; }
+  void end() { armed = false; }
+
+private:
+  volatile uint32_t id = 0, renewed = 0;
+  volatile bool confirmed = false, armed = false;
+};
+
 // At a readiness poll, attribute time only to conditions the MCU actually
 // observed. A stale value cannot establish the current pneumatic pressure.
 enum class PressureWait : uint8_t { Ready, Pressure, Freshness, Mixed, Count };

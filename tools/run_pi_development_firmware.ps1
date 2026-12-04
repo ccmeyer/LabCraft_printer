@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-  [ValidateSet("Roundtrip", "Safe-Pilot", "Pilot-Lock-Status", "Restore-Released", "Activate-Development")]
+  [ValidateSet("Roundtrip", "Safe-Pilot", "Attended-2104", "Pilot-Lock-Status", "Restore-Released", "Activate-Development")]
   [string]$Action = "Roundtrip",
   [Parameter(Mandatory = $true)]
   [string]$PiHost,
@@ -25,6 +25,7 @@ param(
   [string]$LegacyComparisonId = "",
   [string]$TimedPilotId = "",
   [string]$PressureFreshnessId = "",
+  [string]$Attended2104Id = "",
   [string]$PilotExpiresUtc = "",
   [string]$PilotMachineUuid = "",
   [switch]$BenchMode,
@@ -33,7 +34,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-if ($Action -eq "Safe-Pilot" -and -not $PSBoundParameters.ContainsKey("ReleasedTag")) {
+if ($Action -in @("Safe-Pilot", "Attended-2104") -and -not $PSBoundParameters.ContainsKey("ReleasedTag")) {
   throw "Safe-Pilot requires the explicitly granted recovery release tag."
 }
 $wrapperClock = [Diagnostics.Stopwatch]::StartNew()
@@ -78,6 +79,9 @@ if ($DryRun.IsPresent) {
 }
 if ($PressureFreshnessId) {
   $arguments += @("--pressure-freshness-id", $PressureFreshnessId)
+}
+if ($Attended2104Id) {
+  $arguments += @("--attended-2104-id", $Attended2104Id)
 }
 if ($BenchMode.IsPresent) {
   $arguments += "--bench-mode"

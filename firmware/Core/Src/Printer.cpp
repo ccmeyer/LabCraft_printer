@@ -148,7 +148,7 @@ bool Printer::startPressurePulses(bool print, bool refuel, bool requireReady, Pr
   bool allowStart = true;
   if (row) {
     const auto* sensor = PressureSensor::instance();
-    allowStart = sensor && sensor->numPorts() == 2 && !sensor->isSafetyFaultLatched(0) &&
+    allowStart = Orchestrator::instance()->pressureSessionLive() && sensor && sensor->numPorts() == 2 && !sensor->isSafetyFaultLatched(0) &&
                  !sensor->isSafetyFaultLatched(1);
   }
   const bool started = allowStart && startEligiblePressurePulses(print, refuel, eligible, start);

@@ -66,7 +66,8 @@ def analyze(report):
         ch["freshness_only_ms"] += m["stale_ms"]
         ch["fresh_but_unready_ms"] += m["reg_ms"]
         ch["overlapping_or_unknown_ms"] += m["mixed_ms"]
-    return {"channels": channels, "build_stamp": stamp, "boot": boot, "print_setup_ms": summary["p_setup"],
+    return {"channels": channels, "build_stamp": stamp, "boot": boot, "home_ms": rows[2]["metrics"].get("home_ms"),
+            "first_due_to_last_start_ms": previous_start, "print_setup_ms": summary["p_setup"],
             "refuel_setup_ms": summary["r_setup"], "status": "complete"}
 
 
