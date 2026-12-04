@@ -827,6 +827,31 @@ and grant when a case introduces a new physical capability. The generic
 qualification CLI can analyze saved results. Live execution uses the attended
 wrapper above.
 
+In attended sessions Windows flushes a heartbeat byte every 0.5 s on the same
+SSH stream that delivered the worker. The Pi owner monitors that stream.
+The bootstrap consumes exactly the announced source length, including when
+the first heartbeat arrives in the same pipe read. Git, bench, DFU, SAFE and
+app subprocesses receive EOF on standard input.
+On EOF, invalid data, a read error or 3 s of silence, the monitor requests
+session closure. The owner retains custody for the release restore and SAFE
+check. The Windows receipt records the number of heartbeat bytes flushed and
+the longest local gap in `windows_attendance`. The Pi records bytes received
+and maximum receive gap in `remote_roundtrip.attendance`, plus a loss reason,
+UTC observation time and time since the last heartbeat when loss is detected.
+The two counts cover different intervals. Use the original session's
+`-StatusOf` journal to confirm closure and the recovery receipt to confirm the
+installed release. Earlier receipts contain only the close flag.
+
+In LC-001 transaction `9a591c14-b8a3-4046-8ecc-cf5a6255e331` the Production
+image passed SAFE 30/30. The Pi remained on the same boot with 31.8 minutes
+of work time available when it refused app admission. The journal recorded
+a close request, followed by one verified `v1.3.1` restore and SAFE 30/30.
+The old receipt cannot identify its trigger. On the original supervisor,
+two ordinary test subprocesses each consumed seven live heartbeat bytes,
+and a coalesced first heartbeat stayed in the bootstrap reader's buffer.
+Offline regression tests exercise both cases and disconnect during candidate
+verification. [Heartbeat tests](../tests/test_attended_pressure.py) · [Release recovery tests](../tests/test_app_mcu_suite.py)
+
 ### LC-001 bench mode
 
 Use an exact pushed development commit for the Windows supervisor and detached

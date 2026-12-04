@@ -5,8 +5,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import socket
 import sqlite3
 import subprocess
+import threading
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -189,6 +191,56 @@ def test_bench_case_failure_or_success_always_restores(pilot, bench, qapp, tmp_p
             pilot.worker["session_grant"](dict(pilot.last_request, **changes))
     with pytest.raises(RuntimeError, match="already claimed"):
         pilot.dispatch(request=pilot.last_request)
+
+
+@pytest.mark.parametrize("loss", ["eof", "timeout"])
+def test_heartbeat_loss_during_candidate_blocks_app_and_restores_release(pilot, bench, monkeypatch, loss):
+    key = str(uuid4())
+    closed = threading.Event()
+    worker = pilot.worker
+    monkeypatch.setitem(worker, "LC001_UART", str(pilot.port))
+    original_run = worker["run"]
+    request_close = worker["hil_request_close"]
+    def record_close(root, session_id):
+        receipt = request_close(root, session_id)
+        closed.set()
+        return receipt
+
+    sender, receiver = socket.socketpair()
+    with sender, receiver:
+        # Windows sockets use recv in place of the Pi pipe's os.read.
+        monkeypatch.setitem(worker, "os", SimpleNamespace(**dict(vars(os), read=lambda fd, n: receiver.recv(n))))
+        monkeypatch.setitem(worker, "hil_request_close", record_close)
+        monkeypatch.setitem(worker, "detached_firmware_session",
+                            lambda request: worker["firmware_session"](request, attendance_fd=receiver.fileno()))
+        def dispatch(command, **options):
+            assert "tools.qualification.app_mcu_session" not in command
+            out = original_run(command, **options)
+            if "bash" in command and Path(command[command.index("--report") + 1]).parent.name == "candidate-1":
+                if loss == "eof":
+                    sender.shutdown(socket.SHUT_WR)
+                assert closed.wait(6), "Attendance loss did not close the session"
+            return out
+        monkeypatch.setitem(worker, "run", dispatch)
+        sender.sendall(b".")
+        expiry = (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()
+        code, _, receipt = pilot.attempt("--action", "safe-pilot", "--bench-mode", "--execute",
+            "--candidate-commit", pilot.commit, "--pilot-machine-uuid", pilot.uuid, "--pilot-expires-utc", expiry,
+            "--app-mcu-id", key, "--attended-confirmation", contract.APP_MCU_CONFIRMATION)
+
+    remote = receipt["remote_roundtrip"]
+    assert code != 0 and remote["attendance"]["reason"] == loss
+    assert remote["app_mcu"]["error"] == "Session is closing before same-image retest"
+    assert pilot.dispatched == [pilot.corrected, pilot.release]
+    assert [(stage["role"], stage["safe_validation"]["result_count"]) for stage in remote["stages"]] == [
+        ("candidate-1", 30), ("released-restore", 30)]
+    assert remote["final_evidence_verified"] and remote["final_firmware_role"] == "released"
+    assert remote["bench_exit"]["result"]["restored"] and bench[0][-1] == "leave"
+    journal = session.hil.hil_lookup(pilot.root / "control", key)
+    assert journal["state"] == "closed" and journal["close_requested"]
+    with pytest.raises(RuntimeError, match="already claimed"):
+        pilot.dispatch(request=pilot.last_request)
+    assert pilot.dispatched == [pilot.corrected, pilot.release]
 
 
 def test_windows_qualification_replays_trace_and_emits_standard_report(campaign, qapp, tmp_path):

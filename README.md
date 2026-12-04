@@ -588,7 +588,10 @@ $evidence = Join-Path $env:LOCALAPPDATA 'LabCraft\qualification\app-mcu'
 ```
 
 The preview is offline. The attended command, fixture conditions, evidence
-fields, and extension procedure are in the linked workflow.
+fields, and extension procedure are in the linked workflow. If an attended
+session closes early, inspect `windows_attendance` and
+`remote_roundtrip.attendance` in its `roundtrip.json`, together with the
+release SAFE and final status receipts.
 
 One owner grant covers LC-001, two reviewed commits, at most three candidate
 flashes (A, B, A) and one verified release restoration. Confirm the inhibited

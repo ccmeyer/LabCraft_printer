@@ -1,6 +1,7 @@
 from collections import deque
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
+import base64
 import json
 import io
 import os
@@ -186,7 +187,7 @@ def test_attended_dispatch_to_release(pilot, bench, cadence_report, monkeypatch,
             pilot.worker["session_grant"](dict(pilot.last_request, **change))
 
 
-@pytest.mark.parametrize("loss", ["eof", "silent"])
+@pytest.mark.parametrize("loss", ["eof", "timeout", "invalid_data", "read_error"])
 def test_windows_attendance_loss_revokes_owner_without_another_request(pilot, monkeypatch, loss):
     root = pilot.root / "control"
     key = str(uuid4())
@@ -195,16 +196,32 @@ def test_windows_attendance_loss_revokes_owner_without_another_request(pilot, mo
     with sender, receiver, control.PiHilSession.open(root, key, grant, boot="test-boot", clock=time.monotonic,
             duration=900, reserve=600, recovery_binding={"release": ["r", "s"]}) as owner:
         # Windows socket handles use recv instead of Linux's read(2).
-        monkeypatch.setitem(pilot.worker, "os", SimpleNamespace(read=lambda fd, n: receiver.recv(n)))
+        def read(fd, count):
+            data = receiver.recv(count)
+            if loss == "read_error" and data == b"x":
+                raise OSError(5, "injected read error")
+            return data
+        monkeypatch.setitem(pilot.worker, "os", SimpleNamespace(read=read))
         sender.sendall(b".")
-        pilot.worker["watch_attendance"](root, key, receiver.fileno())
+        evidence = pilot.worker["watch_attendance"](root, key, receiver.fileno())
         assert not owner.closing()
         if loss == "eof":
+            # Stay live across more than one entire silence deadline.
+            for _ in range(7):
+                time.sleep(0.5)
+                sender.sendall(b".")
+            assert not owner.closing()
             sender.shutdown(socket.SHUT_WR)
+        elif loss in ("invalid_data", "read_error"):
+            sender.sendall(b"x")
         deadline = time.monotonic() + 5
         while not owner.closing() and time.monotonic() < deadline:
             time.sleep(0.01)
         assert owner.closing()
+        assert evidence["status"] == "lost" and evidence["reason"] == loss
+        assert evidence["heartbeat_bytes"] == (8 if loss == "eof" else 1)
+        if loss == "timeout":
+            assert evidence["seconds_since_heartbeat"] >= 3
         owner.finish({"status": "failed"}, verified=True)
 
 
@@ -274,7 +291,16 @@ def test_windows_requires_the_ordered_motion_witnesses(campaign, cadence_report,
         assert campaign.result()["attended_2002"]["terminal_cycles"] == [2200, 1910, 2180]
 
 
-def test_windows_sender_streams_live_attendance_after_worker_source(monkeypatch):
+def test_coalesced_first_heartbeat_reaches_fd_and_truncated_source_never_runs():
+    packet = base64.b64encode(b"import os; print(os.read(0, 8).hex())")
+    command = [sys.executable, "-u", "-c", firmware.attended_worker_bootstrap(len(packet))]
+    healthy = subprocess.run(command, input=packet + b"..", capture_output=True, timeout=5, check=True)
+    assert healthy.stdout.strip() == b"2e2e"
+    torn = subprocess.run(command, input=packet[:-1], capture_output=True, timeout=5)
+    assert torn.returncode != 0 and not torn.stdout and b"Incomplete firmware worker source" in torn.stderr
+
+
+def test_windows_sender_reserves_heartbeat_for_owner_across_helpers(monkeypatch):
     # Run the same pipe bootstrap in a real child Python process, with no SSH or device.
     original_popen = subprocess.Popen
     def local(command, **options):
@@ -282,7 +308,18 @@ def test_windows_sender_streams_live_attendance_after_worker_source(monkeypatch)
         assert command[-2][0] == command[-2][-1] == "'"
         return original_popen([sys.executable, "-u", "-c", command[-2][1:-1], command[-1]], **options)
     monkeypatch.setattr(subprocess, "Popen", local)
-    monkeypatch.setattr(firmware, "REMOTE_FIRMWARE_ROUNDTRIP",
-        "import json, sys\nprint(json.dumps({'heartbeat': sys.stdin.buffer.read(1).decode()}))")
-    assert firmware.run_remote_roundtrip(pi_host="offline.invalid", pi_user="fixture", identity_file=None,
-        request={"action": "attended-2104", "bench_mode": True}, timeout_seconds=10) == {"heartbeat": "."}
+    # Use the production sender, SSH bootstrap and Pi subprocess helper. Only
+    # substitute the SSH executable and the hardware-facing worker entry point.
+    source, _ = firmware.REMOTE_FIRMWARE_ROUNDTRIP.rsplit('if __name__ == "__main__":', 1)
+    source += """
+reader = [sys.executable, "-c", "import sys; print(sys.stdin.buffer.read(7).decode())"]
+reads = [run(reader, owned_group=group).stdout.strip() for group in (False, True)]
+print(json.dumps({"helper_reads": reads, "owner": sys.stdin.buffer.read(2).decode()}))
+"""
+    monkeypatch.setattr(firmware, "REMOTE_FIRMWARE_ROUNDTRIP", source)
+    sent = {}
+    observed = firmware.run_remote_roundtrip(pi_host="offline.invalid", pi_user="fixture", identity_file=None,
+        request={"action": "safe-pilot", "app_mcu_id": str(uuid4()), "bench_mode": True},
+        timeout_seconds=15, attendance_trace=sent)
+    assert observed == {"helper_reads": ["", ""], "owner": ".."}
+    assert sent["heartbeat_bytes"] >= 2 and sent["max_gap_s"] > 0

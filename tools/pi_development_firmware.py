@@ -252,8 +252,10 @@ class HilCleanupUnverified(subprocess.SubprocessError):
 
 
 def run(args, *, cwd=None, timeout=30, env=None, text=True, owned_group=False):
+    # The detached attended owner receives the Windows heartbeat on stdin.
+    # Its helpers take their inputs from arguments, files or the device.
     if owned_group:
-        proc = subprocess.Popen(args, cwd=cwd, env=env, text=text, stdout=subprocess.PIPE,
+        proc = subprocess.Popen(args, cwd=cwd, env=env, text=text, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, start_new_session=True)
         try:
             try:
@@ -281,7 +283,7 @@ def run(args, *, cwd=None, timeout=30, env=None, text=True, owned_group=False):
             proc.stderr.close()
             proc.poll()
     return subprocess.run(
-        list(args), cwd=cwd, capture_output=True, text=text, check=False,
+        list(args), cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=text, check=False,
         timeout=timeout, env=env,
     )
 
@@ -930,8 +932,12 @@ def execute_firmware(request, owner):
             result = {"role": role, "status": "failed"}
             try:
                 def continuity(required_seconds):
-                    if owner.closing() or owner.expires - owner.reserve - owner.clock() < required_seconds or pi_boot_id() != owner.boot:
-                        raise ValueError("Same-image retest lost authority, Pi boot or recovery reserve")
+                    if pi_boot_id() != owner.boot:
+                        raise ValueError("Pi rebooted before same-image retest")
+                    if owner.expires - owner.reserve - owner.clock() < required_seconds:
+                        raise ValueError("Insufficient time before the same-image retest recovery reserve")
+                    if owner.closing():
+                        raise ValueError("Session is closing before same-image retest")
                     verify_session_target(workflow_payload, request)
                     if relevant_processes() or firmware_state.load_state(state_path).sha256 != current_state.sha256:
                         raise ValueError("Same-image retest lost custody or firmware-state continuity")
@@ -1164,6 +1170,8 @@ def execute_firmware(request, owner):
             report["final_firmware_role"] = "unchanged-preflight"
         report["failure"] = str(exc)
     report["completed_at_utc"] = now()
+    if getattr(owner, "attendance", None) is not None:
+        report["attendance"] = owner.attendance.copy()
     atomic_json(report_path, report)
     report["report_path"] = str(report_path)
     report["report_sha256"] = sha_file(report_path)
@@ -1261,14 +1269,38 @@ def check_optimized_reference(root, request):
 
 
 def watch_attendance(root, key, fd):
+    evidence = {"status": "waiting", "heartbeat_bytes": 0, "max_gap_s": 0.0}
+    last = time.monotonic()
+
     def receive():
-        ready, _, _ = select.select([fd], [], [], 3)
-        if not ready:
-            return False
-        data = os.read(fd, 4096)
-        return bool(data) and data.strip(b".") == b""
-    if fd is None or not receive():
-        raise RuntimeError("Attended session lacks a live Windows controller")
+        nonlocal last
+        try:
+            ready, _, _ = select.select([fd], [], [], 3)
+            data = os.read(fd, 4096) if ready else b""
+        except OSError as exc:
+            reason = "read_error"
+            evidence["errno"] = exc.errno
+        else:
+            if not ready:
+                reason = "timeout"
+            elif not data:
+                reason = "eof"
+            elif data.strip(b"."):
+                reason = "invalid_data"
+            else:
+                received = time.monotonic()
+                evidence.update(status="live", heartbeat_bytes=evidence["heartbeat_bytes"] + len(data),
+                                max_gap_s=max(evidence["max_gap_s"], received - last))
+                last = received
+                return True
+        evidence.update(status="lost", reason=reason, observed_at_utc=now(),
+                        seconds_since_heartbeat=time.monotonic() - last)
+        return False
+
+    if fd is None:
+        raise RuntimeError("Attended session lacks a Windows heartbeat stream")
+    if not receive():
+        raise RuntimeError("Attended session lacks a live Windows controller: " + evidence["reason"])
     def monitor():
         try:
             while receive():
@@ -1276,6 +1308,7 @@ def watch_attendance(root, key, fd):
         finally:
             hil_request_close(root, key)
     threading.Thread(target=monitor, daemon=True).start()
+    return evidence
 
 
 def firmware_session(request, attendance_fd=None):
@@ -1324,9 +1357,9 @@ def firmware_session(request, attendance_fd=None):
         owner.previous_comparison_state = previous_state
         if request["action"] in ("attended-2002", "attended-2104") or request.get("app_mcu_id"):
             try:
-                watch_attendance(root, key, attendance_fd)
-            except Exception:
-                owner.finish({"status": "failed", "error": "attended link unavailable"}, verified=True)
+                owner.attendance = watch_attendance(root, key, attendance_fd)
+            except Exception as exc:
+                owner.finish({"status": "failed", "error": str(exc)}, verified=True)
                 raise
         bench = request.get("bench_mode") is True
         old_session = request.get("recovery_of")
@@ -1451,6 +1484,22 @@ if __name__ == "__main__":
 '''
 
 
+def attended_worker_bootstrap(packet_size: int) -> str:
+    # read1() never takes more than the requested bytes from the OS pipe.
+    # After fork the attendance monitor reads that same pipe with os.read().
+    return f"""import base64, sys
+remaining = {packet_size}
+packet = bytearray()
+while remaining:
+    block = sys.stdin.buffer.read1(min(remaining, 65536))
+    if not block:
+        raise EOFError("Incomplete firmware worker source")
+    packet.extend(block)
+    remaining -= len(block)
+exec(base64.b64decode(packet, validate=True))
+"""
+
+
 def run_remote_roundtrip(
     *,
     pi_host: str,
@@ -1458,6 +1507,7 @@ def run_remote_roundtrip(
     identity_file: Path | None,
     request: Mapping[str, Any],
     timeout_seconds: int = 720,
+    attendance_trace: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     target = pi_host if "@" in pi_host else f"{pi_user}@{pi_host}"
     encoded = base64.urlsafe_b64encode(
@@ -1476,7 +1526,9 @@ def run_remote_roundtrip(
               + "\nexec(compile(SESSION_WORKER_SOURCE, '<firmware-owner>', 'exec'))\n")
     attended = request.get("action") in ("attended-2002", "attended-2104") or bool(request.get("app_mcu_id"))
     if attended:
-        command.extend(["python3", "-u", "-c", "'import sys,base64;exec(base64.b64decode(sys.stdin.buffer.readline()))'", encoded])
+        source_packet = base64.b64encode(source.encode())
+        bootstrap = attended_worker_bootstrap(len(source_packet))
+        command.extend(["python3", "-u", "-c", "'" + bootstrap + "'", encoded])
     else:
         command.extend(["python3", "-", encoded])
     try:
@@ -1487,16 +1539,23 @@ def run_remote_roundtrip(
                 writer = child.stdin
                 child.stdin = None
                 stopped = threading.Event()
+                trace = {} if attendance_trace is None else attendance_trace
                 def send_attendance():
                     try:
                         with writer:
-                            writer.write(base64.b64encode(source.encode()) + b"\n")
+                            writer.write(source_packet)
                             writer.flush()
+                            last_flush = time.monotonic()
+                            trace.update(heartbeat_bytes=0, max_gap_s=0.0)
                             while not stopped.wait(0.5):
                                 writer.write(b".")
                                 writer.flush()
-                    except (OSError, ValueError):
-                        pass
+                                flushed = time.monotonic()
+                                trace.update(heartbeat_bytes=trace["heartbeat_bytes"] + 1,
+                                             max_gap_s=max(trace["max_gap_s"], flushed - last_flush))
+                                last_flush = flushed
+                    except (OSError, ValueError) as exc:
+                        trace["write_error"] = type(exc).__name__
                 sender = threading.Thread(target=send_attendance, daemon=True)
                 sender.start()
                 try:
@@ -2011,10 +2070,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                            development_artifact_sha256=original_sha, recovery_controller_commit=local["head"],
                            bench_sha256=_sha256_bytes(_git_bytes(REPO_ROOT, f"{runner_commit}:tools/lc001_bench.py")),
                            recovery_dfu_sha256=_sha256_bytes(_git_bytes(REPO_ROOT, "HEAD:tools/lc001_restore_dfu.py")))
+        if attended or args.app_mcu_id:
+            report["windows_attendance"] = {}
         with timing.phase("pi_firmware_transaction"):
             remote_result = run_remote_roundtrip(
                 pi_host=args.pi_host, pi_user=args.pi_user, identity_file=identity,
                 request=request, timeout_seconds=2760 if pilot else 720,
+                attendance_trace=report.get("windows_attendance"),
             )
         # Retain the Pi verdict even when the following inventory loses SSH.
         report["remote_roundtrip"] = remote_result
