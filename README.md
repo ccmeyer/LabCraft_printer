@@ -593,7 +593,17 @@ session closes early, inspect `windows_attendance` and
 `remote_roundtrip.attendance` in its `roundtrip.json`, together with the
 release SAFE and final status receipts.
 
-One owner grant covers LC-001, two reviewed commits, at most three candidate
+To preview the [passive Production checks](docs/pi_development_workflow_plan.md#passive-production-checks)
+on the same inhibited fixture, use the measured Production image and this offline command.
+
+```powershell
+.\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host 192.168.0.51 --run-id $run --production-service-candidate $candidate --output-root $evidence --dry-run
+```
+
+Both heartbeat receipts list gaps over 1.5 seconds. The Pi records the session
+phase and closes on three seconds of silence.
+
+For the A/B/A pilot, one owner grant covers LC-001, two reviewed commits, at most three candidate
 flashes (A, B, A) and one verified release restoration. Confirm the inhibited
 motor supply, depressurized fixture, clear envelope and reachable emergency stop
 once at entry. On LC-001 also confirm the Octopus is the only STM32 target and

@@ -13,12 +13,27 @@ PILOT_SAFE_SOURCES = ("firmware/Core/Src/Diagnostics.cpp", "firmware/Core/Src/Or
 LC001_MACHINE_UUID = "29e9ecec-9fed-48e4-be7d-69d8e40bdea7"
 LC001_WIRED_POLICY = "lc001-wired-readback-v1"
 APP_MCU_CONFIRMATION = "I authorize the attended app-to-MCU transport suite on idle LC-001"
+PRODUCTION_SERVICE_CONFIRMATION = "I authorize the attended passive Production checks on idle LC-001"
+PRODUCTION_SERVICE_IMAGE = "6b934b22bf6bd60e366454e432694883a816a50e6eb916e64d501ea725fd9fca"
 ATTENDED_2002 = "I authorize one attended head-free 2002 on LC-001"
 ATTENDED_2104 = "I authorize one attended open-air 2104 on LC-001"
 LC001_UART = "/dev/ttyAMA0"
 # Immutable optimized leg of the matched LAB-84 measurement.
 LC001_OPTIMIZED_SESSION = "46a905c8-38b6-47ce-9a41-5c514cfa0f01"
 LC001_OPTIMIZED_REPORT_SHA = "340cdf3b86145faf5aa53ce3469a51fe5bbf18c5c9bef1eda3eae497626b5b13"
+
+
+def idle_session_id(request):
+    service = request.get("production_service_id")
+    return request.get("app_mcu_id") if service is None else service
+
+
+def record_heartbeat_gap(evidence, started, previous, observed, **details):
+    gap = observed - previous
+    if gap > 1.5:
+        evidence["gaps"].append(dict(gap_s=gap, elapsed_s=observed - started,
+                                     observed_monotonic_s=observed, **details))
+    return gap
 
 
 def comparison_session(campaign, leg):
@@ -48,8 +63,8 @@ def pilot_build_stamp(image):
     return stamp
 
 
-def pilot_images(commits, read_image, release, *, single_candidate=False, pressure_freshness=False):
-    expected = 1 if single_candidate or pressure_freshness else 2
+def pilot_images(commits, read_image, release, *, single_candidate=False, pressure_freshness=False, production_service=False):
+    expected = 1 if single_candidate or pressure_freshness or production_service else 2
     if (len(commits) != expected or len(set(commits)) != expected
             or not all(re.fullmatch(r"[0-9a-f]{40}", item) for item in commits)):
         raise ValueError(f"Pilot requires {expected} distinct full candidate commit IDs")
@@ -62,6 +77,8 @@ def pilot_images(commits, read_image, release, *, single_candidate=False, pressu
             raise ValueError("The two candidates and release require distinguishable build stamps")
         stamps.add(stamp)
         images.append({"commit": commit, "sha256": hashlib.sha256(data).hexdigest(), "build_stamp": stamp})
+    if production_service and images[0]["sha256"] != PRODUCTION_SERVICE_IMAGE:
+        raise ValueError("The candidate differs from the measured Production image")
     return images
 
 

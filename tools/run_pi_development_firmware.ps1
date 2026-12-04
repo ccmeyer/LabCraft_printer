@@ -25,6 +25,7 @@ param(
   [string]$LegacyComparisonId = "",
   [string]$TimedPilotId = "",
   [string]$AppMcuId = "",
+  [string]$ProductionServiceId = "",
   [string]$PressureFreshnessId = "",
   [string]$Attended2002Id = "",
   [string]$Attended2104Id = "",
@@ -81,6 +82,9 @@ if ($DryRun.IsPresent) {
 }
 if ($AppMcuId) {
   $arguments += @("--app-mcu-id", $AppMcuId)
+}
+if ($ProductionServiceId) {
+  $arguments += @("--production-service-id", $ProductionServiceId)
 }
 if ($PressureFreshnessId) {
   $arguments += @("--pressure-freshness-id", $PressureFreshnessId)

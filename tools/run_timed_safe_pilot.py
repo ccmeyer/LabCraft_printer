@@ -19,7 +19,7 @@ import pi_development_firmware as firmware
 import pi_development_workflow as workflow
 import pressure_cadence_report
 import motion_completion_report
-from qualification import app_mcu_report
+from qualification import app_mcu_report, production_service
 from qualification.artifacts import create_run_artifacts
 from qualification.manifest import load_manifest
 from qualification.report import write_qualification_artifacts
@@ -141,12 +141,15 @@ def execute(args, parent, *, started, started_utc, run=invoke):
     motion = getattr(args, "motion_candidate", None)
     open_air = getattr(args, "open_air_candidate", None)
     app_mcu = getattr(args, "app_mcu_candidate", None)
-    candidate = motion or app_mcu or open_air or getattr(args, "pressure_candidate", None)
-    measurement = "attended_2002" if motion else "app_mcu" if app_mcu else "attended_2104" if open_air else "pressure_freshness"
+    service = getattr(args, "production_service_candidate", None)
+    idle = app_mcu or service
+    candidate = motion or idle or open_air or getattr(args, "pressure_candidate", None)
+    measurement = ("production_service" if service else "app_mcu" if app_mcu else "attended_2002" if motion
+                   else "attended_2104" if open_air else "pressure_freshness")
     pilot_step = "attended-2002" if motion else "attended-2104" if open_air else "safe-pilot"
     record = {"run_id": args.run_id, "status": "running", "phases": [],
               "started_at_utc": started_utc, "expires_utc": args.expires_utc}
-    record.update({("motion_candidate" if motion else "app_mcu_candidate" if app_mcu else "open_air_candidate" if open_air else "pressure_candidate"): candidate} if candidate else {"legacy": LEGACY})
+    record.update({(measurement + "_candidate" if idle else "motion_candidate" if motion else "open_air_candidate" if open_air else "pressure_candidate"): candidate} if candidate else {"legacy": LEGACY})
     path = root / "timing.json"
 
     def step(name, script, action, **extra):
@@ -181,6 +184,8 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                      dict(TimedPilotId=args.run_id, CandidateCommit=list(CANDIDATES)))
             if app_mcu:
                 scope = dict(AppMcuId=args.run_id, CandidateCommit=[candidate], AttendedConfirmation=args.attended_confirmation)
+            if service:
+                scope = dict(ProductionServiceId=args.run_id, CandidateCommit=[candidate], AttendedConfirmation=args.attended_confirmation)
             if open_air:
                 scope = dict(Attended2104Id=args.run_id, CandidateCommit=[candidate],
                              AttendedConfirmation=args.attended_confirmation)
@@ -220,21 +225,31 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                     or stages[0]["source_commit"] != candidate or stages[1]["artifact_sha256"] != wired.RELEASE
                     or any(s["safe_validation"]["result_count"] != 30 for s in stages)
                     or probe["status"] != "passed" or probe["flash_count"] != 0
-                    or (not app_mcu and probe["motion_validation" if motion else "pressure_validation"]["report_sha256"] != probe["collector_evidence"]["sha256"])):
+                    or (not idle and probe["motion_validation" if motion else "pressure_validation"]["report_sha256"] != probe["collector_evidence"]["sha256"])):
                 raise ValueError("Missing candidate qualification or verified release/host restoration")
-            if app_mcu:
-                observed = probe["app_report"]
-                rows = app_mcu_report.analyze(observed["events"])
-                required = load_manifest(app_mcu_report.SUITE).required_host_checks
-                if (hashlib.sha256(app_mcu_report.evidence_bytes(observed)).hexdigest() != probe["app_report_sha256"]
+            if idle:
+                analyzer = production_service if service else app_mcu_report
+                report_key = "service_report" if service else "app_report"
+                observed = probe[report_key]
+                rows = analyzer.analyze(observed["cases"] if service else observed["events"])
+                required = load_manifest(analyzer.SUITE).required_host_checks
+                if service:
+                    witness = probe["qualification_raw"]
+                    ids = [r["details"]["run_id"] for r in rows] + [probe["prior_run_id"], witness["run_id"]]
+                    if (len(set(ids)) != len(ids) or stages[0]["artifact_sha256"] != contract.PRODUCTION_SERVICE_IMAGE
+                            or observed["binding"]["suite"] != analyzer.SUITE
+                            or observed["binding"]["machine_uuid"] != contract.LC001_MACHINE_UUID
+                            or contract.safe_boot_count(witness) != probe["mcu_boot_count"]):
+                        raise ValueError("Production service image, target, boot or run identities differ")
+                if (hashlib.sha256(app_mcu_report.evidence_bytes(observed)).hexdigest() != probe[report_key + "_sha256"]
                         or observed["session"] != args.run_id or observed["binding"]["commit"] != candidate
                         or observed["binding"]["image"] != stages[0]["artifact_sha256"]
-                        or observed["suite"] != app_mcu_report.SUITE or observed["status"] != "passed"
+                        or observed["suite"] != analyzer.SUITE or observed["status"] != "passed"
                         or tuple(r["name"] for r in rows) != required
                         or rows != observed["host_checks"] or not all(r["pass"] for r in rows)
                         or rows != [r for r in probe["qualification_raw"]["host_checks"]
                                     if r["name"] in required]):
-                    raise ValueError("Windows could not corroborate the app-to-MCU trace")
+                    raise ValueError("Windows could not corroborate the idle qualification trace")
                 record[measurement] = rows
             else:
                 record[measurement] = probe["motion_validation" if motion else "pressure_validation"]
@@ -251,13 +266,13 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                     raise ValueError("Windows could not corroborate the Pi pressure timing report")
             else:
                 artifacts = create_run_artifacts("LC-001", output_root=root / "qualification")
-                if app_mcu:
-                    trace_path = artifacts.run_dir / "app-mcu.json"
+                if idle:
+                    trace_path = artifacts.run_dir / ("production-service.json" if service else "app-mcu.json")
                     trace_path.write_bytes(app_mcu_report.evidence_bytes(observed))
-                    record["app_trace"] = str(trace_path)
+                    record["service_trace" if service else "app_trace"] = str(trace_path)
                 qualification = write_qualification_artifacts(
-                    probe["qualification_raw"] if app_mcu else probe["pressure_report"],
-                    load_manifest(app_mcu_report.SUITE if app_mcu else "pressure_freshness_v1"),
+                    probe["qualification_raw"] if idle else probe["pressure_report"],
+                    load_manifest(analyzer.SUITE if idle else "pressure_freshness_v1"),
                     {"machine_id": "LC-001", "machine_uuid": contract.LC001_MACHINE_UUID},
                     artifacts, fixture_id="lc001_inhibited",
                 )
@@ -286,6 +301,7 @@ def main(argv=None):
     parser.add_argument("--ssh-identity-file", type=Path)
     parser.add_argument("--run-id", required=True)
     candidates = parser.add_mutually_exclusive_group()
+    candidates.add_argument("--production-service-candidate", help="Exact HEAD carrying the measured Production image for passive service checks")
     candidates.add_argument("--app-mcu-candidate", help="Exact reviewed HEAD for the attended app transport suite")
     candidates.add_argument("--pressure-candidate", help="Exact reviewed HEAD for the count-only sensor diagnostic")
     candidates.add_argument("--motion-candidate", help="Exact reviewed HEAD for attended head-free 2002")
@@ -315,8 +331,11 @@ def main(argv=None):
         head = firmware._git_text(firmware.REPO_ROOT, "rev-parse", "HEAD")
         if args.app_mcu_candidate and args.execute and args.attended_confirmation != contract.APP_MCU_CONFIRMATION:
             raise ValueError("A fresh attended app-to-MCU fixture confirmation is required")
-        candidate = args.motion_candidate or args.app_mcu_candidate or args.open_air_candidate or args.pressure_candidate
-        images = (firmware.local_pilot_images([candidate], RELEASE_TAG, head, single_candidate=True)
+        if args.production_service_candidate and args.execute and args.attended_confirmation != contract.PRODUCTION_SERVICE_CONFIRMATION:
+            raise ValueError("A fresh attended passive Production fixture confirmation is required")
+        candidate = args.production_service_candidate or args.motion_candidate or args.app_mcu_candidate or args.open_air_candidate or args.pressure_candidate
+        images = (firmware.local_pilot_images([candidate], RELEASE_TAG, head, single_candidate=True,
+                                              production_service=bool(args.production_service_candidate))
                   if candidate else firmware.local_pilot_images(list(CANDIDATES), RELEASE_TAG, head))
         tag_commit = firmware._git_text(firmware.REPO_ROOT, "rev-parse", RELEASE_TAG + "^{commit}")
         release = firmware._git_bytes(firmware.REPO_ROOT, f"{RELEASE_TAG}:{firmware.ARTIFACT_RELATIVE_PATH}")
@@ -325,6 +344,11 @@ def main(argv=None):
         if not candidate and {i["commit"]: i["sha256"] for i in images} != CANDIDATES:
             raise ValueError("Candidate images differ from the recorded comparison")
         if args.dry_run:
+            if args.production_service_candidate:
+                print(json.dumps({"run_id": args.run_id, "suite": production_service.SUITE, "images": images,
+                    "release": RELEASE_TAG, "sequence": ["candidate SAFE", *production_service.CASES,
+                    "same-image SAFE witness", "release SAFE"], "recovery_reserve_s": 600}, indent=2))
+                return 0
             if args.motion_candidate:
                 print(json.dumps({"run_id": args.run_id, "action": "attended-2002", "images": images, "release": RELEASE_TAG,
                     "selector": 2002, "sequence": ["candidate SAFE", "SAFE motion probe", "home Z/X/Y",

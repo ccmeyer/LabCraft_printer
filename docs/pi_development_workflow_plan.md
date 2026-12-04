@@ -838,6 +838,11 @@ check. The Windows receipt records the number of heartbeat bytes flushed and
 the longest local gap in `windows_attendance`. The Pi records bytes received
 and maximum receive gap in `remote_roundtrip.attendance`, plus a loss reason,
 UTC observation time and time since the last heartbeat when loss is detected.
+Both receipts store a `gaps` list for intervals strictly over 1.5 s, with
+duration, local elapsed time and monotonic observation time. Each Pi entry also
+identifies the phase, bytes read and whether the read delivered a heartbeat or
+detected loss. Compare elapsed intervals within each host. Their monotonic clocks
+have different origins. A logged gap on a healthy read allows the session to continue.
 The two counts cover different intervals. Use the original session's
 `-StatusOf` journal to confirm closure and the recovery receipt to confirm the
 installed release. Earlier receipts contain only the close flag.
@@ -850,7 +855,41 @@ The old receipt cannot identify its trigger. On the original supervisor,
 two ordinary test subprocesses each consumed seven live heartbeat bytes,
 and a coalesced first heartbeat stayed in the bootstrap reader's buffer.
 Offline regression tests exercise both cases and disconnect during candidate
-verification. [Heartbeat tests](../tests/test_attended_pressure.py) · [Release recovery tests](../tests/test_app_mcu_suite.py)
+verification. [Heartbeat tests](../tests/test_attended_pressure.py) Â· [Release recovery tests](../tests/test_app_mcu_suite.py)
+
+### Passive Production checks
+
+Use a fresh UUID and the exact pushed HEAD carrying the measured 311,632-byte
+Production image. The attended fixture requires both pressure sensors connected,
+both outlets head-free, empty gripper, ambient pressure, motor power inhibited
+throughout, safe shutdown and venting, clear envelope and reachable E-stop.
+Keep the sole Octopus on witnessed Pi USB port `3-1` with fixed BOOT/RESET and
+UART wiring. Under one 45-minute grant the timed command checks initial status,
+sync, validation and writer exclusion, flashes the candidate once and checks its
+build stamp and SAFE 30/30. The Pi then admits four fixed SAFE requests.
+
+| Selector | Required observation |
+| --- | --- |
+| 1054 | One second of new samples on both channels, at least 49 per channel. |
+| 2210 | Ten seconds at ambient, at least 490 samples per channel. Both pressure checks require a fresh final sample, maximum gap at most 20 ms and zero rejects or latched faults. The raw reading and span are recorded for each channel. |
+| 2090 | TMC2208 initialization snapshot with the expected register settings, four successful writes at initialization and zero failures. This check reads the snapshot with motor power inhibited. |
+| 1049 | Exactly one failed result named `unsupported_diagnostic` with `gate=production_selector`, the matching DONE counts and clean transport teardown. The raw collector exits 2. The qualification counts this explicit refusal as a pass. |
+
+Each check uses its own run ID. The Pi journals the single-use permit and checks
+it before each HELLO and START. The suite stops at the first failed check.
+A second, collector-only SAFE proves continuity of the candidate build and MCU
+boot. The final ten minutes are reserved for verified `v1.3.1` restoration, release
+SAFE 30/30 and return to normal host access. Windows replays the raw per-selector
+reports and writes `production-service.json` alongside the qualification verdict.
+
+```powershell
+$run = [guid]::NewGuid().ToString()
+$candidate = git rev-parse HEAD
+$evidence = Join-Path $env:LOCALAPPDATA 'LabCraft\qualification\production-head-free'
+.\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host 192.168.0.51 --run-id $run --production-service-candidate $candidate --output-root $evidence --dry-run
+# Use the attending operator and the actual approved expiry for the live run.
+.\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host 192.168.0.51 --run-id $run --production-service-candidate $candidate --output-root $evidence --operator $operator --expires-utc $expiry --attended-confirmation "I authorize the attended passive Production checks on idle LC-001" --execute
+```
 
 ### LC-001 bench mode
 
@@ -923,7 +962,7 @@ $runId = [guid]::NewGuid().ToString()
 
 The command checks Status, Sync, Validate and installed writer exclusion. It takes LC-001 bench custody, flashes the candidate once and verifies plain SAFE 30/30 and live build identity. A separate UART collector runs selector 1049 with both regulators idle, motor power inhibited and the printer depressurized. It checks the same MCU boot and image and consumes zero flash permits.
 
-Five measurement rows follow the build and boot witnesses. Rows 1050–1051 require an unacknowledged receive on each port, unchanged last-good tick, zero count-only pulse starts after failure, completed bus recovery and a new reading. Rows 1052–1053 measure silent-channel expiry, independent and paired admission, and recovery. Row 1054 measures both ports over one second of normal acquisition against the 20 ms limit. Electrical valve edges, a stuck bus and concurrent-load timing require separate evidence.
+Five measurement rows follow the build and boot witnesses. Rows 1050â€“1051 require an unacknowledged receive on each port, unchanged last-good tick, zero count-only pulse starts after failure, completed bus recovery and a new reading. Rows 1052â€“1053 measure silent-channel expiry, independent and paired admission, and recovery. Row 1054 measures both ports over one second of normal acquisition against the 20 ms limit. Electrical valve edges, a stuck bus and concurrent-load timing require separate evidence.
 
 The owner closes by restoring v1.3.1, verifying strict SAFE 30/30 and returning normal host access. The Pi records `pressure-freshness/pressure-report.json`; the Windows roundtrip receipt includes the raw report and its digest. A failed diagnostic remains a failed session even when recovery succeeds. Reconcile an interruption with the existing session lookup/close and recovery procedure. Use the `pressure_freshness_v1` qualification manifest to normalize the raw report offline. LAB-11 covers per-port sample age and freshness-related pulse delays under representative load.
 
@@ -1141,7 +1180,7 @@ receipt after a disconnect. Keep failed timing evidence for diagnosis.
 
 #### Single-command result on LC-001, 3 December 2026
 
-One attended A → B → A run with supervisor `c0afcd97` took **272.56 s**
+One attended A â†’ B â†’ A run with supervisor `c0afcd97` took **272.56 s**
 between Status receipts, saving **149.88 s (35.48%)** against the recorded
 legacy run. This met the 25% target. All four downloads, including the closing
 restoration, passed the same strict SAFE 30/30 inventory and host handshake.

@@ -1,0 +1,12 @@
+{
+  "schema_version": "qualification_manifest_v0",
+  "manifest_id": "production_service_v1",
+  "name": "Passive Production service checks",
+  "profile": "SAFE",
+  "lifecycle": "active",
+  "description": "Three passive selectors and the explicit Production rejection of developer selector 1049, bound to a same-image SAFE witness.",
+  "expected_test_ids": [1001,1002,1003,1004,1005,1006,1007,1010,1011,1012,1013,1020,1021,1030,1040,1041,1042,1043,1044,2001,2002,2003,2004,2005,2006,2007,2008,2201,2202,2203],
+  "enforce_expected_test_ids": true,
+  "required_host_checks": ["sample-timing", "ambient-pressure", "driver-config", "reject-1049"],
+  "fixtures": [{"fixture_id": "lc001_inhibited", "operator_note": "Attended LC-001, head-free, both sensors connected, ambient pressure, motor power inhibited and safe shutdown/venting."}]
+}

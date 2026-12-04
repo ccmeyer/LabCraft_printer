@@ -51,6 +51,8 @@ class Permit:
 
 
 def collect(permit, session, folder):
+    if permit.binding.get("suite", report.SUITE) != report.SUITE:
+        raise ValueError("Permit belongs to a different suite")
     from tools import firmware_state
     from AppVersion import get_app_version
     from ApplicationComposition import ApplicationRoots, DEVELOPMENT_HARDWARE_RUNTIME_CONTEXT

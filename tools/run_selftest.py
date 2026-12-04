@@ -19,7 +19,8 @@ except ImportError:
 START_BYTE = 0xAA
 SERVICE_CHECKS = {
     "sample-timing": (1054, "pressure_round_robin"),
-    "ambient-pressure": (2210, "pressure_sensor_idle_stability_factory"),
+    # DiagnosticResultEmitter transmits at most 32 name bytes.
+    "ambient-pressure": (2210, "pressure_sensor_idle_stability_f"),
     "driver-config": (2090, "tmc2208_production_mres3_config"),
 }
 
@@ -1268,7 +1269,7 @@ def _write_sweep_artifacts(base_out: str, run_id: int, results: list[dict]) -> t
     return json_path, csv_path
 
 
-def run(args: argparse.Namespace, *, attended_pressure=None) -> int:
+def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None) -> int:
     if serial is None:
         print("Missing dependency: pyserial (import serial failed).")
         return 3
@@ -1289,6 +1290,9 @@ def run(args: argparse.Namespace, *, attended_pressure=None) -> int:
         run_id = attended_pressure.new_run_id()
     effective_timeout_ms = int(args.timeout_ms)
     service = SERVICE_CHECKS.get(getattr(args, "service_check", None))
+    if service_permit is not None and (profile != "SAFE" or attended_pressure is not None
+            or bool(service) == bool(getattr(args, "pressure_freshness_suite", False))):
+        raise ValueError("Production service permit requires exactly one fixed SAFE selector")
     if service and (profile != "SAFE" or attended_pressure is not None or custom_trace_config
                     or getattr(args, "pressure_trace", False) or getattr(args, "camera_benchmark", False)):
         print("Service observations require the dedicated SAFE request.")
@@ -1315,7 +1319,7 @@ def run(args: argparse.Namespace, *, attended_pressure=None) -> int:
     startup_reset_report = None
     reset_report_details = None
     reset_capture = None
-    write_options = {"write_timeout": 0.25} if attended_pressure is not None else {}
+    write_options = {"write_timeout": 0.25} if attended_pressure is not None or service_permit is not None else {}
     with serial.Serial(args.port, args.baud, timeout=0.1, **write_options) as ser:
         reader = FrameReader()
         frame_inbox = deque()
@@ -1376,7 +1380,11 @@ def run(args: argparse.Namespace, *, attended_pressure=None) -> int:
         while time.monotonic() < hello_deadline:
             now = time.monotonic()
             if now >= next_hello_send:
-                ser.write(build_control(CMD_HELLO, hello_seq8, run_id))
+                hello = build_control(CMD_HELLO, hello_seq8, run_id)
+                if service_permit is None:
+                    ser.write(hello)
+                else:
+                    service_permit.write(lambda: ser.write(hello))
                 hello_retries_sent += 1
                 next_hello_send = now + (hello_retry_ms / 1000.0)
             observed_uart_bytes += _read_completed_frames(
@@ -1510,7 +1518,12 @@ def run(args: argparse.Namespace, *, attended_pressure=None) -> int:
         tlvs += bytes([TAG_TIMEOUT_MS, 4]) + effective_timeout_ms.to_bytes(4, "little")
         selftest_seq32 = next_seq32 if use_selftest_transport else run_id
         start_frame = build_control(CMD_SELFTEST_START, 2, selftest_seq32, tlvs)
-        if attended_pressure is None:
+        if service_permit is not None:
+            if (profile != "SAFE" or not (service or getattr(args, "pressure_freshness_suite", False))
+                    or not got_hello_ack or not use_selftest_transport or startup_reset_report):
+                raise ValueError("Production service START lacks a healthy SAFE transport")
+            service_permit.write(lambda: ser.write(start_frame))
+        elif attended_pressure is None:
             ser.write(start_frame)
         else:
             if not got_hello_ack or not use_selftest_transport or startup_reset_report:
@@ -1535,7 +1548,7 @@ def run(args: argparse.Namespace, *, attended_pressure=None) -> int:
                 while frame_inbox and not start_ack_pass:
                     frame = frame_inbox.popleft()
                     if capture_startup_reset_report(frame):
-                        if attended_pressure is not None:
+                        if attended_pressure is not None or service_permit is not None:
                             aborted = True
                             return write_report_and_return(3)
                         continue
@@ -1562,7 +1575,7 @@ def run(args: argparse.Namespace, *, attended_pressure=None) -> int:
                         start_ack_details["reason"] = "malformed_ack"
                         break
                     if ack_result_code in (ACK_RESULT_ACCEPTED, ACK_RESULT_DUPLICATE):
-                        if attended_pressure is not None and ack_result_code != ACK_RESULT_ACCEPTED:
+                        if (attended_pressure is not None or service_permit is not None) and ack_result_code != ACK_RESULT_ACCEPTED:
                             aborted = True
                             return write_report_and_return(3)
                         start_ack_pass = True
@@ -1695,7 +1708,7 @@ def run(args: argparse.Namespace, *, attended_pressure=None) -> int:
                     continue
 
                 if cmd == CMD_RESET_REPORT:
-                    if capture_startup_reset_report(frame) and attended_pressure is None:
+                    if capture_startup_reset_report(frame) and attended_pressure is None and service_permit is None:
                         frame_snapshot.update(startup_reset_report or {})
                         frame_snapshot["startup"] = True
                         recent_frames.append(frame_snapshot)
@@ -1764,6 +1777,9 @@ def run(args: argparse.Namespace, *, attended_pressure=None) -> int:
                             },
                         )
                         if _is_operator_prompt_stage(stage) and stage not in operator_prompted_stages:
+                            if service_permit is not None:
+                                ser.write(build_control(CMD_SELFTEST_ABORT, operator_control_seq8, selftest_seq32))
+                                raise ValueError("Unexpected operator prompt during passive Production check")
                             operator_prompted_stages.add(stage)
                             prompt_message = _operator_prompt_message(stage)
                             _emit_selftest_event(
