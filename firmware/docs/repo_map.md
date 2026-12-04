@@ -125,6 +125,8 @@ This document maps the `firmware/` directory, startup/runtime entry points, majo
 
 `PressureFreshnessDiagnostic.cpp` runs the opt-in LC-001 diagnostic (selector 1049). It collects live sensor data and substitutes an in-memory counter for valve timer starts. `PressureFreshnessProbe.h` holds the one-shot mux omission and acquisition interval counters. See the [attended workflow](../../docs/pi_development_workflow_plan.md#attended-lc-001-pressure-freshness-diagnostic).
 
+`PressureCadence.h` records the 20 queued timer starts for the open-air variant of test 2104. The dedicated FULL selector 2149 verifies print/refuel regulator homing and returns its per-pulse observations after the train. See [open-air timing](../../docs/pi_development_workflow_plan.md#lab-18-open-air-timing-offline-preparation).
+
 - Sensors:
   - `firmware/Core/Inc/PressureSensor.h`, `firmware/Core/Src/PressureSensor.cpp`
   - Functions: `PressureSensor::start`, `PressureSensor::taskLoop`, `getControlSample`, `getLatestRaw`, `getAverageRaw`

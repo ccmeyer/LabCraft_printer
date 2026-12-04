@@ -448,10 +448,12 @@ void PressureRegulator::updateTargetTransitionMonitor(int32_t position,
 }
 
 
-void PressureRegulator::start() {
+void PressureRegulator::start(bool clearSafetyFault) {
   if (_active) return;
+  auto* sensor = PressureSensor::instance();
+  if (!sensor || (!clearSafetyFault && sensor->isSafetyFaultLatched(_sensorPort))) return;
   _active = true;
-  PressureSensor::instance()->clearSafetyFault(_sensorPort);
+  if (clearSafetyFault) sensor->clearSafetyFault(_sensorPort);
 
   _quietActive   = false;
   _quietPreHold  = false;
@@ -1127,13 +1129,26 @@ void PressureRegulator::requestSafetyHome() {
 }
 
 
-bool PressureRegulator::isPressureOk() const {
+bool PressureRegulator::isPressureOk(PressureAdmission* observation) const {
   const auto* sensor = PressureSensor::instance();
-  if (sensor == nullptr) return false;
+  if (sensor == nullptr) {
+    if (observation) observation->now = HAL_GetTick();
+    return false;
+  }
   taskENTER_CRITICAL();
   const auto sample = sensor->getControlSample(_sensorPort);
-  const bool ready = _pressureOk && _pulseReadiness.qualifiedFor(sample, HAL_GetTick(), _readyCfg.consecutiveSamples) &&
+  const uint32_t now = HAL_GetTick();
+  const bool ready = _pressureOk && _pulseReadiness.qualifiedFor(sample, now, _readyCfg.consecutiveSamples) &&
       PressureRegulatorMath::pressureReadyForRequestedTarget(sample.raw, _target, _printTol, isTargetRamping());
+  if (observation) {
+    observation->now = now;
+    observation->sampleTick = sample.tickMs;
+    observation->valid = sample.valid;
+    observation->fresh = sample.freshAt(now);
+    observation->independentlyReady = _pressureOk && _pulseReadiness.continuity == sample.continuity &&
+        _pulseReadiness.count != 0 && _pulseReadiness.count >= _readyCfg.consecutiveSamples &&
+        PressureRegulatorMath::pressureReadyForRequestedTarget(sample.raw, _target, _printTol, isTargetRamping());
+  }
   taskEXIT_CRITICAL();
   return ready;
 }

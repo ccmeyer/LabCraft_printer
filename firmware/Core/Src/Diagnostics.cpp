@@ -275,6 +275,13 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
     const uint16_t selectedDiagnosticId =
         (request.selectedDiagnosticId != 0u) ? request.selectedDiagnosticId : request.selectedPressureTraceTest;
     const uint16_t selectedPressureTraceTest = request.selectedPressureTraceTest;
+    const bool openAirCadence = selectedDiagnosticId == 2149u;
+    const auto cadenceFault = [&]() {
+      if (!openAirCadence) return false;
+      auto* sensor = PressureSensor::instance();
+      return !sensor || sensor->numPorts() != 2 || sensor->isSafetyFaultLatched(0) ||
+             sensor->isSafetyFaultLatched(1) || orchestrator._gantryMotionFailureLatched;
+    };
     const bool runGripperSealSuite = (selectedDiagnosticId == 2500u);
     const bool runGripperSealStressSuite = (selectedDiagnosticId == 2599u);
     const bool runXyMotionSuite = (selectedDiagnosticId == 2009u);
@@ -417,6 +424,10 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
       const bool pass = BuildCrashRecordSelfTestResult(snap, metrics, sizeof(metrics));
       return runOne(1041, "crash_record_retained_safe", pass, metrics);
     };
+    if (openAirCadence && (!request.fullProfile || request.runPressureDiagnostics || LC_PRESSURE_PORTS != 2)) {
+      runOne(2104, "pressure_recovery_trace_dual_interleaved", false, "gate=attended_dual_full");
+      return finishSelfTestNow();
+    }
     if (selectedDiagnosticId == 1049u) {
       if (request.fullProfile || request.runPressureDiagnostics) {
         runOne(1050, "pressure_nack_print", false, "gate=requires_safe_selector");
@@ -787,6 +798,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 							      if (_selfTestAbortRequested) {
 							        return false;
 							      }
+                                  if (cadenceFault()) return false;
                                   const EventBits_t result = xEventGroupGetBits(_doneEvents);
 						      if ((result & bits) == bits) {
                                 sendProgressStage("wait_bits_set");
@@ -816,6 +828,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             while ((HAL_GetTick() - startMs) < delayMs) {
                               Watchdog_CheckIn(CRASH_TASK_ORCH);
                               maybeSendProgress(progressStage);
+                              if (cadenceFault()) return false;
                               if (_selfTestAbortRequested) {
                                 return false;
                               }
@@ -8519,6 +8532,8 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                       }
 
                       struct PressureTraceCaseMetrics {
+                        uint32_t printSettleMs = 0u, refuelSettleMs = 0u;
+                        const char* cadenceLimit = "none";
                         uint32_t baselinePressure = 0u;
                         uint32_t minPressure = 0u;
                         uint32_t maxPressure = 0u;
@@ -8605,19 +8620,27 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         const uint32_t originalRefuelPulse = printer->getRefuelPulse();
                         const uint16_t baselineTarget = static_cast<uint16_t>(reg.getTarget());
                         uint16_t secondaryBaselineTarget = 0u;
-                        reg.start();
-                        printer->setDiagnosticReadyTimeout(true, 4500u);
+                        const uint32_t targetWaitMs = openAirCadence ? 15000u : 5000u;
+                        if (cadenceFault()) return false;
+                        reg.start(!openAirCadence);
+                        printer->setDiagnosticReadyTimeout(true, openAirCadence ? targetWaitMs : 4500u);
                         if (requireBothReady) {
 #if (LC_PRESSURE_PORTS > 1)
                           secondaryReg = (channel == 0u) ? &PressureRegulator::regR() : &PressureRegulator::regP();
                           secondaryBaselineTarget = static_cast<uint16_t>(secondaryReg->getTarget());
-                          secondaryReg->start();
+                          secondaryReg->start(!openAirCadence);
                           xEventGroupClearBits(_doneEvents, (channel == 0u) ? BIT_PRESSURE_R_READY : BIT_PRESSURE_P_READY);
                           const uint16_t secTarget = (secondaryTargetRaw == 0u)
                                                        ? ((channel == 0u) ? psiToRaw(500u) : psiToRaw(1000u))
                                                        : secondaryTargetRaw;
+                          const uint32_t sinceTarget = HAL_GetTick();
                           secondaryReg->setTargetSafe(secTarget);
-                          secondaryReadyOk = waitBitsWithTimeout((channel == 0u) ? BIT_PRESSURE_R_READY : BIT_PRESSURE_P_READY, 5000u);
+                          secondaryReadyOk = waitBitsWithTimeout((channel == 0u) ? BIT_PRESSURE_R_READY : BIT_PRESSURE_P_READY, targetWaitMs);
+                          if (openAirCadence) {
+                            computed.refuelSettleMs = HAL_GetTick() - sinceTarget;
+                            if (!secondaryReadyOk && computed.refuelSettleMs >= targetWaitMs)
+                              computed.cadenceLimit = "refuel_setup";
+                          }
 #endif
                         }
                         if (channel == 0u) {
@@ -8635,9 +8658,15 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           }
                         }
                         xEventGroupClearBits(_doneEvents, BIT_PRINTING_DONE | BIT_FLASH_PRINT_DONE | ((channel == 0u) ? BIT_PRESSURE_P_READY : BIT_PRESSURE_R_READY));
-                        reg.setTargetSafe(targetRaw);
+                        const uint32_t sinceTarget = HAL_GetTick();
+                        if (!openAirCadence || secondaryReadyOk) reg.setTargetSafe(targetRaw);
                         sendProgressStage("trace_wait_ready");
-                        const bool readyOk = waitBitsWithTimeout((channel == 0u) ? BIT_PRESSURE_P_READY : BIT_PRESSURE_R_READY, 5000u);
+                        const bool readyOk = (!openAirCadence || secondaryReadyOk) &&
+                            waitBitsWithTimeout((channel == 0u) ? BIT_PRESSURE_P_READY : BIT_PRESSURE_R_READY, targetWaitMs);
+                        if (openAirCadence && secondaryReadyOk) {
+                          computed.printSettleMs = HAL_GetTick() - sinceTarget;
+                          if (!readyOk && computed.printSettleMs >= targetWaitMs) computed.cadenceLimit = "print_setup";
+                        }
                         bool printDone = false;
                         bool queued = false;
                         if (secondaryReadyOk && readyOk) {
@@ -8661,7 +8690,10 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                                   BIT_PRINTING_DONE);
                               if (queued) {
                                 sendProgressStage("trace_wait_done");
-                                printDone = waitBitsWithTimeout(BIT_PRINTING_DONE, 5000u);
+                                const uint32_t trainStart = HAL_GetTick();
+                                printDone = waitBitsWithTimeout(BIT_PRINTING_DONE, openAirCadence ? 90000u : 5000u);
+                                if (openAirCadence && !printDone && HAL_GetTick() - trainStart >= 90000u)
+                                  computed.cadenceLimit = "train";
                               } else {
                                 sendProgressStage("trace_enqueue_to");
                                 printDone = false;
@@ -8736,6 +8768,12 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                                         printDone &&
                                         (computed.maxDeadlineSlipMs <= 250u) &&
                                         (computed.readyMissCount == 0u);
+                        if (openAirCadence) {
+                          // Physical pressure recovery is a measurement in the open-air fixture.
+                          // The cadence verdict instead requires a completed, observable train.
+                          computed.pass = secondaryReadyOk && readyOk && queued && printDone &&
+                              printer->getLastDispenseResult() == PrinterDispenseResult::Completed;
+                        }
 
                         if (outMetrics) *outMetrics = computed;
 
@@ -8776,7 +8814,13 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         return true;
                       };
 
-                      if (runValveCharacterizationSuite || runValveGapSweepSuite) {
+                      auto runDualPressureTrace = [&](PressureTraceCaseMetrics* metrics, bool emit, bool exportTraceData) {
+                        return runPressureTraceCase(2104, "pressure_recovery_trace_dual_interleaved", 0u,
+                            psiToRaw(1000u), 1300u, 10u, 20u, PulseMode::BOTH, true, psiToRaw(500u), 3000u,
+                            metrics, emit, exportTraceData);
+                      };
+
+                      if (runValveCharacterizationSuite || runValveGapSweepSuite || openAirCadence) {
                         static constexpr uint16_t kValveCharWidthsUs[3] = {1500u, 3000u, 4500u};
                         static constexpr uint16_t kValveCharReplicates = 10u;
                         static constexpr uint16_t kValveCharWidthCount = 3u;
@@ -9401,6 +9445,74 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 
                         const uint16_t raw2 = psiToRaw(kValveCharPsiMilli);
 
+                        if (openAirCadence) {
+                          auto* printer = Printer::instance();
+                          auto& gripper = Gripper::instance();
+                          if (!emitBuild() || !emitBoot() || failed || !printer || cadenceFault() ||
+                              !PressureRegulator::tryGet(0) || !PressureRegulator::tryGet(1) || gripper.isRefreshing() ||
+                              gripper.isRefreshTimerArmed() || gripper.isDeferredRefreshEnabled() || gripper.hasPendingRefresh() ||
+                              !printer->idleForSensorDiagnostic() || !PressureRegulator::regP().idleForSensorDiagnostic() ||
+                              !PressureRegulator::regR().idleForSensorDiagnostic()) {
+                            runOne(2148, "pressure_home", false, "gate=idle_build_boot");
+                            return finishSelfTestNow();
+                          }
+                          selectedPressureHomePass = homeValveCharPressureRegulators();
+                          if (!selectedPressureHomePass) {
+                            cancelActiveHomesAndWait(BIT_HOME_P_DONE | BIT_HOME_R_DONE);
+                            closeValveCharPressurePaths();
+                          }
+                          if (!runOne(2148, "pressure_home", selectedPressureHomePass, "channels=2") ||
+                              !selectedPressureHomePass)
+                            return finishSelfTestNow();
+                          if (!printer->beginCadenceTrace()) {
+                            runOne(2104, "pressure_recovery_trace_dual_interleaved", false, "gate=recorder_busy");
+                            return finishSelfTestNow();
+                          }
+
+                          auto savedRate = printer->getDispenseHz();
+                          PressureTraceCaseMetrics result{};
+                          runDualPressureTrace(&result, false, false);
+                          if (!printer->idleForSensorDiagnostic()) printer->cancelDispense();
+                          closeValveCharPressurePaths();
+                          const uint32_t settleStart = HAL_GetTick();
+                          while (!printer->idleForSensorDiagnostic() && HAL_GetTick() - settleStart < 1000u) {
+                            Watchdog_CheckIn(CRASH_TASK_ORCH);
+                            vTaskDelay(1);
+                          }
+                          const bool idle = printer->idleForSensorDiagnostic() &&
+                              PressureRegulator::regP().idleForSensorDiagnostic() &&
+                              PressureRegulator::regR().idleForSensorDiagnostic() && areValvesClosed();
+                          printer->setDispenseHz(savedRate);
+                          const auto& trace = printer->endCadenceTrace();
+                          if (!idle) {
+                            runOne(2104, "pressure_recovery_trace_dual_interleaved", false, "idle=0;gate=teardown");
+                            return finishSelfTestNow();
+                          }
+                          const bool complete = !cadenceFault() && result.pass && !trace.overflow &&
+                              trace.size == PressureCadence::Capacity;
+                          if (trace.size && trace.rows[trace.size - 1].timedOut)
+                            result.cadenceLimit = "pulse_ready";
+                          char metrics[200];
+                          snprintf(metrics, sizeof(metrics), "idle=%u;count=%u;complete=%u;ready_miss=%lu;slip=%lu;p_setup=%lu;r_setup=%lu;limit=%s",
+                                   unsigned(idle), trace.size, unsigned(result.pass),
+                                   (unsigned long)result.readyMissCount, (unsigned long)result.maxDeadlineSlipMs,
+                                   (unsigned long)result.printSettleMs, (unsigned long)result.refuelSettleMs, result.cadenceLimit);
+                          if (!runOne(2104, "pressure_recovery_trace_dual_interleaved", complete, metrics))
+                            return finishSelfTestNow();
+                          for (unsigned i = 0; i < trace.size; ++i) {
+                            const auto& row = trace.rows[i];
+                            snprintf(metrics, sizeof(metrics),
+                                "ch=%u;due=%lu;first=%lu;age=%lu;valid=%u;start=%lu;start_age=%lu;fresh=%u;mask=%u;other_ms=%lu;reg_ms=%lu;stale_ms=%lu;mixed_ms=%lu",
+                                unsigned(row.port), (unsigned long)row.due, (unsigned long)row.first, (unsigned long)row.firstAge,
+                                unsigned(row.firstValid), (unsigned long)row.start, (unsigned long)row.startAge,
+                                unsigned(row.startFresh), unsigned(row.observedReasons), (unsigned long)row.waitMs[0], (unsigned long)row.waitMs[1],
+                                (unsigned long)row.waitMs[2], (unsigned long)row.waitMs[3]);
+                            const bool pass = row.seen && row.started && row.startFresh &&
+                                row.startAge <= PressureControlSample::MaxPulseAgeMs && row.port == i % 2u;
+                            if (!runOne(2150u + i, "queued_pulse", pass, metrics)) break;
+                          }
+                          return finishSelfTestNow();
+                        }
                         selectedPressureHomePass = homeValveCharPressureRegulators();
                         if (!selectedPressureHomePass) {
                           closeValveCharPressurePaths();
@@ -11349,20 +11461,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           }
 
                           if (shouldRunPressureTraceCase(2104)) {
-                            if (!runPressureTraceCase(2104,
-                                                      "pressure_recovery_trace_dual_interleaved",
-                                                      0u,
-                                                      psiToRaw(1000u),
-                                                      1300u,
-                                                      10u,
-                                                      20u,
-                                                      PulseMode::BOTH,
-                                                      true,
-                                                      psiToRaw(500u),
-                                                      3000u,
-                                                      nullptr,
-                                                      true,
-                                                      exportPressureTrace)) goto selftest_done;
+                            if (!runDualPressureTrace(nullptr, true, exportPressureTrace)) goto selftest_done;
                           }
 #else
                           if (!runOne(2103,

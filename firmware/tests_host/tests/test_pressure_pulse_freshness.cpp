@@ -1,6 +1,7 @@
 #include "CppUTest/TestHarness.h"
 #include "PressureChannel.h"
 #include "PressureFreshnessProbe.h"
+#include "PressureCadence.h"
 #include <initializer_list>
 
 TEST_GROUP(PressurePulseFreshness) {
@@ -59,6 +60,48 @@ TEST_GROUP(PressurePulseFreshness) {
 };
 
 TEST(PressurePulseFreshness, PrintRequiresItsOwnGoodReadAfterReceiveFailure) { verifyReceiveFailure(0); }
+
+TEST(PressurePulseFreshness, OpenAirPressureRecoveryDoesNotCountAsStaleTime) {
+  PressureCadence trace{};
+  POINTERS_EQUAL(nullptr, trace.next(1, 99));
+  trace.active = true;
+  auto* row = trace.next(1, 99);
+  PressureAdmission sample{};
+  sample.valid = sample.fresh = true;
+  sample.now = 102; sample.sampleTick = 100;
+  row->observe(sample, false);  // Fresh, below target after discharge.
+  sample.now = 182; sample.sampleTick = 180;
+  row->observe(sample, true);
+  sample.now = 184;
+  row->observe(sample, true);   // Refuel quiet interval.
+  row->timerStarted(sample, 184);
+  UNSIGNED_LONGS_EQUAL(80, row->waitMs[static_cast<unsigned>(PressureWait::Pressure)]);
+  UNSIGNED_LONGS_EQUAL(0, row->waitMs[static_cast<unsigned>(PressureWait::Freshness)]);
+  UNSIGNED_LONGS_EQUAL(2, row->waitMs[static_cast<unsigned>(PressureWait::Ready)]);
+  UNSIGNED_LONGS_EQUAL(85, row->start - row->due);
+  UNSIGNED_LONGS_EQUAL(4, row->startAge);
+}
+
+TEST(PressurePulseFreshness, CadenceSeparatesLateReadFromUnknownPressureAndBoundsTrain) {
+  PressureCadence trace{};
+  trace.active = true;
+  auto* row = trace.next(0, UINT32_MAX - 9);
+  PressureAdmission sample{};
+  sample.now = UINT32_MAX - 5; sample.sampleTick = sample.now - 21;
+  sample.valid = sample.independentlyReady = true;
+  row->observe(sample, false);
+  sample.now = 4; sample.valid = sample.independentlyReady = false;
+  row->observe(sample, false);
+  sample.now = sample.sampleTick = 14; sample.valid = sample.fresh = true;
+  row->observe(sample, true);
+  row->timerStarted(sample, 14);
+  UNSIGNED_LONGS_EQUAL(10, row->waitMs[static_cast<unsigned>(PressureWait::Freshness)]);
+  UNSIGNED_LONGS_EQUAL(10, row->waitMs[static_cast<unsigned>(PressureWait::Mixed)]);
+  UNSIGNED_LONGS_EQUAL(21, row->firstAge);
+  for (unsigned i = 1; i < PressureCadence::Capacity; ++i) CHECK(trace.next(i % 2, i));
+  POINTERS_EQUAL(nullptr, trace.next(0, 21));
+  CHECK(trace.overflow);
+}
 TEST(PressurePulseFreshness, RefuelRequiresItsOwnGoodReadAfterReceiveFailure) { verifyReceiveFailure(1); }
 
 TEST(PressurePulseFreshness, DiagnosticOmissionIsBoundedToOneFreshReadOnTheRequestedPort) {

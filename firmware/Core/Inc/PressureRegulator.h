@@ -10,6 +10,7 @@
 #include "CrashLog.h"
 #include "Stepper.h"
 #include "PressureSensor.h"
+#include "PressureCadence.h"
 #include "PressureTraceRecorder.h"
 #include "PressureRegulatorWatchdogPolicy.h"
 #include "FreeRTOS.h"
@@ -85,7 +86,7 @@ public:
 	uint32_t            doneBit
   );
   /// Start the regulation loop (timer + task)
-  void start();
+  void start(bool clearSafetyFault = true);
 
   /// Pause regulation (timer + task)
   void pause();
@@ -158,7 +159,7 @@ public:
 #endif
   static PressureRegulator* tryGet(uint8_t sensorPort);
 
-  bool isPressureOk() const;
+  bool isPressureOk(PressureAdmission* observation = nullptr) const;
   void setRecoveryConfig(const RecoveryConfig& cfg) { _recoveryCfg = cfg; }
   RecoveryConfig getRecoveryConfig() const { return _recoveryCfg; }
   void setReadyConfig(const ReadyConfig& cfg) {

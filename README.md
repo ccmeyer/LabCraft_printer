@@ -561,6 +561,8 @@ candidate keeps its failed verdict after a successful release restore.
 
 For LAB-18, the [attended LC-001 pressure freshness diagnostic](docs/pi_development_workflow_plan.md#attended-lc-001-pressure-freshness-diagnostic) uses one reviewed firmware revision, an additional UART-only sensor test and verified release restoration.
 
+The [open-air variant of test 2104](docs/pi_development_workflow_plan.md#lab-18-open-air-timing-offline-preparation) measures both channels during queued dispensing. Its offline report reader is `tools/pressure_cadence_report.py`.
+
 One owner grant covers LC-001, two reviewed commits, at most three candidate
 flashes (A, B, A) and one verified release restoration. Confirm the inhibited
 motor supply, depressurized fixture, clear envelope and reachable emergency stop

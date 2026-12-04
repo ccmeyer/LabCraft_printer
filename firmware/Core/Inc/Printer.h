@@ -17,6 +17,7 @@
 #include "task.h"
 #include "PrinterCompletionBits.h"
 #include "PrinterControlPolicy.h"
+#include "PressureCadence.h"
 
 // in Printer.h, above class Printer:
 enum class PulseMode : uint8_t {
@@ -88,6 +89,8 @@ public:
 
   /// Diagnostic-only guard to bound pressure-ready waits inside taskLoop().
   void setDiagnosticReadyTimeout(bool enabled, uint32_t timeoutMs);
+  bool beginCadenceTrace();
+  const PressureCadence& endCadenceTrace();
 
   /// Pause the dispensing task (won't start any new pulses)
   void pauseDispense();
@@ -132,8 +135,8 @@ public:
   /// low-level pulse
 //  void pulsePrint(uint32_t width_us);
 //  void pulseRefuel(uint32_t width_us);
-  bool pulsePrint(bool requireReady = false);
-  bool pulseRefuel(bool requireReady = false);
+  bool pulsePrint(bool requireReady = false, PressureCadencePulse* row = nullptr);
+  bool pulseRefuel(bool requireReady = false, PressureCadencePulse* row = nullptr);
 
   /// Diagnostic-only: start a longer one-pulse valve burst using scaled timer ticks.
   bool beginDiagnosticLongPulse(PulseMode mode, uint32_t pulseMs, uint32_t tickUs = 100u);
@@ -142,7 +145,8 @@ public:
   void onCompareMatch(TIM_HandleTypeDef* htim);
 
 private:
-  bool startPressurePulses(bool print, bool refuel, bool requireReady);
+  bool startPressurePulses(bool print, bool refuel, bool requireReady, PressureCadencePulse* row = nullptr);
+  PressureCadence _cadence{};
   // hardware
   TIM_HandleTypeDef* _htimRefuel = nullptr;
   uint32_t           _refuelChannel = 0;

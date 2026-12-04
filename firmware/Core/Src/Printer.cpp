@@ -118,25 +118,41 @@ bool startValveTimer(TIM_HandleTypeDef* htim, uint32_t channel) {
   return true;
 }
 
-bool freshPressure(uint8_t port) {
+bool freshPressure(uint8_t port, PressureCadencePulse* row = nullptr) {
   const auto* sensor = PressureSensor::instance();
-  return sensor && sensor->getControlSample(port).freshAt(HAL_GetTick());
+  if (!row) return sensor && sensor->getControlSample(port).freshAt(HAL_GetTick());
+  PressureAdmission sample{};
+  const auto* reg = PressureRegulator::tryGet(port);
+  if (!reg) return false;
+  reg->isPressureOk(&sample);
+  if (!sample.fresh) row->observe(sample, false);
+  return sample.fresh;
 }
 
 }  // namespace
 
-bool Printer::startPressurePulses(bool print, bool refuel, bool requireReady) {
-  auto eligible = [requireReady](uint8_t port) {
+bool Printer::startPressurePulses(bool print, bool refuel, bool requireReady, PressureCadencePulse* row) {
+  PressureAdmission sample{};
+  auto eligible = [&](uint8_t port) {
     if (!requireReady) return freshPressure(port);
     const auto* regulator = PressureRegulator::tryGet(port);
-    return regulator && regulator->isPressureOk();
+    const bool ok = regulator && regulator->isPressureOk(row ? &sample : nullptr);
+    if (row) row->observe(sample, ok);
+    return ok;
   };
   auto start = [this](uint8_t port) {
     return port == 0u ? startValveTimer(_htimPrint, _printChannel)
                       : startValveTimer(_htimRefuel, _refuelChannel);
   };
   taskENTER_CRITICAL();
-  const bool started = startEligiblePressurePulses(print, refuel, eligible, start);
+  bool allowStart = true;
+  if (row) {
+    const auto* sensor = PressureSensor::instance();
+    allowStart = sensor && sensor->numPorts() == 2 && !sensor->isSafetyFaultLatched(0) &&
+                 !sensor->isSafetyFaultLatched(1);
+  }
+  const bool started = allowStart && startEligiblePressurePulses(print, refuel, eligible, start);
+  if (row && started) row->timerStarted(sample, HAL_GetTick());
   taskEXIT_CRITICAL();
   return started;
 }
@@ -146,6 +162,19 @@ Printer* Printer::instance() {
 }
 
 Printer::Printer() = default;
+
+bool Printer::beginCadenceTrace() {
+  if (!idleForSensorDiagnostic() || _cadence.active) return false;
+  _cadence.size = 0;
+  _cadence.overflow = false;
+  _cadence.active = true;
+  return true;
+}
+
+const PressureCadence& Printer::endCadenceTrace() {
+  _cadence.active = false;
+  return _cadence;
+}
 
 void Printer::begin(
     TIM_HandleTypeDef* refuelTimer,
@@ -452,13 +481,25 @@ void Printer::taskLoop() {
       // or a lost reading during the refuel quiet delay.
       auto startQueuedPulse = [&](PressureRegulator& reg, bool print, PressureRegulator::DisturbanceEvent& event) {
         TickType_t waitStart = xTaskGetTickCount();
+        PressureCadencePulse* row = nullptr;
+        if (_cadence.active) {
+          static_assert(configTICK_RATE_HZ == 1000, "Cadence timestamps require millisecond RTOS ticks");
+          row = _cadence.next(print ? 0u : 1u, HAL_GetTick() - (waitStart - nextPhaseTick));
+          if (!row) {
+            internalCancelRequested = true;
+            return false;
+          }
+        }
         const bool honorPause = print || cmd.mode == PulseMode::REFUEL_ONLY;
         while (!commandCancelled()) {
           if (honorPause && _control.pauseRequested) {
             if (!waitAtDropletBoundary()) return false;
             waitStart = xTaskGetTickCount();
           }
-          if (reg.isPressureOk()) {
+          PressureAdmission sample{};
+          const bool ready = reg.isPressureOk(row ? &sample : nullptr);
+          if (row) row->observe(sample, ready);
+          if (ready) {
             reg.beginDispenseQuiet(0);
             if (!print) vTaskDelay(pdMS_TO_TICKS(2));
             if (!commandCancelled() && !(honorPause && _control.pauseRequested)) {
@@ -466,7 +507,7 @@ void Printer::taskLoop() {
               event.pulseWidthUs = static_cast<uint16_t>(print ? _printPulseUs : _refuelPulseUs);
               event.pressureAtTrigger = PressureSensor::instance()->getLatestRaw(print ? 0u : 1u);
               event.tickMs = HAL_GetTick();
-              if (print ? pulsePrint(true) : pulseRefuel(true)) {
+              if (print ? pulsePrint(true, row) : pulseRefuel(true, row)) {
                 reg.notifyPulseStart(event);
                 return true;
               }
@@ -474,6 +515,7 @@ void Printer::taskLoop() {
             reg.endDispenseQuiet(2);
           }
           if (_diagReadyTimeoutEnabled && (xTaskGetTickCount() - waitStart >= _diagReadyTimeoutTicks)) {
+            if (row) row->timedOut = true;
             internalCancelRequested = true;
             return false;
           }
@@ -695,17 +737,17 @@ void Printer::endDiagnosticLongPulse() {
   _diagnosticLongPulseActive = false;
 }
 
-bool Printer::pulsePrint(bool requireReady) {
-  if (!_htimPrint || !freshPressure(0u)) return false;
+bool Printer::pulsePrint(bool requireReady, PressureCadencePulse* row) {
+  if (!_htimPrint || !freshPressure(0u, row)) return false;
   configureTimerPrint();
-  return startPressurePulses(true, false, requireReady);
+  return startPressurePulses(true, false, requireReady, row);
 }
 
-bool Printer::pulseRefuel(bool requireReady) {
+bool Printer::pulseRefuel(bool requireReady, PressureCadencePulse* row) {
 #if (LC_PRESSURE_PORTS > 1)
-  if (!_htimRefuel || !freshPressure(1u)) return false;
+  if (!_htimRefuel || !freshPressure(1u, row)) return false;
   configureTimerRefuel();
-  return startPressurePulses(false, true, requireReady);
+  return startPressurePulses(false, true, requireReady, row);
 #else
   (void)requireReady;
   return false;
