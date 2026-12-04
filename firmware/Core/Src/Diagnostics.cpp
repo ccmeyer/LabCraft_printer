@@ -5,6 +5,7 @@
 
 #include "BoardConfig.h"
 #include "Diagnostics.h"
+#include "DiagnosticProfile.h"
 #include "MotionBounds2002.h"
 #include "CrashWatchdogSelfTestPolicy.h"
 #include "DiagnosticResultEmitter.h"
@@ -134,9 +135,12 @@ static constexpr DiagnosticTestDescriptor kDiagnosticTests[] = {
     {2011u, "motion_xy_raster_repeatability_factory", "motion", "FULL", "explicit_selection"},
     {2012u, "motion_xy_reverse_travel_factory", "motion", "FULL", "explicit_selection"},
     {2013u, "motion_xy_diagonal_factory", "motion", "FULL", "explicit_selection"},
+#if !LC_PRODUCTION_DIAGNOSTICS
     {2014u, "motion_384_plate_raster_factory", "motion", "FULL", "explicit_selection"},
+#endif
     {2015u, "motion_z_long_travel_factory", "motion", "FULL", "explicit_selection"},
     {2016u, "motion_limit_triggered_home_fact", "motion", "FULL", "explicit_selection"},
+#if !LC_PRODUCTION_DIAGNOSTICS
     {2020u, "motion_timing_low_xy", "motion", "FULL", "explicit_selection"},
     {2021u, "motion_timing_x_only", "motion", "FULL", "explicit_selection"},
     {2022u, "motion_timing_y_only", "motion", "FULL", "explicit_selection"},
@@ -148,7 +152,9 @@ static constexpr DiagnosticTestDescriptor kDiagnosticTests[] = {
     {2087u, "coord_xy_prod_mres3_motion", "performance", "FULL", "explicit_selection"},
     {2088u, "coord_xy_prod_mres3_irq_path", "performance", "FULL", "explicit_selection"},
     {2089u, "coord_xy_prod_conditional_rearm", "performance", "FULL", "explicit_selection"},
+#endif
     {2090u, "tmc2208_production_mres3_config", "configuration", "FULL", "explicit_selection"},
+#if !LC_PRODUCTION_DIAGNOSTICS
     {2098u, "coord_xy_limit_debounce", "safety", "FULL", "explicit_selection"},
     {2106u, "coord_xy_pause_resume_replan", "motion", "FULL", "explicit_selection"},
     {2107u, "direct_z_pause_resume_replan", "motion", "FULL", "explicit_selection"},
@@ -160,6 +166,7 @@ static constexpr DiagnosticTestDescriptor kDiagnosticTests[] = {
     {2093u, "direct_lut_z_cruise", "performance", "FULL", "explicit_selection"},
     {2094u, "direct_lut_x_triangular", "performance", "FULL", "explicit_selection"},
     {2095u, "direct_lut_isolation", "configuration", "FULL", "explicit_selection"},
+#endif
     {2003u, "pressure_regulator_step_response_full", "pressure", "FULL", "safe_gate_or_full"},
     {2201u, "pressure_hold_leak_factory", "pressure", "FULL", "safe_gate_or_full"},
     {2202u, "pressure_target_cycle_repeatability_factory", "pressure", "FULL", "safe_gate_or_full"},
@@ -181,32 +188,40 @@ static constexpr DiagnosticTestDescriptor kDiagnosticTests[] = {
     {2473u, "valve_char_print_2psi_repeat_linearity", "pulse", "FULL", "explicit_selection"},
     {2474u, "valve_char_refuel_2psi_repeat_linearity", "pulse", "FULL", "explicit_selection"},
     {2475u, "valve_char_channel_balance_2psi", "pulse", "FULL", "explicit_selection"},
+#if !LC_PRODUCTION_DIAGNOSTICS
     {2476u, "valve_gap_print_1500us_2psi", "pulse", "FULL", "explicit_selection"},
     {2477u, "valve_gap_refuel_1500us_2psi", "pulse", "FULL", "explicit_selection"},
     {2478u, "valve_gap_print_control_2psi", "pulse", "FULL", "explicit_selection"},
     {2479u, "valve_gap_refuel_control_2psi", "pulse", "FULL", "explicit_selection"},
+#endif
     {2501u, "gripper_seal_closed_decay_factory", "gripper", "FULL", "explicit_selection"},
     {2502u, "gripper_seal_hold_duration_factory", "gripper", "FULL", "explicit_selection"},
     {2503u, "gripper_seal_repeatability_factory", "gripper", "FULL", "explicit_selection"},
+#if !LC_PRODUCTION_DIAGNOSTICS
     {2510u, "gripper_static_pressure_matrix_factory", "gripper", "FULL", "explicit_selection"},
     {2511u, "gripper_refresh_hold_3psi_factory", "gripper", "FULL", "explicit_selection"},
     {2512u, "gripper_motion_raster_3psi_factory", "gripper", "FULL", "explicit_selection"},
     {2513u, "gripper_post_motion_seal_compare_factory", "gripper", "FULL", "explicit_selection"},
+#endif
     {2006u, "emergency_abort_and_safe_stop_full", "safety", "FULL", "safe_gate_or_full"},
     {2101u, "pressure_recovery_trace_print_single", "pressure_trace", "FULL", "explicit_flag"},
     {2102u, "pressure_recovery_trace_print_repeated", "pressure_trace", "FULL", "explicit_flag"},
     {2103u, "pressure_recovery_trace_refuel_repeated", "pressure_trace", "FULL", "explicit_flag"},
     {2104u, "pressure_recovery_trace_dual_interleaved", "pressure_trace", "FULL", "explicit_flag"},
     {kPressureTraceCustomTestId, "pressure_recovery_trace_custom", "pressure_trace", "FULL", "explicit_flag"},
+#if !LC_PRODUCTION_DIAGNOSTICS
     {1050u, "pressure_nack_print", "pressure", "SAFE", "explicit_selection"},
     {1051u, "pressure_nack_refuel", "pressure", "SAFE", "explicit_selection"},
     {1052u, "pressure_silence_print", "pressure", "SAFE", "explicit_selection"},
     {1053u, "pressure_silence_refuel", "pressure", "SAFE", "explicit_selection"},
+#endif
     {1054u, "pressure_round_robin", "pressure", "SAFE", "explicit_selection"},
+#if !LC_PRODUCTION_DIAGNOSTICS
     {2301u, "pressure_sweep_core", "pressure_sweep", "FULL", "explicit_selection"},
     {2302u, "pressure_sweep_extended", "pressure_sweep", "FULL", "explicit_selection"},
     {2303u, "pressure_sweep_focused", "pressure_sweep", "FULL", "explicit_selection"},
     {2304u, "pressure_sweep_micro", "pressure_sweep", "FULL", "explicit_selection"},
+#endif
 };
 
 } // namespace
@@ -276,8 +291,8 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
     const uint16_t selectedDiagnosticId =
         (request.selectedDiagnosticId != 0u) ? request.selectedDiagnosticId : request.selectedPressureTraceTest;
     const uint16_t selectedPressureTraceTest = request.selectedPressureTraceTest;
-    const bool openAirCadence = selectedDiagnosticId == 2149u;
-    const bool headFreeMotion = selectedDiagnosticId == 2002u;
+    const bool openAirCadence = DiagnosticProfile::Developer && selectedDiagnosticId == 2149u;
+    const bool headFreeMotion = DiagnosticProfile::Developer && selectedDiagnosticId == 2002u;
     bool pressureGrantActive = false;
     const auto cadenceFault = [&]() {
       if (headFreeMotion) return !orchestrator.motionSessionLive();
@@ -291,18 +306,18 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
              sensor->isSafetyFaultLatched(1) || orchestrator._gantryMotionFailureLatched;
     };
     const bool runGripperSealSuite = (selectedDiagnosticId == 2500u);
-    const bool runGripperSealStressSuite = (selectedDiagnosticId == 2599u);
+    const bool runGripperSealStressSuite = DiagnosticProfile::Developer && (selectedDiagnosticId == 2599u);
     const bool runXyMotionSuite = (selectedDiagnosticId == 2009u);
     const bool runMotionEnvelopeSuite = (selectedDiagnosticId == 2019u);
-    const bool runMotionTimingSuite = (selectedDiagnosticId == 2029u);
-    const bool runProfileLutBenchmark = (selectedDiagnosticId == 2039u);
+    const bool runMotionTimingSuite = DiagnosticProfile::Developer && (selectedDiagnosticId == 2029u);
+    const bool runProfileLutBenchmark = DiagnosticProfile::Developer && (selectedDiagnosticId == 2039u);
     const bool runCoordinatedXyProductionMres3Suite =
-        (selectedDiagnosticId == 2097u);
+        DiagnosticProfile::Developer && (selectedDiagnosticId == 2097u);
     const bool runCoordinatedXyShallowEdgeSuite =
-        (selectedDiagnosticId == 2099u);
-    const bool runDirectXyzLutSuite = (selectedDiagnosticId == 2096u);
-    const bool runMotionPauseResumeSuite = (selectedDiagnosticId == 2109u);
-    const bool runCoordinatedXyTransitionSuite = (selectedDiagnosticId == 2078u);
+        DiagnosticProfile::Developer && (selectedDiagnosticId == 2099u);
+    const bool runDirectXyzLutSuite = DiagnosticProfile::Developer && (selectedDiagnosticId == 2096u);
+    const bool runMotionPauseResumeSuite = DiagnosticProfile::Developer && (selectedDiagnosticId == 2109u);
+    const bool runCoordinatedXyTransitionSuite = DiagnosticProfile::Developer && (selectedDiagnosticId == 2078u);
     const bool runCoordinatedXyPerformanceSuite =
         runCoordinatedXyProductionMres3Suite ||
         runCoordinatedXyTransitionSuite ||
@@ -310,9 +325,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
     const bool runPressureRegulatorSuite = (selectedDiagnosticId == 2299u);
     const bool runRefuelVacuumSuite = (selectedDiagnosticId == 2298u);
     const bool runValveCharacterizationSuite = (selectedDiagnosticId == 2499u);
-    const bool runValveGapSweepSuite = (selectedDiagnosticId == 2498u);
-    const bool runSelfTestSchedulerNoYieldSuite = (selectedDiagnosticId == 1039u);
-    const bool runSelfTestSchedulerCooperativeSuite = (selectedDiagnosticId == 1038u);
+    const bool runValveGapSweepSuite = DiagnosticProfile::Developer && (selectedDiagnosticId == 2498u);
+    const bool runSelfTestSchedulerNoYieldSuite = DiagnosticProfile::Developer && (selectedDiagnosticId == 1039u);
+    const bool runSelfTestSchedulerCooperativeSuite = DiagnosticProfile::Developer && (selectedDiagnosticId == 1038u);
     const SelfTestResultSchedulingMode resultSchedulingMode = runSelfTestSchedulerNoYieldSuite
         ? SelfTestResultSchedulingMode::NoYield
         : SelfTestResultSchedulingMode::Cooperative;
@@ -321,10 +336,10 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
     if (PressureSensorWatchdog_BeginDiagnosticWindow() == 0u) {
       schedulingState.saturated = true;
     }
-    const bool runPressureSweepCore = (selectedPressureTraceTest == 2301u);
-    const bool runPressureSweepExtended = (selectedPressureTraceTest == 2302u);
-    const bool runPressureSweepFocused = (selectedPressureTraceTest == 2303u);
-    const bool runPressureSweepMicro = (selectedPressureTraceTest == 2304u);
+    const bool runPressureSweepCore = DiagnosticProfile::Developer && (selectedPressureTraceTest == 2301u);
+    const bool runPressureSweepExtended = DiagnosticProfile::Developer && (selectedPressureTraceTest == 2302u);
+    const bool runPressureSweepFocused = DiagnosticProfile::Developer && (selectedPressureTraceTest == 2303u);
+    const bool runPressureSweepMicro = DiagnosticProfile::Developer && (selectedPressureTraceTest == 2304u);
     const bool runPressureDiagnosticsByFlag = request.runPressureDiagnostics;
     const bool runCustomPressureTraceSelection =
         (selectedPressureTraceTest == kPressureTraceCustomTestId);
@@ -395,7 +410,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 				    return true;
 				  };
 
-                  auto finishSelfTestNow = [&]() -> DiagnosticsSummary {
+                  auto finishSelfTestNow = [&](bool teardown = true) -> DiagnosticsSummary {
                     if (headFreeMotion) {
                       taskENTER_CRITICAL();
                       orchestrator._motionSessionLease.end();
@@ -403,7 +418,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                     }
                     if (openAirCadence) orchestrator._pressureSessionLease.end();
                     // Every diagnostic exit is also a deferred-refresh teardown.
-                    MX_GRIPPER_DisableDeferredRefresh();
+                    if (teardown) MX_GRIPPER_DisableDeferredRefresh();
                     comm->setStatusPaused(true);
                     uint8_t donePayload[64] = {0};
                     const size_t doneLen = DiagnosticResultEmitter::buildDonePayload(
@@ -429,8 +444,8 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
       static const char stamp[] = __DATE__ " " __TIME__;
       char metrics[96];
       snprintf(metrics, sizeof(metrics), "version_len=%u;build_epoch=%s;attended_2104=%u;motion_2002=%u",
-               unsigned(strlen(stamp)), stamp, unsigned(LC_PRESSURE_PORTS == 2),
-               unsigned(LC_COORDINATED_XY_ISR_INSTRUMENTATION_ENABLE != 0));
+               unsigned(strlen(stamp)), stamp, unsigned(DiagnosticProfile::Developer && LC_PRESSURE_PORTS == 2),
+               unsigned(DiagnosticProfile::Developer && LC_COORDINATED_XY_ISR_INSTRUMENTATION_ENABLE != 0));
       return runOne(1006, "fw_build_info", true, metrics);
     };
     auto emitBoot = [&]() {
@@ -440,6 +455,34 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
       const bool pass = BuildCrashRecordSelfTestResult(snap, metrics, sizeof(metrics));
       return runOne(1041, "crash_record_retained_safe", pass, metrics);
     };
+    if (!DiagnosticProfile::Developer || selectedDiagnosticId == 1054u ||
+        selectedDiagnosticId == 2210u || selectedDiagnosticId == 2090u) {
+      if (!DiagnosticProfile::acceptsProduction(selectedDiagnosticId, request.fullProfile, request.runPressureDiagnostics)) {
+        runOne(selectedDiagnosticId, "unsupported_diagnostic", false, "gate=production_selector");
+        return finishSelfTestNow(false);
+      }
+      if (selectedDiagnosticId == 1054u || selectedDiagnosticId == 2210u) {
+        char metrics[192]{};
+        const bool pass = runPassivePressureDiagnostic(selectedDiagnosticId, _selfTestAbortRequested, metrics, sizeof(metrics));
+        runOne(selectedDiagnosticId, selectedDiagnosticId == 1054u ? "pressure_round_robin" : "pressure_sensor_idle_stability_factory", pass, metrics);
+        return finishSelfTestNow(false);
+      }
+      if (selectedDiagnosticId == 2090u) {
+        const auto driver = TMC2208Driver::initializationSnapshot();
+        const auto expected = TMC2208Configuration::buildValues();
+        char metrics[128]{};
+        snprintf(metrics, sizeof(metrics), "init=%u;mr=%u;dd=%u;gc=%lu;cc=%lu;tx=%lu;tf=%lu",
+                 unsigned(driver.initialized), unsigned(driver.mres), unsigned(driver.doubleEdge),
+                 (unsigned long)driver.gconf, (unsigned long)driver.chopconf,
+                 (unsigned long)driver.successfulWrites, (unsigned long)driver.failedWrites);
+        const bool pass = driver.initialized && driver.mres == expected.mres &&
+            driver.gconf == expected.gconf && driver.chopconf == expected.chopconf &&
+            driver.multistepFilter == expected.multistepFilter && driver.doubleEdge == expected.doubleEdge &&
+            driver.successfulWrites == 4u && driver.failedWrites == 0u;
+        runOne(2090, "tmc2208_production_mres3_config", pass, metrics);
+        return finishSelfTestNow(false);
+      }
+    }
     if (headFreeMotion && (!request.fullProfile || request.runPressureDiagnostics)) {
       if (!request.runPressureDiagnostics && emitBuild() && emitBoot() && !failed)
         runOne(2002, "motion_session_probe", true, "selector=2002;actuated=0");
@@ -456,7 +499,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
       runOne(2104, "pressure_recovery_trace_dual_interleaved", false, "gate=attended_dual_full");
       return finishSelfTestNow();
     }
-    if (selectedDiagnosticId == 1049u) {
+    if (DiagnosticProfile::Developer && selectedDiagnosticId == 1049u) {
       if (request.fullProfile || request.runPressureDiagnostics) {
         runOne(1050, "pressure_nack_print", false, "gate=requires_safe_selector");
         return finishSelfTestNow();
@@ -5114,6 +5157,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         };
                         return runProductionCoordinatedDiagnostic();
                       }
+#if !LC_PRODUCTION_DIAGNOSTICS
                       if (runDirectXyzLutSuite) {
                         static constexpr uint32_t kXyRateHz = 40000u;
                         static constexpr uint32_t kZRateHz = 30000u;
@@ -5837,6 +5881,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         return finishSelfTestNow();
                       }
 
+#endif
                       if (runXyMotionSuite) {
                         static constexpr int32_t kSafeXMax = 45000;
                         static constexpr int32_t kSafeYMax = 35000;
@@ -6204,13 +6249,8 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         static constexpr uint32_t kDiagPointCount = 5u;
                         static constexpr uint32_t kLongFeedHz = 6000u;
                         static constexpr uint32_t kLongMoveTimeoutMs = 45000u;
-                        static constexpr uint32_t kPlateRows = 16u;
-                        static constexpr uint32_t kPlateCols = 24u;
                         static constexpr int32_t kPlateStartX = 43000;
                         static constexpr int32_t kPlateStartY = 13000;
-                        static constexpr int32_t kPlateEndX = 33000;
-                        static constexpr int32_t kPlateEndY = 30000;
-                        static constexpr int32_t kEvapPlateZ = 91500;
                         static constexpr uint32_t kPlateFeedHz = 6000u;
                         static constexpr uint32_t kPlateMoveTimeoutMs = 12000u;
                         static constexpr uint32_t kZFeedHz = 30000u;
@@ -6226,7 +6266,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         const MotionQualificationMath::XySafetyEnvelope envelope{
                             0, kSafeXMax, 0, kSafeYMax, kCableGuardX, kCableGuardMinY};
                         const MotionQualificationMath::ZSafetyEnvelope zLongEnvelope{0, kZLongSafeMax};
-                        const MotionQualificationMath::ZSafetyEnvelope evapZEnvelope{0, kEvapPlateZ};
                         const uint32_t zAxisMaxSpeedHz = Stepper::stepperZ()->maxSpeedHz();
                         const uint32_t zAxisAccelStepsPerSec2 =
                             static_cast<uint32_t>(Stepper::stepperZ()->accelStepsPerSec2());
@@ -6255,7 +6294,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                               !runOne(2012, "motion_xy_reverse_travel_factory", false, xyMetrics)) return false;
                           if ((firstTestId <= 2013u) &&
                               !runOne(2013, "motion_xy_diagonal_factory", false, xyMetrics)) return false;
-                          if ((firstTestId <= 2014u) &&
+                            if (DiagnosticProfile::Developer && (firstTestId <= 2014u) &&
                               !runOne(2014, "motion_384_plate_raster_factory", false, xyMetrics)) return false;
                           if ((firstTestId <= 2015u) &&
                               !runOne(2015, "motion_z_long_travel_factory", false, zMetrics)) return false;
@@ -6626,6 +6665,11 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           return finishSelfTestNow();
                         }
 
+#if !LC_PRODUCTION_DIAGNOSTICS
+                        static constexpr uint32_t kPlateRows = 16u, kPlateCols = 24u;
+                        static constexpr int32_t kPlateEndX = 33000, kPlateEndY = 30000;
+                        static constexpr int32_t kEvapPlateZ = 91500;
+                        const MotionQualificationMath::ZSafetyEnvelope evapZEnvelope{0, kEvapPlateZ};
                         MotionQualificationMath::AxisHomeSample xPlateReference{};
                         MotionQualificationMath::AxisHomeSample yPlateReference{};
                         referenceHomeFailureStage = nullptr;
@@ -6823,6 +6867,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           return finishSelfTestNow();
                         }
 
+#else
+                        if (!waitForOperatorResume("service_z_travel_clear")) return finishSelfTestNow();
+#endif
                         const MotionQualificationMath::XyPoint zLongAnchor{kPlateStartX, kPlateStartY};
                         MotionQualificationMath::XyMotionStats zAnchorStats{};
                         bool zAnchorBoundViolation = false;

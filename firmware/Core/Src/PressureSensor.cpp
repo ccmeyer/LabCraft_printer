@@ -6,6 +6,7 @@
  */
 
 #include "PressureSensor.h"
+#include "DiagnosticProfile.h"
 #include "PressureSensorFocusPolicy.h"
 #include "PressureRegulator.h"
 #include "PressureRegulatorMath.h"
@@ -245,9 +246,11 @@ void PressureSensor::taskLoop() {
 HAL_StatusTypeDef PressureSensor::selectPort(uint8_t port) {
 #if LC_HAS_TCA9548A
   uint8_t b = uint8_t(1u << port);
+#if !LC_PRODUCTION_DIAGNOSTICS
   taskENTER_CRITICAL();
   if (_probe.pending == port && _probe.omit(port, _channels[port].sample, HAL_GetTick())) b = 0u;
   taskEXIT_CRITICAL();
+#endif
   return HAL_I2C_Master_Transmit(_hi2c, _tcaAddr << 1, &b, 1, kPressureI2cTimeoutMs);
 #else
   (void)port;

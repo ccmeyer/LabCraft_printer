@@ -17,6 +17,11 @@ except ImportError:
 
 
 START_BYTE = 0xAA
+SERVICE_CHECKS = {
+    "sample-timing": (1054, "pressure_round_robin"),
+    "ambient-pressure": (2210, "pressure_sensor_idle_stability_factory"),
+    "driver-config": (2090, "tmc2208_production_mres3_config"),
+}
 
 TAG_P1 = 0x01
 CMD_HELLO = 0xF3
@@ -777,6 +782,8 @@ def _emit_selftest_event(args, payload: dict) -> None:
 
 
 def _operator_prompt_message(stage: str) -> str:
+    if stage == "service_z_travel_clear":
+        return "Confirm Z is up and the full travel volume at X=43000, Y=13000 is clear for 80000 steps of Z travel. Keep the plate removed."
     if stage == "evap_plate_confirm":
         return (
             "The machine is at the 384-well plate start with Z homed/up. "
@@ -856,6 +863,7 @@ PREAUTHORIZABLE_OPERATOR_PROMPT_STAGES = frozenset(
 ACTION_REQUIRED_OPERATOR_PROMPT_STAGES = frozenset(
     {
         "evap_plate_confirm",
+        "service_z_travel_clear",
         "coord_x_limit_press",
         "coord_x_limit_release",
         "coord_y_limit_press",
@@ -1280,6 +1288,11 @@ def run(args: argparse.Namespace, *, attended_pressure=None) -> int:
     if attended_pressure is not None:
         run_id = attended_pressure.new_run_id()
     effective_timeout_ms = int(args.timeout_ms)
+    service = SERVICE_CHECKS.get(getattr(args, "service_check", None))
+    if service and (profile != "SAFE" or attended_pressure is not None or custom_trace_config
+                    or getattr(args, "pressure_trace", False) or getattr(args, "camera_benchmark", False)):
+        print("Service observations require the dedicated SAFE request.")
+        return 3
     if getattr(args, "pressure_freshness_suite", False) and (
         profile != "SAFE" or custom_trace_config is not None
         or getattr(args, "pressure_trace", False) or getattr(args, "camera_benchmark", False)
@@ -1483,6 +1496,8 @@ def run(args: argparse.Namespace, *, attended_pressure=None) -> int:
         )
         if getattr(args, "pressure_freshness_suite", False):
             selector = 1049
+        if service:
+            selector = service[0]
         if attended_pressure is not None:
             if selector is not None or pressure_trace_requested or run_benchmark:
                 raise ValueError("An attended diagnostic cannot be combined with another selection")
@@ -1712,7 +1727,7 @@ def run(args: argparse.Namespace, *, attended_pressure=None) -> int:
                     break
 
                 if cmd == CMD_SELFTEST_RESULT:
-                    if (attended_pressure is not None or getattr(args, "pressure_freshness_suite", False)) and _tlv_u32(tlv, TAG_RUN_ID) != run_id:
+                    if (service or attended_pressure is not None or getattr(args, "pressure_freshness_suite", False)) and _tlv_u32(tlv, TAG_RUN_ID) != run_id:
                         continue
                     # Status is enabled only within a measured motion window for
                     # motion timing diagnostics. Do not count the intentional
@@ -1929,6 +1944,11 @@ def run(args: argparse.Namespace, *, attended_pressure=None) -> int:
         if pressure_revoked:
             aborted = True
             rc = 3
+        if service:
+            matched = len(results) == 1 and (results[0]["test_id"], results[0]["name"]) == service
+            host_checks.append({"name": "service_result_identity", "pass": matched, "details": {"selector": service[0]}})
+            if rc == 0 and not (matched and results[0]["pass"] and summary["total"] == 1):
+                rc = 2
 
         if done_seen and run_benchmark and bench_order == "post_selftest":
             # selftest_done path leaves status paused, so re-HELLO before post-selftest benchmark.
@@ -2233,6 +2253,7 @@ def build_parser():
     selector_group.add_argument("--pressure-trace-custom", action="store_true")
     selector_group.add_argument("--pressure-sweep-suite", type=int, choices=(2301, 2302, 2303, 2304))
     selector_group.add_argument("--pressure-freshness-suite", action="store_true")
+    selector_group.add_argument("--service-check", choices=tuple(SERVICE_CHECKS))
     selector_group.add_argument("--pressure-regulator-suite", action="store_true")
     selector_group.add_argument("--refuel-vacuum-suite", action="store_true")
     selector_group.add_argument("--xy-motion-suite", action="store_true")

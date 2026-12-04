@@ -1,9 +1,41 @@
 #include "CppUTest/TestHarness.h"
 #include "SelfTestCommandPolicy.h"
+#include "DiagnosticProfile.h"
 
 TEST_GROUP(SelfTestCommandPolicy)
 {
 };
+
+TEST(SelfTestCommandPolicy, ProductionAcceptsPlainRecoveryAndAllFiveAppTraceRequests) {
+    CHECK_TRUE(DiagnosticProfile::acceptsProduction(0, false, false));
+    CHECK_FALSE(DiagnosticProfile::acceptsProduction(0, false, true));
+    const uint16_t calibration[] = {2101, 2102, 2103, 2104, 2110};
+    for (auto id : calibration) {
+        CHECK_TRUE(DiagnosticProfile::acceptsProduction(id, true, true));
+        CHECK_FALSE(DiagnosticProfile::acceptsProduction(id, true, false));
+        CHECK_FALSE(DiagnosticProfile::acceptsProduction(id, false, true));
+    }
+}
+
+TEST(SelfTestCommandPolicy, ProductionRejectsUnknownAndDevelopmentSelectorsBeforeFallback) {
+    const uint16_t excluded[] = {1038,1039,1049,2002,2014,2029,2039,2078,2096,2097,2099,2109,
+                                 2149,2301,2302,2303,2304,2498,2599,65535};
+    for (auto id : excluded) {
+        for (unsigned flags = 0; flags < 4; ++flags)
+            CHECK_FALSE(DiagnosticProfile::acceptsProduction(id, flags & 1, flags & 2));
+    }
+    const uint16_t passive[] = {1054,2090,2210};
+    for (auto id : passive) {
+        CHECK_TRUE(DiagnosticProfile::acceptsProduction(id, false, false));
+        CHECK_FALSE(DiagnosticProfile::acceptsProduction(id, true, false));
+        CHECK_FALSE(DiagnosticProfile::acceptsProduction(id, false, true));
+    }
+    const uint16_t service[] = {2009,2019,2298,2299,2499,2500};
+    for (auto id : service) {
+        CHECK_TRUE(DiagnosticProfile::acceptsProduction(id, true, false));
+        CHECK_FALSE(DiagnosticProfile::acceptsProduction(id, false, false));
+    }
+}
 
 TEST(SelfTestCommandPolicy, ResolveRunIdPrefersExplicitTag) {
     const uint32_t resolved = SelfTestCommandPolicy::resolveRunId(true, 0xCAFEBABEu, true, 0x12345678u, 0x00000009u);

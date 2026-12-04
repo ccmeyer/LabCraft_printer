@@ -626,6 +626,35 @@ def test_run_sends_pressure_trace_test_selector(monkeypatch, tmp_path):
     assert sent_p3 == (2103).to_bytes(2, "little")
 
 
+@pytest.mark.parametrize("choice,wrong_row", [
+    ("sample-timing", False), ("ambient-pressure", False), ("driver-config", False),
+    ("sample-timing", True),
+])
+def test_service_observation_requires_exact_safe_result(monkeypatch, tmp_path, choice, wrong_row):
+    mod = _load_run_selftest()
+    clock = FakeClock()
+    run_id = int(clock.time() * 1000) & 0xffffffff
+    selector, name = mod.SERVICE_CHECKS[choice]
+    frames = [_hello_ack(mod), _selftest_result_metrics(mod, selector, name, True, "", run_id - 1),
+              _selftest_result_metrics(mod, 1006 if wrong_row else selector,
+                                       "fw_build_info" if wrong_row else name, True, "", run_id),
+              _selftest_done(mod, run_id), _bye_ack(mod, 3), _bye_done(mod, 3, run_id)]
+    port = FakeSerial(b"".join(frames))
+    monkeypatch.setattr(mod, "time", SimpleNamespace(monotonic=clock.monotonic, time=clock.time))
+    monkeypatch.setattr(mod, "serial", SimpleNamespace(Serial=lambda *a, **kw: port))
+    args = _basic_run_args(tmp_path / "service.json")
+    args.service_check = choice
+    assert mod.run(args) == (2 if wrong_row else 0)
+    reader = mod.FrameReader()
+    starts = [mod.parse_tlvs(frame[2:]) for packet in port.writes for byte in packet
+              if (frame := reader.feed(byte)) and frame[0] == mod.CMD_SELFTEST_START]
+    assert len(starts) == 1 and starts[0][mod.TAG_P1] == bytes([0])
+    assert int.from_bytes(starts[0][mod.TAG_P3], "little") == selector
+    writes = list(port.writes)
+    args.profile = "FULL"
+    assert mod.run(args) == 3 and port.writes == writes
+
+
 def test_pressure_freshness_uart_binds_results_to_run_and_safe_selector(monkeypatch, tmp_path):
     mod = _load_run_selftest()
     clock = FakeClock()
@@ -1730,11 +1759,11 @@ def test_preauthorized_confirmation_prompt_skips_input_and_is_audited(monkeypatc
     assert mod.CMD_RESUME in _sent_command_ids(mod, serial.writes)
 
 
-def test_preauthorization_keeps_physical_action_prompt_interactive(monkeypatch, tmp_path):
+@pytest.mark.parametrize("stage", ["evap_plate_confirm", "service_z_travel_clear"])
+def test_preauthorization_keeps_physical_action_prompt_interactive(monkeypatch, tmp_path, stage):
     mod = _load_run_selftest()
     run_id = int(1700000000.0 * 1000) & 0xFFFFFFFF
     clock = FakeClock()
-    stage = "evap_plate_confirm"
     inbound = b"".join(
         [
             _hello_ack(mod),

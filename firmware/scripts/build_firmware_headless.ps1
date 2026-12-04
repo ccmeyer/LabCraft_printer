@@ -2,13 +2,28 @@ param(
   [string]$Config = "Debug",
   [string]$CubeIde = "C:\ST\STM32CubeIDE_1.18.1\STM32CubeIDE",
   [string]$ProjectDir = "",
-  [string]$ArtifactFileName = "LabCraft_firmware.bin"
+  [string]$ArtifactFileName = "LabCraft_firmware.bin",
+  [ValidateSet("Developer","Production")]
+  [string]$DiagnosticsProfile = "Developer",
+  [string]$ProductionBuildDirectory = ""
 )
 
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
 $ProjName = "LabCraft_firmware"
+
+$profileOptions = @()
+if ($DiagnosticsProfile -eq "Production") {
+  if ($Config -ne "Debug") { throw "The production diagnostic profile is qualified only with Debug settings." }
+  if (-not $PSBoundParameters.ContainsKey("ArtifactFileName")) {
+    $ArtifactFileName = "LabCraft_firmware_production.bin"
+  }
+  if ($ArtifactFileName -ieq "LabCraft_firmware.bin") {
+    throw "The production comparison must use a separately named artifact."
+  }
+  $profileOptions = @("-D", "LC_PRODUCTION_DIAGNOSTICS=1")
+}
 
 if ([System.IO.Path]::GetFileName($ArtifactFileName) -ne $ArtifactFileName -or
     -not $ArtifactFileName.EndsWith(".bin", [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -18,6 +33,26 @@ if ([string]::IsNullOrWhiteSpace($ProjectDir)) {
   $ProjectDir = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 } else {
   $ProjectDir = (Resolve-Path $ProjectDir).Path
+}
+
+# CubeIDE's command-line -D also rewrites .cproject metadata. Build the
+# comparison from its own inputs and retain the ELF/map beside the binary.
+if ($DiagnosticsProfile -eq "Production") {
+  if (!$ProductionBuildDirectory) {
+    $ProductionBuildDirectory = Join-Path $env:TEMP ("labcraft_firmware_" + [guid]::NewGuid())
+  }
+  $ProductionBuildDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ProductionBuildDirectory)
+  if ($ProductionBuildDirectory.StartsWith(($ProjectDir + [IO.Path]::DirectorySeparatorChar), [StringComparison]::OrdinalIgnoreCase)) {
+    throw "Select a new production build directory outside the firmware project."
+  }
+  $output = New-Item -ItemType Directory -Path $ProductionBuildDirectory -ErrorAction Stop
+  foreach ($name in @(".project", ".cproject", ".settings", "Core", "Middlewares", "Drivers",
+                      "STM32F446ZETX_FLASH.ld", "STM32F446ZETX_RAM.ld")) {
+    Copy-Item -LiteralPath (Join-Path $ProjectDir $name) -Destination $output.FullName -Recurse
+  }
+  $ProjectDir = $output.FullName
+} elseif ($ProductionBuildDirectory) {
+  throw "ProductionBuildDirectory requires DiagnosticsProfile Production."
 }
 
 if (-not (Test-Path $CubeIde)) {
@@ -42,7 +77,7 @@ if (Test-Path -LiteralPath $languageSettings -PathType Leaf) {
 }
 Push-Location $CubeIde
 try {
-  & $headlessBuild -no-indexer -data $Ws -import $ProjectDir -cleanBuild "$ProjName/$Config"
+  & $headlessBuild -no-indexer -data $Ws -import $ProjectDir @profileOptions -cleanBuild "$ProjName/$Config"
   $exit = $LASTEXITCODE
 } finally {
   Pop-Location
@@ -67,6 +102,12 @@ if (-not (Test-Path -LiteralPath $binPath -PathType Leaf)) {
   throw "Expected build output was not produced: $binPath"
 }
 $bin = Get-Item -LiteralPath $binPath
+
+# Verify the linked profile. This also detects a CubeIDE invocation that ignored -D.
+$imageText = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($bin.FullName))
+if ($Config -eq "Debug" -and $imageText.Contains("pressure_sweep_summary_s2301") -ne ($DiagnosticsProfile -eq "Developer")) {
+  throw "Linked diagnostic profile mismatch. Artifact was not copied."
+}
 
 $artifactDir = Join-Path $ProjectDir "artifacts"
 New-Item -ItemType Directory -Force -Path $artifactDir | Out-Null

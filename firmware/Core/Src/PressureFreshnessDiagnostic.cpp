@@ -126,3 +126,49 @@ bool runPressureFreshnessCase(uint16_t id, const volatile bool& abort, char* met
   return complete && positive == 2 && result.count[0] >= 49 && result.count[1] >= 49 &&
          result.late[0] == 0 && result.late[1] == 0;
 }
+
+bool runPassivePressureDiagnostic(uint16_t id, const volatile bool& abort, char* metrics, size_t size) {
+  snprintf(metrics, size, "gate=idle_dual_pressure");
+  auto* sensor = PressureSensor::instance();
+  if (abort || !idle() || !sensor || !sensor->beginFreshnessProbe()) return false;
+  const Pair before = snapshot(*sensor);
+  uint16_t low[2]{UINT16_MAX, UINT16_MAX}, high[2]{};
+  sensor->measureReadIntervals();
+  const uint32_t window = id == 2210 ? 10000u : 1000u;
+  const bool complete = waitFor(abort, window + 300u, [&]() {
+    const Pair current = snapshot(*sensor);
+    for (unsigned port = 0; port < 2; ++port) {
+      const auto& sample = current.s[port];
+      if (!sample.freshAt(current.now) || sample.tickMs == before.s[port].tickMs) continue;
+      if (sample.raw < low[port]) low[port] = sample.raw;
+      if (sample.raw > high[port]) high[port] = sample.raw;
+    }
+    return current.now - before.now >= window;
+  });
+  const auto intervals = sensor->probeSnapshot();
+  const Pair end = snapshot(*sensor);
+  sensor->endFreshnessProbe();
+  bool pass = complete;
+  size_t used = 0;
+  for (unsigned port = 0; port < 2; ++port) {
+    const auto& sample = end.s[port];
+    const auto rejects = sample.rejectCount - before.s[port].rejectCount;
+    const bool fault = sensor->isSafetyFaultLatched(port);
+    const bool measured = intervals.count[port] && low[port] != UINT16_MAX;
+    const bool healthy = measured && sample.freshAt(end.now) && !fault && !rejects &&
+        !intervals.late[port] && intervals.count[port] >= 49u * (window / 1000u);
+    pass = pass && healthy;
+    const int n = snprintf(metrics + used, size - used,
+        "%c_ok=%u;n%u=%lu;age%u=%lu;gap%u=%lu;raw%u=%u;span%u=%u;rej%u=%lu;flt%u=%u;",
+        port ? 'r' : 'p', unsigned(healthy), port, (unsigned long)intervals.count[port],
+        port, (unsigned long)(measured ? end.now - sample.tickMs : UINT32_MAX),
+        port, (unsigned long)intervals.maxGap[port], port, unsigned(sample.raw),
+        port, measured ? unsigned(high[port] - low[port]) : 0u, port, (unsigned long)rejects, port, unsigned(fault));
+    if (n < 0 || static_cast<size_t>(n) >= size - used) {
+      snprintf(metrics, size, "gate=metrics_overflow");
+      return false;
+    }
+    used += static_cast<size_t>(n);
+  }
+  return pass;
+}

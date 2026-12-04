@@ -173,6 +173,7 @@ This document maps the `firmware/` directory, startup/runtime entry points, majo
 - High-level command execution/state machine:
   - `firmware/Core/Inc/Orchestrator.h`, `firmware/Core/Src/Orchestrator.cpp`
   - `firmware/Core/Inc/Diagnostics.h`, `firmware/Core/Src/Diagnostics.cpp`
+  - `firmware/Core/Inc/DiagnosticProfile.h` defines production selector admission. The headless build selects production or developer diagnostic coverage.
   - `firmware/Core/Inc/DiagnosticResultEmitter.h`, `firmware/Core/Src/DiagnosticResultEmitter.cpp`
   - `firmware/Core/Inc/CrashWatchdogSelfTestPolicy.h`, `firmware/Core/Src/CrashWatchdogSelfTestPolicy.cpp`
   - `firmware/Core/Inc/WatchdogSupervisor.h`, `firmware/Core/Src/WatchdogSupervisor.c`, `firmware/Core/Inc/WatchdogParticipationPolicy.h`
