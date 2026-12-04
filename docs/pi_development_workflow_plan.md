@@ -832,7 +832,7 @@ SSH stream that delivered the worker. The Pi owner monitors that stream.
 The bootstrap consumes exactly the announced source length, including when
 the first heartbeat arrives in the same pipe read. Git, bench, DFU, SAFE and
 app subprocesses receive EOF on standard input.
-On EOF, invalid data, a read error or 3 s of silence, the monitor requests
+On EOF, invalid data, a read error or 3 s without an accepted read, the monitor requests
 session closure. The owner retains custody for the release restore and SAFE
 check. The Windows receipt records the number of heartbeat bytes flushed and
 the longest local gap in `windows_attendance`. The Pi records bytes received
@@ -856,6 +856,58 @@ two ordinary test subprocesses each consumed seven live heartbeat bytes,
 and a coalesced first heartbeat stayed in the bootstrap reader's buffer.
 Offline regression tests exercise both cases and disconnect during candidate
 verification. [Heartbeat tests](../tests/test_attended_pressure.py) Â· [Release recovery tests](../tests/test_app_mcu_suite.py)
+
+#### Heartbeat margin on LC-001
+
+The physical head-free session `5cb4c229-7357-44fd-a327-822b2f8d4aa7` passed
+on December 4, 2026. Windows' longest flush interval was 0.515 s. The Pi logged
+six receive gaps over 1.5 s in the candidate stage, five entirely within DFU.
+The longest ended about 25.06 s into DFU, when the monitor read five bytes
+after 2.857 s. The historical receipt measures neither SSH input availability
+nor the time the monitor spent waiting to run.
+
+The offline replay used the actual Windows sender, OpenSSH client and Pi
+monitor function with a loopback SSH server and a socket pair in place of the
+Pi's input descriptor. All three timestamps came from the same monotonic clock.
+The unmodified and corrected supervisors each ran two 120-heartbeat controls,
+one idle and one with a subprocess repeatedly writing 256 KiB of captured
+output. Every control stayed below 0.517 s between monitor reads.
+The table shows controlled delays. The final column describes the updated
+supervisor. A separate process sampled input readiness during the replay.
+
+| Injected condition | Interval at SSH receipt | Interval at monitor | Input evidence and verdict |
+| --- | ---: | ---: | --- |
+| Hold encrypted input in transit | 2.858 s | 2.858 s | Input still empty 2.827 s into the gap. Session continued. |
+| Delay the monitor | At most 0.516 s | 2.858 s | Input already readable at least 2.284 s before the read. Session continued. |
+| Hold input past deadline and delay the monitor | 3.353 s | 3.600 s | The original supervisor accepted the batch. The updated supervisor requested closure and credited zero late bytes. |
+
+The three-second deadline runs from the preceding accepted read. The monitor
+checks the time remaining before it waits and checks the clock again when a read
+completes. If the OS suspends the monitor, it can request closure only once it
+runs again. A separate offline session test delivered late bytes during candidate
+verification and checked that the app suite was refused, release SAFE passed
+30/30 and the bench lock was released.
+
+For future attended sessions the waiting SSH parent samples the owner's input
+descriptor every 100 ms without reading it. It returns its observations in the
+Windows receipt under `remote_roundtrip.ssh_input_observation`. Join each gap
+to `remote_roundtrip.attendance.gaps` by `observed_monotonic_s`. The following
+fields use the Pi clock.
+
+- `last_empty_after_previous_read_s` is the time after the last accepted read
+  when the observer most recently saw an empty input. A value near the end of
+  the gap points to late delivery to this descriptor.
+- `readable_before_read_s` gives a lower bound on how long input was already
+  readable before the owner's read. A large value on a valid read shows time
+  the bytes spent waiting for the owner. On loss, readability can also mean EOF.
+- `samples`, `max_poll_interval_s` and the observer's `error` describe
+  coverage. Missing samples or a long interval can leave the cause unresolved.
+
+The observer has no role in granting work or requesting closure. The Pi journal
+remains the recovery record if the Windows connection disappears. Review these
+fields during the next planned inhibited run before extending qualification
+to powered operations. Offline replay evidence and fixture sources are under
+`%LOCALAPPDATA%/LabCraft/qualification/production-head-free/heartbeat-margin-8bd6d2c7`.
 
 ### Passive Production checks
 

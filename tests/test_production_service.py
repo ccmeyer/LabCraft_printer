@@ -201,14 +201,16 @@ def test_windows_replays_service_evidence(campaign, tmp_path, monkeypatch, tampe
 
 def test_receive_gap_boundary_and_timeout(pilot, monkeypatch):
     worker = pilot.worker
-    clock = iter([0, 1.5, 3.25, 6.25])
+    current = [0.0]
+    times = iter([1.5, 3.25, 6.25])
     chunks = iter([b".", b".."])
     readiness = iter([[1], [1], []])
     closes = []
     def select_pipe(readers, writers, errors, timeout):
         assert timeout == 3
+        current[0] = next(times)
         return next(readiness), [], []
-    monkeypatch.setitem(worker, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    monkeypatch.setitem(worker, "time", SimpleNamespace(monotonic=lambda: current[0]))
     monkeypatch.setitem(worker, "select", SimpleNamespace(select=select_pipe))
     monkeypatch.setitem(worker, "os", SimpleNamespace(read=lambda *_: next(chunks)))
     monkeypatch.setitem(worker, "threading", SimpleNamespace(Thread=lambda target, daemon: SimpleNamespace(start=target)))

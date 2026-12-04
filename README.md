@@ -600,8 +600,10 @@ on the same inhibited fixture, use the measured Production image and this offlin
 .\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host 192.168.0.51 --run-id $run --production-service-candidate $candidate --output-root $evidence --dry-run
 ```
 
-Both heartbeat receipts list gaps over 1.5 seconds. The Pi records the session
-phase and closes on three seconds of silence.
+Both heartbeat receipts list gaps over 1.5 seconds. Each valid Pi read must
+finish within three seconds of the last accepted heartbeat. A late batch closes
+the session and starts recovery. For slow reads, the [heartbeat margin investigation](docs/pi_development_workflow_plan.md#heartbeat-margin-on-lc-001)
+explains how to check when the SSH input became readable.
 
 For the A/B/A pilot, one owner grant covers LC-001, two reviewed commits, at most three candidate
 flashes (A, B, A) and one verified release restoration. Confirm the inhibited

@@ -215,6 +215,8 @@ RECOVERY_PAYLOAD = base64.b64encode(RECOVERY_DFU.encode("utf-8")).decode("ascii"
 REMOTE_FIRMWARE_ROUNDTRIP = SESSION_SUPPORT + f"\nimport base64\nRECOVERY_DFU = base64.b64decode('{RECOVERY_PAYLOAD}').decode()\n" + Path(pilot_contract.__file__).read_text(encoding="utf-8") + r'''
 
 import base64
+from bisect import bisect_left, bisect_right
+from collections import deque
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -1301,9 +1303,14 @@ def watch_attendance(root, key, fd, phase=lambda: "session", evidence=None):
         nonlocal last
         data = b""
         reason = None
+        read_started = None
+        deadline = last + 3.0
         try:
-            ready, _, _ = select.select([fd], [], [], 3)
-            data = os.read(fd, 4096) if ready else b""
+            remaining = deadline - time.monotonic()
+            ready = remaining > 0 and select.select([fd], [], [], remaining)[0]
+            if ready:
+                read_started = time.monotonic()
+                data = os.read(fd, 4096)
         except OSError as exc:
             reason = "read_error"
             evidence["errno"] = exc.errno
@@ -1315,8 +1322,13 @@ def watch_attendance(root, key, fd, phase=lambda: "session", evidence=None):
             elif data.strip(b"."):
                 reason = "invalid_data"
         received = time.monotonic()
+        # A late wake-up can return readable with several old bytes queued.
+        # Only a valid read completed before the absolute deadline renews it.
+        if reason is None and received >= deadline:
+            reason = "timeout"
         gap = record_heartbeat_gap(evidence, started, last, received, phase=phase(),
-                                   bytes_read=len(data), outcome=reason or "heartbeat")
+                                   bytes_read=len(data), outcome=reason or "heartbeat",
+                                   read_started_monotonic_s=read_started)
         if reason is None:
             evidence.update(status="live", heartbeat_bytes=evidence["heartbeat_bytes"] + len(data),
                             max_gap_s=max(evidence["max_gap_s"], gap))
@@ -1450,11 +1462,56 @@ def verify_timed_journal(receipt):
         raise RuntimeError("Timed pilot requires four completed requests and a closed Pi journal")
 
 
+def wait_for_attended_owner(pid, fd):
+    # The SSH parent can see whether the same input is readable while the
+    # detached owner is busy. Only the owner may consume bytes or grant work.
+    samples = deque(maxlen=30000)  # Covers a 45-minute grant at 10 Hz.
+    error = None
+    while True:
+        finished, status = os.waitpid(pid, os.WNOHANG)
+        if finished:
+            break
+        try:
+            started = time.monotonic()
+            ready = bool(select.select([fd], [], [], 0)[0])
+            samples.append((started, time.monotonic(), ready))
+        except (ValueError, OSError) as exc:
+            error = type(exc).__name__
+            _, status = os.waitpid(pid, 0)
+            break
+        time.sleep(0.1)
+    return os.waitstatus_to_exitcode(status), samples, error
+
+
+def describe_input_during_gaps(samples, gaps, error):
+    samples = list(samples)
+    starts = [s[0] for s in samples]
+    windows = []
+    for gap in gaps:
+        end = gap["observed_monotonic_s"]
+        start = end - gap["gap_s"]
+        read_started = gap["read_started_monotonic_s"]
+        until = end if read_started is None else read_started
+        # Exclude polls straddling a read. An empty pipe after consumption
+        # says nothing about when data first became available.
+        window = [s for s in samples[bisect_left(starts, start):bisect_right(starts, until)] if s[1] <= until]
+        first_ready = next((s[1] for s in window if s[2]), None)
+        last_empty = next((s[0] for s in reversed(window) if not s[2]), None)
+        boundaries = [start, *(s[0] for s in window), until]
+        windows.append(dict(observed_monotonic_s=end, samples=len(window),
+                            max_poll_interval_s=max(right - left for left, right in zip(boundaries, boundaries[1:])),
+                            last_empty_after_previous_read_s=None if last_empty is None else last_empty - start,
+                            readable_before_read_s=None if first_ready is None else until - first_ready))
+    return dict(source="SSH parent, non-consuming stdin readiness", interval_s=0.1,
+                retained_samples=len(samples), error=error, gaps=windows)
+
+
 def detached_firmware_session(request):
     # A lost SSH pipe must not take custody or released restoration down with it.
-    # The child returns through the durable journal. It inherits no SSH stream.
+    # The attended child uses SSH stdin for heartbeat reads and returns through the journal.
+    attended = request["action"] in ("attended-2002", "attended-2104") or idle_session_id(request)
     with tempfile.TemporaryFile() as errors:
-        if request["action"] in ("attended-2002", "attended-2104") or idle_session_id(request):
+        if attended:
             pid = os.fork()
             if pid == 0:
                 os.setsid()
@@ -1467,7 +1524,7 @@ def detached_firmware_session(request):
                     traceback.print_exc()
                     os._exit(1)
                 os._exit(0)
-            status = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+            status, samples, observer_error = wait_for_attended_owner(pid, 0)
         else:
             child = start_hil_owner(SESSION_WORKER_SOURCE, sys.argv[1], errors)
             status = child.wait()
@@ -1478,6 +1535,9 @@ def detached_firmware_session(request):
         raise RuntimeError("Reconcile original Pi session (" + receipt["state"] + "): " + detail)
     if request.get("timed_pilot_id") and receipt["report"].get("status") == "passed":
         verify_timed_journal(receipt)
+    if attended:
+        gaps = receipt["report"].get("attendance", {}).get("gaps", [])
+        return dict(receipt["report"], ssh_input_observation=describe_input_during_gaps(samples, gaps, observer_error))
     return receipt["report"]
 
 

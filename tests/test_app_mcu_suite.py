@@ -193,7 +193,7 @@ def test_bench_case_failure_or_success_always_restores(pilot, bench, qapp, tmp_p
         pilot.dispatch(request=pilot.last_request)
 
 
-@pytest.mark.parametrize("loss", ["eof", "timeout"])
+@pytest.mark.parametrize("loss", ["eof", "timeout", "late-readable"])
 def test_heartbeat_loss_during_candidate_blocks_app_and_restores_release(pilot, bench, monkeypatch, loss):
     key = str(uuid4())
     closed = threading.Event()
@@ -210,6 +210,17 @@ def test_heartbeat_loss_during_candidate_blocks_app_and_restores_release(pilot, 
     with sender, receiver:
         # Windows sockets use recv in place of the Pi pipe's os.read.
         monkeypatch.setitem(worker, "os", SimpleNamespace(**dict(vars(os), read=lambda fd, n: receiver.recv(n))))
+        if loss == "late-readable":
+            # The second readable wake-up reaches the monitor past its deadline.
+            native_select = worker["select"].select
+            calls = []
+            def delayed_select(*args):
+                result = native_select(*args)
+                if calls and result[0]:
+                    closed.wait(3.1)
+                calls.append(True)
+                return result
+            monkeypatch.setitem(worker, "select", SimpleNamespace(select=delayed_select))
         monkeypatch.setitem(worker, "hil_request_close", record_close)
         monkeypatch.setitem(worker, "detached_firmware_session",
                             lambda request: worker["firmware_session"](request, attendance_fd=receiver.fileno()))
@@ -219,6 +230,8 @@ def test_heartbeat_loss_during_candidate_blocks_app_and_restores_release(pilot, 
             if "bash" in command and Path(command[command.index("--report") + 1]).parent.name == "candidate-1":
                 if loss == "eof":
                     sender.shutdown(socket.SHUT_WR)
+                elif loss == "late-readable":
+                    sender.sendall(b".....")
                 assert closed.wait(6), "Attendance loss did not close the session"
             return out
         monkeypatch.setitem(worker, "run", dispatch)
@@ -229,7 +242,10 @@ def test_heartbeat_loss_during_candidate_blocks_app_and_restores_release(pilot, 
             "--app-mcu-id", key, "--attended-confirmation", contract.APP_MCU_CONFIRMATION)
 
     remote = receipt["remote_roundtrip"]
-    assert code != 0 and remote["attendance"]["reason"] == loss
+    assert code != 0 and remote["attendance"]["reason"] == ("eof" if loss == "eof" else "timeout")
+    if loss == "late-readable":
+        assert remote["attendance"]["heartbeat_bytes"] == 1
+        assert remote["attendance"]["gaps"][-1]["bytes_read"] == 5
     assert remote["app_mcu"]["error"] == "Session is closing before same-image retest"
     assert pilot.dispatched == [pilot.corrected, pilot.release]
     assert [(stage["role"], stage["safe_validation"]["result_count"]) for stage in remote["stages"]] == [
