@@ -13,6 +13,7 @@ PILOT_SAFE_SOURCES = ("firmware/Core/Src/Diagnostics.cpp", "firmware/Core/Src/Or
 LC001_MACHINE_UUID = "29e9ecec-9fed-48e4-be7d-69d8e40bdea7"
 LC001_WIRED_POLICY = "lc001-wired-readback-v1"
 APP_MCU_CONFIRMATION = "I authorize the attended app-to-MCU transport suite on idle LC-001"
+ATTENDED_2002 = "I authorize one attended head-free 2002 on LC-001"
 ATTENDED_2104 = "I authorize one attended open-air 2104 on LC-001"
 LC001_UART = "/dev/ttyAMA0"
 # Immutable optimized leg of the matched LAB-84 measurement.

@@ -289,6 +289,10 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
 
 	    switch (cmd.cmd) {
 			case CMD_HELLO: {
+              if (_motionSessionLease.active()) {
+                _motionSessionLease.end();
+                _selfTestAbortRequested = true;
+              }
               if (_pressureSessionLease.active()) {
                 _pressureSessionLease.end();
                 _selfTestAbortRequested = true;
@@ -335,6 +339,11 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
 		  _pauseRequested = true;
 		  return pdFALSE;
 		case CMD_RESUME:
+          if (cmd.seq8 == 0x7Cu && (_motionSessionLease.active() ||
+              (cmd.hasSeq32 && _motionSessionLease.handles(cmd.seq32)))) {
+            if (cmd.hasSeq32 && _motionSessionLease.handles(cmd.seq32)) _motionSessionLease.confirm(HAL_GetTick());
+            return pdFALSE;
+          }
           if (cmd.seq8 == 0x7Cu && (_pressureSessionLease.active() ||
               (cmd.hasSeq32 && _pressureSessionLease.handles(cmd.seq32)))) {
             if (cmd.hasSeq32 && _pressureSessionLease.handles(cmd.seq32)) _pressureSessionLease.confirm(HAL_GetTick());
@@ -711,7 +720,7 @@ Orchestrator::AbsoluteXyExecutionResult Orchestrator::executeAbsoluteXy(
         Watchdog_CheckIn(CRASH_TASK_ORCH);
         drainAckQueue();
         if (_paused || _pauseRequested || _clearRequested || _shutdownRequested ||
-            _selfTestAbortRequested) {
+            _selfTestAbortRequested || (_motionSessionLease.active() && !motionSessionLive())) {
           break;
         }
         const EventBits_t bits = Gantry::waitForCoordinatedDone(pdTRUE, pollTicks);

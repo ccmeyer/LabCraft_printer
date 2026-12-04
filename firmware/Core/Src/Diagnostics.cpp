@@ -5,6 +5,7 @@
 
 #include "BoardConfig.h"
 #include "Diagnostics.h"
+#include "MotionBounds2002.h"
 #include "CrashWatchdogSelfTestPolicy.h"
 #include "DiagnosticResultEmitter.h"
 #include "DirectStepperProfileReport.h"
@@ -276,8 +277,10 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
         (request.selectedDiagnosticId != 0u) ? request.selectedDiagnosticId : request.selectedPressureTraceTest;
     const uint16_t selectedPressureTraceTest = request.selectedPressureTraceTest;
     const bool openAirCadence = selectedDiagnosticId == 2149u;
+    const bool headFreeMotion = selectedDiagnosticId == 2002u;
     bool pressureGrantActive = false;
     const auto cadenceFault = [&]() {
+      if (headFreeMotion) return !orchestrator.motionSessionLive();
       if (!openAirCadence) return false;
       if (pressureGrantActive && !orchestrator.pressureSessionLive()) {
         _selfTestAbortRequested = true;
@@ -393,6 +396,11 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 				  };
 
                   auto finishSelfTestNow = [&]() -> DiagnosticsSummary {
+                    if (headFreeMotion) {
+                      taskENTER_CRITICAL();
+                      orchestrator._motionSessionLease.end();
+                      taskEXIT_CRITICAL();
+                    }
                     if (openAirCadence) orchestrator._pressureSessionLease.end();
                     // Every diagnostic exit is also a deferred-refresh teardown.
                     MX_GRIPPER_DisableDeferredRefresh();
@@ -420,8 +428,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
     auto emitBuild = [&]() {
       static const char stamp[] = __DATE__ " " __TIME__;
       char metrics[96];
-      snprintf(metrics, sizeof(metrics), "version_len=%u;build_epoch=%s;attended_2104=%u",
-               unsigned(strlen(stamp)), stamp, unsigned(LC_PRESSURE_PORTS == 2));
+      snprintf(metrics, sizeof(metrics), "version_len=%u;build_epoch=%s;attended_2104=%u;motion_2002=%u",
+               unsigned(strlen(stamp)), stamp, unsigned(LC_PRESSURE_PORTS == 2),
+               unsigned(LC_COORDINATED_XY_ISR_INSTRUMENTATION_ENABLE != 0));
       return runOne(1006, "fw_build_info", true, metrics);
     };
     auto emitBoot = [&]() {
@@ -431,6 +440,13 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
       const bool pass = BuildCrashRecordSelfTestResult(snap, metrics, sizeof(metrics));
       return runOne(1041, "crash_record_retained_safe", pass, metrics);
     };
+    if (headFreeMotion && (!request.fullProfile || request.runPressureDiagnostics)) {
+      if (!request.runPressureDiagnostics && emitBuild() && emitBoot() && !failed)
+        runOne(2002, "motion_session_probe", true, "selector=2002;actuated=0");
+      else
+        runOne(2002, "motion_session_probe", false, "gate=selector");
+      return finishSelfTestNow();
+    }
     if (openAirCadence && !request.fullProfile && !request.runPressureDiagnostics && LC_PRESSURE_PORTS == 2) {
       if (emitBuild() && emitBoot() && !failed)
         runOne(2149, "pressure_session_probe", true, "selector=2149;actuated=0");
@@ -457,7 +473,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
     }
                   auto maybeSendProgress = [&](const char* stage) {
                     const uint32_t nowMs = HAL_GetTick();
-                    if ((nowMs - lastProgressEmitMs) < (openAirCadence ? 250u : 1000u)) {
+                    if ((nowMs - lastProgressEmitMs) < ((openAirCadence || headFreeMotion) ? 250u : 1000u)) {
                       return;
                     }
                     lastProgressEmitMs = nowMs;
@@ -913,6 +929,88 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             sample.moveTimeoutCount = diag.moveTimeoutCount;
                             return done && sample.success;
                           };
+
+                          if (headFreeMotion) {
+                            auto* gantry = Gantry::instance();
+                            Stepper* axes[] = {Stepper::stepperZ(), Stepper::stepperX(), Stepper::stepperY()};
+                            const EventBits_t homeBits[] = {BIT_HOME_Z_DONE, BIT_HOME_X_DONE, BIT_HOME_Y_DONE};
+                            auto* printer = Printer::instance();
+                            bool ok = emitBuild() && emitBoot() && !failed && LC_COORDINATED_XY_ISR_INSTRUMENTATION_ENABLE && gantry && printer &&
+                                printer->idleForSensorDiagnostic() && !orchestrator._gantryMotionFailureLatched &&
+                                orchestrator.waitForHomesSettled(0) && !Gripper::instance().isRefreshing() &&
+                                !Gripper::instance().isRefreshTimerArmed() && !Gripper::instance().hasPendingRefresh() &&
+                                PressureRegulator::tryGet(0) && PressureRegulator::regP().idleForSensorDiagnostic();
+#if LC_PRESSURE_PORTS > 1
+                            ok = ok && PressureRegulator::tryGet(1) && PressureRegulator::regR().idleForSensorDiagnostic();
+#endif
+                            for (auto* axis : axes) ok = ok && axis && !axis->isBusy();
+                            if (ok) {
+                              taskENTER_CRITICAL();
+                              orchestrator._motionSessionLease.begin(runId, HAL_GetTick());
+                              taskEXIT_CRITICAL();
+                              sendProgressStage("motion_session_ready");
+                              const uint32_t start = HAL_GetTick();
+                              while (!orchestrator.motionSessionLive() && !_selfTestAbortRequested && HAL_GetTick() - start < 3000u) {
+                                Watchdog_CheckIn(CRASH_TASK_ORCH);
+                                vTaskDelay(1);
+                              }
+                              ok = orchestrator.motionSessionLive();
+                            }
+                            unsigned homes = 0, legs = 0, normal = 0, injected = 0, recovered = 0;
+                            unsigned endpoints = 0, stopped = 0;
+                            const uint32_t envelopes[] = {25000, 45000, 35000};  // Z, X, Y
+                            uint32_t cycles[3]{};
+                            for (unsigned i = 0; ok && i < 3; ++i) {
+                              auto* axis = axes[i];
+                              MotionQualificationMath::AxisHomeSample sample{};
+                              const auto guard = axis->homeGuardSteps();
+                              // Positions are unreferenced after reset. Use the existing fixture
+                              // envelope and margin, respecting a tighter configured guard.
+                              const auto bound = CoordinatedXyPerformanceReport::boundedHomeGuardSteps(
+                                  axis->getPosition(), envelopes[i], 3000u, 3000u, false);
+                              axis->setHomeGuardSteps(std::min(guard, bound));
+                              ok = orchestrator.motionSessionLive() &&
+                                  runAxisHomeDiagnosticAttempt(axis, homeBits[i], sample, 3000u, 1000u, 400u, 20000u);
+                              const bool settled = orchestrator.waitForHomesSettled(1000u);
+                              if (settled) axis->setHomeGuardSteps(guard);
+                              ok = ok && settled && axis->getPosition() == MotionBounds2002::home && !axis->isBusy() && !axis->isLimitAssertedForDiagnostics();
+                              if (ok) ++homes;
+                            }
+                            for (unsigned i = 0; ok && i < 3; ++i) {
+                              const auto leg = MotionBounds2002::headFreeLegs[i];
+                              sendProgressStage("motion_leg");
+                              if (!orchestrator.motionSessionLive()) { ok = false; break; }
+                              Gantry::beginDoneObservation(leg.rejectPost);
+                              const auto move = orchestrator.executeAbsoluteXy(leg.xyTarget, leg.xyTarget, 0u, false, 1000u);
+                              const auto seen = Gantry::endDoneObservation();
+                              const auto snapshot = gantry->coordinatedSnapshot();
+                              cycles[i] = snapshot.timing.terminalMaxCycles;
+                              if (seen.normal == 1) normal |= 1u << i;
+                              if (seen.injected == 1) injected |= 1u << i;
+                              if (seen.recovered == 1) recovered |= 1u << i;
+                              const bool atTarget = move.endpointMatches && move.targetsMatch &&
+                                  snapshot.xPosition == leg.xyTarget && snapshot.yPosition == leg.xyTarget &&
+                                  snapshot.emittedXEdges == snapshot.requestedXEdges && snapshot.emittedYEdges == snapshot.requestedYEdges;
+                              const bool pinsAndTimerSafe = snapshot.xStepLow && snapshot.yStepLow && !snapshot.timerOwned;
+                              if (atTarget) endpoints |= 1u << i;
+                              if (pinsAndTimerSafe) stopped |= 1u << i;
+                              ok = atTarget && pinsAndTimerSafe && move.startStatus == CoordinatedStartStatus::Started &&
+                                  move.disposition == OrchestratorCompletionPolicy::AbsXyDisposition::Completed &&
+                                  seen.normal == !leg.rejectPost && seen.injected == leg.rejectPost && seen.recovered == leg.rejectPost &&
+                                  snapshot.timing.terminalCallbacks == 1 && cycles[i] > 0 &&
+                                  cycles[i] <= CoordinatedXyPerformanceReport::kCoordinatedTerminalHandlerBudgetCycles &&
+                                  orchestrator.motionSessionLive();
+                              if (ok) ++legs;
+                            }
+                            if (!ok && homes == 3) Gantry::cancelXYZMotors();
+                            char metrics[116];
+                            snprintf(metrics, sizeof(metrics),
+                                "home=%u;legs=%u;normal=%u;inject=%u;recover=%u;ep=%u;stop=%u;t0=%lu;t1=%lu;t2=%lu",
+                                homes, legs, normal, injected, recovered, endpoints, stopped, (unsigned long)cycles[0],
+                                (unsigned long)cycles[1], (unsigned long)cycles[2]);
+                            runOne(2002, "motion_absolute_move_bounds_full", ok, metrics);
+                            return finishSelfTestNow();
+                          }
 
                           auto runZClearanceHomePreflight = [&](const char* stage,
                                                                 uint32_t fastHz,
@@ -10100,8 +10198,8 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 						        goto selftest_done;
 						      }
 						    } else {
-						      static constexpr int32_t kTargetX = 400;
-						      static constexpr int32_t kTargetY = 400;
+						      static constexpr int32_t kTargetX = MotionBounds2002::outbound;
+						      static constexpr int32_t kTargetY = MotionBounds2002::outbound;
 						      static constexpr int32_t kTargetZ = 0;
 						      static constexpr uint32_t kMoveFeedHz = 4000u;
 						      const int32_t homeX = Stepper::stepperX()->getPosition();

@@ -18,6 +18,7 @@ import lc001_restore_dfu as wired
 import pi_development_firmware as firmware
 import pi_development_workflow as workflow
 import pressure_cadence_report
+import motion_completion_report
 from qualification import app_mcu_report
 from qualification.artifacts import create_run_artifacts
 from qualification.manifest import load_manifest
@@ -137,14 +138,15 @@ def execute(args, parent, *, started, started_utc, run=invoke):
         common["SshIdentityFile"] = str(args.ssh_identity_file.resolve(strict=True))
     root = parent / args.run_id
     root.mkdir(parents=True, exist_ok=False)  # Atomic claim. A disconnect must never restart the campaign.
+    motion = getattr(args, "motion_candidate", None)
     open_air = getattr(args, "open_air_candidate", None)
     app_mcu = getattr(args, "app_mcu_candidate", None)
-    candidate = app_mcu or open_air or getattr(args, "pressure_candidate", None)
-    measurement = "app_mcu" if app_mcu else "attended_2104" if open_air else "pressure_freshness"
-    pilot_step = "attended-2104" if open_air else "safe-pilot"
+    candidate = motion or app_mcu or open_air or getattr(args, "pressure_candidate", None)
+    measurement = "attended_2002" if motion else "app_mcu" if app_mcu else "attended_2104" if open_air else "pressure_freshness"
+    pilot_step = "attended-2002" if motion else "attended-2104" if open_air else "safe-pilot"
     record = {"run_id": args.run_id, "status": "running", "phases": [],
               "started_at_utc": started_utc, "expires_utc": args.expires_utc}
-    record.update({("app_mcu_candidate" if app_mcu else "open_air_candidate" if open_air else "pressure_candidate"): candidate} if candidate else {"legacy": LEGACY})
+    record.update({("motion_candidate" if motion else "app_mcu_candidate" if app_mcu else "open_air_candidate" if open_air else "pressure_candidate"): candidate} if candidate else {"legacy": LEGACY})
     path = root / "timing.json"
 
     def step(name, script, action, **extra):
@@ -182,7 +184,10 @@ def execute(args, parent, *, started, started_utc, run=invoke):
             if open_air:
                 scope = dict(Attended2104Id=args.run_id, CandidateCommit=[candidate],
                              AttendedConfirmation=args.attended_confirmation)
-            output = step(pilot_step, FIRMWARE, "Attended-2104" if open_air else "Safe-Pilot", BenchMode=True, Execute=True,
+            if motion:
+                scope = dict(Attended2002Id=args.run_id, CandidateCommit=[candidate],
+                             AttendedConfirmation=args.attended_confirmation)
+            output = step(pilot_step, FIRMWARE, pilot_step.title(), BenchMode=True, Execute=True,
                           PilotExpiresUtc=args.expires_utc, ReleasedTag=RELEASE_TAG,
                           PilotMachineUuid=contract.LC001_MACHINE_UUID, **scope)
         finally:
@@ -215,7 +220,7 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                     or stages[0]["source_commit"] != candidate or stages[1]["artifact_sha256"] != wired.RELEASE
                     or any(s["safe_validation"]["result_count"] != 30 for s in stages)
                     or probe["status"] != "passed" or probe["flash_count"] != 0
-                    or (not app_mcu and probe["pressure_validation"]["report_sha256"] != probe["collector_evidence"]["sha256"])):
+                    or (not app_mcu and probe["motion_validation" if motion else "pressure_validation"]["report_sha256"] != probe["collector_evidence"]["sha256"])):
                 raise ValueError("Missing candidate qualification or verified release/host restoration")
             if app_mcu:
                 observed = probe["app_report"]
@@ -232,8 +237,14 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                     raise ValueError("Windows could not corroborate the app-to-MCU trace")
                 record[measurement] = rows
             else:
-                record[measurement] = probe["pressure_validation"]
-            if open_air:
+                record[measurement] = probe["motion_validation" if motion else "pressure_validation"]
+            if motion:
+                checked = motion_completion_report.analyze(probe["motion_report"])
+                if (dict(checked, report_sha256=probe["collector_evidence"]["sha256"]) != record[measurement]
+                        or checked["build_stamp"] != stages[0]["live_build_stamp"]
+                        or checked["boot"] != probe["mcu_boot_count"]):
+                    raise ValueError("Windows could not corroborate motion completion evidence")
+            elif open_air:
                 checked = pressure_cadence_report.analyze(probe["pressure_report"])
                 if (dict(checked, report_sha256=probe["collector_evidence"]["sha256"]) != record[measurement]
                         or type(checked["home_ms"]) is not int or checked["home_ms"] < 0):
@@ -277,6 +288,7 @@ def main(argv=None):
     candidates = parser.add_mutually_exclusive_group()
     candidates.add_argument("--app-mcu-candidate", help="Exact reviewed HEAD for the attended app transport suite")
     candidates.add_argument("--pressure-candidate", help="Exact reviewed HEAD for the count-only sensor diagnostic")
+    candidates.add_argument("--motion-candidate", help="Exact reviewed HEAD for attended head-free 2002")
     candidates.add_argument("--open-air-candidate", help="Exact reviewed HEAD for attended FULL 2104")
     parser.add_argument("--attended-confirmation")
     parser.add_argument("--operator")
@@ -294,6 +306,8 @@ def main(argv=None):
             raise ValueError("Use a canonical run UUID and a dedicated absolute evidence root outside Git")
         if args.execute and (not (args.operator or "").strip() or not args.expires_utc):
             raise ValueError("An attended operator and a current session deadline are required")
+        if args.motion_candidate and args.execute and args.attended_confirmation != contract.ATTENDED_2002:
+            raise ValueError("A fresh attended head-free motion grant is required")
         if args.open_air_candidate and args.execute and args.attended_confirmation != contract.ATTENDED_2104:
             raise ValueError("A fresh attended open-air fixture confirmation is required")
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.:-]*", args.pi_host):
@@ -301,7 +315,7 @@ def main(argv=None):
         head = firmware._git_text(firmware.REPO_ROOT, "rev-parse", "HEAD")
         if args.app_mcu_candidate and args.execute and args.attended_confirmation != contract.APP_MCU_CONFIRMATION:
             raise ValueError("A fresh attended app-to-MCU fixture confirmation is required")
-        candidate = args.app_mcu_candidate or args.open_air_candidate or args.pressure_candidate
+        candidate = args.motion_candidate or args.app_mcu_candidate or args.open_air_candidate or args.pressure_candidate
         images = (firmware.local_pilot_images([candidate], RELEASE_TAG, head, single_candidate=True)
                   if candidate else firmware.local_pilot_images(list(CANDIDATES), RELEASE_TAG, head))
         tag_commit = firmware._git_text(firmware.REPO_ROOT, "rev-parse", RELEASE_TAG + "^{commit}")
@@ -311,6 +325,11 @@ def main(argv=None):
         if not candidate and {i["commit"]: i["sha256"] for i in images} != CANDIDATES:
             raise ValueError("Candidate images differ from the recorded comparison")
         if args.dry_run:
+            if args.motion_candidate:
+                print(json.dumps({"run_id": args.run_id, "action": "attended-2002", "images": images, "release": RELEASE_TAG,
+                    "selector": 2002, "sequence": ["candidate SAFE", "SAFE motion probe", "home Z/X/Y",
+                    "XY 400/100/200 with one rejected return post", "release SAFE"], "recovery_reserve_s": 600}, indent=2))
+                return 0
             if args.app_mcu_candidate:
                 print(json.dumps({"run_id": args.run_id, "suite": app_mcu_report.SUITE, "images": images,
                     "sequence": ["candidate SAFE", app_mcu_report.RECONNECT, app_mcu_report.CLEAR,

@@ -24,7 +24,8 @@ from tools import attended_pressure as attended
 
 class PressurePort:
     """Replace only the serial device; the collector uses real frames and its real session DB."""
-    def __init__(self, rows, fault, stop):
+    def __init__(self, rows, fault, stop, scope=attended.PressureSession):
+        self.scope = scope
         self.rows, self.fault, self.stop = rows, fault, stop
         self.uart = attended.uart
         self.frames = deque()
@@ -66,7 +67,7 @@ class PressurePort:
             self.frames.append(_hello_ack(u, u.SELFTEST_TRANSPORT_CAPS))
         elif cmd == u.CMD_SELFTEST_START:
             self.run = int.from_bytes(fields[u.TAG_RUN_ID], "little")
-            assert int.from_bytes(fields[u.TAG_P3], "little") == 2149 and fields[u.TAG_P2] == bytes([0])
+            assert int.from_bytes(fields[u.TAG_P3], "little") == self.scope.selector and fields[u.TAG_P2] == bytes([0])
             full = bool(fields[u.TAG_P1][0])
             self.starts.append("FULL" if full else "SAFE")
             self.frames.append(_queue_ack(u, seq, number, u.ACK_RESULT_ACCEPTED))
@@ -76,10 +77,10 @@ class PressurePort:
                 boot = dict(boot, metrics={"boot": 999})
             self.row(boot)
             if full:
-                self.progress("pressure_session_ready")
+                self.progress(self.scope.ready_stage)
             else:
-                self.row(dict(test_id=2149, name="pressure_session_probe", **{"pass": True},
-                              metrics=dict(selector=2149, actuated=int(self.fault == "probe"))))
+                self.row(dict(test_id=self.scope.selector, name=self.scope.probe_name, **{"pass": True},
+                              metrics=dict(selector=self.scope.selector, actuated=int(self.fault == "probe"))))
                 self.frames.append(_selftest_done(u, self.run, 3, 3))
         elif cmd == u.CMD_RESUME:
             assert seq == 0x7c and number == self.run
@@ -92,7 +93,7 @@ class PressurePort:
             elif self.fault != "uart-loss":
                 for row in self.rows[2:]:
                     self.row(row)
-                self.frames.append(_selftest_done(u, self.run, 24, 24))
+                self.frames.append(_selftest_done(u, self.run, len(self.rows), len(self.rows)))
         elif cmd == u.CMD_SELFTEST_ABORT:
             self.aborts += 1
             self.frames.clear()
@@ -106,7 +107,11 @@ class PressurePort:
 
 @pytest.mark.parametrize("fault", [None, "probe", "boot", "revoke-home", "revoke-pressure",
                                    "expire-home", "expire-pressure", "uart-loss"])
-def test_attended_dispatch_to_release(pilot, bench, cadence_report, monkeypatch, fault):
+@pytest.mark.parametrize("motion", [False, True], ids=["pressure2104", "motion2002"])
+def test_attended_dispatch_to_release(pilot, bench, cadence_report, monkeypatch, fault, motion):
+    scope = attended.MotionSession if motion else attended.PressureSession
+    action = "attended-2002" if motion else "attended-2104"
+    confirmation = contract.ATTENDED_2002 if motion else contract.ATTENDED_2104
     key = str(uuid4())
     root = pilot.root / "control"
     offset = [0]
@@ -118,9 +123,12 @@ def test_attended_dispatch_to_release(pilot, bench, cadence_report, monkeypatch,
 
     rows = cadence_report["results"]
     stamp = contract.pilot_build_stamp(pilot.corrected)
-    rows[0]["metrics"].update(build_epoch=stamp, attended_2104=1)
+    if motion:
+        rows = rows[:2] + [dict(test_id=2002, name="motion_absolute_move_bounds_full",
+            metrics=dict(home=3, legs=3, normal=5, inject=2, recover=2, ep=7, stop=7, t0=2100, t1=2090, t2=2180), **{"pass": True})]
+    rows[0]["metrics"].update(build_epoch=stamp, **{scope.capability: 1})
     rows[1]["metrics"]["boot"] = 1
-    port = PressurePort(rows, fault, stop)
+    port = PressurePort(rows, fault, stop, scope)
     monkeypatch.setattr(attended.uart.serial, "Serial", lambda *a, **k: port)
     monkeypatch.setattr(attended.hil, "hil_clock", lambda: time.monotonic() + offset[0])
     monkeypatch.setattr(attended.hil, "hil_boot_id", lambda: "test-boot")
@@ -133,10 +141,12 @@ def test_attended_dispatch_to_release(pilot, bench, cadence_report, monkeypatch,
         if any(str(part).endswith("attended_pressure.py") for part in command):
             assert command[:3] == ["/usr/bin/setpriv", "--no-new-privs", "--"]
             assert "LABCRAFT_DFU_PERMIT" not in kwargs["env"]
-            monkeypatch.setenv("LABCRAFT_PRESSURE_PERMIT", kwargs["env"]["LABCRAFT_PRESSURE_PERMIT"])
+            monkeypatch.setenv(scope.permit_env, kwargs["env"][scope.permit_env])
             try:
                 with redirect_stdout(io.StringIO()):
-                    code = attended.collect(key, Path(command[-1]))
+                    code = attended.collect(key, Path(command[-2] if motion else command[-1]), scope)
+                    if motion:
+                        assert command[-1] == "motion-2002"
             except (ValueError, OSError) as exc:
                 return subprocess.CompletedProcess(command, 1, "", str(exc))
             return subprocess.CompletedProcess(command, code, "", "")
@@ -146,16 +156,16 @@ def test_attended_dispatch_to_release(pilot, bench, cadence_report, monkeypatch,
             if out.parent.name == "candidate-1":
                 raw = json.loads(out.read_bytes())
                 row = next(r for r in raw["results"] if r["test_id"] == 1006)
-                row["metrics"]["attended_2104"] = 1
+                row["metrics"][scope.capability] = 1
                 out.write_text(json.dumps(raw))
         return result
     monkeypatch.setitem(pilot.worker, "run", worker_run)
     expiry = (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()
-    code, _, report = pilot.attempt("--action", "attended-2104", "--candidate-commit", pilot.commit,
-        "--attended-2104-id", key, "--attended-confirmation", contract.ATTENDED_2104,
+    code, _, report = pilot.attempt("--action", action, "--candidate-commit", pilot.commit,
+        f"--{action}-id", key, "--attended-confirmation", confirmation,
         "--pilot-machine-uuid", pilot.uuid, "--execute", "--bench-mode", "--pilot-expires-utc", expiry)
     remote = report["remote_roundtrip"]
-    assert (code == 0) == (fault is None), remote.get("attended_2104", remote)
+    assert (code == 0) == (fault is None), remote.get(action.replace("-", "_"), remote)
     assert port.starts == (["SAFE"] if fault == "probe" else ["SAFE", "FULL"]), remote
     if fault in ("probe", "boot"):
         assert port.resumes == 0
@@ -168,7 +178,9 @@ def test_attended_dispatch_to_release(pilot, bench, cadence_report, monkeypatch,
     with pytest.raises(RuntimeError, match="already claimed"):
         pilot.dispatch(request=pilot.last_request)
     assert len(pilot.downloads) == 2
-    for change in ({"attended_confirmation": ""}, {"action": "safe-pilot"}, {"attended_2104_id": str(uuid4())},
+    other_grant = contract.ATTENDED_2104 if motion else contract.ATTENDED_2002
+    for change in ({"attended_confirmation": ""}, {"attended_confirmation": other_grant},
+                   {"action": "safe-pilot"}, {action.replace("-", "_") + "_id": str(uuid4())},
                    {"comparison_leg": 1}, {"bench_mode": False}, {"expected_commit": "a" * 40}):
         with pytest.raises(ValueError):
             pilot.worker["session_grant"](dict(pilot.last_request, **change))
@@ -205,6 +217,8 @@ def test_uncertain_uart_start_is_consumed_before_write(tmp_path, monkeypatch):
     with control.PiHilSession.open(tmp_path, key, grant, boot="test-boot", clock=time.monotonic,
             duration=900, reserve=600, recovery_binding={"release": ["r", "s"]}) as owner:
         token = attended.issue(owner, "candidate", 3, 50)
+        with pytest.raises(ValueError, match="Missing owner permit"):
+            attended.MotionSession(owner.conn, key, token)
         scope = attended.PressureSession(owner.conn, key, token)
         scope.start(len, b"probe", 51, "SAFE")
         scope.probe_run = 51
@@ -228,6 +242,36 @@ def test_single_windows_command_collects_and_checks_open_air_timing(campaign, ca
     assert campaign.run() == 0
     assert campaign.calls == ["initial-status", "sync", "validate", "lock-check", "attended-2104", "final-status"]
     assert campaign.result()["attended_2104"]["home_ms"] == 1570
+
+
+@pytest.mark.parametrize("damage", [None, "inject", "recover", "normal", "ep", "stop", "t1", "boot", "reset"])
+def test_windows_requires_the_ordered_motion_witnesses(campaign, cadence_report, damage):
+    from tools.motion_completion_report import analyze
+    raw = cadence_report
+    raw["results"] = raw["results"][:2] + [dict(test_id=2002, name="motion_absolute_move_bounds_full",
+        metrics=dict(home=3, legs=3, normal=5, inject=2, recover=2, ep=7, stop=7, t0=2200, t1=1910, t2=2180),
+        **{"pass": True})]
+    raw["results"][0]["metrics"]["motion_2002"] = 1
+    raw["summary"] = dict(total=3, passed=3, failed=0)
+    remote = campaign.pilot["remote_roundtrip"]
+    stamp = remote["stages"][0]["live_build_stamp"]
+    raw["results"][0]["metrics"].update(build_epoch=stamp, version_len=len(stamp))
+    verified = analyze(raw)
+    campaign.args.motion_candidate = remote["stages"][0]["source_commit"]
+    campaign.args.attended_confirmation = contract.ATTENDED_2002
+    remote["stages"] = [remote["stages"][0], remote["stages"][-1]]
+    remote["attended_2002"] = dict(status="passed", flash_count=0, motion_report=raw,
+        motion_validation=dict(verified, report_sha256="sha"), mcu_boot_count=verified["boot"], collector_evidence={"sha256": "sha"})
+    if damage == "boot":
+        raw["results"][1]["metrics"]["boot"] = 0
+    elif damage == "reset":
+        raw["reset_report"] = {"observed": True}
+    elif damage:
+        raw["results"][-1]["metrics"][damage] = 3501 if damage == "t1" else 0
+    assert (campaign.run() == 0) == (damage is None)
+    assert campaign.calls == ["initial-status", "sync", "validate", "lock-check", "attended-2002", "final-status"]
+    if not damage:
+        assert campaign.result()["attended_2002"]["terminal_cycles"] == [2200, 1910, 2180]
 
 
 def test_windows_sender_streams_live_attendance_after_worker_source(monkeypatch):

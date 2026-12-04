@@ -1485,8 +1485,8 @@ def run(args: argparse.Namespace, *, attended_pressure=None) -> int:
             selector = 1049
         if attended_pressure is not None:
             if selector is not None or pressure_trace_requested or run_benchmark:
-                raise ValueError("Attended 2104 cannot be combined with another selection")
-            selector = 2149
+                raise ValueError("An attended diagnostic cannot be combined with another selection")
+            selector = attended_pressure.selector
         if selector is not None:
             tlvs += bytes([TAG_P3, 2]) + int(selector).to_bytes(2, "little")
         tlvs += _custom_trace_tlvs(custom_trace_config)

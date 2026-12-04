@@ -315,6 +315,14 @@ public:
 	  volatile bool _shutdownRequested = false;
 	  volatile bool _selfTestAbortRequested = false;
   PressureSessionLease _pressureSessionLease;
+  PressureSessionLease _motionSessionLease;
+  bool motionSessionLive() const {
+    taskENTER_CRITICAL();
+    const bool live = _motionSessionLease.live(HAL_GetTick()) && !_selfTestAbortRequested &&
+                      !_paused && !_pauseRequested && !_shutdownRequested && !_clearRequested;
+    taskEXIT_CRITICAL();
+    return live;
+  }
 	  volatile bool _gripperRefreshResetRequested = false;
 
 

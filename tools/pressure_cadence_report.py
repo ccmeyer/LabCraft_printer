@@ -5,14 +5,7 @@ import json
 from pathlib import Path
 
 
-def analyze(report):
-    rows = report["results"]
-    ids = [1006, 1041, 2148, 2104, *range(2150, 2170)]
-    if (report["profile"] != "FULL" or report["aborted"] is not False or report.get("reset_report")
-            or report.get("startup_reset_report") or [row["test_id"] for row in rows] != ids
-            or any(row["pass"] is not True for row in rows)
-            or report["summary"] != {"total": 24, "passed": 24, "failed": 0}):
-        raise ValueError("Incomplete or unsuccessful open-air pressure run")
+def validate_attended_handshake(report):
     checks = report["host_checks"]
     required = {"hello_ack", "selftest_start_ack", "goodbye_ack", "goodbye_done"}
     run_id = report["run_id"]
@@ -26,6 +19,17 @@ def analyze(report):
             or type(ack.get("seq32")) is not int or ack.get("observed_seq32") != ack["seq32"]
             or details["goodbye_done"].get("observed_seq32") != run_id):
         raise ValueError("Missing correlated start or shutdown acknowledgement")
+
+
+def analyze(report):
+    rows = report["results"]
+    ids = [1006, 1041, 2148, 2104, *range(2150, 2170)]
+    if (report["profile"] != "FULL" or report["aborted"] is not False or report.get("reset_report")
+            or report.get("startup_reset_report") or [row["test_id"] for row in rows] != ids
+            or any(row["pass"] is not True for row in rows)
+            or report["summary"] != {"total": 24, "passed": 24, "failed": 0}):
+        raise ValueError("Incomplete or unsuccessful open-air pressure run")
+    validate_attended_handshake(report)
     stamp = rows[0]["metrics"].get("build_epoch")
     boot = rows[1]["metrics"].get("boot")
     if (rows[0]["name"] != "fw_build_info" or not isinstance(stamp, str) or not stamp

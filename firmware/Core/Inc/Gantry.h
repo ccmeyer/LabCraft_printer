@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include "Stepper.h"
+#include "CoordinatedDoneSignal.h"
 #include "CoordinatedXyExecutor.h"
 #include "CoordinatedXyIsrInstrumentation.h"
 #include "CoordinatedXyTimerSchedulePolicy.h"
@@ -116,6 +117,8 @@ public:
                                              int64_t dy,
                                              uint32_t requestedRateHz = 0u);
   CoordinatedXySnapshot coordinatedSnapshot() const;
+  static void beginDoneObservation(bool inject);
+  static CoordinatedDoneSignal::Observation endDoneObservation();
   static EventBits_t waitForCoordinatedDone(BaseType_t clearOnExit, TickType_t ticks);
   static bool dispatchCoordinatedTimerFromIsr(TIM_HandleTypeDef* htim);
   static void recordCoordinatedTim2IrqExitFromIsr(uint32_t irqExitCycle);

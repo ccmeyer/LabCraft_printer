@@ -1,5 +1,7 @@
 #include "CppUTest/TestHarness.h"
 #include "CoordinatedDoneSignal.h"
+#include "MotionBounds2002.h"
+#include "MotionUnitScale.h"
 #include "CoordinatedXyExecutor.h"
 #include "OrchestratorCompletionPolicy.h"
 
@@ -59,12 +61,13 @@ TEST_GROUP(CoordinatedDoneSignalTests) {
     return (signal.wait(&events, xy, clear, ticks) & xy) == xy;
   }
 
-  OrchestratorCompletionPolicy::AbsXyDisposition runMoveWithFullQueue(bool tripLimit) {
+  OrchestratorCompletionPolicy::AbsXyDisposition runMove(bool tripLimit, bool full = true, bool inject = false,
+                                                    int32_t dx = 8, int32_t dy = 4) {
     using namespace CoordinatedXyExecutor;
     using namespace CoordinatedXyPlanner;
     PlanRequest request{};
-    request.deltaX = 8;
-    request.deltaY = 4;
+    request.deltaX = dx;
+    request.deltaY = dy;
     request.requestedMasterRateHz = 40000;
     request.xLimits = request.yLimits = {40000, 140000};
     request.timer = {90000000, UINT32_MAX, 2000};
@@ -74,8 +77,9 @@ TEST_GROUP(CoordinatedDoneSignalTests) {
     CHECK_TRUE(arm(plan, cursor) == ArmStatus::Ready);
     signal.clearForStart(&events, xy);
     CHECK_TRUE(start(cursor) == ControlDisposition::Deferred);
-    events.queueFull = true;
-    for (unsigned i = 0; i < 20 && !isTerminal(cursor); ++i) {
+    const auto priorPosts = events.isrPosts;
+    events.queueFull = full;
+    for (unsigned i = 0; i < plan.masterEdges + 4 && !isTerminal(cursor); ++i) {
       CHECK_FALSE(wait(pdFALSE, 0));
       TickResult tick{};
       onTimerUpdate(plan, cursor, tick);
@@ -87,7 +91,14 @@ TEST_GROUP(CoordinatedDoneSignalTests) {
       }
     }
     CHECK_TRUE(isTerminal(cursor));
-    CHECK_EQUAL(1u, events.isrPosts);
+    CHECK_EQUAL(priorPosts + (inject ? 0u : 1u), events.isrPosts);
+    if (!full && !inject) {
+      CHECK_EQUAL(xy, events.queued);
+      events.visible |= events.queued;
+      events.queued = 0;
+    } else {
+      CHECK_EQUAL(0u, events.queued);
+    }
     const bool delivered = wait();
     CHECK_TRUE(delivered);
     CHECK_FALSE(wait());
@@ -97,6 +108,33 @@ TEST_GROUP(CoordinatedDoneSignalTests) {
         cursor.xActiveEdges == plan.xEdges && cursor.yActiveEdges == plan.yEdges, true});
   }
 };
+
+TEST(CoordinatedDoneSignalTests, HeadFree2002NormalInjectedAndNextNormalReachTerminalOnce) {
+  int32_t pos = MotionBounds2002::home;
+  for (auto leg : MotionBounds2002::headFreeLegs) {
+    const auto movement = MotionUnitScale::quantizeDisplacement(pos, leg.xyTarget - pos);
+    CHECK_TRUE(movement.valid && movement.target == leg.xyTarget);
+    const auto edges = static_cast<int32_t>(MotionUnitScale::toCoordinatedActiveEdges(movement.logicalMagnitude));
+    const int32_t delta = movement.positive ? edges : -edges;
+    const bool inject = leg.rejectPost;
+    signal.beginObservation(inject);
+    CHECK_TRUE(runMove(false, false, inject, delta, delta) == OrchestratorCompletionPolicy::AbsXyDisposition::Completed);
+    pos = movement.target;
+    const auto observed = signal.endObservation();
+    CHECK_EQUAL(!inject, observed.normal);
+    CHECK_EQUAL(inject, observed.injected);
+    CHECK_EQUAL(inject, observed.recovered);
+  }
+  CHECK_EQUAL(2u, events.isrPosts);
+  CHECK_EQUAL(1u, events.taskPosts);
+}
+
+TEST(CoordinatedDoneSignalTests, AbortingBeforeTheTerminalEdgeDisarmsInjection) {
+  signal.beginObservation(true);
+  signal.endObservation();
+  CHECK_TRUE(runMove(false, false) == OrchestratorCompletionPolicy::AbsXyDisposition::Completed);
+  CHECK_EQUAL(0u, events.taskPosts);
+}
 
 TEST(CoordinatedDoneSignalTests, FullQueueStillDeliversBothBitsExactlyOnce) {
   events.queueFull = true;
@@ -149,9 +187,9 @@ TEST(CoordinatedDoneSignalTests, AbandonedRejectedPostCannotCompleteTheNextMove)
 }
 
 TEST(CoordinatedDoneSignalTests, CompletedExecutorMoveCanRetireAfterQueueRejection) {
-  CHECK_TRUE(runMoveWithFullQueue(false) == OrchestratorCompletionPolicy::AbsXyDisposition::Completed);
+  CHECK_TRUE(runMove(false) == OrchestratorCompletionPolicy::AbsXyDisposition::Completed);
 }
 
 TEST(CoordinatedDoneSignalTests, LimitAbortWakesTheWaiterButRemainsAMotionFailure) {
-  CHECK_TRUE(runMoveWithFullQueue(true) == OrchestratorCompletionPolicy::AbsXyDisposition::MotionFailure);
+  CHECK_TRUE(runMove(true) == OrchestratorCompletionPolicy::AbsXyDisposition::MotionFailure);
 }

@@ -168,6 +168,19 @@ Gantry* Gantry::instance() {
   return _instance;
 }
 
+void Gantry::beginDoneObservation(bool inject) {
+  taskENTER_CRITICAL();
+  xyDone.beginObservation(inject);
+  taskEXIT_CRITICAL();
+}
+
+CoordinatedDoneSignal::Observation Gantry::endDoneObservation() {
+  taskENTER_CRITICAL();
+  const auto observed = xyDone.endObservation();
+  taskEXIT_CRITICAL();
+  return observed;
+}
+
 EventBits_t Gantry::waitForCoordinatedDone(BaseType_t clearOnExit, TickType_t ticks) {
   return xyDone.wait(Orchestrator::getDoneEvents(), kXyDoneBits, clearOnExit, ticks);
 }

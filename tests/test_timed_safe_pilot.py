@@ -71,9 +71,9 @@ def campaign(tmp_path, monkeypatch):
         root = Path(params["OutputRoot"])
         name = root.name
         calls.append(name)
-        assert script == (runner.FIRMWARE if name in ("lock-check", "safe-pilot", "attended-2104") else runner.HOST)
+        assert script == (runner.FIRMWARE if name in ("lock-check", "safe-pilot", "attended-2104", "attended-2002") else runner.HOST)
         actions = dict(zip(runner.STEPS, ["Status", "Sync", "Validate", "Pilot-Lock-Status", "Safe-Pilot", "Status"]))
-        assert params["Action"] == dict(actions, **{"attended-2104": "Attended-2104"})[name]
+        assert params["Action"] == dict(actions, **{"attended-2104": "Attended-2104", "attended-2002": "Attended-2002"})[name]
         directory = root / "fresh"
         directory.mkdir(parents=True)
         output = ""
@@ -97,6 +97,11 @@ def campaign(tmp_path, monkeypatch):
             assert params["PilotExpiresUtc"] == args.expires_utc
             (directory / "roundtrip.json").write_text(json.dumps(pilot))
             output = "Firmware wrapper elapsed_ms=260000\n"
+        elif name == "attended-2002":
+            assert params["Attended2002Id"] == key and params["AttendedConfirmation"] == runner.contract.ATTENDED_2002
+            assert params["CandidateCommit"] == [args.motion_candidate] and params["BenchMode"] and params["Execute"]
+            (directory / "roundtrip.json").write_text(json.dumps(pilot))
+            output = "Firmware wrapper elapsed_ms=40000"
         elif name == "attended-2104":
             assert params["Attended2104Id"] == key and params["AttendedConfirmation"] == runner.contract.ATTENDED_2104
             assert params["CandidateCommit"] == [args.open_air_candidate] and params["BenchMode"] and params["Execute"]
