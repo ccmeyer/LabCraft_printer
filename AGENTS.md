@@ -145,8 +145,9 @@ Stable Pi roles:
 
 - No-hardware is the default Pi application lane.
 - Use `tools/run_pi_development_firmware.ps1` only within the authority granted
-  for the current task. Autonomous work may use only the fixed SAFE roundtrip
-  and must restore released firmware before yielding.
+  for the current task. Use the fixed SAFE roundtrip or an explicitly granted
+  multi-candidate SAFE pilot. Follow the README for its exact machine, images,
+  expiry and deployed lock check. Restore released firmware before yielding.
 - Use `tools/run_pi_development_hardware.ps1` for hardware preflight,
   cancellation, and attended launch. Do not invoke the hardware-capable
   development launcher directly.

@@ -29,6 +29,7 @@
 #include "PressureTargetPolicy.h"
 #include "ValvePulseQualificationMath.h"
 #include "PressureSensor.h"
+#include "PressureFreshnessDiagnostic.h"
 #include "Logger.h"
 #include "Gantry.h"
 #include "CoordinatedXyPerformanceReport.h"
@@ -196,6 +197,11 @@ static constexpr DiagnosticTestDescriptor kDiagnosticTests[] = {
     {2103u, "pressure_recovery_trace_refuel_repeated", "pressure_trace", "FULL", "explicit_flag"},
     {2104u, "pressure_recovery_trace_dual_interleaved", "pressure_trace", "FULL", "explicit_flag"},
     {kPressureTraceCustomTestId, "pressure_recovery_trace_custom", "pressure_trace", "FULL", "explicit_flag"},
+    {1050u, "pressure_nack_print", "pressure", "SAFE", "explicit_selection"},
+    {1051u, "pressure_nack_refuel", "pressure", "SAFE", "explicit_selection"},
+    {1052u, "pressure_silence_print", "pressure", "SAFE", "explicit_selection"},
+    {1053u, "pressure_silence_refuel", "pressure", "SAFE", "explicit_selection"},
+    {1054u, "pressure_round_robin", "pressure", "SAFE", "explicit_selection"},
     {2301u, "pressure_sweep_core", "pressure_sweep", "FULL", "explicit_selection"},
     {2302u, "pressure_sweep_extended", "pressure_sweep", "FULL", "explicit_selection"},
     {2303u, "pressure_sweep_focused", "pressure_sweep", "FULL", "explicit_selection"},
@@ -398,6 +404,34 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                     return summary;
                   };
 
+    auto emitBuild = [&]() {
+      static const char stamp[] = __DATE__ " " __TIME__;
+      char metrics[96];
+      snprintf(metrics, sizeof(metrics), "version_len=%u;build_epoch=%s", unsigned(strlen(stamp)), stamp);
+      return runOne(1006, "fw_build_info", true, metrics);
+    };
+    auto emitBoot = [&]() {
+      CrashLogSnapshot snap{};
+      CrashLog_GetSnapshot(&snap);
+      char metrics[224];
+      const bool pass = BuildCrashRecordSelfTestResult(snap, metrics, sizeof(metrics));
+      return runOne(1041, "crash_record_retained_safe", pass, metrics);
+    };
+    if (selectedDiagnosticId == 1049u) {
+      if (request.fullProfile || request.runPressureDiagnostics) {
+        runOne(1050, "pressure_nack_print", false, "gate=requires_safe_selector");
+        return finishSelfTestNow();
+      }
+      if (emitBuild() && emitBoot() && failed == 0) {
+        for (const auto& test : kDiagnosticTests) {
+          if (test.testId < 1050 || test.testId > 1054) continue;
+          char metrics[192]{};
+          const bool pass = runPressureFreshnessCase(test.testId, _selfTestAbortRequested, metrics, sizeof(metrics));
+          if (!runOne(test.testId, test.name, pass, metrics) || !pass) break;
+        }
+      }
+      return finishSelfTestNow();
+    }
                   auto maybeSendProgress = [&](const char* stage) {
                     const uint32_t nowMs = HAL_GetTick();
                     if ((nowMs - lastProgressEmitMs) < 1000u) {
@@ -9668,12 +9702,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                       }
 	
 					  {
-					    static const char kBuildInfo[] = __DATE__ " " __TIME__;
-					    char metrics[96];
-					    snprintf(metrics, sizeof(metrics), "version_len=%u;build_epoch=%s",
-					             static_cast<unsigned>(strlen(kBuildInfo)),
-					             kBuildInfo);
-					    if (!runOne(1006, "fw_build_info", strlen(kBuildInfo) > 0u, metrics)) goto selftest_done;
+					    if (!emitBuild()) goto selftest_done;
 					  }
 
 						  {
@@ -9801,11 +9830,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 
 						#if (LC_CRASHLOG_SELFTEST_ENABLE != 0)
 						  {
-						    CrashLogSnapshot snap{};
-						    CrashLog_GetSnapshot(&snap);
-						    char metrics[224];
-						    const bool pass = BuildCrashRecordSelfTestResult(snap, metrics, sizeof(metrics));
-						    if (!runOne(1041, "crash_record_retained_safe", pass, metrics)) goto selftest_done;
+						    if (!emitBoot()) goto selftest_done;
 						  }
 						#endif
 

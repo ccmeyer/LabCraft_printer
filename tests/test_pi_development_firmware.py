@@ -65,14 +65,11 @@ def test_remote_supervisor_is_valid_python_and_has_mandatory_restore() -> None:
     source = firmware.REMOTE_FIRMWARE_ROUNDTRIP
     assert '"--profile", "SAFE"' in source
     assert '"--mode", "full"' in source
-    assert 'role="released-restore"' in source
     assert "finally:" in source
     assert "final_firmware_role" in source
     assert "development-safe" not in source
-    assert 'transition("recovery-required", dev_artifact' in source
-    assert 'transition("development", dev_artifact' in source
-    assert 'transition("recovery-required", release_artifact' in source
-    assert 'transition("released", release_artifact' in source
+    # Exact candidate/restore transitions and receipts are exercised through
+    # the public Windows and Pi entrypoints in the crash/retest and pilot tests.
     assert 'action in {"roundtrip", "restore-released"}' in source
 
 
@@ -101,6 +98,15 @@ def test_remote_evidence_root_accepts_declared_external_path() -> None:
         production_repo="/home/labcraft/LabCraft_printer",
         development_repo="/home/labcraft/LabCraft_printer-dev",
     )
+
+
+def test_local_report_destination_must_be_external(tmp_path, capsys) -> None:
+    for path in ("relative-reports", str(REPO_ROOT / "verification_reports")):
+        assert firmware.main(["--pi-host", "offline.invalid", "--output-root", path, "--dry-run"]) == 1
+        assert "absolute directory outside Git worktrees" in capsys.readouterr().err
+    external = tmp_path / "firmware-reports"
+    assert firmware.main(["--pi-host", "offline.invalid", "--output-root", str(external), "--dry-run"]) == 0
+    assert not external.exists()
 
 
 def test_cli_dry_run_is_safe_and_nonmutating(capsys: pytest.CaptureFixture[str]) -> None:

@@ -123,6 +123,8 @@ This document maps the `firmware/` directory, startup/runtime entry points, majo
 
 ### Pressure sensing and regulation (including valve behavior)
 
+`PressureFreshnessDiagnostic.cpp` runs the opt-in LC-001 diagnostic (selector 1049). It collects live sensor data and substitutes an in-memory counter for valve timer starts. `PressureFreshnessProbe.h` holds the one-shot mux omission and acquisition interval counters. See the [attended workflow](../../docs/pi_development_workflow_plan.md#attended-lc-001-pressure-freshness-diagnostic).
+
 - Sensors:
   - `firmware/Core/Inc/PressureSensor.h`, `firmware/Core/Src/PressureSensor.cpp`
   - Functions: `PressureSensor::start`, `PressureSensor::taskLoop`, `getControlSample`, `getLatestRaw`, `getAverageRaw`
@@ -310,6 +312,8 @@ Script notes:
     - arm -> selected frame
     - end-to-end cycle
 - `firmware/hil/flash_and_test.sh`
+  - The protected SAFE pilot stages this shell, DFU helper and collector from
+    one supervisor commit. See the [pilot contract](../../docs/pi_development_workflow_plan.md#multi-candidate-safe-pilot).
   - Passes camera-benchmark and `--coordinated-xy-shallow-edge-suite` flags through to `run_selftest.py`.
   - Still returns non-zero on flash/selftest failure.
 - `firmware/scripts/run_fw_hil_windows.ps1`

@@ -524,8 +524,8 @@ release manifest/tag/protected-checkout recovery artifact with identical
 SHA-256, a valid persisted development-store binding, the shared interpreter,
 `dfu-util`, the serial port, and no conflicting process. Reports and logs are
 written only beneath the external `development-workflow/firmware-sessions`
-directory on the Pi and `verification_reports/development-workflow/firmware/`
-on Windows.
+directory on the Pi and `%LOCALAPPDATA%\LabCraft\development-workflow\firmware`
+on Windows. Use `-OutputRoot` for another absolute external directory.
 
 The fixed sequence is development flash, plain SAFE, released-artifact flash,
 and a second plain SAFE. The strict validator requires the exact 30-result SAFE
@@ -535,6 +535,149 @@ the development flash begins, released restoration is attempted even if its
 SAFE run fails. Success means both SAFE stages passed, protected invariants are
 unchanged, and the final role is released. A restore failure is
 `recovery-required`; preserve its evidence and do not launch either app.
+
+Each roundtrip records Windows preflight and postflight durations and Pi timings
+for DFU, serial-port readiness, collection and validation. On an unexpected MCU
+reset, the collector checkpoints the decoded crash before continuing teardown.
+For an authorized roundtrip with a corrected build, `-RetestOf` accepts the
+absolute path to the failed Windows `roundtrip.json` and links both attempts.
+The existing roundtrip restores the release after each candidate.
+
+If SSH drops, use the Windows report path printed before dispatch. The Pi
+owner continues its bounded operation and saves the original result. Query
+that receipt from a new Windows shell. A new roundtrip starts a new request.
+
+```powershell
+.\tools\run_pi_development_firmware.ps1 -PiHost 192.168.0.33 -StatusOf $roundtripReport
+```
+
+Set `$roundtripReport` to the absolute path of the original `roundtrip.json`
+and use the same SSH identity as at entry. `-CloseOf $roundtripReport` asks
+the active SAFE roundtrip to stop admitting candidates and finish its release
+restoration. Query status until the Pi receipt shows closure. A failed
+candidate keeps its failed verdict after a successful release restore.
+
+### Multi-candidate SAFE pilot
+
+For LAB-18, the [attended LC-001 pressure freshness diagnostic](docs/pi_development_workflow_plan.md#attended-lc-001-pressure-freshness-diagnostic) uses one reviewed firmware revision, an additional UART-only sensor test and verified release restoration.
+
+One owner grant covers LC-001, two reviewed commits, at most three candidate
+flashes (A, B, A) and one verified release restoration. Confirm the inhibited
+motor supply, depressurized fixture, clear envelope and reachable emergency stop
+once at entry. On LC-001 also confirm the Octopus is the only STM32 target and
+its USB cable on Pi port `3-1` and its BOOT/RESET and UART wiring will stay in
+place throughout the session. Use the actual grant deadline, at most 45 minutes from approval.
+The Pi reserves the last ten minutes for closure.
+
+Preview the images locally. Check the installed app, updater, standalone DFU
+helper and lock provider over SSH before requesting the physical session.
+
+```powershell
+$pilot = @{
+  PiHost = '192.168.0.51'
+  SshIdentityFile = 'C:\Users\conar\source\LabCraft_printer\verification_reports\pi_sil_codex_network_ed25519'
+}
+$grant = @{
+  PilotMachineUuid = '29e9ecec-9fed-48e4-be7d-69d8e40bdea7'
+  CandidateCommit = @('0d6cf2b69f127335e6826bfbcc06efcf6a654ea1','6daeddb761e4931aec8d5ba5d56e7d7e616f1fa1')
+  ReleasedTag = 'v1.3.1'
+}
+.\tools\run_pi_development_firmware.ps1 @pilot @grant -Action Safe-Pilot -BenchMode -DryRun
+.\tools\run_pi_development_firmware.ps1 @pilot -Action Pilot-Lock-Status
+```
+
+The installed-file check exits 0 for four matches, 2 for a missing or different
+file and 1 for an unsuccessful inspection. On the dedicated LC-001 bench, use
+the alternative host access policy for untagged development commits. Qualify
+the installed policy at the synced revision using the following command.
+
+```powershell
+.\tools\run_pi_development_firmware.ps1 @pilot -Action Pilot-Lock-Status -BenchMode
+```
+
+This host-only check briefly reserves the printer, exercises standard and bench
+credentials on the actual paths and restores access. It reports entry, contention
+and exit times. The LC-001 pilot uses this policy and checks the full expected
+firmware image on the wired target before each transfer.
+See the [LC-001 provisioning and recovery procedure](docs/pi_development_workflow_plan.md#lc-001-bench-mode).
+For an attended, pre-download identity stop on the confirmed LC-001 port, use
+the original report and a fresh recovery-only deadline:
+
+```powershell
+.\tools\run_pi_development_firmware.ps1 @pilot -Action Restore-Released -BenchMode -RecoveryOf $originalReport -ReleasedTag v1.3.1 -PilotExpiresUtc $recoveryExpiry -Operator $operator -Execute
+```
+
+After an explicit pilot authorization, run the documented development Status, Sync
+and Validate workflow at the exact pushed supervisor commit. Set `$expiresUtc`
+to the absolute UTC deadline agreed at authorization and `$operator` to the
+attending operator. Start once from the same Windows worktree.
+
+```powershell
+.\tools\run_pi_development_firmware.ps1 @pilot @grant -Action Safe-Pilot -BenchMode -Operator $operator -PilotExpiresUtc $expiresUtc -Execute
+```
+
+Use `-StatusOf` or `-CloseOf` with the original Windows report to inspect or
+close the session. On unresolved recovery, preserve the report and journal
+and re-establish physical custody before starting a separate recovery.
+See the [pilot identity and recovery contract](docs/pi_development_workflow_plan.md#multi-candidate-safe-pilot).
+
+### LAB-84 matched legacy comparison
+
+Use the LC-001 `$pilot` and `$grant` values above. Choose one campaign UUID
+while preparing the grant and retain it for reconciliation. Preview all three
+legs locally. After a single attended comparison grant, run Status, Sync,
+Validate and the same host lock check. Run the comparison once and finish
+with read-only Status. Keep evidence in the external output directory.
+
+```powershell
+$comparisonId = [guid]::NewGuid().ToString()  # save this value with the grant
+.\tools\run_pi_development_firmware.ps1 @pilot @grant -Action Safe-Pilot -BenchMode -LegacyComparisonId $comparisonId -DryRun
+# Within the authorized time window
+.\tools\run_pi_development_firmware.ps1 @pilot @grant -Action Safe-Pilot -BenchMode -LegacyComparisonId $comparisonId -Operator $operator -PilotExpiresUtc $expiresUtc -Execute
+```
+
+Each leg performs its own Windows/Pi preflight, flash, SAFE, exact release
+restoration, SAFE, postflight and bench exit. The third leg also runs the
+pinned SAFE UART collector on A under its existing lease. A repeat request
+uses the original leg receipt. `-CloseOf` with any existing leg report
+revokes the remaining campaign. Inspect a disconnected leg with `-StatusOf`
+and preserve the original timing evidence. See the
+[measurement boundaries and acceptance criteria](docs/pi_development_workflow_plan.md#lab-84-matched-legacy-comparison).
+
+#### Single-command timed rerun on LC-001
+
+Use the recorded 422.44 s legacy baseline. Save a fresh run ID with the grant
+and preview the pinned images and steps offline from the Windows worktree.
+
+```powershell
+$runId = [guid]::NewGuid().ToString()
+.\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host $pilot.PiHost --run-id $runId --dry-run
+```
+
+After one attended SAFE grant, use its operator and absolute UTC deadline
+(at most 45 minutes from approval, including the ten-minute recovery reserve).
+Reuse the previewed ID for this single command.
+
+```powershell
+.\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host $pilot.PiHost --ssh-identity-file $pilot.SshIdentityFile --run-id $runId --operator $operator --expires-utc $expiresUtc --execute
+```
+
+The command runs Status, Sync, Validate, the installed lock trial, A → B → A
+with one verified release restoration, and final Status. It prints the external
+evidence directory and writes `timing.json` with each phase, the complete
+command duration, and both matched comparisons. Use `--output-root` to choose
+an absolute evidence directory outside Git. On interruption, inspect that
+directory and use the original firmware receipt with `-StatusOf`. A run ID
+can start the physical pilot only once.
+
+Exercise the single-grant crash-to-retest sequence offline from the worktree root.
+
+```powershell
+.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests/test_hil_safe_pilot.py','tests/test_pi_hil_session.py','tests/test_hil_crash_retest.py')
+```
+
+The offline suite uses fake transport for all DFU and serial calls. See the
+[timing fields and pilot readiness criteria](docs/pi_development_workflow_plan.md#lab-83-timing-and-offline-crash-retest).
 
 Preview the fixed path without SSH or flashing:
 

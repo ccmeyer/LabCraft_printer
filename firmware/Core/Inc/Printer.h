@@ -106,6 +106,9 @@ public:
 
   /// True if currently dispensing
   bool isBusy() const;
+  bool idleForSensorDiagnostic() const {
+    return _queue && !isBusy() && !_commandActive && !_diagnosticLongPulseActive && uxQueueMessagesWaiting(_queue) == 0;
+  }
 
   /// Get total droplets ever dispensed
   uint32_t getTotalDispensed() const;

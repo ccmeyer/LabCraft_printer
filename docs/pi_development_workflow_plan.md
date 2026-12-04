@@ -689,6 +689,375 @@ Windows development-firmware wrapper
   -> released-firmware postcondition and protected invariance
 ```
 
+### LAB-83 timing and offline crash retest
+
+The Windows `roundtrip.json` contains the historical post-preflight start time and a
+new `timing` object that starts at Python entry. Each phase has a start offset,
+duration in milliseconds and call outcome. A returned call can contain a failed
+test verdict. PowerShell also prints its elapsed time through Python exit, which
+includes report writing. The Windows transaction ID links the Pi report to the
+host inventory. Lock wait, operator input, build and sync occur outside these
+timers. The pilot must measure them before reporting end-to-end savings.
+
+Each Pi stage records its artifact digest, raw collector path and digest, runner
+exit, strict SAFE verdict, validation time and total stage duration.
+`phase-clock.tsv` contains Linux uptime markers for DFU (including its reset),
+serial-port readiness and the collector (including teardown). Resolution is 10 ms.
+An incomplete phase has no duration. Phase durations nest inside the parent
+transaction. Adding host and Pi totals would count the same work twice.
+
+The first unexpected in-test reset writes `safe-report.json.reset.json` immediately,
+even if serial communication subsequently fails. A HELLO-associated startup
+report stays separate. The final raw report records the time from observing the
+reset through its checkpoint write. The worker saves `stage.json` before the
+next flash. In a linked roundtrip the host reports `fault_to_corrected_safe_ms`
+only for a passing corrected candidate when both monotonic timestamps came from
+the same Pi boot. This interval includes time spent diagnosing, editing, building
+and waiting between the two observations. Raw evidence stays on the Pi with
+hashes and decoded crash details in the Windows report.
+
+The current roundtrip can take `-RetestOf <failed Windows roundtrip.json>`. It
+requires captured evidence of a mid-test crash, the same printer identity and
+verified released-state digest, and a distinct corrected commit and artifact.
+Every ordinary preflight and final restoration still applies. A checkpoint alone
+supports diagnosis when the final collector report is missing.
+
+The offline test drives the production stage runner and strict validator with
+simulated transport. One in-memory SAFE grant admits the failed A and corrected B,
+then the fixture restores the release once. It also exercises refusal on loss of
+custody, unverified outputs, expiry, revocation and exhaustion of the recovery
+budget. The [capability checks](../tools/hil_safe_pilot.py) remain offline.
+
+### Pi session ownership, expiry and reconnect
+
+The protected firmware wrapper now runs its work in a detached Pi process.
+The [Pi owner](../tools/pi_hil_session.py) holds an exclusive SQLite file lock at
+`/home/labcraft/.local/share/LabCraft/LabCraft Printer/development-workflow/hil-control/machine.lock`.
+The lock is independent of the request's port, state path, evidence directory and
+checkout. The revised production app, updater and attended hardware launcher take
+compatible shared locks. For the app the guard runs before Qt startup, MVC
+construction and any serial connection. The separate SQLite journal persists
+across SSH disconnects, owner death and Pi reboot.
+
+The current fixed roundtrip admits one candidate and reserves one close operation.
+Its 900 s ceiling includes a 400 s recovery reserve. Both use the Pi boot clock,
+which includes suspend. The owner rejects a candidate whose bounded stage cannot
+fit before the reserve. Close or expiry stops new candidate admission, permits an
+already issued bounded stage to settle, then runs verified rollback while time
+remains. If the hard deadline cannot accommodate rollback, the journal keeps the
+machine blocked for separately authorized recovery. The proposed 45-minute pilot
+has its own duration and scope. The roundtrip ceiling confers no bench authority.
+
+Windows writes the transaction ID to its external report before sending a mutation.
+The Pi records each request ID and its binding before flash. A completed duplicate
+returns the stored result. An interrupted request stays unresolved. A status lookup
+or repeated close signal cannot dispatch a flash. The Pi stores lock acquisition time,
+boot ID, expiry, and the start and completion times of each issued stage.
+
+| Observation on reconnect | Action |
+| --- | --- |
+| `unknown` | Check the original report and target. There is no receipt proving execution. |
+| `open` or `closing` with a `started` request | Inspect the original session with `-StatusOf`. The journal describes the last durable state. A disconnected owner may still be running. |
+| `closed` | Inspect the original test verdict, final role and `final_evidence_verified`. A preflight refusal can also close without issuing a flash. |
+| `recovery-required` or an abandoned open request | Re-establish custody. An explicitly authorized `Restore-Released` with the same printer UUID, configuration and pinned release can reconcile it. An uncertain restore is never replayed by reconnect or close. |
+| `reconciled` | A separate verified release recovery settled the outstanding session. Its original test verdict and request records remain available. |
+
+Before publishing a verified close, the worker checks the release artifact, source
+commit, flash receipt, strict SAFE evidence, installed role, target identity, protected
+worktrees and process inventory. Content-addressed copies of the tagged release and
+candidate live in the external transaction directory. Keep that directory and the
+control journal with their firmware-state history. Revert the tooling only after
+verified closure or explicit recovery.
+
+The offline tests kill the transport process during a simulated flash, kill a
+separate owner process during candidate and recovery requests, exercise idle
+expiry, and count each candidate and release dispatch.
+
+### LC-001 bench mode
+
+Use an exact pushed development commit for the Windows supervisor and detached
+Pi development checkout. Run Status, Sync and Validate before reserving the Pi.
+The dedicated Linux group `labcraft-hil` has no login members. The HIL owner
+retains UID `labcraft` for external evidence and explicitly selects this group.
+The installed operator account retains its existing administrator privileges.
+The isolation covers ordinary launches and device opens.
+
+Provision once on the authorized LC-001 host. Create the system group, install
+the reviewed bytes of `tools/lc001_bench.py` from that exact commit as root-owned
+`/usr/local/libexec/labcraft-lc001-bench.py` mode 0644, verify its SHA-256
+against the Git blob, then run
+`sudo /usr/bin/python3 -I -B /usr/local/libexec/labcraft-lc001-bench.py provision`.
+This installs conditional udev rules and a boot service for outstanding reservations.
+The helper checks the Pi's OS machine ID on every administrative call.
+
+`Pilot-Lock-Status -BenchMode` takes the normal exclusive HIL lock for a
+host-only entry and exit trial. It verifies the existing v1.3.1 release evidence,
+checks device holders and saves kernel access metadata in a root-owned snapshot.
+A read-only overlay preserves the protected checkout's bytes. Its two writer
+directories allow traversal by the dedicated group. Ordinary app, updater and
+DFU processes cannot read their entry files. Device ownership and ACL checks
+cover the wired UART, BOOT/RESET chip and Pi GPIO memory nodes. The legacy GPIO
+export controls are restricted during custody. The STM32 ROM rule follows USB
+re-enumeration. The GPIO chip and ROM device use a dedicated seat with no active
+login so a queued desktop ACL operation cannot grant access. Before each download the worker also checks the actual usbfs
+device against its sysfs identity, group, permissions and ACL.
+
+`Safe-Pilot -BenchMode` acquires this custody under the existing session lease,
+rechecks it before each stage and restores ordinary access after the pinned
+release and strict SAFE evidence verify. Entry, individual checks and exit have
+separate elapsed times. Reconnecting uses the original transaction receipt.
+Unresolved recovery leaves the reservation in place. After a disconnect query
+the original report first. A reboot invalidates the previous firmware grant
+and the boot service reapplies outstanding host restrictions.
+
+For an interrupted host-only trial, read the reservation UUID from the
+root-owned `/var/lib/labcraft-lc001-bench/active` record. Under the exclusive
+HIL lock, the operator can run the same helper with `leave <reservation-uuid>`.
+It verifies the exact release image, flash log and SAFE evidence and checks
+the journal before restoring the captured ACLs and removing its own mounts.
+An unsettled firmware operation needs attended release recovery before normal
+access can resume. For the LC-001 descriptor `STM32FxSTM32` on port `3-1`,
+`Restore-Released -BenchMode -RecoveryOf` requires the attending operator to
+confirm the only STM32 target, unchanged USB cable, inhibited motor power and
+depressurized machine. It accepts the original interrupted pilot on the same
+boot only when its first permit was consumed and no download was admitted.
+The pushed recovery controller uses the original clean, detached Pi revision
+and pinned release. It verifies the actual ROM node, reads back the exact image
+length and compares all bytes to v1.3.1 before permitting a single release
+download. USB port, descriptor and device number must agree across readback.
+The normal strict SAFE validation, UART build stamp and durable receipt precede
+journal reconciliation and bench exit. To retire the idle policy, disable the installed service,
+remove its matching unit, udev rules and helper, reload systemd and udev, and
+retire the unused group. The protected checkout uses its original installation
+throughout the operation.
+
+### Attended LC-001 pressure freshness diagnostic
+
+Use the exact pushed LAB-18 revision, an external evidence directory, an absolute SSH identity path and a fresh run UUID. Dry-run checks local provenance. Execute under an attended grant binding that UUID, candidate and absolute UTC expiry, with ten minutes reserved for recovery.
+
+```powershell
+$candidate = git rev-parse HEAD
+$runId = [guid]::NewGuid().ToString()
+.\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pressure-candidate $candidate --pi-host $piHost --run-id $runId --dry-run
+.\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pressure-candidate $candidate --pi-host $piHost --run-id $runId --operator $operator --ssh-identity-file $key --expires-utc $expiresUtc --output-root $evidenceRoot --execute
+```
+
+The command checks Status, Sync, Validate and installed writer exclusion. It takes LC-001 bench custody, flashes the candidate once and verifies plain SAFE 30/30 and live build identity. A separate UART collector runs selector 1049 with both regulators idle, motor power inhibited and the printer depressurized. It checks the same MCU boot and image and consumes zero flash permits.
+
+Five measurement rows follow the build and boot witnesses. Rows 1050–1051 require an unacknowledged receive on each port, unchanged last-good tick, zero count-only pulse starts after failure, completed bus recovery and a new reading. Rows 1052–1053 measure silent-channel expiry, independent and paired admission, and recovery. Row 1054 measures both ports over one second of normal acquisition against the 20 ms limit. Electrical valve edges, a stuck bus and concurrent-load timing require separate evidence.
+
+The owner closes by restoring v1.3.1, verifying strict SAFE 30/30 and returning normal host access. The Pi records `pressure-freshness/pressure-report.json`; the Windows roundtrip receipt includes the raw report and its digest. A failed diagnostic remains a failed session even when recovery succeeds. Reconcile an interruption with the existing session lookup/close and recovery procedure. Use the `pressure_freshness_v1` qualification manifest to normalize the raw report offline. LAB-11 covers per-port sample age and freshness-related pulse delays under representative load.
+
+### Multi-candidate SAFE pilot
+
+The [Windows wrapper and session commands](../README.md#multi-candidate-safe-pilot)
+bind the target UUID, absolute expiry, operator, two commit/image pairs and tagged
+release. Each candidate comes from an immutable ancestor of the pushed supervisor
+revision with the reviewed SAFE handlers. Both candidates and the release must
+have distinct embedded build stamps. The Pi pins the supervisor's DFU helper,
+HIL shell, collector, validator, state code and images outside both checkouts.
+
+Before requesting a physical grant, use `Pilot-Lock-Status` against the deployed
+checkout. Each result includes its installed and reviewed SHA-256. The pilot
+repeats that check under its exclusive lock before changing firmware state or
+opening GPIO. LC-001 can also qualify the reversible host policy below. The synced
+development checkout and the protected deployment have independent revisions.
+Production app startup and the updater share the lock for their lifetimes.
+The repository's automatic DFU, manual DFU and reset entry points take the
+same lock. The owner issues one single-use permit per request, bound to
+the exact staged image. It records the permit's digest before starting DFU.
+
+On the first candidate, the wired board's BOOT/RESET sequence must produce a
+single STM32 ROM device. Each download selects its serial, physical USB port,
+DFU-mode VID/PID (`-d ,0483:df11`) and flash address.
+See the [dfu-util device and serial selectors](https://dfu-util.sourceforge.net/dfu-util.1.html).
+A restore can recover a board still in ROM at the
+previously witnessed serial and port. After each download, strict SAFE 30/30,
+correlated host teardown and UART result 1006 (`fw_build_info`) must agree with
+the image before the worker records an installed role. The build stamp
+distinguishes the approved images. Git and SHA-256 identify their full bytes.
+
+On LC-001, the ROM reports the shared descriptor `STM32FxSTM32`. The
+`Safe-Pilot -BenchMode` grant binds the LC-001 machine UUID, the attended
+Octopus on Pi port `3-1`, its wired BOOT/RESET and UART, and release `v1.3.1`.
+The operator keeps this fixture and cabling under observation. A physically
+substituted, identically programmed board on the same wiring cannot be
+distinguished by this descriptor or by matching firmware bytes.
+
+Candidate entry requires an empty STM32 ROM inventory before the wired reset.
+The worker then checks that exactly one ROM appears with the recorded port,
+bus, descriptor, revision and restricted usbfs access. It reads flash starting
+at `0x08000000` for the full length of the expected installed image.
+The expected predecessors for A, B, A and restoration are the release, A, B
+and A respectively. A crash after downloading A still permits this check.
+Both the read and the write select the DFU VID/PID, port, serial and USB
+device number. The worker rechecks the enumeration after readback and
+revalidates the live permit immediately before download. Device numbers can
+change at the next deliberate reset. A target refusal or ambiguous transfer is
+recorded in the Pi journal and prevents an automatic write to a replacement,
+including during closure. The stage receipt records the predecessor SHA-256
+and device number. The stage log records bytes read and elapsed milliseconds.
+During the earlier release-only recovery, 367,968 bytes matched v1.3.1 in
+6.45 seconds. The physical pilot will measure the cost on each candidate.
+
+The normal order is A, B, A, release. A captured in-test reset on the first A
+may proceed to B if the crash checkpoint matches the run, the controller is
+still identified, the physical setup remains inhibited and the worker has
+verified process cleanup. The owner then restores the release and preserves
+the failed A verdict. Identity loss, missing evidence or expiry ends candidate
+admission. A verified target and sufficient remaining authority are required
+for recovery. Otherwise the journal leaves the printer in recovery-required.
+
+Use the per-stage DFU, collector and validation timings, lock acquisition time,
+and `preflight.pilot_preparation_ms` to account for pilot overhead. The Windows
+report also records the observed crash-to-corrected-SAFE interval for an eligible
+retest. Record operator time, approval, first setup and sync separately for
+LAB-84. The first pilot exercises the optimized leg. The matched legacy controls
+and owner review are part of the later benchmark.
+
+### LAB-84 matched legacy comparison
+
+The optimized reference on LC-001 is session
+`46a905c8-38b6-47ce-9a41-5c514cfa0f01` at supervisor `d2537f03`.
+It used A `0d6cf2b6`, B `6daeddb7`, A, and release `v1.3.1`. Four
+downloads passed strict SAFE 30/30. The wrapper measured 259.788 s. The
+first and final host status receipts were 325.114 s apart. The three
+candidate stages took 63.600, 63.607 and 63.804 s. The four wired
+identity/readback checks together took 26.174 s.
+
+The [comparison command](../README.md#lab-84-matched-legacy-comparison)
+runs the legacy restoration cadence on the same protected host, wired
+fixture, artifacts and SAFE inventory. Each of the three roundtrips starts
+from verified release and gives up custody after restoring release. The
+current host exclusion and generic-ROM readback apply in both arms, including
+the two additional legacy restorations. This controls for the fixture change
+since the historical unguarded timing records. The Pi verifies the archived
+optimized receipt and checks the inputs against it before bench entry.
+
+One campaign UUID and UTC deadline cover the six planned firmware downloads.
+Each leg has its own deterministic receipt, permits one candidate and closes
+on the release. The next leg requires the preceding successful closure on the
+same Pi boot, matching grant and exact released-state hash. Revocation on any
+existing leg also blocks subsequent legs. The last ten minutes remain
+reserved for recovery. Failed or ambiguous identity checks retain the
+existing attended recovery procedure.
+
+After SAFE passes on the final A, the separate timed retest uses the pinned
+UART collector with plain SAFE under uninterrupted custody. It opens no DFU
+permit and issues no BOOT/RESET command. Acceptance requires matching
+artifact and evidence hashes, fresh correlated HELLO/GOODBYE and run ID, the
+same MCU boot count in result 1041, the same build stamp in 1006, all 30
+SAFE results, and an unchanged Pi boot, state and permit ledger. A failed
+retest keeps its failed verdict through release restoration.
+
+Record all three roundtrip durations, median/worst, time to first verdict,
+per-stage DFU/readback and collector times, bench timings, and both gross
+elapsed time and elapsed time after subtracting the Pi's `retest_excluded_ms`.
+Use identical first-to-final status receipt boundaries for the primary
+comparison, plus wrapper-to-wrapper timings. Relative improvement is
+`1 - optimized / legacy`. The 25% target needs at least 433.486 s of
+matched legacy elapsed at the status boundary, or 346.384 s at the wrapper
+boundary. Retain orchestration gaps, count physical confirmations and record
+setup, approval and operator-active time separately when observable. The
+optimized status interval omits time before the first receipt, and its
+operator-active time was unmeasured. Report those limits with any speedup.
+Use the original receipts for timing. A replay measures receipt retrieval.
+
+#### Measured LC-001 result, 3 December 2026
+
+The optimized session saved **97.33 s (23.04%)** on the primary interval.
+It missed the proposed 25% target by 8.28 s of optimized elapsed time. The
+wrapper saved **135.75 s (34.32%)**. Both arms used one readiness grant.
+
+| Measurement | Legacy three roundtrips | Optimized session |
+| --- | ---: | ---: |
+| First to final status receipt, comparison time | 422.44 s | 325.11 s |
+| Firmware wrapper, comparison time | 395.53 s | 259.79 s |
+| Elapsed outside the wrapper | 26.91 s | 65.33 s |
+| First status receipt to first candidate verdict | 92.02 s | 119.11 s |
+| Candidate SAFE stage, median / worst | 63.52 / 63.53 s | 63.61 / 63.80 s |
+| Firmware downloads / verified restorations | 6 / 3 | 4 / 1 |
+
+The legacy A, B and A roundtrips took **131.67, 131.90 and 131.66 s**
+respectively (median 131.67 s, worst 131.90 s). The gross legacy status and
+wrapper intervals were 424.16 and 397.25 s. The separately timed UART retest
+accounted for 1.712 s. The optimized run spent 38.42 s longer outside the
+wrapper. The first status-to-Validate receipt interval alone accounted for
+27.37 s optimized and 9.35 s legacy. These intervals include time between
+commands. Operator-active seconds and cold first-use setup cannot be
+reconstructed from either set of receipts. Both runs reused built artifacts.
+Using the observed mean candidate and roundtrip times with each arm's
+remaining elapsed time held fixed gives an estimated break-even at two
+candidates for this returning, configured bench. Only the three-candidate
+case was measured.
+
+The retest of A produced a fresh run ID (1039656598 after 1039654889),
+the same MCU boot count (22) and the same UART build stamp. It passed strict
+SAFE 30/30, completed the host handshake and used zero firmware downloads.
+All six flash stages also passed the same 30 checks and matched their pinned
+predecessors. The three journals closed. LC-001 ended production-ready on
+`v1.3.1`, state revision 225, with normal access and zero related processes.
+The tested comparison supervisor was `80f73144` and the campaign UUID was
+`e225d936-b3f9-40b8-9230-dc28840e62ab`. The raw evidence, timing breakdown
+and owner review are in [LAB-84](https://linear.app/labcraft-workspace/issue/LAB-84/validate-optimized-hil-loop-against-baseline-coverage-and-timing).
+
+#### Timed Windows rerun
+
+Use the [single Windows command](../README.md#single-command-timed-rerun-on-lc-001)
+on the same returning LC-001 fixture with the original prebuilt A and B.
+The primary interval runs between the first and final Windows Status receipt
+timestamps. The recorded net legacy interval is 422.443922851 s and a 25%
+reduction requires at most 316.83294213825 s. The secondary interval uses the
+firmware wrapper's own stopwatch against 395.533151851 s. The separate
+UART-only retest was already subtracted from both legacy figures.
+
+The command records elapsed time and start offset for every wrapper, including
+PowerShell startup and evidence collection. It also records its own elapsed
+time from argument handling through comparison and the primary interval's time
+outside the firmware wrapper. The command timer includes local image checks
+before the first Status receipt. Grant preparation and operator-active time
+are separate. A passing hardware run can miss the timing target.
+
+The wrappers retain their existing preflight, lock trial, wired predecessor
+readback, live build check, strict SAFE 30/30 and released restoration checks.
+The matched verdict requires four ordered downloads, complete host handshakes,
+equal protected invariants, normal access and an independent final released
+Status. A failed prerequisite stops the pilot. After a successful initial
+Status the runner attempts final Status even if a later phase fails. Windows
+claims the evidence directory once, and the Pi rejects a reused timed pilot ID
+even when launched from another evidence directory. Inspect the original
+receipt after a disconnect. Keep failed timing evidence for diagnosis.
+
+#### Single-command result on LC-001, 3 December 2026
+
+One attended A → B → A run with supervisor `c0afcd97` took **272.56 s**
+between Status receipts, saving **149.88 s (35.48%)** against the recorded
+legacy run. This met the 25% target. All four downloads, including the closing
+restoration, passed the same strict SAFE 30/30 inventory and host handshake.
+
+| Timing boundary | Legacy | Previous optimized pilot | Single command |
+| --- | ---: | ---: | ---: |
+| First to final Status receipt | 422.44 s | 325.11 s | 272.56 s |
+| Firmware wrapper | 395.53 s | 259.79 s | 259.52 s |
+| Time outside the firmware wrapper within the Status interval | 26.91 s | 65.33 s | 13.04 s |
+| First Status receipt to first candidate verdict | 92.02 s | 119.11 s | 78.08 s |
+
+The complete Windows command took 274.74 s. It spent 1.93 s on initial
+Status, 3.88 s on Sync, 5.54 s on Validate, 1.63 s on the lock trial,
+259.73 s on the SAFE pilot including PowerShell startup, and 1.76 s on
+final Status. Of the 52.56 s saved against the previous optimized pilot,
+52.29 s came from time outside the firmware wrapper.
+
+The three candidate stages took 63.53, 63.55 and 63.72 s (median 63.55 s,
+worst 63.72 s). Release restoration took 63.34 s. The four verified predecessor
+readbacks totaled 26.18 s. The session used one physical readiness grant and
+closed on production-ready `v1.3.1`, state revision 233, with normal access
+and zero related processes. These timings cover one returning, configured bench
+run with prebuilt images. First-use setup, build time and operator-active time
+were outside this measurement. The raw evidence and verifier for session
+`77c6c04f-a6d3-44ea-a898-f51018f29ab3` are in
+[LAB-84](https://linear.app/labcraft-workspace/issue/LAB-84/validate-optimized-hil-loop-against-baseline-coverage-and-timing).
+
 ### Concrete implementation plan
 
 1. Add a strict SAFE contract/report validator that requires profile `SAFE`, a

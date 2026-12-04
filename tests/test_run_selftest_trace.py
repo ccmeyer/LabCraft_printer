@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import struct
 import sys
 from pathlib import Path
@@ -180,12 +181,14 @@ def _xy_motion_context_payload(version: int = 1, valid: int = 1) -> bytes:
     )
 
 
-def _selftest_result_metrics(mod, test_id: int, name: str, passed: bool, metrics: str) -> bytes:
+def _selftest_result_metrics(mod, test_id: int, name: str, passed: bool, metrics: str, run_id=None) -> bytes:
     payload = bytearray([mod.CMD_SELFTEST_RESULT, 2])
     payload += bytes([mod.TAG_TEST_ID, 2]) + test_id.to_bytes(2, "little")
     payload += bytes([mod.TAG_NAME, len(name)]) + name.encode("utf-8")
     payload += bytes([mod.TAG_PASS, 1, 1 if passed else 0])
     payload += bytes([mod.TAG_METRICS, len(metrics)]) + metrics.encode("utf-8")
+    if run_id is not None:
+        payload += bytes([mod.TAG_RUN_ID, 4]) + run_id.to_bytes(4, "little")
     return _frame_payload(mod, bytes(payload))
 
 
@@ -621,6 +624,35 @@ def test_run_sends_pressure_trace_test_selector(monkeypatch, tmp_path):
         if sent_p3 is not None:
             break
     assert sent_p3 == (2103).to_bytes(2, "little")
+
+
+def test_pressure_freshness_uart_binds_results_to_run_and_safe_selector(monkeypatch, tmp_path):
+    mod = _load_run_selftest()
+    clock = FakeClock()
+    run_id = int(clock.time() * 1000) & 0xffffffff
+    port = FakeSerial(b"".join([
+        _hello_ack(mod), _selftest_result_metrics(mod, 1050, "previous", True, "ok=1", run_id-1),
+        _selftest_result_metrics(mod, 1050, "current", True, "ok=1", run_id), _selftest_done(mod, run_id),
+        _bye_ack(mod, 3), _bye_done(mod, 3, run_id),
+    ]))
+    monkeypatch.setattr(mod, "time", SimpleNamespace(monotonic=clock.monotonic, time=clock.time))
+    monkeypatch.setattr(mod, "serial", SimpleNamespace(Serial=lambda *a, **kw: port))
+    path = tmp_path / "pressure.json"
+    args = _basic_run_args(path)
+    args.pressure_freshness_suite = True
+    assert mod.run(args) == 0
+    assert [r["name"] for r in json.loads(path.read_bytes())["results"]] == ["current"]
+    starts = []
+    reader = mod.FrameReader()
+    for wire in port.writes:
+        for byte in wire:
+            frame = reader.feed(byte)
+            if frame and frame[0] == mod.CMD_SELFTEST_START:
+                starts.append(mod.parse_tlvs(frame[2:]))
+    assert len(starts) == 1 and starts[0][mod.TAG_PROFILE] == bytes([0])
+    assert starts[0][mod.TAG_P3] == (1049).to_bytes(2, "little")
+    args.profile = "FULL"
+    assert mod.run(args) == 3
 
 
 def test_run_sends_custom_pressure_trace_tlvs(monkeypatch, tmp_path):
@@ -2057,13 +2089,16 @@ def test_startup_reset_report_trailing_hello_ack_in_same_read_is_retained(
     monkeypatch.setattr(mod, "serial", SimpleNamespace(Serial=lambda *args, **kwargs: serial))
 
     out_path = tmp_path / "selftest.json"
-    rc = mod.run(_basic_run_args(out_path, progress_jsonl=True))
+    args = _basic_run_args(out_path, progress_jsonl=True)
+    args.checkpoint_reset = True
+    rc = mod.run(args)
 
     assert rc == 0
     report = mod.json.loads(out_path.read_text(encoding="utf-8"))
     assert report["startup_reset_report"]["reset_seq32"] == run_id
     assert report["startup_reset_report"]["watchdog_late_task"] == 1
     assert report["reset_report"] is None
+    assert not (tmp_path / "selftest.json.reset.json").exists()
     checks = {entry["name"]: entry for entry in report["host_checks"]}
     assert checks["selftest_progress_watchdog"]["pass"] is True
     assert checks["selftest_progress_watchdog"]["details"]["timeout_reason"] is None
@@ -2191,6 +2226,7 @@ def test_reset_report_during_selftest_is_classified(monkeypatch, tmp_path, capsy
         out=str(out_path),
     )
 
+    args.checkpoint_reset = True
     rc = mod.run(args)
 
     assert rc == 3
@@ -2198,6 +2234,11 @@ def test_reset_report_during_selftest_is_classified(monkeypatch, tmp_path, capsy
     assert report["aborted"] is True
     assert report["startup_reset_report"] is None
     assert report["reset_report"]["reset_seq32"] == 4321
+    checkpoint = mod.json.loads((tmp_path / "selftest.json.reset.json").read_bytes())
+    assert checkpoint["run_id"] == report["run_id"] and checkpoint["profile"] == report["profile"]
+    assert checkpoint["reset_report"] == report["reset_report"]
+    assert checkpoint["observed_at_utc"] == report["reset_capture"]["observed_at_utc"]
+    assert report["reset_capture"]["checkpoint_ms"] >= 0
     checks = {c["name"]: c for c in report["host_checks"]}
     details = checks["selftest_progress_watchdog"]["details"]
     expected_regulator_context = {

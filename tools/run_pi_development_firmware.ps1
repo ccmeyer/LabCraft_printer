@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-  [ValidateSet("Roundtrip", "Restore-Released", "Activate-Development")]
+  [ValidateSet("Roundtrip", "Safe-Pilot", "Pilot-Lock-Status", "Restore-Released", "Activate-Development")]
   [string]$Action = "Roundtrip",
   [Parameter(Mandatory = $true)]
   [string]$PiHost,
@@ -16,12 +16,27 @@ param(
   [string]$FirmwareStatePath = "/home/labcraft/.local/share/LabCraft/LabCraft Printer/development-workflow/firmware-state.json",
   [string]$AttendedConfirmation = "",
   [string]$RemoteSessionRoot = "/home/labcraft/.local/share/LabCraft/LabCraft Printer/development-workflow/firmware-sessions",
-  [string]$OutputRoot = "verification_reports/development-workflow/firmware",
+  [string]$OutputRoot = "",
+  [string]$RetestOf = "",
+  [string]$StatusOf = "",
+  [string]$CloseOf = "",
+  [string]$RecoveryOf = "",
+  [string[]]$CandidateCommit = @(),
+  [string]$LegacyComparisonId = "",
+  [string]$TimedPilotId = "",
+  [string]$PressureFreshnessId = "",
+  [string]$PilotExpiresUtc = "",
+  [string]$PilotMachineUuid = "",
+  [switch]$BenchMode,
   [switch]$Execute,
   [switch]$DryRun
 )
 
 $ErrorActionPreference = "Stop"
+if ($Action -eq "Safe-Pilot" -and -not $PSBoundParameters.ContainsKey("ReleasedTag")) {
+  throw "Safe-Pilot requires the explicitly granted recovery release tag."
+}
+$wrapperClock = [Diagnostics.Stopwatch]::StartNew()
 Set-StrictMode -Version Latest
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
@@ -50,14 +65,46 @@ $arguments = @(
   "--port", $Port,
   "--operator", $Operator,
   "--firmware-state-path", $FirmwareStatePath,
-  "--remote-session-root", $RemoteSessionRoot,
-  "--output-root", $OutputRoot
+  "--remote-session-root", $RemoteSessionRoot
 )
+if (-not [string]::IsNullOrWhiteSpace($OutputRoot)) {
+  $arguments += @("--output-root", $OutputRoot)
+}
 if (-not [string]::IsNullOrWhiteSpace($SshIdentityFile)) {
   $arguments += @("--ssh-identity-file", $SshIdentityFile)
 }
 if ($DryRun.IsPresent) {
   $arguments += "--dry-run"
+}
+if ($PressureFreshnessId) {
+  $arguments += @("--pressure-freshness-id", $PressureFreshnessId)
+}
+if ($BenchMode.IsPresent) {
+  $arguments += "--bench-mode"
+}
+if (-not [string]::IsNullOrWhiteSpace($RetestOf)) {
+  $arguments += @("--retest-of", (Resolve-Path -LiteralPath $RetestOf).Path)
+}
+if (-not [string]::IsNullOrWhiteSpace($StatusOf)) {
+  $arguments += @("--status-of", (Resolve-Path -LiteralPath $StatusOf).Path)
+}
+if (-not [string]::IsNullOrWhiteSpace($CloseOf)) {
+  $arguments += @("--close-of", (Resolve-Path -LiteralPath $CloseOf).Path)
+}
+if (-not [string]::IsNullOrWhiteSpace($RecoveryOf)) {
+  $arguments += @("--recovery-of", (Resolve-Path -LiteralPath $RecoveryOf).Path)
+}
+foreach ($revision in $CandidateCommit) {
+  $arguments += @("--candidate-commit", $revision)
+}
+if ($PilotExpiresUtc) {
+  $arguments += @("--pilot-expires-utc", $PilotExpiresUtc)
+}
+if ($PSBoundParameters.ContainsKey("TimedPilotId")) {
+  $arguments += @("--timed-pilot-id", $TimedPilotId)
+}
+if ($PilotMachineUuid) {
+  $arguments += @("--pilot-machine-uuid", $PilotMachineUuid)
 }
 if (-not [string]::IsNullOrWhiteSpace($AttendedConfirmation)) {
   $arguments += @("--attended-confirmation", $AttendedConfirmation)
@@ -68,8 +115,19 @@ if ($Execute.IsPresent) {
 
 Push-Location $repoRoot
 try {
+  if ($PSBoundParameters.ContainsKey("LegacyComparisonId")) {
+    if ($Action -ne "Safe-Pilot" -or -not $BenchMode -or [string]::IsNullOrWhiteSpace($LegacyComparisonId)) {
+      throw "Legacy comparison requires Safe-Pilot, BenchMode and a fixed campaign UUID."
+    }
+    foreach ($leg in 1..3) {
+      & $python @arguments --comparison-id $LegacyComparisonId --comparison-leg $leg
+      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
+    exit 0
+  }
   & $python @arguments
   exit $LASTEXITCODE
 } finally {
   Pop-Location
+  Write-Host ("Firmware wrapper elapsed_ms={0}" -f $wrapperClock.ElapsedMilliseconds)
 }

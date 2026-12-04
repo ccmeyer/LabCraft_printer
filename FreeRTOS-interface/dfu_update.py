@@ -25,14 +25,21 @@ sudo usermod -aG plugdev $USER
 """
 
 import argparse
+from contextlib import nullcontext
 import glob
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+from tools.pi_hil_session import hil_dfu_access
 
 # -------------------------
 # Configuration defaults
@@ -231,10 +238,15 @@ class BootReset:
         return self
 
     def __exit__(self, exc_type, exc, tb):
-        if self._boot:
-            self._boot.release()
-        if self._rst:
-            self._rst.release()
+        try:
+            if self._boot:
+                try:
+                    self.set_boot_enabled(False)
+                finally:
+                    self._boot.release()
+        finally:
+            if self._rst:
+                self._rst.release()
 
     def set_boot_enabled(self, enabled: bool):
         # enabled=True => BOOT0 asserted (enter DFU on next reset)
@@ -277,13 +289,27 @@ def _wait_for_dfu(vidpid=DFU_VIDPID, timeout_s=12.0, poll_s=0.25):
         time.sleep(poll_s)
     raise TimeoutError(f"DFU device {vidpid} not found within {timeout_s}s.\nLast output:\n{last}")
 
+def _rom_devices(root=Path("/sys/bus/usb/devices")):
+    devices = []
+    for entry in root.iterdir():
+        if not (entry / "idVendor").is_file() or not (entry / "idProduct").is_file():
+            continue
+        if ((entry / "idVendor").read_text().strip().lower(), (entry / "idProduct").read_text().strip().lower()) != ("0483", "df11"):
+            continue
+        serial = (entry / "serial").read_text().strip()
+        if not re.fullmatch(r"[0-9A-Fa-f]{12}", serial) or not re.fullmatch(r"\d+-\d+(?:\.\d+)*", entry.name):
+            raise RuntimeError("Invalid STM32 ROM serial or physical port")
+        devices.append((serial, entry.name))
+    return devices
+
+
 def _flash_with_dfu(bin_path: Path,
                     flash_addr=FLASH_ADDRESS,
                     cwd: Path | None = None,
                     leave: bool = True,
                     dfu_vidpid: str | None = None,
                     usb_path: str | None = None,
-                    alt: int = 0,):
+                    alt: int = 0, serial: str | None = None, devnum: int | None = None):
     """
     Flash a .bin at flash_addr using dfu-util, then leave DFU (dfu-util :leave).
     """
@@ -301,6 +327,10 @@ def _flash_with_dfu(bin_path: Path,
 
     if usb_path:
         cmd += ["--path", usb_path]        # optional disambiguation
+    if serial:
+        cmd += ["-S", serial]
+    if devnum is not None:
+        cmd += ["--devnum", str(devnum)]
 
     cmd += ["-a", str(alt), "-s", f"{flash_addr}{suffix}", "-D", str(bin_path)]
     res = subprocess.run(
@@ -394,9 +424,34 @@ def update_firmware(bin_path: str | Path = "LabCraft_printer/firmware/freeRTOS_L
         cwd_for_dfu: optional working directory when invoking dfu-util
         verbose: print progress
     """
+    with hil_dfu_access(bin_path) as permit:
+        return _write_image(bin_path, boot_chip, boot_offset, rst_chip, rst_offset,
+                            boot_line_name, rst_line_name, dfu_vidpid, flash_address,
+                            enter_reset_ms, exit_reset_ms, dfu_timeout_s, cwd_for_dfu, verbose, manual, permit)
+
+
+def _write_image(bin_path, boot_chip, boot_offset, rst_chip, rst_offset, boot_line_name, rst_line_name,
+                 dfu_vidpid, flash_address, enter_reset_ms, exit_reset_ms, dfu_timeout_s, cwd_for_dfu,
+                 verbose, manual, permit):
     print("[DFU] Starting firmware update..., manual mode =", manual)
     module_dir = Path(__file__).resolve().parent
-    bin_abs = _resolve_firmware_path(
+    if permit and (manual or boot_line_name or rst_line_name or cwd_for_dfu or
+                   (enter_reset_ms, exit_reset_ms) != (400, 200) or not 0 < dfu_timeout_s <= 20 or
+                   (boot_chip, boot_offset, rst_chip, rst_offset, dfu_vidpid, flash_address) !=
+                   (DEFAULT_BOOT_CHIP, DEFAULT_BOOT_OFFSET, DEFAULT_RST_CHIP, DEFAULT_RST_OFFSET, DFU_VIDPID, FLASH_ADDRESS)):
+        raise RuntimeError("A supervised DFU stage requires the fixed board settings")
+    strict = permit is not None and permit.strict
+    wired = strict and permit.preimage is not None
+    if wired:
+        from tools import lc001_restore_dfu
+        if os.environ.get("LABCRAFT_LC001_BENCH") != "1":
+            raise RuntimeError("LC-001 candidate identification requires bench custody")
+        lc001_restore_dfu.before_wired_reset(permit)
+    elif strict:
+        present = _rom_devices()
+        if present and (permit.kind != "restore" or present != [permit.previous_target()]):
+            raise RuntimeError("An unexpected ROM DFU device was present before the dedicated board reset")
+    bin_abs = Path(bin_path).resolve(strict=True) if permit else _resolve_firmware_path(
         candidate=bin_path,
         module_dir=module_dir,
         extra_candidates=[
@@ -458,17 +513,34 @@ def update_firmware(bin_path: str | Path = "LabCraft_printer/firmware/freeRTOS_L
         time.sleep(0.02)
         br.pulse_reset(low_ms=enter_reset_ms)
 
-        _wait_for_dfu(vidpid=dfu_vidpid, timeout_s=dfu_timeout_s)
+        if wired:
+            with lc001_restore_dfu.checking_target(permit):
+                _wait_for_dfu(vidpid=dfu_vidpid, timeout_s=dfu_timeout_s)
+        else:
+            _wait_for_dfu(vidpid=dfu_vidpid, timeout_s=dfu_timeout_s)
 
         if verbose:
             print(f"[DFU] Device {dfu_vidpid} detected. Flashing at {flash_address} ...")
 
-        _flash_with_dfu(
-            bin_abs,
-            flash_addr=flash_address,
-            cwd=(Path(cwd_for_dfu) if cwd_for_dfu else None),
-            leave=True,  # keep existing behavior
-        )
+        target = None
+        selectors = {}
+        if wired:
+            selectors = lc001_restore_dfu.admit_wired_download(permit, bin_abs)
+        elif strict:
+            devices = _rom_devices()
+            if len(devices) != 1:
+                raise RuntimeError("The board reset must enumerate exactly one STM32 ROM DFU device")
+            target = devices[0]
+            if os.environ.get("LABCRAFT_LC001_BENCH") == "1":
+                from tools.lc001_bench import verify_download_node
+                verify_download_node(Path("/sys/bus/usb/devices") / target[1])
+            selectors = {"serial": target[0], "usb_path": target[1]}
+        if permit and not wired:
+            permit.admit_download(bin_abs, target)
+        # The comma selects DFU mode. A bare VID:PID also admits other DFU IDs.
+        with lc001_restore_dfu.checking_target(permit) if wired else nullcontext():
+            _flash_with_dfu(bin_abs, flash_addr=flash_address, dfu_vidpid="," + dfu_vidpid if strict else dfu_vidpid,
+                            cwd=(Path(cwd_for_dfu) if cwd_for_dfu else None), leave=True, **selectors)
 
         if verbose:
             print("[DFU] Flash complete. Exiting DFU and rebooting into application ...")
@@ -502,7 +574,7 @@ def reset_board(*,
     if verbose:
         print(f"[RESET] rst={rst_chip}:{rst_offset} (name={rst_line_name or '—'})")
 
-    with BootReset(boot_chip=boot_chip,
+    with hil_dfu_access(), BootReset(boot_chip=boot_chip,
                    boot_offset=boot_offset,
                    rst_chip=rst_chip,
                    rst_offset=rst_offset,

@@ -186,6 +186,7 @@ void PressureSensor::taskLoop() {
         const uint16_t word = (static_cast<uint16_t>(frame[0]) << 8) | frame[1];
         taskENTER_CRITICAL();
         const bool observation = _channels[port].observe(readStatus == HAL_OK, word, readTick, _validationCfg[port]);
+        if (_probe.measuring && _channels[port].sample.valid) _probe.measurement(port, readTick);
         taskEXIT_CRITICAL();
         if (readStatus != HAL_OK) {
           const uint32_t readHalError = HAL_I2C_GetError(_hi2c);
@@ -244,6 +245,9 @@ void PressureSensor::taskLoop() {
 HAL_StatusTypeDef PressureSensor::selectPort(uint8_t port) {
 #if LC_HAS_TCA9548A
   uint8_t b = uint8_t(1u << port);
+  taskENTER_CRITICAL();
+  if (_probe.pending == port && _probe.omit(port, _channels[port].sample, HAL_GetTick())) b = 0u;
+  taskEXIT_CRITICAL();
   return HAL_I2C_Master_Transmit(_hi2c, _tcaAddr << 1, &b, 1, kPressureI2cTimeoutMs);
 #else
   (void)port;
@@ -302,6 +306,53 @@ void PressureSensor::endDiagnosticFocus() {
   _diagnosticFocusEnabled = false;
   _diagnosticFocusPort = 0;
   taskEXIT_CRITICAL();
+}
+
+bool PressureSensor::beginFreshnessProbe() {
+  taskENTER_CRITICAL();
+  const bool idle = _numPorts == 2u && !_probeActive && !_diagnosticFocusEnabled;
+  if (idle) {
+    _probe = {};
+    _probeActive = true;
+  }
+  taskEXIT_CRITICAL();
+  return idle;
+}
+
+void PressureSensor::endFreshnessProbe() {
+  taskENTER_CRITICAL();
+  _probe = {};
+  _probeActive = false;
+  _diagnosticFocusEnabled = false;
+  _diagnosticFocusPort = 0u;
+  taskEXIT_CRITICAL();
+}
+
+bool PressureSensor::armMissingRead(uint8_t port) {
+  taskENTER_CRITICAL();
+  const bool allowed = _probeActive && port < _numPorts && _probe.pending == PressureFreshnessProbe::None;
+  if (allowed) {
+    _probe = {};
+    _probe.armedAt = HAL_GetTick();
+    _probe.pending = port;
+  }
+  taskEXIT_CRITICAL();
+  return allowed;
+}
+
+void PressureSensor::measureReadIntervals() {
+  taskENTER_CRITICAL();
+  _probe = {};
+  _probe.measuring = _probeActive;
+  for (unsigned port = 0; port < _numPorts; ++port) _probe.previous[port] = _channels[port].sample.tickMs;
+  taskEXIT_CRITICAL();
+}
+
+PressureFreshnessProbe PressureSensor::probeSnapshot() const {
+  taskENTER_CRITICAL();
+  const auto result = _probe;
+  taskEXIT_CRITICAL();
+  return result;
 }
 
 extern "C" {

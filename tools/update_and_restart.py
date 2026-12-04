@@ -4144,9 +4144,23 @@ def run_deferred_launch(argv: Sequence[str] | None = None) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] == DEFERRED_LAUNCH_ARG:
+        # The relaunched application acquires its own shared lifetime guard.
         return run_deferred_launch(argv[1:])
 
     config = parse_args(argv)
+    if __package__:
+        from .pi_hil_session import HilMachineBusy, hil_production_guard
+    else:
+        from pi_hil_session import HilMachineBusy, hil_production_guard
+    try:
+        with hil_production_guard(config.repo_root):
+            return run_configured_updater(config)
+    except HilMachineBusy as exc:
+        print(str(exc), file=sys.stderr)
+        return EXIT_CODES[STATUS_RECOVERY_REQUIRED]
+
+
+def run_configured_updater(config: UpdaterConfig) -> int:
     if config.recover_rc2_source_binding:
         try:
             config = prepare_rc2_source_binding_recovery(config)

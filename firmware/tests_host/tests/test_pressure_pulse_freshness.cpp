@@ -1,5 +1,6 @@
 #include "CppUTest/TestHarness.h"
 #include "PressureChannel.h"
+#include "PressureFreshnessProbe.h"
 #include <initializer_list>
 
 TEST_GROUP(PressurePulseFreshness) {
@@ -59,6 +60,43 @@ TEST_GROUP(PressurePulseFreshness) {
 
 TEST(PressurePulseFreshness, PrintRequiresItsOwnGoodReadAfterReceiveFailure) { verifyReceiveFailure(0); }
 TEST(PressurePulseFreshness, RefuelRequiresItsOwnGoodReadAfterReceiveFailure) { verifyReceiveFailure(1); }
+
+TEST(PressurePulseFreshness, DiagnosticOmissionIsBoundedToOneFreshReadOnTheRequestedPort) {
+  read(0, 3000, UINT32_MAX - 2);
+  PressureFreshnessProbe probe;
+  probe.pending = 0;
+  probe.armedAt = UINT32_MAX - 2;
+  CHECK_FALSE(probe.omit(1, channels[0].sample, 1));
+  CHECK_TRUE(probe.omit(0, channels[0].sample, 1));
+  CHECK_TRUE(probe.consumed);
+  UNSIGNED_LONGS_EQUAL(UINT32_MAX - 2, probe.lastGood);
+  CHECK_FALSE(probe.omit(0, channels[0].sample, 2));
+  probe = {};
+  probe.pending = 0;
+  read(0, 3000, 200);
+  CHECK_FALSE(probe.omit(0, channels[0].sample, 200));  // request expired despite live sensor
+  CHECK_FALSE(probe.consumed);
+  probe.pending = 0;
+  probe.armedAt = 221;
+  CHECK_FALSE(probe.omit(0, channels[0].sample, 221));  // old sensor despite live request
+}
+
+TEST(PressurePulseFreshness, OnTargetCounterRequiresBothChannelsAndRecordsPerPortGaps) {
+  read(0, 3000, 100);
+  read(1, 3000, 110);
+  UNSIGNED_LONGS_EQUAL(2, countEligiblePressureStarts(channels[0].sample, channels[1].sample, true, true, 120));
+  UNSIGNED_LONGS_EQUAL(0, countEligiblePressureStarts(channels[0].sample, channels[1].sample, true, true, 121));
+  UNSIGNED_LONGS_EQUAL(1, countEligiblePressureStarts(channels[0].sample, channels[1].sample, false, true, 121));
+  PressureFreshnessProbe probe;
+  probe.previous[0] = probe.previous[1] = UINT32_MAX - 10u;
+  probe.measuring = true;
+  probe.measurement(0, 9);
+  probe.measurement(1, 10);
+  UNSIGNED_LONGS_EQUAL(20, probe.maxGap[0]);
+  UNSIGNED_LONGS_EQUAL(21, probe.maxGap[1]);
+  UNSIGNED_LONGS_EQUAL(0, probe.late[0]);
+  UNSIGNED_LONGS_EQUAL(1, probe.late[1]);
+}
 
 TEST(PressurePulseFreshness, FailedReceiveCannotNewlyQualifyTheLastGoodReading) {
   // Exact timeline from the failing baseline, with the first ready poll after failure.

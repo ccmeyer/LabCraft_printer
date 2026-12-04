@@ -116,6 +116,7 @@ public:
   bool isMotionHoldActive() const { return _motionHoldActive; }
 
   bool isActive() const { return _active; }
+  bool idleForSensorDiagnostic() const { return !_active && !_homing && !_resetting && !_stepping; }
 
   /// Perform homing sequence with valve open/close around stepper home.
   HomeInterruptionPolicy::Outcome homeWithValve(

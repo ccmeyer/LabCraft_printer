@@ -231,6 +231,16 @@ def development_autoclose_delay_ms(environment, development_launch):
 
 
 def main():
+    from tools.pi_hil_session import HilMachineBusy, hil_production_guard
+    try:
+        with hil_production_guard(REPO_ROOT):
+            return run_application()
+    except HilMachineBusy as exc:
+        print(str(exc), file=sys.stderr)
+        return EXIT_RECOVERY_REQUIRED
+
+
+def run_application():
     app = QApplication(sys.argv)
     configure_app_identity(app)
 

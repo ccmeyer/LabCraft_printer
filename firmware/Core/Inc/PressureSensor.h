@@ -13,6 +13,7 @@
 #include "task.h"
 #include "BoardConfig.h"
 #include "PressureChannel.h"
+#include "PressureFreshnessProbe.h"
 
 #include "cmsis_os.h"
 
@@ -75,6 +76,11 @@ public:
 
     bool beginDiagnosticFocus(uint8_t port);
     void endDiagnosticFocus();
+    bool beginFreshnessProbe();
+    void endFreshnessProbe();
+    bool armMissingRead(uint8_t port);
+    void measureReadIntervals();
+    PressureFreshnessProbe probeSnapshot() const;
 
     static void I2C1_BusRecovery();
 
@@ -99,6 +105,8 @@ private:
     uint8_t _numPorts = LC_PRESSURE_PORTS;
 
     PressureChannel _channels[MAX_PORTS]{};
+    PressureFreshnessProbe _probe{};
+    bool _probeActive = false;
 
     TickType_t _readInterval;
     TaskHandle_t _taskHandle = nullptr;
