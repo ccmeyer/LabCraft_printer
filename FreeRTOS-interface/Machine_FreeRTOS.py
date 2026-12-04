@@ -5524,7 +5524,7 @@ class Machine(QObject):
         self._ever_transport_ready = True
         self._command_queue_blocked_reason = None
         # Firmware HELLO clears ordinary pause state but deliberately retains
-        # the XY motion latch. Hold traffic until its first status frame.
+        # the XY motion latch. Only the depth-bearing chunk can distinguish it.
         self._awaiting_first_status_after_hello = True
         self._tx_paused = True
         self._sequence_pause = False
@@ -6728,14 +6728,23 @@ class Machine(QObject):
             return None
         return min(candidates, key=lambda command: int(command.command_number))
 
+    @staticmethod
+    def _has_reconnect_gantry_status(data: dict) -> bool:
+        # Decide from one frame. The position chunk omits cmd_depth even when paused.
+        for field in ("cmd_depth", "Current_command", "Last_completed", "Last_accepted", "Last_retired"):
+            value = data.get(field)
+            if type(value) is not int or not 0 <= value <= 0xFFFFFFFF:
+                return False
+        for field in ("Transport_paused", "Pause_watermark_reached"):
+            value = data.get(field)
+            if not isinstance(value, int) or value not in (0, 1):
+                return False
+        return True
+
     def _detect_xy_motion_fault(self, data):
         if self.get_xy_motion_recovery_state() != "idle":
             return None
         if getattr(self, "_transport_fault_report", None):
-            return None
-        if getattr(self, "_waiting_for_post_clear_status", False):
-            return None
-        if getattr(self, "_pending_clear_request", None) is not None:
             return None
         if getattr(self, "_session_recovery_in_progress", False):
             return None
@@ -6767,6 +6776,8 @@ class Machine(QObject):
         ):
             source = "post_hello_latched_status"
         elif current == retired == accepted and retired > completed:
+            if self._waiting_for_post_clear_status or self._pending_clear_request is not None:
+                return None
             failed_command = self._first_local_nonterminal_after(completed)
             if (
                 failed_command is None
@@ -6821,7 +6832,9 @@ class Machine(QObject):
         candidate = dict(candidate or {})
         self._xy_motion_fault_key = candidate.pop("fault_key", None)
         self._tx_paused = True
-        self._set_xy_motion_recovery_state("clear_required")
+        # A CLEAR already on the wire must still lead to rehoming if it succeeds.
+        recovery = "clear_pending" if self._pending_clear_request is not None else "clear_required"
+        self._set_xy_motion_recovery_state(recovery)
         self._cancel_all_queue_ack_waits()
         self._cancel_pending_pause_after_requests()
         self._clear_queue_gap_repair("gantry_motion_failure")
@@ -7109,11 +7122,15 @@ class Machine(QObject):
             self._update_pause_after_requests_from_status(sample)
             fault_report = None
             release_after_status = False
-            fault_candidate = self._detect_xy_motion_fault(data)
+            awaiting_reconnect = getattr(self, "_awaiting_first_status_after_hello", False)
+            reconnect_status = awaiting_reconnect and self._has_reconnect_gantry_status(data)
+            fault_candidate = None
+            if not awaiting_reconnect or reconnect_status:
+                fault_candidate = self._detect_xy_motion_fault(data)
             if fault_candidate is not None:
                 self._awaiting_first_status_after_hello = False
                 fault_report = self._latch_xy_motion_fault(fault_candidate)
-            elif getattr(self, "_awaiting_first_status_after_hello", False):
+            elif reconnect_status and not data["Transport_paused"] and not data["Pause_watermark_reached"]:
                 self._awaiting_first_status_after_hello = False
                 if self._pending_clear_request is None:
                     self._tx_paused = False
@@ -7139,9 +7156,9 @@ class Machine(QObject):
                         self._tx_paused = True
                         self._set_xy_motion_recovery_state("clear_required")
                     else:
-                        self._tx_paused = False
+                        self._tx_paused = self._awaiting_first_status_after_hello
                         self.begin_execution_timer()
-                        release_after_status = True
+                        release_after_status = not self._tx_paused
                     self._complete_pending_clear_request(
                         status_confirmed=False,
                         status_timed_out=True,
@@ -7927,7 +7944,7 @@ class Machine(QObject):
         """
         Fill the transport window with locally queued commands.
         """
-        if self._disconnect_in_progress or not self._transport_ready:
+        if self._disconnect_in_progress or not self._transport_ready or self._awaiting_first_status_after_hello:
             return
         recovery_state = self.get_xy_motion_recovery_state()
         blocked_reason = getattr(self, "_command_queue_blocked_reason", None)

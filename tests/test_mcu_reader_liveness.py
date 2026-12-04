@@ -10,7 +10,7 @@ from PySide6.QtCore import Qt
 import Machine_FreeRTOS as mfr
 from tests.fakes.fake_serial import FakeSerialMain
 from test_host_black_box_log import _make_machine, _read_single_snapshot
-from test_serial_reader import _frame, _reset_report_payload
+from test_serial_reader import _frame, _reset_report_payload, _tlv
 
 
 @pytest.mark.parametrize("fault", ["reset", "status"])
@@ -154,11 +154,145 @@ def _queue_reader_ack(reader, code, seq, **values):
     reader.ackReceived.emit(ack)
 
 
-def _queue_reader_status(reader):
-    status = {"Transport_paused": False, "cmd_depth": 0,
-              "Current_command": 0, "Last_completed": 0, "Last_retired": 0}
+def _queue_reader_status(reader, fields=None):
+    status = dict(fields) if fields is not None else {
+        "Transport_paused": False, "Pause_watermark_reached": False, "cmd_depth": 0,
+        "Current_command": 0, "Last_completed": 0, "Last_accepted": 0, "Last_retired": 0,
+    }
     reader.stamp_frame(status, "status")
     reader.status_received.emit(status)
+
+
+@pytest.fixture
+def after_hello(qapp, test_profile, tmp_path):
+    machine = _make_machine(qapp, test_profile, tmp_path)
+    machine.ser = None
+    machine._serial_factory = lambda *args, **kwargs: LiveSerial()
+    machine.begin_reader_thread = lambda: _connect_queued_reader(machine)
+    machine.connect_board("COM9")
+    try:
+        hello = next(key for key in machine._pending_acks if key[0] == mfr.HELLO_ACK)
+        _queue_reader_ack(machine.reader, mfr.HELLO_ACK, hello[1], capabilities=mfr.REQUIRED_TRANSPORT_CAPS)
+        qapp.processEvents()
+        assert machine._transport_ready and machine._tx_paused
+        yield machine
+    finally:
+        machine.disconnect_handler()
+
+
+def _post_hello_chunks(paused):
+    # These fields are shared by both MCU chunks. Only chunk 0 contains queue depth.
+    counters = (mfr.TAG_CURR_CMD, mfr.TAG_LAST_CMD, mfr.TAG_LAST_ACCEPTED_CMD, mfr.TAG_LAST_RETIRED_CMD)
+    common = b"".join(_tlv(tag, bytes(4)) for tag in counters)
+    common += _tlv(mfr.TAG_TRANSPORT_PAUSED, bytes([paused])) + _tlv(mfr.TAG_PAUSE_WATERMARK_REACHED, bytes(1))
+    return (mfr.parse_tlv_payload(common + _tlv(mfr.TAG_CMD_DEPTH, bytes(4))),
+            mfr.parse_tlv_payload(common + _tlv(mfr.TAG_X_POS, bytes(4))))
+
+
+@pytest.mark.parametrize("position_first", [False, True], ids=["depth-first", "position-first"])
+@pytest.mark.parametrize("latched", [False, True], ids=["healthy", "retained-fault"])
+def test_reconnect_frame_order(qapp, after_hello, position_first, latched):
+    machine = after_hello
+    reports = []
+    machine.xy_motion_faulted.connect(reports.append)
+    command = machine.wait_ms(10)
+    full, position = _post_hello_chunks(latched)
+    frames = (position, full) if position_first else (full, position)
+    for i, status in enumerate(frames):
+        _queue_reader_status(machine.reader, status)
+        qapp.processEvents()
+        if i == 0 and position_first:
+            assert [frame[2] for frame in machine.ser.writes] == [mfr.HELLO]
+            assert reports == []
+
+    if latched:
+        assert [r["source"] for r in reports] == ["post_hello_latched_status"]
+        assert machine.get_xy_motion_recovery_state() == "clear_required"
+        assert command.status == "Canceled"
+        _queue_reader_status(machine.reader, full)
+        _queue_reader_status(machine.reader)  # An unsolicited healthy status cannot complete recovery.
+        qapp.processEvents()
+        assert len(reports) == 1
+        assert machine.get_xy_motion_recovery_state() == "clear_required"
+        assert machine.wait_ms(10) is False
+        assert [frame[2] for frame in machine.ser.writes] == [mfr.HELLO]
+    else:
+        assert reports == []
+        assert machine.get_xy_motion_recovery_state() == "idle"
+        assert [frame[2] for frame in machine.ser.writes] == [mfr.HELLO, mfr.CMD_MAP["WAIT"]]
+
+
+def test_inconclusive_reconnect_frames_keep_dispatch_held(qapp, after_hello):
+    machine = after_hello
+    reports = []
+    machine.xy_motion_faulted.connect(reports.append)
+    machine.wait_ms(10)
+    full, position = _post_hello_chunks(True)
+    for status in (position, {k: v for k, v in full.items() if k != "Last_accepted"},
+                   {k: v for k, v in full.items() if k != "Pause_watermark_reached"},
+                   dict(full, Transport_paused=2), dict(full, Pause_watermark_reached=1),
+                   dict(full, Transport_paused=0, Pause_watermark_reached=1)):
+        _queue_reader_status(machine.reader, status)
+        qapp.processEvents()
+        assert reports == []
+        assert [f[2] for f in machine.ser.writes] == [mfr.HELLO]
+    machine.confirm_gripper_ready()  # A different UI action can release its own transmit pause.
+    assert [f[2] for f in machine.ser.writes] == [mfr.HELLO]
+    _queue_reader_status(machine.reader, full)
+    qapp.processEvents()
+    assert len(reports) == 1
+    assert [f[2] for f in machine.ser.writes] == [mfr.HELLO]
+
+
+@pytest.mark.parametrize("timeout", [False, True], ids=["confirmed", "timeout"])
+def test_clear_in_progress_when_retained_fault_arrives(qapp, after_hello, timeout):
+    machine = after_hello
+    reports, results = [], []
+    machine.xy_motion_faulted.connect(reports.append)
+    machine.clear_command_queue(handler=results.append)
+    full, position = _post_hello_chunks(True)
+    _queue_reader_status(machine.reader, position)
+    _queue_reader_ack(machine.reader, mfr.CLEAR_ACK, machine._pending_clear_request["seq32"])
+    _queue_reader_status(machine.reader, full)
+    qapp.processEvents()
+    assert len(reports) == 1
+    assert machine.get_xy_motion_recovery_state() == "clear_pending"
+    assert results == []
+
+    if timeout:
+        machine._wait_for_clear_status_deadline = time.time() - 1
+    _queue_reader_status(machine.reader, dict(position if timeout else full, Transport_paused=0))
+    qapp.processEvents()
+    assert [r["status_confirmed"] for r in results] == [not timeout]
+    assert machine.get_xy_motion_recovery_state() == ("clear_required" if timeout else "home_required")
+    assert machine.wait_ms(10) is False
+    assert [frame[2] for frame in machine.ser.writes] == [mfr.HELLO, mfr.CLEAR_QUEUE]
+
+
+@pytest.mark.parametrize("timeout", [False, True], ids=["confirmed", "timeout"])
+def test_clear_result_before_reconnect_status_preserves_normal_dispatch(qapp, after_hello, timeout):
+    machine = after_hello
+    results = []
+    machine.clear_command_queue(handler=results.append)
+    _queue_reader_ack(machine.reader, mfr.CLEAR_ACK, machine._pending_clear_request["seq32"])
+    qapp.processEvents()
+    full, position = _post_hello_chunks(False)
+    if timeout:
+        machine._wait_for_clear_status_deadline = time.time() - 1
+        _queue_reader_status(machine.reader, position)
+    else:
+        # Enough evidence for LAB-19 CLEAR, but missing a reconnect counter.
+        _queue_reader_status(machine.reader, {k: v for k, v in full.items() if k != "Last_accepted"})
+    qapp.processEvents()
+    assert len(results) == 1
+    assert results[0]["status_timed_out"] is timeout
+    assert results[0]["status_confirmed"] == (not timeout)
+    machine.wait_ms(10)
+    assert [f[2] for f in machine.ser.writes] == [mfr.HELLO, mfr.CLEAR_QUEUE]
+    _queue_reader_status(machine.reader, full)
+    qapp.processEvents()
+    assert machine.execution_timer.isActive()
+    assert [f[2] for f in machine.ser.writes] == [mfr.HELLO, mfr.CLEAR_QUEUE, mfr.CMD_MAP["WAIT"]]
 
 
 def test_bye_ack_cannot_send_pending_motion(qapp, test_profile, tmp_path):

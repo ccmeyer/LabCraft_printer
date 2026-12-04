@@ -105,6 +105,12 @@ supported confirmed Clear Queue retry or motion-recovery workflow. If recovery
 requires an MCU reset, follow the normal reset, inspection, dock-check, and
 homing procedure before further motion.
 
+After reconnecting, the desktop holds queued commands until it receives the
+MCU status frame with queue depth, command counters and pause flags. Position
+updates can arrive first. A retained gantry fault opens the recovery dialog
+and cancels queued work. Use Clear Queue and then complete the required full
+Home. A healthy, unpaused reconnect resumes queued work automatically.
+
 ## Run Python Tests
 
 On this Windows checkout, use the repo virtual environment directly:
