@@ -94,6 +94,11 @@ loaded reagent still has partial progress. Create or load a new experiment
 before printing again. A completed terminal experiment is likewise
 non-resumable and remains represented by a disabled completion control.
 
+A queue clear is confirmed when one MCU status frame reports zero queued
+commands, an unpaused transport, and matching current and retired command
+numbers. The app uses the last completed command if the retired number is
+absent. A status frame without queue depth leaves the clear pending until a
+qualifying frame arrives or the existing confirmation window times out.
 While a queue clear is pending or could not be confirmed, new print arrays and
 printer-head transfers remain blocked. Keep the machine clear and use the
 supported confirmed Clear Queue retry or motion-recovery workflow. If recovery

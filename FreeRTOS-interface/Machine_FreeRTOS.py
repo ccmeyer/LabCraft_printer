@@ -6652,6 +6652,24 @@ class Machine(QObject):
             "status": status,
         }
 
+    @staticmethod
+    def _confirmed_clear_frontier(status: dict) -> int | None:
+        # Only one of the two MCU status chunks carries queue depth.
+        depth = status.get("cmd_depth")
+        paused = status.get("Transport_paused")
+        if type(depth) is not int or depth != 0:
+            return None
+        if not isinstance(paused, int) or paused != 0:
+            return None
+
+        current = status.get("Current_command")
+        retired = status.get("Last_retired", status.get("Last_completed"))
+        if type(current) is not int or type(retired) is not int:
+            return None
+        if current != retired or not 0 <= retired <= 0xFFFFFFFF:
+            return None
+        return retired
+
     def _align_command_counter_after_clear(self, last_retired_command):
         last_retired = self._coerce_optional_int(last_retired_command)
         if last_retired is None:
@@ -7097,15 +7115,12 @@ class Machine(QObject):
                 fault_report = self._latch_xy_motion_fault(fault_candidate)
             elif getattr(self, "_awaiting_first_status_after_hello", False):
                 self._awaiting_first_status_after_hello = False
-                self._tx_paused = False
-                release_after_status = True
+                if self._pending_clear_request is None:
+                    self._tx_paused = False
+                    release_after_status = True
             if getattr(self, "_waiting_for_post_clear_status", False):
-                depth = data.get("cmd_depth", 0)
-                curr  = data.get("Current_command", 0)
-                last  = data.get("Last_completed", 0)
-                retired = data.get("Last_retired", last)
-                transport_paused = bool(data.get("Transport_paused", False))
-                if depth == 0 and curr == retired and not transport_paused:
+                retired = self._confirmed_clear_frontier(data)
+                if retired is not None:
                     self._waiting_for_post_clear_status = False
                     self._align_command_counter_after_clear(retired)
                     self._tx_paused = False
@@ -8066,7 +8081,7 @@ class Machine(QObject):
             }
 
         if timed_out:
-            print("No CLEAR_ACK received, proceeding anyway.")
+            print("CLEAR_ACK timed out. Waiting for queue status.")
             self._pending_clear_request["ack_timed_out"] = True
             self._record_black_box_event(
                 "clear_ack_timeout",
@@ -8076,7 +8091,7 @@ class Machine(QObject):
                 },
             )
         else:
-            print("CLEAR_ACK received, command queue cleared.")
+            print("CLEAR_ACK received. Waiting for queue status.")
             self._pending_clear_request["ack_received"] = True
             self._record_black_box_event(
                 "clear_ack_received",
