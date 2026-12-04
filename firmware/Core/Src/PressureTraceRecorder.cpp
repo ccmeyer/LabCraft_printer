@@ -1,5 +1,8 @@
 #include "PressureTraceRecorder.h"
 
+PressureTraceSample PressureTraceRecorder::_samples[kMaxSamples]{};
+PressureTraceEvent PressureTraceRecorder::_events[kMaxEvents]{};
+
 PressureTraceRecorder& PressureTraceRecorder::instance() {
   static PressureTraceRecorder recorder;
   return recorder;

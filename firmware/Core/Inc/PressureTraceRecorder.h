@@ -89,13 +89,18 @@ public:
   uint32_t startTickMs() const { return _startTickMs; }
 
 private:
+  PressureTraceRecorder() = default;
+  PressureTraceRecorder(const PressureTraceRecorder&) = delete;
+  PressureTraceRecorder& operator=(const PressureTraceRecorder&) = delete;
+
   bool shouldRecordChannel(PressureTraceChannel channel) const {
     return channel == _config.channel;
   }
 
   PressureTraceConfig _config{};
-  PressureTraceSample _samples[kMaxSamples]{};
-  PressureTraceEvent _events[kMaxEvents]{};
+  // Keep the singleton's zero-filled storage separate from its nonzero config defaults.
+  static PressureTraceSample _samples[kMaxSamples];
+  static PressureTraceEvent _events[kMaxEvents];
   uint16_t _sampleCount = 0;
   uint16_t _eventCount = 0;
   uint16_t _sampleStrideCounter = 0;
