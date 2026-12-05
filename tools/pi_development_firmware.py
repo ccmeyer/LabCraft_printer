@@ -1076,6 +1076,9 @@ def execute_firmware(request, owner):
                     analyzer = service_motion if envelope else motion_completion_report if motion else pressure_cadence_report
                     result[evidence_key + "_validation"] = dict(analyzer.analyze(raw),
                         report_sha256=result["collector_evidence"]["sha256"])
+                    if not motion:
+                        trace_path = folder / pressure_cadence_report.TRACE_FILE
+                        result["pressure_trace"] = {"path": str(trace_path), "sha256": sha_file(trace_path)}
                     if envelope and (result["motion_validation"]["session"] != owner.id or
                             service_motion.gate_receipt(owner.conn, owner.id, "long-z") != {
                                 k: v for k, v in result["motion_validation"]["clearance"].items()
@@ -2071,7 +2074,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if comparison_key:
                 sequence = {1: ["A", "release"], 2: ["B", "release"], 3: ["A", "retest A (UART only)", "release"]}[args.comparison_leg]
             if attended:
-                sequence = ["candidate SAFE", "SAFE capability probe", "head-free motion 2002" if motion else "FULL regulator homes and open-air 2104", "release SAFE"]
+                sequence = ["candidate SAFE", "SAFE capability probe", "head-free motion 2002" if motion else "FULL regulator homes and open-air 2104 with post-idle trace export", "release SAFE"]
             if envelope:
                 sequence = ["candidate SAFE", "confirm powered empty fixture", "SAFE capability probe", "2019 with live long-Z clearance",
                             "confirm standstill and physically inhibited motor power", "release SAFE"]

@@ -9,9 +9,10 @@ import sqlite3
 import sys
 
 if __package__:
-    from . import service_motion
+    from . import pressure_cadence_report, service_motion
     from . import hil_pilot_contract as contract, pi_hil_session as hil, run_selftest as uart
 else:
+    import pressure_cadence_report
     import service_motion
     import hil_pilot_contract as contract
     import pi_hil_session as hil
@@ -93,6 +94,8 @@ class PressureSession:
         contract.pilot_live_stamp(raw, self.stamp)
         if contract.safe_boot_count(raw) != self.boot or rows[0]["metrics"].get(self.capability) != 1:
             raise ValueError("Changed MCU boot or unsupported attended selector")
+        if self.selector == 2149 and rows[0]["metrics"].get("trace_2104") != 1:
+            raise ValueError("The candidate lacks attended pressure trace export")
 
     def accept_probe(self, raw):
         rows = raw["results"]
@@ -187,6 +190,9 @@ def collect(session, directory, scope_type=PressureSession):
                 return result
             if profile == "SAFE":
                 scope.accept_probe(json.loads(path.read_bytes()))
+            elif scope.selector == 2149:
+                artifact = pressure_cadence_report.decode_export(json.loads(path.read_bytes()))
+                (directory / pressure_cadence_report.TRACE_FILE).write_bytes(pressure_cadence_report.trace_bytes(artifact))
         return 0 if scope.confirmed else 3
 
 

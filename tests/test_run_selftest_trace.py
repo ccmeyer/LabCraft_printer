@@ -248,6 +248,7 @@ def _selftest_result_trace(
     chunk_index: int,
     chunk_total: int,
     payload_raw: bytes,
+    run_id: int | None = None,
 ) -> bytes:
     payload = bytearray([mod.CMD_SELFTEST_RESULT, 2])
     payload += bytes([mod.TAG_TEST_ID, 2]) + test_id.to_bytes(2, "little")
@@ -258,6 +259,8 @@ def _selftest_result_trace(
     payload += bytes([mod.TAG_TRACE_CHUNK_INDEX, 2]) + chunk_index.to_bytes(2, "little")
     payload += bytes([mod.TAG_TRACE_CHUNK_TOTAL, 2]) + chunk_total.to_bytes(2, "little")
     payload += bytes([mod.TAG_TRACE_PAYLOAD, len(payload_raw)]) + payload_raw
+    if run_id is not None:
+        payload += bytes([mod.TAG_RUN_ID, 4]) + run_id.to_bytes(4, "little")
     return _frame_payload(mod, bytes(payload))
 
 

@@ -347,7 +347,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
     const bool runPressureSweepExtended = DiagnosticProfile::Developer && (selectedPressureTraceTest == 2302u);
     const bool runPressureSweepFocused = DiagnosticProfile::Developer && (selectedPressureTraceTest == 2303u);
     const bool runPressureSweepMicro = DiagnosticProfile::Developer && (selectedPressureTraceTest == 2304u);
-    const bool runPressureDiagnosticsByFlag = request.runPressureDiagnostics;
+    const bool runPressureDiagnosticsByFlag = request.runPressureDiagnostics && !openAirCadence;
     const bool runCustomPressureTraceSelection =
         (selectedPressureTraceTest == kPressureTraceCustomTestId);
     const bool runSinglePressureTraceSelection =
@@ -461,10 +461,10 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
     auto emitBuild = [&]() {
       static const char stamp[] = __DATE__ " " __TIME__;
       char metrics[112];
-      snprintf(metrics, sizeof(metrics), "version_len=%u;build_epoch=%s;attended_2104=%u;motion_2002=%u;service_2019=%u",
+      snprintf(metrics, sizeof(metrics), "version_len=%u;build_epoch=%s;attended_2104=%u;motion_2002=%u;service_2019=%u%s",
                unsigned(strlen(stamp)), stamp, unsigned(DiagnosticProfile::Developer && LC_PRESSURE_PORTS == 2),
                unsigned(DiagnosticProfile::Developer && LC_COORDINATED_XY_ISR_INSTRUMENTATION_ENABLE != 0),
-               unsigned(!DiagnosticProfile::Developer));
+               unsigned(!DiagnosticProfile::Developer), openAirCadence ? ";trace_2104=1" : "");
       return runOne(1006, "fw_build_info", true, metrics);
     };
     auto emitBoot = [&]() {
@@ -519,7 +519,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
         runOne(2149, "pressure_session_probe", true, "selector=2149;actuated=0");
       return finishSelfTestNow();
     }
-    if (openAirCadence && (!request.fullProfile || request.runPressureDiagnostics || LC_PRESSURE_PORTS != 2)) {
+    if (openAirCadence && (!request.fullProfile || LC_PRESSURE_PORTS != 2)) {
       runOne(2104, "pressure_recovery_trace_dual_interleaved", false, "gate=attended_dual_full");
       return finishSelfTestNow();
     }
@@ -653,6 +653,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                     }
                     const TickType_t exportYieldTicks = msToAtLeast1Tick(recorder.config().exportYieldMs);
                     for (uint16_t chunkIndex = 0; chunkIndex < sampleChunks; ++chunkIndex) {
+                      if (openAirCadence && (_selfTestAbortRequested || cadenceFault())) return false;
                       if ((xTaskGetTickCount() - exportStart) > kExportMaxTicks) {
                         sendProgressStage("trace_export_to");
                         return false;
@@ -673,6 +674,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                       return false;
                     }
                     for (uint16_t chunkIndex = 0; chunkIndex < eventChunks; ++chunkIndex) {
+                      if (openAirCadence && (_selfTestAbortRequested || cadenceFault())) return false;
                       if ((xTaskGetTickCount() - exportStart) > kExportMaxTicks) {
                         sendProgressStage("trace_export_to");
                         return false;
@@ -9741,12 +9743,14 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             return finishSelfTestNow();
                           }
                           const bool complete = !cadenceFault() && result.pass && !trace.overflow &&
-                              trace.size == PressureCadence::Capacity;
+                              trace.size == PressureCadence::Capacity &&
+                              (!exportPressureTrace || (result.traceSampleCount && result.traceEventCount));
                           if (trace.size && trace.rows[trace.size - 1].timedOut)
                             result.cadenceLimit = "pulse_ready";
                           char metrics[200];
-                          snprintf(metrics, sizeof(metrics), "idle=%u;count=%u;complete=%u;ready_miss=%lu;slip=%lu;p_setup=%lu;r_setup=%lu;limit=%s",
+                          snprintf(metrics, sizeof(metrics), "idle=%u;count=%u;complete=%u;sc=%lu;ec=%lu;ready_miss=%lu;slip=%lu;p_setup=%lu;r_setup=%lu;limit=%s",
                                    unsigned(idle), trace.size, unsigned(result.pass),
+                                   (unsigned long)result.traceSampleCount, (unsigned long)result.traceEventCount,
                                    (unsigned long)result.readyMissCount, (unsigned long)result.maxDeadlineSlipMs,
                                    (unsigned long)result.printSettleMs, (unsigned long)result.refuelSettleMs, result.cadenceLimit);
                           if (!runOne(2104, "pressure_recovery_trace_dual_interleaved", complete, metrics))
@@ -9763,6 +9767,11 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                                 row.startAge <= PressureControlSample::MaxPulseAgeMs && row.port == i % 2u;
                             if (!runOne(2150u + i, "queued_pulse", pass, metrics)) break;
                           }
+                          // The same stopped recorder survives teardown. Export only after
+                          // both regulators, the dispense queue and the valves proved idle.
+                          if (exportPressureTrace && complete && !failed && !aborted &&
+                              !exportTrace(2104, "pressure_recovery_trace_dual_interleaved", true))
+                            aborted = true;
 #endif
                           return finishSelfTestNow();
                         }

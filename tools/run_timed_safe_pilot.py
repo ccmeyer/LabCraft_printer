@@ -275,8 +275,18 @@ def execute(args, parent, *, started, started_utc, run=invoke):
             elif open_air:
                 checked = pressure_cadence_report.analyze(probe["pressure_report"])
                 if (dict(checked, report_sha256=probe["collector_evidence"]["sha256"]) != record[measurement]
+                        or checked["build_stamp"] != stages[0]["live_build_stamp"] or checked["boot"] != probe["mcu_boot_count"]
                         or type(checked["home_ms"]) is not int or checked["home_ms"] < 0):
                     raise ValueError("Windows could not corroborate the Pi pressure timing report")
+                trace = pressure_cadence_report.decode_export(probe["pressure_report"])
+                data = pressure_cadence_report.trace_bytes(trace)
+                digest = hashlib.sha256(data).hexdigest()
+                if digest != probe["pressure_trace"]["sha256"]:
+                    raise ValueError("Decoded Windows trace differs from the Pi artifact")
+                path_on_windows = root / pressure_cadence_report.TRACE_FILE
+                path_on_windows.write_bytes(data)
+                record["pressure_trace"] = dict(path=str(path_on_windows), sha256=digest, run_id=trace["run_id"],
+                    samples=len(trace["samples"]), events=len(trace["events"]), chunks=trace["chunks"])
             else:
                 artifacts = create_run_artifacts("LC-001", output_root=root / "qualification")
                 if idle:
@@ -384,7 +394,8 @@ def main(argv=None):
             if args.open_air_candidate:
                 print(json.dumps({"run_id": args.run_id, "action": "attended-2104", "images": images, "release": RELEASE_TAG,
                     "selector": 2149, "train_count": 1, "sequence": ["candidate SAFE", "SAFE selector probe",
-                    "home both regulators and run open-air 2104", "release SAFE"], "recovery_reserve_s": 600}, indent=2))
+                    "home both regulators and run open-air 2104", "verify idle, export and check samples and events",
+                    "release SAFE"], "recovery_reserve_s": 600}, indent=2))
                 return 0
             print(json.dumps({"run_id": args.run_id, "phases": STEPS, "images": images, "release": RELEASE_TAG,
                               **({"selector": 1049, "sequence": ["candidate SAFE", "count-only pressure diagnostic", "release SAFE"]}

@@ -5,6 +5,10 @@ import json
 from pathlib import Path
 
 
+TRACE_FILE = "pressure-trace-2104.json"
+TRACE_NAME = "pressure_recovery_trace_dual_interleaved"
+
+
 def validate_attended_handshake(report):
     checks = report["host_checks"]
     required = {"hello_ack", "selftest_start_ack", "goodbye_ack", "goodbye_done"}
@@ -75,11 +79,76 @@ def analyze(report):
             "refuel_setup_ms": summary["r_setup"], "status": "complete"}
 
 
+def decode_export(report):
+    """Replay the CRC-checked UART payloads against the same train's frozen recorder counts."""
+    if __package__:
+        from . import run_selftest as uart
+    else:
+        import run_selftest as uart
+
+    cadence = analyze(report)
+    run = report["run_id"]
+    row = report["results"][3]
+    counts = row["metrics"]
+    if (not 0 < run <= 0xffffffff or row["name"] != TRACE_NAME[:32]
+            or report["results"][0]["metrics"].get("trace_2104") != 1):
+        raise ValueError("Missing attended 2104 trace identity")
+    # V1 wire record sizes, recorder capacities and 80-byte export chunks from Diagnostics.cpp.
+    streams = {uart.TRACE_KIND_SAMPLES: ("samples", uart.TRACE_FORMAT_SAMPLE_V1, counts.get("sc"), 20, 512),
+               uart.TRACE_KIND_EVENTS: ("events", uart.TRACE_FORMAT_EVENT_V1, counts.get("ec"), 8, 192)}
+    for name, _, count, _, capacity in streams.values():
+        if type(count) is not int or not 0 < count <= capacity:
+            raise ValueError(f"Invalid captured {name} count: {count}")
+    parts = {kind: {} for kind in streams}
+    for encoded in report["trace_frames_hex"]:
+        frame = bytes.fromhex(encoded)
+        fields = uart.parse_tlvs(frame[2:])
+        if (frame[:1] != bytes([uart.CMD_SELFTEST_RESULT]) or sum(2 + len(v) for v in fields.values()) != len(frame) - 2
+                or fields.get(uart.TAG_TEST_ID) != (2104).to_bytes(2, "little")
+                or fields.get(uart.TAG_NAME) != TRACE_NAME.encode() or fields.get(uart.TAG_PASS) != b"\x01"
+                or fields.get(uart.TAG_RUN_ID) != run.to_bytes(4, "little")):
+            raise ValueError("Malformed or unrelated 2104 trace frame")
+        kind = uart._tlv_u8(fields, uart.TAG_TRACE_KIND)
+        if kind not in streams:
+            raise ValueError("Unexpected 2104 trace kind")
+        name, fmt, count, size, _ = streams[kind]
+        total = (count * size + 79) // 80
+        index_bytes = fields.get(uart.TAG_TRACE_CHUNK_INDEX, b"")
+        index = int.from_bytes(index_bytes, "little")
+        chunk = fields.get(uart.TAG_TRACE_PAYLOAD, b"")
+        if (fields.get(uart.TAG_TRACE_FORMAT) != bytes([fmt]) or len(index_bytes) != 2 or index >= total
+                or fields.get(uart.TAG_TRACE_CHUNK_TOTAL) != total.to_bytes(2, "little")
+                or len(chunk) != min(80, count * size - index * 80)):
+            raise ValueError(f"Invalid {name} chunk header or length at index {index}")
+        if parts[kind].setdefault(index, chunk) != chunk:
+            raise ValueError(f"Conflicting {name} chunk at index {index}")
+    artifact = dict(test_id=2104, selector=2149, recorded_channel="print", name=TRACE_NAME, run_id=run, build_stamp=cadence["build_stamp"],
+                    boot=cadence["boot"], summary=counts, chunks={})
+    for kind, (name, fmt, count, size, _) in streams.items():
+        expected = range((count * size + 79) // 80)
+        missing = set(expected).difference(parts[kind])
+        if missing:
+            raise ValueError(f"Missing {name} chunks: {sorted(missing)}")
+        artifact[name] = uart.decode_trace_payload(kind, fmt, b"".join(parts[kind][i] for i in expected))
+        if len(artifact[name]) != count:
+            raise ValueError(f"Decoded {name} count differs from the MCU count")
+        artifact["chunks"][name] = len(expected)
+    return artifact
+
+
+def trace_bytes(artifact):
+    return (json.dumps(artifact, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path)
     args = parser.parse_args()
     try:
-        print(json.dumps(analyze(json.loads(args.report.read_bytes())), indent=2))
+        report = json.loads(args.report.read_bytes())
+        result = analyze(report)
+        if "trace_frames_hex" in report:
+            result["verified_trace_chunks"] = decode_export(report)["chunks"]
+        print(json.dumps(result, indent=2))
     except (OSError, KeyError, TypeError, ValueError) as exc:
         parser.exit(2, f"Invalid pressure report: {exc}\n")

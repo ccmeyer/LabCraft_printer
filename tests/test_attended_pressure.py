@@ -2,11 +2,13 @@ from collections import deque
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 import base64
+import hashlib
 import json
 import io
 import os
 from pathlib import Path
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -19,8 +21,68 @@ from test_hil_safe_pilot import bench, pilot, contract, control, firmware
 from test_pressure_cadence_report import report as cadence_report
 from test_timed_safe_pilot import campaign
 from test_run_selftest_trace import (_bye_ack, _bye_done, _hello_ack, _queue_ack,
-                                    _selftest_done, _selftest_result_metrics)
+                                    _selftest_done, _selftest_result_metrics, _selftest_result_trace)
 from tools import attended_pressure as attended
+from tools import pressure_cadence_report as cadence
+
+
+def trace_frames(run, sc=9, ec=11, fault=None):
+    u = attended.uart
+    frames = []
+    for kind, fmt, records in (
+        (u.TRACE_KIND_SAMPLES, u.TRACE_FORMAT_SAMPLE_V1, [struct.pack("<H18x", i) for i in range(sc)]),
+        (u.TRACE_KIND_EVENTS, u.TRACE_FORMAT_EVENT_V1, [struct.pack("<H6x", i) for i in range(ec)]),
+    ):
+        stream = b"".join(records)
+        chunks = [stream[offset:offset + 80] for offset in range(0, len(stream), 80)]
+        for i, chunk in enumerate(chunks):
+            if fault == "missing" and kind == u.TRACE_KIND_SAMPLES and i == 1:
+                continue
+            args = (u, 2104, cadence.TRACE_NAME, kind, fmt, i, len(chunks))
+            frames.append(_selftest_result_trace(*args, chunk, run))
+            if fault == "conflict" and kind == u.TRACE_KIND_EVENTS and i == 0:
+                frames.append(_selftest_result_trace(*args, bytes([255]) + chunk[1:], run))
+    return frames
+
+
+@pytest.mark.parametrize(("samples", "events"), [(1, 1), (9, 11), (512, 192)])
+def test_trace_replay_reorders_and_deduplicates_without_losing_records(cadence_report, samples, events):
+    cadence_report["results"][0]["metrics"]["trace_2104"] = 1
+    cadence_report["results"][3]["metrics"].update(sc=samples, ec=events)
+    frames = trace_frames(cadence_report["run_id"], samples, events)
+    cadence_report["trace_frames_hex"] = [frame[2:-2].hex() for frame in [*reversed(frames), frames[0]]]
+    artifact = cadence.decode_export(cadence_report)
+    assert [row["dt_ms"] for row in artifact["samples"]] == list(range(samples))
+    assert [row["dt_ms"] for row in artifact["events"]] == list(range(events))
+
+
+@pytest.mark.parametrize("changes", [
+    {"run_id": 24}, {"test_id": 2110}, {"name": "wrong"}, {"trace_kind": 99}, {"trace_format": 99},
+    {"chunk_total": 2}, {"chunk_index": 1}, {"payload_raw": bytes(19)},
+])
+def test_trace_replay_rejects_wrong_identity_and_chunk_metadata(cadence_report, changes):
+    uart = attended.uart
+    run = cadence_report["run_id"]
+    cadence_report["results"][0]["metrics"]["trace_2104"] = 1
+    cadence_report["results"][3]["metrics"].update(sc=1, ec=1)
+    frames = trace_frames(run, 1, 1)
+    header = dict(test_id=2104, name=cadence.TRACE_NAME, trace_kind=uart.TRACE_KIND_SAMPLES,
+                  trace_format=uart.TRACE_FORMAT_SAMPLE_V1, chunk_index=0, chunk_total=1,
+                  payload_raw=bytes(20), run_id=run)
+    header.update(changes)
+    frames[0] = _selftest_result_trace(uart, **header)
+    cadence_report["trace_frames_hex"] = [frame[2:-2].hex() for frame in frames]
+    with pytest.raises(ValueError):
+        cadence.decode_export(cadence_report)
+
+
+@pytest.mark.parametrize(("samples", "events"), [(0, 1), (1, 0), (513, 1), (1, 193), (2, 1)])
+def test_trace_replay_requires_exact_nonzero_recorder_counts(cadence_report, samples, events):
+    cadence_report["results"][0]["metrics"]["trace_2104"] = 1
+    cadence_report["results"][3]["metrics"].update(sc=samples, ec=events)
+    cadence_report["trace_frames_hex"] = [f[2:-2].hex() for f in trace_frames(cadence_report["run_id"], 1, 1)]
+    with pytest.raises(ValueError):
+        cadence.decode_export(cadence_report)
 
 
 class PressurePort:
@@ -68,11 +130,15 @@ class PressurePort:
             self.frames.append(_hello_ack(u, u.SELFTEST_TRANSPORT_CAPS))
         elif cmd == u.CMD_SELFTEST_START:
             self.run = int.from_bytes(fields[u.TAG_RUN_ID], "little")
-            assert int.from_bytes(fields[u.TAG_P3], "little") == self.scope.selector and fields[u.TAG_P2] == bytes([0])
             full = bool(fields[u.TAG_P1][0])
+            assert int.from_bytes(fields[u.TAG_P3], "little") == self.scope.selector
+            assert fields[u.TAG_P2] == bytes([int(full and self.scope.selector == 2149)])
             self.starts.append("FULL" if full else "SAFE")
             self.frames.append(_queue_ack(u, seq, number, u.ACK_RESULT_ACCEPTED))
-            self.row(self.rows[0])
+            build = self.rows[0]
+            if full and self.fault == "changed-capability":
+                build = dict(build, metrics=dict(build["metrics"], trace_2104=0))
+            self.row(build)
             boot = self.rows[1]
             if full and self.fault == "boot":
                 boot = dict(boot, metrics={"boot": 999})
@@ -94,6 +160,8 @@ class PressurePort:
             elif self.fault != "uart-loss":
                 for row in self.rows[2:]:
                     self.row(row)
+                if self.scope.selector == 2149:
+                    self.frames.extend(trace_frames(self.run, fault=self.fault))
                 self.frames.append(_selftest_done(u, self.run, len(self.rows), len(self.rows)))
         elif cmd == u.CMD_SELFTEST_ABORT:
             self.aborts += 1
@@ -106,9 +174,10 @@ class PressurePort:
         return len(data)
 
 
-@pytest.mark.parametrize("fault", [None, "probe", "boot", "revoke-home", "revoke-pressure",
-                                   "expire-home", "expire-pressure", "uart-loss"])
-@pytest.mark.parametrize("motion", [False, True], ids=["pressure2104", "motion2002"])
+@pytest.mark.parametrize(("motion", "fault"), [
+    (motion, fault) for motion in (False, True)
+    for fault in (None, "probe", "boot", "revoke-home", "revoke-pressure", "expire-home", "expire-pressure", "uart-loss")
+] + [(False, fault) for fault in ("old-build", "changed-capability", "missing", "conflict")])
 def test_attended_dispatch_to_release(pilot, bench, cadence_report, monkeypatch, fault, motion):
     scope = attended.MotionSession if motion else attended.PressureSession
     action = "attended-2002" if motion else "attended-2104"
@@ -128,6 +197,9 @@ def test_attended_dispatch_to_release(pilot, bench, cadence_report, monkeypatch,
         rows = rows[:2] + [dict(test_id=2002, name="motion_absolute_move_bounds_full",
             metrics=dict(home=3, legs=3, normal=5, inject=2, recover=2, ep=7, stop=7, t0=2100, t1=2090, t2=2180), **{"pass": True})]
     rows[0]["metrics"].update(build_epoch=stamp, **{scope.capability: 1})
+    if not motion:
+        rows[0]["metrics"]["trace_2104"] = int(fault != "old-build")
+        rows[3]["metrics"].update(sc=9, ec=11)
     rows[1]["metrics"]["boot"] = 1
     port = PressurePort(rows, fault, stop, scope)
     monkeypatch.setattr(attended.uart.serial, "Serial", lambda *a, **k: port)
@@ -167,8 +239,18 @@ def test_attended_dispatch_to_release(pilot, bench, cadence_report, monkeypatch,
         "--pilot-machine-uuid", pilot.uuid, "--execute", "--bench-mode", "--pilot-expires-utc", expiry)
     remote = report["remote_roundtrip"]
     assert (code == 0) == (fault is None), remote.get(action.replace("-", "_"), remote)
-    assert port.starts == (["SAFE"] if fault == "probe" else ["SAFE", "FULL"]), remote
-    if fault in ("probe", "boot"):
+    assert port.starts == (["SAFE"] if fault in ("probe", "old-build") else ["SAFE", "FULL"]), remote
+    if not motion and fault in (None, "missing", "conflict"):
+        measurement = remote["attended_2104"]
+        assert measurement["pressure_report"]["trace_frames_hex"]
+        if fault is None:
+            trace_path = Path(measurement["pressure_trace"]["path"])
+            assert hashlib.sha256(trace_path.read_bytes()).hexdigest() == measurement["pressure_trace"]["sha256"]
+            trace = json.loads(trace_path.read_bytes())
+            assert trace["run_id"] == port.run and trace["chunks"] == {"samples": 3, "events": 2}
+        else:
+            assert "pressure_trace" not in measurement
+    if fault in ("probe", "boot", "old-build", "changed-capability"):
         assert port.resumes == 0
     if fault and fault.startswith(("revoke", "expire")):
         assert port.aborts == 1 and port.resumes == (1 if "home" in fault else 2)
@@ -247,18 +329,31 @@ def test_uncertain_uart_start_is_consumed_before_write(tmp_path, monkeypatch):
             scope.start(lambda frame: pytest.fail("repeated FULL"), b"full", 53, "FULL")
 
 
-def test_single_windows_command_collects_and_checks_open_air_timing(campaign, cadence_report):
-    from tools.pressure_cadence_report import analyze
+@pytest.mark.parametrize("damage", [None, "changed-digest", "wrong-boot", "truncated"])
+def test_single_windows_command_collects_and_checks_open_air_timing(campaign, cadence_report, damage):
     remote = campaign.pilot["remote_roundtrip"]
     campaign.args.open_air_candidate = remote["stages"][0]["source_commit"]
     campaign.args.attended_confirmation = contract.ATTENDED_2104
     remote["stages"] = [remote["stages"][0], remote["stages"][-1]]
     cadence_report["results"][2]["metrics"]["home_ms"] = 1570
+    stamp = remote["stages"][0]["live_build_stamp"]
+    cadence_report["results"][0]["metrics"].update(trace_2104=1, build_epoch=stamp, version_len=len(stamp))
+    cadence_report["results"][3]["metrics"].update(sc=9, ec=11)
+    cadence_report["trace_frames_hex"] = [f[2:-2].hex() for f in trace_frames(cadence_report["run_id"])]
+    digest = hashlib.sha256(cadence.trace_bytes(cadence.decode_export(cadence_report))).hexdigest()
     remote["attended_2104"] = {"status": "passed", "flash_count": 0, "pressure_report": cadence_report,
-        "pressure_validation": dict(analyze(cadence_report), report_sha256="sha"), "collector_evidence": {"sha256": "sha"}}
-    assert campaign.run() == 0
+        "pressure_validation": dict(cadence.analyze(cadence_report), report_sha256="sha"), "collector_evidence": {"sha256": "sha"},
+        "mcu_boot_count": 6 if damage == "wrong-boot" else 5,
+        "pressure_trace": {"sha256": "bad" if damage == "changed-digest" else digest}}
+    if damage == "truncated":
+        cadence_report["trace_frames_hex"].pop()
+    assert (campaign.run() == 0) == (damage is None)
     assert campaign.calls == ["initial-status", "sync", "validate", "lock-check", "attended-2104", "final-status"]
-    assert campaign.result()["attended_2104"]["home_ms"] == 1570
+    if damage is None:
+        assert campaign.result()["attended_2104"]["home_ms"] == 1570
+        output = campaign.result()["pressure_trace"]
+        assert output["samples"] == 9 and output["events"] == 11
+        assert hashlib.sha256(Path(output["path"]).read_bytes()).hexdigest() == digest
 
 
 @pytest.mark.parametrize("damage", [None, "inject", "recover", "normal", "ep", "stop", "t1", "boot", "reset"])
