@@ -4845,7 +4845,7 @@ The script prints the path to `artifacts/LabCraft_firmware_production.bin`. Its 
 
 Both profiles support ordinary SAFE recovery and the app calibration selections 2101–2104 and 2110. The non-actuating service observations use `tools/run_selftest.py` with `--profile SAFE` and `--service-check sample-timing`, `ambient-pressure` or `driver-config`. The collector requires the selected result ID and name from the current run. [Profile measurements and verification](firmware/docs/audit/production_diagnostic_profile_build.md)
 
-For powered LC-001 Production selector 2019 use the timed Windows command with `--envelope-candidate`. The operator confirms the head-free fixture, gives one clearance before long Z travel, and confirms standstill and inhibited motor power before release recovery. The service manifest also supports offline analysis of the resulting report. Developer motion uses `motion_envelope_v1`. [Attended Production motion procedure](docs/pi_development_workflow_plan.md#attended-production-motion-2019)
+For powered LC-001 Production selector 2019 use the timed Windows command with `--envelope-candidate`. The operator terminal accepts `Y` or `N` followed by Enter at each physical check for the head-free fixture, clearance before long Z travel, and standstill and inhibited motor power before release recovery. The service manifest also supports offline analysis of the resulting report. Developer motion uses `motion_envelope_v1`. [Attended Production motion procedure](docs/pi_development_workflow_plan.md#attended-production-motion-2019)
 
 Run the focused shallow-angle flash/HIL workflow only on the designated,
 operator-attended LC-001 machine after confirming non-dispensing heads and a

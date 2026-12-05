@@ -3,6 +3,7 @@ from contextlib import closing
 import json
 import hashlib
 import math
+import os
 from pathlib import Path
 import secrets
 import select
@@ -103,6 +104,9 @@ def report_digest(raw):
 def operator_console(session):
     if str(UUID(session)) != session or not sys.stdin.isatty():
         raise ValueError("Use an attended terminal and the exact session UUID")
+    import termios  # The interactive console runs on the Pi.
+
+    fd = sys.stdin.fileno()
     uri = (hil.hil_control_root() / "sessions.sqlite").as_uri() + "?mode=rw"
     with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
         seen = set()
@@ -117,12 +121,24 @@ def operator_console(session):
                     if stage in seen or gate_status(db, session, stage) != "pending":
                         continue
                     seen.add(stage)
-                    print(f"{PROMPTS[stage]}\nSession {session}, run {run}. Type {nonce} to confirm, or abort.", flush=True)
+                    # Discard type-ahead, including an unfinished line from the preceding prompt.
+                    termios.tcflush(fd, termios.TCIFLUSH)
+                    print(f"{PROMPTS[stage]}\nType Y to confirm or N to decline, then press Enter.", flush=True)
                     try:
                         while gate_status(db, session, stage) == "pending":
-                            if select.select([sys.stdin], [], [], 0.2)[0]:
-                                answer_gate(db, session, run, stage, nonce, sys.stdin.readline().strip() == nonce)
-                                break
+                            if not select.select([fd], [], [], 0.2)[0]:
+                                continue
+                            # Read from the terminal directly so Python cannot buffer a later reply.
+                            line = os.read(fd, 4096)
+                            reply = line.strip().lower()
+                            affirmative = reply in (b"y", b"yes")
+                            if line and (not line.endswith(b"\n") or
+                                         not (affirmative or reply in (b"n", b"no", b"abort"))):
+                                print("Please enter Y or N.", flush=True)
+                                continue
+                            answer_gate(db, session, run, stage, nonce, affirmative)
+                            print("Confirmed." if affirmative else "Declined.", flush=True)
+                            break
                     except ValueError as exc:
                         print(exc, flush=True)
                     if stage == "recovery":

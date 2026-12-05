@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -22,8 +23,12 @@ from tools import attended_pressure as attended, service_motion
 from tools.qualification.runner import run_qualification
 
 
-@pytest.mark.parametrize("reply, expected", [("current", "confirmed"), ("abort", "denied"), ("expired", None)])
-def test_operator_terminal_requires_current_challenge(tmp_path, monkeypatch, reply, expected):
+@pytest.mark.parametrize("replies, expected", [
+    ([b"Y\n"], "confirmed"), ([b"yes\n"], "confirmed"), ([b"n\n"], "denied"),
+    ([b"NO\n"], "denied"), ([b"abort\n"], "denied"), ([b""], "denied"),
+    ([b"\n", b"typo\n", b"y\n"], "confirmed"), ([b"expired"], None),
+])
+def test_operator_terminal_requires_fresh_yes_or_no(tmp_path, monkeypatch, capsys, replies, expected):
     session = str(uuid4())
     clock = [100.0]
     monkeypatch.setattr(service_motion.hil, "hil_control_root", lambda: tmp_path)
@@ -35,18 +40,38 @@ def test_operator_terminal_requires_current_challenge(tmp_path, monkeypatch, rep
         db.commit()
         service_motion.open_gate(db, session, 0, "recovery", 120)
         nonce, = db.execute("SELECT nonce FROM motion_2019_gates").fetchone()
-        terminal = io.StringIO((nonce if reply != "abort" else "abort") + "\n")
-        monkeypatch.setattr(terminal, "isatty", lambda: True)
-        monkeypatch.setattr(service_motion.sys, "stdin", terminal)
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb", buffering=0) as terminal, os.fdopen(write_fd, "wb", buffering=0) as keyboard:
+            keyboard.write(b"Y\nY")  # Complete and partial input queued before the prompt.
+            def flush(fd, queue):
+                assert fd == read_fd and queue == 0
+                assert os.read(fd, 4096) == b"Y\nY"
 
-        def readable(*unused):
-            if reply == "expired":
-                clock[0] += 121
-            return [terminal], [], []
+            monkeypatch.setitem(sys.modules, "termios", SimpleNamespace(tcflush=flush, TCIFLUSH=0))
+            monkeypatch.setattr(terminal, "isatty", lambda: True)
+            monkeypatch.setattr(service_motion.sys, "stdin", terminal)
+            inputs = iter(replies)
 
-        monkeypatch.setattr(service_motion.select, "select", readable)
-        service_motion.operator_console(session)
+            def readable(readers, *unused):
+                assert readers == [read_fd]
+                line = next(inputs)
+                if line == b"expired":
+                    clock[0] += 121
+                    line = b"Y\n"
+                if line:
+                    keyboard.write(line)
+                else:
+                    keyboard.close()
+                return readers, [], []
+
+            monkeypatch.setattr(service_motion.select, "select", readable)
+            service_motion.operator_console(session)
+            assert list(inputs) == []
         assert db.execute("SELECT answer FROM motion_2019_gates").fetchone() == (expected,)
+        output = capsys.readouterr().out
+        assert "Type Y to confirm or N to decline" in output and nonce not in output
+        if b"typo\n" in replies:
+            assert output.count("Please enter Y or N.") == 2
 
 
 class EnvelopePort(PressurePort):
