@@ -51,6 +51,15 @@ def idle_session_id(request):
     return request.get("app_mcu_id") if service is None else service
 
 
+def requires_windows_heartbeat(request):
+    return request.get("action") in ("attended-2002", "attended-2104") or bool(idle_session_id(request))
+
+
+def candidate_grant(request, max_attempts):
+    return {"request": request, "candidates": [[r["commit"], r["sha256"]] for r in request["pilot_candidates"]],
+            "max_attempts": max_attempts, "restore_on_close": True}
+
+
 def record_heartbeat_gap(evidence, started, previous, observed, **details):
     gap = observed - previous
     if gap > 1.5:

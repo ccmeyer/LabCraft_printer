@@ -25,7 +25,7 @@ from tools.qualification.runner import run_qualification
 
 @pytest.mark.parametrize("replies, expected", [
     ([b"Y\n"], "confirmed"), ([b"yes\n"], "confirmed"), ([b"n\n"], "denied"),
-    ([b"NO\n"], "denied"), ([b"abort\n"], "denied"), ([b""], "denied"),
+    ([b"NO\n"], "denied"), ([b"abort\n"], "denied"), ([b""], None),
     ([b"\n", b"typo\n", b"y\n"], "confirmed"), ([b"expired"], None),
 ])
 def test_operator_terminal_requires_fresh_yes_or_no(tmp_path, monkeypatch, capsys, replies, expected):
@@ -74,6 +74,132 @@ def test_operator_terminal_requires_fresh_yes_or_no(tmp_path, monkeypatch, capsy
             assert output.count("Please enter Y or N.") == 2
 
 
+@pytest.mark.parametrize("delay, expected", [(2, "confirmed"), (121, None)])
+def test_reopened_terminal_uses_original_prompt_and_deadline(tmp_path, monkeypatch, delay, expected):
+    session = str(uuid4())
+    now = [100.]
+    monkeypatch.setattr(service_motion.hil, "hil_control_root", lambda: tmp_path)
+    monkeypatch.setattr(service_motion.hil, "hil_boot_id", lambda: "boot")
+    monkeypatch.setattr(service_motion.hil, "hil_clock", lambda: now[0])
+    monkeypatch.setitem(sys.modules, "termios", SimpleNamespace(tcflush=lambda *_: None, TCIFLUSH=0))
+    monkeypatch.setattr(service_motion.select, "select", lambda readers, *_: (readers, [], []))
+    with closing(sqlite3.connect(tmp_path / "sessions.sqlite")) as db:
+        db.execute("CREATE TABLE sessions(id TEXT, state TEXT, close_requested INTEGER, boot TEXT, expires REAL)")
+        db.execute("INSERT INTO sessions VALUES(?, 'closing', 1, 'boot', 2000)", (session,))
+        db.commit()
+        service_motion.open_gate(db, session, 0, "recovery", 120)
+        original = db.execute("SELECT nonce,opened,deadline FROM motion_2019_gates").fetchone()
+        for reply in (b"", b"Y\n"):
+            read_fd, write_fd = os.pipe()
+            with os.fdopen(write_fd, "wb") as keyboard:
+                keyboard.write(reply)
+            with os.fdopen(read_fd, "rb") as terminal:
+                monkeypatch.setattr(terminal, "isatty", lambda: True)
+                monkeypatch.setattr(service_motion.sys, "stdin", terminal)
+                if reply:
+                    now[0] += delay
+                    # Exit the console after its first scan of any expired prompt.
+                    monkeypatch.setattr(service_motion.time, "sleep", lambda _: now.__setitem__(0, 3000))
+                service_motion.operator_console(session)
+            if not reply:
+                assert service_motion.gate_status(db, session, "recovery") == "pending"
+        assert db.execute("SELECT nonce,opened,deadline,answer FROM motion_2019_gates").fetchone() == (*original, expected)
+
+
+def test_unclaimed_motion_grant_is_never_replayed(pilot, bench, monkeypatch):
+    session = str(uuid4())
+    expiry = (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()
+    calls = []
+    def unreachable_at_launch(*, request, **kwargs):
+        calls.append(request["action"])
+        if len(calls) == 1:
+            raise firmware.FirmwareTransportError("lost SSH before acknowledgement")
+        assert request == {"action": "session-status", "windows_transaction_id": session}
+        return {"session_id": session, "state": "unknown"}
+    monkeypatch.setattr(firmware, "run_remote_roundtrip", unreachable_at_launch)
+    monkeypatch.setattr(firmware, "time", SimpleNamespace(monotonic=time.monotonic, monotonic_ns=time.monotonic_ns,
+                                                         sleep=lambda _: None))
+    code, _, report = pilot.attempt("--action", "attended-2019", "--candidate-commit", pilot.commit,
+        "--attended-2019-id", session, "--attended-confirmation", contract.ATTENDED_2019,
+        "--pilot-machine-uuid", pilot.uuid, "--execute", "--bench-mode", "--pilot-expires-utc", expiry)
+    assert code == 1 and report["status"] == "awaiting-pi-result"
+    assert calls == ["attended-2019", "session-status", "session-status", "session-status"]
+    assert not pilot.dispatched and "remote_roundtrip" not in report
+
+
+def test_lost_transport_during_motion_rejoins_detached_owner(tmp_path, monkeypatch):
+    session = str(uuid4())
+    request = dict(action="attended-2019", windows_transaction_id=session, pilot_candidates=[dict(commit="A", sha256="a")])
+    grant_sha = control.hil_digest(contract.candidate_grant(request, 1))
+    connection = dict(pi_host="offline.invalid", pi_user="fixture", identity_file=None)
+    # Use the real SSH bootstrap and journal. Replace the remote endpoint with a
+    # local subprocess and the device operations with recorded, bounded steps.
+    source, entry = firmware.REMOTE_FIRMWARE_ROUNDTRIP.rsplit('if __name__ == "__main__":', 1)
+    root_override = f"\nhil_control_root = lambda: Path({str(tmp_path)!r})\n"
+    source += root_override + '''
+def firmware_session(request):
+    key = request["windows_transaction_id"]
+    root = hil_control_root()
+    with PiHilSession.open(root, key, candidate_grant(request, 1), boot="test", clock=time.monotonic,
+                           duration=60, reserve=10, recovery_binding={"release":"R"}) as owner:
+        def record(step):
+            with (root / "steps").open("a") as log:
+                print(step, file=log)
+        owner.execute("candidate-1", "candidate", ["A","a"], lambda: record("flash"), timeout_s=1)
+        record("FULL start")
+        (root / "in-move").touch()
+        stop = time.monotonic() + 20
+        while not (root / "finish-move").exists() and time.monotonic() < stop:
+            time.sleep(.02)
+        assert (root / "finish-move").exists()
+        record("move completed")
+        owner.execute("close", "restore", "R", lambda: record("restore"), timeout_s=1)
+        owner.finish(dict(action="attended-2019", transaction_id=key, windows_transaction_id=key, status="passed",
+                          final_evidence_verified=True, final_firmware_role="released", bench_exit={"result":{"restored":True}}),
+                     verified=True)
+'''
+    monkeypatch.setattr(firmware, "REMOTE_FIRMWARE_ROUNDTRIP", source + 'if __name__ == "__main__":' + entry)
+    monkeypatch.setattr(firmware, "SESSION_SUPPORT", firmware.SESSION_SUPPORT + root_override)
+    original_run = subprocess.run
+    lookups = []
+
+    def local_ssh(command, *, input, timeout, **options):
+        assert command[0] == "ssh" and command[-3:-1] == ["python3", "-"]
+        local = [sys.executable, "-B", "-", command[-1]]
+        if command[-1] == session:
+            lookups.append(session)
+            status = original_run(local, input=input, timeout=timeout, **options)
+            if json.loads(status.stdout)["state"] == "open":
+                (tmp_path / "finish-move").touch()
+            return status
+        assert not (tmp_path / "in-move").exists(), "Disconnected Windows resent the grant"
+        with subprocess.Popen(local, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as transport:
+            with transport.stdin:
+                transport.stdin.write(input.encode())
+            end = time.monotonic() + 15
+            while not (tmp_path / "in-move").exists() and transport.poll() is None and time.monotonic() < end:
+                time.sleep(.02)
+            if not (tmp_path / "in-move").exists():
+                transport.kill()
+                pytest.fail(transport.stderr.read().decode())
+            transport.kill()
+        return subprocess.CompletedProcess(command, 255, "", "connection lost during simulated move")
+
+    monkeypatch.setattr(subprocess, "run", local_ssh)
+    with pytest.raises(firmware.FirmwareTransportError):
+        firmware.run_remote_roundtrip(request=request, **connection)
+    assert (tmp_path / "steps").read_text().splitlines() == ["flash", "FULL start"]
+    result = firmware.reconnect_motion_observer(session, grant_sha, time.monotonic() + 20, connection)
+    assert len(lookups) >= 2 and result["final_firmware_role"] == "released"
+    assert (tmp_path / "steps").read_text().splitlines() == ["flash", "FULL start", "move completed", "restore"]
+    receipt = control.hil_lookup(tmp_path, session)
+    assert not receipt["close_requested"] and firmware.motion_receipt(receipt, session, grant_sha) == result
+    with pytest.raises(firmware.FirmwareWorkflowError, match="different motion grant"):
+        firmware.motion_receipt(receipt, session, "different")
+    with pytest.raises(firmware.FirmwareWorkflowError, match="identity differs"):
+        firmware.motion_receipt(receipt, str(uuid4()), grant_sha)
+
+
 class EnvelopePort(PressurePort):
     def __init__(self, rows, fault):
         super().__init__(rows, fault, None, attended.ServiceMotionSession)
@@ -119,7 +245,7 @@ class EnvelopePort(PressurePort):
         return len(data)
 
 
-@pytest.mark.parametrize("fault", [None, "cancel-fixture", "deny-z", "late-z", "wrong-run",
+@pytest.mark.parametrize("fault", [None, "observer-loss", "torn-reply", "revoke", "cancel-fixture", "deny-z", "late-z", "wrong-run",
                                    "missing-prompt", "missing-stop", "loss-at-gate", "loss-in-travel", "deny-recovery"])
 def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, fault):
     session = str(uuid4())
@@ -129,6 +255,14 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
     rows[1]["metrics"]["boot"] = 1
     rows += [r for r in _raw_motion_envelope_selftest()["results"] if r["test_id"] != 2014]
     port = EnvelopePort(rows, fault)
+    if fault == "revoke":
+        port.stop = lambda _: control.hil_request_close(root, session)
+        original_progress = port.progress
+        def revoke_during_xy(stage):
+            original_progress(stage)
+            if stage == "service_z_travel_clear":
+                port.pending_stop = "close"
+        port.progress = revoke_during_xy
     monkeypatch.setattr(attended.uart.serial, "Serial", lambda *args, **kw: port)
     monkeypatch.setattr(attended.hil, "hil_control_root", lambda: root)
     monkeypatch.setattr(attended.hil, "hil_boot_id", lambda: "test-boot")
@@ -137,7 +271,7 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
     monkeypatch.setattr(attended.os, "getppid", os.getpid)
     monkeypatch.setitem(sys.modules, "service_motion", service_motion)
     monkeypatch.setitem(sys.modules, "attended_pressure", attended)
-    monkeypatch.setitem(pilot.worker, "watch_attendance", lambda *_: None)
+    monkeypatch.setitem(pilot.worker, "watch_attendance", lambda *_: pytest.fail("2019 used a Windows heartbeat"))
     monkeypatch.setitem(pilot.worker, "LC001_UART", str(pilot.port))
     gates = []
     real_open = service_motion.open_gate
@@ -186,13 +320,33 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
         return result
 
     monkeypatch.setitem(pilot.worker, "run", collector)
+    lost_reply = fault in ("observer-loss", "torn-reply")
+    if lost_reply:
+        calls = []
+        def drop_reply(*, request, **kwargs):
+            calls.append(request["action"])
+            if request["action"] == "session-status":
+                assert request == {"action": "session-status", "windows_transaction_id": session}
+                receipt = control.hil_lookup(root, session)
+                # The offline endpoint maps the real Pi paths into tmp_path.
+                assert receipt["request_digest"] == control.hil_digest(pilot.worker["session_grant"](pilot.last_request))
+                return dict(receipt, request_digest=expected_grant[0])
+            assert calls == ["attended-2019"]
+            expected_grant.append(control.hil_digest(contract.candidate_grant(request, 1)))
+            pilot.dispatch(request=request)
+            if fault == "torn-reply":
+                raise firmware.FirmwareWorkflowError("Pi returned malformed firmware evidence.")
+            raise firmware.FirmwareTransportError("lost final SSH reply")
+        expected_grant = []
+        monkeypatch.setattr(firmware, "run_remote_roundtrip", drop_reply)
     expiry = (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()
     code, original, report = pilot.attempt("--action", "attended-2019", "--candidate-commit", pilot.commit,
         "--attended-2019-id", session, "--attended-confirmation", contract.ATTENDED_2019,
         "--pilot-machine-uuid", pilot.uuid, "--execute", "--bench-mode", "--pilot-expires-utc", expiry)
     remote = report["remote_roundtrip"]
-    assert (code == 0) == (fault is None), remote
-    assert port.clearances == int(fault in (None, "loss-in-travel", "missing-stop", "deny-recovery"))
+    assert "windows_attendance" not in report and "attendance" not in remote
+    assert (code == 0) == (fault is None or lost_reply), remote
+    assert port.clearances == int(lost_reply or fault in (None, "loss-in-travel", "missing-stop", "deny-recovery"))
     assert port.starts == ([] if fault == "cancel-fixture" else ["SAFE", "FULL"])
     if fault == "deny-recovery":
         assert pilot.dispatched == [pilot.corrected] and "leave" not in bench[0]
@@ -200,7 +354,18 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
     else:
         assert pilot.dispatched == [pilot.corrected, pilot.release] and bench[0][-1] == "leave"
         assert remote["final_evidence_verified"] and remote["stages"][-1]["safe_validation"]["result_count"] == 30
-    if fault is None:
+    if lost_reply:
+        assert calls == ["attended-2019", "session-status"] and report["observer_reply_error"]
+        before = original.read_bytes()
+        with pytest.raises(SystemExit) as refused:
+            firmware.main(["--pi-host", "offline.invalid", "--status-of", str(original), "--close-of", str(original)])
+        assert refused.value.code == 2
+        assert calls == ["attended-2019", "session-status"]
+        assert firmware.main(["--pi-host", "offline.invalid", "--status-of", str(original)]) == 0
+        collected = json.loads(original.with_name("observed-roundtrip.json").read_bytes())
+        assert collected["status"] == "retrieved" and collected["remote_roundtrip"] == remote
+        assert before == original.read_bytes() and calls[-1] == "session-status"
+    if fault is None or lost_reply:
         assert gates == ["fixture", "long-z", "recovery"]
         raw = remote["attended_2019"]["motion_report"]
         assert service_motion.analyze(raw)["session"] == session

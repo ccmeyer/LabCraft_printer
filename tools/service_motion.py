@@ -130,10 +130,11 @@ def operator_console(session):
                                 continue
                             # Read from the terminal directly so Python cannot buffer a later reply.
                             line = os.read(fd, 4096)
+                            if not line:
+                                return  # Terminal detached. The Pi owns the pending gate and deadline.
                             reply = line.strip().lower()
                             affirmative = reply in (b"y", b"yes")
-                            if line and (not line.endswith(b"\n") or
-                                         not (affirmative or reply in (b"n", b"no", b"abort"))):
+                            if not line.endswith(b"\n") or not (affirmative or reply in (b"n", b"no", b"abort")):
                                 print("Please enter Y or N.", flush=True)
                                 continue
                             answer_gate(db, session, run, stage, nonce, affirmative)

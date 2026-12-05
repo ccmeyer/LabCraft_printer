@@ -28,6 +28,7 @@ from uuid import UUID, uuid4
 import firmware_safe_hil
 import hil_pilot_contract as pilot_contract
 import pi_development_workflow as workflow
+from pi_hil_session import hil_digest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -47,6 +48,10 @@ DEFAULT_OUTPUT_ROOT = (
 
 class FirmwareWorkflowError(RuntimeError):
     """Raised when the exact, recoverable SAFE lane cannot be proven."""
+
+
+class FirmwareTransportError(FirmwareWorkflowError):
+    """SSH lost the reply. Dispatch may already have happened."""
 
 
 class SupervisorTiming:
@@ -1288,8 +1293,7 @@ def session_grant(request):
             row = rows[1 if leg == 2 else 0]
             return {"request": request, "comparison_id": comparison, "candidates": [[row["commit"], row["sha256"]]],
                     "max_attempts": 1, "restore_on_close": True}
-        return {"request": request, "candidates": [[row["commit"], row["sha256"]] for row in rows],
-                "max_attempts": 1 if pressure or attended or idle_id else 3, "restore_on_close": True}
+        return candidate_grant(request, 1 if pressure or attended or idle_id else 3)
     return {"request": request, "candidates": [[request["expected_commit"], request["development_artifact_sha256"]]],
             "max_attempts": 1, "restore_on_close": request["action"] != "activate-development"}
 
@@ -1434,7 +1438,7 @@ def firmware_session(request, attendance_fd=None):
                     request.get("motion_recovery") and powered == owner.previous_sessions == [request.get("recovery_of")]):
                 owner.finish({"status": "failed", "error": "Original powered session requires attended recovery"}, verified=True)
                 raise ValueError("Original powered session requires attended recovery")
-        if request["action"] in ("attended-2002", "attended-2019", "attended-2104") or idle_session_id(request):
+        if requires_windows_heartbeat(request):
             owner.attendance = {}
             try:
                 owner.attendance_phase = "bench-entry"
@@ -1557,7 +1561,7 @@ def describe_input_during_gaps(samples, gaps, error):
 def detached_firmware_session(request):
     # A lost SSH pipe must not take custody or released restoration down with it.
     # The attended child uses SSH stdin for heartbeat reads and returns through the journal.
-    attended = request["action"] in ("attended-2002", "attended-2019", "attended-2104") or idle_session_id(request)
+    attended = requires_windows_heartbeat(request)
     with tempfile.TemporaryFile() as errors:
         if attended:
             pid = os.fork()
@@ -1652,9 +1656,10 @@ def run_remote_roundtrip(
     encoded = base64.urlsafe_b64encode(
         json.dumps(dict(request), sort_keys=True).encode("utf-8")
     ).decode("ascii")
+    observer = request.get("action") in ("attended-2019", "session-status")
     command = [
         "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
-        "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=8",
+        "-o", f"ServerAliveInterval={5 if observer else 15}", "-o", f"ServerAliveCountMax={2 if observer else 8}",
     ]
     if identity_file is not None:
         command.extend(["-i", str(identity_file)])
@@ -1663,11 +1668,14 @@ def run_remote_roundtrip(
         command.extend(["sudo", "-n", "/usr/bin/setpriv", "--reuid=labcraft", "--regid=labcraft-hil", "--init-groups", "--"])
     source = ("SESSION_WORKER_SOURCE = " + repr(REMOTE_FIRMWARE_ROUNDTRIP)
               + "\nexec(compile(SESSION_WORKER_SOURCE, '<firmware-owner>', 'exec'))\n")
-    attended = request.get("action") in ("attended-2002", "attended-2019", "attended-2104") or bool(pilot_contract.idle_session_id(request))
+    attended = pilot_contract.requires_windows_heartbeat(request)
     if attended:
         source_packet = base64.b64encode(source.encode())
         bootstrap = attended_worker_bootstrap(len(source_packet))
         command.extend(["python3", "-u", "-c", "'" + bootstrap + "'", encoded])
+    elif request.get("action") == "session-status":
+        source = SESSION_SUPPORT + "\nprint(json.dumps(hil_lookup(hil_control_root(), sys.argv[1])))\n"
+        command.extend(["python3", "-", str(UUID(request["windows_transaction_id"]))])
     else:
         command.extend(["python3", "-", encoded])
     try:
@@ -1710,9 +1718,11 @@ def run_remote_roundtrip(
         else:
             completed = subprocess.run(command, input=source, capture_output=True, text=True, check=False, timeout=timeout_seconds)
     except subprocess.TimeoutExpired as exc:
-        raise FirmwareWorkflowError(
+        raise FirmwareTransportError(
             "Remote firmware round-trip timed out; released state must be inspected."
         ) from exc
+    if completed.returncode == 255:
+        raise FirmwareTransportError("SSH connection lost: " + completed.stderr.strip())
     if completed.returncode != 0:
         raise FirmwareWorkflowError(
             "Remote firmware supervisor failed before returning evidence: "
@@ -1725,6 +1735,48 @@ def run_remote_roundtrip(
     if not isinstance(payload, dict):
         raise FirmwareWorkflowError("Pi firmware evidence is not an object.")
     return payload
+
+
+def motion_receipt(receipt, session_id, grant_sha):
+    if receipt.get("session_id") != session_id:
+        raise FirmwareWorkflowError("Pi session receipt identity differs.")
+    state = receipt.get("state")
+    if state == "unknown":
+        return None
+    if receipt.get("request_digest") != grant_sha:
+        raise FirmwareWorkflowError("Pi journal belongs to a different motion grant.")
+    if state in ("open", "closing") and receipt.get("report") is None:
+        return None
+    result = receipt.get("report")
+    if state not in ("closed", "reconciled", "recovery-required") or not isinstance(result, dict):
+        raise FirmwareWorkflowError(f"No sealed motion result in Pi journal ({state}).")
+    if (result.get("action") != "attended-2019" or result.get("transaction_id") != session_id
+            or result.get("windows_transaction_id") != session_id):
+        raise FirmwareWorkflowError(f"Pi journal has no matching motion report: {result.get('error', state)}")
+    if result.get("status") == "passed" and (state != "closed" or not result.get("final_evidence_verified")
+            or not result.get("bench_exit", {}).get("result", {}).get("restored")):
+        raise FirmwareWorkflowError("Passing motion journal lacks verified release or bench exit.")
+    return result
+
+
+def reconnect_motion_observer(session_id, grant_sha, deadline, connection):
+    # Reconnects have no candidate, hardware permit or dispatch action.
+    lookup = {"action": "session-status", "windows_transaction_id": session_id}
+    unknown = 0
+    while (left := deadline - time.monotonic()) > 0:
+        try:
+            receipt = run_remote_roundtrip(**connection, request=lookup, timeout_seconds=min(20, left))
+        except FirmwareTransportError:
+            pass
+        else:
+            result = motion_receipt(receipt, session_id, grant_sha)
+            if result is not None:
+                return result
+            unknown = unknown + 1 if receipt["state"] == "unknown" else 0
+            if unknown >= 3:
+                raise FirmwareTransportError("Pi has no record of this grant. Inspect -StatusOf before any new session.")
+        time.sleep(min(5, max(0, deadline - time.monotonic())))
+    raise FirmwareTransportError("No sealed Pi result retrieved. Use -StatusOf on the original Windows receipt.")
 
 
 def build_local_report() -> dict[str, Any]:
@@ -2088,6 +2140,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                                           request={"action": operation, "windows_transaction_id": session_id})
             if result.get("session_id") != session_id:
                 raise ValueError("Pi session receipt identity differs")
+            if args.status_of and original.get("motion_grant_sha256"):
+                remote = motion_receipt(result, session_id, original["motion_grant_sha256"])
+                if remote is not None:
+                    directory = args.status_of.resolve().parent
+                    if (directory in (Path(directory.anchor), Path.home())
+                            or any((p / ".git").exists() for p in (directory, *directory.parents))):
+                        raise ValueError("Collected evidence requires an external session directory")
+                    collected = directory / "observed-roundtrip.json"
+                    workflow._atomic_json(collected, dict(original, status="retrieved", remote_roundtrip=remote,
+                                                          journal_state=result["state"]))
+                    print(f"Retrieved Pi evidence: {collected}", file=sys.stderr)
             print(json.dumps(result, indent=2))
             return 0 if result.get("state") != "unknown" else 2
         except (OSError, KeyError, TypeError, ValueError, FirmwareWorkflowError) as exc:
@@ -2233,19 +2296,35 @@ def main(argv: Sequence[str] | None = None) -> int:
                            development_artifact_sha256=original_sha, recovery_controller_commit=local["head"],
                            bench_sha256=_sha256_bytes(_git_bytes(REPO_ROOT, f"{runner_commit}:tools/lc001_bench.py")),
                            recovery_dfu_sha256=_sha256_bytes(_git_bytes(REPO_ROOT, "HEAD:tools/lc001_restore_dfu.py")))
-        if attended or idle_id:
+        if pilot_contract.requires_windows_heartbeat(request):
             report["windows_attendance"] = {}
+        connection = dict(pi_host=args.pi_host, pi_user=args.pi_user, identity_file=identity)
+        if envelope:
+            grant_sha = hil_digest(pilot_contract.candidate_grant(request, 1))
+            report["motion_grant_sha256"] = grant_sha
+            workflow._atomic_json(report_path, report)
+            # Observation may continue briefly after expiry. Only the Pi can grant work.
+            expiry = datetime.fromisoformat(args.pilot_expires_utc.replace("Z", "+00:00"))
+            observe_until = time.monotonic() + (expiry - datetime.now(timezone.utc)).total_seconds() + 60
         with timing.phase("pi_firmware_transaction"):
-            remote_result = run_remote_roundtrip(
-                pi_host=args.pi_host, pi_user=args.pi_user, identity_file=identity,
-                request=request, timeout_seconds=2760 if pilot else 720,
-                attendance_trace=report.get("windows_attendance"),
-            )
-        # Retain the Pi verdict even when the following inventory loses SSH.
-        report["remote_roundtrip"] = remote_result
+            try:
+                remote_result = run_remote_roundtrip(**connection, request=request, timeout_seconds=2760 if pilot else 720,
+                                                     attendance_trace=report.get("windows_attendance"))
+            except FirmwareWorkflowError as exc:
+                if not envelope:
+                    raise
+                # A terminated Windows ssh.exe or a torn reply may also have
+                # a generic exit status. Resolve uncertainty only by lookup.
+                report["observer_reply_error"] = str(exc)
+                workflow._atomic_json(report_path, report)
+                print(f"Missing Pi reply. Looking up original session {report['transaction_id']}.", flush=True)
+                remote_result = reconnect_motion_observer(report["transaction_id"], grant_sha, observe_until, connection)
         if (remote_result.get("transaction_id") != report["transaction_id"]
                 or remote_result.get("windows_transaction_id") != report["transaction_id"]):
             raise FirmwareWorkflowError("Pi reply belongs to a different firmware request.")
+        report["remote_roundtrip"] = remote_result
+        if envelope:
+            workflow._atomic_json(report_path, report)
         parent = report.get("retest_of")
         stages = remote_result.get("stages") or []
         if args.action == "safe-pilot" and len(stages) >= 2 and stages[0].get("status") == "failed":
@@ -2290,7 +2369,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if report["status"] == "passed" else 2
     except (OSError, ValueError, FirmwareWorkflowError, workflow.WorkflowError,
             firmware_safe_hil.SafeHilValidationError) as exc:
-        report["status"] = "failed"
+        report["status"] = ("awaiting-pi-result" if envelope and "observer_reply_error" in report
+                            and isinstance(exc, FirmwareTransportError) else "failed")
         report["failure"] = str(exc)
         report["timing"] = timing.snapshot()
         report["completed_at_utc"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")

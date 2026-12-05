@@ -827,7 +827,7 @@ and grant when a case introduces a new physical capability. The generic
 qualification CLI can analyze saved results. Live execution uses the attended
 wrapper above.
 
-In attended sessions Windows flushes a heartbeat byte every 0.5 s on the same
+For app-to-MCU, passive Production, 2002 and 2104 sessions Windows flushes a heartbeat byte every 0.5 s on the same
 SSH stream that delivered the worker. The Pi owner monitors that stream.
 The bootstrap consumes exactly the announced source length, including when
 the first heartbeat arrives in the same pipe read. Git, bench, DFU, SAFE and
@@ -1028,7 +1028,7 @@ Preview the untagged candidate locally. Supply the full commit and a new session
 .\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host 192.168.0.51 --envelope-candidate <full-commit> --run-id <session-uuid> --dry-run
 ```
 
-After publishing the exact commit and obtaining one fresh 45-minute grant, use the same arguments with `--execute --operator <operator> --expires-utc <expiry> --ssh-identity-file <key> --output-root <external-directory> --attended-confirmation <confirmation>` in place of `--dry-run`. The grant text is `I authorize one attended Production 2019 on inhibited LC-001`. Reserve the last ten minutes for recovery. Windows runs sync, writer exclusion, candidate flash and strict SAFE. After sync, open a second, interactive Pi terminal as the ordinary `labcraft` user. Use the same UUID as the Windows command. This terminal displays the physical prompts and needs no device access.
+After publishing the exact commit and obtaining one fresh 45-minute grant, use the same arguments with `--execute --operator <operator> --expires-utc <expiry> --ssh-identity-file <key> --output-root <external-directory> --attended-confirmation <confirmation>` in place of `--dry-run`. The grant text is `I authorize one attended Production 2019 on inhibited LC-001`. Reserve the last ten minutes for recovery. Windows starts sync and lock verification, then submits the grant once. The Pi flashes the candidate and runs strict SAFE. After sync, open a second, interactive Pi terminal as the ordinary `labcraft` user. Use the same UUID as the Windows command. This terminal displays the physical prompts and needs no device access.
 
 ```sh
 /home/labcraft/LabCraft_printer/env/bin/python -B /home/labcraft/LabCraft_printer-dev/tools/service_motion.py <session-uuid>
@@ -1040,7 +1040,17 @@ At each prompt, type `Y` to confirm or `N` to decline, then press Enter. The ter
 2. Before long Z travel, verify Z is up and the path at X=43,000 and Y=13,000 is clear through Z=80,000 steps. Confirm within 60 seconds to authorize that leg. The collector binds the reply to the session, MCU run and stage. The MCU must acknowledge before any long-Z result counts.
 3. At the recovery prompt, physically verify standstill, support Z, inhibit motor power and confirm reset is safe. Confirm only once those conditions hold. Fixture and recovery prompts each allow up to 120 seconds, subject to the session deadline. The Pi checks exclusive access again, restores the pinned `v1.3.1` bytes, verifies strict SAFE 30/30 and returns normal access.
 
-The 3-second Windows heartbeat and the MCU's 1.5-second renewal deadline supervise different links. Loss of MCU renewals cancels motion independently of delivery of an abort frame. The operator can use the E-stop immediately. The report requires MCU standstill evidence for a passing run. The physical recovery check also applies after a failure or loss of telemetry. When that check expires or is declined, the Pi retains bench exclusion and records recovery-required. Under a fresh attended release-only grant, the existing `Restore-Released` command with `-BenchMode -Execute -RecoveryOf <original-roundtrip.json> -ReleasedTag v1.3.1 -PilotExpiresUtc <fresh-expiry>` requires confirmation `I confirm LC-001 is stationary with Z supported and motor power inhibited for release-only recovery`. Readback must match the previously admitted candidate before a download. Preserve the original transaction if target identity, process cleanup or prior download status is uncertain. [Offline qualification and artifact](../firmware/docs/audit/lc001_production_candidate.md)
+The Pi owns 2019 through release recovery. An already authorized move continues if Windows sleeps or SSH disconnects. The MCU requires Pi renewal within 1.5 seconds and cancels motion on loss of renewals even if it cannot receive an abort frame. The operator remains at the machine with the E-stop in reach. An explicit session close revokes further work. A passing motion result requires MCU standstill evidence.
+
+Windows automatically reconnects to read the original journal after SSH loss. Reopen an interrupted operator terminal with the same command and UUID above. A pending prompt keeps its original deadline and requires a fresh answer. If the entire Windows command exited, use the original Windows receipt to retrieve the result, including after grant expiry:
+
+```powershell
+.\tools\run_pi_development_firmware.ps1 -PiHost 192.168.0.51 -SshIdentityFile $key -StatusOf $roundtripReport
+```
+
+This lookup displays current state. Once the Pi seals its report, the lookup also saves `observed-roundtrip.json` beside the original receipt. Its `retrieved` status records evidence collection. The timed command supplies the separate Windows postflight and qualification verdict. An `awaiting-pi-result` Windows receipt can be checked again later with `-StatusOf`. Reconnection never submits another candidate or motion command.
+
+The physical recovery check also applies after failure or loss of telemetry. When that check expires or is declined, the Pi retains bench exclusion and records recovery-required. Under a fresh attended release-only grant, use `Restore-Released` with `-BenchMode -Execute -RecoveryOf <roundtrip-report> -ReleasedTag v1.3.1 -PilotExpiresUtc <fresh-expiry>` and confirmation `I confirm LC-001 is stationary with Z supported and motor power inhibited for release-only recovery`. Supply the original report containing the Pi verdict, or the collected `observed-roundtrip.json`. Readback must match the previously admitted candidate before a download. Preserve the original transaction if target identity, process cleanup or prior download status is uncertain. [Offline qualification and artifact](../firmware/docs/audit/lc001_production_candidate.md)
 
 ### LAB-94 head-free motion 2002
 
