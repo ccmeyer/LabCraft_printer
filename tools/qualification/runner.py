@@ -73,7 +73,8 @@ def default_selftest_invoker(invocation: SelfTestInvocation) -> int:
 
 
 def default_operator_prompter(message: str) -> None:
-    input(f"{message}\nPress Enter to continue...")
+    if input(f"{message}\nPress Enter to continue, or type abort to cancel: ").strip().lower() not in ("", "continue", "yes"):
+        raise ManifestError("Operator canceled fixture setup")
 
 
 def _now_iso() -> str:
@@ -406,7 +407,7 @@ def run_qualification(
     production_path_runner: ProductionPathRunner = run_gripper_refresh_production_path,
 ) -> QualificationRunResult:
     manifest = load_manifest(manifest_ref)
-    if raw_report_path is None and manifest.manifest_id in {"app_mcu_transport_v1", "production_service_v1"}:
+    if raw_report_path is None and manifest.manifest_id in {"app_mcu_transport_v1", "production_service_v1", "motion_envelope_service_v1"}:
         raise ManifestError("Live qualification for this suite requires the attended session wrapper.")
     if raw_report_path is None and manifest.lifecycle != "active":
         raise ManifestError(

@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-  [ValidateSet("Roundtrip", "Safe-Pilot", "Attended-2002", "Attended-2104", "Pilot-Lock-Status", "Restore-Released", "Activate-Development")]
+  [ValidateSet("Roundtrip", "Safe-Pilot", "Attended-2002", "Attended-2019", "Attended-2104", "Pilot-Lock-Status", "Restore-Released", "Activate-Development")]
   [string]$Action = "Roundtrip",
   [Parameter(Mandatory = $true)]
   [string]$PiHost,
@@ -27,6 +27,7 @@ param(
   [string]$AppMcuId = "",
   [string]$ProductionServiceId = "",
   [string]$PressureFreshnessId = "",
+  [string]$Attended2019Id = "",
   [string]$Attended2002Id = "",
   [string]$Attended2104Id = "",
   [string]$PilotExpiresUtc = "",
@@ -37,7 +38,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-if ($Action -in @("Safe-Pilot", "Attended-2002", "Attended-2104") -and -not $PSBoundParameters.ContainsKey("ReleasedTag")) {
+if ($Action -in @("Safe-Pilot", "Attended-2002", "Attended-2019", "Attended-2104") -and -not $PSBoundParameters.ContainsKey("ReleasedTag")) {
   throw "Safe-Pilot requires the explicitly granted recovery release tag."
 }
 $wrapperClock = [Diagnostics.Stopwatch]::StartNew()
@@ -88,6 +89,9 @@ if ($ProductionServiceId) {
 }
 if ($PressureFreshnessId) {
   $arguments += @("--pressure-freshness-id", $PressureFreshnessId)
+}
+if ($Attended2019Id) {
+  $arguments += @("--attended-2019-id", $Attended2019Id)
 }
 if ($Attended2002Id) {
   $arguments += @("--attended-2002-id", $Attended2002Id)

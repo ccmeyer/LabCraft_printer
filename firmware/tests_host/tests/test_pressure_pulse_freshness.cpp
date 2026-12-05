@@ -262,3 +262,38 @@ TEST(PressurePulseFreshness, ZeroConfiguredStreakStillRequiresOneGoodInBandSampl
   CHECK_TRUE(poll(0, 0, 0));
   CHECK_TRUE(pulse(true, false, 0, true, 0));
 }
+
+TEST(PressurePulseFreshness, ServiceMotionClearanceIsOneUseRunBoundAndIndependentOfRenewal) {
+  ServiceMotionLease lease;
+  lease.beginService(23, 0);
+  lease.confirm(100);
+  lease.acknowledge(23, 101);
+  lease.openGate(110);
+  lease.acknowledge(24, 111);
+  lease.confirm(120);
+  CHECK_FALSE(lease.takeClearance(120));
+  lease.acknowledge(23, 121);
+  CHECK_TRUE(lease.takeClearance(122));
+  lease.acknowledge(23, 123);
+  CHECK_FALSE(lease.takeClearance(124));
+  lease.end();
+  CHECK_FALSE(lease.serviceActive());
+}
+
+TEST(PressurePulseFreshness, ServiceMotionExpiryRejectsLateRepliesIncludingAcrossTickWrap) {
+  const uint32_t start = UINT32_MAX - 500u;
+  ServiceMotionLease lease;
+  lease.beginService(7, start);
+  lease.confirm(start);
+  lease.openGate(start);
+  for (unsigned i = 1; i <= 60; ++i) lease.confirm(start + i * 1000u);
+  lease.acknowledge(7, start + 60000u);
+  CHECK_FALSE(lease.takeClearance(start + 60000u));
+  lease.beginService(8, 0);
+  lease.confirm(5);
+  lease.openGate(10);
+  lease.acknowledge(8, 15);
+  lease.confirm(1505);
+  CHECK_FALSE(lease.takeClearance(1505));
+  CHECK_FALSE(lease.live(1506));
+}

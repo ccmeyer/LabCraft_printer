@@ -293,8 +293,15 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
     const uint16_t selectedPressureTraceTest = request.selectedPressureTraceTest;
     const bool openAirCadence = DiagnosticProfile::Developer && selectedDiagnosticId == 2149u;
     const bool headFreeMotion = DiagnosticProfile::Developer && selectedDiagnosticId == 2002u;
+    const bool serviceMotion = !DiagnosticProfile::Developer && selectedDiagnosticId == 2019u;
+    bool serviceMotionStarted = false;
     bool pressureGrantActive = false;
     const auto cadenceFault = [&]() {
+      if (serviceMotion && (_selfTestAbortRequested || orchestrator._gantryMotionFailureLatched ||
+                            !orchestrator.motionSessionLive())) {
+        _selfTestAbortRequested = true;
+        return true;
+      }
       if (headFreeMotion) return !orchestrator.motionSessionLive();
       if (!openAirCadence) return false;
       if (pressureGrantActive && !orchestrator.pressureSessionLive()) {
@@ -411,7 +418,18 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 				  };
 
                   auto finishSelfTestNow = [&](bool teardown = true) -> DiagnosticsSummary {
-                    if (headFreeMotion) {
+                    if (serviceMotionStarted) {
+                      orchestrator.cancelActiveHomesForPause();
+                      Gantry::cancelXYZMotors();
+                      const bool stopped = orchestrator.waitForHomesSettled(1000u) &&
+                          !Stepper::stepperX()->isBusy() && !Stepper::stepperY()->isBusy() &&
+                          !Stepper::stepperZ()->isBusy();
+                      if (stopped)
+                        sendResult(0u, "selftest_progress", true, "kind=progress;stage=service_motion_stopped");
+                      else
+                        aborted = true;
+                    }
+                    if (headFreeMotion || serviceMotion) {
                       taskENTER_CRITICAL();
                       orchestrator._motionSessionLease.end();
                       taskEXIT_CRITICAL();
@@ -442,10 +460,11 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 
     auto emitBuild = [&]() {
       static const char stamp[] = __DATE__ " " __TIME__;
-      char metrics[96];
-      snprintf(metrics, sizeof(metrics), "version_len=%u;build_epoch=%s;attended_2104=%u;motion_2002=%u",
+      char metrics[112];
+      snprintf(metrics, sizeof(metrics), "version_len=%u;build_epoch=%s;attended_2104=%u;motion_2002=%u;service_2019=%u",
                unsigned(strlen(stamp)), stamp, unsigned(DiagnosticProfile::Developer && LC_PRESSURE_PORTS == 2),
-               unsigned(DiagnosticProfile::Developer && LC_COORDINATED_XY_ISR_INSTRUMENTATION_ENABLE != 0));
+               unsigned(DiagnosticProfile::Developer && LC_COORDINATED_XY_ISR_INSTRUMENTATION_ENABLE != 0),
+               unsigned(!DiagnosticProfile::Developer));
       return runOne(1006, "fw_build_info", true, metrics);
     };
     auto emitBoot = [&]() {
@@ -483,6 +502,11 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
         return finishSelfTestNow(false);
       }
     }
+    if (serviceMotion && !request.fullProfile) {
+      if (emitBuild() && emitBoot() && !failed)
+        runOne(2019, "service_motion_probe", true, "selector=2019;actuated=0");
+      return finishSelfTestNow(false);
+    }
     if (headFreeMotion && (!request.fullProfile || request.runPressureDiagnostics)) {
       if (!request.runPressureDiagnostics && emitBuild() && emitBoot() && !failed)
         runOne(2002, "motion_session_probe", true, "selector=2002;actuated=0");
@@ -516,7 +540,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
     }
                   auto maybeSendProgress = [&](const char* stage) {
                     const uint32_t nowMs = HAL_GetTick();
-                    if ((nowMs - lastProgressEmitMs) < ((openAirCadence || headFreeMotion) ? 250u : 1000u)) {
+                    if ((nowMs - lastProgressEmitMs) < ((openAirCadence || headFreeMotion || serviceMotion) ? 250u : 1000u)) {
                       return;
                     }
                     lastProgressEmitMs = nowMs;
@@ -922,6 +946,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                                                                 uint32_t slowHz,
                                                                 uint32_t backoffSteps,
                                                                 uint32_t timeoutMs) {
+                            if (serviceMotion && cadenceFault()) return false;
                             Stepper::stepperX()->enableMotor();
                             Stepper::stepperY()->enableMotor();
                             xEventGroupClearBits(_doneEvents, BIT_HOME_X_DONE | BIT_HOME_Y_DONE);
@@ -956,6 +981,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                                                                   uint32_t slowHz,
                                                                   uint32_t backoffSteps,
                                                                   uint32_t timeoutMs) -> bool {
+                            if (serviceMotion && cadenceFault()) return false;
                             stepper->enableMotor();
                             xEventGroupClearBits(_doneEvents, homeBit);
                             startHomeAsync(stepper, fastHz, slowHz, backoffSteps, homeBit);
@@ -1075,6 +1101,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                                                             int32_t y,
                                                             uint32_t feedHz,
                                                             uint32_t timeoutMs) {
+                            if (serviceMotion && cadenceFault()) return false;
                             const GantryPosition pos = Gantry::instance()->getPosition();
                             if (pos.x == x && pos.y == y) {
                               return true;
@@ -6236,6 +6263,29 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                       }
 
                       if (runMotionEnvelopeSuite) {
+                        if (serviceMotion) {
+                          if (!emitBuild() || !emitBoot() || failed ||
+                              orchestrator._gantryMotionFailureLatched ||
+                              !orchestrator.waitForHomesSettled(0) || !Gantry::instance() ||
+                              !Stepper::stepperX() || !Stepper::stepperY() || !Stepper::stepperZ() ||
+                              Stepper::stepperX()->isBusy() || Stepper::stepperY()->isBusy() ||
+                              Stepper::stepperZ()->isBusy()) {
+                            aborted = true;
+                            return finishSelfTestNow(false);
+                          }
+                          taskENTER_CRITICAL();
+                          serviceMotionStarted = true;
+                          orchestrator._motionSessionLease.beginService(runId, HAL_GetTick());
+                          taskEXIT_CRITICAL();
+                          sendProgressStage("service_motion_ready");
+                          const uint32_t start = HAL_GetTick();
+                          while (!orchestrator.motionSessionLive() && !_selfTestAbortRequested &&
+                                 HAL_GetTick() - start < 3000u) {
+                            Watchdog_CheckIn(CRASH_TASK_ORCH);
+                            vTaskDelay(1);
+                          }
+                          if (cadenceFault()) { aborted = true; return finishSelfTestNow(); }
+                        }
                         static constexpr int32_t kSafeXMax = 45000;
                         static constexpr int32_t kSafeYMax = 35000;
                         static constexpr int32_t kCableGuardX = 1000;
@@ -6342,6 +6392,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                                                          int32_t target,
                                                          uint32_t feedHz,
                                                          uint32_t timeoutMs) -> bool {
+                          if (serviceMotion && cadenceFault()) return false;
                           const int32_t current = stepper->getPosition();
                           const int64_t delta64 = static_cast<int64_t>(target) - static_cast<int64_t>(current);
                           if (delta64 == 0) {
@@ -6868,7 +6919,22 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         }
 
 #else
-                        if (!waitForOperatorResume("service_z_travel_clear")) return finishSelfTestNow();
+                        taskENTER_CRITICAL();
+                        orchestrator._motionSessionLease.openGate(HAL_GetTick());
+                        taskEXIT_CRITICAL();
+                        sendProgressStage("service_z_travel_clear");
+                        for (;;) {
+                          const uint32_t now = HAL_GetTick();
+                          if (cadenceFault() || !orchestrator._motionSessionLease.gateLive(now)) {
+                            aborted = true;
+                            return finishSelfTestNow();
+                          }
+                          if (orchestrator._motionSessionLease.takeClearance(now)) break;
+                          Watchdog_CheckIn(CRASH_TASK_ORCH);
+                          maybeSendProgress("service_z_travel_clear");
+                          vTaskDelay(msToAtLeast1Tick(10u));
+                        }
+                        sendProgressStage("service_z_confirmed");
 #endif
                         const MotionQualificationMath::XyPoint zLongAnchor{kPlateStartX, kPlateStartY};
                         MotionQualificationMath::XyMotionStats zAnchorStats{};

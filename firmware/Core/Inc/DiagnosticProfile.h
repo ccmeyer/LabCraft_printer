@@ -18,7 +18,8 @@ inline bool acceptsProduction(uint16_t selector, bool full, bool pressure) {
     case 0: return full || !pressure;
     case 1054: case 2090: case 2210: return !full && !pressure;
     case 2101: case 2102: case 2103: case 2104: case 2110: return full && pressure;
-    case 2009: case 2019: case 2298: case 2299: case 2499: case 2500: return full;
+    case 2019: return !pressure;
+    case 2009: case 2298: case 2299: case 2499: case 2500: return full;
     default: return false;
     }
 }

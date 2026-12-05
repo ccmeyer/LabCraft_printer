@@ -1759,7 +1759,7 @@ def test_preauthorized_confirmation_prompt_skips_input_and_is_audited(monkeypatc
     assert mod.CMD_RESUME in _sent_command_ids(mod, serial.writes)
 
 
-@pytest.mark.parametrize("stage", ["evap_plate_confirm", "service_z_travel_clear"])
+@pytest.mark.parametrize("stage", ["evap_plate_confirm", "coord_x_limit_press"])
 def test_preauthorization_keeps_physical_action_prompt_interactive(monkeypatch, tmp_path, stage):
     mod = _load_run_selftest()
     run_id = int(1700000000.0 * 1000) & 0xFFFFFFFF

@@ -357,7 +357,7 @@ def stage_command(request, *, artifact, stage_dir):
         "bash", str(development / shell),
         "--bin", str(artifact),
         "--dfu-script", str(development / "FreeRTOS-interface" /
-                            ("lc001_restore_dfu.py" if request.get("recovery_of") else "dfu_update.py")),
+                            ("lc001_restore_dfu.py" if request.get("recovery_of") and not request.get("motion_recovery") else "dfu_update.py")),
         "--port", request["port"],
         "--profile", "SAFE",
         "--mode", "full",
@@ -427,20 +427,20 @@ def prepare_pilot(request, production, development, session, released_bytes):
         return git_bytes(development, f'{revision}:{request["artifact_relative_path"]}')
     if pilot_images(commits, read_candidate, released_bytes,
                     single_candidate=bool(request.get("pressure_freshness_id") or request.get("attended_2104_id") or
-                                          request.get("attended_2002_id") or idle_session_id(request)),
+                                          request.get("attended_2002_id") or request.get("attended_2019_id") or idle_session_id(request)),
                     production_service=bool(request.get("production_service_id"))) != candidates:
         raise ValueError("Pi candidate provenance differs from Windows")
     for row in candidates:
         pin_image(session / "images", read_candidate(row["commit"]), row["sha256"])
     return pin_runner(development, commit, session, bench=request.get("bench_mode"), wired=request.get("bench_mode"),
-                      attended=request["action"] in ("attended-2002", "attended-2104"))
+                      attended=request["action"] in ("attended-2002", "attended-2019", "attended-2104"))
 
 
 def pin_runner(development, commit, session, *, bench, wired=False, attended=False):
     trusted = session / "runner"
     for relative in ("firmware/hil/flash_and_test.sh", "FreeRTOS-interface/dfu_update.py", "tools/run_selftest.py",
                      "tools/firmware_state.py", "tools/firmware_safe_hil.py", "tools/__init__.py", "tools/pi_hil_session.py",
-                     *(("tools/attended_pressure.py", "tools/pressure_cadence_report.py", "tools/motion_completion_report.py", "tools/hil_pilot_contract.py") if attended else ()),
+                     *(("tools/service_motion.py", "tools/qualification/manifests/motion_envelope_service_v1.json", "tools/attended_pressure.py", "tools/pressure_cadence_report.py", "tools/motion_completion_report.py", "tools/hil_pilot_contract.py") if attended else ()),
                      *(("tools/lc001_bench.py",) if bench else ()),
                      *(("tools/lc001_restore_dfu.py",) if wired else ())):
         dest = trusted / relative.removeprefix("firmware/")
@@ -653,17 +653,19 @@ def execute_firmware(request, owner):
     workflow_config = Path(request["workflow_config"]).resolve()
     remote_root = Path(request["remote_session_root"]).resolve()
     session_id = owner.id
-    motion = request["action"] == "attended-2002"
-    attended = request["action"] in ("attended-2002", "attended-2104")
+    envelope = request["action"] == "attended-2019"
+    motion = envelope or request["action"] == "attended-2002"
+    attended = request["action"] in ("attended-2002", "attended-2019", "attended-2104")
     service = bool(request.get("production_service_id"))
     idle = bool(idle_session_id(request))
     pilot = attended or request["action"] == "safe-pilot"
     comparison_leg = request.get("comparison_leg")
-    probe_key = ("production_service" if service else "app_mcu" if idle else "attended_2002" if motion else "attended_2104" if attended else
+    probe_key = ("production_service" if service else "app_mcu" if idle else "attended_2019" if envelope else "attended_2002" if motion else "attended_2104" if attended else
                  "pressure_freshness" if request.get("pressure_freshness_id") else
                  "same_image_retest" if comparison_leg == 3 else None)
     single_roundtrip = comparison_leg is not None or probe_key is not None
-    wired = pilot and request.get("pilot_target_policy") == LC001_WIRED_POLICY
+    motion_recovery = bool(request.get("motion_recovery"))
+    wired = (pilot or motion_recovery) and request.get("pilot_target_policy") == LC001_WIRED_POLICY
     bench_recovery = bool(request.get("recovery_of"))
     session = remote_root / session_id
     session.mkdir(parents=True, exist_ok=False)
@@ -775,9 +777,10 @@ def execute_firmware(request, owner):
         elif bench_recovery:
             if sha_bytes(RECOVERY_DFU.encode()) != request["recovery_dfu_sha256"]:
                 raise RuntimeError("Attended recovery helper differs from the reviewed controller commit")
-            runner = pin_runner(development, request["expected_commit"], session, bench=True)
-            with (runner / "FreeRTOS-interface/lc001_restore_dfu.py").open("xb") as out:
-                out.write(RECOVERY_DFU.encode())
+            runner = pin_runner(development, request["expected_commit"], session, bench=True, wired=motion_recovery)
+            if not motion_recovery:
+                with (runner / "FreeRTOS-interface/lc001_restore_dfu.py").open("xb") as out:
+                    out.write(RECOVERY_DFU.encode())
         else:
             runner = development
         stage_request = dict(request, trusted_root=str(runner)) if pilot or bench_recovery else request
@@ -836,6 +839,7 @@ def execute_firmware(request, owner):
                 "revision": current_state.payload["state_revision"],
             })
 
+        fixture_offered = False
         development_stage = None
         released_stage = None
         action = request["action"]
@@ -845,7 +849,8 @@ def execute_firmware(request, owner):
                 report.setdefault("bench_stage_admission", []).append(bench_control(request, "status"))
             if sha_file(artifact) != digest:
                 raise RuntimeError("Staged image differs from the granted SHA-256")
-            token = owner.dfu_permit(request_id, artifact, digest, strict=pilot or bench_recovery, lc001_wired=wired)
+            token = owner.dfu_permit(request_id, artifact, digest, strict=pilot or bench_recovery, lc001_wired=wired,
+                                     motion_predecessor=request["development_artifact_sha256"] if motion_recovery else None)
             def witness():
                 row = owner.conn.execute("SELECT serial,usb_path FROM dfu_permits WHERE session=? AND request=? AND used=1",
                                          (owner.id, request_id)).fetchone()
@@ -903,12 +908,19 @@ def execute_firmware(request, owner):
                                   if wired else "SELECT 1 FROM dfu_permits WHERE session=? AND serial IS NOT NULL")
                 if pilot and not owner.conn.execute(prior_identity, (owner.id,)).fetchone():
                     raise RuntimeError("No verified controller identity for automated recovery")
-                verify_session_target(workflow_payload, request)
-                if relevant_processes() or sha_file(release_artifact) != request["released_artifact_sha256"]:
-                    raise RuntimeError("Competing process or changed release artifact before restoration")
-                if current_state is not None and firmware_state.load_state(state_path).sha256 != current_state.sha256:
-                    raise RuntimeError("Durable firmware state changed under the session lock")
+                def check_restore_custody():
+                    verify_session_target(workflow_payload, request)
+                    if relevant_processes() or sha_file(release_artifact) != request["released_artifact_sha256"]:
+                        raise RuntimeError("Competing process or changed release artifact before restoration")
+                    if current_state is not None and firmware_state.load_state(state_path).sha256 != current_state.sha256:
+                        raise RuntimeError("Durable firmware state changed under the session lock")
+
+                check_restore_custody()
                 transition("recovery-required", release_artifact, tag_commit, request_path, request_path)
+                if fixture_offered:
+                    import service_motion
+                    report["motion_handoff"] = service_motion.wait_for_operator(owner.conn, owner.id, 0, "recovery")
+                    check_restore_custody()
                 released_stage = stage("released-restore", release_artifact, "close", owner.release[1])
                 if released_stage.get("status") == "passed":
                     publish_passed(released_stage, "released", release_artifact, tag_commit, owner.release[1])
@@ -933,6 +945,7 @@ def execute_firmware(request, owner):
                 report["retest_excluded_ms"] = (time.monotonic_ns() - retest_start) / 1e6
 
         def same_image_retest(binding):
+            nonlocal fixture_offered
             started = time.monotonic_ns()
             previous = development_stage
             pressure = bool(request.get("pressure_freshness_id"))
@@ -959,7 +972,7 @@ def execute_firmware(request, owner):
                     return owner.conn.execute("SELECT request,used,sha FROM dfu_permits WHERE session=? ORDER BY rowid",
                                               (owner.id,)).fetchall()
                 bench_control(request, "status")
-                before = continuity(490 if service else 335)
+                before = continuity(860 if envelope else 490 if service else 335)
                 if before != [(previous["role"], 1, binding[1])] or not previous.get("rom_identity"):
                     raise ValueError("Missing original candidate download")
                 prior_raw = json.loads(Path(current_state.payload["safe_evidence_path"]).read_bytes())
@@ -1020,7 +1033,8 @@ def execute_firmware(request, owner):
                     import attended_pressure
                     import pressure_cadence_report
                     import motion_completion_report
-                    capability = "motion_2002" if motion else "attended_2104"
+                    import service_motion
+                    capability = "service_2019" if envelope else "motion_2002" if motion else "attended_2104"
                     evidence_key = "motion" if motion else "pressure"
                     stamp = pilot_build_stamp(artifact.read_bytes())
                     pilot_live_stamp(prior_raw, stamp)
@@ -1028,14 +1042,18 @@ def execute_firmware(request, owner):
                         raise ValueError("Candidate SAFE lacks the selected attended capability")
                     folder = session / role
                     folder.mkdir(exist_ok=False)
-                    token = attended_pressure.issue(owner, stamp, boot, prior_raw["run_id"], motion=motion)
+                    if envelope:
+                        fixture_offered = True
+                        report["motion_fixture"] = service_motion.wait_for_operator(owner.conn, owner.id, prior_raw["run_id"], "fixture")
+                        continuity(660)
+                    token = attended_pressure.issue(owner, stamp, boot, prior_raw["run_id"], motion=motion, envelope=envelope)
                     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
                     env["LABCRAFT_MOTION_PERMIT" if motion else "LABCRAFT_PRESSURE_PERMIT"] = token
                     env.pop("LABCRAFT_DFU_PERMIT", None)
                     try:
                         proc = run(["/usr/bin/setpriv", "--no-new-privs", "--", request["shared_python"],
-                                    "-B", str(runner / "tools/attended_pressure.py"), owner.id, str(folder), *(["motion-2002"] if motion else [])],
-                                   env=env, cwd=runner, owned_group=True, timeout=200)
+                                    "-B", str(runner / "tools/attended_pressure.py"), owner.id, str(folder), *(["motion-2019" if envelope else "motion-2002"] if motion else [])],
+                                   env=env, cwd=runner, owned_group=True, timeout=630 if envelope else 200)
                     except HilCleanupUnverified:
                         previous["cleanup_unverified"] = True
                         raise
@@ -1050,9 +1068,16 @@ def execute_firmware(request, owner):
                     if proc.returncode or not result["collector_evidence"]["host_handshake_complete"] or checkpoint.exists():
                         raise ValueError("Attended diagnostic stopped; inspect the collector evidence")
                     raw = result[evidence_key + "_report"]
-                    analyzer = motion_completion_report if motion else pressure_cadence_report
+                    analyzer = service_motion if envelope else motion_completion_report if motion else pressure_cadence_report
                     result[evidence_key + "_validation"] = dict(analyzer.analyze(raw),
                         report_sha256=result["collector_evidence"]["sha256"])
+                    if envelope and (result["motion_validation"]["session"] != owner.id or
+                            service_motion.gate_receipt(owner.conn, owner.id, "long-z") != {
+                                k: v for k, v in result["motion_validation"]["clearance"].items()
+                                if k not in ("prior_ids", "mcu_confirmed")}):
+                        raise ValueError("Motion report differs from the owner clearance receipt")
+                    if envelope:
+                        result["motion_payload_sha256"] = service_motion.report_digest(raw)
                     pilot_live_stamp(raw, stamp)
                     result["status"] = "passed"
                 else:
@@ -1204,8 +1229,9 @@ def session_grant(request):
     leg = request.get("comparison_leg")
     timed = request.get("timed_pilot_id")
     pressure = request.get("pressure_freshness_id")
-    motion = request["action"] == "attended-2002"
-    attended = request["action"] in ("attended-2002", "attended-2104")
+    envelope = request["action"] == "attended-2019"
+    motion = envelope or request["action"] == "attended-2002"
+    attended = request["action"] in ("attended-2002", "attended-2019", "attended-2104")
     service = request.get("production_service_id")
     if service is not None and (request.get("app_mcu_id") is not None or
             request.get("development_artifact_sha256") != PRODUCTION_SERVICE_IMAGE):
@@ -1218,12 +1244,11 @@ def session_grant(request):
         or any(v is not None for v in (pressure, comparison, leg, timed, request.get("attended_2104_id"), request.get("attended_2002_id"), request.get("recovery_of")))
     ):
         raise ValueError("Invalid LC-001 idle qualification suite grant")
-    if attended or request.get("attended_2104_id") is not None or request.get("attended_2002_id") is not None:
-        key = request.get("attended_2002_id" if motion else "attended_2104_id")
+    key = fixture_grant(request["action"], request)
+    if key:
         if (not attended or request.get("bench_mode") is not True or not isinstance(key, str)
                 or str(UUID(key)) != key or key != request["windows_transaction_id"]
-                or request.get("attended_2104_id" if motion else "attended_2002_id") is not None
-                or request.get("attended_confirmation") != (ATTENDED_2002 if motion else ATTENDED_2104) or request.get("port") != LC001_UART
+                or request.get("port") != LC001_UART
                 or any(value is not None for value in (pressure, comparison, leg, timed, request.get("recovery_of")))):
             raise ValueError("Invalid attended fixture session grant")
     if pressure is not None and (
@@ -1359,12 +1384,17 @@ def firmware_session(request, attendance_fd=None):
         return hil_request_close(root, key)
     if request["action"] == "session-status":
         return hil_lookup(root, key)
-    if request["action"] not in {"roundtrip", "safe-pilot", "attended-2002", "attended-2104", "activate-development", "restore-released"}:
+    if request["action"] not in {"roundtrip", "safe-pilot", "attended-2002", "attended-2019", "attended-2104", "activate-development", "restore-released"}:
         raise ValueError("unknown firmware action")
+    if request.get("motion_recovery") and not (
+            request["action"] == "restore-released" and request.get("recovery_of") and request.get("bench_mode") is True
+            and request.get("attended_confirmation") == RECOVER_2019 and request.get("pilot_target_policy") == LC001_WIRED_POLICY
+            and request.get("released_tag") == "v1.3.1" and request.get("machine_uuid") == LC001_MACHINE_UUID):
+        raise ValueError("Invalid powered-session recovery grant")
     grant = session_grant(request)
     old = hil_lookup(root, key)
     if old["state"] != "unknown":
-        if request.get("timed_pilot_id") or request.get("pressure_freshness_id") or request.get("attended_2104_id") or request.get("attended_2002_id") or idle_session_id(request):
+        if request.get("timed_pilot_id") or request.get("pressure_freshness_id") or request.get("attended_2104_id") or request.get("attended_2002_id") or request.get("attended_2019_id") or idle_session_id(request):
             raise RuntimeError("Pilot already claimed; inspect the original session receipt")
         if old["request_digest"] != hil_digest(grant):
             raise RuntimeError("session ID already bound to different request")
@@ -1374,7 +1404,7 @@ def firmware_session(request, attendance_fd=None):
     recovery = {k: request[k] for k in ("production_repo", "port", "firmware_state_path", "released_tag", "machine_uuid",
                                         "workflow_config_canonical_sha256")}
     recovery["release"] = [request["released_tag_commit"], request["released_artifact_sha256"]]
-    pilot = request["action"] in {"safe-pilot", "attended-2002", "attended-2104"}
+    pilot = request["action"] in {"safe-pilot", "attended-2002", "attended-2019", "attended-2104"}
     previous_state = None
     duration = pilot_seconds_left(request["pilot_expires_utc"]) if pilot or request.get("recovery_of") else 900
     if request.get("comparison_id"):
@@ -1396,7 +1426,15 @@ def firmware_session(request, attendance_fd=None):
                            duration=duration, reserve=600 if pilot else 400,
                            recovery_binding=recovery, recovery_only=request["action"] == "restore-released") as owner:
         owner.previous_comparison_state = previous_state
-        if request["action"] in ("attended-2002", "attended-2104") or idle_session_id(request):
+        if owner.previous_sessions:
+            has_gates = owner.conn.execute("SELECT 1 FROM sqlite_master WHERE name='motion_2019_gates'").fetchone()
+            powered = [sid for sid in owner.previous_sessions if has_gates and owner.conn.execute(
+                "SELECT 1 FROM motion_2019_gates WHERE session=? AND stage='fixture'", (sid,)).fetchone()]
+            if (powered or request.get("motion_recovery")) and not (
+                    request.get("motion_recovery") and powered == owner.previous_sessions == [request.get("recovery_of")]):
+                owner.finish({"status": "failed", "error": "Original powered session requires attended recovery"}, verified=True)
+                raise ValueError("Original powered session requires attended recovery")
+        if request["action"] in ("attended-2002", "attended-2019", "attended-2104") or idle_session_id(request):
             owner.attendance = {}
             try:
                 owner.attendance_phase = "bench-entry"
@@ -1416,9 +1454,19 @@ def firmware_session(request, attendance_fd=None):
                         raise RuntimeError("Recovery grant or unsettled printer session differs")
                     rows = owner.conn.execute("SELECT request,used,serial,usb_path FROM dfu_permits WHERE session=?",
                                               (old_session,)).fetchall()
-                    if rows != [("candidate-1", 1, None, None)]:
-                        raise RuntimeError("A prior download was admitted or its outcome is uncertain")
                     parent = hil_lookup(root, old_session)
+                    if request.get("motion_recovery"):
+                        original = parent.get("report") or {}
+                        stages = original.get("stages", [])
+                        if (original.get("action") != "attended-2019" or parent["state"] != "recovery-required"
+                                or len(stages) != 2 or stages[0].get("status") != "passed" or stages[0].get("cleanup_unverified")
+                                or stages[0].get("artifact_sha256") != request["development_artifact_sha256"]
+                                or stages[-1].get("role") != "released-restore" or stages[-1].get("status") != "failed"
+                                or rows != [("candidate-1", 1, stages[0]["rom_identity"]["serial"], stages[0]["rom_identity"]["usb_path"])]
+                                or stages[0]["rom_identity"].get("policy") != LC001_WIRED_POLICY):
+                            raise RuntimeError("Original powered-session download or recovery outcome is uncertain")
+                    elif rows != [("candidate-1", 1, None, None)]:
+                        raise RuntimeError("A prior download was admitted or its outcome is uncertain")
                     if parent["report"]["lease"]["pi_boot_id"] != owner.boot:
                         raise RuntimeError("Pi rebooted since the physically identified pre-download stop")
                     entry = bench_control(request, "status")
@@ -1509,7 +1557,7 @@ def describe_input_during_gaps(samples, gaps, error):
 def detached_firmware_session(request):
     # A lost SSH pipe must not take custody or released restoration down with it.
     # The attended child uses SSH stdin for heartbeat reads and returns through the journal.
-    attended = request["action"] in ("attended-2002", "attended-2104") or idle_session_id(request)
+    attended = request["action"] in ("attended-2002", "attended-2019", "attended-2104") or idle_session_id(request)
     with tempfile.TemporaryFile() as errors:
         if attended:
             pid = os.fork()
@@ -1615,7 +1663,7 @@ def run_remote_roundtrip(
         command.extend(["sudo", "-n", "/usr/bin/setpriv", "--reuid=labcraft", "--regid=labcraft-hil", "--init-groups", "--"])
     source = ("SESSION_WORKER_SOURCE = " + repr(REMOTE_FIRMWARE_ROUNDTRIP)
               + "\nexec(compile(SESSION_WORKER_SOURCE, '<firmware-owner>', 'exec'))\n")
-    attended = request.get("action") in ("attended-2002", "attended-2104") or bool(pilot_contract.idle_session_id(request))
+    attended = request.get("action") in ("attended-2002", "attended-2019", "attended-2104") or bool(pilot_contract.idle_session_id(request))
     if attended:
         source_packet = base64.b64encode(source.encode())
         bootstrap = attended_worker_bootstrap(len(source_packet))
@@ -1775,7 +1823,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--action",
-        choices=("roundtrip", "safe-pilot", "attended-2002", "attended-2104", "pilot-lock-status", "restore-released", "activate-development"),
+        choices=("roundtrip", "safe-pilot", "attended-2002", "attended-2019", "attended-2104", "pilot-lock-status", "restore-released", "activate-development"),
         default="roundtrip",
     )
     parser.add_argument("--pi-host", required=True)
@@ -1802,6 +1850,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--app-mcu-id", help="Single-use attended app-to-MCU suite UUID")
     parser.add_argument("--production-service-id", help="Single-use passive Production service UUID")
     parser.add_argument("--pressure-freshness-id", help="Single-use attended LC-001 pressure diagnostic UUID")
+    parser.add_argument("--attended-2019-id", help="Single-use Production motion session UUID")
     parser.add_argument("--attended-2002-id", help="Single-use head-free LC-001 motion session UUID")
     parser.add_argument("--attended-2104-id", help="Single-use LC-001 open-air pressure train UUID")
     parser.add_argument("--timed-pilot-id", help="Single-use transaction UUID for a timed LC-001 SAFE pilot")
@@ -1835,8 +1884,9 @@ def _identity(path: Path | None) -> Path | None:
 def main(argv: Sequence[str] | None = None) -> int:
     timing = SupervisorTiming()
     args = build_parser().parse_args(argv)
-    motion = args.action == "attended-2002"
-    attended = args.action in ("attended-2002", "attended-2104")
+    envelope = args.action == "attended-2019"
+    motion = envelope or args.action == "attended-2002"
+    attended = args.action in ("attended-2002", "attended-2019", "attended-2104")
     pilot = attended or args.action == "safe-pilot"
     if not args.released_tag:
         if pilot:
@@ -1856,11 +1906,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 or any((args.pressure_freshness_id, args.attended_2104_id, args.attended_2002_id, args.timed_pilot_id, args.comparison_id,
                         args.comparison_leg, args.recovery_of, args.retest_of, args.status_of, args.close_of))):
             raise FirmwareWorkflowError("The idle qualification suite needs its own attended LC-001 grant")
-        attended_id = args.attended_2002_id if motion else args.attended_2104_id
-        if attended or args.attended_2104_id is not None or args.attended_2002_id is not None:
+        attended_id = pilot_contract.fixture_grant(args.action, vars(args), preview=args.dry_run)
+        if attended_id:
             if (not attended or not attended_id or str(UUID(attended_id)) != attended_id
-                    or (args.attended_2104_id if motion else args.attended_2002_id) is not None
-                    or not args.bench_mode or (not args.dry_run and args.attended_confirmation != (pilot_contract.ATTENDED_2002 if motion else pilot_contract.ATTENDED_2104))
                     or any((args.pressure_freshness_id, args.timed_pilot_id, args.comparison_id, args.comparison_leg,
                             args.recovery_of, args.retest_of, args.status_of, args.close_of))):
                 raise FirmwareWorkflowError("The attended diagnostic requires its own fixture grant and single-use session UUID")
@@ -1885,7 +1933,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             pilot_contract.pilot_seconds_left(args.pilot_expires_utc)
             recovery_parent = json.loads(args.recovery_of.read_bytes())
             remote = recovery_parent["remote_roundtrip"]
-            if (recovery_parent["schema_name"] != SCHEMA_NAME or recovery_parent["action"] != "safe-pilot"
+            if recovery_parent["action"] == "attended-2019" and args.attended_confirmation != pilot_contract.RECOVER_2019:
+                raise FirmwareWorkflowError("Fresh standstill and inhibited-power confirmation required for 2019 recovery")
+            if (recovery_parent["schema_name"] != SCHEMA_NAME or recovery_parent["action"] not in ("safe-pilot", "attended-2019")
                     or recovery_parent["pi_target"] != [args.pi_user, args.pi_host] or not remote.get("bench_entry")
                     or remote["final_firmware_role"] != "recovery-required" or
                     str(UUID(recovery_parent["transaction_id"])) != remote["transaction_id"]):
@@ -1970,6 +2020,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sequence = {1: ["A", "release"], 2: ["B", "release"], 3: ["A", "retest A (UART only)", "release"]}[args.comparison_leg]
             if attended:
                 sequence = ["candidate SAFE", "SAFE capability probe", "head-free motion 2002" if motion else "FULL regulator homes and open-air 2104", "release SAFE"]
+            if envelope:
+                sequence = ["candidate SAFE", "confirm powered empty fixture", "SAFE capability probe", "2019 with live long-Z clearance",
+                            "confirm standstill and physically inhibited motor power", "release SAFE"]
             print(json.dumps({"action": args.action, "sequence": sequence,
                               **({"optimized_session": pilot_contract.LC001_OPTIMIZED_SESSION,
                                   "leg_transaction": comparison_key} if comparison_key else {}),
@@ -2028,7 +2081,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if original["schema_name"] != SCHEMA_NAME or original["pi_target"] != [args.pi_user, args.pi_host]:
                 raise ValueError("report target or schema differs")
             session_id = str(UUID(original["transaction_id"]))
-            if args.close_of and original.get("action") not in {"roundtrip", "safe-pilot", "attended-2002", "attended-2104"}:
+            if args.close_of and original.get("action") not in {"roundtrip", "safe-pilot", "attended-2002", "attended-2019", "attended-2104"}:
                 raise ValueError("only a SAFE roundtrip or pilot can be closed through this interface")
             operation = "session-close" if args.close_of else "session-status"
             result = run_remote_roundtrip(pi_host=args.pi_host, pi_user=args.pi_user, identity_file=identity,
@@ -2044,7 +2097,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     report = build_local_report()
     if attended:
         report.update(transaction_id=attended_id)
-        report["attended_2002_id" if motion else "attended_2104_id"] = attended_id
+        report[pilot_contract.ATTENDED_FIXTURES[args.action][0]] = attended_id
     if args.app_mcu_id:
         report.update(transaction_id=args.app_mcu_id, app_mcu_id=args.app_mcu_id)
     if args.production_service_id:
@@ -2153,7 +2206,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if pilot:
             request.update(pilot_candidates=report["pilot_candidates"], pilot_expires_utc=args.pilot_expires_utc)
             if attended:
-                request["attended_2002_id" if motion else "attended_2104_id"] = attended_id
+                request[pilot_contract.ATTENDED_FIXTURES[args.action][0]] = attended_id
                 request["attended_confirmation"] = args.attended_confirmation
             if comparison_key:
                 request.update(comparison_id=args.comparison_id, comparison_leg=args.comparison_leg)
@@ -2173,6 +2226,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             original_sha = _sha256_bytes(_git_bytes(REPO_ROOT, f"{runner_commit}:{ARTIFACT_RELATIVE_PATH}"))
             if original_sha != prior["development"]["sha256"] or provenance["released"] != prior["released"]:
                 raise FirmwareWorkflowError("Original runner or pinned recovery release provenance changed")
+            if recovery_parent["action"] == "attended-2019":
+                request.update(motion_recovery=True, pilot_target_policy=pilot_contract.LC001_WIRED_POLICY,
+                               attended_confirmation=args.attended_confirmation)
             request.update(recovery_of=report["recovery_of"], bench_mode=True, pilot_expires_utc=args.pilot_expires_utc,
                            development_artifact_sha256=original_sha, recovery_controller_commit=local["head"],
                            bench_sha256=_sha256_bytes(_git_bytes(REPO_ROOT, f"{runner_commit}:tools/lc001_bench.py")),

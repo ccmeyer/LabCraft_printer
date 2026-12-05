@@ -1275,6 +1275,7 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
         return 3
 
     profile = args.profile.upper()
+    envelope = attended_pressure is not None and attended_pressure.selector == 2019
     profile_map = {"SAFE": 0, "FULL": 1}
     if profile not in profile_map:
         print(f"Unsupported profile '{profile}'. Supported profiles: SAFE, FULL.")
@@ -1776,6 +1777,14 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
                                 "metrics": dict(last_progress),
                             },
                         )
+                        if stage == "service_z_travel_clear":
+                            if not envelope:
+                                ser.write(build_control(CMD_SELFTEST_ABORT, operator_control_seq8, run_id))
+                                raise ValueError("Production long-Z clearance requires its attended session")
+                            continue  # Subsequent progress polls the owner gate without blocking the UART.
+                        if envelope and _is_operator_prompt_stage(stage):
+                            stop_pressure_run()
+                            continue
                         if _is_operator_prompt_stage(stage) and stage not in operator_prompted_stages:
                             if service_permit is not None:
                                 ser.write(build_control(CMD_SELFTEST_ABORT, operator_control_seq8, selftest_seq32))
@@ -1960,6 +1969,13 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
         if pressure_revoked:
             aborted = True
             rc = 3
+        if envelope and profile == "FULL":
+            if attended_pressure.clearance is not None:
+                operator_interactions.append(attended_pressure.clearance)
+            host_checks.append(dict(name="service_motion_stopped", **{"pass": attended_pressure.stopped},
+                                    details={"run_id": run_id}))
+            if not (attended_pressure.clearance and attended_pressure.clearance["mcu_confirmed"] and attended_pressure.stopped):
+                rc = 3
         if service:
             matched = len(results) == 1 and (results[0]["test_id"], results[0]["name"]) == service
             host_checks.append({"name": "service_result_identity", "pass": matched, "details": {"selector": service[0]}})

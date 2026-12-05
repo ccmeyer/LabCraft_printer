@@ -281,6 +281,8 @@ Script notes:
 
 ## 7) HIL Host Tooling (Pi camera benchmark)
 
+Production selector 2019 uses the existing motion lease during homing and travel. `ServiceMotionLease` in `Core/Inc/PressureCadence.h` also binds one long-Z clearance to the active run. The timed host session collects build, boot, motion results and a stop indication, then obtains the operator's powered-to-inhibited handoff. [Windows entry point and Pi operator terminal](../../docs/pi_development_workflow_plan.md#attended-production-motion-2019)
+
 - `tools/run_selftest.py`
   - Runs protocol selftest and writes the main JSON report.
   - `--selftest-scheduler-no-yield-suite` and `--selftest-scheduler-cooperative-suite` select P3 values `1039` and `1038`. Both remain SAFE/no-motion; their mode-specific manifests and `tools/compare_selftest_scheduler_ab.py` validate the counterbalanced six-arm experiment.

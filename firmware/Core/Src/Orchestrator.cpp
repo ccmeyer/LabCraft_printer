@@ -349,6 +349,12 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
             if (cmd.hasSeq32 && _pressureSessionLease.handles(cmd.seq32)) _pressureSessionLease.confirm(HAL_GetTick());
             return pdFALSE;
           }
+          if (_motionSessionLease.serviceActive() ||
+              (cmd.seq8 == 4u && cmd.hasSeq32 && _motionSessionLease.retiredService(cmd.seq32))) {
+            if (cmd.seq8 == 4u && cmd.hasSeq32)
+              _motionSessionLease.acknowledge(cmd.seq32, HAL_GetTick());
+            return pdFALSE;
+          }
 		  _resumeRequested = true;
 		  return pdFALSE;
 	      case CMD_CLEAR: {

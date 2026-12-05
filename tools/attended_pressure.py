@@ -9,21 +9,23 @@ import sqlite3
 import sys
 
 if __package__:
+    from . import service_motion
     from . import hil_pilot_contract as contract, pi_hil_session as hil, run_selftest as uart
 else:
+    import service_motion
     import hil_pilot_contract as contract
     import pi_hil_session as hil
     import run_selftest as uart
 
 
-def issue(owner, stamp, boot, prior_run, *, motion=False):
+def issue(owner, stamp, boot, prior_run, *, motion=False, envelope=False):
     token = os.urandom(32).hex()
     with owner.conn:
         owner.conn.execute("""CREATE TABLE IF NOT EXISTS pressure_trains(
             session TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL, stamp TEXT NOT NULL,
             mcu_boot INTEGER NOT NULL, prior_run INTEGER NOT NULL, owner_pid INTEGER NOT NULL, state TEXT NOT NULL)""")
         owner.conn.execute("INSERT INTO pressure_trains VALUES(?,?,?,?,?,?,'issued')",
-                           (owner.id, hil.hil_digest("2002:" + token if motion else token), stamp, boot, prior_run, os.getpid()))
+                           (owner.id, hil.hil_digest(("2019:" if envelope else "2002:" if motion else "") + token), stamp, boot, prior_run, os.getpid()))
     return token
 
 
@@ -125,6 +127,50 @@ class MotionSession(PressureSession):
     token_prefix = "2002:"
 
 
+class ServiceMotionSession(MotionSession):
+    selector = 2019
+    capability = "service_2019"
+    probe_name = "service_motion_probe"
+    token_prefix = "2019:"
+    ready_stage = "service_motion_ready"
+
+    def __init__(self, db, session, token):
+        super().__init__(db, session, token)
+        self.stopped = False
+        self.gate_requested = False
+        self.clearance = None
+
+    def progress(self, write, run, stage, rows):
+        if stage == "service_motion_stopped":
+            self.stopped = bool(run == self.full_run and self.confirmed and self.clearance and
+                                self.clearance["mcu_confirmed"] and
+                                [r["test_id"] for r in rows] == [1006, 1041, 2012, 2013, 2015, 2016])
+            return self.stopped
+        if self.stopped or not super().progress(write, run, stage, rows):
+            return False
+        if stage == "service_z_travel_clear":
+            ids = [r["test_id"] for r in rows]
+            if not self.confirmed or ids != [1006, 1041, 2012, 2013] or any(r["pass"] is not True for r in rows):
+                return False
+            if not self.gate_requested:
+                service_motion.open_gate(self.db, self.session, run, "long-z", 60)
+                self.gate_requested = True
+            if self.clearance is None:
+                status = service_motion.gate_status(self.db, self.session, "long-z")
+                if status == "pending":
+                    return True
+                if status != "confirmed":
+                    return False
+                self.clearance = service_motion.gate_receipt(self.db, self.session, "long-z")
+                self.clearance.update(prior_ids=ids, mcu_confirmed=False)
+                return self.guarded_write(write, uart.build_control(uart.CMD_RESUME, 4, run))
+        elif stage == "service_z_confirmed":
+            if not self.clearance or self.clearance["mcu_confirmed"] or [r["test_id"] for r in rows] != [1006, 1041, 2012, 2013]:
+                return False
+            self.clearance["mcu_confirmed"] = True
+        return True
+
+
 def collect(session, directory, scope_type=PressureSession):
     uri = (hil.hil_control_root() / "sessions.sqlite").as_uri() + "?mode=rw"
     with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as db:
@@ -133,7 +179,7 @@ def collect(session, directory, scope_type=PressureSession):
             path = directory / filename
             args = uart.build_parser().parse_args([
                 "--profile", profile, "--port", contract.LC001_UART, "--fast-fail-on-missing-hello",
-                "--checkpoint-reset", "--timeout-ms", "160000", "--out", str(path),
+                "--checkpoint-reset", "--timeout-ms", "600000" if scope.selector == 2019 else "160000", "--out", str(path),
                 *(["--skip-goodbye"] if profile == "SAFE" else []),
             ])
             result = uart.run(args, attended_pressure=scope)
@@ -145,5 +191,6 @@ def collect(session, directory, scope_type=PressureSession):
 
 
 if __name__ == "__main__":
-    scope_type = MotionSession if sys.argv[3:] == ["motion-2002"] else PressureSession
+    scope_type = {(): PressureSession, ("motion-2002",): MotionSession,
+                  ("motion-2019",): ServiceMotionSession}[tuple(sys.argv[3:])]
     sys.exit(collect(sys.argv[1], Path(sys.argv[2]), scope_type))

@@ -30,7 +30,10 @@ TEST(SelfTestCommandPolicy, ProductionRejectsUnknownAndDevelopmentSelectorsBefor
         CHECK_FALSE(DiagnosticProfile::acceptsProduction(id, true, false));
         CHECK_FALSE(DiagnosticProfile::acceptsProduction(id, false, true));
     }
-    const uint16_t service[] = {2009,2019,2298,2299,2499,2500};
+    CHECK_TRUE(DiagnosticProfile::acceptsProduction(2019, false, false));
+    CHECK_TRUE(DiagnosticProfile::acceptsProduction(2019, true, false));
+    CHECK_FALSE(DiagnosticProfile::acceptsProduction(2019, true, true));
+    const uint16_t service[] = {2009,2298,2299,2499,2500};
     for (auto id : service) {
         CHECK_TRUE(DiagnosticProfile::acceptsProduction(id, true, false));
         CHECK_FALSE(DiagnosticProfile::acceptsProduction(id, false, false));

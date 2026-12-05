@@ -1018,6 +1018,28 @@ Five measurement rows follow the build and boot witnesses. Rows 1050â€“1051
 
 The owner closes by restoring v1.3.1, verifying strict SAFE 30/30 and returning normal host access. The Pi records `pressure-freshness/pressure-report.json`; the Windows roundtrip receipt includes the raw report and its digest. A failed diagnostic remains a failed session even when recovery succeeds. Reconcile an interruption with the existing session lookup/close and recovery procedure. Use the `pressure_freshness_v1` qualification manifest to normalize the raw report offline. LAB-11 covers per-port sample age and freshness-related pulse delays under representative load.
 
+### Attended Production motion 2019
+
+This session runs one head-free Production motion envelope on LC-001. It checks reverse and diagonal XY travel (2012, 2013), long Z travel (2015) and homing from asserted switches (2016). The physical scope includes XYZ homing and motion, firmware flashing, and normal shutdown and venting. Remove every head, plate and fixture, empty the gripper and depressurize. Verify clear full XYZ travel, a square gantry, working limit switches, an independent motor-power inhibit and a safe means of supporting Z before removing power. Start with motor power inhibited. The operator attends throughout with the E-stop in reach. Keep the sole Octopus on Pi port `3-1` and its BOOT/RESET and UART wiring fixed.
+
+Preview the untagged candidate locally. Supply the full commit and a new session UUID.
+
+```powershell
+.\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host 192.168.0.51 --envelope-candidate <full-commit> --run-id <session-uuid> --dry-run
+```
+
+After publishing the exact commit and obtaining one fresh 45-minute grant, use the same arguments with `--execute --operator <operator> --expires-utc <expiry> --ssh-identity-file <key> --output-root <external-directory> --attended-confirmation <confirmation>` in place of `--dry-run`. The grant text is `I authorize one attended Production 2019 on inhibited LC-001`. Reserve the last ten minutes for recovery. Windows runs sync, writer exclusion, candidate flash and strict SAFE. After sync, open a second, interactive Pi terminal as the ordinary `labcraft` user. Use the same UUID as the Windows command. This terminal displays the physical prompts and needs no device access.
+
+```sh
+/home/labcraft/LabCraft_printer/env/bin/python -B /home/labcraft/LabCraft_printer-dev/tools/service_motion.py <session-uuid>
+```
+
+1. At the fixture prompt, check the empty envelope and verify Z is safe if holding torque drops anywhere during the run. Normal GOODBYE can disable motors before the recovery prompt. Enable motor power for travel before confirming the displayed challenge. The runner checks the candidate's non-actuating capability probe and admits one FULL start.
+2. Before long Z travel, verify Z is up and the path at X=43,000 and Y=13,000 is clear through Z=80,000 steps. Type the new challenge within 60 seconds to authorize that leg. Other input declines it. The collector binds the reply to the session, MCU run and stage. The MCU must acknowledge before any long-Z result counts.
+3. At the recovery prompt, physically verify standstill, support Z, inhibit motor power and confirm reset is safe. Confirm only once those conditions hold. Fixture and recovery prompts each allow up to 120 seconds, subject to the session deadline. The Pi checks exclusive access again, restores the pinned `v1.3.1` bytes, verifies strict SAFE 30/30 and returns normal access.
+
+The 3-second Windows heartbeat and the MCU's 1.5-second renewal deadline supervise different links. Loss of MCU renewals cancels motion independently of delivery of an abort frame. The operator can use the E-stop immediately. The report requires MCU standstill evidence for a passing run. The physical recovery check also applies after a failure or loss of telemetry. When that check expires or is declined, the Pi retains bench exclusion and records recovery-required. Under a fresh attended release-only grant, the existing `Restore-Released` command with `-BenchMode -Execute -RecoveryOf <original-roundtrip.json> -ReleasedTag v1.3.1 -PilotExpiresUtc <fresh-expiry>` requires confirmation `I confirm LC-001 is stationary with Z supported and motor power inhibited for release-only recovery`. Readback must match the previously admitted candidate before a download. Preserve the original transaction if target identity, process cleanup or prior download status is uncertain. [Offline qualification and artifact](../firmware/docs/audit/lc001_production_candidate.md)
+
 ### LAB-94 head-free motion 2002
 
 Preview the exact untagged candidate with `env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host 192.168.0.51 --motion-candidate <full-commit> --run-id <new-uuid> --dry-run`. The attended command uses the same arguments with `--execute --operator <operator> --expires-utc <expiry> --ssh-identity-file <key> --output-root <external-directory> --attended-confirmation <confirmation>`. The fixture-specific confirmation is `I authorize one attended head-free 2002 on LC-001`. Allow 45 minutes from approval, including ten minutes for recovery.

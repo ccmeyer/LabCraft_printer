@@ -4,7 +4,10 @@
   "name": "Service Motion Envelope v1",
   "profile": "FULL",
   "description": "Production diagnostic profile only. Reverse and diagonal XY travel, long Z travel and triggered homing on an empty gantry.",
+  "required_host_checks": ["service_z_clearance"],
   "expected_test_ids": [
+    1006,
+    1041,
     2012,
     2013,
     2015,

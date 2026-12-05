@@ -1,10 +1,11 @@
 # LC-001 Production diagnostic candidate
 
-The untagged branch `codex/lc001-production-head-free` binds the previously qualified Production image to `firmware/artifacts/LabCraft_firmware.bin`. The parent is `6d01ac75`. The firmware sources, F446 Debug compiler settings and default Developer build are identical to that parent. Use the tracked bytes for this trial. A new default Debug build produces the Developer profile. [Build evidence and profile comparison](production_diagnostic_profile_build.md)
+The untagged branch `codex/lc001-production-head-free` binds the Production candidate to `firmware/artifacts/LabCraft_firmware.bin`. The new powered-2019 candidate uses the F446 Debug compiler settings. A default Debug build produces the Developer profile. The earlier passive qualification applies to the preceding image in the table. [Original profile comparison](production_diagnostic_profile_build.md)
 
 | Image | Bytes | SHA-256 |
 | --- | ---: | --- |
-| Production candidate | 311,632 | `6b934b22bf6bd60e366454e432694883a816a50e6eb916e64d501ea725fd9fca` |
+| Production with attended motion 2019, offline | 312,624 | `d39162bb1150ceec0331b344221c79e443055f2c987f0cfc43a7f9e88d84daa5` |
+| Earlier Production candidate for the passive campaign | 311,632 | `6b934b22bf6bd60e366454e432694883a816a50e6eb916e64d501ea725fd9fca` |
 | Released recovery, `v1.3.1`, commit `7349a549` | 367,968 | `ff40b46ff1a3273d6996bfafda04fea0f5971feac3563eef0468a900fc08fb45` |
 
 ## Head-free qualification on LC-001
@@ -15,16 +16,24 @@ The untagged branch `codex/lc001-production-head-free` binds the previously qual
 | App reconnect and Clear Queue | Exactly one 10 ms WAIT queued at reconnect retires after healthy status. One acknowledged CLEAR completes on matching unpaused, zero-depth status. A collector-only second SAFE proves image and boot continuity. | Same flash and lease, motor power inhibited throughout |
 | Field observations | Request each of 1054 (sample timing), 2210 (ambient pressure) and 2090 (driver configuration) in SAFE. Require the corresponding result and expected measurements. Driver configuration reports the initialization snapshot. | The attended passive Production suite admits all three under one grant. The 2210 result name occupies the full 32-byte wire field. |
 | Production exclusion | One SAFE request for developer selector 1049 returns only the selected rejection, `unsupported_diagnostic` and `gate=production_selector`, with no injection rows. An arbitrary failure or timeout is insufficient. | The same session checks the refusal before a collector-only SAFE witness and release restoration. [Command and acceptance criteria](../../../docs/pi_development_workflow_plan.md#passive-production-checks) |
-| Powered motion envelope 2019 | Clear the entire XYZ envelope and remove heads, plates and fixtures. Collect passing 2012 (reverse XY), 2013 (diagonal XY), 2015 (long Z) and 2016 (homing from asserted switches). The attending operator must confirm clearance again at `service_z_travel_clear` before the Z run at X=43,000, Y=13,000, up to Z=80,000 steps. | Service manifest available. The timed motion session admits developer-only 2002. Production 2019's fixture wait accepts resume or abort and does not itself expire on a lost link. Qualify attended prompt delivery, loss-of-control stopping and the powered-to-inhibited handoff before admitting 2019. |
+| Powered motion envelope 2019 | Clear the entire XYZ envelope and remove heads, plates and fixtures. Collect passing 2012 (reverse XY), 2013 (diagonal XY), 2015 (long Z) and 2016 (homing from asserted switches). The attending operator must confirm clearance again at `service_z_travel_clear` before the Z run at X=43,000, Y=13,000, up to Z=80,000 steps. | Dedicated timed session verified offline. Physical qualification pending. [Attended procedure](../../../docs/pi_development_workflow_plan.md#attended-production-motion-2019) |
 | Close | Pinned release hash and UART build identity, strict release SAFE 30/30, verified released firmware state, normal host access and final status. | Timed app-to-MCU session reserves the final 10 minutes for recovery. |
 
 The existing idle session requires an attended, depressurized machine with motor power inhibited, an empty gripper, safe reset and venting, and the E-stop within reach. It uses exclusive bench custody, BOOT/RESET, DFU and the command UART. The Octopus must be the only STM32 target and stay on witnessed Pi USB port `3-1` with fixed wiring. The generic ROM serial alone cannot identify the board. The owner checks the installed writer exclusion, target, port and flash readback under the lock. Inspect the original transaction after interruption. Recovery must reach verified released SAFE before ordinary access resumes. [Session and recovery procedure](../../../docs/pi_development_workflow_plan.md#app-to-mcu-transport-qualification) · [timed supervisor](../../../tools/run_timed_safe_pilot.py) · [service motion manifest](../../../tools/qualification/manifests/motion_envelope_service_v1.json) · [firmware prompt](../../Core/Src/Diagnostics.cpp#L551)
 
 The release tag, VERSION and manifest can be checked offline. Archived LC-001 app-session transaction `d78c2435-d726-4105-948d-fcac0f40ad68` records a successful `released-restore` of the hash above, its UART build stamp, SAFE 30/30, verified released state and restored bench access. A new physical session still has to establish its own starting and ending states. [Release manifest](../../../releases/v1.3.1.json) · [provenance and restore supervisor](../../../tools/pi_development_firmware.py) · [strict SAFE validator](../../../tools/firmware_safe_hil.py)
 
-## Offline decision on powered 2019
+## Offline verification of the attended 2019 runner
 
-**Hold the powered LC-001 run.** At `5917c36c`, the generic qualification runner can start Production selector 2019. The timed LC-001 session supports powered motion through Developer selector 2002. Replaying the Production service manifest exposed the following gaps in using the generic runner for that session.
+The final Debug gate passed 514 native firmware tests. The Windows regression run passed 255 focused tests, plus three operator-terminal tests for current, denied and expired replies. The Production binary grew by 992 bytes and has 80,592 bytes free in the application partition. Both builds used the existing compiler settings.
+
+The timed Windows command, Pi session journal, UART collector and Production selector now enforce one live long-Z clearance. Offline session tests reproduced wrong-run and late replies, loss of communication while waiting and after clearance, a missing MCU stop indication, and refusal of the physical recovery handoff. With that handoff refused, the simulated Pi retained exclusion and issued zero release downloads. A separately granted release-only recovery checked the candidate preimage and completed release SAFE 30/30. Windows independently rejected altered or out-of-order receipts. [Session regressions](../../../tests/test_service_motion.py)
+
+A native replay compiled the Production gate, motion wait and XY/Z move helpers from `Diagnostics.cpp` with simulated time and drives. Loss of renewals closed the gate and cancelled active XY and Z moves at 1,500 simulated ms. An explicit abort or gantry fault injected at 100 ms cancelled at that tick. Both active paths rejected a subsequent move. With healthy renewals and a wrong-run clearance, the gate expired at 60,000 ms. A current clearance at 100 ms passed. These measurements establish the firmware's software decision time. Physical stopping distance, Z support and recovery on this candidate still require the attended LC-001 session. [Firmware lease tests](../../tests_host/tests/test_pressure_pulse_freshness.cpp) · [Diagnostic runner](../../Core/Src/Diagnostics.cpp)
+
+## Earlier offline findings on powered 2019
+
+At `5917c36c`, the generic qualification runner could start Production selector 2019 and the timed LC-001 session supported powered motion through Developer selector 2002. These observations led to the attended runner above.
 
 | Offline check | Observed result |
 | --- | --- |

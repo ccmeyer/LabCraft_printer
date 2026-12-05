@@ -72,6 +72,18 @@ def normalize_report(
     fixture_id: str | None = None,
     operator_interactions: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    if manifest.manifest_id == "motion_envelope_service_v1":
+        if __package__ == "qualification":
+            import service_motion
+        else:
+            from .. import service_motion
+        try:
+            clearance = service_motion.analyze(raw_selftest)["clearance"]
+            check = dict(name="service_z_clearance", **{"pass": True}, details=clearance)
+        except (ValueError, KeyError, TypeError, IndexError) as exc:
+            check = dict(name="service_z_clearance", **{"pass": False}, details={"error": str(exc)})
+        raw_selftest = dict(raw_selftest, host_checks=[r for r in raw_selftest.get("host_checks", [])
+                                                      if r.get("name") != check["name"]] + [check])
     summary = dict(raw_selftest.get("summary") or {})
     aborted = bool(raw_selftest.get("aborted"))
     manifest_checks = _manifest_checks(raw_selftest, manifest)

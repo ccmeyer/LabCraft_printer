@@ -19,6 +19,7 @@ import pi_development_firmware as firmware
 import pi_development_workflow as workflow
 import pressure_cadence_report
 import motion_completion_report
+import service_motion
 from qualification import app_mcu_report, production_service
 from qualification.artifacts import create_run_artifacts
 from qualification.manifest import load_manifest
@@ -138,15 +139,16 @@ def execute(args, parent, *, started, started_utc, run=invoke):
         common["SshIdentityFile"] = str(args.ssh_identity_file.resolve(strict=True))
     root = parent / args.run_id
     root.mkdir(parents=True, exist_ok=False)  # Atomic claim. A disconnect must never restart the campaign.
-    motion = getattr(args, "motion_candidate", None)
+    envelope = getattr(args, "envelope_candidate", None)
+    motion = envelope or getattr(args, "motion_candidate", None)
     open_air = getattr(args, "open_air_candidate", None)
     app_mcu = getattr(args, "app_mcu_candidate", None)
     service = getattr(args, "production_service_candidate", None)
     idle = app_mcu or service
     candidate = motion or idle or open_air or getattr(args, "pressure_candidate", None)
-    measurement = ("production_service" if service else "app_mcu" if app_mcu else "attended_2002" if motion
+    measurement = ("production_service" if service else "app_mcu" if app_mcu else "attended_2019" if envelope else "attended_2002" if motion
                    else "attended_2104" if open_air else "pressure_freshness")
-    pilot_step = "attended-2002" if motion else "attended-2104" if open_air else "safe-pilot"
+    pilot_step = "attended-2019" if envelope else "attended-2002" if motion else "attended-2104" if open_air else "safe-pilot"
     record = {"run_id": args.run_id, "status": "running", "phases": [],
               "started_at_utc": started_utc, "expires_utc": args.expires_utc}
     record.update({(measurement + "_candidate" if idle else "motion_candidate" if motion else "open_air_candidate" if open_air else "pressure_candidate"): candidate} if candidate else {"legacy": LEGACY})
@@ -190,7 +192,7 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                 scope = dict(Attended2104Id=args.run_id, CandidateCommit=[candidate],
                              AttendedConfirmation=args.attended_confirmation)
             if motion:
-                scope = dict(Attended2002Id=args.run_id, CandidateCommit=[candidate],
+                scope = dict({"Attended2019Id" if envelope else "Attended2002Id": args.run_id}, CandidateCommit=[candidate],
                              AttendedConfirmation=args.attended_confirmation)
             output = step(pilot_step, FIRMWARE, pilot_step.title(), BenchMode=True, Execute=True,
                           PilotExpiresUtc=args.expires_utc, ReleasedTag=RELEASE_TAG,
@@ -254,7 +256,18 @@ def execute(args, parent, *, started, started_utc, run=invoke):
             else:
                 record[measurement] = probe["motion_validation" if motion else "pressure_validation"]
             if motion:
-                checked = motion_completion_report.analyze(probe["motion_report"])
+                checked = (service_motion if envelope else motion_completion_report).analyze(probe["motion_report"])
+                if envelope:
+                    for name, stage, run in (("motion_fixture", "fixture", probe["prior_run_id"]),
+                                             ("motion_handoff", "recovery", 0)):
+                        gate = remote[name]
+                        if not service_motion.validates_receipt(gate, stage, args.run_id, run):
+                            raise ValueError("Missing live motion fixture or recovery confirmation")
+                    if (probe["motion_payload_sha256"] != service_motion.report_digest(probe["motion_report"])
+                            or checked["session"] != args.run_id or
+                            not remote["motion_fixture"]["answered"] <= checked["clearance"]["opened"] <=
+                            checked["clearance"]["answered"] <= remote["motion_handoff"]["opened"]):
+                        raise ValueError("Out-of-order motion confirmations")
                 if (dict(checked, report_sha256=probe["collector_evidence"]["sha256"]) != record[measurement]
                         or checked["build_stamp"] != stages[0]["live_build_stamp"]
                         or checked["boot"] != probe["mcu_boot_count"]):
@@ -304,6 +317,7 @@ def main(argv=None):
     candidates.add_argument("--production-service-candidate", help="Exact HEAD carrying the measured Production image for passive service checks")
     candidates.add_argument("--app-mcu-candidate", help="Exact reviewed HEAD for the attended app transport suite")
     candidates.add_argument("--pressure-candidate", help="Exact reviewed HEAD for the count-only sensor diagnostic")
+    candidates.add_argument("--envelope-candidate", help="Exact Production candidate for attended 2019")
     candidates.add_argument("--motion-candidate", help="Exact reviewed HEAD for attended head-free 2002")
     candidates.add_argument("--open-air-candidate", help="Exact reviewed HEAD for attended FULL 2104")
     parser.add_argument("--attended-confirmation")
@@ -322,6 +336,8 @@ def main(argv=None):
             raise ValueError("Use a canonical run UUID and a dedicated absolute evidence root outside Git")
         if args.execute and (not (args.operator or "").strip() or not args.expires_utc):
             raise ValueError("An attended operator and a current session deadline are required")
+        if args.envelope_candidate and args.execute and args.attended_confirmation != contract.ATTENDED_2019:
+            raise ValueError("A fresh attended Production motion grant is required")
         if args.motion_candidate and args.execute and args.attended_confirmation != contract.ATTENDED_2002:
             raise ValueError("A fresh attended head-free motion grant is required")
         if args.open_air_candidate and args.execute and args.attended_confirmation != contract.ATTENDED_2104:
@@ -333,7 +349,7 @@ def main(argv=None):
             raise ValueError("A fresh attended app-to-MCU fixture confirmation is required")
         if args.production_service_candidate and args.execute and args.attended_confirmation != contract.PRODUCTION_SERVICE_CONFIRMATION:
             raise ValueError("A fresh attended passive Production fixture confirmation is required")
-        candidate = args.production_service_candidate or args.motion_candidate or args.app_mcu_candidate or args.open_air_candidate or args.pressure_candidate
+        candidate = args.envelope_candidate or args.production_service_candidate or args.motion_candidate or args.app_mcu_candidate or args.open_air_candidate or args.pressure_candidate
         images = (firmware.local_pilot_images([candidate], RELEASE_TAG, head, single_candidate=True,
                                               production_service=bool(args.production_service_candidate))
                   if candidate else firmware.local_pilot_images(list(CANDIDATES), RELEASE_TAG, head))
@@ -348,6 +364,12 @@ def main(argv=None):
                 print(json.dumps({"run_id": args.run_id, "suite": production_service.SUITE, "images": images,
                     "release": RELEASE_TAG, "sequence": ["candidate SAFE", *production_service.CASES,
                     "same-image SAFE witness", "release SAFE"], "recovery_reserve_s": 600}, indent=2))
+                return 0
+            if args.envelope_candidate:
+                print(json.dumps(dict(run_id=args.run_id, action="attended-2019", images=images, selector=2019,
+                    sequence=["candidate SAFE", "confirm fixture", "SAFE probe", "2012 + 2013", "confirm long Z",
+                              "2015 + 2016", "confirm standstill and inhibited power", "release SAFE"],
+                    recovery_reserve_s=600), indent=2))
                 return 0
             if args.motion_candidate:
                 print(json.dumps({"run_id": args.run_id, "action": "attended-2002", "images": images, "release": RELEASE_TAG,

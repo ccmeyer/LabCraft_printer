@@ -26,6 +26,36 @@ private:
   volatile bool confirmed = false, armed = false;
 };
 
+// Production 2019 receives ordinary operator clearance only inside its one Z gate.
+// The periodic 0x7c RESUME renews the motion lease independently.
+class ServiceMotionLease : public PressureSessionLease {
+public:
+  static constexpr uint32_t ClearanceMs = 60000u;
+  void beginService(uint32_t run, uint32_t now) {
+    serviceId = run;
+    gateOpen = false;
+    cleared = false;
+    begin(run, now);
+  }
+  bool serviceActive() const { return active() && handles(serviceId); }
+  void openGate(uint32_t now) { opened = now; cleared = false; gateOpen = true; }
+  bool gateLive(uint32_t now) const {
+    return serviceActive() && gateOpen && live(now) && now - opened < ClearanceMs;
+  }
+  void acknowledge(uint32_t run, uint32_t now) {
+    if (run == serviceId && gateLive(now)) cleared = true;
+  }
+  bool takeClearance(uint32_t now) {
+    if (!cleared || !gateLive(now)) return false;
+    gateOpen = false;
+    return true;
+  }
+  bool retiredService(uint32_t run) const { return serviceId && serviceId == run; }
+private:
+  volatile uint32_t serviceId = 0, opened = 0;
+  volatile bool gateOpen = false, cleared = false;
+};
+
 // At a readiness poll, attribute time only to conditions the MCU actually
 // observed. A stale value cannot establish the current pneumatic pressure.
 enum class PressureWait : uint8_t { Ready, Pressure, Freshness, Mixed, Count };

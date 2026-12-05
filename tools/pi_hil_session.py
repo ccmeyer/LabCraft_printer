@@ -302,7 +302,7 @@ class PiHilSession:
             owner.lock_acquire_ms = (acquired - started) * 1000
             yield owner
 
-    def dfu_permit(self, request_id, artifact, digest, *, strict, lc001_wired=False):
+    def dfu_permit(self, request_id, artifact, digest, *, strict, lc001_wired=False, motion_predecessor=None):
         token = secrets.token_hex(32)
         with self.conn:
             if lc001_wired:
@@ -314,8 +314,22 @@ class PiHilSession:
                                          "ON (p.session,p.request)=(r.session,r.request) WHERE p.session=? "
                                          "AND p.serial IS NOT NULL AND r.devnum IS NOT NULL ORDER BY p.rowid DESC LIMIT 1",
                                          (self.id,)).fetchone()
+                expected = last[0] if last else self.release[1]
+                if motion_predecessor is not None:
+                    if (not self.recovery_only or request_id != "close" or digest != self.release[1]
+                            or last or len(self.previous_sessions) != 1):
+                        raise HilMachineBusy("Invalid release-only motion recovery")
+                    previous, = self.previous_sessions
+                    proof = self.conn.execute("""SELECT p.sha FROM dfu_permits p JOIN lc001_readbacks r
+                        ON (r.session,r.request)=(p.session,p.request) WHERE p.session=? AND p.request='candidate-1'
+                        AND p.used=1 AND p.serial IS NOT NULL AND r.expected=r.observed AND r.refusal IS NULL
+                        AND NOT EXISTS(SELECT 1 FROM dfu_permits WHERE session=? AND request<>'candidate-1')""",
+                        (previous, previous)).fetchall()
+                    if proof != [(motion_predecessor,)]:
+                        raise HilMachineBusy("Missing original candidate download proof")
+                    expected = motion_predecessor
                 self.conn.execute("INSERT INTO lc001_readbacks(session,request,expected) VALUES(?,?,?)",
-                                  (self.id, request_id, last[0] if last else self.release[1]))
+                                  (self.id, request_id, expected))
             self.conn.execute("INSERT INTO dfu_permits(session,request,token,path,sha,strict) VALUES(?,?,?,?,?,?)",
                               (self.id, request_id, hil_digest(token), str(artifact), digest, strict))
         return token

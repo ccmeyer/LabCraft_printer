@@ -15,12 +15,35 @@ LC001_WIRED_POLICY = "lc001-wired-readback-v1"
 APP_MCU_CONFIRMATION = "I authorize the attended app-to-MCU transport suite on idle LC-001"
 PRODUCTION_SERVICE_CONFIRMATION = "I authorize the attended passive Production checks on idle LC-001"
 PRODUCTION_SERVICE_IMAGE = "6b934b22bf6bd60e366454e432694883a816a50e6eb916e64d501ea725fd9fca"
+RECOVER_2019 = "I confirm LC-001 is stationary with Z supported and motor power inhibited for release-only recovery"
+ATTENDED_2019 = "I authorize one attended Production 2019 on inhibited LC-001"
 ATTENDED_2002 = "I authorize one attended head-free 2002 on LC-001"
 ATTENDED_2104 = "I authorize one attended open-air 2104 on LC-001"
 LC001_UART = "/dev/ttyAMA0"
 # Immutable optimized leg of the matched LAB-84 measurement.
 LC001_OPTIMIZED_SESSION = "46a905c8-38b6-47ce-9a41-5c514cfa0f01"
 LC001_OPTIMIZED_REPORT_SHA = "340cdf3b86145faf5aa53ce3469a51fe5bbf18c5c9bef1eda3eae497626b5b13"
+
+
+ATTENDED_FIXTURES = {
+    "attended-2002": ("attended_2002_id", ATTENDED_2002),
+    "attended-2019": ("attended_2019_id", ATTENDED_2019),
+    "attended-2104": ("attended_2104_id", ATTENDED_2104),
+}
+
+
+def fixture_grant(action, request, *, preview=False):
+    selected = [(key, phrase) for key, phrase in ATTENDED_FIXTURES.values() if request.get(key) is not None]
+    if not selected and action not in ATTENDED_FIXTURES:
+        return None
+    if selected != [ATTENDED_FIXTURES.get(action)]:
+        raise ValueError("Conflicting attended fixture or missing session ID")
+    key, phrase = selected[0]
+    session = request[key]
+    if (not isinstance(session, str) or str(UUID(session)) != session or request.get("bench_mode") is not True
+            or (not preview and request.get("attended_confirmation") != phrase)):
+        raise ValueError("Invalid attended fixture session grant")
+    return session
 
 
 def idle_session_id(request):
