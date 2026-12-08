@@ -4829,19 +4829,19 @@ Prerequisites:
 - CMake available on `PATH`
 - STM32CubeIDE installed at `C:\ST\STM32CubeIDE_1.18.1\STM32CubeIDE`, or pass `-CubeIde` to `firmware/scripts/build_firmware_headless.ps1`
 
-Run host firmware tests plus a headless CubeIDE build:
+The integration gate runs the host firmware tests and builds the Production diagnostics profile with the F446 Debug compiler settings. It publishes the verified binary to `firmware/artifacts/LabCraft_firmware.bin`.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File firmware/scripts/run_fw_checks.ps1 -Config Debug
 ```
 
-For an offline comparison with the 61-entry production diagnostic profile, use the same Debug compiler settings and a separate build directory:
+To build the full Developer diagnostics with the same compiler settings, select that profile explicitly:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File firmware/scripts/build_firmware_headless.ps1 -DiagnosticsProfile Production
+powershell -ExecutionPolicy Bypass -File firmware/scripts/run_fw_checks.ps1 -Config Debug -DiagnosticsProfile Developer
 ```
 
-The script prints the path to `artifacts/LabCraft_firmware_production.bin`. Its sibling `Debug` directory contains the ELF and link map. Use `-ProductionBuildDirectory` to select a new external directory for these files. The normal firmware gate builds the full 100-entry developer image into the tracked artifact.
+Developer builds use a fresh temporary CubeIDE project and publish to the ignored `firmware/artifacts/developer/LabCraft_firmware_developer.bin`. The legacy Windows HIL script explicitly builds this profile. Both gates report the profile, size, SHA-256 and paths. The ELF and link map are beside the raw build output. For a standalone Production comparison, pass `-ProductionBuildDirectory <new-external-directory>` to `build_firmware_headless.ps1`. This writes the comparison project and its `artifacts/LabCraft_firmware_production.bin` under that directory.
 
 Both profiles support ordinary SAFE recovery and the app calibration selections 2101–2104 and 2110. The non-actuating service observations use `tools/run_selftest.py` with `--profile SAFE` and `--service-check sample-timing`, `ambient-pressure` or `driver-config`. The collector requires the selected result ID and name from the current run. [Profile measurements and verification](firmware/docs/audit/production_diagnostic_profile_build.md)
 

@@ -270,6 +270,8 @@ From repo root:
   - `powershell -ExecutionPolicy Bypass -File firmware/scripts/run_fw_unit_tests.ps1 -Config Debug`
 - Headless firmware build only:
   - `powershell -ExecutionPolicy Bypass -File firmware/scripts/build_firmware_headless.ps1`
+- Full Developer diagnostics (separate artifact):
+  - `powershell -ExecutionPolicy Bypass -File firmware/scripts/run_fw_checks.ps1 -Config Debug -DiagnosticsProfile Developer`
 
 Script notes:
 
@@ -277,7 +279,7 @@ Script notes:
   1. `firmware/scripts/run_fw_unit_tests.ps1`
   2. `firmware/scripts/build_firmware_headless.ps1`
 - `run_fw_unit_tests.ps1` uses CMake in `firmware/tests_host` and runs `fw_tests*.exe` from `firmware/tests_host/build`.
-- `build_firmware_headless.ps1` imports the CubeIDE project and performs `-cleanBuild "$ProjName/$Cfg"`. It now stops before artifact discovery/copy when CubeIDE returns a build failure, preventing a stale `.bin` from replacing the versioned artifact. Coordinated XY has one production `Debug` configuration; the diagnostic-only MRES3 configuration was removed.
+- `build_firmware_headless.ps1` clean-builds the CubeIDE project. The default Debug build verifies the Production image and updates the tracked binary. The Developer override builds from an isolated project copy and publishes to `artifacts/developer/`. [Build commands and output paths](../../README.md#firmware-local-checks)
 
 ## 7) HIL Host Tooling (Pi camera benchmark)
 

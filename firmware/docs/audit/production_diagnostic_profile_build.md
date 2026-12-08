@@ -1,6 +1,6 @@
 # Offline production diagnostic build
 
-The two builds use the same F446 Debug target, source and compiler options apart from the production diagnostic definition. The firmware base is `7f9f997a`, with the [diagnostic inventory](production_diagnostic_inventory.md) at `1e0912cd`. The full developer build is the repository's normal firmware gate. Production is an explicit offline comparison build. Both include the three independently selectable service observations.
+The two builds used the same F446 Debug target, source and compiler options apart from the production diagnostic definition. The firmware base was `7f9f997a`, with the [diagnostic inventory](production_diagnostic_inventory.md) at `1e0912cd`. At the time of this comparison the normal gate built Developer and Production was opt-in. Both included the three independently selectable service observations. For the current integration defaults see the [firmware build instructions](../../../README.md).
 
 ## Linked images
 

@@ -86,11 +86,12 @@ script is unavailable, run both:
 For fast iteration, the host-test command may be run alone, but it does not
 replace the combined pre-commit gate.
 
-The headless build must refresh
+The default Production gate must refresh
 `firmware/artifacts/LabCraft_firmware.bin`. Commit that binary with the source
-and tests produced by the same build/configuration. Verify the working binary
-matches the tracked commit before HIL. Do not commit other transient build
-outputs.
+and tests produced by the same build/configuration. Use
+`-DiagnosticsProfile Developer` for a separate offline build under
+`firmware/artifacts/developer/`. Verify the working binary matches the
+tracked commit before HIL. Do not commit other transient build outputs.
 
 ## Host-test design
 

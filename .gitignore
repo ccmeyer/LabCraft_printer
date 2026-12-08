@@ -44,6 +44,7 @@ Makefile
 
 # --- STM32CubeIDE / Eclipse build outputs ---
 firmware/Debug/
+firmware/artifacts/developer/
 firmware/Release/
 firmware/Debug_Legacy/
 firmware/Release_Legacy/

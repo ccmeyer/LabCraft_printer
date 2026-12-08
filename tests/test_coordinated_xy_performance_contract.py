@@ -600,10 +600,9 @@ def test_diagnostic_build_configuration_and_binary_are_removed():
     assert not (ROOT / "firmware/artifacts/LabCraft_firmware_mres3_diagnostic.bin").exists()
 
 
-def test_headless_build_never_copies_an_artifact_after_a_failed_build():
-    build_script = _read("firmware/scripts/build_firmware_headless.ps1")
-    failure_gate = build_script.index("if ($exit -ne 0)")
-    artifact_copy = build_script.index("Copy-Item")
-
-    assert failure_gate < artifact_copy
-    assert "artifact was not updated" in build_script
+def test_legacy_hil_runner_uses_the_separate_developer_build():
+    script = _read("firmware/scripts/run_fw_hil_windows.ps1")
+    assert r'firmware\artifacts\developer\LabCraft_firmware_developer.bin' in script
+    build = script.index("-DiagnosticsProfile Developer")
+    resolve = script.index("Resolve-Path -LiteralPath $LocalBin", build)
+    assert build < resolve < script.index("=== Upload to Pi ===")

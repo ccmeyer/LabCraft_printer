@@ -1,4 +1,5 @@
-"""Exercise headless build metadata preservation without the real toolchain."""
+"""Exercise the real headless wrapper with a small stand-in for CubeIDE."""
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -6,41 +7,110 @@ import sys
 import pytest
 
 
-@pytest.mark.parametrize("mode", ["cache", "semantic", "failure"])
-def test_headless_build_preserves_only_cache_changes(tmp_path, mode):
+SCRIPT = Path(__file__).resolve().parents[1] / "firmware/scripts/build_firmware_headless.ps1"
+PRODUCTION = Path("artifacts/LabCraft_firmware.bin")
+DEVELOPER = Path("artifacts/developer/LabCraft_firmware_developer.bin")
+SETTINGS = Path(".settings/language.settings.xml")
+ORIGINAL = b'<project env-hash="old"><language id="original"/></project>\n'
+COMMON = b"fw_build_info\0pressure_recovery_trace_custom\0"
+SWEEP = b"pressure_sweep_summary_s2301"
+
+
+@pytest.fixture
+def builder(tmp_path):
     project = tmp_path / "project with spaces"
-    settings = project / ".settings/language.settings.xml"
-    settings.parent.mkdir(parents=True)
-    before = b'<project env-hash="old"><language id="original"/></project>\n'
-    settings.write_bytes(before)
-    artifact = project / "artifacts/LabCraft_firmware.bin"
-    artifact.parent.mkdir()
-    artifact.write_bytes(b"previous artifact")
+    for name in (".settings", "Core", "Middlewares", "Drivers", "artifacts"):
+        (project / name).mkdir(parents=True)
+    for name in (".project", ".cproject", "STM32F446ZETX_FLASH.ld", "STM32F446ZETX_RAM.ld"):
+        (project / name).touch()
+    (project / SETTINGS).write_bytes(ORIGINAL)
+    (project / PRODUCTION).write_bytes(b"previous Production")
     cube = tmp_path / "fake cube"
     cube.mkdir()
     helper = cube / "build.py"
     helper.write_text(
-        "import pathlib,sys\n"
-        "p=pathlib.Path(sys.argv[sys.argv.index('-import')+1])\n"
-        "s=p/'.settings/language.settings.xml'\n"
-        "text=s.read_text().replace('old','generated').rstrip()\n"
-        + ("text=text.replace('original','edited')\n" if mode == "semantic" else "")
-        + "s.write_text(text)\n"
-        + ("raise SystemExit(17)\n" if mode == "failure" else
-           "(p/'Debug').mkdir()\n(p/'Debug/LabCraft_firmware.bin').write_bytes(b'new artifact')\n")
+        """import os, pathlib, sys
+p = pathlib.Path(sys.argv[sys.argv.index('-import') + 1])
+mode = os.environ['FAKE_BUILD_MODE']
+settings = p / '.settings/language.settings.xml'
+text = settings.read_text().replace('old', 'generated').rstrip()
+settings.write_text(text.replace('original', 'edited') if mode == 'semantic' else text)
+if mode == 'failure':
+    sys.exit(17)
+if mode == 'stale':
+    sys.exit(0)
+dev = 'LC_PRODUCTION_DIAGNOSTICS=0' in sys.argv
+if dev:
+    (p / '.cproject').write_text('CubeIDE persisted the command line override')
+if mode == 'wrong-profile':
+    dev = not dev
+out = p / 'Debug/LabCraft_firmware.bin'
+out.parent.mkdir(exist_ok=True)
+""" + f"out.write_bytes(b'junk' if mode == 'incomplete' else {COMMON!r} + ({SWEEP!r} if dev else b''))\n"
     )
-    (cube / "headless-build.bat").write_text(f'@echo off\n"{sys.executable}" "{helper}" %*\nexit /b %errorlevel%\n')
-    script = Path(__file__).resolve().parents[1] / "firmware/scripts/build_firmware_headless.ps1"
-    result = subprocess.run(["powershell", "-ExecutionPolicy", "Bypass", "-File", str(script),
-                             "-CubeIde", str(cube), "-ProjectDir", str(project)],
-                            capture_output=True, text=True, timeout=60)
-    if mode == "failure":
-        assert result.returncode != 0
-        assert artifact.read_bytes() == b"previous artifact"
-    else:
+    (cube / "headless-build.bat").write_text(
+        f'@echo off\n"{sys.executable}" "{helper}" %*\nexit /b %errorlevel%\n'
+    )
+
+    def run(*args, mode="cache"):
+        return subprocess.run(
+            ["powershell", "-ExecutionPolicy", "Bypass", "-File", str(SCRIPT),
+             "-CubeIde", str(cube), "-ProjectDir", str(project), *map(str, args)],
+            env={**os.environ, "TEMP": str(tmp_path), "FAKE_BUILD_MODE": mode},
+            capture_output=True, text=True, timeout=60,
+        )
+
+    return project, run
+
+
+@pytest.mark.parametrize("mode", ["cache", "semantic", "failure", "stale", "incomplete", "wrong-profile"])
+def test_default_production_publishes_only_a_fresh_verified_build(builder, mode):
+    project, run = builder
+    if mode == "stale":
+        (project / "Debug").mkdir()
+        (project / "Debug/LabCraft_firmware.bin").write_bytes(COMMON)
+    result = run(mode=mode)
+    if mode in ("cache", "semantic"):
         assert result.returncode == 0, result.stdout + result.stderr
-        assert artifact.read_bytes() == b"new artifact"
-    if mode == "semantic":
-        assert 'id="edited"' in settings.read_text()
+        assert (project / PRODUCTION).read_bytes() == COMMON
     else:
-        assert settings.read_bytes() == before
+        assert result.returncode != 0
+        assert (project / PRODUCTION).read_bytes() == b"previous Production"
+    if mode == "semantic":
+        assert 'id="edited"' in (project / SETTINGS).read_text()
+    else:
+        assert (project / SETTINGS).read_bytes() == ORIGINAL
+
+
+def test_developer_gate_preserves_the_integration_image_and_project(builder):
+    project, run = builder
+    production = run()
+    assert production.returncode == 0, production.stdout + production.stderr
+    result = run("-DiagnosticsProfile", "Developer")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (project / DEVELOPER).read_bytes() == COMMON + SWEEP
+    assert (project / PRODUCTION).read_bytes() == COMMON
+    assert (project / "Debug/LabCraft_firmware.bin").read_bytes() == COMMON
+    assert (project / ".cproject").read_bytes() == b""
+    for mode in ("wrong-profile", "failure"):
+        assert run("-DiagnosticsProfile", "Developer", mode=mode).returncode != 0
+        assert (project / DEVELOPER).read_bytes() == COMMON + SWEEP
+        assert (project / PRODUCTION).read_bytes() == COMMON
+
+
+@pytest.mark.parametrize("filename", ["LABCRAFT_FIRMWARE.BIN", "../LabCraft_firmware.bin", "nested/image.bin"])
+def test_developer_rejects_reserved_or_nonlocal_filenames(builder, filename):
+    project, run = builder
+    result = run("-DiagnosticsProfile", "Developer", "-ArtifactFileName", filename)
+    assert result.returncode != 0
+    assert (project / PRODUCTION).read_bytes() == b"previous Production"
+    assert not (project / DEVELOPER).exists()
+
+
+def test_explicit_production_comparison_stays_external(builder, tmp_path):
+    project, run = builder
+    external = tmp_path / "separate comparison"
+    result = run("-DiagnosticsProfile", "Production", "-ProductionBuildDirectory", external)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (external / "artifacts/LabCraft_firmware_production.bin").read_bytes() == COMMON
+    assert (project / PRODUCTION).read_bytes() == b"previous Production"

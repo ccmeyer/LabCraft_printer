@@ -31,7 +31,7 @@ param(
   [int]$CameraBenchmarkPreflightPressureTimeoutMs = 1000,
 
   # Local paths (defaults assume you run from repo root)
-  [string]$LocalBin = "firmware\artifacts\LabCraft_firmware.bin",
+  [string]$LocalBin = "firmware\artifacts\developer\LabCraft_firmware_developer.bin",
   [string]$LocalSelfTest = "tools\run_selftest.py",
   [string]$LocalCameraBenchmark = "tools\camera_flash_benchmark.py",
   [string]$LocalFlashAndTest = "firmware\hil\flash_and_test.sh",
@@ -71,15 +71,15 @@ if (-not [string]::IsNullOrWhiteSpace($IdentityFile)) {
   $scpOptions += @("-i", $identityPath)
 }
 try {
-  $LocalBinAbs = Resolve-Path $LocalBin
   if (-not (Test-Path $LocalSelfTest)) { Fail "Missing $LocalSelfTest. Did you add tools/run_selftest.py?" }
   if (-not (Test-Path $LocalCameraBenchmark)) { Fail "Missing $LocalCameraBenchmark. Did you add tools/camera_flash_benchmark.py?" }
   if (-not (Test-Path $LocalFlashAndTest)) { Fail "Missing $LocalFlashAndTest." }
 
   # 1) Local checks: host tests + headless build
   Write-Host "=== Local firmware checks ==="
-  & powershell -ExecutionPolicy Bypass -File "firmware/scripts/run_fw_checks.ps1" -Config $Config
+  & powershell -ExecutionPolicy Bypass -File "firmware/scripts/run_fw_checks.ps1" -Config $Config -DiagnosticsProfile Developer
   if ($LASTEXITCODE -ne 0) { Fail "Local firmware checks failed." }
+  $LocalBinAbs = Resolve-Path -LiteralPath $LocalBin
 
   # 2) Copy artifacts to Pi
   $remoteBinDir = "$RemoteRepo/firmware/artifacts"

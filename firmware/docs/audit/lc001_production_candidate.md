@@ -1,6 +1,6 @@
 # LC-001 Production diagnostic candidate
 
-The untagged branch `codex/lc001-production-head-free` binds the Production candidate to `firmware/artifacts/LabCraft_firmware.bin`. The new powered-2019 candidate uses the F446 Debug compiler settings. A default Debug build produces the Developer profile. The earlier passive qualification applies to the preceding image in the table. [Original profile comparison](production_diagnostic_profile_build.md)
+The untagged branch `codex/lc001-production-head-free` binds the Production candidate to `firmware/artifacts/LabCraft_firmware.bin`. The powered-2019 candidate uses the F446 Debug compiler settings. At the time of this campaign the default Debug build produced the Developer profile. The earlier passive qualification applies to the preceding image in the table. [Original profile comparison](production_diagnostic_profile_build.md) · [Current build commands](../../../README.md#firmware-local-checks)
 
 | Image | Bytes | SHA-256 |
 | --- | ---: | --- |

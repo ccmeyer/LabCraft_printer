@@ -2,9 +2,9 @@ param(
   [string]$Config = "Debug",
   [string]$CubeIde = "C:\ST\STM32CubeIDE_1.18.1\STM32CubeIDE",
   [string]$ProjectDir = "",
-  [string]$ArtifactFileName = "LabCraft_firmware.bin",
+  [string]$ArtifactFileName,
   [ValidateSet("Developer","Production")]
-  [string]$DiagnosticsProfile = "Developer",
+  [string]$DiagnosticsProfile = "Production",
   [string]$ProductionBuildDirectory = ""
 )
 
@@ -13,19 +13,24 @@ Set-StrictMode -Version Latest
 
 $ProjName = "LabCraft_firmware"
 
-$profileOptions = @()
-if ($DiagnosticsProfile -eq "Production") {
-  if ($Config -ne "Debug") { throw "The production diagnostic profile is qualified only with Debug settings." }
-  if (-not $PSBoundParameters.ContainsKey("ArtifactFileName")) {
-    $ArtifactFileName = "LabCraft_firmware_production.bin"
-  }
-  if ($ArtifactFileName -ieq "LabCraft_firmware.bin") {
-    throw "The production comparison must use a separately named artifact."
-  }
-  $profileOptions = @("-D", "LC_PRODUCTION_DIAGNOSTICS=1")
+$developer = $DiagnosticsProfile -eq "Developer"
+if ($developer -and $ProductionBuildDirectory) {
+  throw "ProductionBuildDirectory requires DiagnosticsProfile Production."
+}
+if (!$developer -and $Config -ne "Debug") {
+  throw "The production diagnostic profile is qualified only with Debug settings."
+}
+if (-not $PSBoundParameters.ContainsKey("ArtifactFileName")) {
+  $ArtifactFileName = if ($developer) { "LabCraft_firmware_developer.bin" }
+                      elseif ($ProductionBuildDirectory) { "LabCraft_firmware_production.bin" }
+                      else { "LabCraft_firmware.bin" }
+}
+if (($developer -or $ProductionBuildDirectory) -and $ArtifactFileName -ieq "LabCraft_firmware.bin") {
+  throw "The integration artifact filename is reserved for the default Production build."
 }
 
-if ([System.IO.Path]::GetFileName($ArtifactFileName) -ne $ArtifactFileName -or
+if ([string]::IsNullOrWhiteSpace($ArtifactFileName) -or
+    $ArtifactFileName.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0 -or
     -not $ArtifactFileName.EndsWith(".bin", [System.StringComparison]::OrdinalIgnoreCase)) {
   throw "ArtifactFileName must be a .bin filename without a directory: $ArtifactFileName"
 }
@@ -35,24 +40,27 @@ if ([string]::IsNullOrWhiteSpace($ProjectDir)) {
   $ProjectDir = (Resolve-Path $ProjectDir).Path
 }
 
-# CubeIDE's command-line -D also rewrites .cproject metadata. Build the
-# comparison from its own inputs and retain the ELF/map beside the binary.
-if ($DiagnosticsProfile -eq "Production") {
-  if (!$ProductionBuildDirectory) {
-    $ProductionBuildDirectory = Join-Path $env:TEMP ("labcraft_firmware_" + [guid]::NewGuid())
+$artifactDir = Join-Path $ProjectDir "artifacts"
+$profileOptions = @()
+$buildDirectory = $ProductionBuildDirectory
+if ($developer) {
+  # CubeIDE's -D rewrites .cproject metadata. Apply it only to disposable inputs.
+  $profileOptions = @("-D", "LC_PRODUCTION_DIAGNOSTICS=0")
+  $buildDirectory = Join-Path $env:TEMP ("labcraft_developer_" + [guid]::NewGuid())
+  $artifactDir = Join-Path $artifactDir "developer"
+}
+if ($buildDirectory) {
+  $buildDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($buildDirectory)
+  if ($buildDirectory.StartsWith(($ProjectDir + [IO.Path]::DirectorySeparatorChar), [StringComparison]::OrdinalIgnoreCase)) {
+    throw "Select a new build directory outside the firmware project."
   }
-  $ProductionBuildDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ProductionBuildDirectory)
-  if ($ProductionBuildDirectory.StartsWith(($ProjectDir + [IO.Path]::DirectorySeparatorChar), [StringComparison]::OrdinalIgnoreCase)) {
-    throw "Select a new production build directory outside the firmware project."
-  }
-  $output = New-Item -ItemType Directory -Path $ProductionBuildDirectory -ErrorAction Stop
+  $output = New-Item -ItemType Directory -Path $buildDirectory -ErrorAction Stop
   foreach ($name in @(".project", ".cproject", ".settings", "Core", "Middlewares", "Drivers",
                       "STM32F446ZETX_FLASH.ld", "STM32F446ZETX_RAM.ld")) {
     Copy-Item -LiteralPath (Join-Path $ProjectDir $name) -Destination $output.FullName -Recurse
   }
   $ProjectDir = $output.FullName
-} elseif ($ProductionBuildDirectory) {
-  throw "ProductionBuildDirectory requires DiagnosticsProfile Production."
+  if ($ProductionBuildDirectory) { $artifactDir = Join-Path $ProjectDir "artifacts" }
 }
 
 if (-not (Test-Path $CubeIde)) {
@@ -71,6 +79,10 @@ New-Item -ItemType Directory -Force -Path $Ws | Out-Null
 # caller's settings bytes when those generated hashes are the only changes.
 # Substantive concurrent edits remain untouched and visible in Git.
 $languageSettings = Join-Path $ProjectDir ".settings/language.settings.xml"
+$binPath = Join-Path $ProjectDir (Join-Path $Config "$ProjName.bin")
+$previousBinTime = if (Test-Path -LiteralPath $binPath -PathType Leaf) {
+  [IO.File]::GetLastWriteTimeUtc($binPath)
+}
 $settingsBefore = $null
 if (Test-Path -LiteralPath $languageSettings -PathType Leaf) {
   $settingsBefore = [System.IO.File]::ReadAllBytes($languageSettings)
@@ -97,27 +109,43 @@ if ($exit -ne 0) {
   throw "Headless firmware build failed with exit code $exit; artifact was not updated."
 }
 
-$binPath = Join-Path $ProjectDir (Join-Path $Config "$ProjName.bin")
 if (-not (Test-Path -LiteralPath $binPath -PathType Leaf)) {
   throw "Expected build output was not produced: $binPath"
 }
 $bin = Get-Item -LiteralPath $binPath
-
-# Verify the linked profile. This also detects a CubeIDE invocation that ignored -D.
-$imageText = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($bin.FullName))
-if ($Config -eq "Debug" -and $imageText.Contains("pressure_sweep_summary_s2301") -ne ($DiagnosticsProfile -eq "Developer")) {
-  throw "Linked diagnostic profile mismatch. Artifact was not copied."
+if ($bin.LastWriteTimeUtc -eq $previousBinTime) {
+  throw "The clean build did not refresh $binPath. Artifact was not copied."
 }
 
-$artifactDir = Join-Path $ProjectDir "artifacts"
+# Verify the linked profile. This also detects a CubeIDE invocation that ignored -D.
+$imageBytes = [IO.File]::ReadAllBytes($bin.FullName)
+if ($Config -eq "Debug") {
+  $imageText = [Text.Encoding]::ASCII.GetString($imageBytes)
+  if (!$imageText.Contains("fw_build_info") -or !$imageText.Contains("pressure_recovery_trace_custom") -or
+      $imageText.Contains("pressure_sweep_summary_s2301") -ne $developer) {
+    throw "Linked diagnostic profile mismatch. Artifact was not copied."
+  }
+}
+
 New-Item -ItemType Directory -Force -Path $artifactDir | Out-Null
 
 $artifactPath = Join-Path $artifactDir $ArtifactFileName
-if (([System.IO.Path]::GetFullPath($bin.FullName)) -ne ([System.IO.Path]::GetFullPath($artifactPath))) {
-    Copy-Item $bin.FullName $artifactPath -Force
-    Write-Host "Copied: $($bin.FullName) -> $artifactPath"
-} else {
-    Write-Host "Artifact already up to date at $artifactPath"
+$staged = Join-Path $artifactDir ([guid]::NewGuid().ToString() + ".tmp")
+try {
+  [IO.File]::WriteAllBytes($staged, $imageBytes)
+  $sha256 = [Security.Cryptography.SHA256]::Create()
+  try { $digest = [BitConverter]::ToString($sha256.ComputeHash($imageBytes)).Replace("-", "") }
+  finally { $sha256.Dispose() }
+  if ([IO.File]::Exists($artifactPath)) {
+    [IO.File]::Replace($staged, $artifactPath, [System.Management.Automation.Language.NullString]::Value)
+  } else {
+    [IO.File]::Move($staged, $artifactPath)
+  }
+} finally {
+  if ([IO.File]::Exists($staged)) { [IO.File]::Delete($staged) }
 }
+Write-Host "$DiagnosticsProfile ($Config): $($imageBytes.Length) bytes, SHA-256 $digest"
+Write-Host "Build output: $($bin.FullName)"
+Write-Host "Artifact: $artifactPath"
 
 exit $exit
