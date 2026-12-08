@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-  [ValidateSet("Preflight", "Cancel", "Launch")]
+  [ValidateSet("Preflight", "Cancel", "Launch", "Operator-Print")]
   [string]$Action = "Preflight",
   [ValidateSet("Hardware", "No-Hardware")]
   [string]$RuntimeMode = "Hardware",
@@ -20,6 +20,8 @@ param(
   [string]$OutputRoot = "verification_reports/development-workflow/hardware",
   [string]$Operator = $env:USERNAME,
   [string]$AttendedConfirmation = "",
+  [string]$PrintSessionId = "",
+  [string]$ExpiresUtc = "",
   [ValidateRange(30, 86400)]
   [int]$LaunchTimeoutSeconds = 1800,
   [switch]$Execute,
@@ -28,6 +30,28 @@ param(
 
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
+if ($Action -eq "Operator-Print") {
+  if ($RuntimeMode -ne "Hardware" -or $QualificationScenario -ne "Normal" -or
+      -not $PrintSessionId -or (-not $DryRun -and (-not $Execute -or -not $ExpiresUtc)) -or
+      ($Execute -and $DryRun) -or -not $PSBoundParameters.ContainsKey("OutputRoot") -or
+      $WorkflowConfig -ne "/home/labcraft/.config/LabCraft/operator-print-fe439433.json" -or $ReleasedTag -ne "v1.3.1") {
+    throw "Operator print requires the campaign binding, external evidence, session ID, recovery release and a dated grant for execution."
+  }
+  $candidate = (git -C (Join-Path $PSScriptRoot "..") rev-parse HEAD)
+  if ($LASTEXITCODE -ne 0) { throw "Cannot identify the candidate revision." }
+  $options = @{
+    Action = "Attended-Print"; AttendedPrintId = $PrintSessionId; PiHost = $PiHost; PiUser = $PiUser
+    SshIdentityFile = $SshIdentityFile; Operator = $Operator; OutputRoot = $OutputRoot
+    WorkflowConfig = $WorkflowConfig; ReleasedTag = $ReleasedTag; ProductionRepo = $ProductionRepo
+    DevelopmentRepo = $DevelopmentRepo; SharedPython = $SharedPython; FirmwareStatePath = $FirmwareStatePath
+    PilotMachineUuid = "29e9ecec-9fed-48e4-be7d-69d8e40bdea7"; PilotExpiresUtc = $ExpiresUtc
+    CandidateCommit = @($candidate); BenchMode = $true; AttendedConfirmation = $AttendedConfirmation
+    Execute = $Execute.IsPresent; DryRun = $DryRun.IsPresent
+  }
+  & (Join-Path $PSScriptRoot "run_pi_development_firmware.ps1") @options
+  exit $LASTEXITCODE
+}
+if ($PrintSessionId -or $ExpiresUtc) { throw "Print session options require Operator-Print." }
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $python = @(
   (Join-Path $repoRoot "env\Scripts\python.exe"),

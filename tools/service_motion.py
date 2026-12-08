@@ -22,6 +22,8 @@ else:
 
 
 PROMPTS = {
+    "print-fixture": "Verify the familiar head, fluid and plate, calibrated rack and plate positions, clear travel and safe venting. Keep motor power inhibited until the app opens. Enable it yourself when ready to home.",
+    "print-recovery": "Verify the app has closed, the head is unloaded, pressure is vented to ambient, axes are stationary, Z is safe, motor power is inhibited and reset is safe.",
     "fixture": "Verify the empty gripper, head-free, plate-free full XYZ travel and that Z is safe if holding torque drops anywhere. Enable motor power only when clear.",
     "long-z": "Verify Z is up and the entire Z travel at X=43000, Y=13000 is clear to 80000 steps.",
     "recovery": "Physically verify all axes are stationary, Z is supported, motor power is inhibited and reset is safe.",
@@ -37,7 +39,7 @@ def open_gate(db, session, run, stage, max_seconds):
             answer TEXT, answered REAL, PRIMARY KEY(session,stage))""")
         state, close, boot, expiry = db.execute(
             "SELECT state,close_requested,boot,expires FROM sessions WHERE id=?", (session,)).fetchone()
-        recovery = stage == "recovery"
+        recovery = stage in ("recovery", "print-recovery")
         deadline = min(now + max_seconds, expiry - (340 if recovery else 600))
         if (stage not in PROMPTS or boot != hil.hil_boot_id() or now >= deadline
                 or state != ("closing" if recovery else "open") or (close and not recovery)):
@@ -50,9 +52,10 @@ def gate_status(db, session, stage):
     row = db.execute("""SELECT g.answer,g.deadline,s.state,s.close_requested,s.boot
         FROM motion_2019_gates g JOIN sessions s ON s.id=g.session
         WHERE g.session=? AND g.stage=?""", (session, stage)).fetchone()
+    recovery = stage in ("recovery", "print-recovery")
     if (not row or hil.hil_clock() >= row[1] or row[4] != hil.hil_boot_id()
-            or row[2] != ("closing" if stage == "recovery" else "open")
-            or (row[3] and stage != "recovery")):
+            or row[2] != ("closing" if recovery else "open")
+            or (row[3] and not recovery)):
         return "expired"
     return row[0] or "pending"
 
@@ -142,7 +145,7 @@ def operator_console(session):
                             break
                     except ValueError as exc:
                         print(exc, flush=True)
-                    if stage == "recovery":
+                    if stage in ("recovery", "print-recovery"):
                         return
             time.sleep(0.2)
 

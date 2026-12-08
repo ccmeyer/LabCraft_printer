@@ -17,6 +17,12 @@ PRODUCTION_SERVICE_CONFIRMATION = "I authorize the attended passive Production c
 PRODUCTION_SERVICE_IMAGE = "6b934b22bf6bd60e366454e432694883a816a50e6eb916e64d501ea725fd9fca"
 RECOVER_2019 = "I confirm LC-001 is stationary with Z supported and motor power inhibited for release-only recovery"
 ATTENDED_2019 = "I authorize one attended Production 2019 on inhibited LC-001"
+ATTENDED_PRINT = "I authorize one attended printer head calibration and full array on LC-001"
+PRINT_IMAGE = "d39162bb1150ceec0331b344221c79e443055f2c987f0cfc43a7f9e88d84daa5"
+PRINT_CHECKOUT = "/home/labcraft/LabCraft_printer-dev"
+PRINT_PYTHON = "/home/labcraft/LabCraft_printer/env/bin/python"
+PRINT_BINDING = "/home/labcraft/.config/LabCraft/operator-print-fe439433.json"
+PRINT_RECOVERY = "I confirm the head is unloaded, LC-001 is vented and stationary, Z is safe and motor power is inhibited for release recovery"
 ATTENDED_2002 = "I authorize one attended head-free 2002 on LC-001"
 ATTENDED_2104 = "I authorize one attended open-air 2104 on LC-001"
 LC001_UART = "/dev/ttyAMA0"
@@ -26,6 +32,7 @@ LC001_OPTIMIZED_REPORT_SHA = "340cdf3b86145faf5aa53ce3469a51fe5bbf18c5c9bef1eda3
 
 
 ATTENDED_FIXTURES = {
+    "attended-print": ("attended_print_id", ATTENDED_PRINT),
     "attended-2002": ("attended_2002_id", ATTENDED_2002),
     "attended-2019": ("attended_2019_id", ATTENDED_2019),
     "attended-2104": ("attended_2104_id", ATTENDED_2104),

@@ -182,6 +182,11 @@ def main(argv: list[str] | None = None) -> int:
     mode = "ATTENDED HARDWARE" if args.enable_hardware else "NO HARDWARE"
     print(f"Development root: {store.root}", flush=True)
     print(f"Development mode: {mode}", flush=True)
+    if "LABCRAFT_OPERATOR_PRINT_SESSION" in environment:
+        if not args.enable_hardware:
+            return 2
+        # The owner registered this particular child PID. Preserve it through Qt startup.
+        os.execve(sys.executable, [sys.executable, "-u", str(UI_ROOT / "App.py")], environment)
     process = subprocess.Popen(
         [sys.executable, "-u", str(UI_ROOT / "App.py")],
         cwd=REPO_ROOT,

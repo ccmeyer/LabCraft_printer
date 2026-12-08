@@ -1018,6 +1018,28 @@ Five measurement rows follow the build and boot witnesses. Rows 1050â€“1051
 
 The owner closes by restoring v1.3.1, verifying strict SAFE 30/30 and returning normal host access. The Pi records `pressure-freshness/pressure-report.json`; the Windows roundtrip receipt includes the raw report and its digest. A failed diagnostic remains a failed session even when recovery succeeds. Reconcile an interruption with the existing session lookup/close and recovery procedure. Use the `pressure_freshness_v1` qualification manifest to normalize the raw report offline. LAB-11 covers per-port sample age and freshness-related pulse delays under representative load.
 
+### Attended Production operator print
+
+Use the operator print campaign on LC-001 to qualify normal head calibration and one full array with the Production image whose SHA-256 begins with `d39162bb`. Windows starts the session through `tools/run_pi_development_hardware.ps1`. The detached Pi owner retains the bench reservation from candidate readback through verified release restoration.
+
+1. Sync and validate the exact pushed app commit using the separate `/home/labcraft/.config/LabCraft/operator-print-fe439433.json` binding. This selects the development copy of LC-001’s confirmed released geometry. Run `Pilot-Lock-Status -BenchMode` before requesting the grant.
+2. Preview the session with the following command. Set `$id` to a fresh UUID, `$key` to the SSH identity and `$evidence` to an absolute external Windows directory. Use the same UUID for the operator terminal and the single submission.
+
+   ```powershell
+   .\tools\run_pi_development_hardware.ps1 -Action Operator-Print -PiHost 192.168.0.51 -SshIdentityFile $key -WorkflowConfig /home/labcraft/.config/LabCraft/operator-print-fe439433.json -PrintSessionId $id -ReleasedTag v1.3.1 -OutputRoot $evidence -DryRun
+   ```
+
+3. Obtain one attended grant for up to 45 minutes, reserving the final 10 for recovery. Start unloaded, vented and inhibited with the E-stop in reach and a safe Z position. Keep the sole Octopus on USB port 3-1 with fixed BOOT/RESET and UART. Open the operator terminal with the command below. Replace `-DryRun` in the preview with `-Execute -ExpiresUtc $expiry -Operator $operator -AttendedConfirmation $confirmation`. Use absolute UTC expiry and the fresh confirmation `I authorize one attended printer head calibration and full array on LC-001`.
+
+   ```sh
+   /home/labcraft/LabCraft_printer/env/bin/python -B /home/labcraft/LabCraft_printer-dev/tools/service_motion.py <session-uuid>
+   ```
+
+4. Following candidate SAFE, answer the fixture prompt. In the visible hardware-enabled app, connect and home, create the familiar array, load the familiar head and fluid, run **Calibrate Printer Head**, apply it to this experiment and print the array. Inspect the physical result. Allow time to stop, park, unload, vent, support Z as needed, inhibit motor power and close the app before the working portion expires.
+5. The Pi records the app exit, newly completed execution plan, applied calibration and artifact hashes. A clean app exit alone cannot qualify the print. Check the physical result with the operator separately. Once the window closes, the operator confirms that the head is unloaded, motion has stopped, the machine is vented, power is inhibited and reset is safe. The Pi verifies custody, restores `v1.3.1`, checks SAFE and releases the reservation.
+
+The app receives a one-use authorization bound to the local owner, child PID, development store and verified firmware. Its launch and bootstrap use the same process ID. A regular desktop launch, updater and standalone DFU remain excluded. A Windows disconnect only interrupts observation. On explicit close or expiry the owner stops its app group and requires physical clearance before a recovery reset. If clearance expires or is declined, retain custody and the original receipt. A fresh release-only recovery grant must confirm unloading, venting, standstill, safe Z and motor inhibit. Retrieve the original receipt using `-StatusOf`.
+
 ### Attended Production motion 2019
 
 This session runs one head-free Production motion envelope on LC-001. It checks reverse and diagonal XY travel (2012, 2013), long Z travel (2015) and homing from asserted switches (2016). The physical scope includes XYZ homing and motion, firmware flashing, and normal shutdown and venting. Remove every head, plate and fixture, empty the gripper and depressurize. Verify clear full XYZ travel, a square gantry, working limit switches, an independent motor-power inhibit and a safe means of supporting Z before removing power. Start with motor power inhibited. The operator attends throughout with the E-stop in reach. Keep the sole Octopus on Pi port `3-1` and its BOOT/RESET and UART wiring fixed.

@@ -233,6 +233,9 @@ def development_autoclose_delay_ms(environment, development_launch):
 def main():
     from tools.pi_hil_session import HilMachineBusy, hil_production_guard
     try:
+        if "LABCRAFT_OPERATOR_PRINT_SESSION" in os.environ:
+            from tools.operator_print import admit_app
+            return run_application(operator_session_stop=admit_app(REPO_ROOT))
         with hil_production_guard(REPO_ROOT):
             return run_application()
     except HilMachineBusy as exc:
@@ -240,7 +243,7 @@ def main():
         return EXIT_RECOVERY_REQUIRED
 
 
-def run_application():
+def run_application(*, operator_session_stop=None):
     app = QApplication(sys.argv)
     configure_app_identity(app)
 
@@ -486,6 +489,9 @@ def run_application():
                 flush=True,
             )
         app.aboutToQuit.connect(components.close)
+        if operator_session_stop is not None:
+            from tools.operator_print import watch_app_session
+            watch_app_session(app, components, operator_session_stop)
         view = components.view
 
         def show_main_window():

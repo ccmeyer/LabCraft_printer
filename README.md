@@ -4847,6 +4847,8 @@ Both profiles support ordinary SAFE recovery and the app calibration selections 
 
 For powered LC-001 Production selector 2019 use the timed Windows command with `--envelope-candidate`. The Pi owns the run and supervises MCU communication during a Windows disconnect. Windows reconnects to retrieve the original journal. If the Windows command exited, use `-StatusOf` with its original receipt. The operator terminal can rejoin the same UUID and accepts `Y` or `N` followed by Enter at each physical check for the head-free fixture, clearance before long Z travel, and standstill and inhibited motor power before release recovery. Each prompt retains its original deadline. The service manifest also supports offline analysis of the resulting report. Developer motion uses `motion_envelope_v1`. [Attended Production motion procedure](docs/pi_development_workflow_plan.md#attended-production-motion-2019)
 
+For one familiar-head calibration and full print in the visible LC-001 app, use `tools/run_pi_development_hardware.ps1 -Action Operator-Print`. This session uses an isolated copy of the released geometry, one exclusive app handoff, an attended unload and vent check, and verified release recovery. [Operator print procedure](docs/pi_development_workflow_plan.md#attended-production-operator-print)
+
 Run the focused shallow-angle flash/HIL workflow only on the designated,
 operator-attended LC-001 machine after confirming non-dispensing heads and a
 clear motion envelope:
