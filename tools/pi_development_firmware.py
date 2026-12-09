@@ -1088,7 +1088,7 @@ def execute_firmware(request, owner):
                         if diag:
                             capability, collector_mode = "s6diag", ["socket6-diag"]
                         elif y_sweep:
-                            capability, collector_mode = "s6pad", ["socket6-y"]
+                            capability, collector_mode = "s6foam", ["socket6-y"]
                     evidence_key = "motion" if motion else "pressure"
                     stamp = pilot_build_stamp(artifact.read_bytes())
                     pilot_live_stamp(prior_raw, stamp)
@@ -1102,11 +1102,11 @@ def execute_firmware(request, owner):
                         if diag:
                             fixture = "socket6-diag-fixture"
                         elif y_sweep:
-                            fixture = "socket6-y-fixture"
+                            fixture = service_motion.Y_FOAM_READY
                         report["motion_fixture"] = service_motion.wait_for_operator(owner.conn, owner.id, prior_raw["run_id"], fixture)
                         continuity(335 if motor6 else 660)
-                    def collect_once(folder, pull, previous_run, index=0):
-                        token = attended_pressure.issue(owner, stamp, boot, previous_run, load_index=index, motion=motion, envelope=envelope, socket6_motor=motor6, socket6_sweep=sweep, socket6_diag=diag, socket6_y=y_sweep)
+                    def collect_once(folder, pull, previous_run):
+                        token = attended_pressure.issue(owner, stamp, boot, previous_run, motion=motion, envelope=envelope, socket6_motor=motor6, socket6_sweep=sweep, socket6_diag=diag, socket6_y=y_sweep)
                         env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
                         env["LABCRAFT_MOTION_PERMIT" if motion else "LABCRAFT_PRESSURE_PERMIT"] = token
                         env.pop("LABCRAFT_DFU_PERMIT", None)
@@ -1135,7 +1135,7 @@ def execute_firmware(request, owner):
                             if diag:
                                 analyze = lambda raw: motion_completion_report.analyze_diag_stop(raw, require_counter=True)
                             elif y_sweep:
-                                analyze = motion_completion_report.analyze_cushion_pull
+                                analyze = motion_completion_report.analyze_foam_pull
                         pull[evidence_key + "_validation"] = dict(analyze(raw),
                             report_sha256=pull["collector_evidence"]["sha256"])
                         if envelope and (pull["motion_validation"]["session"] != owner.id or
@@ -1151,64 +1151,38 @@ def execute_firmware(request, owner):
                         pull["status"] = "passed"
 
                     if y_sweep:
-                        series = result["pulls"] = []
-                        previous_run = prior_raw["run_id"]
-                        seen_runs = {previous_run}
-                        for index, trial in enumerate(service_motion.Y_TRIALS):
-                            if index:
-                                ready = service_motion.wait_for_operator(owner.conn, owner.id, previous_run,
-                                                                         service_motion.Y_READY[index])
-                            else:
-                                ready = report["motion_fixture"]
-                            if continuity(335) != before:
-                                raise ValueError("Y trial lost original flash custody")
-                            pull = dict(trial=trial, index=index, ready=ready, status="failed",
-                                        assumed_geometry=service_motion.cushion_envelope(trial))
-                            series.append(pull)
-                            folder = session / role / ("pull-" + str(index+1))
-                            folder.mkdir(exist_ok=False)
-                            try:
-                                collect_once(folder, pull, previous_run, index)
-                                raw = pull["motion_report"]
-                                if index and pull["motion_validation"]["phase_delta"] != series[0]["motion_validation"]["phase_delta"]:
-                                    raise ValueError("Electrical travel direction changed between matched pulls")
-                                if raw["run_id"] in seen_runs:
-                                    raise ValueError("Reused loaded-pull run ID")
-                                previous_run = raw["run_id"]
-                                seen_runs.add(previous_run)
-                            except Exception as exc:
-                                pull.update(status="failed", error=str(exc))
-                                # A physical cutoff can interrupt UART during the last pull.
-                                # Keep raw rows and their load label before entering recovery.
+                        pull = dict(trial="dense foam", index=0, ready=report["motion_fixture"], status="failed",
+                                    nominal_fixture_mm=service_motion.FOAM_FIXTURE_MM)
+                        result["pulls"] = [pull]
+                        folder = folder / "pull-1"
+                        folder.mkdir(exist_ok=False)
+                        try:
+                            collect_once(folder, pull, prior_raw["run_id"])
+                        except Exception as exc:
+                            pull.update(status="failed", error=str(exc))
+                            atomic_json(folder / "pull.json", pull)
+                            failed_run = pull.get("motion_report", {}).get("run_id")
+                            if type(failed_run) is int and not owner.closing() and not pull.get("reset_checkpoint"):
+                                try:
+                                    continuity(140)
+                                    pull["outcome"] = service_motion.wait_for_operator(
+                                        owner.conn, owner.id, failed_run, service_motion.Y_FOAM_OBSERVE)
+                                except (ValueError, RuntimeError) as observation_error:
+                                    pull["observation_error"] = str(observation_error)
                                 atomic_json(folder / "pull.json", pull)
-                                failed_run = pull.get("motion_report", {}).get("run_id")
-                                if type(failed_run) is int and not owner.closing() and not pull.get("reset_checkpoint"):
-                                    try:
-                                        continuity(140)
-                                        pull["outcome"] = service_motion.wait_for_operator(
-                                            owner.conn, owner.id, failed_run, service_motion.Y_OBSERVE[index])
-                                    except (ValueError, RuntimeError) as observation_error:
-                                        pull["observation_error"] = str(observation_error)
-                                    atomic_json(folder / "pull.json", pull)
-                                raise
-                            atomic_json(folder / "pull.json", pull)
-                            outcome = service_motion.wait_for_operator(owner.conn, owner.id, previous_run,
-                                                                       service_motion.Y_OBSERVE[index])
-                            pull["outcome"] = outcome
-                            observed = outcome["observation"]
-                            qualified = observed == "smooth" if index == 0 else observed in (
-                                "contact_with_travel", "loss_of_motion", "no_contact")
-                            if not qualified:
-                                pull["status"] = "inconclusive"
-                            atomic_json(folder / "pull.json", pull)
-                            if not qualified:
-                                raise ValueError(f"{trial} observation ended the campaign: {observed}")
-                        control_samples, contact_samples = (p["motion_validation"]["samples"] for p in series)
-                        result["matched_sg"] = [
-                            dict(window=a["i"], control=a["sg"], contact_trial=b["sg"], delta=b["sg"] - a["sg"])
-                            for a, b in zip(control_samples, contact_samples)]
+                            raise
+                        atomic_json(folder / "pull.json", pull)
+                        outcome = service_motion.wait_for_operator(owner.conn, owner.id, pull["motion_report"]["run_id"],
+                                                                   service_motion.Y_FOAM_OBSERVE)
+                        pull["outcome"] = outcome
+                        observed = outcome["observation"]
+                        if observed in ("uncertain_stop", "failed_to_start"):
+                            pull["status"] = "inconclusive"
+                        atomic_json(folder / "pull.json", pull)
+                        if pull["status"] != "passed":
+                            raise ValueError(f"Dense-foam pull observation: {observed}")
                         result.update(collector_evidence=pull["collector_evidence"], status="passed",
-                                      last_observation=outcome["observation"])
+                                      last_observation=observed)
                     else:
                         collect_once(folder, result, prior_raw["run_id"])
                 else:
@@ -2054,7 +2028,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pressure-freshness-id", help="Single-use attended LC-001 pressure diagnostic UUID")
     parser.add_argument("--socket6-id", help="Single-use attended LC-001 socket 6 configuration UUID")
     parser.add_argument("--socket6-diag-stop", action="store_true", help="Run the fixed unloaded DIAG control and trip pair")
-    parser.add_argument("--socket6-y-sweep", action="store_true", help="Measure a free-space control and cushioned Y pull through socket 6")
+    parser.add_argument("--socket6-y-sweep", action="store_true", help="Record SG_RESULT during one 20 mm dense-foam Y pull through socket 6")
     parser.add_argument("--socket6-sweep", action="store_true", help="Replace the quarter-turn with the fixed, separately granted SG_RESULT sweep")
     parser.add_argument("--attended-socket6-id", help="Single-use unloaded motor session UUID")
     parser.add_argument("--attended-2019-id", help="Single-use Production motion session UUID")
@@ -2255,8 +2229,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if args.socket6_diag_stop:
                     sequence[3] = "37.5 RPM unloaded control and sensitive DIAG stop, hands clear"
                 elif args.socket6_y_sweep:
-                    sequence[1] = "Y on J13, original mark 47-53 mm from relaxed cushion, J29 switch proof with power OFF"
-                    sequence[3] = "1000 edges at up to 2000 edges/s per move; verify control excursion 9.5-10.5 mm, isolate power and gauge an 8-9 mm gap before one contact trial"
+                    sequence[1] = "Y on J13, 10 mm gap to 12 mm dense foam, at least 22 mm to backing; J29 switch proof with motor power OFF"
+                    sequence[3] = "one 2000-edge outward pull at up to 2000 edges/s; capture SG_RESULT before and through foam compression, then power OFF and record the physical outcome"
             if operator_print:
                 sequence = ["candidate SAFE", "print fixture confirmation", "operator calibrates head and prints array in app",
                             "close app and confirm unloaded, vented and inhibited", "release SAFE"]

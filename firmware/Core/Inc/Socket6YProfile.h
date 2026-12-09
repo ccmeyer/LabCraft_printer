@@ -4,10 +4,10 @@
 #include "MotionUnitScale.h"
 
 namespace Socket6 { namespace ProfileY {
-constexpr unsigned travelEdges = 1000, cruiseHz = 2000;
+constexpr unsigned travelEdges = 2000, cruiseHz = 2000;
 constexpr unsigned coreHz = 180000000, timerDivider = 8, timerHz = coreHz / timerDivider;
-// Enter the conservative contact window before a 7 mm nominal move could close an 8 mm gap.
-constexpr unsigned windowEdge = 700, windowMs = 200, travelMs = 620;
+// Arm at nominal 9 mm, before the 10 mm gap closes. Both deadlines run in TIM8.
+constexpr unsigned windowEdge = 900, windowMs = 600, travelMs = 1120;
 struct TravelGuard {
     uint32_t start = 0, windowStart = 0;
     const char *beforeEdge(unsigned emitted, uint32_t now) {
@@ -26,7 +26,7 @@ static_assert(TMC2208Configuration::kMres == 3 && TMC2208Configuration::buildVal
               "Review the socket6 profile if production STEP semantics change");
 
 // Trigger positions leave room for one 35 ms UART transaction inside each phase.
-constexpr unsigned sampleEdges[] = {40, 200, 395, 570, 650, 730, 810, 890};
+constexpr unsigned sampleEdges[] = {100, 450, 770, 850, 930, 1010, 1090, 1170, 1250, 1330, 1410, 1490, 1570, 1650, 1730, 1810, 1890};
 constexpr unsigned sampleCount = sizeof(sampleEdges) / sizeof(sampleEdges[0]);
 struct Sample {
     unsigned phase = 0, first = 0, last = 0;

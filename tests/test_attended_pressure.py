@@ -96,17 +96,7 @@ class PressurePort:
                     self.progress("valve_char_reg_home" if stage == "home" else "trace_wait_ready")
             elif self.fault != "uart-loss":
                 rows = self.rows
-                if self.fault == "cut-contact" and self.starts.count("FULL") == 2:
-                    rows = rows[:9] + [
-                        dict(rows[-2], metrics=dict(rows[-2]["metrics"], n=894, stage="fixture"), **{"pass": False}),
-                        dict(rows[-1], **{"pass": False})]
                 for row in rows[2:]:
-                    if self.scope.selector == 2750 and row["test_id"] == 2799 and (
-                            self.fault == "negative-phase" or
-                            (self.fault == "changed-phase" and self.starts.count("FULL") == 2)):
-                        row = dict(row, metrics=dict(row["metrics"], m1=196))
-                    if self.fault == "stall-second" and self.starts.count("FULL") == 2 and row["test_id"] == 2758:
-                        row = dict(row, metrics=dict(row["metrics"], sg=12))
                     self.row(row)
                 passed = sum(row["pass"] for row in rows)
                 self.frames.append(_selftest_done(u, self.run, len(rows), passed, len(rows) - passed))
@@ -150,7 +140,8 @@ def test_diag_stop_evidence_and_power_gates(pilot, bench, cadence_report, monkey
 @pytest.mark.parametrize("fault", [None, "probe", "boot", "deny-fixture", "same-direction", "wrong-phase",
                                    "missing-sample", "revoke-home", "failed-restore", "deny-recovery", "old-report",
                                    "wrong-speed", "cross-phase", "bad-sg", "stale-sample", "wrong-budget", "overlap-time",
-                                   "stall-second", "uncertain-first", "no-start", "deny-next", "cut-power", "contact-time", "travel-time", "missed", "negative-phase", "changed-phase", "uncertain-contact", "cut-contact"])
+                                   "stall", "carriage-only", "no-start", "cut-power", "contact-time", "travel-time", "missed",
+                                   "negative-phase", "uncertain-contact", "cut-contact"])
 def test_installed_y_sweep(pilot, bench, cadence_report, monkeypatch, fault):
     check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, "y")
 
@@ -230,26 +221,28 @@ def loaded_rows(fault):
     rows = []
     def add(test_id, name, **metrics):
         rows.append(dict(test_id=test_id, name=name, metrics=metrics, **{"pass": True}))
-    for i, pos in enumerate((40, 200, 395, 570, 650, 730, 810, 890)):
+    for i, pos in enumerate((100, 450, 770, 850, 930, 1010, 1090, 1170, 1250, 1330, 1410, 1490, 1570, 1650, 1730, 1810, 1890)):
         add(2751+i, "socket6_y_load_sample", i=i, phase=1, p0=pos, p1=pos+70,
             t0=(pos-1)*90000+4500000, dt=6300000, ref=6300000, sg=176 - i*8)
-    add(2799, "socket6_y_move", dir=0, n=1000, peak=2000, ramp=25, m0=4, m1=836,
-        win=31500000, dt=99000000, drv=0x40100000, stage="ok")
-    add(2750, "socket6_y_cushion", stage="restore", legs=1, restore=1, off=1, irq=1, uart="ok", op=0)
+    add(2799, "socket6_y_move", dir=0, n=2000, peak=2000, ramp=25, m0=4, m1=644,
+        win=100800000, dt=184500000, drv=0x40100000, stage="ok")
+    add(2750, "socket6_y_foam", stage="restore", legs=1, restore=1, off=1, irq=1, uart="ok", op=0)
     faults = {"same-direction": (-2, dict(dir=1)), "wrong-phase": (-2, dict(m1=1)),
-              "wrong-speed": (0, dict(dt=12345)), "cross-phase": (-3, dict(p1=975)),
+              "wrong-speed": (0, dict(dt=12345)), "cross-phase": (-3, dict(p1=1975)),
               "stale-sample": (0, dict(p1=40)), "bad-sg": (0, dict(sg=511)),
-              "wrong-budget": (-2, dict(n=720)), "failed-restore": (-1, dict(restore=0)),
-              "overlap-time": (2, dict(t0=5)), "contact-time": (-2, dict(win=36000000)),
-              "travel-time": (-2, dict(dt=111600000))}
+              "wrong-budget": (-2, dict(n=1000)), "failed-restore": (-1, dict(restore=0)),
+              "overlap-time": (2, dict(t0=5)), "contact-time": (-2, dict(win=108000000)),
+              "travel-time": (-2, dict(dt=201600000)), "negative-phase": (-2, dict(m1=388)),
+              "stall": (-3, dict(sg=0)), "carriage-only": (-3, dict(sg=0))}
     if fault in faults:
         i, changes = faults[fault]
         rows[i]["metrics"].update(changes)
     if fault == "missing-sample":
         del rows[0]
-    if fault == "cut-power":
-        rows = rows[:3] + rows[-2:]
-        rows[-2]["metrics"].update(n=500, stage="fixture")
+    if fault in ("cut-power", "cut-contact"):
+        kept = 3 if fault == "cut-power" else 15
+        rows = rows[:kept] + rows[-2:]
+        rows[-2]["metrics"].update(n=850 if fault == "cut-power" else 1820, stage="fixture")
         rows[-2]["pass"] = rows[-1]["pass"] = False
     return rows
 
@@ -291,16 +284,10 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
             nonce, = db.execute("SELECT nonce FROM motion_2019_gates WHERE session=? AND stage=?", (session, stage)).fetchone()
             gates.append(stage)
             accepted = (fault, stage) not in {("deny-fixture", fixture_gate), ("deny-recovery", "socket6-recovery")}
-            if paired and ((fault in ("stall-second", "cut-contact") and stage == "cushion-observe")
-                           or (fault == "cut-power" and stage == "control-observe")):
-                accepted = "stalled"
-            if fault == "missed" and stage == "cushion-observe":
-                accepted = "missed"
-            if fault == "no-start" and stage == "control-observe":
-                accepted = "failed_start"
-            if (fault, stage) in {("uncertain-first", "control-observe"), ("deny-next", "cushion-ready"),
-                                 ("uncertain-contact", "cushion-observe")}:
-                accepted = False
+            if paired and stage == service_motion.Y_FOAM_OBSERVE:
+                accepted = {"stall": "stalled", "cut-contact": "stalled", "cut-power": "failed_start",
+                            "carriage-only": "carriage_stopped", "missed": "missed", "no-start": "failed_start",
+                            "uncertain-contact": False}.get(fault, True)
             service_motion.answer_gate(db, session, run, stage, nonce, accepted)
         monkeypatch.setattr(service_motion, "open_gate", operator)
     key = str(uuid4())
@@ -369,9 +356,8 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
         f"--{action}-id", key, "--attended-confirmation", confirmation, *(["--socket6-y-sweep"] if paired else ["--socket6-diag-stop"] if diag else ["--socket6-sweep"] if sweep else []),
         "--pilot-machine-uuid", pilot.uuid, "--execute", "--bench-mode", "--pilot-expires-utc", expiry)
     remote = report["remote_roundtrip"]
-    assert (code == 0) == (fault in (None, "stall-second", "missed", "negative-phase")), remote.get(action.replace("-", "_"), remote)
-    count = (2 if fault in (None, "deny-recovery", "stall-second", "missed", "negative-phase", "changed-phase", "uncertain-contact", "cut-contact") else 1) if paired else 1
-    assert port.starts == ([] if fault == "deny-fixture" else ["SAFE"] if fault == "probe" else ["SAFE", "FULL"] * count), remote
+    assert (code == 0) == (fault in (None, "stall", "carriage-only", "missed", "negative-phase")), remote.get(action.replace("-", "_"), remote)
+    assert port.starts == ([] if fault == "deny-fixture" else ["SAFE"] if fault == "probe" else ["SAFE", "FULL"]), remote
     if fault == "deny-recovery":
         assert remote["final_firmware_role"] == "recovery-required" and "leave" not in bench[0]
         assert pilot.dispatched == [pilot.corrected]
@@ -413,28 +399,28 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
                 pilot.worker["session_grant"](dict(pilot.last_request, **changed))
     if paired:
         pulls = remote["socket6_y_sweep"].get("pulls", [])
-        if fault in (None, "stall-second", "uncertain-first", "no-start", "missed"):
-            assert [p["trial"] for p in pulls] == list(service_motion.Y_TRIALS[:count])
-            assert len(set(p["motion_validation"]["run_id"] for p in pulls)) == count
-            for p in pulls:
-                assert p["motion_validation"]["samples"][1]["rpm"] == 18.75
-                assert len(p["motion_validation"]["samples"]) == 8
-            assert pulls[-1]["outcome"]["observation"] == {
-                None: "contact_with_travel", "missed": "no_contact", "stall-second": "loss_of_motion", "uncertain-first": "uncertain_stop", "no-start": "failed_to_start"}[fault]
-        if fault == "stall-second":
-            matched = remote["socket6_y_sweep"]["matched_sg"]
-            assert len(matched) == 8
-            assert matched[-1] == dict(window=7, control=120, contact_trial=12, delta=-108)
-        if fault == "cut-contact":
-            assert len(pulls) == 2 and pulls[-1]["status"] == "failed"
-            assert pulls[-1]["outcome"]["observation"] == "loss_of_motion"
-            assert len([r for r in pulls[-1]["motion_report"]["results"] if r["name"] == "socket6_y_load_sample"]) == 7
-        if fault == "cut-power":
+        if fault in (None, "stall", "carriage-only", "missed", "uncertain-contact", "no-start", "negative-phase"):
+            assert gates == [fixture_gate, service_motion.Y_FOAM_OBSERVE, "socket6-recovery"]
+            assert len(pulls) == 1 and pulls[0]["trial"] == "dense foam"
+            samples = pulls[0]["motion_validation"]["samples"]
+            assert len(samples) == 17 and all(s["rpm"] == 18.75 for s in samples)
+            assert samples[2]["commanded_end_mm"] < 10 and samples[-1]["commanded_start_mm"] > 17
+            assert pulls[0]["nominal_fixture_mm"] == dict(gap=10, relaxed_thickness=12,
+                approximate_compressed_thickness=5, commanded_travel=20)
+            expected = {"stall": "observed_motor_stall", "carriage-only": "carriage_loss_only", "missed": "no_contact",
+                        "uncertain-contact": "uncertain_stop", "no-start": "failed_to_start"}
+            assert pulls[0]["outcome"]["observation"] == expected.get(fault, "contact_with_travel")
+            if fault in ("stall", "carriage-only"):
+                assert samples[-1]["sg"] == 0
+        if fault in ("cut-power", "cut-contact"):
             assert len(pulls) == 1 and pulls[0]["status"] == "failed"
-            assert pulls[0]["outcome"]["observation"] == "loss_of_motion"
-            assert len([r for r in pulls[0]["motion_report"]["results"] if r["name"] == "socket6_y_load_sample"]) == 3
+            assert pulls[0]["outcome"]["observation"] == ("observed_motor_stall" if fault == "cut-contact" else "failed_to_start")
+            kept = [r for r in pulls[0]["motion_report"]["results"] if r["name"] == "socket6_y_load_sample"]
+            assert len(kept) == (15 if fault == "cut-contact" else 3)
         for change in (dict(socket6_y_sweep=False), dict(socket6_y_sweep=1), dict(socket6_sweep=True),
                        dict(socket6_diag_stop=True), dict(attended_confirmation=contract.SOCKET6_SWEEP_CONFIRMATION),
+                       dict(development_artifact_sha256="63825ec694429ff891185574fbdb49bbcf2b6dcb0d4508a183c2d9fbd461111b"),
+                       dict(attended_confirmation="I authorize the attended Y free-space control and bounded cushioned pull through socket 6 with motor power initially off"),
                        dict(development_artifact_sha256="49cdd6eab45171907d97bd89370a08672d634a0dc5a73e35f5c7940dc562aa2d"),
                        dict(attended_confirmation="I authorize the attended loaded Y sled pulls through socket 6 with motor power initially off"),
                        dict(attended_confirmation="I authorize the attended no-drag Y well hop and longer move through socket 6 with motor power initially off"),
@@ -489,19 +475,8 @@ def test_windows_attendance_loss_revokes_owner_without_another_request(pilot, mo
         owner.finish({"status": "failed"}, verified=True)
 
 
-def test_cushion_envelope_accounts_for_start_tolerance_and_free_excursion():
-    from tools import service_motion
-    control, contact = map(service_motion.cushion_envelope, service_motion.Y_TRIALS)
-    assert control["gap_min_mm"] == 50 - 3 and control["gap_max_mm"] == 50 + 3
-    assert control["outward_bound_mm"] < control["gap_min_mm"]
-    # A fixed travel reaching the far original mark can strike the backing at the near mark.
-    assert control["gap_max_mm"] >= control["gap_min_mm"] + 5
-    assert contact["gap_min_mm"] == 8 and contact["gap_max_mm"] == 9
-    assert contact["compression_bound_mm"] == 3 and contact["rigid_clearance_min_mm"] == 2
-    assert contact["outward_bound_mm"] == 11
-
-
-def test_loaded_pull_permits_refuse_replay_out_of_order_and_retired_collector(tmp_path, monkeypatch):
+def test_foam_pull_permit_is_single_use_even_after_full_start(tmp_path, monkeypatch):
+    import sqlite3
     from tools import service_motion
     session = str(uuid4())
     monkeypatch.setattr(attended.hil, "hil_boot_id", lambda: "test-boot")
@@ -515,29 +490,22 @@ def test_loaded_pull_permits_refuse_replay_out_of_order_and_retired_collector(tm
             nonce, = owner.conn.execute("SELECT nonce FROM motion_2019_gates WHERE session=? AND stage=?",
                                         (session, stage)).fetchone()
             service_motion.answer_gate(owner.conn, session, run, stage, nonce, True)
-        def issue(index, run):
-            return attended.issue(owner, "candidate", 3, run, socket6_y=True, load_index=index)
-        confirm(service_motion.Y_READY[0], 50)
+        def issue(run):
+            return attended.issue(owner, "candidate", 3, run, socket6_y=True)
+        confirm(service_motion.Y_FOAM_READY, 50)
         with pytest.raises(ValueError, match="different run"):
-            issue(0, 99)
-        first = issue(0, 50)
-        with pytest.raises(ValueError, match="already issued"):
-            issue(0, 50)
+            issue(99)
+        first = issue(50)
+        with pytest.raises(sqlite3.IntegrityError):
+            issue(50)
         scope = attended.Socket6YSession(owner.conn, session, first)
         scope.start(len, b"probe", 51, "SAFE")
         scope.probe_run = 51
         scope.start(len, b"pull", 52, "FULL")
-        confirm(service_motion.Y_OBSERVE[0], 52)
-        confirm(service_motion.Y_READY[1], 52)
-        second = issue(1, 52)
-        assert not scope.guarded_write(lambda _: pytest.fail("retired permit wrote to UART"), b"resume")
         with pytest.raises(ValueError):
             scope.start(len, b"repeat", 53, "FULL")
-        with pytest.raises(ValueError):
-            attended.Socket6YSession(owner.conn, session, first)
-        assert attended.Socket6YSession(owner.conn, session, second).allowed()
-        with pytest.raises(ValueError, match="Invalid cushion trial"):
-            issue(2, 52)
+        with pytest.raises(sqlite3.IntegrityError):
+            issue(50)
         owner.finish({"status": "passed"}, verified=True)
 
 

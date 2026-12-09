@@ -146,17 +146,17 @@ def analyze_y_profile(report):
     return dict(selector=2750, run_id=report["run_id"], moves=moves)
 
 
-def analyze_cushion_pull(report):
+def analyze_foam_pull(report):
     validate_attended_handshake(report)
-    due = (40, 200, 395, 570, 650, 730, 810, 890)
+    due = (100, 450, 770, 850, 930, 1010, 1090, 1170, 1250, 1330, 1410, 1490, 1570, 1650, 1730, 1810, 1890)
     rows = report["results"]
     expected = [(1006, "fw_build_info"), (1041, "crash_record_retained_safe")]
     expected.extend((2751 + i, "socket6_y_load_sample") for i in range(len(due)))
-    expected.extend(((2799, "socket6_y_move"), (2750, "socket6_y_cushion")))
+    expected.extend(((2799, "socket6_y_move"), (2750, "socket6_y_foam")))
     if (report["profile"] != "FULL" or report["aborted"] is not False or report.get("reset_report")
             or report.get("startup_reset_report") or report["summary"] != dict(total=len(expected), passed=len(expected), failed=0)
             or [(r["test_id"], r["name"]) for r in rows] != expected or not all(r["pass"] is True for r in rows)
-            or type(rows[0]["metrics"].get("s6pad")) is not int or rows[0]["metrics"]["s6pad"] != 1):
+            or type(rows[0]["metrics"].get("s6foam")) is not int or rows[0]["metrics"]["s6foam"] != 1):
         raise ValueError("Incomplete loaded Y trace or incorrect candidate")
     end_pos = end_time = 0
     samples = []
@@ -166,26 +166,26 @@ def analyze_cushion_pull(report):
             raise ValueError("Incomplete loaded Y sample")
         span = m["p1"] - m["p0"]
         if ((m["i"], m["phase"]) != (i, 1) or not target <= m["p0"] <= target + 6
-                or m["p0"] < end_pos or m["p1"] >= 975 or span < 32 or not 0 < m["ref"] <= 0xffffffff
+                or m["p0"] < end_pos or m["p1"] >= 1975 or span < 32 or not 0 < m["ref"] <= 0xffffffff
                 or not 0 < m["dt"] or abs(m["dt"] - m["ref"]) > m["ref"] // 20
                 or not 0 <= m["sg"] <= 510 or m["sg"] % 2
                 or not (m["p0"] - 1) * 89500 <= m["t0"] <= (m["p0"] - 1) * 90500 + 25 * 360000
-                or not end_time <= m["t0"] < m["t0"] + m["dt"] <= 620 * 180000
+                or not end_time <= m["t0"] < m["t0"] + m["dt"] <= 1120 * 180000
                 or m["ref"] != 90000 * span):
             raise ValueError("Invalid load sample timing, phase, speed or SG_RESULT")
-        samples.append(dict(m, phase_name="cruise",
+        samples.append(dict(m, phase_name="cruise", commanded_start_mm=m["p0"]/100, commanded_end_mm=m["p1"]/100,
                             start_ms=m["t0"]/180000, end_ms=(m["t0"] + m["dt"])/180000,
                             rpm=180_000_000 * span * 60 / (6400 * m["dt"])))
         end_pos, end_time = m["p1"], m["t0"] + m["dt"]
     move, finish = (r["metrics"] for r in rows[-2:])
     if (any(type(move.get(k)) is not int for k in ("dir", "n", "peak", "ramp", "m0", "m1", "drv", "win", "dt"))
-            or (move["dir"], move["n"], move["peak"], move["ramp"], move.get("stage")) != (0, 1000, 2000, 25, "ok")
-            or not end_time <= move["dt"] < 620 * 180000
-            or not 299 * 89500 <= move["win"] < 200 * 180000
-            or not 699 * 89500 <= move["dt"] - move["win"] < 700 * 90500 + 25 * 360000
+            or (move["dir"], move["n"], move["peak"], move["ramp"], move.get("stage")) != (0, 2000, 2000, 25, "ok")
+            or not end_time <= move["dt"] < 1120 * 180000
+            or not 1099 * 89500 <= move["win"] < 600 * 180000
+            or not 899 * 89500 <= move["dt"] - move["win"] < 900 * 90500 + 25 * 360000
             or not 0 <= move["drv"] <= 0xffffffff or move["drv"] & 0xc0000f3f != 0x40000000
             or not 0 <= move["m0"] < 1024 or not 0 <= move["m1"] < 1024
-            or (move["m1"] - move["m0"]) % 1024 not in (8000 % 1024, -8000 % 1024)):
+            or (move["m1"] - move["m0"]) % 1024 not in (16000 % 1024, -16000 % 1024)):
         raise ValueError("Invalid loaded Y direction, edge budget, phase or moving driver status")
     terminal = dict(stage="restore", legs=1, restore=1, off=1, irq=1, uart="ok", op=0)
     if finish != terminal or any(type(finish[k]) is not type(v) for k, v in terminal.items()):

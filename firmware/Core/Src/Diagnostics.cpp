@@ -163,7 +163,7 @@ static constexpr DiagnosticTestDescriptor kDiagnosticTests[] = {
 #if LC_SOCKET6_DIAG_STOP
     {2740u, "socket6_diag_stop", "motion", "FULL", "explicit_selection"},
 #elif LC_SOCKET6_Y_SWEEP
-    {2750u, "socket6_y_cushion", "motion", "FULL", "explicit_selection"},
+    {2750u, "socket6_y_foam", "motion", "FULL", "explicit_selection"},
 #else
     {2710u, "socket6_sg_sweep", "motion", "FULL", "explicit_selection"},
     {2196u, "socket6_unloaded_motor", "motion", "FULL", "explicit_selection"},
@@ -484,7 +484,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 #if LC_SOCKET6_DIAG_STOP
                ";s6diag=1"
 #elif LC_SOCKET6_Y_SWEEP
-               ";s6pad=1"
+               ";s6foam=1"
 #elif LC_SOCKET6_PILOT
                ";s6motor=1;s6sg=1"
 #endif
@@ -611,7 +611,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                    r.direction, r.edges, r.peak, r.ramp, (unsigned long)r.m0, (unsigned long)r.m1,
                    (unsigned long)r.status, (unsigned long)r.windowCycles, (unsigned long)r.motionCycles, r.stage);
           runOne(2799, "socket6_y_move", strcmp(r.stage, "ok") == 0, row);
-          runOne(2750, "socket6_y_cushion", ok, metrics);
+          runOne(2750, "socket6_y_foam", ok, metrics);
 #else
           for (unsigned leg = 0; leg < readings.attempted && !_selfTestAbortRequested; ++leg) {
             const auto &r = readings.speeds[leg];

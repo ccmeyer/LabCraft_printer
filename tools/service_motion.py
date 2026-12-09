@@ -34,38 +34,24 @@ PROMPTS = {
 }
 
 
-Y_TRIALS = ("free-space control", "cushioned contact")
-Y_READY = ("socket6-y-fixture", "cushion-ready")
-Y_OBSERVE = ("control-observe", "cushion-observe")
-PROMPTS[Y_READY[0]] = (
-    "Motor power OFF, logic ON. Y on J13, J4 empty, J29 connected. Exercise J29 for one second, "
-    "then release for one second. No sled. At the original mark confirm 47–53 mm of free travel "
-    "away from home to the relaxed cushion. Mark the start and measure maximum outward travel. "
-    "Other axes inhibited, Z supported. Hands clear, cutoff in reach. Power ON, Y for the 10 mm control.")
-PROMPTS[Y_OBSERVE[0]] = (
-    "Motor power OFF, logic ON. Y only if motion was smooth, away from home, and the maximum "
-    "outward excursion including coast and measurement uncertainty was within 9.5–10.5 mm. "
-    "S = lost motion, F = failed start, N = outside bounds or uncertain. Only Y admits contact setup.")
-PROMPTS[Y_READY[1]] = (
-    "Motor power OFF. Manually set and mark an 8–9 mm gap to the relaxed cushion. Verify that range "
-    "including measurement uncertainty, at least 5 mm from first touch to rigid contact, and at "
-    "least 13 mm from the carriage to rigid contact. Stop must be secure and square. Remove gauge, "
-    "hands and tools. Cut power on loss of travel, stop displacement or unexpected motion. "
-    "Power ON, Y for one identical outward move; N if you cannot verify the setup.")
-PROMPTS[Y_OBSERVE[1]] = (
-    "Motor power OFF, logic ON. Y = observed compression with continued travel, M = missed cushion, "
-    "S = observed contact then loss of travel, F = failed to start, N = uncertain or other stop.")
-
-
-def cushion_envelope(trial):
-    """Fixture limits in mm, conditional on the operator checking the control excursion and gap."""
-    gap_min, gap_max = {Y_TRIALS[0]: (47, 53), Y_TRIALS[1]: (8, 9)}[trial]
-    # The operator checks the entire free excursion, including coast. Reserve a further
-    # 0.5 mm for trial-to-trial variation before comparing with the rigid backing.
-    excursion_max = 10.5 + 0.5
-    return dict(gap_min_mm=gap_min, gap_max_mm=gap_max, outward_bound_mm=excursion_max,
-                compression_bound_mm=max(0, excursion_max - gap_min),
-                rigid_clearance_min_mm=gap_min + 5 - excursion_max)
+Y_FOAM_READY = "socket6-y-fixture"
+Y_FOAM_OBSERVE = "foam-observe"
+FOAM_FIXTURE_MM = dict(gap=10, relaxed_thickness=12, approximate_compressed_thickness=5,
+                       commanded_travel=20)
+FOAM_OBSERVATIONS = {"confirmed": "contact_with_travel", "missed": "no_contact",
+                     "stalled": "observed_motor_stall", "carriage_stopped": "carriage_loss_only",
+                     "failed_start": "failed_to_start", "denied": "uncertain_stop"}
+PROMPTS[Y_FOAM_READY] = (
+    "Motor power OFF, logic ON. Y on J13, J4 empty, J29 connected. Press the Y home switch for "
+    "one second and release for one second. Secure the 12 mm dense foam against the far end. "
+    "Set 10 mm from the carriage to the relaxed face and verify at least 22 mm to the rigid backing "
+    "along the actual path. Remove the gauge. No sled, other axes inhibited, Z supported. "
+    "Observe the carriage and marked motor pulley. Hands clear, cutoff in reach. "
+    "Power ON, Y for ONE 20 mm outward command. Cut power for a shifting fixture or unexpected motion.")
+PROMPTS[Y_FOAM_OBSERVE] = (
+    "Motor power OFF, logic ON. S = saw the motor pulley stop advancing against the foam before "
+    "the command ended. L = carriage lost travel but motor stall unconfirmed. Y = visible "
+    "compression with continued travel, M = missed foam, F = failed start, N = uncertain.")
 
 
 def open_gate(db, session, run, stage, max_seconds):
@@ -101,10 +87,8 @@ def gate_status(db, session, stage):
 def answer_gate(db, session, run, stage, nonce, affirmative):
     answer = "confirmed" if affirmative is True else "denied" if affirmative is False else affirmative
     valid = {"confirmed", "denied"}
-    if stage in Y_OBSERVE:
-        valid.update(("stalled", "failed_start"))
-    if stage == Y_OBSERVE[1]:
-        valid.add("missed")
+    if stage == Y_FOAM_OBSERVE:
+        valid.update(FOAM_OBSERVATIONS)
     if answer not in valid:
         raise ValueError("Invalid operator answer")
     with db:
@@ -122,10 +106,8 @@ def wait_for_operator(db, session, run, stage):
     open_gate(db, session, run, stage, 120)
     while (status := gate_status(db, session, stage)) == "pending":
         time.sleep(0.1)
-    if stage in Y_OBSERVE and status in ("confirmed", "stalled", "failed_start", "denied", "missed"):
-        return dict(gate_receipt(db, session, stage, expected=status),
-                    observation={"confirmed": "smooth" if stage == Y_OBSERVE[0] else "contact_with_travel",
-                                 "missed": "no_contact", "stalled": "loss_of_motion", "failed_start": "failed_to_start", "denied": "uncertain_stop"}[status])
+    if stage == Y_FOAM_OBSERVE and status in FOAM_OBSERVATIONS:
+        return dict(gate_receipt(db, session, stage, expected=status), observation=FOAM_OBSERVATIONS[status])
     if status != "confirmed":
         raise ValueError(f"Operator {stage} confirmation {status}")
     return gate_receipt(db, session, stage)
@@ -176,7 +158,7 @@ def operator_console(session):
                     seen.add(stage)
                     # Discard type-ahead, including an unfinished line from the preceding prompt.
                     termios.tcflush(fd, termios.TCIFLUSH)
-                    choices = "Y/M/F/S/N" if stage == Y_OBSERVE[1] else "Y/F/S/N" if stage == Y_OBSERVE[0] else "Y/N"
+                    choices = "Y/M/F/L/S/N" if stage == Y_FOAM_OBSERVE else "Y/N"
                     print(f"{PROMPTS[stage]}\nEnter {choices} and press Enter.", flush=True)
                     try:
                         while gate_status(db, session, stage) == "pending":
@@ -188,14 +170,14 @@ def operator_console(session):
                                 return  # Terminal detached. The Pi owns the pending gate and deadline.
                             reply = line.strip().lower()
                             affirmative = reply in (b"y", b"yes")
-                            observed = {b"s": "stalled", b"f": "failed_start"}.get(reply) if stage in Y_OBSERVE else None
-                            if stage == Y_OBSERVE[1] and reply == b"m":
-                                observed = "missed"
+                            observed = None
+                            if stage == Y_FOAM_OBSERVE:
+                                observed = {b"s": "stalled", b"l": "carriage_stopped", b"f": "failed_start", b"m": "missed"}.get(reply)
                             if not line.endswith(b"\n") or not (observed or affirmative or reply in (b"n", b"no", b"abort")):
                                 print(f"Please enter {choices}.", flush=True)
                                 continue
                             answer_gate(db, session, run, stage, nonce, observed or affirmative)
-                            print("Recorded." if stage in Y_OBSERVE else "Confirmed." if affirmative else "Declined.", flush=True)
+                            print("Recorded." if stage == Y_FOAM_OBSERVE else "Confirmed." if affirmative else "Declined.", flush=True)
                             break
                     except ValueError as exc:
                         print(exc, flush=True)

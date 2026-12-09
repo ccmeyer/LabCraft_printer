@@ -357,14 +357,14 @@ struct ProfileRig : UnloadedRig {
         return ok;
     }
 };
-TEST(Socket6Unloaded, CushionControlAndContactUseTheSameEightCruiseWindows) {
+TEST(Socket6Unloaded, FoamPullSamplesBeforeContactThroughTheFinalCompression) {
     ProfileRig rig; yp::Schedule schedule; yp::Result result;
     CHECK(yp::run(rig, rig, schedule, result));
     LONGS_EQUAL(1, result.attempted); LONGS_EQUAL(1, rig.legs);
-    LONGS_EQUAL(8, rig.reads); LONGS_EQUAL(1000, rig.net);
+    LONGS_EQUAL(17, rig.reads); LONGS_EQUAL(2000, rig.net);
     const auto &leg = result.leg;
-    LONGS_EQUAL(0, leg.direction); LONGS_EQUAL(1000, leg.edges);
-    LONGS_EQUAL(2000, leg.peak); LONGS_EQUAL(25, leg.ramp); LONGS_EQUAL(8, leg.taken);
+    LONGS_EQUAL(0, leg.direction); LONGS_EQUAL(2000, leg.edges);
+    LONGS_EQUAL(2000, leg.peak); LONGS_EQUAL(25, leg.ramp); LONGS_EQUAL(17, leg.taken);
     uint32_t priorEnd = 0;
     for (unsigned j = 0; j < leg.taken; ++j) {
         const auto &s = leg.samples[j];
@@ -374,6 +374,8 @@ TEST(Socket6Unloaded, CushionControlAndContactUseTheSameEightCruiseWindows) {
         LONGS_EQUAL(s.cycles, s.plannedCycles); CHECK(s.last - s.first >= 32);
         if (s.phase == 1) LONGS_EQUAL(90000u*(s.last-s.first), s.cycles);
     }
+    CHECK(leg.samples[2].last < 1000);
+    CHECK(leg.samples[14].first > 1700 && leg.samples[16].last >= 1960);
     CHECK(rig.off && result.motor.restored && result.motor.disabled);
 }
 TEST(Socket6Unloaded, LastValidSamplesSurvivePowerCutAndThereIsNoReturnMove) {
@@ -381,7 +383,7 @@ TEST(Socket6Unloaded, LastValidSamplesSurvivePowerCutAndThereIsNoReturnMove) {
     CHECK_FALSE(yp::run(rig, rig, plan, result));
     LONGS_EQUAL(1, rig.legs); LONGS_EQUAL(1, result.leg.taken);
     CHECK(result.leg.samples[0].plannedCycles > 0);
-    CHECK(rig.off && rig.net < 1000 && rig.net > 0);
+    CHECK(rig.off && rig.net < 2000 && rig.net > 0);
 }
 TEST(Socket6Unloaded, YProfileRejectsLostMotionBadLoadAndMismeasuredSpeedBeforeNextLeg) {
     for (auto fault : {ProfileRig::Frozen, ProfileRig::LateRead, ProfileRig::BadSG, ProfileRig::Timing,

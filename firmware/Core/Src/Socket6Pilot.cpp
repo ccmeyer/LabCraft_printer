@@ -458,7 +458,7 @@ public:
     YFixture(UartPin &io, bool (*guard)(void *), void *ctx) : MotorFixture(guard, ctx), line(io) {}
     bool running() {
         if (train->done) return false;
-        if (!intact() || HAL_GetTick()-started >= 900u || (GPIOD->IDR & GPIO_PIN_4)) {
+        if (!intact() || HAL_GetTick()-started >= 1350u || (GPIOD->IDR & GPIO_PIN_4)) {
             const auto mask = __get_PRIMASK();
             __disable_irq();
             if (!train->done) train->finish("motion_guard");
@@ -663,7 +663,7 @@ int Socket6_RunMotor(char *metrics, size_t capacity, bool (*live)(void *), void 
 bool Socket6_RunYProfile(Socket6::ProfileY::Result &result, char *metrics, size_t capacity,
                          bool (*live)(void *), void *context) {
     static Socket6::ProfileY::Schedule plan;
-    static unsigned remaining = 2; // One free-space control and one cushioned pull per candidate boot.
+    static bool used = false; // One attempt per candidate boot, including a failed admission.
 #else
 bool Socket6_RunSweep(Socket6::SweepResult &result, char *metrics, size_t capacity,
                       bool (*live)(void *), void *context) {
@@ -681,10 +681,9 @@ bool Socket6_RunSweep(Socket6::SweepResult &result, char *metrics, size_t capaci
         (EXTI->IMR & EXTI->RTSR & EXTI->FTSR & GPIO_PIN_9) && NVIC_GetEnableIRQ(EXTI9_5_IRQn);
     const bool witnessed = route && (yLimit.clear(yInput()) || yLimit.arm(yInput(), HAL_GetTick()));
     __set_PRIMASK(mask);
-    const bool admitted = remaining && witnessed && irq;
-    if (admitted) --remaining;
+    const bool admitted = !used && witnessed && irq;
+    used = true;
     const bool ok = admitted && Socket6::ProfileY::run(bus, fixture, plan, result) && yClear();
-    if (!ok) remaining = 0;
     if (!witnessed) result.motor.stage = "y_switch_proof";
     else if (!yClear()) result.motor.stage = "y_limit";
 #else
