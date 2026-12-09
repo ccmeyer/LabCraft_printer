@@ -1,0 +1,140 @@
+"""Bounded socket 6 Y search. One decision per completed, witnessed pull."""
+
+from dataclasses import dataclass
+
+MAX_PULLS = 20
+MAX_THRESHOLD = 48
+REPEATS = 5
+OBSERVATIONS = {
+    "c": "stopped_at_pad", "s": "skipped_at_pad", "e": "stopped_before_pad",
+    "f": "free_move_completed", "m": "did_not_reach_or_stall", "u": "uncertain",
+}
+
+
+@dataclass(frozen=True)
+class Trial:
+    number: int
+    threshold: int
+    fixture: str
+
+    def __post_init__(self):
+        if (type(self.number) is not int or not 1 <= self.number <= MAX_PULLS
+                or type(self.threshold) is not int or not 1 <= self.threshold <= MAX_THRESHOLD
+                or self.fixture not in ("contact", "free")):
+            raise ValueError("Invalid Y threshold trial")
+
+    @property
+    def selector(self):
+        return 0x9000 + (self.number - 1) * 64 + self.threshold
+
+    def gate(self, phase):
+        return f"ys-{self.number}-{self.fixture}-{self.threshold}-{phase}"
+
+
+def parse_gate(stage):
+    fields = stage.split("-")
+    if len(fields) != 5 or fields[0] != "ys" or fields[-1] not in ("ready", "observe"):
+        return None
+    try:
+        trial = Trial(int(fields[1]), int(fields[3]), fields[2])
+    except ValueError:
+        return None
+    return trial if stage == trial.gate(fields[-1]) else None
+
+
+def prompt(trial, phase):
+    prefix = f"Pull {trial.number}/{MAX_PULLS}, SGTHRS {trial.threshold}, {trial.fixture}. "
+    if phase == "observe":
+        return prefix + ("Switch motor power OFF, keep logic ON. What did you see? "
+            "C = reached the pad and stopped cleanly, S = reached the pad and clicked/skipped, "
+            "E = stopped early before its target, F = completed the smooth free-space move, "
+            "M = ran without reaching or stalling at the pad, U = unsure/stop.")
+    setup = ("Position Y at the mark about 10 mm before the secured padded stop."
+             if trial.fixture == "contact" else
+             "Position Y for a free-space control with ample clearance beyond the full 30 mm move and coast, away from home.")
+    return prefix + "Motor power OFF, reposition by hand. " + setup + (
+        " Remove the gauge and clear hands/tools. When ready, switch motor power ON and enter Y "
+        "for ONE outward move, up to 3,000 edges. N ends the search.")
+
+
+def classify(trial, tripped, observed):
+    if type(tripped) is not bool:
+        raise ValueError("Missing verified DIAG result")
+    if tripped and observed == "stopped_before_pad":
+        return "early"
+    if trial.fixture == "free":
+        return "clear" if not tripped and observed == "free_move_completed" else "inconclusive"
+    if tripped and observed == "stopped_at_pad":
+        return "hit"
+    if observed == "skipped_at_pad":
+        return "late" if tripped else "miss"
+    return "inconclusive"
+
+
+class Search:
+    def __init__(self):
+        self.history = []
+        self.next = Trial(1, 24, "contact")
+        self.status = "searching"
+        self.candidate = None
+        self.low, self.high, self.early = 0, None, MAX_THRESHOLD + 1
+        self.confirmation = []
+
+    def finish(self, status):
+        self.status = status
+        self.next = None
+
+    def schedule(self, threshold, fixture):
+        if len(self.history) >= MAX_PULLS:
+            self.finish("pull_limit")
+        else:
+            self.next = Trial(len(self.history) + 1, threshold, fixture)
+
+    def record(self, trial, tripped, observed):
+        if trial != self.next or self.next is None:
+            raise ValueError("Unexpected or already consumed trial")
+        result = classify(trial, tripped, observed)
+        self.history.append(dict(number=trial.number, threshold=trial.threshold, fixture=trial.fixture,
+                                 diag=tripped, observation=observed, result=result))
+        if result == "inconclusive":
+            self.finish(result)
+            return
+        if self.confirmation:
+            _, _, expected = self.confirmation.pop(0)
+            if result not in expected:
+                self.finish("boundary_did_not_repeat")
+                return
+            if not self.confirmation:
+                self.finish("qualified")
+                return
+        else:
+            if result == "early" and self.high is not None:
+                self.finish("inconsistent_boundary")
+                return
+            if result == "hit":
+                self.high = trial.threshold
+            elif result == "early":
+                self.early = trial.threshold
+            else:
+                self.low = trial.threshold
+            if self.high == self.low + 1:
+                self.candidate = self.high
+                if self.low:
+                    self.confirmation.append((self.low, "contact", ("miss", "late")))
+                self.confirmation.extend([(self.high, "free", ("clear",)),
+                                          (self.high, "contact", ("hit",))] * REPEATS)
+            else:
+                ceiling = self.high or self.early
+                if ceiling <= self.low + 1:
+                    self.finish("no_separation")
+                    return
+                if self.high == 24 and self.low == 0 and len(self.history) == 1:
+                    threshold = 16
+                elif self.low == 24 and ceiling == MAX_THRESHOLD + 1 and len(self.history) == 1:
+                    threshold = 32
+                else:
+                    threshold = (self.low + ceiling) // 2
+                self.schedule(threshold, "contact")
+                return
+        threshold, fixture, _ = self.confirmation[0]
+        self.schedule(threshold, fixture)

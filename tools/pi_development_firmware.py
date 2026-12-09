@@ -445,7 +445,7 @@ def pin_runner(development, commit, session, *, bench, wired=False, attended=Fal
     trusted = session / "runner"
     for relative in ("firmware/hil/flash_and_test.sh", "FreeRTOS-interface/dfu_update.py", "tools/run_selftest.py",
                      "tools/firmware_state.py", "tools/firmware_safe_hil.py", "tools/__init__.py", "tools/pi_hil_session.py",
-                     *(("tools/service_motion.py", "tools/qualification/manifests/motion_envelope_service_v1.json", "tools/attended_pressure.py", "tools/pressure_cadence_report.py", "tools/motion_completion_report.py", "tools/hil_pilot_contract.py") if attended else ()),
+                     *(("tools/service_motion.py", "tools/y_threshold_search.py", "tools/qualification/manifests/motion_envelope_service_v1.json", "tools/attended_pressure.py", "tools/pressure_cadence_report.py", "tools/motion_completion_report.py", "tools/hil_pilot_contract.py") if attended else ()),
                      *(("tools/lc001_bench.py",) if bench else ()),
                      *(("tools/lc001_restore_dfu.py",) if wired else ())):
         dest = trusted / relative.removeprefix("firmware/")
@@ -676,7 +676,8 @@ def execute_firmware(request, owner):
     diag = request.get("socket6_diag_stop") is True
     y_sweep = request.get("socket6_y_sweep") is True
     y_contact = request.get("socket6_y_start_in_contact") is True
-    socket6_key = "socket6_y_sweep" if y_sweep else "socket6_diag_stop" if diag else "socket6_sweep" if sweep else "socket6_motor"
+    y_search = request.get("socket6_y_threshold_search") is True
+    socket6_key = "socket6_y_threshold_search" if y_search else "socket6_y_sweep" if y_sweep else "socket6_diag_stop" if diag else "socket6_sweep" if sweep else "socket6_motor"
     probe_key = ("operator_print" if operator_print else "production_service" if service else "app_mcu" if idle else "attended_2019" if envelope else socket6_key if motor6 else "attended_2002" if motion else "attended_2104" if attended else
                  "socket6_config" if request.get("socket6_id") else "pressure_freshness" if request.get("pressure_freshness_id") else
                  "same_image_retest" if comparison_leg == 3 else None)
@@ -1089,7 +1090,7 @@ def execute_firmware(request, owner):
                         if diag:
                             capability, collector_mode = "s6diag", ["socket6-diag"]
                         elif y_sweep:
-                            capability, collector_mode = "s6foam", ["socket6-y"]
+                            capability, collector_mode = ("s6search", ["socket6-search"]) if y_search else ("s6foam", ["socket6-y"])
                     evidence_key = "motion" if motion else "pressure"
                     stamp = pilot_build_stamp(artifact.read_bytes())
                     pilot_live_stamp(prior_raw, stamp)
@@ -1104,11 +1105,13 @@ def execute_firmware(request, owner):
                             fixture = "socket6-diag-fixture"
                         elif y_sweep:
                             fixture = service_motion.Y_CONTACT_READY if y_contact else service_motion.Y_FOAM_READY
+                        if y_search:
+                            fixture = service_motion.SEARCH_FIXTURE
                         report["motion_fixture"] = service_motion.wait_for_operator(owner.conn, owner.id, prior_raw["run_id"], fixture)
                         continuity(335 if motor6 else 660)
-                    def collect_once(folder, pull, previous_run):
+                    def collect_once(folder, pull, previous_run, trial=None):
                         token = attended_pressure.issue(owner, stamp, boot, previous_run, motion=motion, envelope=envelope, socket6_motor=motor6, socket6_sweep=sweep, socket6_diag=diag, socket6_y=y_sweep,
-                                                        y_start_in_contact=y_contact)
+                                                        y_start_in_contact=y_contact, search_trial=trial)
                         env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
                         env["LABCRAFT_MOTION_PERMIT" if motion else "LABCRAFT_PRESSURE_PERMIT"] = token
                         env.pop("LABCRAFT_DFU_PERMIT", None)
@@ -1136,6 +1139,8 @@ def execute_firmware(request, owner):
                             analyze = motion_completion_report.analyze_sweep if sweep else motion_completion_report.analyze_socket6
                             if diag:
                                 analyze = lambda raw: motion_completion_report.analyze_diag_stop(raw, require_counter=True)
+                            elif trial is not None:
+                                analyze = lambda raw: motion_completion_report.analyze_y_search(raw, trial)
                             elif y_sweep:
                                 analyze = motion_completion_report.analyze_foam_pull
                         pull[evidence_key + "_validation"] = dict(analyze(raw),
@@ -1152,7 +1157,43 @@ def execute_firmware(request, owner):
                         pilot_live_stamp(raw, stamp)
                         pull["status"] = "passed"
 
-                    if y_sweep:
+                    if y_search:
+                        search = service_motion.y_search.Search()
+                        previous_run = prior_raw["run_id"]
+                        campaign = folder
+                        result["pulls"] = pulls = []
+                        while search.next is not None:
+                            if owner.expires - owner.reserve - owner.clock() < 160:
+                                search.finish("time_limit")
+                                break
+                            if continuity(0) != before:
+                                raise ValueError("Candidate flash history changed between pulls")
+                            trial = search.next
+                            folder = campaign / f"pull-{trial.number}"
+                            folder.mkdir(exist_ok=False)
+                            pull = dict(index=trial.number, threshold=trial.threshold, fixture=trial.fixture, status="pending")
+                            pulls.append(pull)
+                            try:
+                                pull["ready"] = service_motion.wait_for_operator(owner.conn, owner.id, previous_run, trial.gate("ready"))
+                                if continuity(35) != before:
+                                    raise ValueError("Candidate flash history changed before Y pull")
+                                collect_once(folder, pull, previous_run, trial)
+                                previous_run = pull["motion_report"]["run_id"]
+                                outcome = service_motion.wait_for_operator(owner.conn, owner.id, previous_run, trial.gate("observe"))
+                                pull["outcome"] = outcome
+                                search.record(trial, pull["motion_validation"]["trip"], outcome["observation"])
+                                pull["classification"] = search.history[-1]["result"]
+                            except Exception as exc:
+                                pull.update(status="failed", error=str(exc))
+                                raise
+                            finally:
+                                atomic_json(folder / "pull.json", pull)
+                        result["search_status"] = search.status
+                        result["qualified_threshold"] = search.candidate if search.status == "qualified" else None
+                        if search.status != "qualified":
+                            raise ValueError("Y threshold search ended: " + search.status)
+                        result.update(collector_evidence=pulls[-1]["collector_evidence"], status="passed")
+                    elif y_sweep:
                         pull = dict(trial="pad at fixed frame stop" if y_contact else "dense foam", index=0,
                                     ready=report["motion_fixture"], status="failed",
                                     nominal_fixture_mm=dict(gap=0) if y_contact else service_motion.FOAM_FIXTURE_MM)
@@ -1370,6 +1411,8 @@ def session_grant(request):
     motor_image = SOCKET6_SWEEP_IMAGE if request.get("socket6_sweep") else SOCKET6_MOTOR_IMAGE
     if request.get("socket6_diag_stop"):
         motor_image = SOCKET6_DIAG_IMAGE
+    elif request.get("socket6_y_threshold_search"):
+        motor_image = SOCKET6_Y_SEARCH_IMAGE
     elif request.get("socket6_y_sweep"):
         motor_image = SOCKET6_Y_IMAGE
     if motor6 and request.get("development_artifact_sha256") != motor_image:
@@ -1558,7 +1601,7 @@ def firmware_session(request, attendance_fd=None):
         if owner.previous_sessions:
             has_gates = owner.conn.execute("SELECT 1 FROM sqlite_master WHERE name='motion_2019_gates'").fetchone()
             powered = [sid for sid in owner.previous_sessions if has_gates and owner.conn.execute(
-                "SELECT 1 FROM motion_2019_gates WHERE session=? AND stage IN ('fixture','print-fixture','socket6-fixture','socket6-sweep-fixture','socket6-diag-fixture','socket6-y-fixture','socket6-y-contact-fixture')", (sid,)).fetchone()]
+                "SELECT 1 FROM motion_2019_gates WHERE session=? AND stage IN ('fixture','print-fixture','socket6-fixture','socket6-sweep-fixture','socket6-diag-fixture','socket6-y-fixture','socket6-y-contact-fixture','socket6-y-search-fixture')", (sid,)).fetchone()]
             if (powered or request.get("motion_recovery")) and not (
                     request.get("motion_recovery") and powered == owner.previous_sessions == [request.get("recovery_of")]):
                 owner.finish({"status": "failed", "error": "Original powered session requires attended recovery"}, verified=True)
@@ -2032,6 +2075,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--socket6-id", help="Single-use attended LC-001 socket 6 configuration UUID")
     parser.add_argument("--socket6-diag-stop", action="store_true", help="Run the fixed unloaded DIAG control and trip pair")
     parser.add_argument("--socket6-y-sweep", action="store_true", help="Record SG_RESULT during one 20 mm dense-foam Y pull through socket 6")
+    parser.add_argument("--socket6-y-threshold-search", action="store_true", help="Choose SGTHRS between operator-gated 30 mm Y pulls")
     parser.add_argument("--socket6-y-start-in-contact", action="store_true", help="Begin the Y pull with the carriage touching the pad at the fixed frame stop")
     parser.add_argument("--socket6-sweep", action="store_true", help="Replace the quarter-turn with the fixed, separately granted SG_RESULT sweep")
     parser.add_argument("--attended-socket6-id", help="Single-use unloaded motor session UUID")
@@ -2075,6 +2119,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     motor6_image = pilot_contract.SOCKET6_SWEEP_IMAGE if args.socket6_sweep else pilot_contract.SOCKET6_MOTOR_IMAGE
     if args.socket6_diag_stop:
         motor6_image = pilot_contract.SOCKET6_DIAG_IMAGE
+    elif args.socket6_y_threshold_search:
+        motor6_image = pilot_contract.SOCKET6_Y_SEARCH_IMAGE
     elif args.socket6_y_sweep:
         motor6_image = pilot_contract.SOCKET6_Y_IMAGE
     motion = envelope or motor6 or args.action == "attended-2002"
@@ -2232,6 +2278,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                             "SAFE capability probe", "sample unloaded SG_RESULT at 500, 1000 and 2000 microsteps/s" if args.socket6_sweep else "one fixed quarter-turn out and back", "confirm power OFF", "release SAFE"]
                 if args.socket6_diag_stop:
                     sequence[3] = "37.5 RPM unloaded control and sensitive DIAG stop, hands clear"
+                elif args.socket6_y_threshold_search:
+                    sequence[1] = "Y on J13, J29 switch proof with motor power OFF, padded stop away from home"
+                    sequence[3] = "one flash, at most 20 separately readied 3000-edge outward pulls; adaptive SGTHRS 1..48, power OFF to observe/reposition"
                 elif args.socket6_y_sweep:
                     sequence[1] = "Y on J13, 10 mm gap to 12 mm dense foam, at least 22 mm to backing; J29 switch proof with motor power OFF"
                     sequence[3] = "one 2000-edge outward pull at up to 2000 edges/s; capture SG_RESULT before and through foam compression, then power OFF and record the physical outcome"
@@ -2445,6 +2494,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     request["socket6_diag_stop"] = True
                 if args.socket6_y_sweep:
                     request["socket6_y_sweep"] = True
+                    if args.socket6_y_threshold_search:
+                        request["socket6_y_threshold_search"] = True
                     if args.socket6_y_start_in_contact:
                         request["socket6_y_start_in_contact"] = True
                 if args.socket6_sweep:

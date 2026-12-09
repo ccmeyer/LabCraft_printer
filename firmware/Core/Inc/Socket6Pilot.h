@@ -11,7 +11,7 @@
 #include "Socket6Diag.h"
 #if LC_SOCKET6_Y_SWEEP
 #include "Socket6YProfile.h"
-bool Socket6_RunYProfile(Socket6::ProfileY::Result &, char *, size_t, bool (*)(void *), void *);
+bool Socket6_RunYProfile(unsigned selector, Socket6::ProfileY::Result &, char *, size_t, bool (*)(void *), void *);
 #endif
 bool Socket6_RunDiag(Socket6::DiagResult &result, char *metrics, size_t capacity,
                      bool (*live)(void *), void *context);

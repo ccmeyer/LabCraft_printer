@@ -484,7 +484,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 #if LC_SOCKET6_DIAG_STOP
                ";s6diag=1"
 #elif LC_SOCKET6_Y_SWEEP
-               ";s6foam=1"
+               ";s6foam=1;s6search=1"
 #elif LC_SOCKET6_PILOT
                ";s6motor=1;s6sg=1"
 #endif
@@ -501,11 +501,17 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
       const bool pass = BuildCrashRecordSelfTestResult(snap, metrics, sizeof(metrics));
       return runOne(1041, "crash_record_retained_safe", pass, metrics);
     };
-    if (selectedDiagnosticId == 2196u || selectedDiagnosticId == 2710u || selectedDiagnosticId == 2740u || selectedDiagnosticId == 2750u) {
+#if LC_SOCKET6_Y_SWEEP
+    const bool searchSelector = selectedDiagnosticId >= Socket6::ProfileY::selectorBase &&
+        selectedDiagnosticId < Socket6::ProfileY::selectorBase + Socket6::ProfileY::maxPulls * 64;
+#else
+    constexpr bool searchSelector = false;
+#endif
+    if (searchSelector || selectedDiagnosticId == 2196u || selectedDiagnosticId == 2710u || selectedDiagnosticId == 2740u || selectedDiagnosticId == 2750u) {
 #if LC_SOCKET6_PILOT
 #if LC_SOCKET6_Y_SWEEP
       constexpr bool paired = true, sweep = true, diag = false;
-      const bool supported = selectedDiagnosticId == 2750u;
+      const bool supported = selectedDiagnosticId == 2750u || Socket6::ProfileY::decode(selectedDiagnosticId).valid();
 #elif LC_SOCKET6_DIAG_STOP
       constexpr bool paired = false;
       constexpr bool diag = true, sweep = false;
@@ -518,7 +524,11 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
       if (supported && !request.runPressureDiagnostics && emitBuild() && emitBoot() && !failed) {
         if (!request.fullProfile) {
           if (diag) runOne(2740, "socket6_diag_probe", true, "selector=2740;actuated=0");
-          else if (paired) runOne(2750, "socket6_y_probe", true, "selector=2750;actuated=0");
+          else if (paired) {
+            char probe[40];
+            snprintf(probe, sizeof(probe), "selector=%u;actuated=0", unsigned(selectedDiagnosticId));
+            runOne(selectedDiagnosticId, "socket6_y_probe", true, probe);
+          }
           else if (sweep) runOne(2710, "socket6_sg_probe", true, "selector=2710;actuated=0");
           else runOne(2196, "socket6_motor_probe", true, "selector=2196;actuated=0");
           return finishSelfTestNow(false);
@@ -571,7 +581,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
           if (live()) {
             auto guard = [](void *ctx) { return (*static_cast<decltype(live)*>(ctx))(); };
 #if LC_SOCKET6_Y_SWEEP
-            ok = Socket6_RunYProfile(readings, metrics, sizeof(metrics), guard, &live);
+            ok = Socket6_RunYProfile(selectedDiagnosticId, readings, metrics, sizeof(metrics), guard, &live);
 #else
             ok = diag ? Socket6_RunDiag(stop, metrics, sizeof(metrics), guard, &live)
                       : sweep ? Socket6_RunSweep(readings, metrics, sizeof(metrics), guard, &live)
@@ -598,6 +608,18 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
           runOne(2740, "socket6_diag_stop", ok, metrics);
         } else if (sweep) {
 #if LC_SOCKET6_Y_SWEEP
+          if (searchSelector) {
+            const auto &d = readings.stop;
+            const auto pull = Socket6::ProfileY::decode(selectedDiagnosticId);
+            char row[176];
+            snprintf(row, sizeof(row), "i=%u;thr=%u;arm=%u;tstep=%u;sg=%u;drv=%u;n=%u;held=%u;at=%u;irq=%u;cut=%u;off=%u;neutral=%u",
+                     pull.number, unsigned(d.threshold), unsigned(d.armAt), unsigned(d.tstep), unsigned(d.sg),
+                     unsigned(d.status), unsigned(d.pulses), unsigned(d.observed), unsigned(d.edgeAt),
+                     unsigned(d.edges), unsigned(d.cutCycles), unsigned(d.off), unsigned(readings.neutral));
+            runOne(2799, "socket6_y_search_move", ok, row);
+            runOne(2750, "socket6_y_search", ok, metrics);
+            return finishSelfTestNow(false);
+          }
           const auto &r = readings.leg;
           char row[152];
           for (unsigned i = 0; i < r.taken; ++i) {

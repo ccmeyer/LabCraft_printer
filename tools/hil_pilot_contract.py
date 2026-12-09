@@ -36,6 +36,8 @@ LC001_OPTIMIZED_REPORT_SHA = "340cdf3b86145faf5aa53ce3469a51fe5bbf18c5c9bef1eda3
 SOCKET6_MOTOR_IMAGE = "23fccf9f656bed439caeb05910e8f94b8ac51a444af801a6387417cc8cff6161"
 SOCKET6_SWEEP_IMAGE = "21fb9e967507059454ba351f5d704e522ad80d86c982cb239a12ab67d7f3d856"
 SOCKET6_Y_IMAGE = "a72155429fe06aa9395e77cc889f15a1dba72ede4dbafdde47751f30e4f1c7c1"
+SOCKET6_Y_SEARCH_IMAGE = "23e9cdc32e0d242f6863b7866d89da969950e9e266913fbee613cb1a51337bcc"
+SOCKET6_Y_SEARCH_CONFIRMATION = "I authorize the attended 30 mm socket 6 Y threshold search on LC-001 with motor power initially off"
 SOCKET6_Y_CONFIRMATION = "I authorize one attended 20 mm dense-foam Y pull through socket 6 with motor power initially off"
 SOCKET6_Y_CONTACT_CONFIRMATION = "I authorize one attended Y pull starting in contact with the padded frame stop on socket 6 with motor power initially off"
 SOCKET6_DIAG_IMAGE = "b5ab477b7cfae383fef4ea86f7926236cdf035575180931557ad566e6d56c3a8"
@@ -67,13 +69,18 @@ def fixture_grant(action, request, *, preview=False):
     contact = request.get("socket6_y_start_in_contact", False)
     if type(contact) is not bool or (contact and not y_sweep):
         raise ValueError("Start in contact requires the installed Y fixture")
+    search = request.get("socket6_y_threshold_search", False)
+    if type(search) is not bool or (search and (not y_sweep or contact)):
+        raise ValueError("The Y threshold search requires its own exclusive fixture grant")
     selected = [(key, phrase) for key, phrase in ATTENDED_FIXTURES.values() if request.get(key) is not None]
     if not selected and action not in ATTENDED_FIXTURES:
         return None
     if selected != [ATTENDED_FIXTURES.get(action)]:
         raise ValueError("Conflicting attended fixture or missing session ID")
     key, phrase = selected[0]
-    if y_sweep:
+    if search:
+        phrase = SOCKET6_Y_SEARCH_CONFIRMATION
+    elif y_sweep:
         phrase = SOCKET6_Y_CONTACT_CONFIRMATION if contact else SOCKET6_Y_CONFIRMATION
     elif sweep:
         phrase = SOCKET6_SWEEP_CONFIRMATION

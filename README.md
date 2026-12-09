@@ -570,7 +570,9 @@ candidate keeps its failed verdict after a successful release restore.
 
 ### Multi-candidate SAFE pilot
 
-For the socket 6 TMC2209 pilot, use the [wiring and session guide](firmware/docs/socket6_tmc2209_pilot.md). It describes the motor-disconnected register check, unloaded quarter-turn test, SG_RESULT speed sweep and two-threshold DIAG stop test at 37.5 RPM. Each powered test has its own attended grant. The DIAG stop test establishes neutral thresholds with the bridge disabled and verifies driver writes from the observed UART counter, including rollover. To measure the installed Y carriage with the same TMC2209, use the [socket 6 Y pull and SG_RESULT capture, including the start-in-contact option](firmware/docs/socket6_tmc2209_pilot.md#installed-y-carriage-on-socket-6-2750).
+For the socket 6 TMC2209 pilot, use the [wiring and session guide](firmware/docs/socket6_tmc2209_pilot.md). It describes the motor-disconnected register check, unloaded quarter-turn test, SG_RESULT speed sweep and two-threshold DIAG stop test at 37.5 RPM. Each powered test has its own attended grant. The adaptive 2750 mode uses one candidate flash for a series of operator-gated, nominal 30 mm Y pulls. The Pi selects SGTHRS and the Windows terminal collects the mechanical observations. [Y threshold search and operator controls](firmware/docs/socket6_tmc2209_pilot.md#adaptive-y-threshold-search)
+
+The DIAG stop test establishes neutral thresholds with the bridge disabled and verifies driver writes from the observed UART counter, including rollover. To measure the installed Y carriage with the same TMC2209, use the [socket 6 Y pull and SG_RESULT capture, including the start-in-contact option](firmware/docs/socket6_tmc2209_pilot.md#installed-y-carriage-on-socket-6-2750).
 
 For LAB-18, the [attended LC-001 pressure freshness diagnostic](docs/pi_development_workflow_plan.md#attended-lc-001-pressure-freshness-diagnostic) uses one reviewed firmware revision, an additional UART-only sensor test and verified release restoration.
 

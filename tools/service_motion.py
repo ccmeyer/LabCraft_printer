@@ -13,9 +13,11 @@ import time
 from uuid import UUID
 
 if __package__:
+    from . import y_threshold_search as y_search
     from . import hil_pilot_contract as contract, pi_hil_session as hil
     from .pressure_cadence_report import validate_attended_handshake
 else:
+    import y_threshold_search as y_search
     import hil_pilot_contract as contract
     import pi_hil_session as hil
     from pressure_cadence_report import validate_attended_handshake
@@ -62,6 +64,12 @@ PROMPTS[Y_FOAM_OBSERVE] = (
     "Y = compression with continued travel, M = missed contact, F = failed to drive, N = uncertain.")
 
 
+SEARCH_FIXTURE = "socket6-y-search-fixture"
+PROMPTS[SEARCH_FIXTURE] = ("Keep motor power OFF. Verify Y on J13, J4 empty, J29 connected. "
+    "Press J29 for one second and release for one second. Verify the padded stop is secure and "
+    "can take full load for a 30 mm command. Confirm with Y, leaving motor power OFF.")
+
+
 def open_gate(db, session, run, stage, max_seconds):
     now = hil.hil_clock()
     with db:
@@ -73,7 +81,7 @@ def open_gate(db, session, run, stage, max_seconds):
             "SELECT state,close_requested,boot,expires FROM sessions WHERE id=?", (session,)).fetchone()
         recovery = stage in ("recovery", "print-recovery", "socket6-recovery")
         deadline = min(now + max_seconds, expiry - (340 if recovery else 600))
-        if (stage not in PROMPTS or boot != hil.hil_boot_id() or now >= deadline
+        if ((stage not in PROMPTS and not y_search.parse_gate(stage)) or boot != hil.hil_boot_id() or now >= deadline
                 or state != ("closing" if recovery else "open") or (close and not recovery)):
             raise ValueError(f"Cannot open {stage} confirmation")
         db.execute("INSERT INTO motion_2019_gates VALUES(?,?,?,?,?,?,NULL,NULL)",
@@ -97,6 +105,9 @@ def answer_gate(db, session, run, stage, nonce, affirmative):
     valid = {"confirmed", "denied"}
     if stage == Y_FOAM_OBSERVE:
         valid.update(FOAM_OBSERVATIONS)
+    trial = y_search.parse_gate(stage)
+    if trial and stage.endswith("-observe"):
+        valid = set(y_search.OBSERVATIONS.values())
     if answer not in valid:
         raise ValueError("Invalid operator answer")
     with db:
@@ -116,6 +127,8 @@ def wait_for_operator(db, session, run, stage):
         time.sleep(0.1)
     if stage == Y_FOAM_OBSERVE and status in FOAM_OBSERVATIONS:
         return dict(gate_receipt(db, session, stage, expected=status), observation=FOAM_OBSERVATIONS[status])
+    if y_search.parse_gate(stage) and stage.endswith("-observe") and status in y_search.OBSERVATIONS.values():
+        return dict(gate_receipt(db, session, stage, expected=status), observation=status)
     if status != "confirmed":
         raise ValueError(f"Operator {stage} confirmation {status}")
     return gate_receipt(db, session, stage)
@@ -169,7 +182,12 @@ def operator_console(session):
                     # Discard type-ahead, including an unfinished line from the preceding prompt.
                     termios.tcflush(fd, termios.TCIFLUSH)
                     choices = "Y/M/F/L/S/N" if stage == Y_FOAM_OBSERVE else "Y/N"
-                    print(f"{PROMPTS[stage]}\nEnter {choices} and press Enter.", flush=True)
+                    trial = y_search.parse_gate(stage)
+                    observing = bool(trial and stage.endswith("-observe"))
+                    if observing:
+                        choices = "/".join(y_search.OBSERVATIONS).upper()
+                    prompt = y_search.prompt(trial, stage.split("-")[-1]) if trial else PROMPTS[stage]
+                    print(f"{prompt}\nEnter {choices} and press Enter.", flush=True)
                     try:
                         while gate_status(db, session, stage) == "pending":
                             if not select.select([fd], [], [], 0.2)[0]:
@@ -183,11 +201,16 @@ def operator_console(session):
                             observed = None
                             if stage == Y_FOAM_OBSERVE:
                                 observed = {b"s": "stalled", b"l": "carriage_stopped", b"f": "failed_start", b"m": "missed"}.get(reply)
+                            if observing:
+                                observed = y_search.OBSERVATIONS.get(reply.decode("ascii", errors="replace"))
+                                if not observed:
+                                    print(f"Please enter {choices}.", flush=True)
+                                    continue
                             if not line.endswith(b"\n") or not (observed or affirmative or reply in (b"n", b"no", b"abort")):
                                 print(f"Please enter {choices}.", flush=True)
                                 continue
                             answer_gate(db, session, run, stage, nonce, observed or affirmative)
-                            print("Recorded." if stage == Y_FOAM_OBSERVE else "Confirmed." if affirmative else "Declined.", flush=True)
+                            print("Recorded." if observing or stage == Y_FOAM_OBSERVE else "Confirmed." if affirmative else "Declined.", flush=True)
                             break
                     except ValueError as exc:
                         print(exc, flush=True)

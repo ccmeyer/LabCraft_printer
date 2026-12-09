@@ -306,6 +306,52 @@ TEST(Socket6Unloaded, RejectUnwitnessedConfigurationAndInvalidStops) {
     }
 }
 namespace yp = Socket6::ProfileY;
+struct SearchRig : UnloadedRig {
+    bool blocked = false, drift = false, restoreFault = false;
+    uint32_t cool = 0, threshold = 0;
+    bool authorized() const { return true; }
+    bool writeRegister(Socket6::WriteReg reg, unsigned value) {
+        if (reg == Socket6::WriteReg::CoolThreshold) cool = value;
+        else { threshold = value; if (restoreFault && !value) return false; }
+        counter = uint8_t(counter + 1);
+        return true;
+    }
+    template<class Bus> bool profileMove(Bus &bus, const yp::Schedule &plan, yp::Leg &, Socket6::DiagLeg *d) {
+        CHECK(off && plan.count == 3000 && threshold == d->threshold && cool == 0);
+        off = false;
+        if (!bus.writeRegister(Socket6::WriteReg::CoolThreshold, 1000)) return false;
+        d->armAt = 280; d->armed = true; d->status = 1u << 30; d->tstep = 750; d->sg = 84;
+        d->pulses = blocked ? 1255 : plan.count;
+        if (blocked) { d->edgeAt = d->pulses; d->captured = true; d->cutCycles = 410; d->edges = 1; }
+        d->observed = d->pulses + drift; off = d->off = true;
+        return true;
+    }
+};
+TEST(Socket6Unloaded, YSearchConfirmsBoundedStopsAndNeutralizesThresholdsEvenOnFailure) {
+    for (int i = 0; i < 4; ++i) {
+        SearchRig rig; yp::Schedule plan; yp::Result r;
+        rig.blocked = i != 0; rig.drift = i == 2; rig.restoreFault = i == 3;
+        CHECK_EQUAL(i < 2, yp::search(rig, rig, plan, r, {1,24}));
+        CHECK(rig.off && rig.cool == 0 && rig.threshold == 0 && r.motor.restored);
+    }
+}
+TEST(Socket6Unloaded, YSearchConsumesOrdinalsOnceAndCapsEdgesAndTime) {
+    yp::Admission sequence;
+    for (unsigned i = 1; i <= yp::maxPulls; ++i) {
+        auto p = yp::decode(yp::selectorBase + (i-1)*64 + 24);
+        CHECK(!sequence.consume({i+1,24}) && !sequence.consume({i,0}) && !sequence.consume({i,49}));
+        CHECK(sequence.consume(p)); CHECK(!sequence.consume(p)); sequence.completed(p);
+    }
+    CHECK(!sequence.consume({21,24}));
+    yp::Schedule plan; CHECK(plan.prepare(3000));
+    yp::TravelGuard guard; uint32_t tick = UINT32_MAX - 100;
+    for (unsigned i = 0; i < plan.count; ++i) {
+        tick += yp::timerDivider * plan.ticks[i]; CHECK(!guard.beforeEdge(i, tick, plan.count));
+    }
+    STRCMP_EQUAL("edge_cap", guard.beforeEdge(3000, tick, 3000));
+    STRCMP_EQUAL("travel_timeout", guard.beforeEdge(10, guard.start + 1620u*180000, 3000));
+    STRCMP_EQUAL("contact_timeout", guard.beforeEdge(901, guard.windowStart + 1100u*180000, 3000));
+}
 struct ProfileRig : UnloadedRig {
     enum Fault { Normal, Frozen, LateRead, BadSG, Timing, DriverFault, Cutoff };
     Fault failure = Normal;

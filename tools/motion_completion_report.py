@@ -195,6 +195,36 @@ def analyze_foam_pull(report):
                 guarded_window_ms=move["win"] / 180000, travel_ms=move["dt"] / 180000)
 
 
+def analyze_y_search(report, trial):
+    validate_attended_handshake(report)
+    rows = report["results"]
+    inventory = [(1006, "fw_build_info"), (1041, "crash_record_retained_safe"),
+                 (2799, "socket6_y_search_move"), (2750, "socket6_y_search")]
+    if (report["profile"] != "FULL" or report["aborted"] is not False or report.get("reset_report")
+            or report.get("startup_reset_report") or report["summary"] != dict(total=4, passed=4, failed=0)
+            or [(r["test_id"], r["name"]) for r in rows] != inventory or any(r["pass"] is not True for r in rows)
+            or rows[0]["metrics"].get("s6search") != 1):
+        raise ValueError("Missing Y search capability or complete pull evidence")
+    m, end = (r["metrics"] for r in rows[-2:])
+    if (set(m) != set("i thr arm tstep sg drv n held at irq cut off neutral".split())
+            or any(type(v) is not int or not 0 <= v <= 0xffffffff for v in m.values())
+            or (m["i"], m["thr"]) != (trial.number, trial.threshold) or not 100 <= m["arm"] <= 500
+            or not 600 <= m["tstep"] <= 900 or m["sg"] > 510 or m["sg"] % 2
+            or m["drv"] & 0xc0000f3f != 0x40000000 or m["held"] != m["n"]
+            or (m["off"], m["neutral"]) != (1, 1)):
+        raise ValueError("Wrong Y threshold, motion window or stop evidence")
+    trip = m["irq"] == 1
+    if trip:
+        if not m["arm"] < m["at"] == m["n"] < 3000 or not 0 < m["cut"] <= 45000:
+            raise ValueError("Invalid Y DIAG cut or continued STEP")
+    elif (m["n"], m["irq"], m["at"], m["cut"]) != (3000, 0, 0, 0):
+        raise ValueError("Incomplete Y pull without DIAG")
+    expected = dict(stage="restore", legs=1, restore=1, off=1, irq=1, uart="ok", op=0)
+    if end != expected or any(type(end[k]) is not type(v) for k, v in expected.items()):
+        raise ValueError("Y pull did not restore the driver")
+    return dict(selector=2750, run_id=report["run_id"], trip=trip, **m)
+
+
 def analyze_diag_stop(report, *, require_counter=False):
     validate_attended_handshake(report)
     rows = report["results"]

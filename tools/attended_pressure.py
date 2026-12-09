@@ -18,12 +18,46 @@ else:
     import run_selftest as uart
 
 
-def issue(owner, stamp, boot, prior_run, *, motion=False, envelope=False, socket6_motor=False, socket6_sweep=False, socket6_diag=False, socket6_y=False, y_start_in_contact=False):
+def issue(owner, stamp, boot, prior_run, *, motion=False, envelope=False, socket6_motor=False, socket6_sweep=False, socket6_diag=False, socket6_y=False, y_start_in_contact=False, search_trial=None):
     token = os.urandom(32).hex()
     with owner.conn:
         owner.conn.execute("""CREATE TABLE IF NOT EXISTS pressure_trains(
             session TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL, stamp TEXT NOT NULL,
             mcu_boot INTEGER NOT NULL, prior_run INTEGER NOT NULL, owner_pid INTEGER NOT NULL, state TEXT NOT NULL)""")
+        if search_trial is not None:
+            if not socket6_y or y_start_in_contact:
+                raise ValueError("Conflicting Y search permit")
+            trial = search_trial
+            ready = service_motion.gate_receipt(owner.conn, owner.id, trial.gate("ready"))
+            if ready["run_id"] != prior_run or owner.clock() >= ready["deadline"]:
+                raise ValueError("Stale Y search fixture confirmation")
+            owner.conn.execute("""CREATE TABLE IF NOT EXISTS y_search_pulls(
+                session TEXT, number INTEGER, threshold INTEGER, fixture TEXT, token TEXT UNIQUE,
+                prior_run INTEGER, full_run INTEGER, PRIMARY KEY(session,number), UNIQUE(session,prior_run), UNIQUE(session,full_run))""")
+            if trial.number > 1:
+                last = owner.conn.execute("""SELECT threshold,fixture,token FROM y_search_pulls
+                    WHERE session=? AND number=? AND full_run=?""", (owner.id, trial.number-1, prior_run)).fetchone()
+                if not last:
+                    raise ValueError("Missing preceding Y pull")
+                previous = service_motion.y_search.Trial(trial.number-1, last[0], last[1])
+                stage = previous.gate("observe")
+                # The prior answer may have aged out while repositioning. Check its original time-bound receipt.
+                row = owner.conn.execute("SELECT answer FROM motion_2019_gates WHERE session=? AND stage=?",
+                                         (owner.id, stage)).fetchone()
+                if (not row or row[0] not in service_motion.y_search.OBSERVATIONS.values()
+                    or service_motion.gate_receipt(owner.conn, owner.id, stage, expected=row[0])["run_id"] != prior_run):
+                    raise ValueError("Missing preceding Y observation")
+                changed = owner.conn.execute("""DELETE FROM pressure_trains WHERE session=? AND token=?
+                    AND state='started' AND stamp=? AND mcu_boot=? AND owner_pid=?""",
+                    (owner.id, last[2], stamp, boot, os.getpid()))
+                if changed.rowcount != 1:
+                    raise ValueError("Y permit continuity changed")
+            digest = hil.hil_digest("ys:" + token)
+            owner.conn.execute("INSERT INTO y_search_pulls VALUES(?,?,?,?,?,?,NULL)",
+                               (owner.id, trial.number, trial.threshold, trial.fixture, digest, prior_run))
+            owner.conn.execute("INSERT INTO pressure_trains VALUES(?,?,?,?,?,?,'issued')",
+                               (owner.id, digest, stamp, boot, prior_run, os.getpid()))
+            return token
         if socket6_y:
             stage = service_motion.Y_CONTACT_READY if y_start_in_contact else service_motion.Y_FOAM_READY
             ready = service_motion.gate_receipt(owner.conn, owner.id, stage)
@@ -78,6 +112,9 @@ class PressureSession:
                 raise OSError("Incomplete UART write")
         return True
 
+    def bind_full_run(self, run):
+        pass
+
     def start(self, write, frame, run, profile):
         if not run or run in (self.prior_run, self.probe_run) or profile not in ("SAFE", "FULL"):
             raise ValueError("Invalid pressure run identity or profile")
@@ -89,6 +126,8 @@ class PressureSession:
                     "UPDATE pressure_trains SET state=? WHERE session=? AND state=? AND token=?",
                     (after, self.session, before, self.permit_digest)).rowcount != 1:
                 raise ValueError("Pressure request already used or closed")
+            if profile == "FULL":
+                self.bind_full_run(run)
         # Commit consumption before sending, including when write outcome is uncertain.
         if not self.guarded_write(write, frame):
             raise ValueError("Pressure session revoked or expired before START")
@@ -161,6 +200,25 @@ class Socket6YSession(MotionSession):
         return super().allowed() and self.db.execute(
             "SELECT 1 FROM pressure_trains WHERE session=? AND token=?", (self.session, self.permit_digest)
         ).fetchone() is not None
+
+
+class Socket6YSearchSession(Socket6YSession):
+    capability = "s6search"
+    token_prefix = "ys:"
+
+    def __init__(self, db, session, token):
+        super().__init__(db, session, token)
+        row = db.execute("SELECT number,threshold,fixture FROM y_search_pulls WHERE session=? AND token=?",
+                         (session, self.permit_digest)).fetchone()
+        if not row:
+            raise ValueError("Missing numbered Y search permit")
+        self.selector = service_motion.y_search.Trial(*row).selector
+
+    def bind_full_run(self, run):
+        changed = self.db.execute("UPDATE y_search_pulls SET full_run=? WHERE session=? AND token=? AND full_run IS NULL",
+                                  (run, self.session, self.permit_digest))
+        if changed.rowcount != 1:
+            raise ValueError("Numbered Y pull already consumed")
 
 
 class Socket6DiagSession(MotionSession):
@@ -237,5 +295,5 @@ def collect(session, directory, scope_type=PressureSession):
 if __name__ == "__main__":
     scope_type = {(): PressureSession, ("motion-2002",): MotionSession,
                   ("motion-2019",): ServiceMotionSession, ("motion-socket6",): Socket6MotorSession,
-                  ("socket6-y",): Socket6YSession, ("socket6-sweep",): Socket6SweepSession, ("socket6-diag",): Socket6DiagSession}[tuple(sys.argv[3:])]
+                  ("socket6-search",): Socket6YSearchSession, ("socket6-y",): Socket6YSession, ("socket6-sweep",): Socket6SweepSession, ("socket6-diag",): Socket6DiagSession}[tuple(sys.argv[3:])]
     sys.exit(collect(sys.argv[1], Path(sys.argv[2]), scope_type))

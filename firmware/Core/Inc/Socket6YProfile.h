@@ -8,14 +8,36 @@ constexpr unsigned travelEdges = 2000, cruiseHz = 2000;
 constexpr unsigned coreHz = 180000000, timerDivider = 8, timerHz = coreHz / timerDivider;
 // Arm at nominal 9 mm, before the 10 mm gap closes. Both deadlines run in TIM8.
 constexpr unsigned windowEdge = 900, windowMs = 600, travelMs = 1120;
+constexpr unsigned searchEdges = 3000, searchWindowMs = 1100, searchTravelMs = 1620;
+constexpr unsigned maxPulls = 20, maxThreshold = 48, selectorBase = 0x9000;
+struct Pull {
+    unsigned number, threshold;
+    bool valid() const { return number >= 1 && number <= maxPulls && threshold >= 1 && threshold <= maxThreshold; }
+};
+inline Pull decode(unsigned selector) {
+    if (selector < selectorBase) return {0, 0};
+    const auto word = selector - selectorBase;
+    return {1 + word / 64, word % 64};
+}
+// One uninterrupted sequence per boot. Consume before actuation and poison on any failed pull.
+struct Admission {
+    unsigned next = 1;
+    bool consume(Pull pull) {
+        if (!pull.valid() || pull.number != next) return false;
+        next = 0;
+        return true;
+    }
+    void completed(Pull pull) { next = pull.number + 1; }
+};
 struct TravelGuard {
     uint32_t start = 0, windowStart = 0;
-    const char *beforeEdge(unsigned emitted, uint32_t now) {
-        if (emitted >= travelEdges) return "edge_cap";
+    const char *beforeEdge(unsigned emitted, uint32_t now, unsigned limit = travelEdges) {
+        const bool search = limit == searchEdges;
+        if (emitted >= limit) return "edge_cap";
         if (!emitted) start = now;
         if (emitted == windowEdge) windowStart = now;
-        if (now - start >= travelMs * (coreHz / 1000)) return "travel_timeout";
-        if (emitted >= windowEdge && now - windowStart >= windowMs * (coreHz / 1000)) return "contact_timeout";
+        if (now - start >= (search ? searchTravelMs : travelMs) * (coreHz / 1000)) return "travel_timeout";
+        if (emitted >= windowEdge && now - windowStart >= (search ? searchWindowMs : windowMs) * (coreHz / 1000)) return "contact_timeout";
         return nullptr;
     }
 };
@@ -40,6 +62,8 @@ struct Leg {
 };
 struct Result {
     MotorResult motor;
+    DiagLeg stop;
+    bool neutral = false;
     Leg leg{};
     unsigned attempted = 0;
 };
@@ -48,21 +72,22 @@ struct Stamp { uint32_t edge, cycle, sinceFirstEdge; };
 // Compile the exact production planner's intervals before enabling the bridge.
 // The slower TIM8 tick fits the 400 edges/s starting interval in its 16-bit counter.
 struct Schedule {
-    uint16_t ticks[travelEdges]{};
+    uint16_t ticks[searchEdges]{};
     unsigned count = 0, ramp = 0, peak = 0;
-    bool prepare() {
+    bool prepare(unsigned length = travelEdges) {
+        if (length != travelEdges && length != searchEdges) return false;
         using namespace CoordinatedXyPlanner;
         PlanRequest request{};
-        request.deltaY = travelEdges;
+        request.deltaY = length;
         request.yLimits = {40000, acceleration};
         request.requestedMasterRateHz = cruiseHz;
         request.timer = {timerHz, UINT32_MAX, 2000};
         CoordinatedXyPlan plan;
         Cursor cursor;
         if (CoordinatedXyPlanner::prepare(request, plan) != PlanStatus::Ready ||
-            plan.yEdges != travelEdges || plan.xEdges || plan.accelerationEdges != 25 || plan.masterRateHz != cruiseHz ||
+            plan.yEdges != length || plan.xEdges || plan.accelerationEdges != 25 || plan.masterRateHz != cruiseHz ||
             begin(plan, cursor) != TraceStatus::Ready) return false;
-        count = travelEdges; ramp = plan.accelerationEdges; peak = plan.masterRateHz;
+        count = length; ramp = plan.accelerationEdges; peak = plan.masterRateHz;
         for (unsigned i = 0; i < count; ++i) {
             EdgeEvent event;
             if (currentEvent(cursor, event) != TraceStatus::Ready || event.mask != EdgeMask::Y ||
@@ -108,6 +133,39 @@ bool sampleMove(Bus &bus, Motion &motion, const Schedule &plan, Leg &leg) {
         }
     }
     return true;
+}
+
+inline bool validSearchStop(const DiagLeg &d) {
+    if (!d.armed || !d.off || d.observed != d.pulses || d.armAt < 100 || d.armAt > 500 ||
+        d.tstep < 600 || d.tstep > 900 || (d.status & 0xc0000f3fu) != 0x40000000u ||
+        d.sg > 510 || (d.sg & 1)) return false;
+    if (!d.captured) return !d.edges && d.pulses == searchEdges && !d.cutCycles;
+    return d.edges == 1 && d.edgeAt == d.pulses && d.edgeAt > d.armAt &&
+           d.edgeAt < searchEdges && d.cutCycles && d.cutCycles <= 45000;
+}
+
+template<class Bus, class Fixture>
+bool search(Bus &bus, Fixture &fixture, Schedule &plan, Result &r, Pull pull) {
+    uint32_t initial;
+    if (!pull.valid() || !fixture.ready() || !bus.read(2, initial) || initial > 255) return false;
+    DiagBus<Bus> checked(bus, initial);
+    return configuredMotor(checked, fixture, r.motor, [&](auto) {
+        r.motor.stage = "search";
+        r.stop.threshold = pull.threshold;
+        bool ok = plan.prepare(searchEdges) && checked.writeRegister(WriteReg::CoolThreshold, 0) &&
+            checked.writeRegister(WriteReg::StallThreshold, pull.threshold) && fixture.ready();
+        if (ok) {
+            ++r.attempted;
+            ok = fixture.profileMove(checked, plan, r.leg, &r.stop) && validSearchStop(r.stop);
+        }
+        fixture.disable();
+        if (!fixture.disabled()) return false;
+        const bool cool = checked.writeRegister(WriteReg::CoolThreshold, 0);
+        const bool sg = checked.writeRegister(WriteReg::StallThreshold, 0);
+        r.neutral = cool && sg;
+        return ok && r.neutral && fixture.authorized() && bus.read(1, r.motor.global) &&
+            !(r.motor.global & 6u) && bus.read(0x6f, r.motor.status) && !(r.motor.status & 0xf3fu);
+    }, 5, true); // two setup writes, one moving speed-enable, two neutral writes
 }
 
 template<class Bus, class Fixture>

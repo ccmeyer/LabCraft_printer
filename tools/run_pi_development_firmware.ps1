@@ -32,6 +32,7 @@ param(
   [string]$AttendedPrintId = "",
   [string]$AttendedSocket6Id = "",
   [switch]$Socket6YSweep,
+  [switch]$Socket6YThresholdSearch,
   [switch]$Socket6YStartInContact,
   [switch]$Socket6Sweep,
   [switch]$Socket6DiagStop,
@@ -103,7 +104,8 @@ if ($Attended2019Id) {
 }
 if ($AttendedPrintId) { $arguments += @("--attended-print-id", $AttendedPrintId) }
 if ($Socket6DiagStop) { $arguments += "--socket6-diag-stop" }
-if ($Socket6YSweep) { $arguments += "--socket6-y-sweep" }
+if ($Socket6YThresholdSearch) { $arguments += "--socket6-y-threshold-search" }
+if ($Socket6YSweep -or $Socket6YThresholdSearch) { $arguments += "--socket6-y-sweep" }
 if ($Socket6YStartInContact) { $arguments += "--socket6-y-start-in-contact" }
 if ($Socket6Sweep) { $arguments += "--socket6-sweep" }
 if ($AttendedSocket6Id) {
