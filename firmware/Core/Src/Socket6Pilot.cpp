@@ -99,16 +99,30 @@ int Socket6_Check(char *metrics, size_t capacity) {
     UartPin line;
     Socket6::Uart<UartPin> bus(line, SystemCoreClock / (19200 * 4));
     Socket6::Result r;
-    const auto idle = [] { return (GPIOD->IDR & GPIO_PIN_4) && !(GPIOE->IDR & GPIO_PIN_2); };
+    // Bit 0 = ENN, bit 1 = STEP. Only 1 permits a register transaction.
+    const auto gate = [] { return unsigned(bool(GPIOD->IDR & GPIO_PIN_4)) |
+                                (unsigned(bool(GPIOE->IDR & GPIO_PIN_2)) << 1); };
     const bool irq = checkInterruptRoute();
     const auto start = edges;
-    const bool verified = irq && idle() && Socket6::check(bus, r);
+    const unsigned before = gate();
+    const bool verified = irq && before == 1 && Socket6::check(bus, r);
+    const unsigned after = gate();
     const unsigned diag = (GPIOG->IDR & GPIO_PIN_15) != 0;
     const unsigned count = edges - start;
+    if (!verified || after != 1 || diag || count) {
+        const auto &f = bus.firstFailure;
+        const char *reason = !irq ? "irq" : before != 1 ? "pins" : f.reason ? f.reason :
+            !Socket6::validPins(r.pins) ? "identity" : !verified ? "register" : "exit_pins";
+        snprintf(metrics, capacity,
+            "why=%s;gate=%u;exit=%u;op=%u;pos=%u;hi=%u;lo=%u;late=%lu;io=%lu;restore=%u;irq=%u;diag=%u;edges=%u",
+            reason, before, after, f.op, f.position, f.syncHigh, f.syncLow,
+            (unsigned long)f.lateCycles, (unsigned long)r.pins, unsigned(r.restored), unsigned(irq), diag, count);
+        return false;
+    }
     snprintf(metrics, capacity, "io=%lu;orig=%lu;test=%lu;end=%lu;c0=%lu;c1=%lu;c2=%lu;restore=%u;irq=%u;diag=%u;edges=%u",
         (unsigned long)r.pins, (unsigned long)r.original, (unsigned long)r.observed,
         (unsigned long)r.finalConfig, (unsigned long)r.before, (unsigned long)r.after,
         (unsigned long)r.finalCount, unsigned(r.restored), unsigned(irq), diag, count);
-    return verified && idle() && !diag && !count;
+    return true;
 }
 #endif

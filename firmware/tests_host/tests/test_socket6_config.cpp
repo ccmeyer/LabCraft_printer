@@ -157,6 +157,8 @@ TEST(Socket6Uart, NextWriteWaitsOutAnAlreadyRequestedLateReply) {
     const uint32_t previousHandoff = wire.handoff;
     wire.count = 0;
     CHECK(bus.writeConfig(0xc1));
+    STRCMP_EQUAL("sync_time", bus.firstFailure.reason);
+    LONGS_EQUAL(6, bus.firstFailure.op);
     CHECK(wire.claim - previousHandoff > wire.delay + 84 * wire.peerBit);
     CHECK_FALSE(wire.output);
 }
@@ -174,6 +176,15 @@ TEST(Socket6Uart, MissingTruncatedMisframedOrCorruptRepliesLeavePinReleased) {
         Socket6::Uart<Wire> bus(wire, 25);
         uint32_t value = 0x1234u;
         CHECK_FALSE(bus.read(6, value)); UNSIGNED_LONGS_EQUAL(0x1234u, value);
+        CHECK(bus.firstFailure.reason != nullptr);
+        if (fault == 0) {
+            STRCMP_EQUAL("no_sync", bus.firstFailure.reason);
+            LONGS_EQUAL(0, bus.firstFailure.syncHigh);
+            LONGS_EQUAL(528, bus.firstFailure.syncLow);
+        }
+        if (fault == 2) STRCMP_EQUAL("rx_stop", bus.firstFailure.reason);
+        if (fault == 4) STRCMP_EQUAL("crc", bus.firstFailure.reason);
+        if (fault == 5) STRCMP_EQUAL("header", bus.firstFailure.reason);
         CHECK_FALSE(wire.output); CHECK_FALSE(wire.locked);
         CHECK(wire.clock - wire.handoff < 256 * wire.bit);
     }
@@ -190,6 +201,8 @@ TEST(Socket6Uart, FailedHighOrMissedDeadlinesReleasePinAndRestoreInterruptMask) 
         Socket6::Uart<Wire> bus(wire, 25);
         uint32_t value = 0;
         CHECK_FALSE(bus.read(6, value)); CHECK(wire.released);
+        const char *reasons[] = {"idle_high","tx_time","tail_time","tail_time","sync_time"};
+        STRCMP_EQUAL(reasons[fault], bus.firstFailure.reason);
         CHECK_FALSE(wire.output); CHECK_FALSE(wire.locked);
         if (wire.shortLow) LONGS_EQUAL(0, wire.count);
     }
