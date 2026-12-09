@@ -10,6 +10,21 @@ struct DiagLeg {
     uint32_t edges = 0;
     volatile bool armed = false, captured = false;
     bool latched = false, off = false;
+    const char *volatile timerStop = nullptr;
+    volatile uint32_t stopInterval = 0;
+    // The two timer/EXTI handlers serialize this first stop before task cleanup.
+    void recordTimerStop(const char *cause, uint32_t interval = 0) {
+        if (!timerStop) {
+            stopInterval = interval;
+            timerStop = cause;
+        }
+    }
+    void recordStepStop(bool finished, bool timely, bool diagClear, uint32_t elapsed) {
+        if (finished) recordTimerStop("budget", elapsed);
+        else if (!timely) recordTimerStop("step_timing", elapsed);
+        else if (!diagClear) recordTimerStop("diag_input", elapsed);
+        else recordTimerStop("credit", elapsed);
+    }
 };
 // Called with STEP preemption masked. The physical bridge and timer are cut
 // first, even for a premature or repeated edge. Preserve the first witness.
@@ -17,6 +32,7 @@ template<class Train, class Cut> void latchDiagStop(Train &train, volatile bool 
     const uint32_t elapsed = cut();
     latched = true;
     auto &r = *train.diag;
+    r.recordTimerStop("diag_irq");
     if (!r.captured) {
         r.edgeAt = train.pulse.rises;
         r.cutCycles = elapsed;

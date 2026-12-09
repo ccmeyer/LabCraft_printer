@@ -462,7 +462,7 @@ struct Wire {
     bool bits[80]{};
     uint32_t times[80]{};
     uint32_t now() const { return clock; }
-    bool pause(uint32_t duration) { clock += duration; return true; }
+    const char *pause(uint32_t duration) { clock += duration; return nullptr; }
     void startHigh() { CHECK_FALSE(output); claim = clock; output = latch = true; }
     void drive(bool high) {
         CHECK(output); CHECK(count < 80);
@@ -504,7 +504,106 @@ struct Wire {
     }
 };
 }
+namespace {
+struct PauseClock {
+    const char *guard = nullptr;
+    bool expire = false;
+    mutable uint32_t cycles = 0xfffffff0u, ms = 0xfffffff0u;
+    const char *service() const { return guard; }
+    uint32_t now() const { return cycles++; }
+    uint32_t millis() const {
+        const uint32_t value = ms;
+        if (expire) ms += 25;
+        return value;
+    }
+};
+
+struct FaultWire : Wire {
+    unsigned failedWait = 0, lowSample = 0, waits = 0, samples = 0;
+    PauseClock pauseClock;
+    const char *pause(uint32_t duration) {
+        if (++waits == failedWait) return Socket6::uartPause(pauseClock, duration);
+        return Wire::pause(duration);
+    }
+    bool level() {
+        if (output && ++samples == lowSample) return false;
+        return Wire::level();
+    }
+};
+}
+
 TEST_GROUP(Socket6Uart) {};
+TEST(Socket6Uart, TstepLowLineIsReportedOnlyAfterAnActualLowSample) {
+    for (unsigned point : {1u, 2u}) {
+        FaultWire wire; wire.lowSample = point;
+        Socket6::Uart<FaultWire> bus(wire, 25);
+        uint32_t value = 1234;
+        CHECK_FALSE(bus.read(0x12, value));
+        STRCMP_EQUAL("line_low", bus.firstFailure.reason);
+        STRCMP_EQUAL(point == 1 ? "rise" : "hold", bus.firstFailure.phase);
+        LONGS_EQUAL(0x12, bus.firstFailure.op); LONGS_EQUAL(1234, value);
+        LONGS_EQUAL(point, wire.samples); LONGS_EQUAL(0, wire.count); CHECK(wire.released && !wire.output);
+        CHECK(bus.writeConfig(0xc1)); // Ordinary cleanup cannot replace the first failure.
+        STRCMP_EQUAL("line_low", bus.firstFailure.reason); LONGS_EQUAL(0x12, bus.firstFailure.op);
+    }
+}
+TEST(Socket6Uart, GuardAndTimeLimitRetainTheirCauseWithoutSamplingTheLine) {
+    const char *phases[] = {"quiet", "rise", "hold"};
+    for (unsigned point : {1u, 2u, 3u}) {
+        for (bool timing : {false, true}) {
+            FaultWire wire; wire.failedWait = point;
+            wire.pauseClock.expire = timing;
+            wire.pauseClock.guard = timing ? nullptr : "motion_done";
+            Socket6::Uart<FaultWire> bus(wire, 25);
+            uint32_t value = 1234;
+            CHECK_FALSE(bus.read(0x12, value));
+            STRCMP_EQUAL(timing ? "wait_timeout" : "motion_done", bus.firstFailure.reason);
+            STRCMP_EQUAL(phases[point-1], bus.firstFailure.phase); LONGS_EQUAL(0x12, bus.firstFailure.op);
+            LONGS_EQUAL(point == 3 ? 1 : 0, wire.samples); LONGS_EQUAL(0, wire.count);
+            LONGS_EQUAL(1234, value); CHECK_FALSE(wire.output); CHECK_EQUAL(point != 1, wire.released);
+            CHECK(bus.writeConfig(0xc1)); STRCMP_EQUAL(phases[point-1], bus.firstFailure.phase);
+        }
+    }
+    PauseClock healthy;
+    CHECK(Socket6::uartPause(healthy, 40) == nullptr); // CYCCNT rolls over mid-wait.
+}
+TEST(Socket6Uart, SensitiveSpeedReadFailurePreservesControlAndCleanup) {
+    struct Rig : DiagRig {
+        FaultWire wire;
+        Socket6::Uart<FaultWire> uart{wire, 25};
+        bool read(uint8_t reg, uint32_t &v) {
+            if (reg == 0x12 && legs == 2 && !off) return uart.read(reg, v);
+            return DiagRig::read(reg, v);
+        }
+    };
+    for (unsigned fault = 0; fault < 3; ++fault) {
+        Rig rig; Socket6::DiagResult r; rig.counter = 12;
+        if (fault == 0) rig.wire.lowSample = 2;
+        else {
+            rig.wire.failedWait = 3;
+            rig.wire.pauseClock.expire = fault == 1;
+            rig.wire.pauseClock.guard = fault == 2 ? "motion_done" : nullptr;
+        }
+        CHECK_FALSE(Socket6::diagStop(rig, rig, r));
+        const char *causes[] = {"line_low", "wait_timeout", "motion_done"};
+        STRCMP_EQUAL(causes[fault], rig.uart.firstFailure.reason);
+        STRCMP_EQUAL("hold", rig.uart.firstFailure.phase); LONGS_EQUAL(0x12, rig.uart.firstFailure.op);
+        CHECK(Socket6::validStop(r.legs[0])); CHECK_FALSE(r.legs[1].armed); LONGS_EQUAL(0, r.legs[1].edges);
+        CHECK(r.thresholdsRestored && r.motor.restored && r.motor.disabled); LONGS_EQUAL(24, r.finalCount);
+    }
+}
+TEST(Socket6Uart, StepTimerRecordsOnlyItsFirstStop) {
+    const char *causes[] = {"budget", "step_timing", "diag_input", "credit"};
+    for (unsigned i = 0; i < 4; ++i) {
+        Socket6::DiagLeg leg;
+        leg.recordStepStop(i == 0, i != 1, i != 2, 47000);
+        leg.recordTimerStop("diag_irq");
+        STRCMP_EQUAL(causes[i], leg.timerStop); LONGS_EQUAL(47000, leg.stopInterval);
+    }
+    Socket6::DiagLeg leg; leg.recordTimerStop("diag_irq");
+    leg.recordStepStop(false, false, false, 70000);
+    STRCMP_EQUAL("diag_irq", leg.timerStop); LONGS_EQUAL(0, leg.stopInterval);
+}
 TEST(Socket6Uart, ReadsPulledLowTurnaroundAndHighPreambleAtDifferentPhasesAndBauds) {
     const uint8_t request[] = {5,0,6,0x6f};
     for (bool preamble : {false, true}) for (unsigned delay : {8u, 120u})
@@ -585,7 +684,7 @@ TEST(Socket6Uart, FailedHighOrMissedTimerTicksReleaseThePin) {
         Socket6::Uart<Wire> bus(wire, 25);
         uint32_t value = 0;
         CHECK_FALSE(bus.read(6, value)); CHECK(wire.released);
-        const char *reasons[] = {"idle_high","tx_time","tx_time","tx_time","rx_time"};
+        const char *reasons[] = {"line_low","tx_time","tx_time","tx_time","rx_time"};
         STRCMP_EQUAL(reasons[fault], bus.firstFailure.reason);
         CHECK_FALSE(wire.output);
         if (wire.shortLow) LONGS_EQUAL(0, wire.count);

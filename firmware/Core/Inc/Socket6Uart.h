@@ -4,9 +4,19 @@
 namespace Socket6 {
 struct UartFailure {
     const char *reason = nullptr;
+    const char *phase = "none";
     unsigned op = 0, position = 0, syncHigh = 0, syncLow = 0;
     uint32_t lateCycles = 0;
 };
+
+// Register traffic is allowed to progress only while the motion guard permits it.
+template<class Clock> const char *uartPause(const Clock &clock, uint32_t cycles) {
+    if (const char *stop = clock.service()) return stop;
+    const uint32_t start = clock.now(), tick = clock.millis();
+    while (clock.now() - start < cycles)
+        if (clock.millis() - tick >= 25u) return "wait_timeout";
+    return clock.millis() - tick < 25u ? nullptr : "wait_timeout";
+}
 
 // TIM11 emits one quarter-bit tick. Capture on that clock, then parse in the
 // task. A delayed task cannot move a TX edge or an RX sample.
@@ -61,14 +71,26 @@ template<class Line> class Uart {
         }
         return false;
     }
+    const char *checkHigh(uint32_t cycles) {
+        if (const char *stop = line.pause(cycles)) return stop;
+        return line.level() ? nullptr : "line_low";
+    }
     bool exchange(ClockedFrame &frame) {
-        if (!line.pause(256 * bit)) return fail("quiet");
+        current.phase = "quiet";
+        if (const char *stop = line.pause(256 * bit)) return fail(stop);
         line.startHigh();
-        if (!line.pause(quarter) || !line.level() || !line.pause(80 * bit) || !line.level()) {
-            line.release();
-            return fail("idle_high");
+        current.phase = "rise";
+        const char *error = checkHigh(quarter);
+        if (!error) {
+            current.phase = "hold";
+            error = checkHigh(80 * bit);
         }
-        const char *error = line.clockFrame(frame, quarter, current.lateCycles);
+        if (error) {
+            line.release();
+            return fail(error);
+        }
+        current.phase = "frame";
+        error = line.clockFrame(frame, quarter, current.lateCycles);
         if (!error) return true;
         line.release();
         current.position = frame.position();

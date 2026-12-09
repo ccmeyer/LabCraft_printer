@@ -89,6 +89,17 @@ A passing summary records the initial count `ic`, the count after the four setup
 
 On a failed start, the summary names the check and reports its observed values. `gs` is the first GSTAT read, `ic` the initial IFCNT, `io` the IOIN snapshot, and `ch` and `cc` the initial CHOPCONF and later configuration-counter reads. An unavailable `gs`, `ic`, `ch`, `cc`, `gate`, `base` or `end` is 4294967295. Gate bits 0–5 are ENN high, STEP high, DIAG high, lease live, DIAG edge count changed, and trip latched. The admitted pattern is 9. The failure summary's `off` field samples the disabled bridge and low STEP after shutdown.
 
+If a UART transaction fails, the summary preserves the first failure through cleanup. `op` identifies the transaction (18 is the TSTEP read). `phase` identifies the undriven quiet period (`quiet`), the first HIGH sample (`rise`), the second HIGH sample (`hold`), or the timed transaction (`frame`). Interpret `uart` as follows.
+
+| Report | What the MCU observed |
+| --- | --- |
+| `line_low` | The wait completed and the PE1 input actually sampled LOW at the indicated HIGH check. |
+| `wait_timeout` | A pre-frame wait reached its 25 ms limit before the check completed. |
+| `motion_done`, `motion_timeout`, `motion_fixture`, `motion_off` | Motion permission ended because the train stopped, the leg deadline expired, the fixture guard failed, or ENN indicated a disabled bridge. |
+| `timer_timeout`, `tx_time`, `rx_time` | The frame timer did not finish within 35 ms or missed its transmit/receive timing. |
+
+`timer` independently records the first interrupt stop in the last attempted leg. Values are `budget` (all pulses completed), `step_timing` (TIM8 interval outside tolerance), `diag_input` (DIAG guard), `credit` (STEP watchdog), or `diag_irq` (PG15 interrupt). `none` means no interrupt stop was recorded. For a TIM8 stop, `dt` is the interval since the preceding TIM8 interrupt in MCU cycles (nominally 45,000 at 37.5 RPM). A timing or motion refusal does not establish the electrical state of PE1.
+
 The private UART acknowledges writes through IFCNT. The MCU marks the window armed at the last stop bit of the enabling write. A DIAG edge at any point during a leg immediately cuts the STEP timer and disables the bridge. An edge before arming or in the control run fails the test. The initial software EXTI routing check runs with the bridge disabled and is excluded from both leg counts. The sensitive leg must stop within 200 pulses of the start of the enabling transaction. Each leg has a hard budget of 4,000 pulses. The first physical edge latches out further socket 6 motion until MCU reset. The existing Pi lease, 20 ms task watchdog and motor power isolation still apply.
 
 The receipt at `remote_roundtrip.socket6_diag_stop.motion_validation` includes the three verified IFCNT values under `write_counter`, both thresholds, SG_RESULT, TSTEP, driver status, counts at arming and stop, DIAG edges, the 100 ms hold observation, and MCU interrupt-handler entry to bridge-disable time. The 250 µs limit is for the handler. Shaft coast and electrical-edge-to-interrupt latency require independent instrumentation. This trial tests the stop path and provides no installed-axis load threshold.

@@ -18,9 +18,10 @@ volatile bool motorTripLatched = false;
 class UartPin {
     static constexpr uint32_t mode = GPIO_MODER_MODER1;
 public:
-    bool (*motionGuard)(void *) = nullptr;
+    const char *(*motionGuard)(void *) = nullptr;
     void *motionContext = nullptr;
-    bool service() const { return !motionGuard || motionGuard(motionContext); }
+    const char *service() const { return motionGuard ? motionGuard(motionContext) : nullptr; }
+    uint32_t millis() const { return HAL_GetTick(); }
     uint32_t now() const { return DWT->CYCCNT; }
     bool level() const { return (GPIOE->IDR & uart) != 0; }
     void drive(bool high) { GPIOE->BSRR = high ? uart : uart << 16; }
@@ -30,13 +31,7 @@ public:
     }
     void release() { CLEAR_BIT(GPIOE->MODER, mode); }
     const char *clockFrame(Socket6::ClockedFrame &frame, uint32_t quarter, uint32_t &late);
-    bool pause(uint32_t cycles) const {
-        if (!service()) return false;
-        const uint32_t start = now(), tick = HAL_GetTick();
-        while (now() - start < cycles)
-            if (HAL_GetTick() - tick >= 25) return false;
-        return HAL_GetTick() - tick < 25;
-    }
+    const char *pause(uint32_t cycles) const { return Socket6::uartPause(*this, cycles); }
 };
 
 // Only the socket 6 build owns TIM11 and its otherwise unused vector. All
@@ -135,7 +130,12 @@ const char *UartPin::clockFrame(Socket6::ClockedFrame &frame, uint32_t quarter, 
     TIM11->DIER = TIM_DIER_UIE;
     TIM11->CR1 = TIM_CR1_CEN;
     const uint32_t start = HAL_GetTick();
-    while (!frameDone && HAL_GetTick() - start < 35u && service()) vTaskDelay(1);
+    const char *guardStop = nullptr;
+    while (!frameDone && HAL_GetTick() - start < 35u) {
+        guardStop = service();
+        if (guardStop) break;
+        vTaskDelay(1);
+    }
 
     NVIC_DisableIRQ(uartIRQ);
     __DSB(); __ISB();
@@ -149,6 +149,7 @@ const char *UartPin::clockFrame(Socket6::ClockedFrame &frame, uint32_t quarter, 
     __HAL_RCC_TIM11_CLK_DISABLE();
     __DMB();
     late = missedCycles;
+    if (guardStop) return guardStop;
     if (!frameDone) return "timer_timeout";
     if (late) return frame.transmitting() ? "tx_time" : "rx_time";
     return nullptr;
@@ -237,7 +238,9 @@ void sweepIRQ() {
     train->first = false;
     train->previous = now;
     using Action = Socket6::PulseTrain::Action;
-    switch (train->pulse.tick(timely && !motorTripLatched && !(EXTI->PR & GPIO_PIN_15) && edges == train->edgeBase && !(GPIOG->IDR & GPIO_PIN_15))) {
+    const bool diagClear = !motorTripLatched && !(EXTI->PR & GPIO_PIN_15) &&
+                           edges == train->edgeBase && !(GPIOG->IDR & GPIO_PIN_15);
+    switch (train->pulse.tick(timely && diagClear)) {
     case Action::Wait: return;
     case Action::Rise: GPIOE->BSRR = GPIO_PIN_2; return;
     case Action::Fall: GPIOE->BSRR = GPIO_PIN_2 << 16; return;
@@ -247,6 +250,7 @@ void sweepIRQ() {
     bridgeOff();
     TIM8->CR1 = 0;
     TIM8->DIER = 0;
+    if (train->diag) train->diag->recordStepStop(train->ok, timely, diagClear, elapsed);
     __DMB();
     train->done = true;
 }
@@ -259,16 +263,21 @@ class SweepFixture : public MotorFixture {
 public:
     SweepFixture(UartPin &io, bool (*guard)(void *), void *ctx) : MotorFixture(guard, ctx), line(io) {}
     uint32_t position() const { return train->pulse.rises; }
-    bool running() {
-        if (train->done || HAL_GetTick() - started >= 2300u || !intact() ||
-            (GPIOD->IDR & GPIO_PIN_4)) {
+    const char *refreshMotion() {
+        const char *stop = nullptr;
+        if (train->done) stop = "motion_done";
+        else if (HAL_GetTick() - started >= 2300u) stop = "motion_timeout";
+        else if (!intact()) stop = "motion_fixture";
+        else if (GPIOD->IDR & GPIO_PIN_4) stop = "motion_off";
+        if (stop) {
             train->pulse.credit = 0;
             bridgeOff();
-            return false;
+        } else {
+            train->pulse.credit = credit;
         }
-        train->pulse.credit = credit;
-        return true;
+        return stop;
     }
+    bool running() { return refreshMotion() == nullptr; }
     bool waitFor(unsigned target) {
         while (position() < target) {
             if (!running()) return false;
@@ -277,9 +286,10 @@ public:
         return running();
     }
 
-    bool serviceUart() {
-        if (running()) return true;
-        return train->diag && train->diag->captured && disabled() && authorized();
+    const char *serviceUart() {
+        const char *stop = refreshMotion();
+        if (stop && train->diag && train->diag->captured && disabled() && authorized()) return nullptr;
+        return stop;
     }
     template<class Collect> bool runTrain(unsigned hz, uint32_t &pulses, Socket6::DiagLeg *diag, Collect collect) {
         if (!ready() || activeSweep || activeTrain || activeFrame || __HAL_RCC_TIM8_IS_CLK_ENABLED() ||
@@ -494,12 +504,15 @@ bool Socket6_RunDiag(Socket6::DiagResult &result, char *metrics, size_t capacity
     const bool ok = irq && Socket6::diagStop(bus, fixture, result);
     fixture.disable();
     if (!ok) {
-        snprintf(metrics, capacity, "stage=%s;gate=%u;gs=%u;ic=%u;io=%u;ch=%u;cc=%u;base=%u;end=%u;irq=%u;off=%u;uart=%s;op=%u",
-                 result.motor.stage, unsigned(result.entryGate), unsigned(result.firstGstat),
+        const auto &failure = bus.firstFailure;
+        const auto &leg = result.legs[result.legs[1].threshold ? 1 : 0];
+        snprintf(metrics, capacity, "stage=%s;uart=%s;phase=%s;op=%u;timer=%s;dt=%u;gate=%u;gs=%u;ic=%u;io=%u;ch=%u;cc=%u;base=%u;end=%u;irq=%u;off=%u",
+                 result.motor.stage, failure.reason ? failure.reason : "ok", failure.phase, failure.op,
+                 leg.timerStop ? leg.timerStop : "none", unsigned(leg.stopInterval),
+                 unsigned(result.entryGate), unsigned(result.firstGstat),
                  unsigned(result.firstIfcnt), unsigned(result.motor.io), unsigned(result.motor.startChop),
                  unsigned(result.motor.startCount), unsigned(result.baselineCount), unsigned(result.finalCount),
-                 unsigned(irq), unsigned(fixture.disabled()),
-                 bus.firstFailure.reason ? bus.firstFailure.reason : "ok", bus.firstFailure.op);
+                 unsigned(irq), unsigned(fixture.disabled()));
         return false;
     }
     snprintf(metrics, capacity, "stage=%s;restore=%u;thresholds=%u;off=%u;irq=%u;uart=%s;op=%u;ic=%u;base=%u;end=%u",

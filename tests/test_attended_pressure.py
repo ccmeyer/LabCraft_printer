@@ -94,7 +94,8 @@ class PressurePort:
             elif self.fault != "uart-loss":
                 for row in self.rows[2:]:
                     self.row(row)
-                self.frames.append(_selftest_done(u, self.run, len(self.rows), len(self.rows)))
+                passed = sum(row["pass"] for row in self.rows)
+                self.frames.append(_selftest_done(u, self.run, len(self.rows), passed, len(self.rows) - passed))
         elif cmd == u.CMD_SELFTEST_ABORT:
             self.aborts += 1
             self.frames.clear()
@@ -126,7 +127,8 @@ def test_sweep_evidence_and_power_gates(pilot, bench, cadence_report, monkeypatc
 
 @pytest.mark.parametrize("fault", ["deny-fixture", "deny-recovery", "control-edge", "missed-edge", "early",
                                    "late", "extra-pulse", "slow-cut", "lost-latch", "wrong-speed", "bad-sg",
-                                   "driver-fault", "failed-restore", "missing-row", "missing-counts", "bad-baseline", "bad-final"])
+                                   "driver-fault", "failed-restore", "missing-row", "missing-counts", "bad-baseline", "bad-final",
+                                   "line_low", "wait_timeout", "motion_done"])
 def test_diag_stop_evidence_and_power_gates(pilot, bench, cadence_report, monkeypatch, fault):
     check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, "diag")
 
@@ -139,6 +141,12 @@ def diag_rows(fault):
     trip = row(2742, "socket6_diag_leg", **common, thr=96, n=1050, held=1050, edges=1, at=1050, cycles=86, latch=1)
     finish = row(2740, "socket6_diag_stop", stage="restore", restore=1, thresholds=1, off=1, irq=1, uart="ok", op=0,
                  ic=254, base=2, end=11)
+    if fault in ("line_low", "wait_timeout", "motion_done"):
+        trip["pass"] = finish["pass"] = False
+        trip["metrics"].update(arm=0, at=0, n=910, held=0, edges=0, latch=0, cycles=0, sg=0, tstep=0, off=0)
+        finish["metrics"] = dict(stage="sensitive", uart=fault, phase="hold", op=18,
+                                 timer="step_timing" if fault == "motion_done" else "none",
+                                 dt=58000 if fault == "motion_done" else 0, off=1, ic=12, base=16, end=24)
     if fault == "missing-counts":
         for field in ("ic", "base", "end"):
             del finish["metrics"][field]
@@ -305,6 +313,10 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
             result = remote["socket6_diag_stop"]["motion_validation"]
             assert result["control"]["n"] == 4000 and result["trip"]["n"] == 1050
             assert result["write_counter"] == dict(initial=254, baseline=2, final=11)
+        if fault in ("line_low", "wait_timeout", "motion_done"):
+            report = remote["socket6_diag_stop"]["motion_report"]
+            assert report["summary"] == dict(total=5, passed=3, failed=2)
+            assert report["results"][-1]["metrics"] == diag_rows(fault)[-1]["metrics"]
         for changed in (dict(socket6_sweep=True), dict(socket6_diag_stop=False), dict(socket6_diag_stop=1),
                         dict(attended_confirmation=contract.SOCKET6_SWEEP_CONFIRMATION),
                         dict(development_artifact_sha256=contract.SOCKET6_SWEEP_IMAGE)):
