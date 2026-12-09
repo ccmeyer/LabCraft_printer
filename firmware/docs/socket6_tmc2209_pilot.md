@@ -130,6 +130,12 @@ The report contains 17 SG_RESULT windows starting at commanded edges 100, 450, 7
 
 Build with `-DiagnosticsProfile Socket6YSweep` and preview with `-Action Attended-Socket6 -Socket6YSweep`. The new capability, grant text and digest bind the pull to its specific image. A live run needs a fresh attended grant including the ten-minute recovery reserve.
 
+### Start with Y touching the pad
+
+Use `-Socket6YSweep -Socket6YStartInContact` when Y starts against the secured pad on the fixed frame stop away from home. This option reuses the qualified 2750 binary from `bd682529` and the same current, ramp, 2,000 STEP edges and 17 timed SG_RESULT reads. The start-in-contact grant and Windows terminal record the zero gap. The terminal asks for the J29 switch check with power off and confirmation that the pad and frame can take the load for the full command. Secure the pad independently, clear hands and tools, and cut motor power for fixture movement or unexpected travel. A run takes about 1.021 s from first to last STEP; the MCU limits that interval to 1.120 s. The existing 600 ms guard starts at edge 900. There is also 160 ms of energized settling before stepping.
+
+Record whether the marked pulley visibly lost advance or strained against the pad, the carriage alone stopped, travel continued, or the outcome was uncertain. A stationary mark alone cannot distinguish a blocked motor from a failed drive. All windows are collected after initial contact. The receipt's STEP counts and timing describe the command; the nominal millimetre fields do not measure carriage displacement. Compare with the previous free-travel readings at the same commanded rate. Use the regular motor-power-OFF confirmation and release recovery.
+
 ## Offline builds and limits
 
 The default firmware gate builds Production. The separate build command is `powershell -ExecutionPolicy Bypass -File firmware/scripts/build_firmware_headless.ps1 -DiagnosticsProfile Socket6Pilot`. Its artifact is `firmware/artifacts/developer/LabCraft_firmware_socket6.bin`. The local qualification branch places the measured pilot bytes at the existing tracked candidate path so both ends of the session can verify them. The implementation branch retains the default Production artifact. Each build embeds a timestamp and a rebuild needs its own identity check before hardware use.

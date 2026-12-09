@@ -215,6 +215,11 @@ def sweep_rows(fault, paired=False):
     return rows
 
 
+@pytest.mark.parametrize("fault", [None, "stall", "no-start", "missed", "deny-fixture", "cut-contact", "deny-recovery"])
+def test_installed_y_start_in_contact(pilot, bench, cadence_report, monkeypatch, fault):
+    check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, "y-contact")
+
+
 def loaded_rows(fault):
     if fault == "old-report":
         return sweep_rows(None, paired=True)
@@ -253,13 +258,14 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
     confirmation = contract.ATTENDED_2002 if motion else contract.ATTENDED_2104
     sweep = motion == "sweep"
     diag = motion == "diag"
-    paired = motion == "y"
+    contact = motion == "y-contact"
+    paired = motion == "y" or contact
     motor6 = motion == "socket6" or sweep or diag or paired
     fixture_gate = "socket6-sweep-fixture" if sweep else "socket6-fixture"
     if diag:
         fixture_gate = "socket6-diag-fixture"
     if paired:
-        fixture_gate = "socket6-y-fixture"
+        fixture_gate = "socket6-y-contact-fixture" if contact else "socket6-y-fixture"
     gates = []
     if motor6:
         import hashlib
@@ -274,7 +280,7 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
             confirmation = contract.SOCKET6_DIAG_CONFIRMATION
         if paired:
             scope, binding = attended.Socket6YSession, "SOCKET6_Y_IMAGE"
-            confirmation = contract.SOCKET6_Y_CONFIRMATION
+            confirmation = contract.SOCKET6_Y_CONTACT_CONFIRMATION if contact else contract.SOCKET6_Y_CONFIRMATION
         monkeypatch.setattr(contract, binding, digest)
         monkeypatch.setitem(pilot.worker, binding, digest)
         monkeypatch.setitem(sys.modules, "service_motion", service_motion)
@@ -354,9 +360,11 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
     expiry = (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()
     code, _, report = pilot.attempt("--action", action, "--candidate-commit", pilot.commit,
         f"--{action}-id", key, "--attended-confirmation", confirmation, *(["--socket6-y-sweep"] if paired else ["--socket6-diag-stop"] if diag else ["--socket6-sweep"] if sweep else []),
+        *(["--socket6-y-start-in-contact"] if contact else []),
         "--pilot-machine-uuid", pilot.uuid, "--execute", "--bench-mode", "--pilot-expires-utc", expiry)
     remote = report["remote_roundtrip"]
-    assert (code == 0) == (fault in (None, "stall", "carriage-only", "missed", "negative-phase")), remote.get(action.replace("-", "_"), remote)
+    passed = fault in (None, "stall", "carriage-only", "negative-phase") or (fault == "missed" and not contact)
+    assert (code == 0) == passed, remote.get(action.replace("-", "_"), remote)
     assert port.starts == ([] if fault == "deny-fixture" else ["SAFE"] if fault == "probe" else ["SAFE", "FULL"]), remote
     if fault == "deny-recovery":
         assert remote["final_firmware_role"] == "recovery-required" and "leave" not in bench[0]
@@ -401,12 +409,12 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
         pulls = remote["socket6_y_sweep"].get("pulls", [])
         if fault in (None, "stall", "carriage-only", "missed", "uncertain-contact", "no-start", "negative-phase"):
             assert gates == [fixture_gate, service_motion.Y_FOAM_OBSERVE, "socket6-recovery"]
-            assert len(pulls) == 1 and pulls[0]["trial"] == "dense foam"
+            assert len(pulls) == 1 and pulls[0]["trial"] == ("pad at fixed frame stop" if contact else "dense foam")
             samples = pulls[0]["motion_validation"]["samples"]
             assert len(samples) == 17 and all(s["rpm"] == 18.75 for s in samples)
             assert samples[2]["commanded_end_mm"] < 10 and samples[-1]["commanded_start_mm"] > 17
-            assert pulls[0]["nominal_fixture_mm"] == dict(gap=10, relaxed_thickness=12,
-                approximate_compressed_thickness=5, commanded_travel=20)
+            assert pulls[0]["nominal_fixture_mm"] == (dict(gap=0) if contact else dict(
+                gap=10, relaxed_thickness=12, approximate_compressed_thickness=5, commanded_travel=20))
             expected = {"stall": "observed_motor_stall", "carriage-only": "carriage_loss_only", "missed": "no_contact",
                         "uncertain-contact": "uncertain_stop", "no-start": "failed_to_start"}
             assert pulls[0]["outcome"]["observation"] == expected.get(fault, "contact_with_travel")
@@ -418,6 +426,7 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
             kept = [r for r in pulls[0]["motion_report"]["results"] if r["name"] == "socket6_y_load_sample"]
             assert len(kept) == (15 if fault == "cut-contact" else 3)
         for change in (dict(socket6_y_sweep=False), dict(socket6_y_sweep=1), dict(socket6_sweep=True),
+                       dict(socket6_y_start_in_contact=not contact), dict(socket6_y_start_in_contact=1),
                        dict(socket6_diag_stop=True), dict(attended_confirmation=contract.SOCKET6_SWEEP_CONFIRMATION),
                        dict(development_artifact_sha256="63825ec694429ff891185574fbdb49bbcf2b6dcb0d4508a183c2d9fbd461111b"),
                        dict(attended_confirmation="I authorize the attended Y free-space control and bounded cushioned pull through socket 6 with motor power initially off"),
@@ -475,7 +484,8 @@ def test_windows_attendance_loss_revokes_owner_without_another_request(pilot, mo
         owner.finish({"status": "failed"}, verified=True)
 
 
-def test_foam_pull_permit_is_single_use_even_after_full_start(tmp_path, monkeypatch):
+@pytest.mark.parametrize("contact", [False, True])
+def test_foam_pull_permit_is_single_use_even_after_full_start(tmp_path, monkeypatch, contact):
     import sqlite3
     from tools import service_motion
     session = str(uuid4())
@@ -491,8 +501,14 @@ def test_foam_pull_permit_is_single_use_even_after_full_start(tmp_path, monkeypa
                                         (session, stage)).fetchone()
             service_motion.answer_gate(owner.conn, session, run, stage, nonce, True)
         def issue(run):
-            return attended.issue(owner, "candidate", 3, run, socket6_y=True)
-        confirm(service_motion.Y_FOAM_READY, 50)
+            return attended.issue(owner, "candidate", 3, run, socket6_y=True, y_start_in_contact=contact)
+        first_gate, other_gate = service_motion.Y_FOAM_READY, service_motion.Y_CONTACT_READY
+        if contact:
+            first_gate, other_gate = other_gate, first_gate
+        confirm(other_gate, 50)
+        with pytest.raises(ValueError):
+            issue(50)
+        confirm(first_gate, 50)
         with pytest.raises(ValueError, match="different run"):
             issue(99)
         first = issue(50)

@@ -35,6 +35,7 @@ PROMPTS = {
 
 
 Y_FOAM_READY = "socket6-y-fixture"
+Y_CONTACT_READY = "socket6-y-contact-fixture"
 Y_FOAM_OBSERVE = "foam-observe"
 FOAM_FIXTURE_MM = dict(gap=10, relaxed_thickness=12, approximate_compressed_thickness=5,
                        commanded_travel=20)
@@ -48,10 +49,17 @@ PROMPTS[Y_FOAM_READY] = (
     "along the actual path. Remove the gauge. No sled, other axes inhibited, Z supported. "
     "Observe the carriage and marked motor pulley. Hands clear, cutoff in reach. "
     "Power ON, Y for ONE 20 mm outward command. Cut power for a shifting fixture or unexpected motion.")
+PROMPTS[Y_CONTACT_READY] = (
+    "Motor power OFF, logic ON. Y on J13, J4 empty, switch on J29. Press J29 for one second "
+    "and release for one second. The carriage already touches the secured pad against the fixed frame "
+    "stop away from home. Check the pad and stop can take the full motor load for this one-second "
+    "command without shifting or damaging the machine. No hands holding the fixture, no sled, other "
+    "axes inhibited, Z supported. Watch the marked pulley, keep the cutoff in reach, and cut power for "
+    "unexpected movement or fixture slip. With hands clear, power ON and enter Y for one 2000-edge command.")
 PROMPTS[Y_FOAM_OBSERVE] = (
-    "Motor power OFF, logic ON. S = saw the motor pulley stop advancing against the foam before "
-    "the command ended. L = carriage lost travel but motor stall unconfirmed. Y = visible "
-    "compression with continued travel, M = missed foam, F = failed start, N = uncertain.")
+    "Motor power OFF, logic ON. S = saw the marked pulley lose advance or visibly strain against "
+    "the pad without advancing during the command. L = carriage stopped, pulley unconfirmed. "
+    "Y = compression with continued travel, M = missed contact, F = failed to drive, N = uncertain.")
 
 
 def open_gate(db, session, run, stage, max_seconds):
@@ -114,9 +122,11 @@ def wait_for_operator(db, session, run, stage):
 
 
 def gate_receipt(db, session, stage, *, expected="confirmed"):
-    run, nonce, opened, deadline, answer, answered = db.execute(
-        "SELECT run,nonce,opened,deadline,answer,answered FROM motion_2019_gates WHERE session=? AND stage=?",
-        (session, stage)).fetchone()
+    row = db.execute("SELECT run,nonce,opened,deadline,answer,answered FROM motion_2019_gates "
+                     "WHERE session=? AND stage=?", (session, stage)).fetchone()
+    if row is None:
+        raise ValueError(f"Missing {stage} confirmation")
+    run, nonce, opened, deadline, answer, answered = row
     if answer != expected or not opened <= answered < deadline:
         raise ValueError(f"Missing live {stage} confirmation")
     return dict(stage=stage, session=session, run_id=run, nonce=nonce, opened=opened,

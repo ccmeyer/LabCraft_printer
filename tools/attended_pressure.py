@@ -18,14 +18,15 @@ else:
     import run_selftest as uart
 
 
-def issue(owner, stamp, boot, prior_run, *, motion=False, envelope=False, socket6_motor=False, socket6_sweep=False, socket6_diag=False, socket6_y=False):
+def issue(owner, stamp, boot, prior_run, *, motion=False, envelope=False, socket6_motor=False, socket6_sweep=False, socket6_diag=False, socket6_y=False, y_start_in_contact=False):
     token = os.urandom(32).hex()
     with owner.conn:
         owner.conn.execute("""CREATE TABLE IF NOT EXISTS pressure_trains(
             session TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL, stamp TEXT NOT NULL,
             mcu_boot INTEGER NOT NULL, prior_run INTEGER NOT NULL, owner_pid INTEGER NOT NULL, state TEXT NOT NULL)""")
         if socket6_y:
-            ready = service_motion.gate_receipt(owner.conn, owner.id, service_motion.Y_FOAM_READY)
+            stage = service_motion.Y_CONTACT_READY if y_start_in_contact else service_motion.Y_FOAM_READY
+            ready = service_motion.gate_receipt(owner.conn, owner.id, stage)
             if ready["run_id"] != prior_run:
                 raise ValueError("Y fixture readiness belongs to a different run")
         # The session primary key permits only one train, even after an interrupted START.
