@@ -31,6 +31,7 @@ param(
   [string]$Attended2019Id = "",
   [string]$AttendedPrintId = "",
   [string]$AttendedSocket6Id = "",
+  [switch]$Socket6Sweep,
   [string]$Attended2002Id = "",
   [string]$Attended2104Id = "",
   [string]$PilotExpiresUtc = "",
@@ -98,6 +99,7 @@ if ($Attended2019Id) {
   $arguments += @("--attended-2019-id", $Attended2019Id)
 }
 if ($AttendedPrintId) { $arguments += @("--attended-print-id", $AttendedPrintId) }
+if ($Socket6Sweep) { $arguments += "--socket6-sweep" }
 if ($AttendedSocket6Id) {
   $arguments += @("--attended-socket6-id", $AttendedSocket6Id)
 }

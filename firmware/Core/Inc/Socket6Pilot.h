@@ -7,6 +7,9 @@
 #error "Socket 6 pilot requires the dedicated Developer build"
 #endif
 #ifdef __cplusplus
+#include "Socket6Sweep.h"
+bool Socket6_RunSweep(Socket6::SweepResult &result, char *metrics, size_t capacity,
+                      bool (*live)(void *), void *context);
 extern "C" {
 #endif
 void Socket6_ReserveDebugPins(void);

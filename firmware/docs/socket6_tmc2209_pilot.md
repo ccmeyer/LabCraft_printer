@@ -56,6 +56,24 @@ The isolated socket 6 uses the same J25C 7–8 jumper, J22 pin 1 to J23 pin 2 DI
 4. The timer sends 800 pulses per leg at 1,000 pulses/s, with 16 microsteps. The bridge drops between legs. The carrier uses its external 110 mΩ sense resistors, internal reference and 180 mV sense range. These bound nominal current to 0.98 A RMS even at maximum current scale. Active current depends on the existing scale. The test reads back GCONF and CHOPCONF before moving and restores both with ENN high. It checks driver fault flags and the MSCNT half-cycle change and return. TIM11 stops on its pulse budget, a DIAG edge or level, or a missed task refresh. A lost Pi lease or cancellation stops further pulses.
 5. The recovery prompt requires physically switching motor power OFF, even after an unsuccessful test. Keep Pi and MCU logic running. Confirm with Y and Enter for verified release restoration and SAFE. A declined or expired recovery gate retains bench custody. A fresh release-only grant with power confirmed off can recover the original session. The `socket6_motor` report records both pulse counts, three electrical phases and the disabled/restore witnesses. Record the operator’s observation separately. This unloaded run does not qualify a stall threshold.
 
+## Attended unloaded SG_RESULT speed sweep (2710)
+
+Use the same secured, uncoupled 1.8° motor at J13, with the other axes inhibited, Z supported and the independent motor-power cutoff within reach. Keep pressure at ambient. Begin with motor power OFF and keep Pi and MCU logic powered. The run uses the verified socket 6 wiring and the same driver current ceiling and microstep configuration as 2196.
+
+| Commanded microsteps/s | Commanded shaft speed | Pulses in two seconds | SG_RESULT samples |
+| ---: | ---: | ---: | ---: |
+| 500 | 9.375 RPM | 1,000 | 8 |
+| 1,000 | 18.75 RPM | 2,000 | 8 |
+| 2,000 | 37.5 RPM | 4,000 | 8 |
+
+The shaft runs in one direction for all three speeds, 2.1875 revolutions total. Each leg starts with 160 ms of energized standstill and ends with the bridge disabled. Sampling starts 400 ms into the constant-rate STEP train and repeats every 200 ms. Leave the shaft unloaded throughout.
+
+TIM8 clocks STEP on its dedicated capture/compare interrupt while TIM11 clocks the driver's private UART. Each sample records the starting and ending pulse indices, actual driver status, TSTEP and raw SG_RESULT. The two indices bracket all three register reads. The runner requires consecutive windows to be separated by a full motor step, StealthChop active, standstill clear, no thermal/short flags and TSTEP within 20% of the expected internal-clock value. The MCU checks timing, pulse count and electrical phase travel. Reported RPM is commanded shaft speed. Repeated and zero SG_RESULT readings are valid observations. The test does not write SGTHRS, TCOOLTHRS or COOLCONF. [TMC2209 datasheet, StallGuard control registers and StealthChop tuning](https://www.analog.com/media/en/technical-documentation/data-sheets/TMC2209_datasheet_rev1.09.pdf)
+
+Use the 2196 wrapper procedure with `-Action Attended-Socket6 -Socket6Sweep`, a fresh `-AttendedSocket6Id` and the exact sweep candidate. Preview with `-DryRun`. The separate execution confirmation is `I authorize the attended unloaded socket 6 speed sweep with motor power initially off`. The Pi checks the image, SAFE inventory and a passive selector probe before admitting FULL 2710. At the fixture prompt turn motor power ON, then answer Y. At the recovery prompt switch motor power OFF, then answer Y so the Pi can restore v1.3.1 and verify SAFE. Opening the session grants one sweep. Reconnecting gives access to its original result.
+
+Inspect `remote_roundtrip.socket6_sweep.motion_validation.speeds` in the session receipt for all 24 readings, their pulse windows, TSTEP, DRV_STATUS, and per-speed minimum, median and maximum. Partial or invalid data fail the sweep and remain available in the raw collector evidence. An attended observation of smooth shaft motion complements the electrical readings. This sweep collects the unloaded reference for a later load experiment.
+
 ## Offline builds and limits
 
 The default firmware gate builds Production. The separate build command is `powershell -ExecutionPolicy Bypass -File firmware/scripts/build_firmware_headless.ps1 -DiagnosticsProfile Socket6Pilot`. Its artifact is `firmware/artifacts/developer/LabCraft_firmware_socket6.bin`. The local qualification branch places the measured pilot bytes at the existing tracked candidate path so both ends of the session can verify them. The implementation branch retains the default Production artifact. Each build embeds a timestamp and a rebuild needs its own identity check before hardware use.

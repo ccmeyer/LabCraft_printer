@@ -672,7 +672,9 @@ def execute_firmware(request, owner):
     idle = bool(idle_session_id(request))
     pilot = attended or request["action"] == "safe-pilot"
     comparison_leg = request.get("comparison_leg")
-    probe_key = ("operator_print" if operator_print else "production_service" if service else "app_mcu" if idle else "attended_2019" if envelope else "socket6_motor" if motor6 else "attended_2002" if motion else "attended_2104" if attended else
+    sweep = request.get("socket6_sweep") is True
+    socket6_key = "socket6_sweep" if sweep else "socket6_motor"
+    probe_key = ("operator_print" if operator_print else "production_service" if service else "app_mcu" if idle else "attended_2019" if envelope else socket6_key if motor6 else "attended_2002" if motion else "attended_2104" if attended else
                  "socket6_config" if request.get("socket6_id") else "pressure_freshness" if request.get("pressure_freshness_id") else
                  "same_image_retest" if comparison_leg == 3 else None)
     single_roundtrip = comparison_leg is not None or probe_key is not None
@@ -1076,7 +1078,11 @@ def execute_firmware(request, owner):
                     import pressure_cadence_report
                     import motion_completion_report
                     import service_motion
-                    capability = "service_2019" if envelope else "s6motor" if motor6 else "motion_2002" if motion else "attended_2104"
+                    capability = "service_2019" if envelope else "motion_2002" if motion else "attended_2104"
+                    collector_mode = ["motion-2019" if envelope else "motion-2002"] if motion else []
+                    if motor6:
+                        capability = "s6sg" if sweep else "s6motor"
+                        collector_mode = ["socket6-sweep" if sweep else "motion-socket6"]
                     evidence_key = "motion" if motion else "pressure"
                     stamp = pilot_build_stamp(artifact.read_bytes())
                     pilot_live_stamp(prior_raw, stamp)
@@ -1086,15 +1092,16 @@ def execute_firmware(request, owner):
                     folder.mkdir(exist_ok=False)
                     if envelope or motor6:
                         fixture_offered = True
-                        report["motion_fixture"] = service_motion.wait_for_operator(owner.conn, owner.id, prior_raw["run_id"], "socket6-fixture" if motor6 else "fixture")
+                        fixture = "socket6-sweep-fixture" if sweep else "socket6-fixture" if motor6 else "fixture"
+                        report["motion_fixture"] = service_motion.wait_for_operator(owner.conn, owner.id, prior_raw["run_id"], fixture)
                         continuity(335 if motor6 else 660)
-                    token = attended_pressure.issue(owner, stamp, boot, prior_raw["run_id"], motion=motion, envelope=envelope, socket6_motor=motor6)
+                    token = attended_pressure.issue(owner, stamp, boot, prior_raw["run_id"], motion=motion, envelope=envelope, socket6_motor=motor6, socket6_sweep=sweep)
                     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
                     env["LABCRAFT_MOTION_PERMIT" if motion else "LABCRAFT_PRESSURE_PERMIT"] = token
                     env.pop("LABCRAFT_DFU_PERMIT", None)
                     try:
                         proc = run(["/usr/bin/setpriv", "--no-new-privs", "--", request["shared_python"],
-                                    "-B", str(runner / "tools/attended_pressure.py"), owner.id, str(folder), *(["motion-2019" if envelope else "motion-socket6" if motor6 else "motion-2002"] if motion else [])],
+                                    "-B", str(runner / "tools/attended_pressure.py"), owner.id, str(folder), *collector_mode],
                                    env=env, cwd=runner, owned_group=True, timeout=630 if envelope else 200)
                     except HilCleanupUnverified:
                         previous["cleanup_unverified"] = True
@@ -1111,7 +1118,10 @@ def execute_firmware(request, owner):
                         raise ValueError("Attended diagnostic stopped; inspect the collector evidence")
                     raw = result[evidence_key + "_report"]
                     analyzer = service_motion if envelope else motion_completion_report if motion else pressure_cadence_report
-                    result[evidence_key + "_validation"] = dict((motion_completion_report.analyze_socket6 if motor6 else analyzer.analyze)(raw),
+                    analyze = analyzer.analyze
+                    if motor6:
+                        analyze = motion_completion_report.analyze_sweep if sweep else motion_completion_report.analyze_socket6
+                    result[evidence_key + "_validation"] = dict(analyze(raw),
                         report_sha256=result["collector_evidence"]["sha256"])
                     if envelope and (result["motion_validation"]["session"] != owner.id or
                             service_motion.gate_receipt(owner.conn, owner.id, "long-z") != {
@@ -1299,7 +1309,7 @@ def session_grant(request):
     ):
         raise ValueError("Invalid LC-001 idle qualification suite grant")
     key = fixture_grant(request["action"], request)
-    if motor6 and request.get("development_artifact_sha256") != SOCKET6_MOTOR_IMAGE:
+    if motor6 and request.get("development_artifact_sha256") != (SOCKET6_SWEEP_IMAGE if request.get("socket6_sweep") else SOCKET6_MOTOR_IMAGE):
         raise ValueError("Wrong unloaded socket 6 candidate")
     if key:
         if (not attended or request.get("bench_mode") is not True or not isinstance(key, str)
@@ -1485,7 +1495,7 @@ def firmware_session(request, attendance_fd=None):
         if owner.previous_sessions:
             has_gates = owner.conn.execute("SELECT 1 FROM sqlite_master WHERE name='motion_2019_gates'").fetchone()
             powered = [sid for sid in owner.previous_sessions if has_gates and owner.conn.execute(
-                "SELECT 1 FROM motion_2019_gates WHERE session=? AND stage IN ('fixture','print-fixture','socket6-fixture')", (sid,)).fetchone()]
+                "SELECT 1 FROM motion_2019_gates WHERE session=? AND stage IN ('fixture','print-fixture','socket6-fixture','socket6-sweep-fixture')", (sid,)).fetchone()]
             if (powered or request.get("motion_recovery")) and not (
                     request.get("motion_recovery") and powered == owner.previous_sessions == [request.get("recovery_of")]):
                 owner.finish({"status": "failed", "error": "Original powered session requires attended recovery"}, verified=True)
@@ -1957,6 +1967,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--production-service-id", help="Single-use passive Production service UUID")
     parser.add_argument("--pressure-freshness-id", help="Single-use attended LC-001 pressure diagnostic UUID")
     parser.add_argument("--socket6-id", help="Single-use attended LC-001 socket 6 configuration UUID")
+    parser.add_argument("--socket6-sweep", action="store_true", help="Replace the quarter-turn with the fixed, separately granted SG_RESULT sweep")
     parser.add_argument("--attended-socket6-id", help="Single-use unloaded motor session UUID")
     parser.add_argument("--attended-2019-id", help="Single-use Production motion session UUID")
     parser.add_argument("--attended-print-id", help="Single-use Production operator print session UUID")
@@ -1995,6 +2006,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     envelope = args.action == "attended-2019"
     motor6 = args.action == "attended-socket6"
+    motor6_image = pilot_contract.SOCKET6_SWEEP_IMAGE if args.socket6_sweep else pilot_contract.SOCKET6_MOTOR_IMAGE
     motion = envelope or motor6 or args.action == "attended-2002"
     operator_print = args.action == "attended-print"
     attended = args.action in pilot_contract.ATTENDED_FIXTURES
@@ -2123,7 +2135,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 plan = local_pilot_images(args.candidate_commit, args.released_tag, _git_text(REPO_ROOT, "rev-parse", "HEAD"),
                                           single_candidate=bool(socket6 or args.pressure_freshness_id or attended or idle_id),
                                           production_service=bool(args.production_service_id))
-                if motor6 and plan[0]["sha256"] != pilot_contract.SOCKET6_MOTOR_IMAGE:
+                if motor6 and plan[0]["sha256"] != motor6_image:
                     raise FirmwareWorkflowError("Wrong unloaded socket 6 candidate")
                 if socket6 and plan[0]["sha256"] != pilot_contract.SOCKET6_IMAGE:
                     raise FirmwareWorkflowError("Socket 6 requires the offline-qualified pilot image")
@@ -2147,7 +2159,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                             "confirm standstill and physically inhibited motor power", "release SAFE"]
             if motor6:
                 sequence = ["candidate SAFE with motor power OFF", "confirm unloaded fixture and power ON",
-                            "SAFE capability probe", "one fixed quarter-turn out and back", "confirm power OFF", "release SAFE"]
+                            "SAFE capability probe", "sample unloaded SG_RESULT at 500, 1000 and 2000 microsteps/s" if args.socket6_sweep else "one fixed quarter-turn out and back", "confirm power OFF", "release SAFE"]
             if operator_print:
                 sequence = ["candidate SAFE", "print fixture confirmation", "operator calibrates head and prints array in app",
                             "close app and confirm unloaded, vented and inhibited", "release SAFE"]
@@ -2302,7 +2314,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     single_candidate=bool(socket6 or args.pressure_freshness_id or attended or idle_id),
                     production_service=bool(args.production_service_id))
                 report["pilot_expires_utc"] = args.pilot_expires_utc
-                if motor6 and report["pilot_candidates"][0]["sha256"] != pilot_contract.SOCKET6_MOTOR_IMAGE:
+                if motor6 and report["pilot_candidates"][0]["sha256"] != motor6_image:
                     raise FirmwareWorkflowError("Wrong unloaded socket 6 candidate")
                 if socket6 and report["pilot_candidates"][0]["sha256"] != pilot_contract.SOCKET6_IMAGE:
                     raise FirmwareWorkflowError("Socket 6 requires the offline-qualified pilot image")
@@ -2351,6 +2363,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if pilot:
             request.update(pilot_candidates=report["pilot_candidates"], pilot_expires_utc=args.pilot_expires_utc)
             if attended:
+                if args.socket6_sweep:
+                    request["socket6_sweep"] = True
                 request[pilot_contract.ATTENDED_FIXTURES[args.action][0]] = attended_id
                 request["attended_confirmation"] = args.attended_confirmation
             if comparison_key:

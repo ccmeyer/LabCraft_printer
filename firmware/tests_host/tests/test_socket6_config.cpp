@@ -1,7 +1,7 @@
 #include "CppUTest/TestHarness.h"
 #include "Socket6Config.h"
 #include "Socket6Uart.h"
-#include "Socket6Motor.h"
+#include "Socket6Sweep.h"
 #include <initializer_list>
 
 namespace {
@@ -103,6 +103,83 @@ TEST(Socket6Unloaded, AmbiguousRestorationFailsEvenWhenStillDisabled) {
         Socket6::MotorResult r;
         CHECK_FALSE(Socket6::unloaded(rig, rig, r)); LONGS_EQUAL(4, rig.writes);
         CHECK_FALSE(r.restored); CHECK(r.disabled);
+    }
+}
+struct SweepRig : UnloadedRig {
+    enum Fault { None, Late, NoSteps, SerialLoss, Standstill, SpreadCycle, DriverFault,
+                 WrongSpeed, BadResult, LostLease, BadPhase };
+    Fault failure = None;
+    Socket6::PulseTrain train;
+    unsigned hz = 0, reads = 0;
+    bool active = false;
+    uint32_t position() const { return train.rises; }
+    bool running() const { return active && !(failure == LostLease && reads >= 2); }
+    void advance() {
+        train.credit = 40;
+        auto action = train.tick(running());
+        if (action == Socket6::PulseTrain::Action::Finish || action == Socket6::PulseTrain::Action::Abort)
+            active = false;
+    }
+    bool waitFor(unsigned target) {
+        if (failure == Late) target += hz / 10;
+        while (running() && position() < target) advance();
+        return running();
+    }
+    bool read(uint8_t reg, uint32_t &value) {
+        if (off) return UnloadedRig::read(reg, value);
+        if (failure == SerialLoss || !running()) return false;
+        // Simulate 30 ms of register traffic with the STEP timer still running.
+        if (failure != NoSteps)
+            for (unsigned n = 0; n < 2 * hz * 30 / 1000; ++n) advance();
+        switch (reg) {
+        case 0x12: value = failure == WrongSpeed ? 0xfffff : 12000000 / (hz * 16); break;
+        case 0x6f:
+            value = failure == SpreadCycle ? 0 : 1u << 30;
+            if (failure == Standstill) value |= 1u << 31;
+            if (failure == DriverFault) value |= 4;
+            break;
+        case 0x41: value = failure == BadResult ? 511 : (reads % 2 ? 510 : 0); ++reads; break;
+        default: return false;
+        }
+        return true;
+    }
+    template<class Bus> bool plateau(Bus &bus, unsigned speed, Socket6::SpeedRecord &r) {
+        CHECK(off); CHECK_EQUAL(Socket6::sweepHz[legs], speed); ++legs;
+        hz = speed;
+        active = true; off = false;
+        train.rises = 0; train.high = false; train.settle = 0; train.limit = 2 * hz;
+        bool ok = Socket6::collectLoad(bus, *this, hz, r);
+        while (ok && running()) advance();
+        r.pulses = position(); disable();
+        phase = (phase + r.pulses * 16 + (failure == BadPhase)) % 1024;
+        return ok;
+    }
+};
+TEST(Socket6Unloaded, RecordsOnlyMovingSamplesAtThreeFixedSpeeds) {
+    SweepRig rig;
+    Socket6::SweepResult r;
+    CHECK(Socket6::sweep(rig, rig, r));
+    LONGS_EQUAL(24, rig.reads); LONGS_EQUAL(4, rig.writes);
+    for (unsigned leg = 0; leg < 3; ++leg) {
+        auto &p = r.speeds[leg];
+        LONGS_EQUAL(8, p.taken); LONGS_EQUAL(Socket6::sweepHz[leg] * 2, p.pulses);
+        for (unsigned i = 0; i < 8; ++i) {
+            LONGS_EQUAL(i % 2 ? 510 : 0, p.samples[i].sg);
+            CHECK(p.samples[i].last > p.samples[i].first);
+        }
+    }
+    CHECK(rig.off && r.motor.restored && r.motor.disabled);
+}
+TEST(Socket6Unloaded, InvalidAcquisitionStopsBeforeAnotherPlateauAndRestores) {
+    for (auto fault : {SweepRig::Late, SweepRig::NoSteps, SweepRig::SerialLoss, SweepRig::Standstill,
+                       SweepRig::SpreadCycle, SweepRig::DriverFault, SweepRig::WrongSpeed, SweepRig::BadResult,
+                       SweepRig::LostLease, SweepRig::BadPhase}) {
+        SweepRig rig;
+        rig.failure = fault;
+        Socket6::SweepResult r;
+        CHECK_FALSE(Socket6::sweep(rig, rig, r)); LONGS_EQUAL(1, r.attempted);
+        CHECK(rig.off && r.motor.restored && r.motor.disabled);
+        LONGS_EQUAL(0x183, rig.config); LONGS_EQUAL(0x30000053, rig.chop);
     }
 }
 struct Chip {

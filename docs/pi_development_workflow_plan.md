@@ -1020,7 +1020,7 @@ The owner closes by restoring v1.3.1, verifying strict SAFE 30/30 and returning 
 
 ### Attended socket 6 unloaded motor
 
-The [socket 6 pilot guide](../firmware/docs/socket6_tmc2209_pilot.md) covers the fixed two-leg selector, its single-use grant, the motor power ON and OFF prompts, and released restoration. The Pi retains the machine lock and results across an observer disconnect.
+The [socket 6 pilot guide](../firmware/docs/socket6_tmc2209_pilot.md) covers the two-leg selector and the separately granted three-speed SG_RESULT sweep. Each uses the motor power ON and OFF prompts and verified release restoration. The sweep report retains the eight raw readings at each speed. The Pi retains the machine lock and results across an observer disconnect.
 
 ### Attended Production operator print
 

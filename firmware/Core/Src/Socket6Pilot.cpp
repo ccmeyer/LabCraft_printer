@@ -1,7 +1,7 @@
 #include "Socket6Pilot.h"
 #if defined(LC_SOCKET6_PILOT) && LC_SOCKET6_PILOT
 #include "Socket6Uart.h"
-#include "Socket6Motor.h"
+#include "Socket6Sweep.h"
 #include "main.h"
 #include "FreeRTOS.h"
 #include "task.h"
@@ -17,6 +17,9 @@ volatile uint32_t edges = 0;
 class UartPin {
     static constexpr uint32_t mode = GPIO_MODER_MODER1;
 public:
+    bool (*motionGuard)(void *) = nullptr;
+    void *motionContext = nullptr;
+    bool service() const { return !motionGuard || motionGuard(motionContext); }
     uint32_t now() const { return DWT->CYCCNT; }
     bool level() const { return (GPIOE->IDR & uart) != 0; }
     void drive(bool high) { GPIOE->BSRR = high ? uart : uart << 16; }
@@ -27,6 +30,7 @@ public:
     void release() { CLEAR_BIT(GPIOE->MODER, mode); }
     const char *clockFrame(Socket6::ClockedFrame &frame, uint32_t quarter, uint32_t &late);
     bool pause(uint32_t cycles) const {
+        if (!service()) return false;
         const uint32_t start = now(), tick = HAL_GetTick();
         while (now() - start < cycles)
             if (HAL_GetTick() - tick >= 25) return false;
@@ -125,7 +129,7 @@ const char *UartPin::clockFrame(Socket6::ClockedFrame &frame, uint32_t quarter, 
     TIM11->DIER = TIM_DIER_UIE;
     TIM11->CR1 = TIM_CR1_CEN;
     const uint32_t start = HAL_GetTick();
-    while (!frameDone && HAL_GetTick() - start < 35u) vTaskDelay(1);
+    while (!frameDone && HAL_GetTick() - start < 35u && service()) vTaskDelay(1);
 
     NVIC_DisableIRQ(uartIRQ);
     __DSB(); __ISB();
@@ -152,9 +156,8 @@ public:
     MotorFixture(bool (*guard)(void *), void *data) : live(guard), context(data), initialEdges(edges) {}
     void disable() { bridgeOff(); }
     bool disabled() const { return (GPIOD->IDR & GPIO_PIN_4) && !(GPIOE->IDR & GPIO_PIN_2); }
-    bool ready() const {
-        return disabled() && live(context) && edges == initialEdges && !(GPIOG->IDR & GPIO_PIN_15);
-    }
+    bool intact() const { return live(context) && edges == initialEdges && !(GPIOG->IDR & GPIO_PIN_15); }
+    bool ready() const { return disabled() && intact(); }
     bool move(bool reverse, uint32_t &count) {
         if (!ready() || activeFrame || activeTrain || __HAL_RCC_TIM11_IS_CLK_ENABLED() ||
             NVIC_GetEnableIRQ(uartIRQ) || NVIC_GetPendingIRQ(uartIRQ) ||
@@ -200,6 +203,123 @@ public:
     }
 };
 
+// TIM8 has no printer client. Use its dedicated CC vector, with all timer
+// output channels disconnected. TIM11 continues to service UART in parallel.
+struct SweepTrain {
+    Socket6::PulseTrain pulse;
+    uint32_t edgeBase = 0, periodCycles = 0, previous = 0;
+    bool first = true;
+    volatile bool done = false, ok = false;
+};
+SweepTrain *volatile activeSweep = nullptr;
+
+void sweepIRQ() {
+    auto *train = activeSweep;
+    if (!train || !(TIM8->SR & TIM_SR_CC1IF)) return;
+    TIM8->SR = 0;
+    const uint32_t now = DWT->CYCCNT, elapsed = now - train->previous;
+    const bool timely = train->first || (elapsed >= train->periodCycles * 3 / 4 &&
+                                         elapsed <= train->periodCycles * 5 / 4);
+    train->first = false;
+    train->previous = now;
+    using Action = Socket6::PulseTrain::Action;
+    switch (train->pulse.tick(timely && edges == train->edgeBase && !(GPIOG->IDR & GPIO_PIN_15))) {
+    case Action::Wait: return;
+    case Action::Rise: GPIOE->BSRR = GPIO_PIN_2; return;
+    case Action::Fall: GPIOE->BSRR = GPIO_PIN_2 << 16; return;
+    case Action::Finish: train->ok = true; break;
+    case Action::Abort: break;
+    }
+    bridgeOff();
+    TIM8->CR1 = 0;
+    TIM8->DIER = 0;
+    __DMB();
+    train->done = true;
+}
+
+class SweepFixture : public MotorFixture {
+    UartPin &line;
+    SweepTrain *train = nullptr;
+    unsigned credit = 0;
+    uint32_t started = 0;
+public:
+    SweepFixture(UartPin &io, bool (*guard)(void *), void *ctx) : MotorFixture(guard, ctx), line(io) {}
+    uint32_t position() const { return train->pulse.rises; }
+    bool running() {
+        if (train->done || HAL_GetTick() - started >= 2300u || !intact() ||
+            (GPIOD->IDR & GPIO_PIN_4)) {
+            train->pulse.credit = 0;
+            bridgeOff();
+            return false;
+        }
+        train->pulse.credit = credit;
+        return true;
+    }
+    bool waitFor(unsigned target) {
+        while (position() < target) {
+            if (!running()) return false;
+            vTaskDelay(1);
+        }
+        return running();
+    }
+
+    template<class Bus> bool plateau(Bus &bus, unsigned hz, Socket6::SpeedRecord &record) {
+        if (!ready() || activeSweep || activeTrain || activeFrame || __HAL_RCC_TIM8_IS_CLK_ENABLED() ||
+            NVIC_GetEnableIRQ(TIM8_CC_IRQn) || NVIC_GetPendingIRQ(TIM8_CC_IRQn) ||
+            SystemCoreClock != 180000000u || (RCC->CFGR & RCC_CFGR_PPRE2) != RCC_CFGR_PPRE2_DIV2) return false;
+        const auto priority = NVIC_GetPriority(TIM8_CC_IRQn);
+        const unsigned halfUs = 500000u / hz;
+        __HAL_RCC_TIM8_CLK_ENABLE();
+        __HAL_RCC_TIM8_FORCE_RESET();
+        __HAL_RCC_TIM8_RELEASE_RESET();
+        TIM8->PSC = 179;
+        TIM8->ARR = halfUs - 1;
+        TIM8->CCR1 = halfUs / 2;
+        TIM8->EGR = TIM_EGR_UG;
+        TIM8->SR = 0;
+        SweepTrain state;
+        credit = 2 * hz / 50; // 20 ms task watchdog at every selected speed
+        state.pulse.limit = hz * 2;
+        state.pulse.credit = credit;
+        state.pulse.settle = 2 * hz * 160 / 1000; // StealthChop standstill settling before each run.
+        state.periodCycles = halfUs * 180;
+        state.edgeBase = edges;
+        train = &state;
+        activeSweep = &state;
+        GPIOE->BSRR = GPIO_PIN_3 << 16;
+        __DMB();
+        // Like TIM11, this bounded handler uses no kernel API and runs through RTOS critical sections.
+        NVIC_SetPriority(TIM8_CC_IRQn, 4);
+        NVIC_EnableIRQ(TIM8_CC_IRQn);
+        bool collected = false;
+        if (ready()) {
+            started = HAL_GetTick();
+            GPIOD->BSRR = GPIO_PIN_4 << 16;
+            TIM8->DIER = TIM_DIER_CC1IE;
+            TIM8->CR1 = TIM_CR1_CEN;
+            line.motionContext = this;
+            line.motionGuard = [](void *ctx) { return static_cast<SweepFixture*>(ctx)->running(); };
+            collected = Socket6::collectLoad(bus, *this, hz, record);
+            while (collected && !state.done && running()) vTaskDelay(1);
+            line.motionGuard = nullptr;
+            line.motionContext = nullptr;
+        }
+        NVIC_DisableIRQ(TIM8_CC_IRQn);
+        __DSB(); __ISB();
+        disable();
+        TIM8->DIER = 0;
+        TIM8->CR1 = 0;
+        TIM8->SR = 0;
+        NVIC_ClearPendingIRQ(TIM8_CC_IRQn);
+        activeSweep = nullptr;
+        train = nullptr;
+        NVIC_SetPriority(TIM8_CC_IRQn, priority);
+        __HAL_RCC_TIM8_CLK_DISABLE();
+        record.pulses = state.pulse.rises;
+        return collected && state.done && state.ok && ready();
+    }
+};
+
 bool checkInterruptRoute() {
     // EXTI14 remains PG14, EXTI15 selects PG15. Exercise only the latter
     // through the NVIC while J34 is electrically LOW. No output drives J34.
@@ -214,6 +334,7 @@ bool checkInterruptRoute() {
 }
 }
 
+extern "C" void TIM8_CC_IRQHandler(void) { sweepIRQ(); }
 extern "C" void TIM1_TRG_COM_TIM11_IRQHandler(void) { uartTimerIRQ(); }
 
 void Socket6_ReserveDebugPins(void) {
@@ -274,6 +395,23 @@ int Socket6_RunMotor(char *metrics, size_t capacity, bool (*live)(void *), void 
         result.stage, (unsigned long)result.pulses[0], (unsigned long)result.pulses[1],
         (unsigned long)result.phase[0], (unsigned long)result.phase[1], (unsigned long)result.phase[2],
         unsigned(result.restored), unsigned(result.disabled), unsigned(irq));
+    return ok;
+}
+
+bool Socket6_RunSweep(Socket6::SweepResult &result, char *metrics, size_t capacity,
+                      bool (*live)(void *), void *context) {
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+    UartPin line;
+    Socket6::Uart<UartPin> bus(line, SystemCoreClock / (19200 * 4));
+    const bool irq = checkInterruptRoute();
+    SweepFixture fixture(line, live, context);
+    const bool ok = irq && Socket6::sweep(bus, fixture, result);
+    fixture.disable();
+    snprintf(metrics, capacity, "stage=%s;legs=%u;restore=%u;off=%u;irq=%u;uart=%s;op=%u",
+             result.motor.stage, result.attempted, unsigned(result.motor.restored),
+             unsigned(result.motor.disabled), unsigned(irq),
+             bus.firstFailure.reason ? bus.firstFailure.reason : "ok", bus.firstFailure.op);
     return ok;
 }
 

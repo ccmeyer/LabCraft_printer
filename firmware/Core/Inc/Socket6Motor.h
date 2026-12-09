@@ -5,7 +5,7 @@ namespace Socket6 {
 constexpr unsigned quarterTurn = 800; // 200 full steps/rev at 16 microsteps
 struct PulseTrain {
     volatile uint32_t rises = 0, credit = 40;
-    unsigned settle = 40;
+    unsigned settle = 40, limit = quarterTurn;
     bool high = false;
     enum class Action { Wait, Rise, Fall, Finish, Abort };
     Action tick(bool intact) {
@@ -14,7 +14,7 @@ struct PulseTrain {
         if (settle) { --settle; return Action::Wait; }
         high = !high;
         if (high) { ++rises; return Action::Rise; }
-        return rises == quarterTurn ? Action::Finish : Action::Fall;
+        return rises == limit ? Action::Finish : Action::Fall;
     }
 };
 struct MotorResult {
@@ -23,7 +23,8 @@ struct MotorResult {
     const char *stage = "identity";
 };
 
-template<class Bus, class Fixture> bool unloaded(Bus &bus, Fixture &fixture, MotorResult &r) {
+template<class Bus, class Fixture, class Run>
+bool configuredMotor(Bus &bus, Fixture &fixture, MotorResult &r, Run run) {
     uint32_t config, chop, firstCount;
     if (!fixture.disabled()) { fixture.disable(); return false; }
     if (!fixture.ready() || !bus.read(6, r.io) || !validPins(r.io) ||
@@ -45,12 +46,7 @@ template<class Bus, class Fixture> bool unloaded(Bus &bus, Fixture &fixture, Mot
     bool ok = bus.writeConfig(runConfig) && bus.writeConfig(runChop, true) &&
         equals(0, runConfig) && equals(0x6c, runChop) && equals(2, uint8_t(firstCount + 2)) &&
         healthy() && bus.read(0x6a, r.phase[0]) && r.phase[0] < 1024;
-    for (unsigned leg = 0; ok && leg < 2; ++leg) {
-        r.stage = leg ? "return" : "out";
-        ok = fixture.move(leg != 0, r.pulses[leg]) && r.pulses[leg] == quarterTurn &&
-            healthy() && bus.read(0x6a, r.phase[leg+1]) &&
-            r.phase[leg+1] == ((r.phase[leg] + 512u) & 1023u);
-    }
+    if (ok) ok = run(healthy);
     fixture.disable();
     if (ok) r.stage = "restore";
     // A timed-out write can still have reached the carrier. Attempt both
@@ -60,5 +56,17 @@ template<class Bus, class Fixture> bool unloaded(Bus &bus, Fixture &fixture, Mot
     r.restored = chopBack && configBack;
     r.disabled = fixture.disabled() && bus.read(6, r.io) && validPins(r.io);
     return ok && r.restored && r.disabled && equals(2, uint8_t(firstCount + 4));
+}
+
+template<class Bus, class Fixture> bool unloaded(Bus &bus, Fixture &fixture, MotorResult &r) {
+    return configuredMotor(bus, fixture, r, [&](auto healthy) {
+        for (unsigned leg = 0; leg < 2; ++leg) {
+            r.stage = leg ? "return" : "out";
+            if (!fixture.move(leg != 0, r.pulses[leg]) || r.pulses[leg] != quarterTurn ||
+                !healthy() || !bus.read(0x6a, r.phase[leg+1]) ||
+                r.phase[leg+1] != ((r.phase[leg] + 512u) & 1023u)) return false;
+        }
+        return true;
+    });
 }
 }
