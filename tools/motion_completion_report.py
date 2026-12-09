@@ -146,50 +146,53 @@ def analyze_y_profile(report):
     return dict(selector=2750, run_id=report["run_id"], moves=moves)
 
 
-def analyze_loaded_pull(report):
+def analyze_cushion_pull(report):
     validate_attended_handshake(report)
-    due = (90, 660, 1090, 1520, 1950, 2380, 2810, 3240, 3670, 4210, 4580)
+    due = (40, 200, 395, 570, 650, 730, 810, 890)
     rows = report["results"]
     expected = [(1006, "fw_build_info"), (1041, "crash_record_retained_safe")]
     expected.extend((2751 + i, "socket6_y_load_sample") for i in range(len(due)))
-    expected.extend(((2799, "socket6_y_move"), (2750, "socket6_y_pull")))
+    expected.extend(((2799, "socket6_y_move"), (2750, "socket6_y_cushion")))
     if (report["profile"] != "FULL" or report["aborted"] is not False or report.get("reset_report")
-            or report.get("startup_reset_report") or report["summary"] != dict(total=15, passed=15, failed=0)
+            or report.get("startup_reset_report") or report["summary"] != dict(total=len(expected), passed=len(expected), failed=0)
             or [(r["test_id"], r["name"]) for r in rows] != expected or not all(r["pass"] is True for r in rows)
-            or type(rows[0]["metrics"].get("s6load")) is not int or rows[0]["metrics"]["s6load"] != 1):
+            or type(rows[0]["metrics"].get("s6pad")) is not int or rows[0]["metrics"]["s6pad"] != 1):
         raise ValueError("Incomplete loaded Y trace or incorrect candidate")
     end_pos = end_time = 0
     samples = []
     for i, target in enumerate(due):
         m = rows[2+i]["metrics"]
-        phase = 0 if i == 0 else 1 if i <= 8 else 2
-        end = (625, 4175, 4800)[phase]
         if any(type(m.get(k)) is not int for k in ("i", "phase", "p0", "p1", "t0", "dt", "ref", "sg")):
             raise ValueError("Incomplete loaded Y sample")
         span = m["p1"] - m["p0"]
-        if ((m["i"], m["phase"]) != (i, phase) or not target <= m["p0"] <= target + 48
-                or m["p0"] < end_pos or m["p1"] >= end or span < 32 or not 0 < m["ref"] <= 0xffffffff
+        if ((m["i"], m["phase"]) != (i, 1) or not target <= m["p0"] <= target + 6
+                or m["p0"] < end_pos or m["p1"] >= 975 or span < 32 or not 0 < m["ref"] <= 0xffffffff
                 or not 0 < m["dt"] or abs(m["dt"] - m["ref"]) > m["ref"] // 20
                 or not 0 <= m["sg"] <= 510 or m["sg"] % 2
-                or not (m["p0"] - 1) * 17000 <= m["t0"] <= (m["p0"] - 1) * 95000
-                or not end_time <= m["t0"] < m["t0"] + m["dt"] <= 2300 * 180000
-                or not 1900 <= 180_000_000 * span / m["ref"] <= 10010
-                or (phase == 1 and m["ref"] != 18000 * span)):
+                or not (m["p0"] - 1) * 89500 <= m["t0"] <= (m["p0"] - 1) * 90500 + 25 * 360000
+                or not end_time <= m["t0"] < m["t0"] + m["dt"] <= 620 * 180000
+                or m["ref"] != 90000 * span):
             raise ValueError("Invalid load sample timing, phase, speed or SG_RESULT")
-        samples.append(dict(m, phase_name=("acceleration", "cruise", "deceleration")[phase],
+        samples.append(dict(m, phase_name="cruise",
                             start_ms=m["t0"]/180000, end_ms=(m["t0"] + m["dt"])/180000,
                             rpm=180_000_000 * span * 60 / (6400 * m["dt"])))
         end_pos, end_time = m["p1"], m["t0"] + m["dt"]
     move, finish = (r["metrics"] for r in rows[-2:])
-    if (any(type(move.get(k)) is not int for k in ("dir", "n", "peak", "ramp", "m0", "m1", "drv"))
-            or (move["dir"], move["n"], move["peak"], move["ramp"], move.get("stage")) != (0, 4800, 10000, 625, "ok")
+    if (any(type(move.get(k)) is not int for k in ("dir", "n", "peak", "ramp", "m0", "m1", "drv", "win", "dt"))
+            or (move["dir"], move["n"], move["peak"], move["ramp"], move.get("stage")) != (0, 1000, 2000, 25, "ok")
+            or not end_time <= move["dt"] < 620 * 180000
+            or not 299 * 89500 <= move["win"] < 200 * 180000
+            or not 699 * 89500 <= move["dt"] - move["win"] < 700 * 90500 + 25 * 360000
             or not 0 <= move["drv"] <= 0xffffffff or move["drv"] & 0xc0000f3f != 0x40000000
-            or not 0 <= move["m0"] < 1024 or move["m1"] != (move["m0"] + 8 * 4800) % 1024):
+            or not 0 <= move["m0"] < 1024 or not 0 <= move["m1"] < 1024
+            or (move["m1"] - move["m0"]) % 1024 not in (8000 % 1024, -8000 % 1024)):
         raise ValueError("Invalid loaded Y direction, edge budget, phase or moving driver status")
     terminal = dict(stage="restore", legs=1, restore=1, off=1, irq=1, uart="ok", op=0)
     if finish != terminal or any(type(finish[k]) is not type(v) for k, v in terminal.items()):
         raise ValueError("Loaded Y pull lacks confirmed disable and restoration")
-    return dict(selector=2750, run_id=report["run_id"], move=move, samples=samples)
+    return dict(selector=2750, run_id=report["run_id"], move=move, samples=samples,
+                phase_delta=(move["m1"] - move["m0"]) % 1024,
+                guarded_window_ms=move["win"] / 180000, travel_ms=move["dt"] / 180000)
 
 
 def analyze_diag_stop(report, *, require_counter=False):

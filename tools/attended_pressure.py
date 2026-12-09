@@ -25,21 +25,21 @@ def issue(owner, stamp, boot, prior_run, *, motion=False, envelope=False, socket
             session TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL, stamp TEXT NOT NULL,
             mcu_boot INTEGER NOT NULL, prior_run INTEGER NOT NULL, owner_pid INTEGER NOT NULL, state TEXT NOT NULL)""")
         if socket6_y:
-            if not 0 <= load_index < len(service_motion.SLED_LOADS):
-                raise ValueError("Invalid sled load index")
-            ready = service_motion.gate_receipt(owner.conn, owner.id, service_motion.SLED_READY[load_index])
+            if not 0 <= load_index < len(service_motion.Y_TRIALS):
+                raise ValueError("Invalid cushion trial index")
+            ready = service_motion.gate_receipt(owner.conn, owner.id, service_motion.Y_READY[load_index])
             if ready["run_id"] != prior_run:
-                raise ValueError("Sled readiness belongs to a different run")
+                raise ValueError("Y fixture readiness belongs to a different run")
             owner.conn.execute("""CREATE TABLE IF NOT EXISTS sled_permits(
                 session TEXT, level INTEGER, PRIMARY KEY(session,level))""")
             if owner.conn.execute("SELECT COUNT(*) FROM sled_permits WHERE session=?", (owner.id,)).fetchone()[0] != load_index:
-                raise ValueError("Sled pull already issued or out of order")
+                raise ValueError("Y trial already issued or out of order")
             if load_index:
-                observation = service_motion.gate_receipt(owner.conn, owner.id, service_motion.SLED_OBSERVE[load_index-1])
+                observation = service_motion.gate_receipt(owner.conn, owner.id, service_motion.Y_OBSERVE[load_index-1])
                 if (observation["run_id"] != prior_run
                         or ready["opened"] < observation["answered"] or owner.conn.execute(
                             "DELETE FROM pressure_trains WHERE session=? AND state='started'", (owner.id,)).rowcount != 1):
-                    raise ValueError("Previous loaded pull or fixture confirmation missing")
+                    raise ValueError("Previous Y trial or fixture confirmation missing")
             owner.conn.execute("INSERT INTO sled_permits VALUES(?,?)", (owner.id, load_index))
         owner.conn.execute("INSERT INTO pressure_trains VALUES(?,?,?,?,?,?,'issued')",
                            (owner.id, hil.hil_digest(("2750:" if socket6_y else "2740:" if socket6_diag else "2710:" if socket6_sweep else "2196:" if socket6_motor else "2019:" if envelope else "2002:" if motion else "") + token), stamp, boot, prior_run, os.getpid()))
@@ -163,7 +163,7 @@ class Socket6SweepSession(MotionSession):
 
 class Socket6YSession(MotionSession):
     selector = 2750
-    capability = "s6load"
+    capability = "s6pad"
     probe_name = "socket6_y_probe"
     ready_stage = "socket6_y_ready"
     token_prefix = "2750:"

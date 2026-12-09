@@ -409,7 +409,8 @@ struct YTrain {
     volatile unsigned emitted = 0;
     volatile uint32_t lastEdge = 0, serviced = 0;
     uint32_t previous = 0, firstEdge = 0;
-    unsigned interval = 45000, settle = 320; // 160 ms energized standstill
+    Socket6::ProfileY::TravelGuard guard;
+    unsigned interval = Socket6::ProfileY::timerHz / 2000, settle = 320; // 160 ms energized standstill
     volatile bool done = false, ok = false;
     const char *volatile stop = "timer";
     YTrain(const Socket6::ProfileY::Schedule &p, uint32_t base) : plan(p), baseEdges(base) {}
@@ -427,7 +428,7 @@ void yTimerIRQ(YTrain &t) {
     if (!(TIM8->SR & TIM_SR_CC1IF)) return;
     TIM8->SR = 0;
     const uint32_t now = DWT->CYCCNT;
-    const uint32_t elapsed = now - t.previous, nominal = 2 * t.interval;
+    const uint32_t elapsed = now - t.previous, nominal = Socket6::ProfileY::timerDivider * t.interval;
     t.previous = now;
     if (elapsed < nominal - nominal/4 || elapsed > nominal + nominal/4) { t.finish("timing"); return; }
     if (!yClear() || motorTripLatched || edges != t.baseEdges || (EXTI->PR & GPIO_PIN_15) ||
@@ -436,6 +437,8 @@ void yTimerIRQ(YTrain &t) {
     if (t.settle) {
         --t.settle;
     } else {
+        // Both limits run in TIM8 before writing STEP, independently of UART and DIAG.
+        if (const char *reason = t.guard.beforeEdge(t.emitted, now)) { t.finish(reason); return; }
         // Even lengths finish naturally at STEP low in both-edge mode.
         GPIOE->BSRR = (t.emitted & 1u) ? GPIO_PIN_2 << 16 : GPIO_PIN_2;
         t.lastEdge = DWT->CYCCNT;
@@ -443,7 +446,7 @@ void yTimerIRQ(YTrain &t) {
         ++t.emitted;
         if (t.emitted == t.plan.count) { t.finish(nullptr); return; }
     }
-    t.interval = t.settle ? 45000 : t.plan.ticks[t.emitted];
+    t.interval = t.settle ? Socket6::ProfileY::timerHz / 2000 : t.plan.ticks[t.emitted];
     TIM8->CCR1 = uint16_t(TIM8->CCR1 + t.interval);
 }
 
@@ -455,7 +458,7 @@ public:
     YFixture(UartPin &io, bool (*guard)(void *), void *ctx) : MotorFixture(guard, ctx), line(io) {}
     bool running() {
         if (train->done) return false;
-        if (!intact() || HAL_GetTick()-started >= 2300u || (GPIOD->IDR & GPIO_PIN_4)) {
+        if (!intact() || HAL_GetTick()-started >= 900u || (GPIOD->IDR & GPIO_PIN_4)) {
             const auto mask = __get_PRIMASK();
             __disable_irq();
             if (!train->done) train->finish("motion_guard");
@@ -493,7 +496,7 @@ public:
         __HAL_RCC_TIM8_FORCE_RESET();
         __HAL_RCC_TIM8_RELEASE_RESET();
         YTrain state(plan, edges);
-        TIM8->PSC = 1; TIM8->ARR = 65535; TIM8->CCR1 = state.interval;
+        TIM8->PSC = Socket6::ProfileY::timerDivider - 1; TIM8->ARR = 65535; TIM8->CCR1 = state.interval;
         TIM8->EGR = TIM_EGR_UG; TIM8->SR = 0;
         activeY = train = &state;
         NVIC_SetPriority(TIM8_CC_IRQn, 4);
@@ -529,6 +532,8 @@ public:
         NVIC_SetPriority(TIM8_CC_IRQn, priority);
         __HAL_RCC_TIM8_CLK_DISABLE();
         leg.edges = state.emitted;
+        if (leg.edges) leg.motionCycles = state.lastEdge - state.guard.start;
+        if (leg.edges > Socket6::ProfileY::windowEdge) leg.windowCycles = state.lastEdge - state.guard.windowStart;
         if (state.done && state.stop) leg.stage = state.stop;
         return collected && state.done && state.ok && ready();
     }
@@ -658,7 +663,7 @@ int Socket6_RunMotor(char *metrics, size_t capacity, bool (*live)(void *), void 
 bool Socket6_RunYProfile(Socket6::ProfileY::Result &result, char *metrics, size_t capacity,
                          bool (*live)(void *), void *context) {
     static Socket6::ProfileY::Schedule plan;
-    static unsigned remaining = 5; // One candidate boot, one fixed five-level campaign.
+    static unsigned remaining = 2; // One free-space control and one cushioned pull per candidate boot.
 #else
 bool Socket6_RunSweep(Socket6::SweepResult &result, char *metrics, size_t capacity,
                       bool (*live)(void *), void *context) {

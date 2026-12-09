@@ -4,8 +4,21 @@
 #include "MotionUnitScale.h"
 
 namespace Socket6 { namespace ProfileY {
-constexpr unsigned longTravel = 4800;
-constexpr unsigned timerHz = 90000000, coreHz = 180000000;
+constexpr unsigned travelEdges = 1000, cruiseHz = 2000;
+constexpr unsigned coreHz = 180000000, timerDivider = 8, timerHz = coreHz / timerDivider;
+// Enter the conservative contact window before a 7 mm nominal move could close an 8 mm gap.
+constexpr unsigned windowEdge = 700, windowMs = 200, travelMs = 620;
+struct TravelGuard {
+    uint32_t start = 0, windowStart = 0;
+    const char *beforeEdge(unsigned emitted, uint32_t now) {
+        if (emitted >= travelEdges) return "edge_cap";
+        if (!emitted) start = now;
+        if (emitted == windowEdge) windowStart = now;
+        if (now - start >= travelMs * (coreHz / 1000)) return "travel_timeout";
+        if (emitted >= windowEdge && now - windowStart >= windowMs * (coreHz / 1000)) return "contact_timeout";
+        return nullptr;
+    }
+};
 constexpr unsigned acceleration = 140000;
 static_assert(TMC2208Configuration::kMres == 3 && TMC2208Configuration::buildValues().doubleEdge &&
               TMC2208Configuration::preservesMres2PhysicalAcceleration(acceleration) &&
@@ -13,7 +26,7 @@ static_assert(TMC2208Configuration::kMres == 3 && TMC2208Configuration::buildVal
               "Review the socket6 profile if production STEP semantics change");
 
 // Trigger positions leave room for one 35 ms UART transaction inside each phase.
-constexpr unsigned sampleEdges[] = {90, 660, 1090, 1520, 1950, 2380, 2810, 3240, 3670, 4210, 4580};
+constexpr unsigned sampleEdges[] = {40, 200, 395, 570, 650, 730, 810, 890};
 constexpr unsigned sampleCount = sizeof(sampleEdges) / sizeof(sampleEdges[0]);
 struct Sample {
     unsigned phase = 0, first = 0, last = 0;
@@ -22,7 +35,7 @@ struct Sample {
 struct Leg {
     Sample samples[sampleCount]{};
     unsigned direction = 2, taken = 0, edges = 0, peak = 0, ramp = 0;
-    uint32_t m0 = 0, m1 = 0, status = 0;
+    uint32_t m0 = 0, m1 = 0, status = 0, windowCycles = 0, motionCycles = 0;
     const char *stage = "prepare";
 };
 struct Result {
@@ -33,27 +46,27 @@ struct Result {
 struct Stamp { uint32_t edge, cycle, sinceFirstEdge; };
 
 // Compile the exact production planner's intervals before enabling the bridge.
-// TIM8 uses the same 90 MHz tick as the gantry. Its ISR only consumes this bounded table.
+// The slower TIM8 tick fits the 400 edges/s starting interval in its 16-bit counter.
 struct Schedule {
-    uint16_t ticks[longTravel]{};
+    uint16_t ticks[travelEdges]{};
     unsigned count = 0, ramp = 0, peak = 0;
     bool prepare() {
         using namespace CoordinatedXyPlanner;
         PlanRequest request{};
-        request.deltaY = longTravel;
+        request.deltaY = travelEdges;
         request.yLimits = {40000, acceleration};
-        request.requestedMasterRateHz = 10000;
+        request.requestedMasterRateHz = cruiseHz;
         request.timer = {timerHz, UINT32_MAX, 2000};
         CoordinatedXyPlan plan;
         Cursor cursor;
         if (CoordinatedXyPlanner::prepare(request, plan) != PlanStatus::Ready ||
-            plan.yEdges != longTravel || plan.xEdges || plan.accelerationEdges != 625 || plan.masterRateHz != 10000 ||
+            plan.yEdges != travelEdges || plan.xEdges || plan.accelerationEdges != 25 || plan.masterRateHz != cruiseHz ||
             begin(plan, cursor) != TraceStatus::Ready) return false;
-        count = longTravel; ramp = plan.accelerationEdges; peak = plan.masterRateHz;
+        count = travelEdges; ramp = plan.accelerationEdges; peak = plan.masterRateHz;
         for (unsigned i = 0; i < count; ++i) {
             EdgeEvent event;
             if (currentEvent(cursor, event) != TraceStatus::Ready || event.mask != EdgeMask::Y ||
-                event.masterEdgeIndex != i || event.arr >= UINT16_MAX || event.arr + 1 < timerHz / 10000 ||
+                event.masterEdgeIndex != i || event.arr >= UINT16_MAX || event.arr + 1 < timerHz / cruiseHz ||
                 completeCurrentEdge(plan, cursor) != (i+1 == count ? TraceStatus::Complete : TraceStatus::Ready)) return false;
             ticks[i] = uint16_t(event.arr + 1);
         }
@@ -66,7 +79,7 @@ struct Schedule {
             s.first >= s.last || s.last - s.first < 32 || s.sg > 510 || (s.sg & 1)) return false;
         // Edges are numbered after emission. From first to last the intervals are [first,last).
         uint32_t expected = 0;
-        for (unsigned i = s.first; i < s.last; ++i) expected += 2u*ticks[i];
+        for (unsigned i = s.first; i < s.last; ++i) expected += timerDivider*ticks[i];
         s.plannedCycles = expected;
         return s.cycles >= expected - expected/20 && s.cycles <= expected + expected/20;
     }
@@ -85,10 +98,10 @@ bool sampleMove(Bus &bus, Motion &motion, const Schedule &plan, Leg &leg) {
         s.phase = phase; s.first = before.edge; s.last = after.edge;
         s.startCycles = before.sinceFirstEdge;
         s.cycles = after.cycle - before.cycle;
-        if (s.first < due || !plan.validate(s)) return false;
+        if (s.first < due || s.first - due > 6 || !plan.validate(s)) return false;
         ++leg.taken; // Preserve valid windows even if power or the lease is lost later.
         if (!motion.running()) return false;
-        if (phase == 0) {
+        if (due == sampleEdges[0]) {
             leg.stage = "status";
             if (!bus.read(0x6f, leg.status) || (leg.status & 0xc0000f3fu) != 0x40000000u ||
                 !motion.running()) return false;
