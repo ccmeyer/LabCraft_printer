@@ -130,6 +130,17 @@ class PilotPrinter(OfflinePrinter):
             assert args[args.index("--profile") + 1] == "SAFE" and "bash" not in args
             out = Path(args[args.index("--out") + 1])
             raw = json.loads((out.parent.parent / "candidate-1/safe-report.json").read_bytes())
+            if "--socket6-config" in args:
+                assert self.last_request["socket6_id"] and out.parent.name == "socket6-config"
+                raw["results"] = sorted((r for r in raw["results"] if r["test_id"] in (1006, 1041)),
+                                        key=lambda r: r["test_id"])
+                metrics = dict(io=0x21000001, orig=193, test=449, end=193, c0=254, c1=255,
+                               c2=0, restore=1, irq=1, diag=0, edges=0)
+                if self.fault in metrics:
+                    metrics[self.fault] ^= 1
+                raw["results"].append(dict(test_id=1096, name="socket6_tmc2209_config",
+                                           metrics=metrics, **{"pass": True}))
+                raw["summary"] = dict(total=3, passed=3, failed=0)
             if "--pressure-freshness-suite" in args:
                 assert out.name == "pressure-report.json" and self.last_request["pressure_freshness_id"]
                 raw["results"] = sorted((r for r in raw["results"] if r["test_id"] in (1006, 1041)),
@@ -587,5 +598,35 @@ def test_pressure_session_one_image_then_count_only_probe_then_release(pilot, be
         pilot.dispatch(request=original)
     for change in ({"pressure_freshness_id": str(uuid4())}, {"bench_mode": False}, {"comparison_leg": 1},
                    {"expected_commit": A}, {"development_artifact_sha256": "0"*64}):
+        with pytest.raises(ValueError):
+            grant(dict(original, **change))
+
+
+@pytest.mark.parametrize("fault", [None, "io", "c1", "end", "irq", "diag", "edges", "retest-reboot", "retest-teardown"])
+def test_socket6_attended_configuration_and_release(pilot, bench, monkeypatch, fault):
+    from hashlib import sha256
+    key = str(uuid4())
+    digest = sha256(pilot.corrected).hexdigest()
+    monkeypatch.setattr(contract, "SOCKET6_IMAGE", digest)
+    monkeypatch.setitem(pilot.worker, "SOCKET6_IMAGE", digest)
+    monkeypatch.setitem(pilot.worker, "LC001_UART", str(pilot.port))
+    pilot.fault = fault
+    expiry = (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()
+    code, _, report = pilot.attempt("--action", "safe-pilot", "--candidate-commit", pilot.commit,
+        "--bench-mode", "--execute", "--pilot-machine-uuid", pilot.uuid, "--pilot-expires-utc", expiry,
+        "--socket6-id", key, "--attended-confirmation", contract.SOCKET6_CONFIRMATION)
+    remote = report["remote_roundtrip"]
+    assert (code == 0) == (fault is None), remote
+    assert (remote["socket6_config"]["status"] == "passed") == (fault is None)
+    assert [s["safe_validation"]["result_count"] for s in remote["stages"]] == [30, 30]
+    assert pilot.dispatched == [pilot.corrected, pilot.release] and pilot.uart_retests == [pilot.corrected]
+    assert remote["final_evidence_verified"] and bench[0][-1] == "leave"
+    grant = pilot.worker["session_grant"]
+    original = pilot.last_request
+    assert grant(original)["max_attempts"] == 1
+    with pytest.raises(RuntimeError, match="already claimed"):
+        pilot.dispatch(request=original)
+    for change in ({"development_artifact_sha256": "0" * 64}, {"attended_confirmation": ""},
+                   {"pressure_freshness_id": key}, {"comparison_leg": 2}, {"port": "/dev/other"}):
         with pytest.raises(ValueError):
             grant(dict(original, **change))

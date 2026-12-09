@@ -3,7 +3,7 @@ param(
   [string]$CubeIde = "C:\ST\STM32CubeIDE_1.18.1\STM32CubeIDE",
   [string]$ProjectDir = "",
   [string]$ArtifactFileName,
-  [ValidateSet("Developer","Production")]
+  [ValidateSet("Developer","Production","Socket6Pilot")]
   [string]$DiagnosticsProfile = "Production",
   [string]$ProductionBuildDirectory = ""
 )
@@ -13,7 +13,9 @@ Set-StrictMode -Version Latest
 
 $ProjName = "LabCraft_firmware"
 
-$developer = $DiagnosticsProfile -eq "Developer"
+$socket6 = $DiagnosticsProfile -eq "Socket6Pilot"
+$developer = $DiagnosticsProfile -ne "Production"
+if ($socket6 -and $Config -ne "Debug") { throw "Socket6Pilot requires Debug." }
 if ($developer -and $ProductionBuildDirectory) {
   throw "ProductionBuildDirectory requires DiagnosticsProfile Production."
 }
@@ -21,7 +23,8 @@ if (!$developer -and $Config -ne "Debug") {
   throw "The production diagnostic profile is qualified only with Debug settings."
 }
 if (-not $PSBoundParameters.ContainsKey("ArtifactFileName")) {
-  $ArtifactFileName = if ($developer) { "LabCraft_firmware_developer.bin" }
+  $ArtifactFileName = if ($socket6) { "LabCraft_firmware_socket6.bin" }
+                      elseif ($developer) { "LabCraft_firmware_developer.bin" }
                       elseif ($ProductionBuildDirectory) { "LabCraft_firmware_production.bin" }
                       else { "LabCraft_firmware.bin" }
 }
@@ -46,6 +49,7 @@ $buildDirectory = $ProductionBuildDirectory
 if ($developer) {
   # CubeIDE's -D rewrites .cproject metadata. Apply it only to disposable inputs.
   $profileOptions = @("-D", "LC_PRODUCTION_DIAGNOSTICS=0")
+  if ($socket6) { $profileOptions += @("-D", "LC_SOCKET6_PILOT=1") }
   $buildDirectory = Join-Path $env:TEMP ("labcraft_developer_" + [guid]::NewGuid())
   $artifactDir = Join-Path $artifactDir "developer"
 }
@@ -122,7 +126,8 @@ $imageBytes = [IO.File]::ReadAllBytes($bin.FullName)
 if ($Config -eq "Debug") {
   $imageText = [Text.Encoding]::ASCII.GetString($imageBytes)
   if (!$imageText.Contains("fw_build_info") -or !$imageText.Contains("pressure_recovery_trace_custom") -or
-      $imageText.Contains("pressure_sweep_summary_s2301") -ne $developer) {
+      $imageText.Contains("pressure_sweep_summary_s2301") -ne $developer -or
+      $imageText.Contains("socket6_tmc2209_config") -ne $socket6) {
     throw "Linked diagnostic profile mismatch. Artifact was not copied."
   }
 }

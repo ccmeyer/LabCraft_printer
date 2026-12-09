@@ -431,7 +431,7 @@ def prepare_pilot(request, production, development, session, released_bytes):
             raise ValueError("Candidate is outside the synced pilot history")
         return git_bytes(development, f'{revision}:{request["artifact_relative_path"]}')
     if pilot_images(commits, read_candidate, released_bytes,
-                    single_candidate=bool(request.get("pressure_freshness_id") or request.get("attended_2104_id") or
+                    single_candidate=bool(request.get("socket6_id") or request.get("pressure_freshness_id") or request.get("attended_2104_id") or
                                           request.get("attended_2002_id") or request.get("attended_2019_id") or request.get("attended_print_id") or idle_session_id(request)),
                     production_service=bool(request.get("production_service_id"))) != candidates:
         raise ValueError("Pi candidate provenance differs from Windows")
@@ -539,11 +539,12 @@ def run_stage(request, *, role, artifact, session, permit=None, device_witness=N
     stage_dir = session / role
     stage_dir.mkdir(parents=True, exist_ok=False)
     pressure = collector_only and role == "pressure-freshness" and bool(request.get("pressure_freshness_id"))
+    socket6 = collector_only and role == "socket6-config" and bool(request.get("socket6_id"))
     raw_path = stage_dir / ("pressure-report.json" if pressure else "safe-report.json")
     if collector_only:
         app_witness = ((role == "app-mcu-witness" and request.get("app_mcu_id")) or
                        (role == "production-service-witness" and request.get("production_service_id")))
-        if permit is not None or not (app_witness or pressure or (role == "same-image-retest" and request.get("comparison_leg") == 3)):
+        if permit is not None or not (app_witness or pressure or socket6 or (role == "same-image-retest" and request.get("comparison_leg") == 3)):
             raise ValueError("Invalid collector-only stage")
         command = [request["shared_python"], "-u", str(Path(request["trusted_root"]) / "tools/run_selftest.py"),
                    "--port", request["port"], "--baud", "115200", "--profile", "SAFE", "--checkpoint-reset",
@@ -551,6 +552,8 @@ def run_stage(request, *, role, artifact, session, permit=None, device_witness=N
                    "--status-only-timeout-ms", "10000", "--out", str(raw_path)]
         if pressure:
             command.append("--pressure-freshness-suite")
+        if socket6:
+            command.append("--socket6-config")
     else:
         command = stage_command(request, artifact=artifact, stage_dir=stage_dir)
     if "FULL" in command or any("selector" in item or "camera" in item for item in command):
@@ -587,12 +590,14 @@ def run_stage(request, *, role, artifact, session, permit=None, device_witness=N
         stage["log_sha256"] = sha_file(log_path)
         validate_begin = time.monotonic_ns()
         try:
-            if pressure:
+            if pressure or socket6:
                 data = raw_path.read_bytes()
                 raw = json.loads(data)
                 # Preserve measured values in the Windows receipt even on a failed case.
-                stage["pressure_report"] = raw
-                stage["pressure_validation"] = dict(pressure_freshness_evidence(raw), report_sha256=sha_bytes(data))
+                prefix = "socket6" if socket6 else "pressure"
+                stage[prefix + "_report"] = raw
+                analyze = socket6_evidence if socket6 else pressure_freshness_evidence
+                stage[prefix + "_validation"] = dict(analyze(raw), report_sha256=sha_bytes(data))
             else:
                 validation_result = run(
                     [request["shared_python"],
@@ -616,7 +621,7 @@ def run_stage(request, *, role, artifact, session, permit=None, device_witness=N
     if checkpoint.is_file():
         # Available even if the collector lost serial before its final report.
         stage["reset_checkpoint"] = collector_evidence(checkpoint)
-    validation = stage.get("pressure_validation") if pressure else stage["safe_validation"]
+    validation = stage.get("socket6_validation" if socket6 else "pressure_validation" if pressure else "safe_validation")
     if (stage["exit_code"] == 0 and captured["status"] == "captured"
             and isinstance(validation, dict) and validation.get("status") == "passed"
             and validation.get("report_sha256") == captured["sha256"]
@@ -667,7 +672,7 @@ def execute_firmware(request, owner):
     pilot = attended or request["action"] == "safe-pilot"
     comparison_leg = request.get("comparison_leg")
     probe_key = ("operator_print" if operator_print else "production_service" if service else "app_mcu" if idle else "attended_2019" if envelope else "attended_2002" if motion else "attended_2104" if attended else
-                 "pressure_freshness" if request.get("pressure_freshness_id") else
+                 "socket6_config" if request.get("socket6_id") else "pressure_freshness" if request.get("pressure_freshness_id") else
                  "same_image_retest" if comparison_leg == 3 else None)
     single_roundtrip = comparison_leg is not None or probe_key is not None
     motion_recovery = bool(request.get("motion_recovery"))
@@ -1230,6 +1235,8 @@ def execute_firmware(request, owner):
             report["failure"] = "Candidate SAFE, idle qualification suite or release restoration failed."
         if request.get("pressure_freshness_id") and not stage_success:
             report["failure"] = "Candidate SAFE, pressure diagnostic or released SAFE did not pass."
+        if request.get("socket6_id") and not stage_success:
+            report["failure"] = "Candidate SAFE, socket 6 configuration check or release recovery failed."
         if attended and not stage_success:
             report["failure"] = "Candidate SAFE, attended diagnostic or release restoration failed."
         if action in {"roundtrip", "restore-released"} and not restored:
@@ -1266,6 +1273,9 @@ def session_grant(request):
     leg = request.get("comparison_leg")
     timed = request.get("timed_pilot_id")
     pressure = request.get("pressure_freshness_id")
+    socket6 = socket6_grant(request)
+    if socket6 and request.get("development_artifact_sha256") != SOCKET6_IMAGE:
+        raise ValueError("Socket 6 requires the offline-qualified pilot image")
     envelope = request["action"] == "attended-2019"
     motion = envelope or request["action"] == "attended-2002"
     attended = request["action"] in ATTENDED_FIXTURES
@@ -1317,8 +1327,9 @@ def session_grant(request):
         elif request.get("pilot_target_policy") is not None:
             raise ValueError("LC-001 wired identification requires bench custody")
         rows = request["pilot_candidates"]
-        expected = 1 if pressure or attended or idle_id else 2
-        if (pressure or attended or idle_id) and (len(rows) != 1 or rows[0]["commit"] != request["expected_commit"]
+        single = bool(socket6 or pressure or attended or idle_id)
+        expected = 1 if single else 2
+        if single and (len(rows) != 1 or rows[0]["commit"] != request["expected_commit"]
                          or rows[0]["sha256"] != request["development_artifact_sha256"]):
             raise ValueError("The grant requires the single bound development artifact")
         if (len(rows) != expected or not request["operator"].strip()
@@ -1330,7 +1341,7 @@ def session_grant(request):
             row = rows[1 if leg == 2 else 0]
             return {"request": request, "comparison_id": comparison, "candidates": [[row["commit"], row["sha256"]]],
                     "max_attempts": 1, "restore_on_close": True}
-        return candidate_grant(request, 1 if pressure or attended or idle_id else 3)
+        return candidate_grant(request, 1 if single else 3)
     return {"request": request, "candidates": [[request["expected_commit"], request["development_artifact_sha256"]]],
             "max_attempts": 1, "restore_on_close": request["action"] != "activate-development"}
 
@@ -1435,7 +1446,7 @@ def firmware_session(request, attendance_fd=None):
     grant = session_grant(request)
     old = hil_lookup(root, key)
     if old["state"] != "unknown":
-        if request.get("timed_pilot_id") or request.get("pressure_freshness_id") or request["action"] in ATTENDED_FIXTURES or idle_session_id(request):
+        if request.get("timed_pilot_id") or request.get("pressure_freshness_id") or request.get("socket6_id") or request["action"] in ATTENDED_FIXTURES or idle_session_id(request):
             raise RuntimeError("Pilot already claimed; inspect the original session receipt")
         if old["request_digest"] != hil_digest(grant):
             raise RuntimeError("session ID already bound to different request")
@@ -1940,6 +1951,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--app-mcu-id", help="Single-use attended app-to-MCU suite UUID")
     parser.add_argument("--production-service-id", help="Single-use passive Production service UUID")
     parser.add_argument("--pressure-freshness-id", help="Single-use attended LC-001 pressure diagnostic UUID")
+    parser.add_argument("--socket6-id", help="Single-use attended LC-001 socket 6 configuration UUID")
     parser.add_argument("--attended-2019-id", help="Single-use Production motion session UUID")
     parser.add_argument("--attended-print-id", help="Single-use Production operator print session UUID")
     parser.add_argument("--attended-2002-id", help="Single-use head-free LC-001 motion session UUID")
@@ -1988,6 +2000,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         recovery_parent = None
         comparison_key = None
+        socket6 = pilot_contract.socket6_grant(vars(args), preview=args.dry_run)
         if args.production_service_id is not None and args.app_mcu_id is not None:
             raise FirmwareWorkflowError("Choose one idle session suite")
         idle_id = pilot_contract.idle_session_id(vars(args))
@@ -2073,7 +2086,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.bench_mode and (args.pilot_machine_uuid != pilot_contract.LC001_MACHINE_UUID
                                     or args.released_tag != "v1.3.1"):
                 raise FirmwareWorkflowError("Bench pilot requires the LC-001 UUID and v1.3.1 release")
-            if len(args.candidate_commit) != (1 if args.pressure_freshness_id or attended or idle_id else 2) or (not args.dry_run and not args.execute):
+            if len(args.candidate_commit) != (1 if socket6 or args.pressure_freshness_id or attended or idle_id else 2) or (not args.dry_run and not args.execute):
                 raise FirmwareWorkflowError("Pilot requires the exact candidate count and explicit execution authority.")
             if (not args.pilot_machine_uuid or str(UUID(args.pilot_machine_uuid)) != args.pilot_machine_uuid
                     or args.port != "/dev/ttyAMA0" or args.production_repo != workflow.DEFAULT_PRODUCTION_REPO):
@@ -2099,13 +2112,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         if pilot:
             try:
                 plan = local_pilot_images(args.candidate_commit, args.released_tag, _git_text(REPO_ROOT, "rev-parse", "HEAD"),
-                                          single_candidate=bool(args.pressure_freshness_id or attended or idle_id),
+                                          single_candidate=bool(socket6 or args.pressure_freshness_id or attended or idle_id),
                                           production_service=bool(args.production_service_id))
+                if socket6 and plan[0]["sha256"] != pilot_contract.SOCKET6_IMAGE:
+                    raise FirmwareWorkflowError("Socket 6 requires the offline-qualified pilot image")
             except (ValueError, FirmwareWorkflowError) as exc:
                 print(str(exc), file=sys.stderr)
                 return 1
             sequence = (["candidate SAFE", "pressure freshness (UART only)", "release SAFE"]
                         if args.pressure_freshness_id else ["A", "B", "A", "release"])
+            if socket6:
+                sequence = ["candidate SAFE", "socket 6 configuration with motor disconnected", "release SAFE"]
             if args.app_mcu_id:
                 sequence = ["candidate SAFE", "app reconnect and CLEAR", "same-image SAFE witness", "release SAFE"]
             if args.production_service_id:
@@ -2212,6 +2229,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         report.update(transaction_id=idle_id, production_service_id=idle_id)
     if args.pressure_freshness_id:
         report.update(transaction_id=args.pressure_freshness_id, pressure_freshness_id=args.pressure_freshness_id)
+    if socket6:
+        report.update(transaction_id=socket6, socket6_id=socket6)
     if args.timed_pilot_id:
         report["transaction_id"] = args.timed_pilot_id
     if comparison_key:
@@ -2266,9 +2285,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if pre_remote["development_machine_data"]["selected"]["machine_uuid"] != args.pilot_machine_uuid:
                     raise FirmwareWorkflowError("Pi machine UUID differs from the operator grant")
                 report["pilot_candidates"] = local_pilot_images(args.candidate_commit, args.released_tag, str(local["head"]),
-                    single_candidate=bool(args.pressure_freshness_id or attended or idle_id),
+                    single_candidate=bool(socket6 or args.pressure_freshness_id or attended or idle_id),
                     production_service=bool(args.production_service_id))
                 report["pilot_expires_utc"] = args.pilot_expires_utc
+                if socket6 and report["pilot_candidates"][0]["sha256"] != pilot_contract.SOCKET6_IMAGE:
+                    raise FirmwareWorkflowError("Socket 6 requires the offline-qualified pilot image")
         if args.retest_of is not None:
             with timing.phase("crash_retest_evidence"):
                 report["retest_of"] = crash_retest_reference(
@@ -2324,6 +2345,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 request.update(production_service_id=idle_id, attended_confirmation=args.attended_confirmation)
             if args.pressure_freshness_id:
                 request["pressure_freshness_id"] = args.pressure_freshness_id
+            if socket6:
+                request.update(socket6_id=socket6, attended_confirmation=args.attended_confirmation)
             if args.timed_pilot_id:
                 request["timed_pilot_id"] = args.timed_pilot_id
             if args.bench_mode:

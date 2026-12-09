@@ -22,6 +22,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "Socket6Pilot.h"
 #include "nvm.h"
 #include "BoardConfig.h"
 #include "CrashLog.h"
@@ -1234,6 +1235,9 @@ static void MX_GPIO_Init(void)
 {
   GPIO_InitTypeDef GPIO_InitStruct = {0};
   /* USER CODE BEGIN MX_GPIO_Init_1 */
+#if LC_SOCKET6_PILOT
+  Socket6_ReserveDebugPins();
+#endif
 
   /* USER CODE END MX_GPIO_Init_1 */
 
@@ -1343,6 +1347,9 @@ static void MX_GPIO_Init(void)
   HAL_NVIC_EnableIRQ(EXTI15_10_IRQn);
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
+#if LC_SOCKET6_PILOT
+  Socket6_Init();
+#endif
   // Force all stepper drivers disabled immediately after GPIO init.
   // The generated pin defaults above drive these active-low ENABLE lines low,
   // which can briefly energize the motors during boot before Stepper::begin()

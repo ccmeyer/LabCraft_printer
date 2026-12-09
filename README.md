@@ -570,6 +570,8 @@ candidate keeps its failed verdict after a successful release restore.
 
 ### Multi-candidate SAFE pilot
 
+For the dedicated motor-disconnected socket 6 checkout, see the [TMC2209 wiring, jumper settings and single-candidate session](firmware/docs/socket6_tmc2209_pilot.md).
+
 For LAB-18, the [attended LC-001 pressure freshness diagnostic](docs/pi_development_workflow_plan.md#attended-lc-001-pressure-freshness-diagnostic) uses one reviewed firmware revision, an additional UART-only sensor test and verified release restoration.
 
 The [attended open-air 2104 pilot](docs/pi_development_workflow_plan.md#lab-18-attended-open-air-2104) uses `--open-air-candidate` to home both pressure regulators and measure one queued print/refuel train under a single LC-001 grant. Its offline report reader is `tools/pressure_cadence_report.py`.

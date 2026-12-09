@@ -6,6 +6,7 @@
 #include "BoardConfig.h"
 #include "Diagnostics.h"
 #include "DiagnosticProfile.h"
+#include "Socket6Pilot.h"
 #include "MotionBounds2002.h"
 #include "CrashWatchdogSelfTestPolicy.h"
 #include "DiagnosticResultEmitter.h"
@@ -154,6 +155,9 @@ static constexpr DiagnosticTestDescriptor kDiagnosticTests[] = {
     {2089u, "coord_xy_prod_conditional_rearm", "performance", "FULL", "explicit_selection"},
 #endif
     {2090u, "tmc2208_production_mres3_config", "configuration", "FULL", "explicit_selection"},
+#if LC_SOCKET6_PILOT
+    {1096u, "socket6_tmc2209_config", "configuration", "SAFE", "explicit_selection"},
+#endif
 #if !LC_PRODUCTION_DIAGNOSTICS
     {2098u, "coord_xy_limit_debounce", "safety", "FULL", "explicit_selection"},
     {2106u, "coord_xy_pause_resume_replan", "motion", "FULL", "explicit_selection"},
@@ -474,6 +478,19 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
       const bool pass = BuildCrashRecordSelfTestResult(snap, metrics, sizeof(metrics));
       return runOne(1041, "crash_record_retained_safe", pass, metrics);
     };
+    if (selectedDiagnosticId == 1096u) {
+#if LC_SOCKET6_PILOT
+      if (!request.fullProfile && !request.runPressureDiagnostics && !_selfTestAbortRequested) {
+        if (emitBuild() && emitBoot() && failed == 0) {
+          char metrics[160]{};
+          const bool ok = Socket6_Check(metrics, sizeof(metrics));
+          runOne(1096, "socket6_tmc2209_config", ok, metrics);
+        }
+      } else
+#endif
+        runOne(1096, "unsupported_diagnostic", false, "gate=socket6_selector");
+      return finishSelfTestNow(false);
+    }
     if (!DiagnosticProfile::Developer || selectedDiagnosticId == 1054u ||
         selectedDiagnosticId == 2210u || selectedDiagnosticId == 2090u) {
       if (!DiagnosticProfile::acceptsProduction(selectedDiagnosticId, request.fullProfile, request.runPressureDiagnostics)) {

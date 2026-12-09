@@ -684,6 +684,32 @@ def test_pressure_freshness_uart_binds_results_to_run_and_safe_selector(monkeypa
     assert mod.run(args) == 3
 
 
+@pytest.mark.parametrize("wrong", [False, True])
+def test_socket6_uart_requires_one_safe_request_and_three_correlated_results(monkeypatch, tmp_path, wrong):
+    mod = _load_run_selftest()
+    clock = FakeClock()
+    run_id = int(clock.time() * 1000) & 0xffffffff
+    rows = [(1006, "fw_build_info"), (1041, "crash_record_retained_safe"),
+            (1096, "unsupported_diagnostic" if wrong else "socket6_tmc2209_config")]
+    frames = [_hello_ack(mod), _selftest_result_metrics(mod, 1096, "stale", True, "", run_id-1)]
+    frames.extend(_selftest_result_metrics(mod, n, name, True, "", run_id) for n, name in rows)
+    frames.extend([_selftest_done(mod, run_id, 3, 3, 0), _bye_ack(mod, 3), _bye_done(mod, 3, run_id)])
+    port = FakeSerial(b"".join(frames))
+    monkeypatch.setattr(mod, "serial", SimpleNamespace(Serial=lambda *a, **kw: port))
+    monkeypatch.setattr(mod, "time", SimpleNamespace(monotonic=clock.monotonic, time=clock.time))
+    args = _basic_run_args(tmp_path / "socket6.json")
+    args.socket6_config = True
+    assert mod.run(args) == (2 if wrong else 0)
+    reader = mod.FrameReader()
+    starts = [mod.parse_tlvs(frame[2:]) for packet in port.writes for byte in packet
+              if (frame := reader.feed(byte)) and frame[0] == mod.CMD_SELFTEST_START]
+    assert len(starts) == 1 and starts[0][mod.TAG_PROFILE] == bytes([0])
+    assert starts[0][mod.TAG_P3] == (1096).to_bytes(2, "little")
+    previous = list(port.writes)
+    args.profile = "FULL"
+    assert mod.run(args) == 3 and port.writes == previous
+
+
 def test_run_sends_custom_pressure_trace_tlvs(monkeypatch, tmp_path):
     mod = _load_run_selftest()
     run_id = int(1700000000.0 * 1000) & 0xFFFFFFFF

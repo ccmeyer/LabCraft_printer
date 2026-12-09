@@ -16,6 +16,7 @@ add_executable(fw_tests
     tests/test_home_interruption_policy.cpp
     tests/test_orchestrator_decode.cpp
     tests/test_selftest_command_policy.cpp
+    tests/test_socket6_config.cpp
     tests/test_nvm_codec.cpp
     tests/test_pressure_regulator_math.cpp
     tests/test_pressure_pulse_freshness.cpp

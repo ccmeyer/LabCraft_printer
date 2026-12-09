@@ -1,0 +1,18 @@
+#pragma once
+#include <stddef.h>
+
+#if defined(LC_SOCKET6_PILOT) && LC_SOCKET6_PILOT
+#if !defined(LC_PRODUCTION_DIAGNOSTICS) || LC_PRODUCTION_DIAGNOSTICS != 0
+#error "Socket 6 pilot requires the dedicated Developer build"
+#endif
+#ifdef __cplusplus
+extern "C" {
+#endif
+void Socket6_ReserveDebugPins(void);
+void Socket6_Init(void);
+void Socket6_DiagIRQ(void);
+int Socket6_Check(char *metrics, size_t capacity);
+#ifdef __cplusplus
+}
+#endif
+#endif

@@ -26,6 +26,8 @@ PRINT_RECOVERY = "I confirm the head is unloaded, LC-001 is vented and stationar
 ATTENDED_2002 = "I authorize one attended head-free 2002 on LC-001"
 ATTENDED_2104 = "I authorize one attended open-air 2104 on LC-001"
 LC001_UART = "/dev/ttyAMA0"
+SOCKET6_IMAGE = "0208dc180e315b5584b044fca1b3fc5658c9a19665aef0cd1be37410481ebcfc"
+SOCKET6_CONFIRMATION = "I authorize one attended motor-disconnected socket 6 configuration check on LC-001"
 # Immutable optimized leg of the matched LAB-84 measurement.
 LC001_OPTIMIZED_SESSION = "46a905c8-38b6-47ce-9a41-5c514cfa0f01"
 LC001_OPTIMIZED_REPORT_SHA = "340cdf3b86145faf5aa53ce3469a51fe5bbf18c5c9bef1eda3eae497626b5b13"
@@ -56,6 +58,42 @@ def fixture_grant(action, request, *, preview=False):
 def idle_session_id(request):
     service = request.get("production_service_id")
     return request.get("app_mcu_id") if service is None else service
+
+
+def socket6_grant(request, *, preview=False):
+    session = request.get("socket6_id")
+    if session is None:
+        return None
+    conflicting = ("app_mcu_id", "production_service_id", "pressure_freshness_id", "timed_pilot_id",
+                   "comparison_id", "comparison_leg", "close_of", "status_of", "retest_of", "recovery_of",
+                   *(field for field, _ in ATTENDED_FIXTURES.values()))
+    if (request["action"] != "safe-pilot" or request.get("bench_mode") is not True
+            or not isinstance(session, str) or str(UUID(session)) != session
+            or request.get("windows_transaction_id", session) != session or request.get("port") != LC001_UART
+            or request.get("released_tag") != "v1.3.1"
+            or request.get("machine_uuid", request.get("pilot_machine_uuid")) != LC001_MACHINE_UUID
+            or any(request.get(field) is not None for field in conflicting)
+            or (not preview and request.get("attended_confirmation") != SOCKET6_CONFIRMATION)):
+        raise ValueError("Socket 6 requires its own single-use attended LC-001 fixture grant")
+    return session
+
+
+def socket6_evidence(raw):
+    ids = [1006, 1041, 1096]
+    rows = raw["results"]
+    if (raw["profile"] != "SAFE" or raw["aborted"] is not False or raw.get("startup_reset_report")
+            or raw.get("reset_report") or raw.get("operator_interactions") or [r["test_id"] for r in rows] != ids
+            or any(r["pass"] is not True for r in rows) or rows[2]["name"] != "socket6_tmc2209_config"
+            or raw["summary"] != {"total": 3, "passed": 3, "failed": 0}):
+        raise ValueError("Incomplete socket 6 SAFE inventory")
+    m = rows[2]["metrics"]
+    if (set(m) != set("io orig test end c0 c1 c2 restore irq diag edges".split())
+            or not all(type(v) is int and 0 <= v <= 0xffffffff for v in m.values())
+            or m["io"] & 0xff00009d != 0x21000001 or m["orig"] ^ 0x100 != m["test"] or m["end"] != m["orig"]
+            or m["c0"] > 255 or m["c1"] != (m["c0"] + 1) % 256 or m["c2"] != (m["c0"] + 2) % 256
+            or m["restore"] != 1 or m["irq"] != 1 or m["diag"] or m["edges"]):
+        raise ValueError("Invalid socket 6 driver or idle DIAG evidence")
+    return {"status": "passed", "selector": 1096, "metrics": m}
 
 
 def requires_windows_heartbeat(request):

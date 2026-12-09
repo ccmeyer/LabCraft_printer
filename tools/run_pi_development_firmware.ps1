@@ -27,6 +27,7 @@ param(
   [string]$AppMcuId = "",
   [string]$ProductionServiceId = "",
   [string]$PressureFreshnessId = "",
+  [string]$Socket6Id = "",
   [string]$Attended2019Id = "",
   [string]$AttendedPrintId = "",
   [string]$Attended2002Id = "",
@@ -91,6 +92,7 @@ if ($ProductionServiceId) {
 if ($PressureFreshnessId) {
   $arguments += @("--pressure-freshness-id", $PressureFreshnessId)
 }
+if ($Socket6Id) { $arguments += @("--socket6-id", $Socket6Id) }
 if ($Attended2019Id) {
   $arguments += @("--attended-2019-id", $Attended2019Id)
 }
