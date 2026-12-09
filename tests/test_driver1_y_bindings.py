@@ -1,0 +1,62 @@
+"""Check the STM32/RTOS bindings not linked into the native motion-policy tests."""
+from pathlib import Path
+
+
+SRC = Path(__file__).resolve().parents[1] / "firmware" / "Core" / "Src"
+
+
+def body(file, signature):
+    source = (SRC / file).read_text(encoding="utf-8")
+    start = source.index("{", source.index(signature))
+    depth = 1
+    for end in range(start + 1, len(source)):
+        depth += (source[end] == "{") - (source[end] == "}")
+        if not depth:
+            return source[start + 1:end]
+    raise AssertionError(f"Unterminated {signature}")
+
+
+def test_driver1_exti_cuts_actual_xy_enables_preserving_y_home_and_other_exti():
+    vector = body("stm32f4xx_it.c", "void EXTI15_10_IRQHandler(void)")
+    assert "Driver1Y_DiagIRQ();" in vector
+    assert "HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_14);" in vector
+    irq = body("Driver1Y.cpp", "void Driver1Y_DiagIRQ()")
+    assert irq.index("interlock.trip(inhibitXY)") < irq.index("__HAL_GPIO_EXTI_CLEAR_IT(GPIO_PIN_15)")
+    cut = body("Driver1Y.cpp", "void inhibitXY()")
+    assert {"GPIOF->BSRR = GPIO_PIN_15;", "GPIOG->BSRR = GPIO_PIN_5;",
+            "GPIOA->BSRR = GPIO_PIN_0;"} <= {line.split("//")[0].strip() for line in cut.splitlines()}
+    y = body("Stepper.cpp", 'extern "C" void MX_STEPPERY_Init(void)')
+    assert "&htim7" in y and "s2.attachLimitSwitch(GPIOG, GPIO_PIN_9);" in y
+
+
+def test_both_ordinary_timer_paths_apply_the_tested_stop_before_emitting_steps():
+    step = body("Stepper.cpp", "void Stepper::_stepTick()")
+    assert step.index("stopDirectIfBlocked") < step.index("HAL_GPIO_TogglePin(")
+    assert "stop();" in step and "_writeCoordinatedStep(false)" in step
+    coord = body("Gantry.cpp", "bool Gantry::_handleCoordinatedTim2BodyFromIsr()")
+    assert "const bool driver1Tripped = !Driver1Y_Ready();" in coord
+    assert coord.index("driver1Tripped ? Driver1Y::trippedXyTick") < coord.index("_writeCoordinatedStep(true)")
+    assert "CoordinatedXyExecutor::onTimerUpdate(" in coord
+    enable = body("Stepper.cpp", "void Stepper::enableMotor()")
+    assert enable.index("taskENTER_CRITICAL()") < enable.index("_driver1BlocksStart()") < enable.index("GPIO_PIN_RESET")
+    assert enable.rindex("taskEXIT_CRITICAL()") > enable.rindex("GPIO_PIN_RESET")
+
+
+def test_queued_and_dequeued_normal_commands_and_clear_resume_reconnect():
+    enqueue = body("Orchestrator.cpp", "BaseType_t Orchestrator::enqueueFromISR(")
+    assert enqueue.index("if (_gantryMotionFailureLatched || Driver1Y_Faulted())") < enqueue.index("xQueueSendFromISR(_cmdQueue")
+    assert "_paused = _gantryMotionFailureLatched || Driver1Y_Faulted()" in enqueue
+    run = body("Orchestrator.cpp", "void Orchestrator::_run()")
+    assert run.index("xQueueReceive(_cmdQueue") < run.index("executeCommand(cmd)")
+    assert "_paused = !clearSettled || Driver1Y_Faulted()" in run
+    assert "if (_gantryMotionFailureLatched || Driver1Y_Faulted())" in run
+    dispatch = body("Orchestrator.cpp", "void Orchestrator::executeCommand(")
+    assert dispatch.index("if (serviceDriver1Fault()) return") < dispatch.index("_hasInFlightCommand = true")
+    service = body("Orchestrator.cpp", "bool Orchestrator::serviceDriver1Fault()")
+    assert "blockFaultedDispatch(Driver1Y_Faulted()" in service and "latchGantryMotionFailure(context)" in service
+    latch = body("Orchestrator.cpp", "void Orchestrator::latchGantryMotionFailure(")
+    assert "xQueueReset(_cmdQueue)" in latch and "retireFailedAcceptedCommands" in latch
+    clear = body("Orchestrator.cpp", "void Orchestrator::clearGantryMotionFailure()")
+    assert "_gantryMotionFailureLatched = Driver1Y_Faulted()" in clear
+    retire = body("Orchestrator.cpp", "void Orchestrator::retireCompletedCommand()")
+    assert retire.index("if (!Driver1Y_Faulted())") < retire.index("retireCurrentCommand(")

@@ -509,6 +509,11 @@ private:
                                     bool resumeValidation = false);
   void latchGantryMotionFailure(const XyMotionFaultContext& context);
   void clearGantryMotionFailure();
+  void retireCompletedCommand();
+#if LC_DRIVER1_Y
+  bool serviceDriver1Fault();
+  bool _driver1FaultReported = false;
+#endif
 
   QueueHandle_t          _cmdQueue;
   QueueHandle_t          _ackQueue;

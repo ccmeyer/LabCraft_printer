@@ -23,6 +23,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "Socket6Pilot.h"
+#include "Driver1Y.h"
 #include "nvm.h"
 #include "BoardConfig.h"
 #include "CrashLog.h"
@@ -1235,8 +1236,10 @@ static void MX_GPIO_Init(void)
 {
   GPIO_InitTypeDef GPIO_InitStruct = {0};
   /* USER CODE BEGIN MX_GPIO_Init_1 */
-#if LC_SOCKET6_PILOT
-  Socket6_ReserveDebugPins();
+#if LC_SOCKET6_PILOT || LC_DRIVER1_Y
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+  if (((GPIOA->MODER >> 26) & 15u) != 10u || ((GPIOA->AFR[1] >> 20) & 255u) ||
+      HAL_GPIO_LockPin(GPIOA, GPIO_PIN_13 | GPIO_PIN_14) != HAL_OK) Error_Handler();
 #endif
 
   /* USER CODE END MX_GPIO_Init_1 */
@@ -1357,6 +1360,9 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_WritePin(GPIOA, GPIO_PIN_0, GPIO_PIN_SET);
   HAL_GPIO_WritePin(GPIOF, GPIO_PIN_1 | GPIO_PIN_14 | GPIO_PIN_15, GPIO_PIN_SET);
   HAL_GPIO_WritePin(GPIOG, GPIO_PIN_2 | GPIO_PIN_5, GPIO_PIN_SET);
+#if LC_DRIVER1_Y
+  Driver1Y_Init();
+#endif
   Configure_PE8_TriggerPulldown();
   /* USER CODE END MX_GPIO_Init_2 */
 }

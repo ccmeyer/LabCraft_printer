@@ -6,6 +6,10 @@
  */
 
 #include "Gantry.h"
+#include "Driver1Y.h"
+#if LC_DRIVER1_Y
+#include "Driver1YPolicy.h"
+#endif
 #include "CoordinatedDoneSignal.h"
 #include "MotionLimitDebounceTimer.h"
 #include "MotionResumePolicy.h"
@@ -263,6 +267,12 @@ CoordinatedStartStatus Gantry::startCoordinatedXY(int64_t dx,
   Stepper* sx = Stepper::stepperX();
   Stepper* sy = Stepper::stepperY();
   Stepper* sz = Stepper::stepperZ();
+#if LC_DRIVER1_Y
+  if (!Driver1Y_Ready()) {
+    _coordinatedStartStatus = CoordinatedStartStatus::HardwareMismatch;
+    return _coordinatedStartStatus;
+  }
+#endif
   if (sx == nullptr || sy == nullptr || sz == nullptr ||
       sx->_htim != &htim2 || sy->_htim != &htim7 ||
       sx->_htim == sy->_htim) {
@@ -685,6 +695,13 @@ bool Gantry::_handleCoordinatedTim2BodyFromIsr() {
       yLimitConfirmed = _coordinatedY->_takeConfirmedLimitFromIsr();
     }
   }
+#if LC_DRIVER1_Y
+  const bool driver1Tripped = !Driver1Y_Ready();
+  if (driver1Tripped) {
+    // A DIAG fault takes precedence over an endstop reported on the same tick.
+    xLimitConfirmed = yLimitConfirmed = false;
+  }
+#endif
   if (xLimitConfirmed) {
     observedLimit = CoordinatedXyExecutor::requestLimitAbort(
         _coordinatedCursor, CoordinatedXyExecutor::LimitAxis::X);
@@ -738,6 +755,9 @@ bool Gantry::_handleCoordinatedTim2BodyFromIsr() {
 
   CoordinatedXyExecutor::TickResult tick{};
   CoordinatedXyExecutor::TickStatus status =
+#if LC_DRIVER1_Y
+      driver1Tripped ? Driver1Y::trippedXyTick(_coordinatedPlan, _coordinatedCursor, tick) :
+#endif
       CoordinatedXyExecutor::onTimerUpdate(
           _coordinatedPlan, _coordinatedCursor, tick);
   _observeCoordinatedArr(tick.arr);

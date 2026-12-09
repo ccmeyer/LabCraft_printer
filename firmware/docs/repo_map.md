@@ -34,6 +34,8 @@ This document maps the `firmware/` directory, startup/runtime entry points, majo
 
 The [socket 6 pilot](socket6_tmc2209_pilot.md) uses `Socket6Pilot.cpp` for the private UART, STEP timer and PG15 interrupt. `Socket6Diag.h` owns the two threshold settings, first-edge stop latch and acceptance checks for the dedicated DIAG image. Selector 2740 enters through `Diagnostics.cpp`. Its motion task posts progress through `Socket6Progress.h`. The `Comm.cpp` status task sends that report to the Pi. Test 2750 uses the same progress delivery and `Socket6YProfile.h` for the outward foam trace, numbered threshold pulls and fixed bidirectional free-space sequence. Its physical switch witness is in `Socket6Sweep.h`, and the PG9 interrupt in `stm32f4xx_it.c` guards the Y limit.
 
+The optional DRIVER1 Y build uses `Driver1Y.cpp` for private PD11 setup and PG15 bridge inhibition. Both TMC qualification builds use `TmcFrameTimer.h` for TIM11 UART framing. `Stepper.cpp`, `Gantry.cpp` and `Orchestrator.cpp` apply the latched fault to ordinary direct motion, coordinated motion and command dispatch. [Fixture and qualification guide](driver1_y_stallguard.md)
+
 ## 2) Runtime Entry Points and Forever Loops
 
 ### Boot/system init

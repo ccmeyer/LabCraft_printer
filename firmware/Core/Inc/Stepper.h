@@ -362,6 +362,9 @@ private:
 
   // called each timer tick
   void          _stepTick();
+#if LC_DRIVER1_Y
+  bool _driver1BlocksStart() const;
+#endif
   bool          _tryReserveCoordinated();
   void          _releaseCoordinatedReservation();
   void          _prepareCoordinatedAxis(bool participating,

@@ -1,6 +1,6 @@
 #include "Socket6Pilot.h"
 #if defined(LC_SOCKET6_PILOT) && LC_SOCKET6_PILOT
-#include "Socket6Uart.h"
+#include "TmcFrameTimer.h"
 #include "Socket6Sweep.h"
 #include "main.h"
 #include "FreeRTOS.h"
@@ -8,7 +8,6 @@
 #include <stdio.h>
 
 namespace {
-constexpr uint32_t swd = GPIO_PIN_13 | GPIO_PIN_14;
 constexpr uint32_t uart = GPIO_PIN_1;
 volatile uint32_t edges = 0;
 volatile bool motorTripLatched = false;
@@ -20,36 +19,14 @@ bool yClear() { return yLimit.clear(yInput()); }
 constexpr bool yClear() { return true; }
 #endif
 
-// PE1 belongs exclusively to socket 6. Set the latch before connecting its
-// push-pull output. All register mode changes below affect PE1 only.
-class UartPin {
-    static constexpr uint32_t mode = GPIO_MODER_MODER1;
-public:
-    const char *(*motionGuard)(void *) = nullptr;
-    void *motionContext = nullptr;
-    const char *service() const { return motionGuard ? motionGuard(motionContext) : nullptr; }
-    uint32_t millis() const { return HAL_GetTick(); }
-    uint32_t now() const { return DWT->CYCCNT; }
-    bool level() const { return (GPIOE->IDR & uart) != 0; }
-    void drive(bool high) { GPIOE->BSRR = high ? uart : uart << 16; }
-    void startHigh() {
-        drive(true);
-        MODIFY_REG(GPIOE->MODER, mode, GPIO_MODER_MODER1_0);
-    }
-    void release() { CLEAR_BIT(GPIOE->MODER, mode); }
-    const char *clockFrame(Socket6::ClockedFrame &frame, uint32_t quarter, uint32_t &late);
-    const char *pause(uint32_t cycles) const { return Socket6::uartPause(*this, cycles); }
+using TmcFrameTimer::activeFrame;
+using TmcFrameTimer::uartIRQ;
+struct PilotPad {
+    static constexpr unsigned bit = 1;
+    static GPIO_TypeDef *port() { return GPIOE; }
 };
-
-// Only the socket 6 build owns TIM11 and its otherwise unused vector. All
-// other test and safety tasks continue to run while a frame is on the wire.
-constexpr IRQn_Type uartIRQ = TIM1_TRG_COM_TIM11_IRQn;
-Socket6::ClockedFrame *volatile activeFrame = nullptr;
-volatile bool frameDone = false;
+using UartPin = TmcFrameTimer::Line<PilotPad>;
 Socket6::DiagLeg *volatile pendingArm = nullptr;
-volatile uint32_t missedCycles = 0;
-uint32_t previousTick = 0, quarterCycles = 0;
-bool firstTick = false;
 
 // TIM11 gives the motor a finite pulse budget independent of task scheduling.
 struct MotorTrain {
@@ -88,83 +65,10 @@ void uartTimerIRQ() {
         motorTick(*activeTrain);
         return;
     }
-    auto *frame = activeFrame;
-    if (!frame || !(TIM11->SR & TIM_SR_UIF)) return;
-    TIM11->SR = 0;
-    UartPin pin;
-    const uint32_t now = pin.now();
-    const uint32_t elapsed = now - previousTick;
-    previousTick = now;
-    // CNT measures phase within a period; CYCCNT also detects missed periods.
-    const uint32_t phase = TIM11->CNT;
-    const uint32_t lag = !firstTick && elapsed > quarterCycles ? elapsed - quarterCycles : 0;
-    firstTick = false;
-    if (lag > quarterCycles / 2 || phase > quarterCycles / 2) {
-        missedCycles = lag > phase ? lag : phase;
-        pin.release();
-    } else {
-        const bool arming = pendingArm && frame->finishingSpeedEnable();
-        const bool done = frame->tick(pin);
-        if (arming && !pendingArm->captured && !(EXTI->PR & GPIO_PIN_15) && !(GPIOG->IDR & GPIO_PIN_15))
+    TmcFrameTimer::irq<UartPin>([] {
+        if (pendingArm && !pendingArm->captured && !(EXTI->PR & GPIO_PIN_15) && !(GPIOG->IDR & GPIO_PIN_15))
             pendingArm->armed = true;
-        if (!done) return;
-    }
-    TIM11->CR1 = 0;
-    TIM11->DIER = 0;
-    __DMB();
-    frameDone = true;
-}
-
-const char *UartPin::clockFrame(Socket6::ClockedFrame &frame, uint32_t quarter, uint32_t &late) {
-    if (activeFrame || __HAL_RCC_TIM11_IS_CLK_ENABLED() || NVIC_GetEnableIRQ(uartIRQ) ||
-        NVIC_GetPendingIRQ(uartIRQ) || (TIM1->DIER & (TIM_DIER_TIE | TIM_DIER_COMIE)))
-        return "timer_busy";
-    if (SystemCoreClock != 180000000u || (RCC->CFGR & RCC_CFGR_PPRE2) != RCC_CFGR_PPRE2_DIV2)
-        return "timer_clock";
-    const uint32_t savedPriority = NVIC_GetPriority(uartIRQ);
-    __HAL_RCC_TIM11_CLK_ENABLE();
-    __HAL_RCC_TIM11_FORCE_RESET();
-    __HAL_RCC_TIM11_RELEASE_RESET();
-    TIM11->PSC = 0;
-    TIM11->ARR = quarter - 1;
-    TIM11->EGR = TIM_EGR_UG;
-    TIM11->SR = 0;
-    firstTick = true;
-    quarterCycles = quarter;
-    missedCycles = 0;
-    frameDone = false;
-    activeFrame = &frame;
-    __DMB();
-    // Priority 4 can run through ordinary FreeRTOS scheduling. The handler
-    // uses only GPIO, TIM11 and memory and calls no kernel services.
-    NVIC_SetPriority(uartIRQ, 4);
-    NVIC_EnableIRQ(uartIRQ);
-    TIM11->DIER = TIM_DIER_UIE;
-    TIM11->CR1 = TIM_CR1_CEN;
-    const uint32_t start = HAL_GetTick();
-    const char *guardStop = nullptr;
-    while (!frameDone && HAL_GetTick() - start < 35u) {
-        guardStop = service();
-        if (guardStop) break;
-        vTaskDelay(1);
-    }
-
-    NVIC_DisableIRQ(uartIRQ);
-    __DSB(); __ISB();
-    TIM11->CR1 = 0;
-    TIM11->DIER = 0;
-    release();
-    TIM11->SR = 0;
-    NVIC_ClearPendingIRQ(uartIRQ);
-    activeFrame = nullptr;
-    NVIC_SetPriority(uartIRQ, savedPriority);
-    __HAL_RCC_TIM11_CLK_DISABLE();
-    __DMB();
-    late = missedCycles;
-    if (guardStop) return guardStop;
-    if (!frameDone) return "timer_timeout";
-    if (late) return frame.transmitting() ? "tx_time" : "rx_time";
-    return nullptr;
+    });
 }
 
 class MotorFixture {
@@ -602,14 +506,6 @@ extern "C" void TIM8_CC_IRQHandler(void) {
     sweepIRQ();
 }
 extern "C" void TIM1_TRG_COM_TIM11_IRQHandler(void) { uartTimerIRQ(); }
-
-void Socket6_ReserveDebugPins(void) {
-    __HAL_RCC_GPIOA_CLK_ENABLE();
-    // Both pads reset to AF0 SWD. Protect their modes from the generated PA13
-    // work-LED setup and any later GPIO users. ODR writes cannot drive AF pads.
-    if (((GPIOA->MODER >> 26) & 15u) != 10u || ((GPIOA->AFR[1] >> 20) & 255u) ||
-        HAL_GPIO_LockPin(GPIOA, swd) != HAL_OK) Error_Handler();
-}
 
 void Socket6_Init(void) {
     GPIO_InitTypeDef gpio{};

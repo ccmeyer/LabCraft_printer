@@ -23,6 +23,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "Socket6Pilot.h"
+#include "Driver1Y.h"
 #include "CrashLog.h"
 /* USER CODE END Includes */
 
@@ -400,6 +401,8 @@ void EXTI15_10_IRQHandler(void)
   /* USER CODE BEGIN EXTI15_10_IRQn 0 */
 #if LC_SOCKET6_PILOT
   Socket6_DiagIRQ();
+#elif LC_DRIVER1_Y
+  Driver1Y_DiagIRQ();
 #endif
 
   /* USER CODE END EXTI15_10_IRQn 0 */

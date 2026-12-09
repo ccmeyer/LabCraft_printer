@@ -22,7 +22,6 @@ bool Socket6_RunSweep(Socket6::SweepResult &result, char *metrics, size_t capaci
                       bool (*live)(void *), void *context);
 extern "C" {
 #endif
-void Socket6_ReserveDebugPins(void);
 void Socket6_Init(void);
 #if LC_SOCKET6_Y_SWEEP
 void Socket6_YLimitIRQ(void);

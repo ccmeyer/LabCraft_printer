@@ -3,7 +3,7 @@ param(
   [string]$CubeIde = "C:\ST\STM32CubeIDE_1.18.1\STM32CubeIDE",
   [string]$ProjectDir = "",
   [string]$ArtifactFileName,
-  [ValidateSet("Developer","Production","Socket6Pilot","Socket6DiagStop","Socket6YSweep")]
+  [ValidateSet("Developer","Production","Socket6Pilot","Socket6DiagStop","Socket6YSweep","Driver1Y")]
   [string]$DiagnosticsProfile = "Production",
   [string]$ProductionBuildDirectory = ""
 )
@@ -13,11 +13,12 @@ Set-StrictMode -Version Latest
 
 $ProjName = "LabCraft_firmware"
 
+$driver1 = $DiagnosticsProfile -eq "Driver1Y"
 $diagStop = $DiagnosticsProfile -eq "Socket6DiagStop"
 $ySweep = $DiagnosticsProfile -eq "Socket6YSweep"
 $socket6 = $ySweep -or $diagStop -or $DiagnosticsProfile -eq "Socket6Pilot"
 $developer = $DiagnosticsProfile -ne "Production"
-if ($socket6 -and $Config -ne "Debug") { throw "Socket6Pilot requires Debug." }
+if (($socket6 -or $driver1) -and $Config -ne "Debug") { throw "Motor qualification profiles require Debug." }
 if ($developer -and $ProductionBuildDirectory) {
   throw "ProductionBuildDirectory requires DiagnosticsProfile Production."
 }
@@ -25,7 +26,8 @@ if (!$developer -and $Config -ne "Debug") {
   throw "The production diagnostic profile is qualified only with Debug settings."
 }
 if (-not $PSBoundParameters.ContainsKey("ArtifactFileName")) {
-  $ArtifactFileName = if ($ySweep) { "LabCraft_firmware_socket6_y.bin" }
+  $ArtifactFileName = if ($driver1) { "LabCraft_firmware_driver1_y.bin" }
+                      elseif ($ySweep) { "LabCraft_firmware_socket6_y.bin" }
                       elseif ($diagStop) { "LabCraft_firmware_socket6_diag.bin" }
                       elseif ($socket6) { "LabCraft_firmware_socket6.bin" }
                       elseif ($developer) { "LabCraft_firmware_developer.bin" }
@@ -53,8 +55,9 @@ $buildDirectory = $ProductionBuildDirectory
 if ($developer) {
   # CubeIDE's -D rewrites .cproject metadata. Apply it only to disposable inputs.
   # Qualify production motion with its normal SAFE inventory plus the fixed socket 6 selector.
-  $diagnosticBase = if ($ySweep) { 1 } else { 0 }
+  $diagnosticBase = if ($ySweep -or $driver1) { 1 } else { 0 }
   $profileOptions = @("-D", "LC_PRODUCTION_DIAGNOSTICS=$diagnosticBase")
+  if ($driver1) { $profileOptions += @("-D", "LC_DRIVER1_Y=1") }
   if ($socket6) { $profileOptions += @("-D", "LC_SOCKET6_PILOT=1") }
   if ($ySweep) { $profileOptions += @("-D", "LC_SOCKET6_Y_SWEEP=1") }
   if ($diagStop) { $profileOptions += @("-D", "LC_SOCKET6_DIAG_STOP=1") }
@@ -134,7 +137,8 @@ $imageBytes = [IO.File]::ReadAllBytes($bin.FullName)
 if ($Config -eq "Debug") {
   $imageText = [Text.Encoding]::ASCII.GetString($imageBytes)
   if (!$imageText.Contains("fw_build_info") -or !$imageText.Contains("pressure_recovery_trace_custom") -or
-      $imageText.Contains("pressure_sweep_summary_s2301") -ne ($developer -and !$ySweep) -or
+      $imageText.Contains("pressure_sweep_summary_s2301") -ne ($developer -and !$ySweep -and !$driver1) -or
+      $imageText.Contains("[Driver1Y] setup=") -ne $driver1 -or
       $imageText.Contains("socket6_y_search_move") -ne $ySweep -or
       $imageText.Contains("socket6_y_foam") -ne $ySweep -or
       $imageText.Contains("socket6_tmc2209_config") -ne $socket6) {

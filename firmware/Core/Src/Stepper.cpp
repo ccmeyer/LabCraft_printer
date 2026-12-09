@@ -6,6 +6,10 @@
  */
 
 #include "Stepper.h"
+#include "Driver1Y.h"
+#if LC_DRIVER1_Y
+#include "Driver1YPolicy.h"
+#endif
 #include "ExtiDebounce.h"
 #include "MotionLimitDebounceTimer.h"
 #include "MotionResumePolicy.h"
@@ -297,7 +301,11 @@ Stepper::DirectMoveStartStatus Stepper::_moveWithInitialRate(
     uint32_t freqHz,
     uint32_t /*accelSteps ignored*/,
     uint32_t initialRateHz) {
-  if (!_htim) {
+  if (!_htim
+#if LC_DRIVER1_Y
+      || _driver1BlocksStart()
+#endif
+  ) {
     taskENTER_CRITICAL();
     _directMoveSnapshot = DirectMoveSnapshot{};
     _directMoveSnapshot.axis = _axis;
@@ -523,8 +531,7 @@ Stepper::DirectMoveStartStatus Stepper::_moveWithInitialRate(
   HAL_GPIO_WritePin(_dirPort,  _dirPin,  hwDir ? GPIO_PIN_SET : GPIO_PIN_RESET);
   if (_dualDriver) HAL_GPIO_WritePin(_dirPort2, _dirPin2, hwDir ? GPIO_PIN_SET : GPIO_PIN_RESET);
 
-  HAL_GPIO_WritePin(_enPort,   _enPin,   GPIO_PIN_RESET);
-  if (_dualDriver) HAL_GPIO_WritePin(_enPort2, _enPin2, GPIO_PIN_RESET);
+  enableMotor();
 
   // Linear fallback slope (kept for completeness; S-curve below uses _start/_target)
   const uint32_t Aeff = (_accelToggles ? _accelToggles : 1u);
@@ -1541,11 +1548,29 @@ bool Stepper::_readCoordinatedStepHigh(bool& high) const
 
 #undef LC_COORDINATED_GPIO_OPTIMIZED
 
+#if LC_DRIVER1_Y
+bool Stepper::_driver1BlocksStart() const {
+  if (_axis == X_AXIS || _axis == Y_AXIS) return !Driver1Y_Ready();
+  return _axis == Z_AXIS && Driver1Y_Faulted();
+}
+#endif
+
 void Stepper::enableMotor() {
+#if LC_DRIVER1_Y
+  // Serialize active-low enable writes with the priority-5 DIAG interrupt.
+  taskENTER_CRITICAL();
+  if (_driver1BlocksStart()) {
+    taskEXIT_CRITICAL();
+    return;
+  }
+#endif
   HAL_GPIO_WritePin(_enPort, _enPin, GPIO_PIN_RESET);
   if (_dualDriver) {
 	HAL_GPIO_WritePin(_enPort2, _enPin2, GPIO_PIN_RESET);
   }
+#if LC_DRIVER1_Y
+  taskEXIT_CRITICAL();
+#endif
 }
 
 void Stepper::disableMotor() {
@@ -1720,6 +1745,16 @@ void Stepper::cancelMove() {
 }
 
 void Stepper::_stepTick() {
+#if LC_DRIVER1_Y
+  const bool xy = _axis == X_AXIS || _axis == Y_AXIS;
+  if (xy && Driver1Y::stopDirectIfBlocked(!Driver1Y_Ready(),
+          _directMoveSnapshot, _pos, _directMoveEmittedOffset + _togglesDone,
+          [&] { stop(); }, [&] { _writeCoordinatedStep(false); }, [&] {
+              BaseType_t woken = pdFALSE;
+              xEventGroupSetBitsFromISR(Orchestrator::getDoneEvents(), _doneBit, &woken);
+              portYIELD_FROM_ISR(woken);
+          })) return;
+#endif
   #if (LC_STEPPER_ISR_INSTRUMENTATION_ENABLE != 0)
   const bool instrumentThisAxis = stepperInstrumentationAxis(_axis);
   const uint32_t instrumentationEntryCycle = instrumentThisAxis ? stepperCycleNow() : 0u;
