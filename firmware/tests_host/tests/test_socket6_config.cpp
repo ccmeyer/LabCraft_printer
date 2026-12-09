@@ -1,5 +1,7 @@
 #include "CppUTest/TestHarness.h"
 #include "Socket6Config.h"
+#include "Socket6Uart.h"
+#include <initializer_list>
 
 namespace {
 struct Chip {
@@ -69,4 +71,126 @@ TEST(Socket6Config, StaleCounterAndFailedRestoreCannotPass) {
     chip.staleCount = true; CHECK_FALSE(Socket6::check(chip, result));
     chip = Chip(); chip.dropRestore = true;
     CHECK_FALSE(Socket6::check(chip, result)); CHECK_FALSE(result.restored); LONGS_EQUAL(2, chip.writes);
+}
+
+namespace {
+// Synthetic carrier clock is independent of the receiver's sampling phase.
+// When both ends release the wire, the carrier pulldown reads LOW.
+struct Wire {
+    static constexpr uint32_t bit = 100;
+    uint32_t clock = 0xffff0000u, claim = 0, handoff = 0;
+    uint32_t delay = 8 * bit, peerBit = bit, failAt = 0;
+    uint8_t reply[8] = {5, 255, 6, 0x21, 0, 0, 1, 0xc8};
+    unsigned available = 8, count = 0;
+    bool output = false, latch = false, locked = false, released = false;
+    bool highPreamble = false, shortLow = false, badStop = false;
+    bool bits[80]{};
+    uint32_t times[80]{};
+    uint32_t now() const { return clock; }
+    bool pause(uint32_t duration) { clock += duration; return true; }
+    bool waitUntil(uint32_t t) { clock = t; return !failAt || t != failAt; }
+    void startHigh() { CHECK_FALSE(output); claim = clock; output = latch = true; }
+    void drive(bool high) {
+        CHECK(output); CHECK(count < 80);
+        times[count] = clock; bits[count++] = latch = high;
+    }
+    void release() { released = true; handoff = clock; output = false; }
+    bool lockTail() { CHECK_FALSE(locked); locked = true; return false; }
+    void unlockTail(bool saved) { CHECK_FALSE(output); CHECK(locked); locked = saved; }
+    bool level() const {
+        if (output) return latch && !shortLow;
+        const uint32_t elapsed = clock - handoff;
+        if (!released || elapsed < delay) return released && highPreamble;
+        const unsigned pos = (elapsed - delay) / peerBit;
+        if (pos >= 10 * available) return available == 8 && pos < 84;
+        const unsigned b = pos % 10;
+        if (b == 0) return false;
+        if (b == 9) return !(badStop && pos == 29);
+        return (reply[pos / 10] >> (b - 1)) & 1;
+    }
+    void verifyTx(const uint8_t *bytes, unsigned size) const {
+        CHECK_FALSE(output); CHECK_FALSE(locked); CHECK(released);
+        UNSIGNED_LONGS_EQUAL(size * 10, count);
+        CHECK(times[0] - claim >= 80 * bit);
+        for (unsigned i = 0; i < count; ++i) {
+            UNSIGNED_LONGS_EQUAL(i * bit, times[i] - times[0]);
+            const unsigned frame = 0x200u | (unsigned(bytes[i / 10]) << 1);
+            LONGS_EQUAL((frame >> (i % 10)) & 1, bits[i]);
+        }
+        UNSIGNED_LONGS_EQUAL(size * 10 * bit, handoff - times[0]);
+    }
+};
+}
+TEST_GROUP(Socket6Uart) {};
+TEST(Socket6Uart, ReadsPulledLowTurnaroundAndHighPreambleAtDifferentPhasesAndBauds) {
+    const uint8_t request[] = {5,0,6,0x6f};
+    for (bool preamble : {false, true}) for (unsigned delay : {8u, 120u})
+        for (unsigned phase : {0u, 7u, 24u, 62u}) for (unsigned period : {99u, 100u, 101u}) {
+            Wire wire;
+            wire.clock = 0xffff8000u; // cross timer wrap during the transaction
+            const uint32_t start = wire.clock;
+            wire.highPreamble = preamble; wire.delay = delay * wire.bit + phase;
+            wire.peerBit = period;
+            Socket6::Uart<Wire> bus(wire, 25);
+            uint32_t value = 0;
+            CHECK(bus.read(6, value)); UNSIGNED_LONGS_EQUAL(0x21000001u, value);
+            CHECK(wire.claim - start >= 256 * wire.bit);
+            wire.verifyTx(request, sizeof(request));
+            CHECK(wire.clock - wire.handoff >= wire.delay + 84 * period);
+        }
+}
+TEST(Socket6Uart, WriteDrivesEveryBitAndReleasesAtTheFinalStop) {
+    Wire wire;
+    Socket6::Uart<Wire> bus(wire, 25);
+    const uint8_t request[] = {5,0,0x80,0,0,1,0xc1,0x7f};
+    CHECK(bus.writeConfig(0x1c1));
+    wire.verifyTx(request, sizeof(request));
+}
+TEST(Socket6Uart, NextWriteWaitsOutAnAlreadyRequestedLateReply) {
+    Wire wire;
+    wire.delay = 120 * wire.bit;
+    const uint32_t first = wire.now() + (256 + 80) * wire.bit + 25;
+    wire.failAt = first + 40 * wire.bit + 25; // abort during reply acquisition
+    Socket6::Uart<Wire> bus(wire, 25);
+    uint32_t value = 0;
+    CHECK_FALSE(bus.read(6, value)); CHECK_FALSE(wire.output);
+    const uint32_t previousHandoff = wire.handoff;
+    wire.count = 0;
+    CHECK(bus.writeConfig(0xc1));
+    CHECK(wire.claim - previousHandoff > wire.delay + 84 * wire.peerBit);
+    CHECK_FALSE(wire.output);
+}
+TEST(Socket6Uart, MissingTruncatedMisframedOrCorruptRepliesLeavePinReleased) {
+    for (unsigned fault = 0; fault < 6; ++fault) {
+        Wire wire;
+        switch (fault) {
+        case 0: wire.available = 0; break;
+        case 1: wire.available = 4; break;
+        case 2: wire.badStop = true; break;
+        case 3: wire.reply[0] = 0; break;
+        case 4: wire.reply[7] ^= 1; break;
+        case 5: wire.reply[2] = 2; wire.reply[7] = Socket6::crc(wire.reply, 7); break;
+        }
+        Socket6::Uart<Wire> bus(wire, 25);
+        uint32_t value = 0x1234u;
+        CHECK_FALSE(bus.read(6, value)); UNSIGNED_LONGS_EQUAL(0x1234u, value);
+        CHECK_FALSE(wire.output); CHECK_FALSE(wire.locked);
+        CHECK(wire.clock - wire.handoff < 256 * wire.bit);
+    }
+}
+TEST(Socket6Uart, FailedHighOrMissedDeadlinesReleasePinAndRestoreInterruptMask) {
+    for (unsigned fault = 0; fault < 5; ++fault) {
+        Wire wire;
+        const uint32_t first = wire.now() + (256 + 80) * wire.bit + 25;
+        if (fault == 0) wire.shortLow = true;
+        if (fault == 1) wire.failAt = first + 12 * wire.bit;
+        if (fault == 2) wire.failAt = first + 39 * wire.bit;
+        if (fault == 3) wire.failAt = first + 40 * wire.bit;
+        if (fault == 4) wire.failAt = first + 40 * wire.bit + 25;
+        Socket6::Uart<Wire> bus(wire, 25);
+        uint32_t value = 0;
+        CHECK_FALSE(bus.read(6, value)); CHECK(wire.released);
+        CHECK_FALSE(wire.output); CHECK_FALSE(wire.locked);
+        if (wire.shortLow) LONGS_EQUAL(0, wire.count);
+    }
 }

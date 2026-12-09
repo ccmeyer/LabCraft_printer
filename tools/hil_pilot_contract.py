@@ -26,7 +26,7 @@ PRINT_RECOVERY = "I confirm the head is unloaded, LC-001 is vented and stationar
 ATTENDED_2002 = "I authorize one attended head-free 2002 on LC-001"
 ATTENDED_2104 = "I authorize one attended open-air 2104 on LC-001"
 LC001_UART = "/dev/ttyAMA0"
-SOCKET6_IMAGE = "0208dc180e315b5584b044fca1b3fc5658c9a19665aef0cd1be37410481ebcfc"
+SOCKET6_IMAGE = "1f9d8f033da38246e32950940ee246201b925af2dd07c9325856c1edbb5af463"
 SOCKET6_CONFIRMATION = "I authorize one attended motor-disconnected socket 6 configuration check on LC-001"
 # Immutable optimized leg of the matched LAB-84 measurement.
 LC001_OPTIMIZED_SESSION = "46a905c8-38b6-47ce-9a41-5c514cfa0f01"
