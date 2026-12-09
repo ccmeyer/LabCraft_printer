@@ -8,7 +8,7 @@ from uuid import uuid4
 import pytest
 
 from tools import attended_pressure as attended, pi_hil_session as hil, service_motion
-from tools.y_threshold_search import MAX_PULLS, MAX_THRESHOLD, Search, Trial, parse_gate
+from tools.y_threshold_search import MAX_PULLS, MAX_THRESHOLD, RepeatComparison, Search, Trial, parse_gate
 
 
 @pytest.mark.parametrize("boundary", range(1, MAX_THRESHOLD + 1))
@@ -36,6 +36,54 @@ def test_does_not_invent_a_threshold(damage, expected):
                        "late": "skipped_at_pad", "uncertain": "uncertain"}[damage]
         search.record(search.next, trip, observation)
     assert search.status == expected and search.candidate is None
+
+
+def test_repeat_comparison_preserves_mixed_contact_outcomes_and_free_trips():
+    campaign = RepeatComparison()
+    while campaign.next:
+        pull = campaign.next
+        if pull.fixture == "free":
+            tripped = pull.threshold == 24
+            observation = "stopped_before_pad" if tripped else "free_move_completed"
+        else:
+            tripped = True
+            observation = "skipped_at_pad" if pull.threshold == 16 and pull.number > 10 else "stopped_at_pad"
+        campaign.record(pull, tripped, observation)
+        with pytest.raises(ValueError):
+            campaign.record(pull, tripped, observation)
+    assert campaign.status == "comparison_complete"
+    assert [p["fixture"] for p in campaign.history] == ["free"] * 5 + ["contact"] * 15
+    for start in (0, 5, 10, 15):
+        assert sorted(p["threshold"] for p in campaign.history[start:start+5]) == [16, 18, 20, 22, 24]
+    assert campaign.counts()["16"] == {"free": {"clear": 1}, "contact": {"hit": 1, "late": 2}}
+    assert campaign.counts()["24"] == {"free": {"early": 1}, "contact": {"hit": 3}}
+
+
+@pytest.mark.parametrize("stage,mark,wrong", [("y-mark-free", "free", "pad"), ("y-mark-contact", "pad", "free")])
+def test_block_gate_requires_the_named_start_mark(tmp_path, monkeypatch, capsys, stage, mark, wrong):
+    session = str(uuid4())
+    now = [100.]
+    monkeypatch.setattr(hil, "hil_control_root", lambda: tmp_path)
+    monkeypatch.setattr(hil, "hil_clock", lambda: now[0])
+    monkeypatch.setattr(hil, "hil_boot_id", lambda: "boot")
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(fileno=lambda: 42, isatty=lambda: True))
+    monkeypatch.setitem(sys.modules, "termios", SimpleNamespace(tcflush=lambda *_: None, TCIFLUSH=0))
+    monkeypatch.setattr(service_motion.select, "select", lambda readers, *_: (readers, [], []))
+    replies = iter([b"Y\n", wrong.encode() + b"\n", mark.upper().encode() + b"\n"])
+    monkeypatch.setattr(os, "read", lambda *_: next(replies))
+    monkeypatch.setattr(time, "sleep", lambda _: now.__setitem__(0, 3001.))
+    with sqlite3.connect(tmp_path / "sessions.sqlite") as db:
+        db.execute("CREATE TABLE sessions(id TEXT, state TEXT, close_requested INTEGER, boot TEXT, expires REAL)")
+        db.execute("INSERT INTO sessions VALUES(?, 'open', 0, 'boot', 3000)", (session,))
+        db.commit()
+        service_motion.open_gate(db, session, 31, stage, 120)
+        nonce, = db.execute("SELECT nonce FROM motion_2019_gates").fetchone()
+        for invalid in (True, wrong):
+            with pytest.raises(ValueError, match="Invalid operator answer"):
+                service_motion.answer_gate(db, session, 31, stage, nonce, invalid)
+        service_motion.operator_console(session)
+        assert service_motion.gate_receipt(db, session, stage, expected=mark)["run_id"] == 31
+    assert capsys.readouterr().out.count("Please enter " + mark.upper() + " or N.") == 2
 
 
 def test_cannot_replay_a_pull_or_turn_an_uncertain_start_into_a_second_permit(tmp_path, monkeypatch):

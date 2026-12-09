@@ -225,6 +225,11 @@ def test_y_threshold_search_roundtrip(pilot, bench, cadence_report, monkeypatch,
     check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, "y-search")
 
 
+@pytest.mark.parametrize("fault", [None, "decline-pad", "boot-second", "uncertain"])
+def test_y_repeat_roundtrip(pilot, bench, cadence_report, monkeypatch, fault):
+    check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, "y-repeat")
+
+
 def loaded_rows(fault):
     if fault == "old-report":
         return sweep_rows(None, paired=True)
@@ -264,7 +269,8 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
     sweep = motion == "sweep"
     diag = motion == "diag"
     contact = motion == "y-contact"
-    search = motion == "y-search"
+    repeat = motion == "y-repeat"
+    search = repeat or motion == "y-search"
     paired = motion == "y" or contact or search
     motor6 = motion == "socket6" or sweep or diag or paired
     fixture_gate = "socket6-sweep-fixture" if sweep else "socket6-fixture"
@@ -289,7 +295,7 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
             confirmation = contract.SOCKET6_Y_CONTACT_CONFIRMATION if contact else contract.SOCKET6_Y_CONFIRMATION
         if search:
             scope, binding = attended.Socket6YSearchSession, "SOCKET6_Y_SEARCH_IMAGE"
-            confirmation = contract.SOCKET6_Y_SEARCH_CONFIRMATION
+            confirmation = contract.SOCKET6_Y_REPEAT_CONFIRMATION if repeat else contract.SOCKET6_Y_SEARCH_CONFIRMATION
             fixture_gate = service_motion.SEARCH_FIXTURE
         monkeypatch.setattr(contract, binding, digest)
         monkeypatch.setitem(pilot.worker, binding, digest)
@@ -304,6 +310,8 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
                 accepted = {"stall": "stalled", "cut-contact": "stalled", "cut-power": "failed_start",
                             "carriage-only": "carriage_stopped", "missed": "missed", "no-start": "failed_start",
                             "uncertain-contact": False}.get(fault, True)
+            if stage in service_motion.MARK_ANSWERS:
+                accepted = False if stage == "y-mark-contact" and fault == "decline-pad" else service_motion.MARK_ANSWERS[stage]
             trial = service_motion.y_search.parse_gate(stage)
             if trial and trial.number == 2 and stage.endswith("-ready") and fault == "decline-second":
                 accepted = False
@@ -396,6 +404,7 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
     code, _, report = pilot.attempt("--action", action, "--candidate-commit", pilot.commit,
         f"--{action}-id", key, "--attended-confirmation", confirmation, *(["--socket6-y-sweep"] if paired else ["--socket6-diag-stop"] if diag else ["--socket6-sweep"] if sweep else []),
         *(["--socket6-y-start-in-contact"] if contact else []), *(["--socket6-y-threshold-search"] if search else []),
+        *(["--socket6-y-repeat"] if repeat else []),
         "--pilot-machine-uuid", pilot.uuid, "--execute", "--bench-mode", "--pilot-expires-utc", expiry)
     remote = report["remote_roundtrip"]
     passed = fault in (None, "stall", "carriage-only", "negative-phase") or (fault == "missed" and not contact)
@@ -408,8 +417,17 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
             expected_starts.pop()
         if fault == "decline-second":
             expected_starts = ["SAFE", "FULL"]
+        if fault == "decline-pad":
+            expected_starts = ["SAFE", "FULL"] * 5
         assert port.starts == expected_starts
-        if fault is None:
+        if repeat and fault is None:
+            result = remote["socket6_y_threshold_search"]
+            assert result["flash_count"] == 0 and result["qualified_threshold"] is None
+            assert result["search_status"] == "comparison_complete"
+            assert [p["mark"]["mark"] for p in rows if "mark" in p] == ["free", "pad"]
+            assert len(rows) == 20 and result["counts"]["16"] == {"contact": {"miss": 3}, "free": {"clear": 1}}
+            assert result["counts"]["22"] == {"contact": {"hit": 3}, "free": {"clear": 1}}
+        elif fault is None:
             result = remote["socket6_y_threshold_search"]
             assert result["qualified_threshold"] == 18 and result["flash_count"] == 0
             assert len(rows) <= 20 and [p["threshold"] for p in rows[:2]] == [24, 16]
@@ -460,7 +478,7 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
             with pytest.raises(ValueError):
                 pilot.worker["session_grant"](dict(pilot.last_request, **changed))
     if search:
-        for change in (dict(socket6_y_threshold_search=False), dict(socket6_y_start_in_contact=True),
+        for change in (dict(socket6_y_repeat=not repeat), dict(socket6_y_repeat=1), dict(socket6_y_threshold_search=False), dict(socket6_y_start_in_contact=True),
                        dict(attended_confirmation=contract.SOCKET6_Y_CONFIRMATION), dict(development_artifact_sha256=contract.SOCKET6_Y_IMAGE)):
             with pytest.raises(ValueError):
                 pilot.worker["session_grant"](dict(pilot.last_request, **change))

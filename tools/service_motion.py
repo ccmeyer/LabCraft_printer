@@ -64,6 +64,16 @@ PROMPTS[Y_FOAM_OBSERVE] = (
     "Y = compression with continued travel, M = missed contact, F = failed to drive, N = uncertain.")
 
 
+MARK_ANSWERS = {"y-mark-free": "free", "y-mark-contact": "pad"}
+PROMPTS["y-mark-free"] = (
+    "FREE-SPACE BLOCK (pulls 1-5). Motor power OFF. Place Y at the FREE mark with more than "
+    "the full 30 mm plus coast clear away from home. Verify the pad is out of reach. "
+    "Identify the mark you are actually using. Leave power OFF until the pull-ready prompt.")
+PROMPTS["y-mark-contact"] = (
+    "PADDED BLOCK (pulls 6-20). Motor power OFF. Change to the PAD mark about 10 mm from "
+    "the secured pad, away from home. Verify the pad and backing are secure. "
+    "Identify the mark you are actually using. Leave power OFF until the pull-ready prompt.")
+
 SEARCH_FIXTURE = "socket6-y-search-fixture"
 PROMPTS[SEARCH_FIXTURE] = ("Keep motor power OFF. Verify Y on J13, J4 empty, J29 connected. "
     "Press J29 for one second and release for one second. Verify the padded stop is secure and "
@@ -108,6 +118,8 @@ def answer_gate(db, session, run, stage, nonce, affirmative):
     trial = y_search.parse_gate(stage)
     if trial and stage.endswith("-observe"):
         valid = set(y_search.OBSERVATIONS.values())
+    if stage in MARK_ANSWERS:
+        valid = {MARK_ANSWERS[stage], "denied"}
     if answer not in valid:
         raise ValueError("Invalid operator answer")
     with db:
@@ -129,6 +141,8 @@ def wait_for_operator(db, session, run, stage):
         return dict(gate_receipt(db, session, stage, expected=status), observation=FOAM_OBSERVATIONS[status])
     if y_search.parse_gate(stage) and stage.endswith("-observe") and status in y_search.OBSERVATIONS.values():
         return dict(gate_receipt(db, session, stage, expected=status), observation=status)
+    if stage in MARK_ANSWERS and status == MARK_ANSWERS[stage]:
+        return dict(gate_receipt(db, session, stage, expected=status), mark=status)
     if status != "confirmed":
         raise ValueError(f"Operator {stage} confirmation {status}")
     return gate_receipt(db, session, stage)
@@ -184,6 +198,9 @@ def operator_console(session):
                     choices = "Y/M/F/L/S/N" if stage == Y_FOAM_OBSERVE else "Y/N"
                     trial = y_search.parse_gate(stage)
                     observing = bool(trial and stage.endswith("-observe"))
+                    mark = MARK_ANSWERS.get(stage)
+                    if mark:
+                        choices = mark.upper() + " or N"
                     if observing:
                         choices = "/".join(y_search.OBSERVATIONS).upper()
                     prompt = y_search.prompt(trial, stage.split("-")[-1]) if trial else PROMPTS[stage]
@@ -202,6 +219,12 @@ def operator_console(session):
                             reply = line.strip().lower()
                             affirmative = reply in (b"y", b"yes")
                             observed = None
+                            if mark:
+                                if reply == mark.encode():
+                                    observed = mark
+                                elif reply not in (b"n", b"no", b"abort"):
+                                    print(retry, flush=True)
+                                    continue
                             if stage == Y_FOAM_OBSERVE:
                                 observed = {b"s": "stalled", b"l": "carriage_stopped", b"f": "failed_start", b"m": "missed"}.get(reply)
                             if observing:
@@ -213,7 +236,7 @@ def operator_console(session):
                                 print(retry, flush=True)
                                 continue
                             answer_gate(db, session, run, stage, nonce, observed or affirmative)
-                            print("Recorded." if observing or stage == Y_FOAM_OBSERVE else "Confirmed." if affirmative else "Declined.", flush=True)
+                            print("Recorded." if observing or (mark and observed == mark) or stage == Y_FOAM_OBSERVE else "Confirmed." if affirmative else "Declined.", flush=True)
                             break
                     except ValueError as exc:
                         print(exc, flush=True)

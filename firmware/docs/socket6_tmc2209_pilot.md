@@ -152,3 +152,18 @@ Each pull uses the production Y planner and edge convention, the existing curren
 After each pull, switch off motor power and enter a letter describing the mechanics. **C** means it reached the pad and stopped cleanly, **S** means it reached the pad and skipped or clicked, **E** means it stopped early, **F** means a smooth free-space move completed, **M** means the contact trial finished without a clear contact/stall, and **U** ends the search as uncertain. The Pi compares this answer with the MCU stop evidence. A clean contact and verified DIAG count as a hit. Skipping counts as a miss or a late detection. A trip before the pad counts as a false trip.
 
 The search starts at 24 and brackets the lowest repeatable integer setting in 1–48. It allows up to 20 pulls across discovery and confirmation. At a candidate boundary, the Pi rechecks the lower neighbor when present and requests five free/contact pairs at the candidate. A contradictory response, loss of custody, partial result or entry into the recovery reserve ends the search. The Pi keeps each trial under its own evidence directory. Only a completed confirmation produces a qualified setting, specific to this fixture, direction, speed and current. The session ends with the ordinary motor-power-off confirmation, verified v1.3.1 restoration and SAFE check.
+
+### Repeatability between SGTHRS 16 and 24
+
+Use `-Action Attended-Socket6 -Socket6YRepeat` with the separate repeat-comparison grant. This uses the same socket 6 image, 3,000-edge outward cap and 18.75 RPM profile as the adaptive campaign. Mark two starting positions with motor power off. The **FREE** mark must leave the entire 30 mm move and coast clear of the pad and other obstructions. The **PAD** mark is about 10 mm before the pad secured against the frame away from home.
+
+| Pulls | Start mark | SGTHRS order |
+| --- | --- | --- |
+| 1–5 | FREE | 16, 18, 20, 22, 24 |
+| 6–10 | PAD | 24, 16, 22, 18, 20 |
+| 11–15 | PAD | 18, 22, 20, 16, 24 |
+| 16–20 | PAD | 20, 24, 18, 22, 16 |
+
+At each block change the Windows terminal asks which physical mark you are using. Enter **FREE** or **PAD** with motor power still off. The usual pull-ready prompt then asks when to enable power and enter **Y**. Reposition to the same mark with motor power off before each pull. The socket 6 wiring, home-switch proof, lease, per-pull capability checks, DIAG stop and power-off recovery follow the adaptive procedure above.
+
+The receipt records results for each threshold under `counts`, split by fixture. On contact, `hit` means a verified DIAG stop and an observed clean stop at the pad. `late` means the operator observed skipping and DIAG eventually stopped the drive. `miss` means skipping with no DIAG before the command ended. An `early` trip occurs before the target. A smooth completed free move without DIAG is `clear`. An uncertain or contradictory observation ends the comparison and preserves the completed pulls. One free control and three contact trials per setting screen for repeatability. The runner produces no qualified operating threshold from this comparison.

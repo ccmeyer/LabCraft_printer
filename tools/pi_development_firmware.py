@@ -677,6 +677,7 @@ def execute_firmware(request, owner):
     y_sweep = request.get("socket6_y_sweep") is True
     y_contact = request.get("socket6_y_start_in_contact") is True
     y_search = request.get("socket6_y_threshold_search") is True
+    repeat_y = request.get("socket6_y_repeat") is True
     socket6_key = "socket6_y_threshold_search" if y_search else "socket6_y_sweep" if y_sweep else "socket6_diag_stop" if diag else "socket6_sweep" if sweep else "socket6_motor"
     probe_key = ("operator_print" if operator_print else "production_service" if service else "app_mcu" if idle else "attended_2019" if envelope else socket6_key if motor6 else "attended_2002" if motion else "attended_2104" if attended else
                  "socket6_config" if request.get("socket6_id") else "pressure_freshness" if request.get("pressure_freshness_id") else
@@ -1158,7 +1159,9 @@ def execute_firmware(request, owner):
                         pull["status"] = "passed"
 
                     if y_search:
-                        search = service_motion.y_search.Search()
+                        search = service_motion.y_search.RepeatComparison() if repeat_y else service_motion.y_search.Search()
+                        if repeat_y:
+                            result.update(mode="repeat_comparison", qualified_threshold=None, counts=search.counts())
                         previous_run = prior_raw["run_id"]
                         campaign = folder
                         result["pulls"] = pulls = []
@@ -1174,6 +1177,9 @@ def execute_firmware(request, owner):
                             pull = dict(index=trial.number, threshold=trial.threshold, fixture=trial.fixture, status="pending")
                             pulls.append(pull)
                             try:
+                                if repeat_y and (trial.number == 1 or pulls[-2]["fixture"] != trial.fixture):
+                                    pull["mark"] = service_motion.wait_for_operator(
+                                        owner.conn, owner.id, previous_run, "y-mark-" + trial.fixture)
                                 pull["ready"] = service_motion.wait_for_operator(owner.conn, owner.id, previous_run, trial.gate("ready"))
                                 if continuity(35) != before:
                                     raise ValueError("Candidate flash history changed before Y pull")
@@ -1183,6 +1189,8 @@ def execute_firmware(request, owner):
                                 pull["outcome"] = outcome
                                 search.record(trial, pull["motion_validation"]["trip"], outcome["observation"])
                                 pull["classification"] = search.history[-1]["result"]
+                                if repeat_y:
+                                    result["counts"] = search.counts()
                             except Exception as exc:
                                 pull.update(status="failed", error=str(exc))
                                 raise
@@ -1190,7 +1198,7 @@ def execute_firmware(request, owner):
                                 atomic_json(folder / "pull.json", pull)
                         result["search_status"] = search.status
                         result["qualified_threshold"] = search.candidate if search.status == "qualified" else None
-                        if search.status != "qualified":
+                        if search.status != ("comparison_complete" if repeat_y else "qualified"):
                             raise ValueError("Y threshold search ended: " + search.status)
                         result.update(collector_evidence=pulls[-1]["collector_evidence"], status="passed")
                     elif y_sweep:
@@ -2075,6 +2083,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--socket6-id", help="Single-use attended LC-001 socket 6 configuration UUID")
     parser.add_argument("--socket6-diag-stop", action="store_true", help="Run the fixed unloaded DIAG control and trip pair")
     parser.add_argument("--socket6-y-sweep", action="store_true", help="Record SG_RESULT during one 20 mm dense-foam Y pull through socket 6")
+    parser.add_argument("--socket6-y-repeat", action="store_true", help="Compare SGTHRS 16,18,20,22,24 with grouped free and padded pulls")
     parser.add_argument("--socket6-y-threshold-search", action="store_true", help="Choose SGTHRS between operator-gated 30 mm Y pulls")
     parser.add_argument("--socket6-y-start-in-contact", action="store_true", help="Begin the Y pull with the carriage touching the pad at the fixed frame stop")
     parser.add_argument("--socket6-sweep", action="store_true", help="Replace the quarter-turn with the fixed, separately granted SG_RESULT sweep")
@@ -2281,6 +2290,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 elif args.socket6_y_threshold_search:
                     sequence[1] = "Y on J13, J29 switch proof with motor power OFF, padded stop away from home"
                     sequence[3] = "one flash, at most 20 separately readied 3000-edge outward pulls; adaptive SGTHRS 1..48, power OFF to observe/reposition"
+                    if args.socket6_y_repeat:
+                        sequence[1] = "confirm FREE and PAD marks on Windows before their respective blocks; J29 switch proof with motor power OFF"
+                        sequence[3] = "20 pulls at SGTHRS 16,18,20,22,24: one free per setting then three padded per setting; 3000 edges maximum per pull"
                 elif args.socket6_y_sweep:
                     sequence[1] = "Y on J13, 10 mm gap to 12 mm dense foam, at least 22 mm to backing; J29 switch proof with motor power OFF"
                     sequence[3] = "one 2000-edge outward pull at up to 2000 edges/s; capture SG_RESULT before and through foam compression, then power OFF and record the physical outcome"
@@ -2496,6 +2508,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     request["socket6_y_sweep"] = True
                     if args.socket6_y_threshold_search:
                         request["socket6_y_threshold_search"] = True
+                        if args.socket6_y_repeat:
+                            request["socket6_y_repeat"] = True
                     if args.socket6_y_start_in_contact:
                         request["socket6_y_start_in_contact"] = True
                 if args.socket6_sweep:

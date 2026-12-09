@@ -71,14 +71,11 @@ def classify(trial, tripped, observed):
     return "inconclusive"
 
 
-class Search:
-    def __init__(self):
+class TrialSeries:
+    def __init__(self, first):
         self.history = []
-        self.next = Trial(1, 24, "contact")
-        self.status = "searching"
-        self.candidate = None
-        self.low, self.high, self.early = 0, None, MAX_THRESHOLD + 1
-        self.confirmation = []
+        self.next = first
+        self.status = "running"
 
     def finish(self, status):
         self.status = status
@@ -99,6 +96,18 @@ class Search:
         if result == "inconclusive":
             self.finish(result)
             return
+        self.advance(trial, result)
+
+
+class Search(TrialSeries):
+    def __init__(self):
+        super().__init__(Trial(1, 24, "contact"))
+        self.status = "searching"
+        self.candidate = None
+        self.low, self.high, self.early = 0, None, MAX_THRESHOLD + 1
+        self.confirmation = []
+
+    def advance(self, trial, result):
         if self.confirmation:
             _, _, expected = self.confirmation.pop(0)
             if result not in expected:
@@ -138,3 +147,30 @@ class Search:
                 return
         threshold, fixture, _ = self.confirmation[0]
         self.schedule(threshold, fixture)
+
+
+class RepeatComparison(TrialSeries):
+    thresholds = (16, 18, 20, 22, 24)
+    # Rotate the order between blocks so the same threshold is not always tested first or last.
+    contact_blocks = ((24, 16, 22, 18, 20), (18, 22, 20, 16, 24), (20, 24, 18, 22, 16))
+
+    def __init__(self):
+        self.plan = [(threshold, "free") for threshold in self.thresholds]
+        self.plan.extend((threshold, "contact") for block in self.contact_blocks for threshold in block)
+        if len(self.plan) != MAX_PULLS:
+            raise ValueError("Unexpected Y comparison length")
+        super().__init__(Trial(1, *self.plan[0]))
+
+    def advance(self, trial, result):
+        if trial.number == len(self.plan):
+            self.finish("comparison_complete")
+        else:
+            self.schedule(*self.plan[trial.number])
+
+    def counts(self):
+        counts = {str(threshold): {"free": {}, "contact": {}} for threshold in self.thresholds}
+        for entry in self.history:
+            group = counts[str(entry["threshold"])][entry["fixture"]]
+            outcome = entry["result"]
+            group[outcome] = group.get(outcome, 0) + 1
+        return counts
