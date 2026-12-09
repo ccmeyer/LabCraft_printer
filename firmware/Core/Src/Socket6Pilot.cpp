@@ -2,6 +2,8 @@
 #if defined(LC_SOCKET6_PILOT) && LC_SOCKET6_PILOT
 #include "Socket6Uart.h"
 #include "main.h"
+#include "FreeRTOS.h"
+#include "task.h"
 #include <stdio.h>
 
 namespace {
@@ -22,21 +24,7 @@ public:
         MODIFY_REG(GPIOE->MODER, mode, GPIO_MODER_MODER1_0);
     }
     void release() { CLEAR_BIT(GPIOE->MODER, mode); }
-    uint32_t lockTail() {
-        const uint32_t saved = __get_PRIMASK();
-        __disable_irq();
-        return saved;
-    }
-    void unlockTail(uint32_t saved) { __set_PRIMASK(saved); }
-    bool waitUntil(uint32_t cycles) const {
-        // At most one bit away. Bound the polling even if CYCCNT stops
-        // during the final two bits while ordinary interrupts are masked.
-        for (uint32_t spins = SystemCoreClock / 19200; spins; --spins) {
-            const int32_t late = int32_t(now() - cycles);
-            if (late >= 0) return uint32_t(late) < SystemCoreClock / (19200 * 8);
-        }
-        return false;
-    }
+    const char *clockFrame(Socket6::ClockedFrame &frame, uint32_t quarter, uint32_t &late);
     bool pause(uint32_t cycles) const {
         const uint32_t start = now(), tick = HAL_GetTick();
         while (now() - start < cycles)
@@ -44,6 +32,85 @@ public:
         return HAL_GetTick() - tick < 25;
     }
 };
+
+// Only the socket 6 build owns TIM11 and its otherwise unused vector. All
+// other test and safety tasks continue to run while a frame is on the wire.
+constexpr IRQn_Type uartIRQ = TIM1_TRG_COM_TIM11_IRQn;
+Socket6::ClockedFrame *volatile activeFrame = nullptr;
+volatile bool frameDone = false;
+volatile uint32_t missedCycles = 0;
+uint32_t previousTick = 0, quarterCycles = 0;
+bool firstTick = false;
+
+void uartTimerIRQ() {
+    auto *frame = activeFrame;
+    if (!frame || !(TIM11->SR & TIM_SR_UIF)) return;
+    TIM11->SR = 0;
+    UartPin pin;
+    const uint32_t now = pin.now();
+    const uint32_t elapsed = now - previousTick;
+    previousTick = now;
+    // CNT measures phase within a period; CYCCNT also detects missed periods.
+    const uint32_t phase = TIM11->CNT;
+    const uint32_t lag = !firstTick && elapsed > quarterCycles ? elapsed - quarterCycles : 0;
+    firstTick = false;
+    if (lag > quarterCycles / 2 || phase > quarterCycles / 2) {
+        missedCycles = lag > phase ? lag : phase;
+        pin.release();
+    } else if (!frame->tick(pin)) {
+        return;
+    }
+    TIM11->CR1 = 0;
+    TIM11->DIER = 0;
+    __DMB();
+    frameDone = true;
+}
+
+const char *UartPin::clockFrame(Socket6::ClockedFrame &frame, uint32_t quarter, uint32_t &late) {
+    if (activeFrame || __HAL_RCC_TIM11_IS_CLK_ENABLED() || NVIC_GetEnableIRQ(uartIRQ) ||
+        NVIC_GetPendingIRQ(uartIRQ) || (TIM1->DIER & (TIM_DIER_TIE | TIM_DIER_COMIE)))
+        return "timer_busy";
+    if (SystemCoreClock != 180000000u || (RCC->CFGR & RCC_CFGR_PPRE2) != RCC_CFGR_PPRE2_DIV2)
+        return "timer_clock";
+    const uint32_t savedPriority = NVIC_GetPriority(uartIRQ);
+    __HAL_RCC_TIM11_CLK_ENABLE();
+    __HAL_RCC_TIM11_FORCE_RESET();
+    __HAL_RCC_TIM11_RELEASE_RESET();
+    TIM11->PSC = 0;
+    TIM11->ARR = quarter - 1;
+    TIM11->EGR = TIM_EGR_UG;
+    TIM11->SR = 0;
+    firstTick = true;
+    quarterCycles = quarter;
+    missedCycles = 0;
+    frameDone = false;
+    activeFrame = &frame;
+    __DMB();
+    // Priority 4 can run through ordinary FreeRTOS scheduling. The handler
+    // uses only GPIO, TIM11 and memory and calls no kernel services.
+    NVIC_SetPriority(uartIRQ, 4);
+    NVIC_EnableIRQ(uartIRQ);
+    TIM11->DIER = TIM_DIER_UIE;
+    TIM11->CR1 = TIM_CR1_CEN;
+    const uint32_t start = HAL_GetTick();
+    while (!frameDone && HAL_GetTick() - start < 35u) vTaskDelay(1);
+
+    NVIC_DisableIRQ(uartIRQ);
+    __DSB(); __ISB();
+    TIM11->CR1 = 0;
+    TIM11->DIER = 0;
+    release();
+    TIM11->SR = 0;
+    NVIC_ClearPendingIRQ(uartIRQ);
+    activeFrame = nullptr;
+    NVIC_SetPriority(uartIRQ, savedPriority);
+    __HAL_RCC_TIM11_CLK_DISABLE();
+    __DMB();
+    late = missedCycles;
+    if (!frameDone) return "timer_timeout";
+    if (late) return frame.transmitting() ? "tx_time" : "rx_time";
+    return nullptr;
+}
 
 bool checkInterruptRoute() {
     // EXTI14 remains PG14, EXTI15 selects PG15. Exercise only the latter
@@ -58,6 +125,8 @@ bool checkInterruptRoute() {
     return edges - before == 1 && !(EXTI->PR & GPIO_PIN_15) && !(GPIOG->IDR & GPIO_PIN_15);
 }
 }
+
+extern "C" void TIM1_TRG_COM_TIM11_IRQHandler(void) { uartTimerIRQ(); }
 
 void Socket6_ReserveDebugPins(void) {
     __HAL_RCC_GPIOA_CLK_ENABLE();

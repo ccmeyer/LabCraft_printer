@@ -79,24 +79,32 @@ namespace {
 struct Wire {
     static constexpr uint32_t bit = 100;
     uint32_t clock = 0xffff0000u, claim = 0, handoff = 0;
-    uint32_t delay = 8 * bit, peerBit = bit, failAt = 0;
+    uint32_t delay = 8 * bit, peerBit = bit, failAt = 0, taskWakeDelay = 0;
     uint8_t reply[8] = {5, 255, 6, 0x21, 0, 0, 1, 0xc8};
     unsigned available = 8, count = 0;
-    bool output = false, latch = false, locked = false, released = false;
+    bool output = false, latch = false, released = false;
     bool highPreamble = false, shortLow = false, badStop = false;
     bool bits[80]{};
     uint32_t times[80]{};
     uint32_t now() const { return clock; }
     bool pause(uint32_t duration) { clock += duration; return true; }
-    bool waitUntil(uint32_t t) { clock = t; return !failAt || t != failAt; }
     void startHigh() { CHECK_FALSE(output); claim = clock; output = latch = true; }
     void drive(bool high) {
         CHECK(output); CHECK(count < 80);
         times[count] = clock; bits[count++] = latch = high;
     }
-    void release() { released = true; handoff = clock; output = false; }
-    bool lockTail() { CHECK_FALSE(locked); locked = true; return false; }
-    void unlockTail(bool saved) { CHECK_FALSE(output); CHECK(locked); locked = saved; }
+    void release() { if (output) handoff = clock; released = true; output = false; }
+    const char *clockFrame(Socket6::ClockedFrame &frame, uint32_t quarter, uint32_t &late) {
+        for (unsigned i = 0; i < 1600; ++i, clock += quarter) {
+            if (failAt && clock == failAt) {
+                late = quarter;
+                release();
+                return frame.transmitting() ? "tx_time" : "rx_time";
+            }
+            if (frame.tick(*this)) { clock += taskWakeDelay; return nullptr; }
+        }
+        return "timer_timeout";
+    }
     bool level() const {
         if (output) return latch && !shortLow;
         const uint32_t elapsed = clock - handoff;
@@ -109,7 +117,7 @@ struct Wire {
         return (reply[pos / 10] >> (b - 1)) & 1;
     }
     void verifyTx(const uint8_t *bytes, unsigned size) const {
-        CHECK_FALSE(output); CHECK_FALSE(locked); CHECK(released);
+        CHECK_FALSE(output); CHECK(released);
         UNSIGNED_LONGS_EQUAL(size * 10, count);
         CHECK(times[0] - claim >= 80 * bit);
         for (unsigned i = 0; i < count; ++i) {
@@ -131,6 +139,7 @@ TEST(Socket6Uart, ReadsPulledLowTurnaroundAndHighPreambleAtDifferentPhasesAndBau
             const uint32_t start = wire.clock;
             wire.highPreamble = preamble; wire.delay = delay * wire.bit + phase;
             wire.peerBit = period;
+            wire.taskWakeDelay = 12 * wire.bit; // task wakes well after the interrupt capture
             Socket6::Uart<Wire> bus(wire, 25);
             uint32_t value = 0;
             CHECK(bus.read(6, value)); UNSIGNED_LONGS_EQUAL(0x21000001u, value);
@@ -157,7 +166,7 @@ TEST(Socket6Uart, NextWriteWaitsOutAnAlreadyRequestedLateReply) {
     const uint32_t previousHandoff = wire.handoff;
     wire.count = 0;
     CHECK(bus.writeConfig(0xc1));
-    STRCMP_EQUAL("sync_time", bus.firstFailure.reason);
+    STRCMP_EQUAL("rx_time", bus.firstFailure.reason);
     LONGS_EQUAL(6, bus.firstFailure.op);
     CHECK(wire.claim - previousHandoff > wire.delay + 84 * wire.peerBit);
     CHECK_FALSE(wire.output);
@@ -185,11 +194,11 @@ TEST(Socket6Uart, MissingTruncatedMisframedOrCorruptRepliesLeavePinReleased) {
         if (fault == 2) STRCMP_EQUAL("rx_stop", bus.firstFailure.reason);
         if (fault == 4) STRCMP_EQUAL("crc", bus.firstFailure.reason);
         if (fault == 5) STRCMP_EQUAL("header", bus.firstFailure.reason);
-        CHECK_FALSE(wire.output); CHECK_FALSE(wire.locked);
-        CHECK(wire.clock - wire.handoff < 256 * wire.bit);
+        CHECK_FALSE(wire.output);
+        CHECK(wire.clock - wire.handoff < 300 * wire.bit);
     }
 }
-TEST(Socket6Uart, FailedHighOrMissedDeadlinesReleasePinAndRestoreInterruptMask) {
+TEST(Socket6Uart, FailedHighOrMissedTimerTicksReleaseThePin) {
     for (unsigned fault = 0; fault < 5; ++fault) {
         Wire wire;
         const uint32_t first = wire.now() + (256 + 80) * wire.bit + 25;
@@ -201,9 +210,9 @@ TEST(Socket6Uart, FailedHighOrMissedDeadlinesReleasePinAndRestoreInterruptMask) 
         Socket6::Uart<Wire> bus(wire, 25);
         uint32_t value = 0;
         CHECK_FALSE(bus.read(6, value)); CHECK(wire.released);
-        const char *reasons[] = {"idle_high","tx_time","tail_time","tail_time","sync_time"};
+        const char *reasons[] = {"idle_high","tx_time","tx_time","tx_time","rx_time"};
         STRCMP_EQUAL(reasons[fault], bus.firstFailure.reason);
-        CHECK_FALSE(wire.output); CHECK_FALSE(wire.locked);
+        CHECK_FALSE(wire.output);
         if (wire.shortLow) LONGS_EQUAL(0, wire.count);
     }
 }

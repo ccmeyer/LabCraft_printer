@@ -7,13 +7,49 @@ struct UartFailure {
     unsigned op = 0, position = 0, syncHigh = 0, syncLow = 0;
     uint32_t lateCycles = 0;
 };
-// One dedicated MCU pin and one address-zero carrier. A released PE1 may
-// read LOW. Only an outgoing datagram gives the MCU ownership of the wire.
+
+// TIM11 emits one quarter-bit tick. Capture on that clock, then parse in the
+// task. A delayed task cannot move a TX edge or an RX sample.
+class ClockedFrame {
+    const uint8_t *request;
+    const unsigned releaseTick;
+    const bool readReply;
+    unsigned next = 0;
+    // 120-bit turnaround, sync, seven bytes including allowed inter-byte
+    // gaps, and the four-bit transmitter hold after the last stop.
+    static constexpr unsigned sampleCount = 4 * (132 + 7 * 22 + 6);
+    uint8_t captured[(sampleCount + 7) / 8]{};
+public:
+    ClockedFrame(const uint8_t *data, unsigned size, bool reading)
+        : request(data), releaseTick(size * 40), readReply(reading) {}
+    bool transmitting() const { return next <= releaseTick; }
+    unsigned position() const { return transmitting() ? next / 4 : next - releaseTick - 1; }
+    bool sample(unsigned i) const { return i < sampleCount && (captured[i / 8] & (1u << (i % 8))); }
+
+    template<class Pin> bool tick(Pin &pin) {
+        const unsigned index = next++;
+        if (index < releaseTick) {
+            if (index % 4 == 0) {
+                const unsigned serialBit = index / 4;
+                const unsigned framed = 0x200u | (unsigned(request[serialBit / 10]) << 1);
+                pin.drive((framed >> (serialBit % 10)) & 1);
+            }
+        } else if (index == releaseTick) {
+            pin.release();
+            return !readReply;
+        } else {
+            const unsigned i = index - releaseTick - 1;
+            if (pin.level()) captured[i / 8] |= uint8_t(1u << (i % 8));
+            return i + 1 == sampleCount;
+        }
+        return false;
+    }
+};
+
 template<class Line> class Uart {
     Line &line;
     const uint32_t quarter, bit;
     UartFailure current;
-
     bool fail(const char *reason) {
         if (!firstFailure.reason) {
             firstFailure = current;
@@ -21,89 +57,45 @@ template<class Line> class Uart {
         }
         return false;
     }
-    bool timed(uint32_t at, const char *reason) {
-        if (line.waitUntil(at)) return true;
-        const int32_t late = int32_t(line.now() - at);
-        current.lateCycles = late > 0 ? uint32_t(late) : 0u;
-        return fail(reason);
-    }
-
-    bool send(const uint8_t *bytes, unsigned size) {
-        // A previous, interrupted read may still have a reply pending:
-        // maximum SENDDELAY (120 bits), eight bytes, then four bits of hold.
+    bool exchange(ClockedFrame &frame) {
         if (!line.pause(256 * bit)) return fail("quiet");
         line.startHigh();
-        if (!timed(line.now() + quarter, "idle_time") || !line.level() ||
-            !line.pause(80 * bit) || !line.level()) {
+        if (!line.pause(quarter) || !line.level() || !line.pause(80 * bit) || !line.level()) {
             line.release();
             return fail("idle_high");
         }
-        uint32_t edge = line.now();
-        for (unsigned i = 0; i < size; ++i) {
-            const unsigned frame = 0x200u | (unsigned(bytes[i]) << 1);
-            const unsigned bits = i + 1 == size ? 8 : 10;
-            for (unsigned b = 0; b < bits; ++b) {
-                current.position = 10 * i + b;
-                line.drive((frame >> b) & 1);
-                edge += bit;
-                if (!timed(edge, "tx_time")) { line.release(); return false; }
-            }
-        }
-        // Finish data bit 7 and the stop, then switch to input before an
-        // interrupt can delay handoff into the reply. Recheck the entry time.
-        const auto saved = line.lockTail();
-        current.position = size * 10 - 2;
-        bool ok = timed(edge, "tail_time");
-        if (ok) {
-            line.drive((bytes[size - 1] & 0x80u) != 0);
-            ok = timed(edge + bit, "tail_time");
-        }
-        if (ok) {
-            line.drive(true);
-            ++current.position;
-            ok = timed(edge + 2 * bit, "tail_time");
-        }
+        const char *error = line.clockFrame(frame, quarter, current.lateCycles);
+        if (!error) return true;
         line.release();
-        line.unlockTail(saved);
-        return ok;
+        current.position = frame.position();
+        return fail(error);
     }
-
-    bool sync(uint32_t &sample) {
-        // Search for the actual 8N1 sync character in four sampling phases.
-        // Idle LOW after release is indistinguishable from a long start bit.
-        uint16_t window[4]{};
-        for (unsigned i = 0; i < 4 * (120 + 12); ++i) {
-            sample += quarter;
-            if (!timed(sample, "sync_time")) return false;
-            auto &phase = window[i % 4];
-            const bool high = line.level();
+    bool sync(const ClockedFrame &frame, unsigned &at) {
+        uint16_t windows[4]{};
+        for (; at < 4 * (120 + 12); ++at) {
+            const bool high = frame.sample(at);
             if (high) ++current.syncHigh; else ++current.syncLow;
+            auto &phase = windows[at % 4];
             phase = uint16_t(((phase << 1) | unsigned(high)) & 0x3ff);
-            if (i >= 36 && phase == 0x141) { // start, LSB-first 0x05, stop
-                sample += 2 * quarter;
-                return timed(sample, "sync_time") && (line.level() || fail("sync_stop"));
+            if (at >= 36 && phase == 0x141) { // start, LSB-first 0x05, stop
+                at += 2;
+                return frame.sample(at) || fail("sync_stop");
             }
         }
         return fail("no_sync");
     }
-
-    bool receive(uint32_t &sample, uint8_t &value) {
-        // The previous stop was sampled near its center. Accept a bounded
-        // inter-byte gap, then take all data samples relative to this start.
+    bool receive(const ClockedFrame &frame, unsigned &at, uint8_t &value) {
         for (unsigned i = 0; i < 4 * 12; ++i) {
-            sample += quarter;
-            if (!timed(sample, "rx_time")) return false;
-            if (!line.level()) {
-                sample += 2 * quarter;
-                if (!timed(sample, "rx_time") || line.level()) return fail("rx_start");
+            if (!frame.sample(++at)) {
+                at += 2;
+                if (frame.sample(at)) return fail("rx_start");
                 value = 0;
                 for (unsigned b = 0; b < 8; ++b) {
-                    sample += bit;
-                    if (!timed(sample, "rx_time")) return false;
-                    if (line.level()) value |= uint8_t(1u << b);
+                    at += 4;
+                    if (frame.sample(at)) value |= uint8_t(1u << b);
                 }
-                sample += bit;
-                return timed(sample, "rx_time") && (line.level() || fail("rx_stop"));
+                at += 4;
+                return frame.sample(at) || fail("rx_stop");
             }
         }
         return fail("no_byte");
@@ -111,31 +103,29 @@ template<class Line> class Uart {
 public:
     UartFailure firstFailure;
     Uart(Line &io, uint32_t quarterBit) : line(io), quarter(quarterBit), bit(4 * quarterBit) {}
-
     bool read(uint8_t reg, uint32_t &value) {
-        uint8_t request[4], reply[8] = {5};
         current = UartFailure{};
         current.op = reg;
+        uint8_t request[4], reply[8] = {5};
         readFrame(reg, request);
-        if (!send(request, sizeof(request))) return false;
-        uint32_t sample = line.now();
-        current.position = 0;
-        if (!sync(sample)) return false;
+        ClockedFrame frame(request, sizeof(request), true);
+        if (!exchange(frame)) return false;
+        unsigned at = 0;
+        if (!sync(frame, at)) return false;
         for (unsigned i = 1; i < sizeof(reply); ++i) {
             current.position = i;
-            if (!receive(sample, reply[i])) return false;
+            if (!receive(frame, at, reply[i])) return false;
         }
-        // Four more bit times of peer output follow its final stop bit.
-        if (!line.pause(5 * bit)) return fail("drain");
         if (decode(reply, reg, value)) return true;
         return fail(reply[1] != 0xff || reply[2] != reg ? "header" : "crc");
     }
     bool writeConfig(uint32_t value) {
-        uint8_t bytes[8];
         current = UartFailure{};
         current.op = 0x80;
+        uint8_t bytes[8];
         configFrame(value, bytes);
-        return send(bytes, sizeof(bytes));
+        ClockedFrame frame(bytes, sizeof(bytes), false);
+        return exchange(frame);
     }
 };
 }

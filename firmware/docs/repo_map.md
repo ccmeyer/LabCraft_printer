@@ -68,6 +68,7 @@ This document maps the `firmware/` directory, startup/runtime entry points, majo
   - Timer IRQ handlers: `TIM1_BRK_TIM9_IRQHandler`, `TIM1_UP_TIM10_IRQHandler`, `TIM2_IRQHandler`, the user-block `TIM5_IRQHandler`, `TIM3_IRQHandler`, `TIM4_IRQHandler`, `TIM6_DAC_IRQHandler`, `TIM7_IRQHandler`, `TIM8_*`, etc.
   - UART IRQ handlers: `USART1_IRQHandler`, `USART2_IRQHandler`
   - DMA IRQ handler: `DMA2_Stream7_IRQHandler`
+- The Socket6Pilot build uses `TIM1_TRG_COM_TIM11_IRQHandler` in `firmware/Core/Src/Socket6Pilot.cpp` for the private register UART. It claims TIM11 only for a frame and checks that the shared vector is free. The quarter-bit state machine and reply decoder are in `firmware/Core/Inc/Socket6Uart.h`.
 - HAL callback fan-out in `firmware/Core/Src/main.c`
   - `HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)` -> `MX_FLASH_TriggerCallback` or limit/home handlers (`MX_ATTACH_LIMIT`, `MX_REG_INNER_LIMIT`)
   - `HAL_TIM_OC_DelayElapsedCallback(TIM_HandleTypeDef* htim)` -> flash one-shot path (`MX_FLASH_ONCE`, `MX_FLASH_Acknowledge`)
