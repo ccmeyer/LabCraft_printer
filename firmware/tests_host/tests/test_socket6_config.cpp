@@ -3,6 +3,8 @@
 #include "Socket6Uart.h"
 #include "Socket6Sweep.h"
 #include "Socket6Diag.h"
+#include "Socket6Progress.h"
+#include "PressureCadence.h"
 #include <initializer_list>
 
 namespace {
@@ -533,6 +535,149 @@ struct FaultWire : Wire {
 }
 
 TEST_GROUP(Socket6Uart) {};
+namespace {
+// Time in Wire's 100 units per 19,200-baud bit. TIM8 runs independently
+// every 250 us. Start mid-leg, just before the TSTEP transaction.
+struct SupervisedWire : Wire {
+    static constexpr unsigned tickUnits = bit * 19200 / 4000;
+    static constexpr unsigned unitsPerMs = tickUnits * 4;
+    Socket6::PulseTrain train;
+    Socket6::PendingProgress pending;
+    unsigned elapsed = 0, remainder = 0, waits = 0, progressDelayMs = 8;
+    bool stopped = false, deferred = false;
+    SupervisedWire() {
+        train.settle = 0;
+        train.limit = Socket6::diagLimit;
+        train.rises = 870;
+        train.credit = 80;
+        reply[2] = 0x12;
+        reply[3] = reply[4] = 0;
+        reply[5] = 1; reply[6] = 0x78; // TSTEP = 376
+        reply[7] = Socket6::crc(reply, 7);
+    }
+    void advance(unsigned duration) {
+        elapsed += duration;
+        remainder += duration;
+        while (remainder >= tickUnits) {
+            remainder -= tickUnits;
+            if (!stopped) stopped = train.tick(true) == Socket6::PulseTrain::Action::Abort;
+        }
+        clock += duration;
+    }
+    const char *pause(uint32_t duration) {
+        // The 200 ms report comes due at the first HIGH check, just after
+        // the 256-bit quiet wait. Hold the communications task off the wire
+        // for the same delay in the deferred case.
+        if (++waits == 2) {
+            if (deferred) pending.post(42, 17, elapsed / unitsPerMs);
+            else advance(progressDelayMs * unitsPerMs);
+        }
+        if (stopped) return "motion_off";
+        train.credit = 80;
+        advance(duration);
+        return nullptr;
+    }
+    const char *clockFrame(Socket6::ClockedFrame &frame, uint32_t quarter, uint32_t &) {
+        for (unsigned tick = 0; tick < 1600; ++tick) {
+            if (tick % 76 == 0) { // Supervise about every millisecond while TIM11 clocks the UART.
+                if (stopped) return "motion_done";
+                train.credit = 80;
+            }
+            if (frame.tick(*this)) return nullptr;
+            advance(quarter);
+        }
+        return "timer_timeout";
+    }
+};
+}
+TEST(Socket6Uart, InlineProgressOverlappingTstepQuietWaitExhaustsStepCredit) {
+    SupervisedWire wire;
+    Socket6::Uart<SupervisedWire> bus(wire, Wire::bit / 4);
+    uint32_t value = 0;
+    CHECK_FALSE(bus.read(0x12, value));
+    STRCMP_EQUAL("motion_off", bus.firstFailure.reason);
+    STRCMP_EQUAL("rise", bus.firstFailure.phase); LONGS_EQUAL(0x12, bus.firstFailure.op);
+    CHECK(wire.stopped); LONGS_EQUAL(910, wire.train.rises);
+    LONGS_EQUAL(0, wire.train.credit); LONGS_EQUAL(0, wire.count);
+}
+TEST(Socket6Uart, BusyStatusSenderDoesNotBlockTstepOrRefreshWatchdogCredit) {
+    SupervisedWire wire;
+    wire.deferred = true;
+    Socket6::Uart<SupervisedWire> bus(wire, Wire::bit / 4);
+    uint32_t value = 0;
+    CHECK(bus.read(0x12, value)); LONGS_EQUAL(376, value); CHECK_FALSE(wire.stopped);
+
+    // Simulate a 50 ms UART mutex hold from the start of the read. The
+    // motor supervisor keeps running while the pending notice waits.
+    while (wire.elapsed < 50 * wire.unitsPerMs) {
+        CHECK(wire.pause(wire.unitsPerMs) == nullptr);
+    }
+    Socket6::ProgressNotice notice;
+    CHECK(wire.pending.take(50, notice)); LONGS_EQUAL(42, notice.run);
+    LONGS_EQUAL(17, notice.seq); LONGS_EQUAL(13, notice.tick);
+    CHECK(!wire.pending.take(50, notice)); CHECK_FALSE(wire.stopped);
+
+    // Lose the supervising task completely while the status task can still
+    // transmit. No further credit comes from sending the pending report.
+    const unsigned credit = wire.train.credit, before = wire.train.rises;
+    uint8_t frame[100];
+    CHECK(notice.encode(frame, sizeof(frame)) > 0);
+    LONGS_EQUAL(credit, wire.train.credit);
+    wire.advance((credit + 1) * wire.tickUnits);
+    CHECK(wire.stopped); CHECK(wire.train.rises - before <= 40);
+    const unsigned atStop = wire.train.rises;
+    wire.advance(50 * wire.unitsPerMs); LONGS_EQUAL(atStop, wire.train.rises);
+}
+TEST(Socket6Uart, OnlyFreshRunBoundProgressCanSolicitLeaseRenewal) {
+    Socket6::PendingProgress pending;
+    Socket6::ProgressNotice notice;
+    CHECK_FALSE(pending.take(1, notice));
+    pending.post(42, 17, 10); pending.cancel();
+    CHECK_FALSE(pending.take(11, notice));
+    pending.post(42, 17, 100);
+    CHECK_FALSE(pending.take(300, notice)); CHECK_FALSE(pending.take(301, notice));
+    pending.post(42, 17, 310);
+    pending.post(51, 19, 0xfffffffeu);
+    CHECK(pending.take(3, notice));
+    uint8_t payload[96], frame[100], expected[100];
+    const size_t len = DiagnosticResultEmitter::buildResultPayload(payload, sizeof(payload),
+        19, 51, 0, "selftest_progress", true, "kind=progress;stage=socket6_motor", 0xfffffffeu);
+    const size_t frameLen = CommCodec::encodeFrame(payload, static_cast<uint8_t>(len), expected, sizeof(expected));
+    LONGS_EQUAL(frameLen, notice.encode(frame, sizeof(frame)));
+    MEMCMP_EQUAL(expected, frame, frameLen); CHECK_FALSE(pending.take(4, notice));
+
+    // A queued or transmitted report alone cannot renew the Pi's lease.
+    ServiceMotionLease lease;
+    lease.begin(51, 0); lease.confirm(0);
+    for (unsigned ms = 200; ms <= 1600; ms += 200) {
+        pending.post(51, 19, ms);
+        CHECK(pending.take(ms, notice));
+        CHECK_EQUAL(ms < 1500, lease.live(ms));
+    }
+    lease.confirm(1600); CHECK_FALSE(lease.live(1600));
+}
+TEST(Socket6Uart, DeferredTstepReadLetsSensitiveLegArmAndAcceptSimulatedDiag) {
+    struct Rig : DiagRig {
+        SupervisedWire wire;
+        bool read(uint8_t reg, uint32_t &value) {
+            if (reg != 0x12 || legs != 2 || off) return DiagRig::read(reg, value);
+            Socket6::Uart<SupervisedWire> uart(wire, Wire::bit / 4);
+            const bool ok = uart.read(reg, value);
+            speed = wire.train.rises;
+            return ok;
+        }
+    };
+    for (bool deferred : {false, true}) {
+        Rig rig; rig.wire.deferred = deferred;
+        Socket6::DiagResult result;
+        CHECK_EQUAL(deferred, Socket6::diagStop(rig, rig, result));
+        CHECK(Socket6::validStop(result.legs[0]));
+        CHECK_EQUAL(deferred, result.legs[1].armed);
+        LONGS_EQUAL(deferred ? 1 : 0, result.legs[1].edges);
+        CHECK(result.thresholdsRestored && result.motor.restored && result.motor.disabled);
+        LONGS_EQUAL(deferred ? 13 : 12, result.finalCount);
+    }
+}
 TEST(Socket6Uart, TstepLowLineIsReportedOnlyAfterAnActualLowSample) {
     for (unsigned point : {1u, 2u}) {
         FaultWire wire; wire.lowSample = point;

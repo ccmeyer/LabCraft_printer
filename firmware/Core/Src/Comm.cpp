@@ -22,6 +22,9 @@
 #include "CrashLog.h"
 #include "ResetReportPolicy.h"
 #include "WatchdogSupervisor.h"
+#if LC_SOCKET6_DIAG_STOP
+#include "SelfTestSchedulingPolicy.h"
+#endif
 
 #if (LC_HAS_IMAGING == 1)
 #include "Flash.hpp"
@@ -182,6 +185,36 @@ extern "C" void HAL_UART_RxCpltCallback(UART_HandleTypeDef* huart) {
 void Comm::setStatusPaused(bool p) {
     _statusPaused = p;
 }
+
+#if LC_SOCKET6_DIAG_STOP
+void Comm::postSocket6Progress(uint32_t run, uint8_t seq, uint32_t tick) {
+    taskENTER_CRITICAL();
+    _socket6Progress.post(run, seq, tick);
+    taskEXIT_CRITICAL();
+}
+
+void Comm::cancelSocket6Progress() {
+    taskENTER_CRITICAL();
+    _socket6Progress.cancel();
+    taskEXIT_CRITICAL();
+}
+
+void Comm::sendPendingSocket6Progress() {
+    // Claim only under the TX mutex. A notice already claimed goes on the
+    // wire before the final results. Teardown discards an unclaimed notice.
+    if (xSemaphoreTake(_txMutex, 0) != pdTRUE) return;
+    Socket6::ProgressNotice notice;
+    taskENTER_CRITICAL();
+    const bool fresh = _socket6Progress.take(HAL_GetTick(), notice);
+    taskEXIT_CRITICAL();
+    if (fresh) {
+        uint8_t frame[100];
+        const auto len = notice.encode(frame, sizeof(frame));
+        if (len) sendRawFrame(_huart, frame, len, SELFTEST_COOPERATIVE_TX_TIMEOUT_MS);
+    }
+    xSemaphoreGive(_txMutex);
+}
+#endif
 
 void Comm::handlePacket(const uint8_t* buf, uint8_t len) {
   if (len < 2) return;
@@ -565,7 +598,12 @@ void Comm::statusTask() {
             CrashLog_SetBootStage(CRASH_BOOT_STAGE_COMM_RX_REARMED);
           }
         }
-        if (_statusPaused) continue;
+        if (_statusPaused) {
+#if LC_SOCKET6_DIAG_STOP
+            sendPendingSocket6Progress();
+#endif
+            continue;
+        }
 
         switch (chunk) {
         	case CHUNK_0: {

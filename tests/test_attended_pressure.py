@@ -90,7 +90,10 @@ class PressurePort:
                 stage = "home" if self.resumes == 1 else "pressure"
                 if self.fault in (f"revoke-{stage}", f"expire-{stage}"):
                     self.pending_stop = self.fault
-                self.progress("valve_char_reg_home" if stage == "home" else "trace_wait_ready")
+                if self.scope.selector == 2740:
+                    self.progress("socket6_motor")
+                else:
+                    self.progress("valve_char_reg_home" if stage == "home" else "trace_wait_ready")
             elif self.fault != "uart-loss":
                 for row in self.rows[2:]:
                     self.row(row)

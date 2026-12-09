@@ -35,7 +35,7 @@ LC001_OPTIMIZED_REPORT_SHA = "340cdf3b86145faf5aa53ce3469a51fe5bbf18c5c9bef1eda3
 
 SOCKET6_MOTOR_IMAGE = "23fccf9f656bed439caeb05910e8f94b8ac51a444af801a6387417cc8cff6161"
 SOCKET6_SWEEP_IMAGE = "21fb9e967507059454ba351f5d704e522ad80d86c982cb239a12ab67d7f3d856"
-SOCKET6_DIAG_IMAGE = "e3801d4bcd8b1948a3c285d7bd64e87ab80f91215b76e6ea2256642b7d18753e"
+SOCKET6_DIAG_IMAGE = "b5ab477b7cfae383fef4ea86f7926236cdf035575180931557ad566e6d56c3a8"
 SOCKET6_DIAG_CONFIRMATION = "I authorize the attended hands-clear socket 6 DIAG stop test with motor power initially off"
 SOCKET6_SWEEP_CONFIRMATION = "I authorize the attended unloaded socket 6 speed sweep with motor power initially off"
 SOCKET6_MOTOR_CONFIRMATION = "Motor power is off for the unloaded socket 6 test"

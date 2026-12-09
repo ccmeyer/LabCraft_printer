@@ -8,6 +8,7 @@
 #include "DiagnosticProfile.h"
 #include "Socket6Pilot.h"
 #if LC_SOCKET6_PILOT
+#include "Socket6Progress.h"
 #include <new>
 #endif
 #include "MotionBounds2002.h"
@@ -539,9 +540,14 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
           auto live = [&] {
             Watchdog_CheckIn(CRASH_TASK_ORCH);
             if (!orchestrator.motionSessionLive() || orchestrator._gantryMotionFailureLatched) return false;
-            if (HAL_GetTick() - lastProgressEmitMs >= 200u) {
-              lastProgressEmitMs = HAL_GetTick();
+            const auto now = HAL_GetTick();
+            if (now - lastProgressEmitMs >= Socket6::progressPeriodMs) {
+              lastProgressEmitMs = now;
+#if LC_SOCKET6_DIAG_STOP
+              comm->postSocket6Progress(runId, outSeq8, now);
+#else
               sendResult(0, "selftest_progress", true, "kind=progress;stage=socket6_motor");
+#endif
             }
             return orchestrator.motionSessionLive();
           };
@@ -551,6 +557,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                       : sweep ? Socket6_RunSweep(readings, metrics, sizeof(metrics), guard, &live)
                        : Socket6_RunMotor(metrics, sizeof(metrics), guard, &live);
           }
+#if LC_SOCKET6_DIAG_STOP
+          comm->cancelSocket6Progress();
+#endif
           taskENTER_CRITICAL();
           orchestrator._motionSessionLease.end();
           taskEXIT_CRITICAL();
