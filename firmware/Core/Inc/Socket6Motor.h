@@ -19,17 +19,28 @@ struct PulseTrain {
 };
 struct MotorResult {
     uint32_t phase[3]{}, pulses[2]{}, status = 0, global = 0, io = 0;
+    uint32_t startChop = UINT32_MAX, startCount = UINT32_MAX;
     bool restored = false, disabled = false;
     const char *stage = "identity";
 };
 
 template<class Bus, class Fixture, class Run>
 bool configuredMotor(Bus &bus, Fixture &fixture, MotorResult &r, Run run, unsigned extraWrites = 0) {
-    uint32_t config, chop, firstCount;
+    uint32_t config;
+    auto &chop = r.startChop;
+    auto &firstCount = r.startCount;
+    r.stage = "bridge";
     if (!fixture.disabled()) { fixture.disable(); return false; }
-    if (!fixture.ready() || !bus.read(6, r.io) || !validPins(r.io) ||
-        !bus.read(0, config) || !bus.read(0x6c, chop) || !(chop & 15u) ||
-        !bus.read(2, firstCount) || firstCount > 255) return false;
+    r.stage = "fixture";
+    if (!fixture.ready()) return false;
+    r.stage = "ioin";
+    if (!bus.read(6, r.io) || !validPins(r.io)) return false;
+    r.stage = "gconf";
+    if (!bus.read(0, config)) return false;
+    r.stage = "chopconf";
+    if (!bus.read(0x6c, chop) || !(chop & 15u)) return false;
+    r.stage = "config_count";
+    if (!bus.read(2, firstCount) || firstCount > 255) return false;
     // Internal full-scale reference, external sense resistors, StealthChop.
     // VSENSE=1: <= 0.98 A RMS with the BTT v1.3 carrier's 110 mOhm resistors.
     const uint32_t runConfig = (config & ~0x0fu) | 0xc0u;

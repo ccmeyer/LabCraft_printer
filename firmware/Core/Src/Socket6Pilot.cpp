@@ -163,6 +163,12 @@ public:
     void disable() { bridgeOff(); }
     bool disabled() const { return (GPIOD->IDR & GPIO_PIN_4) && !(GPIOE->IDR & GPIO_PIN_2); }
     bool authorized() const { return live(context); }
+    unsigned entryGate() const {
+        const bool grant = authorized();
+        return unsigned(bool(GPIOD->IDR & GPIO_PIN_4)) | (unsigned(bool(GPIOE->IDR & GPIO_PIN_2)) << 1) |
+               (unsigned(bool(GPIOG->IDR & GPIO_PIN_15)) << 2) | (unsigned(grant) << 3) |
+               (unsigned(edges != initialEdges) << 4) | (unsigned(motorTripLatched) << 5);
+    }
     bool intact() const { return !motorTripLatched && authorized() && edges == initialEdges && !(GPIOG->IDR & GPIO_PIN_15); }
     bool ready() const { return disabled() && intact(); }
     bool move(bool reverse, uint32_t &count) {
@@ -484,8 +490,17 @@ bool Socket6_RunDiag(Socket6::DiagResult &result, char *metrics, size_t capacity
     Socket6::Uart<UartPin> bus(line, SystemCoreClock / (19200 * 4));
     const bool irq = !motorTripLatched && checkInterruptRoute();
     SweepFixture fixture(line, live, context);
+    result.motor.stage = "irq_route";
     const bool ok = irq && Socket6::diagStop(bus, fixture, result);
     fixture.disable();
+    if (!ok) {
+        snprintf(metrics, capacity, "stage=%s;gate=%u;gs=%u;ic=%u;io=%u;ch=%u;cc=%u;irq=%u;off=%u;uart=%s;op=%u",
+                 result.motor.stage, unsigned(result.entryGate), unsigned(result.firstGstat),
+                 unsigned(result.firstIfcnt), unsigned(result.motor.io), unsigned(result.motor.startChop),
+                 unsigned(result.motor.startCount), unsigned(irq), unsigned(fixture.disabled()),
+                 bus.firstFailure.reason ? bus.firstFailure.reason : "ok", bus.firstFailure.op);
+        return false;
+    }
     snprintf(metrics, capacity, "stage=%s;restore=%u;thresholds=%u;off=%u;irq=%u;uart=%s;op=%u",
              result.motor.stage, unsigned(result.motor.restored), unsigned(result.thresholdsRestored),
              unsigned(result.motor.disabled), unsigned(irq),

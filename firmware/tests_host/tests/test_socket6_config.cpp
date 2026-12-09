@@ -144,6 +144,7 @@ struct DiagRig : UnloadedRig {
     unsigned cool = 0, threshold = 0, speed = 0, resets = 0;
     bool trip = false;
     DiagRig() { counter = 0; }
+    unsigned entryGate() const { return (off ? 1u : 0u) | 8u | (trip ? 32u : 0u); }
     bool ready() const { return off && !trip; }
     bool read(uint8_t reg, uint32_t &v) {
         if (reg == 1) { v = (!resets++ && failure != NoReset) ? 1 : 0; return true; }
@@ -197,6 +198,17 @@ TEST(Socket6Unloaded, TwoThresholdsOnePhysicalStopAndNoRearm) {
     CHECK(r.thresholdsRestored && r.motor.disabled && r.motor.restored);
     Socket6::DiagResult again;
     CHECK_FALSE(Socket6::diagStop(rig, rig, again)); LONGS_EQUAL(2, rig.legs);
+}
+TEST(Socket6Unloaded, RetainedDriverStateIsReportedBeforeAnyWritesOrSteps) {
+    for (auto fault : {DiagRig::NoReset, DiagRig::StaleConfig}) {
+        DiagRig rig; rig.failure = fault; Socket6::DiagResult r;
+        CHECK_FALSE(Socket6::diagStop(rig, rig, r));
+        STRCMP_EQUAL(fault == DiagRig::NoReset ? "reset_flag" : "initial_count", r.motor.stage);
+        LONGS_EQUAL(9, r.entryGate);
+        LONGS_EQUAL(fault == DiagRig::NoReset ? 0 : 1, r.firstGstat);
+        LONGS_EQUAL(fault == DiagRig::StaleConfig ? 1 : 0, r.firstIfcnt);
+        LONGS_EQUAL(1, rig.resets); LONGS_EQUAL(0, rig.writes); LONGS_EQUAL(0, rig.legs);
+    }
 }
 TEST(Socket6Unloaded, RejectUnwitnessedConfigurationAndInvalidStops) {
     for (auto fault : {DiagRig::NoReset, DiagRig::StaleConfig, DiagRig::BadSpeed, DiagRig::NoSeparation,

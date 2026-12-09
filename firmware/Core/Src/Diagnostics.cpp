@@ -524,7 +524,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
         if (sweep) new (&readings) Socket6::SweepResult{}; // Reset in place without a stack-sized copy.
         static Socket6::DiagResult stop;
         if (diag) new (&stop) Socket6::DiagResult{};
-        char metrics[128] = "stage=admission";
+        char metrics[180] = "stage=admission";
         bool ok = false;
         if (idle && !_selfTestAbortRequested) {
           taskENTER_CRITICAL();

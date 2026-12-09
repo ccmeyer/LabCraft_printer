@@ -28,6 +28,7 @@ template<class Train, class Cut> void latchDiagStop(Train &train, volatile bool 
 struct DiagResult {
     MotorResult motor;
     DiagLeg legs[2];
+    uint32_t entryGate = UINT32_MAX, firstGstat = UINT32_MAX, firstIfcnt = UINT32_MAX;
     bool thresholdsRestored = false;
 };
 inline bool validWindow(const DiagLeg &r) {
@@ -55,9 +56,19 @@ inline bool validStop(const DiagLeg &r) {
 template<class Bus, class Fixture>
 bool diagStop(Bus &bus, Fixture &fixture, DiagResult &result) {
     auto &motor = result.motor;
-    uint32_t reset, count;
-    if (!fixture.ready() || !bus.read(1, reset) || reset != 1 ||
-        !bus.read(2, count) || count != 0) return false;
+    motor.stage = "entry_gate";
+    result.entryGate = fixture.entryGate();
+    if (result.entryGate != 9u) return false;
+    motor.stage = "gstat_read";
+    if (!bus.read(1, result.firstGstat)) return false;
+    // Preserve the first GSTAT read. IFCNT is read-only and helps distinguish
+    // retained carrier state even when the reset witness is missing.
+    motor.stage = "ifcnt_read";
+    if (!bus.read(2, result.firstIfcnt)) return false;
+    motor.stage = "reset_flag";
+    if (result.firstGstat != 1u) return false;
+    motor.stage = "initial_count";
+    if (result.firstIfcnt != 0u) return false;
     return configuredMotor(bus, fixture, motor, [&](auto) {
         uint32_t expected = 2;
         auto write = [&](WriteReg reg, unsigned value) {
