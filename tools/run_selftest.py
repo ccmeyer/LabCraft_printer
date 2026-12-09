@@ -1748,7 +1748,7 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
                     break
 
                 if cmd == CMD_SELFTEST_RESULT:
-                    if (service or attended_pressure is not None or getattr(args, "pressure_freshness_suite", False)) and _tlv_u32(tlv, TAG_RUN_ID) != run_id:
+                    if (socket6 or service or attended_pressure is not None or getattr(args, "pressure_freshness_suite", False)) and _tlv_u32(tlv, TAG_RUN_ID) != run_id:
                         continue
                     # Status is enabled only within a measured motion window for
                     # motion timing diagnostics. Do not count the intentional
