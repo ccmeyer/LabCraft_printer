@@ -145,7 +145,7 @@ class Socket6SweepSession(MotionSession):
 
 class Socket6YSession(MotionSession):
     selector = 2750
-    capability = "s6y"
+    capability = "s6yp"
     probe_name = "socket6_y_probe"
     ready_stage = "socket6_y_ready"
     token_prefix = "2750:"

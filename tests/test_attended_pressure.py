@@ -137,7 +137,8 @@ def test_diag_stop_evidence_and_power_gates(pilot, bench, cadence_report, monkey
 
 
 @pytest.mark.parametrize("fault", [None, "probe", "boot", "deny-fixture", "same-direction", "wrong-phase",
-                                   "missing-sample", "revoke-home", "failed-restore", "deny-recovery"])
+                                   "missing-sample", "revoke-home", "failed-restore", "deny-recovery", "old-report",
+                                   "wrong-speed", "cross-phase", "bad-sg", "stale-sample", "wrong-budget"])
 def test_installed_y_sweep(pilot, bench, cadence_report, monkeypatch, fault):
     check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, "y")
 
@@ -211,6 +212,40 @@ def sweep_rows(fault, paired=False):
     return rows
 
 
+def y_profile_rows(fault):
+    if fault == "old-report":
+        return sweep_rows(None, paired=True)
+    rows = []
+    def add(test_id, name, **metrics):
+        rows.append(dict(test_id=test_id, name=name, metrics=metrics, **{"pass": True}))
+    phase0 = 8
+    for leg, edges in enumerate((720, 720, 4800, 4800)):
+        ramp, peak = (360, 7589) if leg < 2 else (625, 10000)
+        limits = (0, ramp, edges - ramp, edges)
+        for phase, (start, end) in enumerate(zip(limits, limits[1:])):
+            if start == end:
+                continue
+            pos = start + (end - start) // 5
+            cycles = (18000 if phase == 1 else 45000) * 64
+            add(2751 + leg * 3 + phase, "socket6_y_sample", leg=leg, phase=phase, p0=pos,
+                p1=pos + 64, dt=cycles, ref=cycles, sg=80)
+        phase1 = (phase0 + (1 if leg % 2 == 0 else -1) * 8 * edges) % 1024
+        add(2799 + leg, "socket6_y_move", dir=leg % 2, n=edges, peak=peak, ramp=ramp,
+            m0=phase0, m1=phase1, drv=0x40100000, stage="ok")
+        phase0 = phase1
+    add(2750, "socket6_y_profile", stage="restore", legs=4, restore=1, off=1, irq=1, uart="ok", op=0)
+    faults = {"same-direction": (5, dict(dir=0)), "wrong-phase": (2, dict(m1=1)),
+              "wrong-speed": (0, dict(dt=12345)), "cross-phase": (0, dict(p1=361)),
+              "stale-sample": (0, dict(p1=73)), "bad-sg": (0, dict(sg=511)),
+              "wrong-budget": (2, dict(n=721)), "failed-restore": (-1, dict(restore=0))}
+    if fault in faults:
+        i, changes = faults[fault]
+        rows[i]["metrics"].update(changes)
+    if fault == "missing-sample":
+        del rows[0]
+    return rows
+
+
 def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion):
     scope = attended.MotionSession if motion else attended.PressureSession
     action = "attended-2002" if motion else "attended-2104"
@@ -263,8 +298,10 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
     stamp = contract.pilot_build_stamp(pilot.corrected)
     if diag:
         rows = rows[:2] + diag_rows(fault)
-    elif sweep or paired:
-        rows = rows[:2] + sweep_rows(fault, paired)
+    elif paired:
+        rows = rows[:2] + y_profile_rows(fault)
+    elif sweep:
+        rows = rows[:2] + sweep_rows(fault)
     elif motor6:
         rows = rows[:2] + [dict(test_id=2196, name="socket6_unloaded_motor",
             metrics=dict(stage="restore", n0=800, n1=800, m0=16, m1=528, m2=17 if fault == "wrong-phase" else 16, off=1, restore=1, irq=1), **{"pass": True})]
@@ -355,11 +392,14 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
                 pilot.worker["session_grant"](dict(pilot.last_request, **changed))
     if paired:
         if fault is None:
-            measured = remote["socket6_y_sweep"]["motion_validation"]["speeds"]
-            assert [(r["microsteps_per_s"], r["direction_pin"], len(r["samples"])) for r in measured] == [
-                (hz, direction, 8) for hz in (500, 1000, 2000) for direction in ("low", "high")]
+            moves = remote["socket6_y_sweep"]["motion_validation"]["moves"]
+            assert [(r["n"], r["dir"], len(r["samples"])) for r in moves] == [
+                (720, 0, 2), (720, 1, 2), (4800, 0, 3), (4800, 1, 3)]
+            assert moves[2]["samples"][1]["motor_rpm"] == 93.75
         for change in (dict(socket6_y_sweep=False), dict(socket6_y_sweep=1), dict(socket6_sweep=True),
                        dict(socket6_diag_stop=True), dict(attended_confirmation=contract.SOCKET6_SWEEP_CONFIRMATION),
+                       dict(attended_confirmation="I authorize the attended centered Y sweep through socket 6 with motor power initially off"),
+                       dict(development_artifact_sha256="e85155f8dabf1093c7f7a9f93598f7db087faadf5887bf379c4d6a57a9204a9b"),
                        dict(development_artifact_sha256=contract.SOCKET6_SWEEP_IMAGE)):
             with pytest.raises(ValueError):
                 pilot.worker["session_grant"](dict(pilot.last_request, **change))

@@ -1,5 +1,6 @@
 #pragma once
 #include "Socket6Config.h"
+#include "TMC2208Configuration.h"
 
 namespace Socket6 {
 constexpr unsigned quarterTurn = 800; // 200 full steps/rev at 16 microsteps
@@ -25,7 +26,7 @@ struct MotorResult {
 };
 
 template<class Bus, class Fixture, class Run>
-bool configuredMotor(Bus &bus, Fixture &fixture, MotorResult &r, Run run, unsigned extraWrites = 0) {
+bool configuredMotor(Bus &bus, Fixture &fixture, MotorResult &r, Run run, unsigned extraWrites = 0, bool productionEdges = false) {
     uint32_t config;
     auto &chop = r.startChop;
     auto &firstCount = r.startCount;
@@ -43,8 +44,13 @@ bool configuredMotor(Bus &bus, Fixture &fixture, MotorResult &r, Run run, unsign
     if (!bus.read(2, firstCount) || firstCount > 255) return false;
     // Internal full-scale reference, external sense resistors, StealthChop.
     // VSENSE=1: <= 0.98 A RMS with the BTT v1.3 carrier's 110 mOhm resistors.
-    const uint32_t runConfig = (config & ~0x0fu) | 0xc0u;
-    const uint32_t runChop = (chop & ~(0x3fu << 24)) | (4u << 24) | (1u << 17);
+    constexpr auto production = TMC2208Configuration::buildValues();
+    constexpr uint32_t stepBits = 0x3fu << 24; // MRES, INTPOL, DEDGE
+    constexpr uint32_t filter = 1u << 8;
+    uint32_t runConfig = (config & ~0x0fu) | 0xc0u;
+    if (productionEdges) runConfig = (runConfig & ~filter) | (production.gconf & filter);
+    const uint32_t stepMode = productionEdges ? production.chopconf & stepBits : 4u << 24;
+    const uint32_t runChop = (chop & ~stepBits) | stepMode | (1u << 17);
     auto equals = [&](uint8_t reg, uint32_t expected) {
         uint32_t value;
         return bus.read(reg, value) && value == expected;

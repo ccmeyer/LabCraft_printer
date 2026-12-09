@@ -32,7 +32,7 @@ This document maps the `firmware/` directory, startup/runtime entry points, majo
 - Build/IDE metadata present in-tree:
   - `.project`, `.cproject`, `.mxproject`, `.ioc`, `.settings/`, `.metadata/`, `Debug/`, `Debug_Legacy/`.
 
-The [socket 6 pilot](socket6_tmc2209_pilot.md) uses `Socket6Pilot.cpp` for the private UART, STEP timer and PG15 interrupt. `Socket6Diag.h` owns the two threshold settings, first-edge stop latch and acceptance checks for the dedicated DIAG image. Selector 2740 enters through `Diagnostics.cpp`. Its motion task posts progress through `Socket6Progress.h`. The `Comm.cpp` status task sends that report to the Pi. Selector 2750 uses the same progress delivery, `Socket6Sweep.h` for the six paired Y legs and physical switch witness, and the PG9 interrupt in `stm32f4xx_it.c` for the Y limit.
+The [socket 6 pilot](socket6_tmc2209_pilot.md) uses `Socket6Pilot.cpp` for the private UART, STEP timer and PG15 interrupt. `Socket6Diag.h` owns the two threshold settings, first-edge stop latch and acceptance checks for the dedicated DIAG image. Selector 2740 enters through `Diagnostics.cpp`. Its motion task posts progress through `Socket6Progress.h`. The `Comm.cpp` status task sends that report to the Pi. Selector 2750 uses the same progress delivery, `Socket6YProfile.h` for the production planner intervals and moving SG_RESULT reads, `Socket6Sweep.h` for the physical switch witness, and the PG9 interrupt in `stm32f4xx_it.c` for the Y limit.
 
 ## 2) Runtime Entry Points and Forever Loops
 

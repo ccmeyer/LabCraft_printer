@@ -3,6 +3,7 @@
 #include "Socket6Uart.h"
 #include "Socket6Sweep.h"
 #include "Socket6Diag.h"
+#include "Socket6YProfile.h"
 #include "Socket6Progress.h"
 #include "PressureCadence.h"
 #include <initializer_list>
@@ -304,6 +305,87 @@ TEST(Socket6Unloaded, RejectUnwitnessedConfigurationAndInvalidStops) {
         LONGS_EQUAL(0, rig.cool); LONGS_EQUAL(0, rig.threshold);
     }
 }
+namespace yp = Socket6::ProfileY;
+struct ProfileRig : UnloadedRig {
+    enum Fault { Normal, Frozen, LateRead, BadSG, Timing, DriverFault, Cutoff };
+    Fault failure = Normal;
+    const yp::Schedule *plan = nullptr;
+    unsigned pos = 0, reads = 0;
+    uint32_t stampCycles = UINT32_MAX - 1000000u; // wrap during first leg
+    int net = 0;
+    bool writeRegister(Socket6::WriteReg reg, uint32_t value) {
+        CHECK(off); CHECK_EQUAL(0u, value);
+        CHECK(reg == Socket6::WriteReg::CoolThreshold || reg == Socket6::WriteReg::StallThreshold);
+        counter = (counter + 1) % 256;
+        return true;
+    }
+    void step() {
+        stampCycles += 2u * plan->ticks[pos++];
+    }
+    bool running() const { return !off && pos < plan->count && !(failure == Cutoff && reads); }
+    bool waitFor(unsigned edge) {
+        while (running() && pos < edge) step();
+        return running();
+    }
+    yp::Stamp stamp() const { return {pos, stampCycles}; }
+    bool read(uint8_t reg, uint32_t &value) {
+        if (off) return UnloadedRig::read(reg, value);
+        const unsigned elapsed = failure == LateRead ? 16000000 : 6300000; // 35 ms nominal UART read
+        const auto started = stampCycles;
+        while (failure != Frozen && running() && stampCycles-started + 2u*plan->ticks[pos] <= elapsed) step();
+        if (failure == Timing) stampCycles += elapsed / 5;
+        if (reg == 0x41) {
+            ++reads;
+            value = failure == BadSG ? 511 : 2u*reads;
+        } else if (reg == 0x6f) {
+            value = (1u << 30) | (failure == DriverFault ? 4u : 0u);
+        } else return false;
+        return true;
+    }
+    template<class Bus> bool profileMove(Bus &bus, const yp::Schedule &profile, bool reverse, yp::Leg &leg) {
+        CHECK(off);
+        LONGS_EQUAL(0x33020000, chop & 0x3f020000);
+        LONGS_EQUAL(0xc0, config & 0x1cf);
+        plan = &profile; pos = 0; off = false; ++legs;
+        leg.direction = unsigned(reverse);
+        bool ok = yp::sampleMove(bus, *this, profile, leg);
+        while (ok && running()) step();
+        leg.edges = pos;
+        int signedEdges = reverse ? -int(pos) : int(pos);
+        net += signedEdges;
+        phase = (phase + 8 * signedEdges) & 1023u;
+        disable();
+        return ok;
+    }
+};
+TEST(Socket6Unloaded, YProductionPlannerAndMovingUartCoverWellHopAndCruisingMove) {
+    ProfileRig rig; yp::Schedule schedule; yp::Result result;
+    CHECK(yp::run(rig, rig, schedule, result));
+    LONGS_EQUAL(4, result.attempted); LONGS_EQUAL(10, rig.reads); LONGS_EQUAL(0, rig.net);
+    for (unsigned i = 0; i < 4; ++i) {
+        const auto &leg = result.legs[i];
+        LONGS_EQUAL(i % 2, leg.direction);
+        LONGS_EQUAL(i < 2 ? 720 : 4800, leg.edges); LONGS_EQUAL(i < 2 ? 7589 : 10000, leg.peak);
+        LONGS_EQUAL(i < 2 ? 360 : 625, leg.ramp);
+        LONGS_EQUAL(i < 2 ? 2 : 3, leg.taken);
+        for (unsigned j = 0; j < leg.taken; ++j) {
+            const auto &s = leg.samples[j];
+            LONGS_EQUAL(i < 2 && j == 1 ? 2 : j, s.phase);
+            LONGS_EQUAL(s.cycles, s.plannedCycles); CHECK(s.last - s.first >= 32);
+            if (s.phase == 1) LONGS_EQUAL(18000u*(s.last-s.first), s.cycles);
+        }
+    }
+    CHECK(rig.off && result.motor.restored && result.motor.disabled);
+}
+TEST(Socket6Unloaded, YProfileRejectsLostMotionBadLoadAndMismeasuredSpeedBeforeNextLeg) {
+    for (auto fault : {ProfileRig::Frozen, ProfileRig::LateRead, ProfileRig::BadSG, ProfileRig::Timing,
+                       ProfileRig::DriverFault, ProfileRig::Cutoff}) {
+        ProfileRig rig; rig.failure = fault; yp::Schedule schedule; yp::Result result;
+        CHECK_FALSE(yp::run(rig, rig, schedule, result)); LONGS_EQUAL(1, result.attempted);
+        CHECK(rig.off && result.motor.restored && result.motor.disabled);
+    }
+}
+
 struct SweepRig : UnloadedRig {
     enum Fault { None, Late, NoSteps, SerialLoss, Standstill, SpreadCycle, DriverFault,
                  WrongSpeed, BadResult, LostLease, BadPhase };

@@ -22,7 +22,7 @@ else:
 
 
 PROMPTS = {
-    "socket6-y-fixture": "With motor power OFF, confirm Y is on J13, J4 empty, Y centered with clearance both ways, all other axes inhibited and Z supported. Press the physical Y home switch for one second and release it for one second. Keep hands clear, switch motor power ON, then answer Y. Watch three out-and-back pairs; cut power if travel or direction is unexpected.",
+    "socket6-y-fixture": "With motor power OFF, confirm Y is on J13, J4 empty, Y centered with clearance both ways, all other axes inhibited and Z supported. Press the physical Y home switch for one second and release it for one second. Keep hands clear, switch motor power ON, then answer Y. Watch one short hop and one longer move, each away from home and back. Leave the carriage free of added drag. Cut power if direction or travel is unexpected.",
     "socket6-diag-fixture": "Confirm the other axes are inhibited, Z supported and the uncoupled motor secured. Keep hands and tools clear of the shaft throughout. Switch motor power ON. Watch one full control run and one shorter automatic stop at the same speed.",
     "socket6-sweep-fixture": "Verify other axes are inhibited and the unloaded motor is secured with its shaft clear. Switch motor power ON. Watch three two-second runs in one direction at increasing speeds. Keep clear; do not apply a load.",
     "socket6-fixture": "Verify the other axes are inhibited, the unloaded motor is secured and the shaft is clear. Switch socket 6 motor power ON, stay clear and watch the shaft turn out and return.",

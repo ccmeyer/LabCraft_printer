@@ -60,6 +60,11 @@ struct MotorTrain {
 MotorTrain *volatile activeTrain = nullptr;
 void bridgeOff() {
     GPIOD->BSRR = GPIO_PIN_4;
+#if LC_SOCKET6_Y_SWEEP
+    // A falling STEP is also active in this fixture. Assert EN_N before returning STEP low.
+    __DSB();
+    if (!(GPIOD->IDR & GPIO_PIN_4)) return;
+#endif
     GPIOE->BSRR = GPIO_PIN_2 << 16;
 }
 void motorTick(MotorTrain &train) {
@@ -395,6 +400,140 @@ public:
     }
 };
 
+#if LC_SOCKET6_Y_SWEEP
+// Private socket STEP only. Schedule each compare from the previous compare on a free-running
+// 16-bit counter. No RTOS or planner work runs in this interrupt alongside the UART bit timer.
+struct YTrain {
+    const Socket6::ProfileY::Schedule &plan;
+    uint32_t baseEdges;
+    volatile unsigned emitted = 0;
+    volatile uint32_t lastEdge = 0, serviced = 0;
+    uint32_t previous = 0;
+    unsigned interval = 45000, settle = 320; // 160 ms energized standstill
+    volatile bool done = false, ok = false;
+    const char *volatile stop = "timer";
+    YTrain(const Socket6::ProfileY::Schedule &p, uint32_t base) : plan(p), baseEdges(base) {}
+    void finish(const char *reason) {
+        bridgeOff();
+        TIM8->DIER = 0; TIM8->CR1 = 0;
+        stop = reason;
+        ok = reason == nullptr;
+        __DMB();
+        done = true;
+    }
+};
+YTrain *volatile activeY = nullptr;
+void yTimerIRQ(YTrain &t) {
+    if (!(TIM8->SR & TIM_SR_CC1IF)) return;
+    TIM8->SR = 0;
+    const uint32_t now = DWT->CYCCNT;
+    const uint32_t elapsed = now - t.previous, nominal = 2 * t.interval;
+    t.previous = now;
+    if (elapsed < nominal - nominal/4 || elapsed > nominal + nominal/4) { t.finish("timing"); return; }
+    if (!yClear() || motorTripLatched || edges != t.baseEdges || (EXTI->PR & GPIO_PIN_15) ||
+        (GPIOG->IDR & GPIO_PIN_15) || (GPIOD->IDR & GPIO_PIN_4)) { t.finish("fixture"); return; }
+    if (now - t.serviced >= Socket6::ProfileY::coreHz / 50) { t.finish("task_credit"); return; }
+    if (t.settle) {
+        --t.settle;
+    } else {
+        // Even lengths finish naturally at STEP low in both-edge mode.
+        GPIOE->BSRR = (t.emitted & 1u) ? GPIO_PIN_2 << 16 : GPIO_PIN_2;
+        t.lastEdge = DWT->CYCCNT;
+        ++t.emitted;
+        if (t.emitted == t.plan.count) { t.finish(nullptr); return; }
+    }
+    t.interval = t.settle ? 45000 : t.plan.ticks[t.emitted];
+    TIM8->CCR1 = uint16_t(TIM8->CCR1 + t.interval);
+}
+
+class YFixture : public MotorFixture {
+    UartPin &line;
+    YTrain *train = nullptr;
+    uint32_t started = 0;
+public:
+    YFixture(UartPin &io, bool (*guard)(void *), void *ctx) : MotorFixture(guard, ctx), line(io) {}
+    bool running() {
+        if (train->done) return false;
+        if (!intact() || HAL_GetTick()-started >= 2300u || (GPIOD->IDR & GPIO_PIN_4)) {
+            const auto mask = __get_PRIMASK();
+            __disable_irq();
+            if (!train->done) train->finish("motion_guard");
+            __set_PRIMASK(mask);
+            return false;
+        }
+        train->serviced = DWT->CYCCNT;
+        return true;
+    }
+    bool waitFor(unsigned edge) {
+        while (train->emitted < edge) { if (!running()) return false; vTaskDelay(1); }
+        return running();
+    }
+    Socket6::ProfileY::Stamp stamp() const {
+        const auto mask = __get_PRIMASK();
+        __disable_irq();
+        Socket6::ProfileY::Stamp value{train->emitted, train->lastEdge};
+        __set_PRIMASK(mask);
+        return value;
+    }
+    template<class Bus> bool profileMove(Bus &bus, const Socket6::ProfileY::Schedule &plan,
+                                          bool reverse, Socket6::ProfileY::Leg &leg) {
+        leg.stage = "direction";
+        if (!ready() || activeY || activeSweep || activeTrain || activeFrame ||
+            __HAL_RCC_TIM8_IS_CLK_ENABLED() || NVIC_GetEnableIRQ(TIM8_CC_IRQn) ||
+            NVIC_GetPendingIRQ(TIM8_CC_IRQn) || SystemCoreClock != Socket6::ProfileY::coreHz ||
+            (RCC->CFGR & RCC_CFGR_PPRE2) != RCC_CFGR_PPRE2_DIV2) return false;
+        GPIOE->BSRR = reverse ? GPIO_PIN_3 : GPIO_PIN_3 << 16;
+        uint32_t pins;
+        if (!bus.read(6, pins) || !Socket6::validPins(pins)) return false;
+        leg.direction = (pins >> 9) & 1u;
+        if (leg.direction != unsigned(reverse) || !ready()) return false;
+        const auto priority = NVIC_GetPriority(TIM8_CC_IRQn);
+        __HAL_RCC_TIM8_CLK_ENABLE();
+        __HAL_RCC_TIM8_FORCE_RESET();
+        __HAL_RCC_TIM8_RELEASE_RESET();
+        YTrain state(plan, edges);
+        TIM8->PSC = 1; TIM8->ARR = 65535; TIM8->CCR1 = state.interval;
+        TIM8->EGR = TIM_EGR_UG; TIM8->SR = 0;
+        activeY = train = &state;
+        NVIC_SetPriority(TIM8_CC_IRQn, 4);
+        NVIC_EnableIRQ(TIM8_CC_IRQn);
+        const bool admitted = ready();
+        const auto mask = __get_PRIMASK();
+        __disable_irq();
+        const bool start = admitted && yClear() && edges == state.baseEdges && !motorTripLatched &&
+            !(EXTI->PR & GPIO_PIN_15) && !(GPIOG->IDR & GPIO_PIN_15);
+        if (start) {
+            started = HAL_GetTick();
+            GPIOD->BSRR = GPIO_PIN_4 << 16;
+            state.serviced = state.previous = DWT->CYCCNT;
+            TIM8->DIER = TIM_DIER_CC1IE; TIM8->CR1 = TIM_CR1_CEN;
+        }
+        __set_PRIMASK(mask);
+        bool collected = false;
+        if (start) {
+            line.motionContext = this;
+            line.motionGuard = [](void *c) -> const char * {
+                return static_cast<YFixture*>(c)->running() ? nullptr : "motion_off";
+            };
+            collected = Socket6::ProfileY::sampleMove(bus, *this, plan, leg);
+            while (collected && !state.done && running()) vTaskDelay(1);
+            line.motionGuard = nullptr; line.motionContext = nullptr;
+        }
+        NVIC_DisableIRQ(TIM8_CC_IRQn);
+        __DSB(); __ISB();
+        disable();
+        TIM8->DIER = 0; TIM8->CR1 = 0; TIM8->SR = 0;
+        NVIC_ClearPendingIRQ(TIM8_CC_IRQn);
+        activeY = train = nullptr;
+        NVIC_SetPriority(TIM8_CC_IRQn, priority);
+        __HAL_RCC_TIM8_CLK_DISABLE();
+        leg.edges = state.emitted;
+        if (state.done && state.stop) leg.stage = state.stop;
+        return collected && state.done && state.ok && ready();
+    }
+};
+#endif
+
 bool checkInterruptRoute() {
     // EXTI14 remains PG14, EXTI15 selects PG15. Exercise only the latter
     // through the NVIC while J34 is electrically LOW. No output drives J34.
@@ -409,7 +548,12 @@ bool checkInterruptRoute() {
 }
 }
 
-extern "C" void TIM8_CC_IRQHandler(void) { sweepIRQ(); }
+extern "C" void TIM8_CC_IRQHandler(void) {
+#if LC_SOCKET6_Y_SWEEP
+    if (auto *t = activeY) { yTimerIRQ(*t); return; }
+#endif
+    sweepIRQ();
+}
 extern "C" void TIM1_TRG_COM_TIM11_IRQHandler(void) { uartTimerIRQ(); }
 
 void Socket6_ReserveDebugPins(void) {
@@ -449,7 +593,10 @@ void Socket6_BeginYProof(void) {
 void Socket6_YLimitIRQ(void) {
     if (EXTI->PR & GPIO_PIN_9) {
         yLimit.edge(GPIOG->IDR & GPIO_PIN_9, HAL_GetTick());
-        if (yLimit.state == Socket6::YLimitProof::Tripped) bridgeOff();
+        if (yLimit.state == Socket6::YLimitProof::Tripped) {
+            if (activeY && !activeY->done) activeY->finish("y_limit");
+            else bridgeOff();
+        }
         // The normal Y handler owns acknowledgment and debounce.
     }
 }
@@ -460,6 +607,9 @@ void Socket6_DiagIRQ(void) {
         const auto entry = DWT->CYCCNT;
         const auto mask = __get_PRIMASK();
         __disable_irq();
+#if LC_SOCKET6_Y_SWEEP
+        if (activeY && !activeY->done) activeY->finish("diag");
+#endif
         auto *train = activeSweep;
         if (train && train->diag) {
             Socket6::latchDiagStop(*train, motorTripLatched, [&] {
@@ -503,25 +653,32 @@ int Socket6_RunMotor(char *metrics, size_t capacity, bool (*live)(void *), void 
     return ok;
 }
 
+#if LC_SOCKET6_Y_SWEEP
+bool Socket6_RunYProfile(Socket6::ProfileY::Result &result, char *metrics, size_t capacity,
+                         bool (*live)(void *), void *context) {
+    static Socket6::ProfileY::Schedule plan;
+#else
 bool Socket6_RunSweep(Socket6::SweepResult &result, char *metrics, size_t capacity,
                       bool (*live)(void *), void *context) {
+#endif
     CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
     DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
     UartPin line;
     Socket6::Uart<UartPin> bus(line, SystemCoreClock / (19200 * 4));
     const bool irq = checkInterruptRoute();
-    SweepFixture fixture(line, live, context);
 #if LC_SOCKET6_Y_SWEEP
+    YFixture fixture(line, live, context);
     const auto mask = __get_PRIMASK();
     __disable_irq();
     const bool route = ((SYSCFG->EXTICR[2] >> 4) & 15u) == 6 &&
         (EXTI->IMR & EXTI->RTSR & EXTI->FTSR & GPIO_PIN_9) && NVIC_GetEnableIRQ(EXTI9_5_IRQn);
     const bool witnessed = route && yLimit.arm(yInput(), HAL_GetTick());
     __set_PRIMASK(mask);
-    const bool ok = witnessed && irq && Socket6::ySweep(bus, fixture, result) && yClear();
+    const bool ok = witnessed && irq && Socket6::ProfileY::run(bus, fixture, plan, result) && yClear();
     if (!witnessed) result.motor.stage = "y_switch_proof";
     else if (!yClear()) result.motor.stage = "y_limit";
 #else
+    SweepFixture fixture(line, live, context);
     const bool ok = irq && Socket6::sweep(bus, fixture, result);
 #endif
     fixture.disable();

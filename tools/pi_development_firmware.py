@@ -1088,7 +1088,7 @@ def execute_firmware(request, owner):
                         if diag:
                             capability, collector_mode = "s6diag", ["socket6-diag"]
                         elif y_sweep:
-                            capability, collector_mode = "s6y", ["socket6-y"]
+                            capability, collector_mode = "s6yp", ["socket6-y"]
                     evidence_key = "motion" if motion else "pressure"
                     stamp = pilot_build_stamp(artifact.read_bytes())
                     pilot_live_stamp(prior_raw, stamp)
@@ -1134,7 +1134,7 @@ def execute_firmware(request, owner):
                         if diag:
                             analyze = lambda raw: motion_completion_report.analyze_diag_stop(raw, require_counter=True)
                         elif y_sweep:
-                            analyze = lambda raw: motion_completion_report.analyze_sweep(raw, paired=True)
+                            analyze = motion_completion_report.analyze_y_profile
                     result[evidence_key + "_validation"] = dict(analyze(raw),
                         report_sha256=result["collector_evidence"]["sha256"])
                     if envelope and (result["motion_validation"]["session"] != owner.id or
@@ -1987,7 +1987,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pressure-freshness-id", help="Single-use attended LC-001 pressure diagnostic UUID")
     parser.add_argument("--socket6-id", help="Single-use attended LC-001 socket 6 configuration UUID")
     parser.add_argument("--socket6-diag-stop", action="store_true", help="Run the fixed unloaded DIAG control and trip pair")
-    parser.add_argument("--socket6-y-sweep", action="store_true", help="Measure the centered Y carriage through socket 6 in three out-and-back pairs")
+    parser.add_argument("--socket6-y-sweep", action="store_true", help="Measure a no-drag Y well hop and longer production-profile move through socket 6")
     parser.add_argument("--socket6-sweep", action="store_true", help="Replace the quarter-turn with the fixed, separately granted SG_RESULT sweep")
     parser.add_argument("--attended-socket6-id", help="Single-use unloaded motor session UUID")
     parser.add_argument("--attended-2019-id", help="Single-use Production motion session UUID")
@@ -2189,7 +2189,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     sequence[3] = "37.5 RPM unloaded control and sensitive DIAG stop, hands clear"
                 elif args.socket6_y_sweep:
                     sequence[1] = "centered Y on J13, press and release J29 switch with power OFF, then power ON"
-                    sequence[3] = "three out-and-back Y pairs at 500, 1000 and 2000 microsteps/s"
+                    sequence[3] = "two no-drag Y pairs: 720 and 4800 active STEP edges per leg, 1/32 DEDGE, capped at 10000 edges/s"
             if operator_print:
                 sequence = ["candidate SAFE", "print fixture confirmation", "operator calibrates head and prints array in app",
                             "close app and confirm unloaded, vented and inhibited", "release SAFE"]

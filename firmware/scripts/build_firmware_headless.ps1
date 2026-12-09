@@ -52,7 +52,9 @@ $profileOptions = @()
 $buildDirectory = $ProductionBuildDirectory
 if ($developer) {
   # CubeIDE's -D rewrites .cproject metadata. Apply it only to disposable inputs.
-  $profileOptions = @("-D", "LC_PRODUCTION_DIAGNOSTICS=0")
+  # Qualify production motion with its normal SAFE inventory plus the fixed socket 6 selector.
+  $diagnosticBase = if ($ySweep) { 1 } else { 0 }
+  $profileOptions = @("-D", "LC_PRODUCTION_DIAGNOSTICS=$diagnosticBase")
   if ($socket6) { $profileOptions += @("-D", "LC_SOCKET6_PILOT=1") }
   if ($ySweep) { $profileOptions += @("-D", "LC_SOCKET6_Y_SWEEP=1") }
   if ($diagStop) { $profileOptions += @("-D", "LC_SOCKET6_DIAG_STOP=1") }
@@ -132,7 +134,8 @@ $imageBytes = [IO.File]::ReadAllBytes($bin.FullName)
 if ($Config -eq "Debug") {
   $imageText = [Text.Encoding]::ASCII.GetString($imageBytes)
   if (!$imageText.Contains("fw_build_info") -or !$imageText.Contains("pressure_recovery_trace_custom") -or
-      $imageText.Contains("pressure_sweep_summary_s2301") -ne $developer -or
+      $imageText.Contains("pressure_sweep_summary_s2301") -ne ($developer -and !$ySweep) -or
+      $imageText.Contains("socket6_y_profile") -ne $ySweep -or
       $imageText.Contains("socket6_tmc2209_config") -ne $socket6) {
     throw "Linked diagnostic profile mismatch. Artifact was not copied."
   }

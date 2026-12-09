@@ -92,6 +92,60 @@ def analyze_sweep(report, *, paired=False):
     return dict(selector=selector, run_id=report["run_id"], speeds=speeds)
 
 
+def analyze_y_profile(report):
+    validate_attended_handshake(report)
+    rows = report["results"]
+    moves = []
+    expected = [(1006, "fw_build_info"), (1041, "crash_record_retained_safe")]
+    for leg in range(4):
+        phases = (0, 2) if leg < 2 else (0, 1, 2)
+        expected.extend((2751 + leg * 3 + phase, "socket6_y_sample") for phase in phases)
+        expected.append((2799 + leg, "socket6_y_move"))
+    expected.append((2750, "socket6_y_profile"))
+    if (report["profile"] != "FULL" or report["aborted"] is not False or report.get("reset_report")
+            or report.get("startup_reset_report") or report["summary"] != dict(total=17, passed=17, failed=0)
+            or [(r["test_id"], r["name"]) for r in rows] != expected or any(r["pass"] is not True for r in rows)
+            or type(rows[0]["metrics"].get("s6yp")) is not int or rows[0]["metrics"]["s6yp"] != 1):
+        raise ValueError("Incomplete production-profile Y motion or changed firmware")
+    records = iter(r["metrics"] for r in rows[2:])
+    previous = None
+    for leg in range(4):
+        edges, peak, ramp = (720, 7589, 360) if leg < 2 else (4800, 10000, 625)
+        samples = []
+        limits = (0, ramp, edges - ramp, edges)
+        for phase, (start, end) in enumerate(zip(limits, limits[1:])):
+            if start == end:
+                continue
+            m = next(records)
+            if any(type(m.get(k)) is not int for k in ("leg", "phase", "p0", "p1", "dt", "ref", "sg")):
+                raise ValueError("Missing Y sample fields")
+            span = m["p1"] - m["p0"]
+            if ((m["leg"], m["phase"]) != (leg, phase) or m["p0"] < start + (end - start) // 5
+                    or span < 32 or m["p1"] >= end or not 0 < m["ref"] <= 0xffffffff
+                    or abs(m["dt"] - m["ref"]) > m["ref"] // 20 or not 0 <= m["sg"] <= 510 or m["sg"] % 2
+                    or not peak * 0.19 <= 180_000_000 * span / m["ref"] <= peak * 1.001
+                    or (phase == 1 and m["ref"] != 18000 * span)):
+                raise ValueError("Invalid Y sampling phase, measured speed or SG_RESULT")
+            hz = 180_000_000 * span / m["dt"]
+            samples.append(dict(m, phase_name=("acceleration", "cruise", "deceleration")[phase],
+                                active_edges_per_s=hz, motor_rpm=hz * 60 / 6400))
+        m = next(records)
+        if (any(type(m.get(k)) is not int for k in ("dir", "n", "peak", "ramp", "m0", "m1", "drv"))
+                or (m["dir"], m["n"], m["peak"], m["ramp"], m.get("stage")) != (leg % 2, edges, peak, ramp, "ok")
+                or not 0 <= m["drv"] <= 0xffffffff or m["drv"] & 0xc0000f3f != 0x40000000
+                or not 0 <= m["m0"] < 1024 or (previous is not None and m["m0"] != previous)
+                or m["m1"] not in {(m["m0"] + sign * 8 * edges) % 1024 for sign in (-1, 1)}
+                or (leg % 2 and m["m1"] != moves[-1]["m0"])):
+            raise ValueError("Invalid Y direction, edge budget, driver state or electrical return")
+        previous = m["m1"]
+        moves.append(dict(m, samples=samples))
+    finish = next(records)
+    terminal = dict(stage="restore", legs=4, restore=1, off=1, irq=1, uart="ok", op=0)
+    if finish != terminal or any(type(finish[k]) is not type(v) for k, v in terminal.items()):
+        raise ValueError("Y motion lacks confirmed bridge disable and restoration")
+    return dict(selector=2750, run_id=report["run_id"], moves=moves)
+
+
 def analyze_diag_stop(report, *, require_counter=False):
     validate_attended_handshake(report)
     rows = report["results"]
