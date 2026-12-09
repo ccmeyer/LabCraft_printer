@@ -80,7 +80,7 @@ def analyze_sweep(report):
     return dict(selector=2710, run_id=report["run_id"], speeds=speeds)
 
 
-def analyze_diag_stop(report):
+def analyze_diag_stop(report, *, require_counter=False):
     validate_attended_handshake(report)
     rows = report["results"]
     inventory = [(1006, "fw_build_info"), (1041, "crash_record_retained_safe"),
@@ -104,10 +104,17 @@ def analyze_diag_stop(report):
             or not trip["arm"] < trip["at"] <= trip["arm"] + 200 or not 0 < trip["cycles"] <= 45000):
         raise ValueError("Unexpected control trip, missing physical stop or late pulses")
     expected = dict(stage="restore", restore=1, thresholds=1, off=1, irq=1, uart="ok", op=0)
+    counters = {}
+    if require_counter or any(k in finish for k in ("ic", "base", "end")):
+        start = finish.get("ic")
+        if type(start) is not int or not 0 <= start <= 255:
+            raise ValueError("Invalid initial socket 6 UART write counter")
+        expected.update(ic=start, base=(start + 4) % 256, end=(start + 13) % 256)
+        counters["write_counter"] = dict(initial=start, baseline=expected["base"], final=expected["end"])
     if finish != expected or any(type(finish[k]) is not type(v) for k, v in expected.items()):
         raise ValueError("Unverified socket 6 restoration")
     return dict(selector=2740, run_id=report["run_id"], control=control, trip=trip,
-                irq_entry_to_bridge_off_us=trip["cycles"] / 180)
+                irq_entry_to_bridge_off_us=trip["cycles"] / 180, **counters)
 
 
 def analyze(report):

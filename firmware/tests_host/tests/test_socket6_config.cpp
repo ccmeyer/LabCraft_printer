@@ -138,24 +138,45 @@ TEST(Socket6Unloaded, SpeedWindowArmsOnlyAfterTheWriteCrc) {
     LONGS_EQUAL(0xc0, bytes[2]); LONGS_EQUAL(96, bytes[6]);
 }
 struct DiagRig : UnloadedRig {
-    enum Fault { None, NoReset, StaleConfig, BadSpeed, NoSeparation, MissedEdge, EarlyEdge,
+    enum Fault { None, StatusFault, CountChanged, BadSpeed, NoSeparation, MissedEdge, EarlyEdge,
                  ControlEdge, LateEdge, ExtraPulse, CutSlow, LostLatch, WriteLost, RestoreLost, DriverFault };
     Fault failure = None;
-    unsigned cool = 0, threshold = 0, speed = 0, resets = 0;
+    unsigned cool = 0, threshold = 0, speed = 0, resets = 0, countReads = 0;
+    unsigned stallWrites = 0, failWrite = 0, mismatchedConfigWrite = 0;
+    enum WriteFailure { Dropped, Ambiguous, ExtraIncrement, MissingRead };
+    WriteFailure writeFailure = Dropped;
+    uint32_t initialStatus = 1;
+    bool unreadCounter = false;
+    unsigned observedBeforeFirstMove = 0;
     bool trip = false;
     DiagRig() { counter = 0; }
     unsigned entryGate() const { return (off ? 1u : 0u) | 8u | (trip ? 32u : 0u); }
     bool ready() const { return off && !trip; }
     bool read(uint8_t reg, uint32_t &v) {
-        if (reg == 1) { v = (!resets++ && failure != NoReset) ? 1 : 0; return true; }
-        if (reg == 2 && failure == StaleConfig && !writes) { v = 1; return true; }
+        if (reg == 1) { v = resets++ ? 0 : failure == StatusFault ? 5 : initialStatus; return true; }
+        if (reg == 2) {
+            ++countReads;
+            if (unreadCounter) { unreadCounter = false; return false; }
+            v = counter + (failure == CountChanged && countReads == 2);
+            return true;
+        }
         if (reg == 0x6f && !off) { v = 1u << 30; return true; }
         if (reg == 0x6f && failure == DriverFault && trip) { v = 1; return true; }
         if (reg == 0x12) { v = failure == BadSpeed ? 700 : 376; return true; }
         if (reg == 0x41) { v = failure == NoSeparation ? 192 + 2 : 160; return true; }
         return UnloadedRig::read(reg, v);
     }
+    bool writeConfig(uint32_t value, bool chop = false) {
+        const bool sent = UnloadedRig::writeConfig(value, chop);
+        if (writes == mismatchedConfigWrite) counter = (counter + 1u) % 256u;
+        return sent;
+    }
     bool writeRegister(Socket6::WriteReg reg, unsigned v) {
+        if (reg == Socket6::WriteReg::StallThreshold && v == 32) {
+            CHECK(off); LONGS_EQUAL(0, cool); LONGS_EQUAL(0, threshold);
+        }
+        ++stallWrites;
+        if (failWrite == stallWrites && writeFailure == Dropped) return true; // wire TX alone can succeed
         if (reg == Socket6::WriteReg::StallThreshold) {
             CHECK(off); CHECK(v == 0 || v == 32 || v == 96); threshold = v;
         } else {
@@ -164,13 +185,19 @@ struct DiagRig : UnloadedRig {
         }
         if (failure == WriteLost && cool == 500) return false;
         counter = (counter + 1) & 255u;
-        return !(failure == RestoreLost && threshold == 0);
+        if (failWrite == stallWrites) {
+            if (writeFailure == Ambiguous) return false;
+            if (writeFailure == ExtraIncrement) counter = (counter + 1) & 255u;
+            if (writeFailure == MissingRead) unreadCounter = true;
+        }
+        return !(failure == RestoreLost && legs && threshold == 0);
     }
     bool waitFor(unsigned n) { speed = n; return running(); }
     bool running() const { return !off && !trip; }
     unsigned position() const { return speed; }
     template<class Bus, class Arm> bool diagRun(Bus &bus, Socket6::DiagLeg &r, Arm arm) {
         CHECK(ready()); CHECK_EQUAL(0, cool); CHECK_EQUAL(r.threshold, threshold);
+        if (!legs) observedBeforeFirstMove = stallWrites;
         ++legs; off = false;
         const bool prepared = Socket6::prepareDiag(bus, *this, r);
         const bool ok = prepared && arm();
@@ -192,32 +219,85 @@ struct DiagRig : UnloadedRig {
 TEST(Socket6Unloaded, TwoThresholdsOnePhysicalStopAndNoRearm) {
     DiagRig rig; Socket6::DiagResult r;
     CHECK(Socket6::diagStop(rig, rig, r));
-    LONGS_EQUAL(2, rig.legs); LONGS_EQUAL(11, rig.counter); CHECK_FALSE(rig.ready());
+    LONGS_EQUAL(2, rig.legs); LONGS_EQUAL(13, rig.counter); CHECK_FALSE(rig.ready());
     LONGS_EQUAL(4000, r.legs[0].pulses); LONGS_EQUAL(852, r.legs[1].pulses);
     LONGS_EQUAL(0, rig.cool); LONGS_EQUAL(0, rig.threshold);
     CHECK(r.thresholdsRestored && r.motor.disabled && r.motor.restored);
     Socket6::DiagResult again;
     CHECK_FALSE(Socket6::diagStop(rig, rig, again)); LONGS_EQUAL(2, rig.legs);
 }
-TEST(Socket6Unloaded, RetainedDriverStateIsReportedBeforeAnyWritesOrSteps) {
-    for (auto fault : {DiagRig::NoReset, DiagRig::StaleConfig}) {
-        DiagRig rig; rig.failure = fault; Socket6::DiagResult r;
+TEST(Socket6Unloaded, NonzeroAndRollingCountersWithRetainedThresholds) {
+    for (unsigned start : {0u, 12u, 243u, 252u, 254u, 255u}) {
+        for (unsigned status : {0u, 1u}) {
+            DiagRig rig; Socket6::DiagResult r;
+            rig.counter = start; rig.initialStatus = status;
+            rig.cool = 900; rig.threshold = 200;
+            CHECK(Socket6::diagStop(rig, rig, r));
+            LONGS_EQUAL(start, r.firstIfcnt); LONGS_EQUAL(status, r.firstGstat);
+            LONGS_EQUAL((start + 4) % 256, r.baselineCount);
+            LONGS_EQUAL((start + 13) % 256, r.finalCount);
+            LONGS_EQUAL(3, rig.observedBeforeFirstMove);
+            LONGS_EQUAL(4000, r.legs[0].pulses); LONGS_EQUAL(852, r.legs[1].pulses);
+            LONGS_EQUAL(0, rig.cool); LONGS_EQUAL(0, rig.threshold);
+            CHECK(rig.off && r.thresholdsRestored && r.motor.restored);
+        }
+    }
+}
+TEST(Socket6Unloaded, RejectFaultOrInvalidOrChangingStartCountBeforeWrites) {
+    for (unsigned i = 0; i < 3; ++i) {
+        DiagRig rig; Socket6::DiagResult r;
+        if (i == 0) rig.failure = DiagRig::StatusFault;
+        if (i == 1) rig.counter = 256;
+        if (i == 2) rig.failure = DiagRig::CountChanged;
         CHECK_FALSE(Socket6::diagStop(rig, rig, r));
-        STRCMP_EQUAL(fault == DiagRig::NoReset ? "reset_flag" : "initial_count", r.motor.stage);
-        LONGS_EQUAL(9, r.entryGate);
-        LONGS_EQUAL(fault == DiagRig::NoReset ? 0 : 1, r.firstGstat);
-        LONGS_EQUAL(fault == DiagRig::StaleConfig ? 1 : 0, r.firstIfcnt);
-        LONGS_EQUAL(1, rig.resets); LONGS_EQUAL(0, rig.writes); LONGS_EQUAL(0, rig.legs);
+        const char *stages[] = {"driver_status", "initial_count", "config_count"};
+        STRCMP_EQUAL(stages[i], r.motor.stage);
+        LONGS_EQUAL(0, rig.writes); LONGS_EQUAL(0, rig.stallWrites); LONGS_EQUAL(0, rig.legs);
+    }
+}
+TEST(Socket6Unloaded, UnconfirmedBaselineNeverPermitsMotionAndAttemptsBothCleanupWrites) {
+    for (unsigned index : {1u, 2u}) {
+        for (auto fault : {DiagRig::Dropped, DiagRig::Ambiguous, DiagRig::ExtraIncrement, DiagRig::MissingRead}) {
+            DiagRig rig; Socket6::DiagResult r;
+            rig.counter = 12; rig.cool = 800; rig.threshold = 150;
+            rig.failWrite = index; rig.writeFailure = fault;
+            CHECK_FALSE(Socket6::diagStop(rig, rig, r));
+            STRCMP_EQUAL(index == 1 ? "baseline_cool" : "baseline_sg", r.motor.stage);
+            LONGS_EQUAL(0, rig.legs); LONGS_EQUAL(index + 2, rig.stallWrites);
+            LONGS_EQUAL(0, rig.cool); LONGS_EQUAL(0, rig.threshold); CHECK(rig.off);
+            CHECK(r.motor.restored); LONGS_EQUAL(UINT32_MAX, r.baselineCount);
+        }
+    }
+}
+TEST(Socket6Unloaded, ConfigAndRestoreWritesAlsoRequireSingleCounterIncrements) {
+    for (unsigned index : {1u, 2u, 3u, 4u}) {
+        DiagRig rig; Socket6::DiagResult r;
+        rig.counter = 254; rig.mismatchedConfigWrite = index;
+        CHECK_FALSE(Socket6::diagStop(rig, rig, r));
+        LONGS_EQUAL(index <= 2 ? 0 : 2, rig.legs);
+        if (index <= 2) LONGS_EQUAL(0, rig.stallWrites);
+        else CHECK_FALSE(r.motor.restored);
+        CHECK(rig.off);
+    }
+}
+TEST(Socket6Unloaded, LostPerLegOrCleanupWriteFailsEvenAfterMotion) {
+    for (unsigned index : {3u, 4u, 5u, 6u, 7u, 8u, 9u}) {
+        DiagRig rig; Socket6::DiagResult r; rig.failWrite = index;
+        rig.counter = 255;
+        CHECK_FALSE(Socket6::diagStop(rig, rig, r));
+        LONGS_EQUAL(index == 3 ? 0 : index <= 6 ? 1 : 2, rig.legs);
+        CHECK(rig.off); CHECK(r.motor.restored);
+        if (index >= 8) CHECK_FALSE(r.thresholdsRestored);
     }
 }
 TEST(Socket6Unloaded, RejectUnwitnessedConfigurationAndInvalidStops) {
-    for (auto fault : {DiagRig::NoReset, DiagRig::StaleConfig, DiagRig::BadSpeed, DiagRig::NoSeparation,
+    for (auto fault : {DiagRig::StatusFault, DiagRig::CountChanged, DiagRig::BadSpeed, DiagRig::NoSeparation,
                        DiagRig::MissedEdge, DiagRig::EarlyEdge, DiagRig::ControlEdge, DiagRig::LateEdge,
                        DiagRig::ExtraPulse, DiagRig::CutSlow, DiagRig::LostLatch, DiagRig::WriteLost,
                        DiagRig::RestoreLost, DiagRig::DriverFault}) {
         DiagRig rig; rig.failure = fault; Socket6::DiagResult r;
         CHECK_FALSE(Socket6::diagStop(rig, rig, r)); CHECK(rig.off);
-        if (fault == DiagRig::NoReset || fault == DiagRig::StaleConfig) LONGS_EQUAL(0, rig.legs);
+        if (fault == DiagRig::StatusFault || fault == DiagRig::CountChanged) LONGS_EQUAL(0, rig.legs);
         if (fault == DiagRig::ControlEdge || fault == DiagRig::BadSpeed) LONGS_EQUAL(1, rig.legs);
         LONGS_EQUAL(0, rig.cool); LONGS_EQUAL(0, rig.threshold);
     }

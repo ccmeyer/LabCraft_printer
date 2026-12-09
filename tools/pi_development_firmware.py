@@ -1127,7 +1127,7 @@ def execute_firmware(request, owner):
                     if motor6:
                         analyze = motion_completion_report.analyze_sweep if sweep else motion_completion_report.analyze_socket6
                         if diag:
-                            analyze = motion_completion_report.analyze_diag_stop
+                            analyze = lambda raw: motion_completion_report.analyze_diag_stop(raw, require_counter=True)
                     result[evidence_key + "_validation"] = dict(analyze(raw),
                         report_sha256=result["collector_evidence"]["sha256"])
                     if envelope and (result["motion_validation"]["session"] != owner.id or

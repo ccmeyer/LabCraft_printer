@@ -126,7 +126,7 @@ def test_sweep_evidence_and_power_gates(pilot, bench, cadence_report, monkeypatc
 
 @pytest.mark.parametrize("fault", ["deny-fixture", "deny-recovery", "control-edge", "missed-edge", "early",
                                    "late", "extra-pulse", "slow-cut", "lost-latch", "wrong-speed", "bad-sg",
-                                   "driver-fault", "failed-restore", "missing-row"])
+                                   "driver-fault", "failed-restore", "missing-row", "missing-counts", "bad-baseline", "bad-final"])
 def test_diag_stop_evidence_and_power_gates(pilot, bench, cadence_report, monkeypatch, fault):
     check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, "diag")
 
@@ -137,11 +137,16 @@ def diag_rows(fault):
     common = dict(sg=160, drv=1 << 30, tstep=376, arm=1000, off=1)
     control = row(2741, "socket6_diag_leg", **common, thr=32, n=4000, held=4000, edges=0, at=0, cycles=0, latch=0)
     trip = row(2742, "socket6_diag_leg", **common, thr=96, n=1050, held=1050, edges=1, at=1050, cycles=86, latch=1)
-    finish = row(2740, "socket6_diag_stop", stage="restore", restore=1, thresholds=1, off=1, irq=1, uart="ok", op=0)
+    finish = row(2740, "socket6_diag_stop", stage="restore", restore=1, thresholds=1, off=1, irq=1, uart="ok", op=0,
+                 ic=254, base=2, end=11)
+    if fault == "missing-counts":
+        for field in ("ic", "base", "end"):
+            del finish["metrics"][field]
     failures = {"control-edge": (control, dict(edges=1)), "missed-edge": (trip, dict(edges=0)),
                 "early": (trip, dict(at=999, n=999, held=999)), "late": (trip, dict(at=1201, n=1201, held=1201)),
                 "extra-pulse": (trip, dict(held=1051)), "slow-cut": (trip, dict(cycles=45001)),
                 "lost-latch": (trip, dict(latch=0)), "wrong-speed": (trip, dict(tstep=760)),
+                "bad-baseline": (finish, dict(base=3)), "bad-final": (finish, dict(end=10)),
                 "bad-sg": (trip, dict(sg=220)), "driver-fault": (trip, dict(drv=0x40000008)),
                 "failed-restore": (finish, dict(thresholds=0))}
     if fault in failures:
@@ -299,6 +304,7 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
         if fault is None:
             result = remote["socket6_diag_stop"]["motion_validation"]
             assert result["control"]["n"] == 4000 and result["trip"]["n"] == 1050
+            assert result["write_counter"] == dict(initial=254, baseline=2, final=11)
         for changed in (dict(socket6_sweep=True), dict(socket6_diag_stop=False), dict(socket6_diag_stop=1),
                         dict(attended_confirmation=contract.SOCKET6_SWEEP_CONFIRMATION),
                         dict(development_artifact_sha256=contract.SOCKET6_SWEEP_IMAGE)):

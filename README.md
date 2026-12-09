@@ -570,7 +570,7 @@ candidate keeps its failed verdict after a successful release restore.
 
 ### Multi-candidate SAFE pilot
 
-For the socket 6 TMC2209 pilot, use the [wiring and session guide](firmware/docs/socket6_tmc2209_pilot.md). It describes the motor-disconnected register check, unloaded quarter-turn test, SG_RESULT speed sweep and two-threshold DIAG stop test at 37.5 RPM. Each powered test has its own attended grant.
+For the socket 6 TMC2209 pilot, use the [wiring and session guide](firmware/docs/socket6_tmc2209_pilot.md). It describes the motor-disconnected register check, unloaded quarter-turn test, SG_RESULT speed sweep and two-threshold DIAG stop test at 37.5 RPM. Each powered test has its own attended grant. The DIAG stop test establishes neutral thresholds with the bridge disabled and verifies driver writes from the observed UART counter, including rollover.
 
 For LAB-18, the [attended LC-001 pressure freshness diagnostic](docs/pi_development_workflow_plan.md#attended-lc-001-pressure-freshness-diagnostic) uses one reviewed firmware revision, an additional UART-only sensor test and verified release restoration.
 

@@ -494,17 +494,19 @@ bool Socket6_RunDiag(Socket6::DiagResult &result, char *metrics, size_t capacity
     const bool ok = irq && Socket6::diagStop(bus, fixture, result);
     fixture.disable();
     if (!ok) {
-        snprintf(metrics, capacity, "stage=%s;gate=%u;gs=%u;ic=%u;io=%u;ch=%u;cc=%u;irq=%u;off=%u;uart=%s;op=%u",
+        snprintf(metrics, capacity, "stage=%s;gate=%u;gs=%u;ic=%u;io=%u;ch=%u;cc=%u;base=%u;end=%u;irq=%u;off=%u;uart=%s;op=%u",
                  result.motor.stage, unsigned(result.entryGate), unsigned(result.firstGstat),
                  unsigned(result.firstIfcnt), unsigned(result.motor.io), unsigned(result.motor.startChop),
-                 unsigned(result.motor.startCount), unsigned(irq), unsigned(fixture.disabled()),
+                 unsigned(result.motor.startCount), unsigned(result.baselineCount), unsigned(result.finalCount),
+                 unsigned(irq), unsigned(fixture.disabled()),
                  bus.firstFailure.reason ? bus.firstFailure.reason : "ok", bus.firstFailure.op);
         return false;
     }
-    snprintf(metrics, capacity, "stage=%s;restore=%u;thresholds=%u;off=%u;irq=%u;uart=%s;op=%u",
+    snprintf(metrics, capacity, "stage=%s;restore=%u;thresholds=%u;off=%u;irq=%u;uart=%s;op=%u;ic=%u;base=%u;end=%u",
              result.motor.stage, unsigned(result.motor.restored), unsigned(result.thresholdsRestored),
              unsigned(result.motor.disabled), unsigned(irq),
-             bus.firstFailure.reason ? bus.firstFailure.reason : "ok", bus.firstFailure.op);
+             bus.firstFailure.reason ? bus.firstFailure.reason : "ok", bus.firstFailure.op,
+             unsigned(result.firstIfcnt), unsigned(result.baselineCount), unsigned(result.finalCount));
     return ok;
 }
 
