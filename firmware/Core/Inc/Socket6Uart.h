@@ -119,11 +119,11 @@ public:
         if (decode(reply, reg, value)) return true;
         return fail(reply[1] != 0xff || reply[2] != reg ? "header" : "crc");
     }
-    bool writeConfig(uint32_t value) {
+    bool writeConfig(uint32_t value, bool chop = false) {
         current = UartFailure{};
-        current.op = 0x80;
+        current.op = chop ? 0xec : 0x80;
         uint8_t bytes[8];
-        configFrame(value, bytes);
+        configFrame(value, bytes, chop);
         ClockedFrame frame(bytes, sizeof(bytes), false);
         return exchange(frame);
     }

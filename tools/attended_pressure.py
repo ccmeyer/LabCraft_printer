@@ -18,14 +18,14 @@ else:
     import run_selftest as uart
 
 
-def issue(owner, stamp, boot, prior_run, *, motion=False, envelope=False):
+def issue(owner, stamp, boot, prior_run, *, motion=False, envelope=False, socket6_motor=False):
     token = os.urandom(32).hex()
     with owner.conn:
         owner.conn.execute("""CREATE TABLE IF NOT EXISTS pressure_trains(
             session TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL, stamp TEXT NOT NULL,
             mcu_boot INTEGER NOT NULL, prior_run INTEGER NOT NULL, owner_pid INTEGER NOT NULL, state TEXT NOT NULL)""")
         owner.conn.execute("INSERT INTO pressure_trains VALUES(?,?,?,?,?,?,'issued')",
-                           (owner.id, hil.hil_digest(("2019:" if envelope else "2002:" if motion else "") + token), stamp, boot, prior_run, os.getpid()))
+                           (owner.id, hil.hil_digest(("2196:" if socket6_motor else "2019:" if envelope else "2002:" if motion else "") + token), stamp, boot, prior_run, os.getpid()))
     return token
 
 
@@ -127,6 +127,14 @@ class MotionSession(PressureSession):
     token_prefix = "2002:"
 
 
+class Socket6MotorSession(MotionSession):
+    selector = 2196
+    capability = "s6motor"
+    probe_name = "socket6_motor_probe"
+    ready_stage = "socket6_motor_ready"
+    token_prefix = "2196:"
+
+
 class ServiceMotionSession(MotionSession):
     selector = 2019
     capability = "service_2019"
@@ -192,5 +200,5 @@ def collect(session, directory, scope_type=PressureSession):
 
 if __name__ == "__main__":
     scope_type = {(): PressureSession, ("motion-2002",): MotionSession,
-                  ("motion-2019",): ServiceMotionSession}[tuple(sys.argv[3:])]
+                  ("motion-2019",): ServiceMotionSession, ("motion-socket6",): Socket6MotorSession}[tuple(sys.argv[3:])]
     sys.exit(collect(sys.argv[1], Path(sys.argv[2]), scope_type))

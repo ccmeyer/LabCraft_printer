@@ -6,6 +6,25 @@ else:
     from pressure_cadence_report import validate_attended_handshake
 
 
+def analyze_socket6(report):
+    validate_attended_handshake(report)
+    rows = report["results"]
+    if (report["profile"] != "FULL" or report["aborted"] is not False
+            or report.get("reset_report") or report.get("startup_reset_report")
+            or report["summary"] != dict(total=3, passed=3, failed=0)
+            or [(r["test_id"], r["name"]) for r in rows] != [
+                (1006, "fw_build_info"), (1041, "crash_record_retained_safe"), (2196, "socket6_unloaded_motor")]
+            or any(r["pass"] is not True for r in rows) or rows[0]["metrics"].get("s6motor") != 1):
+        raise ValueError("Incomplete unloaded socket 6 run")
+    m = rows[-1]["metrics"]
+    expected = dict(n0=800, n1=800, off=1, restore=1, irq=1)
+    if (m.get("stage") != "restore" or any(type(m.get(k)) is not int or m[k] != v for k, v in expected.items())
+            or any(type(m.get(k)) is not int or not 0 <= m[k] < 1024 for k in ("m0", "m1", "m2"))
+            or m["m1"] != (m["m0"] + 512) % 1024 or m["m2"] != m["m0"]):
+        raise ValueError("Invalid pulse count, electrical phase or bridge restoration")
+    return dict(selector=2196, run_id=report["run_id"], metrics=m)
+
+
 def analyze(report):
     rows = report["results"]
     if (report["profile"] != "FULL" or report["aborted"] is not False

@@ -33,7 +33,13 @@ LC001_OPTIMIZED_SESSION = "46a905c8-38b6-47ce-9a41-5c514cfa0f01"
 LC001_OPTIMIZED_REPORT_SHA = "340cdf3b86145faf5aa53ce3469a51fe5bbf18c5c9bef1eda3eae497626b5b13"
 
 
+SOCKET6_MOTOR_IMAGE = "23fccf9f656bed439caeb05910e8f94b8ac51a444af801a6387417cc8cff6161"
+SOCKET6_MOTOR_CONFIRMATION = "Motor power is off for the unloaded socket 6 test"
+SOCKET6_MOTOR_RECOVERY = "I confirm socket 6 motor power is physically off and reset is safe for release recovery"
+
+
 ATTENDED_FIXTURES = {
+    "attended-socket6": ("attended_socket6_id", SOCKET6_MOTOR_CONFIRMATION),
     "attended-print": ("attended_print_id", ATTENDED_PRINT),
     "attended-2002": ("attended_2002_id", ATTENDED_2002),
     "attended-2019": ("attended_2019_id", ATTENDED_2019),

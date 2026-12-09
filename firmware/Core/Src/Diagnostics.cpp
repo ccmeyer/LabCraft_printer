@@ -156,6 +156,7 @@ static constexpr DiagnosticTestDescriptor kDiagnosticTests[] = {
 #endif
     {2090u, "tmc2208_production_mres3_config", "configuration", "FULL", "explicit_selection"},
 #if LC_SOCKET6_PILOT
+    {2196u, "socket6_unloaded_motor", "motion", "FULL", "explicit_selection"},
     {1096u, "socket6_tmc2209_config", "configuration", "SAFE", "explicit_selection"},
 #endif
 #if !LC_PRODUCTION_DIAGNOSTICS
@@ -464,8 +465,12 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 
     auto emitBuild = [&]() {
       static const char stamp[] = __DATE__ " " __TIME__;
-      char metrics[112];
-      snprintf(metrics, sizeof(metrics), "version_len=%u;build_epoch=%s;attended_2104=%u;motion_2002=%u;service_2019=%u",
+      char metrics[120];
+      snprintf(metrics, sizeof(metrics), "version_len=%u;build_epoch=%s;attended_2104=%u;motion_2002=%u;service_2019=%u"
+#if LC_SOCKET6_PILOT
+               ";s6motor=1"
+#endif
+               ,
                unsigned(strlen(stamp)), stamp, unsigned(DiagnosticProfile::Developer && LC_PRESSURE_PORTS == 2),
                unsigned(DiagnosticProfile::Developer && LC_COORDINATED_XY_ISR_INSTRUMENTATION_ENABLE != 0),
                unsigned(!DiagnosticProfile::Developer));
@@ -478,6 +483,56 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
       const bool pass = BuildCrashRecordSelfTestResult(snap, metrics, sizeof(metrics));
       return runOne(1041, "crash_record_retained_safe", pass, metrics);
     };
+    if (selectedDiagnosticId == 2196u) {
+#if LC_SOCKET6_PILOT
+      if (!request.runPressureDiagnostics && emitBuild() && emitBoot() && !failed) {
+        if (!request.fullProfile) {
+          runOne(2196, "socket6_motor_probe", true, "selector=2196;actuated=0");
+          return finishSelfTestNow(false);
+        }
+        auto &gripper = Gripper::instance();
+        bool idle = Printer::instance() && Printer::instance()->idleForSensorDiagnostic() &&
+            !orchestrator._gantryMotionFailureLatched && orchestrator.waitForHomesSettled(0) &&
+            !gripper.isRefreshing() && !gripper.isRefreshTimerArmed() && !gripper.hasPendingRefresh() &&
+            PressureRegulator::tryGet(0) && PressureRegulator::regP().idleForSensorDiagnostic();
+#if LC_PRESSURE_PORTS > 1
+        idle = idle && PressureRegulator::tryGet(1) && PressureRegulator::regR().idleForSensorDiagnostic();
+#endif
+        for (auto *axis : {Stepper::stepperX(), Stepper::stepperY(), Stepper::stepperZ()})
+          idle = idle && axis && !axis->isBusy();
+        char metrics[128] = "stage=admission";
+        bool ok = false;
+        if (idle && !_selfTestAbortRequested) {
+          taskENTER_CRITICAL();
+          orchestrator._motionSessionLease.begin(runId, HAL_GetTick());
+          taskEXIT_CRITICAL();
+          sendResult(0, "selftest_progress", true, "kind=progress;stage=socket6_motor_ready");
+          const auto start = HAL_GetTick();
+          while (!orchestrator.motionSessionLive() && !_selfTestAbortRequested && HAL_GetTick()-start < 3000u) {
+            Watchdog_CheckIn(CRASH_TASK_ORCH);
+            vTaskDelay(1);
+          }
+          auto live = [&] {
+            Watchdog_CheckIn(CRASH_TASK_ORCH);
+            if (!orchestrator.motionSessionLive() || orchestrator._gantryMotionFailureLatched) return false;
+            if (HAL_GetTick() - lastProgressEmitMs >= 200u) {
+              lastProgressEmitMs = HAL_GetTick();
+              sendResult(0, "selftest_progress", true, "kind=progress;stage=socket6_motor");
+            }
+            return orchestrator.motionSessionLive();
+          };
+          if (live()) ok = Socket6_RunMotor(metrics, sizeof(metrics),
+              [](void *ctx) { return (*static_cast<decltype(live)*>(ctx))(); }, &live);
+          taskENTER_CRITICAL();
+          orchestrator._motionSessionLease.end();
+          taskEXIT_CRITICAL();
+        }
+        runOne(2196, "socket6_unloaded_motor", ok, metrics);
+      } else
+#endif
+        runOne(2196, "unsupported_diagnostic", false, "gate=socket6_motor_selector");
+      return finishSelfTestNow(false);
+    }
     if (selectedDiagnosticId == 1096u) {
 #if LC_SOCKET6_PILOT
       if (!request.fullProfile && !request.runPressureDiagnostics && !_selfTestAbortRequested) {

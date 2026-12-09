@@ -1,9 +1,110 @@
 #include "CppUTest/TestHarness.h"
 #include "Socket6Config.h"
 #include "Socket6Uart.h"
+#include "Socket6Motor.h"
 #include <initializer_list>
 
 namespace {
+struct UnloadedRig {
+    uint32_t config = 0x183, chop = 0x30000053, counter = 254, phase = 256, fault = 0;
+    unsigned writes = 0, legs = 0, ambiguousWrite = 0;
+    bool off = true, badPhase = false, lostControl = false;
+    bool read(uint8_t reg, uint32_t &value) {
+        switch (reg) {
+        case 0: value = config; break;
+        case 1: value = 0; break;
+        case 2: value = counter; break;
+        case 6: value = 0x21000000u | off; break;
+        case 0x6a: value = phase; break;
+        case 0x6c: value = chop; break;
+        case 0x6f: value = fault; break;
+        default: return false;
+        }
+        return true;
+    }
+    bool writeConfig(uint32_t value, bool chopper = false) {
+        CHECK(off);
+        (chopper ? chop : config) = value;
+        counter = (counter + 1) & 255u;
+        return ++writes != ambiguousWrite;
+    }
+    void disable() { off = true; }
+    bool disabled() const { return off; }
+    bool ready() const { return off && !(lostControl && legs); }
+    bool move(bool reverse, uint32_t &count) {
+        CHECK_EQUAL(legs != 0, reverse);
+        LONGS_EQUAL(0xc0, config & 0xcfu);
+        LONGS_EQUAL(0x04020000, chop & 0x3f020000);
+        ++legs;
+        off = false;
+        if (lostControl) { count = 1; return false; }
+        count = 800;
+        phase = (phase + (badPhase ? 511 : 512)) % 1024;
+        disable();
+        return true;
+    }
+};
+TEST_GROUP(Socket6Unloaded) {};
+TEST(Socket6Unloaded, TimerStopsAfterExactlyEightHundredRises) {
+    using Action = Socket6::PulseTrain::Action;
+    Socket6::PulseTrain train;
+    for (unsigned i = 0; i < 40; ++i) CHECK(train.tick(true) == Action::Wait);
+    for (unsigned n = 1; n <= 800; ++n) {
+        train.credit = 40;
+        CHECK(train.tick(true) == Action::Rise);
+        LONGS_EQUAL(n, train.rises);
+        CHECK(train.tick(true) == (n == 800 ? Action::Finish : Action::Fall));
+    }
+}
+TEST(Socket6Unloaded, DiagOrMissingTaskStopsPulses) {
+    using Action = Socket6::PulseTrain::Action;
+    Socket6::PulseTrain train;
+    train.settle = 0;
+    for (unsigned i = 0; i < 40; ++i) train.tick(true);
+    CHECK(train.tick(true) == Action::Abort); LONGS_EQUAL(20, train.rises);
+    train.credit = 40;
+    CHECK(train.tick(false) == Action::Abort); LONGS_EQUAL(20, train.rises);
+}
+TEST(Socket6Unloaded, UnexpectedEnabledBridgeIsDisabledBeforeAnyWrite) {
+    UnloadedRig rig; rig.off = false;
+    Socket6::MotorResult r;
+    CHECK_FALSE(Socket6::unloaded(rig, rig, r));
+    CHECK(rig.off); LONGS_EQUAL(0, rig.writes); LONGS_EQUAL(0, rig.legs);
+}
+TEST(Socket6Unloaded, QuarterTurnOutAndReturnRestoresBothRegisters) {
+    UnloadedRig rig;
+    Socket6::MotorResult r;
+    CHECK(Socket6::unloaded(rig, rig, r));
+    LONGS_EQUAL(2, rig.legs); LONGS_EQUAL(4, rig.writes);
+    LONGS_EQUAL(0x183, rig.config); LONGS_EQUAL(0x30000053, rig.chop);
+    CHECK(r.restored && r.disabled); LONGS_EQUAL(r.phase[0], r.phase[2]);
+}
+TEST(Socket6Unloaded, AmbiguousConfigurationWritesCannotStartMotion) {
+    for (unsigned ambiguous : {1u, 2u}) {
+        UnloadedRig rig; rig.ambiguousWrite = ambiguous;
+        Socket6::MotorResult r;
+        CHECK_FALSE(Socket6::unloaded(rig, rig, r));
+        LONGS_EQUAL(0, rig.legs); CHECK(r.restored && r.disabled);
+        LONGS_EQUAL(0x183, rig.config); LONGS_EQUAL(0x30000053, rig.chop);
+    }
+}
+TEST(Socket6Unloaded, FaultLostLeaseOrWrongPhasePreventsNextLeg) {
+    for (unsigned failure : {0u, 1u, 2u}) {
+        UnloadedRig rig;
+        rig.fault = failure == 0; rig.lostControl = failure == 1; rig.badPhase = failure == 2;
+        Socket6::MotorResult r;
+        CHECK_FALSE(Socket6::unloaded(rig, rig, r));
+        LONGS_EQUAL(failure ? 1 : 0, rig.legs); CHECK(r.restored && r.disabled);
+    }
+}
+TEST(Socket6Unloaded, AmbiguousRestorationFailsEvenWhenStillDisabled) {
+    for (unsigned ambiguous : {3u, 4u}) {
+        UnloadedRig rig; rig.ambiguousWrite = ambiguous;
+        Socket6::MotorResult r;
+        CHECK_FALSE(Socket6::unloaded(rig, rig, r)); LONGS_EQUAL(4, rig.writes);
+        CHECK_FALSE(r.restored); CHECK(r.disabled);
+    }
+}
 struct Chip {
     uint32_t pins = 0x21000001, config = 0xc1;
     uint8_t counter = 255;

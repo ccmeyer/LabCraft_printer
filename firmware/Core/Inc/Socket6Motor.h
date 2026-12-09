@@ -1,0 +1,64 @@
+#pragma once
+#include "Socket6Config.h"
+
+namespace Socket6 {
+constexpr unsigned quarterTurn = 800; // 200 full steps/rev at 16 microsteps
+struct PulseTrain {
+    volatile uint32_t rises = 0, credit = 40;
+    unsigned settle = 40;
+    bool high = false;
+    enum class Action { Wait, Rise, Fall, Finish, Abort };
+    Action tick(bool intact) {
+        if (!intact || !credit) return Action::Abort;
+        --credit;
+        if (settle) { --settle; return Action::Wait; }
+        high = !high;
+        if (high) { ++rises; return Action::Rise; }
+        return rises == quarterTurn ? Action::Finish : Action::Fall;
+    }
+};
+struct MotorResult {
+    uint32_t phase[3]{}, pulses[2]{}, status = 0, global = 0, io = 0;
+    bool restored = false, disabled = false;
+    const char *stage = "identity";
+};
+
+template<class Bus, class Fixture> bool unloaded(Bus &bus, Fixture &fixture, MotorResult &r) {
+    uint32_t config, chop, firstCount;
+    if (!fixture.disabled()) { fixture.disable(); return false; }
+    if (!fixture.ready() || !bus.read(6, r.io) || !validPins(r.io) ||
+        !bus.read(0, config) || !bus.read(0x6c, chop) || !(chop & 15u) ||
+        !bus.read(2, firstCount) || firstCount > 255) return false;
+    // Internal full-scale reference, external sense resistors, StealthChop.
+    // VSENSE=1: <= 0.98 A RMS with the BTT v1.3 carrier's 110 mOhm resistors.
+    const uint32_t runConfig = (config & ~0x0fu) | 0xc0u;
+    const uint32_t runChop = (chop & ~(0x3fu << 24)) | (4u << 24) | (1u << 17);
+    auto equals = [&](uint8_t reg, uint32_t expected) {
+        uint32_t value;
+        return bus.read(reg, value) && value == expected;
+    };
+    auto healthy = [&] {
+        return bus.read(1, r.global) && !(r.global & 6u) && bus.read(0x6f, r.status) &&
+               !(r.status & 0xf3fu) && fixture.ready();
+    };
+    r.stage = "config";
+    bool ok = bus.writeConfig(runConfig) && bus.writeConfig(runChop, true) &&
+        equals(0, runConfig) && equals(0x6c, runChop) && equals(2, uint8_t(firstCount + 2)) &&
+        healthy() && bus.read(0x6a, r.phase[0]) && r.phase[0] < 1024;
+    for (unsigned leg = 0; ok && leg < 2; ++leg) {
+        r.stage = leg ? "return" : "out";
+        ok = fixture.move(leg != 0, r.pulses[leg]) && r.pulses[leg] == quarterTurn &&
+            healthy() && bus.read(0x6a, r.phase[leg+1]) &&
+            r.phase[leg+1] == ((r.phase[leg] + 512u) & 1023u);
+    }
+    fixture.disable();
+    if (ok) r.stage = "restore";
+    // A timed-out write can still have reached the carrier. Attempt both
+    // original values with the bridge disabled even after a partial setup.
+    const bool chopBack = bus.writeConfig(chop, true) && equals(0x6c, chop);
+    const bool configBack = bus.writeConfig(config) && equals(0, config);
+    r.restored = chopBack && configBack;
+    r.disabled = fixture.disabled() && bus.read(6, r.io) && validPins(r.io);
+    return ok && r.restored && r.disabled && equals(2, uint8_t(firstCount + 4));
+}
+}

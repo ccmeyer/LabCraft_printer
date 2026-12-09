@@ -108,11 +108,39 @@ class PressurePort:
 
 @pytest.mark.parametrize("fault", [None, "probe", "boot", "revoke-home", "revoke-pressure",
                                    "expire-home", "expire-pressure", "uart-loss"])
-@pytest.mark.parametrize("motion", [False, True], ids=["pressure2104", "motion2002"])
+@pytest.mark.parametrize("motion", [False, True, "socket6"], ids=["pressure2104", "motion2002", "socket6"])
 def test_attended_dispatch_to_release(pilot, bench, cadence_report, monkeypatch, fault, motion):
+    check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
+
+
+@pytest.mark.parametrize("fault", ["deny-fixture", "deny-recovery", "wrong-phase"])
+def test_unloaded_motor_failure_paths(pilot, bench, cadence_report, monkeypatch, fault):
+    check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, "socket6")
+
+
+def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion):
     scope = attended.MotionSession if motion else attended.PressureSession
     action = "attended-2002" if motion else "attended-2104"
     confirmation = contract.ATTENDED_2002 if motion else contract.ATTENDED_2104
+    motor6 = motion == "socket6"
+    gates = []
+    if motor6:
+        import hashlib
+        from tools import service_motion
+        scope = attended.Socket6MotorSession
+        action, confirmation = "attended-socket6", contract.SOCKET6_MOTOR_CONFIRMATION
+        digest = hashlib.sha256(pilot.corrected).hexdigest()
+        monkeypatch.setattr(contract, "SOCKET6_MOTOR_IMAGE", digest)
+        monkeypatch.setitem(pilot.worker, "SOCKET6_MOTOR_IMAGE", digest)
+        monkeypatch.setitem(sys.modules, "service_motion", service_motion)
+        real_open = service_motion.open_gate
+        def operator(db, session, run, stage, limit):
+            real_open(db, session, run, stage, limit)
+            nonce, = db.execute("SELECT nonce FROM motion_2019_gates WHERE session=? AND stage=?", (session, stage)).fetchone()
+            gates.append(stage)
+            accepted = (fault, stage) not in {("deny-fixture", "socket6-fixture"), ("deny-recovery", "socket6-recovery")}
+            service_motion.answer_gate(db, session, run, stage, nonce, accepted)
+        monkeypatch.setattr(service_motion, "open_gate", operator)
     key = str(uuid4())
     root = pilot.root / "control"
     offset = [0]
@@ -124,7 +152,10 @@ def test_attended_dispatch_to_release(pilot, bench, cadence_report, monkeypatch,
 
     rows = cadence_report["results"]
     stamp = contract.pilot_build_stamp(pilot.corrected)
-    if motion:
+    if motor6:
+        rows = rows[:2] + [dict(test_id=2196, name="socket6_unloaded_motor",
+            metrics=dict(stage="restore", n0=800, n1=800, m0=16, m1=528, m2=17 if fault == "wrong-phase" else 16, off=1, restore=1, irq=1), **{"pass": True})]
+    elif motion:
         rows = rows[:2] + [dict(test_id=2002, name="motion_absolute_move_bounds_full",
             metrics=dict(home=3, legs=3, normal=5, inject=2, recover=2, ep=7, stop=7, t0=2100, t1=2090, t2=2180), **{"pass": True})]
     rows[0]["metrics"].update(build_epoch=stamp, **{scope.capability: 1})
@@ -147,10 +178,12 @@ def test_attended_dispatch_to_release(pilot, bench, cadence_report, monkeypatch,
                 with redirect_stdout(io.StringIO()):
                     code = attended.collect(key, Path(command[-2] if motion else command[-1]), scope)
                     if motion:
-                        assert command[-1] == "motion-2002"
+                        assert command[-1] == ("motion-socket6" if motor6 else "motion-2002")
             except (ValueError, OSError) as exc:
                 return subprocess.CompletedProcess(command, 1, "", str(exc))
             return subprocess.CompletedProcess(command, code, "", "")
+        if motor6 and "bash" in command and Path(command[command.index("--report")+1]).parent.name == "released-restore":
+            assert gates == ["socket6-fixture", "socket6-recovery"] and fault != "deny-recovery"
         result = previous(command, **kwargs)
         if "bash" in command:
             out = Path(command[command.index("--report") + 1])
@@ -167,7 +200,11 @@ def test_attended_dispatch_to_release(pilot, bench, cadence_report, monkeypatch,
         "--pilot-machine-uuid", pilot.uuid, "--execute", "--bench-mode", "--pilot-expires-utc", expiry)
     remote = report["remote_roundtrip"]
     assert (code == 0) == (fault is None), remote.get(action.replace("-", "_"), remote)
-    assert port.starts == (["SAFE"] if fault == "probe" else ["SAFE", "FULL"]), remote
+    assert port.starts == ([] if fault == "deny-fixture" else ["SAFE"] if fault == "probe" else ["SAFE", "FULL"]), remote
+    if fault == "deny-recovery":
+        assert remote["final_firmware_role"] == "recovery-required" and "leave" not in bench[0]
+        assert pilot.dispatched == [pilot.corrected]
+        return
     if fault in ("probe", "boot"):
         assert port.resumes == 0
     if fault and fault.startswith(("revoke", "expire")):

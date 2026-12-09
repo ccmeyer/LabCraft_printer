@@ -1,6 +1,7 @@
 #include "Socket6Pilot.h"
 #if defined(LC_SOCKET6_PILOT) && LC_SOCKET6_PILOT
 #include "Socket6Uart.h"
+#include "Socket6Motor.h"
 #include "main.h"
 #include "FreeRTOS.h"
 #include "task.h"
@@ -42,7 +43,38 @@ volatile uint32_t missedCycles = 0;
 uint32_t previousTick = 0, quarterCycles = 0;
 bool firstTick = false;
 
+// TIM11 gives the motor a finite pulse budget independent of task scheduling.
+struct MotorTrain {
+    Socket6::PulseTrain pulse;
+    volatile bool done = false, ok = false;
+    uint32_t beforeEdges = 0;
+};
+MotorTrain *volatile activeTrain = nullptr;
+void bridgeOff() {
+    GPIOD->BSRR = GPIO_PIN_4;
+    GPIOE->BSRR = GPIO_PIN_2 << 16;
+}
+void motorTick(MotorTrain &train) {
+    using Action = Socket6::PulseTrain::Action;
+    switch (train.pulse.tick(edges == train.beforeEdges && !(GPIOG->IDR & GPIO_PIN_15))) {
+    case Action::Wait: return;
+    case Action::Rise: GPIOE->BSRR = GPIO_PIN_2; return;
+    case Action::Fall: GPIOE->BSRR = GPIO_PIN_2 << 16; return;
+    case Action::Finish: train.ok = true; break;
+    case Action::Abort: break;
+    }
+    bridgeOff();
+    TIM11->CR1 = 0;
+    TIM11->DIER = 0;
+    __DMB();
+    train.done = true;
+}
 void uartTimerIRQ() {
+    if (activeTrain && (TIM11->SR & TIM_SR_UIF)) {
+        TIM11->SR = 0;
+        motorTick(*activeTrain);
+        return;
+    }
     auto *frame = activeFrame;
     if (!frame || !(TIM11->SR & TIM_SR_UIF)) return;
     TIM11->SR = 0;
@@ -112,6 +144,62 @@ const char *UartPin::clockFrame(Socket6::ClockedFrame &frame, uint32_t quarter, 
     return nullptr;
 }
 
+class MotorFixture {
+    bool (*live)(void *);
+    void *context;
+    const uint32_t initialEdges;
+public:
+    MotorFixture(bool (*guard)(void *), void *data) : live(guard), context(data), initialEdges(edges) {}
+    void disable() { bridgeOff(); }
+    bool disabled() const { return (GPIOD->IDR & GPIO_PIN_4) && !(GPIOE->IDR & GPIO_PIN_2); }
+    bool ready() const {
+        return disabled() && live(context) && edges == initialEdges && !(GPIOG->IDR & GPIO_PIN_15);
+    }
+    bool move(bool reverse, uint32_t &count) {
+        if (!ready() || activeFrame || activeTrain || __HAL_RCC_TIM11_IS_CLK_ENABLED() ||
+            NVIC_GetEnableIRQ(uartIRQ) || NVIC_GetPendingIRQ(uartIRQ) ||
+            (TIM1->DIER & (TIM_DIER_TIE | TIM_DIER_COMIE)) || SystemCoreClock != 180000000u ||
+            (RCC->CFGR & RCC_CFGR_PPRE2) != RCC_CFGR_PPRE2_DIV2) return false;
+        const auto priority = NVIC_GetPriority(uartIRQ);
+        __HAL_RCC_TIM11_CLK_ENABLE();
+        __HAL_RCC_TIM11_FORCE_RESET();
+        __HAL_RCC_TIM11_RELEASE_RESET();
+        TIM11->PSC = 1;
+        TIM11->ARR = 44999; // 180 MHz / 2 / 45000 = 2000 timer ticks per second
+        TIM11->EGR = TIM_EGR_UG;
+        TIM11->SR = 0;
+        MotorTrain train;
+        train.beforeEdges = initialEdges;
+        GPIOE->BSRR = reverse ? GPIO_PIN_3 : GPIO_PIN_3 << 16;
+        activeTrain = &train;
+        __DMB();
+        NVIC_SetPriority(uartIRQ, 4);
+        NVIC_EnableIRQ(uartIRQ);
+        if (ready()) {
+            GPIOD->BSRR = GPIO_PIN_4 << 16;
+            TIM11->DIER = TIM_DIER_UIE;
+            TIM11->CR1 = TIM_CR1_CEN;
+            const auto start = HAL_GetTick();
+            while (!train.done && live(context) && HAL_GetTick() - start < 950u) {
+                train.pulse.credit = 40; // Cut bridge enable within 20 ms if the task stalls.
+                vTaskDelay(1);
+            }
+        }
+        NVIC_DisableIRQ(uartIRQ);
+        __DSB(); __ISB();
+        disable();
+        TIM11->CR1 = 0;
+        TIM11->DIER = 0;
+        TIM11->SR = 0;
+        activeTrain = nullptr;
+        NVIC_ClearPendingIRQ(uartIRQ);
+        NVIC_SetPriority(uartIRQ, priority);
+        __HAL_RCC_TIM11_CLK_DISABLE();
+        count = train.pulse.rises;
+        return train.done && train.ok && ready();
+    }
+};
+
 bool checkInterruptRoute() {
     // EXTI14 remains PG14, EXTI15 selects PG15. Exercise only the latter
     // through the NVIC while J34 is electrically LOW. No output drives J34.
@@ -160,6 +248,33 @@ void Socket6_DiagIRQ(void) {
         __HAL_GPIO_EXTI_CLEAR_IT(GPIO_PIN_15);
         ++edges;
     }
+}
+
+int Socket6_RunMotor(char *metrics, size_t capacity, bool (*live)(void *), void *context) {
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+    UartPin line;
+    Socket6::Uart<UartPin> bus(line, SystemCoreClock / (19200 * 4));
+    Socket6::MotorResult result;
+    const bool irq = checkInterruptRoute();
+    MotorFixture fixture(live, context);
+    const bool ok = irq && Socket6::unloaded(bus, fixture, result);
+    fixture.disable();
+    GPIOE->BSRR = GPIO_PIN_3 << 16;
+    if (!ok) {
+        const auto &f = bus.firstFailure;
+        snprintf(metrics, capacity, "stage=%s;uart=%s;op=%u;io=%lu;g=%lu;drv=%lu;n0=%lu;n1=%lu;m0=%lu;m1=%lu;m2=%lu;back=%u;irq=%u",
+            result.stage, f.reason ? f.reason : "ok", f.op, (unsigned long)result.io, (unsigned long)result.global,
+            (unsigned long)result.status, (unsigned long)result.pulses[0], (unsigned long)result.pulses[1],
+            (unsigned long)result.phase[0], (unsigned long)result.phase[1], (unsigned long)result.phase[2],
+            unsigned(result.restored), unsigned(irq));
+        return false;
+    }
+    snprintf(metrics, capacity, "stage=%s;n0=%lu;n1=%lu;m0=%lu;m1=%lu;m2=%lu;restore=%u;off=%u;irq=%u",
+        result.stage, (unsigned long)result.pulses[0], (unsigned long)result.pulses[1],
+        (unsigned long)result.phase[0], (unsigned long)result.phase[1], (unsigned long)result.phase[2],
+        unsigned(result.restored), unsigned(result.disabled), unsigned(irq));
+    return ok;
 }
 
 int Socket6_Check(char *metrics, size_t capacity) {

@@ -1018,6 +1018,10 @@ Five measurement rows follow the build and boot witnesses. Rows 1050â€“1051
 
 The owner closes by restoring v1.3.1, verifying strict SAFE 30/30 and returning normal host access. The Pi records `pressure-freshness/pressure-report.json`; the Windows roundtrip receipt includes the raw report and its digest. A failed diagnostic remains a failed session even when recovery succeeds. Reconcile an interruption with the existing session lookup/close and recovery procedure. Use the `pressure_freshness_v1` qualification manifest to normalize the raw report offline. LAB-11 covers per-port sample age and freshness-related pulse delays under representative load.
 
+### Attended socket 6 unloaded motor
+
+The [socket 6 pilot guide](../firmware/docs/socket6_tmc2209_pilot.md) covers the fixed two-leg selector, its single-use grant, the motor power ON and OFF prompts, and released restoration. The Pi retains the machine lock and results across an observer disconnect.
+
 ### Attended Production operator print
 
 Use the operator print campaign on LC-001 to qualify normal head calibration and one full array with the Production image whose SHA-256 begins with `d39162bb`. Windows starts the session through `tools/run_pi_development_hardware.ps1`. The detached Pi owner retains the bench reservation from candidate readback through verified release restoration.
