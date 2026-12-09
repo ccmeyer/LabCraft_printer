@@ -1,6 +1,8 @@
 import os
 import sqlite3
+import sys
 import time
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -71,3 +73,29 @@ def test_cannot_replay_a_pull_or_turn_an_uncertain_start_into_a_second_permit(tm
         confirm(first.gate("observe"), 72, "stopped_at_pad")
         assert issue(second, 72) != token
         assert not scope.allowed()
+
+
+@pytest.mark.parametrize("answer,observation", [(b"C\n", "stopped_at_pad"), (b"S\n", "skipped_at_pad"),
+    (b"E\n", "stopped_before_pad"), (b"F\n", "free_move_completed"), (b"M\n", "did_not_reach_or_stall"),
+    (b"U\n", "uncertain")])
+def test_operator_terminal_rejects_yes_as_a_mechanical_observation(tmp_path, monkeypatch, capsys, answer, observation):
+    session = str(uuid4())
+    now = [100.]
+    monkeypatch.setattr(hil, "hil_control_root", lambda: tmp_path)
+    monkeypatch.setattr(hil, "hil_clock", lambda: now[0])
+    monkeypatch.setattr(hil, "hil_boot_id", lambda: "boot")
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(fileno=lambda: 42, isatty=lambda: True))
+    monkeypatch.setitem(sys.modules, "termios", SimpleNamespace(tcflush=lambda *_: None, TCIFLUSH=0))
+    monkeypatch.setattr(service_motion.select, "select", lambda readers, *_: (readers, [], []))
+    replies = iter([b"Y\n", answer])
+    monkeypatch.setattr(os, "read", lambda *_: next(replies))
+    monkeypatch.setattr(time, "sleep", lambda _: now.__setitem__(0, 3001.))
+    with sqlite3.connect(tmp_path / "sessions.sqlite") as db:
+        db.execute("CREATE TABLE sessions(id TEXT, state TEXT, close_requested INTEGER, boot TEXT, expires REAL)")
+        db.execute("INSERT INTO sessions VALUES(?, 'open', 0, 'boot', 3000)", (session,))
+        db.commit()
+        service_motion.open_gate(db, session, 13, Trial(2, 16, "contact").gate("observe"), 120)
+        service_motion.operator_console(session)
+        assert db.execute("SELECT answer FROM motion_2019_gates").fetchone() == (observation,)
+    prompt = capsys.readouterr().out
+    assert "SGTHRS 16" in prompt and "Please enter C/S/E/F/M/U." in prompt

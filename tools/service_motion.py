@@ -187,7 +187,10 @@ def operator_console(session):
                     if observing:
                         choices = "/".join(y_search.OBSERVATIONS).upper()
                     prompt = y_search.prompt(trial, stage.split("-")[-1]) if trial else PROMPTS[stage]
-                    print(f"{prompt}\nEnter {choices} and press Enter.", flush=True)
+                    instruction = ("Type Y to confirm or N to decline, then press Enter."
+                                   if choices == "Y/N" else f"Enter {choices} and press Enter.")
+                    retry = "Please enter Y or N." if choices == "Y/N" else f"Please enter {choices}."
+                    print(f"{prompt}\n{instruction}", flush=True)
                     try:
                         while gate_status(db, session, stage) == "pending":
                             if not select.select([fd], [], [], 0.2)[0]:
@@ -204,10 +207,10 @@ def operator_console(session):
                             if observing:
                                 observed = y_search.OBSERVATIONS.get(reply.decode("ascii", errors="replace"))
                                 if not observed:
-                                    print(f"Please enter {choices}.", flush=True)
+                                    print(retry, flush=True)
                                     continue
                             if not line.endswith(b"\n") or not (observed or affirmative or reply in (b"n", b"no", b"abort")):
-                                print(f"Please enter {choices}.", flush=True)
+                                print(retry, flush=True)
                                 continue
                             answer_gate(db, session, run, stage, nonce, observed or affirmative)
                             print("Recorded." if observing or stage == Y_FOAM_OBSERVE else "Confirmed." if affirmative else "Declined.", flush=True)
