@@ -2,6 +2,7 @@
 #include "Socket6Config.h"
 #include "Socket6Uart.h"
 #include "Socket6Sweep.h"
+#include "Socket6Diag.h"
 #include <initializer_list>
 
 namespace {
@@ -103,6 +104,110 @@ TEST(Socket6Unloaded, AmbiguousRestorationFailsEvenWhenStillDisabled) {
         Socket6::MotorResult r;
         CHECK_FALSE(Socket6::unloaded(rig, rig, r)); LONGS_EQUAL(4, rig.writes);
         CHECK_FALSE(r.restored); CHECK(r.disabled);
+    }
+}
+TEST(Socket6Unloaded, PhysicalEdgeCutsAnActiveTrainAndPreservesFirstWitness) {
+    Socket6::DiagLeg leg;
+    struct { Socket6::DiagLeg *diag; Socket6::PulseTrain pulse; bool done, ok; } train{&leg, {}, false, true};
+    volatile bool latched = false;
+    bool bridge = true, timer = true;
+    unsigned cuts = 0;
+    train.pulse.settle = 0;
+    CHECK(train.pulse.tick(true) == Socket6::PulseTrain::Action::Rise);
+    auto cut = [&] {
+        bridge = false; timer = false;
+        return ++cuts * 90u;
+    };
+    Socket6::latchDiagStop(train, latched, cut);
+    CHECK(!bridge && !timer && latched && train.done && !train.ok);
+    for (int i = 0; i < 400; ++i) CHECK(train.pulse.tick(!latched) == Socket6::PulseTrain::Action::Abort);
+    Socket6::latchDiagStop(train, latched, cut);
+    LONGS_EQUAL(1, train.pulse.rises); LONGS_EQUAL(1, leg.edgeAt);
+    LONGS_EQUAL(90, leg.cutCycles); LONGS_EQUAL(2, cuts);
+}
+TEST(Socket6Unloaded, SpeedWindowArmsOnlyAfterTheWriteCrc) {
+    uint8_t bytes[8]; Socket6::registerFrame(Socket6::WriteReg::CoolThreshold, 500, bytes);
+    LONGS_EQUAL(0x94, bytes[2]); LONGS_EQUAL(1, bytes[5]); LONGS_EQUAL(244, bytes[6]);
+    LONGS_EQUAL(Socket6::crc(bytes, 7), bytes[7]);
+    struct { void drive(bool) {} void release() {} bool level() { return true; } } pin;
+    Socket6::ClockedFrame frame(bytes, 8, false);
+    for (unsigned tick = 0; tick <= 320; ++tick) {
+        CHECK_EQUAL(tick == 316, frame.finishingSpeedEnable()); frame.tick(pin);
+    }
+    Socket6::registerFrame(Socket6::WriteReg::StallThreshold, 96, bytes);
+    LONGS_EQUAL(0xc0, bytes[2]); LONGS_EQUAL(96, bytes[6]);
+}
+struct DiagRig : UnloadedRig {
+    enum Fault { None, NoReset, StaleConfig, BadSpeed, NoSeparation, MissedEdge, EarlyEdge,
+                 ControlEdge, LateEdge, ExtraPulse, CutSlow, LostLatch, WriteLost, RestoreLost, DriverFault };
+    Fault failure = None;
+    unsigned cool = 0, threshold = 0, speed = 0, resets = 0;
+    bool trip = false;
+    DiagRig() { counter = 0; }
+    bool ready() const { return off && !trip; }
+    bool read(uint8_t reg, uint32_t &v) {
+        if (reg == 1) { v = (!resets++ && failure != NoReset) ? 1 : 0; return true; }
+        if (reg == 2 && failure == StaleConfig && !writes) { v = 1; return true; }
+        if (reg == 0x6f && !off) { v = 1u << 30; return true; }
+        if (reg == 0x6f && failure == DriverFault && trip) { v = 1; return true; }
+        if (reg == 0x12) { v = failure == BadSpeed ? 700 : 376; return true; }
+        if (reg == 0x41) { v = failure == NoSeparation ? 192 + 2 : 160; return true; }
+        return UnloadedRig::read(reg, v);
+    }
+    bool writeRegister(Socket6::WriteReg reg, unsigned v) {
+        if (reg == Socket6::WriteReg::StallThreshold) {
+            CHECK(off); CHECK(v == 0 || v == 32 || v == 96); threshold = v;
+        } else {
+            CHECK(reg == Socket6::WriteReg::CoolThreshold);
+            CHECK(v == 0 ? off : !off && v == 500); cool = v;
+        }
+        if (failure == WriteLost && cool == 500) return false;
+        counter = (counter + 1) & 255u;
+        return !(failure == RestoreLost && threshold == 0);
+    }
+    bool waitFor(unsigned n) { speed = n; return running(); }
+    bool running() const { return !off && !trip; }
+    unsigned position() const { return speed; }
+    template<class Bus, class Arm> bool diagRun(Bus &bus, Socket6::DiagLeg &r, Arm arm) {
+        CHECK(ready()); CHECK_EQUAL(0, cool); CHECK_EQUAL(r.threshold, threshold);
+        ++legs; off = false;
+        const bool prepared = Socket6::prepareDiag(bus, *this, r);
+        const bool ok = prepared && arm();
+        r.armed = ok && failure != EarlyEdge;
+        if (ok) {
+            bool signal = (threshold == 96 && failure != MissedEdge) || failure == ControlEdge;
+            r.pulses = signal ? r.armAt + (failure == LateEdge ? 400 : 52) : 4000;
+            if (signal) {
+                r.edges = 1; r.captured = true; r.edgeAt = r.pulses; trip = failure != LostLatch;
+                r.cutCycles = failure == CutSlow ? 46000 : 95;
+            }
+            r.observed = r.pulses + (failure == ExtraPulse);
+        }
+        r.latched = trip;
+        disable(); r.off = off;
+        return ok;
+    }
+};
+TEST(Socket6Unloaded, TwoThresholdsOnePhysicalStopAndNoRearm) {
+    DiagRig rig; Socket6::DiagResult r;
+    CHECK(Socket6::diagStop(rig, rig, r));
+    LONGS_EQUAL(2, rig.legs); LONGS_EQUAL(11, rig.counter); CHECK_FALSE(rig.ready());
+    LONGS_EQUAL(4000, r.legs[0].pulses); LONGS_EQUAL(852, r.legs[1].pulses);
+    LONGS_EQUAL(0, rig.cool); LONGS_EQUAL(0, rig.threshold);
+    CHECK(r.thresholdsRestored && r.motor.disabled && r.motor.restored);
+    Socket6::DiagResult again;
+    CHECK_FALSE(Socket6::diagStop(rig, rig, again)); LONGS_EQUAL(2, rig.legs);
+}
+TEST(Socket6Unloaded, RejectUnwitnessedConfigurationAndInvalidStops) {
+    for (auto fault : {DiagRig::NoReset, DiagRig::StaleConfig, DiagRig::BadSpeed, DiagRig::NoSeparation,
+                       DiagRig::MissedEdge, DiagRig::EarlyEdge, DiagRig::ControlEdge, DiagRig::LateEdge,
+                       DiagRig::ExtraPulse, DiagRig::CutSlow, DiagRig::LostLatch, DiagRig::WriteLost,
+                       DiagRig::RestoreLost, DiagRig::DriverFault}) {
+        DiagRig rig; rig.failure = fault; Socket6::DiagResult r;
+        CHECK_FALSE(Socket6::diagStop(rig, rig, r)); CHECK(rig.off);
+        if (fault == DiagRig::NoReset || fault == DiagRig::StaleConfig) LONGS_EQUAL(0, rig.legs);
+        if (fault == DiagRig::ControlEdge || fault == DiagRig::BadSpeed) LONGS_EQUAL(1, rig.legs);
+        LONGS_EQUAL(0, rig.cool); LONGS_EQUAL(0, rig.threshold);
     }
 }
 struct SweepRig : UnloadedRig {

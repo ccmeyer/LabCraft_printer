@@ -32,6 +32,8 @@ This document maps the `firmware/` directory, startup/runtime entry points, majo
 - Build/IDE metadata present in-tree:
   - `.project`, `.cproject`, `.mxproject`, `.ioc`, `.settings/`, `.metadata/`, `Debug/`, `Debug_Legacy/`.
 
+The [socket 6 pilot](socket6_tmc2209_pilot.md) uses `Socket6Pilot.cpp` for the private UART, STEP timer and PG15 interrupt. `Socket6Diag.h` owns the two threshold settings, first-edge stop latch and acceptance checks for the dedicated DIAG image. Selector 2740 enters through `Diagnostics.cpp`.
+
 ## 2) Runtime Entry Points and Forever Loops
 
 ### Boot/system init

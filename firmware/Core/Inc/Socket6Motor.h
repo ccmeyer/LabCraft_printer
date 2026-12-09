@@ -24,7 +24,7 @@ struct MotorResult {
 };
 
 template<class Bus, class Fixture, class Run>
-bool configuredMotor(Bus &bus, Fixture &fixture, MotorResult &r, Run run) {
+bool configuredMotor(Bus &bus, Fixture &fixture, MotorResult &r, Run run, unsigned extraWrites = 0) {
     uint32_t config, chop, firstCount;
     if (!fixture.disabled()) { fixture.disable(); return false; }
     if (!fixture.ready() || !bus.read(6, r.io) || !validPins(r.io) ||
@@ -55,7 +55,7 @@ bool configuredMotor(Bus &bus, Fixture &fixture, MotorResult &r, Run run) {
     const bool configBack = bus.writeConfig(config) && equals(0, config);
     r.restored = chopBack && configBack;
     r.disabled = fixture.disabled() && bus.read(6, r.io) && validPins(r.io);
-    return ok && r.restored && r.disabled && equals(2, uint8_t(firstCount + 4));
+    return ok && r.restored && r.disabled && equals(2, uint8_t(firstCount + 4 + extraWrites));
 }
 
 template<class Bus, class Fixture> bool unloaded(Bus &bus, Fixture &fixture, MotorResult &r) {

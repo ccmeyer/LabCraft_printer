@@ -26,10 +26,15 @@ inline void readFrame(uint8_t reg, uint8_t (&frame)[4]) {
     frame[0] = 5; frame[1] = 0; frame[2] = reg; frame[3] = crc(frame, 3);
 }
 
-inline void configFrame(uint32_t value, uint8_t (&frame)[8], bool chop = false) {
-    frame[0] = 5; frame[1] = 0; frame[2] = chop ? 0xec : 0x80;
+enum class WriteReg : uint8_t { Config = 0x00, Chop = 0x6c, StallThreshold = 0x40, CoolThreshold = 0x14 };
+inline void registerFrame(WriteReg reg, uint32_t value, uint8_t (&frame)[8]) {
+    frame[0] = 5; frame[1] = 0; frame[2] = uint8_t(reg) | 0x80;
     for (unsigned i = 0; i < 4; ++i) frame[3+i] = uint8_t(value >> (24 - 8*i));
     frame[7] = crc(frame, 7);
+}
+
+inline void configFrame(uint32_t value, uint8_t (&frame)[8], bool chop = false) {
+    registerFrame(chop ? WriteReg::Chop : WriteReg::Config, value, frame);
 }
 
 struct Result {

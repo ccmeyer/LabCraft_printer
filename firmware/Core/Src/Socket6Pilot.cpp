@@ -11,6 +11,7 @@ namespace {
 constexpr uint32_t swd = GPIO_PIN_13 | GPIO_PIN_14;
 constexpr uint32_t uart = GPIO_PIN_1;
 volatile uint32_t edges = 0;
+volatile bool motorTripLatched = false;
 
 // PE1 belongs exclusively to socket 6. Set the latch before connecting its
 // push-pull output. All register mode changes below affect PE1 only.
@@ -43,6 +44,7 @@ public:
 constexpr IRQn_Type uartIRQ = TIM1_TRG_COM_TIM11_IRQn;
 Socket6::ClockedFrame *volatile activeFrame = nullptr;
 volatile bool frameDone = false;
+Socket6::DiagLeg *volatile pendingArm = nullptr;
 volatile uint32_t missedCycles = 0;
 uint32_t previousTick = 0, quarterCycles = 0;
 bool firstTick = false;
@@ -93,8 +95,12 @@ void uartTimerIRQ() {
     if (lag > quarterCycles / 2 || phase > quarterCycles / 2) {
         missedCycles = lag > phase ? lag : phase;
         pin.release();
-    } else if (!frame->tick(pin)) {
-        return;
+    } else {
+        const bool arming = pendingArm && frame->finishingSpeedEnable();
+        const bool done = frame->tick(pin);
+        if (arming && !pendingArm->captured && !(EXTI->PR & GPIO_PIN_15) && !(GPIOG->IDR & GPIO_PIN_15))
+            pendingArm->armed = true;
+        if (!done) return;
     }
     TIM11->CR1 = 0;
     TIM11->DIER = 0;
@@ -156,7 +162,8 @@ public:
     MotorFixture(bool (*guard)(void *), void *data) : live(guard), context(data), initialEdges(edges) {}
     void disable() { bridgeOff(); }
     bool disabled() const { return (GPIOD->IDR & GPIO_PIN_4) && !(GPIOE->IDR & GPIO_PIN_2); }
-    bool intact() const { return live(context) && edges == initialEdges && !(GPIOG->IDR & GPIO_PIN_15); }
+    bool authorized() const { return live(context); }
+    bool intact() const { return !motorTripLatched && authorized() && edges == initialEdges && !(GPIOG->IDR & GPIO_PIN_15); }
     bool ready() const { return disabled() && intact(); }
     bool move(bool reverse, uint32_t &count) {
         if (!ready() || activeFrame || activeTrain || __HAL_RCC_TIM11_IS_CLK_ENABLED() ||
@@ -207,6 +214,7 @@ public:
 // output channels disconnected. TIM11 continues to service UART in parallel.
 struct SweepTrain {
     Socket6::PulseTrain pulse;
+    Socket6::DiagLeg *diag = nullptr;
     uint32_t edgeBase = 0, periodCycles = 0, previous = 0;
     bool first = true;
     volatile bool done = false, ok = false;
@@ -223,7 +231,7 @@ void sweepIRQ() {
     train->first = false;
     train->previous = now;
     using Action = Socket6::PulseTrain::Action;
-    switch (train->pulse.tick(timely && edges == train->edgeBase && !(GPIOG->IDR & GPIO_PIN_15))) {
+    switch (train->pulse.tick(timely && !motorTripLatched && !(EXTI->PR & GPIO_PIN_15) && edges == train->edgeBase && !(GPIOG->IDR & GPIO_PIN_15))) {
     case Action::Wait: return;
     case Action::Rise: GPIOE->BSRR = GPIO_PIN_2; return;
     case Action::Fall: GPIOE->BSRR = GPIO_PIN_2 << 16; return;
@@ -263,7 +271,11 @@ public:
         return running();
     }
 
-    template<class Bus> bool plateau(Bus &bus, unsigned hz, Socket6::SpeedRecord &record) {
+    bool serviceUart() {
+        if (running()) return true;
+        return train->diag && train->diag->captured && disabled() && authorized();
+    }
+    template<class Collect> bool runTrain(unsigned hz, uint32_t &pulses, Socket6::DiagLeg *diag, Collect collect) {
         if (!ready() || activeSweep || activeTrain || activeFrame || __HAL_RCC_TIM8_IS_CLK_ENABLED() ||
             NVIC_GetEnableIRQ(TIM8_CC_IRQn) || NVIC_GetPendingIRQ(TIM8_CC_IRQn) ||
             SystemCoreClock != 180000000u || (RCC->CFGR & RCC_CFGR_PPRE2) != RCC_CFGR_PPRE2_DIV2) return false;
@@ -284,6 +296,7 @@ public:
         state.pulse.settle = 2 * hz * 160 / 1000; // StealthChop standstill settling before each run.
         state.periodCycles = halfUs * 180;
         state.edgeBase = edges;
+        state.diag = diag;
         train = &state;
         activeSweep = &state;
         GPIOE->BSRR = GPIO_PIN_3 << 16;
@@ -292,17 +305,33 @@ public:
         NVIC_SetPriority(TIM8_CC_IRQn, 4);
         NVIC_EnableIRQ(TIM8_CC_IRQn);
         bool collected = false;
-        if (ready()) {
+        bool start = ready();
+        const auto mask = __get_PRIMASK();
+        __disable_irq();
+        start = start && !motorTripLatched && state.edgeBase == edges &&
+                !(EXTI->PR & GPIO_PIN_15) && !(GPIOG->IDR & GPIO_PIN_15);
+        if (start) {
             started = HAL_GetTick();
             GPIOD->BSRR = GPIO_PIN_4 << 16;
             TIM8->DIER = TIM_DIER_CC1IE;
             TIM8->CR1 = TIM_CR1_CEN;
+        }
+        __set_PRIMASK(mask);
+        if (start) {
             line.motionContext = this;
-            line.motionGuard = [](void *ctx) { return static_cast<SweepFixture*>(ctx)->running(); };
-            collected = Socket6::collectLoad(bus, *this, hz, record);
+            line.motionGuard = [](void *ctx) { return static_cast<SweepFixture*>(ctx)->serviceUart(); };
+            collected = collect();
             while (collected && !state.done && running()) vTaskDelay(1);
             line.motionGuard = nullptr;
             line.motionContext = nullptr;
+        }
+        if (diag && collected && state.done) {
+            // Observe the actual stop before the generic teardown touches the timer or bridge.
+            pulses = state.pulse.rises;
+            diag->off = disabled() && !(TIM8->CR1 & TIM_CR1_CEN) && !TIM8->DIER;
+            if (diag->off) vTaskDelay(pdMS_TO_TICKS(100));
+            diag->observed = state.pulse.rises;
+            diag->off = diag->off && disabled() && !(TIM8->CR1 & TIM_CR1_CEN) && !TIM8->DIER;
         }
         NVIC_DisableIRQ(TIM8_CC_IRQn);
         __DSB(); __ISB();
@@ -315,8 +344,26 @@ public:
         train = nullptr;
         NVIC_SetPriority(TIM8_CC_IRQn, priority);
         __HAL_RCC_TIM8_CLK_DISABLE();
-        record.pulses = state.pulse.rises;
+        pulses = state.pulse.rises;
+        if (diag) {
+            diag->edges = edges - state.edgeBase;
+            diag->latched = motorTripLatched;
+            if (!diag->off || pulses != diag->observed || !authorized()) return false;
+            if (diag->captured) return collected && state.done && !state.ok && !ready();
+        }
         return collected && state.done && state.ok && ready();
+    }
+    template<class Bus> bool plateau(Bus &bus, unsigned hz, Socket6::SpeedRecord &record) {
+        return runTrain(hz, record.pulses, nullptr, [&] { return Socket6::collectLoad(bus, *this, hz, record); });
+    }
+    template<class Bus, class Arm> bool diagRun(Bus &bus, Socket6::DiagLeg &r, Arm arm) {
+        return runTrain(Socket6::diagHz, r.pulses, &r, [&] {
+            if (!Socket6::prepareDiag(bus, *this, r)) return false;
+            pendingArm = &r;
+            const bool accepted = arm();
+            pendingArm = nullptr;
+            return accepted;
+        });
     }
 };
 
@@ -366,8 +413,22 @@ void Socket6_Init(void) {
 
 void Socket6_DiagIRQ(void) {
     if (__HAL_GPIO_EXTI_GET_IT(GPIO_PIN_15)) {
+        const auto entry = DWT->CYCCNT;
+        const auto mask = __get_PRIMASK();
+        __disable_irq();
+        auto *train = activeSweep;
+        if (train && train->diag) {
+            Socket6::latchDiagStop(*train, motorTripLatched, [&] {
+                TIM8->DIER = 0;
+                TIM8->CR1 = 0;
+                bridgeOff();
+                __DSB();
+                return DWT->CYCCNT - entry;
+            });
+        }
         __HAL_GPIO_EXTI_CLEAR_IT(GPIO_PIN_15);
         ++edges;
+        __set_PRIMASK(mask);
     }
 }
 
@@ -410,6 +471,23 @@ bool Socket6_RunSweep(Socket6::SweepResult &result, char *metrics, size_t capaci
     fixture.disable();
     snprintf(metrics, capacity, "stage=%s;legs=%u;restore=%u;off=%u;irq=%u;uart=%s;op=%u",
              result.motor.stage, result.attempted, unsigned(result.motor.restored),
+             unsigned(result.motor.disabled), unsigned(irq),
+             bus.firstFailure.reason ? bus.firstFailure.reason : "ok", bus.firstFailure.op);
+    return ok;
+}
+
+bool Socket6_RunDiag(Socket6::DiagResult &result, char *metrics, size_t capacity,
+                     bool (*live)(void *), void *context) {
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+    UartPin line;
+    Socket6::Uart<UartPin> bus(line, SystemCoreClock / (19200 * 4));
+    const bool irq = !motorTripLatched && checkInterruptRoute();
+    SweepFixture fixture(line, live, context);
+    const bool ok = irq && Socket6::diagStop(bus, fixture, result);
+    fixture.disable();
+    snprintf(metrics, capacity, "stage=%s;restore=%u;thresholds=%u;off=%u;irq=%u;uart=%s;op=%u",
+             result.motor.stage, unsigned(result.motor.restored), unsigned(result.thresholdsRestored),
              unsigned(result.motor.disabled), unsigned(irq),
              bus.firstFailure.reason ? bus.firstFailure.reason : "ok", bus.firstFailure.op);
     return ok;

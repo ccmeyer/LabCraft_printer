@@ -8,6 +8,9 @@
 #endif
 #ifdef __cplusplus
 #include "Socket6Sweep.h"
+#include "Socket6Diag.h"
+bool Socket6_RunDiag(Socket6::DiagResult &result, char *metrics, size_t capacity,
+                     bool (*live)(void *), void *context);
 bool Socket6_RunSweep(Socket6::SweepResult &result, char *metrics, size_t capacity,
                       bool (*live)(void *), void *context);
 extern "C" {

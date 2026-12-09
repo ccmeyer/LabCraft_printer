@@ -1020,7 +1020,7 @@ The owner closes by restoring v1.3.1, verifying strict SAFE 30/30 and returning 
 
 ### Attended socket 6 unloaded motor
 
-The [socket 6 pilot guide](../firmware/docs/socket6_tmc2209_pilot.md) covers the two-leg selector and the separately granted three-speed SG_RESULT sweep. Each uses the motor power ON and OFF prompts and verified release restoration. The sweep report retains the eight raw readings at each speed. The Pi retains the machine lock and results across an observer disconnect.
+The [socket 6 pilot guide](../firmware/docs/socket6_tmc2209_pilot.md) covers the quarter-turn selector, three-speed SG_RESULT sweep and the separately granted hands-clear DIAG stop test. The stop test uses selector 2740 and an image dedicated to the paired control and sensitive runs. Each uses the motor power ON and OFF prompts and verified release restoration. The sweep report retains the eight raw readings at each speed. The Pi retains the machine lock and results across an observer disconnect.
 
 ### Attended Production operator print
 

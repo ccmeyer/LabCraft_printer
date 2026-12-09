@@ -23,6 +23,10 @@ public:
     ClockedFrame(const uint8_t *data, unsigned size, bool reading)
         : request(data), releaseTick(size * 40), readReply(reading) {}
     bool transmitting() const { return next <= releaseTick; }
+    bool finishingSpeedEnable() const {
+        return !readReply && request[2] == (uint8_t(WriteReg::CoolThreshold) | 0x80u) &&
+               next == releaseTick - 4; // start of the final UART stop bit, after CRC
+    }
     unsigned position() const { return transmitting() ? next / 4 : next - releaseTick - 1; }
     bool sample(unsigned i) const { return i < sampleCount && (captured[i / 8] & (1u << (i % 8))); }
 
@@ -120,10 +124,13 @@ public:
         return fail(reply[1] != 0xff || reply[2] != reg ? "header" : "crc");
     }
     bool writeConfig(uint32_t value, bool chop = false) {
+        return writeRegister(chop ? WriteReg::Chop : WriteReg::Config, value);
+    }
+    bool writeRegister(WriteReg reg, uint32_t value) {
         current = UartFailure{};
-        current.op = chop ? 0xec : 0x80;
+        current.op = uint8_t(reg) | 0x80;
         uint8_t bytes[8];
-        configFrame(value, bytes, chop);
+        registerFrame(reg, value, bytes);
         ClockedFrame frame(bytes, sizeof(bytes), false);
         return exchange(frame);
     }

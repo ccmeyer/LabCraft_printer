@@ -35,6 +35,8 @@ LC001_OPTIMIZED_REPORT_SHA = "340cdf3b86145faf5aa53ce3469a51fe5bbf18c5c9bef1eda3
 
 SOCKET6_MOTOR_IMAGE = "23fccf9f656bed439caeb05910e8f94b8ac51a444af801a6387417cc8cff6161"
 SOCKET6_SWEEP_IMAGE = "21fb9e967507059454ba351f5d704e522ad80d86c982cb239a12ab67d7f3d856"
+SOCKET6_DIAG_IMAGE = "5028d6dc1d3abb391815e61b023e220e2bc84a2faeb1a290d5cd32f0589695ec"
+SOCKET6_DIAG_CONFIRMATION = "I authorize the attended hands-clear socket 6 DIAG stop test with motor power initially off"
 SOCKET6_SWEEP_CONFIRMATION = "I authorize the attended unloaded socket 6 speed sweep with motor power initially off"
 SOCKET6_MOTOR_CONFIRMATION = "Motor power is off for the unloaded socket 6 test"
 SOCKET6_MOTOR_RECOVERY = "I confirm socket 6 motor power is physically off and reset is safe for release recovery"
@@ -53,6 +55,9 @@ def fixture_grant(action, request, *, preview=False):
     sweep = request.get("socket6_sweep", False)
     if type(sweep) is not bool or (sweep and action != "attended-socket6"):
         raise ValueError("The unloaded speed sweep needs its own socket 6 fixture grant")
+    diag = request.get("socket6_diag_stop", False)
+    if type(diag) is not bool or (diag and (action != "attended-socket6" or sweep)):
+        raise ValueError("The DIAG stop test needs its own socket 6 fixture grant")
     selected = [(key, phrase) for key, phrase in ATTENDED_FIXTURES.values() if request.get(key) is not None]
     if not selected and action not in ATTENDED_FIXTURES:
         return None
@@ -61,6 +66,8 @@ def fixture_grant(action, request, *, preview=False):
     key, phrase = selected[0]
     if sweep:
         phrase = SOCKET6_SWEEP_CONFIRMATION
+    elif diag:
+        phrase = SOCKET6_DIAG_CONFIRMATION
     session = request[key]
     if (not isinstance(session, str) or str(UUID(session)) != session or request.get("bench_mode") is not True
             or (not preview and request.get("attended_confirmation") != phrase)):

@@ -159,8 +159,12 @@ static constexpr DiagnosticTestDescriptor kDiagnosticTests[] = {
 #endif
     {2090u, "tmc2208_production_mres3_config", "configuration", "FULL", "explicit_selection"},
 #if LC_SOCKET6_PILOT
+#if LC_SOCKET6_DIAG_STOP
+    {2740u, "socket6_diag_stop", "motion", "FULL", "explicit_selection"},
+#else
     {2710u, "socket6_sg_sweep", "motion", "FULL", "explicit_selection"},
     {2196u, "socket6_unloaded_motor", "motion", "FULL", "explicit_selection"},
+#endif
     {1096u, "socket6_tmc2209_config", "configuration", "SAFE", "explicit_selection"},
 #endif
 #if !LC_PRODUCTION_DIAGNOSTICS
@@ -469,9 +473,11 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 
     auto emitBuild = [&]() {
       static const char stamp[] = __DATE__ " " __TIME__;
-      char metrics[120];
+      char metrics[140];
       snprintf(metrics, sizeof(metrics), "version_len=%u;build_epoch=%s;attended_2104=%u;motion_2002=%u;service_2019=%u"
-#if LC_SOCKET6_PILOT
+#if LC_SOCKET6_DIAG_STOP
+               ";s6diag=1"
+#elif LC_SOCKET6_PILOT
                ";s6motor=1;s6sg=1"
 #endif
                ,
@@ -487,12 +493,20 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
       const bool pass = BuildCrashRecordSelfTestResult(snap, metrics, sizeof(metrics));
       return runOne(1041, "crash_record_retained_safe", pass, metrics);
     };
-    if (selectedDiagnosticId == 2196u || selectedDiagnosticId == 2710u) {
+    if (selectedDiagnosticId == 2196u || selectedDiagnosticId == 2710u || selectedDiagnosticId == 2740u) {
 #if LC_SOCKET6_PILOT
+#if LC_SOCKET6_DIAG_STOP
+      constexpr bool diag = true, sweep = false;
+      const bool supported = selectedDiagnosticId == 2740u;
+#else
+      constexpr bool diag = false;
       const bool sweep = selectedDiagnosticId == 2710u;
-      if (!request.runPressureDiagnostics && emitBuild() && emitBoot() && !failed) {
+      const bool supported = selectedDiagnosticId != 2740u;
+#endif
+      if (supported && !request.runPressureDiagnostics && emitBuild() && emitBoot() && !failed) {
         if (!request.fullProfile) {
-          if (sweep) runOne(2710, "socket6_sg_probe", true, "selector=2710;actuated=0");
+          if (diag) runOne(2740, "socket6_diag_probe", true, "selector=2740;actuated=0");
+          else if (sweep) runOne(2710, "socket6_sg_probe", true, "selector=2710;actuated=0");
           else runOne(2196, "socket6_motor_probe", true, "selector=2196;actuated=0");
           return finishSelfTestNow(false);
         }
@@ -508,13 +522,15 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
           idle = idle && axis && !axis->isBusy();
         static Socket6::SweepResult readings; // Owned by the single diagnostics task.
         if (sweep) new (&readings) Socket6::SweepResult{}; // Reset in place without a stack-sized copy.
+        static Socket6::DiagResult stop;
+        if (diag) new (&stop) Socket6::DiagResult{};
         char metrics[128] = "stage=admission";
         bool ok = false;
         if (idle && !_selfTestAbortRequested) {
           taskENTER_CRITICAL();
           orchestrator._motionSessionLease.begin(runId, HAL_GetTick());
           taskEXIT_CRITICAL();
-          sendResult(0, "selftest_progress", true, sweep ? "kind=progress;stage=socket6_sg_ready" : "kind=progress;stage=socket6_motor_ready");
+          sendResult(0, "selftest_progress", true, diag ? "kind=progress;stage=socket6_diag_ready" : sweep ? "kind=progress;stage=socket6_sg_ready" : "kind=progress;stage=socket6_motor_ready");
           const auto start = HAL_GetTick();
           while (!orchestrator.motionSessionLive() && !_selfTestAbortRequested && HAL_GetTick()-start < 3000u) {
             Watchdog_CheckIn(CRASH_TASK_ORCH);
@@ -531,14 +547,26 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
           };
           if (live()) {
             auto guard = [](void *ctx) { return (*static_cast<decltype(live)*>(ctx))(); };
-            ok = sweep ? Socket6_RunSweep(readings, metrics, sizeof(metrics), guard, &live)
+            ok = diag ? Socket6_RunDiag(stop, metrics, sizeof(metrics), guard, &live)
+                      : sweep ? Socket6_RunSweep(readings, metrics, sizeof(metrics), guard, &live)
                        : Socket6_RunMotor(metrics, sizeof(metrics), guard, &live);
           }
           taskENTER_CRITICAL();
           orchestrator._motionSessionLease.end();
           taskEXIT_CRITICAL();
         }
-        if (sweep) {
+        if (diag) {
+          for (unsigned i = 0; i < 2; ++i) {
+            const auto &r = stop.legs[i];
+            char row[144];
+            snprintf(row, sizeof(row), "thr=%u;sg=%u;tstep=%u;drv=%u;arm=%u;n=%u;held=%u;edges=%u;at=%u;cycles=%u;latch=%u;off=%u",
+                     unsigned(r.threshold), unsigned(r.sg), unsigned(r.tstep), unsigned(r.status),
+                     unsigned(r.armAt), unsigned(r.pulses), unsigned(r.observed), unsigned(r.edges),
+                     unsigned(r.edgeAt), unsigned(r.cutCycles), unsigned(r.latched), unsigned(r.off));
+            runOne(2741 + i, "socket6_diag_leg", Socket6::validStop(r), row);
+          }
+          runOne(2740, "socket6_diag_stop", ok, metrics);
+        } else if (sweep) {
           for (unsigned leg = 0; leg < readings.attempted && !_selfTestAbortRequested; ++leg) {
             const auto &r = readings.speeds[leg];
             const auto hz = Socket6::sweepHz[leg];

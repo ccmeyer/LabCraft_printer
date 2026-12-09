@@ -74,6 +74,23 @@ Use the 2196 wrapper procedure with `-Action Attended-Socket6 -Socket6Sweep`, a 
 
 Inspect `remote_roundtrip.socket6_sweep.motion_validation.speeds` in the session receipt for all 24 readings, their pulse windows, TSTEP, DRV_STATUS, and per-speed minimum, median and maximum. Partial or invalid data fail the sweep and remain available in the raw collector evidence. An attended observation of smooth shaft motion complements the electrical readings. This sweep collects the unloaded reference for a later load experiment.
 
+## Attended unloaded DIAG stop (2740)
+
+Run two legs on the same secured, uncoupled motor at J13, in the same direction at 2,000 microsteps/s (37.5 RPM). Leave the shaft clear throughout. The previous eight unloaded SG_RESULT readings at this speed on LC-001 ranged from 144 to 176. The TMC2209 asserts its stall output when SG_RESULT is at or below twice SGTHRS in its active speed window. The two settings therefore bracket the observed unloaded range. [TMC2209 datasheet, register tables](https://www.analog.com/media/en/technical-documentation/data-sheets/tmc2209_datasheet_rev1.08.pdf)
+
+| Leg | SGTHRS | Comparison | Expected evidence |
+| --- | ---: | ---: | --- |
+| Control | 32 | 64 | 4,000 STEP rising edges (1.25 turns), zero DIAG edges, then bridge off |
+| Sensitive | 96 | 192 | One physical PG15 rising edge while armed, early stop, bridge off and the same pulse count after 100 ms |
+
+The MCU first requires the carrier reset flag, zero IFCNT and a disabled bridge. It programs the same bounded current, 16 microsteps and StealthChop configuration as the sweep. TCOOLTHRS starts at zero. Each leg starts with 160 ms of settling, then at least 800 STEP pulses. Before enabling the DIAG speed window with TCOOLTHRS=500, the MCU checks for a healthy moving driver, TSTEP 300–450 and an even SG_RESULT in (64, 192]. If the readings have shifted outside this window, the run ends. Keep hands clear even if neither leg trips.
+
+The private UART acknowledges writes through IFCNT. The MCU marks the window armed at the last stop bit of the enabling write. A DIAG edge at any point during a leg immediately cuts the STEP timer and disables the bridge. An edge before arming or in the control run fails the test. The initial software EXTI routing check runs with the bridge disabled and is excluded from both leg counts. The sensitive leg must stop within 200 pulses of the start of the enabling transaction. Each leg has a hard budget of 4,000 pulses. The first physical edge latches out further socket 6 motion until MCU reset. The existing Pi lease, 20 ms task watchdog and motor power isolation still apply.
+
+The receipt at `remote_roundtrip.socket6_diag_stop.motion_validation` includes both thresholds, SG_RESULT, TSTEP, driver status, counts at arming and stop, DIAG edges, the 100 ms hold observation, and MCU interrupt-handler entry to bridge-disable time. The 250 µs limit is for the handler. Shaft coast and electrical-edge-to-interrupt latency require independent instrumentation. This trial tests the stop path and provides no installed-axis load threshold.
+
+Build with `-DiagnosticsProfile Socket6DiagStop`. The image at `firmware/artifacts/developer/LabCraft_firmware_socket6_diag.bin` has its own tracked candidate digest. Use the 2196 session procedure with `-Action Attended-Socket6 -Socket6DiagStop`, a fresh ID and the exact candidate. The grant phrase is `I authorize the attended hands-clear socket 6 DIAG stop test with motor power initially off`. At the first operator prompt apply motor power with hands clear and answer Y. At recovery switch motor power OFF, leave Pi and Octopus logic on and answer Y. The runner restores the release and verifies SAFE 30/30. A missing trip or bad reading ends the experiment without increasing sensitivity or requesting manual loading.
+
 ## Offline builds and limits
 
 The default firmware gate builds Production. The separate build command is `powershell -ExecutionPolicy Bypass -File firmware/scripts/build_firmware_headless.ps1 -DiagnosticsProfile Socket6Pilot`. Its artifact is `firmware/artifacts/developer/LabCraft_firmware_socket6.bin`. The local qualification branch places the measured pilot bytes at the existing tracked candidate path so both ends of the session can verify them. The implementation branch retains the default Production artifact. Each build embeds a timestamp and a rebuild needs its own identity check before hardware use.

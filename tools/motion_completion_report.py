@@ -80,6 +80,36 @@ def analyze_sweep(report):
     return dict(selector=2710, run_id=report["run_id"], speeds=speeds)
 
 
+def analyze_diag_stop(report):
+    validate_attended_handshake(report)
+    rows = report["results"]
+    inventory = [(1006, "fw_build_info"), (1041, "crash_record_retained_safe"),
+                 (2741, "socket6_diag_leg"), (2742, "socket6_diag_leg"), (2740, "socket6_diag_stop")]
+    if (report["profile"] != "FULL" or report["aborted"] is not False or report.get("reset_report")
+            or report.get("startup_reset_report") or report["summary"] != dict(total=5, passed=5, failed=0)
+            or [(r["test_id"], r["name"]) for r in rows] != inventory
+            or any(r["pass"] is not True for r in rows) or rows[0]["metrics"].get("s6diag") != 1):
+        raise ValueError("Incomplete socket 6 DIAG stop evidence")
+
+    control, trip, finish = (r["metrics"] for r in rows[2:])
+    fields = set("thr sg tstep drv arm n held edges at cycles latch off".split())
+    for threshold, leg in ((32, control), (96, trip)):
+        if (set(leg) != fields or any(type(v) is not int or not 0 <= v <= 0xffffffff for v in leg.values())
+                or leg["thr"] != threshold or not 64 < leg["sg"] <= 192 or leg["sg"] % 2
+                or not 300 <= leg["tstep"] <= 450 or leg["drv"] & 0xc0000f3f != 0x40000000
+                or not 800 <= leg["arm"] <= 1200 or leg["off"] != 1 or leg["n"] != leg["held"]):
+            raise ValueError("Invalid DIAG steady-speed window or bridge stop")
+    if (control["n"] != 4000 or any(control[k] for k in ("edges", "at", "cycles", "latch"))
+            or trip["edges"] != 1 or trip["latch"] != 1 or trip["at"] != trip["n"]
+            or not trip["arm"] < trip["at"] <= trip["arm"] + 200 or not 0 < trip["cycles"] <= 45000):
+        raise ValueError("Unexpected control trip, missing physical stop or late pulses")
+    expected = dict(stage="restore", restore=1, thresholds=1, off=1, irq=1, uart="ok", op=0)
+    if finish != expected or any(type(finish[k]) is not type(v) for k, v in expected.items()):
+        raise ValueError("Unverified socket 6 restoration")
+    return dict(selector=2740, run_id=report["run_id"], control=control, trip=trip,
+                irq_entry_to_bridge_off_us=trip["cycles"] / 180)
+
+
 def analyze(report):
     rows = report["results"]
     if (report["profile"] != "FULL" or report["aborted"] is not False

@@ -18,14 +18,14 @@ else:
     import run_selftest as uart
 
 
-def issue(owner, stamp, boot, prior_run, *, motion=False, envelope=False, socket6_motor=False, socket6_sweep=False):
+def issue(owner, stamp, boot, prior_run, *, motion=False, envelope=False, socket6_motor=False, socket6_sweep=False, socket6_diag=False):
     token = os.urandom(32).hex()
     with owner.conn:
         owner.conn.execute("""CREATE TABLE IF NOT EXISTS pressure_trains(
             session TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL, stamp TEXT NOT NULL,
             mcu_boot INTEGER NOT NULL, prior_run INTEGER NOT NULL, owner_pid INTEGER NOT NULL, state TEXT NOT NULL)""")
         owner.conn.execute("INSERT INTO pressure_trains VALUES(?,?,?,?,?,?,'issued')",
-                           (owner.id, hil.hil_digest(("2710:" if socket6_sweep else "2196:" if socket6_motor else "2019:" if envelope else "2002:" if motion else "") + token), stamp, boot, prior_run, os.getpid()))
+                           (owner.id, hil.hil_digest(("2740:" if socket6_diag else "2710:" if socket6_sweep else "2196:" if socket6_motor else "2019:" if envelope else "2002:" if motion else "") + token), stamp, boot, prior_run, os.getpid()))
     return token
 
 
@@ -143,6 +143,14 @@ class Socket6SweepSession(MotionSession):
     token_prefix = "2710:"
 
 
+class Socket6DiagSession(MotionSession):
+    selector = 2740
+    capability = "s6diag"
+    probe_name = "socket6_diag_probe"
+    ready_stage = "socket6_diag_ready"
+    token_prefix = "2740:"
+
+
 class ServiceMotionSession(MotionSession):
     selector = 2019
     capability = "service_2019"
@@ -209,5 +217,5 @@ def collect(session, directory, scope_type=PressureSession):
 if __name__ == "__main__":
     scope_type = {(): PressureSession, ("motion-2002",): MotionSession,
                   ("motion-2019",): ServiceMotionSession, ("motion-socket6",): Socket6MotorSession,
-                  ("socket6-sweep",): Socket6SweepSession}[tuple(sys.argv[3:])]
+                  ("socket6-sweep",): Socket6SweepSession, ("socket6-diag",): Socket6DiagSession}[tuple(sys.argv[3:])]
     sys.exit(collect(sys.argv[1], Path(sys.argv[2]), scope_type))

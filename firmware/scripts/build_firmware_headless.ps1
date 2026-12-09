@@ -3,7 +3,7 @@ param(
   [string]$CubeIde = "C:\ST\STM32CubeIDE_1.18.1\STM32CubeIDE",
   [string]$ProjectDir = "",
   [string]$ArtifactFileName,
-  [ValidateSet("Developer","Production","Socket6Pilot")]
+  [ValidateSet("Developer","Production","Socket6Pilot","Socket6DiagStop")]
   [string]$DiagnosticsProfile = "Production",
   [string]$ProductionBuildDirectory = ""
 )
@@ -13,7 +13,8 @@ Set-StrictMode -Version Latest
 
 $ProjName = "LabCraft_firmware"
 
-$socket6 = $DiagnosticsProfile -eq "Socket6Pilot"
+$diagStop = $DiagnosticsProfile -eq "Socket6DiagStop"
+$socket6 = $diagStop -or $DiagnosticsProfile -eq "Socket6Pilot"
 $developer = $DiagnosticsProfile -ne "Production"
 if ($socket6 -and $Config -ne "Debug") { throw "Socket6Pilot requires Debug." }
 if ($developer -and $ProductionBuildDirectory) {
@@ -23,7 +24,8 @@ if (!$developer -and $Config -ne "Debug") {
   throw "The production diagnostic profile is qualified only with Debug settings."
 }
 if (-not $PSBoundParameters.ContainsKey("ArtifactFileName")) {
-  $ArtifactFileName = if ($socket6) { "LabCraft_firmware_socket6.bin" }
+  $ArtifactFileName = if ($diagStop) { "LabCraft_firmware_socket6_diag.bin" }
+                      elseif ($socket6) { "LabCraft_firmware_socket6.bin" }
                       elseif ($developer) { "LabCraft_firmware_developer.bin" }
                       elseif ($ProductionBuildDirectory) { "LabCraft_firmware_production.bin" }
                       else { "LabCraft_firmware.bin" }
@@ -50,6 +52,7 @@ if ($developer) {
   # CubeIDE's -D rewrites .cproject metadata. Apply it only to disposable inputs.
   $profileOptions = @("-D", "LC_PRODUCTION_DIAGNOSTICS=0")
   if ($socket6) { $profileOptions += @("-D", "LC_SOCKET6_PILOT=1") }
+  if ($diagStop) { $profileOptions += @("-D", "LC_SOCKET6_DIAG_STOP=1") }
   $buildDirectory = Join-Path $env:TEMP ("labcraft_developer_" + [guid]::NewGuid())
   $artifactDir = Join-Path $artifactDir "developer"
 }
