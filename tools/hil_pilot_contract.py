@@ -37,6 +37,8 @@ SOCKET6_MOTOR_IMAGE = "23fccf9f656bed439caeb05910e8f94b8ac51a444af801a6387417cc8
 SOCKET6_SWEEP_IMAGE = "21fb9e967507059454ba351f5d704e522ad80d86c982cb239a12ab67d7f3d856"
 SOCKET6_Y_IMAGE = "a72155429fe06aa9395e77cc889f15a1dba72ede4dbafdde47751f30e4f1c7c1"
 SOCKET6_Y_SEARCH_IMAGE = "23e9cdc32e0d242f6863b7866d89da969950e9e266913fbee613cb1a51337bcc"
+SOCKET6_Y_FREE_IMAGE = "411b1f473c7e209e61b84b296ee3ce87526f1eee246a6dab0df2cf7cabeecc1c"
+SOCKET6_Y_FREE_CONFIRMATION = "I authorize the attended SGTHRS 20 free-space Y moves on socket 6 with motor power initially off"
 SOCKET6_Y_REPEAT_CONFIRMATION = "I authorize the attended 16 to 24 socket 6 Y repeat comparison with motor power initially off"
 SOCKET6_Y_SEARCH_CONFIRMATION = "I authorize the attended 30 mm socket 6 Y threshold search on LC-001 with motor power initially off"
 SOCKET6_Y_CONFIRMATION = "I authorize one attended 20 mm dense-foam Y pull through socket 6 with motor power initially off"
@@ -76,13 +78,18 @@ def fixture_grant(action, request, *, preview=False):
     repeat = request.get("socket6_y_repeat", False)
     if type(repeat) is not bool or (repeat and not search):
         raise ValueError("Y repeat comparison requires the numbered search fixture")
+    free = request.get("socket6_y_free", False)
+    if type(free) is not bool or (free and (not y_sweep or search or contact)):
+        raise ValueError("Free-space production moves require their own centered Y fixture")
     selected = [(key, phrase) for key, phrase in ATTENDED_FIXTURES.values() if request.get(key) is not None]
     if not selected and action not in ATTENDED_FIXTURES:
         return None
     if selected != [ATTENDED_FIXTURES.get(action)]:
         raise ValueError("Conflicting attended fixture or missing session ID")
     key, phrase = selected[0]
-    if repeat:
+    if free:
+        phrase = SOCKET6_Y_FREE_CONFIRMATION
+    elif repeat:
         phrase = SOCKET6_Y_REPEAT_CONFIRMATION
     elif search:
         phrase = SOCKET6_Y_SEARCH_CONFIRMATION

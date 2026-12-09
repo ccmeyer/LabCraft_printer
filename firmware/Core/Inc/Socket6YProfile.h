@@ -9,6 +9,9 @@ constexpr unsigned coreHz = 180000000, timerDivider = 8, timerHz = coreHz / time
 // Arm at nominal 9 mm, before the 10 mm gap closes. Both deadlines run in TIM8.
 constexpr unsigned windowEdge = 900, windowMs = 600, travelMs = 1120;
 constexpr unsigned searchEdges = 3000, searchWindowMs = 1100, searchTravelMs = 1620;
+constexpr unsigned freeLegs = 16, hopEdges = 720, longEdges = 4800;
+constexpr unsigned freeThreshold = 20, freeCool = 1000;
+inline unsigned freeDistance(unsigned leg) { return leg % 4 < 2 ? hopEdges : longEdges; }
 constexpr unsigned maxPulls = 20, maxThreshold = 48, selectorBase = 0x9000;
 struct Pull {
     unsigned number, threshold;
@@ -60,11 +63,18 @@ struct Leg {
     uint32_t m0 = 0, m1 = 0, status = 0, windowCycles = 0, motionCycles = 0;
     const char *stage = "prepare";
 };
+struct FreeLeg {
+    unsigned direction = 2, edges = 0, peak = 0, m0 = 0, m1 = 0, irq = 0;
+    uint32_t tstep = 0, driver = 0, cycles = 0, planned = 0;
+    uint32_t stopDriver = UINT32_MAX, stopGlobal = UINT32_MAX;
+    const char *stage = "prepare";
+};
 struct Result {
     MotorResult motor;
     DiagLeg stop;
     bool neutral = false;
     Leg leg{};
+    FreeLeg free[freeLegs]{};
     unsigned attempted = 0;
 };
 struct Stamp { uint32_t edge, cycle, sinceFirstEdge; };
@@ -72,28 +82,39 @@ struct Stamp { uint32_t edge, cycle, sinceFirstEdge; };
 // Compile the exact production planner's intervals before enabling the bridge.
 // The slower TIM8 tick fits the 400 edges/s starting interval in its 16-bit counter.
 struct Schedule {
-    uint16_t ticks[searchEdges]{};
+    uint16_t ticks[longEdges]{};
     unsigned count = 0, ramp = 0, peak = 0;
-    bool prepare(unsigned length = travelEdges) {
-        if (length != travelEdges && length != searchEdges) return false;
+    bool free = false, reverse = false;
+    uint32_t plannedCycles = 0;
+    bool prepare(unsigned length = travelEdges, bool returning = false) {
+        free = length == hopEdges || length == longEdges;
+        if (!free && (returning || (length != travelEdges && length != searchEdges))) return false;
+        reverse = returning;
         using namespace CoordinatedXyPlanner;
         PlanRequest request{};
-        request.deltaY = length;
+        request.deltaY = reverse ? -int(length) : int(length);
         request.yLimits = {40000, acceleration};
-        request.requestedMasterRateHz = cruiseHz;
-        request.timer = {timerHz, UINT32_MAX, 2000};
+        request.requestedMasterRateHz = free ? 0 : cruiseHz;
+        // Compile free moves at the gantry's native 90 MHz. Round each interval
+        // to TIM8's 22.5 MHz clock (at most two production ticks of error).
+        const unsigned scale = free ? 4u : 1u;
+        request.timer = {timerHz * scale, UINT32_MAX, 2000};
         CoordinatedXyPlan plan;
         Cursor cursor;
         if (CoordinatedXyPlanner::prepare(request, plan) != PlanStatus::Ready ||
-            plan.yEdges != length || plan.xEdges || plan.accelerationEdges != 25 || plan.masterRateHz != cruiseHz ||
+            plan.yEdges != length || plan.xEdges || (!free && (plan.accelerationEdges != 25 || plan.masterRateHz != cruiseHz)) ||
             begin(plan, cursor) != TraceStatus::Ready) return false;
         count = length; ramp = plan.accelerationEdges; peak = plan.masterRateHz;
+        plannedCycles = 0;
         for (unsigned i = 0; i < count; ++i) {
             EdgeEvent event;
             if (currentEvent(cursor, event) != TraceStatus::Ready || event.mask != EdgeMask::Y ||
-                event.masterEdgeIndex != i || event.arr >= UINT16_MAX || event.arr + 1 < timerHz / cruiseHz ||
+                event.masterEdgeIndex != i ||
                 completeCurrentEdge(plan, cursor) != (i+1 == count ? TraceStatus::Complete : TraceStatus::Ready)) return false;
-            ticks[i] = uint16_t(event.arr + 1);
+            const unsigned interval = (event.arr + 1 + scale / 2) / scale;
+            if (interval > UINT16_MAX || interval < timerHz / (free ? 40000 : cruiseHz)) return false;
+            ticks[i] = uint16_t(interval);
+            if (i) plannedCycles += timerDivider * interval; // first to last STEP
         }
         return isComplete(cursor);
     }
@@ -109,6 +130,62 @@ struct Schedule {
         return s.cycles >= expected - expected/20 && s.cycles <= expected + expected/20;
     }
 };
+
+// Keep the comparator enabled across reversals; its on-chip speed gate
+// handles acceleration and deceleration. Stop the entire sequence on any
+// incomplete leg, even if its return would normally be next.
+template<class Bus, class Fixture>
+bool freeMoves(Bus &bus, Fixture &fixture, Schedule &plan, Result &r) {
+    uint32_t initial;
+    if (!fixture.ready() || !bus.read(2, initial) || initial > 255) return false;
+    DiagBus<Bus> checked(bus, initial);
+    return configuredMotor(checked, fixture, r.motor, [&](auto healthy) {
+        r.motor.stage = "free_setup";
+        bool ok = checked.writeRegister(WriteReg::CoolThreshold, 0) &&
+                  checked.writeRegister(WriteReg::StallThreshold, freeThreshold) &&
+                  checked.writeRegister(WriteReg::CoolThreshold, freeCool);
+        uint32_t phase = r.motor.phase[0];
+        for (unsigned i = 0; ok && i < freeLegs; ++i) {
+            r.motor.stage = "free_move";
+            auto &leg = r.free[r.attempted++];
+            leg.m0 = phase;
+            const bool reverse = (i % 2) != 0;
+            ok = fixture.ready() && plan.prepare(freeDistance(i), reverse);
+            if (!ok) break;
+            leg.peak = plan.peak;
+            leg.planned = plan.plannedCycles;
+            auto &motion = r.leg;  // Static diagnostics storage, including the unused foam sample array.
+            motion.direction = 2; motion.edges = 0; motion.motionCycles = 0;
+            motion.stage = "prepare";
+            DiagLeg witness;
+            const bool moved = fixture.profileMove(checked, plan, motion, &witness);
+            leg.edges = motion.edges; leg.direction = motion.direction; leg.cycles = motion.motionCycles;
+            leg.irq = witness.edges; leg.tstep = witness.tstep; leg.driver = witness.status;
+            leg.stage = motion.stage;
+            if ((leg.irq || witness.captured) && fixture.disabled()) {
+                uint32_t value;
+                if (checked.read(1, value)) leg.stopGlobal = value;
+                if (checked.read(0x6f, value)) leg.stopDriver = value;
+            }
+            ok = moved && !leg.irq && !witness.captured && witness.off && witness.observed == leg.edges &&
+                 leg.direction == unsigned(reverse) && leg.edges == plan.count &&
+                 leg.tstep > 0 && leg.tstep <= freeCool && (leg.driver & 0xc0000f3fu) == 0x40000000u &&
+                 leg.cycles >= leg.planned - leg.planned/20 && leg.cycles <= leg.planned + leg.planned/20 &&
+                 healthy() && checked.read(0x6a, phase) && phase < 1024;
+            leg.m1 = phase;
+            const unsigned delta = 8 * leg.edges;
+            ok = ok && (phase == ((leg.m0 + delta) & 1023u) || phase == ((leg.m0 - delta) & 1023u)) &&
+                 (!reverse || phase == r.free[i-1].m0);
+            if (ok) leg.stage = "ok";
+        }
+        fixture.disable();
+        if (!fixture.disabled()) return false;
+        const bool cool = checked.writeRegister(WriteReg::CoolThreshold, 0);
+        const bool sg = checked.writeRegister(WriteReg::StallThreshold, 0);
+        r.neutral = cool && sg;
+        return ok && r.neutral;
+    }, 5, true);
+}
 
 template<class Bus, class Motion>
 bool sampleMove(Bus &bus, Motion &motion, const Schedule &plan, Leg &leg) {

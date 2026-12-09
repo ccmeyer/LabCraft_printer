@@ -18,12 +18,14 @@ else:
     import run_selftest as uart
 
 
-def issue(owner, stamp, boot, prior_run, *, motion=False, envelope=False, socket6_motor=False, socket6_sweep=False, socket6_diag=False, socket6_y=False, y_start_in_contact=False, search_trial=None):
+def issue(owner, stamp, boot, prior_run, *, motion=False, envelope=False, socket6_motor=False, socket6_sweep=False, socket6_diag=False, socket6_y=False, y_start_in_contact=False, search_trial=None, y_free=False):
     token = os.urandom(32).hex()
     with owner.conn:
         owner.conn.execute("""CREATE TABLE IF NOT EXISTS pressure_trains(
             session TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL, stamp TEXT NOT NULL,
             mcu_boot INTEGER NOT NULL, prior_run INTEGER NOT NULL, owner_pid INTEGER NOT NULL, state TEXT NOT NULL)""")
+        if y_free and (not socket6_y or y_start_in_contact or search_trial is not None):
+            raise ValueError("Conflicting free-space Y permit")
         if search_trial is not None:
             if not socket6_y or y_start_in_contact:
                 raise ValueError("Conflicting Y search permit")
@@ -60,12 +62,14 @@ def issue(owner, stamp, boot, prior_run, *, motion=False, envelope=False, socket
             return token
         if socket6_y:
             stage = service_motion.Y_CONTACT_READY if y_start_in_contact else service_motion.Y_FOAM_READY
+            if y_free:
+                stage = service_motion.Y_FREE_READY
             ready = service_motion.gate_receipt(owner.conn, owner.id, stage)
-            if ready["run_id"] != prior_run:
+            if ready["run_id"] != prior_run or (y_free and owner.clock() >= ready["deadline"]):
                 raise ValueError("Y fixture readiness belongs to a different run")
         # The session primary key permits only one train, even after an interrupted START.
         owner.conn.execute("INSERT INTO pressure_trains VALUES(?,?,?,?,?,?,'issued')",
-                           (owner.id, hil.hil_digest(("2750:" if socket6_y else "2740:" if socket6_diag else "2710:" if socket6_sweep else "2196:" if socket6_motor else "2019:" if envelope else "2002:" if motion else "") + token), stamp, boot, prior_run, os.getpid()))
+                           (owner.id, hil.hil_digest(("yfree:" if y_free else "2750:" if socket6_y else "2740:" if socket6_diag else "2710:" if socket6_sweep else "2196:" if socket6_motor else "2019:" if envelope else "2002:" if motion else "") + token), stamp, boot, prior_run, os.getpid()))
     return token
 
 
@@ -202,6 +206,12 @@ class Socket6YSession(MotionSession):
         ).fetchone() is not None
 
 
+class Socket6YFreeSession(Socket6YSession):
+    selector = 0x8fff
+    capability = "s6free"
+    token_prefix = "yfree:"
+
+
 class Socket6YSearchSession(Socket6YSession):
     capability = "s6search"
     token_prefix = "ys:"
@@ -295,5 +305,5 @@ def collect(session, directory, scope_type=PressureSession):
 if __name__ == "__main__":
     scope_type = {(): PressureSession, ("motion-2002",): MotionSession,
                   ("motion-2019",): ServiceMotionSession, ("motion-socket6",): Socket6MotorSession,
-                  ("socket6-search",): Socket6YSearchSession, ("socket6-y",): Socket6YSession, ("socket6-sweep",): Socket6SweepSession, ("socket6-diag",): Socket6DiagSession}[tuple(sys.argv[3:])]
+                  ("socket6-free",): Socket6YFreeSession, ("socket6-search",): Socket6YSearchSession, ("socket6-y",): Socket6YSession, ("socket6-sweep",): Socket6SweepSession, ("socket6-diag",): Socket6DiagSession}[tuple(sys.argv[3:])]
     sys.exit(collect(sys.argv[1], Path(sys.argv[2]), scope_type))

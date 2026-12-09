@@ -146,6 +146,40 @@ def analyze_y_profile(report):
     return dict(selector=2750, run_id=report["run_id"], moves=moves)
 
 
+def analyze_y_free(report):
+    validate_attended_handshake(report)
+    rows = report["results"]
+    inventory = [(1006, "fw_build_info"), (1041, "crash_record_retained_safe")]
+    inventory.extend((2751 + i, "socket6_y_free_leg") for i in range(16))
+    inventory.append((2750, "socket6_y_free"))
+    if (report["profile"] != "FULL" or report["aborted"] is not False or report.get("reset_report")
+            or report.get("startup_reset_report") or report["summary"] != dict(total=19, passed=19, failed=0)
+            or [(r["test_id"], r["name"]) for r in rows] != inventory or any(r["pass"] is not True for r in rows)
+            or type(rows[0]["metrics"].get("s6free")) is not int or rows[0]["metrics"]["s6free"] != 1):
+        raise ValueError("Incomplete free-space Y sequence; inspect the recorded legs and first stop")
+    moves = []
+    for i, row in enumerate(rows[2:-1]):
+        m = row["metrics"]
+        short = i % 4 < 2
+        edges, peak, planned_cycles = (720, 7589, 32670648) if short else (4800, 19595, 84613368)
+        numeric = "i dir n peak dt ref ts drv m0 m1 irq".split()
+        if (any(type(m.get(k)) is not int for k in numeric)
+                or (m["i"], m["dir"], m["n"], m["peak"], m["irq"], m.get("stage")) != (i, i % 2, edges, peak, 0, "ok")
+                or not 0 < m["ts"] <= 1000 or not 0 <= m["drv"] <= 0xffffffff
+                or m["drv"] & 0xc0000f3f != 0x40000000 or m["ref"] != planned_cycles
+                or abs(m["dt"] - m["ref"]) > m["ref"] // 20
+                or not (0 <= m["m0"] < 1024 and 0 <= m["m1"] < 1024)
+                or (m["m1"] - m["m0"]) % 1024 not in ((8*edges) % 1024, (-8*edges) % 1024)
+                or (moves and m["m0"] != moves[-1]["m1"]) or (i % 2 and m["m1"] != moves[-1]["m0"])):
+            raise ValueError(f"Invalid free-space Y evidence on leg {i+1}")
+        moves.append(m)
+    terminal = dict(stage="restore", legs=16, restore=1, off=1, irq=1, uart="ok", op=0, thr=20, cool=1000, neutral=1)
+    finish = rows[-1]["metrics"]
+    if finish != terminal or any(type(finish[k]) is not type(v) for k, v in terminal.items()):
+        raise ValueError("Free-space Y thresholds or recovery unverified")
+    return dict(selector=2750, threshold=20, moves=moves, diag_trips=0)
+
+
 def analyze_foam_pull(report):
     validate_attended_handshake(report)
     due = (100, 450, 770, 850, 930, 1010, 1090, 1170, 1250, 1330, 1410, 1490, 1570, 1650, 1730, 1810, 1890)

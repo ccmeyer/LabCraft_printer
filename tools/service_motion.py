@@ -37,6 +37,16 @@ PROMPTS = {
 
 
 Y_FOAM_READY = "socket6-y-fixture"
+Y_FREE_READY = "socket6-y-free-fixture"
+Y_FREE_RETURN = "socket6-y-free-return"
+PROMPTS[Y_FREE_READY] = (
+    "Motor power OFF, logic ON. Center Y at a visible mark with at least 100 mm clear each way, including cables. "
+    "Remove pad, sled, plate and heads. Y on J13, J4 empty. Press J29 for one second and release for one second. "
+    "With other axes inhibited, Z supported, cutoff within reach and hands clear, switch power ON. "
+    "Watch four cycles of short out/back then long out/back. Cut power for unexpected movement or a missed return.")
+PROMPTS[Y_FREE_RETURN] = (
+    "Switch motor power OFF. Did all four short and four long out-and-back pairs move smoothly in clear travel "
+    "and return to the mark? Y only if confirmed; N for lost travel, contact or uncertainty.")
 Y_CONTACT_READY = "socket6-y-contact-fixture"
 Y_FOAM_OBSERVE = "foam-observe"
 FOAM_FIXTURE_MM = dict(gap=10, relaxed_thickness=12, approximate_compressed_thickness=5,

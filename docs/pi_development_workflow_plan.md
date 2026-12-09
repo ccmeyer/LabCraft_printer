@@ -1024,6 +1024,8 @@ The [socket 6 pilot guide](../firmware/docs/socket6_tmc2209_pilot.md) covers the
 
 The `Attended-Socket6 -Socket6YRepeat` campaign uses the tested 2750 threshold-search image. The Windows terminal confirms the free-space mark before pull 1 and the padded mark before pull 6. On free controls, **F** records a smooth full move, **E** an early stop, and **U** an unexpected or uncertain outcome. A pad-only letter reopens the question on the same deadline without consuming the observation. The Pi reports counts by threshold and fixture in `remote_roundtrip.socket6_y_threshold_search.counts`. Completion means the observations were collected. [Fixed sequence, operator controls and interpretation](../firmware/docs/socket6_tmc2209_pilot.md#repeatability-between-sgthrs-16-and-24)
 
+The separate `-Socket6YFree` grant binds one candidate and one non-replayable FULL start to the centered free-space fixture. The Windows operator confirms J29 and clear travel, then verifies return to the mark. The independent power-off recovery confirmation also applies after a fault or declined observation. Look under `remote_roundtrip.socket6_y_free` for the per-leg results and first failed leg, and under `stages` for released SAFE. [Motion sequence and stop evidence](../firmware/docs/socket6_tmc2209_pilot.md#sgthrs-20-during-normal-y-motion)
+
 ### Attended Production operator print
 
 Use the operator print campaign on LC-001 to qualify normal head calibration and one full array with the Production image whose SHA-256 begins with `d39162bb`. Windows starts the session through `tools/run_pi_development_hardware.ps1`. The detached Pi owner retains the bench reservation from candidate readback through verified release restoration.

@@ -574,6 +574,8 @@ For the socket 6 TMC2209 pilot, use the [wiring and session guide](firmware/docs
 
 For a repeated 2750 comparison at SGTHRS 16, 18, 20, 22 and 24, use `-Socket6YRepeat`. Each setting gets one free-space control and three padded pulls on the same candidate flash. Enter **F** when a free control completes smoothly in clear space. The Windows terminal shows the observation choices for the active mark. [Start marks and receipt fields](firmware/docs/socket6_tmc2209_pilot.md#repeatability-between-sgthrs-16-and-24)
 
+For the SGTHRS 20 free-space check, use `-Action Attended-Socket6 -Socket6YFree`. Center the carriage with the pad removed. One fixture confirmation covers four cycles of a well hop out and back followed by a longer move out and back. The first DIAG or guard stop ends the sequence. [Fixture, speeds and evidence](firmware/docs/socket6_tmc2209_pilot.md#sgthrs-20-during-normal-y-motion)
+
 The DIAG stop test establishes neutral thresholds with the bridge disabled and verifies driver writes from the observed UART counter, including rollover. To measure the installed Y carriage with the same TMC2209, use the [socket 6 Y pull and SG_RESULT capture, including the start-in-contact option](firmware/docs/socket6_tmc2209_pilot.md#installed-y-carriage-on-socket-6-2750).
 
 For LAB-18, the [attended LC-001 pressure freshness diagnostic](docs/pi_development_workflow_plan.md#attended-lc-001-pressure-freshness-diagnostic) uses one reviewed firmware revision, an additional UART-only sensor test and verified release restoration.

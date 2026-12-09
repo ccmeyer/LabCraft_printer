@@ -335,6 +335,76 @@ TEST(Socket6Unloaded, YSearchConfirmsBoundedStopsAndNeutralizesThresholdsEvenOnF
         CHECK(rig.off && rig.cool == 0 && rig.threshold == 0 && r.motor.restored);
     }
 }
+struct FreeRig : SearchRig {
+    int stopLeg = -1;
+    bool corruptPhase = false, badWindow = false;
+    template<class Bus> bool profileMove(Bus &, const yp::Schedule &plan, yp::Leg &leg, Socket6::DiagLeg *d) {
+        CHECK(off && plan.free && cool == 1000 && threshold == 20);
+        CHECK_EQUAL(yp::freeDistance(legs), plan.count);
+        CHECK_EQUAL(bool(legs % 2), plan.reverse);
+        CHECK_EQUAL(plan.count == 720 ? 7589u : 19595u, plan.peak);
+        off = false;
+        const bool trip = int(legs++) == stopLeg;
+        leg.direction = unsigned(plan.reverse);
+        leg.edges = trip ? 135 : plan.count;
+        leg.motionCycles = plan.plannedCycles;
+        d->tstep = badWindow ? 1020 : 270; d->status = 1u << 30;
+        d->edges = trip; d->captured = trip; d->observed = leg.edges;
+        leg.stage = trip ? "diag" : "speed_window";
+        phase = (phase + (plan.reverse ? -8 : 8) * leg.edges + corruptPhase) & 1023u;
+        off = d->off = true;
+        return true;
+    }
+};
+TEST(Socket6Unloaded, FreeYUsesNormalPlannerIntervalsInBothDirections) {
+    for (const auto n : {yp::hopEdges, yp::longEdges}) for (const bool reverse : {false, true}) {
+        yp::Schedule socket;
+        CHECK(socket.prepare(n, reverse));
+        LONGS_EQUAL(n == yp::hopEdges ? 32670648 : 84613368, socket.plannedCycles);
+        CoordinatedXyPlanner::PlanRequest request{};
+        request.deltaY = reverse ? -int(n) : int(n);
+        request.yLimits = {40000, 140000};
+        request.timer = {90000000, UINT32_MAX, 2000};
+        CoordinatedXyPlanner::CoordinatedXyPlan production;
+        CoordinatedXyPlanner::Cursor cursor;
+        CHECK(CoordinatedXyPlanner::prepare(request, production) == CoordinatedXyPlanner::PlanStatus::Ready);
+        CHECK(CoordinatedXyPlanner::begin(production, cursor) == CoordinatedXyPlanner::TraceStatus::Ready);
+        for (unsigned i = 0; i < n; ++i) {
+            CoordinatedXyPlanner::EdgeEvent event;
+            CHECK(currentEvent(cursor, event) == CoordinatedXyPlanner::TraceStatus::Ready);
+            const int error = int(socket.ticks[i]) * 4 - int(event.arr + 1);
+            CHECK(error >= -2 && error <= 2);
+            completeCurrentEdge(production, cursor);
+        }
+        CHECK(isComplete(cursor));
+    }
+}
+TEST(Socket6Unloaded, FreeYAlternatesProductionProfilesAndStopsOnAnyFalseTrip) {
+    for (int stop = -1; stop < int(yp::freeLegs); ++stop) {
+        FreeRig rig; yp::Schedule plan; yp::Result result;
+        rig.stopLeg = stop;
+        CHECK_EQUAL(stop == -1, yp::freeMoves(rig, rig, plan, result));
+        CHECK_EQUAL(stop == -1 ? yp::freeLegs : unsigned(stop+1), result.attempted);
+        CHECK_EQUAL(result.attempted, rig.legs);
+        CHECK(result.motor.restored && result.motor.disabled && result.neutral);
+        CHECK(rig.off && rig.cool == 0 && rig.threshold == 0);
+        if (stop != -1) {
+            LONGS_EQUAL(135, result.free[stop].edges); LONGS_EQUAL(1, result.free[stop].irq);
+            STRCMP_EQUAL("diag", result.free[stop].stage);
+        } else LONGS_EQUAL(256, rig.phase);
+    }
+}
+TEST(Socket6Unloaded, FreeYRejectsInactiveStallGuardPhaseLossAndMissingNeutralReceipt) {
+    for (unsigned fault = 0; fault < 4; ++fault) {
+        FreeRig rig; yp::Schedule plan; yp::Result result;
+        rig.badWindow = fault == 0; rig.corruptPhase = fault == 1;
+        rig.lostControl = fault == 2; rig.restoreFault = fault == 3;
+        CHECK_FALSE(yp::freeMoves(rig, rig, plan, result));
+        CHECK_EQUAL(fault < 3 ? 1u : yp::freeLegs, rig.legs);
+        CHECK(rig.off && result.motor.restored);
+        CHECK_EQUAL(fault != 3, result.neutral);
+    }
+}
 TEST(Socket6Unloaded, YSearchConsumesOrdinalsOnceAndCapsEdgesAndTime) {
     yp::Admission sequence;
     for (unsigned i = 1; i <= yp::maxPulls; ++i) {

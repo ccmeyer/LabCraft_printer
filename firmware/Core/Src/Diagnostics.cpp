@@ -484,7 +484,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 #if LC_SOCKET6_DIAG_STOP
                ";s6diag=1"
 #elif LC_SOCKET6_Y_SWEEP
-               ";s6foam=1;s6search=1"
+               ";s6foam=1;s6search=1;s6free=1"
 #elif LC_SOCKET6_PILOT
                ";s6motor=1;s6sg=1"
 #endif
@@ -501,17 +501,18 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
       const bool pass = BuildCrashRecordSelfTestResult(snap, metrics, sizeof(metrics));
       return runOne(1041, "crash_record_retained_safe", pass, metrics);
     };
+    const bool freeSelector = selectedDiagnosticId == Socket6::yFreeSelector;
 #if LC_SOCKET6_Y_SWEEP
     const bool searchSelector = selectedDiagnosticId >= Socket6::ProfileY::selectorBase &&
         selectedDiagnosticId < Socket6::ProfileY::selectorBase + Socket6::ProfileY::maxPulls * 64;
 #else
     constexpr bool searchSelector = false;
 #endif
-    if (searchSelector || selectedDiagnosticId == 2196u || selectedDiagnosticId == 2710u || selectedDiagnosticId == 2740u || selectedDiagnosticId == 2750u) {
+    if (freeSelector || searchSelector || selectedDiagnosticId == 2196u || selectedDiagnosticId == 2710u || selectedDiagnosticId == 2740u || selectedDiagnosticId == 2750u) {
 #if LC_SOCKET6_PILOT
 #if LC_SOCKET6_Y_SWEEP
       constexpr bool paired = true, sweep = true, diag = false;
-      const bool supported = selectedDiagnosticId == 2750u || Socket6::ProfileY::decode(selectedDiagnosticId).valid();
+      const bool supported = freeSelector || selectedDiagnosticId == 2750u || Socket6::ProfileY::decode(selectedDiagnosticId).valid();
 #elif LC_SOCKET6_DIAG_STOP
       constexpr bool paired = false;
       constexpr bool diag = true, sweep = false;
@@ -608,6 +609,22 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
           runOne(2740, "socket6_diag_stop", ok, metrics);
         } else if (sweep) {
 #if LC_SOCKET6_Y_SWEEP
+          if (freeSelector) {
+            for (unsigned i = 0; i < readings.attempted; ++i) {
+              const auto &leg = readings.free[i];
+              char row[180];
+              snprintf(row, sizeof(row), "i=%u;dir=%u;n=%u;peak=%u;dt=%lu;ref=%lu;ts=%lu;drv=%lu;m0=%u;m1=%u;irq=%u;gs=%lu;ds=%lu;stage=%s",
+                       i, leg.direction, leg.edges, leg.peak, (unsigned long)leg.cycles, (unsigned long)leg.planned,
+                       (unsigned long)leg.tstep, (unsigned long)leg.driver, leg.m0, leg.m1, leg.irq,
+                       (unsigned long)leg.stopGlobal, (unsigned long)leg.stopDriver, leg.stage);
+              runOne(2751 + i, "socket6_y_free_leg", strcmp(leg.stage, "ok") == 0, row);
+            }
+            char row[160];
+            snprintf(row, sizeof(row), "%s;thr=%u;cool=%u;neutral=%u", metrics, Socket6::ProfileY::freeThreshold,
+                     Socket6::ProfileY::freeCool, unsigned(readings.neutral));
+            runOne(2750, "socket6_y_free", ok, row);
+            return finishSelfTestNow(false);
+          }
           if (searchSelector) {
             const auto &d = readings.stop;
             const auto pull = Socket6::ProfileY::decode(selectedDiagnosticId);

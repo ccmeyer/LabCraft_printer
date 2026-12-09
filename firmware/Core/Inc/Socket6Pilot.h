@@ -2,6 +2,9 @@
 #include <stddef.h>
 #include <stdbool.h>
 
+#ifdef __cplusplus
+namespace Socket6 { constexpr unsigned yFreeSelector = 0x8fff; }
+#endif
 #if defined(LC_SOCKET6_PILOT) && LC_SOCKET6_PILOT
 #if !defined(LC_PRODUCTION_DIAGNOSTICS) || (LC_PRODUCTION_DIAGNOSTICS != 0 && !LC_SOCKET6_Y_SWEEP)
 #error "Socket 6 requires a dedicated qualification build"

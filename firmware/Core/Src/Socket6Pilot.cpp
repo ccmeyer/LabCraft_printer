@@ -432,14 +432,20 @@ void yTimerIRQ(YTrain &t) {
     const uint32_t elapsed = now - t.previous, nominal = Socket6::ProfileY::timerDivider * t.interval;
     t.previous = now;
     if (elapsed < nominal - nominal/4 || elapsed > nominal + nominal/4) { t.finish("timing"); return; }
-    if (!yClear() || motorTripLatched || edges != t.baseEdges || (EXTI->PR & GPIO_PIN_15) ||
-        (GPIOG->IDR & GPIO_PIN_15) || (GPIOD->IDR & GPIO_PIN_4)) { t.finish("fixture"); return; }
+    if ((EXTI->PR & GPIO_PIN_15) || (GPIOG->IDR & GPIO_PIN_15)) { t.finish("diag_input"); return; }
+    if (!yClear() || motorTripLatched || edges != t.baseEdges ||
+        (GPIOD->IDR & GPIO_PIN_4)) { t.finish("fixture"); return; }
     if (now - t.serviced >= Socket6::ProfileY::coreHz / 50) { t.finish("task_credit"); return; }
     if (t.settle) {
         --t.settle;
     } else {
         // Both limits run in TIM8 before writing STEP, independently of UART and DIAG.
-        if (const char *reason = t.guard.beforeEdge(t.emitted, now, t.plan.count)) { t.finish(reason); return; }
+        if (t.plan.free) {
+            if (!t.emitted) t.guard.start = now;
+            if (t.emitted >= t.plan.count || now - t.guard.start > t.plan.plannedCycles + t.plan.plannedCycles/10 + 3600000u) {
+                t.finish("travel_guard"); return;
+            }
+        } else if (const char *reason = t.guard.beforeEdge(t.emitted, now, t.plan.count)) { t.finish(reason); return; }
         // Even lengths finish naturally at STEP low in both-edge mode.
         GPIOE->BSRR = (t.emitted & 1u) ? GPIO_PIN_2 << 16 : GPIO_PIN_2;
         t.lastEdge = DWT->CYCCNT;
@@ -487,11 +493,11 @@ public:
             __HAL_RCC_TIM8_IS_CLK_ENABLED() || NVIC_GetEnableIRQ(TIM8_CC_IRQn) ||
             NVIC_GetPendingIRQ(TIM8_CC_IRQn) || SystemCoreClock != Socket6::ProfileY::coreHz ||
             (RCC->CFGR & RCC_CFGR_PPRE2) != RCC_CFGR_PPRE2_DIV2) return false;
-        GPIOE->BSRR = GPIO_PIN_3 << 16; // Sole authorized direction, away from the Y home switch.
+        GPIOE->BSRR = plan.reverse ? GPIO_PIN_3 : GPIO_PIN_3 << 16;
         uint32_t pins;
         if (!bus.read(6, pins) || !Socket6::validPins(pins)) return false;
         leg.direction = (pins >> 9) & 1u;
-        if (leg.direction != 0 || !ready()) return false;
+        if (leg.direction != unsigned(plan.reverse) || !ready()) return false;
         const auto priority = NVIC_GetPriority(TIM8_CC_IRQn);
         __HAL_RCC_TIM8_CLK_ENABLE();
         __HAL_RCC_TIM8_FORCE_RESET();
@@ -524,7 +530,12 @@ public:
                 const auto *d = self.train->diag;
                 return d && d->captured && self.disabled() && yClear() && self.authorized() ? nullptr : "motion_off";
             };
-            if (!diag) collected = Socket6::ProfileY::sampleMove(bus, *this, plan, leg);
+            if (plan.free && diag) {
+                leg.stage = "speed_window";
+                collected = waitFor(plan.count / 8) && bus.read(0x12, diag->tstep) &&
+                    bus.read(0x6f, diag->status) && running() && diag->tstep > 0 &&
+                    diag->tstep <= Socket6::ProfileY::freeCool && (diag->status & 0xc0000f3fu) == 0x40000000u;
+            } else if (!diag) collected = Socket6::ProfileY::sampleMove(bus, *this, plan, leg);
             else if (waitFor(100) && bus.read(0x6f, diag->status) && bus.read(0x12, diag->tstep) &&
                      bus.read(0x41, diag->sg) && running() && diag->tstep >= 600 && diag->tstep <= 900 &&
                      (diag->status & 0xc0000f3fu) == 0x40000000u && diag->sg <= 510 && !(diag->sg & 1u)) {
@@ -538,7 +549,7 @@ public:
             while (collected && !state.done && running()) vTaskDelay(1);
             line.motionGuard = nullptr; line.motionContext = nullptr;
         }
-        if (diag && collected && state.done) {
+        if (diag && state.done && (collected || plan.free)) {
             diag->pulses = state.emitted;
             diag->off = disabled() && !TIM8->DIER && !(TIM8->CR1 & TIM_CR1_CEN);
             if (diag->off) vTaskDelay(pdMS_TO_TICKS(100));
@@ -722,11 +733,13 @@ bool Socket6_RunSweep(Socket6::SweepResult &result, char *metrics, size_t capaci
     const bool witnessed = route && (yLimit.clear(yInput()) || yLimit.arm(yInput(), HAL_GetTick()));
     __set_PRIMASK(mask);
     static Socket6::ProfileY::Admission sequence;
-    const bool search = selector != 2750;
+    const bool free = selector == Socket6::yFreeSelector;
+    const bool search = selector != 2750 && !free;
     const auto pull = Socket6::ProfileY::decode(selector);
     const bool admitted = !used && (search ? sequence.consume(pull) : sequence.next == 1);
     if (!search) used = true;
-    const bool ok = admitted && witnessed && irq && (search ?
+    const bool ok = admitted && witnessed && irq && (free ?
+        Socket6::ProfileY::freeMoves(bus, fixture, plan, result) : search ?
         Socket6::ProfileY::search(bus, fixture, plan, result, pull) :
         Socket6::ProfileY::run(bus, fixture, plan, result)) && yClear();
     if (ok && search) sequence.completed(pull);

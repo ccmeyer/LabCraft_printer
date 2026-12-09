@@ -90,7 +90,7 @@ class PressurePort:
                 stage = "home" if self.resumes == 1 else "pressure"
                 if self.fault in (f"revoke-{stage}", f"expire-{stage}"):
                     self.pending_stop = self.fault
-                if self.scope.selector in (2740, 2750):
+                if self.scope.selector in (2740, 2750, attended.Socket6YFreeSession.selector):
                     self.progress("socket6_motor")
                 else:
                     self.progress("valve_char_reg_home" if stage == "home" else "trace_wait_ready")
@@ -262,6 +262,34 @@ def loaded_rows(fault):
     return rows
 
 
+@pytest.mark.parametrize("fault", [None, "false-diag", "wrong-dir", "bad-speed", "observe-denied", "probe",
+                                   "deny-fixture", "deny-recovery", "revoke-home", "uart-loss"])
+def test_y_free_roundtrip(pilot, bench, cadence_report, monkeypatch, fault):
+    check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, "y-free")
+
+
+def free_rows(fault):
+    rows = []
+    phase = 256
+    for i in range(16):
+        short = i % 4 < 2
+        edges, peak, cycles = (720, 7589, 32670648) if short else (4800, 19595, 84613368)
+        tripped = fault == "false-diag" and i == 3
+        final = (phase + 8 * edges * (-1 if i % 2 else 1)) % 1024
+        m = dict(i=i, dir=(i % 2) ^ int(fault == "wrong-dir" and i == 1), n=200 if tripped else edges,
+                 peak=peak, dt=cycles*2 if fault == "bad-speed" else cycles, ref=cycles, ts=240,
+                 drv=0x40000000, m0=phase, m1=final, irq=int(tripped), stage="diag" if tripped else "ok")
+        rows.append({"test_id": 2751+i, "name": "socket6_y_free_leg", "pass": not tripped, "metrics": m})
+        phase = final
+        if tripped:
+            break
+    passed = fault != "false-diag"
+    rows.append({"test_id": 2750, "name": "socket6_y_free", "pass": passed,
+                 "metrics": dict(stage="restore" if passed else "free_move", legs=len(rows), thr=20, cool=1000,
+                                 neutral=1, restore=1, off=1, irq=1, uart="ok", op=0)})
+    return rows
+
+
 def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion):
     scope = attended.MotionSession if motion else attended.PressureSession
     action = "attended-2002" if motion else "attended-2104"
@@ -271,7 +299,8 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
     contact = motion == "y-contact"
     repeat = motion == "y-repeat"
     search = repeat or motion == "y-search"
-    paired = motion == "y" or contact or search
+    free = motion == "y-free"
+    paired = motion == "y" or contact or search or free
     motor6 = motion == "socket6" or sweep or diag or paired
     fixture_gate = "socket6-sweep-fixture" if sweep else "socket6-fixture"
     if diag:
@@ -297,6 +326,10 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
             scope, binding = attended.Socket6YSearchSession, "SOCKET6_Y_SEARCH_IMAGE"
             confirmation = contract.SOCKET6_Y_REPEAT_CONFIRMATION if repeat else contract.SOCKET6_Y_SEARCH_CONFIRMATION
             fixture_gate = service_motion.SEARCH_FIXTURE
+        if free:
+            scope, binding = attended.Socket6YFreeSession, "SOCKET6_Y_FREE_IMAGE"
+            confirmation = contract.SOCKET6_Y_FREE_CONFIRMATION
+            fixture_gate = service_motion.Y_FREE_READY
         monkeypatch.setattr(contract, binding, digest)
         monkeypatch.setitem(pilot.worker, binding, digest)
         monkeypatch.setitem(sys.modules, "service_motion", service_motion)
@@ -306,6 +339,8 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
             nonce, = db.execute("SELECT nonce FROM motion_2019_gates WHERE session=? AND stage=?", (session, stage)).fetchone()
             gates.append(stage)
             accepted = (fault, stage) not in {("deny-fixture", fixture_gate), ("deny-recovery", "socket6-recovery")}
+            if stage == service_motion.Y_FREE_RETURN and fault == "observe-denied":
+                accepted = False
             if paired and stage == service_motion.Y_FOAM_OBSERVE:
                 accepted = {"stall": "stalled", "cut-contact": "stalled", "cut-power": "failed_start",
                             "carriage-only": "carriage_stopped", "missed": "missed", "no-start": "failed_start",
@@ -341,6 +376,8 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
     stamp = contract.pilot_build_stamp(pilot.corrected)
     if diag:
         rows = rows[:2] + diag_rows(fault)
+    elif free:
+        rows = rows[:2] + free_rows(fault)
     elif paired:
         rows = rows[:2] + loaded_rows(fault)
     elif sweep:
@@ -386,7 +423,7 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
                 with redirect_stdout(io.StringIO()):
                     code = attended.collect(key, Path(command[-2] if motion else command[-1]), scope)
                     if motion:
-                        assert command[-1] == ("socket6-search" if search else "socket6-y" if paired else "socket6-diag" if diag else "socket6-sweep" if sweep else "motion-socket6" if motor6 else "motion-2002")
+                        assert command[-1] == ("socket6-free" if free else "socket6-search" if search else "socket6-y" if paired else "socket6-diag" if diag else "socket6-sweep" if sweep else "motion-socket6" if motor6 else "motion-2002")
             except (ValueError, OSError) as exc:
                 return subprocess.CompletedProcess(command, 1, "", str(exc))
             return subprocess.CompletedProcess(command, code, "", "")
@@ -409,6 +446,7 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
         f"--{action}-id", key, "--attended-confirmation", confirmation, *(["--socket6-y-sweep"] if paired else ["--socket6-diag-stop"] if diag else ["--socket6-sweep"] if sweep else []),
         *(["--socket6-y-start-in-contact"] if contact else []), *(["--socket6-y-threshold-search"] if search else []),
         *(["--socket6-y-repeat"] if repeat else []),
+        *(["--socket6-y-free"] if free else []),
         "--pilot-machine-uuid", pilot.uuid, "--execute", "--bench-mode", "--pilot-expires-utc", expiry)
     remote = report["remote_roundtrip"]
     passed = fault in (None, "stall", "carriage-only", "negative-phase") or (fault == "missed" and not contact)
@@ -484,6 +522,21 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
     if search:
         for change in (dict(socket6_y_repeat=not repeat), dict(socket6_y_repeat=1), dict(socket6_y_threshold_search=False), dict(socket6_y_start_in_contact=True),
                        dict(attended_confirmation=contract.SOCKET6_Y_CONFIRMATION), dict(development_artifact_sha256=contract.SOCKET6_Y_IMAGE)):
+            with pytest.raises(ValueError):
+                pilot.worker["session_grant"](dict(pilot.last_request, **change))
+    elif free:
+        result = remote["socket6_y_free"]
+        if fault is None:
+            assert gates == [fixture_gate, service_motion.Y_FREE_RETURN, "socket6-recovery"]
+            assert len(result["motion_validation"]["moves"]) == 16 and result["flash_count"] == 0
+        if fault == "false-diag":
+            leg = result["motion_report"]["results"][-2]
+            assert leg["metrics"]["i"] == 3 and leg["metrics"]["stage"] == "diag"
+            assert service_motion.Y_FREE_RETURN not in gates
+        for change in (dict(socket6_y_free=False), dict(socket6_y_free=1), dict(socket6_y_sweep=False),
+                       dict(socket6_y_threshold_search=True), dict(socket6_y_start_in_contact=True),
+                       dict(attended_confirmation=contract.SOCKET6_Y_REPEAT_CONFIRMATION),
+                       dict(development_artifact_sha256=contract.SOCKET6_Y_SEARCH_IMAGE)):
             with pytest.raises(ValueError):
                 pilot.worker["session_grant"](dict(pilot.last_request, **change))
     elif paired:
