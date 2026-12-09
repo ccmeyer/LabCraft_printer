@@ -316,6 +316,10 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
             if trial and trial.number == 2 and stage.endswith("-ready") and fault == "decline-second":
                 accepted = False
             if trial and stage.endswith("-observe"):
+                if repeat and trial.number == 1 and fault is None:
+                    with pytest.raises(ValueError, match="Invalid operator answer"):
+                        service_motion.answer_gate(db, session, run, stage, nonce, "did_not_reach_or_stall")
+                    assert service_motion.gate_status(db, session, stage) == "pending"
                 if fault == "uncertain":
                     accepted = "uncertain"
                 elif trial.fixture == "free":

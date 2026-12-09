@@ -117,7 +117,7 @@ def answer_gate(db, session, run, stage, nonce, affirmative):
         valid.update(FOAM_OBSERVATIONS)
     trial = y_search.parse_gate(stage)
     if trial and stage.endswith("-observe"):
-        valid = set(y_search.OBSERVATIONS.values())
+        valid = set(trial.observations.values())
     if stage in MARK_ANSWERS:
         valid = {MARK_ANSWERS[stage], "denied"}
     if answer not in valid:
@@ -139,7 +139,8 @@ def wait_for_operator(db, session, run, stage):
         time.sleep(0.1)
     if stage == Y_FOAM_OBSERVE and status in FOAM_OBSERVATIONS:
         return dict(gate_receipt(db, session, stage, expected=status), observation=FOAM_OBSERVATIONS[status])
-    if y_search.parse_gate(stage) and stage.endswith("-observe") and status in y_search.OBSERVATIONS.values():
+    trial = y_search.parse_gate(stage)
+    if trial and stage.endswith("-observe") and status in trial.observations.values():
         return dict(gate_receipt(db, session, stage, expected=status), observation=status)
     if stage in MARK_ANSWERS and status == MARK_ANSWERS[stage]:
         return dict(gate_receipt(db, session, stage, expected=status), mark=status)
@@ -202,7 +203,7 @@ def operator_console(session):
                     if mark:
                         choices = mark.upper() + " or N"
                     if observing:
-                        choices = "/".join(y_search.OBSERVATIONS).upper()
+                        choices = "/".join(trial.observations).upper()
                     prompt = y_search.prompt(trial, stage.split("-")[-1]) if trial else PROMPTS[stage]
                     instruction = ("Type Y to confirm or N to decline, then press Enter."
                                    if choices == "Y/N" else f"Enter {choices} and press Enter.")
@@ -228,9 +229,9 @@ def operator_console(session):
                             if stage == Y_FOAM_OBSERVE:
                                 observed = {b"s": "stalled", b"l": "carriage_stopped", b"f": "failed_start", b"m": "missed"}.get(reply)
                             if observing:
-                                observed = y_search.OBSERVATIONS.get(reply.decode("ascii", errors="replace"))
+                                observed = trial.observations.get(reply.decode("ascii", errors="replace"))
                                 if not observed:
-                                    print(retry, flush=True)
+                                    print(f"{prompt}\n{retry}", flush=True)
                                     continue
                             if not line.endswith(b"\n") or not (observed or affirmative or reply in (b"n", b"no", b"abort")):
                                 print(retry, flush=True)

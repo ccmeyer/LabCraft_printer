@@ -123,10 +123,12 @@ def test_cannot_replay_a_pull_or_turn_an_uncertain_start_into_a_second_permit(tm
         assert not scope.allowed()
 
 
-@pytest.mark.parametrize("answer,observation", [(b"C\n", "stopped_at_pad"), (b"S\n", "skipped_at_pad"),
-    (b"E\n", "stopped_before_pad"), (b"F\n", "free_move_completed"), (b"M\n", "did_not_reach_or_stall"),
-    (b"U\n", "uncertain")])
-def test_operator_terminal_rejects_yes_as_a_mechanical_observation(tmp_path, monkeypatch, capsys, answer, observation):
+@pytest.mark.parametrize("fixture,answer,observation", [
+    ("free", b"F\n", "free_move_completed"), ("free", b"E\n", "stopped_before_pad"),
+    ("free", b"U\n", "uncertain"), ("contact", b"C\n", "stopped_at_pad"),
+    ("contact", b"S\n", "skipped_at_pad"), ("contact", b"E\n", "stopped_before_pad"),
+    ("contact", b"M\n", "did_not_reach_or_stall"), ("contact", b"U\n", "uncertain")])
+def test_terminal_reprompts_for_wrong_fixture_on_same_observation(tmp_path, monkeypatch, capsys, fixture, answer, observation):
     session = str(uuid4())
     now = [100.]
     monkeypatch.setattr(hil, "hil_control_root", lambda: tmp_path)
@@ -135,15 +137,24 @@ def test_operator_terminal_rejects_yes_as_a_mechanical_observation(tmp_path, mon
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(fileno=lambda: 42, isatty=lambda: True))
     monkeypatch.setitem(sys.modules, "termios", SimpleNamespace(tcflush=lambda *_: None, TCIFLUSH=0))
     monkeypatch.setattr(service_motion.select, "select", lambda readers, *_: (readers, [], []))
-    replies = iter([b"Y\n", answer])
+    wrong = b"M\n" if fixture == "free" else b"F\n"
+    replies = iter([b"Y\n", wrong, answer])
     monkeypatch.setattr(os, "read", lambda *_: next(replies))
     monkeypatch.setattr(time, "sleep", lambda _: now.__setitem__(0, 3001.))
     with sqlite3.connect(tmp_path / "sessions.sqlite") as db:
         db.execute("CREATE TABLE sessions(id TEXT, state TEXT, close_requested INTEGER, boot TEXT, expires REAL)")
         db.execute("INSERT INTO sessions VALUES(?, 'open', 0, 'boot', 3000)", (session,))
         db.commit()
-        service_motion.open_gate(db, session, 13, Trial(2, 16, "contact").gate("observe"), 120)
+        stage = Trial(2, 16, fixture).gate("observe")
+        service_motion.open_gate(db, session, 13, stage, 120)
+        nonce, = db.execute("SELECT nonce FROM motion_2019_gates").fetchone()
+        invalid = "did_not_reach_or_stall" if fixture == "free" else "free_move_completed"
+        with pytest.raises(ValueError, match="Invalid operator answer"):
+            service_motion.answer_gate(db, session, 13, stage, nonce, invalid)
         service_motion.operator_console(session)
-        assert db.execute("SELECT answer FROM motion_2019_gates").fetchone() == (observation,)
+        assert db.execute("SELECT run,nonce,answer FROM motion_2019_gates").fetchall() == [(13, nonce, observation)]
     prompt = capsys.readouterr().out
-    assert "SGTHRS 16" in prompt and "Please enter C/S/E/F/M/U." in prompt
+    choices = "F/E/U" if fixture == "free" else "C/S/E/M/U"
+    assert "SGTHRS 16" in prompt and prompt.count(f"Please enter {choices}.") == 2
+    assert ("F = yes, smooth full move" in prompt) == (fixture == "free")
+    assert ("M = ran without reaching" in prompt) == (fixture == "contact")

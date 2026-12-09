@@ -44,7 +44,7 @@ def issue(owner, stamp, boot, prior_run, *, motion=False, envelope=False, socket
                 # The prior answer may have aged out while repositioning. Check its original time-bound receipt.
                 row = owner.conn.execute("SELECT answer FROM motion_2019_gates WHERE session=? AND stage=?",
                                          (owner.id, stage)).fetchone()
-                if (not row or row[0] not in service_motion.y_search.OBSERVATIONS.values()
+                if (not row or row[0] not in previous.observations.values()
                     or service_motion.gate_receipt(owner.conn, owner.id, stage, expected=row[0])["run_id"] != prior_run):
                     raise ValueError("Missing preceding Y observation")
                 changed = owner.conn.execute("""DELETE FROM pressure_trains WHERE session=? AND token=?

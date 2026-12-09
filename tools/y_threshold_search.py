@@ -6,8 +6,9 @@ MAX_PULLS = 20
 MAX_THRESHOLD = 48
 REPEATS = 5
 OBSERVATIONS = {
-    "c": "stopped_at_pad", "s": "skipped_at_pad", "e": "stopped_before_pad",
-    "f": "free_move_completed", "m": "did_not_reach_or_stall", "u": "uncertain",
+    "free": {"f": "free_move_completed", "e": "stopped_before_pad", "u": "uncertain"},
+    "contact": {"c": "stopped_at_pad", "s": "skipped_at_pad", "e": "stopped_before_pad",
+                "m": "did_not_reach_or_stall", "u": "uncertain"},
 }
 
 
@@ -22,6 +23,10 @@ class Trial:
                 or type(self.threshold) is not int or not 1 <= self.threshold <= MAX_THRESHOLD
                 or self.fixture not in ("contact", "free")):
             raise ValueError("Invalid Y threshold trial")
+
+    @property
+    def observations(self):
+        return OBSERVATIONS[self.fixture]
 
     @property
     def selector(self):
@@ -45,9 +50,13 @@ def parse_gate(stage):
 def prompt(trial, phase):
     prefix = f"Pull {trial.number}/{MAX_PULLS}, SGTHRS {trial.threshold}, {trial.fixture}. "
     if phase == "observe":
-        return prefix + ("Switch motor power OFF, keep logic ON. What did you see? "
+        if trial.fixture == "free":
+            return prefix + ("Switch motor power OFF, keep logic ON. Did Y complete the free-space move smoothly? "
+                "F = yes, smooth full move in clear space. E = stopped short in clear space. "
+                "U = skipped, touched something, did not start, or unsure; end the test.")
+        return prefix + ("Switch motor power OFF, keep logic ON. What did you see at the padded stop? "
             "C = reached the pad and stopped cleanly, S = reached the pad and clicked/skipped, "
-            "E = stopped early before its target, F = completed the smooth free-space move, "
+            "E = stopped early before reaching the pad, "
             "M = ran without reaching or stalling at the pad, U = unsure/stop.")
     setup = ("Position Y at the mark about 10 mm before the secured padded stop."
              if trial.fixture == "contact" else
