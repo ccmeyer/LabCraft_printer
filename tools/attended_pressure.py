@@ -18,12 +18,29 @@ else:
     import run_selftest as uart
 
 
-def issue(owner, stamp, boot, prior_run, *, motion=False, envelope=False, socket6_motor=False, socket6_sweep=False, socket6_diag=False, socket6_y=False):
+def issue(owner, stamp, boot, prior_run, *, motion=False, envelope=False, socket6_motor=False, socket6_sweep=False, socket6_diag=False, socket6_y=False, load_index=0):
     token = os.urandom(32).hex()
     with owner.conn:
         owner.conn.execute("""CREATE TABLE IF NOT EXISTS pressure_trains(
             session TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL, stamp TEXT NOT NULL,
             mcu_boot INTEGER NOT NULL, prior_run INTEGER NOT NULL, owner_pid INTEGER NOT NULL, state TEXT NOT NULL)""")
+        if socket6_y:
+            if not 0 <= load_index < len(service_motion.SLED_LOADS):
+                raise ValueError("Invalid sled load index")
+            ready = service_motion.gate_receipt(owner.conn, owner.id, service_motion.SLED_READY[load_index])
+            if ready["run_id"] != prior_run:
+                raise ValueError("Sled readiness belongs to a different run")
+            owner.conn.execute("""CREATE TABLE IF NOT EXISTS sled_permits(
+                session TEXT, level INTEGER, PRIMARY KEY(session,level))""")
+            if owner.conn.execute("SELECT COUNT(*) FROM sled_permits WHERE session=?", (owner.id,)).fetchone()[0] != load_index:
+                raise ValueError("Sled pull already issued or out of order")
+            if load_index:
+                observation = service_motion.gate_receipt(owner.conn, owner.id, service_motion.SLED_OBSERVE[load_index-1])
+                if (observation["run_id"] != prior_run
+                        or ready["opened"] < observation["answered"] or owner.conn.execute(
+                            "DELETE FROM pressure_trains WHERE session=? AND state='started'", (owner.id,)).rowcount != 1):
+                    raise ValueError("Previous loaded pull or fixture confirmation missing")
+            owner.conn.execute("INSERT INTO sled_permits VALUES(?,?)", (owner.id, load_index))
         owner.conn.execute("INSERT INTO pressure_trains VALUES(?,?,?,?,?,?,'issued')",
                            (owner.id, hil.hil_digest(("2750:" if socket6_y else "2740:" if socket6_diag else "2710:" if socket6_sweep else "2196:" if socket6_motor else "2019:" if envelope else "2002:" if motion else "") + token), stamp, boot, prior_run, os.getpid()))
     return token
@@ -40,8 +57,9 @@ class PressureSession:
 
     def __init__(self, db, session, token):
         self.db, self.session = db, session
+        self.permit_digest = hil.hil_digest(self.token_prefix + token)
         row = db.execute("SELECT stamp,mcu_boot,prior_run,owner_pid FROM pressure_trains WHERE session=? AND token=?",
-                         (session, hil.hil_digest(self.token_prefix + token))).fetchone()
+                         (session, self.permit_digest)).fetchone()
         if row is None:
             raise ValueError("Missing owner permit for the selected attended fixture")
         self.stamp, self.boot, self.prior_run, self.owner_pid = row
@@ -79,8 +97,8 @@ class PressureSession:
         before, after = ("issued", "probing") if profile == "SAFE" else ("probing", "started")
         with self.db:
             if not self.allowed() or self.db.execute(
-                    "UPDATE pressure_trains SET state=? WHERE session=? AND state=?",
-                    (after, self.session, before)).rowcount != 1:
+                    "UPDATE pressure_trains SET state=? WHERE session=? AND state=? AND token=?",
+                    (after, self.session, before, self.permit_digest)).rowcount != 1:
                 raise ValueError("Pressure request already used or closed")
         # Commit consumption before sending, including when write outcome is uncertain.
         if not self.guarded_write(write, frame):
@@ -145,10 +163,15 @@ class Socket6SweepSession(MotionSession):
 
 class Socket6YSession(MotionSession):
     selector = 2750
-    capability = "s6yp"
+    capability = "s6load"
     probe_name = "socket6_y_probe"
     ready_stage = "socket6_y_ready"
     token_prefix = "2750:"
+
+    def allowed(self):
+        return super().allowed() and self.db.execute(
+            "SELECT 1 FROM pressure_trains WHERE session=? AND token=?", (self.session, self.permit_digest)
+        ).fetchone() is not None
 
 
 class Socket6DiagSession(MotionSession):

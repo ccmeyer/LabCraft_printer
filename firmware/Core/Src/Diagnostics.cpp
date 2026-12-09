@@ -163,7 +163,7 @@ static constexpr DiagnosticTestDescriptor kDiagnosticTests[] = {
 #if LC_SOCKET6_DIAG_STOP
     {2740u, "socket6_diag_stop", "motion", "FULL", "explicit_selection"},
 #elif LC_SOCKET6_Y_SWEEP
-    {2750u, "socket6_y_profile", "motion", "FULL", "explicit_selection"},
+    {2750u, "socket6_y_pull", "motion", "FULL", "explicit_selection"},
 #else
     {2710u, "socket6_sg_sweep", "motion", "FULL", "explicit_selection"},
     {2196u, "socket6_unloaded_motor", "motion", "FULL", "explicit_selection"},
@@ -484,7 +484,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 #if LC_SOCKET6_DIAG_STOP
                ";s6diag=1"
 #elif LC_SOCKET6_Y_SWEEP
-               ";s6yp=1"
+               ";s6load=1"
 #elif LC_SOCKET6_PILOT
                ";s6motor=1;s6sg=1"
 #endif
@@ -598,22 +598,20 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
           runOne(2740, "socket6_diag_stop", ok, metrics);
         } else if (sweep) {
 #if LC_SOCKET6_Y_SWEEP
-          for (unsigned leg = 0; leg < readings.attempted; ++leg) {
-            const auto &r = readings.legs[leg];
-            char row[152];
-            for (unsigned i = 0; i < r.taken; ++i) {
-              const auto &s = r.samples[i];
-              snprintf(row, sizeof(row), "leg=%u;phase=%u;p0=%u;p1=%u;dt=%lu;ref=%lu;sg=%lu",
-                       leg, s.phase, s.first, s.last, (unsigned long)s.cycles,
-                       (unsigned long)s.plannedCycles, (unsigned long)s.sg);
-              runOne(2751 + leg*3 + s.phase, "socket6_y_sample", s.plannedCycles != 0, row);
-            }
-            snprintf(row, sizeof(row), "dir=%u;n=%u;peak=%u;ramp=%u;m0=%lu;m1=%lu;drv=%lu;stage=%s",
-                     r.direction, r.edges, r.peak, r.ramp, (unsigned long)r.m0, (unsigned long)r.m1,
-                     (unsigned long)r.status, r.stage);
-            runOne(2799 + leg, "socket6_y_move", strcmp(r.stage, "ok") == 0, row);
+          const auto &r = readings.leg;
+          char row[152];
+          for (unsigned i = 0; i < r.taken; ++i) {
+            const auto &s = r.samples[i];
+            snprintf(row, sizeof(row), "i=%u;phase=%u;p0=%u;p1=%u;t0=%lu;dt=%lu;ref=%lu;sg=%lu",
+                     i, s.phase, s.first, s.last, (unsigned long)s.startCycles, (unsigned long)s.cycles,
+                     (unsigned long)s.plannedCycles, (unsigned long)s.sg);
+            runOne(2751 + i, "socket6_y_load_sample", true, row);
           }
-          runOne(2750, "socket6_y_profile", ok, metrics);
+          snprintf(row, sizeof(row), "dir=%u;n=%u;peak=%u;ramp=%u;m0=%lu;m1=%lu;drv=%lu;stage=%s",
+                   r.direction, r.edges, r.peak, r.ramp, (unsigned long)r.m0, (unsigned long)r.m1,
+                   (unsigned long)r.status, r.stage);
+          runOne(2799, "socket6_y_move", strcmp(r.stage, "ok") == 0, row);
+          runOne(2750, "socket6_y_pull", ok, metrics);
 #else
           for (unsigned leg = 0; leg < readings.attempted && !_selfTestAbortRequested; ++leg) {
             const auto &r = readings.speeds[leg];

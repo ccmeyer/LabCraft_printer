@@ -4,7 +4,7 @@
 #include "MotionUnitScale.h"
 
 namespace Socket6 { namespace ProfileY {
-constexpr unsigned shortTravel = 720, longTravel = 4800;
+constexpr unsigned longTravel = 4800;
 constexpr unsigned timerHz = 90000000, coreHz = 180000000;
 constexpr unsigned acceleration = 140000;
 static_assert(TMC2208Configuration::kMres == 3 && TMC2208Configuration::buildValues().doubleEdge &&
@@ -12,41 +12,44 @@ static_assert(TMC2208Configuration::kMres == 3 && TMC2208Configuration::buildVal
               MotionUnitScale::logicalUnitsPerCoordinatedActiveEdge() == 1,
               "Review the socket6 profile if production STEP semantics change");
 
+// Trigger positions leave room for one 35 ms UART transaction inside each phase.
+constexpr unsigned sampleEdges[] = {90, 660, 1090, 1520, 1950, 2380, 2810, 3240, 3670, 4210, 4580};
+constexpr unsigned sampleCount = sizeof(sampleEdges) / sizeof(sampleEdges[0]);
 struct Sample {
     unsigned phase = 0, first = 0, last = 0;
-    uint32_t sg = 0, cycles = 0, plannedCycles = 0;
+    uint32_t sg = 0, cycles = 0, plannedCycles = 0, startCycles = 0;
 };
 struct Leg {
-    Sample samples[3]{};
+    Sample samples[sampleCount]{};
     unsigned direction = 2, taken = 0, edges = 0, peak = 0, ramp = 0;
     uint32_t m0 = 0, m1 = 0, status = 0;
     const char *stage = "prepare";
 };
 struct Result {
     MotorResult motor;
-    Leg legs[4]{};
+    Leg leg{};
     unsigned attempted = 0;
 };
-struct Stamp { uint32_t edge, cycle; };
+struct Stamp { uint32_t edge, cycle, sinceFirstEdge; };
 
 // Compile the exact production planner's intervals before enabling the bridge.
 // TIM8 uses the same 90 MHz tick as the gantry. Its ISR only consumes this bounded table.
 struct Schedule {
     uint16_t ticks[longTravel]{};
     unsigned count = 0, ramp = 0, peak = 0;
-    bool prepare(unsigned distance, bool reverse) {
+    bool prepare() {
         using namespace CoordinatedXyPlanner;
-        if (distance != shortTravel && distance != longTravel) return false;
         PlanRequest request{};
-        request.deltaY = reverse ? -int(distance) : int(distance);
+        request.deltaY = longTravel;
         request.yLimits = {40000, acceleration};
-        request.requestedMasterRateHz = distance == shortTravel ? 0u : 10000u;
+        request.requestedMasterRateHz = 10000;
         request.timer = {timerHz, UINT32_MAX, 2000};
         CoordinatedXyPlan plan;
         Cursor cursor;
         if (CoordinatedXyPlanner::prepare(request, plan) != PlanStatus::Ready ||
-            plan.yEdges != distance || plan.xEdges || begin(plan, cursor) != TraceStatus::Ready) return false;
-        count = distance; ramp = plan.accelerationEdges; peak = plan.masterRateHz;
+            plan.yEdges != longTravel || plan.xEdges || plan.accelerationEdges != 625 || plan.masterRateHz != 10000 ||
+            begin(plan, cursor) != TraceStatus::Ready) return false;
+        count = longTravel; ramp = plan.accelerationEdges; peak = plan.masterRateHz;
         for (unsigned i = 0; i < count; ++i) {
             EdgeEvent event;
             if (currentEvent(cursor, event) != TraceStatus::Ready || event.mask != EdgeMask::Y ||
@@ -71,22 +74,20 @@ struct Schedule {
 
 template<class Bus, class Motion>
 bool sampleMove(Bus &bus, Motion &motion, const Schedule &plan, Leg &leg) {
-    for (unsigned phase = 0; phase < 3; ++phase) {
-        const auto first = plan.start(phase), end = plan.end(phase);
-        if (first == end) continue;
-        // SG_RESULT updates once per full step. Sample away from standstill and phase boundaries.
-        const auto due = first + (end-first)/5;
+    for (const unsigned due : sampleEdges) {
+        const unsigned phase = due < plan.ramp ? 0 : due < plan.count-plan.ramp ? 1 : 2;
         leg.stage = "sample";
         if (!motion.waitFor(due)) return false;
         auto &s = leg.samples[leg.taken];
-        s.phase = phase;
         const auto before = motion.stamp();
         if (!bus.read(0x41, s.sg)) return false;
         const auto after = motion.stamp();
-        s.first = before.edge; s.last = after.edge; s.cycles = after.cycle - before.cycle;
-        if (s.first < due || s.first >= end || s.last >= end || s.last <= s.first ||
-            s.last-s.first < 32 || s.sg > 510 || (s.sg & 1u) || !motion.running()) return false;
-        ++leg.taken;
+        s.phase = phase; s.first = before.edge; s.last = after.edge;
+        s.startCycles = before.sinceFirstEdge;
+        s.cycles = after.cycle - before.cycle;
+        if (s.first < due || !plan.validate(s)) return false;
+        ++leg.taken; // Preserve valid windows even if power or the lease is lost later.
+        if (!motion.running()) return false;
         if (phase == 0) {
             leg.stage = "status";
             if (!bus.read(0x6f, leg.status) || (leg.status & 0xc0000f3fu) != 0x40000000u ||
@@ -105,26 +106,19 @@ bool run(Bus &bus, Fixture &fixture, Schedule &plan, Result &result) {
         result.motor.stage = "neutral";
         if (!fixture.ready() || !checked.writeRegister(WriteReg::CoolThreshold, 0) ||
             !fixture.ready() || !checked.writeRegister(WriteReg::StallThreshold, 0)) return false;
-        auto phase = result.motor.phase[0];
-        for (unsigned i = 0; i < 4; ++i) {
-            const bool reverse = (i % 2) != 0;
-            auto &leg = result.legs[result.attempted++];
-            leg.m0 = phase;
-            result.motor.stage = "profile";
-            if (!fixture.ready() || !plan.prepare(i < 2 ? shortTravel : longTravel, reverse)) return false;
-            leg.peak = plan.peak; leg.ramp = plan.ramp;
-            if (!fixture.profileMove(checked, plan, reverse, leg) || leg.direction != unsigned(reverse) ||
-                leg.edges != plan.count || leg.taken != (plan.count == shortTravel ? 2u : 3u) || !healthy() ||
-                !checked.read(0x6a, leg.m1)) return false;
-            leg.stage = "speed";
-            for (unsigned k = 0; k < leg.taken; ++k) if (!plan.validate(leg.samples[k])) return false;
-            leg.stage = "phase";
-            const unsigned delta = 8u * leg.edges; // MRES=3, both STEP transitions active
-            if (leg.m1 != ((phase + delta) & 1023u) && leg.m1 != ((phase - delta) & 1023u)) return false;
-            if (reverse && leg.m1 != result.legs[i-1].m0) return false;
-            phase = leg.m1;
-            leg.stage = "ok";
-        }
+        auto &leg = result.leg;
+        leg.m0 = result.motor.phase[0];
+        result.motor.stage = "pull";
+        if (!fixture.ready() || !plan.prepare()) return false;
+        ++result.attempted;
+        leg.peak = plan.peak; leg.ramp = plan.ramp;
+        if (!fixture.profileMove(checked, plan, leg) || leg.direction != 0 ||
+            leg.edges != plan.count || leg.taken != sampleCount || !healthy() ||
+            !checked.read(0x6a, leg.m1)) return false;
+        leg.stage = "phase";
+        const unsigned delta = 8 * leg.edges;
+        if (leg.m1 != ((leg.m0 + delta) & 1023u) && leg.m1 != ((leg.m0 - delta) & 1023u)) return false;
+        leg.stage = "ok";
         return true;
     }, 2, true);
 }

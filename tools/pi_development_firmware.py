@@ -1088,7 +1088,7 @@ def execute_firmware(request, owner):
                         if diag:
                             capability, collector_mode = "s6diag", ["socket6-diag"]
                         elif y_sweep:
-                            capability, collector_mode = "s6yp", ["socket6-y"]
+                            capability, collector_mode = "s6load", ["socket6-y"]
                     evidence_key = "motion" if motion else "pressure"
                     stamp = pilot_build_stamp(artifact.read_bytes())
                     pilot_live_stamp(prior_raw, stamp)
@@ -1105,47 +1105,100 @@ def execute_firmware(request, owner):
                             fixture = "socket6-y-fixture"
                         report["motion_fixture"] = service_motion.wait_for_operator(owner.conn, owner.id, prior_raw["run_id"], fixture)
                         continuity(335 if motor6 else 660)
-                    token = attended_pressure.issue(owner, stamp, boot, prior_raw["run_id"], motion=motion, envelope=envelope, socket6_motor=motor6, socket6_sweep=sweep, socket6_diag=diag, socket6_y=y_sweep)
-                    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
-                    env["LABCRAFT_MOTION_PERMIT" if motion else "LABCRAFT_PRESSURE_PERMIT"] = token
-                    env.pop("LABCRAFT_DFU_PERMIT", None)
-                    try:
-                        proc = run(["/usr/bin/setpriv", "--no-new-privs", "--", request["shared_python"],
-                                    "-B", str(runner / "tools/attended_pressure.py"), owner.id, str(folder), *collector_mode],
-                                   env=env, cwd=runner, owned_group=True, timeout=630 if envelope else 200)
-                    except HilCleanupUnverified:
-                        previous["cleanup_unverified"] = True
-                        raise
-                    (folder / "collector.log").write_text(proc.stdout + proc.stderr, encoding="utf-8")
-                    out = folder / (evidence_key + "-report.json")
-                    result["collector_evidence"] = collector_evidence(out)
-                    if out.exists():
-                        result[evidence_key + "_report"] = json.loads(out.read_bytes())
-                    checkpoint = out.with_name(out.name + ".reset.json")
-                    if checkpoint.exists():
-                        result["reset_checkpoint"] = collector_evidence(checkpoint)
-                    if proc.returncode or not result["collector_evidence"]["host_handshake_complete"] or checkpoint.exists():
-                        raise ValueError("Attended diagnostic stopped; inspect the collector evidence")
-                    raw = result[evidence_key + "_report"]
-                    analyzer = service_motion if envelope else motion_completion_report if motion else pressure_cadence_report
-                    analyze = analyzer.analyze
-                    if motor6:
-                        analyze = motion_completion_report.analyze_sweep if sweep else motion_completion_report.analyze_socket6
-                        if diag:
-                            analyze = lambda raw: motion_completion_report.analyze_diag_stop(raw, require_counter=True)
-                        elif y_sweep:
-                            analyze = motion_completion_report.analyze_y_profile
-                    result[evidence_key + "_validation"] = dict(analyze(raw),
-                        report_sha256=result["collector_evidence"]["sha256"])
-                    if envelope and (result["motion_validation"]["session"] != owner.id or
-                            service_motion.gate_receipt(owner.conn, owner.id, "long-z") != {
-                                k: v for k, v in result["motion_validation"]["clearance"].items()
-                                if k not in ("prior_ids", "mcu_confirmed")}):
-                        raise ValueError("Motion report differs from the owner clearance receipt")
-                    if envelope:
-                        result["motion_payload_sha256"] = service_motion.report_digest(raw)
-                    pilot_live_stamp(raw, stamp)
-                    result["status"] = "passed"
+                    def collect_once(folder, pull, previous_run, index=0):
+                        token = attended_pressure.issue(owner, stamp, boot, previous_run, load_index=index, motion=motion, envelope=envelope, socket6_motor=motor6, socket6_sweep=sweep, socket6_diag=diag, socket6_y=y_sweep)
+                        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+                        env["LABCRAFT_MOTION_PERMIT" if motion else "LABCRAFT_PRESSURE_PERMIT"] = token
+                        env.pop("LABCRAFT_DFU_PERMIT", None)
+                        try:
+                            proc = run(["/usr/bin/setpriv", "--no-new-privs", "--", request["shared_python"],
+                                        "-B", str(runner / "tools/attended_pressure.py"), owner.id, str(folder), *collector_mode],
+                                       env=env, cwd=runner, owned_group=True, timeout=630 if envelope else 200)
+                        except HilCleanupUnverified:
+                            previous["cleanup_unverified"] = True
+                            raise
+                        (folder / "collector.log").write_text(proc.stdout + proc.stderr, encoding="utf-8")
+                        out = folder / (evidence_key + "-report.json")
+                        pull["collector_evidence"] = collector_evidence(out)
+                        if out.exists():
+                            pull[evidence_key + "_report"] = json.loads(out.read_bytes())
+                        checkpoint = out.with_name(out.name + ".reset.json")
+                        if checkpoint.exists():
+                            pull["reset_checkpoint"] = collector_evidence(checkpoint)
+                        if proc.returncode or not pull["collector_evidence"]["host_handshake_complete"] or checkpoint.exists():
+                            raise ValueError("Attended diagnostic stopped; inspect the collector evidence")
+                        raw = pull[evidence_key + "_report"]
+                        analyzer = service_motion if envelope else motion_completion_report if motion else pressure_cadence_report
+                        analyze = analyzer.analyze
+                        if motor6:
+                            analyze = motion_completion_report.analyze_sweep if sweep else motion_completion_report.analyze_socket6
+                            if diag:
+                                analyze = lambda raw: motion_completion_report.analyze_diag_stop(raw, require_counter=True)
+                            elif y_sweep:
+                                analyze = motion_completion_report.analyze_loaded_pull
+                        pull[evidence_key + "_validation"] = dict(analyze(raw),
+                            report_sha256=pull["collector_evidence"]["sha256"])
+                        if envelope and (pull["motion_validation"]["session"] != owner.id or
+                                service_motion.gate_receipt(owner.conn, owner.id, "long-z") != {
+                                    k: v for k, v in pull["motion_validation"]["clearance"].items()
+                                    if k not in ("prior_ids", "mcu_confirmed")}):
+                            raise ValueError("Motion report differs from the owner clearance receipt")
+                        if envelope:
+                            pull["motion_payload_sha256"] = service_motion.report_digest(raw)
+                        if safe_boot_count(raw) != boot or raw["run_id"] == previous_run:
+                            raise ValueError("Attended collector boot or run identity changed")
+                        pilot_live_stamp(raw, stamp)
+                        pull["status"] = "passed"
+
+                    if y_sweep:
+                        series = result["pulls"] = []
+                        previous_run = prior_raw["run_id"]
+                        seen_runs = {previous_run}
+                        for index, load in enumerate(service_motion.SLED_LOADS):
+                            if index:
+                                ready = service_motion.wait_for_operator(owner.conn, owner.id, previous_run,
+                                                                         service_motion.SLED_READY[index])
+                            else:
+                                ready = report["motion_fixture"]
+                            if continuity(335) != before:
+                                raise ValueError("Loaded pull lost original flash custody")
+                            pull = dict(load=load, index=index, ready=ready, status="failed")
+                            series.append(pull)
+                            folder = session / role / ("pull-" + str(index+1))
+                            folder.mkdir(exist_ok=False)
+                            try:
+                                collect_once(folder, pull, previous_run, index)
+                                raw = pull["motion_report"]
+                                if raw["run_id"] in seen_runs:
+                                    raise ValueError("Reused loaded-pull run ID")
+                                previous_run = raw["run_id"]
+                                seen_runs.add(previous_run)
+                            except Exception as exc:
+                                pull.update(status="failed", error=str(exc))
+                                # A physical cutoff can interrupt UART during the last pull.
+                                # Keep raw rows and their load label before entering recovery.
+                                atomic_json(folder / "pull.json", pull)
+                                failed_run = pull.get("motion_report", {}).get("run_id")
+                                if type(failed_run) is int and not owner.closing() and not pull.get("reset_checkpoint"):
+                                    try:
+                                        continuity(140)
+                                        pull["outcome"] = service_motion.wait_for_operator(
+                                            owner.conn, owner.id, failed_run, service_motion.SLED_OBSERVE[index])
+                                    except (ValueError, RuntimeError) as observation_error:
+                                        pull["observation_error"] = str(observation_error)
+                                    atomic_json(folder / "pull.json", pull)
+                                raise
+                            atomic_json(folder / "pull.json", pull)
+                            outcome = service_motion.wait_for_operator(owner.conn, owner.id, previous_run,
+                                                                       service_motion.SLED_OBSERVE[index])
+                            pull["outcome"] = outcome
+                            atomic_json(folder / "pull.json", pull)
+                            if outcome["observation"] != "smooth":
+                                break
+                        result.update(collector_evidence=pull["collector_evidence"], status="passed",
+                                      last_observation=outcome["observation"])
+                    else:
+                        collect_once(folder, result, prior_raw["run_id"])
                 else:
                     result = run_stage(stage_request, role=role, artifact=artifact, session=session,
                                        expected_stamp=pilot_build_stamp(artifact.read_bytes()), collector_only=True)
@@ -1154,6 +1207,8 @@ def execute_firmware(request, owner):
                 if result["status"] != "passed":
                     raise ValueError("Collector-only SAFE or live build verification failed")
                 out = session / (role + "-witness" if idle else role) / ("motion-report.json" if motion else "pressure-report.json" if pressure or attended else "safe-report.json")
+                if y_sweep:
+                    out = folder / "motion-report.json"
                 if sha_file(out) != result["collector_evidence"]["sha256"]:
                     raise ValueError("Same-image SAFE evidence changed")
                 raw = json.loads(out.read_bytes())
@@ -1987,7 +2042,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pressure-freshness-id", help="Single-use attended LC-001 pressure diagnostic UUID")
     parser.add_argument("--socket6-id", help="Single-use attended LC-001 socket 6 configuration UUID")
     parser.add_argument("--socket6-diag-stop", action="store_true", help="Run the fixed unloaded DIAG control and trip pair")
-    parser.add_argument("--socket6-y-sweep", action="store_true", help="Measure a no-drag Y well hop and longer production-profile move through socket 6")
+    parser.add_argument("--socket6-y-sweep", action="store_true", help="Measure up to five separately gated outward loaded Y pulls through socket 6")
     parser.add_argument("--socket6-sweep", action="store_true", help="Replace the quarter-turn with the fixed, separately granted SG_RESULT sweep")
     parser.add_argument("--attended-socket6-id", help="Single-use unloaded motor session UUID")
     parser.add_argument("--attended-2019-id", help="Single-use Production motion session UUID")
@@ -2188,8 +2243,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if args.socket6_diag_stop:
                     sequence[3] = "37.5 RPM unloaded control and sensitive DIAG stop, hands clear"
                 elif args.socket6_y_sweep:
-                    sequence[1] = "centered Y on J13, press and release J29 switch with power OFF, then power ON"
-                    sequence[3] = "two no-drag Y pairs: 720 and 4800 active STEP edges per leg, 1/32 DEDGE, capped at 10000 edges/s"
+                    sequence[1] = "empty sled centered with taut line away from home, J13 Y and J29 switch proof with power OFF"
+                    sequence[3] = "up to five 4800-edge outward pulls at up to 10000 edges/s; isolate power, record outcome and re-center between loads; stop on loss or uncertainty"
             if operator_print:
                 sequence = ["candidate SAFE", "print fixture confirmation", "operator calibrates head and prints array in app",
                             "close app and confirm unloaded, vented and inhibited", "release SAFE"]

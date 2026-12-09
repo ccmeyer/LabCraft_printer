@@ -408,7 +408,7 @@ struct YTrain {
     uint32_t baseEdges;
     volatile unsigned emitted = 0;
     volatile uint32_t lastEdge = 0, serviced = 0;
-    uint32_t previous = 0;
+    uint32_t previous = 0, firstEdge = 0;
     unsigned interval = 45000, settle = 320; // 160 ms energized standstill
     volatile bool done = false, ok = false;
     const char *volatile stop = "timer";
@@ -439,6 +439,7 @@ void yTimerIRQ(YTrain &t) {
         // Even lengths finish naturally at STEP low in both-edge mode.
         GPIOE->BSRR = (t.emitted & 1u) ? GPIO_PIN_2 << 16 : GPIO_PIN_2;
         t.lastEdge = DWT->CYCCNT;
+        if (!t.emitted) t.firstEdge = t.lastEdge;
         ++t.emitted;
         if (t.emitted == t.plan.count) { t.finish(nullptr); return; }
     }
@@ -471,22 +472,22 @@ public:
     Socket6::ProfileY::Stamp stamp() const {
         const auto mask = __get_PRIMASK();
         __disable_irq();
-        Socket6::ProfileY::Stamp value{train->emitted, train->lastEdge};
+        Socket6::ProfileY::Stamp value{train->emitted, train->lastEdge, train->lastEdge - train->firstEdge};
         __set_PRIMASK(mask);
         return value;
     }
     template<class Bus> bool profileMove(Bus &bus, const Socket6::ProfileY::Schedule &plan,
-                                          bool reverse, Socket6::ProfileY::Leg &leg) {
+                                          Socket6::ProfileY::Leg &leg) {
         leg.stage = "direction";
         if (!ready() || activeY || activeSweep || activeTrain || activeFrame ||
             __HAL_RCC_TIM8_IS_CLK_ENABLED() || NVIC_GetEnableIRQ(TIM8_CC_IRQn) ||
             NVIC_GetPendingIRQ(TIM8_CC_IRQn) || SystemCoreClock != Socket6::ProfileY::coreHz ||
             (RCC->CFGR & RCC_CFGR_PPRE2) != RCC_CFGR_PPRE2_DIV2) return false;
-        GPIOE->BSRR = reverse ? GPIO_PIN_3 : GPIO_PIN_3 << 16;
+        GPIOE->BSRR = GPIO_PIN_3 << 16; // Sole authorized direction, away from the Y home switch.
         uint32_t pins;
         if (!bus.read(6, pins) || !Socket6::validPins(pins)) return false;
         leg.direction = (pins >> 9) & 1u;
-        if (leg.direction != unsigned(reverse) || !ready()) return false;
+        if (leg.direction != 0 || !ready()) return false;
         const auto priority = NVIC_GetPriority(TIM8_CC_IRQn);
         __HAL_RCC_TIM8_CLK_ENABLE();
         __HAL_RCC_TIM8_FORCE_RESET();
@@ -657,6 +658,7 @@ int Socket6_RunMotor(char *metrics, size_t capacity, bool (*live)(void *), void 
 bool Socket6_RunYProfile(Socket6::ProfileY::Result &result, char *metrics, size_t capacity,
                          bool (*live)(void *), void *context) {
     static Socket6::ProfileY::Schedule plan;
+    static unsigned remaining = 5; // One candidate boot, one fixed five-level campaign.
 #else
 bool Socket6_RunSweep(Socket6::SweepResult &result, char *metrics, size_t capacity,
                       bool (*live)(void *), void *context) {
@@ -672,9 +674,12 @@ bool Socket6_RunSweep(Socket6::SweepResult &result, char *metrics, size_t capaci
     __disable_irq();
     const bool route = ((SYSCFG->EXTICR[2] >> 4) & 15u) == 6 &&
         (EXTI->IMR & EXTI->RTSR & EXTI->FTSR & GPIO_PIN_9) && NVIC_GetEnableIRQ(EXTI9_5_IRQn);
-    const bool witnessed = route && yLimit.arm(yInput(), HAL_GetTick());
+    const bool witnessed = route && (yLimit.clear(yInput()) || yLimit.arm(yInput(), HAL_GetTick()));
     __set_PRIMASK(mask);
-    const bool ok = witnessed && irq && Socket6::ProfileY::run(bus, fixture, plan, result) && yClear();
+    const bool admitted = remaining && witnessed && irq;
+    if (admitted) --remaining;
+    const bool ok = admitted && Socket6::ProfileY::run(bus, fixture, plan, result) && yClear();
+    if (!ok) remaining = 0;
     if (!witnessed) result.motor.stage = "y_switch_proof";
     else if (!yClear()) result.motor.stage = "y_limit";
 #else

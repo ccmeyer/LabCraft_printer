@@ -135,7 +135,7 @@ if ($Config -eq "Debug") {
   $imageText = [Text.Encoding]::ASCII.GetString($imageBytes)
   if (!$imageText.Contains("fw_build_info") -or !$imageText.Contains("pressure_recovery_trace_custom") -or
       $imageText.Contains("pressure_sweep_summary_s2301") -ne ($developer -and !$ySweep) -or
-      $imageText.Contains("socket6_y_profile") -ne $ySweep -or
+      $imageText.Contains("socket6_y_pull") -ne $ySweep -or
       $imageText.Contains("socket6_tmc2209_config") -ne $socket6) {
     throw "Linked diagnostic profile mismatch. Artifact was not copied."
   }

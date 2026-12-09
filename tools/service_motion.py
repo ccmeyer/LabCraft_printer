@@ -22,7 +22,6 @@ else:
 
 
 PROMPTS = {
-    "socket6-y-fixture": "With motor power OFF, confirm Y is on J13, J4 empty, Y centered with clearance both ways, all other axes inhibited and Z supported. Press the physical Y home switch for one second and release it for one second. Keep hands clear, switch motor power ON, then answer Y. Watch one short hop and one longer move, each away from home and back. Leave the carriage free of added drag. Cut power if direction or travel is unexpected.",
     "socket6-diag-fixture": "Confirm the other axes are inhibited, Z supported and the uncoupled motor secured. Keep hands and tools clear of the shaft throughout. Switch motor power ON. Watch one full control run and one shorter automatic stop at the same speed.",
     "socket6-sweep-fixture": "Verify other axes are inhibited and the unloaded motor is secured with its shaft clear. Switch motor power ON. Watch three two-second runs in one direction at increasing speeds. Keep clear; do not apply a load.",
     "socket6-fixture": "Verify the other axes are inhibited, the unloaded motor is secured and the shaft is clear. Switch socket 6 motor power ON, stay clear and watch the shaft turn out and return.",
@@ -33,6 +32,22 @@ PROMPTS = {
     "long-z": "Verify Z is up and the entire Z travel at X=43000, Y=13000 is clear to 80000 steps.",
     "recovery": "Physically verify all axes are stationary, Z is supported, motor power is inhibited and reset is safe.",
 }
+
+
+SLED_LOADS = ("empty sled", "one lighter crimper", "heavy crimper alone",
+              "heavy plus one lighter crimper", "all three crimpers")
+SLED_READY = ("socket6-y-fixture",) + tuple(f"sled-ready-{i}" for i in range(2, 6))
+SLED_OBSERVE = tuple(f"sled-observe-{i}" for i in range(1, 6))
+for i, load in enumerate(SLED_LOADS):
+    setup = ("With power OFF confirm Y on J13, J4 empty, J29 connected. Press the Y switch for one second, "
+             "release for one second. " if i == 0 else "With motor power OFF, ")
+    PROMPTS[SLED_READY[i]] = (setup + f"Set up {load}. Secure the tools and put carriage and sled at the same "
+        "center mark with line taut away from home and room for 48 mm travel. Other axes inhibited, Z supported. "
+        "Hands clear, switch motor power ON, then Y for ONE outward pull. N ends the series. "
+        "Cut power immediately if it stalls, slips, snags or moves unexpectedly.")
+    PROMPTS[SLED_OBSERVE[i]] = (f"After the {load} pull, switch motor power OFF and leave logic ON. "
+        "Once stationary: Y = smooth to the end mark, F = failed to start, S = moved then stalled or lost travel, "
+        "N = uncertain or stop. Only Y permits another load.")
 
 
 def open_gate(db, session, run, stage, max_seconds):
@@ -66,13 +81,16 @@ def gate_status(db, session, stage):
 
 
 def answer_gate(db, session, run, stage, nonce, affirmative):
+    answer = "confirmed" if affirmative is True else "denied" if affirmative is False else affirmative
+    if answer not in ("confirmed", "denied") and not (stage in SLED_OBSERVE and answer in ("stalled", "failed_start")):
+        raise ValueError("Invalid operator answer")
     with db:
         db.execute("BEGIN IMMEDIATE")
         if gate_status(db, session, stage) != "pending":
             raise ValueError("Confirmation expired or already answered")
         changed = db.execute("""UPDATE motion_2019_gates SET answer=?,answered=?
             WHERE session=? AND stage=? AND run=? AND nonce=? AND answer IS NULL""",
-            ("confirmed" if affirmative else "denied", hil.hil_clock(), session, stage, run, nonce))
+            (answer, hil.hil_clock(), session, stage, run, nonce))
         if changed.rowcount != 1:
             raise ValueError("Confirmation identity changed")
 
@@ -81,16 +99,19 @@ def wait_for_operator(db, session, run, stage):
     open_gate(db, session, run, stage, 120)
     while (status := gate_status(db, session, stage)) == "pending":
         time.sleep(0.1)
+    if stage in SLED_OBSERVE and status in ("confirmed", "stalled", "failed_start", "denied"):
+        return dict(gate_receipt(db, session, stage, expected=status),
+                    observation={"confirmed": "smooth", "stalled": "loss_of_motion", "failed_start": "failed_to_start", "denied": "uncertain_stop"}[status])
     if status != "confirmed":
         raise ValueError(f"Operator {stage} confirmation {status}")
     return gate_receipt(db, session, stage)
 
 
-def gate_receipt(db, session, stage):
+def gate_receipt(db, session, stage, *, expected="confirmed"):
     run, nonce, opened, deadline, answer, answered = db.execute(
         "SELECT run,nonce,opened,deadline,answer,answered FROM motion_2019_gates WHERE session=? AND stage=?",
         (session, stage)).fetchone()
-    if answer != "confirmed" or not opened <= answered < deadline:
+    if answer != expected or not opened <= answered < deadline:
         raise ValueError(f"Missing live {stage} confirmation")
     return dict(stage=stage, session=session, run_id=run, nonce=nonce, opened=opened,
                 deadline=deadline, answered=answered)
@@ -131,7 +152,8 @@ def operator_console(session):
                     seen.add(stage)
                     # Discard type-ahead, including an unfinished line from the preceding prompt.
                     termios.tcflush(fd, termios.TCIFLUSH)
-                    print(f"{PROMPTS[stage]}\nType Y to confirm or N to decline, then press Enter.", flush=True)
+                    choices = "Y/F/S/N" if stage in SLED_OBSERVE else "Y/N"
+                    print(f"{PROMPTS[stage]}\nEnter {choices} and press Enter.", flush=True)
                     try:
                         while gate_status(db, session, stage) == "pending":
                             if not select.select([fd], [], [], 0.2)[0]:
@@ -142,11 +164,12 @@ def operator_console(session):
                                 return  # Terminal detached. The Pi owns the pending gate and deadline.
                             reply = line.strip().lower()
                             affirmative = reply in (b"y", b"yes")
-                            if not line.endswith(b"\n") or not (affirmative or reply in (b"n", b"no", b"abort")):
-                                print("Please enter Y or N.", flush=True)
+                            observed = {b"s": "stalled", b"f": "failed_start"}.get(reply) if stage in SLED_OBSERVE else None
+                            if not line.endswith(b"\n") or not (observed or affirmative or reply in (b"n", b"no", b"abort")):
+                                print(f"Please enter {choices}.", flush=True)
                                 continue
-                            answer_gate(db, session, run, stage, nonce, affirmative)
-                            print("Confirmed." if affirmative else "Declined.", flush=True)
+                            answer_gate(db, session, run, stage, nonce, observed or affirmative)
+                            print("Recorded." if stage in SLED_OBSERVE else "Confirmed." if affirmative else "Declined.", flush=True)
                             break
                     except ValueError as exc:
                         print(exc, flush=True)

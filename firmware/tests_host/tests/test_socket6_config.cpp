@@ -327,7 +327,7 @@ struct ProfileRig : UnloadedRig {
         while (running() && pos < edge) step();
         return running();
     }
-    yp::Stamp stamp() const { return {pos, stampCycles}; }
+    yp::Stamp stamp() const { return {pos, stampCycles, stampCycles - (UINT32_MAX - 1000000u + 2u*plan->ticks[0])}; }
     bool read(uint8_t reg, uint32_t &value) {
         if (off) return UnloadedRig::read(reg, value);
         const unsigned elapsed = failure == LateRead ? 16000000 : 6300000; // 35 ms nominal UART read
@@ -342,40 +342,46 @@ struct ProfileRig : UnloadedRig {
         } else return false;
         return true;
     }
-    template<class Bus> bool profileMove(Bus &bus, const yp::Schedule &profile, bool reverse, yp::Leg &leg) {
+    template<class Bus> bool profileMove(Bus &bus, const yp::Schedule &profile, yp::Leg &leg) {
         CHECK(off);
         LONGS_EQUAL(0x33020000, chop & 0x3f020000);
         LONGS_EQUAL(0xc0, config & 0x1cf);
         plan = &profile; pos = 0; off = false; ++legs;
-        leg.direction = unsigned(reverse);
+        leg.direction = 0;
         bool ok = yp::sampleMove(bus, *this, profile, leg);
         while (ok && running()) step();
         leg.edges = pos;
-        int signedEdges = reverse ? -int(pos) : int(pos);
-        net += signedEdges;
-        phase = (phase + 8 * signedEdges) & 1023u;
+        net += int(pos);
+        phase = (phase + 8 * pos) & 1023u;
         disable();
         return ok;
     }
 };
-TEST(Socket6Unloaded, YProductionPlannerAndMovingUartCoverWellHopAndCruisingMove) {
+TEST(Socket6Unloaded, LoadedYMeasuresElevenWindowsAcrossOneOutwardPull) {
     ProfileRig rig; yp::Schedule schedule; yp::Result result;
     CHECK(yp::run(rig, rig, schedule, result));
-    LONGS_EQUAL(4, result.attempted); LONGS_EQUAL(10, rig.reads); LONGS_EQUAL(0, rig.net);
-    for (unsigned i = 0; i < 4; ++i) {
-        const auto &leg = result.legs[i];
-        LONGS_EQUAL(i % 2, leg.direction);
-        LONGS_EQUAL(i < 2 ? 720 : 4800, leg.edges); LONGS_EQUAL(i < 2 ? 7589 : 10000, leg.peak);
-        LONGS_EQUAL(i < 2 ? 360 : 625, leg.ramp);
-        LONGS_EQUAL(i < 2 ? 2 : 3, leg.taken);
-        for (unsigned j = 0; j < leg.taken; ++j) {
-            const auto &s = leg.samples[j];
-            LONGS_EQUAL(i < 2 && j == 1 ? 2 : j, s.phase);
-            LONGS_EQUAL(s.cycles, s.plannedCycles); CHECK(s.last - s.first >= 32);
-            if (s.phase == 1) LONGS_EQUAL(18000u*(s.last-s.first), s.cycles);
-        }
+    LONGS_EQUAL(1, result.attempted); LONGS_EQUAL(1, rig.legs);
+    LONGS_EQUAL(11, rig.reads); LONGS_EQUAL(4800, rig.net);
+    const auto &leg = result.leg;
+    LONGS_EQUAL(0, leg.direction); LONGS_EQUAL(4800, leg.edges);
+    LONGS_EQUAL(10000, leg.peak); LONGS_EQUAL(625, leg.ramp); LONGS_EQUAL(11, leg.taken);
+    uint32_t priorEnd = 0;
+    for (unsigned j = 0; j < leg.taken; ++j) {
+        const auto &s = leg.samples[j];
+        LONGS_EQUAL(j == 0 ? 0 : j < 9 ? 1 : 2, s.phase);
+        LONGS_EQUAL(yp::sampleEdges[j], s.first);
+        CHECK(s.startCycles >= priorEnd); priorEnd = s.startCycles + s.cycles;
+        LONGS_EQUAL(s.cycles, s.plannedCycles); CHECK(s.last - s.first >= 32);
+        if (s.phase == 1) LONGS_EQUAL(18000u*(s.last-s.first), s.cycles);
     }
     CHECK(rig.off && result.motor.restored && result.motor.disabled);
+}
+TEST(Socket6Unloaded, LastValidSamplesSurvivePowerCutAndThereIsNoReturnMove) {
+    ProfileRig rig; rig.failure = ProfileRig::Cutoff; yp::Schedule plan; yp::Result result;
+    CHECK_FALSE(yp::run(rig, rig, plan, result));
+    LONGS_EQUAL(1, rig.legs); LONGS_EQUAL(1, result.leg.taken);
+    CHECK(result.leg.samples[0].plannedCycles > 0);
+    CHECK(rig.off && rig.net < 4800 && rig.net > 0);
 }
 TEST(Socket6Unloaded, YProfileRejectsLostMotionBadLoadAndMismeasuredSpeedBeforeNextLeg) {
     for (auto fault : {ProfileRig::Frozen, ProfileRig::LateRead, ProfileRig::BadSG, ProfileRig::Timing,
