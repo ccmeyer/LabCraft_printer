@@ -90,7 +90,7 @@ class PressurePort:
                 stage = "home" if self.resumes == 1 else "pressure"
                 if self.fault in (f"revoke-{stage}", f"expire-{stage}"):
                     self.pending_stop = self.fault
-                if self.scope.selector == 2740:
+                if self.scope.selector in (2740, 2750):
                     self.progress("socket6_motor")
                 else:
                     self.progress("valve_char_reg_home" if stage == "home" else "trace_wait_ready")
@@ -136,6 +136,12 @@ def test_diag_stop_evidence_and_power_gates(pilot, bench, cadence_report, monkey
     check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, "diag")
 
 
+@pytest.mark.parametrize("fault", [None, "probe", "boot", "deny-fixture", "same-direction", "wrong-phase",
+                                   "missing-sample", "revoke-home", "failed-restore", "deny-recovery"])
+def test_installed_y_sweep(pilot, bench, cadence_report, monkeypatch, fault):
+    check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, "y")
+
+
 def diag_rows(fault):
     def row(test_id, name, **metrics):
         return dict(test_id=test_id, name=name, metrics=metrics, **{"pass": True})
@@ -166,21 +172,27 @@ def diag_rows(fault):
     return [control, finish] if fault == "missing-row" else [control, trip, finish]
 
 
-def sweep_rows(fault):
+def sweep_rows(fault, paired=False):
     rows = []
     phase = 8
     def add(test_id, name, **metrics):
         rows.append(dict(test_id=test_id, name=name, metrics=metrics, **{"pass": True}))
-    for leg, hz in enumerate((500, 1000, 2000)):
+    selector = 2750 if paired else 2710
+    rates = (500, 500, 1000, 1000, 2000, 2000) if paired else (500, 1000, 2000)
+    for leg, hz in enumerate(rates):
         for i in range(8):
             pos = hz * (2 + i) // 5
-            add(2711 + leg * 8 + i, "socket6_sg_sample", hz=hz, i=i, p0=pos, p1=pos + hz // 10,
+            add(selector + 1 + leg * 8 + i, "socket6_sg_sample", hz=hz, i=i, p0=pos, p1=pos + hz // 10,
                 sg=i * 20, tstep=12_000_000 // (hz * 16), drv=0x40100000)
-        end = (phase + hz * 2 * 16) % 1024
-        add(2735 + leg, "socket6_sg_plateau", hz=hz, n=hz * 2, samples=8, m0=phase, m1=end, stage="ok")
+        end = (phase + hz * 2 * 16 * (-1 if paired and leg % 2 else 1)) % 1024
+        add((2799 if paired else 2735) + leg, "socket6_sg_plateau", hz=hz, n=hz * 2, samples=8, m0=phase, m1=end, stage="ok")
+        if paired:
+            rows[-1]["metrics"]["dir"] = leg % 2
         phase = end
-    add(2710, "socket6_sg_sweep", stage="restore", legs=3, restore=1, off=1, irq=1, uart="ok", op=0)
-    if fault == "missing-sample":
+    add(selector, "socket6_y_sweep" if paired else "socket6_sg_sweep", stage="restore", legs=len(rates), restore=1, off=1, irq=1, uart="ok", op=0)
+    if fault == "same-direction":
+        rows[17]["metrics"]["dir"] = 0
+    elif fault == "missing-sample":
         del rows[1]
     elif fault == "duplicate-row":
         rows[1] = rows[0]
@@ -205,10 +217,13 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
     confirmation = contract.ATTENDED_2002 if motion else contract.ATTENDED_2104
     sweep = motion == "sweep"
     diag = motion == "diag"
-    motor6 = motion == "socket6" or sweep or diag
+    paired = motion == "y"
+    motor6 = motion == "socket6" or sweep or diag or paired
     fixture_gate = "socket6-sweep-fixture" if sweep else "socket6-fixture"
     if diag:
         fixture_gate = "socket6-diag-fixture"
+    if paired:
+        fixture_gate = "socket6-y-fixture"
     gates = []
     if motor6:
         import hashlib
@@ -221,6 +236,9 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
         if diag:
             scope, binding = attended.Socket6DiagSession, "SOCKET6_DIAG_IMAGE"
             confirmation = contract.SOCKET6_DIAG_CONFIRMATION
+        if paired:
+            scope, binding = attended.Socket6YSession, "SOCKET6_Y_IMAGE"
+            confirmation = contract.SOCKET6_Y_CONFIRMATION
         monkeypatch.setattr(contract, binding, digest)
         monkeypatch.setitem(pilot.worker, binding, digest)
         monkeypatch.setitem(sys.modules, "service_motion", service_motion)
@@ -245,8 +263,8 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
     stamp = contract.pilot_build_stamp(pilot.corrected)
     if diag:
         rows = rows[:2] + diag_rows(fault)
-    elif sweep:
-        rows = rows[:2] + sweep_rows(fault)
+    elif sweep or paired:
+        rows = rows[:2] + sweep_rows(fault, paired)
     elif motor6:
         rows = rows[:2] + [dict(test_id=2196, name="socket6_unloaded_motor",
             metrics=dict(stage="restore", n0=800, n1=800, m0=16, m1=528, m2=17 if fault == "wrong-phase" else 16, off=1, restore=1, irq=1), **{"pass": True})]
@@ -273,7 +291,7 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
                 with redirect_stdout(io.StringIO()):
                     code = attended.collect(key, Path(command[-2] if motion else command[-1]), scope)
                     if motion:
-                        assert command[-1] == ("socket6-diag" if diag else "socket6-sweep" if sweep else "motion-socket6" if motor6 else "motion-2002")
+                        assert command[-1] == ("socket6-y" if paired else "socket6-diag" if diag else "socket6-sweep" if sweep else "motion-socket6" if motor6 else "motion-2002")
             except (ValueError, OSError) as exc:
                 return subprocess.CompletedProcess(command, 1, "", str(exc))
             return subprocess.CompletedProcess(command, code, "", "")
@@ -291,7 +309,7 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
     monkeypatch.setitem(pilot.worker, "run", worker_run)
     expiry = (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()
     code, _, report = pilot.attempt("--action", action, "--candidate-commit", pilot.commit,
-        f"--{action}-id", key, "--attended-confirmation", confirmation, *(["--socket6-diag-stop"] if diag else ["--socket6-sweep"] if sweep else []),
+        f"--{action}-id", key, "--attended-confirmation", confirmation, *(["--socket6-y-sweep"] if paired else ["--socket6-diag-stop"] if diag else ["--socket6-sweep"] if sweep else []),
         "--pilot-machine-uuid", pilot.uuid, "--execute", "--bench-mode", "--pilot-expires-utc", expiry)
     remote = report["remote_roundtrip"]
     assert (code == 0) == (fault is None), remote.get(action.replace("-", "_"), remote)
@@ -335,6 +353,16 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
                         dict(development_artifact_sha256=contract.SOCKET6_MOTOR_IMAGE)):
             with pytest.raises(ValueError):
                 pilot.worker["session_grant"](dict(pilot.last_request, **changed))
+    if paired:
+        if fault is None:
+            measured = remote["socket6_y_sweep"]["motion_validation"]["speeds"]
+            assert [(r["microsteps_per_s"], r["direction_pin"], len(r["samples"])) for r in measured] == [
+                (hz, direction, 8) for hz in (500, 1000, 2000) for direction in ("low", "high")]
+        for change in (dict(socket6_y_sweep=False), dict(socket6_y_sweep=1), dict(socket6_sweep=True),
+                       dict(socket6_diag_stop=True), dict(attended_confirmation=contract.SOCKET6_SWEEP_CONFIRMATION),
+                       dict(development_artifact_sha256=contract.SOCKET6_SWEEP_IMAGE)):
+            with pytest.raises(ValueError):
+                pilot.worker["session_grant"](dict(pilot.last_request, **change))
     other_grant = contract.ATTENDED_2104 if motion else contract.ATTENDED_2002
     for change in ({"attended_confirmation": ""}, {"attended_confirmation": other_grant},
                    {"action": "safe-pilot"}, {action.replace("-", "_") + "_id": str(uuid4())},

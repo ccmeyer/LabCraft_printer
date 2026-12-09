@@ -35,6 +35,8 @@ LC001_OPTIMIZED_REPORT_SHA = "340cdf3b86145faf5aa53ce3469a51fe5bbf18c5c9bef1eda3
 
 SOCKET6_MOTOR_IMAGE = "23fccf9f656bed439caeb05910e8f94b8ac51a444af801a6387417cc8cff6161"
 SOCKET6_SWEEP_IMAGE = "21fb9e967507059454ba351f5d704e522ad80d86c982cb239a12ab67d7f3d856"
+SOCKET6_Y_IMAGE = "e85155f8dabf1093c7f7a9f93598f7db087faadf5887bf379c4d6a57a9204a9b"
+SOCKET6_Y_CONFIRMATION = "I authorize the attended centered Y sweep through socket 6 with motor power initially off"
 SOCKET6_DIAG_IMAGE = "b5ab477b7cfae383fef4ea86f7926236cdf035575180931557ad566e6d56c3a8"
 SOCKET6_DIAG_CONFIRMATION = "I authorize the attended hands-clear socket 6 DIAG stop test with motor power initially off"
 SOCKET6_SWEEP_CONFIRMATION = "I authorize the attended unloaded socket 6 speed sweep with motor power initially off"
@@ -58,13 +60,18 @@ def fixture_grant(action, request, *, preview=False):
     diag = request.get("socket6_diag_stop", False)
     if type(diag) is not bool or (diag and (action != "attended-socket6" or sweep)):
         raise ValueError("The DIAG stop test needs its own socket 6 fixture grant")
+    y_sweep = request.get("socket6_y_sweep", False)
+    if type(y_sweep) is not bool or (y_sweep and (action != "attended-socket6" or sweep or diag)):
+        raise ValueError("The installed Y sweep needs its own exclusive fixture grant")
     selected = [(key, phrase) for key, phrase in ATTENDED_FIXTURES.values() if request.get(key) is not None]
     if not selected and action not in ATTENDED_FIXTURES:
         return None
     if selected != [ATTENDED_FIXTURES.get(action)]:
         raise ValueError("Conflicting attended fixture or missing session ID")
     key, phrase = selected[0]
-    if sweep:
+    if y_sweep:
+        phrase = SOCKET6_Y_CONFIRMATION
+    elif sweep:
         phrase = SOCKET6_SWEEP_CONFIRMATION
     elif diag:
         phrase = SOCKET6_DIAG_CONFIRMATION

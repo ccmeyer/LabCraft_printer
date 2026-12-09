@@ -17,6 +17,10 @@ extern "C" {
 #endif
 void Socket6_ReserveDebugPins(void);
 void Socket6_Init(void);
+#if LC_SOCKET6_Y_SWEEP
+void Socket6_YLimitIRQ(void);
+void Socket6_BeginYProof(void);
+#endif
 void Socket6_DiagIRQ(void);
 int Socket6_RunMotor(char *metrics, size_t capacity, bool (*live)(void *), void *context);
 int Socket6_Check(char *metrics, size_t capacity);

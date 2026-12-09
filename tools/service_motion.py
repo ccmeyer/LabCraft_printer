@@ -22,10 +22,11 @@ else:
 
 
 PROMPTS = {
+    "socket6-y-fixture": "With motor power OFF, confirm Y is on J13, J4 empty, Y centered with clearance both ways, all other axes inhibited and Z supported. Press the physical Y home switch for one second and release it for one second. Keep hands clear, switch motor power ON, then answer Y. Watch three out-and-back pairs; cut power if travel or direction is unexpected.",
     "socket6-diag-fixture": "Confirm the other axes are inhibited, Z supported and the uncoupled motor secured. Keep hands and tools clear of the shaft throughout. Switch motor power ON. Watch one full control run and one shorter automatic stop at the same speed.",
     "socket6-sweep-fixture": "Verify other axes are inhibited and the unloaded motor is secured with its shaft clear. Switch motor power ON. Watch three two-second runs in one direction at increasing speeds. Keep clear; do not apply a load.",
     "socket6-fixture": "Verify the other axes are inhibited, the unloaded motor is secured and the shaft is clear. Switch socket 6 motor power ON, stay clear and watch the shaft turn out and return.",
-    "socket6-recovery": "Switch motor power OFF. Verify the shaft is stationary, motor power is isolated and the Pi and Octopus logic remain on for release restoration.",
+    "socket6-recovery": "Switch motor power OFF. Verify the shaft is stationary, motor power is isolated and the Pi and Octopus logic remain on for release restoration. If Y is on J13, keep motor power OFF until restoration is verified and Y is returned to J4 with all board power isolated.",
     "print-fixture": "Verify the familiar head, fluid and plate, calibrated rack and plate positions, clear travel and safe venting. Keep motor power inhibited until the app opens. Enable it yourself when ready to home.",
     "print-recovery": "Verify the app has closed, the head is unloaded, pressure is vented to ambient, axes are stationary, Z is safe, motor power is inhibited and reset is safe.",
     "fixture": "Verify the empty gripper, head-free, plate-free full XYZ travel and that Z is safe if holding torque drops anywhere. Enable motor power only when clear.",

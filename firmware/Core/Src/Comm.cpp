@@ -22,7 +22,7 @@
 #include "CrashLog.h"
 #include "ResetReportPolicy.h"
 #include "WatchdogSupervisor.h"
-#if LC_SOCKET6_DIAG_STOP
+#if LC_SOCKET6_DIAG_STOP || LC_SOCKET6_Y_SWEEP
 #include "SelfTestSchedulingPolicy.h"
 #endif
 
@@ -186,7 +186,7 @@ void Comm::setStatusPaused(bool p) {
     _statusPaused = p;
 }
 
-#if LC_SOCKET6_DIAG_STOP
+#if LC_SOCKET6_DIAG_STOP || LC_SOCKET6_Y_SWEEP
 void Comm::postSocket6Progress(uint32_t run, uint8_t seq, uint32_t tick) {
     taskENTER_CRITICAL();
     _socket6Progress.post(run, seq, tick);
@@ -599,7 +599,7 @@ void Comm::statusTask() {
           }
         }
         if (_statusPaused) {
-#if LC_SOCKET6_DIAG_STOP
+#if LC_SOCKET6_DIAG_STOP || LC_SOCKET6_Y_SWEEP
             sendPendingSocket6Progress();
 #endif
             continue;

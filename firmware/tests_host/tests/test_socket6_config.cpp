@@ -310,11 +310,25 @@ struct SweepRig : UnloadedRig {
     Fault failure = None;
     Socket6::PulseTrain train;
     unsigned hz = 0, reads = 0;
+    bool paired = false, dropNeutral = false;
+    Socket6::YLimitProof *physicalLimit = nullptr;
+    int net = 0;
+    bool writeRegister(Socket6::WriteReg reg, uint32_t value) {
+        CHECK(off); LONGS_EQUAL(0, value);
+        CHECK(reg == Socket6::WriteReg::CoolThreshold || reg == Socket6::WriteReg::StallThreshold);
+        if (!dropNeutral) counter = (counter + 1) % 256;
+        return true;
+    }
     bool active = false;
     uint32_t position() const { return train.rises; }
-    bool running() const { return active && !(failure == LostLease && reads >= 2); }
+    bool running() const { return active && !(failure == LostLease && reads >= 2) &&
+                                  (!physicalLimit || physicalLimit->clear(false)); }
     void advance() {
         train.credit = 40;
+        if (physicalLimit && legs == 2 && position() == 100) {
+            physicalLimit->edge(true, 3000);
+            physicalLimit->edge(false, 3001);
+        }
         auto action = train.tick(running());
         if (action == Socket6::PulseTrain::Action::Finish || action == Socket6::PulseTrain::Action::Abort)
             active = false;
@@ -342,15 +356,18 @@ struct SweepRig : UnloadedRig {
         }
         return true;
     }
-    template<class Bus> bool plateau(Bus &bus, unsigned speed, Socket6::SpeedRecord &r) {
-        CHECK(off); CHECK_EQUAL(Socket6::sweepHz[legs], speed); ++legs;
+    template<class Bus> bool plateau(Bus &bus, unsigned speed, Socket6::SpeedRecord &r, bool reverse) {
+        CHECK(off); CHECK_EQUAL(Socket6::sweepHz[paired ? legs / 2 : legs], speed);
+        CHECK_EQUAL(bool(paired && legs % 2), reverse); ++legs;
         hz = speed;
         active = true; off = false;
         train.rises = 0; train.high = false; train.settle = 0; train.limit = 2 * hz;
         bool ok = Socket6::collectLoad(bus, *this, hz, r);
         while (ok && running()) advance();
         r.pulses = position(); disable();
-        phase = (phase + r.pulses * 16 + (failure == BadPhase)) % 1024;
+        int travel = int(r.pulses) * (reverse ? -1 : 1);
+        net += travel;
+        phase = (phase + travel * 16 + (failure == BadPhase)) & 1023u;
         return ok;
     }
 };
@@ -380,6 +397,53 @@ TEST(Socket6Unloaded, InvalidAcquisitionStopsBeforeAnotherPlateauAndRestores) {
         CHECK(rig.off && r.motor.restored && r.motor.disabled);
         LONGS_EQUAL(0x183, rig.config); LONGS_EQUAL(0x30000053, rig.chop);
     }
+}
+TEST(Socket6Unloaded, PairedYSweepMeasuresBothDirectionsAndRequiresNeutralThresholds) {
+    SweepRig rig; rig.paired = true;
+    Socket6::YSweep result;
+    CHECK(Socket6::ySweep(rig, rig, result)); LONGS_EQUAL(6, result.attempted);
+    LONGS_EQUAL(48, rig.reads); LONGS_EQUAL(0, rig.net); CHECK(rig.off);
+    SweepRig stale; stale.paired = true; stale.dropNeutral = true;
+    Socket6::YSweep failed;
+    CHECK_FALSE(Socket6::ySweep(stale, stale, failed)); LONGS_EQUAL(0, failed.attempted); CHECK(stale.off);
+}
+TEST(Socket6Unloaded, YSwitchDuringFirstReturnCutsRemainingTravelAndSkipsFasterPairs) {
+    Socket6::YLimitProof limit;
+    limit.begin(false); limit.edge(true, 100); limit.edge(false, 300);
+    CHECK(limit.arm(false, 600));
+    SweepRig rig; rig.paired = true; rig.physicalLimit = &limit;
+    Socket6::YSweep result;
+    CHECK_FALSE(Socket6::ySweep(rig, rig, result));
+    LONGS_EQUAL(2, result.attempted); LONGS_EQUAL(1000, result.speeds[0].pulses);
+    LONGS_EQUAL(100, result.speeds[1].pulses); LONGS_EQUAL(0, result.speeds[2].pulses);
+    CHECK(rig.off && result.motor.restored); CHECK_FALSE(limit.clear(false));
+}
+TEST(Socket6Unloaded, YRequiresDriverDirectionReadbackWithBridgeOff) {
+    struct Pins {
+        uint32_t input = 0x21000001u;
+        bool read(uint8_t reg, uint32_t &value) { CHECK_EQUAL(6, reg); value = input; return true; }
+    } bus;
+    Socket6::SpeedRecord leg;
+    CHECK(Socket6::checkYDirection(bus, false, leg)); LONGS_EQUAL(0, leg.direction);
+    CHECK_FALSE(Socket6::checkYDirection(bus, true, leg));
+    bus.input |= 1u << 9;
+    CHECK(Socket6::checkYDirection(bus, true, leg)); LONGS_EQUAL(1, leg.direction);
+    bus.input &= ~1u;
+    CHECK_FALSE(Socket6::checkYDirection(bus, true, leg));
+}
+TEST(Socket6Unloaded, PhysicalYLimitMustBeExercisedAndLatchesEvenBetweenLegs) {
+    Socket6::YLimitProof limit;
+    limit.begin(true); CHECK_FALSE(limit.arm(false, 1000));
+    limit.begin(false); limit.edge(true, 10); limit.edge(false, 16); // contact bounce
+    CHECK_FALSE(limit.arm(false, 1000));
+    limit.edge(true, 1010); limit.edge(false, 1300);
+    CHECK_FALSE(limit.arm(false, 1301)); CHECK_FALSE(limit.arm(true, 1500));
+    CHECK(limit.arm(false, 1500)); CHECK(limit.clear(false)); CHECK_FALSE(limit.clear(true));
+    Socket6::PulseTrain train; train.settle = 0;
+    CHECK(train.tick(limit.clear(false)) == Socket6::PulseTrain::Action::Rise);
+    limit.edge(true, 1510); limit.edge(false, 1520);
+    CHECK(train.tick(limit.clear(false)) == Socket6::PulseTrain::Action::Abort);
+    CHECK_FALSE(limit.arm(false, 2010)); LONGS_EQUAL(1, train.rises);
 }
 struct Chip {
     uint32_t pins = 0x21000001, config = 0xc1;

@@ -12,6 +12,13 @@ constexpr uint32_t swd = GPIO_PIN_13 | GPIO_PIN_14;
 constexpr uint32_t uart = GPIO_PIN_1;
 volatile uint32_t edges = 0;
 volatile bool motorTripLatched = false;
+#if LC_SOCKET6_Y_SWEEP
+Socket6::YLimitProof yLimit;
+bool yInput() { return (GPIOG->IDR & GPIO_PIN_9) || (EXTI->PR & GPIO_PIN_9); }
+bool yClear() { return yLimit.clear(yInput()); }
+#else
+constexpr bool yClear() { return true; }
+#endif
 
 // PE1 belongs exclusively to socket 6. Set the latch before connecting its
 // push-pull output. All register mode changes below affect PE1 only.
@@ -170,7 +177,7 @@ public:
                (unsigned(bool(GPIOG->IDR & GPIO_PIN_15)) << 2) | (unsigned(grant) << 3) |
                (unsigned(edges != initialEdges) << 4) | (unsigned(motorTripLatched) << 5);
     }
-    bool intact() const { return !motorTripLatched && authorized() && edges == initialEdges && !(GPIOG->IDR & GPIO_PIN_15); }
+    bool intact() const { return yClear() && !motorTripLatched && authorized() && edges == initialEdges && !(GPIOG->IDR & GPIO_PIN_15); }
     bool ready() const { return disabled() && intact(); }
     bool move(bool reverse, uint32_t &count) {
         if (!ready() || activeFrame || activeTrain || __HAL_RCC_TIM11_IS_CLK_ENABLED() ||
@@ -240,7 +247,7 @@ void sweepIRQ() {
     using Action = Socket6::PulseTrain::Action;
     const bool diagClear = !motorTripLatched && !(EXTI->PR & GPIO_PIN_15) &&
                            edges == train->edgeBase && !(GPIOG->IDR & GPIO_PIN_15);
-    switch (train->pulse.tick(timely && diagClear)) {
+    switch (train->pulse.tick(timely && diagClear && yClear())) {
     case Action::Wait: return;
     case Action::Rise: GPIOE->BSRR = GPIO_PIN_2; return;
     case Action::Fall: GPIOE->BSRR = GPIO_PIN_2 << 16; return;
@@ -291,7 +298,7 @@ public:
         if (stop && train->diag && train->diag->captured && disabled() && authorized()) return nullptr;
         return stop;
     }
-    template<class Collect> bool runTrain(unsigned hz, uint32_t &pulses, Socket6::DiagLeg *diag, Collect collect) {
+    template<class Collect> bool runTrain(unsigned hz, uint32_t &pulses, Socket6::DiagLeg *diag, Collect collect, bool reverse = false) {
         if (!ready() || activeSweep || activeTrain || activeFrame || __HAL_RCC_TIM8_IS_CLK_ENABLED() ||
             NVIC_GetEnableIRQ(TIM8_CC_IRQn) || NVIC_GetPendingIRQ(TIM8_CC_IRQn) ||
             SystemCoreClock != 180000000u || (RCC->CFGR & RCC_CFGR_PPRE2) != RCC_CFGR_PPRE2_DIV2) return false;
@@ -315,7 +322,7 @@ public:
         state.diag = diag;
         train = &state;
         activeSweep = &state;
-        GPIOE->BSRR = GPIO_PIN_3 << 16;
+        GPIOE->BSRR = reverse ? GPIO_PIN_3 : GPIO_PIN_3 << 16;
         __DMB();
         // Like TIM11, this bounded handler uses no kernel API and runs through RTOS critical sections.
         NVIC_SetPriority(TIM8_CC_IRQn, 4);
@@ -324,7 +331,7 @@ public:
         bool start = ready();
         const auto mask = __get_PRIMASK();
         __disable_irq();
-        start = start && !motorTripLatched && state.edgeBase == edges &&
+        start = start && yClear() && bool(GPIOE->IDR & GPIO_PIN_3) == reverse && !motorTripLatched && state.edgeBase == edges &&
                 !(EXTI->PR & GPIO_PIN_15) && !(GPIOG->IDR & GPIO_PIN_15);
         if (start) {
             started = HAL_GetTick();
@@ -369,8 +376,13 @@ public:
         }
         return collected && state.done && state.ok && ready();
     }
-    template<class Bus> bool plateau(Bus &bus, unsigned hz, Socket6::SpeedRecord &record) {
-        return runTrain(hz, record.pulses, nullptr, [&] { return Socket6::collectLoad(bus, *this, hz, record); });
+    template<class Bus> bool plateau(Bus &bus, unsigned hz, Socket6::SpeedRecord &record, bool reverse) {
+#if LC_SOCKET6_Y_SWEEP
+        if (!ready()) return false;
+        GPIOE->BSRR = reverse ? GPIO_PIN_3 : GPIO_PIN_3 << 16;
+        if (!Socket6::checkYDirection(bus, reverse, record)) return false;
+#endif
+        return runTrain(hz, record.pulses, nullptr, [&] { return Socket6::collectLoad(bus, *this, hz, record); }, reverse);
     }
     template<class Bus, class Arm> bool diagRun(Bus &bus, Socket6::DiagLeg &r, Arm arm) {
         return runTrain(Socket6::diagHz, r.pulses, &r, [&] {
@@ -426,6 +438,22 @@ void Socket6_Init(void) {
     gpio.Mode = GPIO_MODE_IT_RISING;
     HAL_GPIO_Init(GPIOG, &gpio);
 }
+
+#if LC_SOCKET6_Y_SWEEP
+void Socket6_BeginYProof(void) {
+    const auto mask = __get_PRIMASK();
+    __disable_irq();
+    yLimit.begin(yInput());
+    __set_PRIMASK(mask);
+}
+void Socket6_YLimitIRQ(void) {
+    if (EXTI->PR & GPIO_PIN_9) {
+        yLimit.edge(GPIOG->IDR & GPIO_PIN_9, HAL_GetTick());
+        if (yLimit.state == Socket6::YLimitProof::Tripped) bridgeOff();
+        // The normal Y handler owns acknowledgment and debounce.
+    }
+}
+#endif
 
 void Socket6_DiagIRQ(void) {
     if (__HAL_GPIO_EXTI_GET_IT(GPIO_PIN_15)) {
@@ -483,7 +511,19 @@ bool Socket6_RunSweep(Socket6::SweepResult &result, char *metrics, size_t capaci
     Socket6::Uart<UartPin> bus(line, SystemCoreClock / (19200 * 4));
     const bool irq = checkInterruptRoute();
     SweepFixture fixture(line, live, context);
+#if LC_SOCKET6_Y_SWEEP
+    const auto mask = __get_PRIMASK();
+    __disable_irq();
+    const bool route = ((SYSCFG->EXTICR[2] >> 4) & 15u) == 6 &&
+        (EXTI->IMR & EXTI->RTSR & EXTI->FTSR & GPIO_PIN_9) && NVIC_GetEnableIRQ(EXTI9_5_IRQn);
+    const bool witnessed = route && yLimit.arm(yInput(), HAL_GetTick());
+    __set_PRIMASK(mask);
+    const bool ok = witnessed && irq && Socket6::ySweep(bus, fixture, result) && yClear();
+    if (!witnessed) result.motor.stage = "y_switch_proof";
+    else if (!yClear()) result.motor.stage = "y_limit";
+#else
     const bool ok = irq && Socket6::sweep(bus, fixture, result);
+#endif
     fixture.disable();
     snprintf(metrics, capacity, "stage=%s;legs=%u;restore=%u;off=%u;irq=%u;uart=%s;op=%u",
              result.motor.stage, result.attempted, unsigned(result.motor.restored),

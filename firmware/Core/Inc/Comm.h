@@ -16,7 +16,7 @@
 #include <cstddef>
 #include "FreeRTOS.h"
 #include "semphr.h"
-#if LC_SOCKET6_DIAG_STOP
+#if LC_SOCKET6_DIAG_STOP || LC_SOCKET6_Y_SWEEP
 #include "Socket6Progress.h"
 #endif
 
@@ -171,7 +171,7 @@ public:
 
     // briefly pause status spam (optional)
     void setStatusPaused(bool p);
-#if LC_SOCKET6_DIAG_STOP
+#if LC_SOCKET6_DIAG_STOP || LC_SOCKET6_Y_SWEEP
     void postSocket6Progress(uint32_t run, uint8_t seq, uint32_t tick);
     void cancelSocket6Progress();
 #endif
@@ -229,7 +229,7 @@ private:
 
     SemaphoreHandle_t _txMutex = nullptr;
     volatile bool     _statusPaused = false;
-#if LC_SOCKET6_DIAG_STOP
+#if LC_SOCKET6_DIAG_STOP || LC_SOCKET6_Y_SWEEP
     Socket6::PendingProgress _socket6Progress;
     void sendPendingSocket6Progress();
 #endif

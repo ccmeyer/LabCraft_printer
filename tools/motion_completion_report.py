@@ -25,16 +25,19 @@ def analyze_socket6(report):
     return dict(selector=2196, run_id=report["run_id"], metrics=m)
 
 
-def analyze_sweep(report):
+def analyze_sweep(report, *, paired=False):
     from statistics import median
 
     validate_attended_handshake(report)
     rows = report["results"]
+    rates = (500, 500, 1000, 1000, 2000, 2000) if paired else (500, 1000, 2000)
+    selector = 2750 if paired else 2710
+    total = 3 + len(rates) * 9
     if (report["profile"] != "FULL" or report["aborted"] is not False or report.get("reset_report")
-            or report.get("startup_reset_report") or report["summary"] != dict(total=30, passed=30, failed=0)
-            or len(rows) != 30 or any(r["pass"] is not True for r in rows)
+            or report.get("startup_reset_report") or report["summary"] != dict(total=total, passed=total, failed=0)
+            or len(rows) != total or any(r["pass"] is not True for r in rows)
             or [(r["test_id"], r["name"]) for r in rows[:2]] != [(1006, "fw_build_info"), (1041, "crash_record_retained_safe")]
-            or rows[0]["metrics"].get("s6sg") != 1):
+            or rows[0]["metrics"].get("s6y" if paired else "s6sg") != 1):
         raise ValueError("Incomplete socket 6 sweep or changed firmware")
     cursor = 2
     def row(test_id, name):
@@ -47,12 +50,12 @@ def analyze_sweep(report):
 
     speeds = []
     previous_phase = None
-    for leg, hz in enumerate((500, 1000, 2000)):
+    for leg, hz in enumerate(rates):
         samples = []
         nominal = 12_000_000 // (hz * 16)
         previous_end = 0
         for i in range(8):
-            m = row(2711 + leg * 8 + i, "socket6_sg_sample")
+            m = row(selector + 1 + leg * 8 + i, "socket6_sg_sample")
             due = hz * (2 + i) // 5
             if (any(type(m.get(k)) is not int for k in ("hz", "i", "p0", "p1", "sg", "tstep", "drv"))
                     or (m["hz"], m["i"]) != (hz, i) or not due <= m["p0"] <= due + hz // 20
@@ -63,21 +66,30 @@ def analyze_sweep(report):
                 raise ValueError("Invalid socket 6 sample window, speed, driver mode or SG_RESULT")
             previous_end = m["p1"]
             samples.append(m)
-        end = row(2735 + leg, "socket6_sg_plateau")
+        end = row((2799 if paired else 2735) + leg, "socket6_sg_plateau")
         if (any(type(end.get(k)) is not int for k in ("hz", "n", "samples", "m0", "m1"))
                 or end.get("stage") != "ok" or (end["hz"], end["samples"], end["n"]) != (hz, 8, 2 * hz) or not 0 <= end["m0"] < 1024
                 or (previous_phase is not None and previous_phase != end["m0"])
                 or end["m1"] not in {(end["m0"] + sign * 16 * end["n"]) % 1024 for sign in (-1, 1)}):
             raise ValueError("Invalid socket 6 plateau travel or electrical phase")
+        if paired:
+            if type(end.get("dir")) is not int or end["dir"] != leg % 2:
+                raise ValueError("Wrong Y direction")
+            if leg % 2 == 0:
+                outward_start = end["m0"]
+            elif end["m1"] != outward_start:
+                raise ValueError("Y pair did not return to its initial electrical phase")
         previous_phase = end["m1"]
         values = [s["sg"] for s in samples]
         speeds.append(dict(microsteps_per_s=hz, commanded_rpm=hz * 60 / 3200, samples=samples,
                            minimum=min(values), median=median(values), maximum=max(values)))
-    finish = row(2710, "socket6_sg_sweep")
+        if paired:
+            speeds[-1]["direction_pin"] = "high" if end["dir"] else "low"
+    finish = row(selector, "socket6_y_sweep" if paired else "socket6_sg_sweep")
     if (any(type(finish.get(k)) is not int for k in ("legs", "restore", "off", "irq", "op"))
-            or finish != dict(stage="restore", legs=3, restore=1, off=1, irq=1, uart="ok", op=0)):
+            or finish != dict(stage="restore", legs=len(rates), restore=1, off=1, irq=1, uart="ok", op=0)):
         raise ValueError("Socket 6 sweep lacks verified disable and restoration")
-    return dict(selector=2710, run_id=report["run_id"], speeds=speeds)
+    return dict(selector=selector, run_id=report["run_id"], speeds=speeds)
 
 
 def analyze_diag_stop(report, *, require_counter=False):
