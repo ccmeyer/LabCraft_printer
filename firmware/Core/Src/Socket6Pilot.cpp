@@ -1,6 +1,6 @@
 #include "Socket6Pilot.h"
 #if defined(LC_SOCKET6_PILOT) && LC_SOCKET6_PILOT
-#include "Socket6Config.h"
+#include "Socket6Uart.h"
 #include "main.h"
 #include <stdio.h>
 
@@ -9,64 +9,39 @@ constexpr uint32_t swd = GPIO_PIN_13 | GPIO_PIN_14;
 constexpr uint32_t uart = GPIO_PIN_1;
 volatile uint32_t edges = 0;
 
-// PE1 is open drain. A fixture pull-up to 3.3 V establishes recessive HIGH
-// against the V1.3 carrier pulldown. Interrupts remain enabled throughout.
-class Bus {
-    const uint32_t bit = SystemCoreClock / 19200;
-    uint32_t started = 0;
-    bool waitUntil(uint32_t cycle) {
-        while (int32_t(DWT->CYCCNT - cycle) < 0)
-            if (HAL_GetTick() - started >= 40) return false;
-        return DWT->CYCCNT - cycle < bit / 4;
-    }
+// PE1 belongs exclusively to socket 6. Set the latch before connecting its
+// push-pull output. All register mode changes below affect PE1 only.
+class UartPin {
+    static constexpr uint32_t mode = GPIO_MODER_MODER1;
+public:
+    uint32_t now() const { return DWT->CYCCNT; }
     bool level() const { return (GPIOE->IDR & uart) != 0; }
     void drive(bool high) { GPIOE->BSRR = high ? uart : uart << 16; }
-    bool send(const uint8_t *bytes, unsigned count) {
-        started = HAL_GetTick();
-        // Quarantine even the longest late reply after a corrupted transaction.
-        // Scheduling delay during quarantine can only extend the idle interval.
-        const uint32_t begin = DWT->CYCCNT;
-        while (DWT->CYCCNT - begin < 256 * bit)
-            if (HAL_GetTick() - started >= 25) return false;
-        if (!level()) return false;
-        uint32_t edge = DWT->CYCCNT;
-        for (unsigned n = 0; n < count; ++n) {
-            const unsigned frame = (unsigned(bytes[n]) << 1) | 0x200;
-            for (unsigned b = 0; b < 10; ++b) {
-                drive((frame >> b) & 1);
-                edge += bit;
-                if (!waitUntil(edge)) { drive(true); return false; }
-            }
+    void startHigh() {
+        drive(true);
+        MODIFY_REG(GPIOE->MODER, mode, GPIO_MODER_MODER1_0);
+    }
+    void release() { CLEAR_BIT(GPIOE->MODER, mode); }
+    uint32_t lockTail() {
+        const uint32_t saved = __get_PRIMASK();
+        __disable_irq();
+        return saved;
+    }
+    void unlockTail(uint32_t saved) { __set_PRIMASK(saved); }
+    bool waitUntil(uint32_t cycles) const {
+        // At most one bit away. Bound the polling even if CYCCNT stops
+        // during the final two bits while ordinary interrupts are masked.
+        for (uint32_t spins = SystemCoreClock / 19200; spins; --spins) {
+            const int32_t late = int32_t(now() - cycles);
+            if (late >= 0) return uint32_t(late) < SystemCoreClock / (19200 * 8);
         }
-        return true; // stop bit already released the wire
+        return false;
     }
-    bool receive(uint8_t &byte) {
-        const uint32_t begin = DWT->CYCCNT;
-        while (level())
-            if (DWT->CYCCNT - begin > 160 * bit || HAL_GetTick() - started >= 40) return false;
-        uint32_t center = DWT->CYCCNT + bit / 2;
-        if (!waitUntil(center) || level()) return false;
-        byte = 0;
-        for (unsigned b = 0; b < 8; ++b) {
-            center += bit;
-            if (!waitUntil(center)) return false;
-            if (level()) byte |= uint8_t(1u << b);
-        }
-        return waitUntil(center + bit) && level();
-    }
-public:
-    bool read(uint8_t reg, uint32_t &value) {
-        uint8_t request[4];
-        Socket6::readFrame(reg, request);
-        if (!send(request, sizeof(request))) return false;
-        uint8_t reply[8]{};
-        for (auto &byte : reply) if (!receive(byte)) return false;
-        return Socket6::decode(reply, reg, value);
-    }
-    bool writeConfig(uint32_t value) {
-        uint8_t bytes[8];
-        Socket6::configFrame(value, bytes);
-        return send(bytes, sizeof(bytes));
+    bool pause(uint32_t cycles) const {
+        const uint32_t start = now(), tick = HAL_GetTick();
+        while (now() - start < cycles)
+            if (HAL_GetTick() - tick >= 25) return false;
+        return HAL_GetTick() - tick < 25;
     }
 };
 
@@ -102,9 +77,10 @@ void Socket6_Init(void) {
     GPIOE->BSRR = gpio.Pin << 16;
     HAL_GPIO_Init(GPIOE, &gpio);
     gpio.Pin = uart;
-    gpio.Mode = GPIO_MODE_OUTPUT_OD;
-    GPIOE->BSRR = uart;
+    gpio.Mode = GPIO_MODE_INPUT;
+    gpio.Pull = GPIO_NOPULL;
     HAL_GPIO_Init(GPIOE, &gpio);
+    CLEAR_BIT(GPIOE->OTYPER, uart); // push-pull only when startHigh selects output
     gpio.Pin = GPIO_PIN_15;
     gpio.Mode = GPIO_MODE_IT_RISING;
     HAL_GPIO_Init(GPIOG, &gpio);
@@ -120,7 +96,8 @@ void Socket6_DiagIRQ(void) {
 int Socket6_Check(char *metrics, size_t capacity) {
     CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
     DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
-    Bus bus;
+    UartPin line;
+    Socket6::Uart<UartPin> bus(line, SystemCoreClock / (19200 * 4));
     Socket6::Result r;
     const auto idle = [] { return (GPIOD->IDR & GPIO_PIN_4) && !(GPIOE->IDR & GPIO_PIN_2); };
     const bool irq = checkInterruptRoute();
