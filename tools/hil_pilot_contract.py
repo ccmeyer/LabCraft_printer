@@ -48,8 +48,9 @@ SOCKET6_DIAG_CONFIRMATION = "I authorize the attended hands-clear socket 6 DIAG 
 SOCKET6_SWEEP_CONFIRMATION = "I authorize the attended unloaded socket 6 speed sweep with motor power initially off"
 SOCKET6_MOTOR_CONFIRMATION = "Motor power is off for the unloaded socket 6 test"
 SOCKET6_MOTOR_RECOVERY = "I confirm socket 6 motor power is physically off and reset is safe for release recovery"
-DRIVER1_IMAGE = "571bec7d6af955419c72f5d3872105830a4b55c7ebb48a9c2f0679433588b07c"
+DRIVER1_IMAGE = "cbef5ba6bd570fd1b555651bfe41e1c8e24841b057e03bc4af29a7eb668481ec"
 DRIVER1_CONFIRMATION = "I authorize the attended DRIVER1 Y frame-stop trial with 1000 edges after expected contact and motor power initially off"
+DRIVER1_SEARCH_GAP_EDGES = 708
 DRIVER1_SEARCH_CONFIRMATION = "I authorize the attended two-speed DRIVER1 Y threshold search on LC-001 with motor power initially off"
 DRIVER1_RECOVERY = "I confirm DRIVER1 and both X drives are stationary with motor power off for release recovery"
 
@@ -64,14 +65,23 @@ ATTENDED_FIXTURES = {
 }
 
 
+def validate_driver1_gap(gap, search):
+    if type(search) is not bool or type(gap) is not int:
+        raise ValueError("Require an integer DRIVER1 gap and a boolean search flag")
+    if search:
+        if gap != DRIVER1_SEARCH_GAP_EDGES:
+            raise ValueError(f"DRIVER1 search requires the observed {DRIVER1_SEARCH_GAP_EDGES}-edge gap")
+    elif gap % 2 or not 800 <= gap <= 1800:
+        raise ValueError("Require measured optical-to-frame gap in active Y edges (even, 800-1800)")
+
+
 def fixture_grant(action, request, *, preview=False):
     gap = request.get("driver1_frame_gap_edges")
     frame_search = request.get("driver1_threshold_search", False)
-    if type(frame_search) is not bool or (frame_search and (action != "attended-driver1" or gap != 800)):
-        raise ValueError("DRIVER1 search needs the commissioned 800-edge frame fixture")
+    if type(frame_search) is not bool or (frame_search and action != "attended-driver1"):
+        raise ValueError("DRIVER1 search needs its own attended fixture")
     if action == "attended-driver1":
-        if type(gap) is not int or gap % 2 or not 800 <= gap <= 1800:
-            raise ValueError("Require measured optical-to-frame gap in active Y edges (even, 800-1800)")
+        validate_driver1_gap(gap, frame_search)
     elif gap is not None:
         raise ValueError("Frame gap only applies to the DRIVER1 fixture")
     sweep = request.get("socket6_sweep", False)

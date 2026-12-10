@@ -323,12 +323,12 @@ TEST(Driver1Y, ActualPlannerCrossingTimePromptLateAndHardLimitAtBothSpeeds) {
             CHECK(start(cursor) == ControlDisposition::Deferred);
             Driver1Y::Measurement m;
             uint32_t cycles = 0xffff0000; // Exercise timer wrap.
-            const uint32_t crossing = 3178;
-            while (cursor.yActiveEdges <= crossing + 928) {
+            const uint32_t crossing = 3181; // Raw edge from the witnessed calibration pull
+            while (cursor.yActiveEdges <= crossing + 836) {
                 const uint32_t y = cursor.yActiveEdges;
                 const bool confirmed = m.raw && m.us(m.rawTick, cycles) >= 15000;
                 const char *why = m.tick(y, cycles, rate, false, y >= crossing, confirmed, false, true);
-                if (y == crossing + 800 + after) {
+                if (y == 3889 + after) {
                     if (after == 128) STRCMP_EQUAL("no DIAG at edge cap", why);
                     else CHECK(why == nullptr);
                     m.stop(cycles);

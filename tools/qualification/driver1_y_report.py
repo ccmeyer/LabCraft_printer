@@ -101,7 +101,8 @@ def score_search_contact(lines, move, gap, threshold, rate):
     """Use raw optical timing, independently debounced crossing and pre-cleanup STEP counts."""
     records = [s for s in lines if s.startswith(("[YFrame]", "[Driver1Y]", "[YSearch]", "[YTiming]"))]
     armed = f"[YSearch] armed seq={move} SGTHRS={threshold} TCOOLTHRS=1000"
-    if gap != 800 or rate not in (2000, 7589) or records[:2] != [armed, f"[Driver1Y] dispatch=xy seq={move}"]:
+    # Archived receipts use 800. The live grant binds the calibrated 708-edge reference.
+    if type(gap) is not int or gap not in (708, 800) or rate not in (2000, 7589) or records[:2] != [armed, f"[Driver1Y] dispatch=xy seq={move}"]:
         raise ValueError("Missing measurement dispatch")
     tail = records[2:]
     tstep = None
@@ -137,7 +138,7 @@ def score_search_contact(lines, move, gap, threshold, rate):
     if after is not None and after >= 0:
         if not confirmed or not 0 <= after <= 128 or contact_us == absent or contact_us > switch_us:
             raise ValueError("Missing bounded expected-contact timing")
-        # Raw crossing and expected contact are 800 real commanded edges apart.
+        # Check the recorded time over the gap bound to this firmware and receipt.
         if not 0.94*gap*1e6/rate <= switch_us-contact_us <= 1.06*gap*1e6/rate:
             raise ValueError("Optical-to-contact speed inconsistent with the requested profile")
         if abs(contact_us - after*1e6/rate) > (4*1e6/rate + 100):

@@ -11,9 +11,11 @@ import time
 from threading import Event, Thread
 
 if __package__ == "qualification":  # Pi supervisor's pinned module directory
+    from hil_pilot_contract import validate_driver1_gap
     import run_selftest as wire
     import y_threshold_search
 else:
+    from tools.hil_pilot_contract import validate_driver1_gap
     from tools import run_selftest as wire
     from tools import y_threshold_search
 from . import driver1_y_report
@@ -242,7 +244,10 @@ class Trial:
             raise ValueError("Contact requires fresh homing and the qualified start")
         baseline = len(self.frames) - 1
         move = self.seq + 1
-        end_y = -(gap + driver1_y_report.MISSED_TRIP_MARGIN + driver1_y_report.ENDPOINT_RESERVE)
+        # The matched search diagonals have a fixed 5,160-edge Y displacement.
+        # The measured gap sets the MCU cutoff independently of that endpoint.
+        end_y = -1960 if search_lines is not None else -(gap + driver1_y_report.MISSED_TRIP_MARGIN
+                                                          + driver1_y_report.ENDPOINT_RESERVE)
         primary = self.packet(ABS_XY, (END_X, end_y, rate))
         self.send(primary + self.packet(MOVE_Y, (1, 50, RATE)))  # away from home
         def stopped():
@@ -262,8 +267,7 @@ class Trial:
 
 def run_trials(owner, folder, boot, safe_run, gap, gate, continuity, *, search=False):
     """One attempt under the candidate SAFE boot. Reconnect never replays motion."""
-    if type(gap) is not int or gap % 2 or not 800 <= gap <= 1800:
-        raise ValueError("Missing or unsupported measured optical-to-frame distance")
+    validate_driver1_gap(gap, search)
     with owner.conn:
         owner.conn.execute("CREATE TABLE IF NOT EXISTS driver1_trials(session TEXT PRIMARY KEY)")
         owner.conn.execute("INSERT INTO driver1_trials VALUES(?)", (owner.id,))
@@ -319,8 +323,6 @@ def run_trials(owner, folder, boot, safe_run, gap, gate, continuity, *, search=F
 
 
 def run_search(trial, gap, boot, safe_run, continuity):
-    if gap != 800:
-        raise ValueError("Search requires the 800-edge LC-001 fixture")
     search = y_threshold_search.FrameSearch()
     journal = trial.folder / "search.jsonl"
     release = recovering = False

@@ -158,10 +158,10 @@ class SimulatedBoard:
                     self.log.append(f"[YSearch] speed seq={seq} TSTEP={round(1500000/self.rate)} stealth=1")
                 raw = 3180
                 after = 20 if hit else 128
-                y = raw + 800 + after
+                y = raw + 708 + after
                 self.log.extend(["[YFixture] inputs=2",
                     f"[YTiming] seq={seq} raw={raw} confirmed={raw+round(self.rate*0.015)} hz={self.rate} "
-                    f"switch_us={round((800+after)*1e6/self.rate)} contact_us={round(after*1e6/self.rate)}"])
+                    f"switch_us={round((708+after)*1e6/self.rate)} contact_us={round(after*1e6/self.rate)}"])
                 source = "PG15" if hit else "guard"
                 fault = "PG15 DIAG" if hit else "no DIAG at edge cap"
                 self.log.append(f"[Driver1Y] {source} timer-stop seq={seq} x={round(256*y/5160)} y={y}")
@@ -298,7 +298,7 @@ def test_windows_to_pi_driver1_roundtrip(pilot, bench, monkeypatch, fault, searc
     expiry = (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()
     code, _, report = pilot.attempt("--action", "attended-driver1", "--candidate-commit", pilot.commit,
         *(["--driver1-threshold-search"] if search else []),
-        "--driver1-frame-gap-edges", "800", "--attended-driver1-id", session, "--attended-confirmation",
+        "--driver1-frame-gap-edges", "708" if search else "800", "--attended-driver1-id", session, "--attended-confirmation",
         contract.DRIVER1_SEARCH_CONFIRMATION if search else contract.DRIVER1_CONFIRMATION,
         "--pilot-machine-uuid", pilot.uuid, "--bench-mode", "--execute", "--pilot-expires-utc", expiry)
     remote = report["remote_roundtrip"]
@@ -338,14 +338,15 @@ def test_windows_to_pi_driver1_roundtrip(pilot, bench, monkeypatch, fault, searc
 def test_new_grant_rejects_unmeasured_geometry_and_obsolete_confirmation():
     request = dict(attended_driver1_id=str(uuid4()), bench_mode=True,
                    attended_confirmation=contract.DRIVER1_CONFIRMATION)
-    search = dict(request, driver1_frame_gap_edges=800, driver1_threshold_search=True,
+    search = dict(request, driver1_frame_gap_edges=708, driver1_threshold_search=True,
                   attended_confirmation=contract.DRIVER1_SEARCH_CONFIRMATION)
     assert contract.fixture_grant("attended-driver1", search) == request["attended_driver1_id"]
-    for changes in (dict(driver1_frame_gap_edges=1600), dict(driver1_threshold_search=False),
+    for changes in (dict(driver1_frame_gap_edges=800), dict(driver1_frame_gap_edges=708.0),
+                    dict(driver1_frame_gap_edges=1600), dict(driver1_threshold_search=False),
                     dict(attended_confirmation=contract.DRIVER1_CONFIRMATION)):
         with pytest.raises(ValueError):
             contract.fixture_grant("attended-driver1", dict(search, **changes))
-    for gap in (None, False, "1600", 798, 1001, 1802):
+    for gap in (None, False, "1600", 708, 798, 1001, 1802):
         with pytest.raises(ValueError):
             contract.fixture_grant("attended-driver1", dict(request, driver1_frame_gap_edges=gap))
     with pytest.raises(ValueError):

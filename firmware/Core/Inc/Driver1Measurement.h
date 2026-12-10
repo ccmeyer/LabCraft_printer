@@ -4,7 +4,8 @@
 namespace Driver1Y {
 // CYCCNT at 180 MHz. A diagonal is shorter than one counter wrap.
 struct Measurement {
-    static constexpr uint32_t gap = 800, prompt = 64, limit = 128;
+    // LC-001: raw Y optical edge 3181 to witnessed frame contact at edge 3889.
+    static constexpr uint32_t gap = 708, prompt = 64, limit = 128;
     uint32_t windowStart = 0, actualHz = 0, raw = 0, confirmed = 0;
     uint32_t rawTick = 0, contactTick = 0, stopTick = 0;
     bool windowStarted = false, reachedContact = false, stopped = false;
