@@ -309,7 +309,7 @@ TEST(Driver1Y, SearchRequiresClearedMatchedControlsAndFiveSlowHitsBeforeFastMoti
 TEST(Driver1Y, ActualPlannerCrossingTimePromptLateAndHardLimitAtBothSpeeds) {
     using namespace CoordinatedXyExecutor;
     for (const uint32_t rate : {2000u, 7589u}) {
-        for (const uint32_t after : {0u, 30u, 90u, 128u}) {
+        for (const int32_t after : {-21, -20, -1, 0, 20, 21, 30, 90, 128}) {
             CoordinatedXyPlanner::PlanRequest req{};
             req.deltaX = -256; req.deltaY = -5160;
             req.xLimits = req.yLimits = {rate, 140000};
@@ -328,11 +328,19 @@ TEST(Driver1Y, ActualPlannerCrossingTimePromptLateAndHardLimitAtBothSpeeds) {
                 const uint32_t y = cursor.yActiveEdges;
                 const bool confirmed = m.raw && m.us(m.rawTick, cycles) >= 15000;
                 const char *why = m.tick(y, cycles, rate, false, y >= crossing, confirmed, false, true);
-                if (y == 3889 + after) {
+                if (y == uint32_t(3889 + after)) {
                     if (after == 128) STRCMP_EQUAL("no DIAG at edge cap", why);
                     else CHECK(why == nullptr);
                     m.stop(cycles);
-                    CHECK_EQUAL(after <= 64, m.promptHit(y, rate));
+                    CHECK_EQUAL(after >= -20 && after <= 64, m.promptHit(y, rate));
+                    if (after == -20) {
+                        auto invalid = m;
+                        invalid.confirmed = 0;
+                        CHECK_FALSE(invalid.promptHit(y, rate));
+                        invalid = m;
+                        invalid.stopTick = invalid.rawTick;
+                        CHECK_FALSE(invalid.promptHit(y, rate));
+                    }
                     CHECK(Driver1Y::trippedXyTick(plan, cursor, tick) == TickStatus::Faulted);
                     LONGS_EQUAL(y, cursor.yActiveEdges - cursor.yCleanupEdges);
                     break;
@@ -345,7 +353,8 @@ TEST(Driver1Y, ActualPlannerCrossingTimePromptLateAndHardLimitAtBothSpeeds) {
             CHECK(cursor.state == State::Faulted && tick.stopTimer);
             CHECK(m.actualHz >= rate*99/100 && m.actualHz <= rate*101/100);
             LONGS_EQUAL(crossing, m.raw);
-            CHECK(m.confirmed > m.raw && m.reachedContact);
+            CHECK(m.confirmed > m.raw);
+            CHECK_EQUAL(after >= 0, m.reachedContact);
         }
     }
 }

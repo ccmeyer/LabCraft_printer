@@ -97,13 +97,18 @@ def search_speed(line, move, rate):
     return int(m[1])
 
 
-def score_search_contact(lines, move, gap, threshold, rate):
+CONTACT_TOLERANCE_EDGES = 20
+
+
+def score_search_contact(lines, move, gap, threshold, rate, *, tolerance=0):
     """Use raw optical timing, independently debounced crossing and pre-cleanup STEP counts."""
     records = [s for s in lines if s.startswith(("[YFrame]", "[Driver1Y]", "[YSearch]", "[YTiming]"))]
     armed = f"[YSearch] armed seq={move} SGTHRS={threshold} TCOOLTHRS=1000"
     # Archived receipts use 800. The live grant binds the calibrated 708-edge reference.
     if type(gap) is not int or gap not in (708, 800) or rate not in (2000, 7589) or records[:2] != [armed, f"[Driver1Y] dispatch=xy seq={move}"]:
         raise ValueError("Missing measurement dispatch")
+    if type(tolerance) is not int or tolerance not in (0, CONTACT_TOLERANCE_EDGES) or (tolerance and gap != 708):
+        raise ValueError("Unsupported contact reference tolerance")
     tail = records[2:]
     tstep = None
     if tail and tail[0].startswith("[YSearch] speed"):
@@ -145,17 +150,24 @@ def score_search_contact(lines, move, gap, threshold, rate):
             raise ValueError("Stop time disagrees with emitted edges")
     elif contact_us != absent:
         raise ValueError("Stop time precedes expected contact")
+    elif after is not None and -tolerance <= after < 0:
+        expected_us = (y - raw) * 1000000 // rate
+        if not confirmed or not expected_us * 94 // 100 <= switch_us <= expected_us * 106 // 100:
+            raise ValueError("Unverified switch-to-stop timing within contact tolerance")
     if not tripped:
         if after != 128:
             raise ValueError("Cutoff does not match the optical crossing")
         result = "miss"
-    elif after is None or after < 0:
+    elif after is None or after < -tolerance:
         result = "early"
+    elif after < 0:
+        result = "hit"
     elif after >= 128:
         raise ValueError("Ambiguous DIAG at local cutoff")
     else:
         result = "hit" if after <= 64 and contact_us <= (64000000+rate-1)//rate else "late"
     return dict(result=result, diag=tripped, move_seq=move, raw_edge=raw or None,
+                within_contact_tolerance=result == "hit" and abs(after) <= tolerance,
                 optical_edge=confirmed or None, measured_y_hz=hz or None, tstep=tstep, stopped_x=x, stopped_y=y,
                 switch_to_stop_us=None if switch_us == absent else switch_us,
                 expected_contact_to_stop_us=None if contact_us == absent else contact_us,

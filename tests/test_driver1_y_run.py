@@ -157,11 +157,12 @@ class SimulatedBoard:
                 if self.fault != "missing speed":
                     self.log.append(f"[YSearch] speed seq={seq} TSTEP={round(1500000/self.rate)} stealth=1")
                 raw = 3180
-                after = 20 if hit else 128
+                after = (-20 if self.rate == 2000 else 20) if hit else 128
                 y = raw + 708 + after
                 self.log.extend(["[YFixture] inputs=2",
                     f"[YTiming] seq={seq} raw={raw} confirmed={raw+round(self.rate*0.015)} hz={self.rate} "
-                    f"switch_us={round((708+after)*1e6/self.rate)} contact_us={round(after*1e6/self.rate)}"])
+                    f"switch_us={round((708+after)*1e6/self.rate)} "
+                    f"contact_us={round(after*1e6/self.rate) if after >= 0 else 0xffffffff}"])
                 source = "PG15" if hit else "guard"
                 fault = "PG15 DIAG" if hit else "no DIAG at edge cap"
                 self.log.append(f"[Driver1Y] {source} timer-stop seq={seq} x={round(256*y/5160)} y={y}")
@@ -310,6 +311,7 @@ def test_windows_to_pi_driver1_roundtrip(pilot, bench, monkeypatch, fault, searc
     if search and fault != "bad boot":
         assert board.gates == ["search-power", "recovery"]
         report = suite["search"]
+        assert report["contact_tolerance_edges"] == 20
         if fault == "free false stop":
             assert report["status"] == "no_qualified_setting" and report["pending"] is None
             assert report["counts"]["30"]["2000"]["free"] == {"early": 1}
@@ -325,6 +327,10 @@ def test_windows_to_pi_driver1_roundtrip(pilot, bench, monkeypatch, fault, searc
             for rate in (2000, 7589):
                 counts = report["counts"][str(candidate)][str(rate)]
                 assert counts == {"free": {"clear": 2}, "contact": {"hit": 5}}
+                hits = [row for row in suite["trials"] if row["threshold"] == candidate
+                        and row["rate"] == rate and row["fixture"] == "contact"]
+                assert all(row["within_contact_tolerance"] for row in hits)
+                assert {row["edges_after_expected_contact"] for row in hits} == {-20 if rate == 2000 else 20}
                 assert all(row["tstep"] == round(1500000/rate) for row in suite["trials"]
                            if row["threshold"] == candidate and row["rate"] == rate)
     elif fault is None:

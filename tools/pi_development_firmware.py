@@ -2359,7 +2359,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if args.driver1_threshold_search:
                     sequence[2:5] = ["automatic threshold search, at most 20 numbered trials",
                                      "home Y/X, screen SGTHRS 30, 40 or 35 in clear space at each rate before contact",
-                                     f"contact at 2000 then 7589 edges/s, prompt within 64 edges, cutoff {args.driver1_frame_gap_edges + 128} after raw optical crossing",
+                                     f"contact at 2000 then 7589 edges/s, accurate within +/-20 edges, prompt through +64 edges, cutoff {args.driver1_frame_gap_edges + 128} after raw optical crossing",
                                      "positive release after contact, automatic scoring and queue verification"]
             if motor6:
                 sequence = ["candidate SAFE with motor power OFF", "confirm unloaded fixture and power ON",

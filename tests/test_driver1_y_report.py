@@ -77,6 +77,27 @@ def test_observed_contact_trace_is_calibration_evidence():
         score_search_contact(capture, 20, 708, 30, 2000)
 
 
+@pytest.mark.parametrize("rate", [2000, 7589])
+@pytest.mark.parametrize("after,expected,accurate", [
+    (-21, "early", False), (-20, "hit", True), (-1, "hit", True), (0, "hit", True),
+    (20, "hit", True), (21, "hit", False), (65, "late", False), (128, "miss", False)])
+def test_contact_tolerance_and_prompt_cutoff_are_independent(rate, after, expected, accurate):
+    row = score_search_contact(search_capture(rate, after, after != 128), 6, 708, 30, rate, tolerance=20)
+    assert row["result"] == expected and row["within_contact_tolerance"] == accurate
+    assert row["edges_after_expected_contact"] == after
+    if after < 0:
+        assert row["expected_contact_to_stop_us"] is None
+
+
+@pytest.mark.parametrize("old,new", [("confirmed=3210", "confirmed=0"), ("switch_us=344000", "switch_us=1"),
+                                    ("contact_us=4294967295", "contact_us=0")])
+def test_near_side_requires_confirmed_crossing_and_real_optical_timing(old, new):
+    capture = search_capture(2000, -20, True)
+    capture[3] = capture[3].replace(old, new)
+    with pytest.raises(ValueError):
+        score_search_contact(capture, 6, 708, 30, 2000, tolerance=20)
+
+
 def test_recorded_frame_recipe_must_match_its_own_cutoff():
     hello = "[YFrame] hello=123 boot=2 inputs=0"
     crossing = "[YFrame] crossing=3200 gap=800 peak=2000"

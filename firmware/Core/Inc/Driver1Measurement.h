@@ -6,6 +6,7 @@ namespace Driver1Y {
 struct Measurement {
     // LC-001: raw Y optical edge 3181 to witnessed frame contact at edge 3889.
     static constexpr uint32_t gap = 708, prompt = 64, limit = 128;
+    static constexpr uint32_t contactTolerance = 20; // 0.2 mm at 100 active Y edges/mm
     uint32_t windowStart = 0, actualHz = 0, raw = 0, confirmed = 0;
     uint32_t rawTick = 0, contactTick = 0, stopTick = 0;
     bool windowStarted = false, reachedContact = false, stopped = false;
@@ -53,8 +54,15 @@ struct Measurement {
     }
     void stop(uint32_t now) { if (!stopped) { stopTick = now; stopped = true; } }
     bool promptHit(uint32_t y, uint32_t rate) const {
-        return stopped && reachedContact && confirmed && y >= raw+gap &&
-            promptStop(y-raw-gap, us(contactTick,stopTick), rate);
+        if (!stopped || !confirmed || !raw || y < raw + gap - contactTolerance) return false;
+        if (y < raw + gap) {
+            // A trip on the near side has only the raw-crossing timestamp.
+            const uint32_t expectedUs = (y - raw) * 1000000u / rate;
+            const uint32_t elapsedUs = us(rawTick, stopTick);
+            return !reachedContact && elapsedUs >= expectedUs * 94 / 100 &&
+                   elapsedUs <= expectedUs * 106 / 100;
+        }
+        return reachedContact && promptStop(y - raw - gap, us(contactTick, stopTick), rate);
     }
 };
 }

@@ -261,7 +261,8 @@ class Trial:
             raise ValueError("Missing accepted acknowledgments for the pair")
         driver1_y_report.check_queue(self.frames[baseline:], move, boot=self.generation)
         if search_lines is not None:
-            return driver1_y_report.score_search_contact(self.lines[start:], move, gap, threshold, rate)
+            return driver1_y_report.score_search_contact(self.lines[start:], move, gap, threshold, rate,
+                                                        tolerance=driver1_y_report.CONTACT_TOLERANCE_EDGES)
         return driver1_y_report.check_frame(self.lines, self.boot_line, move, gap)
 
 
@@ -377,6 +378,7 @@ def run_search(trial, gap, boot, safe_run, continuity):
             outcome = row["result"]
             group[outcome] = group.get(outcome, 0) + 1
         summary = dict(boot=boot, safe_run=safe_run, hello=trial.hello_id, gap_edges=gap,
+                       contact_tolerance_edges=driver1_y_report.CONTACT_TOLERANCE_EDGES,
                        status=search.status if search.next is None else "interrupted",
                        candidate=search.candidate, counts=counts, trials=search.history, error=error,
                        rejected=search.rejected, pending=dict(vars(search.next), rate=search.rate) if search.next else None)
