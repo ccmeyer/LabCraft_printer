@@ -3,6 +3,7 @@
 #include "Driver1YPolicy.h"
 #include "Driver1FrameStop.h"
 #include "Driver1Search.h"
+#include "Driver1Measurement.h"
 #include <cstring>
 #include "CrashLog.h"
 #include "TmcFrameTimer.h"
@@ -19,11 +20,15 @@ Driver1Y::Interlock interlock;
 Driver1Y::SharedDriverSetup shared;
 Driver1Y::FrameStop frame;
 Driver1Y::Search search;
+Driver1Y::Measurement measurement;
 volatile uint32_t activeEdges, speedSample;
 volatile bool frameSession = false;
 const char *volatile frameFailure = nullptr;
 volatile Driver1Move activePath = DRIVER1_NO_TRIAL_MOVE;
 volatile uint32_t moveSeq, stoppedSeq, stoppedX, stoppedY;
+bool measuringDiagonal() {
+    return search.owned && !search.canceled && search.number && moveSeq == search.measure();
+}
 const char *setupFailure = "configuration";
 
 void inhibitXY() {
@@ -31,6 +36,7 @@ void inhibitXY() {
     GPIOG->BSRR = GPIO_PIN_5;  // primary X
     GPIOA->BSRR = GPIO_PIN_0;  // secondary X
     __DSB();
+    if (measuringDiagonal()) measurement.stop(DWT->CYCCNT);
 }
 bool diagAsserted() { return ((GPIOG->IDR | EXTI->PR) & GPIO_PIN_15) != 0; }
 
@@ -103,13 +109,16 @@ bool Driver1Y_ArmFrame(int32_t x, int32_t y, int32_t tx, int32_t ty, uint32_t pe
     taskENTER_CRITICAL();
     const bool recipe = (frameSession && frame.nextSetup == 7 && moveSeq == 6) ||
         (search.owned && !search.canceled && !search.free && moveSeq == search.measure() && ty == -1960);
+    // The exclusive search admits these two rates via its numbered recipe.
+    if (search.owned && peak != search.rate()) { taskEXIT_CRITICAL(); return false; }
     const bool armed = frame.arm(x, y, tx, ty, peak, recipe && homed && shared.sent() &&
-        interlock.ready() && activePath == DRIVER1_COORD_XY, HAL_GetTick());
+        interlock.ready() && activePath == DRIVER1_COORD_XY, HAL_GetTick(), search.owned ? search.rate() : Driver1Y::FrameStop::rate);
     taskEXIT_CRITICAL();
     return armed;
 }
 bool Driver1Y_FrameSpeedAllowed(uint32_t peak) {
-    if (search.owned && !search.canceled && search.free && moveSeq >= search.measure() &&
+    if (measuringDiagonal()) return peak == search.rate();
+    if (search.owned && !search.canceled && search.free && moveSeq >= search.measure()+3 &&
         moveSeq <= search.last()) return peak <= 40000;
     return (!frameSession && !search.owned) || peak <= Driver1Y::FrameStop::rate;
 }
@@ -119,12 +128,23 @@ static void failFrame(const char *why) {
     interlock.failSharedSetup();
 }
 bool Driver1Y_FrameTick(uint32_t edges, bool ySwitch, bool xSwitch) {
+    if (measuringDiagonal() && (search.free || frame.active)) {
+        if (measurement.stopped) return !search.free;
+        activeEdges = edges;
+        const char *why = measurement.tick(edges, DWT->CYCCNT, search.rate(), search.free,
+            GPIOG->IDR & GPIO_PIN_9, ySwitch, xSwitch, speedSample != 0);
+        if (!search.free) frame.crossed = measurement.confirmed;
+        if (!why && !search.free && HAL_GetTick()-frame.started >= 4000) why = "frame pull timeout";
+        if (why) failFrame(why);
+        return !search.free;
+    }
     if (!frame.active) return false;
-    activeEdges = edges;
-    const char *why = search.owned && edges >= 2700 && !speedSample ? "unverified search speed" :
-        frame.beforeEdge(edges, ySwitch, xSwitch, HAL_GetTick());
+    const char *why = frame.beforeEdge(edges, ySwitch, xSwitch, HAL_GetTick());
     if (why) failFrame(why);
     return true;
+}
+void Driver1Y_FrameEdgeEmitted(uint32_t yEdges, uint32_t cycles) {
+    if (search.owned && frame.active) measurement.emitted(yEdges, cycles);
 }
 void Driver1Y_EndFrame() {
     if (!frame.active) return;
@@ -159,12 +179,24 @@ void Driver1Y_RecordStoppedEdges(Driver1Move path, uint32_t x, uint32_t y) {
         (search.owned && frame.used && frameFailure))) {
         stoppedX = x;
         stoppedY = y;
+        if (search.owned && interlock.diagTripped() && !frameFailure && search.freeMove(moveSeq))
+            search.freeStop = moveSeq;
+        if (measuringDiagonal() && !search.free && !search.fast) {
+            if (interlock.diagTripped() && !frameFailure && measurement.promptHit(y, search.rate())) ++search.slowHits;
+            else search.slowHits = 0;
+        }
         stoppedSeq = moveSeq;
     }
 }
 
 void Driver1Y_LogStoppedEdges() {
-    if (frame.used) {
+    if (search.owned && frame.used) {
+        Logger::instance()->log("[YTiming] seq=%lu raw=%lu confirmed=%lu hz=%lu switch_us=%lu contact_us=%lu\r\n",
+            (unsigned long)moveSeq, (unsigned long)measurement.raw, (unsigned long)measurement.confirmed,
+            (unsigned long)measurement.actualHz,
+            (unsigned long)(measurement.raw ? measurement.us(measurement.rawTick,measurement.stopTick) : UINT32_MAX),
+            (unsigned long)(measurement.reachedContact ? measurement.us(measurement.contactTick,measurement.stopTick) : UINT32_MAX));
+    } else if (frame.used) {
         Logger::instance()->log("[YFrame] crossing=%lu gap=%lu peak=2000 margin=%lu\r\n",
              (unsigned long)frame.crossed, (unsigned long)frame.gap, (unsigned long)frame.margin);
     }
@@ -234,8 +266,8 @@ bool Driver1Y_SearchMarker(uint32_t seq, uint8_t op, uint32_t a, uint32_t b, uin
 }
 bool Driver1Y_SearchRetired(uint32_t completed, uint32_t retired, bool fault) {
     const bool cutoff = frame.used && frame.crossed && !interlock.diagTripped() && frameFailure &&
-        !strcmp(frameFailure, "no DIAG at edge cap") && stoppedY == frame.crossed + frame.gap + frame.margin;
-    return search.retired(completed, retired, fault, stoppedSeq, frame.used && interlock.diagTripped() && !frameFailure, cutoff);
+        !strcmp(frameFailure, "no DIAG at edge cap") && stoppedY == measurement.raw + measurement.gap + measurement.limit;
+    return search.retired(completed, retired, fault, stoppedSeq, interlock.diagTripped() && !frameFailure && (frame.used || search.freeStop), cutoff);
 }
 bool Driver1Y_SearchAdmits(uint32_t seq, uint8_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t completed) {
     return search.allowed(seq, op, a, b, c) &&
@@ -257,10 +289,11 @@ bool Driver1Y_SearchBegin(uint32_t seq, uint32_t selector, uint32_t completed, u
     const bool atSwitch = GPIOG->IDR & GPIO_PIN_9;
     const bool ok = search.marker(seq, 0xfa, 1, 0, selector) && !diagAsserted() &&
         Driver1Y_SearchRetired(completed, retired, gantryFault || Driver1Y_Faulted()) &&
-        !(GPIOG->IDR & GPIO_PIN_6) && atSwitch == (search.number && !search.free && frame.crossed != 0);
+        !(GPIOG->IDR & GPIO_PIN_6) && atSwitch == (search.number && !search.free && measurement.raw != 0);
     if (ok) {
         inhibitXY();
         search.begin(seq, selector);
+        measurement = {};
         frame = {}; frameFailure = nullptr; stoppedSeq = 0; activeEdges = speedSample = 0;
         interlock.startVerifiedTrial();
     }
@@ -271,9 +304,9 @@ bool Driver1Y_SearchBegin(uint32_t seq, uint32_t selector, uint32_t completed, u
     }
     if (!shared.sent()) Driver1Y_PrepareShared();
     if (!shared.sent() || search.canceled || !Driver1Y_Ready()) return false;
-    Logger::instance()->log("[YSearch] trial=%lu seq=%lu threshold=%lu free=%u release=%u\r\n",
+    Logger::instance()->log("[YSearch] trial=%lu seq=%lu threshold=%lu free=%u release=%u rate=%lu\r\n",
         (unsigned long)search.number, (unsigned long)seq, (unsigned long)search.threshold,
-        unsigned(search.free), unsigned(search.release));
+        unsigned(search.free), unsigned(search.release), (unsigned long)search.rate());
     return true;
 }
 bool Driver1Y_SearchDispatch(uint32_t seq, uint8_t op, uint32_t a, uint32_t b, uint32_t c) {
@@ -288,12 +321,17 @@ bool Driver1Y_SearchDispatch(uint32_t seq, uint8_t op, uint32_t a, uint32_t b, u
     }
     return !search.canceled;
 }
+void Driver1Y_ReportClearDiagonal() {
+    if (measuringDiagonal() && search.free && Driver1Y_Ready())
+        Logger::instance()->log("[YClear] seq=%lu hz=%lu\r\n", (unsigned long)moveSeq, (unsigned long)measurement.actualHz);
+}
 void Driver1Y_SampleSpeed() {
-    if (!search.owned || !frame.active || speedSample || activeEdges < 900 || activeEdges > 2400) return;
+    if (!measuringDiagonal() || (!frame.active && !search.free) || speedSample ||
+        activeEdges < 1800 || activeEdges > 2850) return;
     Line line;
     Socket6::Uart<Line> bus(line, SystemCoreClock / (19200u * 4));
     uint32_t step, status;
-    if (!bus.read(0x12, step) || !step || step > 1000 || !bus.read(0x6f, status) ||
+    if (!bus.read(0x12, step) || step < 1350000u/search.rate() || step > 1650000u/search.rate() || !bus.read(0x6f, status) ||
         !(status & (1u << 30)) || (status & 0xf3fu) || !Driver1Y_Ready()) {
         failFrame("unverified search speed");
         return;

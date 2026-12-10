@@ -2358,8 +2358,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                             "verify PG15 and queued retreat retirement", "confirm power OFF", "release SAFE"]
                 if args.driver1_threshold_search:
                     sequence[2:5] = ["automatic threshold search, at most 20 numbered trials",
-                                     "Y release, home Y/X, verify SGTHRS write, contact or bidirectional free moves",
-                                     "electrical scoring, no per-pull prompts"]
+                                     "home Y/X, screen SGTHRS 30, 40 or 35 in clear space at each rate before contact",
+                                     "contact at 2000 then 7589 edges/s, prompt within 64 edges, cutoff 928 after optical crossing",
+                                     "positive release after contact, automatic scoring and queue verification"]
             if motor6:
                 sequence = ["candidate SAFE with motor power OFF", "confirm unloaded fixture and power ON",
                             "SAFE capability probe", "sample unloaded SG_RESULT at 500, 1000 and 2000 microsteps/s" if args.socket6_sweep else "one fixed quarter-turn out and back", "confirm power OFF", "release SAFE"]

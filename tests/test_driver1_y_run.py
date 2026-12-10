@@ -131,11 +131,13 @@ class SimulatedBoard:
         op, seq, args = decoded[0]
         if op == run.wire.CMD_SELFTEST_START:
             release = self.threshold != 0 and not self.free
-            self.free = args[2] >= 0xa000
-            number, self.threshold = divmod(args[2] - (0xa000 if self.free else 0x9000), 64)
-            self.measure = seq + 6 + int(release) + int(self.free)
+            mode = args[2] & 0xf000
+            self.free = mode in (0xa000, 0xc000)
+            self.rate = 7589 if mode in (0xb000, 0xc000) else 2000
+            number, self.threshold = divmod(args[2] & 0xfff, 64)
+            self.measure = seq + 6 + int(release)
             self.log.append(f"[YSearch] trial={number+1} seq={seq} threshold={self.threshold} "
-                            f"free={int(self.free)} release={int(release)}")
+                            f"free={int(self.free)} release={int(release)} rate={self.rate}")
         elif op in (run.HOME_X, run.HOME_Y):
             axis = int(op == run.HOME_Y)
             self.log.append(f"[YFixture] homed axis={axis} start={self.pos[axis]} fine=-500 end=250")
@@ -149,21 +151,34 @@ class SimulatedBoard:
                 self.log.append(f"[YSearch] armed seq={seq} SGTHRS={self.threshold} TCOOLTHRS=1000")
             self.log.append(f"[Driver1Y] dispatch=xy seq={seq}")
             if len(decoded) == 2:
-                assert args == (7744, -1960, 2000) and decoded[-1][2] == (1, 50, 2000)
-                hit = self.threshold >= 23
+                assert args == (7744, -1960, self.rate) and decoded[-1][2] == (1, 50, 2000)
+                hit = self.threshold != 30
                 self.status(seq, seq-1, seq+1, seq-1, 1, 0)
                 if self.fault != "missing speed":
-                    self.log.append(f"[YSearch] speed seq={seq} TSTEP=745 stealth=1")
-                self.log.extend(["[YFixture] inputs=2", "[YFrame] crossing=3208 gap=800 peak=2000 margin=1000"])
-                y = 4042 if hit else 5008
+                    self.log.append(f"[YSearch] speed seq={seq} TSTEP={round(1500000/self.rate)} stealth=1")
+                raw = 3180
+                after = 20 if hit else 128
+                y = raw + 800 + after
+                self.log.extend(["[YFixture] inputs=2",
+                    f"[YTiming] seq={seq} raw={raw} confirmed={raw+round(self.rate*0.015)} hz={self.rate} "
+                    f"switch_us={round((800+after)*1e6/self.rate)} contact_us={round(after*1e6/self.rate)}"])
                 source = "PG15" if hit else "guard"
                 fault = "PG15 DIAG" if hit else "no DIAG at edge cap"
                 self.log.append(f"[Driver1Y] {source} timer-stop seq={seq} x={round(256*y/5160)} y={y}")
                 self.log.append(f"[Driver1Y] fault={fault}; position invalid; reset and re-home required")
                 self.status(seq+1, seq-1, seq+1, seq+1, 0, 1)
                 return
-            if self.free and seq == self.measure and self.fault == "free false stop":
-                self.log.extend([f"[Driver1Y] PG15 timer-stop seq={seq} x=0 y=450",
+            if self.free and seq == self.measure:
+                assert args == (7744, 2840, self.rate)
+                if self.fault == "free false stop":
+                    self.log.extend([f"[Driver1Y] PG15 timer-stop seq={seq} x=22 y=450",
+                        "[Driver1Y] fault=PG15 DIAG; position invalid; reset and re-home required"])
+                    self.status(seq, seq-1, seq, seq, 0, 1)
+                    return
+                self.log.extend([f"[YSearch] speed seq={seq} TSTEP={round(1500000/self.rate)} stealth=1",
+                                 f"[YClear] seq={seq} hz={self.rate}"])
+            if self.free and self.fault == "false at 40" and self.threshold == 40 and seq == self.measure+5:
+                self.log.extend([f"[Driver1Y] PG15 timer-stop seq={seq} x=0 y=2900",
                     "[Driver1Y] fault=PG15 DIAG; position invalid; reset and re-home required"])
                 self.status(seq, seq-1, seq, seq, 0, 1)
                 return
@@ -240,7 +255,7 @@ def test_distinct_grant_pins_image_and_release():
 
 @pytest.mark.parametrize("fault,search", [(None, False), ("bad boot", False), ("no trip", False),
                                           (None, True), ("missing speed", True), ("bad boot", True),
-                                          ("free false stop", True)])
+                                          ("free false stop", True), ("false at 40", True)])
 def test_windows_to_pi_driver1_roundtrip(pilot, bench, monkeypatch, fault, search):
     from test_pi_development_firmware import firmware
     board = SimulatedBoard(fault)
@@ -288,7 +303,7 @@ def test_windows_to_pi_driver1_roundtrip(pilot, bench, monkeypatch, fault, searc
         "--pilot-machine-uuid", pilot.uuid, "--bench-mode", "--execute", "--pilot-expires-utc", expiry)
     remote = report["remote_roundtrip"]
     suite = remote["driver1_y"]
-    assert (code == 0) == (fault is None), suite
+    assert (code == 0) == (fault in (None, "false at 40")), suite
     assert remote["final_firmware_role"] == "released" and remote["final_evidence_verified"]
     assert [s["safe_validation"]["result_count"] for s in remote["stages"]] == [30, 30]
     assert pilot.dispatched == [pilot.corrected, pilot.release]
@@ -296,17 +311,22 @@ def test_windows_to_pi_driver1_roundtrip(pilot, bench, monkeypatch, fault, searc
         assert board.gates == ["search-power", "recovery"]
         report = suite["search"]
         if fault == "free false stop":
-            assert report["status"] == "false_stop_in_free_space" and report["pending"] is None
-            assert report["counts"]["23"]["free"] == {"early": 1}
+            assert report["status"] == "no_qualified_setting" and report["pending"] is None
+            assert report["counts"]["30"]["2000"]["free"] == {"early": 1}
             assert board.commands[-1] == ("pause",)
-        elif fault:
-            assert report["status"] == "interrupted" and report["pending"]["number"] == 1
+        elif fault == "missing speed":
+            assert report["status"] == "interrupted" and report["pending"]["number"] == 2
         else:
-            assert report["status"] == "qualified" and report["candidate"] == 23
+            candidate = 35 if fault == "false at 40" else 40
+            assert report["status"] == "qualified" and report["candidate"] == candidate
             assert len(suite["trials"]) <= 20 and suite["flash_count"] == 0
-            checks = [row["result"] for row in suite["trials"] if row["threshold"] == report["candidate"]]
-            assert checks[-10:] == ["clear", "hit"] * 5
-            assert all(row["tstep"] == 745 for row in suite["trials"] if row["fixture"] == "contact")
+            if fault == "false at 40":
+                assert next(row for row in suite["trials"] if row["threshold"] == 40)["leg"] == 5
+            for rate in (2000, 7589):
+                counts = report["counts"][str(candidate)][str(rate)]
+                assert counts == {"free": {"clear": 2}, "contact": {"hit": 5}}
+                assert all(row["tstep"] == round(1500000/rate) for row in suite["trials"]
+                           if row["threshold"] == candidate and row["rate"] == rate)
     elif fault is None:
         assert len(suite["trials"]) == 1 and suite["flash_count"] == 0
         assert board.gates == ["frame-power", "recovery"]

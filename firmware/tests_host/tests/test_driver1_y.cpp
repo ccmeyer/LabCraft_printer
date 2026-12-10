@@ -2,6 +2,7 @@
 #include "Driver1YPolicy.h"
 #include "Driver1FrameStop.h"
 #include "Driver1Search.h"
+#include "Driver1Measurement.h"
 #include "DirectStepperProfile.h"
 #include "OrchestratorCompletionPolicy.h"
 #include <deque>
@@ -261,61 +262,106 @@ TEST(Driver1Y, FrameArmingRequiresExactHomedGeometrySpeedAndSingleUse) {
     CHECK_FALSE(trial.arm(8000, 3200, 7744, -1960, 2000, true, 0));
 }
 
-TEST(Driver1Y, SearchGrantsOnlyTheNumberedTrialsBoundedReleaseAndNativeControls) {
-    Driver1Y::Search s;
-    CHECK_FALSE(s.marker(1, 0xfa, 1, 0, 0x9018));
-    s.owned = true;
-    CHECK_FALSE(s.marker(1, 0xfa, 0, 0, 0x9018));
-    CHECK_FALSE(s.marker(1, 0xfa, 1, 0, 0x9014));
-    CHECK(s.marker(1, 0xfa, 1, 0, 0x9018));
-    s.begin(1, 0x9018);
-    CHECK(s.allowed(2, 6, 3000, 1000, 1000));
-    CHECK(s.allowed(3, 5, 3000, 1000, 1000));
-    CHECK(s.allowed(7, 0x0e, 7744, uint32_t(-1960), 2000));
-    CHECK_FALSE(s.allowed(7, 0x0e, 7744, uint32_t(-1962), 2000));
-    CHECK(s.allowed(8, 3, 1, 50, 2000));
-    CHECK_FALSE(s.marker(1, 0xfa, 1, 0, 0x9018));
-    CHECK_FALSE(s.marker(9, 0xfa, 1, 0, 0xa071)); // SGTHRS 49
-    CHECK(s.marker(9, 0xfa, 1, 0, 0xa057));
-    s.begin(9, 0xa057);
-    CHECK(s.allowed(10, 3, 1, 2400, 1000));
-    CHECK_FALSE(s.allowed(10, 3, 0, 2400, 1000));
-    CHECK_FALSE(s.allowed(10, 5, 3000, 1000, 1000));
-    CHECK(s.allowed(11, 6, 3000, 1000, 1000));
-    CHECK(s.allowed(16, 0x40, 1, 40000, 0));
-    CHECK(s.allowed(17, 0x0e, 8000, 3920, 40000));
-    CHECK_FALSE(s.allowed(17, 0x0e, 8000, uint32_t(-1960), 2000));
-    CHECK(s.allowed(20, 0x0e, 8000, 3200, 40000));
-    s.number = 20;
-    CHECK_FALSE(s.marker(21, 0xfa, 1, 0, 0x9518));
-    s.canceled = true;
-    CHECK_FALSE(s.allowed(20, 0x0e, 8000, 3200, 40000));
-}
-
-TEST(Driver1Y, SearchOwnershipRequiresTheFirstSelectorAndQualifiedTerminalEvidence) {
+TEST(Driver1Y, SearchRequiresClearedMatchedControlsAndFiveSlowHitsBeforeFastMotion) {
     Driver1Y::Search s;
     s.eligible = true;
-    s.claim(1, 0xfa, 0, 0, 0); // ordinary SAFE after an incidental matching nonce
-    s.claim(1, 0xfa, 1, 0, 0x9018);
+    s.claim(1, 0xfa, 1, 0, 0x901e);
     CHECK_FALSE(s.owned);
     s.eligible = true;
-    s.claim(1, 0xfa, 1, 0, 0x9018);
-    CHECK(s.owned);
+    s.claim(1, 0xfa, 1, 0, 0xa01e);
     CHECK(s.retired(0, 0, false, 0, false, false));
-    CHECK_FALSE(s.retired(0, 0, true, 0, false, false));
-    s.begin(1, 0x9018);
-    CHECK(s.retired(6, 8, true, 7, true, false));
-    CHECK(s.retired(6, 8, true, 7, false, true));
-    CHECK_FALSE(s.retired(6, 8, true, 7, false, false));
-    CHECK_FALSE(s.retired(6, 8, true, 7, true, true));
-    CHECK_FALSE(s.retired(6, 7, true, 7, true, false));
-    CHECK_FALSE(s.retired(7, 8, true, 7, true, false));
-    CHECK_FALSE(s.retired(6, 8, true, 6, true, false));
-    s.begin(9, 0xa057);
-    CHECK(s.retired(20, 20, false, 0, false, false));
-    CHECK_FALSE(s.retired(19, 20, true, 20, true, false));
+    CHECK(s.marker(1, 0xfa, 1, 0, 0xa01e));
+    s.begin(1, 0xa01e);
+    CHECK(s.allowed(2, 6, 3000, 1000, 1000));
+    CHECK(s.allowed(3, 5, 3000, 1000, 1000));
+    CHECK(s.allowed(7, 0x0e, 7744, 2840, 2000));
+    CHECK_FALSE(s.allowed(7, 0x0e, 7744, uint32_t(-1960), 2000));
+    CHECK(s.allowed(8, 0x0e, 8000, 3200, 2000));
+    CHECK(s.allowed(9, 0x40, 1, 40000, 0));
+    CHECK(s.allowed(10, 0x0e, 8000, 3920, 40000));
+    CHECK(s.allowed(13, 0x0e, 8000, 3200, 40000));
+    CHECK_FALSE(s.retired(12, 13, true, 13, true, false));
+    CHECK(s.retired(13, 13, false, 0, false, false));
+    CHECK_FALSE(s.marker(14, 0xfa, 1, 0, 0xb05e));
+    CHECK_FALSE(s.marker(14, 0xfa, 1, 0, 0x9068));
+    CHECK(s.marker(14, 0xfa, 1, 0, 0x905e));
+    s.begin(14, 0x905e);
+    CHECK(s.allowed(20, 0x0e, 7744, uint32_t(-1960), 2000));
+    CHECK(s.allowed(21, 3, 1, 50, 2000));
+    CHECK(s.retired(19, 21, true, 20, true, false));
+    CHECK(s.retired(19, 21, true, 20, false, true));
+    CHECK_FALSE(s.retired(20, 21, true, 20, true, false));
+    CHECK_FALSE(s.marker(22, 0xfa, 1, 0, 0xc09e));
+    s.slowHits = 5;
+    CHECK_FALSE(s.marker(22, 0xfa, 1, 0, 0xb09e)); // No fast free-space control yet
+    CHECK(s.marker(22, 0xfa, 1, 0, 0xc09e));
+    s.begin(22, 0xc09e);
+    CHECK(s.allowed(23, 3, 1, 2400, 1000));
+    CHECK(s.allowed(s.measure(), 0x0e, 7744, 2840, 7589));
+    s.freeStop = s.measure();
+    CHECK(s.retired(s.freeStop-1, s.freeStop, true, s.freeStop, true, false));
+    CHECK_FALSE(s.retired(s.freeStop-1, s.freeStop, true, s.freeStop, false, false));
+    CHECK_FALSE(s.marker(s.last()+1, 0xfa, 1, 0, 0xb0de));
     s.canceled = true;
-    CHECK_FALSE(s.retired(20, 20, false, 0, false, false));
+    CHECK_FALSE(s.allowed(23, 3, 1, 2400, 1000));
+}
+
+TEST(Driver1Y, ActualPlannerCrossingTimePromptLateAndHardLimitAtBothSpeeds) {
+    using namespace CoordinatedXyExecutor;
+    for (const uint32_t rate : {2000u, 7589u}) {
+        for (const uint32_t after : {0u, 30u, 90u, 128u}) {
+            CoordinatedXyPlanner::PlanRequest req{};
+            req.deltaX = -256; req.deltaY = -5160;
+            req.xLimits = req.yLimits = {rate, 140000};
+            req.timer = {90000000, UINT32_MAX, 2000};
+            req.requestedMasterRateHz = rate;
+            CoordinatedXyPlanner::CoordinatedXyPlan plan{};
+            CHECK(CoordinatedXyPlanner::prepare(req, plan) == CoordinatedXyPlanner::PlanStatus::Ready);
+            Cursor cursor{};
+            TickResult tick{};
+            CHECK(arm(plan, cursor) == ArmStatus::Ready);
+            CHECK(start(cursor) == ControlDisposition::Deferred);
+            Driver1Y::Measurement m;
+            uint32_t cycles = 0xffff0000; // Exercise timer wrap.
+            const uint32_t crossing = 3178;
+            while (cursor.yActiveEdges <= crossing + 928) {
+                const uint32_t y = cursor.yActiveEdges;
+                const bool confirmed = m.raw && m.us(m.rawTick, cycles) >= 15000;
+                const char *why = m.tick(y, cycles, rate, false, y >= crossing, confirmed, false, true);
+                if (y == crossing + 800 + after) {
+                    if (after == 128) STRCMP_EQUAL("no DIAG at edge cap", why);
+                    else CHECK(why == nullptr);
+                    m.stop(cycles);
+                    CHECK_EQUAL(after <= 64, m.promptHit(y, rate));
+                    CHECK(Driver1Y::trippedXyTick(plan, cursor, tick) == TickStatus::Faulted);
+                    LONGS_EQUAL(y, cursor.yActiveEdges - cursor.yCleanupEdges);
+                    break;
+                }
+                CHECK(why == nullptr);
+                cycles += 2u * (cursor.cachedEvent.arr + 1);
+                onTimerUpdate(plan, cursor, tick);
+                m.emitted(cursor.yActiveEdges, cycles);
+            }
+            CHECK(cursor.state == State::Faulted && tick.stopTimer);
+            CHECK(m.actualHz >= rate*99/100 && m.actualHz <= rate*101/100);
+            LONGS_EQUAL(crossing, m.raw);
+            CHECK(m.confirmed > m.raw && m.reachedContact);
+        }
+    }
+}
+
+TEST(Driver1Y, MissingSpeedWrongSwitchAndUnconfirmedOrDelayedCrossingAbort) {
+    Driver1Y::Measurement m;
+    CHECK(m.tick(3050, 0, 2000, true, false, false, false, false));
+    CHECK(m.tick(1200, 0, 2000, true, true, false, false, true));
+    CHECK(m.tick(1200, 0, 2000, false, false, false, true, true));
+    m.actualHz = 2000;
+    CHECK(m.tick(3000, 0, 2000, false, true, false, false, true));
+    CHECK(m.tick(3296, 0, 2000, false, false, false, false, true));
+    CHECK(!m.tick(3200, 0, 2000, false, true, false, false, true));
+    CHECK(m.tick(3205, 90000, 2000, false, true, true, false, true));
+    CHECK(!m.tick(3230, 2700000, 2000, false, true, true, false, true));
+    CHECK(m.tick(3900, 90000000, 2000, false, true, false, false, true));
 }
 
 TEST(Driver1Y, FrameRecipeRequiresBothHomesBothCapsAndTheKnownStartInOrder) {

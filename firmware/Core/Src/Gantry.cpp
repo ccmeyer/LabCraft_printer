@@ -211,7 +211,11 @@ CoordinatedStartStatus Gantry::moveTo(int32_t x,
 	return startCoordinatedXY(
 	    static_cast<int64_t>(canonicalX) - current.x,
 	    static_cast<int64_t>(canonicalY) - current.y,
+#if LC_DRIVER1_Y
+	    Driver1Y_SearchOwned() ? feedHz : 0u);
+#else
 	    0u);
+#endif
 }
 //----------------------------------------------------------------------
 CoordinatedStartStatus Gantry::moveBy(int32_t dx,
@@ -807,6 +811,11 @@ bool Gantry::_handleCoordinatedTim2BodyFromIsr() {
   const bool physicalEdgeEmitted = edgeMask != 0u;
   const uint32_t emittedEdgeCycle =
       physicalEdgeEmitted ? gantryCycleNow() : 0u;
+
+#if LC_DRIVER1_Y
+  if ((accountMask & yMask) != 0u)
+    Driver1Y_FrameEdgeEmitted(_coordinatedYEdgeOffset + _coordinatedCursor.yActiveEdges, emittedEdgeCycle);
+#endif
 
   // DEDGE makes every physical transition an active motor step. Account it
   // immediately so a later scheduling fault can never discard real travel.

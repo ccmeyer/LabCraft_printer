@@ -2508,6 +2508,7 @@ void Orchestrator::executeCommand(const Command &cmd) {
       }
 #if LC_DRIVER1_Y
   if (serviceDriver1Fault()) return;
+  if (commandCompleted) Driver1Y_ReportClearDiagonal();
 #endif
   if (commandCompleted && isHomeCommand(cmd.cmd) && !homeCommandSucceeded(cmd.cmd)) {
       latchHomeFailure("home_attempt_failed");

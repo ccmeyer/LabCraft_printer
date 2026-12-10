@@ -90,52 +90,75 @@ def check_frame(lines, boot_line, move, gap, *, legacy=False):
                 edges_after_expected_contact=y-edge-gap, missed_trip_margin_edges=margin)
 
 
-def score_search_contact(lines, move, gap, threshold):
-    """Score only this pull's measured edges and latched fault, after queue verification."""
-    records = [s for s in lines if s.startswith(("[YFrame]", "[Driver1Y]", "[YSearch]"))]
-    armed = f"[YSearch] armed seq={move} SGTHRS={threshold} TCOOLTHRS=1000"
-    if records[:2] != [armed, f"[Driver1Y] dispatch=xy seq={move}"]:
-        raise ValueError("Missing measurement dispatch")
-    records = records[1:]
-    speed_line = next((s for s in records if s.startswith("[YSearch] speed")), None)
-    speed = re.fullmatch(rf"\[YSearch\] speed seq={move} TSTEP=(\d+) stealth=1", speed_line or "")
-    if speed_line and (not speed or not 0 < int(speed[1]) <= 1000):
+def search_speed(line, move, rate):
+    m = re.fullmatch(rf"\[YSearch\] speed seq={move} TSTEP=(\d+) stealth=1", line)
+    if not m or not 1350000//rate <= int(m[1]) <= 1650000//rate:
         raise ValueError("Invalid StallGuard speed evidence")
-    tail = records[2:] if speed_line and records[1] == speed_line else records[1:]
+    return int(m[1])
+
+
+def score_search_contact(lines, move, gap, threshold, rate):
+    """Use raw optical timing, independently debounced crossing and pre-cleanup STEP counts."""
+    records = [s for s in lines if s.startswith(("[YFrame]", "[Driver1Y]", "[YSearch]", "[YTiming]"))]
+    armed = f"[YSearch] armed seq={move} SGTHRS={threshold} TCOOLTHRS=1000"
+    if gap != 800 or rate not in (2000, 7589) or records[:2] != [armed, f"[Driver1Y] dispatch=xy seq={move}"]:
+        raise ValueError("Missing measurement dispatch")
+    tail = records[2:]
+    tstep = None
+    if tail and tail[0].startswith("[YSearch] speed"):
+        tstep = search_speed(tail.pop(0), move, rate)
     if len(tail) != 3:
         raise ValueError("Missing or extra contact evidence")
-    crossing = re.fullmatch(rf"\[YFrame\] crossing=(\d+) gap={gap} peak=2000 margin=1000", tail[0])
+    timing = re.fullmatch(rf"\[YTiming\] seq={move} raw=(\d+) confirmed=(\d+) hz=(\d+) switch_us=(\d+) contact_us=(\d+)", tail[0])
     stop = re.fullmatch(rf"\[Driver1Y\] (PG15|guard) timer-stop seq={move} x=(\d+) y=(\d+)", tail[1])
-    if not crossing or not stop:
+    if not timing or not stop:
         raise ValueError("Missing optical or stopped-edge record")
-    edge, x, y = int(crossing[1]), int(stop[2]), int(stop[3])
+    raw, confirmed, hz, switch_us, contact_us = map(int, timing.groups())
     tripped = stop[1] == "PG15"
     reason = "PG15 DIAG" if tripped else "no DIAG at edge cap"
     if tail[2] != f"[Driver1Y] fault={reason}; position invalid; reset and re-home required":
         raise ValueError("Unexpected motion fault")
-    total = 3200 + gap + ENDPOINT_RESERVE + MISSED_TRIP_MARGIN
-    if not 0 <= x < 256 or not 0 < y < total or abs(x * total - y * 256) > total:
-        raise ValueError("Invalid diagonal edge counts")
-    if (y >= 2700 and not speed) or (edge and not (3104 <= edge <= 3296 and edge <= y)):
-        raise ValueError("Missing speed or optical reference")
-    after = y-edge if edge else None
+    x, y = int(stop[2]), int(stop[3])
+    if (not 0 <= x < 256 or not 0 <= y < 5160 or abs(x*5160-y*256) > 5160 or
+            (y >= 3050 and (not tstep or not rate*95//100 <= hz <= rate*105//100))):
+        raise ValueError("Invalid diagonal edge counts or speed")
+    absent = 0xffffffff
+    if raw:
+        if not 3104 <= raw <= min(y, 3296) or switch_us == absent:
+            raise ValueError("Invalid raw optical edge or timer")
+        if not confirmed and switch_us > 22000:
+            raise ValueError("Missing debounced optical edge")
+        if confirmed and not (raw < confirmed <= y and
+                              rate*0.012-2 <= confirmed-raw <= rate*0.022+2):
+            raise ValueError("Invalid debounced optical edge")
+    elif confirmed or y >= 3296 or switch_us != absent:
+        raise ValueError("Missing optical reference")
+    after = y - raw - gap if raw else None
+    if after is not None and after >= 0:
+        if not confirmed or not 0 <= after <= 128 or contact_us == absent or contact_us > switch_us:
+            raise ValueError("Missing bounded expected-contact timing")
+        # Raw crossing and expected contact are 800 real commanded edges apart.
+        if not 0.94*gap*1e6/rate <= switch_us-contact_us <= 1.06*gap*1e6/rate:
+            raise ValueError("Optical-to-contact speed inconsistent with the requested profile")
+        if abs(contact_us - after*1e6/rate) > (4*1e6/rate + 100):
+            raise ValueError("Stop time disagrees with emitted edges")
+    elif contact_us != absent:
+        raise ValueError("Stop time precedes expected contact")
     if not tripped:
-        if not edge or after != gap + MISSED_TRIP_MARGIN:
+        if after != 128:
             raise ValueError("Cutoff does not match the optical crossing")
-        outcome = "miss"
-    elif not edge:
-        if y >= 3296:
-            raise ValueError("Missing optical crossing")
-        outcome = "early"
-    elif after < gap:
-        outcome = "early"
-    elif after < gap + MISSED_TRIP_MARGIN:
-        outcome = "hit"
+        result = "miss"
+    elif after is None or after < 0:
+        result = "early"
+    elif after >= 128:
+        raise ValueError("Ambiguous DIAG at local cutoff")
     else:
-        raise ValueError("DIAG beyond the local cutoff")
-    return dict(result=outcome, diag=tripped, move_seq=move, optical_edge=edge or None,
-                tstep=int(speed[1]) if speed else None, stopped_x=x, stopped_y=y,
-                edges_after_crossing=after, edges_after_expected_contact=after-gap if edge else None)
+        result = "hit" if after <= 64 and contact_us <= (64000000+rate-1)//rate else "late"
+    return dict(result=result, diag=tripped, move_seq=move, raw_edge=raw or None,
+                optical_edge=confirmed or None, measured_y_hz=hz or None, tstep=tstep, stopped_x=x, stopped_y=y,
+                switch_to_stop_us=None if switch_us == absent else switch_us,
+                expected_contact_to_stop_us=None if contact_us == absent else contact_us,
+                edges_after_crossing=y-raw if raw else None, edges_after_expected_contact=after)
 
 
 def check_queue(frames, move, *, boot=None):

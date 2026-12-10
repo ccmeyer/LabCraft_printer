@@ -160,41 +160,46 @@ class Search(TrialSeries):
         self.schedule(threshold, fixture)
 
 
-class FrameSearch(Search):
-    """Use the witnessed DRIVER1 miss at 20, then compare neighbors on the same fixture."""
+class FrameSearch(TrialSeries):
+    """Screen each threshold/speed before contact; qualify the same setting at both speeds."""
+    SLOW = 2000
+    HOP = 7589
+
     def __init__(self):
-        super().__init__()
-        self.low = 20
-        self.checks = []
+        super().__init__(Trial(1, 30, "free"))
+        self.status = "searching"
+        self.rate = self.SLOW
+        self.hits = 0
+        self.candidate = None
+        self.rejected = {}
 
     def advance(self, trial, result):
-        if not self.checks:
-            super().advance(trial, result)
-            if not self.confirmation:
+        setting = trial.threshold
+        if result in ("early", "late", "miss"):
+            self.rejected[setting] = dict(rate=self.rate, result=result)
+            if setting == 30 and result in ("miss", "late"):
+                setting = 40
+            elif setting == 40 and result == "early" and 30 in self.rejected:
+                setting = 35
+            else:
+                self.finish("no_qualified_setting")
                 return
-            self.confirmation.clear()
-            for index in range(REPEATS):
-                if index % 2 == 0:
-                    self.checks.append((self.low, "contact"))
-                self.checks.extend(((self.candidate, "free"), (self.candidate, "contact")))
-            self.check_start = len(self.history)
+            self.rate, self.hits = self.SLOW, 0
+            self.schedule(setting, "free")
+        elif trial.fixture == "free" and result == "clear":
+            self.schedule(setting, "contact")
+        elif trial.fixture == "contact" and result == "hit":
+            self.hits += 1
+            if self.hits == REPEATS and self.rate == self.HOP:
+                self.candidate = setting
+                self.finish("qualified")
+            elif self.hits == REPEATS:
+                self.rate, self.hits = self.HOP, 0
+                self.schedule(setting, "free")
+            else:
+                self.schedule(setting, "free" if self.hits == 2 else "contact")
         else:
-            self.checks.pop(0)
-            if trial.fixture == "free" and result != "clear":
-                self.finish("false_stop_in_free_space")
-                return
-            if not self.checks:
-                runs = self.history[self.check_start:]
-                high = [r["result"] for r in runs if r["threshold"] == self.candidate and r["fixture"] == "contact"]
-                lower = [r["result"] for r in runs if r["threshold"] == self.low]
-                if high != ["hit"] * REPEATS:
-                    self.finish("candidate_did_not_repeat")
-                elif all(r == "hit" for r in lower):
-                    self.finish("lower_neighbor_needs_confirmation")
-                else:
-                    self.finish("qualified")
-                return
-        self.schedule(*self.checks[0])
+            self.finish("inconclusive")
 
 
 class RepeatComparison(TrialSeries):

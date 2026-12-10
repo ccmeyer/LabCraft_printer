@@ -36,11 +36,11 @@ struct FrameStop {
     }
 
     bool arm(int32_t x, int32_t y, int32_t targetX, int32_t targetY,
-             uint32_t peak, bool qualified, uint32_t now) {
+             uint32_t peak, bool qualified, uint32_t now, uint32_t requiredRate = rate) {
         if (used || !qualified || x != startX || y != startY || targetX != endX ||
             targetY > -int32_t(minGap + endpointReserve) ||
             targetY < -int32_t(maxGap + endpointReserve) ||
-            targetY % 2 || peak != rate) return false;
+            targetY % 2 || peak != requiredRate || (requiredRate != rate && requiredRate != 7589)) return false;
         gap = uint32_t(-targetY) - endpointReserve;
         started = now;
         used = active = true;

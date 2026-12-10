@@ -237,13 +237,13 @@ class Trial:
             return self.seq in self.acks and self.idle(self.seq)
         self.wait(finished, 75)
 
-    def contact(self, gap, *, search_lines=None, threshold=None):
+    def contact(self, gap, *, search_lines=None, threshold=None, rate=RATE):
         if (search_lines is None and self.seq != 5) or not self.idle(self.seq) or self.pos != START:
             raise ValueError("Contact requires fresh homing and the qualified start")
         baseline = len(self.frames) - 1
         move = self.seq + 1
         end_y = -(gap + driver1_y_report.MISSED_TRIP_MARGIN + driver1_y_report.ENDPOINT_RESERVE)
-        primary = self.packet(ABS_XY, (END_X, end_y, RATE))
+        primary = self.packet(ABS_XY, (END_X, end_y, rate))
         self.send(primary + self.packet(MOVE_Y, (1, 50, RATE)))  # away from home
         def stopped():
             if self.status and self.status["Last_completed"] >= move:
@@ -256,7 +256,7 @@ class Trial:
             raise ValueError("Missing accepted acknowledgments for the pair")
         driver1_y_report.check_queue(self.frames[baseline:], move, boot=self.generation)
         if search_lines is not None:
-            return driver1_y_report.score_search_contact(self.lines[start:], move, gap, threshold)
+            return driver1_y_report.score_search_contact(self.lines[start:], move, gap, threshold, rate)
         return driver1_y_report.check_frame(self.lines, self.boot_line, move, gap)
 
 
@@ -323,17 +323,18 @@ def run_search(trial, gap, boot, safe_run, continuity):
         raise ValueError("Search requires the 800-edge LC-001 fixture")
     search = y_threshold_search.FrameSearch()
     journal = trial.folder / "search.jsonl"
-    release = False
+    release = recovering = False
     error = None
     try:
         while pull := search.next:
             continuity(210)
             start = len(trial.lines)
             free = pull.fixture == "free"
-            selector = pull.selector + (0x1000 if free else 0)
-            trial.setup_move(wire.CMD_SELFTEST_START, (1, 0, selector), recovering=release)
+            rate = search.rate
+            selector = pull.selector + (0x1000 if free else 0) + (0x2000 if rate == search.HOP else 0)
+            trial.setup_move(wire.CMD_SELFTEST_START, (1, 0, selector), recovering=recovering)
             marker = (f"[YSearch] trial={pull.number} seq={trial.seq} threshold={pull.threshold} "
-                      f"free={int(free)} release={int(release)}")
+                      f"free={int(free)} release={int(release)} rate={rate}")
             trial.wait(lambda: marker in trial.lines[start:], 2)
             if release:
                 trial.setup_move(MOVE_Y, (1, 2400, 1000))
@@ -347,19 +348,21 @@ def run_search(trial, gap, boot, safe_run, continuity):
                     raise ValueError("Invalid fresh home witness")
             trial.fresh_idle((250, 250))
             for axis in (0, 1):
-                trial.setup_move(SET_MAX_SPEED, (axis, RATE, 0))
-            trial.setup_move(ABS_XY, (*START, RATE))
-            trial.fresh_idle(START)
+                trial.setup_move(SET_MAX_SPEED, (axis, rate, 0))
+            position = (8000, 8000) if free else START
+            trial.setup_move(ABS_XY, (*position, RATE))
+            trial.fresh_idle(position)
             first = len(trial.lines)
             if free:
-                result = free_control(trial, pull.threshold, first)
+                result = free_control(trial, pull.threshold, rate, first)
             else:
-                result = trial.contact(gap, search_lines=first, threshold=pull.threshold)
-            search.record_result(pull, result["result"], result["diag"],
+                result = trial.contact(gap, search_lines=first, threshold=pull.threshold, rate=rate)
+            search.record_result(pull, result["result"], result["diag"], rate=rate,
                                  **{k: v for k, v in result.items() if k not in ("result", "diag")})
             with journal.open("a", encoding="utf-8") as out:
                 out.write(json.dumps(search.history[-1]) + "\n")
             release = not free
+            recovering = release or result["diag"]
         if search.status != "qualified":
             raise ValueError(f"Threshold search ended: {search.status}")
     except Exception as exc:
@@ -368,42 +371,63 @@ def run_search(trial, gap, boot, safe_run, continuity):
     finally:
         counts = {}
         for row in search.history:
-            group = counts.setdefault(row["threshold"], {}).setdefault(row["fixture"], {})
+            group = counts.setdefault(row["threshold"], {}).setdefault(row["rate"], {}).setdefault(row["fixture"], {})
             outcome = row["result"]
             group[outcome] = group.get(outcome, 0) + 1
         summary = dict(boot=boot, safe_run=safe_run, hello=trial.hello_id, gap_edges=gap,
                        status=search.status if search.next is None else "interrupted",
                        candidate=search.candidate, counts=counts, trials=search.history, error=error,
-                       pending=vars(search.next) if search.next else None)
+                       rejected=search.rejected, pending=dict(vars(search.next), rate=search.rate) if search.next else None)
         (trial.folder / "search.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return search.history
 
 
-def free_control(trial, threshold, first):
-    trial.setup_move(SET_MAX_SPEED, (1, 40000, 0))
+def free_control(trial, threshold, rate, first):
     start = trial.seq + 1
-    position = START[1]
-    for delta in (720, -720, 4800, -4800):
+    armed = f"[YSearch] armed seq={start} SGTHRS={threshold} TCOOLTHRS=1000"
+    origin = (8000, 8000)
+    legs = [(END_X, 2840, rate), (*START, RATE), (8000, 3920, 40000), (*START, 40000),
+            (8000, 8000, 40000), (*START, 40000)]
+    dispatches = []
+    tstep = measured = None
+    for index, (x, y, feed) in enumerate(legs):
+        if index == 2:
+            trial.setup_move(SET_MAX_SPEED, (1, 40000, 0))
         seq = trial.seq + 1
-        position += delta
-        trial.send(trial.packet(ABS_XY, (START[0], position, 40000)))
+        dispatches.append(f"[Driver1Y] dispatch=xy seq={seq}")
+        trial.send(trial.packet(ABS_XY, (x, y, feed)))
         trial.wait(lambda: seq in trial.acks and trial.status and (trial.idle(seq) or trial.status["Transport_paused"]), 10)
         if trial.status["Transport_paused"]:
             fault = "[Driver1Y] fault=PG15 DIAG; position invalid; reset and re-home required"
             trial.wait(lambda: fault in trial.lines[first:], 2)
-            matches = [s for s in trial.lines[first:] if re.fullmatch(
-                rf"\[Driver1Y\] PG15 timer-stop seq={seq} x=0 y=\d+", s)]
-            armed = f"[YSearch] armed seq={start} SGTHRS={threshold} TCOOLTHRS=1000"
-            if len(matches) != 1 or trial.lines[first:].count(armed) != 1:
+            records = trial.lines[first:]
+            stops = [re.fullmatch(rf"\[Driver1Y\] PG15 timer-stop seq={seq} x=(\d+) y=(\d+)", s)
+                     for s in records if "timer-stop" in s]
+            if (len(stops) != 1 or not stops[0] or records.count(armed) != 1 or
+                    [s for s in records if "[Driver1Y] dispatch=" in s] != dispatches or
+                    not (trial.status["cmd_depth"] == 0 and trial.status["Last_completed"] == seq-1 and
+                         seq == trial.status["Current_command"] == trial.status["Last_accepted"] == trial.status["Last_retired"])):
                 raise ValueError("Unverified free-space stop")
-            if not (trial.status["cmd_depth"] == 0 and trial.status["Last_completed"] == seq-1 and
-                    seq == trial.status["Current_command"] == trial.status["Last_accepted"] == trial.status["Last_retired"]):
-                raise ValueError("Incomplete free-space stop queue evidence")
-            return dict(result="early", diag=True, move_seq=seq, stop=matches[0])
-        trial.fresh_idle((START[0], position))
-    expected = [f"[YSearch] armed seq={start} SGTHRS={threshold} TCOOLTHRS=1000"] + [
-        f"[Driver1Y] dispatch=xy seq={s}" for s in range(start, start+4)]
-    trial.wait(lambda: expected[-1] in trial.lines[first:], 2)
-    if [s for s in trial.lines[first:] if s.startswith(("[Driver1Y]", "[YSearch]"))] != expected:
+            dx, dy = abs(x-origin[0]), abs(y-origin[1])
+            sx, sy = map(int, stops[0].groups())
+            if sx > dx or sy > dy or abs(sx*dy-sy*dx) > max(dx,dy):
+                raise ValueError("Free-space stop counts disagree with the active leg")
+            return dict(result="early", diag=True, move_seq=seq, leg=index+1, stopped_x=sx, stopped_y=sy)
+        trial.fresh_idle((x, y))
+        if index == 0:
+            prefix = f"[YClear] seq={seq} hz="
+            trial.wait(lambda: any(s.startswith(prefix) for s in trial.lines[first:]), 2)
+            records = trial.lines[first:]
+            speeds = [s for s in records if s.startswith("[YSearch] speed")]
+            clear = [s for s in records if s.startswith(prefix)]
+            if len(clear) != 1 or len(speeds) != 1:
+                raise ValueError("Missing matched diagonal speed evidence")
+            tstep = driver1_y_report.search_speed(speeds[0], seq, rate)
+            measured = int(clear[0][len(prefix):])
+            if not rate*95//100 <= measured <= rate*105//100:
+                raise ValueError("Matched diagonal did not reach the requested speed")
+        origin = (x, y)
+    records = trial.lines[first:]
+    if records.count(armed) != 1 or [s for s in records if "[Driver1Y] dispatch=" in s] != dispatches:
         raise ValueError("Unexpected free-space dispatch or threshold evidence")
-    return dict(result="clear", diag=False, first_seq=start, last_seq=start+3)
+    return dict(result="clear", diag=False, first_seq=start, last_seq=trial.seq, tstep=tstep, measured_y_hz=measured, legs=len(legs))

@@ -13,26 +13,55 @@ STOP_Y = "[Driver1Y] PG15 timer-stop seq=6 x=0 y=1100"
 STOP_XY = "[Driver1Y] PG15 timer-stop seq=6 x=73 y=1100"
 
 
-@pytest.mark.parametrize("crossing,y,tripped,expected", [
-    (3208, 4007, True, "early"), (3208, 4008, True, "hit"),
-    (3208, 5007, True, "hit"), (3208, 5008, False, "miss"),
-    (0, 5008, False, None), (3208, 5007, False, None),
-    (3208, 5008, True, None), (3320, 4100, True, None),
-])
-def test_frame_search_scores_the_electrical_boundary(crossing, y, tripped, expected):
-    reason = "PG15 DIAG" if tripped else "no DIAG at edge cap"
-    source = "PG15" if tripped else "guard"
-    capture = ["[YSearch] armed seq=6 SGTHRS=24 TCOOLTHRS=1000", XY,
-               "[YSearch] speed seq=6 TSTEP=745 stealth=1",
-               f"[YFrame] crossing={crossing} gap=800 peak=2000 margin=1000",
-               f"[Driver1Y] {source} timer-stop seq=6 x={round(256*y/5160)} y={y}",
-               f"[Driver1Y] fault={reason}; position invalid; reset and re-home required"]
+def search_capture(rate, after, diag):
+    raw = 3180
+    confirmed = raw + round(rate * 0.015)
+    y = raw + 800 + after
+    reason = "PG15 DIAG" if diag else "no DIAG at edge cap"
+    source = "PG15" if diag else "guard"
+    return ["[YSearch] armed seq=6 SGTHRS=30 TCOOLTHRS=1000", XY,
+            f"[YSearch] speed seq=6 TSTEP={round(1500000/rate)} stealth=1",
+            f"[YTiming] seq=6 raw={raw} confirmed={confirmed} hz={rate} "
+            f"switch_us={round((800+after)*1e6/rate)} contact_us={round(after*1e6/rate) if after>=0 else 0xffffffff}",
+            f"[Driver1Y] {source} timer-stop seq=6 x={round(256*y/5160)} y={y}",
+            f"[Driver1Y] fault={reason}; position invalid; reset and re-home required"]
+
+
+@pytest.mark.parametrize("rate", [2000, 7589])
+@pytest.mark.parametrize("after,diag,expected", [(-1, True, "early"), (0, True, "hit"), (64, True, "hit"),
+    (65, True, "late"), (127, True, "late"), (128, True, None), (127, False, None), (128, False, "miss")])
+def test_frame_search_scores_electrical_stop_distance_and_elapsed_time(rate, after, diag, expected):
+    capture = search_capture(rate, after, diag)
     if expected is None:
         with pytest.raises(ValueError):
-            score_search_contact(capture, 6, 800, 24)
+            score_search_contact(capture, 6, 800, 30, rate)
     else:
-        result = score_search_contact(capture, 6, 800, 24)
-        assert result["result"] == expected and result["edges_after_expected_contact"] == y-crossing-800
+        result = score_search_contact(capture, 6, 800, 30, rate)
+        assert result["result"] == expected and result["edges_after_expected_contact"] == after
+
+
+@pytest.mark.parametrize("index,old,new", [(2, "750", "190"), (2, "stealth=1", "stealth=0"),
+    (3, "hz=2000", "hz=1600"), (3, "confirmed=3210", "confirmed=3181"),
+    (3, "contact_us=10000", "contact_us=60000"), (4, "PG15", "guard")])
+def test_incomplete_or_contradictory_search_receipts_are_rejected(index, old, new):
+    capture = search_capture(2000, 20, True)
+    capture[index] = capture[index].replace(old, new)
+    with pytest.raises(ValueError):
+        score_search_contact(capture, 6, 800, 30, 2000)
+
+
+def test_stop_within_edge_window_but_outside_time_window_is_late():
+    capture = search_capture(2000, 63, True)
+    capture[3] = capture[3].replace("contact_us=31500", "contact_us=32100")
+    assert score_search_contact(capture, 6, 800, 30, 2000)["result"] == "late"
+
+
+def test_before_switch_diag_is_early_and_not_a_contact_witness():
+    capture = ["[YSearch] armed seq=6 SGTHRS=30 TCOOLTHRS=1000", XY,
+               "[YTiming] seq=6 raw=0 confirmed=0 hz=0 switch_us=4294967295 contact_us=4294967295",
+               "[Driver1Y] PG15 timer-stop seq=6 x=5 y=100", TRIP]
+    result = score_search_contact(capture, 6, 800, 30, 7589)
+    assert result["result"] == "early" and result["expected_contact_to_stop_us"] is None
 
 
 def test_recorded_frame_recipe_must_match_its_own_cutoff():

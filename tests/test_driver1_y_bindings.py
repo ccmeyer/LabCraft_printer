@@ -108,7 +108,9 @@ def test_frame_override_is_one_shot_and_only_consumes_y_on_the_coordinated_timer
     assert all(s in arm for s in ("frameSession", "frame.nextSetup == 7", "homed", "moveSeq == 6", "taskENTER_CRITICAL()"))
     tick = body("Gantry.cpp", "bool Gantry::_handleCoordinatedTim2BodyFromIsr()")
     assert tick.index("_takeConfirmedLimitFromIsr()") < tick.index("Driver1Y_FrameTick") < tick.index("CoordinatedXyExecutor::onTimerUpdate")
+    assert tick.index("_writeCoordinatedStep(false)") < tick.index("Driver1Y_FrameEdgeEmitted(")
     assert "Driver1Y_FrameTick" not in body("Stepper.cpp", "void Stepper::_stepTick()")
+    assert "Driver1Y_SearchOwned() ? feedHz : 0u" in body("Gantry.cpp", "CoordinatedStartStatus Gantry::moveTo(")
     assert "inhibitXY();" in body("Driver1Y.cpp", "static void failFrame(")
     control = body("Orchestrator.cpp", "BaseType_t Orchestrator::enqueueFromISR(")
     assert all(name in control.split("Driver1Y_CancelFrameSession();")[0] for name in

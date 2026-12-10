@@ -48,9 +48,9 @@ SOCKET6_DIAG_CONFIRMATION = "I authorize the attended hands-clear socket 6 DIAG 
 SOCKET6_SWEEP_CONFIRMATION = "I authorize the attended unloaded socket 6 speed sweep with motor power initially off"
 SOCKET6_MOTOR_CONFIRMATION = "Motor power is off for the unloaded socket 6 test"
 SOCKET6_MOTOR_RECOVERY = "I confirm socket 6 motor power is physically off and reset is safe for release recovery"
-DRIVER1_IMAGE = "a58f4102a33da046d2a0550ee51c4e363215bddf7483dd5f48fab21423d976b5"
+DRIVER1_IMAGE = "571bec7d6af955419c72f5d3872105830a4b55c7ebb48a9c2f0679433588b07c"
 DRIVER1_CONFIRMATION = "I authorize the attended DRIVER1 Y frame-stop trial with 1000 edges after expected contact and motor power initially off"
-DRIVER1_SEARCH_CONFIRMATION = "I authorize the attended automatic DRIVER1 Y threshold search on LC-001 with motor power initially off"
+DRIVER1_SEARCH_CONFIRMATION = "I authorize the attended two-speed DRIVER1 Y threshold search on LC-001 with motor power initially off"
 DRIVER1_RECOVERY = "I confirm DRIVER1 and both X drives are stationary with motor power off for release recovery"
 
 

@@ -25,6 +25,7 @@ void Driver1Y_CancelFrameSession(void);
 bool Driver1Y_FrameSpeedAllowed(uint32_t peak);
 bool Driver1Y_ArmFrame(int32_t x, int32_t y, int32_t tx, int32_t ty, uint32_t peak, bool homed);
 bool Driver1Y_FrameTick(uint32_t edges, bool ySwitch, bool xSwitch);
+void Driver1Y_FrameEdgeEmitted(uint32_t yEdges, uint32_t cycles);
 bool Driver1Y_SearchOwned(void);
 void Driver1Y_ClaimSearch(uint32_t seq, uint8_t op, uint32_t a, uint32_t b, uint32_t c);
 bool Driver1Y_SearchMarker(uint32_t seq, uint8_t op, uint32_t a, uint32_t b, uint32_t c);
@@ -33,6 +34,7 @@ bool Driver1Y_SearchAdmits(uint32_t seq, uint8_t op, uint32_t a, uint32_t b, uin
 bool Driver1Y_SearchBegin(uint32_t seq, uint32_t selector, uint32_t completed, uint32_t retired, bool gantryFault);
 bool Driver1Y_SearchDispatch(uint32_t seq, uint8_t op, uint32_t a, uint32_t b, uint32_t c);
 void Driver1Y_SampleSpeed(void);
+void Driver1Y_ReportClearDiagonal(void);
 void Driver1Y_EndFrame(void);
 const char *Driver1Y_FaultName(void);
 bool Driver1Y_Faulted(void);

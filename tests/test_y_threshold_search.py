@@ -11,24 +11,38 @@ from tools import attended_pressure as attended, pi_hil_session as hil, service_
 from tools.y_threshold_search import FrameSearch, MAX_PULLS, MAX_THRESHOLD, RepeatComparison, Search, Trial, parse_gate
 
 
-@pytest.mark.parametrize("lower,candidate,expected", [
-    (["miss", "hit", "miss"], ["hit"] * 5, "qualified"),
-    (["hit"] * 3, ["hit"] * 5, "lower_neighbor_needs_confirmation"),
-    (["miss"] * 3, ["hit", "hit", "miss", "hit", "hit"], "candidate_did_not_repeat"),
+@pytest.mark.parametrize("failure30,failure40,candidate", [
+    (None, None, 30), ("miss", None, 40), ("late", "early", 35),
+    ("early", None, None), ("miss", "miss", None),
 ])
-def test_driver1_frame_boundary_repeats_and_scores_without_operator_input(lower, candidate, expected):
+def test_driver1_search_screens_and_repeats_both_rates(failure30, failure40, candidate):
     search = FrameSearch()
-    low_results, high_results = iter(lower), iter(candidate)
     while pull := search.next:
-        if pull.fixture == "free":
-            result = "clear"
-        elif not search.checks:
-            result = "hit" if pull.threshold >= 23 else "miss"
-        else:
-            result = next(low_results if pull.threshold == 22 else high_results)
-        search.record_result(pull, result, result == "hit")
-    assert search.status == expected and search.candidate == 23
+        result = "clear" if pull.fixture == "free" else "hit"
+        if pull.threshold == 30 and pull.fixture == "contact" and failure30:
+            result = failure30
+        if pull.threshold == 40 and failure40 and (pull.fixture == "free") == (failure40 == "early"):
+            result = failure40
+        search.record_result(pull, result, result in ("hit", "early", "late"), rate=search.rate)
+    assert search.candidate == candidate
     assert len(search.history) <= MAX_PULLS
+    if candidate:
+        assert search.status == "qualified"
+        for rate in (2000, 7589):
+            assert [row["result"] for row in search.history if row["threshold"] == candidate
+                    and row["rate"] == rate] == ["clear", "hit", "hit", "clear", "hit", "hit", "hit"]
+    else:
+        assert search.status == "no_qualified_setting"
+
+
+def test_driver1_search_retains_results_at_twenty_trials():
+    search = FrameSearch()
+    while pull := search.next:
+        result = "clear" if pull.fixture == "free" else "hit"
+        if pull.threshold == 30 and pull.number == 13:
+            result = "late"
+        search.record_result(pull, result, result in ("hit", "late"), rate=search.rate)
+    assert len(search.history) == 20 and search.status == "pull_limit" and search.candidate is None
 
 
 @pytest.mark.parametrize("boundary", range(1, MAX_THRESHOLD + 1))
