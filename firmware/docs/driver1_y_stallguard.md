@@ -2,6 +2,8 @@
 
 This qualification image moves the previously tested BTT TMC2209 V1.3 and Y motor from DRIVER6 back to the printer's ordinary Y socket. The only custom signal wire on the new driver is DIAG. The Octopus routes its UART, STEP, DIR and EN through the socket. The mechanical home switch remains independently usable on J29.
 
+For the proposed X pair and later Z conversion, see the [four-driver wiring and jumper map](lc001_gantry_stallguard_wiring.md). It retains this Y connection on PG15.
+
 ## Change the wiring
 
 1. Support Z and park the carriage. Shut down, isolate motor and board power, and disconnect any USB or Pi backfeed to the Octopus. Verify that VM and board 3V3 both read zero before metering continuity, moving a carrier or unplugging a motor. Photograph DRIVER1's existing jumpers, carrier orientation and shared PDN connection so they can be restored.
