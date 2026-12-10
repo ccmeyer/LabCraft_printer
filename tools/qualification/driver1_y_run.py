@@ -28,12 +28,30 @@ FIELDS = {0x50: "cmd_depth", 0x51: "Last_completed", 0x52: "Current_command",
           0x53: "Last_accepted", 0x54: "Last_retired", 0x57: "Transport_paused"}
 
 
-def check_reset(raw, prior_boot, boot, used_runs):
+def check_reset(raw, prior_boot, boot, used_runs, lines, prior_reset):
     reset = raw.get("startup_reset_report") or {}
-    if (boot != prior_boot + 1 or reset.get("boot_count") != boot or reset.get("reset_cause") != 2
-            or reset.get("recovery_boot") != 0 or raw.get("reset_report") is not None
+    if (reset.get("boot_count") != boot or raw.get("reset_report") is not None
             or reset.get("reset_seq32") != raw["run_id"] or raw["run_id"] in used_runs):
-        raise ValueError("Expected exactly one pin reset and a fresh SAFE run")
+        raise ValueError("Expected a fresh SAFE run on the witnessed MCU boot")
+    for key in ("fault_count", "watchdog_count"):
+        if type(prior_reset.get(key)) is not int or reset.get(key) != prior_reset[key]:
+            raise ValueError("Fault or watchdog history changed across the reset")
+    records = [line for line in lines if line.startswith("[YFixture] boot=")]
+    pattern = r"\[YFixture\] boot=(\d+) csr=([a-f0-9]{8}) prior=(\d+) prior_csr=([a-f0-9]{8})"
+    row = re.fullmatch(pattern, records[0]) if len(records) == 1 else None
+    if not row or int(row[1]) != boot:
+        raise ValueError("Missing unique live reset origin")
+    # STM32F446 RCC_CSR bits 31..25 describe reset sources. A software
+    # reset can also set PINRSTF, so exclude all other reset source bits.
+    mask, pin, soft = 0xfe000000, 0x04000000, 0x10000000
+    flags, predecessor, first_flags = int(row[2], 16) & mask, int(row[3]), int(row[4], 16)
+    if (boot == prior_boot+1 and flags == pin and predecessor == first_flags == 0
+            and reset.get("reset_cause") == 2 and reset.get("recovery_boot") == 0):
+        return "pin"
+    if (boot == prior_boot+2 and predecessor == prior_boot+1 and first_flags & mask == pin
+            and flags in (soft, soft | pin) and reset.get("reset_cause") == 3 and reset.get("recovery_boot") == 1):
+        return "pin_then_startup_recovery"
+    raise ValueError("Reset sequence does not originate at the expected physical pin reset")
 
 
 def marked_position(lines, axis):
@@ -292,7 +310,8 @@ def run_trials(owner, folder, initial_boot, witness, gate, continuity):
             with trial.record_log():
                 gate(label+"-reset", boot)
                 trial.wait(lambda: any(s.startswith("PE8_BIAS ") for s in trial.lines), 3)
-                boot, run_id = witness(label, boot)
+                boot, run_id = witness(label, boot, trial)
+                trial.generation = boot
                 gate(label+"-switch", run_id)
                 trial.wait(lambda: sum(s.startswith("[YFixture] inputs=") for s in trial.lines) >=
                            (5 if xy else 3), 2)

@@ -15,6 +15,12 @@ extern void MX_LOGGER_Log_entry(const char* fmt);
 static volatile CrashBootStage g_bootStage = CRASH_BOOT_STAGE_RESET;
 static volatile uint32_t g_bootSummaryLogged = 0u;
 static volatile uint32_t g_watchdogRecoveryBoot = 0u;
+#if LC_DRIVER1_Y
+// Only the early watchdog recovery branch writes this across its software reset.
+static volatile struct {
+  uint32_t boot, inverseBoot, flags, inverseFlags;
+} driver1RecoveryOrigin __attribute__((section(".noinit")));
+#endif
 static volatile CrashTaskId g_activeTask = CRASH_TASK_NONE;
 static volatile uint8_t g_activeCommand = 0u;
 static RegulatorTelemetryRetainedContext g_regulatorContext __attribute__((section(".noinit")));
@@ -258,6 +264,9 @@ void CrashLog_EarlyBootInit(void)
   }
   g_watchdogRecoveryBoot = (((flags & CRASHLOG_FLAG_WDT_RECOVERY_PENDING) != 0u) &&
       (resetCause == CRASH_RESET_SOFTWARE)) ? 1u : 0u;
+#if LC_DRIVER1_Y
+  if (!g_watchdogRecoveryBoot) driver1RecoveryOrigin.boot = 0u;
+#endif
   if (resetCause == CRASH_RESET_IWDG) {
     CrashLog_Write(CRASHLOG_BKP_WATCHDOG_COUNT, CrashLog_Read(CRASHLOG_BKP_WATCHDOG_COUNT) + 1u);
   }
@@ -443,6 +452,14 @@ void CrashLog_RequestWatchdogRecoveryReset(uint32_t rawStatus)
     CrashLog_ResetStorage();
   }
   const uint32_t flags = CrashLog_FlagsOnly(CrashLog_Read(CRASHLOG_BKP_FLAGS));
+#if LC_DRIVER1_Y
+  const uint32_t boot = CrashLog_Read(CRASHLOG_BKP_BOOT_COUNT);
+  const uint32_t resetFlags = CrashLog_Read(CRASHLOG_BKP_RESET_FLAGS);
+  driver1RecoveryOrigin.flags = resetFlags;
+  driver1RecoveryOrigin.inverseFlags = ~resetFlags;
+  driver1RecoveryOrigin.inverseBoot = ~boot;
+  driver1RecoveryOrigin.boot = boot;
+#endif
   CrashLog_Write(CRASHLOG_BKP_FLAGS, CrashLog_FlagsWithVersion(flags |
       CRASHLOG_FLAG_VALID |
       CRASHLOG_FLAG_WDT_ARM_STICKY |
@@ -757,6 +774,17 @@ void CrashLog_LogBootSummary(void)
   CrashLogSnapshot snap;
   CrashLog_GetSnapshot(&snap);
   static char line[256];
+#if LC_DRIVER1_Y
+  const uint32_t origin = driver1RecoveryOrigin.boot;
+  const uint32_t originFlags = driver1RecoveryOrigin.flags;
+  const uint32_t validOrigin = g_watchdogRecoveryBoot && origin != 0u &&
+      origin == snap.bootCount - 1u && driver1RecoveryOrigin.inverseBoot == ~origin &&
+      driver1RecoveryOrigin.inverseFlags == ~originFlags;
+  snprintf(line, sizeof(line), "[YFixture] boot=%lu csr=%08lx prior=%lu prior_csr=%08lx\r\n",
+      (unsigned long)snap.bootCount, (unsigned long)snap.resetFlagsRaw,
+      (unsigned long)(validOrigin ? origin : 0u), (unsigned long)(validOrigin ? originFlags : 0u));
+  MX_LOGGER_Log_entry(line);
+#endif
   snprintf(line,
            sizeof(line),
            "[BOOT] stage=%s reset=%s pending=%lu sticky=%lu fault=%s task=%s late=%s cmd=0x%02lx fault_stage=%s boot=%lu sticky_ct=%lu raw_sr=%lu cfsr=%lu hfsr=%lu mmfar=%lu bfar=%lu\r\n",

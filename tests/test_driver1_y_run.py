@@ -143,7 +143,7 @@ def test_two_pulls_through_native_frames(tmp_path, monkeypatch, fault):
     simulate_ports(run, monkeypatch, board)
     owner = SimpleNamespace(id="test", conn=sqlite3.connect(":memory:"), closing=lambda: False)
     def execute():
-        return run.run_trials(owner, tmp_path, 15, lambda _, prior: (prior+1, 100+prior),
+        return run.run_trials(owner, tmp_path, 15, lambda _, prior, trial: (prior+1, 100+prior),
                               board.gate, lambda seconds: None)
     y = (run.MOVE_Y, 1, (1, 1200, 2000))
     retreat = (run.MOVE_Y, 2, (0, 50, 2000))
@@ -177,13 +177,27 @@ def test_two_pulls_through_native_frames(tmp_path, monkeypatch, fault):
 
 
 def test_witness_requires_fresh_pin_reset_and_bounded_homing():
-    raw = dict(run_id=44, startup_reset_report=dict(boot_count=7, reset_seq32=44, reset_cause=2, recovery_boot=0))
-    run.check_reset(raw, 6, 7, {42})
+    counts = dict(fault_count=0, watchdog_count=0)
+    line = "[YFixture] boot=7 csr=04000003 prior=0 prior_csr=00000000"
+    raw = dict(run_id=44, startup_reset_report=dict(boot_count=7, reset_seq32=44, reset_cause=2, recovery_boot=0, **counts))
+    assert run.check_reset(raw, 6, 7, {42}, [line], counts) == "pin"
     for changed in (dict(reset_cause=4), dict(boot_count=8), dict(reset_seq32=43), dict(recovery_boot=1)):
         with pytest.raises(ValueError):
-            run.check_reset(dict(raw, startup_reset_report=dict(raw["startup_reset_report"], **changed)), 6, 7, {42})
+            run.check_reset(dict(raw, startup_reset_report=dict(raw["startup_reset_report"], **changed)), 6, 7, {42}, [line], counts)
     with pytest.raises(ValueError):
-        run.check_reset(raw, 6, 7, {44})
+        run.check_reset(raw, 6, 7, {44}, [line], counts)
+    # Reproduce LC-001's 4 -> 6 boot counter and intentional recovery reset.
+    raw["startup_reset_report"].update(boot_count=6, reset_cause=3, recovery_boot=1)
+    chained = "[YFixture] boot=6 csr=14000003 prior=5 prior_csr=04000003"
+    assert run.check_reset(raw, 4, 6, {42}, [chained], counts) == "pin_then_startup_recovery"
+    for lines in ([], [chained]*2, [chained.replace("prior=5", "prior=4")],
+                  *([chained.replace("04000003", flags)] for flags in ("06000003", "0c000003", "24000003", "14000003"))):
+        with pytest.raises(ValueError):
+            run.check_reset(raw, 4, 6, {42}, lines, counts)
+    with pytest.raises(ValueError):
+        run.check_reset(raw, 3, 6, {42}, [chained], counts)
+    with pytest.raises(ValueError):
+        run.check_reset(raw, 4, 6, {42}, [chained], dict(counts, watchdog_count=1))
     for fine in (0, 900, -65002, -34001):
         with pytest.raises(ValueError):
             run.marked_position([f"[YFixture] homed axis=1 start=0 fine={fine} end=250"], 1)
@@ -233,17 +247,27 @@ def test_windows_to_pi_driver1_roundtrip(pilot, bench, monkeypatch, fault):
     real_run = pilot.worker["run"]
     def collect(command, **kwargs):
         result = real_run(command, **kwargs)
+        if "bash" in command:
+            path = Path(command[command.index("--report")+1])
+            if path.parent.name == "candidate-1":
+                raw = json.loads(path.read_bytes())
+                raw["startup_reset_report"] = dict(fault_count=0, watchdog_count=0)
+                path.write_text(json.dumps(raw))
         if "--out" in command:
             path = Path(command[command.index("--out")+1])
             raw = json.loads(path.read_bytes())
             xy = path.parent.name == "driver1-xy-witness"
             crash = next(row for row in raw["results"] if row["test_id"] == 1041)
-            crash["metrics"]["boot"] += 2 if xy else 1
+            crash["metrics"]["boot"] += 3 if xy else 2
+            boot = crash["metrics"]["boot"]
+            board.log.append(f"[YFixture] boot={boot} csr=04000003 prior=0 prior_csr=00000000" if xy else
+                             f"[YFixture] boot={boot} csr=14000003 prior={boot-1} prior_csr=04000003")
             raw["run_id"] += int(xy)
             for item in raw["host_checks"]:
                 item["details"]["run_id"] = raw["run_id"]
-            raw["startup_reset_report"] = dict(boot_count=crash["metrics"]["boot"], recovery_boot=0,
-                reset_cause=4 if fault == "bad boot" else 2, reset_seq32=raw["run_id"])
+            raw["startup_reset_report"] = dict(boot_count=boot, recovery_boot=0 if xy else 1,
+                reset_cause=4 if fault == "bad boot" else 2 if xy else 3, reset_seq32=raw["run_id"],
+                watchdog_count=0, fault_count=0)
             path.write_text(json.dumps(raw))
         if "bash" in command and Path(command[command.index("--report")+1]).parent.name == "released-restore":
             assert board.gates[-1] == "recovery"

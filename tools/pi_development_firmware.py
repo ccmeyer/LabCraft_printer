@@ -1023,9 +1023,11 @@ def execute_firmware(request, owner):
                     stamp = pilot_build_stamp(artifact.read_bytes())
                     pilot_live_stamp(prior_raw, stamp)
                     used_runs = {prior_raw["run_id"]}
+                    previous_reset = prior_raw.get("startup_reset_report") or {}
                     result["witnesses"] = []
                     result["operator_checks"] = []
-                    def witness(label, previous_boot):
+                    def witness(label, previous_boot, trial):
+                        nonlocal previous_reset
                         continuity(340)  # Up to 300 s for SAFE plus 30 s for validation.
                         name = "driver1-" + label + "-witness"
                         observed = run_stage(stage_request, role=name, artifact=artifact, session=session,
@@ -1040,7 +1042,10 @@ def execute_firmware(request, owner):
                             raise ValueError("Controlled-reset SAFE evidence changed")
                         raw = json.loads(data)
                         next_boot = safe_boot_count(raw)
-                        driver1_y_run.check_reset(raw, previous_boot, next_boot, used_runs)
+                        trial.wait(lambda: any(line.startswith("[YFixture] boot=") for line in trial.lines), 2)
+                        observed["reset_path"] = driver1_y_run.check_reset(raw, previous_boot, next_boot, used_runs,
+                                                                          trial.lines, previous_reset)
+                        previous_reset = raw["startup_reset_report"]
                         used_runs.add(raw["run_id"])
                         return next_boot, raw["run_id"]
                     def gate(stage_name, run_id):
