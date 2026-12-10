@@ -1025,6 +1025,13 @@ HomeInterruptionPolicy::Outcome Stepper::home(
     return finishOutcome(Outcome::Canceled);
   }
   _homeDiagnosticSnapshot.finalBackoffPositionSteps = _pos;
+#if LC_DRIVER1_Y
+  if (_axis == X_AXIS || _axis == Y_AXIS) {
+    Logger::instance()->log("[YFixture] homed axis=%u start=%ld fine=%ld end=%ld\r\n",
+        (unsigned)_axis, (long)_homeDiagnosticSnapshot.startPositionSteps,
+        (long)_homeDiagnosticSnapshot.fineLimitPositionSteps, (long)_pos);
+  }
+#endif
 
   restoreHomeState();
   return finishOutcome(Outcome::Succeeded);
@@ -2344,6 +2351,9 @@ extern "C" void MX_STEPPERX_Init(void) {
 		   invertDir,				// Invert direction
 		   homeDir);				// Home direction
   s1.attachLimitSwitch(GPIOG, GPIO_PIN_6);
+#if LC_DRIVER1_Y
+  s1.setHomeGuardSteps(65000u);
+#endif
   s1.addDriver(GPIOG, GPIO_PIN_4,    // STEP
                GPIOC, GPIO_PIN_1,    // DIR
                GPIOA, GPIO_PIN_0);  // ENABLE
@@ -2368,6 +2378,9 @@ extern "C" void MX_STEPPERY_Init(void) {
 		   invertDir,			// Invert direction
 		   homeDir);			// Home direction
   s2.attachLimitSwitch(GPIOG, GPIO_PIN_9);
+#if LC_DRIVER1_Y
+  s2.setHomeGuardSteps(65000u);
+#endif
 }
 
 extern "C" void MX_STEPPERZ_Init(void) {

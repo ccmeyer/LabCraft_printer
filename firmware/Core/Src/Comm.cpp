@@ -591,6 +591,18 @@ void Comm::statusTask() {
     for (;;) {
         Watchdog_CheckIn(CRASH_TASK_STATUS);
         vTaskDelay(pdMS_TO_TICKS(50));
+#if LC_DRIVER1_Y
+        // Passive fixture witness: record both mechanical inputs and the
+        // independent DIAG level. No UART traffic to the driver or actuator I/O.
+        static unsigned previous = 8;
+        unsigned switches = Stepper::stepperX()->isLimitAssertedForDiagnostics() ? 1u : 0u;
+        if (Stepper::stepperY()->isLimitAssertedForDiagnostics()) switches |= 2u;
+        if (GPIOG->IDR & GPIO_PIN_15) switches |= 4u;
+        if (switches != previous) {
+            Logger::instance()->log("[YFixture] inputs=%u\r\n", switches);
+            previous = switches;
+        }
+#endif
 
         if (_needRxRearm) {
           if (HAL_UART_Receive_IT(_huart, &_rxByte, 1) == HAL_OK) {

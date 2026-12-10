@@ -17,6 +17,7 @@ def check_debug(lines, *, move, x_edges, y_edges):
     expected = [ready, transmitted] if x_edges else [ready]
     expected.extend([dispatch, "timer-stop", tripped])
     observed = []
+    edges = None
     boots = 0
     for raw in lines:
         line = raw.rstrip("\r\n")
@@ -35,10 +36,12 @@ def check_debug(lines, *, move, x_edges, y_edges):
                 seq, x, y = map(int, stop.groups())
                 if seq != move or not 0 < y < y_edges or not (0 < x < x_edges if x_edges else x == 0):
                     raise ValueError("Timer stop does not belong to the bounded, partially executed move")
+                edges = {"x": x, "y": y}
                 line = "timer-stop"
             observed.append(line)
-    if observed != expected:
+    if observed != expected or edges is None:
         raise ValueError("Missing, extra or out-of-order DRIVER1 setup or PG15 fault")
+    return edges
 
 
 def check_queue(frames, move):

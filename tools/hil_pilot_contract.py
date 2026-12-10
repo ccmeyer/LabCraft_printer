@@ -48,9 +48,13 @@ SOCKET6_DIAG_CONFIRMATION = "I authorize the attended hands-clear socket 6 DIAG 
 SOCKET6_SWEEP_CONFIRMATION = "I authorize the attended unloaded socket 6 speed sweep with motor power initially off"
 SOCKET6_MOTOR_CONFIRMATION = "Motor power is off for the unloaded socket 6 test"
 SOCKET6_MOTOR_RECOVERY = "I confirm socket 6 motor power is physically off and reset is safe for release recovery"
+DRIVER1_IMAGE = "35003038aad06615c3cf630eaa3464e1c8c5767f50d742ee8d5d2b941e5b7353"
+DRIVER1_CONFIRMATION = "I authorize the attended DRIVER1 Y and XY padded-stop trials with motor power initially off"
+DRIVER1_RECOVERY = "I confirm DRIVER1 and both X drives are stationary with motor power off for release recovery"
 
 
 ATTENDED_FIXTURES = {
+    "attended-driver1": ("attended_driver1_id", DRIVER1_CONFIRMATION),
     "attended-socket6": ("attended_socket6_id", SOCKET6_MOTOR_CONFIRMATION),
     "attended-print": ("attended_print_id", ATTENDED_PRINT),
     "attended-2002": ("attended_2002_id", ATTENDED_2002),

@@ -24,6 +24,16 @@ else:
 
 
 PROMPTS = {
+    "driver1-y-reset": "Motor rail OFF, logic ON. Mark X and Y with Y 5 mm before the secured pad away from home, at least 15 mm to bare hardware. Check 2 mm sideways clearance on the pad, clear X/Y home paths and supported Z. Press and release the Octopus RESET once. Leave motor power OFF.",
+    "driver1-xy-reset": "Motor rail OFF, logic ON. Return X and Y manually to the same marked start, 5 mm before the secured pad and at least 15 mm from bare hardware. Confirm both X drives and the entire X/Y home and return paths are clear. Press and release the Octopus RESET once. Leave motor power OFF.",
+    "driver1-y-switch": "Motor power OFF. Press the Y home switch on J29 for one second, release for one second, then confirm.",
+    "driver1-xy-switch": "Motor power OFF. Press and release X home, then press and release Y home on J29. Hold each state for one second. Leave both released.",
+    "driver1-y-power": "Y starts 5 mm before the pad. Stand clear and switch motor power ON. Confirm to start ONE short outward Y pull. Cut power immediately for unexpected direction, travel or continued motion.",
+    "driver1-xy-power": "X and Y start at the same marked position. Stand clear and switch motor power ON. Confirm to home X, then Y, through the clear area. Cut power if either axis moves incorrectly.",
+    "driver1-return": "X and Y have homed. Verify the path from home to the original marks is clear. Confirm to return both axes slowly to those marks. Watch the carriage and cut power for overshoot.",
+    "driver1-mark": "From outside the travel area, confirm X and Y actually reached the original marks, Y is 5 mm before the pad and the sideways path is covered. Confirm to start ONE short diagonal pull. Cut power for unexpected motion.",
+    "driver1-y-off": "Switch motor power OFF. Did Y reach the pad and stop, with no subsequent retreat? Answer Y only if observed. Leave the rail OFF.",
+    "driver1-xy-off": "Switch motor power OFF. Did both axes stop at the padded contact, with no subsequent move? Answer Y only if observed. Leave the rail OFF.",
     "socket6-diag-fixture": "Confirm the other axes are inhibited, Z supported and the uncoupled motor secured. Keep hands and tools clear of the shaft throughout. Switch motor power ON. Watch one full control run and one shorter automatic stop at the same speed.",
     "socket6-sweep-fixture": "Verify other axes are inhibited and the unloaded motor is secured with its shaft clear. Switch motor power ON. Watch three two-second runs in one direction at increasing speeds. Keep clear; do not apply a load.",
     "socket6-fixture": "Verify the other axes are inhibited, the unloaded motor is secured and the shaft is clear. Switch socket 6 motor power ON, stay clear and watch the shaft turn out and return.",

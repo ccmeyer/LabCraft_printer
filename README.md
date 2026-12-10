@@ -4839,7 +4839,7 @@ Prerequisites:
 
 The integration gate runs the host firmware tests and builds the Production diagnostics profile with the F446 Debug compiler settings. It publishes the verified binary to `firmware/artifacts/LabCraft_firmware.bin`.
 
-For the LC-001 DRIVER1 Y qualification, select `-DiagnosticsProfile Driver1Y` on the headless build script. The candidate uses the ordinary Y and coordinated XY command paths with a privately wired TMC2209. [Wiring, offline checks and rollback](firmware/docs/driver1_y_stallguard.md)
+For LC-001's privately wired Y driver, select `-DiagnosticsProfile Driver1Y` on the headless build script. The Windows firmware wrapper uses `-Action Attended-Driver1 -AttendedDriver1Id <session-uuid>` for one direct Y and one coordinated XY padded-stop trial. [Wiring, operator prompts, evidence and rollback](firmware/docs/driver1_y_stallguard.md)
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File firmware/scripts/run_fw_checks.ps1 -Config Debug

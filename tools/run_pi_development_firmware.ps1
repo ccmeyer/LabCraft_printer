@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-  [ValidateSet("Roundtrip", "Safe-Pilot", "Attended-2002", "Attended-Socket6", "Attended-2019", "Attended-2104", "Attended-Print", "Pilot-Lock-Status", "Restore-Released", "Activate-Development")]
+  [ValidateSet("Roundtrip", "Safe-Pilot", "Attended-2002", "Attended-Socket6", "Attended-Driver1", "Attended-2019", "Attended-2104", "Attended-Print", "Pilot-Lock-Status", "Restore-Released", "Activate-Development")]
   [string]$Action = "Roundtrip",
   [Parameter(Mandatory = $true)]
   [string]$PiHost,
@@ -31,6 +31,7 @@ param(
   [string]$Attended2019Id = "",
   [string]$AttendedPrintId = "",
   [string]$AttendedSocket6Id = "",
+  [string]$AttendedDriver1Id = "",
   [switch]$Socket6YSweep,
   [switch]$Socket6YThresholdSearch,
   [switch]$Socket6YRepeat,
@@ -48,7 +49,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-if ($Action -in @("Safe-Pilot", "Attended-2002", "Attended-Socket6", "Attended-2019", "Attended-2104", "Attended-Print") -and -not $PSBoundParameters.ContainsKey("ReleasedTag")) {
+if ($Action -in @("Safe-Pilot", "Attended-2002", "Attended-Socket6", "Attended-Driver1", "Attended-2019", "Attended-2104", "Attended-Print") -and -not $PSBoundParameters.ContainsKey("ReleasedTag")) {
   throw "Safe-Pilot requires the explicitly granted recovery release tag."
 }
 $wrapperClock = [Diagnostics.Stopwatch]::StartNew()
@@ -112,6 +113,7 @@ if ($Socket6YThresholdSearch -or $Socket6YRepeat) { $arguments += "--socket6-y-t
 if ($Socket6YSweep -or $Socket6YThresholdSearch -or $Socket6YRepeat -or $Socket6YFree) { $arguments += "--socket6-y-sweep" }
 if ($Socket6YStartInContact) { $arguments += "--socket6-y-start-in-contact" }
 if ($Socket6Sweep) { $arguments += "--socket6-sweep" }
+if ($AttendedDriver1Id) { $arguments += @("--attended-driver1-id", $AttendedDriver1Id) }
 if ($AttendedSocket6Id) {
   $arguments += @("--attended-socket6-id", $AttendedSocket6Id)
 }
