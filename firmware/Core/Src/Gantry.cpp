@@ -379,6 +379,12 @@ CoordinatedStartStatus Gantry::startCoordinatedXY(int64_t dx,
     return _coordinatedStartStatus;
   }
   const bool xParticipates = plan.xEdges != 0u;
+#if LC_DRIVER1_Y
+  if (!Driver1Y_FrameSpeedAllowed(plan.masterRateHz)) {
+    _coordinatedStartStatus = CoordinatedStartStatus::InvalidPlan;
+    return _coordinatedStartStatus;
+  }
+#endif
   const bool yParticipates = plan.yEdges != 0u;
   const bool xDirection =
       plan.xDirection == CoordinatedXyPlanner::Direction::Positive;
@@ -483,6 +489,16 @@ CoordinatedStartStatus Gantry::startCoordinatedXY(int64_t dx,
     return _coordinatedStartStatus;
   }
   const uint32_t firstProgrammedArr = executorCursor.cachedEvent.arr;
+#if LC_DRIVER1_Y
+  if (yMove.target < 0 && !Driver1Y_ArmFrame(initialX, initialY, xMove.target,
+          yMove.target, plan.masterRateHz, sx->getLastHomeDiagnosticSnapshot().success &&
+          sy->getLastHomeDiagnosticSnapshot().success)) {
+    sy->_releaseCoordinatedReservation();
+    sx->_releaseCoordinatedReservation();
+    _coordinatedStartStatus = CoordinatedStartStatus::PositionOutOfRange;
+    return _coordinatedStartStatus;
+  }
+#endif
 
   sx->_prepareCoordinatedAxis(
       xParticipates,
@@ -584,6 +600,9 @@ void Gantry::_observeCoordinatedArr(uint32_t arr) {
 LC_COORDINATED_HW_ALWAYS_INLINE
 void Gantry::_finishCoordinatedHardware(bool aborted,
                                         bool stepStateKnownLow) {
+#if LC_DRIVER1_Y
+  Driver1Y_EndFrame();
+#endif
   gantryStopAndClearUpdateTimer(_coordinatedMasterTimer);
   if (_coordinatedY != nullptr) {
     gantryStopAndClearUpdateTimer(_coordinatedY->_htim);
@@ -696,6 +715,8 @@ bool Gantry::_handleCoordinatedTim2BodyFromIsr() {
     }
   }
 #if LC_DRIVER1_Y
+  if (Driver1Y_FrameTick(_coordinatedYEdgeOffset + _coordinatedCursor.yActiveEdges,
+                         yLimitConfirmed, xLimitConfirmed)) yLimitConfirmed = false;
   const bool driver1Tripped = !Driver1Y_Ready();
   if (driver1Tripped) {
     // A DIAG fault takes precedence over an endstop reported on the same tick.
@@ -1103,6 +1124,9 @@ void Gantry::setAccelProfileAll(Stepper::AccelProfile p) {
 
 void Gantry::_pauseCoordinatedTask() {
   taskENTER_CRITICAL();
+#if LC_DRIVER1_Y
+  Driver1Y_EndFrame();
+#endif
   const CoordinatedXyExecutor::ControlDisposition disposition =
       CoordinatedXyExecutor::requestPause(_coordinatedCursor);
   if (disposition == CoordinatedXyExecutor::ControlDisposition::StopNow &&

@@ -289,6 +289,10 @@ void Orchestrator::applyPauseAfterWatermark() {
 }
 
 BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigherPriorityTaskWoken) {
+#if LC_DRIVER1_Y
+    if (cmd.cmd == CMD_HELLO || cmd.cmd == CMD_GOODBYE || cmd.cmd == CMD_PAUSE ||
+        cmd.cmd == CMD_CLEAR) Driver1Y_CancelFrameSession();
+#endif
 	// special commands — handle immediately
 
 	    switch (cmd.cmd) {
@@ -1394,6 +1398,9 @@ void Orchestrator::drainAckQueue() {
   while (xQueueReceive(_ackQueue, &ack, 0) == pdTRUE) {
     if (ack.ackCmd == CMD_HELLO_ACK) {
       CrashLog_SetBootStage(CRASH_BOOT_STAGE_HELLO_ACK);
+#if LC_DRIVER1_Y
+      Driver1Y_FrameHello(ack.seq32);
+#endif
       Watchdog_Arm();
       CrashLog_LogBootSummary();
       Comm::instance()->setStatusPaused(false);
@@ -1721,6 +1728,7 @@ void Orchestrator::executeCommand(const Command &cmd) {
   if (cmd.cmd == CMD_MOVE_Y || cmd.cmd == CMD_ABS_Y) path = DRIVER1_DIRECT_Y;
   if (cmd.cmd == CMD_ABS_XY) path = DRIVER1_COORD_XY;
   Driver1Y_BeginMoveWitness(path, _currentCmdNum);
+  Driver1Y_FrameCommand(_currentCmdNum, cmd.cmd, cmd.p1u(), cmd.p2u(), cmd.p3u());
 #endif
 //  _currentCmdNum = cmd.seq;
 

@@ -95,3 +95,19 @@ def test_queued_and_dequeued_normal_commands_and_clear_resume_reconnect():
     assert "_gantryMotionFailureLatched = Driver1Y_Faulted()" in clear
     retire = body("Orchestrator.cpp", "void Orchestrator::retireCompletedCommand()")
     assert retire.index("if (!Driver1Y_Faulted())") < retire.index("retireCurrentCommand(")
+
+
+def test_frame_override_is_one_shot_and_only_consumes_y_on_the_coordinated_timer():
+    start = body("Gantry.cpp", "CoordinatedStartStatus Gantry::startCoordinatedXY(")
+    assert start.index("if (!Driver1Y_FrameSpeedAllowed(plan.masterRateHz))") < start.index("_tryReserveCoordinated()")
+    assert start.index("yMove.target < 0 && !Driver1Y_ArmFrame") < start.index("_prepareCoordinatedAxis(")
+    arm = body("Driver1Y.cpp", "bool Driver1Y_ArmFrame(")
+    assert all(s in arm for s in ("frameSession", "frame.nextSetup == 7", "homed", "moveSeq == 6", "taskENTER_CRITICAL()"))
+    tick = body("Gantry.cpp", "bool Gantry::_handleCoordinatedTim2BodyFromIsr()")
+    assert tick.index("_takeConfirmedLimitFromIsr()") < tick.index("Driver1Y_FrameTick") < tick.index("CoordinatedXyExecutor::onTimerUpdate")
+    assert "Driver1Y_FrameTick" not in body("Stepper.cpp", "void Stepper::_stepTick()")
+    assert "inhibitXY();" in body("Driver1Y.cpp", "static void failFrame(")
+    control = body("Orchestrator.cpp", "BaseType_t Orchestrator::enqueueFromISR(")
+    assert all(name in control.split("Driver1Y_CancelFrameSession();")[0] for name in
+               ("CMD_HELLO", "CMD_GOODBYE", "CMD_PAUSE", "CMD_CLEAR"))
+    assert "Driver1Y_EndFrame();" in body("Gantry.cpp", "void Gantry::_pauseCoordinatedTask()")

@@ -31,6 +31,7 @@ class SimulatedBoard:
         self.gates = []
         self.commands = []
         self.seq = 0
+        self.boot = 15
 
     @contextmanager
     def port(self, path, *, readonly):
@@ -40,19 +41,8 @@ class SimulatedBoard:
     def gate(self, stage, token):
         assert "driver1-" + stage in service_motion.PROMPTS
         self.gates.append(stage)
-        if stage.endswith("-reset"):
-            self.log[:] = ["PE8_BIAS pull=0 line=0 exti=rising", "[YFixture] inputs=0"]
-            self.pos, self.seq = [0, 0], 0
-            self.queue.clear()
-        if stage.endswith("-switch"):
-            states = [1, 0, 2, 0] if stage.startswith("xy") else [2, 0]
-            if self.fault == "wrong switch":
-                states[0] = 4
-            self.log.extend(f"[YFixture] inputs={v}" for v in states)
-        if stage == "mark" and self.fault == "wrong mark":
-            raise ValueError("Mark declined")
-        if stage == "y-power" and self.fault == "lost link":
-            self.pos[1] = 42
+        if self.fault == "declined":
+            raise ValueError("fixture declined")
         return {"stage": stage, "run_id": token}
 
     def status(self, current, completed, accepted, retired, depth, paused):
@@ -67,7 +57,7 @@ class SimulatedBoard:
 
     def read(self, descriptor, _size):
         assert descriptor == 11
-        if self.fault == "lost link" and self.gates[-1] == "y-power":
+        if self.fault == "lost link" and self.gates:
             return b""
         data = bytes(self.queue)
         self.queue.clear()
@@ -84,6 +74,7 @@ class SimulatedBoard:
             seq = int.from_bytes(fields[run.wire.TAG_SEQ32], "little")
             assert seq8 == (seq & 255)
             if op == run.wire.CMD_HELLO:
+                self.log.append(f"[YFrame] hello={seq} boot={self.boot + int(self.fault == 'bad boot')} inputs=0")
                 self.queue.extend(run.wire.build_control(run.wire.CMD_HELLO_ACK, seq8, seq))
                 self.status(0, 0, 0, 0, 0, 0)
                 continue
@@ -92,7 +83,7 @@ class SimulatedBoard:
                 continue
             assert seq == self.seq + 1
             self.seq = seq
-            args = tuple(int.from_bytes(fields[k], "little") for k in (1, 2, 3))
+            args = tuple(int.from_bytes(fields[k], "little", signed=op == run.ABS_XY) for k in (1, 2, 3))
             decoded.append((op, seq, args))
             self.queue.extend(run.wire.build_control(run.wire.CMD_QUEUE_ACK, seq8, seq,
                               tlv(run.wire.TAG_ACK_RESULT, run.wire.ACK_RESULT_ACCEPTED, 1)))
@@ -107,17 +98,21 @@ class SimulatedBoard:
                     self.log.append("[Driver1Y] shared2208=transmitted")
                 self.log.append(f"[YFixture] homed axis={axis} start=0 fine={(-15000, -54000)[axis]} end=250")
                 self.pos[axis] = 250
-            else:
+            elif op != run.SET_MAX_SPEED:
                 path = "xy" if op == run.ABS_XY else "y"
                 self.log.append(f"[Driver1Y] dispatch={path} seq={seq}")
             if len(decoded) == 2:
                 self.status(seq, seq-1, seq+1, seq-1, 1, 0)
+                self.log.append("[YFrame] crossing=3200 gap=1600 peak=2000")
                 if self.fault == "no trip":
-                    self.status(seq+1, seq+1, seq+1, seq+1, 0, 0)
+                    self.log.append("[Driver1Y] fault=no DIAG at edge cap; position invalid; reset and re-home required")
                 else:
-                    self.log.extend([f"[Driver1Y] PG15 timer-stop seq={seq} x={40 if path == 'xy' else 0} y=800",
+                    edges = 3900 if self.fault == "early" else 4820
+                    self.log.extend([f"[Driver1Y] PG15 timer-stop seq={seq} x={round(256*edges/5216)} y={edges}",
                                      "[Driver1Y] fault=PG15 DIAG; position invalid; reset and re-home required"])
-                    self.status(seq+1, seq-1, seq+1, seq+1, 0, 1)
+                if self.fault == "dispatched retreat":
+                    self.log.append(f"[Driver1Y] dispatch=y seq={seq+1}")
+                self.status(seq+1, seq-1, seq+1, seq+1, 0, 1)
             else:
                 if op == run.ABS_XY:
                     self.pos[:] = args[:2]
@@ -137,37 +132,29 @@ def simulate_ports(module, monkeypatch, board):
     monkeypatch.setitem(sys.modules, "termios", SimpleNamespace(tcflush=board.flush, TCIFLUSH=0))
 
 
-@pytest.mark.parametrize("fault", [None, "wrong switch", "wrong mark", "no trip", "lost link"])
-def test_two_pulls_through_native_frames(tmp_path, monkeypatch, fault):
+@pytest.mark.parametrize("fault,reason", [(None, None), ("declined", "declined"),
+    ("early", "Early DIAG"), ("no trip", "no DIAG at edge cap"),
+    ("dispatched retreat", "dispatch"), ("lost link", "disconnected"), ("bad boot", "Wrong candidate boot")])
+def test_frame_trial_through_native_frames(tmp_path, monkeypatch, fault, reason):
     board = SimulatedBoard(fault)
     simulate_ports(run, monkeypatch, board)
     owner = SimpleNamespace(id="test", conn=sqlite3.connect(":memory:"), closing=lambda: False)
     def execute():
-        return run.run_trials(owner, tmp_path, 15, lambda _, prior, trial: (prior+1, 100+prior),
-                              board.gate, lambda seconds: None)
-    y = (run.MOVE_Y, 1, (1, 1200, 2000))
-    retreat = (run.MOVE_Y, 2, (0, 50, 2000))
+        return run.run_trials(owner, tmp_path, 15, 111, 1600, board.gate, lambda seconds: None)
     try:
         if fault:
-            with pytest.raises((ValueError, OSError)):
+            with pytest.raises((ValueError, OSError), match=reason):
                 execute()
-            if fault == "wrong switch":
-                assert not board.commands and "y-power" not in board.gates
-            if fault in ("lost link", "no trip"):
-                assert board.commands == ([y, retreat] if fault == "no trip" else []) + [("pause",)]
-                assert "xy-reset" not in board.gates
-            if fault == "wrong mark":
-                assert not any(c[0:2] == (run.ABS_XY, 4) for c in board.commands)
+            if fault in ("bad boot", "lost link", "declined"):
+                assert not [c for c in board.commands if c != ("pause",)]
         else:
-            rows = execute()
-            assert [r["boot"] for r in rows] == [16, 17]
-            assert rows[1]["mark"] == (15000, 54000)
-            assert [r["timer_stop_edges"] for r in rows] == [dict(x=0, y=800), dict(x=40, y=800)]
-            assert board.commands == [y, retreat, (run.HOME_X, 1, run.HOME), (run.HOME_Y, 2, run.HOME),
-                (run.ABS_XY, 3, (15000, 54000, 2000)), (run.ABS_XY, 4, (15064, 55200, 2000)),
-                (run.MOVE_Y, 5, (0, 50, 2000))]
-            assert board.gates == ["y-reset", "y-switch", "y-power", "y-off", "xy-reset", "xy-switch",
-                                   "xy-power", "return", "mark", "xy-off"]
+            row, = execute()
+            assert row["timer_stop_edges"] == {"x": 237, "y": 4820}
+            assert board.commands == [(run.HOME_X, 1, run.HOME), (run.HOME_Y, 2, run.HOME),
+                    (0x40, 3, (0, 2000, 0)), (0x40, 4, (1, 2000, 0)),
+                    (run.ABS_XY, 5, (8000, 3200, 2000)), (run.ABS_XY, 6, (7744, -2016, 2000)),
+                    (run.MOVE_Y, 7, (1, 50, 2000))]
+            assert board.gates == ["frame-power"]
         history = board.commands.copy()
         with pytest.raises(sqlite3.IntegrityError):
             execute()
@@ -176,38 +163,11 @@ def test_two_pulls_through_native_frames(tmp_path, monkeypatch, fault):
         owner.conn.close()
 
 
-def test_witness_requires_fresh_pin_reset_and_bounded_homing():
-    counts = dict(fault_count=0, watchdog_count=0)
-    line = "[YFixture] boot=7 csr=04000003 prior=0 prior_csr=00000000"
-    raw = dict(run_id=44, startup_reset_report=dict(boot_count=7, reset_seq32=44, reset_cause=2, recovery_boot=0, **counts))
-    assert run.check_reset(raw, 6, 7, {42}, [line], counts) == "pin"
-    for changed in (dict(reset_cause=4), dict(boot_count=8), dict(reset_seq32=43), dict(recovery_boot=1)):
-        with pytest.raises(ValueError):
-            run.check_reset(dict(raw, startup_reset_report=dict(raw["startup_reset_report"], **changed)), 6, 7, {42}, [line], counts)
-    with pytest.raises(ValueError):
-        run.check_reset(raw, 6, 7, {44}, [line], counts)
-    # Reproduce LC-001's 4 -> 6 boot counter and intentional recovery reset.
-    raw["startup_reset_report"].update(boot_count=6, reset_cause=3, recovery_boot=1)
-    chained = "[YFixture] boot=6 csr=14000003 prior=5 prior_csr=04000003"
-    assert run.check_reset(raw, 4, 6, {42}, [chained], counts) == "pin_then_startup_recovery"
-    for lines in ([], [chained]*2, [chained.replace("prior=5", "prior=4")],
-                  *([chained.replace("04000003", flags)] for flags in ("06000003", "0c000003", "24000003", "14000003"))):
-        with pytest.raises(ValueError):
-            run.check_reset(raw, 4, 6, {42}, lines, counts)
-    with pytest.raises(ValueError):
-        run.check_reset(raw, 3, 6, {42}, [chained], counts)
-    with pytest.raises(ValueError):
-        run.check_reset(raw, 4, 6, {42}, [chained], dict(counts, watchdog_count=1))
-    for fine in (0, 900, -65002, -34001):
-        with pytest.raises(ValueError):
-            run.marked_position([f"[YFixture] homed axis=1 start=0 fine={fine} end=250"], 1)
-
-
 def test_distinct_grant_pins_image_and_release():
     from test_pi_development_firmware import firmware
     key = str(uuid4())
     image = hashlib.sha256((Path(firmware.REPO_ROOT) / firmware.ARTIFACT_RELATIVE_PATH).read_bytes()).hexdigest()
-    request = dict(action="attended-driver1", attended_driver1_id=key, bench_mode=True,
+    request = dict(driver1_frame_gap_edges=1600, action="attended-driver1", attended_driver1_id=key, bench_mode=True,
                    attended_confirmation=contract.DRIVER1_CONFIRMATION, port=contract.LC001_UART,
                    machine_uuid=contract.LC001_MACHINE_UUID, pilot_target_policy=contract.LC001_WIRED_POLICY,
                    released_tag="v1.3.1", operator="test", expected_commit="a"*40,
@@ -217,7 +177,9 @@ def test_distinct_grant_pins_image_and_release():
     exec(firmware.REMOTE_FIRMWARE_ROUNDTRIP, ns)
     grant = ns["session_grant"](request)
     assert grant["max_attempts"] == 1 and grant["restore_on_close"]
-    for changes in (dict(development_artifact_sha256="b"*64), dict(released_tag="v1.3.4"),
+    for changes in (dict(driver1_frame_gap_edges=None), dict(driver1_frame_gap_edges=True),
+                    dict(driver1_frame_gap_edges=1201), dict(driver1_frame_gap_edges=1802),
+                    dict(development_artifact_sha256="b"*64), dict(released_tag="v1.3.4"),
                     dict(attended_confirmation=contract.SOCKET6_DIAG_CONFIRMATION),
                     dict(attended_socket6_id=key), dict(timed_pilot_id=key)):
         with pytest.raises(ValueError):
@@ -251,24 +213,7 @@ def test_windows_to_pi_driver1_roundtrip(pilot, bench, monkeypatch, fault):
             path = Path(command[command.index("--report")+1])
             if path.parent.name == "candidate-1":
                 raw = json.loads(path.read_bytes())
-                raw["startup_reset_report"] = dict(fault_count=0, watchdog_count=0)
-                path.write_text(json.dumps(raw))
-        if "--out" in command:
-            path = Path(command[command.index("--out")+1])
-            raw = json.loads(path.read_bytes())
-            xy = path.parent.name == "driver1-xy-witness"
-            crash = next(row for row in raw["results"] if row["test_id"] == 1041)
-            crash["metrics"]["boot"] += 3 if xy else 2
-            boot = crash["metrics"]["boot"]
-            board.log.append(f"[YFixture] boot={boot} csr=04000003 prior=0 prior_csr=00000000" if xy else
-                             f"[YFixture] boot={boot} csr=14000003 prior={boot-1} prior_csr=04000003")
-            raw["run_id"] += int(xy)
-            for item in raw["host_checks"]:
-                item["details"]["run_id"] = raw["run_id"]
-            raw["startup_reset_report"] = dict(boot_count=boot, recovery_boot=0 if xy else 1,
-                reset_cause=4 if fault == "bad boot" else 2 if xy else 3, reset_seq32=raw["run_id"],
-                watchdog_count=0, fault_count=0)
-            path.write_text(json.dumps(raw))
+                board.boot = next(row["metrics"]["boot"] for row in raw["results"] if row["test_id"] == 1041)
         if "bash" in command and Path(command[command.index("--report")+1]).parent.name == "released-restore":
             assert board.gates[-1] == "recovery"
         return result
@@ -283,7 +228,7 @@ def test_windows_to_pi_driver1_roundtrip(pilot, bench, monkeypatch, fault):
     session = str(uuid4())
     expiry = (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()
     code, _, report = pilot.attempt("--action", "attended-driver1", "--candidate-commit", pilot.commit,
-        "--attended-driver1-id", session, "--attended-confirmation", contract.DRIVER1_CONFIRMATION,
+        "--driver1-frame-gap-edges", "1600", "--attended-driver1-id", session, "--attended-confirmation", contract.DRIVER1_CONFIRMATION,
         "--pilot-machine-uuid", pilot.uuid, "--bench-mode", "--execute", "--pilot-expires-utc", expiry)
     remote = report["remote_roundtrip"]
     suite = remote["driver1_y"]
@@ -292,8 +237,18 @@ def test_windows_to_pi_driver1_roundtrip(pilot, bench, monkeypatch, fault):
     assert [s["safe_validation"]["result_count"] for s in remote["stages"]] == [30, 30]
     assert pilot.dispatched == [pilot.corrected, pilot.release]
     if fault is None:
-        assert len(suite["trials"]) == len(suite["witnesses"]) == 2 and suite["flash_count"] == 0
-    else:
-        assert "xy-reset" not in board.gates
-        if fault == "bad boot":
-            assert not board.commands
+        assert len(suite["trials"]) == 1 and suite["flash_count"] == 0
+        assert board.gates == ["frame-power", "recovery"]
+    elif fault == "bad boot":
+        assert "frame-power" not in board.gates and not [c for c in board.commands if c != ("pause",)]
+
+
+def test_new_grant_rejects_unmeasured_geometry_and_obsolete_confirmation():
+    request = dict(attended_driver1_id=str(uuid4()), bench_mode=True,
+                   attended_confirmation=contract.DRIVER1_CONFIRMATION)
+    for gap in (None, False, "1600", 798, 1001, 1802):
+        with pytest.raises(ValueError):
+            contract.fixture_grant("attended-driver1", dict(request, driver1_frame_gap_edges=gap))
+    with pytest.raises(ValueError):
+        contract.fixture_grant("attended-driver1", dict(request, driver1_frame_gap_edges=1600,
+            attended_confirmation="I authorize the attended DRIVER1 Y and XY padded-stop trials with motor power initially off"))

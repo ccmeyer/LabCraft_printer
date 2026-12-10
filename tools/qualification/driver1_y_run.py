@@ -1,4 +1,4 @@
-"""Fixed two-pull LC-001 recipe. Live entry is owned by the attended Pi supervisor."""
+"""Single boot-bound, homed LC-001 Y frame-stop recipe. Live entry is owned by the attended Pi supervisor."""
 
 from contextlib import contextmanager
 import hashlib
@@ -19,7 +19,10 @@ from . import driver1_y_report
 
 LOG = "/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0"
 UART = "/dev/ttyAMA0"
-Y_EDGES, X_EDGES, RATE = 1200, 64, 2000
+START = (8000, 3200)
+END_X, RATE = 7744, 2000
+SET_MAX_SPEED = 0x40
+SWITCH_TOLERANCE, MISSED_TRIP_MARGIN = 96, 256
 HOME_CAP = 65000
 MOVE_Y, HOME_X, HOME_Y, ABS_XY = 0x03, 0x05, 0x06, 0x0e
 STATUS, PAUSE = 0x02, 0xf0
@@ -28,48 +31,11 @@ FIELDS = {0x50: "cmd_depth", 0x51: "Last_completed", 0x52: "Current_command",
           0x53: "Last_accepted", 0x54: "Last_retired", 0x57: "Transport_paused"}
 
 
-def check_reset(raw, prior_boot, boot, used_runs, lines, prior_reset):
-    reset = raw.get("startup_reset_report") or {}
-    if (reset.get("boot_count") != boot or raw.get("reset_report") is not None
-            or reset.get("reset_seq32") != raw["run_id"] or raw["run_id"] in used_runs):
-        raise ValueError("Expected a fresh SAFE run on the witnessed MCU boot")
-    for key in ("fault_count", "watchdog_count"):
-        if type(prior_reset.get(key)) is not int or reset.get(key) != prior_reset[key]:
-            raise ValueError("Fault or watchdog history changed across the reset")
-    records = [line for line in lines if line.startswith("[YFixture] boot=")]
-    pattern = r"\[YFixture\] boot=(\d+) csr=([a-f0-9]{8}) prior=(\d+) prior_csr=([a-f0-9]{8})"
-    row = re.fullmatch(pattern, records[0]) if len(records) == 1 else None
-    if not row or int(row[1]) != boot:
-        raise ValueError("Missing unique live reset origin")
-    # STM32F446 RCC_CSR bits 31..25 describe reset sources. A software
-    # reset can also set PINRSTF, so exclude all other reset source bits.
-    mask, pin, soft = 0xfe000000, 0x04000000, 0x10000000
-    flags, predecessor, first_flags = int(row[2], 16) & mask, int(row[3]), int(row[4], 16)
-    if (boot == prior_boot+1 and flags == pin and predecessor == first_flags == 0
-            and reset.get("reset_cause") == 2 and reset.get("recovery_boot") == 0):
-        return "pin"
-    if (boot == prior_boot+2 and predecessor == prior_boot+1 and first_flags & mask == pin
-            and flags in (soft, soft | pin) and reset.get("reset_cause") == 3 and reset.get("recovery_boot") == 1):
-        return "pin_then_startup_recovery"
-    raise ValueError("Reset sequence does not originate at the expected physical pin reset")
-
-
-def marked_position(lines, axis):
-    pattern = re.compile(rf"\[YFixture\] homed axis={axis} start=(-?\d+) fine=(-?\d+) end=(-?\d+)")
-    rows = [row for line in lines if (row := pattern.fullmatch(line))]
-    if len(rows) != 1:
-        raise ValueError("Missing or repeated successful home measurement")
-    start, fine, end = map(int, rows[0].groups())
-    mark = start - fine  # Fine limit becomes zero; final backoff is already in that frame.
-    if start != 0 or end != 250 or not end <= mark <= HOME_CAP or mark % 2:
-        raise ValueError("Homing did not establish a bounded, reachable start mark")
-    return mark, end
-
-
-def prove_switches(lines, xy):
-    values = [int(m[1]) for line in lines if (m := re.fullmatch(r"\[YFixture\] inputs=(\d+)", line))]
-    if values != ([0, 1, 0, 2, 0] if xy else [0, 2, 0]):
-        raise ValueError("Mechanical switch sequence or independent PG15 level differed")
+def require_home(lines, axis):
+    rows = [line for line in lines if line.startswith(f"[YFixture] homed axis={axis} ")]
+    match = re.fullmatch(rf"\[YFixture\] homed axis={axis} start=0 fine=(-?\d+) end=250", rows[0]) if len(rows) == 1 else None
+    if not match or not -HOME_CAP <= int(match[1]) <= 0:
+        raise ValueError("Missing bounded successful home")
 
 
 @contextmanager
@@ -128,7 +94,7 @@ class Trial:
                 raise ValueError("Unframed MCU log data")
             for raw in chunks:
                 line = raw.rstrip(b"\r").decode("ascii", errors="replace")
-                if line.startswith("PE8_BIAS ") and any(s.startswith("PE8_BIAS ") for s in self.lines):
+                if line.startswith(("PE8_BIAS ", "[YFixture] boot=")):
                     raise ValueError("Unexpected MCU reboot")
                 self.lines.append(line)
 
@@ -226,9 +192,17 @@ class Trial:
         self.write(transmit)
 
     def handshake(self):
-        self.hello_id = secrets.randbelow(0x7ffffffe) + 1
+        self.hello_id = 0x59000000 | secrets.randbits(24)
         self.send(wire.build_control(wire.CMD_HELLO, self.hello_id & 255, self.hello_id))
         self.wait(lambda: self.connected and self.idle(0) and self.pos == (0, 0), 4)
+
+        self.boot_line = f"[YFrame] hello={self.hello_id} boot={self.generation} inputs=0"
+        def matching_boot():
+            witnesses = [s for s in self.lines if s.startswith("[YFrame] hello=")]
+            if witnesses and witnesses != [self.boot_line]:
+                raise ValueError("Wrong candidate boot, handshake or initial switch state")
+            return bool(witnesses)
+        self.wait(matching_boot, 2)
 
     def fresh_idle(self, position):
         # The operator may have been inspecting stationary axes for a minute.
@@ -240,7 +214,7 @@ class Trial:
         self.last_status = time.monotonic()
         self.wait(lambda: self.idle(self.seq) and self.pos == position, 2)
         inputs = [line for line in self.lines if line.startswith("[YFixture] inputs=")]
-        if not inputs or inputs[-1] != "[YFixture] inputs=0":
+        if self.boot_line not in self.lines or (inputs and inputs[-1] != "[YFixture] inputs=0"):
             raise ValueError("A home switch or DIAG is active at the move boundary")
 
     def idle(self, seq):
@@ -250,7 +224,7 @@ class Trial:
 
     def packet(self, op, args):
         self.seq += 1
-        payload = b"".join(bytes((tag, 4)) + n.to_bytes(4, "little", signed=False)
+        payload = b"".join(bytes((tag, 4)) + n.to_bytes(4, "little", signed=op == ABS_XY)
                            for tag, n in zip((wire.TAG_P1, wire.TAG_P2, wire.TAG_P3), args))
         return wire.build_control(op, self.seq & 255, self.seq, payload)
 
@@ -262,15 +236,14 @@ class Trial:
             return self.seq in self.acks and self.idle(self.seq)
         self.wait(finished, 75)
 
-    def contact(self, mark):
-        xy = mark is not None
-        if not self.idle(self.seq):
-            raise ValueError("Motion queue not idle before pair")
+    def contact(self, gap):
+        if self.seq != 5 or not self.idle(self.seq) or self.pos != START:
+            raise ValueError("Contact requires fresh homing and the qualified start")
         baseline = len(self.frames) - 1
         move = self.seq + 1
-        primary = self.packet(ABS_XY, (mark[0]+X_EDGES, mark[1]+Y_EDGES, RATE)) if xy else self.packet(MOVE_Y, (1, Y_EDGES, RATE))
-        # A failed detection can only be followed by a short retreat toward home.
-        self.send(primary + self.packet(MOVE_Y, (0, 50, RATE)))
+        end_y = -(gap + MISSED_TRIP_MARGIN + SWITCH_TOLERANCE + 64)
+        primary = self.packet(ABS_XY, (END_X, end_y, RATE))
+        self.send(primary + self.packet(MOVE_Y, (1, 50, RATE)))  # away from home
         def stopped():
             if self.status and self.status["Last_completed"] >= move:
                 raise ValueError("Contact command finished without the required trip")
@@ -279,83 +252,61 @@ class Trial:
         self.wait(lambda: any(s.startswith("[Driver1Y] fault=") for s in self.lines), 2)
         if not {move, move+1}.issubset(self.acks):
             raise ValueError("Missing accepted acknowledgments for the pair")
-        observed = driver1_y_report.check_debug(self.lines, move=move, x_edges=X_EDGES if xy else 0, y_edges=Y_EDGES)
-        driver1_y_report.check_queue(self.frames[baseline:], move)
-        return dict(move_seq=move, accepted_successor=move+1, x_edges=X_EDGES if xy else 0, y_edges=Y_EDGES,
-                    timer_stop_edges=observed)
+        driver1_y_report.check_queue(self.frames[baseline:], move, boot=self.generation)
+        return driver1_y_report.check_frame(self.lines, self.boot_line, move, gap)
 
 
-def run_trials(owner, folder, initial_boot, witness, gate, continuity):
-    """Called once under bench custody after the pinned candidate passed SAFE."""
+def run_trials(owner, folder, boot, safe_run, gap, gate, continuity):
+    """One attempt under the candidate SAFE boot. Reconnect never replays motion."""
+    if type(gap) is not int or gap % 2 or not 800 <= gap <= 1800:
+        raise ValueError("Missing or unsupported measured optical-to-frame distance")
     with owner.conn:
         owner.conn.execute("CREATE TABLE IF NOT EXISTS driver1_trials(session TEXT PRIMARY KEY)")
         owner.conn.execute("INSERT INTO driver1_trials VALUES(?)", (owner.id,))
+
     def check():
         if owner.closing():
             raise ValueError("DRIVER1 work closed or recovery reserve reached")
+
     def write(operation):
         with owner.conn:
             owner.conn.execute("BEGIN IMMEDIATE")
             check()
             operation()
-    results = []
-    boot = initial_boot
-    for label in ("y", "xy"):
-        xy = label == "xy"
-        leg = folder / label
-        leg.mkdir(exist_ok=False)
-        continuity(400)
-        with port(LOG, readonly=True) as log_fd:
-            trial = Trial(leg, log_fd, boot+1, check, write)
-            with trial.record_log():
-                gate(label+"-reset", boot)
-                trial.wait(lambda: any(s.startswith("PE8_BIAS ") for s in trial.lines), 3)
-                boot, run_id = witness(label, boot, trial)
-                trial.generation = boot
-                gate(label+"-switch", run_id)
-                trial.wait(lambda: sum(s.startswith("[YFixture] inputs=") for s in trial.lines) >=
-                           (5 if xy else 3), 2)
-                prove_switches(trial.lines, xy)
-                with port(UART, readonly=False) as command:
-                    trial.command = command
-                    trial.handshake()
-                    gate(label+"-power", run_id)
-                    continuity(210 if xy else 60)
+
+    leg = folder / "xy"
+    leg.mkdir(exist_ok=False)
+    continuity(335)
+    with port(LOG, readonly=True) as debug, port(UART, readonly=False) as command:
+        trial = Trial(leg, debug, boot, check, write)
+        trial.command = command
+        with trial.record_log():
+            try:
+                trial.handshake()
+                gate("frame-power", safe_run)
+                continuity(210)
+                trial.fresh_idle((0, 0))
+                for axis, op in enumerate((HOME_X, HOME_Y)):
+                    trial.setup_move(op, HOME)
+                    trial.wait(lambda: any(s.startswith(f"[YFixture] homed axis={axis} ") for s in trial.lines), 2)
+                    require_home(trial.lines, axis)
+                trial.fresh_idle((250, 250))
+                for axis in (0, 1):
+                    trial.setup_move(SET_MAX_SPEED, (axis, RATE, 0))
+                trial.setup_move(ABS_XY, (*START, RATE))
+                trial.fresh_idle(START)
+                result = trial.contact(gap)
+            except BaseException:
+                if trial.connected:
                     try:
-                        trial.fresh_idle((0, 0))
-                        mark = None
-                        if xy:
-                            trial.setup_move(HOME_X, HOME)
-                            trial.setup_move(HOME_Y, HOME)
-                            trial.wait(lambda: sum(s.startswith("[YFixture] homed ") for s in trial.lines) == 2, 2)
-                            x, home_x = marked_position(trial.lines, 0)
-                            y, home_y = marked_position(trial.lines, 1)
-                            mark = (x, y)
-                            trial.wait(lambda: trial.pos == (home_x, home_y), 2)
-                            gate("return", run_id)
-                            continuity(120)
-                            trial.fresh_idle((home_x, home_y))
-                            trial.setup_move(ABS_XY, (x, y, RATE))
-                            trial.wait(lambda: trial.pos == mark, 2)
-                            gate("mark", run_id)
-                            trial.fresh_idle(mark)
-                        result = trial.contact(mark)
-                    except BaseException:
-                        # PAUSE alone cannot rearm a fault. Independent cutoff
-                        # is required on loss of UART or an unresponsive board.
-                        if trial.connected:
-                            try:
-                                os.write(command, wire.build_control(PAUSE, 0, 0))
-                            except OSError:
-                                pass
-                        raise
-                confirmation = gate(label+"-off", run_id)
-                trial.read_debug()
-                result.update(boot=boot, run_id=run_id, mark=mark, observation=confirmation)
-            driver1_y_report.check_debug(trial.lines, move=result["move_seq"], x_edges=result["x_edges"],
-                                         y_edges=result["y_edges"])
-            result["sha256"] = {name: hashlib.sha256((leg / name).read_bytes()).hexdigest()
-                                for name in ("boot.log", "status.jsonl", "commands.jsonl")}
-            (leg / "result.json").write_text(json.dumps(result), encoding="utf-8")
-            results.append(result)
-    return results
+                        os.write(command, wire.build_control(PAUSE, 0, 0))
+                    except OSError:
+                        pass
+                raise
+        # Read through terminal motion/queue evidence before scoring.
+        driver1_y_report.check_frame(trial.lines, trial.boot_line, 6, gap)
+    result.update(boot=boot, safe_run=safe_run, hello=trial.hello_id)
+    result["sha256"] = {name: hashlib.sha256((leg / name).read_bytes()).hexdigest()
+                         for name in ("boot.log", "commands.jsonl", "status.jsonl")}
+    (leg / "result.json").write_text(json.dumps(result), encoding="utf-8")
+    return [result]

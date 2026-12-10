@@ -32,6 +32,7 @@ param(
   [string]$AttendedPrintId = "",
   [string]$AttendedSocket6Id = "",
   [string]$AttendedDriver1Id = "",
+  [int]$Driver1FrameGapEdges,
   [switch]$Socket6YSweep,
   [switch]$Socket6YThresholdSearch,
   [switch]$Socket6YRepeat,
@@ -113,6 +114,7 @@ if ($Socket6YThresholdSearch -or $Socket6YRepeat) { $arguments += "--socket6-y-t
 if ($Socket6YSweep -or $Socket6YThresholdSearch -or $Socket6YRepeat -or $Socket6YFree) { $arguments += "--socket6-y-sweep" }
 if ($Socket6YStartInContact) { $arguments += "--socket6-y-start-in-contact" }
 if ($Socket6Sweep) { $arguments += "--socket6-sweep" }
+if ($PSBoundParameters.ContainsKey("Driver1FrameGapEdges")) { $arguments += @("--driver1-frame-gap-edges", "$Driver1FrameGapEdges") }
 if ($AttendedDriver1Id) { $arguments += @("--attended-driver1-id", $AttendedDriver1Id) }
 if ($AttendedSocket6Id) {
   $arguments += @("--attended-socket6-id", $AttendedSocket6Id)

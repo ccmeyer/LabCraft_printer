@@ -2001,3 +2001,7 @@ the live document, each has its own commit, all required Windows and Pi gates
 pass, the protected production checkout/data/environment remain invariant, and
 the final handoff reports commits, tests, Pi evidence, risks, and rollback.
 ```
+
+### DRIVER1 attended motion qualification
+
+The DRIVER1 fixture uses the fixed Y home-side frame and its measured optical-to-frame distance. The grant binds the measured edge count, candidate, machine and recovery image. The Pi verifies the native HELLO against the SAFE boot, homes the axes and executes a single bounded diagonal. The operator confirms motor power ON before homing and OFF before recovery. See the [fixture, limits, evidence and rollback](../firmware/docs/driver1_y_stallguard.md#home-side-frame-stop-trial).

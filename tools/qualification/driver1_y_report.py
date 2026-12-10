@@ -44,7 +44,46 @@ def check_debug(lines, *, move, x_edges, y_edges):
     return edges
 
 
-def check_queue(frames, move):
+def check_frame(lines, boot_line, move, gap):
+    """Score the home-side recipe independently of the historical two-pull format."""
+    if move != 6 or type(gap) is not int or gap % 2 or not 800 <= gap <= 1800:
+        raise ValueError("Invalid home-side frame recipe")
+    if any(s.startswith(("PE8_BIAS ", "[YFixture] boot=")) for s in lines):
+        raise ValueError("MCU restarted during frame-stop trial")
+    if lines.count(boot_line) != 1 or not re.fullmatch(r"\[YFrame\] hello=\d+ boot=\d+ inputs=0", boot_line):
+        raise ValueError("Missing live handshake for the candidate SAFE boot")
+    records = [s for s in lines if s.startswith(("[YFrame]", "[Driver1Y]"))]
+    fault = next((s for s in records if s.startswith("[Driver1Y] fault=")), "")
+    if fault and "fault=PG15 DIAG;" not in fault:
+        raise ValueError(fault)
+    crossing = [s for s in records if s.startswith("[YFrame] crossing=")]
+    row = re.fullmatch(rf"\[YFrame\] crossing=(\d+) gap={gap} peak=2000", crossing[0]) if len(crossing) == 1 else None
+    if not row or not 3104 <= int(row[1]) <= 3296:
+        raise ValueError("DIAG without a qualified optical crossing")
+    edge = int(row[1])
+    stop = [s for s in records if s.startswith("[Driver1Y] PG15 timer-stop")]
+    trip = re.fullmatch(rf"\[Driver1Y\] PG15 timer-stop seq={move} x=(\d+) y=(\d+)", stop[0]) if len(stop) == 1 else None
+    if not trip or not 0 < int(trip[1]) < 256:
+        raise ValueError("Missing coordinated timer stop")
+    y = int(trip[2])
+    if y < edge + gap:
+        raise ValueError("Early DIAG before measured frame contact")
+    if y >= edge + gap + 256:
+        raise ValueError("DIAG at or beyond the missed-trip cutoff")
+    total_y = 3200 + gap + 416
+    if abs(int(trip[1]) * total_y - y * 256) > total_y:
+        raise ValueError("Stopped X and Y counts do not match the diagonal")
+    expected = [boot_line, "[Driver1Y] setup=ready uart=ok op=0 SGTHRS=20 TCOOLTHRS=1000",
+                "[Driver1Y] shared2208=transmitted", f"[Driver1Y] dispatch=xy seq={move-1}",
+                f"[Driver1Y] dispatch=xy seq={move}", crossing[0], stop[0],
+                "[Driver1Y] fault=PG15 DIAG; position invalid; reset and re-home required"]
+    if records != expected:
+        raise ValueError("Unexpected dispatch, restart or out-of-order frame-stop evidence")
+    return dict(move_seq=move, accepted_successor=move+1, optical_edge=edge, gap_edges=gap,
+                timer_stop_edges={"x": int(trip[1]), "y": y}, edges_after_crossing=y-edge)
+
+
+def check_queue(frames, move, *, boot=None):
     """Require actual queue status during the move and after latched retirement."""
     if type(move) is not int or not 1 <= move < 0xffffffff:
         raise ValueError("Invalid primary move sequence")
@@ -58,6 +97,7 @@ def check_queue(frames, move):
         rx = frame.get("rx")
         epoch = frame.get("generation")
         if (type(rx) is not int or rx <= last_rx or type(epoch) is not int or
+                (boot is not None and epoch != boot) or
                 (generation is not None and epoch != generation)):
             raise ValueError("Stale queue evidence or serial reconnect within a trial")
         generation, last_rx = epoch, rx
@@ -93,11 +133,20 @@ def main():
     parser.add_argument("y_edges", type=int, help="Commanded active Y edges")
     parser.add_argument("boot_log", type=Path)
     parser.add_argument("queue_status_jsonl", type=Path)
+    parser.add_argument("--frame-gap-edges", type=int, help="Measured home-side frame gap from the grant")
+    parser.add_argument("--hello", type=int, help="Live handshake nonce from the trial receipt")
+    parser.add_argument("--boot", type=int, help="Boot counter from candidate SAFE")
     args = parser.parse_args()
     with args.boot_log.open(encoding="ascii", errors="replace") as log:
-        check_debug(log, move=args.move_seq, x_edges=args.x_edges, y_edges=args.y_edges)
+        if args.frame_gap_edges is None:
+            check_debug(log, move=args.move_seq, x_edges=args.x_edges, y_edges=args.y_edges)
+        else:
+            if args.hello is None or args.boot is None or args.x_edges != 256 or args.y_edges != 3616 + args.frame_gap_edges:
+                parser.error("Supply the boot, HELLO nonce and commanded frame-trial edge counts")
+            line = f"[YFrame] hello={args.hello} boot={args.boot} inputs=0"
+            check_frame(log.read().splitlines(), line, args.move_seq, args.frame_gap_edges)
     with args.queue_status_jsonl.open(encoding="utf-8") as stream:
-        check_queue((json.loads(line) for line in stream), args.move_seq)
+        check_queue((json.loads(line) for line in stream), args.move_seq, boot=args.boot)
     print("PG15 fault and queued-command retirement verified for this capture.")
 
 

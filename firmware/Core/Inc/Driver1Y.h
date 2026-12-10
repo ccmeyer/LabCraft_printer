@@ -19,6 +19,13 @@ typedef enum { DRIVER1_NO_TRIAL_MOVE, DRIVER1_DIRECT_Y, DRIVER1_COORD_XY } Drive
 void Driver1Y_BeginMoveWitness(Driver1Move path, uint32_t seq);
 void Driver1Y_RecordStoppedEdges(Driver1Move path, uint32_t x, uint32_t y);
 void Driver1Y_LogStoppedEdges(void);
+void Driver1Y_FrameHello(uint32_t nonce);
+void Driver1Y_FrameCommand(uint32_t seq, uint8_t op, uint32_t a, uint32_t b, uint32_t c);
+void Driver1Y_CancelFrameSession(void);
+bool Driver1Y_FrameSpeedAllowed(uint32_t peak);
+bool Driver1Y_ArmFrame(int32_t x, int32_t y, int32_t tx, int32_t ty, uint32_t peak, bool homed);
+bool Driver1Y_FrameTick(uint32_t edges, bool ySwitch, bool xSwitch);
+void Driver1Y_EndFrame(void);
 const char *Driver1Y_FaultName(void);
 bool Driver1Y_Faulted(void);
 bool Driver1Y_Ready(void);

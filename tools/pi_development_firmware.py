@@ -548,8 +548,7 @@ def run_stage(request, *, role, artifact, session, permit=None, device_witness=N
     if collector_only:
         app_witness = ((role == "app-mcu-witness" and request.get("app_mcu_id")) or
                        (role == "production-service-witness" and request.get("production_service_id")))
-        driver1_witness = request.get("action") == "attended-driver1" and role in ("driver1-y-witness", "driver1-xy-witness")
-        if permit is not None or not (driver1_witness or app_witness or pressure or socket6 or (role == "same-image-retest" and request.get("comparison_leg") == 3)):
+        if permit is not None or not (app_witness or pressure or socket6 or (role == "same-image-retest" and request.get("comparison_leg") == 3)):
             raise ValueError("Invalid collector-only stage")
         command = [request["shared_python"], "-u", str(Path(request["trusted_root"]) / "tools/run_selftest.py"),
                    "--port", request["port"], "--baud", "115200", "--profile", "SAFE", "--checkpoint-reset",
@@ -1022,32 +1021,7 @@ def execute_firmware(request, owner):
                         raise ValueError("Unexpected DRIVER1 runner import")
                     stamp = pilot_build_stamp(artifact.read_bytes())
                     pilot_live_stamp(prior_raw, stamp)
-                    used_runs = {prior_raw["run_id"]}
-                    previous_reset = prior_raw.get("startup_reset_report") or {}
-                    result["witnesses"] = []
                     result["operator_checks"] = []
-                    def witness(label, previous_boot, trial):
-                        nonlocal previous_reset
-                        continuity(340)  # Up to 300 s for SAFE plus 30 s for validation.
-                        name = "driver1-" + label + "-witness"
-                        observed = run_stage(stage_request, role=name, artifact=artifact, session=session,
-                                             expected_stamp=stamp, collector_only=True)
-                        result["witnesses"].append(observed)
-                        if observed.get("cleanup_unverified"):
-                            previous["cleanup_unverified"] = True
-                        if observed["status"] != "passed" or previous.get("cleanup_unverified"):
-                            raise ValueError("Controlled reset did not pass SAFE and build verification")
-                        data = (session / name / "safe-report.json").read_bytes()
-                        if sha_bytes(data) != observed["collector_evidence"]["sha256"]:
-                            raise ValueError("Controlled-reset SAFE evidence changed")
-                        raw = json.loads(data)
-                        next_boot = safe_boot_count(raw)
-                        trial.wait(lambda: any(line.startswith("[YFixture] boot=") for line in trial.lines), 2)
-                        observed["reset_path"] = driver1_y_run.check_reset(raw, previous_boot, next_boot, used_runs,
-                                                                          trial.lines, previous_reset)
-                        previous_reset = raw["startup_reset_report"]
-                        used_runs.add(raw["run_id"])
-                        return next_boot, raw["run_id"]
                     def gate(stage_name, run_id):
                         receipt = service_motion.wait_for_operator(owner.conn, owner.id, run_id, "driver1-" + stage_name)
                         result["operator_checks"].append(receipt)
@@ -1055,7 +1029,8 @@ def execute_firmware(request, owner):
                     folder = session / role
                     folder.mkdir(exist_ok=False)
                     fixture_offered = True
-                    result["trials"] = driver1_y_run.run_trials(owner, folder, boot, witness, gate, continuity)
+                    result["trials"] = driver1_y_run.run_trials(
+                        owner, folder, boot, prior_raw["run_id"], request["driver1_frame_gap_edges"], gate, continuity)
                     if continuity(0) != before:
                         raise ValueError("Flash permits changed during DRIVER1 trials")
                     result.update(status="passed", flash_count=0, prior_run_id=prior_raw["run_id"],
@@ -1681,7 +1656,7 @@ def firmware_session(request, attendance_fd=None):
         if owner.previous_sessions:
             has_gates = owner.conn.execute("SELECT 1 FROM sqlite_master WHERE name='motion_2019_gates'").fetchone()
             powered = [sid for sid in owner.previous_sessions if has_gates and owner.conn.execute(
-                "SELECT 1 FROM motion_2019_gates WHERE session=? AND stage IN ('fixture','print-fixture','socket6-fixture','socket6-sweep-fixture','socket6-diag-fixture','socket6-y-fixture','socket6-y-contact-fixture','socket6-y-search-fixture','socket6-y-free-fixture','driver1-y-reset')", (sid,)).fetchone()]
+                "SELECT 1 FROM motion_2019_gates WHERE session=? AND stage IN ('fixture','print-fixture','socket6-fixture','socket6-sweep-fixture','socket6-diag-fixture','socket6-y-fixture','socket6-y-contact-fixture','socket6-y-search-fixture','socket6-y-free-fixture','driver1-y-reset','driver1-frame-power')", (sid,)).fetchone()]
             if owner.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='driver1_trials'").fetchone():
                 powered = [sid for sid in owner.previous_sessions if sid in powered or owner.conn.execute(
                     "SELECT 1 FROM driver1_trials WHERE session=?", (sid,)).fetchone()]
@@ -2165,7 +2140,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--socket6-y-threshold-search", action="store_true", help="Choose SGTHRS between operator-gated 30 mm Y pulls")
     parser.add_argument("--socket6-y-start-in-contact", action="store_true", help="Begin the Y pull with the carriage touching the pad at the fixed frame stop")
     parser.add_argument("--socket6-sweep", action="store_true", help="Replace the quarter-turn with the fixed, separately granted SG_RESULT sweep")
-    parser.add_argument("--attended-driver1-id", help="Single-use DRIVER1 Y and XY padded-stop session UUID")
+    parser.add_argument("--driver1-frame-gap-edges", type=int, help="Measured active Y edges from optical crossing to fixed frame contact")
+    parser.add_argument("--attended-driver1-id", help="Single-use DRIVER1 Y home-side frame-stop session UUID")
     parser.add_argument("--attended-socket6-id", help="Single-use unloaded motor session UUID")
     parser.add_argument("--attended-2019-id", help="Single-use Production motion session UUID")
     parser.add_argument("--attended-print-id", help="Single-use Production operator print session UUID")
@@ -2369,9 +2345,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sequence = ["candidate SAFE", "confirm powered empty fixture", "SAFE capability probe", "2019 with live long-Z clearance",
                             "confirm standstill and physically inhibited motor power", "release SAFE"]
             if driver1:
-                sequence = ["candidate SAFE", "reset with power OFF and verify SAFE/switch", "direct Y padded stop with queued retreat",
-                            "reset with power OFF and verify SAFE/switches", "home X and Y, return to mark",
-                            "coordinated XY padded stop with queued retreat", "confirm power OFF", "release SAFE"]
+                sequence = ["candidate SAFE boot and live HELLO", "confirm measured frame fixture and power ON",
+                            "home X/Y, set speed caps and move to start", "one diagonal across optical Y",
+                            "verify PG15 and queued retreat retirement", "confirm power OFF", "release SAFE"]
             if motor6:
                 sequence = ["candidate SAFE with motor power OFF", "confirm unloaded fixture and power ON",
                             "SAFE capability probe", "sample unloaded SG_RESULT at 500, 1000 and 2000 microsteps/s" if args.socket6_sweep else "one fixed quarter-turn out and back", "confirm power OFF", "release SAFE"]
@@ -2396,6 +2372,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sequence = ["candidate SAFE", "print fixture confirmation", "operator calibrates head and prints array in app",
                             "close app and confirm unloaded, vented and inhibited", "release SAFE"]
             print(json.dumps({"action": args.action, "sequence": sequence,
+                              **({"driver1_frame_gap_edges": args.driver1_frame_gap_edges} if driver1 else {}),
                               **({"optimized_session": pilot_contract.LC001_OPTIMIZED_SESSION,
                                   "leg_transaction": comparison_key} if comparison_key else {}),
                               "target_policy": pilot_contract.LC001_WIRED_POLICY if args.bench_mode else "rom-serial-and-port",
@@ -2611,6 +2588,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         request["socket6_y_start_in_contact"] = True
                 if args.socket6_sweep:
                     request["socket6_sweep"] = True
+                if driver1:
+                    request["driver1_frame_gap_edges"] = args.driver1_frame_gap_edges
                 request[pilot_contract.ATTENDED_FIXTURES[args.action][0]] = attended_id
                 request["attended_confirmation"] = args.attended_confirmation
             if comparison_key:

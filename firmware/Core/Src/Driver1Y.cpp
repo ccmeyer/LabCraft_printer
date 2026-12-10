@@ -1,6 +1,8 @@
 #include "Driver1Y.h"
 #if LC_DRIVER1_Y
 #include "Driver1YPolicy.h"
+#include "Driver1FrameStop.h"
+#include "CrashLog.h"
 #include "TmcFrameTimer.h"
 #include "TMC2208Driver.h"
 #include "Logger.h"
@@ -13,6 +15,9 @@ struct Driver1Pad {
 using Line = TmcFrameTimer::Line<Driver1Pad>;
 Driver1Y::Interlock interlock;
 Driver1Y::SharedDriverSetup shared;
+Driver1Y::FrameStop frame;
+volatile bool frameSession = false;
+const char *volatile frameFailure = nullptr;
 volatile Driver1Move activePath = DRIVER1_NO_TRIAL_MOVE;
 volatile uint32_t moveSeq, stoppedSeq, stoppedX, stoppedY;
 const char *setupFailure = "configuration";
@@ -69,10 +74,55 @@ bool Driver1Y_Faulted() {
     return interlock.faulted();
 }
 const char *Driver1Y_FaultName() {
+    if (frameFailure) return frameFailure;
     return interlock.diagTripped() ? "PG15 DIAG" : setupFailure;
 }
 
 bool Driver1Y_SharedReady() { return shared.sent(); }
+void Driver1Y_FrameHello(uint32_t nonce) {
+    frameSession = (nonce >> 24) == 0x59u;
+    if (!frameSession) return;
+    frame.nextSetup = 1;
+    CrashLogSnapshot snapshot{};
+    CrashLog_GetSnapshot(&snapshot);
+    const uint32_t pins = GPIOG->IDR;
+    unsigned inputs = ((pins >> 6) & 1u) | (((pins >> 9) & 1u) << 1) | (((pins >> 15) & 1u) << 2);
+    Logger::instance()->log("[YFrame] hello=%lu boot=%lu inputs=%u\r\n",
+        (unsigned long)nonce, (unsigned long)snapshot.bootCount, inputs);
+}
+void Driver1Y_FrameCommand(uint32_t seq, uint8_t op, uint32_t a, uint32_t b, uint32_t c) {
+    if (frameSession) frame.observe(seq, op, a, b, c);
+}
+bool Driver1Y_ArmFrame(int32_t x, int32_t y, int32_t tx, int32_t ty, uint32_t peak, bool homed) {
+    taskENTER_CRITICAL();
+    const bool armed = frame.arm(x, y, tx, ty, peak, frameSession && frame.nextSetup == 7 && homed && shared.sent() &&
+        interlock.ready() && activePath == DRIVER1_COORD_XY && moveSeq == 6, HAL_GetTick());
+    taskEXIT_CRITICAL();
+    return armed;
+}
+bool Driver1Y_FrameSpeedAllowed(uint32_t peak) {
+    return !frameSession || peak <= Driver1Y::FrameStop::rate;
+}
+static void failFrame(const char *why) {
+    if (!frameFailure) frameFailure = why;
+    inhibitXY();
+    interlock.failSharedSetup();
+}
+bool Driver1Y_FrameTick(uint32_t edges, bool ySwitch, bool xSwitch) {
+    if (!frame.active) return false;
+    const char *why = frame.beforeEdge(edges, ySwitch, xSwitch, HAL_GetTick());
+    if (why) failFrame(why);
+    return true;
+}
+void Driver1Y_EndFrame() {
+    if (!frame.active) return;
+    if (interlock.ready()) failFrame("interrupted frame pull");
+    frame.active = false;
+}
+void Driver1Y_CancelFrameSession() {
+    frameSession = false;
+    Driver1Y_EndFrame();
+}
 bool Driver1Y_SharedSending() { return shared.sending(); }
 
 void Driver1Y_BeginMoveWitness(Driver1Move path, uint32_t seq) {
@@ -96,6 +146,10 @@ void Driver1Y_RecordStoppedEdges(Driver1Move path, uint32_t x, uint32_t y) {
 }
 
 void Driver1Y_LogStoppedEdges() {
+    if (frame.used) {
+        Logger::instance()->log("[YFrame] crossing=%lu gap=%lu peak=2000\r\n",
+             (unsigned long)frame.crossed, (unsigned long)frame.gap);
+    }
     if (stoppedSeq) {
         Logger::instance()->log("[Driver1Y] PG15 timer-stop seq=%lu x=%lu y=%lu\r\n",
             (unsigned long)stoppedSeq, (unsigned long)stoppedX, (unsigned long)stoppedY);

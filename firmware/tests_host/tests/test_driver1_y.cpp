@@ -1,5 +1,6 @@
 #include "CppUTest/TestHarness.h"
 #include "Driver1YPolicy.h"
+#include "Driver1FrameStop.h"
 #include "DirectStepperProfile.h"
 #include "OrchestratorCompletionPolicy.h"
 #include <deque>
@@ -242,4 +243,80 @@ TEST(Driver1Y, FaultDiscardsPendingAndAlreadyDequeuedMovesWithoutAcknowledgingEx
     LONGS_EQUAL(0, started);
     LONGS_EQUAL(14, retired);
     LONGS_EQUAL(10, lastExecuted);
+}
+
+TEST(Driver1Y, FrameArmingRequiresExactHomedGeometrySpeedAndSingleUse) {
+    Driver1Y::FrameStop trial;
+    CHECK_FALSE(trial.arm(8000, 3200, 7744, -2016, 2000, false, 0));
+    CHECK_FALSE(trial.arm(7998, 3200, 7744, -2016, 2000, true, 0));
+    CHECK_FALSE(trial.arm(8000, 3198, 7744, -2016, 2000, true, 0));
+    CHECK_FALSE(trial.arm(8000, 3200, 7742, -2016, 2000, true, 0));
+    CHECK_FALSE(trial.arm(8000, 3200, 7744, -2015, 2000, true, 0));
+    CHECK_FALSE(trial.arm(8000, 3200, 7744, INT32_MIN, 2000, true, 0));
+    CHECK_FALSE(trial.arm(8000, 3200, 7744, -2016, 9797, true, 0));
+    CHECK(trial.arm(8000, 3200, 7744, -2016, 2000, true, 0));
+    LONGS_EQUAL(1600, trial.gap);
+    trial.active = false;
+    CHECK_FALSE(trial.arm(8000, 3200, 7744, -2016, 2000, true, 0));
+}
+
+TEST(Driver1Y, FrameRecipeRequiresBothHomesBothCapsAndTheKnownStartInOrder) {
+    for (uint32_t omitted = 0; omitted <= 6; ++omitted) {
+        Driver1Y::FrameStop frame;
+        if (omitted != 1) frame.observe(1, 5, 3000, 1000, 1000);
+        if (omitted != 2) frame.observe(2, 6, 3000, 1000, 1000);
+        if (omitted != 3) frame.observe(3, 0x40, 0, 2000, 0);
+        if (omitted != 4) frame.observe(4, 0x40, 1, 2000, 0);
+        if (omitted != 5) frame.observe(5, 0x0e, 8000, 3200, 2000);
+        if (omitted != 6) frame.observe(6, 0x0e, 7744, uint32_t(-2016), 2000);
+        CHECK_EQUAL(omitted == 0, frame.nextSetup == 7);
+    }
+}
+
+TEST(Driver1Y, FrameGuardRejectsMissingOrEarlySwitchUnrelatedLimitAndExpiredTimer) {
+    Driver1Y::FrameStop trial;
+    const uint32_t start = UINT32_MAX - 10;
+    CHECK(trial.arm(8000, 3200, 7744, -2016, 2000, true, start));
+    STRCMP_EQUAL("unexpected Y crossing", trial.beforeEdge(3000, true, false, start));
+    STRCMP_EQUAL("missing Y crossing", trial.beforeEdge(3296, false, false, start));
+    STRCMP_EQUAL("unexpected X limit", trial.beforeEdge(3200, true, true, start));
+    STRCMP_EQUAL("frame pull timeout", trial.beforeEdge(1, false, false, start + 4000u));
+}
+
+TEST(Driver1Y, RealCoordinatedPlanStopsAtContactOrAtLocalPostCrossingBound) {
+    using namespace CoordinatedXyExecutor;
+    for (uint32_t gap : {800u, 1600u, 1800u}) {
+        for (bool inject : {false, true}) {
+            const int32_t target = -int32_t(gap + 416);
+            CoordinatedXyPlanner::PlanRequest req{};
+            req.deltaX = -256; req.deltaY = target - 3200;
+            req.xLimits = req.yLimits = {2000, 140000};
+            req.timer = {90000000, UINT32_MAX, 2000};
+            CoordinatedXyPlanner::CoordinatedXyPlan plan{};
+            CHECK(CoordinatedXyPlanner::prepare(req, plan) == CoordinatedXyPlanner::PlanStatus::Ready);
+            Driver1Y::FrameStop trial;
+            CHECK(trial.arm(8000, 3200, 7744, target, plan.masterRateHz, true, 0));
+            Cursor cursor{};
+            CHECK(arm(plan, cursor) == ArmStatus::Ready);
+            CHECK(start(cursor) == ControlDisposition::Deferred);
+            TickResult tick{};
+            const uint32_t crossing = 3296; // latest admissible edge
+            uint64_t ticks = 0;
+            while (cursor.yActiveEdges < plan.yEdges) {
+                const uint32_t y = cursor.yActiveEdges;
+                const char *failure = trial.beforeEdge(y, y == crossing, false, uint32_t(ticks / 90000));
+                if (failure || (inject && y == crossing + gap + 20)) {
+                    if (failure) STRCMP_EQUAL("no DIAG at edge cap", failure);
+                    CHECK(Driver1Y::trippedXyTick(plan, cursor, tick) == TickStatus::Faulted);
+                    break;
+                }
+                ticks += uint64_t(cursor.cachedEvent.arr) + 1;
+                onTimerUpdate(plan, cursor, tick);
+            }
+            LONGS_EQUAL(crossing, trial.crossed);
+            LONGS_EQUAL(crossing + gap + (inject ? 20 : 256), cursor.yActiveEdges);
+            CHECK(cursor.xActiveEdges > 0 && cursor.xActiveEdges < 256);
+            CHECK(cursor.state == State::Faulted && tick.stopTimer);
+        }
+    }
 }

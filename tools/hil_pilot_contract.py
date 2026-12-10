@@ -48,8 +48,8 @@ SOCKET6_DIAG_CONFIRMATION = "I authorize the attended hands-clear socket 6 DIAG 
 SOCKET6_SWEEP_CONFIRMATION = "I authorize the attended unloaded socket 6 speed sweep with motor power initially off"
 SOCKET6_MOTOR_CONFIRMATION = "Motor power is off for the unloaded socket 6 test"
 SOCKET6_MOTOR_RECOVERY = "I confirm socket 6 motor power is physically off and reset is safe for release recovery"
-DRIVER1_IMAGE = "60aa654cd18b73907d91d92d8ea28fcba1bd68fd21c7d6e5547d5e33d301df06"
-DRIVER1_CONFIRMATION = "I authorize the attended DRIVER1 Y and XY padded-stop trials with motor power initially off"
+DRIVER1_IMAGE = "cb0aaa0660baed84ec8da00516bbee13f7c4fd7eca95485e6e26a9a0b5c42653"
+DRIVER1_CONFIRMATION = "I authorize the attended DRIVER1 home-side Y frame-stop trial with motor power initially off"
 DRIVER1_RECOVERY = "I confirm DRIVER1 and both X drives are stationary with motor power off for release recovery"
 
 
@@ -64,6 +64,12 @@ ATTENDED_FIXTURES = {
 
 
 def fixture_grant(action, request, *, preview=False):
+    gap = request.get("driver1_frame_gap_edges")
+    if action == "attended-driver1":
+        if type(gap) is not int or gap % 2 or not 800 <= gap <= 1800:
+            raise ValueError("Require measured optical-to-frame gap in active Y edges (even, 800-1800)")
+    elif gap is not None:
+        raise ValueError("Frame gap only applies to the DRIVER1 fixture")
     sweep = request.get("socket6_sweep", False)
     if type(sweep) is not bool or (sweep and action != "attended-socket6"):
         raise ValueError("The unloaded speed sweep needs its own socket 6 fixture grant")
