@@ -24,7 +24,7 @@ else:
 
 
 PROMPTS = {
-    "driver1-frame-power": "Verify the measured LC-001 optical-to-frame gap matches this session grant, the fixed frame can take the load, both axes start clear of their switches, and the homing and diagonal paths are clear. With Z supported and the independent cutoff in reach, stand clear and switch motor power ON. Confirm to home X and Y and run ONE diagonal toward the Y home-side frame. Cut power on unexpected motion.",
+    "driver1-frame-power": "Verify the LC-001 optical-to-frame gap matches the grant and the frame can take the load for up to 1,000 commanded Y edges past expected contact. Both axes must start clear of their switches, with clear homing and diagonal paths. With Z supported and the independent cutoff in reach, stand clear and switch motor power ON. Confirm to home X and Y and run ONE diagonal toward the Y home-side frame. Cut power on unexpected motion.",
     "socket6-diag-fixture": "Confirm the other axes are inhibited, Z supported and the uncoupled motor secured. Keep hands and tools clear of the shaft throughout. Switch motor power ON. Watch one full control run and one shorter automatic stop at the same speed.",
     "socket6-sweep-fixture": "Verify other axes are inhibited and the unloaded motor is secured with its shaft clear. Switch motor power ON. Watch three two-second runs in one direction at increasing speeds. Keep clear; do not apply a load.",
     "socket6-fixture": "Verify the other axes are inhibited, the unloaded motor is secured and the shaft is clear. Switch socket 6 motor power ON, stay clear and watch the shaft turn out and return.",

@@ -54,8 +54,8 @@ def test_timer_witness_is_written_by_the_terminal_motion_path_and_logged_in_task
     step = body("Stepper.cpp", "void Stepper::_stepTick()")
     assert step.index("stopDirectIfBlocked") < step.index("Driver1Y_RecordStoppedEdges(DRIVER1_DIRECT_Y")
     coord = body("Gantry.cpp", "bool Gantry::_handleCoordinatedTim2BodyFromIsr()")
-    assert "driver1Tripped && status == CoordinatedXyExecutor::TickStatus::Faulted" in coord
-    assert "Driver1Y_RecordStoppedEdges(DRIVER1_COORD_XY" in coord
+    assert coord.index("if (driver1Tripped)") < coord.index("const uint32_t stopY") < coord.index("Driver1Y::trippedXyTick")
+    assert coord.index("if (status == CoordinatedXyExecutor::TickStatus::Faulted)") < coord.index("Driver1Y_RecordStoppedEdges(DRIVER1_COORD_XY, stopX, stopY)")
     record = body("Driver1Y.cpp", "void Driver1Y_RecordStoppedEdges(")
     assert "path == activePath && moveSeq && !stoppedSeq && interlock.diagTripped()" in record
     assert "Logger" not in record
@@ -70,7 +70,7 @@ def test_both_ordinary_timer_paths_apply_the_tested_stop_before_emitting_steps()
     assert "stop();" in step and "_writeCoordinatedStep(false)" in step
     coord = body("Gantry.cpp", "bool Gantry::_handleCoordinatedTim2BodyFromIsr()")
     assert "const bool driver1Tripped = !Driver1Y_Ready();" in coord
-    assert coord.index("driver1Tripped ? Driver1Y::trippedXyTick") < coord.index("_writeCoordinatedStep(true)")
+    assert coord.index("Driver1Y::trippedXyTick") < coord.index("_writeCoordinatedStep(true)")
     assert "CoordinatedXyExecutor::onTimerUpdate(" in coord
     enable = body("Stepper.cpp", "void Stepper::enableMotor()")
     assert enable.index("taskENTER_CRITICAL()") < enable.index("_driver1BlocksStart()") < enable.index("GPIO_PIN_RESET")

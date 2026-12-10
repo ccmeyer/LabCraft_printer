@@ -147,8 +147,8 @@ void Driver1Y_RecordStoppedEdges(Driver1Move path, uint32_t x, uint32_t y) {
 
 void Driver1Y_LogStoppedEdges() {
     if (frame.used) {
-        Logger::instance()->log("[YFrame] crossing=%lu gap=%lu peak=2000\r\n",
-             (unsigned long)frame.crossed, (unsigned long)frame.gap);
+        Logger::instance()->log("[YFrame] crossing=%lu gap=%lu peak=2000 margin=%lu\r\n",
+             (unsigned long)frame.crossed, (unsigned long)frame.gap, (unsigned long)frame.margin);
     }
     if (stoppedSeq) {
         Logger::instance()->log("[Driver1Y] PG15 timer-stop seq=%lu x=%lu y=%lu\r\n",

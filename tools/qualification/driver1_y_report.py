@@ -44,7 +44,11 @@ def check_debug(lines, *, move, x_edges, y_edges):
     return edges
 
 
-def check_frame(lines, boot_line, move, gap):
+MISSED_TRIP_MARGIN = 1000
+ENDPOINT_RESERVE = 96 + 64  # switch crossing tolerance plus planner tail
+
+
+def check_frame(lines, boot_line, move, gap, *, legacy=False):
     """Score the home-side recipe independently of the historical two-pull format."""
     if move != 6 or type(gap) is not int or gap % 2 or not 800 <= gap <= 1800:
         raise ValueError("Invalid home-side frame recipe")
@@ -57,7 +61,9 @@ def check_frame(lines, boot_line, move, gap):
     if fault and "fault=PG15 DIAG;" not in fault:
         raise ValueError(fault)
     crossing = [s for s in records if s.startswith("[YFrame] crossing=")]
-    row = re.fullmatch(rf"\[YFrame\] crossing=(\d+) gap={gap} peak=2000", crossing[0]) if len(crossing) == 1 else None
+    margin = 256 if legacy else MISSED_TRIP_MARGIN
+    suffix = "" if legacy else f" margin={margin}"
+    row = re.fullmatch(rf"\[YFrame\] crossing=(\d+) gap={gap} peak=2000{suffix}", crossing[0]) if len(crossing) == 1 else None
     if not row or not 3104 <= int(row[1]) <= 3296:
         raise ValueError("DIAG without a qualified optical crossing")
     edge = int(row[1])
@@ -67,10 +73,10 @@ def check_frame(lines, boot_line, move, gap):
         raise ValueError("Missing coordinated timer stop")
     y = int(trip[2])
     if y < edge + gap:
-        raise ValueError("Early DIAG before measured frame contact")
-    if y >= edge + gap + 256:
+        raise ValueError(f"Early DIAG at {y-edge} edges after crossing; expected contact at {gap}")
+    if y >= edge + gap + margin:
         raise ValueError("DIAG at or beyond the missed-trip cutoff")
-    total_y = 3200 + gap + 416
+    total_y = 3200 + gap + ENDPOINT_RESERVE + margin
     if abs(int(trip[1]) * total_y - y * 256) > total_y:
         raise ValueError("Stopped X and Y counts do not match the diagonal")
     expected = [boot_line, "[Driver1Y] setup=ready uart=ok op=0 SGTHRS=20 TCOOLTHRS=1000",
@@ -80,7 +86,8 @@ def check_frame(lines, boot_line, move, gap):
     if records != expected:
         raise ValueError("Unexpected dispatch, restart or out-of-order frame-stop evidence")
     return dict(move_seq=move, accepted_successor=move+1, optical_edge=edge, gap_edges=gap,
-                timer_stop_edges={"x": int(trip[1]), "y": y}, edges_after_crossing=y-edge)
+                timer_stop_edges={"x": int(trip[1]), "y": y}, edges_after_crossing=y-edge,
+                edges_after_expected_contact=y-edge-gap, missed_trip_margin_edges=margin)
 
 
 def check_queue(frames, move, *, boot=None):
@@ -141,10 +148,12 @@ def main():
         if args.frame_gap_edges is None:
             check_debug(log, move=args.move_seq, x_edges=args.x_edges, y_edges=args.y_edges)
         else:
-            if args.hello is None or args.boot is None or args.x_edges != 256 or args.y_edges != 3616 + args.frame_gap_edges:
+            base = 3200 + args.frame_gap_edges + ENDPOINT_RESERVE
+            margin = args.y_edges - base
+            if args.hello is None or args.boot is None or args.x_edges != 256 or margin not in (256, MISSED_TRIP_MARGIN):
                 parser.error("Supply the boot, HELLO nonce and commanded frame-trial edge counts")
             line = f"[YFrame] hello={args.hello} boot={args.boot} inputs=0"
-            check_frame(log.read().splitlines(), line, args.move_seq, args.frame_gap_edges)
+            check_frame(log.read().splitlines(), line, args.move_seq, args.frame_gap_edges, legacy=margin == 256)
     with args.queue_status_jsonl.open(encoding="utf-8") as stream:
         check_queue((json.loads(line) for line in stream), args.move_seq, boot=args.boot)
     print("PG15 fault and queued-command retirement verified for this capture.")

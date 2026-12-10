@@ -2346,7 +2346,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                             "confirm standstill and physically inhibited motor power", "release SAFE"]
             if driver1:
                 sequence = ["candidate SAFE boot and live HELLO", "confirm measured frame fixture and power ON",
-                            "home X/Y, set speed caps and move to start", "one diagonal across optical Y",
+                            "home X/Y, set speed caps and move to start",
+                            f"one diagonal across optical Y; expected contact at {args.driver1_frame_gap_edges} edges after crossing; cutoff at {args.driver1_frame_gap_edges + 1000}",
                             "verify PG15 and queued retreat retirement", "confirm power OFF", "release SAFE"]
             if motor6:
                 sequence = ["candidate SAFE with motor power OFF", "confirm unloaded fixture and power ON",

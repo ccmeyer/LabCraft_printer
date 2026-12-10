@@ -1,6 +1,6 @@
 import pytest
 
-from tools.qualification.driver1_y_report import check_debug, check_queue
+from tools.qualification.driver1_y_report import check_debug, check_frame, check_queue
 
 
 BOOT = "PE8_BIAS pull=2 line=0 exti=rising"
@@ -11,6 +11,25 @@ Y = "[Driver1Y] dispatch=y seq=6"
 XY = "[Driver1Y] dispatch=xy seq=6"
 STOP_Y = "[Driver1Y] PG15 timer-stop seq=6 x=0 y=1100"
 STOP_XY = "[Driver1Y] PG15 timer-stop seq=6 x=73 y=1100"
+
+
+def test_recorded_frame_recipe_must_match_its_own_cutoff():
+    hello = "[YFrame] hello=123 boot=2 inputs=0"
+    crossing = "[YFrame] crossing=3200 gap=800 peak=2000"
+    dispatch = "[Driver1Y] dispatch=xy seq=5"
+
+    def capture(suffix, x, y):
+        return [hello, READY, SHARED, dispatch, XY, crossing + suffix,
+                f"[Driver1Y] PG15 timer-stop seq=6 x={x} y={y}", TRIP]
+
+    old = capture("", 233, 4020)
+    assert check_frame(old, hello, 6, 800, legacy=True)["edges_after_expected_contact"] == 20
+    with pytest.raises(ValueError, match="qualified optical crossing"):
+        check_frame(old, hello, 6, 800)
+    new = capture(" margin=1000", 198, 4000)
+    assert check_frame(new, hello, 6, 800)["edges_after_expected_contact"] == 0
+    with pytest.raises(ValueError, match="qualified optical crossing"):
+        check_frame(new, hello, 6, 800, legacy=True)
 
 
 def test_driver1_log_requires_live_setup_and_qualified_fault_for_each_path():

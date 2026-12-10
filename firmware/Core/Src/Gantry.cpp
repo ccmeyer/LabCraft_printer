@@ -775,19 +775,21 @@ bool Gantry::_handleCoordinatedTim2BodyFromIsr() {
   }
 
   CoordinatedXyExecutor::TickResult tick{};
-  CoordinatedXyExecutor::TickStatus status =
+  CoordinatedXyExecutor::TickStatus status;
 #if LC_DRIVER1_Y
-      driver1Tripped ? Driver1Y::trippedXyTick(_coordinatedPlan, _coordinatedCursor, tick) :
+  if (driver1Tripped) {
+    // Fault cleanup can lower a high STEP pin after its bridge has been inhibited.
+    const uint32_t stopX = _coordinatedXEdgeOffset + _coordinatedCursor.xActiveEdges;
+    const uint32_t stopY = _coordinatedYEdgeOffset + _coordinatedCursor.yActiveEdges;
+    status = Driver1Y::trippedXyTick(_coordinatedPlan, _coordinatedCursor, tick);
+    if (status == CoordinatedXyExecutor::TickStatus::Faulted) {
+      Driver1Y_RecordStoppedEdges(DRIVER1_COORD_XY, stopX, stopY);
+    }
+  } else
 #endif
-      CoordinatedXyExecutor::onTimerUpdate(
-          _coordinatedPlan, _coordinatedCursor, tick);
-#if LC_DRIVER1_Y
-  if (driver1Tripped && status == CoordinatedXyExecutor::TickStatus::Faulted) {
-    Driver1Y_RecordStoppedEdges(DRIVER1_COORD_XY,
-        _coordinatedXEdgeOffset + _coordinatedCursor.xActiveEdges,
-        _coordinatedYEdgeOffset + _coordinatedCursor.yActiveEdges);
+  {
+    status = CoordinatedXyExecutor::onTimerUpdate(_coordinatedPlan, _coordinatedCursor, tick);
   }
-#endif
   _observeCoordinatedArr(tick.arr);
   const uint8_t edgeMask = static_cast<uint8_t>(tick.edgeMask);
   const uint8_t highMask = static_cast<uint8_t>(tick.highMask);

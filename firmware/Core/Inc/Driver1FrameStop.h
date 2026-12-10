@@ -6,7 +6,7 @@ namespace Driver1Y {
 // endpoint includes reserve for switch repeatability and a missed DIAG.
 struct FrameStop {
     static constexpr int32_t startX = 8000, startY = 3200, endX = 7744;
-    static constexpr uint32_t rate = 2000, switchTolerance = 96, margin = 256;
+    static constexpr uint32_t rate = 2000, switchTolerance = 96, margin = 1000;
     static constexpr uint32_t minGap = 800, maxGap = 1800;
     static constexpr uint32_t endpointReserve = margin + switchTolerance + 64;
     bool used = false, active = false;

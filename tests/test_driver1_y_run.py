@@ -103,12 +103,12 @@ class SimulatedBoard:
                 self.log.append(f"[Driver1Y] dispatch={path} seq={seq}")
             if len(decoded) == 2:
                 self.status(seq, seq-1, seq+1, seq-1, 1, 0)
-                self.log.append("[YFrame] crossing=3200 gap=1600 peak=2000")
+                self.log.append("[YFrame] crossing=3200 gap=800 peak=2000 margin=1000")
                 if self.fault == "no trip":
                     self.log.append("[Driver1Y] fault=no DIAG at edge cap; position invalid; reset and re-home required")
                 else:
-                    edges = 3900 if self.fault == "early" else 4820
-                    self.log.extend([f"[Driver1Y] PG15 timer-stop seq={seq} x={round(256*edges/5216)} y={edges}",
+                    edges = {"early": 3999, "at cap": 5000}.get(self.fault, 4999)
+                    self.log.extend([f"[Driver1Y] PG15 timer-stop seq={seq} x={round(256*edges/5160)} y={edges}",
                                      "[Driver1Y] fault=PG15 DIAG; position invalid; reset and re-home required"])
                 if self.fault == "dispatched retreat":
                     self.log.append(f"[Driver1Y] dispatch=y seq={seq+1}")
@@ -133,14 +133,14 @@ def simulate_ports(module, monkeypatch, board):
 
 
 @pytest.mark.parametrize("fault,reason", [(None, None), ("declined", "declined"),
-    ("early", "Early DIAG"), ("no trip", "no DIAG at edge cap"),
+    ("early", "Early DIAG"), ("at cap", "at or beyond"), ("no trip", "no DIAG at edge cap"),
     ("dispatched retreat", "dispatch"), ("lost link", "disconnected"), ("bad boot", "Wrong candidate boot")])
 def test_frame_trial_through_native_frames(tmp_path, monkeypatch, fault, reason):
     board = SimulatedBoard(fault)
     simulate_ports(run, monkeypatch, board)
     owner = SimpleNamespace(id="test", conn=sqlite3.connect(":memory:"), closing=lambda: False)
     def execute():
-        return run.run_trials(owner, tmp_path, 15, 111, 1600, board.gate, lambda seconds: None)
+        return run.run_trials(owner, tmp_path, 15, 111, 800, board.gate, lambda seconds: None)
     try:
         if fault:
             with pytest.raises((ValueError, OSError), match=reason):
@@ -149,10 +149,11 @@ def test_frame_trial_through_native_frames(tmp_path, monkeypatch, fault, reason)
                 assert not [c for c in board.commands if c != ("pause",)]
         else:
             row, = execute()
-            assert row["timer_stop_edges"] == {"x": 237, "y": 4820}
+            assert row["timer_stop_edges"] == {"x": 248, "y": 4999}
+            assert row["edges_after_crossing"] == 1799 and row["edges_after_expected_contact"] == 999
             assert board.commands == [(run.HOME_X, 1, run.HOME), (run.HOME_Y, 2, run.HOME),
                     (0x40, 3, (0, 2000, 0)), (0x40, 4, (1, 2000, 0)),
-                    (run.ABS_XY, 5, (8000, 3200, 2000)), (run.ABS_XY, 6, (7744, -2016, 2000)),
+                    (run.ABS_XY, 5, (8000, 3200, 2000)), (run.ABS_XY, 6, (7744, -1960, 2000)),
                     (run.MOVE_Y, 7, (1, 50, 2000))]
             assert board.gates == ["frame-power"]
         history = board.commands.copy()
@@ -228,7 +229,7 @@ def test_windows_to_pi_driver1_roundtrip(pilot, bench, monkeypatch, fault):
     session = str(uuid4())
     expiry = (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()
     code, _, report = pilot.attempt("--action", "attended-driver1", "--candidate-commit", pilot.commit,
-        "--driver1-frame-gap-edges", "1600", "--attended-driver1-id", session, "--attended-confirmation", contract.DRIVER1_CONFIRMATION,
+        "--driver1-frame-gap-edges", "800", "--attended-driver1-id", session, "--attended-confirmation", contract.DRIVER1_CONFIRMATION,
         "--pilot-machine-uuid", pilot.uuid, "--bench-mode", "--execute", "--pilot-expires-utc", expiry)
     remote = report["remote_roundtrip"]
     suite = remote["driver1_y"]
@@ -252,3 +253,6 @@ def test_new_grant_rejects_unmeasured_geometry_and_obsolete_confirmation():
     with pytest.raises(ValueError):
         contract.fixture_grant("attended-driver1", dict(request, driver1_frame_gap_edges=1600,
             attended_confirmation="I authorize the attended DRIVER1 Y and XY padded-stop trials with motor power initially off"))
+    with pytest.raises(ValueError):
+        contract.fixture_grant("attended-driver1", dict(request, driver1_frame_gap_edges=800,
+            attended_confirmation="I authorize the attended DRIVER1 home-side Y frame-stop trial with motor power initially off"))

@@ -22,7 +22,6 @@ UART = "/dev/ttyAMA0"
 START = (8000, 3200)
 END_X, RATE = 7744, 2000
 SET_MAX_SPEED = 0x40
-SWITCH_TOLERANCE, MISSED_TRIP_MARGIN = 96, 256
 HOME_CAP = 65000
 MOVE_Y, HOME_X, HOME_Y, ABS_XY = 0x03, 0x05, 0x06, 0x0e
 STATUS, PAUSE = 0x02, 0xf0
@@ -241,7 +240,7 @@ class Trial:
             raise ValueError("Contact requires fresh homing and the qualified start")
         baseline = len(self.frames) - 1
         move = self.seq + 1
-        end_y = -(gap + MISSED_TRIP_MARGIN + SWITCH_TOLERANCE + 64)
+        end_y = -(gap + driver1_y_report.MISSED_TRIP_MARGIN + driver1_y_report.ENDPOINT_RESERVE)
         primary = self.packet(ABS_XY, (END_X, end_y, RATE))
         self.send(primary + self.packet(MOVE_Y, (1, 50, RATE)))  # away from home
         def stopped():
