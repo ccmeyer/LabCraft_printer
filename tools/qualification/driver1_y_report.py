@@ -90,6 +90,54 @@ def check_frame(lines, boot_line, move, gap, *, legacy=False):
                 edges_after_expected_contact=y-edge-gap, missed_trip_margin_edges=margin)
 
 
+def score_search_contact(lines, move, gap, threshold):
+    """Score only this pull's measured edges and latched fault, after queue verification."""
+    records = [s for s in lines if s.startswith(("[YFrame]", "[Driver1Y]", "[YSearch]"))]
+    armed = f"[YSearch] armed seq={move} SGTHRS={threshold} TCOOLTHRS=1000"
+    if records[:2] != [armed, f"[Driver1Y] dispatch=xy seq={move}"]:
+        raise ValueError("Missing measurement dispatch")
+    records = records[1:]
+    speed_line = next((s for s in records if s.startswith("[YSearch] speed")), None)
+    speed = re.fullmatch(rf"\[YSearch\] speed seq={move} TSTEP=(\d+) stealth=1", speed_line or "")
+    if speed_line and (not speed or not 0 < int(speed[1]) <= 1000):
+        raise ValueError("Invalid StallGuard speed evidence")
+    tail = records[2:] if speed_line and records[1] == speed_line else records[1:]
+    if len(tail) != 3:
+        raise ValueError("Missing or extra contact evidence")
+    crossing = re.fullmatch(rf"\[YFrame\] crossing=(\d+) gap={gap} peak=2000 margin=1000", tail[0])
+    stop = re.fullmatch(rf"\[Driver1Y\] (PG15|guard) timer-stop seq={move} x=(\d+) y=(\d+)", tail[1])
+    if not crossing or not stop:
+        raise ValueError("Missing optical or stopped-edge record")
+    edge, x, y = int(crossing[1]), int(stop[2]), int(stop[3])
+    tripped = stop[1] == "PG15"
+    reason = "PG15 DIAG" if tripped else "no DIAG at edge cap"
+    if tail[2] != f"[Driver1Y] fault={reason}; position invalid; reset and re-home required":
+        raise ValueError("Unexpected motion fault")
+    total = 3200 + gap + ENDPOINT_RESERVE + MISSED_TRIP_MARGIN
+    if not 0 <= x < 256 or not 0 < y < total or abs(x * total - y * 256) > total:
+        raise ValueError("Invalid diagonal edge counts")
+    if (y >= 2700 and not speed) or (edge and not (3104 <= edge <= 3296 and edge <= y)):
+        raise ValueError("Missing speed or optical reference")
+    after = y-edge if edge else None
+    if not tripped:
+        if not edge or after != gap + MISSED_TRIP_MARGIN:
+            raise ValueError("Cutoff does not match the optical crossing")
+        outcome = "miss"
+    elif not edge:
+        if y >= 3296:
+            raise ValueError("Missing optical crossing")
+        outcome = "early"
+    elif after < gap:
+        outcome = "early"
+    elif after < gap + MISSED_TRIP_MARGIN:
+        outcome = "hit"
+    else:
+        raise ValueError("DIAG beyond the local cutoff")
+    return dict(result=outcome, diag=tripped, move_seq=move, optical_edge=edge or None,
+                tstep=int(speed[1]) if speed else None, stopped_x=x, stopped_y=y,
+                edges_after_crossing=after, edges_after_expected_contact=after-gap if edge else None)
+
+
 def check_queue(frames, move, *, boot=None):
     """Require actual queue status during the move and after latched retirement."""
     if type(move) is not int or not 1 <= move < 0xffffffff:

@@ -48,8 +48,9 @@ SOCKET6_DIAG_CONFIRMATION = "I authorize the attended hands-clear socket 6 DIAG 
 SOCKET6_SWEEP_CONFIRMATION = "I authorize the attended unloaded socket 6 speed sweep with motor power initially off"
 SOCKET6_MOTOR_CONFIRMATION = "Motor power is off for the unloaded socket 6 test"
 SOCKET6_MOTOR_RECOVERY = "I confirm socket 6 motor power is physically off and reset is safe for release recovery"
-DRIVER1_IMAGE = "dfe1e99b6a7b44dd722ec541ab29c55c39e18436c8faea8ac511e4c76797fe80"
+DRIVER1_IMAGE = "a58f4102a33da046d2a0550ee51c4e363215bddf7483dd5f48fab21423d976b5"
 DRIVER1_CONFIRMATION = "I authorize the attended DRIVER1 Y frame-stop trial with 1000 edges after expected contact and motor power initially off"
+DRIVER1_SEARCH_CONFIRMATION = "I authorize the attended automatic DRIVER1 Y threshold search on LC-001 with motor power initially off"
 DRIVER1_RECOVERY = "I confirm DRIVER1 and both X drives are stationary with motor power off for release recovery"
 
 
@@ -65,6 +66,9 @@ ATTENDED_FIXTURES = {
 
 def fixture_grant(action, request, *, preview=False):
     gap = request.get("driver1_frame_gap_edges")
+    frame_search = request.get("driver1_threshold_search", False)
+    if type(frame_search) is not bool or (frame_search and (action != "attended-driver1" or gap != 800)):
+        raise ValueError("DRIVER1 search needs the commissioned 800-edge frame fixture")
     if action == "attended-driver1":
         if type(gap) is not int or gap % 2 or not 800 <= gap <= 1800:
             raise ValueError("Require measured optical-to-frame gap in active Y edges (even, 800-1800)")
@@ -97,7 +101,9 @@ def fixture_grant(action, request, *, preview=False):
     if selected != [ATTENDED_FIXTURES.get(action)]:
         raise ValueError("Conflicting attended fixture or missing session ID")
     key, phrase = selected[0]
-    if free:
+    if frame_search:
+        phrase = DRIVER1_SEARCH_CONFIRMATION
+    elif free:
         phrase = SOCKET6_Y_FREE_CONFIRMATION
     elif repeat:
         phrase = SOCKET6_Y_REPEAT_CONFIRMATION

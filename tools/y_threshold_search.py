@@ -97,11 +97,13 @@ class TrialSeries:
             self.next = Trial(len(self.history) + 1, threshold, fixture)
 
     def record(self, trial, tripped, observed):
+        self.record_result(trial, classify(trial, tripped, observed), tripped, observation=observed)
+
+    def record_result(self, trial, result, tripped, **evidence):
         if trial != self.next or self.next is None:
             raise ValueError("Unexpected or already consumed trial")
-        result = classify(trial, tripped, observed)
         self.history.append(dict(number=trial.number, threshold=trial.threshold, fixture=trial.fixture,
-                                 diag=tripped, observation=observed, result=result))
+                                 diag=tripped, result=result, **evidence))
         if result == "inconclusive":
             self.finish(result)
             return
@@ -156,6 +158,43 @@ class Search(TrialSeries):
                 return
         threshold, fixture, _ = self.confirmation[0]
         self.schedule(threshold, fixture)
+
+
+class FrameSearch(Search):
+    """Use the witnessed DRIVER1 miss at 20, then compare neighbors on the same fixture."""
+    def __init__(self):
+        super().__init__()
+        self.low = 20
+        self.checks = []
+
+    def advance(self, trial, result):
+        if not self.checks:
+            super().advance(trial, result)
+            if not self.confirmation:
+                return
+            self.confirmation.clear()
+            for index in range(REPEATS):
+                if index % 2 == 0:
+                    self.checks.append((self.low, "contact"))
+                self.checks.extend(((self.candidate, "free"), (self.candidate, "contact")))
+            self.check_start = len(self.history)
+        else:
+            self.checks.pop(0)
+            if trial.fixture == "free" and result != "clear":
+                self.finish("false_stop_in_free_space")
+                return
+            if not self.checks:
+                runs = self.history[self.check_start:]
+                high = [r["result"] for r in runs if r["threshold"] == self.candidate and r["fixture"] == "contact"]
+                lower = [r["result"] for r in runs if r["threshold"] == self.low]
+                if high != ["hit"] * REPEATS:
+                    self.finish("candidate_did_not_repeat")
+                elif all(r == "hit" for r in lower):
+                    self.finish("lower_neighbor_needs_confirmation")
+                else:
+                    self.finish("qualified")
+                return
+        self.schedule(*self.checks[0])
 
 
 class RepeatComparison(TrialSeries):

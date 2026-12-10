@@ -1,4 +1,4 @@
-"""Single boot-bound, homed LC-001 Y frame-stop recipe. Live entry is owned by the attended Pi supervisor."""
+"""Boot-bound DRIVER1 frame-stop and threshold trials under the attended Pi supervisor."""
 
 from contextlib import contextmanager
 import hashlib
@@ -12,8 +12,10 @@ from threading import Event, Thread
 
 if __package__ == "qualification":  # Pi supervisor's pinned module directory
     import run_selftest as wire
+    import y_threshold_search
 else:
     from tools import run_selftest as wire
+    from tools import y_threshold_search
 from . import driver1_y_report
 
 
@@ -190,8 +192,8 @@ class Trial:
                 raise OSError("Partial UART write; never replay a move")
         self.write(transmit)
 
-    def handshake(self):
-        self.hello_id = 0x59000000 | secrets.randbits(24)
+    def handshake(self, search=False):
+        self.hello_id = (0x5a750000 | secrets.randbits(16)) if search else (0x59000000 | secrets.randbits(24))
         self.send(wire.build_control(wire.CMD_HELLO, self.hello_id & 255, self.hello_id))
         self.wait(lambda: self.connected and self.idle(0) and self.pos == (0, 0), 4)
 
@@ -227,16 +229,16 @@ class Trial:
                            for tag, n in zip((wire.TAG_P1, wire.TAG_P2, wire.TAG_P3), args))
         return wire.build_control(op, self.seq & 255, self.seq, payload)
 
-    def setup_move(self, op, args):
+    def setup_move(self, op, args, *, recovering=False):
         self.send(self.packet(op, args))
         def finished():
-            if self.status and self.status["Transport_paused"]:
+            if self.status and self.status["Transport_paused"] and not recovering:
                 raise ValueError("Native setup move faulted")
             return self.seq in self.acks and self.idle(self.seq)
         self.wait(finished, 75)
 
-    def contact(self, gap):
-        if self.seq != 5 or not self.idle(self.seq) or self.pos != START:
+    def contact(self, gap, *, search_lines=None, threshold=None):
+        if (search_lines is None and self.seq != 5) or not self.idle(self.seq) or self.pos != START:
             raise ValueError("Contact requires fresh homing and the qualified start")
         baseline = len(self.frames) - 1
         move = self.seq + 1
@@ -248,14 +250,17 @@ class Trial:
                 raise ValueError("Contact command finished without the required trip")
             return self.status and self.status["Transport_paused"] and self.status["Last_retired"] == self.seq
         self.wait(stopped, 4)
-        self.wait(lambda: any(s.startswith("[Driver1Y] fault=") for s in self.lines), 2)
+        start = search_lines if search_lines is not None else 0
+        self.wait(lambda: any(s.startswith("[Driver1Y] fault=") for s in self.lines[start:]), 2)
         if not {move, move+1}.issubset(self.acks):
             raise ValueError("Missing accepted acknowledgments for the pair")
         driver1_y_report.check_queue(self.frames[baseline:], move, boot=self.generation)
+        if search_lines is not None:
+            return driver1_y_report.score_search_contact(self.lines[start:], move, gap, threshold)
         return driver1_y_report.check_frame(self.lines, self.boot_line, move, gap)
 
 
-def run_trials(owner, folder, boot, safe_run, gap, gate, continuity):
+def run_trials(owner, folder, boot, safe_run, gap, gate, continuity, *, search=False):
     """One attempt under the candidate SAFE boot. Reconnect never replays motion."""
     if type(gap) is not int or gap % 2 or not 800 <= gap <= 1800:
         raise ValueError("Missing or unsupported measured optical-to-frame distance")
@@ -281,10 +286,12 @@ def run_trials(owner, folder, boot, safe_run, gap, gate, continuity):
         trial.command = command
         with trial.record_log():
             try:
-                trial.handshake()
-                gate("frame-power", safe_run)
+                trial.handshake(search)
+                gate("search-power" if search else "frame-power", safe_run)
                 continuity(210)
                 trial.fresh_idle((0, 0))
+                if search:
+                    return run_search(trial, gap, boot, safe_run, continuity)
                 for axis, op in enumerate((HOME_X, HOME_Y)):
                     trial.setup_move(op, HOME)
                     trial.wait(lambda: any(s.startswith(f"[YFixture] homed axis={axis} ") for s in trial.lines), 2)
@@ -309,3 +316,94 @@ def run_trials(owner, folder, boot, safe_run, gap, gate, continuity):
                          for name in ("boot.log", "commands.jsonl", "status.jsonl")}
     (leg / "result.json").write_text(json.dumps(result), encoding="utf-8")
     return [result]
+
+
+def run_search(trial, gap, boot, safe_run, continuity):
+    if gap != 800:
+        raise ValueError("Search requires the 800-edge LC-001 fixture")
+    search = y_threshold_search.FrameSearch()
+    journal = trial.folder / "search.jsonl"
+    release = False
+    error = None
+    try:
+        while pull := search.next:
+            continuity(210)
+            start = len(trial.lines)
+            free = pull.fixture == "free"
+            selector = pull.selector + (0x1000 if free else 0)
+            trial.setup_move(wire.CMD_SELFTEST_START, (1, 0, selector), recovering=release)
+            marker = (f"[YSearch] trial={pull.number} seq={trial.seq} threshold={pull.threshold} "
+                      f"free={int(free)} release={int(release)}")
+            trial.wait(lambda: marker in trial.lines[start:], 2)
+            if release:
+                trial.setup_move(MOVE_Y, (1, 2400, 1000))
+            for axis, op in ((1, HOME_Y), (0, HOME_X)):
+                trial.setup_move(op, HOME)
+                prefix = f"[YFixture] homed axis={axis} "
+                trial.wait(lambda: any(s.startswith(prefix) for s in trial.lines[start:]), 2)
+                homes = [s for s in trial.lines[start:] if s.startswith(prefix)]
+                row = re.fullmatch(rf"{re.escape(prefix)}start=(-?\d+) fine=(-?\d+) end=250", homes[0])
+                if len(homes) != 1 or not row or not 0 <= int(row[1])-int(row[2]) <= HOME_CAP:
+                    raise ValueError("Invalid fresh home witness")
+            trial.fresh_idle((250, 250))
+            for axis in (0, 1):
+                trial.setup_move(SET_MAX_SPEED, (axis, RATE, 0))
+            trial.setup_move(ABS_XY, (*START, RATE))
+            trial.fresh_idle(START)
+            first = len(trial.lines)
+            if free:
+                result = free_control(trial, pull.threshold, first)
+            else:
+                result = trial.contact(gap, search_lines=first, threshold=pull.threshold)
+            search.record_result(pull, result["result"], result["diag"],
+                                 **{k: v for k, v in result.items() if k not in ("result", "diag")})
+            with journal.open("a", encoding="utf-8") as out:
+                out.write(json.dumps(search.history[-1]) + "\n")
+            release = not free
+        if search.status != "qualified":
+            raise ValueError(f"Threshold search ended: {search.status}")
+    except Exception as exc:
+        error = str(exc)
+        raise
+    finally:
+        counts = {}
+        for row in search.history:
+            group = counts.setdefault(row["threshold"], {}).setdefault(row["fixture"], {})
+            outcome = row["result"]
+            group[outcome] = group.get(outcome, 0) + 1
+        summary = dict(boot=boot, safe_run=safe_run, hello=trial.hello_id, gap_edges=gap,
+                       status=search.status if search.next is None else "interrupted",
+                       candidate=search.candidate, counts=counts, trials=search.history, error=error,
+                       pending=vars(search.next) if search.next else None)
+        (trial.folder / "search.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return search.history
+
+
+def free_control(trial, threshold, first):
+    trial.setup_move(SET_MAX_SPEED, (1, 40000, 0))
+    start = trial.seq + 1
+    position = START[1]
+    for delta in (720, -720, 4800, -4800):
+        seq = trial.seq + 1
+        position += delta
+        trial.send(trial.packet(ABS_XY, (START[0], position, 40000)))
+        trial.wait(lambda: seq in trial.acks and trial.status and (trial.idle(seq) or trial.status["Transport_paused"]), 10)
+        if trial.status["Transport_paused"]:
+            fault = "[Driver1Y] fault=PG15 DIAG; position invalid; reset and re-home required"
+            trial.wait(lambda: fault in trial.lines[first:], 2)
+            matches = [s for s in trial.lines[first:] if re.fullmatch(
+                rf"\[Driver1Y\] PG15 timer-stop seq={seq} x=0 y=\d+", s)]
+            armed = f"[YSearch] armed seq={start} SGTHRS={threshold} TCOOLTHRS=1000"
+            if len(matches) != 1 or trial.lines[first:].count(armed) != 1:
+                raise ValueError("Unverified free-space stop")
+            if not (trial.status["cmd_depth"] == 0 and trial.status["Last_completed"] == seq-1 and
+                    seq == trial.status["Current_command"] == trial.status["Last_accepted"] == trial.status["Last_retired"]):
+                raise ValueError("Incomplete free-space stop queue evidence")
+            return dict(result="early", diag=True, move_seq=seq, stop=matches[0])
+        trial.fresh_idle((START[0], position))
+    expected = [f"[YSearch] armed seq={start} SGTHRS={threshold} TCOOLTHRS=1000"] + [
+        f"[Driver1Y] dispatch=xy seq={s}" for s in range(start, start+4)]
+    trial.wait(lambda: expected[-1] in trial.lines[first:], 2)
+    if [s for s in trial.lines[first:] if s.startswith(("[Driver1Y]", "[YSearch]"))] != expected:
+        raise ValueError("Unexpected free-space dispatch or threshold evidence")
+    return dict(result="clear", diag=False, first_seq=start, last_seq=start+3)

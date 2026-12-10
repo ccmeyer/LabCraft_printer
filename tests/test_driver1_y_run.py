@@ -32,6 +32,10 @@ class SimulatedBoard:
         self.commands = []
         self.seq = 0
         self.boot = 15
+        self.search = False
+        self.threshold = 0
+        self.free = False
+        self.measure = 0
 
     @contextmanager
     def port(self, path, *, readonly):
@@ -74,6 +78,7 @@ class SimulatedBoard:
             seq = int.from_bytes(fields[run.wire.TAG_SEQ32], "little")
             assert seq8 == (seq & 255)
             if op == run.wire.CMD_HELLO:
+                self.search = seq >> 16 == 0x5a75
                 self.log.append(f"[YFrame] hello={seq} boot={self.boot + int(self.fault == 'bad boot')} inputs=0")
                 self.queue.extend(run.wire.build_control(run.wire.CMD_HELLO_ACK, seq8, seq))
                 self.status(0, 0, 0, 0, 0, 0)
@@ -89,6 +94,9 @@ class SimulatedBoard:
                               tlv(run.wire.TAG_ACK_RESULT, run.wire.ACK_RESULT_ACCEPTED, 1)))
         if decoded:
             self.commands.extend(decoded)
+            if self.search:
+                self.search_commands(decoded)
+                return len(data)
             op, seq, args = decoded[0]
             if seq == 1:
                 self.log.append("[Driver1Y] setup=ready uart=ok op=0 SGTHRS=20 TCOOLTHRS=1000")
@@ -118,6 +126,49 @@ class SimulatedBoard:
                     self.pos[:] = args[:2]
                 self.status(seq, seq, seq, seq, 0, 0)
         return len(data)
+
+    def search_commands(self, decoded):
+        op, seq, args = decoded[0]
+        if op == run.wire.CMD_SELFTEST_START:
+            release = self.threshold != 0 and not self.free
+            self.free = args[2] >= 0xa000
+            number, self.threshold = divmod(args[2] - (0xa000 if self.free else 0x9000), 64)
+            self.measure = seq + 6 + int(release) + int(self.free)
+            self.log.append(f"[YSearch] trial={number+1} seq={seq} threshold={self.threshold} "
+                            f"free={int(self.free)} release={int(release)}")
+        elif op in (run.HOME_X, run.HOME_Y):
+            axis = int(op == run.HOME_Y)
+            self.log.append(f"[YFixture] homed axis={axis} start={self.pos[axis]} fine=-500 end=250")
+            self.pos[axis] = 250
+        elif op == run.MOVE_Y:
+            assert args == (1, 2400, 1000)
+            self.pos[1] += 2400
+            self.log.append("[YFixture] inputs=0")
+        elif op == run.ABS_XY:
+            if seq == self.measure:
+                self.log.append(f"[YSearch] armed seq={seq} SGTHRS={self.threshold} TCOOLTHRS=1000")
+            self.log.append(f"[Driver1Y] dispatch=xy seq={seq}")
+            if len(decoded) == 2:
+                assert args == (7744, -1960, 2000) and decoded[-1][2] == (1, 50, 2000)
+                hit = self.threshold >= 23
+                self.status(seq, seq-1, seq+1, seq-1, 1, 0)
+                if self.fault != "missing speed":
+                    self.log.append(f"[YSearch] speed seq={seq} TSTEP=745 stealth=1")
+                self.log.extend(["[YFixture] inputs=2", "[YFrame] crossing=3208 gap=800 peak=2000 margin=1000"])
+                y = 4042 if hit else 5008
+                source = "PG15" if hit else "guard"
+                fault = "PG15 DIAG" if hit else "no DIAG at edge cap"
+                self.log.append(f"[Driver1Y] {source} timer-stop seq={seq} x={round(256*y/5160)} y={y}")
+                self.log.append(f"[Driver1Y] fault={fault}; position invalid; reset and re-home required")
+                self.status(seq+1, seq-1, seq+1, seq+1, 0, 1)
+                return
+            if self.free and seq == self.measure and self.fault == "free false stop":
+                self.log.extend([f"[Driver1Y] PG15 timer-stop seq={seq} x=0 y=450",
+                    "[Driver1Y] fault=PG15 DIAG; position invalid; reset and re-home required"])
+                self.status(seq, seq-1, seq, seq, 0, 1)
+                return
+            self.pos = list(args[:2])
+        self.status(seq, seq, seq, seq, 0, 0)
 
 def simulate_ports(module, monkeypatch, board):
     @contextmanager
@@ -187,8 +238,10 @@ def test_distinct_grant_pins_image_and_release():
             ns["session_grant"](dict(request, **changes))
 
 
-@pytest.mark.parametrize("fault", [None, "bad boot", "no trip"])
-def test_windows_to_pi_driver1_roundtrip(pilot, bench, monkeypatch, fault):
+@pytest.mark.parametrize("fault,search", [(None, False), ("bad boot", False), ("no trip", False),
+                                          (None, True), ("missing speed", True), ("bad boot", True),
+                                          ("free false stop", True)])
+def test_windows_to_pi_driver1_roundtrip(pilot, bench, monkeypatch, fault, search):
     from test_pi_development_firmware import firmware
     board = SimulatedBoard(fault)
     uart = str(pilot.port)
@@ -229,7 +282,9 @@ def test_windows_to_pi_driver1_roundtrip(pilot, bench, monkeypatch, fault):
     session = str(uuid4())
     expiry = (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()
     code, _, report = pilot.attempt("--action", "attended-driver1", "--candidate-commit", pilot.commit,
-        "--driver1-frame-gap-edges", "800", "--attended-driver1-id", session, "--attended-confirmation", contract.DRIVER1_CONFIRMATION,
+        *(["--driver1-threshold-search"] if search else []),
+        "--driver1-frame-gap-edges", "800", "--attended-driver1-id", session, "--attended-confirmation",
+        contract.DRIVER1_SEARCH_CONFIRMATION if search else contract.DRIVER1_CONFIRMATION,
         "--pilot-machine-uuid", pilot.uuid, "--bench-mode", "--execute", "--pilot-expires-utc", expiry)
     remote = report["remote_roundtrip"]
     suite = remote["driver1_y"]
@@ -237,16 +292,39 @@ def test_windows_to_pi_driver1_roundtrip(pilot, bench, monkeypatch, fault):
     assert remote["final_firmware_role"] == "released" and remote["final_evidence_verified"]
     assert [s["safe_validation"]["result_count"] for s in remote["stages"]] == [30, 30]
     assert pilot.dispatched == [pilot.corrected, pilot.release]
-    if fault is None:
+    if search and fault != "bad boot":
+        assert board.gates == ["search-power", "recovery"]
+        report = suite["search"]
+        if fault == "free false stop":
+            assert report["status"] == "false_stop_in_free_space" and report["pending"] is None
+            assert report["counts"]["23"]["free"] == {"early": 1}
+            assert board.commands[-1] == ("pause",)
+        elif fault:
+            assert report["status"] == "interrupted" and report["pending"]["number"] == 1
+        else:
+            assert report["status"] == "qualified" and report["candidate"] == 23
+            assert len(suite["trials"]) <= 20 and suite["flash_count"] == 0
+            checks = [row["result"] for row in suite["trials"] if row["threshold"] == report["candidate"]]
+            assert checks[-10:] == ["clear", "hit"] * 5
+            assert all(row["tstep"] == 745 for row in suite["trials"] if row["fixture"] == "contact")
+    elif fault is None:
         assert len(suite["trials"]) == 1 and suite["flash_count"] == 0
         assert board.gates == ["frame-power", "recovery"]
     elif fault == "bad boot":
-        assert "frame-power" not in board.gates and not [c for c in board.commands if c != ("pause",)]
+        assert not {"frame-power", "search-power"}.intersection(board.gates)
+        assert not [c for c in board.commands if c != ("pause",)]
 
 
 def test_new_grant_rejects_unmeasured_geometry_and_obsolete_confirmation():
     request = dict(attended_driver1_id=str(uuid4()), bench_mode=True,
                    attended_confirmation=contract.DRIVER1_CONFIRMATION)
+    search = dict(request, driver1_frame_gap_edges=800, driver1_threshold_search=True,
+                  attended_confirmation=contract.DRIVER1_SEARCH_CONFIRMATION)
+    assert contract.fixture_grant("attended-driver1", search) == request["attended_driver1_id"]
+    for changes in (dict(driver1_frame_gap_edges=1600), dict(driver1_threshold_search=False),
+                    dict(attended_confirmation=contract.DRIVER1_CONFIRMATION)):
+        with pytest.raises(ValueError):
+            contract.fixture_grant("attended-driver1", dict(search, **changes))
     for gap in (None, False, "1600", 798, 1001, 1802):
         with pytest.raises(ValueError):
             contract.fixture_grant("attended-driver1", dict(request, driver1_frame_gap_edges=gap))

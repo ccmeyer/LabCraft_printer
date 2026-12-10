@@ -1029,8 +1029,14 @@ def execute_firmware(request, owner):
                     folder = session / role
                     folder.mkdir(exist_ok=False)
                     fixture_offered = True
-                    result["trials"] = driver1_y_run.run_trials(
-                        owner, folder, boot, prior_raw["run_id"], request["driver1_frame_gap_edges"], gate, continuity)
+                    try:
+                        result["trials"] = driver1_y_run.run_trials(
+                            owner, folder, boot, prior_raw["run_id"], request["driver1_frame_gap_edges"], gate, continuity,
+                            search=request.get("driver1_threshold_search", False))
+                    finally:
+                        summary = folder / "xy" / "search.json"
+                        if request.get("driver1_threshold_search") and summary.is_file():
+                            result["search"] = json.loads(summary.read_bytes())
                     if continuity(0) != before:
                         raise ValueError("Flash permits changed during DRIVER1 trials")
                     result.update(status="passed", flash_count=0, prior_run_id=prior_raw["run_id"],
@@ -1656,7 +1662,7 @@ def firmware_session(request, attendance_fd=None):
         if owner.previous_sessions:
             has_gates = owner.conn.execute("SELECT 1 FROM sqlite_master WHERE name='motion_2019_gates'").fetchone()
             powered = [sid for sid in owner.previous_sessions if has_gates and owner.conn.execute(
-                "SELECT 1 FROM motion_2019_gates WHERE session=? AND stage IN ('fixture','print-fixture','socket6-fixture','socket6-sweep-fixture','socket6-diag-fixture','socket6-y-fixture','socket6-y-contact-fixture','socket6-y-search-fixture','socket6-y-free-fixture','driver1-y-reset','driver1-frame-power')", (sid,)).fetchone()]
+                "SELECT 1 FROM motion_2019_gates WHERE session=? AND stage IN ('fixture','print-fixture','socket6-fixture','socket6-sweep-fixture','socket6-diag-fixture','socket6-y-fixture','socket6-y-contact-fixture','socket6-y-search-fixture','socket6-y-free-fixture','driver1-y-reset','driver1-frame-power','driver1-search-power')", (sid,)).fetchone()]
             if owner.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='driver1_trials'").fetchone():
                 powered = [sid for sid in owner.previous_sessions if sid in powered or owner.conn.execute(
                     "SELECT 1 FROM driver1_trials WHERE session=?", (sid,)).fetchone()]
@@ -2141,6 +2147,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--socket6-y-start-in-contact", action="store_true", help="Begin the Y pull with the carriage touching the pad at the fixed frame stop")
     parser.add_argument("--socket6-sweep", action="store_true", help="Replace the quarter-turn with the fixed, separately granted SG_RESULT sweep")
     parser.add_argument("--driver1-frame-gap-edges", type=int, help="Measured active Y edges from optical crossing to fixed frame contact")
+    parser.add_argument("--driver1-threshold-search", action="store_true", help="Automatic scored DRIVER1 contact and free-space series")
     parser.add_argument("--attended-driver1-id", help="Single-use DRIVER1 Y home-side frame-stop session UUID")
     parser.add_argument("--attended-socket6-id", help="Single-use unloaded motor session UUID")
     parser.add_argument("--attended-2019-id", help="Single-use Production motion session UUID")
@@ -2349,6 +2356,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                             "home X/Y, set speed caps and move to start",
                             f"one diagonal across optical Y; expected contact at {args.driver1_frame_gap_edges} edges after crossing; cutoff at {args.driver1_frame_gap_edges + 1000}",
                             "verify PG15 and queued retreat retirement", "confirm power OFF", "release SAFE"]
+                if args.driver1_threshold_search:
+                    sequence[2:5] = ["automatic threshold search, at most 20 numbered trials",
+                                     "Y release, home Y/X, verify SGTHRS write, contact or bidirectional free moves",
+                                     "electrical scoring, no per-pull prompts"]
             if motor6:
                 sequence = ["candidate SAFE with motor power OFF", "confirm unloaded fixture and power ON",
                             "SAFE capability probe", "sample unloaded SG_RESULT at 500, 1000 and 2000 microsteps/s" if args.socket6_sweep else "one fixed quarter-turn out and back", "confirm power OFF", "release SAFE"]
@@ -2591,6 +2602,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     request["socket6_sweep"] = True
                 if driver1:
                     request["driver1_frame_gap_edges"] = args.driver1_frame_gap_edges
+                    if args.driver1_threshold_search:
+                        request["driver1_threshold_search"] = True
                 request[pilot_contract.ATTENDED_FIXTURES[args.action][0]] = attended_id
                 request["attended_confirmation"] = args.attended_confirmation
             if comparison_key:

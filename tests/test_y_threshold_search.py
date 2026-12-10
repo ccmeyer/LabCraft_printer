@@ -8,7 +8,27 @@ from uuid import uuid4
 import pytest
 
 from tools import attended_pressure as attended, pi_hil_session as hil, service_motion
-from tools.y_threshold_search import MAX_PULLS, MAX_THRESHOLD, RepeatComparison, Search, Trial, parse_gate
+from tools.y_threshold_search import FrameSearch, MAX_PULLS, MAX_THRESHOLD, RepeatComparison, Search, Trial, parse_gate
+
+
+@pytest.mark.parametrize("lower,candidate,expected", [
+    (["miss", "hit", "miss"], ["hit"] * 5, "qualified"),
+    (["hit"] * 3, ["hit"] * 5, "lower_neighbor_needs_confirmation"),
+    (["miss"] * 3, ["hit", "hit", "miss", "hit", "hit"], "candidate_did_not_repeat"),
+])
+def test_driver1_frame_boundary_repeats_and_scores_without_operator_input(lower, candidate, expected):
+    search = FrameSearch()
+    low_results, high_results = iter(lower), iter(candidate)
+    while pull := search.next:
+        if pull.fixture == "free":
+            result = "clear"
+        elif not search.checks:
+            result = "hit" if pull.threshold >= 23 else "miss"
+        else:
+            result = next(low_results if pull.threshold == 22 else high_results)
+        search.record_result(pull, result, result == "hit")
+    assert search.status == expected and search.candidate == 23
+    assert len(search.history) <= MAX_PULLS
 
 
 @pytest.mark.parametrize("boundary", range(1, MAX_THRESHOLD + 1))

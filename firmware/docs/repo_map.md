@@ -36,6 +36,8 @@ The [socket 6 pilot](socket6_tmc2209_pilot.md) uses `Socket6Pilot.cpp` for the p
 
 The optional DRIVER1 Y build uses `Driver1Y.cpp` for private PD11 setup and PG15 bridge inhibition. Both TMC qualification builds use `TmcFrameTimer.h` for TIM11 UART framing. `Stepper.cpp`, `Gantry.cpp` and `Orchestrator.cpp` apply the latched fault to ordinary direct motion, coordinated motion and command dispatch. [Fixture and qualification guide](driver1_y_stallguard.md)
 
+`Core/Inc/Driver1Search.h` defines the numbered native motion recipes and the required queue state before re-arming the DRIVER1 diagnostic. The Pi chooses thresholds in `tools/y_threshold_search.py` and scores the two UART records in `tools/qualification/driver1_y_report.py`.
+
 ## 2) Runtime Entry Points and Forever Loops
 
 ### Boot/system init

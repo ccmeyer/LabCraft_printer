@@ -6,8 +6,8 @@
 namespace Driver1Y {
 enum class State { Cold, Checking, Ready, DiagTrip, SetupFailed };
 
-// Only reset constructs a new interlock. The target serializes setup transitions
-// against EXTI. A short rising pulse stays latched after the input falls.
+// A short rising pulse stays latched. Only the exclusive, numbered search can
+// re-arm after a verified trial boundary. The target serializes this against EXTI.
 class Interlock {
     volatile State state = State::Cold;
 public:
@@ -25,6 +25,7 @@ public:
     void failSharedSetup() {
         if (state == State::Ready) state = State::SetupFailed;
     }
+    void startVerifiedTrial() { state = State::Cold; }
     template<class Inhibit> void trip(Inhibit inhibitXY) {
         if (state != State::Checking && state != State::Ready) return;
         state = State::DiagTrip;

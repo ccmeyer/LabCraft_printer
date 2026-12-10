@@ -41,7 +41,7 @@ def test_shared_setup_uses_boot_driver_and_all_installed_enable_inputs_before_x(
     assert "interlock.failSharedSetup()" in setup
     run = body("Orchestrator.cpp", "void Orchestrator::_run()")
     assert run.index("Driver1Y_Prepare();") < run.index("if (usesX && !Driver1Y_SharedReady())")
-    assert run.index("Driver1Y_PrepareShared();") < run.index("xQueueReceive(_cmdQueue")
+    assert run.index("Driver1Y_PrepareShared();") < run.index("xQueueReceive(_cmdQueue, &cmd")
     x_commands = run.split("const bool usesX =")[1].split(";")[0]
     assert "cmd.cmd == CMD_MOVE_Y" not in x_commands
     assert "cmd.cmd == CMD_ABS_XY" in x_commands and "cmd.cmd == CMD_HOME_XY" in x_commands
@@ -57,7 +57,7 @@ def test_timer_witness_is_written_by_the_terminal_motion_path_and_logged_in_task
     assert coord.index("if (driver1Tripped)") < coord.index("const uint32_t stopY") < coord.index("Driver1Y::trippedXyTick")
     assert coord.index("if (status == CoordinatedXyExecutor::TickStatus::Faulted)") < coord.index("Driver1Y_RecordStoppedEdges(DRIVER1_COORD_XY, stopX, stopY)")
     record = body("Driver1Y.cpp", "void Driver1Y_RecordStoppedEdges(")
-    assert "path == activePath && moveSeq && !stoppedSeq && interlock.diagTripped()" in record
+    assert "path == activePath && moveSeq && !stoppedSeq" in record and "interlock.diagTripped()" in record
     assert "Logger" not in record
     dispatch = body("Orchestrator.cpp", "void Orchestrator::executeCommand(")
     assert dispatch.index("serviceDriver1Fault()") < dispatch.index("Driver1Y_BeginMoveWitness") < dispatch.index("switch(cmd.cmd)")
@@ -79,10 +79,13 @@ def test_both_ordinary_timer_paths_apply_the_tested_stop_before_emitting_steps()
 
 def test_queued_and_dequeued_normal_commands_and_clear_resume_reconnect():
     enqueue = body("Orchestrator.cpp", "BaseType_t Orchestrator::enqueueFromISR(")
-    assert enqueue.index("if (_gantryMotionFailureLatched || Driver1Y_Faulted())") < enqueue.index("xQueueSendFromISR(_cmdQueue")
+    assert enqueue.index("bool blocked = _gantryMotionFailureLatched || Driver1Y_Faulted()") < enqueue.index("if (blocked)") < enqueue.index("xQueueSendFromISR(_cmdQueue")
+    assert "Driver1Y_SearchRetired(_lastExecutedCmdNum, _lastRetiredCmdNum, blocked)" in enqueue
     assert "_paused = _gantryMotionFailureLatched || Driver1Y_Faulted()" in enqueue
     run = body("Orchestrator.cpp", "void Orchestrator::_run()")
     assert run.index("xQueueReceive(_cmdQueue") < run.index("executeCommand(cmd)")
+    assert "serviceDriver1Marker(marker)" in run
+    assert run.index("xQueueReceive(_cmdQueue, &cmd") < run.index("serviceDriver1Marker(cmd)") < run.index("_inFlight = cmd")
     assert "_paused = !clearSettled || Driver1Y_Faulted()" in run
     assert "if (_gantryMotionFailureLatched || Driver1Y_Faulted())" in run
     dispatch = body("Orchestrator.cpp", "void Orchestrator::executeCommand(")

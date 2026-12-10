@@ -512,6 +512,7 @@ private:
   void retireCompletedCommand();
 #if LC_DRIVER1_Y
   bool serviceDriver1Fault();
+  bool serviceDriver1Marker(const Command& marker);
   bool _driver1FaultReported = false;
 #endif
 

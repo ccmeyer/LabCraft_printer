@@ -1,6 +1,6 @@
 import pytest
 
-from tools.qualification.driver1_y_report import check_debug, check_frame, check_queue
+from tools.qualification.driver1_y_report import check_debug, check_frame, check_queue, score_search_contact
 
 
 BOOT = "PE8_BIAS pull=2 line=0 exti=rising"
@@ -11,6 +11,28 @@ Y = "[Driver1Y] dispatch=y seq=6"
 XY = "[Driver1Y] dispatch=xy seq=6"
 STOP_Y = "[Driver1Y] PG15 timer-stop seq=6 x=0 y=1100"
 STOP_XY = "[Driver1Y] PG15 timer-stop seq=6 x=73 y=1100"
+
+
+@pytest.mark.parametrize("crossing,y,tripped,expected", [
+    (3208, 4007, True, "early"), (3208, 4008, True, "hit"),
+    (3208, 5007, True, "hit"), (3208, 5008, False, "miss"),
+    (0, 5008, False, None), (3208, 5007, False, None),
+    (3208, 5008, True, None), (3320, 4100, True, None),
+])
+def test_frame_search_scores_the_electrical_boundary(crossing, y, tripped, expected):
+    reason = "PG15 DIAG" if tripped else "no DIAG at edge cap"
+    source = "PG15" if tripped else "guard"
+    capture = ["[YSearch] armed seq=6 SGTHRS=24 TCOOLTHRS=1000", XY,
+               "[YSearch] speed seq=6 TSTEP=745 stealth=1",
+               f"[YFrame] crossing={crossing} gap=800 peak=2000 margin=1000",
+               f"[Driver1Y] {source} timer-stop seq=6 x={round(256*y/5160)} y={y}",
+               f"[Driver1Y] fault={reason}; position invalid; reset and re-home required"]
+    if expected is None:
+        with pytest.raises(ValueError):
+            score_search_contact(capture, 6, 800, 24)
+    else:
+        result = score_search_contact(capture, 6, 800, 24)
+        assert result["result"] == expected and result["edges_after_expected_contact"] == y-crossing-800
 
 
 def test_recorded_frame_recipe_must_match_its_own_cutoff():

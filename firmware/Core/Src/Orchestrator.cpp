@@ -292,6 +292,8 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
 #if LC_DRIVER1_Y
     if (cmd.cmd == CMD_HELLO || cmd.cmd == CMD_GOODBYE || cmd.cmd == CMD_PAUSE ||
         cmd.cmd == CMD_CLEAR) Driver1Y_CancelFrameSession();
+    if (Driver1Y_SearchOwned() && (cmd.cmd == CMD_RESUME || cmd.cmd == CMD_SELFTEST_ABORT ||
+        cmd.cmd == CMD_PAUSE_AFTER_SEQ32)) Driver1Y_CancelFrameSession();
 #endif
 	// special commands — handle immediately
 
@@ -426,7 +428,22 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
 	// A terminal gantry failure is recoverable only through CMD_CLEAR. Keep the
 	// expected frontier fixed so no normal command can become accepted while
 	// the failure latch is active. Control commands were handled above.
-	if (_gantryMotionFailureLatched || Driver1Y_Faulted()) {
+#if LC_DRIVER1_Y
+    bool blocked = _gantryMotionFailureLatched || Driver1Y_Faulted();
+    Driver1Y_ClaimSearch(cmd.seq32, cmd.cmd, cmd.p1u(), cmd.p2u(), cmd.p3u());
+    if (Driver1Y_SearchOwned()) {
+      if (Driver1Y_SearchMarker(cmd.seq32, cmd.cmd, cmd.p1u(), cmd.p2u(), cmd.p3u())) {
+        blocked = _homeFailureLatched || _hasInFlightCommand || _lastAcceptedCmdNum != _lastRetiredCmdNum ||
+            !Driver1Y_SearchRetired(_lastExecutedCmdNum, _lastRetiredCmdNum, blocked);
+      } else {
+        blocked |= !Driver1Y_SearchAdmits(cmd.seq32, cmd.cmd, cmd.p1u(), cmd.p2u(), cmd.p3u(), _lastExecutedCmdNum);
+      }
+    }
+    if (blocked)
+#else
+    if (_gantryMotionFailureLatched || Driver1Y_Faulted())
+#endif
+    {
 		ack.ackResult = ACK_RESULT_BUSY;
 		return enqueueAckFromISR(ack, pxHigherPriorityTaskWoken);
 	}
@@ -1072,6 +1089,26 @@ void Orchestrator::latchGantryMotionFailure(
 }
 
 #if LC_DRIVER1_Y
+bool Orchestrator::serviceDriver1Marker(const Command& marker) {
+  if (!Driver1Y_SearchOwned() || marker.cmd != CMD_SELFTEST_START) return false;
+  const bool fault = _gantryMotionFailureLatched || Driver1Y_Faulted();
+  if (!_homeFailureLatched && !_hasInFlightCommand && (!fault || _driver1FaultReported) &&
+      _lastAcceptedCmdNum == marker.seq32 && _lastRetiredCmdNum+1 == marker.seq32 &&
+      Driver1Y_SearchMarker(marker.seq32, marker.cmd, marker.p1u(), marker.p2u(), marker.p3u()) &&
+      Driver1Y_SearchBegin(marker.seq32, marker.p3u(), _lastExecutedCmdNum, _lastRetiredCmdNum, _gantryMotionFailureLatched)) {
+    taskENTER_CRITICAL();
+    if (!Driver1Y_Faulted()) {
+      _gantryMotionFailureLatched = _driver1FaultReported = _paused = false;
+      _currentCmdNum = _lastExecutedCmdNum = _lastRetiredCmdNum = marker.seq32;
+    }
+    taskEXIT_CRITICAL();
+  } else {
+    Driver1Y_CancelFrameSession();
+    _paused = true;
+  }
+  return true;
+}
+
 bool Orchestrator::serviceDriver1Fault() {
   return Driver1Y::blockFaultedDispatch(Driver1Y_Faulted(), _driver1FaultReported, [&] {
     Driver1Y_LogStoppedEdges();
@@ -1370,6 +1407,9 @@ bool Orchestrator::waitForBits(EventBits_t bits)
   while (true) {
     Watchdog_CheckIn(CRASH_TASK_ORCH);
     drainAckQueue();
+#if LC_DRIVER1_Y
+    Driver1Y_SampleSpeed();
+#endif
 		// If a PAUSE came in, stop waiting immediately.
 		if (Driver1Y_Faulted() || _paused || _pauseRequested || _clearRequested || _shutdownRequested) {
 		  return false;
@@ -1653,6 +1693,19 @@ void Orchestrator::_run() {
 
 	applyPauseAfterWatermark();
 
+#if LC_DRIVER1_Y
+    // Only the next numbered FULL search selector can enter here while a
+    // qualified contact fault is latched. All ordinary commands remain blocked.
+    if (_paused && Driver1Y_SearchOwned()) {
+      Command marker{};
+      if (xQueuePeek(_cmdQueue, &marker, 0) == pdPASS && marker.cmd == CMD_SELFTEST_START &&
+          xQueueReceive(_cmdQueue, &marker, 0) == pdPASS) {
+        drainAckQueue();
+        serviceDriver1Marker(marker);
+        continue;
+      }
+    }
+#endif
 	if (_paused) {
 	  if (_pressurePauseDeferred && Printer::instance()->hasReachedPauseBoundary()) {
 	    pausePressureRegulators();
@@ -1694,6 +1747,9 @@ void Orchestrator::_run() {
         // handler like CMD_SELFTEST_START enters its execution path.
         drainAckQueue();
         // We got a real command—execute it
+#if LC_DRIVER1_Y
+        if (serviceDriver1Marker(cmd)) continue;
+#endif
         _inFlight = cmd;
         CrashLog_SetActiveContext(CRASH_TASK_ORCH, static_cast<uint8_t>(cmd.cmd));
         executeCommand(cmd);
@@ -1708,6 +1764,11 @@ void Orchestrator::executeCommand(const Command &cmd) {
   // Also covers a command already dequeued when EXTI ran. CLEAR/HELLO never
   // reset the independent interlock. Non-actuating SAFE needs no motor rail.
   if (serviceDriver1Fault()) return;
+  if (!Driver1Y_SearchDispatch(cmd.seq32, cmd.cmd, cmd.p1u(), cmd.p2u(), cmd.p3u())) {
+    Driver1Y_CancelFrameSession();
+    serviceDriver1Fault();
+    return;
+  }
 #endif
   bool commandCompleted = true;
 	_hasInFlightCommand = true;

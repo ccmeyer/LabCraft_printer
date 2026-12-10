@@ -1,6 +1,7 @@
 #include "CppUTest/TestHarness.h"
 #include "Driver1YPolicy.h"
 #include "Driver1FrameStop.h"
+#include "Driver1Search.h"
 #include "DirectStepperProfile.h"
 #include "OrchestratorCompletionPolicy.h"
 #include <deque>
@@ -258,6 +259,63 @@ TEST(Driver1Y, FrameArmingRequiresExactHomedGeometrySpeedAndSingleUse) {
     LONGS_EQUAL(800, trial.gap);
     trial.active = false;
     CHECK_FALSE(trial.arm(8000, 3200, 7744, -1960, 2000, true, 0));
+}
+
+TEST(Driver1Y, SearchGrantsOnlyTheNumberedTrialsBoundedReleaseAndNativeControls) {
+    Driver1Y::Search s;
+    CHECK_FALSE(s.marker(1, 0xfa, 1, 0, 0x9018));
+    s.owned = true;
+    CHECK_FALSE(s.marker(1, 0xfa, 0, 0, 0x9018));
+    CHECK_FALSE(s.marker(1, 0xfa, 1, 0, 0x9014));
+    CHECK(s.marker(1, 0xfa, 1, 0, 0x9018));
+    s.begin(1, 0x9018);
+    CHECK(s.allowed(2, 6, 3000, 1000, 1000));
+    CHECK(s.allowed(3, 5, 3000, 1000, 1000));
+    CHECK(s.allowed(7, 0x0e, 7744, uint32_t(-1960), 2000));
+    CHECK_FALSE(s.allowed(7, 0x0e, 7744, uint32_t(-1962), 2000));
+    CHECK(s.allowed(8, 3, 1, 50, 2000));
+    CHECK_FALSE(s.marker(1, 0xfa, 1, 0, 0x9018));
+    CHECK_FALSE(s.marker(9, 0xfa, 1, 0, 0xa071)); // SGTHRS 49
+    CHECK(s.marker(9, 0xfa, 1, 0, 0xa057));
+    s.begin(9, 0xa057);
+    CHECK(s.allowed(10, 3, 1, 2400, 1000));
+    CHECK_FALSE(s.allowed(10, 3, 0, 2400, 1000));
+    CHECK_FALSE(s.allowed(10, 5, 3000, 1000, 1000));
+    CHECK(s.allowed(11, 6, 3000, 1000, 1000));
+    CHECK(s.allowed(16, 0x40, 1, 40000, 0));
+    CHECK(s.allowed(17, 0x0e, 8000, 3920, 40000));
+    CHECK_FALSE(s.allowed(17, 0x0e, 8000, uint32_t(-1960), 2000));
+    CHECK(s.allowed(20, 0x0e, 8000, 3200, 40000));
+    s.number = 20;
+    CHECK_FALSE(s.marker(21, 0xfa, 1, 0, 0x9518));
+    s.canceled = true;
+    CHECK_FALSE(s.allowed(20, 0x0e, 8000, 3200, 40000));
+}
+
+TEST(Driver1Y, SearchOwnershipRequiresTheFirstSelectorAndQualifiedTerminalEvidence) {
+    Driver1Y::Search s;
+    s.eligible = true;
+    s.claim(1, 0xfa, 0, 0, 0); // ordinary SAFE after an incidental matching nonce
+    s.claim(1, 0xfa, 1, 0, 0x9018);
+    CHECK_FALSE(s.owned);
+    s.eligible = true;
+    s.claim(1, 0xfa, 1, 0, 0x9018);
+    CHECK(s.owned);
+    CHECK(s.retired(0, 0, false, 0, false, false));
+    CHECK_FALSE(s.retired(0, 0, true, 0, false, false));
+    s.begin(1, 0x9018);
+    CHECK(s.retired(6, 8, true, 7, true, false));
+    CHECK(s.retired(6, 8, true, 7, false, true));
+    CHECK_FALSE(s.retired(6, 8, true, 7, false, false));
+    CHECK_FALSE(s.retired(6, 8, true, 7, true, true));
+    CHECK_FALSE(s.retired(6, 7, true, 7, true, false));
+    CHECK_FALSE(s.retired(7, 8, true, 7, true, false));
+    CHECK_FALSE(s.retired(6, 8, true, 6, true, false));
+    s.begin(9, 0xa057);
+    CHECK(s.retired(20, 20, false, 0, false, false));
+    CHECK_FALSE(s.retired(19, 20, true, 20, true, false));
+    s.canceled = true;
+    CHECK_FALSE(s.retired(20, 20, false, 0, false, false));
 }
 
 TEST(Driver1Y, FrameRecipeRequiresBothHomesBothCapsAndTheKnownStartInOrder) {
