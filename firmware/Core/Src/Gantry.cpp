@@ -268,7 +268,7 @@ CoordinatedStartStatus Gantry::startCoordinatedXY(int64_t dx,
   Stepper* sy = Stepper::stepperY();
   Stepper* sz = Stepper::stepperZ();
 #if LC_DRIVER1_Y
-  if (!Driver1Y_Ready()) {
+  if (!Driver1Y_Ready() || !Driver1Y_SharedReady()) {
     _coordinatedStartStatus = CoordinatedStartStatus::HardwareMismatch;
     return _coordinatedStartStatus;
   }
@@ -760,6 +760,13 @@ bool Gantry::_handleCoordinatedTim2BodyFromIsr() {
 #endif
       CoordinatedXyExecutor::onTimerUpdate(
           _coordinatedPlan, _coordinatedCursor, tick);
+#if LC_DRIVER1_Y
+  if (driver1Tripped && status == CoordinatedXyExecutor::TickStatus::Faulted) {
+    Driver1Y_RecordStoppedEdges(DRIVER1_COORD_XY,
+        _coordinatedXEdgeOffset + _coordinatedCursor.xActiveEdges,
+        _coordinatedYEdgeOffset + _coordinatedCursor.yActiveEdges);
+  }
+#endif
   _observeCoordinatedArr(tick.arr);
   const uint8_t edgeMask = static_cast<uint8_t>(tick.edgeMask);
   const uint8_t highMask = static_cast<uint8_t>(tick.highMask);

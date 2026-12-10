@@ -44,10 +44,30 @@ A PG15 rising edge inhibits the Y bridge and both X bridges and latches the faul
 
 Run the normal firmware gate and `tests/test_driver1_y_bindings.py`. The C++ regressions inject DIAG at each edge boundary of a 40-edge direct move and through both signs of a coordinated move, exercise queue retirement and inject failure at every configuration transaction. The Python checks verify that the tested logic is connected to the target IRQ, timers, queue and control-command paths. These tests establish software behavior. They do not measure interrupt latency, carriage coasting, holding torque or the physical threshold on LC-001.
 
-The offline qualification passed all 570 firmware host tests and 13 target-binding and SAFE-contract tests. The Production and Socket6YSweep compatibility builds also passed. The tested DRIVER1 image was 321,320 bytes, SHA-256 `5d4fba42abad949531dd15b7c8b56a87a21f3b1896bce3db46294f539999992d`. Rebuilds have a new embedded build time.
+The first DRIVER1 qualification image was 321,320 bytes, SHA-256 `5d4fba42abad949531dd15b7c8b56a87a21f3b1896bce3db46294f539999992d`. Its offline qualification passed 570 firmware host tests and 13 target-binding and SAFE-contract tests.
+
+### Shared X drivers after motor power comes on
+
+The two X drivers receive the normal TMC2208 settings on the existing shared wire. The ordinary initialization transmits them at MCU boot, when this fixture has the motor rail off. The DRIVER1 qualification build sends the same four cached register values again on the first X-capable command after the private Y handshake. A Y-only move does not trigger the broadcast. Each populated bridge must have its enable output and input high before every write and after the last write. The stepper enable path is inhibited during transmission. A failed transmission, active enable or DIAG blocks motion until reset. A completed broadcast proves MCU transmission. The shared bus cannot acknowledge each receiver independently. Keep VM on for the entire powered trial.
+
+The updated DRIVER1 image is 322,864 bytes, SHA-256 `50def7c8a8c4afdecdef17bf705d219bd57772db1ccc9987354f0ec408c28b8c`. Both Debug profiles built. The firmware gate passed 572 host tests and the focused Python run passed 17 checks covering target bindings, offline evidence and the SAFE contract. Rebuilds embed a new build time.
+
+### Evidence for each native motion trial
+
+LC-001's command port is `/dev/ttyAMA0`. The Pi also enumerated its CP2102 log adapter as `/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0`. For each trial, capture the Octopus USART1 log at 115200 from before the witnessed boot and keep the ordered command-port status frames from that same trial. The timer that takes the PG15 stop saves the command sequence and its emitted X and Y edge counts. The command task prints them. Compare the operator's observation of the carriage with those counts. The counts measure electrical commands and cannot measure coast or skipped motor steps.
+
+The offline reviewer reads a raw boot log and decoded status JSONL with receive sequence (`rx`) and reader `generation`. Supply the primary move's sequence and its authorized X and Y edge counts. The X count is zero for direct Y.
+
+```text
+python -m tools.qualification.driver1_y_report MOVE_SEQ X_EDGES Y_EDGES BOOT_LOG QUEUE_STATUS_JSONL
+```
+
+Require successful Y setup, the shared broadcast for XY, primary dispatch, a matching PG15 timer stop partway through the intended move and no successor dispatch. The MCU status must show the successor waiting while the first command runs, then an empty paused queue with both commands retired and the last successful command still preceding the pair. A generic planner fault, a switch event, a stale boot log or an observation that the carriage stopped cannot qualify the trial alone.
 
 ## First attended check and rollback
 
 Keep motor power off through flash and the non-actuating SAFE checks. With the fully isolated connections verified, qualify the actual home switch and DIAG separately, then use bounded Y-only and coordinated XY commands with a second move already queued. Capture the DRIVER1 setup log, the PG15 fault, the execution frontier, actual motion and whether any follow-on command starts. Each fault terminates that trial. A controlled reset and re-home are required between trips. Keep the powered motion interval continuous. Loss of driver VM can erase volatile register settings and requires fresh setup before any further motion.
+
+The operator confirmed the padded stop is away from Y home and covers the planned 2 mm sideways X travel. Use the same visible start mark about 10 mm before the pad for each contact trial. Clear the full homing and return path separately. After release of a faulted carriage, its commanded position at the previous trip is invalid. Establish the return to the mark in the fresh home coordinate system. The DRIVER6 2750 lane describes a different connector and actuator. The offline reviewer opens files only and does not launch a powered trial.
 
 For rollback, inhibit motor power before reset or DFU, restore and verify released firmware and SAFE. Isolate all Octopus power and backfeeds again before touching wiring. For normal released operation reinstall the original DRIVER1 TMC2208, restore its photographed jumper layout and original shared PDN connection, remove the test DIAG wire and keep Y on J4 and the home switch on J29. The previous socket 6 experimental configuration is documented separately. A successful release flash alone does not restore the wiring.

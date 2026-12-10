@@ -29,6 +29,41 @@ def test_driver1_exti_cuts_actual_xy_enables_preserving_y_home_and_other_exti():
     assert "&htim7" in y and "s2.attachLimitSwitch(GPIOG, GPIO_PIN_9);" in y
 
 
+def test_shared_setup_uses_boot_driver_and_all_installed_enable_inputs_before_x():
+    gpio = body("Driver1Y.cpp", "bool installedBridgesDisabled()")
+    for port, pins in (("a", "GPIO_PIN_0"), ("f", "GPIO_PIN_14 | GPIO_PIN_15 | GPIO_PIN_1"),
+                       ("g", "GPIO_PIN_5 | GPIO_PIN_2")):
+        assert f"uint32_t {port} = {pins};" in gpio
+        assert f"(GPIO{port.upper()}->IDR & GPIO{port.upper()}->ODR & {port}) == {port}" in gpio
+    setup = body("Driver1Y.cpp", "void Driver1Y_PrepareShared()")
+    assert "shared.apply(TMC2208Driver::instance()" in setup
+    assert "Driver1Y_Ready() && installedBridgesDisabled()" in setup
+    assert "interlock.failSharedSetup()" in setup
+    run = body("Orchestrator.cpp", "void Orchestrator::_run()")
+    assert run.index("Driver1Y_Prepare();") < run.index("if (usesX && !Driver1Y_SharedReady())")
+    assert run.index("Driver1Y_PrepareShared();") < run.index("xQueueReceive(_cmdQueue")
+    x_commands = run.split("const bool usesX =")[1].split(";")[0]
+    assert "cmd.cmd == CMD_MOVE_Y" not in x_commands
+    assert "cmd.cmd == CMD_ABS_XY" in x_commands and "cmd.cmd == CMD_HOME_XY" in x_commands
+    enable = body("Stepper.cpp", "bool Stepper::_driver1BlocksStart()")
+    assert "if (Driver1Y_SharedSending()) return true;" in enable
+    assert "!Driver1Y_Ready() || !Driver1Y_SharedReady()" in enable
+
+
+def test_timer_witness_is_written_by_the_terminal_motion_path_and_logged_in_task_context():
+    step = body("Stepper.cpp", "void Stepper::_stepTick()")
+    assert step.index("stopDirectIfBlocked") < step.index("Driver1Y_RecordStoppedEdges(DRIVER1_DIRECT_Y")
+    coord = body("Gantry.cpp", "bool Gantry::_handleCoordinatedTim2BodyFromIsr()")
+    assert "driver1Tripped && status == CoordinatedXyExecutor::TickStatus::Faulted" in coord
+    assert "Driver1Y_RecordStoppedEdges(DRIVER1_COORD_XY" in coord
+    record = body("Driver1Y.cpp", "void Driver1Y_RecordStoppedEdges(")
+    assert "path == activePath && moveSeq && !stoppedSeq && interlock.diagTripped()" in record
+    assert "Logger" not in record
+    dispatch = body("Orchestrator.cpp", "void Orchestrator::executeCommand(")
+    assert dispatch.index("serviceDriver1Fault()") < dispatch.index("Driver1Y_BeginMoveWitness") < dispatch.index("switch(cmd.cmd)")
+    assert "Driver1Y_LogStoppedEdges()" in body("Orchestrator.cpp", "bool Orchestrator::serviceDriver1Fault()")
+
+
 def test_both_ordinary_timer_paths_apply_the_tested_stop_before_emitting_steps():
     step = body("Stepper.cpp", "void Stepper::_stepTick()")
     assert step.index("stopDirectIfBlocked") < step.index("HAL_GPIO_TogglePin(")

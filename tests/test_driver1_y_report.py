@@ -1,0 +1,49 @@
+import pytest
+
+from tools.qualification.driver1_y_report import check_debug, check_queue
+
+
+BOOT = "PE8_BIAS pull=2 line=0 exti=rising"
+READY = "[Driver1Y] setup=ready uart=ok op=0 SGTHRS=20 TCOOLTHRS=1000"
+SHARED = "[Driver1Y] shared2208=transmitted"
+TRIP = "[Driver1Y] fault=PG15 DIAG; position invalid; reset and re-home required"
+Y = "[Driver1Y] dispatch=y seq=6"
+XY = "[Driver1Y] dispatch=xy seq=6"
+STOP_Y = "[Driver1Y] PG15 timer-stop seq=6 x=0 y=1100"
+STOP_XY = "[Driver1Y] PG15 timer-stop seq=6 x=73 y=1100"
+
+
+def test_driver1_log_requires_live_setup_and_qualified_fault_for_each_path():
+    check_debug([BOOT, READY, Y, STOP_Y, TRIP], move=6, x_edges=0, y_edges=3000)
+    check_debug([BOOT, READY, SHARED, XY, STOP_XY, TRIP], move=6, x_edges=200, y_edges=3000)
+    for bad in ([READY, SHARED, TRIP], [BOOT, READY, SHARED], [BOOT, READY, TRIP],
+                [BOOT, READY, "[Driver1Y] shared2208=failed", TRIP],
+                [BOOT, READY, SHARED, "[Gantry] motion failure latched reason=planner"],
+                [BOOT, READY, SHARED, XY, BOOT, STOP_XY, TRIP], [BOOT, TRIP, READY, SHARED],
+                [BOOT, READY, SHARED, XY, STOP_Y, TRIP],
+                [BOOT, READY, SHARED, XY, STOP_XY.replace("seq=6", "seq=5"), TRIP],
+                [BOOT, READY, SHARED, XY, STOP_XY.replace("1100", "3000"), TRIP],
+                [BOOT, READY, SHARED, XY, STOP_XY, TRIP, Y.replace("seq=6", "seq=7")]):
+        with pytest.raises(ValueError):
+            check_debug(bad, move=6, x_edges=200, y_edges=3000)
+    with pytest.raises(ValueError):
+        check_debug([BOOT, READY, SHARED, Y, STOP_Y, TRIP], move=6, x_edges=0, y_edges=3000)
+
+
+def status(rx, current, completed, accepted, retired, depth, paused):
+    return dict(rx=rx, generation=1, Current_command=current, Last_completed=completed,
+                Last_accepted=accepted, Last_retired=retired, cmd_depth=depth, Transport_paused=paused)
+
+
+def test_queue_retirement_preserves_last_successful_command():
+    idle = status(10, 5, 5, 5, 5, 0, 0)
+    pending = status(12, 6, 5, 7, 5, 1, 0)
+    tripped = status(14, 7, 5, 7, 7, 0, 1)
+    check_queue([idle, pending, tripped], move=6)
+    for invalid in ([idle, tripped], [idle, pending], [idle, pending, dict(tripped, Last_completed=6)],
+                    [idle, pending, dict(tripped, Transport_paused=0)], [idle, pending, dict(tripped, rx=10)],
+                    [idle, pending, dict(tripped, generation=2)],
+                    [idle, pending, status(13, 7, 5, 7, 6, 0, 0), tripped],
+                    [idle, pending, tripped, dict(tripped, rx=16, Transport_paused=0)]):
+        with pytest.raises(ValueError):
+            check_queue(invalid, move=6)

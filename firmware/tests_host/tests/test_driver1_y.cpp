@@ -35,6 +35,61 @@ struct Snapshot {
 
 TEST_GROUP(Driver1Y) {};
 
+namespace {
+struct SharedCarrier {
+    unsigned writes = 0, failAt = 0, order = 0;
+    bool transmit(unsigned reg) {
+        order = order * 10 + reg;
+        return ++writes != failAt;
+    }
+    bool writeGCONF() { return transmit(1); }
+    bool writeCHOPCONF() { return transmit(2); }
+    bool writePWMCONF() { return transmit(3); }
+    bool writeTPWMTHRS() { return transmit(4); }
+};
+}
+
+TEST(Driver1Y, PoweredSharedSetupSendsBootRegistersOnceAndStopsAtFirstUartFailure) {
+    const unsigned prefixes[] = {0, 1, 12, 123, 1234};
+    for (unsigned failAt = 0; failAt <= 4; ++failAt) {
+        Driver1Y::SharedDriverSetup setup;
+        SharedCarrier bus;
+        bus.failAt = failAt;
+        auto safe = [&] { return setup.sending() && !setup.sent(); };
+        CHECK_EQUAL(failAt == 0, setup.apply(&bus, safe));
+        const unsigned writes = failAt ? failAt : 4;
+        LONGS_EQUAL(writes, bus.writes);
+        LONGS_EQUAL(prefixes[writes], bus.order);
+        CHECK_FALSE(setup.sending());
+        CHECK_EQUAL(!failAt, setup.apply(&bus, safe));
+        LONGS_EQUAL(writes, bus.writes);
+    }
+}
+
+TEST(Driver1Y, EnabledBridgeOrTripBeforeDuringOrAfterBroadcastRefusesArming) {
+    for (unsigned failGuard = 0; failGuard <= 4; ++failGuard) {
+        Driver1Y::Interlock interlock;
+        CHECK(interlock.begin());
+        interlock.finish(true);
+        Driver1Y::SharedDriverSetup setup;
+        SharedCarrier bus;
+        unsigned guard = 0;
+        CHECK_FALSE(setup.apply(&bus, [&] { return guard++ != failGuard; }));
+        LONGS_EQUAL(failGuard, bus.writes);
+        CHECK_FALSE(setup.apply(&bus, [] { return true; }));
+        interlock.failSharedSetup();
+        CHECK(interlock.faulted());
+        CHECK_FALSE(interlock.diagTripped());
+        CHECK_FALSE(interlock.begin());
+    }
+    Driver1Y::Interlock interlock;
+    CHECK(interlock.begin());
+    interlock.finish(true);
+    interlock.trip([] {});
+    interlock.failSharedSetup();
+    CHECK(interlock.diagTripped());
+}
+
 TEST(Driver1Y, PrivateDriverUsesProductionEdgesAndAcknowledgesEveryWriteAcrossCounterWrap) {
     Carrier carrier;
     POINTERS_EQUAL(nullptr, Driver1Y::configure(carrier));

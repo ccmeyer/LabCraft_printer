@@ -22,10 +22,35 @@ public:
     void finish(bool verified) {
         if (state == State::Checking) state = verified ? State::Ready : State::SetupFailed;
     }
+    void failSharedSetup() {
+        if (state == State::Ready) state = State::SetupFailed;
+    }
     template<class Inhibit> void trip(Inhibit inhibitXY) {
         if (state != State::Checking && state != State::Ready) return;
         state = State::DiagTrip;
         inhibitXY();
+    }
+};
+
+// One broadcast per boot, on the first X-capable command after Y's live
+// handshake. The shared 2208 bus has no per-driver acknowledgment.
+class SharedDriverSetup {
+    enum class Phase { Cold, Sending, Sent, Failed };
+    volatile Phase phase = Phase::Cold;
+public:
+    bool sent() const { return phase == Phase::Sent; }
+    bool sending() const { return phase == Phase::Sending; }
+
+    template<class Driver, class SafeToWrite>
+    bool apply(Driver *driver, SafeToWrite safeToWrite) {
+        if (phase != Phase::Cold) return sent();
+        phase = Phase::Sending;
+        const bool ok = driver && safeToWrite() && driver->writeGCONF()
+            && safeToWrite() && driver->writeCHOPCONF()
+            && safeToWrite() && driver->writePWMCONF()
+            && safeToWrite() && driver->writeTPWMTHRS() && safeToWrite();
+        phase = ok ? Phase::Sent : Phase::Failed;
+        return ok;
     }
 };
 

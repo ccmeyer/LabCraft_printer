@@ -1070,6 +1070,7 @@ void Orchestrator::latchGantryMotionFailure(
 #if LC_DRIVER1_Y
 bool Orchestrator::serviceDriver1Fault() {
   return Driver1Y::blockFaultedDispatch(Driver1Y_Faulted(), _driver1FaultReported, [&] {
+    Driver1Y_LogStoppedEdges();
     Logger::instance()->log("[Driver1Y] fault=%s; position invalid; reset and re-home required\r\n",
                             Driver1Y_FaultName());
     if (_gantryMotionFailureLatched) return; // active move already captured its detailed snapshot
@@ -1663,15 +1664,20 @@ void Orchestrator::_run() {
 #if LC_DRIVER1_Y
     // Leave the first XY/enable command in the queue throughout the UART
     // handshake. A PAUSE, CLEAR or GOODBYE arriving there is handled normally.
-    if (!Driver1Y_Ready()) {
+    if (!Driver1Y_Ready() || !Driver1Y_SharedReady()) {
       if (Driver1Y_Faulted() || xQueuePeek(_cmdQueue, &cmd, pdMS_TO_TICKS(50)) != pdPASS)
         continue;
-      switch (cmd.cmd) {
-        case CMD_ENABLE_MOTORS: case CMD_HOME_X: case CMD_HOME_Y: case CMD_HOME_XY:
-        case CMD_MOVE_X: case CMD_MOVE_Y: case CMD_ABS_X: case CMD_ABS_Y: case CMD_ABS_XY:
-          (void)Driver1Y_Prepare();
-          continue;
-        default: break;
+      const bool usesX = cmd.cmd == CMD_ENABLE_MOTORS || cmd.cmd == CMD_HOME_X ||
+          cmd.cmd == CMD_HOME_XY || cmd.cmd == CMD_MOVE_X || cmd.cmd == CMD_ABS_X ||
+          cmd.cmd == CMD_ABS_XY;
+      const bool usesY = cmd.cmd == CMD_HOME_Y || cmd.cmd == CMD_MOVE_Y || cmd.cmd == CMD_ABS_Y;
+      if ((usesX || usesY) && !Driver1Y_Ready()) {
+        (void)Driver1Y_Prepare();
+        continue;
+      }
+      if (usesX && !Driver1Y_SharedReady()) {
+        Driver1Y_PrepareShared();
+        continue;
       }
     }
 #endif
@@ -1710,6 +1716,12 @@ void Orchestrator::executeCommand(const Command &cmd) {
 	    _currentCmdNum = (uint32_t(_seqEpoch) << 8) | uint32_t(cmd.seq8);
 	  }
   sampleOrchStack(ORCH_STACK_PHASE_CMD_START);
+#if LC_DRIVER1_Y
+  Driver1Move path = DRIVER1_NO_TRIAL_MOVE;
+  if (cmd.cmd == CMD_MOVE_Y || cmd.cmd == CMD_ABS_Y) path = DRIVER1_DIRECT_Y;
+  if (cmd.cmd == CMD_ABS_XY) path = DRIVER1_COORD_XY;
+  Driver1Y_BeginMoveWitness(path, _currentCmdNum);
+#endif
 //  _currentCmdNum = cmd.seq;
 
   // clear done‐bits

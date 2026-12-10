@@ -1550,7 +1550,9 @@ bool Stepper::_readCoordinatedStepHigh(bool& high) const
 
 #if LC_DRIVER1_Y
 bool Stepper::_driver1BlocksStart() const {
-  if (_axis == X_AXIS || _axis == Y_AXIS) return !Driver1Y_Ready();
+  if (Driver1Y_SharedSending()) return true;
+  if (_axis == X_AXIS) return !Driver1Y_Ready() || !Driver1Y_SharedReady();
+  if (_axis == Y_AXIS) return !Driver1Y_Ready();
   return _axis == Z_AXIS && Driver1Y_Faulted();
 }
 #endif
@@ -1750,6 +1752,8 @@ void Stepper::_stepTick() {
   if (xy && Driver1Y::stopDirectIfBlocked(!Driver1Y_Ready(),
           _directMoveSnapshot, _pos, _directMoveEmittedOffset + _togglesDone,
           [&] { stop(); }, [&] { _writeCoordinatedStep(false); }, [&] {
+              if (_axis == Y_AXIS)
+                  Driver1Y_RecordStoppedEdges(DRIVER1_DIRECT_Y, 0, _directMoveSnapshot.emittedEdges);
               BaseType_t woken = pdFALSE;
               xEventGroupSetBitsFromISR(Orchestrator::getDoneEvents(), _doneBit, &woken);
               portYIELD_FROM_ISR(woken);
