@@ -69,11 +69,14 @@ class XBoard(SimulatedBoard):
                 if self.fault == "wrong source":
                     source = "PG15"
                 offset = offsets[self.contacts] if self.contacts < 3 else self.ref + (32 if self.contacts % 2 else -32)
-                missed = self.fault == "contact miss at 24" and self.threshold == 24
-                evidence = contact_lines(1248 if missed else offset, self.ref, source="guard" if missed else source,
+                if self.threshold == 24 and self.fault == "contact miss at 24":
+                    offset, source = 1248, "guard"
+                elif self.threshold == 24 and self.fault == "late acquisition at 24":
+                    offset = 1143
+                evidence = contact_lines(offset, self.ref, source=source,
                                          rate=self.rate, seq=seq, trial=self.number, setting=self.threshold)
                 self.log.extend(row for row in evidence if not (self.fault == "missing speed" and "speed seq" in row))
-                if not missed:
+                if self.ref is not None or offset <= policy.XFrameSearch.MAX_REFERENCE:
                     self.contacts += 1
                 if self.contacts == 3:
                     self.ref = 887
@@ -110,7 +113,7 @@ def test_cutoff_only_and_invalid_evidence_cannot_learn_contact():
     search = policy.XFrameSearch()
     trial = policy.Trial(2, 24, "contact")
     assert report.score_x_contact(contact_lines(1248, None, source="guard"), 9, search, trial)["result"] == "miss"
-    for offset, source in ((1248, "X-left PE3 DIAG"), (880, "guard"), (880, "PG15"), (1121, "both X DIAG")):
+    for offset, source in ((1248, "X-left PE3 DIAG"), (1249, "both X DIAG"), (1143, "guard"), (1143, "PG15")):
         with pytest.raises(ValueError):
             report.score_x_contact(contact_lines(offset, None, source=source), 9, search, trial)
     assert search.reference is None
@@ -121,6 +124,32 @@ def test_cutoff_only_and_invalid_evidence_cannot_learn_contact():
         rows = [s.replace(original, damaged) for s in contact_lines(880, None)]
         with pytest.raises(ValueError):
             report.score_x_contact(rows, 9, search, trial)
+
+
+@pytest.mark.parametrize("offset,outcome", [(1120, "reference_sample"), (1121, "late"),
+                                           (1143, "late"), (1247, "late")])
+def test_late_acquisition_trips_retune_without_calibrating(offset, outcome):
+    search = policy.XFrameSearch()
+    search.record_result(search.next, "clear", False)
+    row = report.score_x_contact(contact_lines(offset, None), 9, search, search.next)
+    assert (row["result"], row["edges_after_crossing"], row["cutoff_edges"]) == (outcome, offset, 1248)
+    search.record_result(search.next, row["result"], row["diag"], edges_after_crossing=offset)
+    assert search.reference is None and search.hits == 0
+    if outcome == "late":
+        assert search.samples == [] and not row["within_contact_tolerance"]
+        assert (search.next.threshold, search.next.fixture, search.rate) == (27, "free", 2000)
+    else:
+        assert search.samples == [1120] and search.next.fixture == "contact"
+
+
+@pytest.mark.parametrize("missing", ["[XSearch] speed", "[DualX] inhibited", "[XTiming]", "[DualX] dispatch"])
+def test_incomplete_late_acquisition_evidence_cannot_retune(missing):
+    search = policy.XFrameSearch()
+    search.record_result(search.next, "clear", False)
+    lines = [line for line in contact_lines(1143, None) if not line.startswith(missing)]
+    with pytest.raises(ValueError):
+        report.score_x_contact(lines, 9, search, search.next)
+    assert (search.next.number, search.next.threshold, search.next.fixture) == (2, 24, "contact")
 
 
 def test_search_requires_its_own_grant_and_accepts_no_host_gap():

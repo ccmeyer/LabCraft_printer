@@ -266,9 +266,10 @@ def score_x_contact(lines, move, search, pull):
         outcome = "miss"
     elif not confirmed:
         outcome = "early"
+    elif ref is None and offset > search.MAX_REFERENCE:
+        # A verified trip before the hard cutoff can guide tuning without setting the reference.
+        outcome = "late"
     elif ref is None:
-        if offset > search.MAX_REFERENCE:
-            raise ValueError("X DIAG outside the reference acquisition window")
         outcome = "reference_sample" if offset >= search.MIN_REFERENCE else "early"
     elif after < -search.TOLERANCE:
         outcome = "early"
