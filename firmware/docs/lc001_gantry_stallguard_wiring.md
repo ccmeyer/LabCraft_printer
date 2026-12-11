@@ -24,9 +24,9 @@ Fit **J24C 7–8** under the empty DRIVER7 socket to connect hole 4 to PD3. The 
 | X right / primary | DRIVER2, **M3**. LC-001 drawing marks XR at MOTOR2_1. J7 and J5 are parallel outputs of the same driver; keep the original plug in place. | **J8A/B/C/D all open**, MS1/MS2 low, address 0 | J18-1 → DRIVER6 hole 7, PE2 | X home **J27 / PG6**, shared by both X motors |
 | X left / secondary | DRIVER3, **M4**, MOTOR3 / J6 | **J9A 2–3 only** (MS1 to 3V3). J9B/C/D open, MS2 low, address 1 | J19-1 → DRIVER6 hole 8, PE3 | Same J27 / PG6 |
 | Y, keep as installed | DRIVER1, **M2**, MOTOR1 / J4 | **J2C 7–8 only**, PD11 UART at address 0. Top PDN post free. | Existing **J17-1 → J23-2 / PG15**, rising EXTI15. Keep J34 empty. | **J29 / PG9** |
-| Z, future conversion | DRIVER0, **M1**, MOTOR0 / J3. Keep the current TMC2208 and its wiring during X qualification. | When converting Z, remove only its legacy PDN branch and fit **J1C 7–8 only**, PC4 UART at address 0. | Future wire **J16-1 → empty DRIVER6 hole 4**. Fit **J25C 7–8** then to route it to **PE1 / EXTI1**. | **J31 / PG10** |
+| Z, future conversion | DRIVER0, **M1**, MOTOR0 / J3. Keep the current TMC2208 and its wiring during X qualification. | When converting Z, remove only its legacy PDN branch and fit **J1C 7–8 only**, PC4 UART at address 0. | Future wire **J16-1 → empty DRIVER6 hole 4**. **J25C 7–8** connects that hole to **PE1 / EXTI1**. | **J31 / PG10** |
 
-During X bring-up leave J25A/B/C/D open at DRIVER6 and only J24C 7–8 fitted at DRIVER7. No bridge goes across J18 or J19. Their pin 2s lead to existing printer switch circuits (PG10 and PG11). Preserve the Y wire on J17-1 and J23-2 without bridging either header. The future Z lead uses J16-1 without a bridge across J16; J16-2 belongs to X home.
+During X bring-up, DRIVER6 stays empty of carriers and **hole 4 stays unwired**. J25C 7–8 can already be fitted or left open. It connects only PE1 to hole 4. The X DIAG wires use holes 7 and 8 directly. Leave the other J25 shunts open. At DRIVER7 fit only J24C 7–8. No bridge goes across J18 or J19. Their pin 2s lead to existing printer switch circuits (PG10 and PG11). Preserve the Y wire on J17-1 and J23-2 without bridging either header. The future Z lead uses J16-1 without a bridge across J16; J16-2 belongs to X home.
 
 ## Identify the contacts before plugging in
 
@@ -46,6 +46,17 @@ The proposed X candidate uses **PF2 (DRIVER4_CS)** to send one copy of the exist
 4. Verify the two X UARTs are isolated from each other. Each new DIAG must reach only its listed input, with no direct short to the other DIAG, the adjacent endstop pin 2 or a supply. Compare direct continuity with the shorted probe leads. On-board pull resistors can produce a finite resistance. At DRIVER3 confirm MS1-to-3V3 continuity and MS2 unstrapped.
 
 **PE4 (R, J15C 7–8)** is an alternative feed if the R carrier passes the same contact-4 check and the candidate is built for PE4. Fit only the selected feed jumper. **PC4 (Z, J1C 7–8)** is also a possible GPIO transmitter. Reserving PC4 for the future private Z UART lets P continue feeding R when Z's shared branch is removed.
+
+## Reserve two stall inputs for the pressure regulators
+
+Leave these contacts unwired for X qualification. After Z has its own UART and both regulators have TMC2209s, P and R can reuse their common PDN wire and **PF2**. Give the two drivers different MS1/MS2 addresses and have firmware release PF2 to receive each reply. This adds **zero UART pins and two DIAG inputs**. The transition from the shared, transmit-only TMC2208 arrangement needs a matching firmware candidate.
+
+| Future TMC2209 | Candidate DIAG wire | STM32 interrupt |
+| --- | --- | --- |
+| P / print regulator, DRIVER4 | J20 pin 1 → empty DRIVER6 control-row hole 1 (EN6) | PD4 / EXTI4 |
+| R / refuel regulator, DRIVER5 | J21 pin 1 → empty DRIVER7 control-row hole 1 (EN7) | PE0 / EXTI0 |
+
+The pinout and firmware interrupt assignments leave lines 4 and 0 available alongside the X, Y and planned Z DIAG inputs. These routes leave the regulator limit switches connected. J20 and J21 must stay unbridged. Before installing these future leads, verify both EN contacts on LC-001 with power isolated, qualify their board bias and DIAG levels with the bridges disabled, and configure both MCU pins as inputs throughout startup. The socket-6 pilot drives EN6 as an output and is incompatible with a P DIAG lead on PD4.
 
 ## Firmware handoff and recovery
 

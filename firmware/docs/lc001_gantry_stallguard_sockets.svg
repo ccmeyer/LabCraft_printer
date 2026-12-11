@@ -43,6 +43,8 @@
   </g>
   <use xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#row" x="466"/>
 
+  <text class="note future" x="164" y="186">Reserve for P DIAG · PD4</text>
+  <text class="note future" x="626" y="186">Reserve for R DIAG · PE0</text>
   <circle class="future" cx="61" cy="282" r="6"/>
   <text class="label future" x="164" y="288">Future Z DIAG · J16-1 → PE1</text>
   <circle class="diag" cx="61" cy="384" r="6"/><circle class="diag" cx="61" cy="418" r="6"/>
@@ -52,8 +54,8 @@
   <text class="label uart" x="626" y="288">X right UART · PD3 ↔ right PDN</text>
   <text class="label uart" x="626" y="390">X left UART · PE6 ↔ left PDN</text>
 
-  <text class="note" x="30" y="492">X stage: leave all J25 shunts open.</text>
-  <text class="note future" x="30" y="515">Z stage: fit J25C 7–8 to enable hole 4.</text>
+  <text class="note" x="30" y="492">Keep hole 4 unwired during X testing.</text>
+  <text class="note future" x="30" y="515">J25C 7–8 may stay fitted for future Z DIAG.</text>
   <text class="note" x="496" y="492">X stage: fit J24C 7–8 to enable hole 4.</text>
   <text class="note" x="496" y="515">Hole 7 is wired directly to PE6.</text>
   <text class="note muted" x="30" y="544">Count from EN along the long row. The two small DIAG/INDEX contacts beside EN are outside the count.</text>
