@@ -36,6 +36,8 @@ The [socket 6 pilot](socket6_tmc2209_pilot.md) uses `Socket6Pilot.cpp` for the p
 
 The optional DRIVER1 Y build uses `Driver1Y.cpp` for private PD11 setup and PG15 bridge inhibition. Both TMC qualification builds use `TmcFrameTimer.h` for TIM11 UART framing. `Stepper.cpp`, `Gantry.cpp` and `Orchestrator.cpp` apply the latched fault to ordinary direct motion, coordinated motion and command dispatch. [Fixture and qualification guide](driver1_y_stallguard.md)
 
+The `DualX` qualification build adds independent X readback on PD3/PE6, side-specific EXTI2/EXTI3 stops, and a PF2 transmitter for the remaining shared TMC2208s. `Core/Inc/DualXQualification.h` contains the register-counter and transmit logic. `tools/qualification/dual_x_run.py` checks the native direct and coordinated motion paths. [Pin assignments and procedure](lc001_gantry_stallguard_wiring.md#attended-dual-x-checkout)
+
 `Core/Inc/Driver1Search.h` defines the numbered native motion recipes and the required queue state before re-arming the DRIVER1 diagnostic. `Core/Inc/Driver1Measurement.h` measures the approach speed and bounds contact using raw and debounced optical inputs and timer cycles. The Pi chooses thresholds in `tools/y_threshold_search.py` and scores the two UART records in `tools/qualification/driver1_y_report.py`.
 
 ## 2) Runtime Entry Points and Forever Loops

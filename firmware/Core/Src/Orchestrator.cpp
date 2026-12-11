@@ -1786,9 +1786,19 @@ void Orchestrator::executeCommand(const Command &cmd) {
   sampleOrchStack(ORCH_STACK_PHASE_CMD_START);
 #if LC_DRIVER1_Y
   Driver1Move path = DRIVER1_NO_TRIAL_MOVE;
+#if LC_DUAL_X
+  if (cmd.cmd == CMD_MOVE_X || cmd.cmd == CMD_ABS_X) path = DRIVER_DIRECT_X;
+#endif
   if (cmd.cmd == CMD_MOVE_Y || cmd.cmd == CMD_ABS_Y) path = DRIVER1_DIRECT_Y;
   if (cmd.cmd == CMD_ABS_XY) path = DRIVER1_COORD_XY;
   Driver1Y_BeginMoveWitness(path, _currentCmdNum);
+#if LC_DUAL_X
+  if (path == DRIVER_DIRECT_X || path == DRIVER1_COORD_XY) {
+    Logger::instance()->log("[DualX] dispatch=%lu depth=%lu accepted=%lu retired=%lu\r\n",
+        (unsigned long)_currentCmdNum, (unsigned long)uxQueueMessagesWaiting(_cmdQueue),
+        (unsigned long)_lastAcceptedCmdNum, (unsigned long)_lastRetiredCmdNum);
+  }
+#endif
   Driver1Y_FrameCommand(_currentCmdNum, cmd.cmd, cmd.p1u(), cmd.p2u(), cmd.p3u());
 #endif
 //  _currentCmdNum = cmd.seq;

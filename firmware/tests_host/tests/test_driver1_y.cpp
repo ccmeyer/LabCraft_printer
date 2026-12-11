@@ -1,5 +1,6 @@
 #include "CppUTest/TestHarness.h"
 #include "Driver1YPolicy.h"
+#include "DualXQualification.h"
 #include "Driver1FrameStop.h"
 #include "Driver1Search.h"
 #include "Driver1Measurement.h"
@@ -12,6 +13,7 @@ struct Carrier {
     uint32_t registers[128]{};
     unsigned transactions = 0, failAt = 0, writes = 0;
     bool ack = true;
+    Carrier *leak = nullptr;
     Carrier() {
         registers[6] = 0x21000001; // ENN high, address zero, STEP/DIAG low
         registers[2] = 254;
@@ -25,6 +27,7 @@ struct Carrier {
         registers[static_cast<unsigned>(reg)] = value;
         ++writes;
         if (ack) registers[2] = uint8_t(registers[2] + 1);
+        if (leak) leak->registers[2] = uint8_t(leak->registers[2] + 1);
         return ++transactions != failAt; // can fail after reaching the driver
     }
 };
@@ -37,6 +40,91 @@ struct Snapshot {
 }
 
 TEST_GROUP(Driver1Y) {};
+
+TEST(Driver1Y, EachXAddressHasItsOwnSettingsAndWriteCounter) {
+    for (unsigned fault = 0; fault <= 6; ++fault) {
+        Carrier r, l;
+        l.registers[6] |= 4;
+        if (fault == 1) r.registers[6] |= 4;
+        if (fault == 2) l.registers[6] &= ~4u;
+        if (fault == 3) r.leak = &l;
+        if (fault == 4) l.leak = &r;
+        if (fault == 5) l.ack = false;
+        if (fault == 6) r.failAt = 1;
+        DualX::Identity counts;
+        const char *error = DualX::configurePair(r, l, counts, 255, 0);
+        CHECK_EQUAL(fault != 0, error != nullptr);
+        if (fault == 1 || fault == 2 || fault == 6) LONGS_EQUAL(0, r.writes + l.writes);
+        if (!fault) {
+            LONGS_EQUAL(4, counts.afterRight[0]);
+            LONGS_EQUAL(254, counts.afterRight[1]);
+            LONGS_EQUAL(4, counts.afterLeft[0]);
+            LONGS_EQUAL(4, counts.afterLeft[1]);
+            LONGS_EQUAL(255, r.registers[0x40]);
+            LONGS_EQUAL(0, l.registers[0x40]);
+        }
+    }
+    uint8_t request[4], packet[8];
+    Socket6::readFrame(6, request, 1);
+    Socket6::registerFrame(Socket6::WriteReg::StallThreshold, 255, packet, 1);
+    LONGS_EQUAL(1, request[1]);
+    LONGS_EQUAL(1, packet[1]);
+    LONGS_EQUAL(Socket6::crc(request, 3), request[3]);
+    LONGS_EQUAL(Socket6::crc(packet, 7), packet[7]);
+}
+
+TEST(Driver1Y, EitherLevelOrPendingPulseLatchesOneSourceAndInhibitsAllThreeBridges) {
+    for (unsigned a = 0; a < 4; ++a) for (unsigned b = 0; b < 4; ++b) {
+        const unsigned mask = DualX::sources((a << 2) | 1, (b << 2) | (1u << 15));
+        LONGS_EQUAL(a | b, mask);
+        Driver1Y::Interlock lock;
+        CHECK(lock.begin());
+        lock.finish(true);
+        bool xr = true, xl = true, y = true;
+        unsigned source = 0;
+        if (mask) lock.trip([&] { source = mask; xr = xl = y = false; });
+        if (mask) lock.trip([&] { FAIL("Second interrupt overwrote first source"); });
+        CHECK_EQUAL(mask != 0, lock.faulted());
+        CHECK_EQUAL(mask == 0, xr || xl || y);
+        LONGS_EQUAL(mask, source);
+        if (mask) STRCMP_EQUAL(mask == 1 ? "X-right PE2 DIAG" : mask == 2 ? "X-left PE3 DIAG" : "both X DIAG",
+                               DualX::sourceName(source));
+    }
+}
+
+TEST(Driver1Y, LegacyBusEmitsTheWholePacketWith8N1AndFailsIdleHigh) {
+    struct Pin {
+        uint32_t time = UINT32_MAX - 50u;
+        bool high = true;
+        unsigned bits = 0, late = 0, mismatch = 0;
+        bool sent[81]{};
+        uint32_t now() const { return time; }
+        void drive(bool v) { sent[bits++] = high = v; }
+        bool level() const { return mismatch == bits ? !high : high; }
+        bool waitUntil(uint32_t end, uint32_t period) {
+            LONGS_EQUAL(period, uint32_t(end - time));
+            time = end;
+            return bits != late;
+        }
+    };
+    const uint8_t bytes[8] = {5,0,0x80,0,0,0,0xc0,0x35};
+    for (unsigned fault = 0; fault < 3; ++fault) {
+        Pin pin;
+        if (fault == 1) pin.late = 39;
+        if (fault == 2) pin.mismatch = 67;
+        CHECK_EQUAL(fault == 0, DualX::transmit2208(pin, bytes, 1563));
+        CHECK(pin.high);
+        if (fault) LONGS_EQUAL((fault == 1 ? 39 : 67) + 1, pin.bits);
+        else {
+            LONGS_EQUAL(80, pin.bits);
+            for (unsigned i = 0; i < 8; ++i) {
+                CHECK(!pin.sent[10*i] && pin.sent[10*i+9]);
+                for (unsigned b = 0; b < 8; ++b)
+                    CHECK_EQUAL(bool(bytes[i] & (1u << b)), pin.sent[10*i+1+b]);
+            }
+        }
+    }
+}
 
 namespace {
 struct SharedCarrier {
@@ -154,9 +242,9 @@ TEST(Driver1Y, TripWhileArmingOrAfterArmingCannotBeOverwrittenBySetupOrReconnect
     CHECK_FALSE(failed.begin());
 }
 
-TEST(Driver1Y, DirectYTripStopsAtEveryEdgeBoundaryWithoutAnotherDrivenEdgeOrSuccess) {
+TEST(Driver1Y, DirectTripFromYOrEitherXStopsAtEveryEdgeBoundaryWithoutAnotherDrivenEdgeOrSuccess) {
     constexpr unsigned total = 40;
-    for (unsigned tripAt = 0; tripAt <= total; ++tripAt) {
+    for (unsigned pin : {2u, 3u, 15u}) for (unsigned tripAt = 0; tripAt <= total; ++tripAt) {
         Driver1Y::Interlock lock;
         CHECK(lock.begin());
         lock.finish(true);
@@ -166,7 +254,9 @@ TEST(Driver1Y, DirectYTripStopsAtEveryEdgeBoundaryWithoutAnotherDrivenEdgeOrSucc
         bool bridge = true, step = false, timer = true, notified = false;
         unsigned driven = 0, done = 0;
         while (timer) {
-            if (done == tripAt) lock.trip([&] { bridge = false; });
+            const unsigned pending = done == tripAt ? 1u << pin : 0u;
+            if ((pending & (1u << 15)) || DualX::sources(0, pending))
+                lock.trip([&] { bridge = false; });
             if (Driver1Y::stopDirectIfBlocked(!lock.ready(), snapshot, done / 2, done,
                     [&] { DirectStepperProfile::abort(profile); timer = false; },
                     [&] { if (bridge && step) ++driven; step = false; },
@@ -196,7 +286,7 @@ TEST(Driver1Y, CoordinatedTripCutsBothAxesAndOnlyCleansUpHighPinsInEitherDirecti
         req.timer = {90000000, UINT32_MAX, 2000};
         CoordinatedXyPlanner::CoordinatedXyPlan plan{};
         CHECK(CoordinatedXyPlanner::prepare(req, plan) == CoordinatedXyPlanner::PlanStatus::Ready);
-        for (unsigned tripAt = 0; tripAt < 41; ++tripAt) {
+        for (unsigned pin : {2u, 3u}) for (unsigned tripAt = 0; tripAt < 41; ++tripAt) {
             Cursor cursor{};
             CHECK(arm(plan, cursor) == ArmStatus::Ready);
             CHECK(start(cursor) == ControlDisposition::Deferred);
@@ -204,6 +294,12 @@ TEST(Driver1Y, CoordinatedTripCutsBothAxesAndOnlyCleansUpHighPinsInEitherDirecti
             for (unsigned i = 0; i < tripAt; ++i) onTimerUpdate(plan, cursor, tick);
             const unsigned planned = cursor.plannedEdgeEvents;
             const bool xHigh = cursor.xStepHigh, yHigh = cursor.yStepHigh;
+            Driver1Y::Interlock interlock;
+            CHECK(interlock.begin());
+            interlock.finish(true);
+            bool inhibited = false;
+            if (DualX::sources(0, 1u << pin)) interlock.trip([&] { inhibited = true; });
+            CHECK(inhibited && !interlock.ready());
             CHECK(Driver1Y::trippedXyTick(plan, cursor, tick) == TickStatus::Faulted);
             CHECK(tick.stopTimer && tick.signalDone);
             CHECK(cursor.state == State::Faulted);

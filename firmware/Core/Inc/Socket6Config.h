@@ -22,13 +22,13 @@ inline bool decode(const uint8_t *reply, uint8_t reg, uint32_t &value) {
     return true;
 }
 
-inline void readFrame(uint8_t reg, uint8_t (&frame)[4]) {
-    frame[0] = 5; frame[1] = 0; frame[2] = reg; frame[3] = crc(frame, 3);
+inline void readFrame(uint8_t reg, uint8_t (&frame)[4], uint8_t address = 0) {
+    frame[0] = 5; frame[1] = address; frame[2] = reg; frame[3] = crc(frame, 3);
 }
 
 enum class WriteReg : uint8_t { Config = 0x00, Chop = 0x6c, HoldRunCurrent = 0x10, StallThreshold = 0x40, CoolThreshold = 0x14 };
-inline void registerFrame(WriteReg reg, uint32_t value, uint8_t (&frame)[8]) {
-    frame[0] = 5; frame[1] = 0; frame[2] = uint8_t(reg) | 0x80;
+inline void registerFrame(WriteReg reg, uint32_t value, uint8_t (&frame)[8], uint8_t address = 0) {
+    frame[0] = 5; frame[1] = address; frame[2] = uint8_t(reg) | 0x80;
     for (unsigned i = 0; i < 4; ++i) frame[3+i] = uint8_t(value >> (24 - 8*i));
     frame[7] = crc(frame, 7);
 }
@@ -46,9 +46,9 @@ struct Result {
 // The only writable register is volatile GCONF. Toggle its step-input filter
 // with the bridge disabled and STEP low, then return it to the captured value.
 constexpr uint32_t filter = 1u << 8;
-inline bool validPins(uint32_t pins) {
-    // VERSION=0x21, ENN=1, MS1=MS2=0, DIAG=0, STEP=0.
-    return (pins & 0xff00009du) == 0x21000001u;
+inline bool validPins(uint32_t pins, uint8_t address = 0) {
+    // IOIN bits 2 and 3 reflect MS1 and MS2, respectively.
+    return address < 4 && (pins & 0xff00009du) == (0x21000001u | (uint32_t(address) << 2));
 }
 
 template<class Bus> bool check(Bus &bus, Result &r) {

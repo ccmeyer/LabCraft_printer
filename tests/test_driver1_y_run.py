@@ -234,7 +234,7 @@ def test_frame_trial_through_native_frames(tmp_path, monkeypatch, fault, reason)
 def test_distinct_grant_pins_image_and_release():
     from test_pi_development_firmware import firmware
     key = str(uuid4())
-    image = hashlib.sha256((Path(firmware.REPO_ROOT) / firmware.ARTIFACT_RELATIVE_PATH).read_bytes()).hexdigest()
+    image = contract.DRIVER1_IMAGE  # The earlier Y profile retains its own pinned candidate.
     request = dict(driver1_frame_gap_edges=1600, action="attended-driver1", attended_driver1_id=key, bench_mode=True,
                    attended_confirmation=contract.DRIVER1_CONFIRMATION, port=contract.LC001_UART,
                    machine_uuid=contract.LC001_MACHINE_UUID, pilot_target_policy=contract.LC001_WIRED_POLICY,

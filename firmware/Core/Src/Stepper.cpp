@@ -1761,6 +1761,10 @@ void Stepper::_stepTick() {
           [&] { stop(); }, [&] { _writeCoordinatedStep(false); }, [&] {
               if (_axis == Y_AXIS)
                   Driver1Y_RecordStoppedEdges(DRIVER1_DIRECT_Y, 0, _directMoveSnapshot.emittedEdges);
+#if LC_DUAL_X
+              else if (_axis == X_AXIS)
+                  Driver1Y_RecordStoppedEdges(DRIVER_DIRECT_X, _directMoveSnapshot.emittedEdges, 0);
+#endif
               BaseType_t woken = pdFALSE;
               xEventGroupSetBitsFromISR(Orchestrator::getDoneEvents(), _doneBit, &woken);
               portYIELD_FROM_ISR(woken);

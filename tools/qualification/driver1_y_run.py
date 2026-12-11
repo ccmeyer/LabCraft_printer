@@ -80,6 +80,8 @@ class Trial:
         self.reader = wire.FrameReader()
         self.log_error = None
         self.last_status = None
+        self.awaiting_reset = False
+        self.status_timeout = 1.5
 
     def drain_log(self):
         while True:
@@ -97,7 +99,8 @@ class Trial:
                 raise ValueError("Unframed MCU log data")
             for raw in chunks:
                 line = raw.rstrip(b"\r").decode("ascii", errors="replace")
-                if line.startswith(("PE8_BIAS ", "[YFixture] boot=")):
+                reboot = next((p for p in ("PE8_BIAS ", "[YFixture] boot=") if line.startswith(p)), None)
+                if reboot and (not self.awaiting_reset or any(s.startswith(reboot) for s in self.lines)):
                     raise ValueError("Unexpected MCU reboot")
                 self.lines.append(line)
 
@@ -166,7 +169,7 @@ class Trial:
         while time.monotonic() < end:
             self.check()
             self.read_debug()
-            if self.connected and self.last_status is not None and time.monotonic() - self.last_status > 1.5:
+            if self.connected and self.last_status is not None and time.monotonic() - self.last_status > self.status_timeout:
                 raise TimeoutError("Lost MCU queue status")
             if self.command is not None:
                 readable, _, _ = select.select([self.command], [], [], 0.025)

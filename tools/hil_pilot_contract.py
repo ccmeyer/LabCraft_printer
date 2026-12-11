@@ -52,6 +52,8 @@ DRIVER1_IMAGE = "c00266a5e9569549116f8978bec90da3886d2372d13ee9124f86198b039135a
 DRIVER1_CONFIRMATION = "I authorize the attended DRIVER1 Y frame-stop trial with 1000 edges after expected contact and motor power initially off"
 DRIVER1_SEARCH_GAP_EDGES = 708
 DRIVER1_SEARCH_CONFIRMATION = "I authorize the attended two-speed DRIVER1 Y threshold search on LC-001 with motor power initially off"
+DUAL_X_CONFIRMATION = "I authorize the attended dual-X free-space DIAG checks on LC-001 with motor power initially off"
+DUAL_X_IMAGE = "6fbf405f9bf7858589ceb5782e07ae75460156152202979a97310d0973a5ecc2"
 DRIVER1_RECOVERY = "I confirm DRIVER1 and both X drives are stationary with motor power off for release recovery"
 
 
@@ -78,9 +80,12 @@ def validate_driver1_gap(gap, search):
 def fixture_grant(action, request, *, preview=False):
     gap = request.get("driver1_frame_gap_edges")
     frame_search = request.get("driver1_threshold_search", False)
+    dual_x = request.get("dual_x_proof", False)
+    if type(dual_x) is not bool or (dual_x and (action != "attended-driver1" or gap is not None or frame_search)):
+        raise ValueError("Dual-X requires its own free-space fixture without a Y frame search or gap")
     if type(frame_search) is not bool or (frame_search and action != "attended-driver1"):
         raise ValueError("DRIVER1 search needs its own attended fixture")
-    if action == "attended-driver1":
+    if action == "attended-driver1" and not dual_x:
         validate_driver1_gap(gap, frame_search)
     elif gap is not None:
         raise ValueError("Frame gap only applies to the DRIVER1 fixture")
@@ -111,7 +116,9 @@ def fixture_grant(action, request, *, preview=False):
     if selected != [ATTENDED_FIXTURES.get(action)]:
         raise ValueError("Conflicting attended fixture or missing session ID")
     key, phrase = selected[0]
-    if frame_search:
+    if dual_x:
+        phrase = DUAL_X_CONFIRMATION
+    elif frame_search:
         phrase = DRIVER1_SEARCH_CONFIRMATION
     elif free:
         phrase = SOCKET6_Y_FREE_CONFIRMATION

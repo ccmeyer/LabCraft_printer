@@ -4843,6 +4843,8 @@ For LC-001's privately wired Y driver, select `-DiagnosticsProfile Driver1Y` on 
 
 For the automatic Y threshold comparison, use `-Driver1ThresholdSearch -Driver1FrameGapEdges 708`. This is LC-001’s observed distance from the raw optical crossing to frame contact (about 7 mm). The search counts a verified stop within ±20 edges (±0.2 mm) as accurate. The Pi compares SGTHRS 30, 40 and conditionally 35. It screens each setting in clear space before frame contact at 2,000 and 7,589 Y edges/s, with up to 20 trials on one candidate flash. The Windows terminal asks for motor power ON at the start and OFF for recovery. [Search procedure and result interpretation](firmware/docs/driver1_y_stallguard.md#automatic-driver1-threshold-search)
 
+For LC-001’s dual-X free-space checkout, build with `-DiagnosticsProfile DualX` and use `-Action Attended-Driver1 -DualXProof`. One candidate flash covers independent X-driver readback, the right DIAG during direct X and the left DIAG during coordinated XY. Windows prompts for motor power and one power-off RESET. [Wiring, limits, evidence and restoration](firmware/docs/lc001_gantry_stallguard_wiring.md#attended-dual-x-checkout)
+
 ```powershell
 powershell -ExecutionPolicy Bypass -File firmware/scripts/run_fw_checks.ps1 -Config Debug
 ```

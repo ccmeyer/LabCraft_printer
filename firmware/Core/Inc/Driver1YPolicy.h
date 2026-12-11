@@ -85,10 +85,10 @@ bool stopDirectIfBlocked(bool blocked, Snapshot &snapshot, int32_t position,
 
 // Use the qualified socket 6 edge mode and current ceiling on the same carrier.
 // SGTHRS and TCOOLTHRS are write-only. IFCNT must advance for each write.
-template<class Bus> const char *configure(Bus &bus) {
+template<class Bus> const char *configure(Bus &bus, uint8_t address = 0, uint8_t sensitivity = 20) {
     using Reg = Socket6::WriteReg;
     uint32_t io, oldGconf, oldChop, count, value;
-    if (!bus.read(6, io) || !Socket6::validPins(io)) return "identity/straps/ENN/STEP/DIAG";
+    if (!bus.read(6, io) || !Socket6::validPins(io, address)) return "identity/straps/ENN/STEP/DIAG";
     if (!bus.read(0, oldGconf) || !bus.read(0x6c, oldChop) || !(oldChop & 15u) ||
         !bus.read(2, count) || count > 255u) return "register baseline";
     constexpr auto production = TMC2208Configuration::buildValues();
@@ -102,10 +102,10 @@ template<class Bus> const char *configure(Bus &bus) {
     if (!write(Reg::CoolThreshold, 0) || !write(Reg::Config, gconf) ||
         !bus.read(0, value) || value != gconf || !write(Reg::Chop, chop) ||
         !bus.read(0x6c, value) || value != chop) return "chopper/edge mode";
-    if (!write(Reg::HoldRunCurrent, 0x00081f08u) || !write(Reg::StallThreshold, 20) ||
+    if (!write(Reg::HoldRunCurrent, 0x00081f08u) || !write(Reg::StallThreshold, sensitivity) ||
         !write(Reg::CoolThreshold, 1000)) return "current/threshold";
     if (!bus.read(1, value) || (value & 6u) || !bus.read(0x6f, value) ||
-        (value & 0xf3fu) || !bus.read(6, io) || !Socket6::validPins(io)) return "driver health";
+        (value & 0xf3fu) || !bus.read(6, io) || !Socket6::validPins(io, address)) return "driver health";
     return nullptr;
 }
 

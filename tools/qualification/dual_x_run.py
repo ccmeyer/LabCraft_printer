@@ -1,0 +1,218 @@
+"""Two free-space dual-X DIAG proofs on distinct, SAFE-verified boots."""
+import hashlib
+import json
+import os
+import re
+import secrets
+from . import driver1_y_run as driver
+
+wire = driver.wire
+NAMES = {2751: b"dual_x_driver_checkout", 2752: b"dual_x_right_arm", 2753: b"dual_x_left_arm"}
+SOURCE = {"right": "X-right PE2 DIAG", "left": "X-left PE3 DIAG"}
+RATE, X_TRAVEL, Y_TRAVEL = 2000, 1200, 200
+WAIT, MOVE_X, DISABLE = 0x50, 0x02, 0x09
+
+
+def check_reset(raw, prior_boot, boot, used_runs, lines, prior_reset):
+    reset = raw.get("startup_reset_report") or {}
+    if (reset.get("boot_count") != boot or raw.get("reset_report") is not None
+            or reset.get("reset_seq32") != raw["run_id"] or raw["run_id"] in used_runs):
+        raise ValueError("Expected a fresh SAFE run on the witnessed MCU boot")
+    for key in ("fault_count", "watchdog_count"):
+        if type(prior_reset.get(key)) is not int or reset.get(key) != prior_reset[key]:
+            raise ValueError("Fault or watchdog history changed across the reset")
+    records = [line for line in lines if line.startswith("[YFixture] boot=")]
+    pattern = r"\[YFixture\] boot=(\d+) csr=([a-f0-9]{8}) prior=(\d+) prior_csr=([a-f0-9]{8})"
+    row = re.fullmatch(pattern, records[0]) if len(records) == 1 else None
+    if not row or int(row[1]) != boot:
+        raise ValueError("Missing unique live reset origin")
+    # STM32F446 RCC_CSR bits 31..25 describe reset sources. A software
+    # reset can also set PINRSTF, so exclude all other reset source bits.
+    mask, pin, soft = 0xfe000000, 0x04000000, 0x10000000
+    flags, predecessor, first_flags = int(row[2], 16) & mask, int(row[3]), int(row[4], 16)
+    if (boot == prior_boot+1 and flags == pin and predecessor == first_flags == 0
+            and reset.get("reset_cause") == 2 and reset.get("recovery_boot") == 0):
+        return "pin"
+    if (boot == prior_boot+2 and predecessor == prior_boot+1 and first_flags & mask == pin
+            and flags in (soft, soft | pin) and reset.get("reset_cause") == 3 and reset.get("recovery_boot") == 1):
+        return "pin_then_startup_recovery"
+    raise ValueError("Reset sequence does not originate at the expected physical pin reset")
+
+
+def check_pair(lines):
+    rows = [line for line in lines if line.startswith("[DualX] pair=")]
+    match = re.fullmatch(r"\[DualX\] pair=ok counts=(\d+),(\d+)/(\d+),(\d+)/(\d+),(\d+)", rows[0]) if len(rows) == 1 else None
+    if not match:
+        raise ValueError("Missing independent X identity/readback")
+    r, l, rr, rl, lr, ll = map(int, match.groups())
+    if max(r, l, rr, rl, lr, ll) > 255 or (rr, rl, lr, ll) != ((r+6) % 256, l, rr, (l+6) % 256):
+        raise ValueError("X driver write counters do not isolate each node")
+    return [r, l, rr, rl, lr, ll]
+
+
+def score(side, seq, lines, status, acks):
+    source = SOURCE[side]
+    expected_dispatch = f"[DualX] dispatch={seq} depth=1 accepted={seq+1} retired={seq-1}"
+    stops = [s for s in lines if " timer-stop seq=" in s]
+    match = re.fullmatch(rf"\[Driver1Y\] {source} timer-stop seq={seq} x=(\d+) y=(\d+)", stops[0]) if len(stops) == 1 else None
+    fault = f"[Driver1Y] fault={source}; position invalid; reset and re-home required"
+    if (not match or [s for s in lines if s.startswith("[Driver1Y] fault=")] != [fault] or
+            [s for s in lines if s.startswith("[DualX] dispatch=")] != [expected_dispatch] or
+            [s for s in lines if s.startswith("[DualX] inhibited ")] != ["[DualX] inhibited xr=1 xl=1 y=1"]):
+        raise ValueError("Missing unique side-specific trip, queue dispatch or bridge inhibit")
+    x, y = map(int, match.groups())
+    if not 0 < x < X_TRAVEL or (side == "right" and y != 0) or (side == "left" and
+            (not 0 < y <= Y_TRAVEL or abs(x*Y_TRAVEL - y*X_TRAVEL) > X_TRAVEL)):
+        raise ValueError("Trip did not interrupt the requested moving axes")
+    expected = dict(cmd_depth=0, Last_completed=seq-1, Current_command=seq+1,
+                    Last_accepted=seq+1, Last_retired=seq+1, Transport_paused=1)
+    if not {seq-1, seq, seq+1}.issubset(acks) or any(status.get(k) != v for k, v in expected.items()):
+        raise ValueError("Queued WAIT or faulted motion lacks verified retirement")
+    return dict(side=side, source=source, move_seq=seq, x_edges=x, y_edges=y, queue=status)
+
+
+class Trial(driver.Trial):
+    selector = None
+
+    def handshake(self):
+        self.hello_id = 0x58510000 | secrets.randbits(16)
+        self.send(wire.build_control(wire.CMD_HELLO, self.hello_id & 255, self.hello_id))
+        self.boot_line = f"[XFixture] hello={self.hello_id} boot={self.generation} inputs=0"
+        self.wait(lambda: self.connected and self.idle(0) and self.pos == (0, 0) and
+                  any(s.startswith("[XFixture] hello=") for s in self.lines), 4)
+        if [s for s in self.lines if s.startswith("[XFixture] hello=")] != [self.boot_line]:
+            raise ValueError("Unexpected boot, home input or DIAG line")
+
+    def frame(self, frame):
+        op = frame[0]
+        if op in (wire.CMD_SELFTEST_RESULT, wire.CMD_SELFTEST_DONE):
+            row = wire.parse_tlvs(frame[2:])
+            if self.selector is None or frame[1] != self.seq % 256 or wire._tlv_u32(row, wire.TAG_RUN_ID) != self.seq:
+                raise ValueError("Unbound X diagnostic reply")
+            if op == wire.CMD_SELFTEST_RESULT:
+                expected = {wire.TAG_TEST_ID: self.selector.to_bytes(2, "little"), wire.TAG_NAME: NAMES[self.selector],
+                            wire.TAG_PASS: b"\1", wire.TAG_METRICS: b"drivers_disabled=1"}
+                if self.result_seen:
+                    raise ValueError("Repeated X diagnostic result")
+                self.result_seen = True
+            else:
+                expected = {wire.TAG_TOTAL: b"\1\0", wire.TAG_PASSED: b"\1\0", wire.TAG_FAILED: b"\0\0",
+                            wire.TAG_ABORTED: b"\0"}
+                if not self.result_seen or self.done_seen:
+                    raise ValueError("Unexpected X diagnostic completion")
+                self.done_seen = True
+            if any(row.get(k) != v for k, v in expected.items()):
+                raise ValueError("Driver configuration or arm proof failed")
+            with (self.folder / "diagnostics.jsonl").open("a", encoding="utf-8") as out:
+                out.write(json.dumps(dict(selector=self.selector, seq=self.seq, frame_hex=bytes(frame).hex())) + "\n")
+            return
+        if op == wire.CMD_QUEUE_ACK and self.selector is not None and self.seq in self.acks:
+            # Native SELFTEST_START acknowledges both queue admission and execution.
+            tags = wire.parse_tlvs(frame[2:])
+            if (self.execution_ack or wire._tlv_u32(tags, wire.TAG_SEQ32) != self.seq or frame[1] != self.seq % 256
+                    or wire._tlv_u8(tags, wire.TAG_ACK_RESULT) != wire.ACK_RESULT_ACCEPTED):
+                raise ValueError("Unexpected duplicate diagnostic acknowledgment")
+            self.execution_ack = True
+            return
+        super().frame(frame)
+
+    def diagnostic(self, selector):
+        self.selector = selector
+        self.execution_ack = self.result_seen = self.done_seen = False
+        self.status_timeout = 10  # Native diagnostics pause periodic status during register transactions.
+        try:
+            self.send(self.packet(wire.CMD_SELFTEST_START, (1, 0, selector)))
+            self.wait(lambda: self.done_seen and self.seq in self.acks and self.idle(self.seq), 10)
+        finally:
+            self.selector = None
+            self.status_timeout = 1.5
+
+    def proof(self, side):
+        self.fresh_idle((0, 0))
+        self.diagnostic(2751)
+        self.wait(lambda: "[Driver1Y] shared2208=transmitted" in self.lines, 2)
+        counts = check_pair(self.lines)
+        xy = side == "left"
+        if xy:
+            for axis, op in enumerate((driver.HOME_X, driver.HOME_Y)):
+                self.setup_move(op, driver.HOME)
+                self.wait(lambda: any(s.startswith(f"[YFixture] homed axis={axis} ") for s in self.lines), 2)
+                driver.require_home(self.lines, axis)
+            self.fresh_idle((250, 250))
+            self.setup_move(DISABLE, (0, 0, 0))
+        for axis in range(2 if xy else 1):
+            self.setup_move(driver.SET_MAX_SPEED, (axis, RATE, 0))
+        self.diagnostic(2753 if xy else 2752)
+        marker = f"[DualX] armed={side} right={0 if xy else 255} left={255 if xy else 0}"
+        self.wait(lambda: marker in self.lines, 2)
+        self.fresh_idle((250, 250) if xy else (0, 0))
+        start = len(self.lines)
+        initial_frame = len(self.frames)
+        seq = self.seq + 2
+        lead = self.packet(WAIT, (250, 0, 0))
+        primary = self.packet(driver.ABS_XY, (250+X_TRAVEL, 250+Y_TRAVEL, RATE)) if xy else self.packet(MOVE_X, (1, X_TRAVEL, RATE))
+        self.send(lead + primary + self.packet(WAIT, (20, 0, 0)))
+        def terminal():
+            s = self.status
+            if s and s["Last_completed"] >= seq:
+                raise ValueError("Move completed without the requested DIAG trip")
+            return s and s["Transport_paused"] and s["Last_retired"] == seq+1
+        self.wait(terminal, 5)
+        self.wait(lambda: any(s.startswith("[Driver1Y] fault=") for s in self.lines[start:]), 2)
+        for row in self.frames[initial_frame:]:
+            if (row["generation"] != self.generation or row["Last_completed"] >= seq or
+                    (row["Current_command"] == seq+1 and not row["Transport_paused"])):
+                raise ValueError("Unexpected execution or changed boot during the X proof")
+        result = score(side, seq, self.lines[start:], self.status, self.acks)
+        return dict(result, write_counters=counts, armed=marker, boot=self.generation, hello=self.hello_id)
+
+
+def run_trials(owner, folder, boot, safe_run, gate, continuity, witness):
+    with owner.conn:
+        owner.conn.execute("CREATE TABLE IF NOT EXISTS driver1_trials(session TEXT PRIMARY KEY)")
+        owner.conn.execute("INSERT INTO driver1_trials VALUES(?)", (owner.id,))
+
+    def check():
+        if owner.closing():
+            raise ValueError("Dual-X session closed or in recovery reserve")
+
+    def write(operation):
+        with owner.conn:
+            owner.conn.execute("BEGIN IMMEDIATE")
+            check()
+            operation()
+
+    results = []
+    for side in ("right", "left"):
+        continuity(450 if side == "left" else 210)
+        leg = folder / side
+        leg.mkdir(exist_ok=False)
+        with driver.port(driver.LOG, readonly=True) as debug:
+            trial = Trial(leg, debug, boot, check, write)
+            trial.awaiting_reset = side == "left"
+            with trial.record_log():
+                if trial.awaiting_reset:
+                    gate("x-reset", safe_run)
+                    boot, safe_run = witness(boot, trial)
+                    trial.generation = boot
+                    trial.awaiting_reset = False
+                with driver.port(driver.UART, readonly=False) as command:
+                    trial.command = command
+                    try:
+                        trial.handshake()
+                        gate(f"x-{side}-power", safe_run)
+                        continuity(210)
+                        result = trial.proof(side)
+                    except BaseException:
+                        if trial.connected:
+                            try:
+                                os.write(command, wire.build_control(driver.PAUSE, 0, 0))
+                            except OSError:
+                                pass
+                        raise
+        result["safe_run"] = safe_run
+        result["sha256"] = {name: hashlib.sha256((leg / name).read_bytes()).hexdigest()
+                            for name in ("boot.log", "status.jsonl", "commands.jsonl", "diagnostics.jsonl")}
+        (leg / "result.json").write_text(json.dumps(result), encoding="utf-8")
+        results.append(result)
+    return results

@@ -29,6 +29,24 @@ def test_driver1_exti_cuts_actual_xy_enables_preserving_y_home_and_other_exti():
     assert "&htim7" in y and "s2.attachLimitSwitch(GPIOG, GPIO_PIN_9);" in y
 
 
+def test_dual_x_side_vector_and_timer_share_the_same_physical_interlock():
+    for irq in ("EXTI2_IRQHandler", "EXTI3_IRQHandler"):
+        assert "xDiagIrq()" in body("Driver1Y.cpp", f'extern "C" void {irq}(void)')
+    handler = body("Driver1Y.cpp", "void xDiagIrq()")
+    assert handler.index("observeXDiag()") < handler.index("EXTI->PR = pending")
+    observe = body("Driver1Y.cpp", "void observeXDiag()")
+    assert "DualX::sources(GPIOE->IDR, EXTI->PR)" in observe
+    assert "xTrip = mask; inhibitXY();" in observe
+    assert "observeXDiag()" in body("Driver1Y.cpp", "bool Driver1Y_Ready()")
+    assert "Driver1Y_RecordStoppedEdges(DRIVER_DIRECT_X" in body("Stepper.cpp", "void Stepper::_stepTick()")
+    for pad, pin, port in (("RightPad", 3, "GPIOD"), ("LeftPad", 6, "GPIOE")):
+        binding = body("Driver1Y.cpp", "struct " + pad)
+        assert f"bit = {pin}" in binding and f"return {port};" in binding
+    writer = body("TMC2208Driver.cpp", "bool sendOnPrintSocket(")
+    assert "if (disabled)" in writer and "DualX::transmit2208(line, packet, bitCycles)" in writer
+    assert "GPIOF->BSRR" in body("TMC2208Driver.cpp", "struct SharedPdn")
+
+
 def test_shared_setup_uses_boot_driver_and_all_installed_enable_inputs_before_x():
     gpio = body("Driver1Y.cpp", "bool installedBridgesDisabled()")
     for port, pins in (("a", "GPIO_PIN_0"), ("f", "GPIO_PIN_14 | GPIO_PIN_15 | GPIO_PIN_1"),

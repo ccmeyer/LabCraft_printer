@@ -3,7 +3,7 @@ param(
   [string]$CubeIde = "C:\ST\STM32CubeIDE_1.18.1\STM32CubeIDE",
   [string]$ProjectDir = "",
   [string]$ArtifactFileName,
-  [ValidateSet("Developer","Production","Socket6Pilot","Socket6DiagStop","Socket6YSweep","Driver1Y")]
+  [ValidateSet("Developer","Production","Socket6Pilot","Socket6DiagStop","Socket6YSweep","Driver1Y","DualX")]
   [string]$DiagnosticsProfile = "Production",
   [string]$ProductionBuildDirectory = ""
 )
@@ -13,7 +13,8 @@ Set-StrictMode -Version Latest
 
 $ProjName = "LabCraft_firmware"
 
-$driver1 = $DiagnosticsProfile -eq "Driver1Y"
+$dualX = $DiagnosticsProfile -eq "DualX"
+$driver1 = $dualX -or $DiagnosticsProfile -eq "Driver1Y"
 $diagStop = $DiagnosticsProfile -eq "Socket6DiagStop"
 $ySweep = $DiagnosticsProfile -eq "Socket6YSweep"
 $socket6 = $ySweep -or $diagStop -or $DiagnosticsProfile -eq "Socket6Pilot"
@@ -26,7 +27,8 @@ if (!$developer -and $Config -ne "Debug") {
   throw "The production diagnostic profile is qualified only with Debug settings."
 }
 if (-not $PSBoundParameters.ContainsKey("ArtifactFileName")) {
-  $ArtifactFileName = if ($driver1) { "LabCraft_firmware_driver1_y.bin" }
+  $ArtifactFileName = if ($dualX) { "LabCraft_firmware_dual_x.bin" }
+                      elseif ($driver1) { "LabCraft_firmware_driver1_y.bin" }
                       elseif ($ySweep) { "LabCraft_firmware_socket6_y.bin" }
                       elseif ($diagStop) { "LabCraft_firmware_socket6_diag.bin" }
                       elseif ($socket6) { "LabCraft_firmware_socket6.bin" }
@@ -58,6 +60,7 @@ if ($developer) {
   $diagnosticBase = if ($ySweep -or $driver1) { 1 } else { 0 }
   $profileOptions = @("-D", "LC_PRODUCTION_DIAGNOSTICS=$diagnosticBase")
   if ($driver1) { $profileOptions += @("-D", "LC_DRIVER1_Y=1") }
+  if ($dualX) { $profileOptions += @("-D", "LC_DUAL_X=1") }
   if ($socket6) { $profileOptions += @("-D", "LC_SOCKET6_PILOT=1") }
   if ($ySweep) { $profileOptions += @("-D", "LC_SOCKET6_Y_SWEEP=1") }
   if ($diagStop) { $profileOptions += @("-D", "LC_SOCKET6_DIAG_STOP=1") }
@@ -139,6 +142,7 @@ if ($Config -eq "Debug") {
   if (!$imageText.Contains("fw_build_info") -or !$imageText.Contains("pressure_recovery_trace_custom") -or
       $imageText.Contains("pressure_sweep_summary_s2301") -ne ($developer -and !$ySweep -and !$driver1) -or
       $imageText.Contains("[Driver1Y] setup=") -ne $driver1 -or
+      $imageText.Contains("dual_x_driver_checkout") -ne $dualX -or
       $imageText.Contains("socket6_y_search_move") -ne $ySweep -or
       $imageText.Contains("socket6_y_foam") -ne $ySweep -or
       $imageText.Contains("socket6_tmc2209_config") -ne $socket6) {

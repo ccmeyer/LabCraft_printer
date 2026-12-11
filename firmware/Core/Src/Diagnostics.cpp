@@ -7,6 +7,7 @@
 #include "Diagnostics.h"
 #include "DiagnosticProfile.h"
 #include "Socket6Pilot.h"
+#include "Driver1Y.h"
 #if LC_SOCKET6_PILOT
 #include "Socket6Progress.h"
 #include <new>
@@ -159,6 +160,11 @@ static constexpr DiagnosticTestDescriptor kDiagnosticTests[] = {
     {2089u, "coord_xy_prod_conditional_rearm", "performance", "FULL", "explicit_selection"},
 #endif
     {2090u, "tmc2208_production_mres3_config", "configuration", "FULL", "explicit_selection"},
+#if LC_DUAL_X
+    {2751u, "dual_x_driver_checkout", "configuration", "FULL", "explicit_selection"},
+    {2752u, "dual_x_right_arm", "configuration", "FULL", "explicit_selection"},
+    {2753u, "dual_x_left_arm", "configuration", "FULL", "explicit_selection"},
+#endif
 #if LC_SOCKET6_PILOT
 #if LC_SOCKET6_DIAG_STOP
     {2740u, "socket6_diag_stop", "motion", "FULL", "explicit_selection"},
@@ -501,6 +507,18 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
       const bool pass = BuildCrashRecordSelfTestResult(snap, metrics, sizeof(metrics));
       return runOne(1041, "crash_record_retained_safe", pass, metrics);
     };
+#if LC_DUAL_X
+    if (selectedDiagnosticId >= 2751u && selectedDiagnosticId <= 2753u) {
+      const bool ok = request.fullProfile && !request.runPressureDiagnostics &&
+          !_selfTestAbortRequested && (selectedDiagnosticId == 2751u ? DualX_Checkout() : DualX_ArmProof(selectedDiagnosticId));
+      const char *name = selectedDiagnosticId == 2751u ? "dual_x_driver_checkout" :
+                         selectedDiagnosticId == 2752u ? "dual_x_right_arm" : "dual_x_left_arm";
+      runOne(selectedDiagnosticId, name, ok, ok ? "drivers_disabled=1" : "checkout_failed=1");
+      auto result = finishSelfTestNow(false);
+      comm->setStatusPaused(false); // Native command/queue witnesses continue on the same link.
+      return result;
+    }
+#endif
     const bool freeSelector = selectedDiagnosticId == Socket6::yFreeSelector;
 #if LC_SOCKET6_Y_SWEEP
     const bool searchSelector = selectedDiagnosticId >= Socket6::ProfileY::selectorBase &&

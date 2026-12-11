@@ -7,6 +7,47 @@
 
 
 #include "TMC2208Driver.h"
+#if LC_DUAL_X
+#include "DualXQualification.h"
+namespace {
+struct SharedPdn {
+    uint32_t now() const { return DWT->CYCCNT; }
+    bool level() const { return (GPIOF->IDR & GPIO_PIN_2) != 0; }
+    void drive(bool high) { GPIOF->BSRR = high ? GPIO_PIN_2 : GPIO_PIN_2 << 16; }
+    bool waitUntil(uint32_t end, uint32_t bitCycles) const {
+        // Bound even a debug configuration in which CYCCNT fails to advance.
+        for (unsigned i = 0; i < bitCycles; ++i) {
+            const int32_t lag = int32_t(now() - end);
+            if (lag >= 0) return uint32_t(lag) < bitCycles / 4;
+        }
+        return false;
+    }
+};
+bool sendOnPrintSocket(const uint8_t (&packet)[8]) {
+    if (SystemCoreClock != 180000000u) return false;
+    constexpr uint32_t bitCycles = (180000000u + 57600u) / 115200u;
+    SharedPdn line;
+    const auto saved = __get_PRIMASK();
+    __disable_irq();
+    constexpr uint32_t f = GPIO_PIN_14 | GPIO_PIN_15 | GPIO_PIN_1;
+    constexpr uint32_t g = GPIO_PIN_5 | GPIO_PIN_2;
+    const bool disabled = (GPIOA->IDR & GPIOA->ODR & GPIO_PIN_0) &&
+        (GPIOF->IDR & GPIOF->ODR & f) == f && (GPIOG->IDR & GPIOG->ODR & g) == g;
+    bool ok = false;
+    if (disabled) {
+        CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+        DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+        line.drive(true);
+        CLEAR_BIT(GPIOF->OTYPER, GPIO_PIN_2);
+        MODIFY_REG(GPIOF->MODER, 3u << 4, 1u << 4);
+        ok = line.waitUntil(line.now() + bitCycles * 2, bitCycles) && line.level() &&
+            DualX::transmit2208(line, packet, bitCycles);
+    }
+    __set_PRIMASK(saved);
+    return ok;
+}
+}
+#endif
 #include "TMC2208_bitfields.h"
 
 #include "cmsis_os.h"  // for osDelay or you can use HAL_Delay
@@ -124,7 +165,11 @@ bool TMC2208Driver::write(uint8_t addr, uint32_t regVal) {
 	  pkt[7] = calcCRC(pkt, 7);
 
 	  const bool passed =
+#if LC_DUAL_X
+	      sendOnPrintSocket(pkt);
+#else
 	      HAL_UART_Transmit(_huart, pkt, sizeof(pkt), 10u) == HAL_OK;
+#endif
 	  if (passed) {
 	    if (_initializationSnapshot.successfulWrites != UINT32_MAX) {
 	      ++_initializationSnapshot.successfulWrites;

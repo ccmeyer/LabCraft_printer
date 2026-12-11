@@ -438,15 +438,17 @@ def prepare_pilot(request, production, development, session, released_bytes):
     for row in candidates:
         pin_image(session / "images", read_candidate(row["commit"]), row["sha256"])
     return pin_runner(development, commit, session, bench=request.get("bench_mode"), wired=request.get("bench_mode"),
-                      attended=request["action"] in ATTENDED_FIXTURES, driver1=request["action"] == "attended-driver1")
+                      attended=request["action"] in ATTENDED_FIXTURES, driver1=request["action"] == "attended-driver1",
+                      dual_x=request.get("dual_x_proof", False))
 
 
-def pin_runner(development, commit, session, *, bench, wired=False, attended=False, driver1=False):
+def pin_runner(development, commit, session, *, bench, wired=False, attended=False, driver1=False, dual_x=False):
     trusted = session / "runner"
     for relative in ("firmware/hil/flash_and_test.sh", "FreeRTOS-interface/dfu_update.py", "tools/run_selftest.py",
                      "tools/firmware_state.py", "tools/firmware_safe_hil.py", "tools/__init__.py", "tools/pi_hil_session.py",
                      *(("tools/service_motion.py", "tools/y_threshold_search.py", "tools/qualification/manifests/motion_envelope_service_v1.json", "tools/attended_pressure.py", "tools/pressure_cadence_report.py", "tools/motion_completion_report.py", "tools/hil_pilot_contract.py") if attended else ()),
                      *(("tools/qualification/driver1_y_run.py", "tools/qualification/driver1_y_report.py") if driver1 else ()),
+                     *(("tools/qualification/dual_x_run.py",) if dual_x else ()),
                      *(("tools/lc001_bench.py",) if bench else ()),
                      *(("tools/lc001_restore_dfu.py",) if wired else ())):
         dest = trusted / relative.removeprefix("firmware/")
@@ -548,7 +550,9 @@ def run_stage(request, *, role, artifact, session, permit=None, device_witness=N
     if collector_only:
         app_witness = ((role == "app-mcu-witness" and request.get("app_mcu_id")) or
                        (role == "production-service-witness" and request.get("production_service_id")))
-        if permit is not None or not (app_witness or pressure or socket6 or (role == "same-image-retest" and request.get("comparison_leg") == 3)):
+        x_witness = (role == "dual-x-reset-witness" and request.get("action") == "attended-driver1"
+                     and request.get("dual_x_proof") is True)
+        if permit is not None or not (app_witness or x_witness or pressure or socket6 or (role == "same-image-retest" and request.get("comparison_leg") == 3)):
             raise ValueError("Invalid collector-only stage")
         command = [request["shared_python"], "-u", str(Path(request["trusted_root"]) / "tools/run_selftest.py"),
                    "--port", request["port"], "--baud", "115200", "--profile", "SAFE", "--checkpoint-reset",
@@ -691,6 +695,8 @@ def execute_firmware(request, owner):
                  "socket6_config" if request.get("socket6_id") else "pressure_freshness" if request.get("pressure_freshness_id") else
                  "same_image_retest" if comparison_leg == 3 else None)
     single_roundtrip = comparison_leg is not None or probe_key is not None
+    if driver1 and request.get("dual_x_proof"):
+        probe_key = "dual_x"
     motion_recovery = bool(request.get("motion_recovery"))
     wired = (pilot or motion_recovery) and request.get("pilot_target_policy") == LC001_WIRED_POLICY
     bench_recovery = bool(request.get("recovery_of"))
@@ -1030,9 +1036,41 @@ def execute_firmware(request, owner):
                     folder.mkdir(exist_ok=False)
                     fixture_offered = True
                     try:
-                        result["trials"] = driver1_y_run.run_trials(
-                            owner, folder, boot, prior_raw["run_id"], request["driver1_frame_gap_edges"], gate, continuity,
-                            search=request.get("driver1_threshold_search", False))
+                        if request.get("dual_x_proof"):
+                            from qualification import dual_x_run
+                            if Path(dual_x_run.__file__).resolve() != runner / "tools/qualification/dual_x_run.py":
+                                raise ValueError("Unexpected dual-X runner import")
+                            retained = next(r["metrics"] for r in prior_raw["results"] if r["test_id"] == 1041)
+                            origin = dict(watchdog_count=retained.get("wdg_ct"), fault_count=retained.get("fault_ct"))
+                            if any(type(origin.get(k)) is not int for k in ("watchdog_count", "fault_count")):
+                                raise ValueError("Missing pre-motion reset history for the second X proof")
+                            def x_witness(previous_boot, trial):
+                                if continuity(340) != before:
+                                    raise ValueError("Download permits changed before X reset witness")
+                                name = "dual-x-reset-witness"
+                                observed = run_stage(stage_request, role=name, artifact=artifact, session=session,
+                                                     expected_stamp=stamp, collector_only=True)
+                                result["reset_witness"] = observed
+                                if observed.get("cleanup_unverified"):
+                                    previous["cleanup_unverified"] = True
+                                if observed["status"] != "passed" or previous.get("cleanup_unverified"):
+                                    raise ValueError("Controlled X reset failed SAFE or image verification")
+                                data = (session / name / "safe-report.json").read_bytes()
+                                if sha_bytes(data) != observed["collector_evidence"]["sha256"]:
+                                    raise ValueError("Reset SAFE evidence changed")
+                                raw = json.loads(data)
+                                next_boot = safe_boot_count(raw)
+                                trial.wait(lambda: any(s.startswith("[YFixture] boot=") for s in trial.lines), 2)
+                                observed["reset_path"] = dual_x_run.check_reset(
+                                    raw, previous_boot, next_boot, {prior_raw["run_id"]}, trial.lines,
+                                    origin)
+                                return next_boot, raw["run_id"]
+                            result["trials"] = dual_x_run.run_trials(owner, folder, boot, prior_raw["run_id"],
+                                                                    gate, continuity, x_witness)
+                        else:
+                            result["trials"] = driver1_y_run.run_trials(
+                                owner, folder, boot, prior_raw["run_id"], request["driver1_frame_gap_edges"], gate,
+                                continuity, search=request.get("driver1_threshold_search", False))
                     finally:
                         summary = folder / "xy" / "search.json"
                         if request.get("driver1_threshold_search") and summary.is_file():
@@ -1474,7 +1512,7 @@ def session_grant(request):
         motor_image = SOCKET6_Y_SEARCH_IMAGE
     elif request.get("socket6_y_sweep"):
         motor_image = SOCKET6_Y_IMAGE
-    if driver1 and request.get("development_artifact_sha256") != DRIVER1_IMAGE:
+    if driver1 and request.get("development_artifact_sha256") != (DUAL_X_IMAGE if request.get("dual_x_proof") else DRIVER1_IMAGE):
         raise ValueError("Wrong candidate for the DRIVER1 fixture")
     if motor6 and request.get("development_artifact_sha256") != motor_image:
         raise ValueError("Wrong candidate for the selected socket 6 fixture")
@@ -1662,7 +1700,7 @@ def firmware_session(request, attendance_fd=None):
         if owner.previous_sessions:
             has_gates = owner.conn.execute("SELECT 1 FROM sqlite_master WHERE name='motion_2019_gates'").fetchone()
             powered = [sid for sid in owner.previous_sessions if has_gates and owner.conn.execute(
-                "SELECT 1 FROM motion_2019_gates WHERE session=? AND stage IN ('fixture','print-fixture','socket6-fixture','socket6-sweep-fixture','socket6-diag-fixture','socket6-y-fixture','socket6-y-contact-fixture','socket6-y-search-fixture','socket6-y-free-fixture','driver1-y-reset','driver1-frame-power','driver1-search-power')", (sid,)).fetchone()]
+                "SELECT 1 FROM motion_2019_gates WHERE session=? AND stage IN ('fixture','print-fixture','socket6-fixture','socket6-sweep-fixture','socket6-diag-fixture','socket6-y-fixture','socket6-y-contact-fixture','socket6-y-search-fixture','socket6-y-free-fixture','driver1-y-reset','driver1-frame-power','driver1-search-power','driver1-x-right-power','driver1-x-left-power')", (sid,)).fetchone()]
             if owner.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='driver1_trials'").fetchone():
                 powered = [sid for sid in owner.previous_sessions if sid in powered or owner.conn.execute(
                     "SELECT 1 FROM driver1_trials WHERE session=?", (sid,)).fetchone()]
@@ -2148,6 +2186,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--socket6-sweep", action="store_true", help="Replace the quarter-turn with the fixed, separately granted SG_RESULT sweep")
     parser.add_argument("--driver1-frame-gap-edges", type=int, help="Measured active Y edges from optical crossing to fixed frame contact")
     parser.add_argument("--driver1-threshold-search", action="store_true", help="Automatic scored DRIVER1 contact and free-space series")
+    parser.add_argument("--dual-x-proof", action="store_true", help="Independent X driver checkout and two bounded free-space DIAG stops")
     parser.add_argument("--attended-driver1-id", help="Single-use DRIVER1 Y home-side frame-stop session UUID")
     parser.add_argument("--attended-socket6-id", help="Single-use unloaded motor session UUID")
     parser.add_argument("--attended-2019-id", help="Single-use Production motion session UUID")
@@ -2187,6 +2226,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     envelope = args.action == "attended-2019"
     driver1 = args.action == "attended-driver1"
+    driver_image = pilot_contract.DUAL_X_IMAGE if args.dual_x_proof else pilot_contract.DRIVER1_IMAGE
     motor6 = args.action == "attended-socket6"
     motor6_image = pilot_contract.SOCKET6_SWEEP_IMAGE if args.socket6_sweep else pilot_contract.SOCKET6_MOTOR_IMAGE
     if args.socket6_diag_stop:
@@ -2327,7 +2367,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 plan = local_pilot_images(args.candidate_commit, args.released_tag, _git_text(REPO_ROOT, "rev-parse", "HEAD"),
                                           single_candidate=bool(socket6 or args.pressure_freshness_id or attended or idle_id),
                                           production_service=bool(args.production_service_id))
-                if driver1 and plan[0]["sha256"] != pilot_contract.DRIVER1_IMAGE:
+                if driver1 and plan[0]["sha256"] != driver_image:
                     raise FirmwareWorkflowError("Wrong candidate for the DRIVER1 fixture")
                 if motor6 and plan[0]["sha256"] != motor6_image:
                     raise FirmwareWorkflowError("Wrong candidate for the selected socket 6 fixture")
@@ -2351,7 +2391,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             if envelope:
                 sequence = ["candidate SAFE", "confirm powered empty fixture", "SAFE capability probe", "2019 with live long-Z clearance",
                             "confirm standstill and physically inhibited motor power", "release SAFE"]
-            if driver1:
+            if args.dual_x_proof:
+                sequence = ["candidate SAFE", "verify both X drivers and PF2 broadcast with bridges disabled",
+                            "right-sensitive short X move and queued WAIT", "power OFF, witnessed reset and SAFE",
+                            "fresh checkout, home X/Y, left-sensitive short diagonal and queued WAIT",
+                            "confirm motor power OFF, release SAFE and restore normal host access"]
+            elif driver1:
                 sequence = ["candidate SAFE boot and live HELLO", "confirm measured frame fixture and power ON",
                             "home X/Y, set speed caps and move to start",
                             f"one diagonal across optical Y; expected contact at {args.driver1_frame_gap_edges} edges after crossing; cutoff at {args.driver1_frame_gap_edges + 1000}",
@@ -2385,7 +2430,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sequence = ["candidate SAFE", "print fixture confirmation", "operator calibrates head and prints array in app",
                             "close app and confirm unloaded, vented and inhibited", "release SAFE"]
             print(json.dumps({"action": args.action, "sequence": sequence,
-                              **({"driver1_frame_gap_edges": args.driver1_frame_gap_edges} if driver1 else {}),
+                              **({"dual_x_proof": True} if args.dual_x_proof else
+                                 {"driver1_frame_gap_edges": args.driver1_frame_gap_edges} if driver1 else {}),
                               **({"optimized_session": pilot_contract.LC001_OPTIMIZED_SESSION,
                                   "leg_transaction": comparison_key} if comparison_key else {}),
                               "target_policy": pilot_contract.LC001_WIRED_POLICY if args.bench_mode else "rom-serial-and-port",
@@ -2536,7 +2582,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     single_candidate=bool(socket6 or args.pressure_freshness_id or attended or idle_id),
                     production_service=bool(args.production_service_id))
                 report["pilot_expires_utc"] = args.pilot_expires_utc
-                if driver1 and report["pilot_candidates"][0]["sha256"] != pilot_contract.DRIVER1_IMAGE:
+                if driver1 and report["pilot_candidates"][0]["sha256"] != driver_image:
                     raise FirmwareWorkflowError("Wrong candidate for the DRIVER1 fixture")
                 if motor6 and report["pilot_candidates"][0]["sha256"] != motor6_image:
                     raise FirmwareWorkflowError("Wrong candidate for the selected socket 6 fixture")
@@ -2601,7 +2647,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                         request["socket6_y_start_in_contact"] = True
                 if args.socket6_sweep:
                     request["socket6_sweep"] = True
-                if driver1:
+                if args.dual_x_proof:
+                    request["dual_x_proof"] = True
+                elif driver1:
                     request["driver1_frame_gap_edges"] = args.driver1_frame_gap_edges
                     if args.driver1_threshold_search:
                         request["driver1_threshold_search"] = True

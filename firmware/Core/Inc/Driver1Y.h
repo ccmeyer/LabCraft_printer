@@ -15,7 +15,11 @@ bool Driver1Y_Prepare(void);
 void Driver1Y_PrepareShared(void);
 bool Driver1Y_SharedReady(void);
 bool Driver1Y_SharedSending(void);
-typedef enum { DRIVER1_NO_TRIAL_MOVE, DRIVER1_DIRECT_Y, DRIVER1_COORD_XY } Driver1Move;
+typedef enum { DRIVER1_NO_TRIAL_MOVE, DRIVER1_DIRECT_Y, DRIVER1_COORD_XY, DRIVER_DIRECT_X } Driver1Move;
+#if LC_DUAL_X
+bool DualX_Checkout(void);
+bool DualX_ArmProof(unsigned selector);
+#endif
 void Driver1Y_BeginMoveWitness(Driver1Move path, uint32_t seq);
 void Driver1Y_RecordStoppedEdges(Driver1Move path, uint32_t x, uint32_t y);
 void Driver1Y_LogStoppedEdges(void);

@@ -63,6 +63,7 @@ public:
 template<class Line> class Uart {
     Line &line;
     const uint32_t quarter, bit;
+    const uint8_t address;
     UartFailure current;
     bool fail(const char *reason) {
         if (!firstFailure.reason) {
@@ -128,12 +129,13 @@ template<class Line> class Uart {
     }
 public:
     UartFailure firstFailure;
-    Uart(Line &io, uint32_t quarterBit) : line(io), quarter(quarterBit), bit(4 * quarterBit) {}
+    Uart(Line &io, uint32_t quarterBit, uint8_t node = 0)
+        : line(io), quarter(quarterBit), bit(4 * quarterBit), address(node) {}
     bool read(uint8_t reg, uint32_t &value) {
         current = UartFailure{};
         current.op = reg;
         uint8_t request[4], reply[8] = {5};
-        readFrame(reg, request);
+        readFrame(reg, request, address);
         ClockedFrame frame(request, sizeof(request), true);
         if (!exchange(frame)) return false;
         unsigned at = 0;
@@ -152,7 +154,7 @@ public:
         current = UartFailure{};
         current.op = uint8_t(reg) | 0x80;
         uint8_t bytes[8];
-        registerFrame(reg, value, bytes);
+        registerFrame(reg, value, bytes, address);
         ClockedFrame frame(bytes, sizeof(bytes), false);
         return exchange(frame);
     }

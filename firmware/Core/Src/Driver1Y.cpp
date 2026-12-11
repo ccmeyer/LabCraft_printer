@@ -9,6 +9,10 @@
 #include "TmcFrameTimer.h"
 #include "TMC2208Driver.h"
 #include "Logger.h"
+#if LC_DUAL_X
+#include "DualXQualification.h"
+#include "WatchdogSupervisor.h"
+#endif
 
 namespace {
 struct Driver1Pad {
@@ -51,7 +55,78 @@ bool installedBridgesDisabled() {
 }
 }
 
+#if LC_DUAL_X
+namespace {
+struct RightPad {
+    static constexpr unsigned bit = 3;
+    static GPIO_TypeDef *port() { return GPIOD; }
+};
+struct LeftPad {
+    static constexpr unsigned bit = 6;
+    static GPIO_TypeDef *port() { return GPIOE; }
+};
+using RightLine = TmcFrameTimer::Line<RightPad>;
+using LeftLine = TmcFrameTimer::Line<LeftPad>;
+enum class Wire { Y, Right, Left };
+volatile Wire selectedWire = Wire::Y;
+volatile unsigned xTrip = 0;
+DualX::Identity identity;
+bool checkoutPassed = false, proofUsed = false;
+
+void observeXDiag() {
+    // Task, step timer and either EXTI vector may see the same pending pulse.
+    const auto saved = __get_PRIMASK();
+    __disable_irq();
+    const unsigned mask = DualX::sources(GPIOE->IDR, EXTI->PR);
+    if (mask) interlock.trip([&] { xTrip = mask; inhibitXY(); });
+    __set_PRIMASK(saved);
+}
+void xDiagIrq() {
+    const uint32_t pending = EXTI->PR & (GPIO_PIN_2 | GPIO_PIN_3);
+    observeXDiag();
+    EXTI->PR = pending;
+    __DSB();
+}
+bool xRouteReady() {
+    constexpr uint32_t pins = GPIO_PIN_2 | GPIO_PIN_3;
+    return ((SYSCFG->EXTICR[0] >> 8) & 255u) == 0x44u &&
+        (EXTI->IMR & EXTI->RTSR & pins) == pins && !(EXTI->FTSR & pins) &&
+        NVIC_GetEnableIRQ(EXTI2_IRQn) && NVIC_GetEnableIRQ(EXTI3_IRQn) &&
+        !DualX::sources(GPIOE->IDR, EXTI->PR);
+}
+template<class Pin, Wire which> struct XBus {
+    Pin pin;
+    Socket6::Uart<Pin> uart;
+    explicit XBus(uint8_t addr) : uart(pin, SystemCoreClock / (19200u * 4), addr) {
+        pin.motionGuard = [](void *) -> const char * {
+            observeXDiag();
+            return !installedBridgesDisabled() || interlock.faulted() ? "X configuration interrupted" : nullptr;
+        };
+    }
+    bool read(uint8_t reg, uint32_t &value) {
+        Watchdog_CheckIn(CRASH_TASK_ORCH);
+        selectedWire = which;
+        const bool ok = uart.read(reg, value);
+        selectedWire = Wire::Y;
+        return ok;
+    }
+    bool writeRegister(Socket6::WriteReg reg, uint32_t value) {
+        Watchdog_CheckIn(CRASH_TASK_ORCH);
+        selectedWire = which;
+        const bool ok = uart.writeRegister(reg, value);
+        selectedWire = Wire::Y;
+        return ok;
+    }
+};
+}
+extern "C" void EXTI2_IRQHandler(void) { xDiagIrq(); }
+extern "C" void EXTI3_IRQHandler(void) { xDiagIrq(); }
+#endif
 extern "C" void TIM1_TRG_COM_TIM11_IRQHandler(void) {
+#if LC_DUAL_X
+    if (selectedWire == Wire::Right) { TmcFrameTimer::irq<RightLine>([] {}); return; }
+    if (selectedWire == Wire::Left) { TmcFrameTimer::irq<LeftLine>([] {}); return; }
+#endif
     TmcFrameTimer::irq<Line>([] {});
 }
 
@@ -65,6 +140,15 @@ void Driver1Y_Init() {
     gpio.Pin = GPIO_PIN_15;
     gpio.Mode = GPIO_MODE_IT_RISING;
     HAL_GPIO_Init(GPIOG, &gpio);
+#if LC_DUAL_X
+    gpio.Pin = GPIO_PIN_2 | GPIO_PIN_3;
+    gpio.Pull = GPIO_PULLDOWN; // Active-high DIAG remains idle while motor power is off.
+    HAL_GPIO_Init(GPIOE, &gpio);
+    HAL_NVIC_SetPriority(EXTI2_IRQn, 5, 0);
+    HAL_NVIC_SetPriority(EXTI3_IRQn, 5, 0);
+    HAL_NVIC_EnableIRQ(EXTI2_IRQn);
+    HAL_NVIC_EnableIRQ(EXTI3_IRQn);
+#endif
 }
 
 void Driver1Y_DiagIRQ() {
@@ -74,6 +158,9 @@ void Driver1Y_DiagIRQ() {
     }
 }
 bool Driver1Y_Ready() {
+#if LC_DUAL_X
+    observeXDiag();
+#endif
     // A pending EXTI and an update timer can have the same NVIC priority.
     // Cover either dispatch order, including a pulse that is already low.
     if (interlock.ready() && diagAsserted()) interlock.trip(inhibitXY);
@@ -84,12 +171,26 @@ bool Driver1Y_Faulted() {
     return interlock.faulted();
 }
 const char *Driver1Y_FaultName() {
+#if LC_DUAL_X
+    if (xTrip) return DualX::sourceName(xTrip);
+#endif
     if (frameFailure) return frameFailure;
     return interlock.diagTripped() ? "PG15 DIAG" : setupFailure;
 }
 
 bool Driver1Y_SharedReady() { return shared.sent(); }
 void Driver1Y_FrameHello(uint32_t nonce) {
+#if LC_DUAL_X
+    if ((nonce >> 16) != 0x5851u) return;
+    CrashLogSnapshot boot{};
+    CrashLog_GetSnapshot(&boot);
+    const uint32_t g = GPIOG->IDR;
+    const unsigned xInputs = ((g >> 6) & 1u) | (((g >> 9) & 1u) << 1) |
+        (((g >> 15) & 1u) << 2) | (DualX::sources(GPIOE->IDR, EXTI->PR) << 3);
+    Logger::instance()->log("[XFixture] hello=%lu boot=%lu inputs=%u\r\n",
+        (unsigned long)nonce, (unsigned long)boot.bootCount, xInputs);
+    return;
+#endif
     if (search.owned) return;
     search.eligible = (nonce >> 16) == 0x5a75u && !frame.used;
     frameSession = (nonce >> 24) == 0x59u;
@@ -169,7 +270,7 @@ void Driver1Y_BeginMoveWitness(Driver1Move path, uint32_t seq) {
     taskEXIT_CRITICAL();
     if (path != DRIVER1_NO_TRIAL_MOVE) {
         Logger::instance()->log("[Driver1Y] dispatch=%s seq=%lu\r\n",
-            path == DRIVER1_DIRECT_Y ? "y" : "xy", (unsigned long)seq);
+            path == DRIVER1_DIRECT_Y ? "y" : path == DRIVER_DIRECT_X ? "x" : "xy", (unsigned long)seq);
     }
 }
 
@@ -201,7 +302,16 @@ void Driver1Y_LogStoppedEdges() {
              (unsigned long)frame.crossed, (unsigned long)frame.gap, (unsigned long)frame.margin);
     }
     if (stoppedSeq) {
+#if LC_DUAL_X
+        Logger::instance()->log("[DualX] inhibited xr=%u xl=%u y=%u\r\n",
+            unsigned(bool(GPIOG->IDR & GPIOG->ODR & GPIO_PIN_5)),
+            unsigned(bool(GPIOA->IDR & GPIOA->ODR & GPIO_PIN_0)),
+            unsigned(bool(GPIOF->IDR & GPIOF->ODR & GPIO_PIN_15)));
+#endif
         Logger::instance()->log("[Driver1Y] %s timer-stop seq=%lu x=%lu y=%lu\r\n",
+#if LC_DUAL_X
+            xTrip ? DualX::sourceName(xTrip) :
+#endif
             interlock.diagTripped() ? "PG15" : "guard",
             (unsigned long)stoppedSeq, (unsigned long)stoppedX, (unsigned long)stoppedY);
     }
@@ -230,7 +340,11 @@ bool Driver1Y_Prepare() {
     const bool route = ((SYSCFG->EXTICR[3] >> 8) & 0xffu) == 0x66u &&
         (EXTI->IMR & EXTI->RTSR & GPIO_PIN_15) && !(EXTI->FTSR & GPIO_PIN_15) &&
         NVIC_GetEnableIRQ(EXTI15_10_IRQn);
-    if (checking && (!route || diagAsserted())) {
+    if (checking && (!route || diagAsserted()
+#if LC_DUAL_X
+        || !xRouteReady() || !installedBridgesDisabled()
+#endif
+        )) {
         setupFailure = "PG15 route/idle";
         interlock.finish(false);
     }
@@ -245,8 +359,22 @@ bool Driver1Y_Prepare() {
     };
     Socket6::Uart<Line> bus(line, SystemCoreClock / (19200u * 4));
     const char *failure = Driver1Y::configure(bus);
+#if LC_DUAL_X
+    if (!failure) {
+        XBus<RightLine, Wire::Right> r(0);
+        XBus<LeftLine, Wire::Left> l(1);
+        failure = DualX::configurePair(r, l, identity, 20, 20);
+        Logger::instance()->log("[DualX] pair=%s counts=%lu,%lu/%lu,%lu/%lu,%lu\r\n",
+            failure ? failure : "ok", (unsigned long)identity.before[0], (unsigned long)identity.before[1],
+            (unsigned long)identity.afterRight[0], (unsigned long)identity.afterRight[1],
+            (unsigned long)identity.afterLeft[0], (unsigned long)identity.afterLeft[1]);
+    }
+#endif
     taskENTER_CRITICAL();
     if (diagAsserted()) interlock.trip(inhibitXY);
+#if LC_DUAL_X
+    observeXDiag();
+#endif
     if (failure) setupFailure = failure;
     interlock.finish(!failure);
     if (!interlock.ready()) inhibitXY();
@@ -258,6 +386,32 @@ bool Driver1Y_Prepare() {
 }
 
 bool Driver1Y_SearchOwned() { return search.owned; }
+#if LC_DUAL_X
+bool DualX_Checkout() {
+    if (checkoutPassed || !installedBridgesDisabled() || !Driver1Y_Prepare()) return false;
+    Driver1Y_PrepareShared();
+    checkoutPassed = Driver1Y_Ready() && Driver1Y_SharedReady() && installedBridgesDisabled() && xRouteReady();
+    return checkoutPassed;
+}
+bool DualX_ArmProof(unsigned selector) {
+    if (!checkoutPassed || proofUsed || !Driver1Y_Ready() || !installedBridgesDisabled() ||
+        !xRouteReady() || (selector != 2752 && selector != 2753)) return false;
+    proofUsed = true;
+    XBus<RightLine, Wire::Right> r(0);
+    XBus<LeftLine, Wire::Left> l(1);
+    const bool right = selector == 2752;
+    const char *failure = DualX::configurePair(r, l, identity, right ? 255 : 0, right ? 0 : 255);
+    if (failure || !Driver1Y_Ready() || !installedBridgesDisabled()) {
+        setupFailure = failure ? failure : "X proof arm";
+        interlock.failSharedSetup();
+        inhibitXY();
+        return false;
+    }
+    Logger::instance()->log("[DualX] armed=%s right=%u left=%u\r\n",
+        right ? "right" : "left", right ? 255u : 0u, right ? 0u : 255u);
+    return true;
+}
+#endif
 void Driver1Y_ClaimSearch(uint32_t seq, uint8_t op, uint32_t a, uint32_t b, uint32_t c) {
     search.claim(seq, op, a, b, c);
 }
