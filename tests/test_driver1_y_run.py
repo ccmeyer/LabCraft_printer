@@ -258,7 +258,7 @@ def test_distinct_grant_pins_image_and_release():
 @pytest.mark.parametrize("fault,search", [(None, False), ("bad boot", False), ("no trip", False),
                                           (None, True), ("missing speed", True), ("bad boot", True),
                                           ("free false stop", True), ("false at 40", True),
-                                          (None, "x"), ("free trip at 24", "x"), ("contact miss at 24", "x"),
+                                          (None, "x"), ("free trip at 24", "x"), ("contact miss at 24", "x"), ("late fast at 24", "x"), ("fast miss at 24", "x"),
                                           ("miss below 24", "x"), ("mismatched speed", "x"), ("unwitnessed", "x"), ("spread", "x"),
                                           ("wrong source", "x"), ("missing speed", "x"), ("alias", "x")])
 def test_windows_to_pi_driver1_roundtrip(pilot, bench, monkeypatch, fault, search):
@@ -313,7 +313,8 @@ def test_windows_to_pi_driver1_roundtrip(pilot, bench, monkeypatch, fault, searc
         "--pilot-machine-uuid", pilot.uuid, "--bench-mode", "--execute", "--pilot-expires-utc", expiry)
     remote = report["remote_roundtrip"]
     suite = remote["x_threshold_search" if x_search else "driver1_y"]
-    x_qualified = {None: 20, "free trip at 24": 16, "miss below 24": 24}
+    x_qualified = {None: 20, "free trip at 24": 16, "miss below 24": 24,
+                   "contact miss at 24": 25, "late fast at 24": 25, "fast miss at 24": 25}
     assert (code == 0) == (fault in x_qualified if x_search else fault in (None, "false at 40")), suite
     assert remote["final_firmware_role"] == "released" and remote["final_evidence_verified"]
     assert [s["safe_validation"]["result_count"] for s in remote["stages"]] == [30, 30]
@@ -327,7 +328,17 @@ def test_windows_to_pi_driver1_roundtrip(pilot, bench, monkeypatch, fault, searc
             if fault == "free trip at 24":
                 rejected, = [row for row in report["trials"] if row["result"] == "early"]
                 assert (rejected["source"], rejected["leg"], rejected["stopped_x"]) == ("X-right PE2 DIAG", 3, 695)
-            assert report["hard_cap_edges"] - report["gap_edges"] == report["allowance_edges"] == 320
+            assert report["protection_end_edges"] - report["gap_edges"] == report["allowance_edges"] == 320
+            assert report["cutoff_edges_by_rate"] == {"2000": 2000, "7589": 2500}
+            if fault in ("late fast at 24", "fast miss at 24"):
+                fast_contact = report["trials"][3]
+                assert fast_contact["matched_free_trial"] == 3
+                assert fast_contact["cutoff_edges"] == 2500
+                if fault == "late fast at 24":
+                    assert (fast_contact["result"], fast_contact["edges_after_crossing"]) == ("late", 2140)
+                else:
+                    assert (fast_contact["result"], fast_contact["source"]) == ("miss", "guard")
+                assert (report["trials"][4]["threshold"], report["trials"][4]["fixture"]) == (25, "free")
             assert board.gates == ["x-search-power", "x-search-reference", "recovery"]
             assert len(report["trials"]) <= 20
             for rate in (2000,7589):

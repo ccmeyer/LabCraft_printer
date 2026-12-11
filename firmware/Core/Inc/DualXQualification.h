@@ -15,10 +15,11 @@ inline const char *sourceName(unsigned mask) {
 // LC-001 fixture admission requires independent optical-to-frame bounds.
 struct ContactWindow {
     static constexpr uint32_t first = 928, last = 992, allowance = 320;
-    static constexpr uint32_t cutoff = first + allowance;
+    static constexpr uint32_t protectionEnd = first + allowance;
+    static constexpr uint32_t cutoff(bool fast) { return fast ? 2500u : 2000u; }
     static bool protectedStop(const Driver1Y::Measurement &m, uint32_t x) {
         return m.stopped && m.confirmed && m.reachedContact && x >= m.raw + last &&
-               x <= m.raw + cutoff;
+               x <= m.raw + protectionEnd;
     }
 };
 struct Identity {

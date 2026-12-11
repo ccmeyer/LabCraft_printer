@@ -208,11 +208,13 @@ class FrameSearch(TrialSeries):
 
 
 class XFrameSearch(FrameSearch):
-    """Screen downward, then spend the remaining pulls confirming the lowest viable setting."""
+    """Bracket false stops and slow or missing DIAG, then confirm the lowest viable setting."""
     FIRST_SETTING = 24
     # Fixture admission verifies these physical bounds independently of StallGuard.
     reference, last_contact, allowance = 928, 992, 320
-    HARD_CAP = reference + allowance
+    cutoff_by_rate = {FrameSearch.SLOW: 2000, FrameSearch.HOP: 2500}
+    diagonal_edges = 6160
+    release_edges = 3200
 
     def __init__(self):
         super().__init__()
@@ -243,13 +245,17 @@ class XFrameSearch(FrameSearch):
         self.finish("qualified")
 
     def choose(self, tested):
-        low = max((s for s, row in self.rejected.items() if row["result"] == "miss"), default=0)
-        high = min((s for s, row in self.rejected.items() if row["result"] == "early"), default=self.FIRST_SETTING+1)
+        low = max((s for s, row in self.rejected.items() if row["result"] in ("miss", "late")), default=0)
+        high = min((s for s, row in self.rejected.items() if row["result"] == "early"), default=MAX_THRESHOLD+1)
         viable = sorted(s for s in self.screened if low < s < high)
         best = viable[0] if viable else None
         ceiling = best or high
         if ceiling <= low + 1:
             proposed = None
+        elif low and best is None and high == MAX_THRESHOLD + 1:
+            # 25 is adjacent to the observed fast miss at 24. Beyond it, expand
+            # in steps of four until a clear-space trip brackets the search.
+            proposed = min(MAX_THRESHOLD, low + (1 if low == self.FIRST_SETTING else 4))
         elif low:
             proposed = (low + ceiling) // 2
         else:
@@ -266,9 +272,9 @@ class XFrameSearch(FrameSearch):
 
     def advance(self, trial, result):
         setting = trial.threshold
-        if result not in (("clear", "early") if trial.fixture == "free" else ("hit", "early", "miss")):
+        if result not in (("clear", "early") if trial.fixture == "free" else ("hit", "early", "miss", "late")):
             self.finish("inconclusive")
-        elif result in ("early", "miss"):
+        elif result in ("early", "miss", "late"):
             self.rejected[setting] = dict(rate=self.rate, result=result)
             self.choose(setting)
         elif self.confirming:

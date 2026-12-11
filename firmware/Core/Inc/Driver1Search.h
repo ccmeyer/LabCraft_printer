@@ -16,8 +16,11 @@ struct Search {
     static constexpr uint32_t slowRate = 2000, hopRate = 7589;
     uint32_t firstSetting() const { return xAxis ? 24u : 30u; }
     bool permitsSetting(uint32_t setting) const {
-        return xAxis ? setting >= 1 && setting <= 24 : setting == 30 || setting == 35 || setting == 40;
+        return xAxis ? setting >= 1 && setting <= 48 : setting == 30 || setting == 35 || setting == 40;
     }
+    int32_t contactTarget() const { return xAxis ? -2960 : -1960; }
+    uint32_t freeTarget() const { return uint32_t(8000 - (3200 - contactTarget())); }
+    uint32_t releaseDistance() const { return xAxis ? 3200u : 2400u; }
     uint32_t rate() const { return fast ? hopRate : slowRate; }
     uint32_t firstHome() const { return base + 1 + unsigned(release); }
     uint32_t measure() const { return firstHome() + 5; }
@@ -73,7 +76,7 @@ struct Search {
         const uint8_t releaseOp = xAxis ? 2 : 3;
         const uint8_t primaryHome = xAxis ? 5 : 6, secondaryHome = xAxis ? 6 : 5;
         const uint32_t major = xAxis ? a : b, minor = xAxis ? b : a;
-        if (release && seq == base+1) return op == releaseOp && a == 1 && b == 2400 && c == 1000;
+        if (release && seq == base+1) return op == releaseOp && a == 1 && b == releaseDistance() && c == 1000;
         const uint32_t offset = seq - firstHome();
         switch (offset) {
         case 0: case 1: return op == (offset ? secondaryHome : primaryHome) && a == 3000 && b == 1000 && c == 1000;
@@ -82,10 +85,10 @@ struct Search {
         default: break;
         }
         if (!free) {
-            if (offset == 5) return op == 0x0e && minor == 7744 && major == uint32_t(-1960) && c == rate();
+            if (offset == 5) return op == 0x0e && minor == 7744 && major == uint32_t(contactTarget()) && c == rate();
             return offset == 6 && op == releaseOp && a == 1 && b == 50 && c == 2000;
         }
-        if (offset == 5) return op == 0x0e && minor == 7744 && major == 2840 && c == rate();
+        if (offset == 5) return op == 0x0e && minor == 7744 && major == freeTarget() && c == rate();
         if (offset == 6) return op == 0x0e && minor == 8000 && major == 3200 && c == 2000;
         if (offset == 7) return op == 0x40 && a == (xAxis ? 0u : 1u) && b == 40000 && c == 0;
         constexpr uint32_t positions[] = {3920, 3200, 8000, 3200};

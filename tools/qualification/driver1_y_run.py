@@ -265,10 +265,13 @@ class Trial:
             raise ValueError("Contact requires fresh homing and the qualified start")
         baseline = len(self.frames) - 1
         move = self.seq + 1
-        # The matched search diagonals have a fixed 5,160-edge Y displacement.
-        # The measured gap sets the MCU cutoff independently of that endpoint.
-        end_y = -1960 if search_lines is not None else -(gap + driver1_y_report.MISSED_TRIP_MARGIN
-                                                          + driver1_y_report.ENDPOINT_RESERVE)
+        # Reserve enough planner travel after the guard to hold speed through the cutoff.
+        if x_search:
+            end_y = START[1] - x_search.diagonal_edges
+        elif search_lines is not None:
+            end_y = -1960
+        else:
+            end_y = -(gap + driver1_y_report.MISSED_TRIP_MARGIN + driver1_y_report.ENDPOINT_RESERVE)
         primary = self.packet(ABS_XY, (*self.coordinates(END_X, end_y), rate))
         self.send(primary + self.packet(0x02 if self.x_axis else MOVE_Y, (1, 50, RATE)))  # away from home
         def stopped():
@@ -372,7 +375,7 @@ def run_search(trial, gap, boot, safe_run, continuity, *, gate=None):
                       f"free={int(free)} release={int(release)} rate={rate}")
             trial.wait(lambda: marker in trial.lines[start:], 2)
             if release:
-                trial.setup_move(0x02 if x_axis else MOVE_Y, (1, 2400, 1000))
+                trial.setup_move(0x02 if x_axis else MOVE_Y, (1, search.release_edges if x_axis else 2400, 1000))
             homes_in_order = ((0, HOME_X), (1, HOME_Y)) if x_axis else ((1, HOME_Y), (0, HOME_X))
             for axis, op in homes_in_order:
                 trial.setup_move(op, HOME)
@@ -409,7 +412,7 @@ def run_search(trial, gap, boot, safe_run, continuity, *, gate=None):
                                  **{k: v for k, v in result.items() if k not in ("result", "diag")})
             with journal.open("a", encoding="utf-8") as out:
                 out.write(json.dumps(search.history[-1]) + "\n")
-            if x_axis and not free and result["result"] == "hit" and observed_reference is None:
+            if x_axis and not free and result["result"] in ("hit", "late") and observed_reference is None:
                 # DIAG is a load signal. One physical witness distinguishes
                 # repeatable frame contact from a repeatable bind in free travel.
                 observed_reference = gate("x-search-reference", safe_run)
@@ -436,7 +439,9 @@ def run_search(trial, gap, boot, safe_run, continuity, *, gate=None):
             summary.pop("contact_tolerance_edges")
             summary.update(axis="X", gap_edges=search.reference, latest_contact_edges=search.last_contact,
                            allowance_edges=search.allowance, screened_settings=sorted(search.screened),
-                           operator_reference=observed_reference, hard_cap_edges=search.HARD_CAP)
+                           operator_reference=observed_reference, hard_cap_edges=max(search.cutoff_by_rate.values()),
+                           cutoff_edges_by_rate=search.cutoff_by_rate,
+                           protection_end_edges=search.reference + search.allowance)
         (trial.folder / "search.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return search.history
 
@@ -446,7 +451,8 @@ def free_control(trial, threshold, rate, first, *, x_search=None):
     axis_name = "X" if x_search else "Y"
     armed = f"[{axis_name}Search] armed seq={start} SGTHRS={threshold} TCOOLTHRS=1000"
     origin = (8000, 8000)
-    legs = [(END_X, 2840, rate), (*START, RATE), (8000, 3920, 40000), (*START, 40000),
+    clear_end = origin[1] - x_search.diagonal_edges if x_search else 2840
+    legs = [(END_X, clear_end, rate), (*START, RATE), (8000, 3920, 40000), (*START, 40000),
             (8000, 8000, 40000), (*START, 40000)]
     dispatches = []
     tstep = measured = None
@@ -511,5 +517,5 @@ def free_control(trial, threshold, rate, first, *, x_search=None):
 
 
 def x_arm_receipt(records, search):
-    cutoff = search.HARD_CAP
+    cutoff = search.cutoff_by_rate[search.rate]
     return driver1_y_report.x_arm(records, search.next.number, search.next.threshold, search.reference, cutoff)

@@ -224,7 +224,7 @@ bool Driver1Y_ArmFrame(int32_t x, int32_t y, int32_t tx, int32_t ty, uint32_t pe
     if (search.xAxis) { std::swap(x, y); std::swap(tx, ty); }
 #endif
     const bool recipe = (frameSession && frame.nextSetup == 7 && moveSeq == 6) ||
-        (search.owned && !search.canceled && !search.free && moveSeq == search.measure() && ty == -1960);
+        (search.owned && !search.canceled && !search.free && moveSeq == search.measure() && ty == search.contactTarget());
     // The exclusive search admits these two rates via its numbered recipe.
     if (search.owned && peak != search.rate()) { taskEXIT_CRITICAL(); return false; }
     const bool armed = frame.arm(x, y, tx, ty, peak, recipe && homed && shared.sent() &&
@@ -482,7 +482,7 @@ bool Driver1Y_SearchBegin(uint32_t seq, uint32_t selector, uint32_t completed, u
         if (search.xAxis) {
             xTrip = 0;
             measurement.reference = DualX::ContactWindow::first;
-            measurement.cutoff = DualX::ContactWindow::cutoff;
+            measurement.cutoff = DualX::ContactWindow::cutoff(search.fast);
         }
 #endif
         frame = {}; frameFailure = nullptr; stoppedSeq = 0; activeEdges = speedSample = 0;

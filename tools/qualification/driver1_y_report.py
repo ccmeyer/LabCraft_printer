@@ -213,7 +213,7 @@ def x_stop(lines, seq, *, allow_guard=False):
 def score_x_contact(lines, move, search, pull):
     rate = search.rate
     ref = search.reference
-    cap = search.HARD_CAP
+    cap = search.cutoff_by_rate[rate]
     counters = x_arm(lines, pull.number, pull.threshold, ref, cap)
     armed = f"[XSearch] armed seq={move} SGTHRS={pull.threshold} TCOOLTHRS=1000"
     dispatch = f"[Driver1Y] dispatch=xy seq={move}"
@@ -226,7 +226,8 @@ def score_x_contact(lines, move, search, pull):
     diag = source != "guard"
     timing = [s for s in lines if s.startswith("[XTiming]")]
     row = re.fullmatch(rf"\[XTiming\] seq={move} raw=(\d+) confirmed=(\d+) hz=(\d+) switch_us=(\d+) contact_us=(\d+)", timing[0]) if len(timing) == 1 else None
-    if not row or x >= 5160 or y > 256 or abs(y*5160-x*256) > 5160:
+    length = search.diagonal_edges
+    if not row or x >= length or y > 256 or abs(y*length-x*256) > length:
         raise ValueError("Invalid X optical record or diagonal")
     raw, confirmed, hz, switch_us, contact_us = map(int, row.groups())
     measured = [s for s in lines if s.startswith("[XSearch] speed")]
@@ -269,7 +270,7 @@ def score_x_contact(lines, move, search, pull):
     elif offset < search.last_contact:
         outcome = "inconclusive"  # Cannot distinguish a free trip from first contact.
     else:
-        outcome = "hit"
+        outcome = "hit" if after <= search.allowance else "late"
     return dict(result=outcome, diag=diag, source=source, move_seq=move, write_counters=counters,
                 raw_edge=raw or None, optical_edge=confirmed or None, measured_x_hz=hz, tstep=steps,
                 stopped_x=x, stopped_y=y, switch_to_stop_us=None if switch_us == absent else switch_us,

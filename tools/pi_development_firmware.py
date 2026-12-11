@@ -2401,10 +2401,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                             "confirm standstill and physically inhibited motor power", "release SAFE"]
             if args.x_threshold_search:
                 sequence = ["candidate SAFE and X fixture power confirmation", "up to 20 automatic trials with both X drivers armed",
-                            "start at SGTHRS 24 and search downward; bracket misses below the lowest screened setting",
+                            "start at SGTHRS 24 within 1-48, try 25 after a late or missed trip at 24, and lower sensitivity after a false stop",
                             "re-home X/Y, pair free and contact diagonals at 2000 and 7589 X edges/s",
                             "verify physical contact bounds 928-992 from raw X optical crossing; witness first hit",
-                            "local cutoff at 1248: at most 320 commanded X edges after earliest contact",
+                            "DIAG through 1248 after raw X crossing meets protection timing; record later DIAG until cutoff at 2000 slow or 2500 fast; release 3200 edges and re-home",
                             "confirm motor power OFF and restore released SAFE"]
             elif args.dual_x_proof:
                 sequence = ["candidate SAFE", "verify both X drivers and PF2 broadcast with bridges disabled",

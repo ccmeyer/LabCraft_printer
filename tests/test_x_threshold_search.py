@@ -11,7 +11,7 @@ from test_driver1_y_run import SimulatedBoard
 
 def contact_lines(offset, ref, *, source="X-right PE2 DIAG", rate=2000, seq=9, trial=2, setting=24):
     raw = 3180
-    cap = ref + 320
+    cap = 2000 if rate == 2000 else 2500
     x = raw + offset
     elapsed = round(offset*1e6/rate)
     after = round((offset-ref)*1e6/rate) if ref and offset >= ref else 0xffffffff
@@ -22,7 +22,7 @@ def contact_lines(offset, ref, *, source="X-right PE2 DIAG", rate=2000, seq=9, t
             f"[XSearch] speed seq={seq} right={round(1500000/rate)} left={round(1500000/rate)} stealth=1",
             f"[XTiming] seq={seq} raw={raw} confirmed={raw+round(rate*.015)} hz={rate} switch_us={elapsed} contact_us={after}",
             "[DualX] inhibited xr=1 xl=1 y=1",
-            f"[Driver1Y] {source} timer-stop seq={seq} x={x} y={round(x*256/5160)}",
+            f"[Driver1Y] {source} timer-stop seq={seq} x={x} y={round(x*256/6160)}",
             f"[Driver1Y] fault={reason}; position invalid; reset and re-home required"]
 
 
@@ -55,25 +55,30 @@ class XBoard(SimulatedBoard):
         if op in (run.HOME_X, run.HOME_Y, run.SET_MAX_SPEED):
             return super().search_commands(decoded)
         if op == 2:
-            assert args == (1, 2400, 1000)
-            self.pos[0] += 2400
+            assert args == (1, 3200, 1000)
+            self.pos[0] += 3200
             self.log.append("[YFixture] inputs=0")
         else:
             assert op == run.ABS_XY
             if len(decoded) == 2:
-                assert args == (-1960, 7744, self.rate) and decoded[1][0] == 2
+                assert args == (-2960, 7744, self.rate) and decoded[1][0] == 2
                 assert decoded[1][2] == (1, 50, 2000)
                 self.status(seq, seq-1, seq+1, seq-1, 1, 0)
                 source = ("X-right PE2 DIAG", "X-left PE3 DIAG", "both X DIAG")[self.contacts % 3]
                 if self.fault == "wrong source":
                     source = "PG15"
                 offset = 1143
-                if self.fault == "spread":
+                cap = 2000 if self.rate == 2000 else 2500
+                if self.rate == 7589 and self.threshold == 24 and self.fault == "late fast at 24":
+                    offset = 2140
+                elif self.rate == 7589 and self.threshold == 24 and self.fault == "fast miss at 24":
+                    offset, source = cap, "guard"
+                elif self.fault == "spread":
                     offset = self.ref+1
                 elif self.threshold == 24 and self.fault == "contact miss at 24":
-                    offset, source = self.ref+320, "guard"
+                    offset, source = cap, "guard"
                 elif self.threshold < 24 and self.fault == "miss below 24":
-                    offset, source = self.ref+320, "guard"
+                    offset, source = cap, "guard"
                 evidence = contact_lines(offset, self.ref, source=source,
                                          rate=self.rate, seq=seq, trial=self.number, setting=self.threshold)
                 if self.fault == "mismatched speed" and self.rate == 7589:
@@ -83,7 +88,7 @@ class XBoard(SimulatedBoard):
                 self.status(seq+1, seq-1, seq+1, seq+1, 0, 1)
                 return
             if seq == self.measure:
-                assert self.free and args == (2840, 7744, self.rate)
+                assert self.free and args == (1840, 7744, self.rate)
                 rows = contact_lines(880, self.ref, rate=self.rate, seq=seq, trial=self.number, setting=self.threshold)
                 self.log.extend([rows[0].replace("/4,1/", "/4,2/") if self.fault == "alias" else rows[0],
                                  rows[1], rows[2], rows[4], f"[XClear] seq={seq} hz={7300 if self.fault == 'mismatched speed' and self.rate == 7589 else self.rate}"])
@@ -110,9 +115,20 @@ def test_search_requires_its_own_grant_and_accepts_no_host_gap():
             contract.fixture_grant("attended-driver1", dict(req, **changed))
 
 
+def test_previous_scope_and_before_extension_binary_do_not_admit_extended_search():
+    previous_phrase = "I authorize the attended dual-X home-side frame threshold search on LC-001 with motor power initially off"
+    previous_image = "d8e8929386be6dcd47c971b4a4483df473f369084032928c06109a5273854e18"
+    request = dict(x_threshold_search=True, attended_driver1_id=str(uuid4()), bench_mode=True,
+                   attended_confirmation=previous_phrase)
+    with pytest.raises(ValueError):
+        contract.fixture_grant("attended-driver1", request)
+    assert previous_image not in contract.driver1_images(True, False)
+    assert previous_image in contract.driver1_images(False, True)
+
+
 @pytest.mark.parametrize("rate", [2000, 7589])
 @pytest.mark.parametrize("after,outcome", [(-1,"early"), (0,"inconclusive"), (63,"inconclusive"),
-                                           (64,"hit"), (160,"hit"), (161,"hit"), (319,"hit"), (320,"hit")])
+                                           (64,"hit"), (160,"hit"), (161,"hit"), (319,"hit"), (320,"hit"), (321,"late"), (1000,"late")])
 def test_physical_window_and_commanded_edge_budget(rate, after, outcome):
     search = policy.XFrameSearch()
     search.rate = rate
@@ -122,15 +138,17 @@ def test_physical_window_and_commanded_edge_budget(rate, after, outcome):
     assert receipt["minimum_edges_after_contact"] == ref + after - search.last_contact
 
 
-def test_only_verified_guard_at_limit_is_a_miss():
+@pytest.mark.parametrize("rate,limit", [(2000,2000), (7589,2500)])
+def test_only_verified_guard_at_limit_is_a_miss(rate, limit):
     search = policy.XFrameSearch()
-    ref, limit = search.reference, search.HARD_CAP
+    ref, search.rate = search.reference, rate
     pull = policy.Trial(2,24,"contact")
-    assert report.score_x_contact(contact_lines(limit, ref, source="guard"), 9, search, pull)["result"] == "miss"
+    assert report.score_x_contact(contact_lines(limit, ref, rate=rate, source="guard"), 9, search, pull)["result"] == "miss"
     for offset,source in ((limit-1,"guard"),(limit+1,"guard"),(limit+1,"both X DIAG"),(1143,"PG15")):
         with pytest.raises(ValueError):
-            report.score_x_contact(contact_lines(offset, ref, source=source), 9, search, pull)
-    lines = contact_lines(limit, ref)
+            report.score_x_contact(contact_lines(offset, ref, rate=rate, source=source), 9, search, pull)
+    assert report.score_x_contact(contact_lines(limit, ref, rate=rate), 9, search, pull)["result"] == "late"
+    lines = contact_lines(limit, ref, rate=rate)
     lines[-1] = lines[-1].replace("X-right PE2 DIAG","no DIAG at edge cap")
     with pytest.raises(ValueError):
         report.score_x_contact(lines, 9, search, pull)
@@ -171,3 +189,11 @@ def test_lower_miss_brackets_below_24_and_free_trip_lowers_sensitivity():
     assert simulate(minimum=20,false_at=24).candidate == 20
     assert simulate(minimum=25).candidate is None
     assert simulate(minimum=24,false_at=24).candidate is None
+
+def test_extended_range_brackets_false_stops_and_exhausts_without_replaying():
+    assert simulate(minimum=25, false_at=26).candidate == 25
+    assert simulate(minimum=27, false_at=29).candidate == 27
+    search = simulate(minimum=49, false_at=49)
+    assert search.candidate is None
+    assert max(row["threshold"] for row in search.history) == 48
+    assert search.status == "no_qualified_setting"
