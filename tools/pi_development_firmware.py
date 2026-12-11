@@ -2401,7 +2401,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                             "confirm standstill and physically inhibited motor power", "release SAFE"]
             if args.x_threshold_search:
                 sequence = ["candidate SAFE and X fixture power confirmation", "up to 20 automatic trials with both X drivers armed",
-                            "screen in free space, home X/Y and capture three slow X DIAG offsets",
+                            "start at SGTHRS 24 (range 1-29); lower after an early trip and raise after late or missed contact",
+                            "re-home X/Y, screen each new setting in free space and capture three slow X DIAG offsets",
                             "operator confirms frame contact; freeze median reference, tolerance +/-32 active X edges",
                             "contact at 2000 then 7589 X edges/s, local cutoff at reference +128 or 1248 during calibration",
                             "confirm motor power OFF and restore released SAFE"]

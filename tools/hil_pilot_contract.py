@@ -53,7 +53,8 @@ DRIVER1_CONFIRMATION = "I authorize the attended DRIVER1 Y frame-stop trial with
 DRIVER1_SEARCH_GAP_EDGES = 708
 DRIVER1_SEARCH_CONFIRMATION = "I authorize the attended two-speed DRIVER1 Y threshold search on LC-001 with motor power initially off"
 X_SEARCH_CONFIRMATION = "I authorize the attended dual-X home-side frame threshold search on LC-001 with motor power initially off"
-X_SEARCH_IMAGE = "2042df47df57ec24b633f6a8993349d28120f6009656c0ef1a3171d34edb8f7b"
+X_SEARCH_IMAGE = "7804e09e6403b096f680233f7ae6798c1fe4634a7a99767e8c6586e6bd8dc1e4"
+PREVIOUS_X_SEARCH_IMAGE = "2042df47df57ec24b633f6a8993349d28120f6009656c0ef1a3171d34edb8f7b"
 DUAL_X_CONFIRMATION = "I authorize the attended dual-X free-space DIAG checks on LC-001 with motor power initially off"
 DUAL_X_IMAGE = "6fbf405f9bf7858589ceb5782e07ae75460156152202979a97310d0973a5ecc2"
 DRIVER1_RECOVERY = "I confirm DRIVER1 and both X drives are stationary with motor power off for release recovery"
@@ -73,7 +74,7 @@ def driver1_images(x_search, dual_x_proof):
     if x_search:
         return (X_SEARCH_IMAGE,)
     if dual_x_proof:
-        return (DUAL_X_IMAGE, X_SEARCH_IMAGE)
+        return (DUAL_X_IMAGE, PREVIOUS_X_SEARCH_IMAGE, X_SEARCH_IMAGE)
     return (DRIVER1_IMAGE,)
 
 

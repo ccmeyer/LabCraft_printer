@@ -14,6 +14,10 @@ struct Search {
     bool screened = false;
     static constexpr uint32_t contactBase = 0x9000, freeBase = 0xa000, fastOffset = 0x2000;
     static constexpr uint32_t slowRate = 2000, hopRate = 7589;
+    uint32_t firstSetting() const { return xAxis ? 24u : 30u; }
+    bool permitsSetting(uint32_t setting) const {
+        return xAxis ? setting >= 1 && setting < 30 : setting == 30 || setting == 35 || setting == 40;
+    }
     uint32_t rate() const { return fast ? hopRate : slowRate; }
     uint32_t firstHome() const { return base + 1 + unsigned(release); }
     uint32_t measure() const { return firstHome() + 5; }
@@ -24,7 +28,7 @@ struct Search {
     void claim(uint32_t seq, uint8_t op, uint32_t a, uint32_t b, uint32_t c) {
         if (!eligible) return;
         eligible = false;
-        owned = !canceled && seq == 1 && op == 0xfa && a == 1 && b == 0 && c == freeBase + 30;
+        owned = !canceled && seq == 1 && op == 0xfa && a == 1 && b == 0 && c == freeBase + firstSetting();
     }
     bool retired(uint32_t completed, uint32_t frontier, bool fault, uint32_t stopped,
                  bool diag, bool cutoff) const {
@@ -43,8 +47,9 @@ struct Search {
         const bool nextFree = mode == freeBase || mode == freeBase+fastOffset;
         const uint32_t setting = c % 64;
         if (c > 0xffff || (!nextFast && !nextFree && mode != contactBase) ||
-            (c & 0xfffu)/64 != number || (setting != 30 && setting != 35 && setting != 40)) return false;
-        if (!number) return c == freeBase + 30;
+            (c & 0xfffu)/64 != number || !permitsSetting(setting)) return false;
+        if (!number) return c == freeBase + firstSetting();
+        if (xAxis && freeStop) return nextFree && !nextFast && setting < threshold;
         if (nextFast && (setting != threshold || slowHits < 5)) return false;
         return nextFree || (setting == threshold && nextFast == fast && !freeStop && (free || screened));
     }

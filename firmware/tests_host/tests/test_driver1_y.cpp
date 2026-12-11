@@ -540,21 +540,52 @@ TEST(Driver1Y, XSearchRequiresPairedConfigurationAndXMajorRecipe) {
     CHECK(!DualX::configurePair(r, l, counts, 0, 0, false));
     CHECK_EQUAL(0, r.registers[0x14]);
     CHECK_EQUAL(0, l.registers[0x14]);
-    CHECK(!DualX::configurePair(r, l, counts, 30, 30));
+    CHECK(!DualX::configurePair(r, l, counts, 24, 24));
     CHECK_EQUAL(1000, r.registers[0x14]);
     CHECK_EQUAL(1000, l.registers[0x14]);
-    CHECK_EQUAL(30, r.registers[0x40]);
-    CHECK_EQUAL(30, l.registers[0x40]);
+    CHECK_EQUAL(24, r.registers[0x40]);
+    CHECK_EQUAL(24, l.registers[0x40]);
     Driver1Y::Search search;
     search.owned = search.xAxis = true;
-    search.begin(1, search.freeBase + 30);
+    search.begin(1, search.freeBase + 24);
     CHECK(search.allowed(2, 5, 3000, 1000, 1000));
     CHECK(!search.allowed(2, 6, 3000, 1000, 1000));
     CHECK(search.allowed(7, 0x0e, 2840, 7744, 2000));
-    search.begin(14, search.contactBase + 64 + 30);
+    search.begin(14, search.contactBase + 64 + 24);
     CHECK(search.allowed(search.measure(), 0x0e, uint32_t(-1960), 7744, 2000));
     CHECK(!search.allowed(search.measure(), 0x0e, 7744, uint32_t(-1960), 2000));
     CHECK(search.allowed(search.measure()+1, 2, 1, 50, 2000));
+}
+
+TEST(Driver1Y, XFreeTripRequiresFreshSlowerScreenAtALowerSensitivity) {
+    Driver1Y::Search s;
+    s.xAxis = s.eligible = true;
+    s.claim(1, 0xfa, 1, 0, s.freeBase + 30);
+    CHECK_FALSE(s.owned);
+    s.eligible = true;
+    s.claim(1, 0xfa, 1, 0, s.freeBase + 24);
+    CHECK(s.owned);
+    CHECK(s.marker(1, 0xfa, 1, 0, s.freeBase + 24));
+    CHECK_FALSE(s.marker(1, 0xfa, 1, 0, s.contactBase + 24));
+    s.begin(1, s.freeBase + 24);
+    s.freeStop = s.measure() + 3;
+    const unsigned next = s.freeStop + 1;
+    CHECK(s.retired(s.freeStop-1, s.freeStop, true, s.freeStop, true, false));
+    CHECK_FALSE(s.retired(s.freeStop-1, s.freeStop, true, s.freeStop, false, false));
+    for (unsigned setting = 0; setting <= 40; ++setting) {
+        CHECK_EQUAL(setting >= 1 && setting < 24, s.marker(next, 0xfa, 1, 0, s.freeBase + 64 + setting));
+    }
+    CHECK_FALSE(s.marker(next, 0xfa, 1, 0, s.contactBase + 64 + 20));
+    CHECK_FALSE(s.marker(next, 0xfa, 1, 0, s.fastOffset + s.freeBase + 64 + 20));
+    s.begin(next, s.freeBase + 64 + 20);
+    CHECK(s.allowed(next+1, 5, 3000, 1000, 1000));
+    CHECK(s.allowed(next+2, 6, 3000, 1000, 1000));
+    CHECK(s.marker(s.last()+1, 0xfa, 1, 0, s.contactBase + 128 + 20));
+    s.begin(s.last()+1, s.contactBase + 128 + 20);
+    for (unsigned setting = 0; setting <= 40; ++setting) {
+        CHECK_EQUAL(setting >= 1 && setting < 30, s.marker(s.last()+1, 0xfa, 1, 0, s.freeBase + 192 + setting));
+    }
+    CHECK_FALSE(s.marker(s.last()+1, 0xfa, 1, 0, s.contactBase + 192 + 22));
 }
 
 TEST(Driver1Y, XReferenceIsFrozenMedianWithSeparateBoundAndTolerance) {

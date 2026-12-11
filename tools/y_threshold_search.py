@@ -164,24 +164,29 @@ class FrameSearch(TrialSeries):
     """Screen each threshold/speed before contact; qualify the same setting at both speeds."""
     SLOW = 2000
     HOP = 7589
+    FIRST_SETTING = 30
 
     def __init__(self):
-        super().__init__(Trial(1, 30, "free"))
+        super().__init__(Trial(1, self.FIRST_SETTING, "free"))
         self.status = "searching"
         self.rate = self.SLOW
         self.hits = 0
         self.candidate = None
         self.rejected = {}
 
+    def next_setting_after(self, setting, result):
+        if setting == 30 and result in ("miss", "late"):
+            return 40
+        if setting == 40 and result == "early" and 30 in self.rejected:
+            return 35
+        return None
+
     def advance(self, trial, result):
         setting = trial.threshold
         if result in ("early", "late", "miss"):
             self.rejected[setting] = dict(rate=self.rate, result=result)
-            if setting == 30 and result in ("miss", "late"):
-                setting = 40
-            elif setting == 40 and result == "early" and 30 in self.rejected:
-                setting = 35
-            else:
+            setting = self.next_setting_after(setting, result)
+            if setting is None:
                 self.finish("no_qualified_setting")
                 return
             self.rate, self.hits = self.SLOW, 0
@@ -204,6 +209,9 @@ class FrameSearch(TrialSeries):
 
 class XFrameSearch(FrameSearch):
     """Learn one session-local optical-to-DIAG offset before qualifying thresholds."""
+    FIRST_SETTING = 24
+    # SGTHRS 30 tripped during the unobstructed LC-001 well hop.
+    FIRST_EXCLUDED_SETTING = 30
     NOMINAL = 960
     TOLERANCE = 32
     MIN_REFERENCE = 2 * TOLERANCE
@@ -215,6 +223,20 @@ class XFrameSearch(FrameSearch):
         self.reference = None
         self.samples = []
         self.sample_setting = None
+
+    def next_setting_after(self, setting, result):
+        # Misses bound the insensitive side. Early trips bound the sensitive side.
+        low = max((s for s, row in self.rejected.items() if row["result"] in ("late", "miss")), default=0)
+        high = min((s for s, row in self.rejected.items() if row["result"] == "early"),
+                   default=self.FIRST_EXCLUDED_SETTING)
+        if high - low <= 1:
+            return None
+        if self.reference is None:
+            self.samples.clear()
+            self.sample_setting = None
+        if result == "early" and not low:
+            return max(1, setting - 4)
+        return (low + high) // 2
 
     def advance(self, trial, result):
         if result != "reference_sample":
