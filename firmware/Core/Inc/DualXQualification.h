@@ -1,6 +1,7 @@
 #pragma once
 #include "Driver1YPolicy.h"
-#include <algorithm>
+#include "Driver1Measurement.h"
+
 
 namespace DualX {
 constexpr unsigned right = 1u, left = 2u;
@@ -11,27 +12,13 @@ inline const char *sourceName(unsigned mask) {
     return mask == right ? "X-right PE2 DIAG" : mask == left ? "X-left PE3 DIAG" : "both X DIAG";
 }
 
-// Nominal 160 active X edges/mm from the 384-well X pitch. Geometry is
-// provisionally 6 mm. Never widen the MCU cutoff when learning the reference.
-struct ContactReference {
-    static constexpr uint32_t estimate = 960, tolerance = 32;
-    static constexpr uint32_t minimum = 2*tolerance, maximum = estimate + 160, hardCap = maximum + 128;
-    uint32_t value = 0, count = 0, threshold = 0, samples[3]{};
-    bool observe(uint32_t offset, uint32_t setting) {
-        if (value || count >= 3 || offset < minimum || offset > maximum) return false;
-        if (setting != threshold) { count = 0; threshold = setting; }
-        for (unsigned i = 0; i < count; ++i)
-            if (offset > samples[i] + 2*tolerance || samples[i] > offset + 2*tolerance) return false;
-        samples[count++] = offset;
-        if (count == 3) {
-            const auto a = samples[0], b = samples[1], c = samples[2];
-            const auto low = std::min(a, std::min(b, c));
-            const auto high = std::max(a, std::max(b, c));
-            const auto median = a + b + c - low - high;
-            if (median - low > tolerance || high - median > tolerance) return false;
-            value = median;
-        }
-        return true;
+// LC-001 fixture admission requires independent optical-to-frame bounds.
+struct ContactWindow {
+    static constexpr uint32_t first = 928, last = 992, allowance = 320;
+    static constexpr uint32_t cutoff = first + allowance;
+    static bool protectedStop(const Driver1Y::Measurement &m, uint32_t x) {
+        return m.stopped && m.confirmed && m.reachedContact && x >= m.raw + last &&
+               x <= m.raw + cutoff;
     }
 };
 struct Identity {

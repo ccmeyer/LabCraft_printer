@@ -208,58 +208,81 @@ class FrameSearch(TrialSeries):
 
 
 class XFrameSearch(FrameSearch):
-    """Learn one session-local optical-to-DIAG offset before qualifying thresholds."""
+    """Screen downward, then spend the remaining pulls confirming the lowest viable setting."""
     FIRST_SETTING = 24
-    # SGTHRS 30 tripped during the unobstructed LC-001 well hop.
-    FIRST_EXCLUDED_SETTING = 30
-    NOMINAL = 960
-    TOLERANCE = 32
-    MIN_REFERENCE = 2 * TOLERANCE
-    MAX_REFERENCE = NOMINAL + 160
-    HARD_CAP = MAX_REFERENCE + 128
+    # Fixture admission verifies these physical bounds independently of StallGuard.
+    reference, last_contact, allowance = 928, 992, 320
+    HARD_CAP = reference + allowance
 
     def __init__(self):
         super().__init__()
-        self.reference = None
-        self.samples = []
-        self.sample_setting = None
+        self.confirming = False
+        self.screened = set()
 
-    def next_setting_after(self, setting, result):
-        # Misses bound the insensitive side. Early trips bound the sensitive side.
-        low = max((s for s, row in self.rejected.items() if row["result"] in ("late", "miss")), default=0)
-        high = min((s for s, row in self.rejected.items() if row["result"] == "early"),
-                   default=self.FIRST_EXCLUDED_SETTING)
-        if high - low <= 1:
-            return None
-        if self.reference is None:
-            self.samples.clear()
-            self.sample_setting = None
-        if result == "early" and not low:
-            return max(1, setting - 4)
-        return (low + high) // 2
+    def counts_at(self, setting, rate, result):
+        return sum(row["threshold"] == setting and row["rate"] == rate and row["result"] == result
+                   for row in self.history)
+
+    def request(self, setting, rate, fixture):
+        self.rate = rate
+        self.schedule(setting, fixture)
+
+    def confirm(self, setting):
+        self.confirming = True
+        for rate in (self.SLOW, self.HOP):
+            clear = self.counts_at(setting, rate, "clear")
+            hits = self.counts_at(setting, rate, "hit")
+            if clear >= 2 and hits >= REPEATS:
+                continue
+            last = self.history[-1]
+            same_profile = (last["threshold"] == setting and last["rate"] == rate and
+                            last["result"] in ("clear", "hit"))
+            self.request(setting, rate, "free" if clear < 2 or not same_profile else "contact")
+            return
+        self.candidate = setting
+        self.finish("qualified")
+
+    def choose(self, tested):
+        low = max((s for s, row in self.rejected.items() if row["result"] == "miss"), default=0)
+        high = min((s for s, row in self.rejected.items() if row["result"] == "early"), default=self.FIRST_SETTING+1)
+        viable = sorted(s for s in self.screened if low < s < high)
+        best = viable[0] if viable else None
+        ceiling = best or high
+        if ceiling <= low + 1:
+            proposed = None
+        elif low:
+            proposed = (low + ceiling) // 2
+        else:
+            proposed = max(1, min(tested, ceiling) - 4)
+        # Four pulls screen a lower setting at both speeds. Keep ten available
+        # for a screened setting's remaining two controls and eight contacts.
+        if best is not None and (proposed is None or proposed >= best or MAX_PULLS-len(self.history) < 14):
+            self.confirm(best)
+        elif proposed is None or proposed in self.rejected:
+            self.finish("no_qualified_setting")
+        else:
+            self.confirming = False
+            self.request(proposed, self.SLOW, "free")
 
     def advance(self, trial, result):
-        if result != "reference_sample":
-            return super().advance(trial, result)
-        if self.reference is not None or self.rate != self.SLOW or trial.fixture != "contact":
-            raise ValueError("Unexpected X reference sample")
-        offset = self.history[-1]["edges_after_crossing"]
-        if self.sample_setting != trial.threshold:
-            self.samples.clear()
-            self.sample_setting = trial.threshold
-        self.samples.append(offset)
-        if (not self.MIN_REFERENCE <= offset <= self.MAX_REFERENCE or
-                max(self.samples) - min(self.samples) > 2 * self.TOLERANCE):
-            self.finish("inconsistent_contact_reference")
-        elif len(self.samples) == 3:
-            low, median, high = sorted(self.samples)
-            if median - low > self.TOLERANCE or high - median > self.TOLERANCE:
-                self.finish("inconsistent_contact_reference")
-                return
-            self.reference = median
-            self.schedule(trial.threshold, "free")
+        setting = trial.threshold
+        if result not in (("clear", "early") if trial.fixture == "free" else ("hit", "early", "miss")):
+            self.finish("inconclusive")
+        elif result in ("early", "miss"):
+            self.rejected[setting] = dict(rate=self.rate, result=result)
+            self.choose(setting)
+        elif self.confirming:
+            self.confirm(setting)
+        elif trial.fixture == "free" and result == "clear":
+            self.schedule(setting, "contact")
+        elif trial.fixture == "contact" and result == "hit":
+            if self.rate == self.SLOW:
+                self.request(setting, self.HOP, "free")
+            else:
+                self.screened.add(setting)
+                self.choose(setting)
         else:
-            self.schedule(trial.threshold, "contact")
+            self.finish("inconclusive")
 
 
 class RepeatComparison(TrialSeries):

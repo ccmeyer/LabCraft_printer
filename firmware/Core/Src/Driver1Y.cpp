@@ -73,8 +73,6 @@ volatile Wire selectedWire = Wire::Y;
 volatile unsigned xTrip = 0;
 volatile bool conflictingSearchFault = false;
 DualX::Identity identity;
-DualX::ContactReference xReference;
-bool xCalibrationConsistent = true;
 constexpr uint16_t xSearchHello = 0x5853;
 
 bool checkoutPassed = false, proofUsed = false;
@@ -301,15 +299,12 @@ void Driver1Y_RecordStoppedEdges(Driver1Move path, uint32_t x, uint32_t y) {
             search.freeStop = moveSeq;
         if (measuringDiagonal() && !search.free && !search.fast) {
 #if LC_DUAL_X
-            if (search.xAxis && !measurement.reference) {
-                if (xTrip && !frameFailure && measurement.confirmed && x >= measurement.raw) {
-                    const auto offset = x - measurement.raw;
-                    if (offset >= xReference.minimum && offset <= xReference.maximum)
-                        xCalibrationConsistent = xReference.observe(offset, search.threshold);
-                }
-            } else
+            const bool hit = search.xAxis ? xTrip && DualX::ContactWindow::protectedStop(measurement, x) :
+                                            measurement.promptHit(y, search.rate());
+#else
+            const bool hit = measurement.promptHit(y, search.rate());
 #endif
-            if (interlock.diagTripped() && !frameFailure && measurement.promptHit(search.xAxis ? x : y, search.rate())) ++search.slowHits;
+            if (interlock.diagTripped() && !frameFailure && hit) ++search.slowHits;
             else search.slowHits = 0;
         }
         stoppedSeq = moveSeq;
@@ -451,7 +446,7 @@ bool Driver1Y_SearchRetired(uint32_t completed, uint32_t retired, bool fault) {
         !strcmp(frameFailure, "no DIAG at edge cap") &&
         (search.xAxis ? stoppedX : stoppedY) == measurement.raw + measurement.cutoff;
 #if LC_DUAL_X
-    if (search.xAxis && (conflictingSearchFault || !xCalibrationConsistent || (interlock.diagTripped() && !xTrip))) return false;
+    if (search.xAxis && (conflictingSearchFault || (interlock.diagTripped() && !xTrip))) return false;
 #endif
     return search.retired(completed, retired, fault, stoppedSeq, interlock.diagTripped() && !frameFailure && (frame.used || search.freeStop), cutoff);
 }
@@ -486,9 +481,8 @@ bool Driver1Y_SearchBegin(uint32_t seq, uint32_t selector, uint32_t completed, u
 #if LC_DUAL_X
         if (search.xAxis) {
             xTrip = 0;
-            measurement.reference = xReference.value;
-            measurement.tolerance = xReference.tolerance;
-            measurement.cutoff = xReference.value ? xReference.value + measurement.limit : xReference.hardCap;
+            measurement.reference = DualX::ContactWindow::first;
+            measurement.cutoff = DualX::ContactWindow::cutoff;
         }
 #endif
         frame = {}; frameFailure = nullptr; stoppedSeq = 0; activeEdges = speedSample = 0;

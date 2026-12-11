@@ -11,7 +11,7 @@ from test_driver1_y_run import SimulatedBoard
 
 def contact_lines(offset, ref, *, source="X-right PE2 DIAG", rate=2000, seq=9, trial=2, setting=24):
     raw = 3180
-    cap = ref + 128 if ref else 1248
+    cap = ref + 320
     x = raw + offset
     elapsed = round(offset*1e6/rate)
     after = round((offset-ref)*1e6/rate) if ref and offset >= ref else 0xffffffff
@@ -30,7 +30,7 @@ class XBoard(SimulatedBoard):
     def __init__(self, fault):
         super().__init__(fault)
         self.contacts = 0
-        self.ref = None
+        self.ref = policy.XFrameSearch.reference
 
     def flush(self, *args):
         if self.contacts and self.seq == self.measure+1 and not self.free:
@@ -64,29 +64,29 @@ class XBoard(SimulatedBoard):
                 assert args == (-1960, 7744, self.rate) and decoded[1][0] == 2
                 assert decoded[1][2] == (1, 50, 2000)
                 self.status(seq, seq-1, seq+1, seq-1, 1, 0)
-                offsets = [880, 940 if self.fault == "spread" else 891, 887]
                 source = ("X-right PE2 DIAG", "X-left PE3 DIAG", "both X DIAG")[self.contacts % 3]
                 if self.fault == "wrong source":
                     source = "PG15"
-                offset = offsets[self.contacts] if self.contacts < 3 else self.ref + (32 if self.contacts % 2 else -32)
-                if self.threshold == 24 and self.fault == "contact miss at 24":
-                    offset, source = 1248, "guard"
-                elif self.threshold == 24 and self.fault == "late acquisition at 24":
-                    offset = 1143
+                offset = 1143
+                if self.fault == "spread":
+                    offset = self.ref+1
+                elif self.threshold == 24 and self.fault == "contact miss at 24":
+                    offset, source = self.ref+320, "guard"
+                elif self.threshold < 24 and self.fault == "miss below 24":
+                    offset, source = self.ref+320, "guard"
                 evidence = contact_lines(offset, self.ref, source=source,
                                          rate=self.rate, seq=seq, trial=self.number, setting=self.threshold)
+                if self.fault == "mismatched speed" and self.rate == 7589:
+                    evidence[5] = evidence[5].replace("hz=7589", "hz=7860")
                 self.log.extend(row for row in evidence if not (self.fault == "missing speed" and "speed seq" in row))
-                if self.ref is not None or offset <= policy.XFrameSearch.MAX_REFERENCE:
-                    self.contacts += 1
-                if self.contacts == 3:
-                    self.ref = 887
+                self.contacts += 1
                 self.status(seq+1, seq-1, seq+1, seq+1, 0, 1)
                 return
             if seq == self.measure:
                 assert self.free and args == (2840, 7744, self.rate)
                 rows = contact_lines(880, self.ref, rate=self.rate, seq=seq, trial=self.number, setting=self.threshold)
                 self.log.extend([rows[0].replace("/4,1/", "/4,2/") if self.fault == "alias" else rows[0],
-                                 rows[1], rows[2], rows[4], f"[XClear] seq={seq} hz={self.rate}"])
+                                 rows[1], rows[2], rows[4], f"[XClear] seq={seq} hz={7300 if self.fault == 'mismatched speed' and self.rate == 7589 else self.rate}"])
             else:
                 self.log.append(f"[Driver1Y] dispatch=xy seq={seq}")
                 if self.fault == "free trip at 24" and self.threshold == 24 and args == (3920, 8000, 40000):
@@ -99,59 +99,6 @@ class XBoard(SimulatedBoard):
         self.status(seq, seq, seq, seq, 0, 0)
 
 
-@pytest.mark.parametrize("after,result,accurate", [(-33, "early", False), (-32, "hit", True),
-    (0, "hit", True), (32, "hit", True), (33, "hit", False), (64, "hit", False), (65, "late", False)])
-@pytest.mark.parametrize("rate", [2000, 7589])
-def test_frozen_reference_edges_and_elapsed_time(after, result, accurate, rate):
-    search = policy.XFrameSearch()
-    search.reference, search.rate = 887, rate
-    row = report.score_x_contact(contact_lines(887+after, 887, rate=rate), 9, search, policy.Trial(2, 24, "contact"))
-    assert (row["result"], row["within_contact_tolerance"]) == (result, accurate)
-
-
-def test_cutoff_only_and_invalid_evidence_cannot_learn_contact():
-    search = policy.XFrameSearch()
-    trial = policy.Trial(2, 24, "contact")
-    assert report.score_x_contact(contact_lines(1248, None, source="guard"), 9, search, trial)["result"] == "miss"
-    for offset, source in ((1248, "X-left PE3 DIAG"), (1249, "both X DIAG"), (1143, "guard"), (1143, "PG15")):
-        with pytest.raises(ValueError):
-            report.score_x_contact(contact_lines(offset, None, source=source), 9, search, trial)
-    assert search.reference is None
-    for original, damaged in (("confirmed=3210", "confirmed=3181"), ("hz=2000", "hz=1000"),
-                              ("switch_us=440000", "switch_us=200"), ("inhibited xr=1", "inhibited xr=0"),
-                              ("right=24 left=24", "right=24 left=20"), (" x=4060", " x=3180"),
-                              ("depth=1", "depth=0"), ("ref=0", "ref=960")):
-        rows = [s.replace(original, damaged) for s in contact_lines(880, None)]
-        with pytest.raises(ValueError):
-            report.score_x_contact(rows, 9, search, trial)
-
-
-@pytest.mark.parametrize("offset,outcome", [(1120, "reference_sample"), (1121, "late"),
-                                           (1143, "late"), (1247, "late")])
-def test_late_acquisition_trips_retune_without_calibrating(offset, outcome):
-    search = policy.XFrameSearch()
-    search.record_result(search.next, "clear", False)
-    row = report.score_x_contact(contact_lines(offset, None), 9, search, search.next)
-    assert (row["result"], row["edges_after_crossing"], row["cutoff_edges"]) == (outcome, offset, 1248)
-    search.record_result(search.next, row["result"], row["diag"], edges_after_crossing=offset)
-    assert search.reference is None and search.hits == 0
-    if outcome == "late":
-        assert search.samples == [] and not row["within_contact_tolerance"]
-        assert (search.next.threshold, search.next.fixture, search.rate) == (27, "free", 2000)
-    else:
-        assert search.samples == [1120] and search.next.fixture == "contact"
-
-
-@pytest.mark.parametrize("missing", ["[XSearch] speed", "[DualX] inhibited", "[XTiming]", "[DualX] dispatch"])
-def test_incomplete_late_acquisition_evidence_cannot_retune(missing):
-    search = policy.XFrameSearch()
-    search.record_result(search.next, "clear", False)
-    lines = [line for line in contact_lines(1143, None) if not line.startswith(missing)]
-    with pytest.raises(ValueError):
-        report.score_x_contact(lines, 9, search, search.next)
-    assert (search.next.number, search.next.threshold, search.next.fixture) == (2, 24, "contact")
-
-
 def test_search_requires_its_own_grant_and_accepts_no_host_gap():
     session = str(uuid4())
     req = dict(x_threshold_search=True, attended_driver1_id=session, bench_mode=True,
@@ -162,88 +109,65 @@ def test_search_requires_its_own_grant_and_accepts_no_host_gap():
         with pytest.raises(ValueError):
             contract.fixture_grant("attended-driver1", dict(req, **changed))
 
-def test_shorter_observed_gap_replaces_estimate_and_never_drifts():
+
+@pytest.mark.parametrize("rate", [2000, 7589])
+@pytest.mark.parametrize("after,outcome", [(-1,"early"), (0,"inconclusive"), (63,"inconclusive"),
+                                           (64,"hit"), (160,"hit"), (161,"hit"), (319,"hit"), (320,"hit")])
+def test_physical_window_and_commanded_edge_budget(rate, after, outcome):
     search = policy.XFrameSearch()
-    search.record_result(search.next, "clear", False)
-    for offset in (632, 568, 600):
-        evidence = report.score_x_contact(contact_lines(offset, None, trial=search.next.number), 9, search, search.next)
-        assert evidence["result"] == "reference_sample"
-        search.record_result(search.next, evidence["result"], evidence["diag"],
-                             edges_after_crossing=evidence["edges_after_crossing"])
-    assert (search.reference, search.hits, search.next.fixture) == (600, 0, "free")
-    assert report.score_x_contact(contact_lines(728, 600, source="guard"), 9, search,
-                                  policy.Trial(2, 24, "contact"))["result"] == "miss"
-    assert search.reference == 600
+    search.rate = rate
+    ref = search.reference
+    receipt = report.score_x_contact(contact_lines(ref+after, ref, rate=rate), 9, search, policy.Trial(2,24,"contact"))
+    assert (receipt["result"], receipt["edges_after_expected_contact"]) == (outcome, after)
+    assert receipt["minimum_edges_after_contact"] == ref + after - search.last_contact
 
 
-def test_acquisition_miss_rescreens_both_drivers_and_budget_cannot_pass():
+def test_only_verified_guard_at_limit_is_a_miss():
     search = policy.XFrameSearch()
-    search.record_result(search.next, "clear", False)
-    evidence = report.score_x_contact(contact_lines(1248, None, source="guard"), 9, search, search.next)
-    search.record_result(search.next, evidence["result"], evidence["diag"])
-    assert (search.next.threshold, search.next.fixture) == (27, "free")
-    assert not search.reference and not search.samples
-    search.record_result(search.next, "early", True)
-    assert (search.next.threshold, search.next.fixture) == (25, "free")
-    while search.next:
-        trial = search.next
+    ref, limit = search.reference, search.HARD_CAP
+    pull = policy.Trial(2,24,"contact")
+    assert report.score_x_contact(contact_lines(limit, ref, source="guard"), 9, search, pull)["result"] == "miss"
+    for offset,source in ((limit-1,"guard"),(limit+1,"guard"),(limit+1,"both X DIAG"),(1143,"PG15")):
+        with pytest.raises(ValueError):
+            report.score_x_contact(contact_lines(offset, ref, source=source), 9, search, pull)
+    lines = contact_lines(limit, ref)
+    lines[-1] = lines[-1].replace("X-right PE2 DIAG","no DIAG at edge cap")
+    with pytest.raises(ValueError):
+        report.score_x_contact(lines, 9, search, pull)
+
+
+@pytest.mark.parametrize("damage", ["[XSearch] speed", "[XTiming]", "[DualX] inhibited", "[DualX] dispatch", "[XSearch] pair"])
+def test_missing_witness_never_qualifies(damage):
+    search = policy.XFrameSearch()
+    lines = [line for line in contact_lines(1143,search.reference) if not line.startswith(damage)]
+    with pytest.raises(ValueError):
+        report.score_x_contact(lines, 9, search, policy.Trial(2,24,"contact"))
+
+
+def simulate(*, minimum, false_at=25):
+    search = policy.XFrameSearch()
+    while trial := search.next:
         if trial.fixture == "free":
-            search.record_result(trial, "clear", False)
-        elif search.reference is None:
-            search.record_result(trial, "reference_sample", True, edges_after_crossing=900)
+            result = "early" if trial.threshold >= false_at else "clear"
         else:
-            search.record_result(trial, "hit", True)
-    assert len(search.history) == 20 and search.status == "pull_limit" and search.candidate is None
+            result = "miss" if trial.threshold < minimum else "hit"
+        search.record_result(trial, result, result in ("early","hit"), rate=search.rate)
+    assert len(search.history) <= 20
+    return search
 
 
-def test_fast_late_contact_resets_qualification_and_preserves_witnessed_reference():
-    search = policy.XFrameSearch()
-    search.record_result(search.next, "clear", False)
-    for offset in (887, 881, 891):
-        search.record_result(search.next, "reference_sample", True, edges_after_crossing=offset)
-    while search.rate == search.SLOW or search.next.fixture == "free":
-        clear = search.next.fixture == "free"
-        search.record_result(search.next, "clear" if clear else "hit", not clear)
-    late = report.score_x_contact(contact_lines(887+65, 887, rate=search.rate, trial=search.next.number),
-                                  9, search, search.next)
-    search.record_result(search.next, late["result"], late["diag"])
-    assert (search.rate, search.hits, search.reference) == (2000, 0, 887)
-    assert (search.next.threshold, search.next.fixture) == (27, "free")
+def test_descends_and_verifies_lowest_screened_at_both_rates():
+    search = simulate(minimum=20)
+    assert [r["threshold"] for r in search.history[:5]] == [24,24,24,24,20]
+    assert search.candidate == 20 and search.status == "qualified"
+    for rate in (2000,7589):
+        assert search.counts_at(20,rate,"clear") >= 2
+        assert search.counts_at(20,rate,"hit") >= 5
 
 
-def test_setting_change_requires_three_new_calibration_samples():
-    search = policy.XFrameSearch()
-    search.record_result(search.next, "clear", False)
-    search.record_result(search.next, "reference_sample", True, edges_after_crossing=800)
-    search.record_result(search.next, "miss", False)
-    assert search.samples == [] and search.next.threshold == 27
-    search.record_result(search.next, "clear", False)
-    for offset in (887, 881, 891):
-        assert search.reference is None
-        search.record_result(search.next, "reference_sample", True, edges_after_crossing=offset)
-    assert search.reference == 887 and search.samples == [887, 881, 891]
-
-
-@pytest.mark.parametrize("first_false,expected", [(1, None), (30, None), (24, 23)])
-def test_search_exhausts_inconsistent_bounds_or_finds_narrow_interval(first_false, expected):
-    search = policy.XFrameSearch()
-    attempted = set()
-    while search.next:
-        trial = search.next
-        setting = trial.threshold
-        assert 1 <= setting < 30
-        if trial.fixture == "free":
-            assert setting not in attempted
-            attempted.add(setting)
-        if setting >= first_false:
-            search.record_result(trial, "early", True)
-        elif trial.fixture == "free":
-            search.record_result(trial, "clear", False)
-        elif expected is not None and setting == expected:
-            break
-        else:
-            search.record_result(trial, "miss", False)
-    if expected is None:
-        assert search.status == "no_qualified_setting" and search.candidate is None
-    else:
-        assert (trial.threshold, trial.fixture) == (expected, "contact")
+def test_lower_miss_brackets_below_24_and_free_trip_lowers_sensitivity():
+    assert simulate(minimum=22).candidate == 22
+    assert simulate(minimum=24).candidate == 24
+    assert simulate(minimum=20,false_at=24).candidate == 20
+    assert simulate(minimum=25).candidate is None
+    assert simulate(minimum=24,false_at=24).candidate is None

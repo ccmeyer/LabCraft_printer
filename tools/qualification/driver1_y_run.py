@@ -293,7 +293,7 @@ def run_trials(owner, folder, boot, safe_run, gap, gate, continuity, *, search=F
     """One attempt under the candidate SAFE boot. Reconnect never replays motion."""
     if x_axis:
         if not search or gap is not None:
-            raise ValueError("X search learns its reference on the current boot")
+            raise ValueError("X search uses its own fixed fixture bounds")
     else:
         validate_driver1_gap(gap, search)
     with owner.conn:
@@ -395,11 +395,21 @@ def run_search(trial, gap, boot, safe_run, continuity, *, gate=None):
             else:
                 extra = {"x_search": search} if x_axis else {}
                 result = trial.contact(gap, search_lines=first, threshold=pull.threshold, rate=rate, **extra)
+            if x_axis and not free:
+                control = next(row for row in reversed(search.history) if row["fixture"] == "free")
+                if (control["result"] != "clear" or control["threshold"] != pull.threshold or
+                        control["rate"] != rate):
+                    raise ValueError("Missing matched free-space control for X contact")
+                result["matched_free_trial"] = control["number"]
+                result["matched_free_x_hz"] = control["measured_x_hz"]
+                if (result["raw_edge"] and
+                        abs(result["measured_x_hz"] - control["measured_x_hz"]) > rate * 0.05):
+                    raise ValueError("Measured X contact and free-space speeds disagree")
             search.record_result(pull, result["result"], result["diag"], rate=rate,
                                  **{k: v for k, v in result.items() if k not in ("result", "diag")})
             with journal.open("a", encoding="utf-8") as out:
                 out.write(json.dumps(search.history[-1]) + "\n")
-            if x_axis and search.reference is not None and observed_reference is None:
+            if x_axis and not free and result["result"] == "hit" and observed_reference is None:
                 # DIAG is a load signal. One physical witness distinguishes
                 # repeatable frame contact from a repeatable bind in free travel.
                 observed_reference = gate("x-search-reference", safe_run)
@@ -423,8 +433,9 @@ def run_search(trial, gap, boot, safe_run, continuity, *, gate=None):
                        candidate=search.candidate, counts=counts, trials=search.history, error=error,
                        rejected=search.rejected, pending=dict(vars(search.next), rate=search.rate) if search.next else None)
         if x_axis:
-            summary.update(axis="X", gap_edges=search.reference, estimated_gap_mm=6,
-                           contact_tolerance_edges=search.TOLERANCE, reference_samples=search.samples,
+            summary.pop("contact_tolerance_edges")
+            summary.update(axis="X", gap_edges=search.reference, latest_contact_edges=search.last_contact,
+                           allowance_edges=search.allowance, screened_settings=sorted(search.screened),
                            operator_reference=observed_reference, hard_cap_edges=search.HARD_CAP)
         (trial.folder / "search.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return search.history
@@ -500,5 +511,5 @@ def free_control(trial, threshold, rate, first, *, x_search=None):
 
 
 def x_arm_receipt(records, search):
-    cutoff = search.reference + 128 if search.reference else search.HARD_CAP
+    cutoff = search.HARD_CAP
     return driver1_y_report.x_arm(records, search.next.number, search.next.threshold, search.reference, cutoff)

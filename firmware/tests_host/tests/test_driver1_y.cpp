@@ -583,37 +583,85 @@ TEST(Driver1Y, XFreeTripRequiresFreshSlowerScreenAtALowerSensitivity) {
     CHECK(s.marker(s.last()+1, 0xfa, 1, 0, s.contactBase + 128 + 20));
     s.begin(s.last()+1, s.contactBase + 128 + 20);
     for (unsigned setting = 0; setting <= 40; ++setting) {
-        CHECK_EQUAL(setting >= 1 && setting < 30, s.marker(s.last()+1, 0xfa, 1, 0, s.freeBase + 192 + setting));
+        CHECK_EQUAL(setting >= 1 && setting <= 24, s.marker(s.last()+1, 0xfa, 1, 0, s.freeBase + 192 + setting));
     }
     CHECK_FALSE(s.marker(s.last()+1, 0xfa, 1, 0, s.contactBase + 192 + 22));
 }
 
-TEST(Driver1Y, XReferenceIsFrozenMedianWithSeparateBoundAndTolerance) {
-    DualX::ContactReference reference;
-    CHECK(!reference.observe(1248, 30));
-    CHECK(reference.observe(909, 30));
-    CHECK(!reference.observe(974, 30));
-    CHECK(reference.observe(874, 40));
-    CHECK(reference.observe(906, 40));
-    CHECK_EQUAL(0, reference.value);
-    CHECK(reference.observe(885, 40));
-    CHECK_EQUAL(885, reference.value);
-    CHECK(!reference.observe(960, 40));
-    Driver1Y::Measurement m;
-    m.reference = reference.value; m.tolerance = reference.tolerance;
-    m.cutoff = m.reference + 128;
-    m.raw = 3200; m.confirmed = 3230; m.actualHz = 2000; m.stopped = true;
-    m.stopTick = (885-32)*90000u;
-    CHECK(m.promptHit(3200+885-32, 2000));
-    CHECK(!m.promptHit(3200+885-33, 2000));
-    STRCMP_EQUAL("no DIAG at edge cap", m.tick(3200+m.cutoff, m.cutoff*90000u, 2000, false, true, true, false, true));
+TEST(Driver1Y, XProtectionUsesIndependentGeometryAndStopsAtTheEdgeBudget) {
+    using W = DualX::ContactWindow;
+    for (auto rate : {2000u, 7589u}) {
+        Driver1Y::Measurement m;
+        m.reference = W::first; m.cutoff = W::cutoff;
+        m.raw = 3200; m.confirmed = 3230; m.actualHz = rate;
+        for (unsigned offset = W::first; offset <= W::cutoff; ++offset) {
+            const uint32_t now = uint32_t(uint64_t(offset)*180000000/rate);
+            const auto x = m.raw + offset;
+            const char *fault = m.tick(x, now, rate, false, true, true, false, true);
+            if (offset == W::cutoff) STRCMP_EQUAL("no DIAG at edge cap", fault);
+            else CHECK(fault == nullptr);
+            m.emitted(x, now);
+            auto stopped = m;
+            stopped.stop(now);
+            CHECK_EQUAL(offset >= W::last, W::protectedStop(stopped, x));
+        }
+        CHECK_EQUAL(320, m.cutoff - m.reference);
+        CHECK_FALSE(W::protectedStop(m, m.raw + W::cutoff + 1));
+    }
 }
 
-TEST(Driver1Y, XReferenceAllowsPositionErrorOnBothSidesOfTheObservedMedian) {
-    DualX::ContactReference r;
-    CHECK(r.observe(632, 30)); CHECK(r.observe(568, 30)); CHECK(r.observe(600, 30));
-    CHECK_EQUAL(600, r.value);
-    DualX::ContactReference skewed;
-    CHECK(skewed.observe(632, 30)); CHECK(skewed.observe(568, 30));
-    CHECK(!skewed.observe(601, 30)); CHECK_EQUAL(0, skewed.value);
+TEST(Driver1Y, XControlAndContactUseTheSameExecutorSpeedThroughTheFrameWindow) {
+    using namespace CoordinatedXyExecutor;
+    using W = DualX::ContactWindow;
+    for (uint32_t rate : {2000u, 7589u}) {
+        uint32_t measured[2]{};
+        for (unsigned mode = 0; mode < 2; ++mode) {
+            const bool free = mode == 0;
+            Driver1Y::Search search;
+            search.xAxis = true;
+            search.begin(1, (free ? search.freeBase : search.contactBase) + 24 +
+                            (rate == search.hopRate ? search.fastOffset : 0));
+            const int32_t startX = free ? 8000 : 3200, stopX = free ? 2840 : -1960;
+            CHECK(search.allowed(search.measure()-1, 0x0e, startX, 8000, 2000));
+            CHECK(search.allowed(search.measure(), 0x0e, uint32_t(stopX), 7744, rate));
+            CoordinatedXyPlanner::PlanRequest req{};
+            req.deltaX = stopX-startX; req.deltaY = 7744-8000;
+            req.xLimits = req.yLimits = {rate, 140000};
+            req.timer = {90000000, UINT32_MAX, 2000};
+            req.requestedMasterRateHz = rate;
+            CoordinatedXyPlanner::CoordinatedXyPlan plan{};
+            CHECK(CoordinatedXyPlanner::prepare(req, plan) == CoordinatedXyPlanner::PlanStatus::Ready);
+            Cursor cursor{};
+            TickResult tick{};
+            CHECK(arm(plan, cursor) == ArmStatus::Ready);
+            CHECK(start(cursor) == ControlDisposition::Deferred);
+            Driver1Y::Measurement m;
+            m.reference = W::first; m.cutoff = W::cutoff;
+            uint32_t clock = 0xfff00000, firstContactTick = 0;
+            constexpr unsigned crossing = 3296; // latest admitted switch crossing
+            while (cursor.xActiveEdges <= crossing + W::cutoff) {
+                const unsigned x = cursor.xActiveEdges;
+                const bool raw = !free && x >= crossing;
+                const bool confirmed = raw && m.raw && m.us(m.rawTick, clock) >= 15000;
+                const char *fault = m.tick(x, clock, rate, free, raw, confirmed, false, true);
+                if (x == crossing + W::cutoff) {
+                    if (free) CHECK(fault == nullptr);
+                    else {
+                        STRCMP_EQUAL("no DIAG at edge cap", fault);
+                        CHECK(Driver1Y::trippedXyTick(plan, cursor, tick) == TickStatus::Faulted);
+                        LONGS_EQUAL(x, cursor.xActiveEdges - cursor.xCleanupEdges);
+                    }
+                    measured[mode] = W::allowance * 1000000u / m.us(firstContactTick, clock);
+                    break;
+                }
+                CHECK(fault == nullptr);
+                clock += 2u * (cursor.cachedEvent.arr + 1);
+                onTimerUpdate(plan, cursor, tick);
+                m.emitted(cursor.xActiveEdges, clock);
+                if (cursor.xActiveEdges == crossing + W::first) firstContactTick = clock;
+            }
+            CHECK(measured[mode] >= rate*99/100 && measured[mode] <= rate*101/100);
+        }
+        LONGS_EQUAL(measured[0], measured[1]);
+    }
 }

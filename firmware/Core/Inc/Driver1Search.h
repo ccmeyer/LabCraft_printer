@@ -16,7 +16,7 @@ struct Search {
     static constexpr uint32_t slowRate = 2000, hopRate = 7589;
     uint32_t firstSetting() const { return xAxis ? 24u : 30u; }
     bool permitsSetting(uint32_t setting) const {
-        return xAxis ? setting >= 1 && setting < 30 : setting == 30 || setting == 35 || setting == 40;
+        return xAxis ? setting >= 1 && setting <= 24 : setting == 30 || setting == 35 || setting == 40;
     }
     uint32_t rate() const { return fast ? hopRate : slowRate; }
     uint32_t firstHome() const { return base + 1 + unsigned(release); }
@@ -50,7 +50,7 @@ struct Search {
             (c & 0xfffu)/64 != number || !permitsSetting(setting)) return false;
         if (!number) return c == freeBase + firstSetting();
         if (xAxis && freeStop) return nextFree && !nextFast && setting < threshold;
-        if (nextFast && (setting != threshold || slowHits < 5)) return false;
+        if (nextFast && (setting != threshold || slowHits < (xAxis ? 1u : 5u))) return false;
         return nextFree || (setting == threshold && nextFast == fast && !freeStop && (free || screened));
     }
     void begin(uint32_t seq, uint32_t selector) {

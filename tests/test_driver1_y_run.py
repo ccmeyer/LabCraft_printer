@@ -259,7 +259,7 @@ def test_distinct_grant_pins_image_and_release():
                                           (None, True), ("missing speed", True), ("bad boot", True),
                                           ("free false stop", True), ("false at 40", True),
                                           (None, "x"), ("free trip at 24", "x"), ("contact miss at 24", "x"),
-                                          ("late acquisition at 24", "x"), ("unwitnessed", "x"), ("spread", "x"),
+                                          ("miss below 24", "x"), ("mismatched speed", "x"), ("unwitnessed", "x"), ("spread", "x"),
                                           ("wrong source", "x"), ("missing speed", "x"), ("alias", "x")])
 def test_windows_to_pi_driver1_roundtrip(pilot, bench, monkeypatch, fault, search):
     from test_pi_development_firmware import firmware
@@ -313,8 +313,7 @@ def test_windows_to_pi_driver1_roundtrip(pilot, bench, monkeypatch, fault, searc
         "--pilot-machine-uuid", pilot.uuid, "--bench-mode", "--execute", "--pilot-expires-utc", expiry)
     remote = report["remote_roundtrip"]
     suite = remote["x_threshold_search" if x_search else "driver1_y"]
-    x_qualified = {None: (24, 18), "free trip at 24": (20, 19),
-                   "contact miss at 24": (27, 20), "late acquisition at 24": (27, 20)}
+    x_qualified = {None: 20, "free trip at 24": 16, "miss below 24": 24}
     assert (code == 0) == (fault in x_qualified if x_search else fault in (None, "false at 40")), suite
     assert remote["final_firmware_role"] == "released" and remote["final_evidence_verified"]
     assert [s["safe_validation"]["result_count"] for s in remote["stages"]] == [30, 30]
@@ -323,26 +322,26 @@ def test_windows_to_pi_driver1_roundtrip(pilot, bench, monkeypatch, fault, searc
         report = suite["search"]
         assert board.gates[0] == "x-search-power" and board.gates[-1] == "recovery"
         if fault in x_qualified:
-            candidate, pulls = x_qualified[fault]
+            candidate = x_qualified[fault]
             assert report["status"] == "qualified" and report["candidate"] == candidate
-            if fault:
-                rejected, = [row for row in report["trials"] if row["result"] in ("early", "late", "miss")]
-                expected = {"free trip at 24": "early", "contact miss at 24": "miss", "late acquisition at 24": "late"}
-                assert (rejected["threshold"], rejected["result"]) == (24, expected[fault])
-                if fault == "late acquisition at 24":
-                    assert (rejected["edges_after_crossing"], rejected["diag"], rejected["reference_edges"]) == (1143, True, None)
-                if candidate == 20:
-                    assert (rejected["source"], rejected["leg"], rejected["stopped_x"]) == ("X-right PE2 DIAG", 3, 695)
-            first = next(row for row in report["trials"] if row["threshold"] == candidate)
-            assert (first["fixture"], first["result"], first["rate"]) == ("free", "clear", 2000)
-            assert report["gap_edges"] == 887 and report["reference_samples"] == [880, 891, 887]
+            if fault == "free trip at 24":
+                rejected, = [row for row in report["trials"] if row["result"] == "early"]
+                assert (rejected["source"], rejected["leg"], rejected["stopped_x"]) == ("X-right PE2 DIAG", 3, 695)
+            assert report["hard_cap_edges"] - report["gap_edges"] == report["allowance_edges"] == 320
             assert board.gates == ["x-search-power", "x-search-reference", "recovery"]
-            assert len(report["trials"]) == pulls
-            assert sum(r["result"] == "hit" for r in report["trials"]) == 10
-            assert all(r["within_contact_tolerance"] for r in report["trials"] if r["result"] == "hit")
+            assert len(report["trials"]) <= 20
+            for rate in (2000,7589):
+                counts = report["counts"][str(candidate)][str(rate)]
+                assert counts["free"]["clear"] >= 2 and counts["contact"]["hit"] == 5
+            for row in report["trials"]:
+                if row["fixture"] == "contact":
+                    control = report["trials"][row["matched_free_trial"]-1]
+                    assert control["result"] == "clear" and control["rate"] == row["rate"]
+                    assert control["threshold"] == row["threshold"]
         else:
             assert report["status"] != "qualified" and report["candidate"] is None
-            assert not any(r["rate"] == 7589 for r in report["trials"])
+            if fault == "mismatched speed":
+                assert "speeds disagree" in report["error"]
     elif search and fault != "bad boot":
         assert board.gates == ["search-power", "recovery"]
         report = suite["search"]
