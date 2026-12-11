@@ -494,7 +494,12 @@ CoordinatedStartStatus Gantry::startCoordinatedXY(int64_t dx,
   }
   const uint32_t firstProgrammedArr = executorCursor.cachedEvent.arr;
 #if LC_DRIVER1_Y
-  if (yMove.target < 0 && !Driver1Y_ArmFrame(initialX, initialY, xMove.target,
+  const bool needsFrameGuard = yMove.target < 0
+#if LC_DUAL_X
+      || (Driver1Y_XSearchActive() && xMove.target < 0)
+#endif
+      ;
+  if (needsFrameGuard && !Driver1Y_ArmFrame(initialX, initialY, xMove.target,
           yMove.target, plan.masterRateHz, sx->getLastHomeDiagnosticSnapshot().success &&
           sy->getLastHomeDiagnosticSnapshot().success)) {
     sy->_releaseCoordinatedReservation();
@@ -714,11 +719,21 @@ bool Gantry::_handleCoordinatedTim2BodyFromIsr() {
       _coordinatedY->_observeLimitLevelFromIsr(
           _coordinatedY->_coordinatedLimitAssertedFast(), entryCycle);
     }
-    if (!xLimitConfirmed) {
+    if (!xLimitConfirmed
+#if LC_DUAL_X
+        || Driver1Y_XSearchActive()
+#endif
+        ) {
       yLimitConfirmed = _coordinatedY->_takeConfirmedLimitFromIsr();
     }
   }
 #if LC_DRIVER1_Y
+#if LC_DUAL_X
+  if (Driver1Y_XSearchActive()) {
+    if (Driver1Y_FrameTick(_coordinatedXEdgeOffset + _coordinatedCursor.xActiveEdges,
+                           xLimitConfirmed, yLimitConfirmed)) xLimitConfirmed = false;
+  } else
+#endif
   if (Driver1Y_FrameTick(_coordinatedYEdgeOffset + _coordinatedCursor.yActiveEdges,
                          yLimitConfirmed, xLimitConfirmed)) yLimitConfirmed = false;
   const bool driver1Tripped = !Driver1Y_Ready();
@@ -813,6 +828,12 @@ bool Gantry::_handleCoordinatedTim2BodyFromIsr() {
       physicalEdgeEmitted ? gantryCycleNow() : 0u;
 
 #if LC_DRIVER1_Y
+#if LC_DUAL_X
+  if (Driver1Y_XSearchActive()) {
+    if ((accountMask & xMask) != 0u)
+      Driver1Y_FrameEdgeEmitted(_coordinatedXEdgeOffset + _coordinatedCursor.xActiveEdges, emittedEdgeCycle);
+  } else
+#endif
   if ((accountMask & yMask) != 0u)
     Driver1Y_FrameEdgeEmitted(_coordinatedYEdgeOffset + _coordinatedCursor.yActiveEdges, emittedEdgeCycle);
 #endif

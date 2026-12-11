@@ -35,6 +35,7 @@ param(
   [int]$Driver1FrameGapEdges,
   [switch]$Driver1ThresholdSearch,
   [switch]$DualXProof,
+  [switch]$XThresholdSearch,
   [switch]$Socket6YSweep,
   [switch]$Socket6YThresholdSearch,
   [switch]$Socket6YRepeat,
@@ -119,6 +120,7 @@ if ($Socket6Sweep) { $arguments += "--socket6-sweep" }
 if ($PSBoundParameters.ContainsKey("Driver1FrameGapEdges")) { $arguments += @("--driver1-frame-gap-edges", "$Driver1FrameGapEdges") }
 if ($AttendedDriver1Id) { $arguments += @("--attended-driver1-id", $AttendedDriver1Id) }
 if ($Driver1ThresholdSearch) { $arguments += "--driver1-threshold-search" }
+if ($XThresholdSearch) { $arguments += "--x-threshold-search" }
 if ($DualXProof) { $arguments += "--dual-x-proof" }
 if ($AttendedSocket6Id) {
   $arguments += @("--attended-socket6-id", $AttendedSocket6Id)

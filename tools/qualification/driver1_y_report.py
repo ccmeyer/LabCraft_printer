@@ -174,6 +174,114 @@ def score_search_contact(lines, move, gap, threshold, rate, *, tolerance=0):
                 edges_after_crossing=y-raw if raw else None, edges_after_expected_contact=after)
 
 
+X_SOURCES = ("X-right PE2 DIAG", "X-left PE3 DIAG", "both X DIAG")
+
+
+def x_arm(lines, number, setting, reference, cutoff):
+    rows = [s for s in lines if s.startswith("[XSearch] pair=")]
+    pattern = (rf"\[XSearch\] pair={number} right={setting} left={setting} "
+               rf"counts=(\d+),(\d+)/(\d+),(\d+)/(\d+),(\d+) ref={reference or 0} cap={cutoff}")
+    row = re.fullmatch(pattern, rows[0]) if len(rows) == 1 else None
+    if not row:
+        raise ValueError("Missing matching dual-X threshold or contact reference")
+    r, l, rr, rl, lr, ll = map(int, row.groups())
+    if max(r, l, rr, rl, lr, ll) > 255 or (rr, rl, lr, ll) != ((r+6) % 256, l, rr, (l+6) % 256):
+        raise ValueError("Invalid independent X write counters")
+    return list(map(int, row.groups()))
+
+
+def x_speed(line, seq, rate):
+    row = re.fullmatch(rf"\[XSearch\] speed seq={seq} right=(\d+) left=(\d+) stealth=1", line)
+    if not row or not all(1350000//rate <= int(n) <= 1650000//rate for n in row.groups()):
+        raise ValueError("Expected two in-band X driver speed readings")
+    return list(map(int, row.groups()))
+
+
+def x_stop(lines, seq, *, allow_guard=False):
+    stops = [s for s in lines if " timer-stop seq=" in s]
+    row = re.fullmatch(rf"\[Driver1Y\] (.+) timer-stop seq={seq} x=(\d+) y=(\d+)", stops[0]) if len(stops) == 1 else None
+    if not row or not (row[1] in X_SOURCES or (allow_guard and row[1] == "guard")):
+        raise ValueError("Missing unique X DIAG or local cutoff")
+    reason = "no DIAG at edge cap" if row[1] == "guard" else row[1]
+    if ([s for s in lines if s.startswith("[Driver1Y] fault=")] !=
+            [f"[Driver1Y] fault={reason}; position invalid; reset and re-home required"] or
+            [s for s in lines if s.startswith("[DualX] inhibited")] != ["[DualX] inhibited xr=1 xl=1 y=1"]):
+        raise ValueError("Missing matching X fault or bridge inhibition")
+    return row[1], int(row[2]), int(row[3])
+
+
+def score_x_contact(lines, move, search, pull):
+    rate = search.rate
+    ref = search.reference
+    cap = ref + 128 if ref else search.HARD_CAP
+    counters = x_arm(lines, pull.number, pull.threshold, ref, cap)
+    armed = f"[XSearch] armed seq={move} SGTHRS={pull.threshold} TCOOLTHRS=1000"
+    dispatch = f"[Driver1Y] dispatch=xy seq={move}"
+    evidence_order = [s for s in lines if s.startswith(("[XSearch] pair=", "[XSearch] armed", "[Driver1Y] dispatch="))]
+    if len(evidence_order) != 3 or not evidence_order[0].startswith("[XSearch] pair=") or evidence_order[1:] != [armed, dispatch]:
+        raise ValueError("Unexpected arming or motion dispatch during X contact")
+    if [s for s in lines if s.startswith("[DualX] dispatch=")] != [f"[DualX] dispatch={move} depth=1 accepted={move+1} retired={move-1}"]:
+        raise ValueError("Queued successor absent at X dispatch")
+    source, x, y = x_stop(lines, move, allow_guard=True)
+    diag = source != "guard"
+    timing = [s for s in lines if s.startswith("[XTiming]")]
+    row = re.fullmatch(rf"\[XTiming\] seq={move} raw=(\d+) confirmed=(\d+) hz=(\d+) switch_us=(\d+) contact_us=(\d+)", timing[0]) if len(timing) == 1 else None
+    if not row or x >= 5160 or y > 256 or abs(y*5160-x*256) > 5160:
+        raise ValueError("Invalid X optical record or diagonal")
+    raw, confirmed, hz, switch_us, contact_us = map(int, row.groups())
+    measured = [s for s in lines if s.startswith("[XSearch] speed")]
+    if len(measured) > 1 or (x >= 3050 and (not measured or not rate*.95 <= hz <= rate*1.05)):
+        raise ValueError("Missing or inconsistent X speed")
+    steps = x_speed(measured[0], move, rate) if measured else None
+    witnesses = [s for s in lines if s.startswith(("[XSearch]", "[XSearch] armed", "[Driver1Y] dispatch=",
+                    "[DualX] dispatch=", "[XTiming]", "[DualX] inhibited", "[Driver1Y] fault=")) or " timer-stop seq=" in s]
+    stop_line = f"[Driver1Y] {source} timer-stop seq={move} x={x} y={y}"
+    fault_name = source if diag else "no DIAG at edge cap"
+    if witnesses != [evidence_order[0], armed, dispatch,
+                     f"[DualX] dispatch={move} depth=1 accepted={move+1} retired={move-1}", *measured, timing[0],
+                     "[DualX] inhibited xr=1 xl=1 y=1", stop_line,
+                     f"[Driver1Y] fault={fault_name}; position invalid; reset and re-home required"]:
+        raise ValueError("Unexpected or out-of-order X stop evidence")
+    offset = x-raw if raw else None
+    absent = 0xffffffff
+    if (raw and (not 3104 <= raw <= min(x, 3296) or switch_us == absent) or
+            confirmed and (not raw or confirmed > x or not rate*.012-2 <= confirmed-raw <= rate*.022+2) or
+            not raw and (x >= 3296 or switch_us != absent) or
+            raw and not confirmed and switch_us > 22000):
+        raise ValueError("Invalid X optical crossing or debounce")
+    if confirmed and abs(switch_us - offset*1e6/rate) > offset*1e6/rate*.06 + 4*1e6/rate:
+        raise ValueError("X switch-to-stop time disagrees with STEP counts")
+    if offset is not None and (offset > cap or (offset == cap and diag)):
+        raise ValueError("DIAG at or beyond local cutoff")
+    after = offset-ref if ref and offset is not None else None
+    if after is not None and after >= 0:
+        if (not confirmed or contact_us > switch_us or contact_us == absent or
+                abs(contact_us-after*1e6/rate) > 4*1e6/rate+100):
+            raise ValueError("Missing learned-reference timing")
+    elif contact_us != absent:
+        raise ValueError("Unexpected contact timestamp")
+    if not diag:
+        if not confirmed or offset != cap:
+            raise ValueError("Unverified X cutoff")
+        outcome = "miss"
+    elif not confirmed:
+        outcome = "early"
+    elif ref is None:
+        if offset > search.MAX_REFERENCE:
+            raise ValueError("X DIAG outside the reference acquisition window")
+        outcome = "reference_sample" if offset >= search.MIN_REFERENCE else "early"
+    elif after < -search.TOLERANCE:
+        outcome = "early"
+    else:
+        outcome = "hit" if after < 0 or (after <= 64 and contact_us <= (64000000+rate-1)//rate) else "late"
+    return dict(result=outcome, diag=diag, source=source, move_seq=move, write_counters=counters,
+                raw_edge=raw or None, optical_edge=confirmed or None, measured_x_hz=hz, tstep=steps,
+                stopped_x=x, stopped_y=y, switch_to_stop_us=None if switch_us == absent else switch_us,
+                expected_contact_to_stop_us=None if contact_us == absent else contact_us,
+                reference_edges=ref, cutoff_edges=cap, edges_after_crossing=offset, edges_after_expected_contact=after,
+                within_contact_tolerance=outcome == "hit" and abs(after) <= search.TOLERANCE)
+
+
 def check_queue(frames, move, *, boot=None):
     """Require actual queue status during the move and after latched retirement."""
     if type(move) is not int or not 1 <= move < 0xffffffff:

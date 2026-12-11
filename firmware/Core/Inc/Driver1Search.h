@@ -8,6 +8,7 @@ struct Search {
     volatile bool eligible = false, owned = false;
     volatile bool canceled = false;
     uint32_t base = 0, number = 0, threshold = 0;
+    bool xAxis = false;
     bool free = false, release = false, fast = false;
     uint32_t freeStop = 0, slowHits = 0;
     bool screened = false;
@@ -62,23 +63,28 @@ struct Search {
     }
     bool allowed(uint32_t seq, uint8_t op, uint32_t a, uint32_t b, uint32_t c) const {
         if (canceled || !number) return false;
-        if (release && seq == base+1) return op == 3 && a == 1 && b == 2400 && c == 1000;
+        // The same bounded recipe in physical X/Y coordinates. The primary
+        // axis is homed first, makes the major diagonal and owns the retreat.
+        const uint8_t releaseOp = xAxis ? 2 : 3;
+        const uint8_t primaryHome = xAxis ? 5 : 6, secondaryHome = xAxis ? 6 : 5;
+        const uint32_t major = xAxis ? a : b, minor = xAxis ? b : a;
+        if (release && seq == base+1) return op == releaseOp && a == 1 && b == 2400 && c == 1000;
         const uint32_t offset = seq - firstHome();
         switch (offset) {
-        case 0: case 1: return op == (offset ? 5 : 6) && a == 3000 && b == 1000 && c == 1000;
+        case 0: case 1: return op == (offset ? secondaryHome : primaryHome) && a == 3000 && b == 1000 && c == 1000;
         case 2: case 3: return op == 0x40 && a == offset-2 && b == rate() && c == 0;
-        case 4: return op == 0x0e && a == 8000 && b == (free ? 8000u : 3200u) && c == 2000;
+        case 4: return op == 0x0e && minor == 8000 && major == (free ? 8000u : 3200u) && c == 2000;
         default: break;
         }
         if (!free) {
-            if (offset == 5) return op == 0x0e && a == 7744 && b == uint32_t(-1960) && c == rate();
-            return offset == 6 && op == 3 && a == 1 && b == 50 && c == 2000;
+            if (offset == 5) return op == 0x0e && minor == 7744 && major == uint32_t(-1960) && c == rate();
+            return offset == 6 && op == releaseOp && a == 1 && b == 50 && c == 2000;
         }
-        if (offset == 5) return op == 0x0e && a == 7744 && b == 2840 && c == rate();
-        if (offset == 6) return op == 0x0e && a == 8000 && b == 3200 && c == 2000;
-        if (offset == 7) return op == 0x40 && a == 1 && b == 40000 && c == 0;
-        constexpr uint32_t y[] = {3920, 3200, 8000, 3200};
-        return offset >= 8 && offset <= 11 && op == 0x0e && a == 8000 && b == y[offset-8] && c == 40000;
+        if (offset == 5) return op == 0x0e && minor == 7744 && major == 2840 && c == rate();
+        if (offset == 6) return op == 0x0e && minor == 8000 && major == 3200 && c == 2000;
+        if (offset == 7) return op == 0x40 && a == (xAxis ? 0u : 1u) && b == 40000 && c == 0;
+        constexpr uint32_t positions[] = {3920, 3200, 8000, 3200};
+        return offset >= 8 && offset <= 11 && op == 0x0e && minor == 8000 && major == positions[offset-8] && c == 40000;
     }
 };
 }

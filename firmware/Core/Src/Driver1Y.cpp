@@ -5,6 +5,7 @@
 #include "Driver1Search.h"
 #include "Driver1Measurement.h"
 #include <cstring>
+#include <utility>
 #include "CrashLog.h"
 #include "TmcFrameTimer.h"
 #include "TMC2208Driver.h"
@@ -70,7 +71,12 @@ using LeftLine = TmcFrameTimer::Line<LeftPad>;
 enum class Wire { Y, Right, Left };
 volatile Wire selectedWire = Wire::Y;
 volatile unsigned xTrip = 0;
+volatile bool conflictingSearchFault = false;
 DualX::Identity identity;
+DualX::ContactReference xReference;
+bool xCalibrationConsistent = true;
+constexpr uint16_t xSearchHello = 0x5853;
+
 bool checkoutPassed = false, proofUsed = false;
 
 void observeXDiag() {
@@ -153,6 +159,9 @@ void Driver1Y_Init() {
 
 void Driver1Y_DiagIRQ() {
     if (__HAL_GPIO_EXTI_GET_IT(GPIO_PIN_15)) {
+#if LC_DUAL_X
+        if (search.owned && search.xAxis) conflictingSearchFault = true;
+#endif
         interlock.trip(inhibitXY);
         __HAL_GPIO_EXTI_CLEAR_IT(GPIO_PIN_15);
     }
@@ -172,6 +181,8 @@ bool Driver1Y_Faulted() {
 }
 const char *Driver1Y_FaultName() {
 #if LC_DUAL_X
+    if (conflictingSearchFault) return "unexpected Y DIAG in X search";
+    if (search.xAxis && frameFailure) return frameFailure;
     if (xTrip) return DualX::sourceName(xTrip);
 #endif
     if (frameFailure) return frameFailure;
@@ -181,7 +192,10 @@ const char *Driver1Y_FaultName() {
 bool Driver1Y_SharedReady() { return shared.sent(); }
 void Driver1Y_FrameHello(uint32_t nonce) {
 #if LC_DUAL_X
-    if ((nonce >> 16) != 0x5851u) return;
+    if (search.owned) return;
+    search.eligible = !proofUsed && !checkoutPassed && (nonce >> 16) == xSearchHello;
+    search.xAxis = search.eligible;
+    if (!search.eligible && (nonce >> 16) != 0x5851u) return;
     CrashLogSnapshot boot{};
     CrashLog_GetSnapshot(&boot);
     const uint32_t g = GPIOG->IDR;
@@ -208,6 +222,9 @@ void Driver1Y_FrameCommand(uint32_t seq, uint8_t op, uint32_t a, uint32_t b, uin
 }
 bool Driver1Y_ArmFrame(int32_t x, int32_t y, int32_t tx, int32_t ty, uint32_t peak, bool homed) {
     taskENTER_CRITICAL();
+#if LC_DUAL_X
+    if (search.xAxis) { std::swap(x, y); std::swap(tx, ty); }
+#endif
     const bool recipe = (frameSession && frame.nextSetup == 7 && moveSeq == 6) ||
         (search.owned && !search.canceled && !search.free && moveSeq == search.measure() && ty == -1960);
     // The exclusive search admits these two rates via its numbered recipe.
@@ -233,7 +250,7 @@ bool Driver1Y_FrameTick(uint32_t edges, bool ySwitch, bool xSwitch) {
         if (measurement.stopped) return !search.free;
         activeEdges = edges;
         const char *why = measurement.tick(edges, DWT->CYCCNT, search.rate(), search.free,
-            GPIOG->IDR & GPIO_PIN_9, ySwitch, xSwitch, speedSample != 0);
+            GPIOG->IDR & (search.xAxis ? GPIO_PIN_6 : GPIO_PIN_9), ySwitch, xSwitch, speedSample != 0);
         if (!search.free) frame.crossed = measurement.confirmed;
         if (!why && !search.free && HAL_GetTick()-frame.started >= 4000) why = "frame pull timeout";
         if (why) failFrame(why);
@@ -283,7 +300,16 @@ void Driver1Y_RecordStoppedEdges(Driver1Move path, uint32_t x, uint32_t y) {
         if (search.owned && interlock.diagTripped() && !frameFailure && search.freeMove(moveSeq))
             search.freeStop = moveSeq;
         if (measuringDiagonal() && !search.free && !search.fast) {
-            if (interlock.diagTripped() && !frameFailure && measurement.promptHit(y, search.rate())) ++search.slowHits;
+#if LC_DUAL_X
+            if (search.xAxis && !measurement.reference) {
+                if (xTrip && !frameFailure && measurement.confirmed && x >= measurement.raw) {
+                    const auto offset = x - measurement.raw;
+                    if (offset >= xReference.minimum && offset <= xReference.maximum)
+                        xCalibrationConsistent = xReference.observe(offset, search.threshold);
+                }
+            } else
+#endif
+            if (interlock.diagTripped() && !frameFailure && measurement.promptHit(search.xAxis ? x : y, search.rate())) ++search.slowHits;
             else search.slowHits = 0;
         }
         stoppedSeq = moveSeq;
@@ -292,7 +318,7 @@ void Driver1Y_RecordStoppedEdges(Driver1Move path, uint32_t x, uint32_t y) {
 
 void Driver1Y_LogStoppedEdges() {
     if (search.owned && frame.used) {
-        Logger::instance()->log("[YTiming] seq=%lu raw=%lu confirmed=%lu hz=%lu switch_us=%lu contact_us=%lu\r\n",
+        Logger::instance()->log("[%cTiming] seq=%lu raw=%lu confirmed=%lu hz=%lu switch_us=%lu contact_us=%lu\r\n", search.xAxis ? 'X' : 'Y',
             (unsigned long)moveSeq, (unsigned long)measurement.raw, (unsigned long)measurement.confirmed,
             (unsigned long)measurement.actualHz,
             (unsigned long)(measurement.raw ? measurement.us(measurement.rawTick,measurement.stopTick) : UINT32_MAX),
@@ -363,7 +389,8 @@ bool Driver1Y_Prepare() {
     if (!failure) {
         XBus<RightLine, Wire::Right> r(0);
         XBus<LeftLine, Wire::Left> l(1);
-        failure = DualX::configurePair(r, l, identity, 20, 20);
+        const uint8_t initial = search.owned ? 0 : 20;
+        failure = DualX::configurePair(r, l, identity, initial, initial, !search.owned);
         Logger::instance()->log("[DualX] pair=%s counts=%lu,%lu/%lu,%lu/%lu,%lu\r\n",
             failure ? failure : "ok", (unsigned long)identity.before[0], (unsigned long)identity.before[1],
             (unsigned long)identity.afterRight[0], (unsigned long)identity.afterRight[1],
@@ -387,6 +414,7 @@ bool Driver1Y_Prepare() {
 
 bool Driver1Y_SearchOwned() { return search.owned; }
 #if LC_DUAL_X
+bool Driver1Y_XSearchActive() { return search.xAxis && search.owned; }
 bool DualX_Checkout() {
     if (checkoutPassed || !installedBridgesDisabled() || !Driver1Y_Prepare()) return false;
     Driver1Y_PrepareShared();
@@ -420,7 +448,11 @@ bool Driver1Y_SearchMarker(uint32_t seq, uint8_t op, uint32_t a, uint32_t b, uin
 }
 bool Driver1Y_SearchRetired(uint32_t completed, uint32_t retired, bool fault) {
     const bool cutoff = frame.used && frame.crossed && !interlock.diagTripped() && frameFailure &&
-        !strcmp(frameFailure, "no DIAG at edge cap") && stoppedY == measurement.raw + measurement.gap + measurement.limit;
+        !strcmp(frameFailure, "no DIAG at edge cap") &&
+        (search.xAxis ? stoppedX : stoppedY) == measurement.raw + measurement.cutoff;
+#if LC_DUAL_X
+    if (search.xAxis && (conflictingSearchFault || !xCalibrationConsistent || (interlock.diagTripped() && !xTrip))) return false;
+#endif
     return search.retired(completed, retired, fault, stoppedSeq, interlock.diagTripped() && !frameFailure && (frame.used || search.freeStop), cutoff);
 }
 bool Driver1Y_SearchAdmits(uint32_t seq, uint8_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t completed) {
@@ -440,48 +472,105 @@ static bool setSearchThreshold(uint32_t threshold) {
 }
 bool Driver1Y_SearchBegin(uint32_t seq, uint32_t selector, uint32_t completed, uint32_t retired, bool gantryFault) {
     taskENTER_CRITICAL();
-    const bool atSwitch = GPIOG->IDR & GPIO_PIN_9;
+    const bool atSwitch = GPIOG->IDR & (search.xAxis ? GPIO_PIN_6 : GPIO_PIN_9);
     const bool ok = search.marker(seq, 0xfa, 1, 0, selector) && !diagAsserted() &&
         Driver1Y_SearchRetired(completed, retired, gantryFault || Driver1Y_Faulted()) &&
-        !(GPIOG->IDR & GPIO_PIN_6) && atSwitch == (search.number && !search.free && measurement.raw != 0);
+#if LC_DUAL_X
+        (!search.xAxis || xRouteReady()) &&
+#endif
+        !(GPIOG->IDR & (search.xAxis ? GPIO_PIN_9 : GPIO_PIN_6)) && atSwitch == (search.number && !search.free && measurement.raw != 0);
     if (ok) {
         inhibitXY();
         search.begin(seq, selector);
         measurement = {};
+#if LC_DUAL_X
+        if (search.xAxis) {
+            xTrip = 0;
+            measurement.reference = xReference.value;
+            measurement.tolerance = xReference.tolerance;
+            measurement.cutoff = xReference.value ? xReference.value + measurement.limit : xReference.hardCap;
+        }
+#endif
         frame = {}; frameFailure = nullptr; stoppedSeq = 0; activeEdges = speedSample = 0;
         interlock.startVerifiedTrial();
     }
     taskEXIT_CRITICAL();
-    if (!ok || !installedBridgesDisabled() || !Driver1Y_Prepare() || !setSearchThreshold(0)) {
+    if (!ok || !installedBridgesDisabled() || !Driver1Y_Prepare() || (!search.xAxis && !setSearchThreshold(0))) {
         Driver1Y_CancelFrameSession();
         return false;
     }
     if (!shared.sent()) Driver1Y_PrepareShared();
     if (!shared.sent() || search.canceled || !Driver1Y_Ready()) return false;
-    Logger::instance()->log("[YSearch] trial=%lu seq=%lu threshold=%lu free=%u release=%u rate=%lu\r\n",
+    Logger::instance()->log("[%cSearch] trial=%lu seq=%lu threshold=%lu free=%u release=%u rate=%lu\r\n", search.xAxis ? 'X' : 'Y',
         (unsigned long)search.number, (unsigned long)seq, (unsigned long)search.threshold,
         unsigned(search.free), unsigned(search.release), (unsigned long)search.rate());
     return true;
 }
+#if LC_DUAL_X
+static bool armXSearch() {
+    inhibitXY();
+    if (!xRouteReady() || !installedBridgesDisabled() || !Driver1Y_Ready()) return false;
+    XBus<RightLine, Wire::Right> r(0);
+    XBus<LeftLine, Wire::Left> l(1);
+    const char *failure = DualX::configurePair(r, l, identity, search.threshold, search.threshold);
+    if (failure || !xRouteReady() || !Driver1Y_Ready()) return false;
+    Logger::instance()->log("[XSearch] pair=%lu right=%lu left=%lu counts=%lu,%lu/%lu,%lu/%lu,%lu ref=%lu cap=%lu\r\n",
+        (unsigned long)search.number, (unsigned long)search.threshold, (unsigned long)search.threshold,
+        (unsigned long)identity.before[0], (unsigned long)identity.before[1], (unsigned long)identity.afterRight[0],
+        (unsigned long)identity.afterRight[1], (unsigned long)identity.afterLeft[0], (unsigned long)identity.afterLeft[1],
+        (unsigned long)measurement.reference, (unsigned long)measurement.cutoff);
+    return true;
+}
+#endif
 bool Driver1Y_SearchDispatch(uint32_t seq, uint8_t op, uint32_t a, uint32_t b, uint32_t c) {
     if (!search.owned) return true;
     if (!search.allowed(seq, op, a, b, c)) return false;
     if ((seq == search.firstHome() || seq == search.measure()) &&
         ((GPIOG->IDR & (GPIO_PIN_6 | GPIO_PIN_9)) || diagAsserted())) return false;
     if (seq == search.measure()) {
+#if LC_DUAL_X
+        if (search.xAxis) {
+            if (!armXSearch()) return false;
+        } else
+#endif
         if (!setSearchThreshold(search.threshold)) return false;
-        Logger::instance()->log("[YSearch] armed seq=%lu SGTHRS=%lu TCOOLTHRS=1000\r\n",
+        Logger::instance()->log("[%cSearch] armed seq=%lu SGTHRS=%lu TCOOLTHRS=1000\r\n", search.xAxis ? 'X' : 'Y',
             (unsigned long)seq, (unsigned long)search.threshold);
     }
     return !search.canceled;
 }
 void Driver1Y_ReportClearDiagonal() {
     if (measuringDiagonal() && search.free && Driver1Y_Ready())
-        Logger::instance()->log("[YClear] seq=%lu hz=%lu\r\n", (unsigned long)moveSeq, (unsigned long)measurement.actualHz);
+        Logger::instance()->log("[%cClear] seq=%lu hz=%lu\r\n", search.xAxis ? 'X' : 'Y', (unsigned long)moveSeq, (unsigned long)measurement.actualHz);
 }
 void Driver1Y_SampleSpeed() {
     if (!measuringDiagonal() || (!frame.active && !search.free) || speedSample ||
         activeEdges < 1800 || activeEdges > 2850) return;
+#if LC_DUAL_X
+    if (search.xAxis) {
+        // Read only while moving. Writes still require disabled bridges.
+        auto readSpeed = [](auto &bus, uint32_t &step) {
+            uint32_t status;
+            return bus.read(0x12, step) && step >= 1350000u/search.rate() && step <= 1650000u/search.rate() &&
+                bus.read(0x6f, status) && (status & (1u << 30)) && !(status & 0xf3fu);
+        };
+        RightLine rp; LeftLine lp;
+        Socket6::Uart<RightLine> right(rp, SystemCoreClock / (19200u * 4), 0);
+        Socket6::Uart<LeftLine> left(lp, SystemCoreClock / (19200u * 4), 1);
+        uint32_t r = 0, l = 0;
+        selectedWire = Wire::Right;
+        const bool rightOk = readSpeed(right, r);
+        selectedWire = Wire::Left;
+        const bool leftOk = rightOk && readSpeed(left, l);
+        selectedWire = Wire::Y;
+        if (!Driver1Y_Ready()) return;
+        if (!leftOk) { failFrame("unverified X search speed"); return; }
+        speedSample = r;
+        Logger::instance()->log("[XSearch] speed seq=%lu right=%lu left=%lu stealth=1\r\n",
+            (unsigned long)moveSeq, (unsigned long)r, (unsigned long)l);
+        return;
+    }
+#endif
     Line line;
     Socket6::Uart<Line> bus(line, SystemCoreClock / (19200u * 4));
     uint32_t step, status;

@@ -17,6 +17,7 @@ bool Driver1Y_SharedReady(void);
 bool Driver1Y_SharedSending(void);
 typedef enum { DRIVER1_NO_TRIAL_MOVE, DRIVER1_DIRECT_Y, DRIVER1_COORD_XY, DRIVER_DIRECT_X } Driver1Move;
 #if LC_DUAL_X
+bool Driver1Y_XSearchActive(void);
 bool DualX_Checkout(void);
 bool DualX_ArmProof(unsigned selector);
 #endif

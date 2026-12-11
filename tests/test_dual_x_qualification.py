@@ -195,7 +195,9 @@ def test_windows_supervisor_to_native_x_and_xy(pilot, bench, monkeypatch, fault)
 def test_dual_x_uses_dedicated_wired_grant_and_exact_candidate():
     key = str(uuid4())
     image = hashlib.sha256((firmware.REPO_ROOT / firmware.ARTIFACT_RELATIVE_PATH).read_bytes()).hexdigest()
-    assert image == contract.DUAL_X_IMAGE != contract.DRIVER1_IMAGE
+    assert image == contract.X_SEARCH_IMAGE
+    image = contract.DUAL_X_IMAGE  # Previously qualified free-space binary is still pinned independently.
+    assert image not in (contract.DRIVER1_IMAGE, contract.X_SEARCH_IMAGE)
     req = dict(dual_x_proof=True, action="attended-driver1", attended_driver1_id=key, bench_mode=True,
                attended_confirmation=contract.DUAL_X_CONFIRMATION, port=contract.LC001_UART,
                machine_uuid=contract.LC001_MACHINE_UUID, pilot_target_policy=contract.LC001_WIRED_POLICY,

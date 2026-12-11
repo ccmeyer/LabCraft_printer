@@ -532,3 +532,57 @@ TEST(Driver1Y, RealCoordinatedPlanStopsAtContactOrAtLocalPostCrossingBound) {
         }
     }
 }
+
+TEST(Driver1Y, XSearchRequiresPairedConfigurationAndXMajorRecipe) {
+    Carrier r, l;
+    l.registers[6] |= 4;
+    DualX::Identity counts;
+    CHECK(!DualX::configurePair(r, l, counts, 0, 0, false));
+    CHECK_EQUAL(0, r.registers[0x14]);
+    CHECK_EQUAL(0, l.registers[0x14]);
+    CHECK(!DualX::configurePair(r, l, counts, 30, 30));
+    CHECK_EQUAL(1000, r.registers[0x14]);
+    CHECK_EQUAL(1000, l.registers[0x14]);
+    CHECK_EQUAL(30, r.registers[0x40]);
+    CHECK_EQUAL(30, l.registers[0x40]);
+    Driver1Y::Search search;
+    search.owned = search.xAxis = true;
+    search.begin(1, search.freeBase + 30);
+    CHECK(search.allowed(2, 5, 3000, 1000, 1000));
+    CHECK(!search.allowed(2, 6, 3000, 1000, 1000));
+    CHECK(search.allowed(7, 0x0e, 2840, 7744, 2000));
+    search.begin(14, search.contactBase + 64 + 30);
+    CHECK(search.allowed(search.measure(), 0x0e, uint32_t(-1960), 7744, 2000));
+    CHECK(!search.allowed(search.measure(), 0x0e, 7744, uint32_t(-1960), 2000));
+    CHECK(search.allowed(search.measure()+1, 2, 1, 50, 2000));
+}
+
+TEST(Driver1Y, XReferenceIsFrozenMedianWithSeparateBoundAndTolerance) {
+    DualX::ContactReference reference;
+    CHECK(!reference.observe(1248, 30));
+    CHECK(reference.observe(909, 30));
+    CHECK(!reference.observe(974, 30));
+    CHECK(reference.observe(874, 40));
+    CHECK(reference.observe(906, 40));
+    CHECK_EQUAL(0, reference.value);
+    CHECK(reference.observe(885, 40));
+    CHECK_EQUAL(885, reference.value);
+    CHECK(!reference.observe(960, 40));
+    Driver1Y::Measurement m;
+    m.reference = reference.value; m.tolerance = reference.tolerance;
+    m.cutoff = m.reference + 128;
+    m.raw = 3200; m.confirmed = 3230; m.actualHz = 2000; m.stopped = true;
+    m.stopTick = (885-32)*90000u;
+    CHECK(m.promptHit(3200+885-32, 2000));
+    CHECK(!m.promptHit(3200+885-33, 2000));
+    STRCMP_EQUAL("no DIAG at edge cap", m.tick(3200+m.cutoff, m.cutoff*90000u, 2000, false, true, true, false, true));
+}
+
+TEST(Driver1Y, XReferenceAllowsPositionErrorOnBothSidesOfTheObservedMedian) {
+    DualX::ContactReference r;
+    CHECK(r.observe(632, 30)); CHECK(r.observe(568, 30)); CHECK(r.observe(600, 30));
+    CHECK_EQUAL(600, r.value);
+    DualX::ContactReference skewed;
+    CHECK(skewed.observe(632, 30)); CHECK(skewed.observe(568, 30));
+    CHECK(!skewed.observe(601, 30)); CHECK_EQUAL(0, skewed.value);
+}

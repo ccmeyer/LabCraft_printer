@@ -24,6 +24,8 @@ else:
 
 
 PROMPTS = {
+    "driver1-x-search-power": "Both X drives connected, gantry square, both switches clear, Z supported, gripper empty, heads and plate removed, pressure ambient. Confirm clear XY paths through (8000,8000) and even frame contact on both X sides over the diagonal. The frame must accept repeated approaches at 2000 and 7589 X edges/s. Stand at the cutoff. Turn motor power ON for up to 20 automatic trials. Watch the first three contact stops.",
+    "driver1-x-search-reference": "Did the gantry actually reach the home-side X frame squarely on the calibration pulls, without visible racking or repeated skipping? Y accepts the measured reference for this session. N or uncertainty ends the search. Keep clear for automatic release and re-homing.",
     "driver1-x-right-power": "Both X motors connected, gantry square and centered, both switches clear, at least 50 mm free each way. Z supported, pressure ambient, gripper empty, no heads or plate. Verify the PF2 shared feed and X wiring. Stand clear at the cutoff. Turn motor power ON for driver readback and ONE short X move in free space.",
     "driver1-x-reset": "Turn motor power OFF. Once stationary, check the gantry is square and both switches are clear with full X/Y homing travel clear. Leave motor power OFF, Pi and logic ON. Press and release the Octopus RESET once. Confirm for the fresh SAFE check.",
     "driver1-x-left-power": "After reset and SAFE, verify clear X/Y homing paths, both switches clear and the gantry square. Stand clear at the cutoff. Turn motor power ON for driver checks, X/Y homing and ONE short positive diagonal away from home. Cut power on unexpected motion.",

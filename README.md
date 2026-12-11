@@ -4845,6 +4845,8 @@ For the automatic Y threshold comparison, use `-Driver1ThresholdSearch -Driver1F
 
 For LC-001’s dual-X free-space checkout, build with `-DiagnosticsProfile DualX` and use `-Action Attended-Driver1 -DualXProof`. One candidate flash covers independent X-driver readback, the right DIAG during direct X and the left DIAG during coordinated XY. Windows prompts for motor power and one power-off RESET. [Wiring, limits, evidence and restoration](firmware/docs/lc001_gantry_stallguard_wiring.md#attended-dual-x-checkout)
 
+Use `-Action Attended-Driver1 -XThresholdSearch` with the paired-X contact candidate for the X home-side frame campaign. The Pi learns the optical-to-DIAG offset on the current boot, screens both X drivers at the same setting and records either source. [Fixture, reference acceptance, motion limits and evidence](firmware/docs/lc001_gantry_stallguard_wiring.md#paired-x-threshold-search)
+
 ```powershell
 powershell -ExecutionPolicy Bypass -File firmware/scripts/run_fw_checks.ps1 -Config Debug
 ```

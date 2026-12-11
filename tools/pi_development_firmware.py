@@ -697,6 +697,8 @@ def execute_firmware(request, owner):
     single_roundtrip = comparison_leg is not None or probe_key is not None
     if driver1 and request.get("dual_x_proof"):
         probe_key = "dual_x"
+    elif driver1 and request.get("x_threshold_search"):
+        probe_key = "x_threshold_search"
     motion_recovery = bool(request.get("motion_recovery"))
     wired = (pilot or motion_recovery) and request.get("pilot_target_policy") == LC001_WIRED_POLICY
     bench_recovery = bool(request.get("recovery_of"))
@@ -1036,7 +1038,11 @@ def execute_firmware(request, owner):
                     folder.mkdir(exist_ok=False)
                     fixture_offered = True
                     try:
-                        if request.get("dual_x_proof"):
+                        if request.get("x_threshold_search"):
+                            result["trials"] = driver1_y_run.run_trials(
+                                owner, folder, boot, prior_raw["run_id"], None, gate,
+                                continuity, search=True, x_axis=True)
+                        elif request.get("dual_x_proof"):
                             from qualification import dual_x_run
                             if Path(dual_x_run.__file__).resolve() != runner / "tools/qualification/dual_x_run.py":
                                 raise ValueError("Unexpected dual-X runner import")
@@ -1073,7 +1079,7 @@ def execute_firmware(request, owner):
                                 continuity, search=request.get("driver1_threshold_search", False))
                     finally:
                         summary = folder / "xy" / "search.json"
-                        if request.get("driver1_threshold_search") and summary.is_file():
+                        if (request.get("driver1_threshold_search") or request.get("x_threshold_search")) and summary.is_file():
                             result["search"] = json.loads(summary.read_bytes())
                     if continuity(0) != before:
                         raise ValueError("Flash permits changed during DRIVER1 trials")
@@ -1512,7 +1518,8 @@ def session_grant(request):
         motor_image = SOCKET6_Y_SEARCH_IMAGE
     elif request.get("socket6_y_sweep"):
         motor_image = SOCKET6_Y_IMAGE
-    if driver1 and request.get("development_artifact_sha256") != (DUAL_X_IMAGE if request.get("dual_x_proof") else DRIVER1_IMAGE):
+    if driver1 and request.get("development_artifact_sha256") not in driver1_images(
+            request.get("x_threshold_search"), request.get("dual_x_proof")):
         raise ValueError("Wrong candidate for the DRIVER1 fixture")
     if motor6 and request.get("development_artifact_sha256") != motor_image:
         raise ValueError("Wrong candidate for the selected socket 6 fixture")
@@ -1700,7 +1707,7 @@ def firmware_session(request, attendance_fd=None):
         if owner.previous_sessions:
             has_gates = owner.conn.execute("SELECT 1 FROM sqlite_master WHERE name='motion_2019_gates'").fetchone()
             powered = [sid for sid in owner.previous_sessions if has_gates and owner.conn.execute(
-                "SELECT 1 FROM motion_2019_gates WHERE session=? AND stage IN ('fixture','print-fixture','socket6-fixture','socket6-sweep-fixture','socket6-diag-fixture','socket6-y-fixture','socket6-y-contact-fixture','socket6-y-search-fixture','socket6-y-free-fixture','driver1-y-reset','driver1-frame-power','driver1-search-power','driver1-x-right-power','driver1-x-left-power')", (sid,)).fetchone()]
+                "SELECT 1 FROM motion_2019_gates WHERE session=? AND stage IN ('fixture','print-fixture','socket6-fixture','socket6-sweep-fixture','socket6-diag-fixture','socket6-y-fixture','socket6-y-contact-fixture','socket6-y-search-fixture','socket6-y-free-fixture','driver1-y-reset','driver1-frame-power','driver1-search-power','driver1-x-search-power','driver1-x-right-power','driver1-x-left-power')", (sid,)).fetchone()]
             if owner.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='driver1_trials'").fetchone():
                 powered = [sid for sid in owner.previous_sessions if sid in powered or owner.conn.execute(
                     "SELECT 1 FROM driver1_trials WHERE session=?", (sid,)).fetchone()]
@@ -2186,6 +2193,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--socket6-sweep", action="store_true", help="Replace the quarter-turn with the fixed, separately granted SG_RESULT sweep")
     parser.add_argument("--driver1-frame-gap-edges", type=int, help="Measured active Y edges from optical crossing to fixed frame contact")
     parser.add_argument("--driver1-threshold-search", action="store_true", help="Automatic scored DRIVER1 contact and free-space series")
+    parser.add_argument("--x-threshold-search", action="store_true", help="Paired X threshold search at the home-side frame")
     parser.add_argument("--dual-x-proof", action="store_true", help="Independent X driver checkout and two bounded free-space DIAG stops")
     parser.add_argument("--attended-driver1-id", help="Single-use DRIVER1 Y home-side frame-stop session UUID")
     parser.add_argument("--attended-socket6-id", help="Single-use unloaded motor session UUID")
@@ -2226,7 +2234,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     envelope = args.action == "attended-2019"
     driver1 = args.action == "attended-driver1"
-    driver_image = pilot_contract.DUAL_X_IMAGE if args.dual_x_proof else pilot_contract.DRIVER1_IMAGE
+    driver_images = pilot_contract.driver1_images(args.x_threshold_search, args.dual_x_proof)
     motor6 = args.action == "attended-socket6"
     motor6_image = pilot_contract.SOCKET6_SWEEP_IMAGE if args.socket6_sweep else pilot_contract.SOCKET6_MOTOR_IMAGE
     if args.socket6_diag_stop:
@@ -2367,7 +2375,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 plan = local_pilot_images(args.candidate_commit, args.released_tag, _git_text(REPO_ROOT, "rev-parse", "HEAD"),
                                           single_candidate=bool(socket6 or args.pressure_freshness_id or attended or idle_id),
                                           production_service=bool(args.production_service_id))
-                if driver1 and plan[0]["sha256"] != driver_image:
+                if driver1 and plan[0]["sha256"] not in driver_images:
                     raise FirmwareWorkflowError("Wrong candidate for the DRIVER1 fixture")
                 if motor6 and plan[0]["sha256"] != motor6_image:
                     raise FirmwareWorkflowError("Wrong candidate for the selected socket 6 fixture")
@@ -2391,7 +2399,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             if envelope:
                 sequence = ["candidate SAFE", "confirm powered empty fixture", "SAFE capability probe", "2019 with live long-Z clearance",
                             "confirm standstill and physically inhibited motor power", "release SAFE"]
-            if args.dual_x_proof:
+            if args.x_threshold_search:
+                sequence = ["candidate SAFE and X fixture power confirmation", "up to 20 automatic trials with both X drivers armed",
+                            "screen in free space, home X/Y and capture three slow X DIAG offsets",
+                            "operator confirms frame contact; freeze median reference, tolerance +/-32 active X edges",
+                            "contact at 2000 then 7589 X edges/s, local cutoff at reference +128 or 1248 during calibration",
+                            "confirm motor power OFF and restore released SAFE"]
+            elif args.dual_x_proof:
                 sequence = ["candidate SAFE", "verify both X drivers and PF2 broadcast with bridges disabled",
                             "right-sensitive short X move and queued WAIT", "power OFF, witnessed reset and SAFE",
                             "fresh checkout, home X/Y, left-sensitive short diagonal and queued WAIT",
@@ -2430,7 +2444,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sequence = ["candidate SAFE", "print fixture confirmation", "operator calibrates head and prints array in app",
                             "close app and confirm unloaded, vented and inhibited", "release SAFE"]
             print(json.dumps({"action": args.action, "sequence": sequence,
-                              **({"dual_x_proof": True} if args.dual_x_proof else
+                              **({"x_threshold_search": True} if args.x_threshold_search else {"dual_x_proof": True} if args.dual_x_proof else
                                  {"driver1_frame_gap_edges": args.driver1_frame_gap_edges} if driver1 else {}),
                               **({"optimized_session": pilot_contract.LC001_OPTIMIZED_SESSION,
                                   "leg_transaction": comparison_key} if comparison_key else {}),
@@ -2582,7 +2596,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     single_candidate=bool(socket6 or args.pressure_freshness_id or attended or idle_id),
                     production_service=bool(args.production_service_id))
                 report["pilot_expires_utc"] = args.pilot_expires_utc
-                if driver1 and report["pilot_candidates"][0]["sha256"] != driver_image:
+                if driver1 and report["pilot_candidates"][0]["sha256"] not in driver_images:
                     raise FirmwareWorkflowError("Wrong candidate for the DRIVER1 fixture")
                 if motor6 and report["pilot_candidates"][0]["sha256"] != motor6_image:
                     raise FirmwareWorkflowError("Wrong candidate for the selected socket 6 fixture")
@@ -2647,7 +2661,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                         request["socket6_y_start_in_contact"] = True
                 if args.socket6_sweep:
                     request["socket6_sweep"] = True
-                if args.dual_x_proof:
+                if args.x_threshold_search:
+                    request["x_threshold_search"] = True
+                elif args.dual_x_proof:
                     request["dual_x_proof"] = True
                 elif driver1:
                     request["driver1_frame_gap_edges"] = args.driver1_frame_gap_edges

@@ -202,6 +202,44 @@ class FrameSearch(TrialSeries):
             self.finish("inconclusive")
 
 
+class XFrameSearch(FrameSearch):
+    """Learn one session-local optical-to-DIAG offset before qualifying thresholds."""
+    NOMINAL = 960
+    TOLERANCE = 32
+    MIN_REFERENCE = 2 * TOLERANCE
+    MAX_REFERENCE = NOMINAL + 160
+    HARD_CAP = MAX_REFERENCE + 128
+
+    def __init__(self):
+        super().__init__()
+        self.reference = None
+        self.samples = []
+        self.sample_setting = None
+
+    def advance(self, trial, result):
+        if result != "reference_sample":
+            return super().advance(trial, result)
+        if self.reference is not None or self.rate != self.SLOW or trial.fixture != "contact":
+            raise ValueError("Unexpected X reference sample")
+        offset = self.history[-1]["edges_after_crossing"]
+        if self.sample_setting != trial.threshold:
+            self.samples.clear()
+            self.sample_setting = trial.threshold
+        self.samples.append(offset)
+        if (not self.MIN_REFERENCE <= offset <= self.MAX_REFERENCE or
+                max(self.samples) - min(self.samples) > 2 * self.TOLERANCE):
+            self.finish("inconsistent_contact_reference")
+        elif len(self.samples) == 3:
+            low, median, high = sorted(self.samples)
+            if median - low > self.TOLERANCE or high - median > self.TOLERANCE:
+                self.finish("inconsistent_contact_reference")
+                return
+            self.reference = median
+            self.schedule(trial.threshold, "free")
+        else:
+            self.schedule(trial.threshold, "contact")
+
+
 class RepeatComparison(TrialSeries):
     thresholds = (16, 18, 20, 22, 24)
     # Rotate the order between blocks so the same threshold is not always tested first or last.

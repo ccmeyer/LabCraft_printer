@@ -78,8 +78,9 @@ class SimulatedBoard:
             seq = int.from_bytes(fields[run.wire.TAG_SEQ32], "little")
             assert seq8 == (seq & 255)
             if op == run.wire.CMD_HELLO:
-                self.search = seq >> 16 == 0x5a75
-                self.log.append(f"[YFrame] hello={seq} boot={self.boot + int(self.fault == 'bad boot')} inputs=0")
+                self.search = seq >> 16 in (0x5a75, 0x5853)
+                prefix = "[XFixture]" if seq >> 16 == 0x5853 else "[YFrame]"
+                self.log.append(f"{prefix} hello={seq} boot={self.boot + int(self.fault == 'bad boot')} inputs=0")
                 self.queue.extend(run.wire.build_control(run.wire.CMD_HELLO_ACK, seq8, seq))
                 self.status(0, 0, 0, 0, 0, 0)
                 continue
@@ -256,14 +257,20 @@ def test_distinct_grant_pins_image_and_release():
 
 @pytest.mark.parametrize("fault,search", [(None, False), ("bad boot", False), ("no trip", False),
                                           (None, True), ("missing speed", True), ("bad boot", True),
-                                          ("free false stop", True), ("false at 40", True)])
+                                          ("free false stop", True), ("false at 40", True),
+                                          (None, "x"), ("unwitnessed", "x"), ("spread", "x"),
+                                          ("wrong source", "x"), ("missing speed", "x"), ("alias", "x")])
 def test_windows_to_pi_driver1_roundtrip(pilot, bench, monkeypatch, fault, search):
     from test_pi_development_firmware import firmware
-    board = SimulatedBoard(fault)
+    x_search = search == "x"
+    if x_search:
+        from test_x_threshold_search import XBoard
+    board = XBoard(fault) if x_search else SimulatedBoard(fault)
     uart = str(pilot.port)
     digest = hashlib.sha256(pilot.corrected).hexdigest()
-    monkeypatch.setattr(firmware.pilot_contract, "DRIVER1_IMAGE", digest)
-    monkeypatch.setitem(pilot.worker, "DRIVER1_IMAGE", digest)
+    image_key = "X_SEARCH_IMAGE" if x_search else "DRIVER1_IMAGE"
+    monkeypatch.setattr(firmware.pilot_contract, image_key, digest)
+    monkeypatch.setitem(pilot.worker, image_key, digest)
     monkeypatch.setitem(pilot.worker, "LC001_UART", uart)
     pin = pilot.worker["pin_runner"]
     def prepare(*args, **kwargs):
@@ -298,17 +305,31 @@ def test_windows_to_pi_driver1_roundtrip(pilot, bench, monkeypatch, fault, searc
     session = str(uuid4())
     expiry = (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()
     code, _, report = pilot.attempt("--action", "attended-driver1", "--candidate-commit", pilot.commit,
-        *(["--driver1-threshold-search"] if search else []),
-        "--driver1-frame-gap-edges", "708" if search else "800", "--attended-driver1-id", session, "--attended-confirmation",
-        contract.DRIVER1_SEARCH_CONFIRMATION if search else contract.DRIVER1_CONFIRMATION,
+        *(["--x-threshold-search"] if x_search else
+          ["--driver1-threshold-search", "--driver1-frame-gap-edges", "708"] if search else ["--driver1-frame-gap-edges", "800"]),
+        "--attended-driver1-id", session, "--attended-confirmation",
+        contract.X_SEARCH_CONFIRMATION if x_search else contract.DRIVER1_SEARCH_CONFIRMATION if search else contract.DRIVER1_CONFIRMATION,
         "--pilot-machine-uuid", pilot.uuid, "--bench-mode", "--execute", "--pilot-expires-utc", expiry)
     remote = report["remote_roundtrip"]
-    suite = remote["driver1_y"]
+    suite = remote["x_threshold_search" if x_search else "driver1_y"]
     assert (code == 0) == (fault in (None, "false at 40")), suite
     assert remote["final_firmware_role"] == "released" and remote["final_evidence_verified"]
     assert [s["safe_validation"]["result_count"] for s in remote["stages"]] == [30, 30]
     assert pilot.dispatched == [pilot.corrected, pilot.release]
-    if search and fault != "bad boot":
+    if x_search:
+        report = suite["search"]
+        assert board.gates[0] == "x-search-power" and board.gates[-1] == "recovery"
+        if fault is None:
+            assert report["status"] == "qualified" and report["candidate"] == 30
+            assert report["gap_edges"] == 887 and report["reference_samples"] == [880, 891, 887]
+            assert board.gates == ["x-search-power", "x-search-reference", "recovery"]
+            assert len(report["trials"]) == 18
+            assert sum(r["result"] == "hit" for r in report["trials"]) == 10
+            assert all(r["within_contact_tolerance"] for r in report["trials"] if r["result"] == "hit")
+        else:
+            assert report["status"] != "qualified" and report["candidate"] is None
+            assert not any(r["rate"] == 7589 for r in report["trials"])
+    elif search and fault != "bad boot":
         assert board.gates == ["search-power", "recovery"]
         report = suite["search"]
         assert report["contact_tolerance_edges"] == 20
