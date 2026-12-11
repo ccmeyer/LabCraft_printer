@@ -302,6 +302,9 @@ Stepper::DirectMoveStartStatus Stepper::_moveWithInitialRate(
     uint32_t /*accelSteps ignored*/,
     uint32_t initialRateHz) {
   if (!_htim
+#if LC_Z_PROOF
+      || (_axis == Z_AXIS && !ZProof_ConsumeStart(direction, steps, freqHz))
+#endif
 #if LC_DRIVER1_Y
       || _driver1BlocksStart()
 #endif
@@ -1557,10 +1560,15 @@ bool Stepper::_readCoordinatedStepHigh(bool& high) const
 
 #if LC_DRIVER1_Y
 bool Stepper::_driver1BlocksStart() const {
+#if LC_Z_PROOF
+  // The Z qualification carrier is the only bridge this image may enable.
+  return _axis != Z_AXIS || !ZProof_Ready() || Driver1Y_Faulted();
+#else
   if (Driver1Y_SharedSending()) return true;
   if (_axis == X_AXIS) return !Driver1Y_Ready() || !Driver1Y_SharedReady();
   if (_axis == Y_AXIS) return !Driver1Y_Ready();
   return _axis == Z_AXIS && Driver1Y_Faulted();
+#endif
 }
 #endif
 
@@ -1590,6 +1598,9 @@ void Stepper::disableMotor() {
 }
 
 bool Stepper::_rearmDriverForResume() {
+#if LC_Z_PROOF
+  if (_axis == Z_AXIS) { ZProof_Abort(); return false; }
+#endif
   if (!stepIsLow()) {
     _stepPort->BSRR = static_cast<uint32_t>(_stepPin) << 16u;
     if (_dualDriver) {
@@ -1615,6 +1626,10 @@ bool Stepper::_rearmDriverForResume() {
 
 void Stepper::pauseMove() {
   if (!_htim || _coordinatedReserved || _togglesRemaining == 0u) return;
+#if LC_Z_PROOF
+  // The one-shot proof cannot resume. Keep the current STEP phase and EN.
+  if (_axis == Z_AXIS) { ZProof_Abort(); return; }
+#endif
   HAL_TIM_Base_Stop_IT(_htim);
   bool completedWhilePausing = false;
   taskENTER_CRITICAL();
@@ -1754,6 +1769,17 @@ void Stepper::cancelMove() {
 }
 
 void Stepper::_stepTick() {
+#if LC_Z_PROOF
+  if (_axis == Z_AXIS && Driver1Y_Faulted()) {
+    Driver1Y::stopDirectIfBlocked(true, _directMoveSnapshot, _pos, _directMoveEmittedOffset + _togglesDone,
+        [&] { stop(); }, [] {}, [&] {
+            BaseType_t woken = pdFALSE;
+            xEventGroupSetBitsFromISR(Orchestrator::getDoneEvents(), _doneBit, &woken);
+            portYIELD_FROM_ISR(woken);
+        });
+    return;
+  }
+#endif
 #if LC_DRIVER1_Y
   const bool xy = _axis == X_AXIS || _axis == Y_AXIS;
   if (xy && Driver1Y::stopDirectIfBlocked(!Driver1Y_Ready(),
@@ -1862,6 +1888,9 @@ void Stepper::_stepTick() {
     DirectStepperProfile::Sample sample{};
     if (!DirectStepperProfile::nextSample(
             _directProfileState, done, rem, sample)) {
+#if LC_Z_PROOF
+      if (_axis == Z_AXIS) { ZProof_Abort(); return; }
+#endif
       // A corrupt cursor must not emit an edge using untrusted timing. If the
       // prior callback raised STEP, finish that pulse low and account it once
       // before failing the move closed.
@@ -1908,6 +1937,11 @@ void Stepper::_stepTick() {
   __HAL_TIM_SET_AUTORELOAD(_htim, uint32_t(arr));
 
   // toggle STEP
+#if LC_Z_PROOF
+  if (_axis == Z_AXIS) {
+    if (!ZProof_Edge()) return;
+  } else
+#endif
   HAL_GPIO_TogglePin(_stepPort, _stepPin);
   if (_dualDriver) {
     HAL_GPIO_TogglePin(_stepPort2, _stepPin2);
@@ -2168,6 +2202,9 @@ bool Stepper::_takeConfirmedLimitFromIsr()
 
 bool Stepper::_stopForConfirmedLimitFromIsr()
 {
+#if LC_Z_PROOF
+  if (_axis == Z_AXIS) { ZProof_Abort(); return true; }
+#endif
   if (_togglesRemaining == 0u) {
     return false;
   }

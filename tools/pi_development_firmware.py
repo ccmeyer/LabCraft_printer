@@ -439,7 +439,7 @@ def prepare_pilot(request, production, development, session, released_bytes):
         pin_image(session / "images", read_candidate(row["commit"]), row["sha256"])
     return pin_runner(development, commit, session, bench=request.get("bench_mode"), wired=request.get("bench_mode"),
                       attended=request["action"] in ATTENDED_FIXTURES, driver1=request["action"] == "attended-driver1",
-                      dual_x=request.get("dual_x_proof", False))
+                      dual_x=request.get("dual_x_proof", False) or request.get("z_proof", False))
 
 
 def pin_runner(development, commit, session, *, bench, wired=False, attended=False, driver1=False, dual_x=False):
@@ -695,7 +695,9 @@ def execute_firmware(request, owner):
                  "socket6_config" if request.get("socket6_id") else "pressure_freshness" if request.get("pressure_freshness_id") else
                  "same_image_retest" if comparison_leg == 3 else None)
     single_roundtrip = comparison_leg is not None or probe_key is not None
-    if driver1 and request.get("dual_x_proof"):
+    if driver1 and request.get("z_proof"):
+        probe_key = "z_proof"
+    elif driver1 and request.get("dual_x_proof"):
         probe_key = "dual_x"
     elif driver1 and request.get("x_threshold_search"):
         probe_key = "x_threshold_search"
@@ -1042,6 +1044,12 @@ def execute_firmware(request, owner):
                             result["trials"] = driver1_y_run.run_trials(
                                 owner, folder, boot, prior_raw["run_id"], None, gate,
                                 continuity, search=True, x_axis=True)
+                        elif request.get("z_proof"):
+                            from qualification import dual_x_run
+                            if Path(dual_x_run.__file__).resolve() != runner / "tools/qualification/dual_x_run.py":
+                                raise ValueError("Unexpected Z proof runner import")
+                            result["trials"] = dual_x_run.run_trials(
+                                owner, folder, boot, prior_raw["run_id"], gate, continuity, z_proof=True)
                         elif request.get("dual_x_proof"):
                             from qualification import dual_x_run
                             if Path(dual_x_run.__file__).resolve() != runner / "tools/qualification/dual_x_run.py":
@@ -1519,7 +1527,7 @@ def session_grant(request):
     elif request.get("socket6_y_sweep"):
         motor_image = SOCKET6_Y_IMAGE
     if driver1 and request.get("development_artifact_sha256") not in driver1_images(
-            request.get("x_threshold_search"), request.get("dual_x_proof")):
+            request.get("x_threshold_search"), request.get("dual_x_proof"), request.get("z_proof")):
         raise ValueError("Wrong candidate for the DRIVER1 fixture")
     if motor6 and request.get("development_artifact_sha256") != motor_image:
         raise ValueError("Wrong candidate for the selected socket 6 fixture")
@@ -1666,7 +1674,7 @@ def firmware_session(request, attendance_fd=None):
         raise ValueError("unknown firmware action")
     if request.get("motion_recovery") and not (
             request["action"] == "restore-released" and request.get("recovery_of") and request.get("bench_mode") is True
-            and request.get("attended_confirmation") in (RECOVER_2019, PRINT_RECOVERY, SOCKET6_MOTOR_RECOVERY, DRIVER1_RECOVERY) and request.get("pilot_target_policy") == LC001_WIRED_POLICY
+            and request.get("attended_confirmation") in (RECOVER_2019, PRINT_RECOVERY, SOCKET6_MOTOR_RECOVERY, DRIVER1_RECOVERY, Z_PROOF_RECOVERY) and request.get("pilot_target_policy") == LC001_WIRED_POLICY
             and request.get("released_tag") == "v1.3.1" and request.get("machine_uuid") == LC001_MACHINE_UUID):
         raise ValueError("Invalid powered-session recovery grant")
     grant = session_grant(request)
@@ -1707,7 +1715,7 @@ def firmware_session(request, attendance_fd=None):
         if owner.previous_sessions:
             has_gates = owner.conn.execute("SELECT 1 FROM sqlite_master WHERE name='motion_2019_gates'").fetchone()
             powered = [sid for sid in owner.previous_sessions if has_gates and owner.conn.execute(
-                "SELECT 1 FROM motion_2019_gates WHERE session=? AND stage IN ('fixture','print-fixture','socket6-fixture','socket6-sweep-fixture','socket6-diag-fixture','socket6-y-fixture','socket6-y-contact-fixture','socket6-y-search-fixture','socket6-y-free-fixture','driver1-y-reset','driver1-frame-power','driver1-search-power','driver1-x-search-power','driver1-x-right-power','driver1-x-left-power')", (sid,)).fetchone()]
+                "SELECT 1 FROM motion_2019_gates WHERE session=? AND stage IN ('fixture','print-fixture','socket6-fixture','socket6-sweep-fixture','socket6-diag-fixture','socket6-y-fixture','socket6-y-contact-fixture','socket6-y-search-fixture','socket6-y-free-fixture','driver1-y-reset','driver1-frame-power','driver1-search-power','driver1-x-search-power','driver1-x-right-power','driver1-x-left-power','driver1-z-power')", (sid,)).fetchone()]
             if owner.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='driver1_trials'").fetchone():
                 powered = [sid for sid in owner.previous_sessions if sid in powered or owner.conn.execute(
                     "SELECT 1 FROM driver1_trials WHERE session=?", (sid,)).fetchone()]
@@ -1741,8 +1749,10 @@ def firmware_session(request, attendance_fd=None):
                         stages = original.get("stages", [])
                         expected_action = "attended-print" if request.get("attended_confirmation") == PRINT_RECOVERY else (
                             "attended-socket6" if request.get("attended_confirmation") == SOCKET6_MOTOR_RECOVERY else "attended-2019")
-                        if request.get("attended_confirmation") == DRIVER1_RECOVERY:
+                        if request.get("attended_confirmation") in (DRIVER1_RECOVERY, Z_PROOF_RECOVERY):
                             expected_action = "attended-driver1"
+                            if (request["attended_confirmation"] == Z_PROOF_RECOVERY) != (request["development_artifact_sha256"] == Z_PROOF_IMAGE):
+                                raise RuntimeError("Powered fixture does not match the recovery grant")
                         if (original.get("action") != expected_action or parent["state"] != "recovery-required"
                                 or len(stages) != 2 or stages[0].get("status") != "passed" or stages[0].get("cleanup_unverified")
                                 or stages[0].get("artifact_sha256") != request["development_artifact_sha256"]
@@ -2195,6 +2205,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--driver1-threshold-search", action="store_true", help="Automatic scored DRIVER1 contact and free-space series")
     parser.add_argument("--x-threshold-search", action="store_true", help="Paired X threshold search at the home-side frame")
     parser.add_argument("--dual-x-proof", action="store_true", help="Independent X driver checkout and two bounded free-space DIAG stops")
+    parser.add_argument("--z-proof", action="store_true", help="Supported DRIVER0 Z free-space hold and queue check")
     parser.add_argument("--attended-driver1-id", help="Single-use DRIVER1 Y home-side frame-stop session UUID")
     parser.add_argument("--attended-socket6-id", help="Single-use unloaded motor session UUID")
     parser.add_argument("--attended-2019-id", help="Single-use Production motion session UUID")
@@ -2234,7 +2245,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     envelope = args.action == "attended-2019"
     driver1 = args.action == "attended-driver1"
-    driver_images = pilot_contract.driver1_images(args.x_threshold_search, args.dual_x_proof)
+    driver_images = pilot_contract.driver1_images(args.x_threshold_search, args.dual_x_proof, args.z_proof)
     motor6 = args.action == "attended-socket6"
     motor6_image = pilot_contract.SOCKET6_SWEEP_IMAGE if args.socket6_sweep else pilot_contract.SOCKET6_MOTOR_IMAGE
     if args.socket6_diag_stop:
@@ -2295,8 +2306,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             pilot_contract.pilot_seconds_left(args.pilot_expires_utc)
             recovery_parent = json.loads(args.recovery_of.read_bytes())
             remote = recovery_parent["remote_roundtrip"]
-            if recovery_parent["action"] == "attended-driver1" and args.attended_confirmation != pilot_contract.DRIVER1_RECOVERY:
-                raise FirmwareWorkflowError("Fresh DRIVER1 power-off recovery confirmation required")
+            if recovery_parent["action"] == "attended-driver1":
+                z_image = any(s.get("artifact_sha256") == pilot_contract.Z_PROOF_IMAGE for s in remote.get("stages", []))
+                expected = pilot_contract.Z_PROOF_RECOVERY if z_image else pilot_contract.DRIVER1_RECOVERY
+                if args.attended_confirmation != expected:
+                    raise FirmwareWorkflowError("Fresh fixture-specific power-off recovery confirmation required")
             if recovery_parent["action"] == "attended-socket6" and args.attended_confirmation != pilot_contract.SOCKET6_MOTOR_RECOVERY:
                 raise FirmwareWorkflowError("Fresh socket 6 motor-power isolation confirmation required")
             if recovery_parent["action"] == "attended-print" and args.attended_confirmation != pilot_contract.PRINT_RECOVERY:
@@ -2399,7 +2413,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             if envelope:
                 sequence = ["candidate SAFE", "confirm powered empty fixture", "SAFE capability probe", "2019 with live long-Z clearance",
                             "confirm standstill and physically inhibited motor power", "release SAFE"]
-            if args.x_threshold_search:
+            if args.z_proof:
+                sequence = ["candidate SAFE", "supported Z power-on gate and PC4 readback",
+                            "800 units out and back, then sensitive 800-unit move with 50-unit reverse queued",
+                            "verify PE1 trip, frozen edge count, holding enable and queue retirement",
+                            "confirm support and power OFF, release SAFE and normal host access"]
+            elif args.x_threshold_search:
                 sequence = ["candidate SAFE and X fixture power confirmation", "up to 20 automatic trials with both X drivers armed",
                             "start at SGTHRS 24 within 1-48, try 25 after a late or missed trip at 24, and lower sensitivity after a false stop",
                             "re-home X/Y, pair free and contact diagonals at 2000 and 7589 X edges/s",
@@ -2445,7 +2464,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sequence = ["candidate SAFE", "print fixture confirmation", "operator calibrates head and prints array in app",
                             "close app and confirm unloaded, vented and inhibited", "release SAFE"]
             print(json.dumps({"action": args.action, "sequence": sequence,
-                              **({"x_threshold_search": True} if args.x_threshold_search else {"dual_x_proof": True} if args.dual_x_proof else
+                              **({"z_proof": True} if args.z_proof else {"x_threshold_search": True} if args.x_threshold_search else {"dual_x_proof": True} if args.dual_x_proof else
                                  {"driver1_frame_gap_edges": args.driver1_frame_gap_edges} if driver1 else {}),
                               **({"optimized_session": pilot_contract.LC001_OPTIMIZED_SESSION,
                                   "leg_transaction": comparison_key} if comparison_key else {}),
@@ -2662,7 +2681,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                         request["socket6_y_start_in_contact"] = True
                 if args.socket6_sweep:
                     request["socket6_sweep"] = True
-                if args.x_threshold_search:
+                if args.z_proof:
+                    request["z_proof"] = True
+                elif args.x_threshold_search:
                     request["x_threshold_search"] = True
                 elif args.dual_x_proof:
                     request["dual_x_proof"] = True

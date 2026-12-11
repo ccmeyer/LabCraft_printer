@@ -160,6 +160,10 @@ static constexpr DiagnosticTestDescriptor kDiagnosticTests[] = {
     {2089u, "coord_xy_prod_conditional_rearm", "performance", "FULL", "explicit_selection"},
 #endif
     {2090u, "tmc2208_production_mres3_config", "configuration", "FULL", "explicit_selection"},
+#if LC_Z_PROOF
+    {2754u, "z_driver_checkout", "configuration", "FULL", "explicit_selection"},
+    {2755u, "z_diag_arm", "configuration", "FULL", "explicit_selection"},
+#endif
 #if LC_DUAL_X
     {2751u, "dual_x_driver_checkout", "configuration", "FULL", "explicit_selection"},
     {2752u, "dual_x_right_arm", "configuration", "FULL", "explicit_selection"},
@@ -516,6 +520,18 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
       runOne(selectedDiagnosticId, name, ok, ok ? "drivers_disabled=1" : "checkout_failed=1");
       auto result = finishSelfTestNow(false);
       comm->setStatusPaused(false); // Native command/queue witnesses continue on the same link.
+      return result;
+    }
+#endif
+#if LC_Z_PROOF
+    if (selectedDiagnosticId == 2754u || selectedDiagnosticId == 2755u) {
+      const bool arm = selectedDiagnosticId == 2755u;
+      const bool ok = request.fullProfile && !request.runPressureDiagnostics &&
+          !_selfTestAbortRequested && ZProof_Configure(arm);
+      runOne(selectedDiagnosticId, arm ? "z_diag_arm" : "z_driver_checkout", ok,
+             ok ? (arm ? "z_holding=1" : "drivers_disabled=1") : "checkout_failed=1");
+      auto result = finishSelfTestNow(false);
+      comm->setStatusPaused(false);
       return result;
     }
 #endif

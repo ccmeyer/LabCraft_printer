@@ -16,6 +16,22 @@ def body(file, signature):
     raise AssertionError(f"Unterminated {signature}")
 
 
+def test_driver0_irq_and_step_timer_hold_the_actual_z_bridge_and_share_the_queue_fault():
+    module = "Driver1Y.cpp"
+    irq = body(module, 'extern "C" void EXTI1_IRQHandler(void)')
+    assert irq.index("zProof.observe(true)") < irq.index("EXTI->PR = GPIO_PIN_1")
+    assert "GPIO_PIN_1" in body(module, "bool zSignal()")
+    edge = body(module, "bool ZProof_Edge()")
+    assert edge.index("__disable_irq()") < edge.index("zProof.edge(zSignal()") < edge.index("__set_PRIMASK")
+    assert "HAL_GPIO_TogglePin(GPIOF, GPIO_PIN_13)" in edge
+    assert "GPIO_PIN_14" in body(module, "bool zHolding()")
+    tick = body("Stepper.cpp", "void Stepper::_stepTick()")
+    assert "_axis == Z_AXIS && Driver1Y_Faulted()" in tick
+    assert "if (!ZProof_Edge()) return;" in tick
+    assert "disableMotor" not in body("Stepper.cpp", "void Stepper::stop()")
+    assert "Phase::Fault) return true" in body(module, "bool Driver1Y_Faulted()")
+
+
 def test_driver1_exti_cuts_actual_xy_enables_preserving_y_home_and_other_exti():
     vector = body("stm32f4xx_it.c", "void EXTI15_10_IRQHandler(void)")
     assert "Driver1Y_DiagIRQ();" in vector

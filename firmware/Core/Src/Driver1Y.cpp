@@ -10,6 +10,9 @@
 #include "TmcFrameTimer.h"
 #include "TMC2208Driver.h"
 #include "Logger.h"
+#if LC_Z_PROOF
+#include "ZStallGuardProof.h"
+#endif
 #if LC_DUAL_X
 #include "DualXQualification.h"
 #include "WatchdogSupervisor.h"
@@ -126,7 +129,106 @@ template<class Pin, Wire which> struct XBus {
 extern "C" void EXTI2_IRQHandler(void) { xDiagIrq(); }
 extern "C" void EXTI3_IRQHandler(void) { xDiagIrq(); }
 #endif
+#if LC_Z_PROOF
+namespace {
+struct ZPad {
+    static constexpr unsigned bit = 4;
+    static GPIO_TypeDef *port() { return GPIOC; }
+};
+using ZLine = TmcFrameTimer::Line<ZPad>;
+ZStallGuard::Proof zProof;
+volatile bool zUart = false;
+bool zSignal() { return ((GPIOE->IDR | EXTI->PR) & GPIO_PIN_1) != 0; }
+bool zHolding() { return !((GPIOF->ODR | GPIOF->IDR) & GPIO_PIN_14); }
+bool zIdleFixture() {
+    return !(GPIOG->IDR & GPIO_PIN_10) && !(TIM10->CR1 & TIM_CR1_CEN) &&
+        ((SYSCFG->EXTICR[0] >> 4) & 15u) == 4u && NVIC_GetEnableIRQ(EXTI1_IRQn) &&
+        (EXTI->IMR & EXTI->RTSR & GPIO_PIN_1) && !(EXTI->FTSR & GPIO_PIN_1);
+}
+}
+extern "C" void EXTI1_IRQHandler(void) {
+    if (EXTI->PR & GPIO_PIN_1) {
+        zProof.observe(true);
+        EXTI->PR = GPIO_PIN_1;
+        __DSB();
+    }
+}
+bool ZProof_Configure(bool sensitive) {
+    using Phase = ZStallGuard::Phase;
+    if (zProof.phase != (sensitive ? Phase::Holding : Phase::Cold) ||
+        !zIdleFixture() || zSignal() || (sensitive ? !zHolding() || zProof.edges != ZStallGuard::travel :
+                                                       !installedBridgesDisabled())) {
+        zProof.fail();
+        return false;
+    }
+    if (!sensitive) zProof.phase = Phase::Out;
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+    ZLine pin;
+    pin.motionContext = &sensitive;
+    pin.motionGuard = [](void *ctx) -> const char * {
+        return zProof.phase == Phase::Fault || zSignal() || !zIdleFixture() ||
+            (*static_cast<bool *>(ctx) ? !zHolding() : !installedBridgesDisabled()) ? "Z fixture" : nullptr;
+    };
+    Socket6::Uart<ZLine> bus(pin, SystemCoreClock / (19200u * 4));
+    zUart = true;
+    uint32_t before = 0, after = 0;
+    bool ok = bus.read(2, before) && before < 256;
+    if (ok && sensitive) {
+        using Reg = Socket6::WriteReg;
+        ok = bus.writeRegister(Reg::StallThreshold, 255) && bus.read(2, after) && after == uint8_t(before+1) &&
+             bus.writeRegister(Reg::CoolThreshold, 1000);
+    } else if (ok) {
+        ok = Driver1Y::configure(bus, 0, 0, false) == nullptr;
+    }
+    ok = ok && bus.read(2, after) && after == uint8_t(before + (sensitive ? 2 : 6)) && !pin.service();
+    zUart = false;
+    taskENTER_CRITICAL();
+    zProof.observe(zSignal());
+    ok = ok && zProof.phase != Phase::Fault;
+    if (!ok) zProof.fail();
+    else if (sensitive) zProof.phase = Phase::Armed;
+    taskEXIT_CRITICAL();
+    Logger::instance()->log("[ZProof] config=%s ok=%u ifcnt=%lu,%lu\r\n",
+        sensitive ? "sensitive" : "control", unsigned(ok), (unsigned long)before, (unsigned long)after);
+    return ok;
+}
+bool ZProof_Move(uint32_t seq, unsigned dir, uint32_t distance, uint32_t rate) {
+    taskENTER_CRITICAL();
+    zProof.observe(zSignal());
+    const bool ok = zProof.start(seq, dir, distance, rate);
+    taskEXIT_CRITICAL();
+    return ok;
+}
+bool ZProof_Ready() { return zProof.seq && zProof.phase != ZStallGuard::Phase::Fault; }
+void ZProof_Abort() {
+    zProof.observe(zSignal());
+    zProof.fail();
+}
+bool ZProof_ConsumeStart(bool direction, uint32_t distance, uint32_t rate) {
+    taskENTER_CRITICAL();
+    zProof.observe(zSignal());
+    const bool ok = zProof.consumeStart(direction, distance, rate);
+    taskEXIT_CRITICAL();
+    return ok;
+}
+bool ZProof_Edge() {
+    const auto mask = __get_PRIMASK();
+    __disable_irq();
+    if ((GPIOG->IDR & GPIO_PIN_10) || !zHolding()) zProof.fail();
+    const bool emitted = zProof.edge(zSignal(), [] { HAL_GPIO_TogglePin(GPIOF, GPIO_PIN_13); });
+    __set_PRIMASK(mask);
+    return emitted;
+}
+void ZProof_LogStop() {
+    Logger::instance()->log("[ZProof] stop seq=%lu edges=%lu holding=%u\r\n",
+        (unsigned long)zProof.seq, (unsigned long)zProof.edges, unsigned(zHolding()));
+}
+#endif
 extern "C" void TIM1_TRG_COM_TIM11_IRQHandler(void) {
+#if LC_Z_PROOF
+    if (zUart) { TmcFrameTimer::irq<ZLine>([] {}); return; }
+#endif
 #if LC_DUAL_X
     if (selectedWire == Wire::Right) { TmcFrameTimer::irq<RightLine>([] {}); return; }
     if (selectedWire == Wire::Left) { TmcFrameTimer::irq<LeftLine>([] {}); return; }
@@ -144,6 +246,18 @@ void Driver1Y_Init() {
     gpio.Pin = GPIO_PIN_15;
     gpio.Mode = GPIO_MODE_IT_RISING;
     HAL_GPIO_Init(GPIOG, &gpio);
+#if LC_Z_PROOF
+    gpio.Pin = GPIO_PIN_1;
+    gpio.Pull = GPIO_PULLDOWN;
+    HAL_GPIO_Init(GPIOE, &gpio);
+    HAL_NVIC_SetPriority(EXTI1_IRQn, 5, 0);
+    HAL_NVIC_EnableIRQ(EXTI1_IRQn);
+    gpio.Pin = GPIO_PIN_4;
+    gpio.Mode = GPIO_MODE_INPUT;
+    gpio.Pull = GPIO_NOPULL;
+    HAL_GPIO_Init(GPIOC, &gpio);
+    CLEAR_BIT(GPIOC->OTYPER, GPIO_PIN_4);
+#endif
 #if LC_DUAL_X
     gpio.Pin = GPIO_PIN_2 | GPIO_PIN_3;
     gpio.Pull = GPIO_PULLDOWN; // Active-high DIAG remains idle while motor power is off.
@@ -174,10 +288,17 @@ bool Driver1Y_Ready() {
     return interlock.ready();
 }
 bool Driver1Y_Faulted() {
+#if LC_Z_PROOF
+    zProof.observe(zSignal());
+    if (zProof.phase == ZStallGuard::Phase::Fault) return true;
+#endif
     (void)Driver1Y_Ready(); // observe an edge pending delivery at a queue boundary
     return interlock.faulted();
 }
 const char *Driver1Y_FaultName() {
+#if LC_Z_PROOF
+    if (zProof.phase == ZStallGuard::Phase::Fault) return zProof.diag ? "Z PE1 DIAG" : "Z proof setup";
+#endif
 #if LC_DUAL_X
     if (conflictingSearchFault) return "unexpected Y DIAG in X search";
     if (search.xAxis && frameFailure) return frameFailure;
@@ -189,6 +310,15 @@ const char *Driver1Y_FaultName() {
 
 bool Driver1Y_SharedReady() { return shared.sent(); }
 void Driver1Y_FrameHello(uint32_t nonce) {
+#if LC_Z_PROOF
+    if ((nonce >> 16) == 0x5a51u) {
+        CrashLogSnapshot boot{};
+        CrashLog_GetSnapshot(&boot);
+        Logger::instance()->log("[ZFixture] hello=%lu boot=%lu inputs=%u\r\n", (unsigned long)nonce,
+            (unsigned long)boot.bootCount, unsigned(!zIdleFixture() || zSignal() || !installedBridgesDisabled()));
+        return;
+    }
+#endif
 #if LC_DUAL_X
     if (search.owned) return;
     search.eligible = !proofUsed && !checkoutPassed && (nonce >> 16) == xSearchHello;

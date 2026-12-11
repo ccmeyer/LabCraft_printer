@@ -10,6 +10,15 @@
 extern "C" {
 #endif
 void Driver1Y_Init(void);
+#if LC_Z_PROOF
+bool ZProof_Configure(bool sensitive);
+bool ZProof_Move(uint32_t seq, unsigned dir, uint32_t distance, uint32_t rate);
+bool ZProof_Ready(void);
+bool ZProof_ConsumeStart(bool direction, uint32_t distance, uint32_t rate);
+bool ZProof_Edge(void);
+void ZProof_Abort(void);
+void ZProof_LogStop(void);
+#endif
 void Driver1Y_DiagIRQ(void);
 bool Driver1Y_Prepare(void);
 void Driver1Y_PrepareShared(void);

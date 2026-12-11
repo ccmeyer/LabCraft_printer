@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="554" viewBox="0 0 960 554" role="img" aria-labelledby="title desc">
   <title id="title">LC-001 empty driver socket wiring, component side</title>
-  <desc id="desc">With the motor plugs at the top, count down the left control row from the square EN pad. DRIVER6 holes 7 and 8 receive the right and left X DIAG wires. Hole 4 is reserved for future Z DIAG. DRIVER7 holes 4 and 7 connect to the right and left X carrier PDN posts.</desc>
+  <desc id="desc">With the motor plugs at the top, count down the left control row from the square EN pad. For the Z check, DRIVER6 hole 4 receives J16 pin 1 through the PE1 route enabled by J25C 7–8. DRIVER6 holes 7 and 8 receive the right and left X DIAG wires. DRIVER7 holes 4 and 7 connect to the two X carrier PDN posts.</desc>
   <style>
     text { font-family: "Segoe UI", Arial, sans-serif; fill: #172a3c }
     .title { font-size: 28px; font-weight: 700 }
@@ -45,8 +45,8 @@
 
   <text class="note future" x="164" y="186">Reserve for P DIAG · PD4</text>
   <text class="note future" x="626" y="186">Reserve for R DIAG · PE0</text>
-  <circle class="future" cx="61" cy="282" r="6"/>
-  <text class="label future" x="164" y="288">Future Z DIAG · J16-1 → PE1</text>
+  <circle class="diag" cx="61" cy="282" r="6"/>
+  <text class="label diag" x="164" y="288">Z DIAG · J16 pin 1 → PE1</text>
   <circle class="diag" cx="61" cy="384" r="6"/><circle class="diag" cx="61" cy="418" r="6"/>
   <text class="label diag" x="164" y="390">X right DIAG · J18-1 → PE2</text>
   <text class="label diag" x="164" y="424">X left DIAG · J19-1 → PE3</text>
@@ -54,8 +54,8 @@
   <text class="label uart" x="626" y="288">X right UART · PD3 ↔ right PDN</text>
   <text class="label uart" x="626" y="390">X left UART · PE6 ↔ left PDN</text>
 
-  <text class="note" x="30" y="492">Keep hole 4 unwired during X testing.</text>
-  <text class="note future" x="30" y="515">J25C 7–8 may stay fitted for future Z DIAG.</text>
+  <text class="note" x="30" y="492">Z check · fit J25C 7–8 for hole 4.</text>
+  <text class="note" x="30" y="515">Z UART · fit J1C 7–8 under DRIVER0.</text>
   <text class="note" x="496" y="492">X stage: fit J24C 7–8 to enable hole 4.</text>
   <text class="note" x="496" y="515">Hole 7 is wired directly to PE6.</text>
   <text class="note muted" x="30" y="544">Count from EN along the long row. The two small DIAG/INDEX contacts beside EN are outside the count.</text>

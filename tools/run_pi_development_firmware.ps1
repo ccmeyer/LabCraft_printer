@@ -35,6 +35,7 @@ param(
   [int]$Driver1FrameGapEdges,
   [switch]$Driver1ThresholdSearch,
   [switch]$DualXProof,
+  [switch]$ZProof,
   [switch]$XThresholdSearch,
   [switch]$Socket6YSweep,
   [switch]$Socket6YThresholdSearch,
@@ -122,6 +123,7 @@ if ($AttendedDriver1Id) { $arguments += @("--attended-driver1-id", $AttendedDriv
 if ($Driver1ThresholdSearch) { $arguments += "--driver1-threshold-search" }
 if ($XThresholdSearch) { $arguments += "--x-threshold-search" }
 if ($DualXProof) { $arguments += "--dual-x-proof" }
+if ($ZProof) { $arguments += "--z-proof" }
 if ($AttendedSocket6Id) {
   $arguments += @("--attended-socket6-id", $AttendedSocket6Id)
 }

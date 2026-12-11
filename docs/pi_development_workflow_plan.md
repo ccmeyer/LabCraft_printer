@@ -2010,6 +2010,10 @@ The separate `-Driver1ThresholdSearch` grant adds up to 20 automatically scored 
 
 The `-DualXProof` option binds a separate LC-001 image and a free-space fixture on the DRIVER1 lane. The Pi owns both UARTs, requires independent driver counters on each boot, scores the right and left DIAG lines against the native motion and queue evidence, and records the release SAFE after power-off. [Dual-X motion bounds and Windows prompts](../firmware/docs/lc001_gantry_stallguard_wiring.md#attended-dual-x-checkout)
 
+### LC-001 supported Z free-space check
+
+For DRIVER0 Z, the separate `-ZProof` fixture binds the exact Z qualification artifact, one supported free-space run and its own operator confirmation. The Pi records Z register-write counts, native queue status, the PE1 stop and the Z enable state under the session's `z-proof/z` directory. Recovery requires the operator to support Z and inhibit motor power before restoring the release. [DRIVER0 wiring, motion and rollback](../firmware/docs/lc001_gantry_stallguard_wiring.md#install-driver0-for-the-z-free-space-check)
+
 ### LC-001 dual-X frame threshold search
 
 Use the attended DRIVER1 wrapper with `-XThresholdSearch`, one pinned candidate, the LC-001 bench grant and exact released recovery. The Windows console provides power-on, one observation of the first verified frame stop, and power-off. Each search starts at SGTHRS 24 and can select 1–48 on one boot. A verified late or missed trip increases sensitivity, and a free-space trip lowers it. The qualification limit is 320 commanded edges after earliest contact. The local observation cutoffs are 2,000 and 2,500 edges after the raw switch at 2,000 and 7,589 X edges/s, respectively. Reconnection retrieves its journal. The Pi records the fixture bounds, matched-speed controls and contact evidence before restoring the release. [Fixture and scoring contract](../firmware/docs/lc001_gantry_stallguard_wiring.md#paired-x-threshold-search)

@@ -58,6 +58,9 @@ PREVIOUS_X_PROOF_IMAGES = ("d8e8929386be6dcd47c971b4a4483df473f369084032928c0610
                            "7804e09e6403b096f680233f7ae6798c1fe4634a7a99767e8c6586e6bd8dc1e4",
                            "2042df47df57ec24b633f6a8993349d28120f6009656c0ef1a3171d34edb8f7b")
 DUAL_X_CONFIRMATION = "I authorize the attended dual-X free-space DIAG checks on LC-001 with motor power initially off"
+Z_PROOF_CONFIRMATION = "I authorize the attended supported DRIVER0 Z free-space DIAG check on LC-001 with motor power initially off"
+Z_PROOF_IMAGE = "10087775952ee2dbc0e48c3e94834e9fe82348220b34f7d82fc8cbde1ca17d05"
+Z_PROOF_RECOVERY = "I confirm Z is independently supported, all axes are stationary and motor power is off for release recovery"
 DUAL_X_IMAGE = "6fbf405f9bf7858589ceb5782e07ae75460156152202979a97310d0973a5ecc2"
 DRIVER1_RECOVERY = "I confirm DRIVER1 and both X drives are stationary with motor power off for release recovery"
 
@@ -72,7 +75,9 @@ ATTENDED_FIXTURES = {
 }
 
 
-def driver1_images(x_search, dual_x_proof):
+def driver1_images(x_search, dual_x_proof, z_proof=False):
+    if z_proof:
+        return (Z_PROOF_IMAGE,)
     if x_search:
         return (X_SEARCH_IMAGE,)
     if dual_x_proof:
@@ -93,6 +98,10 @@ def validate_driver1_gap(gap, search):
 def fixture_grant(action, request, *, preview=False):
     gap = request.get("driver1_frame_gap_edges")
     frame_search = request.get("driver1_threshold_search", False)
+    z_proof = request.get("z_proof", False)
+    if type(z_proof) is not bool or (z_proof and (action != "attended-driver1" or gap is not None or
+            frame_search or request.get("dual_x_proof") or request.get("x_threshold_search"))):
+        raise ValueError("Z proof requires its own supported free-space fixture")
     x_search = request.get("x_threshold_search", False)
     if type(x_search) is not bool or (x_search and (action != "attended-driver1" or gap is not None or
                                                     frame_search or request.get("dual_x_proof"))):
@@ -102,7 +111,7 @@ def fixture_grant(action, request, *, preview=False):
         raise ValueError("Dual-X requires its own free-space fixture without a Y frame search or gap")
     if type(frame_search) is not bool or (frame_search and action != "attended-driver1"):
         raise ValueError("DRIVER1 search needs its own attended fixture")
-    if action == "attended-driver1" and not (dual_x or x_search):
+    if action == "attended-driver1" and not (dual_x or x_search or z_proof):
         validate_driver1_gap(gap, frame_search)
     elif gap is not None:
         raise ValueError("Frame gap only applies to the DRIVER1 fixture")
@@ -133,7 +142,9 @@ def fixture_grant(action, request, *, preview=False):
     if selected != [ATTENDED_FIXTURES.get(action)]:
         raise ValueError("Conflicting attended fixture or missing session ID")
     key, phrase = selected[0]
-    if x_search:
+    if z_proof:
+        phrase = Z_PROOF_CONFIRMATION
+    elif x_search:
         phrase = X_SEARCH_CONFIRMATION
     elif dual_x:
         phrase = DUAL_X_CONFIRMATION

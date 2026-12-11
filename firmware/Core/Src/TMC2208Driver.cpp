@@ -7,7 +7,7 @@
 
 
 #include "TMC2208Driver.h"
-#if LC_DUAL_X
+#if LC_DUAL_X || LC_Z_PROOF
 #include "DualXQualification.h"
 namespace {
 struct SharedPdn {
@@ -165,7 +165,7 @@ bool TMC2208Driver::write(uint8_t addr, uint32_t regVal) {
 	  pkt[7] = calcCRC(pkt, 7);
 
 	  const bool passed =
-#if LC_DUAL_X
+#if LC_DUAL_X || LC_Z_PROOF
 	      sendOnPrintSocket(pkt);
 #else
 	      HAL_UART_Transmit(_huart, pkt, sizeof(pkt), 10u) == HAL_OK;

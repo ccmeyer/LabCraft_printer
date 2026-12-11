@@ -7,6 +7,7 @@
 #include "DirectStepperProfile.h"
 #include "OrchestratorCompletionPolicy.h"
 #include <deque>
+#include "ZStallGuardProof.h"
 
 namespace {
 struct Carrier {
@@ -40,6 +41,51 @@ struct Snapshot {
 }
 
 TEST_GROUP(Driver1Y) {};
+
+TEST(Driver1Y, ZTripFreezesEitherStepLevelAndRetiresQueuedMotion) {
+    using namespace ZStallGuard;
+    for (unsigned stopAt : {0u, 1u, 2u, travel-1}) {
+        Proof z;
+        z.phase = Phase::Armed;
+        CHECK(z.start(10, 1, travel, rate));
+        CHECK(z.consumeStart(true, travel, rate));
+        bool step = false;
+        for (unsigned i=0; i<stopAt; ++i) CHECK(z.edge(false, [&] { step = !step; }));
+        const bool heldLevel = step;
+        CHECK_FALSE(z.edge(true, [&] { step = !step; }));
+        CHECK_FALSE(z.edge(false, [&] { step = !step; }));
+        CHECK_EQUAL(heldLevel, step);
+        CHECK_EQUAL(stopAt, z.edges);
+        CHECK(z.diag);
+        bool reported = false;
+        uint32_t current = 10, retired = 9;
+        std::deque<unsigned> queued{11};
+        auto drain = [&] {
+            queued.clear();
+            OrchestratorCompletionPolicy::retireFailedAcceptedCommands(11, current, retired);
+        };
+        CHECK(Driver1Y::blockFaultedDispatch(z.phase == Phase::Fault, reported, drain));
+        CHECK(queued.empty());
+        CHECK_EQUAL(11u, retired);
+        CHECK_FALSE(z.start(11, 0, tail, rate));
+    }
+}
+
+TEST(Driver1Y, ZControlRespectsDirectionAndIndependentEdgeBound) {
+    using namespace ZStallGuard;
+    Proof z;
+    CHECK_FALSE(z.start(1, 1, travel, rate));
+    Proof live;
+    live.phase = Phase::Out;
+    CHECK(live.start(2, 1, travel, rate));
+    CHECK(live.consumeStart(true, travel, rate));
+    for (unsigned i=0; i<travel; ++i) CHECK(live.edge(false, [] {}));
+    CHECK(live.start(3, 0, travel, rate));
+    CHECK(live.consumeStart(false, travel, rate));
+    for (unsigned i=0; i<travel; ++i) CHECK(live.edge(false, [] {}));
+    CHECK_FALSE(live.edge(false, [] {}));
+    CHECK(live.phase == Phase::Fault);
+}
 
 TEST(Driver1Y, EachXAddressHasItsOwnSettingsAndWriteCounter) {
     for (unsigned fault = 0; fault <= 6; ++fault) {

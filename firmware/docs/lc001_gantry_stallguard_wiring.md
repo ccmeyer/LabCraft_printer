@@ -1,6 +1,6 @@
 # LC-001 gantry StallGuard wiring
 
-For the **non-Pro BIGTREETECH Octopus v1.1, STM32F446ZE, and BTT TMC2209 V1.3 carriers**. LC-001 has a qualified Y installation and a hardware-verified dual-X free-space checkout. Z is shown for pin reservation. Keep motor power off on the X harness until the attended runner asks for power.
+For the **non-Pro BIGTREETECH Octopus v1.1, STM32F446ZE, and BTT TMC2209 V1.3 carriers**. LC-001 has a qualified Y installation and a hardware-verified dual-X free-space checkout. To convert the paired-X fixture for the first Z trial, follow [Install DRIVER0 for the Z free-space check](#install-driver0-for-the-z-free-space-check). Keep motor power off until the attended runner asks for power.
 
 ## Connect the four X signal wires
 
@@ -24,7 +24,7 @@ Fit **J24C 7–8** under the empty DRIVER7 socket to connect hole 4 to PD3. The 
 | X right / primary | DRIVER2, **M3**. LC-001 drawing marks XR at MOTOR2_1. J7 and J5 are parallel outputs of the same driver; keep the original plug in place. | **J8A/B/C/D all open**, MS1/MS2 low, address 0 | J18-1 → DRIVER6 hole 7, PE2 | X home **J27 / PG6**, shared by both X motors |
 | X left / secondary | DRIVER3, **M4**, MOTOR3 / J6 | **J9A 2–3 only** (MS1 to 3V3). J9B/C/D open, MS2 low, address 1 | J19-1 → DRIVER6 hole 8, PE3 | Same J27 / PG6 |
 | Y, keep as installed | DRIVER1, **M2**, MOTOR1 / J4 | **J2C 7–8 only**, PD11 UART at address 0. Top PDN post free. | Existing **J17-1 → J23-2 / PG15**, rising EXTI15. Keep J34 empty. | **J29 / PG9** |
-| Z, future conversion | DRIVER0, **M1**, MOTOR0 / J3. Keep the current TMC2208 and its wiring during X qualification. | When converting Z, remove only its legacy PDN branch and fit **J1C 7–8 only**, PC4 UART at address 0. | Future wire **J16-1 → empty DRIVER6 hole 4**. **J25C 7–8** connects that hole to **PE1 / EXTI1**. | **J31 / PG10** |
+| Z, supported free-space check | DRIVER0, **M1**, MOTOR0 / J3. The paired-X fixture has a TMC2208 here. | For the Z check, remove only its legacy PDN branch, fit **J1C 7–8 only** and install the TMC2209, PC4 UART at address 0. | **J16-1 → empty DRIVER6 hole 4**. **J25C 7–8** connects that hole to **PE1 / EXTI1**. | **J31 / PG10** |
 
 During X bring-up, DRIVER6 stays empty of carriers and **hole 4 stays unwired**. J25C 7–8 can already be fitted or left open. It connects only PE1 to hole 4. The X DIAG wires use holes 7 and 8 directly. Leave the other J25 shunts open. At DRIVER7 fit only J24C 7–8. No bridge goes across J18 or J19. Their pin 2s lead to existing printer switch circuits (PG10 and PG11). Preserve the Y wire on J17-1 and J23-2 without bridging either header. The future Z lead uses J16-1 without a bridge across J16; J16-2 belongs to X home.
 
@@ -46,6 +46,20 @@ The proposed X candidate uses **PF2 (DRIVER4_CS)** to send one copy of the exist
 4. Verify the two X UARTs are isolated from each other. Each new DIAG must reach only its listed input, with no direct short to the other DIAG, the adjacent endstop pin 2 or a supply. Compare direct continuity with the shorted probe leads. On-board pull resistors can produce a finite resistance. At DRIVER3 confirm MS1-to-3V3 continuity and MS2 unstrapped.
 
 **PE4 (R, J15C 7–8)** is an alternative feed if the R carrier passes the same contact-4 check and the candidate is built for PE4. Fit only the selected feed jumper. **PC4 (Z, J1C 7–8)** is also a possible GPIO transmitter. Reserving PC4 for the future private Z UART lets P continue feeding R when Z's shared branch is removed.
+
+## Install DRIVER0 for the Z free-space check
+
+The starting point is the tested dual-X/PF2 harness above. Photograph DRIVER0, its shunts and the Z/P/R shared PDN lead. Independently support the vertical load, switch off the motor and logic supplies, isolate USB backfeed, and verify VM and 3V3 are at zero before lifting a carrier or changing jumpers.
+
+1. Lift the old Z TMC2208 from **DRIVER0 / M1**. Disconnect and insulate the **Z branch only** of the shared PDN wire. If Z was a junction, join the P and R through-wires off the carrier. Verify P and R still connect to the existing **PF2 feed via J14C 7–8**. Z must be electrically separate.
+2. With DRIVER0 empty, fit **J1C pins 7–8 only**. Leave its other shunts open, including **8–9** (3V3). The center pin 8 has continuity to DRIVER0 control-row hole 4, the UART contact. Pin 7 is on the PC4 side. This selects the private **PC4 UART, address 0**.
+3. Install the **BTT TMC2209 v1.3** with EN over EN and VM over VM. Leave its top PDN post free. The Z motor stays on **MOTOR0 / J3** and the physical Z home switch stays on **J31 / PG10**.
+4. At empty **DRIVER6**, fit or retain **J25C pins 7–8 only**. Run **one insulated signal wire** from **J16 pin 1** (DRIVER0 DIAG) to **DRIVER6 control-row hole 4**, which the jumper connects to **PE1 / EXTI1**. Count from the square EN pad as hole 1 on the eight-hole control row. J16 pin 2 is X home (PG6). Leave the two J16 pins unbridged. An external resistor or a wire to a supply is unnecessary.
+5. With power still isolated, verify J16-1 to DRIVER6 hole 4 and hole 4 to J25C-7. Check that the DIAG lead has no direct short to J16-2, X DIAG on holes 7 and 8, or a supply. Check continuity on the installed Z UART route and its isolation from the shared P/R line. Leave both X links, Y on PG15, all physical switches and SWD as installed. Leave motor power off for the attended grant.
+
+The `ZProof` image uses TIM10 and the ordinary direct Z move. In clear space the runner commands 800 logical units away from home and 800 back at 2,000 units/s, then verifies both reported endpoints. The carriage needs free travel and a mechanical catch or counterbalance that can arrest it if torque disappears. The sensitive proof sets SGTHRS 255 while the bridge is holding and commands 800 units away from home with a 50-unit reverse already queued. A missed trip can execute both bounded moves. A physical obstacle is unnecessary. SGTHRS 255 is a diagnostic setting.
+
+A pass requires PC4 driver identity and write counters, a PE1 DIAG after at least one STEP edge and before the endpoint, active Z enable, and retirement of the unexecuted reverse. The trip leaves STEP at its last level and EN asserted. Actual holding force, vertical displacement and direction require the attended observation. Afterward, secure Z, switch motor power off and confirm safe reset for release restoration and SAFE 30/30. For wiring rollback to the paired-X fixture, isolate all power, remove the J16-1 wire, restore the photographed DRIVER0 carrier, shunts and Z PDN branch, and check P/R continuity. Returning to powered release operation also requires the original released driver harness described below.
 
 ## Reserve two stall inputs for the pressure regulators
 

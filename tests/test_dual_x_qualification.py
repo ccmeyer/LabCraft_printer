@@ -18,6 +18,8 @@ from test_pi_development_firmware import firmware
 
 
 class XBoard(SimulatedBoard):
+    fixture = "XFixture"
+    selectors = dual.NAMES
     def gate(self, stage, token):
         receipt = super().gate(stage, token)
         if stage == "x-reset":
@@ -40,7 +42,7 @@ class XBoard(SimulatedBoard):
             tags = dual.wire.parse_tlvs(frame[2:])
             seq = dual.wire._tlv_u32(tags, dual.wire.TAG_SEQ32)
             if op == dual.wire.CMD_HELLO:
-                self.log.append(f"[XFixture] hello={seq} boot={self.boot} inputs=0")
+                self.log.append(f"[{self.fixture}] hello={seq} boot={self.boot} inputs=0")
                 self.queue.extend(dual.wire.build_control(dual.wire.CMD_HELLO_ACK, seq8, seq))
                 self.status(0, 0, 0, 0, 0, 0)
             elif op == dual.driver.PAUSE:
@@ -72,7 +74,10 @@ class XBoard(SimulatedBoard):
         assert args[:2] == (1, 0)
         sel = args[2]
         w = dual.wire
-        if sel == 2751:
+        if sel in (2754, 2755):
+            self.log.append("[ZProof] config=control ok=1 ifcnt=254,4" if sel == 2754 else
+                            "[ZProof] config=sensitive ok=1 ifcnt=4,6")
+        elif sel == 2751:
             self.log.extend(["[DualX] pair=ok counts=254,45/4,45/4,51", "[Driver1Y] shared2208=transmitted"])
             if self.fault == "alias":
                 self.log[-2] = "[DualX] pair=ok counts=254,45/4,46/4,52"
@@ -85,8 +90,9 @@ class XBoard(SimulatedBoard):
         runid = tlv(w.TAG_RUN_ID, seq)
         def string(tag, value):
             return bytes((tag, len(value))) + value
-        row = (tlv(w.TAG_TEST_ID, sel, 2) + string(w.TAG_NAME, dual.NAMES[sel]) +
-               tlv(w.TAG_PASS, int(self.fault != "readback"), 1) + string(w.TAG_METRICS, b"drivers_disabled=1"))
+        row = (tlv(w.TAG_TEST_ID, sel, 2) + string(w.TAG_NAME, self.selectors[sel]) +
+               tlv(w.TAG_PASS, int(self.fault != "readback"), 1) +
+               string(w.TAG_METRICS, b"z_holding=1" if sel == 2755 else b"drivers_disabled=1"))
         done = tlv(w.TAG_TOTAL, 1, 2) + tlv(w.TAG_PASSED, 1, 2) + tlv(w.TAG_FAILED, 0, 2) + tlv(w.TAG_ABORTED, 0, 1)
         for cmd, fields in ((w.CMD_SELFTEST_RESULT, row), (w.CMD_SELFTEST_DONE, done)):
             self.queue.extend(w.frame_payload(bytes((cmd, seq)) + runid + fields))
@@ -107,12 +113,39 @@ class XBoard(SimulatedBoard):
         self.status(seq+1, seq if self.fault == "completed" else seq-1, seq+1, seq+1, 0, 1)
 
 
-@pytest.mark.parametrize("fault", [None, "alias", "readback", "crossed", "no trip", "completed", "watchdog"])
-def test_windows_supervisor_to_native_x_and_xy(pilot, bench, monkeypatch, fault):
-    board = XBoard(fault)
+class ZBoard(XBoard):
+    fixture = "ZFixture"
+    selectors = dual.ZTrial.selectors
+
+    def status(self, *args):
+        super().status(*args)
+        z = sum((1 if params[0] else -1) * params[1] for op, _, params in
+                (c for c in self.commands if len(c) == 3) if op == 4)
+        self.queue.extend(dual.wire.frame_payload(bytes([dual.driver.STATUS]) + tlv(0x22, z)))
+
+    def move(self, records):
+        lead, primary, tail = records
+        seq = primary[1]
+        assert lead == (dual.WAIT, seq-1, (250, 0, 0))
+        assert primary == (4, seq, (1, 800, 2000)) and tail == (4, seq+1, (0, 50, 2000))
+        self.log.extend([f"[ZProof] dispatch={seq} depth=1 accepted={seq+1} retired={seq-1}",
+                         f"[ZProof] stop seq={seq} edges={0 if self.fault == 'prestart' else 177} holding={int(self.fault != 'lost hold')}",
+                         "[Driver1Y] fault=Z PE1 DIAG; position invalid; reset and re-home required"])
+        if self.fault == "follower":
+            self.log.append(f"[ZProof] dispatch={seq+1} depth=0 accepted={seq+1} retired={seq}")
+        self.status(seq+1, seq+1 if self.fault == "no trip" else seq-1, seq+1, seq+1, 0, 1)
+
+
+@pytest.mark.parametrize("board_class,fault", [(XBoard,f) for f in
+    (None, "alias", "readback", "crossed", "no trip", "completed", "watchdog")] +
+    [(ZBoard,f) for f in (None, "readback", "prestart", "lost hold", "follower", "no trip", "declined")])
+def test_windows_supervisor_to_native_driver_proof(pilot, bench, monkeypatch, board_class, fault):
+    board = board_class(fault)
+    z = board_class is ZBoard
     digest = hashlib.sha256(pilot.corrected).hexdigest()
-    monkeypatch.setattr(firmware.pilot_contract, "DUAL_X_IMAGE", digest)
-    monkeypatch.setitem(pilot.worker, "DUAL_X_IMAGE", digest)
+    image_name = "Z_PROOF_IMAGE" if z else "DUAL_X_IMAGE"
+    monkeypatch.setattr(firmware.pilot_contract, image_name, digest)
+    monkeypatch.setitem(pilot.worker, image_name, digest)
     monkeypatch.setitem(pilot.worker, "LC001_UART", str(pilot.port))
     pin = pilot.worker["pin_runner"]
     def prepare(*args, **kwargs):
@@ -153,19 +186,32 @@ def test_windows_supervisor_to_native_x_and_xy(pilot, bench, monkeypatch, fault)
         return board.gate(stage.removeprefix("driver1-"), token)
     monkeypatch.setitem(sys.modules, "service_motion", service_motion)
     monkeypatch.setattr(service_motion, "wait_for_operator", confirm)
-    args = ("--action", "attended-driver1", "--candidate-commit", pilot.commit, "--dual-x-proof",
-            "--attended-driver1-id", str(uuid4()), "--attended-confirmation", contract.DUAL_X_CONFIRMATION,
+    args = ("--action", "attended-driver1", "--candidate-commit", pilot.commit, "--z-proof" if z else "--dual-x-proof",
+            "--attended-driver1-id", str(uuid4()), "--attended-confirmation", contract.Z_PROOF_CONFIRMATION if z else contract.DUAL_X_CONFIRMATION,
             "--pilot-machine-uuid", pilot.uuid, "--bench-mode", "--execute", "--pilot-expires-utc",
             (datetime.now(timezone.utc)+timedelta(minutes=40)).isoformat())
     code, _, report = pilot.attempt(*args)
     remote = report["remote_roundtrip"]
     assert remote["final_evidence_verified"] and remote["final_firmware_role"] == "released", remote.get("error")
-    suite = remote["dual_x"]
+    suite = remote["z_proof" if z else "dual_x"]
     assert (code == 0) == (fault is None), suite
     assert [s["safe_validation"]["result_count"] for s in remote["stages"]] == [30, 30]
     assert pilot.dispatched == [pilot.corrected, pilot.release]
     assert board.gates[-1] == "recovery"
-    if fault is None:
+    if z:
+        assert board.gates == ["z-power", "recovery"]
+        if fault is None:
+            proof, = suite["trials"]
+            assert proof["z_edges"] == 177 and proof["holding_enable"]
+            assert proof["control_positions"] == [800, 0]
+            assert proof["control_ifcnt"] == [254,4] and proof["arm_ifcnt"] == [4,6]
+        else:
+            errors = {"declined":"declined", "readback":"configuration", "no trip":"without",
+                      "prestart":"moving Z DIAG", "lost hold":"moving Z DIAG", "follower":"moving Z DIAG"}
+            assert errors[fault] in suite["error"], suite
+            if fault in ("declined", "readback"):
+                assert not any(c[0] == 4 for c in board.commands)
+    elif fault is None:
         assert board.gates == ["x-right-power", "x-reset", "x-left-power", "recovery"]
         assert [(r["source"], r["x_edges"], r["y_edges"]) for r in suite["trials"]] == [
             (dual.SOURCE["right"], 300, 0), (dual.SOURCE["left"], 300, 50)]
@@ -188,14 +234,15 @@ def test_windows_supervisor_to_native_x_and_xy(pilot, bench, monkeypatch, fault)
     with pytest.raises(RuntimeError, match="already claimed"):
         pilot.dispatch(request=bound)
     receipt = pilot.dispatch(request=dict(action="session-status", windows_transaction_id=key))
-    assert firmware.motion_receipt(receipt, key, digest, "attended-driver1")["dual_x"] == suite
+    assert firmware.motion_receipt(receipt, key, digest, "attended-driver1")["z_proof" if z else "dual_x"] == suite
     assert before == (board.commands, pilot.dispatched)
 
 
 def test_dual_x_uses_dedicated_wired_grant_and_exact_candidate():
     key = str(uuid4())
     image = hashlib.sha256((firmware.REPO_ROOT / firmware.ARTIFACT_RELATIVE_PATH).read_bytes()).hexdigest()
-    assert image == contract.X_SEARCH_IMAGE
+    assert image == contract.Z_PROOF_IMAGE
+    assert image not in contract.driver1_images(True, False)
     image = contract.DUAL_X_IMAGE  # Previously qualified free-space binary is still pinned independently.
     assert image not in (contract.DRIVER1_IMAGE, contract.X_SEARCH_IMAGE)
     req = dict(dual_x_proof=True, action="attended-driver1", attended_driver1_id=key, bench_mode=True,
@@ -211,3 +258,16 @@ def test_dual_x_uses_dedicated_wired_grant_and_exact_candidate():
                     dict(attended_confirmation=contract.DRIVER1_CONFIRMATION), dict(released_tag="v1.3.4")):
         with pytest.raises(ValueError):
             ns["session_grant"](dict(req, **changes))
+
+
+def test_z_grant_rejects_crossed_image_fixture_and_scope():
+    key = str(uuid4())
+    args = dict(attended_driver1_id=key, z_proof=True, bench_mode=True,
+                attended_confirmation=contract.Z_PROOF_CONFIRMATION)
+    assert contract.fixture_grant("attended-driver1", args) == key
+    assert contract.driver1_images(False, False, True) == (contract.Z_PROOF_IMAGE,)
+    assert contract.Z_PROOF_IMAGE not in contract.driver1_images(False, True)
+    for changes in (dict(dual_x_proof=True), dict(x_threshold_search=True), dict(driver1_threshold_search=True),
+                    dict(attended_confirmation=contract.DUAL_X_CONFIRMATION), dict(driver1_frame_gap_edges=800)):
+        with pytest.raises(ValueError):
+            contract.fixture_grant("attended-driver1", dict(args, **changes))

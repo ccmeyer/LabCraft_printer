@@ -1111,6 +1111,9 @@ bool Orchestrator::serviceDriver1Marker(const Command& marker) {
 
 bool Orchestrator::serviceDriver1Fault() {
   return Driver1Y::blockFaultedDispatch(Driver1Y_Faulted(), _driver1FaultReported, [&] {
+#if LC_Z_PROOF
+    ZProof_LogStop();
+#endif
     Driver1Y_LogStoppedEdges();
     Logger::instance()->log("[Driver1Y] fault=%s; position invalid; reset and re-home required\r\n",
                             Driver1Y_FaultName());
@@ -1833,6 +1836,15 @@ void Orchestrator::executeCommand(const Command &cmd) {
           break;
         }
         case CMD_MOVE_Z: {
+#if LC_Z_PROOF
+          if (!ZProof_Move(_currentCmdNum, cmd.p1u(), cmd.p2u(), cmd.p3u())) {
+            serviceDriver1Fault();
+            return;
+          }
+          Logger::instance()->log("[ZProof] dispatch=%lu depth=%lu accepted=%lu retired=%lu\r\n",
+              (unsigned long)_currentCmdNum, (unsigned long)uxQueueMessagesWaiting(_cmdQueue),
+              (unsigned long)_lastAcceptedCmdNum, (unsigned long)_lastRetiredCmdNum);
+#endif
           const DirectAxisExecutionResult result = executeDirectAxis(
               cmd, Stepper::stepperZ(), BIT_STEPPER3_DONE);
           commandCompleted = result.disposition ==

@@ -1,4 +1,4 @@
-"""Two free-space dual-X DIAG proofs on distinct, SAFE-verified boots."""
+"""Boot-bound free-space DIAG checks for the paired-X or supported-Z fixture."""
 import hashlib
 import json
 import os
@@ -73,14 +73,18 @@ def score(side, seq, lines, status, acks):
 
 class Trial(driver.Trial):
     selector = None
+    fixture = "XFixture"
+    hello_prefix = 0x58510000
+    selectors = NAMES
 
     def handshake(self):
-        self.hello_id = 0x58510000 | secrets.randbits(16)
+        self.hello_id = self.hello_prefix | secrets.randbits(16)
         self.send(wire.build_control(wire.CMD_HELLO, self.hello_id & 255, self.hello_id))
-        self.boot_line = f"[XFixture] hello={self.hello_id} boot={self.generation} inputs=0"
+        prefix = f"[{self.fixture}] hello="
+        self.boot_line = f"{prefix}{self.hello_id} boot={self.generation} inputs=0"
         self.wait(lambda: self.connected and self.idle(0) and self.pos == (0, 0) and
-                  any(s.startswith("[XFixture] hello=") for s in self.lines), 4)
-        if [s for s in self.lines if s.startswith("[XFixture] hello=")] != [self.boot_line]:
+                  any(s.startswith(prefix) for s in self.lines), 4)
+        if [s for s in self.lines if s.startswith(prefix)] != [self.boot_line]:
             raise ValueError("Unexpected boot, home input or DIAG line")
 
     def frame(self, frame):
@@ -90,8 +94,8 @@ class Trial(driver.Trial):
             if self.selector is None or frame[1] != self.seq % 256 or wire._tlv_u32(row, wire.TAG_RUN_ID) != self.seq:
                 raise ValueError("Unbound X diagnostic reply")
             if op == wire.CMD_SELFTEST_RESULT:
-                expected = {wire.TAG_TEST_ID: self.selector.to_bytes(2, "little"), wire.TAG_NAME: NAMES[self.selector],
-                            wire.TAG_PASS: b"\1", wire.TAG_METRICS: b"drivers_disabled=1"}
+                expected = {wire.TAG_TEST_ID: self.selector.to_bytes(2, "little"), wire.TAG_NAME: self.selectors[self.selector],
+                            wire.TAG_PASS: b"\1", wire.TAG_METRICS: b"z_holding=1" if self.selector == 2755 else b"drivers_disabled=1"}
                 if self.result_seen:
                     raise ValueError("Repeated X diagnostic result")
                 self.result_seen = True
@@ -167,7 +171,72 @@ class Trial(driver.Trial):
         return dict(result, write_counters=counts, armed=marker, boot=self.generation, hello=self.hello_id)
 
 
-def run_trials(owner, folder, boot, safe_run, gate, continuity, witness):
+class ZTrial(Trial):
+    fixture = "ZFixture"
+    hello_prefix = 0x5a510000
+    selectors = {2754: b"z_driver_checkout", 2755: b"z_diag_arm"}
+    z_position = None
+    move_z, travel, tail, rate = 0x04, 800, 50, 2000
+
+    def frame(self, frame):
+        if frame[0] == driver.STATUS:
+            z = wire.parse_tlvs(frame[1:]).get(0x22)
+            if z is not None and len(z) == 4:
+                self.z_position = int.from_bytes(z, "little", signed=True)
+        super().frame(frame)
+
+    def configuration(self, selector, name, writes):
+        start = len(self.lines)
+        self.diagnostic(selector)
+        prefix = f"[ZProof] config={name} ok=1 ifcnt="
+        self.wait(lambda: any(s.startswith(prefix) for s in self.lines[start:]), 2)
+        rows = [s for s in self.lines[start:] if s.startswith("[ZProof] config=")]
+        match = re.fullmatch(re.escape(prefix) + r"(\d+),(\d+)", rows[0]) if len(rows) == 1 else None
+        if not match or int(match[1]) > 255 or int(match[2]) != (int(match[1]) + writes) % 256:
+            raise ValueError("Z register writes lack matching live IFCNT evidence")
+        return [int(match[1]), int(match[2])]
+
+    def proof(self, side):
+        self.fresh_idle((0, 0))
+        self.wait(lambda: self.z_position == 0, 2)
+        control = self.configuration(2754, "control", 6)
+        positions = []
+        for direction, target in ((1, self.travel), (0, 0)):
+            self.z_position = None
+            self.setup_move(self.move_z, (direction, self.travel, self.rate))
+            self.wait(lambda: self.z_position == target, 2)
+            positions.append(self.z_position)
+        sensitive = self.configuration(2755, "sensitive", 2)
+        if control[1] != sensitive[0]:
+            raise ValueError("Z driver reset or changed between control and arm")
+        start, first_frame = len(self.lines), len(self.frames)
+        seq = self.seq + 2
+        self.send(self.packet(WAIT, (250, 0, 0)) +
+                  self.packet(self.move_z, (1, self.travel, self.rate)) +
+                  self.packet(self.move_z, (0, self.tail, self.rate)))
+        def stopped():
+            if self.status and self.status["Last_completed"] >= seq:
+                raise ValueError("Z proof move finished without a DIAG stop")
+            return self.status and self.status["Transport_paused"] and self.status["Last_retired"] == seq+1
+        self.wait(stopped, 5)
+        self.wait(lambda: any(s.startswith("[Driver1Y] fault=") for s in self.lines[start:]), 2)
+        rows = [s for s in self.lines[start:] if s.startswith(("[ZProof]", "[Driver1Y] fault="))]
+        stop = re.fullmatch(rf"\[ZProof\] stop seq={seq} edges=(\d+) holding=1", rows[1]) if len(rows) == 3 else None
+        if (not stop or not 0 < int(stop[1]) < self.travel or
+                rows[0] != f"[ZProof] dispatch={seq} depth=1 accepted={seq+1} retired={seq-1}" or
+                rows[2] != "[Driver1Y] fault=Z PE1 DIAG; position invalid; reset and re-home required"):
+            raise ValueError("Missing moving Z DIAG, holding enable or queued follower evidence")
+        expected = dict(cmd_depth=0, Last_completed=seq-1, Current_command=seq+1, Last_accepted=seq+1,
+                        Last_retired=seq+1, Transport_paused=1)
+        if (not {seq-1, seq, seq+1}.issubset(self.acks) or any(self.status[k] != v for k, v in expected.items()) or
+                any(r["generation"] != self.generation or r["Last_completed"] >= seq or
+                    (r["Current_command"] == seq+1 and not r["Transport_paused"]) for r in self.frames[first_frame:])):
+            raise ValueError("Faulted Z move or its queued follower may have executed to completion")
+        return dict(source="Z PE1 DIAG", z_edges=int(stop[1]), holding_enable=True, control_positions=positions,
+                    control_ifcnt=control, arm_ifcnt=sensitive, queue=self.status, boot=self.generation, hello=self.hello_id)
+
+
+def run_trials(owner, folder, boot, safe_run, gate, continuity, witness=None, *, z_proof=False):
     with owner.conn:
         owner.conn.execute("CREATE TABLE IF NOT EXISTS driver1_trials(session TEXT PRIMARY KEY)")
         owner.conn.execute("INSERT INTO driver1_trials VALUES(?)", (owner.id,))
@@ -183,12 +252,13 @@ def run_trials(owner, folder, boot, safe_run, gate, continuity, witness):
             operation()
 
     results = []
-    for side in ("right", "left"):
+    for side in (("z",) if z_proof else ("right", "left")):
         continuity(450 if side == "left" else 210)
         leg = folder / side
         leg.mkdir(exist_ok=False)
         with driver.port(driver.LOG, readonly=True) as debug:
-            trial = Trial(leg, debug, boot, check, write)
+            trial_class = ZTrial if z_proof else Trial
+            trial = trial_class(leg, debug, boot, check, write)
             trial.awaiting_reset = side == "left"
             with trial.record_log():
                 if trial.awaiting_reset:
@@ -200,7 +270,7 @@ def run_trials(owner, folder, boot, safe_run, gate, continuity, witness):
                     trial.command = command
                     try:
                         trial.handshake()
-                        gate(f"x-{side}-power", safe_run)
+                        gate("z-power" if z_proof else f"x-{side}-power", safe_run)
                         continuity(210)
                         result = trial.proof(side)
                     except BaseException:
