@@ -1724,7 +1724,8 @@ void Orchestrator::_run() {
     }
 
     Command cmd;
-#if LC_DRIVER1_Y
+#if LC_DRIVER1_Y && !LC_SIX_DRIVER_UART
+    // The six-driver qualification image performs checkout only inside its leased suites.
     // Leave the first motion/enable command in the queue throughout the UART
     // handshake. A PAUSE, CLEAR or GOODBYE arriving there is handled normally.
     if (!Driver1Y_Ready() || !Driver1Y_SharedReady()) {

@@ -39,6 +39,8 @@ PROMPTS = {
     "socket6-recovery": "Switch motor power OFF. Verify the shaft is stationary, motor power is isolated and the Pi and Octopus logic remain on for release restoration. If Y is on J13, keep motor power OFF until restoration is verified and Y is returned to J4 with all board power isolated.",
     "print-fixture": "Verify the familiar head, fluid and plate, calibrated rack and plate positions, clear travel and safe venting. Keep motor power inhibited until the app opens. Enable it yourself when ready to home.",
     "print-recovery": "Verify the app has closed, the head is unloaded, pressure is vented to ambient, axes are stationary, Z is safe, motor power is inhibited and reset is safe.",
+    "six-pressure": "Verify BOTH sensors connected, both outlets vent freely with no heads, pressure at ambient, P/R home travel clear, Z independently supported and gantry clear. Switch motor power ON only when safe for regulator homes and ten open-air print/refuel pairs.",
+    "six-recovery": "Switch motor power OFF. Verify both channels vented to ambient, axes stationary, Z supported, Pi and Octopus logic ON and reset safe. Keep motor power OFF after restoration.",
     "fixture": "Verify the empty gripper, head-free, plate-free full XYZ travel and that Z is safe if holding torque drops anywhere. Enable motor power only when clear.",
     "long-z": "Verify Z is up and the entire Z travel at X=43000, Y=13000 is clear to 80000 steps.",
     "recovery": "Physically verify all axes are stationary, Z is supported, motor power is inhibited and reset is safe.",
@@ -108,7 +110,7 @@ def open_gate(db, session, run, stage, max_seconds):
             answer TEXT, answered REAL, PRIMARY KEY(session,stage))""")
         state, close, boot, expiry = db.execute(
             "SELECT state,close_requested,boot,expires FROM sessions WHERE id=?", (session,)).fetchone()
-        recovery = stage in ("recovery", "print-recovery", "socket6-recovery")
+        recovery = stage in ("recovery", "print-recovery", "socket6-recovery", "six-recovery")
         deadline = min(now + max_seconds, expiry - (340 if recovery else 600))
         if ((stage not in PROMPTS and not y_search.parse_gate(stage)) or boot != hil.hil_boot_id() or now >= deadline
                 or state != ("closing" if recovery else "open") or (close and not recovery)):
@@ -121,7 +123,7 @@ def gate_status(db, session, stage):
     row = db.execute("""SELECT g.answer,g.deadline,s.state,s.close_requested,s.boot
         FROM motion_2019_gates g JOIN sessions s ON s.id=g.session
         WHERE g.session=? AND g.stage=?""", (session, stage)).fetchone()
-    recovery = stage in ("recovery", "print-recovery", "socket6-recovery")
+    recovery = stage in ("recovery", "print-recovery", "socket6-recovery", "six-recovery")
     if (not row or hil.hil_clock() >= row[1] or row[4] != hil.hil_boot_id()
             or row[2] != ("closing" if recovery else "open")
             or (row[3] and not recovery)):
@@ -260,7 +262,7 @@ def operator_console(session):
                             break
                     except ValueError as exc:
                         print(exc, flush=True)
-                    if stage in ("recovery", "print-recovery", "socket6-recovery"):
+                    if stage in ("recovery", "print-recovery", "socket6-recovery", "six-recovery"):
                         return
             time.sleep(0.2)
 

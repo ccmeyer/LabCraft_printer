@@ -104,7 +104,7 @@ def campaign(tmp_path, monkeypatch):
             output = "Firmware wrapper elapsed_ms=260000\n"
         elif name == "attended-2019":
             assert params["Attended2019Id"] == key and params["AttendedConfirmation"] == args.attended_confirmation
-            assert args.attended_confirmation in (runner.contract.ATTENDED_2019, runner.contract.ATTENDED_STALLGUARD)
+            assert args.attended_confirmation in (runner.contract.ATTENDED_2019, runner.contract.ATTENDED_STALLGUARD, runner.contract.SIX_MOTION)
             assert params["CandidateCommit"] == [args.envelope_candidate] and params["BenchMode"] and params["Execute"]
             (directory / "roundtrip.json").write_text(json.dumps(pilot))
             output = "Firmware wrapper elapsed_ms=420000"
@@ -114,7 +114,8 @@ def campaign(tmp_path, monkeypatch):
             (directory / "roundtrip.json").write_text(json.dumps(pilot))
             output = "Firmware wrapper elapsed_ms=40000"
         elif name == "attended-2104":
-            assert params["Attended2104Id"] == key and params["AttendedConfirmation"] == runner.contract.ATTENDED_2104
+            assert params["Attended2104Id"] == key and params["AttendedConfirmation"] == args.attended_confirmation
+            assert args.attended_confirmation in (runner.contract.ATTENDED_2104, runner.contract.SIX_PRESSURE)
             assert params["CandidateCommit"] == [args.open_air_candidate] and params["BenchMode"] and params["Execute"]
             assert "PressureFreshnessId" not in params and "TimedPilotId" not in params
             (directory / "roundtrip.json").write_text(json.dumps(pilot))

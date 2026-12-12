@@ -405,7 +405,9 @@ int main(void)
 //  MX_COMM_Init(&huart2);     // start the Comm task on UART2
 
 //  Configure_All_TMC2208s();
+#if !LC_SIX_DRIVER_UART
   MX_TMC2208_Init(&huart6);
+#endif
   MX_LEDSTRIP_Init(&htim3);  // start your strip driver
   MX_LEDSTRIP_SetBrightness(0);    // off
 
@@ -1188,7 +1190,7 @@ static void MX_USART6_UART_Init(void)
 
   /* USER CODE BEGIN USART6_Init 0 */
 #if LC_GANTRY_UART
-  // The native single-wire X ports own PC6 and PC7. P/R use PF2.
+  // The native single-wire X ports own PC6 and PC7. P/R use PF2 and, on the six-driver harness, PE4.
   return;
 #endif
 

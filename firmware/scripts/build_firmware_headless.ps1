@@ -3,7 +3,7 @@ param(
   [string]$CubeIde = "C:\ST\STM32CubeIDE_1.18.1\STM32CubeIDE",
   [string]$ProjectDir = "",
   [string]$ArtifactFileName,
-  [ValidateSet("Developer","Production","Socket6Pilot","Socket6DiagStop","Socket6YSweep","Driver1Y","DualX","ZProof","GantryUart","GantryStallGuard","GantryTiming")]
+  [ValidateSet("Developer","Production","Socket6Pilot","Socket6DiagStop","Socket6YSweep","Driver1Y","DualX","ZProof","GantryUart","GantryStallGuard","GantryTiming","SixDriver")]
   [string]$DiagnosticsProfile = "Production",
   [string]$ProductionBuildDirectory = ""
 )
@@ -14,7 +14,8 @@ Set-StrictMode -Version Latest
 $ProjName = "LabCraft_firmware"
 
 $gantryTiming = $DiagnosticsProfile -eq "GantryTiming"
-$stallGuard = $gantryTiming -or $DiagnosticsProfile -eq "GantryStallGuard"
+$sixDriver = $DiagnosticsProfile -eq "SixDriver"
+$stallGuard = $sixDriver -or $gantryTiming -or $DiagnosticsProfile -eq "GantryStallGuard"
 $nativeGantry = $stallGuard -or $DiagnosticsProfile -eq "GantryUart"
 $dualX = $nativeGantry -or $DiagnosticsProfile -eq "DualX"
 $zProof = $DiagnosticsProfile -eq "ZProof"
@@ -33,6 +34,7 @@ if (!$developer -and $Config -ne "Debug") {
 if (-not $PSBoundParameters.ContainsKey("ArtifactFileName")) {
   $ArtifactFileName = if ($zProof) { "LabCraft_firmware_z_proof.bin" }
                       elseif ($gantryTiming) { "LabCraft_firmware_gantry_timing.bin" }
+                      elseif ($sixDriver) { "LabCraft_firmware_six_driver.bin" }
                       elseif ($stallGuard) { "LabCraft_firmware_gantry_stallguard.bin" }
                       elseif ($nativeGantry) { "LabCraft_firmware_gantry_uart.bin" }
                       elseif ($dualX) { "LabCraft_firmware_dual_x.bin" }
@@ -70,6 +72,7 @@ if ($developer) {
   if ($driver1) { $profileOptions += @("-D", "LC_DRIVER1_Y=1") }
   if ($dualX) { $profileOptions += @("-D", "LC_DUAL_X=1") }
   if ($nativeGantry) { $profileOptions += @("-D", "LC_GANTRY_UART=1") }
+  if ($sixDriver) { $profileOptions += @("-D", "LC_SIX_DRIVER_UART=1") }
   if ($stallGuard) { $profileOptions += @("-D", "LC_GANTRY_STALLGUARD=1") }
   if ($gantryTiming) { $profileOptions += @("-D", "LC_GANTRY_TIMING=1") }
   if ($zProof) { $profileOptions += @("-D", "LC_Z_PROOF=1") }
@@ -155,6 +158,11 @@ if ($Config -eq "Debug") {
       $imageText.Contains("pressure_sweep_summary_s2301") -ne ($developer -and !$ySweep -and !$driver1) -or
       $imageText.Contains("[Driver1Y] setup=") -ne $driver1 -or
       $imageText.Contains("dual_x_driver_checkout") -ne ($dualX -and !$stallGuard) -or
+      $imageText.Contains("uart6=1") -ne $sixDriver -or
+      $imageText.Contains("stage=uart6_ready") -ne $sixDriver -or
+      ($sixDriver -and (!$imageText.Contains("stage=uart6_idle") -or !$imageText.Contains("pressure_session_ready") -or
+                       !$imageText.Contains("service_motion_ready") -or $imageText.Contains("[Driver1Y] shared2208=") -or
+                       $imageText.Contains("tmc2208_production_mres3_config"))) -or
       $imageText.Contains("sg_xyz=1") -ne $stallGuard -or
       $imageText.Contains("sg_timing=1") -ne $gantryTiming -or
       $imageText.Contains("xy_step_phase") -ne $gantryTiming -or

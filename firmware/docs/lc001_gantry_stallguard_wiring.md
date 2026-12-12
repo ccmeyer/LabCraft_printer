@@ -1,8 +1,10 @@
 # LC-001 gantry StallGuard wiring
 
+For the current pressure-regulator conversion see [Six independent TMC2209 UARTs](#six-independent-tmc2209-uarts). The harnesses below document earlier stages.
+
 For the **non-Pro BIGTREETECH Octopus v1.1, STM32F446ZE, and BTT TMC2209 V1.3 carriers**. LC-001 has a qualified Y installation and a hardware-verified dual-X free-space checkout. To convert the paired-X fixture for the first Z trial, follow [Install DRIVER0 for the Z free-space check](#install-driver0-for-the-z-free-space-check). Keep motor power off until the attended runner asks for power.
 
-For the next native-socket build, see [Convert the tested Z fixture to native gantry UART](#convert-the-tested-z-fixture-to-native-gantry-uart). The four-wire X instructions and socket drawing describe the earlier external-UART harness used for the first Z check.
+For the earlier four-driver native-socket build, see [Convert the tested Z fixture to native gantry UART](#convert-the-tested-z-fixture-to-native-gantry-uart). The four-wire X instructions and socket drawing describe the earlier external-UART harness used for the first Z check.
 
 ## Connect the four X signal wires
 
@@ -86,16 +88,22 @@ Each leg records checkout milliseconds, TIM11 handler cycles and interrupts, tra
 
 After recovery keep motor power off. To return to the Z-test harness, isolate all power, open J8C and J9C, restore J9A 2–3 and J24C 7–8, then restore both external X UART wires using the table above. Ordinary released operation needs the original released harness and drivers as described below.
 
-## Reserve two stall inputs for the pressure regulators
+## Six independent TMC2209 UARTs
 
-Leave these contacts unwired for X qualification. After Z has its own UART and both regulators have TMC2209s, P and R can reuse their common PDN wire and **PF2**. Give the two drivers different MS1/MS2 addresses and have firmware release PF2 to receive each reply. This adds **zero UART pins and two DIAG inputs**. The transition from the shared, transmit-only TMC2208 arrangement needs a matching firmware candidate.
+This is the LC-001 layout for the `SixDriver` HIL candidate. Use six BTT TMC2209 v1.3 carriers. Both regulator motors match the 1.5 A gantry motors. Each UART has one driver at address zero. Keep the four gantry DIAG leads, the DRIVER6 routing shunt and the six motor connections unchanged.
 
-| Future TMC2209 | Candidate DIAG wire | STM32 interrupt |
-| --- | --- | --- |
-| P / print regulator, DRIVER4 | J20 pin 1 → empty DRIVER6 control-row hole 1 (EN6) | PD4 / EXTI4 |
-| R / refuel regulator, DRIVER5 | J21 pin 1 → empty DRIVER7 control-row hole 1 (EN7) | PE0 / EXTI0 |
+| Socket | Motor | Private UART | Only carrier setup shunt | StallGuard |
+| --- | --- | --- | --- | --- |
+| DRIVER0 | Z | PC4 | J1C 7–8 | PE1, SGTHRS 16 |
+| DRIVER1 | Y | PD11 | J2C 7–8 | PG15, SGTHRS 20 |
+| DRIVER2 | X right | PC6 | J8C 7–8 | PE2, SGTHRS 24 |
+| DRIVER3 | X left | PC7 | J9C 7–8 | PE3, SGTHRS 24 |
+| DRIVER4 | P (print) | PF2 | J14C 7–8 | Off, J20 open |
+| DRIVER5 | R (refuel) | PE4 | J15C 7–8 | Off, J21 open |
 
-The pinout and firmware interrupt assignments leave lines 4 and 0 available alongside the X, Y and planned Z DIAG inputs. These routes leave the regulator limit switches connected. J20 and J21 must stay unbridged. Before installing these future leads, verify both EN contacts on LC-001 with power isolated, qualify their board bias and DIAG levels with the bridges disabled, and configure both MCU pins as inputs throughout startup. The socket-6 pilot drives EN6 as an output and is incompatible with a P DIAG lead on PD4.
+Support Z and isolate **all** supplies including USB/Pi backfeed before changing wiring. The six top PDN posts must be isolated, including removal of the former P–R link. Leave the regulator DIAG posts unconnected. Keep the P and R home switches on PG11 and PG12. The earlier PF2 broadcast instructions apply only to the mixed harness.
+
+With the six-driver harness, leave motor power **OFF** through boot, flashing, SAFE and after restoration. Use the [attended procedure](../../docs/pi_development_workflow_plan.md#six-driver-qualification-on-lc-001) for power transitions. Restoring `v1.3.1` restores software only. Before running the released app, restore and verify its original TMC2208 hardware and PC6 shared wiring with all supplies isolated.
 
 ## Firmware handoff and recovery
 

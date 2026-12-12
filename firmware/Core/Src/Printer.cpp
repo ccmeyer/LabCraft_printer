@@ -5,6 +5,9 @@
  *      Author: conar
  */
 #include "Printer.h"
+#if LC_SIX_DRIVER_UART
+#include "Driver1Y.h"
+#endif
 #include "Orchestrator.h"
 #include "PressureRegulator.h"
 #include "stm32f4xx_hal.h"
@@ -146,9 +149,13 @@ bool Printer::startPressurePulses(bool print, bool refuel, bool requireReady, Pr
   };
   taskENTER_CRITICAL();
   bool allowStart = true;
+#if LC_SIX_DRIVER_UART
+  // Only a recorded, pressure-qualified half-cycle of the leased 2104 train.
+  allowStart = row && requireReady && SixDriver_Allows(true) && Driver1Y_Ready();
+#endif
   if (row) {
     const auto* sensor = PressureSensor::instance();
-    allowStart = Orchestrator::instance()->pressureSessionLive() && sensor && sensor->numPorts() == 2 && !sensor->isSafetyFaultLatched(0) &&
+    allowStart = allowStart && Orchestrator::instance()->pressureSessionLive() && sensor && sensor->numPorts() == 2 && !sensor->isSafetyFaultLatched(0) &&
                  !sensor->isSafetyFaultLatched(1);
   }
   const bool started = allowStart && startEligiblePressurePulses(print, refuel, eligible, start);

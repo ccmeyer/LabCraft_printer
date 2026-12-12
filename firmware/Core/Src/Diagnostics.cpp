@@ -166,7 +166,9 @@ static constexpr DiagnosticTestDescriptor kDiagnosticTests[] = {
     {2088u, "coord_xy_prod_mres3_irq_path", "performance", "FULL", "explicit_selection"},
     {2089u, "coord_xy_prod_conditional_rearm", "performance", "FULL", "explicit_selection"},
 #endif
+#if !LC_SIX_DRIVER_UART
     {2090u, "tmc2208_production_mres3_config", "configuration", "FULL", "explicit_selection"},
+#endif
 #if LC_Z_PROOF
     {2754u, "z_driver_checkout", "configuration", "FULL", "explicit_selection"},
     {2755u, "z_diag_arm", "configuration", "FULL", "explicit_selection"},
@@ -321,7 +323,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
     const uint16_t selectedDiagnosticId =
         (request.selectedDiagnosticId != 0u) ? request.selectedDiagnosticId : request.selectedPressureTraceTest;
     const uint16_t selectedPressureTraceTest = request.selectedPressureTraceTest;
-    const bool openAirCadence = DiagnosticProfile::Developer && selectedDiagnosticId == 2149u;
+    const bool openAirCadence = DiagnosticProfile::OpenAir && selectedDiagnosticId == 2149u;
     const bool headFreeMotion = DiagnosticProfile::Developer && selectedDiagnosticId == 2002u;
     const bool serviceMotion = !DiagnosticProfile::Developer &&
                                selectedDiagnosticId == DiagnosticProfile::ServiceSelector;
@@ -338,6 +340,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
       }
       if (headFreeMotion) return !orchestrator.motionSessionLive();
       if (!openAirCadence) return false;
+#if LC_SIX_DRIVER_UART
+      if (Driver1Y_Faulted()) return true;
+#endif
       if (pressureGrantActive && !orchestrator.pressureSessionLive()) {
         _selfTestAbortRequested = true;
         return true;
@@ -489,6 +494,19 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                       orchestrator._motionSessionLease.end();
                       taskEXIT_CRITICAL();
                     }
+#if LC_SIX_DRIVER_UART
+                    if (serviceMotionStarted || pressureGrantActive) {
+                      if (pressureGrantActive) {
+                        for (auto* motor : {Stepper::stepperP(), Stepper::stepperR()}) {
+                          if (!motor || motor->isBusy()) aborted = true;
+                          if (motor) motor->disableMotor();
+                        }
+                      }
+                      if (!SixDriver_End(pressureGrantActive)) aborted = true;
+                      if (!failed && !aborted)
+                        sendResult(0u, "selftest_progress", true, "kind=progress;stage=uart6_idle");
+                    }
+#endif
                     if (openAirCadence) orchestrator._pressureSessionLease.end();
                     // Every diagnostic exit is also a deferred-refresh teardown.
                     if (teardown) MX_GRIPPER_DisableDeferredRefresh();
@@ -522,6 +540,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
       snprintf(metrics, sizeof(metrics), "version_len=%u;build_epoch=%s;attended_2104=%u;motion_2002=%u;service_2019=%u"
 #if LC_GANTRY_STALLGUARD
                ";sg_xyz=1"
+#if LC_SIX_DRIVER_UART
+               ";uart6=1"
+#endif
 #if LC_GANTRY_TIMING
                ";sg_timing=1"
 #endif
@@ -533,7 +554,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                ";s6motor=1;s6sg=1"
 #endif
                ,
-               unsigned(strlen(stamp)), stamp, unsigned(DiagnosticProfile::Developer && LC_PRESSURE_PORTS == 2),
+               unsigned(strlen(stamp)), stamp, unsigned(DiagnosticProfile::OpenAir && LC_PRESSURE_PORTS == 2),
                unsigned(DiagnosticProfile::Developer && LC_COORDINATED_XY_ISR_INSTRUMENTATION_ENABLE != 0),
                unsigned(!DiagnosticProfile::Developer && DiagnosticProfile::ServiceSelector == 2019));
       return runOne(1006, "fw_build_info", true, metrics);
@@ -770,6 +791,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
         runOne(selectedDiagnosticId, selectedDiagnosticId == 1054u ? "pressure_round_robin" : "pressure_sensor_idle_stability_factory", pass, metrics);
         return finishSelfTestNow(false);
       }
+#if !LC_SIX_DRIVER_UART
       if (selectedDiagnosticId == 2090u) {
         const auto driver = TMC2208Driver::initializationSnapshot();
         const auto expected = TMC2208Configuration::buildValues();
@@ -785,6 +807,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
         runOne(2090, "tmc2208_production_mres3_config", pass, metrics);
         return finishSelfTestNow(false);
       }
+#endif
     }
     if (serviceMotion && !request.fullProfile) {
       if (emitBuild() && emitBoot() && !failed)
@@ -860,6 +883,16 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                     sendResult(0u, "selftest_progress", true, metrics);
                   };
 
+#if LC_SIX_DRIVER_UART
+                  auto prepareSix = [&]() {
+                    static_assert(LC_PRESSURE_PORTS == 2, "Six drivers require both regulator ports");
+                    const bool ok = GantryGuard_Prepare() && !_selfTestAbortRequested;
+                    char metrics[160];
+                    SixDriver_Report(metrics, sizeof(metrics), ok);
+                    sendResult(0u, "selftest_progress", ok, metrics);
+                    return ok && !_selfTestAbortRequested;
+                  };
+#endif
                   auto waitForOperatorResume = [&](const char* stage) -> bool {
                     _resumeRequested = false;
                     sendProgressStage(stage);
@@ -6477,8 +6510,12 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           }
 #if LC_GANTRY_STALLGUARD
                           // No lease or motion until all disabled drivers have been checked.
+#if LC_SIX_DRIVER_UART
+                          if (!prepareSix()) {
+#else
                           if (!GantryGuard_Prepare() || _selfTestAbortRequested) {
                             sendProgressStage("sg_setup_failed");
+#endif
                             aborted = true;
                             return finishSelfTestNow(false);
                           }
@@ -6500,6 +6537,12 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             vTaskDelay(1);
                           }
                           if (cadenceFault()) { aborted = true; return finishSelfTestNow(); }
+#if LC_SIX_DRIVER_UART
+                          if (!SixDriver_Begin(false, orchestrator.motionSessionLive())) {
+                            aborted = true;
+                            return finishSelfTestNow();
+                          }
+#endif
                         }
                         static constexpr int32_t kSafeXMax = 45000;
                         static constexpr int32_t kSafeYMax = 35000;
@@ -9986,6 +10029,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             runOne(2148, "pressure_home", false, "gate=idle_build_boot");
                             return finishSelfTestNow();
                           }
+#if LC_SIX_DRIVER_UART
+                          if (!prepareSix()) { aborted = true; return finishSelfTestNow(); }
+#endif
                           // Use the existing operator RESUME/ABORT frames. No motion is
                           // admitted until the collector verifies this run's build and boot.
                           taskENTER_CRITICAL();
@@ -10001,6 +10047,12 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             runOne(2148, "pressure_home", false, "gate=session_grant");
                             return finishSelfTestNow();
                           }
+#if LC_SIX_DRIVER_UART
+                          if (!SixDriver_Begin(true, orchestrator.pressureSessionLive())) {
+                            aborted = true;
+                            return finishSelfTestNow();
+                          }
+#endif
                           pressureGrantActive = true;
                           const uint32_t homeStarted = HAL_GetTick();
                           selectedPressureHomePass = homeValveCharPressureRegulators() &&

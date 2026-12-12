@@ -4867,6 +4867,8 @@ For four native gantry UARTs, build with `-DiagnosticsProfile GantryUart` and us
 
 For ordinary X, Y, Z and coordinated XY motion with the same four private UARTs, build the opt-in `GantryStallGuard` profile. Use [attended XYZ StallGuard 2019](docs/pi_development_workflow_plan.md#attended-xyz-stallguard-2019) to check for unexpected stops on the empty gantry. It requires a separate image and confirmation. Leave motor power OFF on the restored release with this wiring.
 
+For LC-001 with six isolated TMC2209 carriers, use the [SixDriver qualification image and power gates](docs/pi_development_workflow_plan.md#six-driver-qualification-on-lc-001). Both open-air 2104 and gantry 2019 verify all six UARTs before movement. Only XYZ uses StallGuard. Keep motor power OFF after recovery on this harness.
+
 Use [attended StallGuard timing 2097](docs/pi_development_workflow_plan.md#attended-stallguard-timing-2097) with the separate `GantryTiming` image to compare three baseline XY homes, returns after isolated X, Y and diagonal pairs, and a six-leg sequence with an immediate repeat home. Z and XY use the app's homing settings (10,000 coarse, 1,000 fine, 1,000 backoff). All twelve long legs report STEP intervals, TIM2 interrupt duration and restarts by phase. Review the signed fine-home readings, 25-unit drift checks and `timing_alert` separately.
 
 After the power-off RESET, the paired-X supervisor collects the one-time startup response before starting SAFE. If that response is absent, the [paired-X reset check](docs/pi_development_workflow_plan.md#paired-x-reset-evidence) requires agreement between the live debug log and SAFE 1041. Keep motor power off until the Windows terminal explicitly requests the second power-on.

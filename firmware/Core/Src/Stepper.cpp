@@ -1564,7 +1564,12 @@ bool Stepper::_readCoordinatedStepHigh(bool& high) const
 
 #if LC_DRIVER1_Y
 bool Stepper::_driver1BlocksStart() const {
-#if LC_GANTRY_STALLGUARD
+#if LC_SIX_DRIVER_UART
+  const bool regulator = _axis == P_AXIS || _axis == R_AXIS;
+  return (!regulator && _axis != X_AXIS && _axis != Y_AXIS && _axis != Z_AXIS) ||
+      !SixDriver_Allows(regulator) || !Driver1Y_Ready() ||
+      (regulator && !Orchestrator::instance()->pressureSessionLive());
+#elif LC_GANTRY_STALLGUARD
   return (_axis != X_AXIS && _axis != Y_AXIS && _axis != Z_AXIS) ||
       !Driver1Y_Ready() || !Driver1Y_SharedReady();
 #elif LC_Z_PROOF
@@ -1790,7 +1795,11 @@ void Stepper::cancelMove() {
 
 void Stepper::_stepTick() {
 #if LC_Z_PROOF || LC_GANTRY_STALLGUARD
-  if (_axis == Z_AXIS && Driver1Y_Faulted()) {
+  if ((_axis == Z_AXIS
+#if LC_SIX_DRIVER_UART
+       || _axis == P_AXIS || _axis == R_AXIS
+#endif
+      ) && Driver1Y_Faulted()) {
     Driver1Y::stopDirectIfBlocked(true, _directMoveSnapshot, _pos, _directMoveEmittedOffset + _togglesDone,
         [&] { stop(); }, [] {}, [&] {
             BaseType_t woken = pdFALSE;

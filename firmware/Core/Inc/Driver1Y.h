@@ -1,6 +1,9 @@
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
+#if LC_SIX_DRIVER_UART && (!LC_GANTRY_STALLGUARD || LC_GANTRY_TIMING)
+#error "Six-driver qualification needs native StallGuard and service motion"
+#endif
 #if LC_GANTRY_STALLGUARD && (!LC_GANTRY_UART || !LC_DUAL_X || !LC_DRIVER1_Y || LC_Z_PROOF)
 #error "Gantry StallGuard requires the four native UARTs and normal motion"
 #endif
@@ -14,6 +17,12 @@ extern "C" {
 #endif
 void Driver1Y_Init(void);
 #if LC_GANTRY_STALLGUARD
+#if LC_SIX_DRIVER_UART
+bool SixDriver_Begin(bool regulators, bool live);
+bool SixDriver_Allows(bool regulator);
+bool SixDriver_End(bool regulators);
+void SixDriver_Report(char *buffer, unsigned size, bool ok);
+#endif
 bool GantryGuard_Prepare(void);
 bool GantryGuard_Verify(void);
 unsigned GantryGuard_TripMask(void);

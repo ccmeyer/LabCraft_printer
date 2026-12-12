@@ -600,6 +600,10 @@ Notes:
 - `Comm.h` declares `onRxByte/onRxBytes`, `txWrite`, and `sendFramed`, but current `Comm.cpp` send/parse paths are through `HAL_UART_RxCpltCallback`, `handlePacket`, `sendFrame`, and `sendAckWithSeq32`.
 - `comm_usb_bridge.h` declares USB bridge hooks; implementations are not present in current `Core/Src` tree.
 
+## Six-driver qualification
+
+`SixDriverPolicy.h` checks six independent address-zero drivers and restricts each boot to gantry or regulator motion. `Driver1Y.cpp` owns the TIM11 transactions. `Diagnostics.cpp` emits checkout and idle evidence for 2019 and 2149 (open-air 2104). `Stepper.cpp`, `Gantry.cpp` and `Printer.cpp` guard actuation. See the [six-socket wiring](lc001_gantry_stallguard_wiring.md#six-independent-tmc2209-uarts) and [attended procedure](../../docs/pi_development_workflow_plan.md#six-driver-qualification-on-lc-001).
+
 ## DRIVER0 Z qualification
 
 `ZStallGuardProof.h` bounds the direct Z moves for the optional `ZProof` image. `Driver1Y.cpp` owns its private PC4/TIM11 UART and PE1 interrupt. `Stepper.cpp` guards each TIM10 STEP transition and `Orchestrator.cpp` uses the existing latched gantry fault and queue retirement. [Fixture, selectors and wiring](lc001_gantry_stallguard_wiring.md#install-driver0-for-the-z-free-space-check)

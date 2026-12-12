@@ -9,6 +9,8 @@
 #include <deque>
 #include "ZStallGuardProof.h"
 #include "GantryUartPolicy.h"
+#include "SixDriverPolicy.h"
+#include "DiagnosticProfile.h"
 
 namespace {
 struct Carrier {
@@ -42,6 +44,70 @@ struct Snapshot {
 }
 
 TEST_GROUP(Driver1Y) {};
+
+TEST(Driver1Y, SixDriverSelectorsExcludeLegacyAndUnleasedPressure) {
+    for (unsigned id = 0; id <= 65535; ++id) {
+        const bool leased = id == 2019 || id == 2149;
+        const bool safe = leased || id == 0 || id == 1054 || id == 2210;
+        if (DiagnosticProfile::acceptsSixDriver(id, false, false) != safe ||
+            DiagnosticProfile::acceptsSixDriver(id, true, false) != leased ||
+            DiagnosticProfile::acceptsSixDriver(id, false, true) ||
+            DiagnosticProfile::acceptsSixDriver(id, true, true))
+            FAIL("Unexpected six-driver selector admission");
+    }
+}
+
+TEST(Driver1Y, SixPrivateLinesRetainGantryThresholdsAndClearWarmPressureDrivers) {
+    Carrier motors[6];
+    Carrier *ports[] = {motors, motors+1, motors+2, motors+3, motors+4, motors+5};
+    SixDriver::Counters counters;
+    const unsigned sg[] = {16,20,24,24,0,0};
+    for (auto *m : ports) m->registers[0x14] = m->registers[0x40] = 99;
+    CHECK(!SixDriver::checkout(ports, counters));
+    for (unsigned i=0; i<6; ++i) {
+        LONGS_EQUAL(254, counters.before[i]);
+        LONGS_EQUAL(4, counters.after[i]);
+        LONGS_EQUAL(26, motors[i].transactions);
+        LONGS_EQUAL(6, motors[i].writes);
+        LONGS_EQUAL(0x00081f08, motors[i].registers[0x10]);
+        LONGS_EQUAL(sg[i], motors[i].registers[0x40]);
+        LONGS_EQUAL(i < 4 ? 1000 : 0, motors[i].registers[0x14]);
+        LONGS_EQUAL(motors[0].registers[0x6c], motors[i].registers[0x6c]);
+        LONGS_EQUAL(motors[0].registers[0], motors[i].registers[0]);
+    }
+}
+
+TEST(Driver1Y, SixPrivateLinesRequireAllIdentitiesAcknowledgmentsAndIsolation) {
+    for (unsigned i=0; i<6; ++i) {
+        for (unsigned fault=0; fault<=29; ++fault) {
+            Carrier motors[6];
+            Carrier *ports[] = {motors, motors+1, motors+2, motors+3, motors+4, motors+5};
+            SixDriver::Counters counters;
+            if (!fault) motors[i].registers[6] = 0x21000005; // wrong address
+            else if (fault == 27) motors[i].ack = false;
+            else if (fault == 28) motors[i].leak = ports[(i+1)%6];
+            else if (fault == 29) motors[i].leak = ports[(i+5)%6];
+            else motors[i].failAt = fault;
+            CHECK(SixDriver::checkout(ports, counters));
+            if (fault <= 2) for (auto *m : ports) LONGS_EQUAL(0, m->writes);
+        }
+    }
+}
+
+TEST(Driver1Y, SixDriverSessionsAdmitOnlyOneVerifiedLiveFixturePerBoot) {
+    for (bool pressure : {true, false}) {
+        SixDriver::Gate gate;
+        CHECK(!gate.begin(pressure, true, false));
+        CHECK(!gate.begin(pressure, false, true));
+        CHECK(!gate.allows(false) && !gate.allows(true));
+        CHECK(gate.begin(pressure, true, true));
+        CHECK(!gate.begin(!pressure, true, true));
+        CHECK(gate.allows(pressure) && !gate.allows(!pressure));
+        gate.close();
+        CHECK(!gate.allows(false) && !gate.allows(true));
+        CHECK(!gate.begin(pressure, true, true));
+    }
+}
 
 TEST(Driver1Y, NormalMotionChecksAllWindowsAndNeverSelectsASensitiveProof) {
     for (unsigned fault = 0; fault <= 4; ++fault) {

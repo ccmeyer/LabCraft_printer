@@ -273,7 +273,11 @@ CoordinatedStartStatus Gantry::startCoordinatedXY(int64_t dx,
   Stepper* sy = Stepper::stepperY();
   Stepper* sz = Stepper::stepperZ();
 #if LC_DRIVER1_Y
-  if (!Driver1Y_Ready() || !Driver1Y_SharedReady()) {
+  if (!Driver1Y_Ready() || !Driver1Y_SharedReady()
+#if LC_SIX_DRIVER_UART
+      || !SixDriver_Allows(false)
+#endif
+      ) {
     _coordinatedStartStatus = CoordinatedStartStatus::HardwareMismatch;
     return _coordinatedStartStatus;
   }

@@ -18,11 +18,18 @@ else:
     import run_selftest as uart
 
 
-def issue(owner, stamp, boot, prior_run, *, motion=False, envelope=False, socket6_motor=False, socket6_sweep=False, socket6_diag=False, socket6_y=False, y_start_in_contact=False, search_trial=None, y_free=False, stallguard=False, timing=False):
+def issue(owner, stamp, boot, prior_run, *, motion=False, envelope=False, socket6_motor=False, socket6_sweep=False, socket6_diag=False, socket6_y=False, y_start_in_contact=False, search_trial=None, y_free=False, stallguard=False, timing=False, six=False):
     if timing and not (stallguard and motion):
         raise ValueError("2097 requires a guarded motion permit")
     if stallguard and (not envelope or socket6_motor or search_trial is not None):
         raise ValueError("StallGuard requires a gantry fixture")
+    if six:
+        if (motion != envelope or envelope != stallguard or timing or socket6_motor or socket6_sweep or
+                socket6_diag or socket6_y or y_start_in_contact or search_trial is not None or y_free):
+            raise ValueError("Conflicting six-driver fixture")
+        ready = service_motion.gate_receipt(owner.conn, owner.id, "fixture" if motion else "six-pressure")
+        if ready["run_id"] != prior_run or owner.clock() >= ready["deadline"]:
+            raise ValueError("Stale six-driver fixture confirmation")
     token = os.urandom(32).hex()
     with owner.conn:
         owner.conn.execute("""CREATE TABLE IF NOT EXISTS pressure_trains(
@@ -75,12 +82,54 @@ def issue(owner, stamp, boot, prior_run, *, motion=False, envelope=False, socket
         prefix = (TimingSession.token_prefix if timing else StallGuardSession.token_prefix if stallguard else "yfree:" if y_free else "2750:" if socket6_y
                   else "2740:" if socket6_diag else "2710:" if socket6_sweep else "2196:" if socket6_motor
                   else "2019:" if envelope else "2002:" if motion else "")
+        if six:
+            prefix = SixMotionSession.token_prefix if motion else SixPressureSession.token_prefix
         owner.conn.execute("INSERT INTO pressure_trains VALUES(?,?,?,?,?,?,'issued')",
                            (owner.id, hil.hil_digest(prefix + token), stamp, boot, prior_run, os.getpid()))
     return token
 
 
+SIX_AXES = ("z", "y", "xr", "xl", "p", "r")
+PRESSURE_IDS = [1006, 1041, 2148, 2104, *range(2150, 2170)]
+
+
+def verify_six_build(rows, expected):
+    builds = [r["metrics"] for r in rows if r["test_id"] == 1006]
+    if len(builds) != 1 or ("uart6" in builds[0]) != expected:
+        raise ValueError("Unexpected six-driver build")
+    if expected and (any(builds[0].get(k) != 1 for k in ("uart6", "sg_xyz", "attended_2104", "service_2019"))
+                     or "sg_timing" in builds[0]):
+        raise ValueError("Incomplete six-driver capabilities")
+
+
+def valid_checkout(metrics):
+    # Each packed word holds the initial and final eight-bit IFCNT.
+    return (metrics.get("kind") == "progress" and metrics.get("stage") == "uart6_ready"
+            and all(type(metrics.get(k)) is int and 0 < metrics[k] <= 0xffffffff
+                    for k in ("ms", "irq", "cycles", "tx"))
+            and metrics["tx"] == 6 * 26
+            and all(type(metrics.get(k)) is int and 0 <= metrics[k] <= 65535 and
+                    (metrics[k] & 255) == ((metrics[k] >> 8) + 6) % 256 for k in SIX_AXES))
+
+
+def verify_six_report(raw, motion):
+    verify_six_build(raw["results"], True)
+    ids = service_motion.MOTION_IDS if motion else PRESSURE_IDS
+    checks = [c for c in raw["host_checks"] if c["name"] == "six_driver_uart"]
+    if (len(checks) != 2 or [r["test_id"] for r in raw["results"]] != ids or
+            any(c["pass"] is not True or c["details"]["run_id"] != raw["run_id"] or
+                c["details"]["prior_ids"] != prior for c, prior in zip(checks, (ids[:2], ids))) or
+            not valid_checkout(checks[0]["details"]["metrics"]) or
+            checks[1]["details"]["metrics"] != dict(kind="progress", stage="uart6_idle")):
+        raise ValueError("Incomplete six-driver UART evidence")
+    metrics = checks[0]["details"]["metrics"]
+    return dict(ifcnt={k: [metrics[k] >> 8, metrics[k] & 255] for k in SIX_AXES},
+                setup_ms=metrics["ms"], transfers=metrics["tx"], interrupts=metrics["irq"],
+                irq_cycles=metrics["cycles"], idle=True)
+
+
 class PressureSession:
+    six = False
     selector = 2149
     capability = "attended_2104"
     probe_name = "pressure_session_probe"
@@ -148,6 +197,7 @@ class PressureSession:
     def witnesses(self, rows):
         raw = {"results": rows}
         contract.pilot_live_stamp(raw, self.stamp)
+        verify_six_build(rows, self.six)
         if contract.safe_boot_count(raw) != self.boot or rows[0]["metrics"].get(self.capability) != 1:
             raise ValueError("Changed MCU boot or unsupported attended selector")
 
@@ -323,6 +373,41 @@ class StallGuardSession(ServiceMotionSession):
     token_prefix = "sg2019:"
 
 
+class SixCheckout:
+    six = True
+    ready = False
+    idle = False
+
+    def uart_marker(self, run, metrics, rows):
+        ids = [row["test_id"] for row in rows]
+        if run != self.full_run or self.idle or any(row["pass"] is not True for row in rows):
+            return False
+        if not self.ready:
+            self.ready = (not self.confirmed and ids == [1006, 1041] and valid_checkout(metrics))
+            return self.ready
+        self.idle = (self.confirmed and metrics == dict(kind="progress", stage="uart6_idle")
+                     and ids == self.inventory and getattr(self, "stopped", True))
+        return self.idle
+
+    def progress(self, write, run, stage, rows):
+        # The checkout itself never grants or renews a lease.
+        if stage.startswith("uart6_"):
+            return False
+        if self.idle or (not self.ready and (stage == self.ready_stage or stage.startswith("sg_"))):
+            return False
+        return super().progress(write, run, stage, rows)
+
+
+class SixPressureSession(SixCheckout, PressureSession):
+    inventory = PRESSURE_IDS
+    token_prefix = "six2104:"
+
+
+class SixMotionSession(SixCheckout, StallGuardSession):
+    inventory = service_motion.MOTION_IDS
+    token_prefix = "six2019:"
+
+
 class TimingSession(StallGuardSession):
     selector = 2097
     timing = True
@@ -348,11 +433,12 @@ def collect(session, directory, scope_type=PressureSession):
                 return result
             if profile == "SAFE":
                 scope.accept_probe(json.loads(path.read_bytes()))
-        return 0 if scope.confirmed else 3
+        return 0 if scope.confirmed and (not scope.six or scope.idle) else 3
 
 
 if __name__ == "__main__":
-    scope_type = {(): PressureSession, ("motion-2002",): MotionSession,
+    scope_type = {(): PressureSession,
+                  ("six-2019",): SixMotionSession, ("six-2104",): SixPressureSession, ("motion-2002",): MotionSession,
                   ("stallguard-2019",): StallGuardSession, ("stallguard-2097",): TimingSession,
                   ("motion-2019",): ServiceMotionSession, ("motion-socket6",): Socket6MotorSession,
                   ("socket6-free",): Socket6YFreeSession, ("socket6-search",): Socket6YSearchSession, ("socket6-y",): Socket6YSession, ("socket6-sweep",): Socket6SweepSession, ("socket6-diag",): Socket6DiagSession}[tuple(sys.argv[3:])]

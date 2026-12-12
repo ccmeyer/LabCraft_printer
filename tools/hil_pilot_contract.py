@@ -33,6 +33,11 @@ PRINT_PYTHON = "/home/labcraft/LabCraft_printer/env/bin/python"
 PRINT_BINDING = "/home/labcraft/.config/LabCraft/operator-print-fe439433.json"
 PRINT_RECOVERY = "I confirm the head is unloaded, LC-001 is vented and stationary, Z is safe and motor power is inhibited for release recovery"
 ATTENDED_2002 = "I authorize one attended head-free 2002 on LC-001"
+SIX_DRIVER_IMAGE = "c0d8a383dd2c2b654c3242aceabc8a5ad09228293d5dfddeb741faa689cb1331"
+SIX_MOTION = "I authorize one attended six-driver 2019 on LC-001 with motor power initially off"
+SIX_PRESSURE = "I authorize one attended six-driver open-air 2104 on LC-001 with motor power initially off"
+SIX_PRESSURE_RECOVERY = "I confirm LC-001 is vented and stationary with Z supported and motor power inhibited for regulator release recovery"
+SIX_GRANTS = {"attended-2019": SIX_MOTION, "attended-2104": SIX_PRESSURE}
 ATTENDED_2104 = "I authorize one attended open-air 2104 on LC-001"
 LC001_UART = "/dev/ttyAMA0"
 SOCKET6_IMAGE = "e822c764d3549e62965bf09294d82df25175c228c9c5254ebd142c58311d64cd"
@@ -159,7 +164,9 @@ def fixture_grant(action, request, *, preview=False):
     if selected != [ATTENDED_FIXTURES.get(action)]:
         raise ValueError("Conflicting attended fixture or missing session ID")
     key, phrase = selected[0]
-    if action == "attended-2019" and request.get("attended_confirmation") == ATTENDED_STALLGUARD:
+    if action in SIX_GRANTS and request.get("attended_confirmation") == SIX_GRANTS[action]:
+        phrase = SIX_GRANTS[action]
+    elif action == "attended-2019" and request.get("attended_confirmation") == ATTENDED_STALLGUARD:
         phrase = ATTENDED_STALLGUARD
     elif native:
         phrase = NATIVE_GANTRY_CONFIRMATION
@@ -190,10 +197,22 @@ def fixture_grant(action, request, *, preview=False):
     return session
 
 
+def verify_six_fixture(action, sha256, confirmation, *, preview=False):
+    six = sha256 == SIX_DRIVER_IMAGE
+    if six and action not in SIX_GRANTS:
+        raise ValueError("Six-driver qualification requires its own 2019 or 2104 fixture")
+    if not preview or confirmation:
+        if (six and confirmation != SIX_GRANTS[action]) or (not six and confirmation in SIX_GRANTS.values()):
+            raise ValueError("Six-driver image and fixture confirmation disagree")
+    return six
+
+
 def verify_motion_image(sha256, confirmation, *, timing=False):
     if timing:
         if sha256 != TIMING_IMAGE or confirmation != ATTENDED_TIMING:
             raise ValueError("Wrong image or grant for attended 2097")
+        return True
+    if verify_six_fixture("attended-2019", sha256, confirmation):
         return True
     guarded = sha256 == STALLGUARD_IMAGE
     if (sha256 in (NATIVE_GANTRY_IMAGE, RETIRED_STALLGUARD_IMAGE, *RETIRED_TIMING_IMAGES, TIMING_IMAGE)

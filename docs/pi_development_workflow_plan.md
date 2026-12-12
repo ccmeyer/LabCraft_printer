@@ -1048,6 +1048,30 @@ Use the operator print campaign on LC-001 to qualify normal head calibration and
 
 The app receives a one-use authorization bound to the local owner, child PID, development store and verified firmware. Its launch and bootstrap use the same process ID. A regular desktop launch, updater and standalone DFU remain excluded. A Windows disconnect only interrupts observation. On explicit close or expiry the owner stops its app group and requires physical clearance before a recovery reset. If clearance expires or is declined, retain custody and the original receipt. A fresh release-only recovery grant must confirm unloading, venting, standstill, safe Z and motor inhibit. Retrieve the original receipt using `-StatusOf`.
 
+### Six-driver qualification on LC-001
+
+Use the [six isolated native UARTs](../firmware/docs/lc001_gantry_stallguard_wiring.md#six-independent-tmc2209-uarts). This is an opt-in HIL image. Production stays on its existing release hardware path. The candidate retains the app homing parameters, pressure freshness checks, regulator limit switches and existing STEP/DIR scaling. It has no general app motion mode. A boot admits only one of the two suites below. Start with 2104 to check the new hardware without gantry travel.
+
+Build with `powershell -ExecutionPolicy Bypass -File firmware/scripts/build_firmware_headless.ps1 -Config Debug -DiagnosticsProfile SixDriver` after the normal Debug gate. Pin the SHA-256 of `firmware/artifacts/developer/LabCraft_firmware_six_driver.bin` as `SIX_DRIVER_IMAGE` and track exactly those bytes at `firmware/artifacts/LabCraft_firmware.bin` on the qualification branch. Every rebuild changes the timestamp. Verify the pinned candidate and the known-good release before sync.
+
+Preview either action offline with the full local commit and a new UUID per run.
+
+```powershell
+.\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host 192.168.0.51 --open-air-candidate <full-commit> --run-id <uuid> --dry-run
+.\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host 192.168.0.51 --envelope-candidate <full-commit> --run-id <uuid> --dry-run
+```
+
+Follow the [2019 procedure](#attended-production-motion-2019) for publication, sync, lock verification, interactive operator terminal and the 45-minute grant including the last ten minutes for recovery. Keep motor power OFF until prompted. Logic stays on, pressure starts at ambient, Z must remain safe with power removed, and the operator attends at the independent cutoff and E-stop. Remove heads, plate and fixtures, empty the gripper and verify clear travel and safe venting. Keep the sole Octopus on USB 3-1 with fixed wiring. Each fixture has its own confirmation and power checks.
+
+- **Open-air 2104** uses `I authorize one attended six-driver open-air 2104 on LC-001 with motor power initially off`. Confirm two connected sensors, two clear outlets, clear P/R homing travel and independent Z support. At the Windows terminal's `six-pressure` prompt switch motor power on and confirm with Y and Enter. Selector 2149 runs [the existing 2104 train](#lab-18-attended-open-air-2104) at 1.0/0.5 psi, with both regulator homes and 20 alternating pulses. The gantry remains disabled. Require both home outcomes, all 24 rows and the existing pulse freshness and settling checks. The existing 2104 Windows attendance check still applies. At `six-recovery` turn motor power OFF and confirm standstill, venting and reset safety.
+- **Gantry 2019** uses `I authorize one attended six-driver 2019 on LC-001 with motor power initially off`. Follow the [guarded gantry procedure](#attended-xyz-stallguard-2019) with the six-driver wiring and image. P/R remain disabled. Confirm the fixture, clearance before long Z and inhibited power at recovery. The four motion checks and 25-unit limit are unchanged.
+
+The candidate reports `uart6=1` in SAFE, probe and FULL. Before granting the first lease, verify the same boot and build and the `uart6_ready` progress record after 1006 and 1041. With all bridges disabled the MCU reads six identities and counters, programs one device at a time and rereads all six. GCONF and CHOPCONF use readback. Write-only registers use per-write IFCNT acknowledgment. P/R use the gantry current register value `0x00081f08` and zero SGTHRS and TCOOLTHRS. These checks do not measure winding current.
+
+The Pi and Windows report `six_driver_uart` with the six counter pairs (initial high byte and final low byte on the wire, +6 modulo 256), 156 UART transactions, setup milliseconds, TIM11 interrupt count and handler cycles. The final `uart6_idle` requires no additional UART transfers or interrupts, TIM11 off, no gantry DIAG fault and inactive unused bridges. The two records must belong to this FULL run. Missing evidence fails qualification.
+
+Always restore `v1.3.1`, verify SAFE 30/30 and host access. If power-off confirmation expires, leave the bench locked until attended release-only recovery. For this 2104 image the required fresh recovery confirmation is `I confirm LC-001 is vented and stationary with Z supported and motor power inhibited for regulator release recovery`. Use the original receipt and the 2019 recovery procedure. **Leave motor power OFF after restoration.** The released image expects the original shared TMC2208 harness.
+
 ### Attended XYZ StallGuard 2019
 
 Use the [four native gantry UARTs](../firmware/docs/lc001_gantry_stallguard_wiring.md#convert-the-tested-z-fixture-to-native-gantry-uart) unchanged from the paired-X UART proof. The `GantryStallGuard` build is for the head-free LC-001 gantry only. Pressure motor starts are blocked. All four TMC2209s use address zero on separate lines. P/R retain the PF2 broadcast. No collision, pad, pressure change, threshold search, diagnostic override of the optical switches or deliberate trip is part of this run.

@@ -255,9 +255,21 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                 record[measurement] = rows
             else:
                 record[measurement] = probe["motion_validation" if motion else "pressure_validation"]
+            if (envelope or open_air) and args.attended_confirmation in contract.SIX_GRANTS.values():
+                import attended_pressure
+                checkout = attended_pressure.verify_six_report(
+                    probe["motion_report" if motion else "pressure_report"], bool(envelope))
+                if stages[0]["artifact_sha256"] != contract.SIX_DRIVER_IMAGE or checkout != probe["six_driver_uart"]:
+                    raise ValueError("Windows could not reproduce six-driver checkout")
+                if open_air and not (
+                        service_motion.validates_receipt(remote["motion_fixture"], "six-pressure", args.run_id, probe["prior_run_id"])
+                        and service_motion.validates_receipt(remote["motion_handoff"], "six-recovery", args.run_id, 0)
+                        and remote["motion_fixture"]["answered"] <= remote["motion_handoff"]["opened"]):
+                    raise ValueError("Missing powered regulator fixture or vented recovery confirmation")
+                record["six_driver_uart"] = checkout
             if motion:
                 if envelope:
-                    guarded = args.attended_confirmation == contract.ATTENDED_STALLGUARD
+                    guarded = args.attended_confirmation in (contract.ATTENDED_STALLGUARD, contract.SIX_MOTION)
                     checked = service_motion.analyze(probe["motion_report"], stallguard=guarded)
                 else:
                     checked = motion_completion_report.analyze(probe["motion_report"])
@@ -340,11 +352,11 @@ def main(argv=None):
             raise ValueError("Use a canonical run UUID and a dedicated absolute evidence root outside Git")
         if args.execute and (not (args.operator or "").strip() or not args.expires_utc):
             raise ValueError("An attended operator and a current session deadline are required")
-        if args.envelope_candidate and args.execute and args.attended_confirmation not in (contract.ATTENDED_2019, contract.ATTENDED_STALLGUARD):
+        if args.envelope_candidate and args.execute and args.attended_confirmation not in (contract.ATTENDED_2019, contract.ATTENDED_STALLGUARD, contract.SIX_MOTION):
             raise ValueError("A fresh attended Production motion grant is required")
         if args.motion_candidate and args.execute and args.attended_confirmation != contract.ATTENDED_2002:
             raise ValueError("A fresh attended head-free motion grant is required")
-        if args.open_air_candidate and args.execute and args.attended_confirmation != contract.ATTENDED_2104:
+        if args.open_air_candidate and args.execute and args.attended_confirmation not in (contract.ATTENDED_2104, contract.SIX_PRESSURE):
             raise ValueError("A fresh attended open-air fixture confirmation is required")
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.:-]*", args.pi_host):
             raise ValueError("Expected a Pi hostname or address")
@@ -361,6 +373,9 @@ def main(argv=None):
         release = firmware._git_bytes(firmware.REPO_ROOT, f"{RELEASE_TAG}:{firmware.ARTIFACT_RELATIVE_PATH}")
         if tag_commit != RELEASE_COMMIT or hashlib.sha256(release).hexdigest() != wired.RELEASE:
             raise ValueError("The local release differs from the matched legacy fixture")
+        six = contract.verify_six_fixture(
+            "attended-2019" if args.envelope_candidate else "attended-2104" if args.open_air_candidate else "",
+            images[0]["sha256"], args.attended_confirmation, preview=not args.execute)
         if args.envelope_candidate and args.execute:
             contract.verify_motion_image(images[0]["sha256"], args.attended_confirmation)
         if not candidate and {i["commit"]: i["sha256"] for i in images} != CANDIDATES:
@@ -373,7 +388,7 @@ def main(argv=None):
                 return 0
             if args.envelope_candidate:
                 print(json.dumps(dict(run_id=args.run_id, action="attended-2019", images=images, selector=2019,
-                    sequence=["candidate SAFE", "confirm fixture", "SAFE probe", "2012 + 2013", "confirm long Z",
+                    sequence=["candidate SAFE", "confirm fixture", "SAFE probe", *(["six UARTs"] if six else []), "2012 + 2013", "confirm long Z",
                               "2015 + 2016", "confirm standstill and inhibited power", "release SAFE"],
                     recovery_reserve_s=600), indent=2))
                 return 0
@@ -389,8 +404,10 @@ def main(argv=None):
                 return 0
             if args.open_air_candidate:
                 print(json.dumps({"run_id": args.run_id, "action": "attended-2104", "images": images, "release": RELEASE_TAG,
-                    "selector": 2149, "train_count": 1, "sequence": ["candidate SAFE", "SAFE selector probe",
-                    "home both regulators and run open-air 2104", "release SAFE"], "recovery_reserve_s": 600}, indent=2))
+                    "selector": 2149, "train_count": 1, "sequence": ["candidate SAFE",
+                    *(["confirm motor power"] if six else []), "SAFE selector probe", *(["six UARTs"] if six else []),
+                    "home both regulators and run open-air 2104",
+                    *(["verify UART idle and confirm inhibited power and venting"] if six else []), "release SAFE"], "recovery_reserve_s": 600}, indent=2))
                 return 0
             print(json.dumps({"run_id": args.run_id, "phases": STEPS, "images": images, "release": RELEASE_TAG,
                               **({"selector": 1049, "sequence": ["candidate SAFE", "count-only pressure diagnostic", "release SAFE"]}

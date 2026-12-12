@@ -8,6 +8,10 @@
 #include <utility>
 #include "CrashLog.h"
 #include "GantryUart.h"
+#if LC_SIX_DRIVER_UART
+#include "SixDriverPolicy.h"
+#include <cstdio>
+#endif
 #include "TMC2208Driver.h"
 #include "Logger.h"
 #if LC_Z_PROOF
@@ -23,6 +27,11 @@ using GantryUart::Bus;
 const GantryUart::Pad yPad{GPIOD, 11};
 #if LC_Z_PROOF || LC_GANTRY_UART
 const GantryUart::Pad zPad{GPIOC, 4};
+#endif
+#if LC_SIX_DRIVER_UART
+SixDriver::Gate sixGate;
+SixDriver::Counters counters;
+uint32_t setupMs;
 #endif
 Driver1Y::Interlock interlock;
 Driver1Y::SharedDriverSetup shared;
@@ -40,6 +49,10 @@ bool measuringDiagonal() {
 const char *setupFailure = "configuration";
 
 void inhibitXY() {
+#if LC_SIX_DRIVER_UART
+    GPIOG->BSRR = GPIO_PIN_2; // P
+    GPIOF->BSRR = GPIO_PIN_1; // R
+#endif
     GPIOF->BSRR = GPIO_PIN_15; // Y (M2)
     GPIOG->BSRR = GPIO_PIN_5;  // primary X
     GPIOA->BSRR = GPIO_PIN_0;  // secondary X
@@ -241,6 +254,14 @@ void Driver1Y_Init() {
     native.Pull = GPIO_NOPULL;
     HAL_GPIO_Init(GPIOC, &native);
     CLEAR_BIT(GPIOC->OTYPER, native.Pin);
+#if LC_SIX_DRIVER_UART
+    native.Pin = GPIO_PIN_2;
+    HAL_GPIO_Init(GPIOF, &native);
+    CLEAR_BIT(GPIOF->OTYPER, native.Pin);
+    native.Pin = GPIO_PIN_4;
+    HAL_GPIO_Init(GPIOE, &native);
+    CLEAR_BIT(GPIOE->OTYPER, native.Pin);
+#endif
 #endif
 #if LC_Z_PROOF
     gpio.Pin = GPIO_PIN_1;
@@ -318,7 +339,13 @@ const char *Driver1Y_FaultName() {
     return interlock.diagTripped() ? "PG15 DIAG" : setupFailure;
 }
 
-bool Driver1Y_SharedReady() { return shared.sent(); }
+bool Driver1Y_SharedReady() {
+#if LC_SIX_DRIVER_UART
+    return interlock.ready(); // All six were verified by one checkout.
+#else
+    return shared.sent();
+#endif
+}
 void Driver1Y_FrameHello(uint32_t nonce) {
 #if LC_Z_PROOF
     if ((nonce >> 16) == 0x5a51u) {
@@ -489,6 +516,7 @@ void Driver1Y_LogStoppedEdges() {
 }
 
 void Driver1Y_PrepareShared() {
+#if !LC_SIX_DRIVER_UART
     const bool sent = shared.apply(TMC2208Driver::instance(), [] {
         return Driver1Y_Ready() && installedBridgesDisabled();
     });
@@ -500,6 +528,7 @@ void Driver1Y_PrepareShared() {
         taskEXIT_CRITICAL();
     }
     Logger::instance()->log("[Driver1Y] shared2208=%s\r\n", sent ? "transmitted" : "failed");
+#endif
 }
 
 // Single owner: the command task, before dispatch, with Y disabled. SAFE and
@@ -535,6 +564,16 @@ bool Driver1Y_Prepare() {
 #endif
 #if LC_GANTRY_UART
     Bus z(zPad, 0, configurationGuard);
+#if LC_SIX_DRIVER_UART
+    Bus print({GPIOF, 2}, 0, configurationGuard);
+    Bus refuel({GPIOE, 4}, 0, configurationGuard);
+    Bus *ports[] = {&z, &bus, &r, &l, &print, &refuel};
+    const uint32_t start = HAL_GetTick();
+    const char *failure = SixDriver::checkout(ports, counters);
+    setupMs = HAL_GetTick() - start;
+    if (!failure && (!GantryUart::idle() || configurationGuard(nullptr))) failure = "native bus busy";
+    if (failure) Logger::instance()->log("[UART6] socket=%u failure=%s\r\n", counters.socket, failure);
+#else
     GantryUart::Counts before{};
     const uint32_t start = HAL_GetTick();
     const char *failure = GantryUart::checkout(z, bus, r, l, before, verified, identity
@@ -549,6 +588,7 @@ bool Driver1Y_Prepare() {
     Logger::instance()->log("[GantryUART] Z,Y,XR,XL=%lu,%lu,%lu,%lu/%lu,%lu,%lu,%lu\r\n",
         (unsigned long)before.z, (unsigned long)before.y, (unsigned long)before.right, (unsigned long)before.left,
         (unsigned long)verified.z, (unsigned long)verified.y, (unsigned long)verified.right, (unsigned long)verified.left);
+#endif
 #else
     const char *failure = Driver1Y::configure(bus);
 #if LC_DUAL_X
@@ -609,6 +649,34 @@ bool GantryGuard_Verify() {
     return false;
 }
 
+#if LC_SIX_DRIVER_UART
+bool SixDriver_Begin(bool regulators, bool live) {
+    return sixGate.begin(regulators, installedBridgesDisabled() && GantryGuard_Verify(), live);
+}
+bool SixDriver_Allows(bool regulator) { return sixGate.allows(regulator); }
+
+bool SixDriver_End(bool regulators) {
+    const bool active = sixGate.allows(regulators);
+    sixGate.close();
+    // Never drop Z holding torque during 2019. P/R must be off in either case.
+    return active && GantryGuard_Verify() && (regulators ? installedBridgesDisabled() :
+        ((GPIOG->ODR & GPIOG->IDR & GPIO_PIN_2) && (GPIOF->ODR & GPIOF->IDR & GPIO_PIN_1)));
+}
+
+void SixDriver_Report(char *buffer, unsigned size, bool ok) {
+    if (!ok) {
+        snprintf(buffer, size, "kind=progress;stage=uart6_failed;last_socket=%u;tx=%u;trip_mask=%u",
+                 counters.socket, unsigned(GantryUart::transfers), GantryGuard_TripMask());
+        return;
+    }
+    auto pair = [](unsigned i) { return unsigned((counters.before[i] << 8) | counters.after[i]); };
+    snprintf(buffer, size, "kind=progress;stage=uart6_ready;z=%u;y=%u;xr=%u;xl=%u;p=%u;r=%u;"
+             "ms=%u;tx=%u;irq=%u;cycles=%u",
+             pair(0), pair(1), pair(2), pair(3), pair(4), pair(5), unsigned(setupMs),
+             unsigned(armedTransfers), unsigned(armedInterrupts), unsigned(GantryUart::irqCycles));
+}
+#endif
+
 bool GantryGuard_Prepare() {
     // Never reconfigure a live bridge or reset a fault at a command boundary.
     if (!checkoutPassed && DualX_Checkout()) {
@@ -647,7 +715,9 @@ bool DualX_ArmProof(unsigned selector) {
 }
 #endif
 void Driver1Y_ClaimSearch(uint32_t seq, uint8_t op, uint32_t a, uint32_t b, uint32_t c) {
+#if !LC_SIX_DRIVER_UART
     search.claim(seq, op, a, b, c);
+#endif
 }
 bool Driver1Y_SearchMarker(uint32_t seq, uint8_t op, uint32_t a, uint32_t b, uint32_t c) {
     return search.marker(seq, op, a, b, c);

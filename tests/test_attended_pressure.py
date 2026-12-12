@@ -78,6 +78,13 @@ class PressurePort:
                 boot = dict(boot, metrics={"boot": 999})
             self.row(boot)
             if full:
+                if getattr(self.scope, "six", False) and self.fault != "no-checkout":
+                    metrics = dict(kind="progress", stage="uart6_ready", ms=832, tx=156, irq=18322,
+                                   cycles=12345678, **dict.fromkeys(attended.SIX_AXES, 0xfe04))
+                    if self.fault == "cross-write":
+                        metrics["r"] += 1
+                    for _ in range(2 if self.fault == "duplicate" else 1):
+                        self.row(dict(test_id=0, name="selftest_progress", metrics=metrics, **{"pass": True}))
                 self.progress(self.scope.ready_stage)
             else:
                 self.row(dict(test_id=self.scope.selector, name=self.scope.probe_name, **{"pass": True},
@@ -98,6 +105,8 @@ class PressurePort:
                 rows = self.rows
                 for row in rows[2:]:
                     self.row(row)
+                if self.scope is attended.SixPressureSession and self.fault != "no-idle":
+                    self.progress("uart6_idle")
                 passed = sum(row["pass"] for row in rows)
                 self.frames.append(_selftest_done(u, self.run, len(rows), passed, len(rows) - passed))
         elif cmd == u.CMD_SELFTEST_ABORT:
@@ -290,7 +299,13 @@ def free_rows(fault):
     return rows
 
 
-def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion):
+@pytest.mark.parametrize("fault", [None, "cross-write", "no-checkout", "duplicate", "no-idle",
+                                   "deny-fixture", "deny-recovery", "boot", "revoke-pressure"])
+def test_six_regulators(pilot, bench, cadence_report, monkeypatch, fault):
+    check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, False, six=True)
+
+
+def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion, six=False):
     scope = attended.MotionSession if motion else attended.PressureSession
     action = "attended-2002" if motion else "attended-2104"
     confirmation = contract.ATTENDED_2002 if motion else contract.ATTENDED_2104
@@ -308,7 +323,7 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
     if paired:
         fixture_gate = "socket6-y-contact-fixture" if contact else "socket6-y-fixture"
     gates = []
-    if motor6:
+    if motor6 or six:
         import hashlib
         from tools import service_motion
         scope = attended.Socket6SweepSession if sweep else attended.Socket6MotorSession
@@ -330,6 +345,9 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
             scope, binding = attended.Socket6YFreeSession, "SOCKET6_Y_FREE_IMAGE"
             confirmation = contract.SOCKET6_Y_FREE_CONFIRMATION
             fixture_gate = service_motion.Y_FREE_READY
+        if six:
+            action, scope, binding = "attended-2104", attended.SixPressureSession, "SIX_DRIVER_IMAGE"
+            confirmation, fixture_gate = contract.SIX_PRESSURE, "six-pressure"
         monkeypatch.setattr(contract, binding, digest)
         monkeypatch.setitem(pilot.worker, binding, digest)
         monkeypatch.setitem(sys.modules, "service_motion", service_motion)
@@ -338,7 +356,7 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
             real_open(db, session, run, stage, limit)
             nonce, = db.execute("SELECT nonce FROM motion_2019_gates WHERE session=? AND stage=?", (session, stage)).fetchone()
             gates.append(stage)
-            accepted = (fault, stage) not in {("deny-fixture", fixture_gate), ("deny-recovery", "socket6-recovery")}
+            accepted = (fault, stage) not in {("deny-fixture", fixture_gate), ("deny-recovery", "socket6-recovery"), ("deny-recovery", "six-recovery")}
             if stage == service_motion.Y_FREE_RETURN and fault == "observe-denied":
                 accepted = False
             if paired and stage == service_motion.Y_FOAM_OBSERVE:
@@ -389,6 +407,8 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
         rows = rows[:2] + [dict(test_id=2002, name="motion_absolute_move_bounds_full",
             metrics=dict(home=3, legs=3, normal=5, inject=2, recover=2, ep=7, stop=7, t0=2100, t1=2090, t2=2180), **{"pass": True})]
     rows[0]["metrics"].update(build_epoch=stamp, **{scope.capability: 1})
+    if six:
+        rows[0]["metrics"].update(uart6=1, sg_xyz=1, service_2019=1)
     rows[1]["metrics"]["boot"] = 1
     port = PressurePort(rows, fault, stop, scope)
     monkeypatch.setattr(attended.uart.serial, "Serial", lambda *a, **k: port)
@@ -421,7 +441,9 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
                 port.resumes = 0
             try:
                 with redirect_stdout(io.StringIO()):
-                    code = attended.collect(key, Path(command[-2] if motion else command[-1]), scope)
+                    if six:
+                        assert command[-1] == "six-2104"
+                    code = attended.collect(key, Path(command[-2] if motion or six else command[-1]), scope)
                     if motion:
                         assert command[-1] == ("socket6-free" if free else "socket6-search" if search else "socket6-y" if paired else "socket6-diag" if diag else "socket6-sweep" if sweep else "motion-socket6" if motor6 else "motion-2002")
             except (ValueError, OSError) as exc:
@@ -438,11 +460,13 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
                 raw = json.loads(out.read_bytes())
                 row = next(r for r in raw["results"] if r["test_id"] == 1006)
                 row["metrics"][scope.capability] = 1
+                if six:
+                    row["metrics"].update(uart6=1, sg_xyz=1, service_2019=1)
                 out.write_text(json.dumps(raw))
         return result
     monkeypatch.setitem(pilot.worker, "run", worker_run)
     expiry = (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()
-    code, _, report = pilot.attempt("--action", action, "--candidate-commit", pilot.commit,
+    code, original, report = pilot.attempt("--action", action, "--candidate-commit", pilot.commit,
         f"--{action}-id", key, "--attended-confirmation", confirmation, *(["--socket6-y-sweep"] if paired else ["--socket6-diag-stop"] if diag else ["--socket6-sweep"] if sweep else []),
         *(["--socket6-y-start-in-contact"] if contact else []), *(["--socket6-y-threshold-search"] if search else []),
         *(["--socket6-y-repeat"] if repeat else []),
@@ -480,9 +504,39 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
             assert rows[-1]["classification"] == "early" and not remote["socket6_y_threshold_search"]["qualified_threshold"]
     else:
         assert port.starts == ([] if fault == "deny-fixture" else ["SAFE"] if fault == "probe" else ["SAFE", "FULL"]), remote
+    if six:
+        assert gates == ["six-pressure", "six-recovery"]
+        if fault in ("cross-write", "no-checkout", "duplicate"):
+            assert port.resumes == 0 and port.aborts == 1
+        if passed:
+            assert diagnosis["six_driver_uart"]["ifcnt"] == dict.fromkeys(attended.SIX_AXES, [254, 4])
+            raw = diagnosis["pressure_report"]
+            assert attended.verify_six_report(raw, False) == diagnosis["six_driver_uart"]
+            for name in attended.SIX_AXES:
+                check = next(c for c in raw["host_checks"] if c["name"] == "six_driver_uart")
+                check["details"]["metrics"][name] ^= 1
+                with pytest.raises(ValueError):
+                    attended.verify_six_report(raw, False)
+                check["details"]["metrics"][name] ^= 1
     if fault == "deny-recovery":
         assert remote["final_firmware_role"] == "recovery-required" and "leave" not in bench[0]
         assert pilot.dispatched == [pilot.corrected]
+        if six:
+            monkeypatch.setattr(firmware, "_git_text", lambda *unused: pilot.commit)
+            def blob(repo, ref):
+                name = ref.split(":", 1)[1]
+                if name == pilot.artifact:
+                    return pilot.corrected
+                return (firmware.REPO_ROOT / name).read_text(encoding="utf-8").encode("utf-8")
+            monkeypatch.setattr(firmware, "_git_bytes", blob)
+            recovery = ("--action", "restore-released", "--bench-mode", "--recovery-of", str(original),
+                        "--pilot-expires-utc", expiry, "--execute", "--attended-confirmation")
+            assert firmware.main(["--pi-host", "offline.invalid", *recovery, contract.RECOVER_2019]) == 1
+            assert pilot.dispatched == [pilot.corrected]
+            code, _, recovered = pilot.attempt(*recovery, contract.SIX_PRESSURE_RECOVERY)
+            assert code == 0, recovered
+            assert pilot.dispatched == [pilot.corrected, pilot.release]
+            assert recovered["remote_roundtrip"]["final_evidence_verified"]
         return
     if fault in ("probe", "boot"):
         assert port.resumes == 0
@@ -681,7 +735,16 @@ def test_uncertain_uart_start_is_consumed_before_write(tmp_path, monkeypatch):
             scope.start(lambda frame: pytest.fail("repeated FULL"), b"full", 53, "FULL")
 
 
-def test_single_windows_command_collects_and_checks_open_air_timing(campaign, cadence_report):
+def add_six_markers(cadence_report, inventory):
+    for metrics, ids in ((dict(kind="progress", stage="uart6_ready", ms=800, tx=156, irq=50000,
+                                cycles=2000000, **dict.fromkeys(attended.SIX_AXES, 0xfe04)), [1006, 1041]),
+                         (dict(kind="progress", stage="uart6_idle"), inventory)):
+        cadence_report["host_checks"].append({"name": "six_driver_uart", "pass": True,
+            "details": dict(run_id=cadence_report["run_id"], prior_ids=ids, metrics=metrics)})
+
+
+@pytest.mark.parametrize("six", [False, True])
+def test_single_windows_command_collects_and_checks_open_air_timing(campaign, cadence_report, six):
     from tools.pressure_cadence_report import analyze
     remote = campaign.pilot["remote_roundtrip"]
     campaign.args.open_air_candidate = remote["stages"][0]["source_commit"]
@@ -690,6 +753,16 @@ def test_single_windows_command_collects_and_checks_open_air_timing(campaign, ca
     cadence_report["results"][2]["metrics"]["home_ms"] = 1570
     remote["attended_2104"] = {"status": "passed", "flash_count": 0, "pressure_report": cadence_report,
         "pressure_validation": dict(analyze(cadence_report), report_sha256="sha"), "collector_evidence": {"sha256": "sha"}}
+    if six:
+        campaign.args.attended_confirmation = contract.SIX_PRESSURE
+        remote["stages"][0]["artifact_sha256"] = contract.SIX_DRIVER_IMAGE
+        cadence_report["results"][0]["metrics"].update(uart6=1, service_2019=1, attended_2104=1, sg_xyz=1)
+        for stage, run, now in (("six-pressure", 51, 100), ("six-recovery", 0, 300)):
+            remote["motion_fixture" if run else "motion_handoff"] = dict(
+                session=campaign.args.run_id, stage=stage, run_id=run, opened=now, answered=now+1,
+                deadline=now+60, nonce=uuid4().hex[:16])
+        add_six_markers(cadence_report, attended.PRESSURE_IDS)
+        remote["attended_2104"].update(prior_run_id=51, six_driver_uart=attended.verify_six_report(cadence_report, False))
     assert campaign.run() == 0
     assert campaign.calls == ["initial-status", "sync", "validate", "lock-check", "attended-2104", "final-status"]
     assert campaign.result()["attended_2104"]["home_ms"] == 1570

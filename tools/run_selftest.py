@@ -1797,7 +1797,15 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
                                                 "details": dict(run_id=run_id, stage=stage,
                                                                 prior_ids=[r["test_id"] for r in results])})
                         if attended_pressure is not None and profile == "FULL" and not pressure_revoked:
-                            if (guard_marker and not passed) or not attended_pressure.progress(ser.write, run_id, stage, results):
+                            if stage.startswith("uart6_"):
+                                accepted = (passed and getattr(attended_pressure, "six", False) and
+                                            attended_pressure.uart_marker(run_id, last_progress, results))
+                                host_checks.append(dict(name="six_driver_uart", **{"pass": accepted},
+                                                        details=dict(run_id=run_id, metrics=last_progress,
+                                                                     prior_ids=[r["test_id"] for r in results])))
+                                if not accepted:
+                                    stop_pressure_run()
+                            elif (guard_marker and not passed) or not attended_pressure.progress(ser.write, run_id, stage, results):
                                 stop_pressure_run()
                         frame_snapshot["progress"] = True
                         frame_snapshot["stage"] = stage
