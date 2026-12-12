@@ -7,7 +7,7 @@
 #include <cstring>
 #include <utility>
 #include "CrashLog.h"
-#include "TmcFrameTimer.h"
+#include "GantryUart.h"
 #include "TMC2208Driver.h"
 #include "Logger.h"
 #if LC_Z_PROOF
@@ -19,11 +19,11 @@
 #endif
 
 namespace {
-struct Driver1Pad {
-    static constexpr unsigned bit = 11;
-    static GPIO_TypeDef *port() { return GPIOD; }
-};
-using Line = TmcFrameTimer::Line<Driver1Pad>;
+using GantryUart::Bus;
+const GantryUart::Pad yPad{GPIOD, 11};
+#if LC_Z_PROOF || LC_GANTRY_UART
+const GantryUart::Pad zPad{GPIOC, 4};
+#endif
 Driver1Y::Interlock interlock;
 Driver1Y::SharedDriverSetup shared;
 Driver1Y::FrameStop frame;
@@ -61,18 +61,15 @@ bool installedBridgesDisabled() {
 
 #if LC_DUAL_X
 namespace {
-struct RightPad {
-    static constexpr unsigned bit = 3;
-    static GPIO_TypeDef *port() { return GPIOD; }
-};
-struct LeftPad {
-    static constexpr unsigned bit = 6;
-    static GPIO_TypeDef *port() { return GPIOE; }
-};
-using RightLine = TmcFrameTimer::Line<RightPad>;
-using LeftLine = TmcFrameTimer::Line<LeftPad>;
-enum class Wire { Y, Right, Left };
-volatile Wire selectedWire = Wire::Y;
+#if LC_GANTRY_UART
+const GantryUart::Pad rightPad{GPIOC, 6}, leftPad{GPIOC, 7};
+constexpr uint8_t leftAddress = 0;
+uint32_t armedTransfers = 0, armedInterrupts = 0;
+GantryUart::Counts verified{};
+#else
+const GantryUart::Pad rightPad{GPIOD, 3}, leftPad{GPIOE, 6};
+constexpr uint8_t leftAddress = 1;
+#endif
 volatile unsigned xTrip = 0;
 volatile bool conflictingSearchFault = false;
 DualX::Identity identity;
@@ -101,43 +98,17 @@ bool xRouteReady() {
         NVIC_GetEnableIRQ(EXTI2_IRQn) && NVIC_GetEnableIRQ(EXTI3_IRQn) &&
         !DualX::sources(GPIOE->IDR, EXTI->PR);
 }
-template<class Pin, Wire which> struct XBus {
-    Pin pin;
-    Socket6::Uart<Pin> uart;
-    explicit XBus(uint8_t addr) : uart(pin, SystemCoreClock / (19200u * 4), addr) {
-        pin.motionGuard = [](void *) -> const char * {
-            observeXDiag();
-            return !installedBridgesDisabled() || interlock.faulted() ? "X configuration interrupted" : nullptr;
-        };
-    }
-    bool read(uint8_t reg, uint32_t &value) {
-        Watchdog_CheckIn(CRASH_TASK_ORCH);
-        selectedWire = which;
-        const bool ok = uart.read(reg, value);
-        selectedWire = Wire::Y;
-        return ok;
-    }
-    bool writeRegister(Socket6::WriteReg reg, uint32_t value) {
-        Watchdog_CheckIn(CRASH_TASK_ORCH);
-        selectedWire = which;
-        const bool ok = uart.writeRegister(reg, value);
-        selectedWire = Wire::Y;
-        return ok;
-    }
-};
+const char *configurationGuard(void *) {
+    observeXDiag();
+    return !installedBridgesDisabled() || interlock.faulted() ? "gantry configuration interrupted" : nullptr;
+}
 }
 extern "C" void EXTI2_IRQHandler(void) { xDiagIrq(); }
 extern "C" void EXTI3_IRQHandler(void) { xDiagIrq(); }
 #endif
 #if LC_Z_PROOF
 namespace {
-struct ZPad {
-    static constexpr unsigned bit = 4;
-    static GPIO_TypeDef *port() { return GPIOC; }
-};
-using ZLine = TmcFrameTimer::Line<ZPad>;
 ZStallGuard::Proof zProof;
-volatile bool zUart = false;
 bool zSignal() { return ((GPIOE->IDR | EXTI->PR) & GPIO_PIN_1) != 0; }
 bool zHolding() { return !((GPIOF->ODR | GPIOF->IDR) & GPIO_PIN_14); }
 bool zIdleFixture() {
@@ -164,14 +135,10 @@ bool ZProof_Configure(bool sensitive) {
     if (!sensitive) zProof.phase = Phase::Out;
     CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
     DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
-    ZLine pin;
-    pin.motionContext = &sensitive;
-    pin.motionGuard = [](void *ctx) -> const char * {
+    Bus bus(zPad, 0, [](void *ctx) -> const char * {
         return zProof.phase == Phase::Fault || zSignal() || !zIdleFixture() ||
             (*static_cast<bool *>(ctx) ? !zHolding() : !installedBridgesDisabled()) ? "Z fixture" : nullptr;
-    };
-    Socket6::Uart<ZLine> bus(pin, SystemCoreClock / (19200u * 4));
-    zUart = true;
+    }, &sensitive);
     uint32_t before = 0, after = 0;
     bool ok = bus.read(2, before) && before < 256;
     if (ok && sensitive) {
@@ -181,8 +148,7 @@ bool ZProof_Configure(bool sensitive) {
     } else if (ok) {
         ok = Driver1Y::configure(bus, 0, 0, false) == nullptr;
     }
-    ok = ok && bus.read(2, after) && after == uint8_t(before + (sensitive ? 2 : 6)) && !pin.service();
-    zUart = false;
+    ok = ok && bus.read(2, after) && after == uint8_t(before + (sensitive ? 2 : 6)) && !bus.service();
     taskENTER_CRITICAL();
     zProof.observe(zSignal());
     ok = ok && zProof.phase != Phase::Fault;
@@ -226,14 +192,7 @@ void ZProof_LogStop() {
 }
 #endif
 extern "C" void TIM1_TRG_COM_TIM11_IRQHandler(void) {
-#if LC_Z_PROOF
-    if (zUart) { TmcFrameTimer::irq<ZLine>([] {}); return; }
-#endif
-#if LC_DUAL_X
-    if (selectedWire == Wire::Right) { TmcFrameTimer::irq<RightLine>([] {}); return; }
-    if (selectedWire == Wire::Left) { TmcFrameTimer::irq<LeftLine>([] {}); return; }
-#endif
-    TmcFrameTimer::irq<Line>([] {});
+    GantryUart::irq();
 }
 
 void Driver1Y_Init() {
@@ -246,6 +205,14 @@ void Driver1Y_Init() {
     gpio.Pin = GPIO_PIN_15;
     gpio.Mode = GPIO_MODE_IT_RISING;
     HAL_GPIO_Init(GPIOG, &gpio);
+#if LC_GANTRY_UART
+    GPIO_InitTypeDef native{};
+    native.Pin = GPIO_PIN_4 | GPIO_PIN_6 | GPIO_PIN_7;
+    native.Mode = GPIO_MODE_INPUT;
+    native.Pull = GPIO_NOPULL;
+    HAL_GPIO_Init(GPIOC, &native);
+    CLEAR_BIT(GPIOC->OTYPER, native.Pin);
+#endif
 #if LC_Z_PROOF
     gpio.Pin = GPIO_PIN_1;
     gpio.Pull = GPIO_PULLDOWN;
@@ -321,7 +288,12 @@ void Driver1Y_FrameHello(uint32_t nonce) {
 #endif
 #if LC_DUAL_X
     if (search.owned) return;
+#if LC_GANTRY_UART
+    // The first native harness qualification admits only the free-space proof.
+    search.eligible = false;
+#else
     search.eligible = !proofUsed && !checkoutPassed && (nonce >> 16) == xSearchHello;
+#endif
     search.xAxis = search.eligible;
     if (!search.eligible && (nonce >> 16) != 0x5851u) return;
     CrashLogSnapshot boot{};
@@ -453,6 +425,11 @@ void Driver1Y_LogStoppedEdges() {
              (unsigned long)frame.crossed, (unsigned long)frame.gap, (unsigned long)frame.margin);
     }
     if (stoppedSeq) {
+#if LC_GANTRY_UART
+        Logger::instance()->log("[GantryUART] motion transfers=%lu irq=%lu idle=%u\r\n",
+            (unsigned long)(GantryUart::transfers - armedTransfers),
+            (unsigned long)(GantryUart::interrupts - armedInterrupts), unsigned(GantryUart::idle()));
+#endif
 #if LC_DUAL_X
         Logger::instance()->log("[DualX] inhibited xr=%u xl=%u y=%u\r\n",
             unsigned(bool(GPIOG->IDR & GPIOG->ODR & GPIO_PIN_5)),
@@ -504,23 +481,41 @@ bool Driver1Y_Prepare() {
 
     CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
     DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
-    Line line;
-    line.motionGuard = [](void *) -> const char * {
+#if LC_DUAL_X
+    Bus bus(yPad, 0, configurationGuard);
+    Bus r(rightPad, 0, configurationGuard);
+    Bus l(leftPad, leftAddress, configurationGuard);
+#else
+    Bus bus(yPad, 0, [](void *) -> const char * {
         return interlock.faulted() ? "DIAG while configuring" : nullptr;
-    };
-    Socket6::Uart<Line> bus(line, SystemCoreClock / (19200u * 4));
+    });
+#endif
+#if LC_GANTRY_UART
+    Bus z(zPad, 0, configurationGuard);
+    GantryUart::Counts before{};
+    const uint32_t start = HAL_GetTick();
+    const char *failure = GantryUart::checkout(z, bus, r, l, before, verified, identity);
+    if (!failure && (!GantryUart::idle() || configurationGuard(nullptr))) failure = "native bus busy";
+    Logger::instance()->log("[GantryUART] ms=%lu transfers=%lu irq=%lu cycles=%lu idle=%u\r\n",
+        (unsigned long)(HAL_GetTick() - start), (unsigned long)GantryUart::transfers,
+        (unsigned long)GantryUart::interrupts, (unsigned long)GantryUart::irqCycles, unsigned(GantryUart::idle()));
+    Logger::instance()->log("[GantryUART] Z,Y,XR,XL=%lu,%lu,%lu,%lu/%lu,%lu,%lu,%lu\r\n",
+        (unsigned long)before.z, (unsigned long)before.y, (unsigned long)before.right, (unsigned long)before.left,
+        (unsigned long)verified.z, (unsigned long)verified.y, (unsigned long)verified.right, (unsigned long)verified.left);
+#else
     const char *failure = Driver1Y::configure(bus);
 #if LC_DUAL_X
     if (!failure) {
-        XBus<RightLine, Wire::Right> r(0);
-        XBus<LeftLine, Wire::Left> l(1);
         const uint8_t initial = search.owned ? 0 : 20;
         failure = DualX::configurePair(r, l, identity, initial, initial, !search.owned);
-        Logger::instance()->log("[DualX] pair=%s counts=%lu,%lu/%lu,%lu/%lu,%lu\r\n",
-            failure ? failure : "ok", (unsigned long)identity.before[0], (unsigned long)identity.before[1],
-            (unsigned long)identity.afterRight[0], (unsigned long)identity.afterRight[1],
-            (unsigned long)identity.afterLeft[0], (unsigned long)identity.afterLeft[1]);
     }
+#endif
+#endif
+#if LC_DUAL_X
+    Logger::instance()->log("[DualX] pair=%s counts=%lu,%lu/%lu,%lu/%lu,%lu\r\n",
+        failure ? failure : "ok", (unsigned long)identity.before[0], (unsigned long)identity.before[1],
+        (unsigned long)identity.afterRight[0], (unsigned long)identity.afterRight[1],
+        (unsigned long)identity.afterLeft[0], (unsigned long)identity.afterLeft[1]);
 #endif
     taskENTER_CRITICAL();
     if (diagAsserted()) interlock.trip(inhibitXY);
@@ -533,7 +528,7 @@ bool Driver1Y_Prepare() {
     taskEXIT_CRITICAL();
     Logger::instance()->log("[Driver1Y] setup=%s uart=%s op=%u SGTHRS=20 TCOOLTHRS=1000\r\n",
         interlock.ready() ? "ready" : Driver1Y_FaultName(),
-        bus.firstFailure.reason ? bus.firstFailure.reason : "ok", bus.firstFailure.op);
+        bus.failure().reason ? bus.failure().reason : "ok", bus.failure().op);
     return interlock.ready();
 }
 
@@ -550,16 +545,25 @@ bool DualX_ArmProof(unsigned selector) {
     if (!checkoutPassed || proofUsed || !Driver1Y_Ready() || !installedBridgesDisabled() ||
         !xRouteReady() || (selector != 2752 && selector != 2753)) return false;
     proofUsed = true;
-    XBus<RightLine, Wire::Right> r(0);
-    XBus<LeftLine, Wire::Left> l(1);
+    Bus r(rightPad, 0, configurationGuard);
+    Bus l(leftPad, leftAddress, configurationGuard);
     const bool right = selector == 2752;
-    const char *failure = DualX::configurePair(r, l, identity, right ? 255 : 0, right ? 0 : 255);
-    if (failure || !Driver1Y_Ready() || !installedBridgesDisabled()) {
+#if LC_GANTRY_UART
+    Bus z(zPad, 0, configurationGuard), y(yPad, 0, configurationGuard);
+    const char *failure = GantryUart::arm(z, y, r, l, verified, right) ? nullptr : "native counters or threshold";
+#else
+    const char *failure = DualX::configurePair(r, l, identity, right ? 255 : 0, right ? 0 : 255, true, leftAddress);
+#endif
+    if (failure || !Driver1Y_Ready() || !installedBridgesDisabled() || !GantryUart::idle()) {
         setupFailure = failure ? failure : "X proof arm";
         interlock.failSharedSetup();
         inhibitXY();
         return false;
     }
+#if LC_GANTRY_UART
+    armedTransfers = GantryUart::transfers;
+    armedInterrupts = GantryUart::interrupts;
+#endif
     Logger::instance()->log("[DualX] armed=%s right=%u left=%u\r\n",
         right ? "right" : "left", right ? 255u : 0u, right ? 0u : 255u);
     return true;
@@ -586,8 +590,7 @@ bool Driver1Y_SearchAdmits(uint32_t seq, uint8_t op, uint32_t a, uint32_t b, uin
 }
 static bool setSearchThreshold(uint32_t threshold) {
     using Reg = Socket6::WriteReg;
-    Line line;
-    Socket6::Uart<Line> bus(line, SystemCoreClock / (19200u * 4));
+    Bus bus(yPad);
     uint32_t before, count;
     return !search.canceled && Driver1Y_Ready() && bus.read(2, before) && before <= 255 &&
         bus.writeRegister(Reg::CoolThreshold, 0) && bus.read(2, count) && count == uint8_t(before+1) &&
@@ -634,9 +637,9 @@ bool Driver1Y_SearchBegin(uint32_t seq, uint32_t selector, uint32_t completed, u
 static bool armXSearch() {
     inhibitXY();
     if (!xRouteReady() || !installedBridgesDisabled() || !Driver1Y_Ready()) return false;
-    XBus<RightLine, Wire::Right> r(0);
-    XBus<LeftLine, Wire::Left> l(1);
-    const char *failure = DualX::configurePair(r, l, identity, search.threshold, search.threshold);
+    Bus r(rightPad, 0, configurationGuard);
+    Bus l(leftPad, leftAddress, configurationGuard);
+    const char *failure = DualX::configurePair(r, l, identity, search.threshold, search.threshold, true, leftAddress);
     if (failure || !xRouteReady() || !Driver1Y_Ready()) return false;
     Logger::instance()->log("[XSearch] pair=%lu right=%lu left=%lu counts=%lu,%lu/%lu,%lu/%lu,%lu ref=%lu cap=%lu\r\n",
         (unsigned long)search.number, (unsigned long)search.threshold, (unsigned long)search.threshold,
@@ -678,15 +681,10 @@ void Driver1Y_SampleSpeed() {
             return bus.read(0x12, step) && step >= 1350000u/search.rate() && step <= 1650000u/search.rate() &&
                 bus.read(0x6f, status) && (status & (1u << 30)) && !(status & 0xf3fu);
         };
-        RightLine rp; LeftLine lp;
-        Socket6::Uart<RightLine> right(rp, SystemCoreClock / (19200u * 4), 0);
-        Socket6::Uart<LeftLine> left(lp, SystemCoreClock / (19200u * 4), 1);
+        Bus right(rightPad), left(leftPad, leftAddress);
         uint32_t r = 0, l = 0;
-        selectedWire = Wire::Right;
         const bool rightOk = readSpeed(right, r);
-        selectedWire = Wire::Left;
         const bool leftOk = rightOk && readSpeed(left, l);
-        selectedWire = Wire::Y;
         if (!Driver1Y_Ready()) return;
         if (!leftOk) { failFrame("unverified X search speed"); return; }
         speedSample = r;
@@ -695,8 +693,7 @@ void Driver1Y_SampleSpeed() {
         return;
     }
 #endif
-    Line line;
-    Socket6::Uart<Line> bus(line, SystemCoreClock / (19200u * 4));
+    Bus bus(yPad);
     uint32_t step, status;
     if (!bus.read(0x12, step) || step < 1350000u/search.rate() || step > 1650000u/search.rate() || !bus.read(0x6f, status) ||
         !(status & (1u << 30)) || (status & 0xf3fu) || !Driver1Y_Ready()) {

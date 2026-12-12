@@ -3,7 +3,7 @@ param(
   [string]$CubeIde = "C:\ST\STM32CubeIDE_1.18.1\STM32CubeIDE",
   [string]$ProjectDir = "",
   [string]$ArtifactFileName,
-  [ValidateSet("Developer","Production","Socket6Pilot","Socket6DiagStop","Socket6YSweep","Driver1Y","DualX","ZProof")]
+  [ValidateSet("Developer","Production","Socket6Pilot","Socket6DiagStop","Socket6YSweep","Driver1Y","DualX","ZProof","GantryUart")]
   [string]$DiagnosticsProfile = "Production",
   [string]$ProductionBuildDirectory = ""
 )
@@ -13,7 +13,8 @@ Set-StrictMode -Version Latest
 
 $ProjName = "LabCraft_firmware"
 
-$dualX = $DiagnosticsProfile -eq "DualX"
+$nativeGantry = $DiagnosticsProfile -eq "GantryUart"
+$dualX = $nativeGantry -or $DiagnosticsProfile -eq "DualX"
 $zProof = $DiagnosticsProfile -eq "ZProof"
 $driver1 = $dualX -or $zProof -or $DiagnosticsProfile -eq "Driver1Y"
 $diagStop = $DiagnosticsProfile -eq "Socket6DiagStop"
@@ -29,6 +30,7 @@ if (!$developer -and $Config -ne "Debug") {
 }
 if (-not $PSBoundParameters.ContainsKey("ArtifactFileName")) {
   $ArtifactFileName = if ($zProof) { "LabCraft_firmware_z_proof.bin" }
+                      elseif ($nativeGantry) { "LabCraft_firmware_gantry_uart.bin" }
                       elseif ($dualX) { "LabCraft_firmware_dual_x.bin" }
                       elseif ($driver1) { "LabCraft_firmware_driver1_y.bin" }
                       elseif ($ySweep) { "LabCraft_firmware_socket6_y.bin" }
@@ -63,6 +65,7 @@ if ($developer) {
   $profileOptions = @("-D", "LC_PRODUCTION_DIAGNOSTICS=$diagnosticBase")
   if ($driver1) { $profileOptions += @("-D", "LC_DRIVER1_Y=1") }
   if ($dualX) { $profileOptions += @("-D", "LC_DUAL_X=1") }
+  if ($nativeGantry) { $profileOptions += @("-D", "LC_GANTRY_UART=1") }
   if ($zProof) { $profileOptions += @("-D", "LC_Z_PROOF=1") }
   if ($socket6) { $profileOptions += @("-D", "LC_SOCKET6_PILOT=1") }
   if ($ySweep) { $profileOptions += @("-D", "LC_SOCKET6_Y_SWEEP=1") }
@@ -146,6 +149,7 @@ if ($Config -eq "Debug") {
       $imageText.Contains("pressure_sweep_summary_s2301") -ne ($developer -and !$ySweep -and !$driver1) -or
       $imageText.Contains("[Driver1Y] setup=") -ne $driver1 -or
       $imageText.Contains("dual_x_driver_checkout") -ne $dualX -or
+      $imageText.Contains("[GantryUART] motion") -ne $nativeGantry -or
       $imageText.Contains("z_driver_checkout") -ne $zProof -or
       $imageText.Contains("socket6_y_search_move") -ne $ySweep -or
       $imageText.Contains("socket6_y_foam") -ne $ySweep -or

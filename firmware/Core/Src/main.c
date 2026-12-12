@@ -1187,6 +1187,10 @@ static void MX_USART6_UART_Init(void)
 {
 
   /* USER CODE BEGIN USART6_Init 0 */
+#if LC_GANTRY_UART
+  // The native single-wire X ports own PC6 and PC7. P/R use PF2.
+  return;
+#endif
 
   /* USER CODE END USART6_Init 0 */
 

@@ -113,6 +113,19 @@ class XBoard(SimulatedBoard):
         self.status(seq+1, seq if self.fault == "completed" else seq-1, seq+1, seq+1, 0, 1)
 
 
+class NativeBoard(XBoard):
+    def diag(self, seq, args):
+        if args[2] == 2751:
+            self.log.append("[GantryUART] ms=3510 transfers=108 irq=119340 cycles=27504100 idle=1")
+            final_z = 7 if self.fault == "pdn bridge" else 6
+            self.log.append(f"[GantryUART] Z,Y,XR,XL=0,252,254,45/{final_z},2,4,51")
+        super().diag(seq, args)
+
+    def move(self, records):
+        self.log.append(f"[GantryUART] motion transfers=0 irq={int(self.fault == 'busy')} idle=1")
+        super().move(records)
+
+
 class ZBoard(XBoard):
     fixture = "ZFixture"
     selectors = dual.ZTrial.selectors
@@ -138,12 +151,16 @@ class ZBoard(XBoard):
 
 @pytest.mark.parametrize("board_class,fault", [(XBoard,f) for f in
     (None, "alias", "readback", "crossed", "no trip", "completed", "watchdog")] +
-    [(ZBoard,f) for f in (None, "readback", "prestart", "lost hold", "follower", "no trip", "declined")])
+    [(ZBoard,f) for f in (None, "readback", "prestart", "lost hold", "follower", "no trip", "declined")] +
+    [(NativeBoard,f) for f in (None, "pdn bridge", "busy")])
 def test_windows_supervisor_to_native_driver_proof(pilot, bench, monkeypatch, board_class, fault):
     board = board_class(fault)
     z = board_class is ZBoard
+    native = board_class is NativeBoard
     digest = hashlib.sha256(pilot.corrected).hexdigest()
     image_name = "Z_PROOF_IMAGE" if z else "DUAL_X_IMAGE"
+    if native:
+        image_name = "NATIVE_GANTRY_IMAGE"
     monkeypatch.setattr(firmware.pilot_contract, image_name, digest)
     monkeypatch.setitem(pilot.worker, image_name, digest)
     monkeypatch.setitem(pilot.worker, "LC001_UART", str(pilot.port))
@@ -186,8 +203,10 @@ def test_windows_supervisor_to_native_driver_proof(pilot, bench, monkeypatch, bo
         return board.gate(stage.removeprefix("driver1-"), token)
     monkeypatch.setitem(sys.modules, "service_motion", service_motion)
     monkeypatch.setattr(service_motion, "wait_for_operator", confirm)
+    confirmation = contract.Z_PROOF_CONFIRMATION if z else contract.DUAL_X_CONFIRMATION
     args = ("--action", "attended-driver1", "--candidate-commit", pilot.commit, "--z-proof" if z else "--dual-x-proof",
-            "--attended-driver1-id", str(uuid4()), "--attended-confirmation", contract.Z_PROOF_CONFIRMATION if z else contract.DUAL_X_CONFIRMATION,
+            *(("--native-gantry",) if native else ()),
+            "--attended-driver1-id", str(uuid4()), "--attended-confirmation", contract.NATIVE_GANTRY_CONFIRMATION if native else confirmation,
             "--pilot-machine-uuid", pilot.uuid, "--bench-mode", "--execute", "--pilot-expires-utc",
             (datetime.now(timezone.utc)+timedelta(minutes=40)).isoformat())
     code, _, report = pilot.attempt(*args)
@@ -212,7 +231,11 @@ def test_windows_supervisor_to_native_driver_proof(pilot, bench, monkeypatch, bo
             if fault in ("declined", "readback"):
                 assert not any(c[0] == 4 for c in board.commands)
     elif fault is None:
-        assert board.gates == ["x-right-power", "x-reset", "x-left-power", "recovery"]
+        assert board.gates == ["native-x-power" if native else "x-right-power", "x-reset", "x-left-power", "recovery"]
+        if native:
+            for leg in suite["trials"]:
+                assert leg["native_uart"]["motion_interrupts"] == 0
+                assert leg["native_uart"]["after"] == [6, 2, 4, 51]
         assert [(r["source"], r["x_edges"], r["y_edges"]) for r in suite["trials"]] == [
             (dual.SOURCE["right"], 300, 0), (dual.SOURCE["left"], 300, 50)]
         assert suite["reset_witness"]["reset_path"] == "pin"
@@ -220,9 +243,10 @@ def test_windows_supervisor_to_native_driver_proof(pilot, bench, monkeypatch, bo
         assert suite["flash_count"] == 0
     else:
         assert "x-left-power" not in board.gates
-        if fault in ("alias", "readback"):
+        if fault in ("alias", "readback", "pdn bridge"):
             assert not any(c[0] in (dual.MOVE_X, dual.driver.ABS_XY) for c in board.commands)
-        expected = {"alias": "isolate", "readback": "configuration or arm", "watchdog": "reset sequence",
+        expected = {"pdn bridge": "write counters", "busy": "idle gantry uart",
+                    "alias": "isolate", "readback": "configuration or arm", "watchdog": "reset sequence",
                     "crossed": "side-specific", "no trip": "without", "completed": "without"}
         assert expected[fault] in suite["error"].lower(), suite
     # Reconnection returns durable results. Neither flash nor motion may be replayed.
@@ -241,7 +265,10 @@ def test_windows_supervisor_to_native_driver_proof(pilot, bench, monkeypatch, bo
 def test_dual_x_uses_dedicated_wired_grant_and_exact_candidate():
     key = str(uuid4())
     image = hashlib.sha256((firmware.REPO_ROOT / firmware.ARTIFACT_RELATIVE_PATH).read_bytes()).hexdigest()
-    assert image == contract.Z_PROOF_IMAGE
+    assert image == contract.NATIVE_GANTRY_IMAGE
+    assert contract.driver1_images(False, True, native_gantry=True) == (image,)
+    assert image not in contract.driver1_images(False, True)
+    assert image not in contract.driver1_images(False, False, True)
     assert image not in contract.driver1_images(True, False)
     image = contract.DUAL_X_IMAGE  # Previously qualified free-space binary is still pinned independently.
     assert image not in (contract.DRIVER1_IMAGE, contract.X_SEARCH_IMAGE)
@@ -253,6 +280,15 @@ def test_dual_x_uses_dedicated_wired_grant_and_exact_candidate():
     ns = {"__name__": "offline_worker"}
     exec(firmware.REMOTE_FIRMWARE_ROUNDTRIP, ns)
     assert ns["session_grant"](req)["max_attempts"] == 1
+    native = dict(req, native_gantry=True, attended_confirmation=contract.NATIVE_GANTRY_CONFIRMATION,
+                  development_artifact_sha256=contract.NATIVE_GANTRY_IMAGE,
+                  pilot_candidates=[dict(commit="a"*40, sha256=contract.NATIVE_GANTRY_IMAGE)])
+    assert ns["session_grant"](native)["max_attempts"] == 1
+    for changes in (dict(dual_x_proof=False), dict(attended_confirmation=contract.DUAL_X_CONFIRMATION),
+                    dict(native_gantry=False), dict(development_artifact_sha256=image),
+                    dict(x_threshold_search=True), dict(z_proof=True)):
+        with pytest.raises(ValueError):
+            ns["session_grant"](dict(native, **changes))
     for changes in (dict(dual_x_proof=False), dict(driver1_threshold_search=True), dict(driver1_frame_gap_edges=708),
                     dict(development_artifact_sha256=contract.DRIVER1_IMAGE), dict(socket6_sweep=True),
                     dict(attended_confirmation=contract.DRIVER1_CONFIRMATION), dict(released_tag="v1.3.4")):

@@ -50,6 +50,27 @@ def check_pair(lines):
     return [r, l, rr, rl, lr, ll]
 
 
+def check_native_checkout(lines, pair):
+    rows = [s for s in lines if s.startswith("[GantryUART]")]
+    if len(rows) != 2:
+        raise ValueError("Missing unique native gantry checkout")
+    setup = re.fullmatch(r"\[GantryUART\] ms=(\d+) transfers=(\d+) irq=(\d+) cycles=(\d+) idle=1", rows[0])
+    counts = re.fullmatch(r"\[GantryUART\] Z,Y,XR,XL=(\d+),(\d+),(\d+),(\d+)/(\d+),(\d+),(\d+),(\d+)", rows[1])
+    if not setup or not counts:
+        raise ValueError("Invalid native UART timing or isolation record")
+    ms, transfers, irq, cycles = map(int, setup.groups())
+    # 84 reads and 24 writes, with one quarter-bit interrupt per frame tick.
+    if not (0 < ms <= 10000 and transfers == 108 and irq == 84*1329 + 24*321 and 0 < cycles <= ms*180000):
+        raise ValueError("Incomplete native UART checkout timing")
+    values = list(map(int, counts.groups()))
+    before, after = values[:4], values[4:]
+    if (max(values) > 255 or after != [(n+6) % 256 for n in before] or
+            before[2:] != pair[:2] or after[2:] != pair[4:]):
+        raise ValueError("Native gantry write counters disagree with isolated configuration")
+    return dict(checkout_ms=ms, transfers=transfers, interrupts=irq, handler_cycles=cycles,
+                driver_order=["Z", "Y", "XR", "XL"], before=before, after=after)
+
+
 def score(side, seq, lines, status, acks):
     source = SOURCE[side]
     expected_dispatch = f"[DualX] dispatch={seq} depth=1 accepted={seq+1} retired={seq-1}"
@@ -73,6 +94,7 @@ def score(side, seq, lines, status, acks):
 
 class Trial(driver.Trial):
     selector = None
+    native_gantry = False
     fixture = "XFixture"
     hello_prefix = 0x58510000
     selectors = NAMES
@@ -136,6 +158,7 @@ class Trial(driver.Trial):
         self.diagnostic(2751)
         self.wait(lambda: "[Driver1Y] shared2208=transmitted" in self.lines, 2)
         counts = check_pair(self.lines)
+        checkout = check_native_checkout(self.lines, counts) if self.native_gantry else None
         xy = side == "left"
         if xy:
             for axis, op in enumerate((driver.HOME_X, driver.HOME_Y)):
@@ -168,6 +191,11 @@ class Trial(driver.Trial):
                     (row["Current_command"] == seq+1 and not row["Transport_paused"])):
                 raise ValueError("Unexpected execution or changed boot during the X proof")
         result = score(side, seq, self.lines[start:], self.status, self.acks)
+        if self.native_gantry:
+            motion = [s for s in self.lines[start:] if s.startswith("[GantryUART]")]
+            if motion != ["[GantryUART] motion transfers=0 irq=0 idle=1"]:
+                raise ValueError("Missing proof of idle gantry UART during motion")
+            result["native_uart"] = dict(checkout, motion_transfers=0, motion_interrupts=0)
         return dict(result, write_counters=counts, armed=marker, boot=self.generation, hello=self.hello_id)
 
 
@@ -236,7 +264,7 @@ class ZTrial(Trial):
                     control_ifcnt=control, arm_ifcnt=sensitive, queue=self.status, boot=self.generation, hello=self.hello_id)
 
 
-def run_trials(owner, folder, boot, safe_run, gate, continuity, witness=None, *, z_proof=False):
+def run_trials(owner, folder, boot, safe_run, gate, continuity, witness=None, *, z_proof=False, native_gantry=False):
     with owner.conn:
         owner.conn.execute("CREATE TABLE IF NOT EXISTS driver1_trials(session TEXT PRIMARY KEY)")
         owner.conn.execute("INSERT INTO driver1_trials VALUES(?)", (owner.id,))
@@ -259,6 +287,7 @@ def run_trials(owner, folder, boot, safe_run, gate, continuity, witness=None, *,
         with driver.port(driver.LOG, readonly=True) as debug:
             trial_class = ZTrial if z_proof else Trial
             trial = trial_class(leg, debug, boot, check, write)
+            trial.native_gantry = native_gantry
             trial.awaiting_reset = side == "left"
             with trial.record_log():
                 if trial.awaiting_reset:
@@ -270,7 +299,10 @@ def run_trials(owner, folder, boot, safe_run, gate, continuity, witness=None, *,
                     trial.command = command
                     try:
                         trial.handshake()
-                        gate("z-power" if z_proof else f"x-{side}-power", safe_run)
+                        power_gate = "z-power" if z_proof else f"x-{side}-power"
+                        if native_gantry and side == "right":
+                            power_gate = "native-x-power"
+                        gate(power_gate, safe_run)
                         continuity(210)
                         result = trial.proof(side)
                     except BaseException:

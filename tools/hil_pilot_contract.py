@@ -58,6 +58,8 @@ PREVIOUS_X_PROOF_IMAGES = ("d8e8929386be6dcd47c971b4a4483df473f369084032928c0610
                            "7804e09e6403b096f680233f7ae6798c1fe4634a7a99767e8c6586e6bd8dc1e4",
                            "2042df47df57ec24b633f6a8993349d28120f6009656c0ef1a3171d34edb8f7b")
 DUAL_X_CONFIRMATION = "I authorize the attended dual-X free-space DIAG checks on LC-001 with motor power initially off"
+NATIVE_GANTRY_CONFIRMATION = "I authorize the attended native gantry UART and dual-X free-space checks on LC-001 with motor power initially off"
+NATIVE_GANTRY_IMAGE = "8da25715801eb80c2af7c1d9a7f966be81253744f6d7bccf56dc0a33afa269fc"
 Z_PROOF_CONFIRMATION = "I authorize the attended supported DRIVER0 Z free-space DIAG check on LC-001 with motor power initially off"
 Z_PROOF_IMAGE = "10087775952ee2dbc0e48c3e94834e9fe82348220b34f7d82fc8cbde1ca17d05"
 Z_PROOF_RECOVERY = "I confirm Z is independently supported, all axes are stationary and motor power is off for release recovery"
@@ -75,7 +77,9 @@ ATTENDED_FIXTURES = {
 }
 
 
-def driver1_images(x_search, dual_x_proof, z_proof=False):
+def driver1_images(x_search, dual_x_proof, z_proof=False, native_gantry=False):
+    if native_gantry:
+        return (NATIVE_GANTRY_IMAGE,) if dual_x_proof and not (x_search or z_proof) else ()
     if z_proof:
         return (Z_PROOF_IMAGE,)
     if x_search:
@@ -107,6 +111,9 @@ def fixture_grant(action, request, *, preview=False):
                                                     frame_search or request.get("dual_x_proof"))):
         raise ValueError("X frame search requires its own fixture and independent X contact bounds")
     dual_x = request.get("dual_x_proof", False)
+    native = request.get("native_gantry", False)
+    if type(native) is not bool or (native and not dual_x):
+        raise ValueError("Native gantry UART requires the dual-X free-space proof")
     if type(dual_x) is not bool or (dual_x and (action != "attended-driver1" or gap is not None or frame_search)):
         raise ValueError("Dual-X requires its own free-space fixture without a Y frame search or gap")
     if type(frame_search) is not bool or (frame_search and action != "attended-driver1"):
@@ -142,7 +149,9 @@ def fixture_grant(action, request, *, preview=False):
     if selected != [ATTENDED_FIXTURES.get(action)]:
         raise ValueError("Conflicting attended fixture or missing session ID")
     key, phrase = selected[0]
-    if z_proof:
+    if native:
+        phrase = NATIVE_GANTRY_CONFIRMATION
+    elif z_proof:
         phrase = Z_PROOF_CONFIRMATION
     elif x_search:
         phrase = X_SEARCH_CONFIRMATION

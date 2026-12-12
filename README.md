@@ -4847,6 +4847,8 @@ For LC-001’s dual-X free-space checkout, build with `-DiagnosticsProfile DualX
 
 For the supported DRIVER0 Z check, use the `ZProof` build and `-Action Attended-Driver1 -ZProof`. One attended session covers Z UART checkout, free travel in both directions, a sensitive PE1 stop with a real reverse move queued, and verified release restoration after power-off. [Z wiring and test bounds](firmware/docs/lc001_gantry_stallguard_wiring.md#install-driver0-for-the-z-free-space-check)
 
+For four native gantry UARTs, build with `-DiagnosticsProfile GantryUart` and use `-Action Attended-Driver1 -DualXProof -NativeGantry`. This separate candidate requires all four gantry drivers at address 0. It verifies driver isolation and records TIM11 activity during paired-X free-space checks. [Native jumper map, test and rollback](firmware/docs/lc001_gantry_stallguard_wiring.md#convert-the-tested-z-fixture-to-native-gantry-uart)
+
 Use `-Action Attended-Driver1 -XThresholdSearch` with the paired-X contact candidate for the X home-side frame campaign. The Pi starts both X drivers at SGTHRS 24 and searches 1–48 at matched speeds. A protection pass requires DIAG within 320 commanded X edges of earliest contact. The MCU records late trips out to 2,000 edges after the raw X switch at the slow speed and 2,500 at the fast speed. [Fixture, reference acceptance, motion limits and evidence](firmware/docs/lc001_gantry_stallguard_wiring.md#paired-x-threshold-search)
 
 ```powershell

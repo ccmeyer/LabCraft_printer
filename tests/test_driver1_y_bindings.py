@@ -55,12 +55,31 @@ def test_dual_x_side_vector_and_timer_share_the_same_physical_interlock():
     assert "xTrip = mask; inhibitXY();" in observe
     assert "observeXDiag()" in body("Driver1Y.cpp", "bool Driver1Y_Ready()")
     assert "Driver1Y_RecordStoppedEdges(DRIVER_DIRECT_X" in body("Stepper.cpp", "void Stepper::_stepTick()")
-    for pad, pin, port in (("RightPad", 3, "GPIOD"), ("LeftPad", 6, "GPIOE")):
-        binding = body("Driver1Y.cpp", "struct " + pad)
-        assert f"bit = {pin}" in binding and f"return {port};" in binding
+    source = (SRC / "Driver1Y.cpp").read_text()
+    assert "rightPad{GPIOD, 3}, leftPad{GPIOE, 6}" in source
+    assert "constexpr uint8_t leftAddress = 1;" in source
     writer = body("TMC2208Driver.cpp", "bool sendOnPrintSocket(")
     assert "if (disabled)" in writer and "DualX::transmit2208(line, packet, bitCycles)" in writer
     assert "GPIOF->BSRR" in body("TMC2208Driver.cpp", "struct SharedPdn")
+
+
+def test_native_pins_and_shared_timer_do_not_leave_an_idle_irq_or_usart6_transmitter():
+    source = (SRC / "Driver1Y.cpp").read_text()
+    assert "rightPad{GPIOC, 6}, leftPad{GPIOC, 7}" in source
+    assert "constexpr uint8_t leftAddress = 0;" in source
+    assert "zPad{GPIOC, 4}" in source and "yPad{GPIOD, 11}" in source
+    setup = body("Driver1Y.cpp", "void Driver1Y_Init()")
+    assert "native.Pin = GPIO_PIN_4 | GPIO_PIN_6 | GPIO_PIN_7;" in setup
+    assert "native.Mode = GPIO_MODE_INPUT;" in setup
+    init = body("main.c", "static void MX_USART6_UART_Init(void)\n{")
+    assert init.index("#if LC_GANTRY_UART") < init.index("return;") < init.index("HAL_UART_Init")
+    assert "GantryUart::irq();" in body("Driver1Y.cpp", "void TIM1_TRG_COM_TIM11_IRQHandler(")
+    timer = (SRC.parent / "Inc" / "TmcFrameTimer.h").read_text()
+    bus = (SRC.parent / "Inc" / "GantryUart.h").read_text()
+    assert bus.index("if (available) owner = &line") < bus.index("ok = operation()") < bus.index("owner = nullptr;", bus.index("ok = operation()"))
+    assert "waitMinimum(*this, cycles, [] { vTaskDelay(1); })" in bus
+    assert timer.index("NVIC_DisableIRQ(uartIRQ)") < timer.index("NVIC_ClearPendingIRQ(uartIRQ)") < timer.index("__HAL_RCC_TIM11_CLK_DISABLE()")
+    assert "if (_axis != X_AXIS && _axis != Y_AXIS) return true;" in body("Stepper.cpp", "bool Stepper::_driver1BlocksStart()")
 
 
 def test_shared_setup_uses_boot_driver_and_all_installed_enable_inputs_before_x():

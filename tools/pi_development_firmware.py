@@ -1080,7 +1080,8 @@ def execute_firmware(request, owner):
                                     origin)
                                 return next_boot, raw["run_id"]
                             result["trials"] = dual_x_run.run_trials(owner, folder, boot, prior_raw["run_id"],
-                                                                    gate, continuity, x_witness)
+                                                                    gate, continuity, x_witness,
+                                                                    native_gantry=request.get("native_gantry", False))
                         else:
                             result["trials"] = driver1_y_run.run_trials(
                                 owner, folder, boot, prior_raw["run_id"], request["driver1_frame_gap_edges"], gate,
@@ -1527,7 +1528,8 @@ def session_grant(request):
     elif request.get("socket6_y_sweep"):
         motor_image = SOCKET6_Y_IMAGE
     if driver1 and request.get("development_artifact_sha256") not in driver1_images(
-            request.get("x_threshold_search"), request.get("dual_x_proof"), request.get("z_proof")):
+            request.get("x_threshold_search"), request.get("dual_x_proof"), request.get("z_proof"),
+            request.get("native_gantry")):
         raise ValueError("Wrong candidate for the DRIVER1 fixture")
     if motor6 and request.get("development_artifact_sha256") != motor_image:
         raise ValueError("Wrong candidate for the selected socket 6 fixture")
@@ -1715,7 +1717,7 @@ def firmware_session(request, attendance_fd=None):
         if owner.previous_sessions:
             has_gates = owner.conn.execute("SELECT 1 FROM sqlite_master WHERE name='motion_2019_gates'").fetchone()
             powered = [sid for sid in owner.previous_sessions if has_gates and owner.conn.execute(
-                "SELECT 1 FROM motion_2019_gates WHERE session=? AND stage IN ('fixture','print-fixture','socket6-fixture','socket6-sweep-fixture','socket6-diag-fixture','socket6-y-fixture','socket6-y-contact-fixture','socket6-y-search-fixture','socket6-y-free-fixture','driver1-y-reset','driver1-frame-power','driver1-search-power','driver1-x-search-power','driver1-x-right-power','driver1-x-left-power','driver1-z-power')", (sid,)).fetchone()]
+                "SELECT 1 FROM motion_2019_gates WHERE session=? AND stage IN ('fixture','print-fixture','socket6-fixture','socket6-sweep-fixture','socket6-diag-fixture','socket6-y-fixture','socket6-y-contact-fixture','socket6-y-search-fixture','socket6-y-free-fixture','driver1-y-reset','driver1-frame-power','driver1-search-power','driver1-x-search-power','driver1-x-right-power','driver1-native-x-power','driver1-x-left-power','driver1-z-power')", (sid,)).fetchone()]
             if owner.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='driver1_trials'").fetchone():
                 powered = [sid for sid in owner.previous_sessions if sid in powered or owner.conn.execute(
                     "SELECT 1 FROM driver1_trials WHERE session=?", (sid,)).fetchone()]
@@ -2205,6 +2207,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--driver1-threshold-search", action="store_true", help="Automatic scored DRIVER1 contact and free-space series")
     parser.add_argument("--x-threshold-search", action="store_true", help="Paired X threshold search at the home-side frame")
     parser.add_argument("--dual-x-proof", action="store_true", help="Independent X driver checkout and two bounded free-space DIAG stops")
+    parser.add_argument("--native-gantry", action="store_true", help="Use four address-zero native ports with the dual-X proof")
     parser.add_argument("--z-proof", action="store_true", help="Supported DRIVER0 Z free-space hold and queue check")
     parser.add_argument("--attended-driver1-id", help="Single-use DRIVER1 Y home-side frame-stop session UUID")
     parser.add_argument("--attended-socket6-id", help="Single-use unloaded motor session UUID")
@@ -2245,7 +2248,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     envelope = args.action == "attended-2019"
     driver1 = args.action == "attended-driver1"
-    driver_images = pilot_contract.driver1_images(args.x_threshold_search, args.dual_x_proof, args.z_proof)
+    driver_images = pilot_contract.driver1_images(args.x_threshold_search, args.dual_x_proof, args.z_proof, args.native_gantry)
     motor6 = args.action == "attended-socket6"
     motor6_image = pilot_contract.SOCKET6_SWEEP_IMAGE if args.socket6_sweep else pilot_contract.SOCKET6_MOTOR_IMAGE
     if args.socket6_diag_stop:
@@ -2426,7 +2429,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                             "DIAG through 1248 after raw X crossing meets protection timing; record later DIAG until cutoff at 2000 slow or 2500 fast; release 3200 edges and re-home",
                             "confirm motor power OFF and restore released SAFE"]
             elif args.dual_x_proof:
-                sequence = ["candidate SAFE", "verify both X drivers and PF2 broadcast with bridges disabled",
+                checkout = ("verify PC4, PD11, PC6, PC7 at address 0, PF2 broadcast and idle UART during both moves"
+                            if args.native_gantry else "verify both X drivers and PF2 broadcast with bridges disabled")
+                sequence = ["candidate SAFE", checkout,
                             "right-sensitive short X move and queued WAIT", "power OFF, witnessed reset and SAFE",
                             "fresh checkout, home X/Y, left-sensitive short diagonal and queued WAIT",
                             "confirm motor power OFF, release SAFE and restore normal host access"]
@@ -2464,6 +2469,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sequence = ["candidate SAFE", "print fixture confirmation", "operator calibrates head and prints array in app",
                             "close app and confirm unloaded, vented and inhibited", "release SAFE"]
             print(json.dumps({"action": args.action, "sequence": sequence,
+                              **({"native_gantry": True} if args.native_gantry else {}),
                               **({"z_proof": True} if args.z_proof else {"x_threshold_search": True} if args.x_threshold_search else {"dual_x_proof": True} if args.dual_x_proof else
                                  {"driver1_frame_gap_edges": args.driver1_frame_gap_edges} if driver1 else {}),
                               **({"optimized_session": pilot_contract.LC001_OPTIMIZED_SESSION,
@@ -2687,6 +2693,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     request["x_threshold_search"] = True
                 elif args.dual_x_proof:
                     request["dual_x_proof"] = True
+                    if args.native_gantry:
+                        request["native_gantry"] = True
                 elif driver1:
                     request["driver1_frame_gap_edges"] = args.driver1_frame_gap_edges
                     if args.driver1_threshold_search:

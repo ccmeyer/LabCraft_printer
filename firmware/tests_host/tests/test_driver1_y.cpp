@@ -8,6 +8,7 @@
 #include "OrchestratorCompletionPolicy.h"
 #include <deque>
 #include "ZStallGuardProof.h"
+#include "GantryUartPolicy.h"
 
 namespace {
 struct Carrier {
@@ -41,6 +42,71 @@ struct Snapshot {
 }
 
 TEST_GROUP(Driver1Y) {};
+
+TEST(Driver1Y, NativePortsVerifyAllPeersBeforeWritingAndDetectCrossWiring) {
+    for (unsigned fault = 0; fault < 7; ++fault) {
+        Carrier z, y, right, left;
+        if (fault == 1) left.registers[6] |= 4;  // legacy MS1 jumper
+        if (fault == 2) right.failAt = 2;
+        if (fault == 3) z.leak = &y;
+        if (fault == 4) left.leak = &z;
+        if (fault == 5) right.leak = &left;
+        if (fault == 6) y.ack = false;
+        GantryUart::Counts before{}, after{};
+        DualX::Identity pair;
+        const char *error = GantryUart::checkout(z, y, right, left, before, after, pair);
+        CHECK_EQUAL(fault != 0, error != nullptr);
+        if (fault == 1 || fault == 2) LONGS_EQUAL(0, z.writes+y.writes+right.writes+left.writes);
+        if (!fault) {
+            LONGS_EQUAL(108, z.transactions+y.transactions+right.transactions+left.transactions);
+            LONGS_EQUAL(0, z.registers[0x14]);
+            LONGS_EQUAL(20, y.registers[0x40]);
+            LONGS_EQUAL(4, after.left);
+            LONGS_EQUAL(4, after.right);
+            LONGS_EQUAL(4, after.z);
+            LONGS_EQUAL(4, after.y);
+        }
+    }
+}
+
+TEST(Driver1Y, NativeArmUsesOnlyTwoWritesAndRejectsStaleOrCoupledDrivers) {
+    for (unsigned fault = 0; fault < 7; ++fault) {
+        Carrier z, y, right, left;
+        z.registers[2] = y.registers[2] = right.registers[2] = left.registers[2] = 255;
+        const GantryUart::Counts verified{255,255,255,255};
+        if (fault == 2) z.registers[2] = 0;
+        if (fault == 3) left.registers[2] = 0;
+        if (fault == 4) right.leak = &left;
+        if (fault == 5) left.leak = &y;
+        if (fault == 6) right.ack = false;
+        const bool ok = GantryUart::arm(z, y, right, left, verified, fault == 0);
+        CHECK_EQUAL(fault < 2, ok);
+        LONGS_EQUAL(0, z.writes+y.writes);
+        if (fault == 2 || fault == 3) LONGS_EQUAL(0, right.writes+left.writes);
+        if (ok) {
+            LONGS_EQUAL(1, right.writes);
+            LONGS_EQUAL(1, left.writes);
+            LONGS_EQUAL(fault == 0 ? 255 : 0, right.registers[0x40]);
+            LONGS_EQUAL(fault == 0 ? 0 : 255, left.registers[0x40]);
+            CHECK_FALSE(GantryUart::arm(z, y, right, left, verified, false));
+        }
+    }
+}
+
+TEST(Driver1Y, UartQuietTimeYieldsAndStillHonorsTheGuardAndAbsoluteTimeout) {
+    struct Clock {
+        uint32_t cycle = 0xfffffff0u, ms = 0;
+        bool tripped = false;
+        const char *service() const { return tripped ? "DIAG" : nullptr; }
+        uint32_t now() const { return cycle; }
+        uint32_t millis() const { return ms; }
+    } clock;
+    CHECK(!GantryUart::waitMinimum(clock, 34, [&] { clock.cycle += 10; ++clock.ms; }));
+    LONGS_EQUAL(4, clock.ms);
+    STRCMP_EQUAL("wait_timeout", GantryUart::waitMinimum(clock, 34, [&] { ++clock.ms; }));
+    LONGS_EQUAL(29, clock.ms);
+    STRCMP_EQUAL("DIAG", GantryUart::waitMinimum(clock, 34, [&] { clock.tripped = true; }));
+}
 
 TEST(Driver1Y, ZTripFreezesEitherStepLevelAndRetiresQueuedMotion) {
     using namespace ZStallGuard;

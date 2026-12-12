@@ -1564,6 +1564,9 @@ bool Stepper::_driver1BlocksStart() const {
   // The Z qualification carrier is the only bridge this image may enable.
   return _axis != Z_AXIS || !ZProof_Ready() || Driver1Y_Faulted();
 #else
+#if LC_GANTRY_UART
+  if (_axis != X_AXIS && _axis != Y_AXIS) return true;
+#endif
   if (Driver1Y_SharedSending()) return true;
   if (_axis == X_AXIS) return !Driver1Y_Ready() || !Driver1Y_SharedReady();
   if (_axis == Y_AXIS) return !Driver1Y_Ready();

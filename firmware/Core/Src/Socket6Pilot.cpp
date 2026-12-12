@@ -65,7 +65,8 @@ void uartTimerIRQ() {
         motorTick(*activeTrain);
         return;
     }
-    TmcFrameTimer::irq<UartPin>([] {
+    UartPin uartPin;
+    TmcFrameTimer::irq(uartPin, [] {
         if (pendingArm && !pendingArm->captured && !(EXTI->PR & GPIO_PIN_15) && !(GPIOG->IDR & GPIO_PIN_15))
             pendingArm->armed = true;
     });

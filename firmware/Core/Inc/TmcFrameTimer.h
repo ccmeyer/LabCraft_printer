@@ -13,11 +13,10 @@ volatile uint32_t missedCycles = 0;
 uint32_t previousTick = 0, quarterCycles = 0;
 bool firstTick = false;
 
-template<class Pin, class OnSpeedEnable> void irq(OnSpeedEnable onSpeedEnable) {
+template<class Pin, class OnSpeedEnable> void irq(Pin &pin, OnSpeedEnable onSpeedEnable) {
     auto *frame = activeFrame;
     if (!frame || !(TIM11->SR & TIM_SR_UIF)) return;
     TIM11->SR = 0;
-    Pin pin;
     const uint32_t now = pin.now();
     const uint32_t elapsed = now - previousTick;
     previousTick = now;
@@ -92,22 +91,22 @@ template<class Pin> const char *clockFrame(Pin &pin, Socket6::ClockedFrame &fram
     return nullptr;
 }
 
-template<class Pad> class Line {
-    static constexpr uint32_t uart = 1u << Pad::bit;
-    static constexpr uint32_t mode = 3u << (2 * Pad::bit);
+template<class Pad> class Line : public Pad {
+    uint32_t uart() const { return 1u << this->bit; }
+    uint32_t mode() const { return 3u << (2 * this->bit); }
 public:
     const char *(*motionGuard)(void *) = nullptr;
     void *motionContext = nullptr;
     const char *service() const { return motionGuard ? motionGuard(motionContext) : nullptr; }
     uint32_t millis() const { return HAL_GetTick(); }
     uint32_t now() const { return DWT->CYCCNT; }
-    bool level() const { return (Pad::port()->IDR & uart) != 0; }
-    void drive(bool high) { Pad::port()->BSRR = high ? uart : uart << 16; }
+    bool level() const { return (this->port()->IDR & uart()) != 0; }
+    void drive(bool high) { this->port()->BSRR = high ? uart() : uart() << 16; }
     void startHigh() {
         drive(true);
-        MODIFY_REG(Pad::port()->MODER, mode, 1u << (2 * Pad::bit));
+        MODIFY_REG(this->port()->MODER, mode(), 1u << (2 * this->bit));
     }
-    void release() { CLEAR_BIT(Pad::port()->MODER, mode); }
+    void release() { CLEAR_BIT(this->port()->MODER, mode()); }
     const char *clockFrame(Socket6::ClockedFrame &frame, uint32_t quarter, uint32_t &late) {
         return TmcFrameTimer::clockFrame(*this, frame, quarter, late);
     }

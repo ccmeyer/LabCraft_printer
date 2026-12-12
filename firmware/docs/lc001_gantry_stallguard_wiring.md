@@ -2,6 +2,8 @@
 
 For the **non-Pro BIGTREETECH Octopus v1.1, STM32F446ZE, and BTT TMC2209 V1.3 carriers**. LC-001 has a qualified Y installation and a hardware-verified dual-X free-space checkout. To convert the paired-X fixture for the first Z trial, follow [Install DRIVER0 for the Z free-space check](#install-driver0-for-the-z-free-space-check). Keep motor power off until the attended runner asks for power.
 
+For the next native-socket build, see [Convert the tested Z fixture to native gantry UART](#convert-the-tested-z-fixture-to-native-gantry-uart). The four-wire X instructions and socket drawing describe the earlier external-UART harness used for the first Z check.
+
 ## Connect the four X signal wires
 
 Use the two empty **driver sockets** as GPIO headers. Keep DRIVER6 and DRIVER7 empty of carriers. All motor cables stay in their original motor connectors. Use a snug insulated male contact at each empty female socket, a female contact at each exposed post, and secure the leads clear of the carriers and heatsinks. All signals share the board’s existing 3.3 V logic reference; the harness needs four signal leads, no breadboard and no added pull-up.
@@ -60,6 +62,29 @@ The starting point is the tested dual-X/PF2 harness above. Photograph DRIVER0, i
 The `ZProof` image uses TIM10 and the ordinary direct Z move. In clear space the runner commands 800 logical units away from home and 800 back at 2,000 units/s, then verifies both reported endpoints. The carriage needs free travel and a mechanical catch or counterbalance that can arrest it if torque disappears. The sensitive proof sets SGTHRS 255 while the bridge is holding and commands 800 units away from home with a 50-unit reverse already queued. A missed trip can execute both bounded moves. A physical obstacle is unnecessary. SGTHRS 255 is a diagnostic setting.
 
 A pass requires PC4 driver identity and write counters, a PE1 DIAG after at least one STEP edge and before the endpoint, active Z enable, and retirement of the unexecuted reverse. The trip leaves STEP at its last level and EN asserted. Actual holding force, vertical displacement and direction require the attended observation. Afterward, secure Z, switch motor power off and confirm safe reset for release restoration and SAFE 30/30. For wiring rollback to the paired-X fixture, isolate all power, remove the J16-1 wire, restore the photographed DRIVER0 carrier, shunts and Z PDN branch, and check P/R continuity. Returning to powered release operation also requires the original released driver harness described below.
+
+### LC-001 Z result
+
+The attended check on `8ffc5835` used the external X UART wires. Session `57136e5d-1299-45dc-b52c-00473183200b` recorded control positions 800 and 0, IFCNT 0 → 6 → 8 and a PE1 DIAG at 384 of 800 commanded edges. EN stayed asserted. The MCU paused with depth 0, last completed 5, last accepted and retired 7. The reverse never dispatched. Candidate and restored `v1.3.1` both passed SAFE 30/30. This establishes the electronic stop and queue behavior. The motor has no encoder and the check does not measure holding force or select an operating threshold.
+
+## Convert the tested Z fixture to native gantry UART
+
+Use this layout **only with the GantryUart candidate**. With Z supported, isolate motor and logic supplies including USB/Pi backfeed and verify zero VM and 3V3 before touching a driver. Photograph the initial jumpers and leads. Keep both drivers in their original sockets.
+
+| Axis | Remove | Fit or retain | Private UART | DIAG |
+| --- | --- | --- | --- | --- |
+| Z, DRIVER0 | — | J1C 7–8 only | PC4 | J16-1 to DRIVER6 hole 4 via J25C 7–8 |
+| Y, DRIVER1 | — | J2C 7–8 only | PD11 | J17-1 to J23-2, PG15 |
+| X right, DRIVER2 | Top PDN wire to DRIVER7 hole 4 | J8C 7–8 only | PC6 | J18-1 to DRIVER6 hole 7 |
+| X left, DRIVER3 | Top PDN wire to DRIVER7 hole 7 **and J9A 2–3** | J9C 7–8 only | PC7 | J19-1 to DRIVER6 hole 8 |
+
+Lift the X carriers to reach their jumpers and reinstall EN to EN, VM to VM. Check the C-row center (pin 8) reaches socket control hole 4. Pin 7 is opposite the 3V3 end. Leave every 8–9 pair open. The four gantry top PDN posts must be isolated from each other and from the P/R trunk. Check each port with the board unpowered. The unused DRIVER7 J24C 7–8 shunt can be removed. Preserve DRIVER6's three DIAG connections, all motor plugs, optical switches, SWD and the existing P/R TMC2208 broadcast through PF2 and J14C 7–8.
+
+Build with `-DiagnosticsProfile GantryUart`. Use the Windows firmware wrapper with `-Action Attended-Driver1 -DualXProof -NativeGantry`, its own fixture grant and the pinned candidate. Start with motor power off and follow the [dual-X free-space procedure](#attended-dual-x-checkout). The first prompt now requires native wiring. Both boots configure Z, Y, X right and X left in sequence at address zero with all bridges disabled. Z stays disabled, with its stall window off. The paired-X test is the only powered motion in this qualification, including X/Y homing before the second proof. A power interruption requires a fresh reset and checkout.
+
+Each leg records checkout milliseconds, TIM11 handler cycles and interrupts, transfer count and four write-counter pairs under `native_uart`. The timer services 84 reads and 24 writes at checkout. The handler cycle sum measures time inside the handler body, excluding entry/exit and task work. Arming rechecks all counters and writes only the two X sensitivities. Between arming and the logged fault the acceptance limit is zero transfers, zero TIM11 interrupts and an idle timer. The Pi rejects incomplete records. No frame contact or threshold search is part of this check.
+
+After recovery keep motor power off. To return to the Z-test harness, isolate all power, open J8C and J9C, restore J9A 2–3 and J24C 7–8, then restore both external X UART wires using the table above. Ordinary released operation needs the original released harness and drivers as described below.
 
 ## Reserve two stall inputs for the pressure regulators
 
