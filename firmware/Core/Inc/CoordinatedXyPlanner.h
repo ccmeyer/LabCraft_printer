@@ -121,14 +121,23 @@ struct Cursor {
   bool complete = false;
 };
 
-constexpr EdgeMask operator|(EdgeMask lhs, EdgeMask rhs) {
+// These tiny mask operations otherwise call out to Debug wrappers, even
+// inside the locally optimized TIM2 executor. Keep the change scoped to
+// the guarded gantry builds.
+#if LC_GANTRY_STALLGUARD && defined(__GNUC__) && !defined(UNIT_TEST)
+#define LC_XY_MASK_INLINE __attribute__((always_inline))
+#else
+#define LC_XY_MASK_INLINE
+#endif
+LC_XY_MASK_INLINE constexpr EdgeMask operator|(EdgeMask lhs, EdgeMask rhs) {
   return static_cast<EdgeMask>(static_cast<uint8_t>(lhs) |
                                static_cast<uint8_t>(rhs));
 }
 
-constexpr bool contains(EdgeMask mask, EdgeMask axis) {
+LC_XY_MASK_INLINE constexpr bool contains(EdgeMask mask, EdgeMask axis) {
   return (static_cast<uint8_t>(mask) & static_cast<uint8_t>(axis)) != 0u;
 }
+#undef LC_XY_MASK_INLINE
 
 PlanStatus prepare(const PlanRequest& request, CoordinatedXyPlan& plan);
 TraceStatus begin(const CoordinatedXyPlan& plan, Cursor& cursor);

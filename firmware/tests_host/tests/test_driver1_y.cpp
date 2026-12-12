@@ -474,6 +474,69 @@ TEST(Driver1Y, CoordinatedTripCutsBothAxesAndOnlyCleansUpHighPinsInEitherDirecti
     }
 }
 
+TEST(Driver1Y, Timing2097PreservesChecksumsAndInhibitsAtPhaseBoundaries) {
+    using namespace CoordinatedXyExecutor;
+    using CoordinatedXyPlanner::EdgeMask;
+    auto referenceHash = [](uint32_t hash, uint32_t word) {
+        for (unsigned byte = 0; byte < 4; ++byte) {
+            hash = (hash ^ (word & 255u)) * 16777619u;
+            word >>= 8;
+        }
+        return hash;
+    };
+    const int legs[][2] = {{43900, 0}, {-43900, 0}, {0, 33500},
+                           {0, -33500}, {43900, 33500}, {-43900, -33500}};
+    for (const auto& leg : legs) {
+        CoordinatedXyPlanner::PlanRequest req{};
+        req.deltaX = leg[0];
+        req.deltaY = leg[1];
+        req.xLimits = req.yLimits = {40000, 140000};
+        req.timer = {90000000, UINT32_MAX, 2000};
+        CoordinatedXyPlanner::CoordinatedXyPlan plan{};
+        CHECK(CoordinatedXyPlanner::prepare(req, plan) == CoordinatedXyPlanner::PlanStatus::Ready);
+        Cursor cursor{};
+        CHECK(arm(plan, cursor) == ArmStatus::Ready);
+        CHECK(start(cursor) == ControlDisposition::Deferred);
+        uint32_t masks = 2166136261u, periods = masks;
+        const auto cruise = plan.accelerationEdges, decel = cruise + plan.cruiseEdges;
+        CHECK(cruise && plan.cruiseEdges && plan.decelerationEdges);
+        for (unsigned i = 0; i < plan.masterEdges; ++i) {
+            // Inject into a copy so each leg also runs to normal completion.
+            if (i == 0 || i + 1 == cruise || i == cruise || i == plan.masterEdges / 2 ||
+                i + 1 == decel || i == decel || i + 1 == plan.masterEdges) {
+                for (unsigned pin : {1u, 2u, 3u, 15u}) for (bool pending : {false, true}) {
+                    Cursor stopped = cursor;
+                    TickResult fault{};
+                    Driver1Y::Interlock lock;
+                    CHECK(lock.begin());
+                    lock.finish(true);
+                    const unsigned bit = 1u << pin;
+                    bool inhibited = false;
+                    if (GantryUart::sources(!pending && pin != 15 ? bit : 0,
+                                            !pending && pin == 15 ? bit : 0, pending ? bit : 0))
+                        lock.trip([&] { inhibited = true; });
+                    CHECK(inhibited && !lock.ready());
+                    CHECK(Driver1Y::trippedXyTick(plan, stopped, fault) == TickStatus::Faulted);
+                    CHECK(fault.stopTimer && fault.signalDone && fault.highMask == EdgeMask::None);
+                    CHECK_EQUAL(cursor.xStepHigh, CoordinatedXyPlanner::contains(fault.lowMask, EdgeMask::X));
+                    CHECK_EQUAL(cursor.yStepHigh, CoordinatedXyPlanner::contains(fault.lowMask, EdgeMask::Y));
+                    LONGS_EQUAL(i, stopped.plannedEdgeEvents);
+                    CHECK(onTimerUpdate(plan, stopped, fault) == TickStatus::InvalidState);
+                }
+            }
+            masks = referenceHash(masks, static_cast<uint32_t>(cursor.cachedEvent.mask));
+            periods = referenceHash(periods, cursor.cachedEvent.arr);
+            TickResult tick{};
+            onTimerUpdate(plan, cursor, tick);
+        }
+        CHECK(cursor.state == State::Completed);
+        LONGS_EQUAL(plan.xEdges, cursor.xActiveEdges);
+        LONGS_EQUAL(plan.yEdges, cursor.yActiveEdges);
+        UNSIGNED_LONGS_EQUAL(masks, cursor.maskChecksum);
+        UNSIGNED_LONGS_EQUAL(periods, cursor.arrChecksum);
+    }
+}
+
 TEST(Driver1Y, FaultDiscardsPendingAndAlreadyDequeuedMovesWithoutAcknowledgingExecution) {
     Driver1Y::Interlock lock;
     CHECK(lock.begin());

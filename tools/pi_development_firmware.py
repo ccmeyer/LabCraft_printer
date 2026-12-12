@@ -2424,7 +2424,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     raise FirmwareWorkflowError("Wrong candidate for the DRIVER1 fixture")
                 if timing2097 and plan[0]["sha256"] != pilot_contract.TIMING_IMAGE:
                     raise FirmwareWorkflowError("Wrong candidate for the guarded 2097 fixture")
-                if envelope and not timing2097 and plan[0]["sha256"] == pilot_contract.TIMING_IMAGE:
+                if envelope and not timing2097 and plan[0]["sha256"] in (
+                        pilot_contract.TIMING_BASELINE_IMAGE, pilot_contract.TIMING_IMAGE):
                     raise FirmwareWorkflowError("The guarded timing candidate requires attended-2097")
                 if motor6 and plan[0]["sha256"] != motor6_image:
                     raise FirmwareWorkflowError("Wrong candidate for the selected socket 6 fixture")

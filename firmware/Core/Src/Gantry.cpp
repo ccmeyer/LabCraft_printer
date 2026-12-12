@@ -137,7 +137,8 @@ bool gantryCycleCounterReady() {
 LC_COORDINATED_HW_ALWAYS_INLINE
 void gantrySaturatingIncrement(volatile uint32_t& value,
                                volatile uint32_t& saturationFlags) {
-  if (value == std::numeric_limits<uint32_t>::max()) {
+  constexpr uint32_t maximum = std::numeric_limits<uint32_t>::max();
+  if (value == maximum) {
     saturationFlags |= 1u;
     return;
   }
@@ -723,7 +724,7 @@ bool Gantry::_handleCoordinatedTim2BodyFromIsr() {
           _coordinatedY->_coordinatedLimitAssertedFast(), entryCycle);
     }
     if (!xLimitConfirmed
-#if LC_DUAL_X
+#if LC_DUAL_X && !LC_GANTRY_STALLGUARD
         || Driver1Y_XSearchActive()
 #endif
         ) {
@@ -731,6 +732,9 @@ bool Gantry::_handleCoordinatedTim2BodyFromIsr() {
     }
   }
 #if LC_DRIVER1_Y
+  // The normal four-driver harness cannot own a frame search. Never
+  // consume an optical limit as a calibration crossing on this path.
+#if !LC_GANTRY_STALLGUARD
 #if LC_DUAL_X
   if (Driver1Y_XSearchActive()) {
     if (Driver1Y_FrameTick(_coordinatedXEdgeOffset + _coordinatedCursor.xActiveEdges,
@@ -739,6 +743,7 @@ bool Gantry::_handleCoordinatedTim2BodyFromIsr() {
 #endif
   if (Driver1Y_FrameTick(_coordinatedYEdgeOffset + _coordinatedCursor.yActiveEdges,
                          yLimitConfirmed, xLimitConfirmed)) yLimitConfirmed = false;
+#endif
   const bool driver1Tripped = !Driver1Y_Ready();
   if (driver1Tripped) {
     // A DIAG fault takes precedence over an endstop reported on the same tick.
@@ -830,7 +835,7 @@ bool Gantry::_handleCoordinatedTim2BodyFromIsr() {
   const uint32_t emittedEdgeCycle =
       physicalEdgeEmitted ? gantryCycleNow() : 0u;
 
-#if LC_DRIVER1_Y
+#if LC_DRIVER1_Y && !LC_GANTRY_STALLGUARD
 #if LC_DUAL_X
   if (Driver1Y_XSearchActive()) {
     if ((accountMask & xMask) != 0u)

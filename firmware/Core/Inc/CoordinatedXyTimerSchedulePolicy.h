@@ -14,6 +14,10 @@ struct Decision {
   uint32_t remainingTicks = 0u;
 };
 
+// Minimize time between sampling CNT and acting on the unchanged guard.
+#if LC_GANTRY_STALLGUARD && defined(__GNUC__) && !defined(UNIT_TEST)
+__attribute__((always_inline))
+#endif
 constexpr Decision decide(bool physicalEdgeEmitted,
                           bool stopTimer,
                           bool timerSampleValid,

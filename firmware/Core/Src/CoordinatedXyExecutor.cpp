@@ -23,8 +23,17 @@ bool anyStepHigh(const Cursor& cursor) {
   return cursor.xStepHigh || cursor.yStepHigh;
 }
 
+#if LC_GANTRY_STALLGUARD
+LC_COORDINATED_EDGE_ALWAYS_INLINE
+#else
 LC_COORDINATED_EDGE_OPTIMIZED
+#endif
 uint32_t hashWord(uint32_t checksum, uint32_t value) {
+  // Both hashes are required on every edge. Unroll the four byte updates
+  // so the mask's three zero bytes and the constant shifts fold away.
+#if LC_GANTRY_STALLGUARD && defined(__GNUC__) && !defined(UNIT_TEST)
+#pragma GCC unroll 4
+#endif
   for (uint32_t shift = 0u; shift < 32u; shift += 8u) {
     checksum ^= (value >> shift) & 0xFFu;
     checksum *= 16777619u;
@@ -34,7 +43,8 @@ uint32_t hashWord(uint32_t checksum, uint32_t value) {
 
 LC_COORDINATED_EDGE_ALWAYS_INLINE
 void saturatingIncrement(uint32_t& value) {
-  if (value != std::numeric_limits<uint32_t>::max()) ++value;
+  constexpr uint32_t maximum = std::numeric_limits<uint32_t>::max();
+  if (value != maximum) ++value;
 }
 
 LC_COORDINATED_EDGE_ALWAYS_INLINE

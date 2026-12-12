@@ -330,6 +330,10 @@ def test_dual_x_uses_dedicated_wired_grant_and_exact_candidate():
     image = hashlib.sha256((firmware.REPO_ROOT / firmware.ARTIFACT_RELATIVE_PATH).read_bytes()).hexdigest()
     assert image == contract.TIMING_IMAGE
     assert contract.verify_motion_image(image, contract.ATTENDED_TIMING, timing=True)
+    for phrase, timing in ((contract.ATTENDED_TIMING, True), (contract.ATTENDED_2019, False),
+                           (contract.ATTENDED_STALLGUARD, False)):
+        with pytest.raises(ValueError):
+            contract.verify_motion_image(contract.TIMING_BASELINE_IMAGE, phrase, timing=timing)
     for wrong in (contract.ATTENDED_STALLGUARD, contract.ATTENDED_2019, contract.ATTENDED_TIMING):
         with pytest.raises(ValueError):
             contract.verify_motion_image(image, wrong)
