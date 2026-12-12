@@ -24,7 +24,8 @@ TIMING_OPTIMIZED_IMAGE = "64f24af580ca2a41069b314e15b4933aa040152cec609ae54eab4b
 TIMING_FAST_HOME_IMAGE = "a896249a9dc06496bdb100a1e3a313c29e13342dbdcfc652f952b42c466d14e3"
 RETIRED_TIMING_IMAGES = (TIMING_BASELINE_IMAGE, TIMING_OPTIMIZED_IMAGE, TIMING_FAST_HOME_IMAGE)
 TIMING_IMAGE = "1acb8f135b97b41bcf3e20128bbddeb065626ae57481727fd20aa67f94bd7b8e"
-STALLGUARD_IMAGE = "bb6a3f9ee0653acb822262c6d4d9f344892d1de7dfcc3819f73eca26317486bc"
+STALLGUARD_IMAGE = "6c1c6d72242c935349a558de033c4c865df2cdd4a2bb82949440705fea7b75b1"
+RETIRED_STALLGUARD_IMAGE = "bb6a3f9ee0653acb822262c6d4d9f344892d1de7dfcc3819f73eca26317486bc"
 ATTENDED_PRINT = "I authorize one attended printer head calibration and full array on LC-001"
 PRINT_IMAGE = "d39162bb1150ceec0331b344221c79e443055f2c987f0cfc43a7f9e88d84daa5"
 PRINT_CHECKOUT = "/home/labcraft/LabCraft_printer-dev"
@@ -195,7 +196,8 @@ def verify_motion_image(sha256, confirmation, *, timing=False):
             raise ValueError("Wrong image or grant for attended 2097")
         return True
     guarded = sha256 == STALLGUARD_IMAGE
-    if sha256 in (NATIVE_GANTRY_IMAGE, *RETIRED_TIMING_IMAGES, TIMING_IMAGE) or confirmation != (ATTENDED_STALLGUARD if guarded else ATTENDED_2019):
+    if (sha256 in (NATIVE_GANTRY_IMAGE, RETIRED_STALLGUARD_IMAGE, *RETIRED_TIMING_IMAGES, TIMING_IMAGE)
+            or confirmation != (ATTENDED_STALLGUARD if guarded else ATTENDED_2019)):
         raise ValueError("Wrong image for the attended 2019 fixture")
     return guarded
 

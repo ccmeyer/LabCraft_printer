@@ -60,9 +60,8 @@ SAFE_FLASH_WIDTH_MAX_NS = 5000
 MACHINE_READY_TIMEOUT_MS_MIN = 15000
 QUEUE_ACK_TIMEOUT_MS = 500
 QUEUE_ACK_MAX_RETRIES = 3
-HOME_FAST_HZ = 30000
-HOME_SLOW_HZ = 3000
-HOME_BACKOFF_STEPS = 400
+GANTRY_HOME = (10000, 1000, 1000)
+REGULATOR_HOME = (30000, 3000, 400)
 PRESSURE_FSS = 13107
 PRESSURE_PSI_OFFSET = 1638
 PRESSURE_PSI_MAX = 15
@@ -810,9 +809,9 @@ def _machine_ready_preflight(ser, build_control_fn, *, start_seq32: int, timeout
     elif not _mark_phase(
         "home_xy",
         CMD_HOME_XY,
-        p1=HOME_FAST_HZ,
-        p2=HOME_SLOW_HZ,
-        p3=HOME_BACKOFF_STEPS,
+        p1=GANTRY_HOME[0],
+        p2=GANTRY_HOME[1],
+        p3=GANTRY_HOME[2],
     ):
         ok = False
         status_ready = status_before
@@ -820,9 +819,9 @@ def _machine_ready_preflight(ser, build_control_fn, *, start_seq32: int, timeout
     elif not _mark_phase(
         "home_pressure_regs",
         CMD_HOME_PR_BOTH,
-        p1=HOME_FAST_HZ,
-        p2=HOME_SLOW_HZ,
-        p3=HOME_BACKOFF_STEPS,
+        p1=REGULATOR_HOME[0],
+        p2=REGULATOR_HOME[1],
+        p3=REGULATOR_HOME[2],
     ):
         ok = False
         status_ready = status_before
@@ -911,8 +910,8 @@ def _coordinated_flash_preflight(
 
     setup_steps = (
         ("enable_motors", CMD_ENABLE_MOTORS, None, None, None),
-        ("home_xy", CMD_HOME_XY, HOME_FAST_HZ, HOME_SLOW_HZ, HOME_BACKOFF_STEPS),
-        ("home_pressure_regs", CMD_HOME_PR_BOTH, HOME_FAST_HZ, HOME_SLOW_HZ, HOME_BACKOFF_STEPS),
+        ("home_xy", CMD_HOME_XY, *GANTRY_HOME),
+        ("home_pressure_regs", CMD_HOME_PR_BOTH, *REGULATOR_HOME),
         ("set_print_pressure", CMD_PR_PRINT, pressure_raw, None, None),
         ("set_refuel_pressure", CMD_PR_REFUEL, pressure_raw, None, None),
         ("start_print_reg", CMD_P_REG_START, None, None, None),

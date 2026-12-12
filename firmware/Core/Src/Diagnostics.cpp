@@ -18,6 +18,7 @@
 #include "Socket6Progress.h"
 #include <new>
 #endif
+#include "GantryTestHome.h"
 #include "MotionBounds2002.h"
 #include "CrashWatchdogSelfTestPolicy.h"
 #include "DiagnosticResultEmitter.h"
@@ -294,12 +295,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
     auto setImagingDroplets = [&](uint16_t imagingDroplets) {
         orchestrator.setImagingDroplets(imagingDroplets);
     };
-    auto startHomeAsync = [&](Stepper* s,
-                              uint32_t fastHz,
-                              uint32_t slowHz,
-                              uint32_t backoffSteps,
-                              EventBits_t doneBit) {
-        orchestrator.startHomeAsync(s, fastHz, slowHz, backoffSteps, doneBit);
+    auto startHomeAsync = [&](Stepper* s, EventBits_t doneBit) {
+        orchestrator.startHomeAsync(s, GantryTestHome::fastHz, GantryTestHome::slowHz,
+                                    GantryTestHome::backoffSteps, doneBit);
     };
     auto startRegHomeAsync = [&](PressureRegulator* r,
                                  uint32_t fastHz,
@@ -1057,7 +1055,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 					    return static_cast<uint32_t>((diff < 0) ? -diff : diff);
 					  };
 
-					  auto isHomedPosition = [](int32_t pos) -> bool {
+					  auto isRegulatorHomedPosition = [](int32_t pos) -> bool {
 					    return (pos >= 80) && (pos <= 140);
 					  };
 
@@ -1232,16 +1230,13 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 
                           auto runXyHomeDiagnosticAttempt = [&](MotionQualificationMath::AxisHomeSample& xSample,
                                                                 MotionQualificationMath::AxisHomeSample& ySample,
-                                                                uint32_t fastHz,
-                                                                uint32_t slowHz,
-                                                                uint32_t backoffSteps,
                                                                 uint32_t timeoutMs) {
                             if (serviceMotion && cadenceFault()) return false;
                             Stepper::stepperX()->enableMotor();
                             Stepper::stepperY()->enableMotor();
                             xEventGroupClearBits(_doneEvents, BIT_HOME_X_DONE | BIT_HOME_Y_DONE);
-                            startHomeAsync(Stepper::stepperX(), fastHz, slowHz, backoffSteps, BIT_HOME_X_DONE);
-                            startHomeAsync(Stepper::stepperY(), fastHz, slowHz, backoffSteps, BIT_HOME_Y_DONE);
+                            startHomeAsync(Stepper::stepperX(), BIT_HOME_X_DONE);
+                            startHomeAsync(Stepper::stepperY(), BIT_HOME_Y_DONE);
                             const bool bothDone = waitBitsWithTimeout(BIT_HOME_X_DONE | BIT_HOME_Y_DONE, timeoutMs);
                             if (!bothDone) {
                               (void)cancelActiveHomesAndWait(BIT_HOME_X_DONE | BIT_HOME_Y_DONE);
@@ -1267,14 +1262,11 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           auto runAxisHomeDiagnosticAttempt = [&](Stepper* stepper,
                                                                   EventBits_t homeBit,
                                                                   MotionQualificationMath::AxisHomeSample& sample,
-                                                                  uint32_t fastHz,
-                                                                  uint32_t slowHz,
-                                                                  uint32_t backoffSteps,
                                                                   uint32_t timeoutMs) -> bool {
                             if (serviceMotion && cadenceFault()) return false;
                             stepper->enableMotor();
                             xEventGroupClearBits(_doneEvents, homeBit);
-                            startHomeAsync(stepper, fastHz, slowHz, backoffSteps, homeBit);
+                            startHomeAsync(stepper, homeBit);
                             const bool done = waitBitsWithTimeout(homeBit, timeoutMs);
                             if (!done) {
                               (void)cancelActiveHomesAndWait(homeBit);
@@ -1329,7 +1321,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                                   axis->getPosition(), envelopes[i], 3000u, 3000u, false);
                               axis->setHomeGuardSteps(std::min(guard, bound));
                               ok = orchestrator.motionSessionLive() &&
-                                  runAxisHomeDiagnosticAttempt(axis, homeBits[i], sample, 3000u, 1000u, 400u, 20000u);
+                                  runAxisHomeDiagnosticAttempt(axis, homeBits[i], sample, 20000u);
                               const bool settled = orchestrator.waitForHomesSettled(1000u);
                               if (settled) axis->setHomeGuardSteps(guard);
                               ok = ok && settled && axis->getPosition() == MotionBounds2002::home && !axis->isBusy() && !axis->isLimitAssertedForDiagnostics();
@@ -1372,18 +1364,12 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           }
 
                           auto runZClearanceHomePreflight = [&](const char* stage,
-                                                                uint32_t fastHz,
-                                                                uint32_t slowHz,
-                                                                uint32_t backoffSteps,
                                                                 uint32_t timeoutMs) -> bool {
                             MotionQualificationMath::AxisHomeSample zSample{};
                             sendProgressStage(stage);
                             return runAxisHomeDiagnosticAttempt(Stepper::stepperZ(),
                                                                 BIT_HOME_Z_DONE,
                                                                 zSample,
-                                                                fastHz,
-                                                                slowHz,
-                                                                backoffSteps,
                                                                 timeoutMs);
                           };
 
@@ -1627,9 +1613,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         static constexpr uint32_t kStressRegHomeSlowHz = 3000u;
                         static constexpr uint32_t kStressRegHomeBackoffSteps = 400u;
                         static constexpr uint32_t kStressRegHomeTimeoutMs = 20000u;
-                        static constexpr uint32_t kStressXyHomeFastHz = 30000u;
-                        static constexpr uint32_t kStressXyHomeSlowHz = 3000u;
-                        static constexpr uint32_t kStressXyHomeBackoffSteps = 400u;
                         static constexpr uint32_t kStressXyHomeTimeoutMs = 20000u;
                         static constexpr int32_t kStressMaxX = 45000;
                         static constexpr int32_t kStressMaxY = 35000;
@@ -2259,9 +2242,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         MotionQualificationMath::AxisHomeSample xStressHome{};
                         MotionQualificationMath::AxisHomeSample yStressHome{};
                         const bool zHomeOk = runZClearanceHomePreflight("gripper_motion_z_clearance_home",
-                                                                        kStressXyHomeFastHz,
-                                                                        kStressXyHomeSlowHz,
-                                                                        kStressXyHomeBackoffSteps,
                                                                         kStressXyHomeTimeoutMs);
                         if (!zHomeOk) {
                           zHomeTimeout = 1u;
@@ -2271,9 +2251,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           sendProgressStage("gripper_motion_xy_home");
                           const bool xyHomeOk = runXyHomeDiagnosticAttempt(xStressHome,
                                                                            yStressHome,
-                                                                           kStressXyHomeFastHz,
-                                                                           kStressXyHomeSlowHz,
-                                                                           kStressXyHomeBackoffSteps,
                                                                            kStressXyHomeTimeoutMs);
                           if (!xyHomeOk) {
                             xyHomeTimeout = 1u;
@@ -2525,9 +2502,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             if (!runAxisHomeDiagnosticAttempt(Stepper::stepperZ(),
                                                               BIT_HOME_Z_DONE,
                                                               zPostRasterHome,
-                                                              kStressXyHomeFastHz,
-                                                              kStressXyHomeSlowHz,
-                                                              kStressXyHomeBackoffSteps,
                                                               kStressXyHomeTimeoutMs)) {
                               zHomeTimeout++;
                               if (row2512Gate == nullptr) {
@@ -3337,7 +3311,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         static constexpr uint32_t kMoveTimeoutMs = 30000u;
                         static constexpr uint32_t kPauseTimeoutMs = 250u;
                         static constexpr uint32_t kHomeTimeoutMs = 30000u;
-                        static constexpr uint32_t kHomeBackoffSteps = 400u;
                         static constexpr uint32_t kHomeDriftLimitSteps = 25u;
                         static constexpr uint32_t kExpectedResumeArr = 29999u;
                         static constexpr uint32_t kCaseCount = 6u;
@@ -3442,17 +3415,11 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             stepperZ,
                             BIT_HOME_Z_DONE,
                             zSettle,
-                            30000u,
-                            3000u,
-                            kHomeBackoffSteps,
                             kHomeTimeoutMs);
                         sendProgressStage("pause_resume_xy_settle_home");
                         const bool xySettleHome = runXyHomeDiagnosticAttempt(
                             xSettle,
                             ySettle,
-                            3000u,
-                            1000u,
-                            kHomeBackoffSteps,
                             kHomeTimeoutMs);
                         if (!zSettleHome || !xySettleHome) {
                           emitSkipped("settle_home");
@@ -3467,17 +3434,11 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             stepperZ,
                             BIT_HOME_Z_DONE,
                             zReference,
-                            30000u,
-                            3000u,
-                            kHomeBackoffSteps,
                             kHomeTimeoutMs);
                         sendProgressStage("pause_resume_xy_reference_home");
                         const bool xyReferenceHome = runXyHomeDiagnosticAttempt(
                             xReference,
                             yReference,
-                            3000u,
-                            1000u,
-                            kHomeBackoffSteps,
                             kHomeTimeoutMs);
                         if (!zReferenceHome || !xyReferenceHome) {
                           emitSkipped("reference_home");
@@ -3677,9 +3638,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             runXyHomeDiagnosticAttempt(
                                 xAfter,
                                 yAfter,
-                                3000u,
-                                1000u,
-                                kHomeBackoffSteps,
                                 kHomeTimeoutMs);
                         const uint32_t xDrift = xyAfterHome
                             ? MotionQualificationMath::absDiffSteps(
@@ -3895,9 +3853,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                                 stepperZ,
                                 BIT_HOME_Z_DONE,
                                 zAfter,
-                                30000u,
-                                3000u,
-                                kHomeBackoffSteps,
                                 kHomeTimeoutMs);
                         const Stepper::HomeDiagnosticSnapshot zAfterDiag =
                             stepperZ->getLastHomeDiagnosticSnapshot();
@@ -4004,10 +3959,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         static constexpr uint32_t kTimerClockHz = 90000000u;
                         static constexpr uint32_t kMoveTimeoutMs = 30000u;
                         static constexpr uint32_t kHomeTimeoutMs = 30000u;
-                        static constexpr uint32_t kHomeFastHz = 3000u;
-                        static constexpr uint32_t kHomeSlowHz = 1000u;
-                        static constexpr uint32_t kHomeBackoffSteps = 400u;
-                        static constexpr uint32_t kExpectedHomePosition = 100u;
+                        static constexpr uint32_t kExpectedHomePosition = GantryTestHome::position;
                         static constexpr uint32_t kHomeDriftLimitSteps = 25u;
                         static constexpr uint32_t kReturnErrorLimitSteps = 10u;
                         static constexpr uint32_t kHomeGuardMarginSteps = 3000u;
@@ -4159,9 +4111,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         closePressurePaths();
                         if (!runZClearanceHomePreflight(
                                 "coordinated_xy_production_z_home",
-                                30000u,
-                                3000u,
-                                kHomeBackoffSteps,
                                 20000u)) {
                           emitSkipped("z_home");
                           return finish();
@@ -4193,9 +4142,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           stepper->enableMotor();
                           xEventGroupClearBits(_doneEvents, doneBit);
                           startHomeAsync(stepper,
-                                         kHomeFastHz,
-                                         kHomeSlowHz,
-                                         kHomeBackoffSteps,
                                          doneBit);
                           const bool done = waitBitsWithTimeout(doneBit, kHomeTimeoutMs);
                           if (!done) {
@@ -4868,6 +4814,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           const bool aggregatePass =
                               CoordinatedXyPerformanceReport::aggregatePasses(
                                   aggregate, 2u, 16832u, 60000u, 60000u, limits);
+                          constexpr uint32_t kHomePulses = MotionUnitScale::toNativeStepCycles(kExpectedHomePosition);
                           const bool homeEvidence = passed && aggregatePass &&
                               !limitBefore && !limitAfter &&
                               stepperX->enableOutputsAssertedForDiagnostics() &&
@@ -4880,8 +4827,8 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                               lastXHome.snapshot.endPositionSteps ==
                                   static_cast<int32_t>(kExpectedHomePosition) &&
                               homeIsr.valid && !homeIsr.active && !homeIsr.aborted &&
-                              homeIsr.totalEntries == 101u &&
-                              homeIsr.completedPulses == 50u &&
+                              homeIsr.totalEntries == 2u * kHomePulses + 1u &&
+                              homeIsr.completedPulses == kHomePulses &&
                               homeIsr.pendingObservations == 0u;
                           if (!homeEvidence && failureStage == 0u) failureStage = 5u;
                           CoordinatedXyPerformanceReport::CameraTransitionEvidence
@@ -5266,7 +5213,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         }
 
                         static constexpr uint32_t kLimitCrossingRateHz = 3000u;
-                        static constexpr int32_t kLimitCrossingWindowSteps = 200;
+                        static constexpr int32_t kLimitCrossingWindowSteps = GantryTestHome::crossingWindow;
                         static constexpr uint32_t kLimitPostEdgeBoundSteps = 50u;
                         struct PhysicalLimitSample {
                           bool attempted = false;
@@ -5285,22 +5232,32 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           const MotionLimitDebounceTimer::Axis timerAxis = xAxis
                               ? MotionLimitDebounceTimer::Axis::X
                               : MotionLimitDebounceTimer::Axis::Y;
+                          if (axisStepper->homeDirectionTowardLimitForDiagnostics() ||
+                              !GantryTestHome::readyForApproach(axisStepper->getPosition(),
+                                                                 axisStepper->isLimitAssertedForDiagnostics())) return sample;
+                          const GantryPosition home = gantry->getPosition();
+                          const Point approach = xAxis ? Point{GantryTestHome::crossingStart, home.y}
+                                                       : Point{home.x, GantryTestHome::crossingStart};
+                          stepperX->setMaxSpeedHz(kLimitCrossingRateHz);
+                          stepperY->setMaxSpeedHz(kLimitCrossingRateHz);
+                          if (!positionTo(approach) ||
+                              !GantryTestHome::readyForCrossing(axisStepper->getPosition(),
+                                                               axisStepper->isLimitAssertedForDiagnostics())) {
+                            stepperX->setMaxSpeedHz(kLogicalRateHz);
+                            stepperY->setMaxSpeedHz(kLogicalRateHz);
+                            return sample;
+                          }
                           const MotionLimitDebouncePolicy::Snapshot before =
                               axisStepper->getLimitDebounceSnapshot();
                           const GantryPosition start = gantry->getPosition();
                           Point target{start.x, start.y};
-                          const int32_t signedWindow =
-                              axisStepper->homeDirectionTowardLimitForDiagnostics()
-                                  ? kLimitCrossingWindowSteps
-                                  : -kLimitCrossingWindowSteps;
+                          const int32_t signedWindow = -kLimitCrossingWindowSteps;
                           if (xAxis) {
                             target.x += signedWindow;
                           } else {
                             target.y += signedWindow;
                           }
 
-                          stepperX->setMaxSpeedHz(kLimitCrossingRateHz);
-                          stepperY->setMaxSpeedHz(kLimitCrossingRateHz);
                           comm->setStatusPaused(false);
                           sample.attempted = true;
                           const Orchestrator::AbsoluteXyExecutionResult execution =
@@ -5479,9 +5436,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         static constexpr uint32_t kXyRateHz = 40000u;
                         static constexpr uint32_t kZRateHz = 30000u;
                         static constexpr uint32_t kMoveTimeoutMs = 20000u;
-                        static constexpr uint32_t kHomeFastHz = 30000u;
-                        static constexpr uint32_t kHomeSlowHz = 3000u;
-                        static constexpr uint32_t kHomeBackoffSteps = 400u;
                         static constexpr uint32_t kHomeTimeoutMs = 20000u;
                         static constexpr uint32_t kCruiseDistance = 14000u;
                         static constexpr uint32_t kTriangularDistance = 2000u;
@@ -5615,9 +5569,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 
                         sendProgressStage("direct_xyz_lut_envelope_clear");
                         if (!runZClearanceHomePreflight("direct_lut_z_home",
-                                                        kHomeFastHz,
-                                                        kHomeSlowHz,
-                                                        kHomeBackoffSteps,
                                                         kHomeTimeoutMs)) {
                           (void)emitSkipped(2091u, "z_home");
                           return finishSelfTestNow();
@@ -5627,9 +5578,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         sendProgressStage("direct_lut_xy_home");
                         if (!runXyHomeDiagnosticAttempt(xHome,
                                                         yHome,
-                                                        kHomeFastHz,
-                                                        kHomeSlowHz,
-                                                        kHomeBackoffSteps,
                                                         kHomeTimeoutMs)) {
                           (void)emitSkipped(2091u, "xy_home");
                           return finishSelfTestNow();
@@ -5819,18 +5767,12 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             stepperZ,
                             BIT_HOME_Z_DONE,
                             zTeardown,
-                            kHomeFastHz,
-                            kHomeSlowHz,
-                            kHomeBackoffSteps,
                             kHomeTimeoutMs);
                         MotionQualificationMath::AxisHomeSample xTeardown{};
                         MotionQualificationMath::AxisHomeSample yTeardown{};
                         const bool xyHomeOk = runXyHomeDiagnosticAttempt(
                             xTeardown,
                             yTeardown,
-                            kHomeFastHz,
-                            kHomeSlowHz,
-                            kHomeBackoffSteps,
                             kHomeTimeoutMs);
                         const bool postHomesLegacy =
                             !stepperX->getLastDirectProfileSnapshot().selected &&
@@ -5923,9 +5865,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         static constexpr uint32_t kLowRateHz = 6000u;
                         static constexpr uint32_t kRequiredMaxRateHz = 40000u;
                         static constexpr uint32_t kMoveTimeoutMs = 20000u;
-                        static constexpr uint32_t kHomeFastHz = 30000u;
-                        static constexpr uint32_t kHomeSlowHz = 3000u;
-                        static constexpr uint32_t kHomeBackoffSteps = 400u;
                         static constexpr uint32_t kHomeTimeoutMs = 20000u;
                         static constexpr size_t kMetricsCapacity = 192u;
                         const MotionQualificationMath::XySafetyEnvelope envelope{
@@ -6086,9 +6025,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         };
 
                         if (!runZClearanceHomePreflight("timing_z_clearance_home",
-                                                        kHomeFastHz,
-                                                        kHomeSlowHz,
-                                                        kHomeBackoffSteps,
                                                         kHomeTimeoutMs)) {
                           restoreXyMaxRates();
                           (void)emitSkippedMotionTiming(2020u, "z_clearance_home");
@@ -6100,9 +6036,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         sendProgressStage("timing_xy_home");
                         if (!runXyHomeDiagnosticAttempt(xHome,
                                                         yHome,
-                                                        kHomeFastHz,
-                                                        kHomeSlowHz,
-                                                        kHomeBackoffSteps,
                                                         kHomeTimeoutMs)) {
                           restoreXyMaxRates();
                           (void)emitSkippedMotionTiming(2020u, "xy_home");
@@ -6190,9 +6123,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           sendProgressStage("timing_xy_teardown_home");
                           (void)runXyHomeDiagnosticAttempt(xTeardownHome,
                                                           yTeardownHome,
-                                                          kHomeFastHz,
-                                                          kHomeSlowHz,
-                                                          kHomeBackoffSteps,
                                                           kHomeTimeoutMs);
                         }
                         return finishSelfTestNow();
@@ -6218,11 +6148,8 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         static constexpr int32_t kRasterStep = 400;
                         static constexpr uint32_t kRasterFeedHz = 6000u;
                         static constexpr uint32_t kRasterMoveTimeoutMs = 8000u;
-                        static constexpr uint32_t kHomeFastHz = 30000u;
-                        static constexpr uint32_t kHomeSlowHz = 3000u;
-                        static constexpr uint32_t kHomeBackoffSteps = 400u;
                         static constexpr uint32_t kHomeTimeoutMs = 20000u;
-                        static constexpr int32_t kExpectedBackoffSteps = 100;
+                        static constexpr int32_t kExpectedBackoffSteps = GantryTestHome::position;
                         const MotionQualificationMath::XySafetyEnvelope envelope{
                             0, kSafeXMax, 0, kSafeYMax, kCableGuardX, kCableGuardMinY};
 
@@ -6286,9 +6213,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           sendProgressStage(settleStage);
                           if (!runXyHomeDiagnosticAttempt(xSettle,
                                                           ySettle,
-                                                          kHomeFastHz,
-                                                          kHomeSlowHz,
-                                                          kHomeBackoffSteps,
                                                           kHomeTimeoutMs)) {
                             return false;
                           }
@@ -6296,9 +6220,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           sendProgressStage(referenceStage);
                           if (!runXyHomeDiagnosticAttempt(xReference,
                                                           yReference,
-                                                          kHomeFastHz,
-                                                          kHomeSlowHz,
-                                                          kHomeBackoffSteps,
                                                           kHomeTimeoutMs)) {
                             return false;
                           }
@@ -6310,9 +6231,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         MotionQualificationMath::AxisHomeSample yReference{};
                         const char* referenceHomeFailureStage = nullptr;
                         if (!runZClearanceHomePreflight("xy_z_clearance_home",
-                                                        kHomeFastHz,
-                                                        kHomeSlowHz,
-                                                        kHomeBackoffSteps,
                                                         kHomeTimeoutMs)) {
                           (void)emitSkippedXyMotion(2010u, "z_clearance_home");
                           return finishSelfTestNow();
@@ -6364,9 +6282,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           }
                           const bool homePassed = runXyHomeDiagnosticAttempt(xLongSamples[rep],
                                                                              yLongSamples[rep],
-                                                                             kHomeFastHz,
-                                                                             kHomeSlowHz,
-                                                                             kHomeBackoffSteps,
                                                                              kHomeTimeoutMs);
                           MotionQualificationMath::recordXyMotionSample(longStats,
                                                                          baseX,
@@ -6487,9 +6402,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           }
                           const bool homePassed = runXyHomeDiagnosticAttempt(xRasterSamples[rep],
                                                                              yRasterSamples[rep],
-                                                                             kHomeFastHz,
-                                                                             kHomeSlowHz,
-                                                                             kHomeBackoffSteps,
                                                                              kHomeTimeoutMs);
                           MotionQualificationMath::recordXyMotionSample(rasterStats,
                                                                          xRasterReference.finalBackoffSteps,
@@ -6608,12 +6520,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         static constexpr uint32_t kPlateMoveTimeoutMs = 12000u;
                         static constexpr uint32_t kZFeedHz = 30000u;
                         static constexpr uint32_t kZMoveTimeoutMs = 45000u;
-                        static constexpr uint32_t kHomeFastHz = 30000u;
-                        static constexpr uint32_t kHomeSlowHz = 3000u;
-                        static constexpr uint32_t kHomeBackoffSteps = 400u;
                         static constexpr uint32_t kHomeTimeoutMs = 20000u;
-                        static constexpr int32_t kExpectedBackoffSteps = 100;
-                        static constexpr int32_t kTriggeredOffsetSteps = 200;
+                        static constexpr int32_t kExpectedBackoffSteps = GantryTestHome::position;
+                        static constexpr int32_t kTriggeredOffsetSteps = GantryTestHome::crossingWindow;
                         static constexpr uint32_t kTriggeredMoveHz = 3000u;
                         static constexpr uint32_t kTriggeredMoveTimeoutMs = 8000u;
                         const MotionQualificationMath::XySafetyEnvelope envelope{
@@ -6724,9 +6633,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           sendProgressStage(settleStage);
                           if (!runXyHomeDiagnosticAttempt(xSettle,
                                                           ySettle,
-                                                          kHomeFastHz,
-                                                          kHomeSlowHz,
-                                                          kHomeBackoffSteps,
                                                           kHomeTimeoutMs)) {
                             return false;
                           }
@@ -6734,9 +6640,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           sendProgressStage(referenceStage);
                           if (!runXyHomeDiagnosticAttempt(xReference,
                                                           yReference,
-                                                          kHomeFastHz,
-                                                          kHomeSlowHz,
-                                                          kHomeBackoffSteps,
                                                           kHomeTimeoutMs)) {
                             return false;
                           }
@@ -6754,9 +6657,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           if (!runAxisHomeDiagnosticAttempt(Stepper::stepperZ(),
                                                             BIT_HOME_Z_DONE,
                                                             zSettle,
-                                                            kHomeFastHz,
-                                                            kHomeSlowHz,
-                                                            kHomeBackoffSteps,
                                                             kHomeTimeoutMs)) {
                             return false;
                           }
@@ -6765,9 +6665,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           if (!runAxisHomeDiagnosticAttempt(Stepper::stepperZ(),
                                                             BIT_HOME_Z_DONE,
                                                             zReference,
-                                                            kHomeFastHz,
-                                                            kHomeSlowHz,
-                                                            kHomeBackoffSteps,
                                                             kHomeTimeoutMs)) {
                             return false;
                           }
@@ -6828,26 +6725,24 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           using namespace MotionQualificationMath;
                           AxisHomeSample xSettle{}, ySettle{};
                           if (!serviceMotionStarted || cadenceFault() ||
-                              !runZClearanceHomePreflight("timing_z_home", XyHomeTrace::fastHz, XyHomeTrace::slowHz,
-                                                          XyHomeTrace::backoffSteps, kHomeTimeoutMs) ||
+                              !runZClearanceHomePreflight("timing_z_home", kHomeTimeoutMs) ||
                               Stepper::stepperZ()->getLastHomeDiagnosticSnapshot().finalBackoffPositionSteps !=
-                                  XyHomeTrace::homePosition) return false;
+                                  GantryTestHome::position) return false;
                           auto ready = [&]() {
                             return !_selfTestAbortRequested && !schedulingState.saturated &&
                                 !cadenceFault() && GantryGuard_Verify();
                           };
                           auto home = [&](AxisHomeSample& x, AxisHomeSample& y) {
                             return ready() &&
-                                runXyHomeDiagnosticAttempt(x, y, XyHomeTrace::fastHz, XyHomeTrace::slowHz,
-                                                           XyHomeTrace::backoffSteps, kHomeTimeoutMs) &&
-                                ready() && x.finalBackoffSteps == XyHomeTrace::homePosition &&
-                                y.finalBackoffSteps == XyHomeTrace::homePosition;
+                                runXyHomeDiagnosticAttempt(x, y, kHomeTimeoutMs) &&
+                                ready() && x.finalBackoffSteps == GantryTestHome::position &&
+                                y.finalBackoffSteps == GantryTestHome::position;
                           };
                           sendProgressStage("timing_settle");
                           if (!home(xSettle, ySettle)) return false;
 
                           // Keep X at the app's post-home position. Only Y moves to clear the cable guard.
-                          constexpr XyPoint anchor{XyHomeTrace::homePosition, kCableGuardMinY};
+                          constexpr XyPoint anchor{GantryTestHome::position, kCableGuardMinY};
                           constexpr XyPoint ends[] = {{kLongXMax, anchor.y}, {anchor.x, kLongYMax},
                                                       {kLongXMax, kLongYMax}};
                           XyMotionStats stats{};
@@ -6871,7 +6766,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             reading.y = y.limitTriggerSteps;
                             const bool ok = sx.fine.valid && sy.fine.valid &&
                                 sx.startPositionSteps == anchor.x &&
-                                sy.startPositionSteps == (seq >= 4 && seq <= 7 ? anchor.y : XyHomeTrace::homePosition);
+                                sy.startPositionSteps == (seq >= 4 && seq <= 7 ? anchor.y : GantryTestHome::position);
                             const int len = snprintf(row, sizeof(row),
                                 "seq=%u;legs=%u;xs=%ld;xr=%ld;xc=%ld;xf=%ld;xg=%lu;ys=%ld;yr=%ld;yc=%ld;yf=%ld;yg=%lu",
                                 seq, leg, long(sx.startPositionSteps), long(sx.fine.raw),
@@ -6947,9 +6842,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         MotionQualificationMath::AxisHomeSample yReference{};
                         const char* referenceHomeFailureStage = nullptr;
                         if (!runZClearanceHomePreflight("envelope_z_clearance_home",
-                                                        kHomeFastHz,
-                                                        kHomeSlowHz,
-                                                        kHomeBackoffSteps,
                                                         kHomeTimeoutMs)) {
                           (void)emitSkippedMotionEnvelope(2012u, "z_clearance_home");
                           return finishSelfTestNow();
@@ -7000,9 +6892,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           }
                           const bool homePassed = runXyHomeDiagnosticAttempt(xReverseSamples[rep],
                                                                              yReverseSamples[rep],
-                                                                             kHomeFastHz,
-                                                                             kHomeSlowHz,
-                                                                             kHomeBackoffSteps,
                                                                              kHomeTimeoutMs);
                           MotionQualificationMath::recordXyMotionSample(reverseStats,
                                                                          baseX,
@@ -7094,9 +6983,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           }
                           const bool homePassed = runXyHomeDiagnosticAttempt(xDiagSamples[rep],
                                                                              yDiagSamples[rep],
-                                                                             kHomeFastHz,
-                                                                             kHomeSlowHz,
-                                                                             kHomeBackoffSteps,
                                                                              kHomeTimeoutMs);
                           MotionQualificationMath::recordXyMotionSample(diagStats,
                                                                          xDiagReference.finalBackoffSteps,
@@ -7250,9 +7136,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           if (!runAxisHomeDiagnosticAttempt(Stepper::stepperZ(),
                                                             BIT_HOME_Z_DONE,
                                                             zPlateHome,
-                                                            kHomeFastHz,
-                                                            kHomeSlowHz,
-                                                            kHomeBackoffSteps,
                                                             kHomeTimeoutMs)) {
                             plateZHomeTimeout = 1u;
                             plateMovesCompleted = false;
@@ -7273,9 +7156,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         const bool plateHomePassed = plateMovesCompleted &&
                             runXyHomeDiagnosticAttempt(xPlateSample,
                                                        yPlateSample,
-                                                       kHomeFastHz,
-                                                       kHomeSlowHz,
-                                                       kHomeBackoffSteps,
                                                        kHomeTimeoutMs);
                         MotionQualificationMath::recordXyMotionSample(plateStats,
                                                                        xPlateReference.finalBackoffSteps,
@@ -7448,9 +7328,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           const bool homePassed = runAxisHomeDiagnosticAttempt(Stepper::stepperZ(),
                                                                                BIT_HOME_Z_DONE,
                                                                                zSamples[rep],
-                                                                               kHomeFastHz,
-                                                                               kHomeSlowHz,
-                                                                               kHomeBackoffSteps,
                                                                                kHomeTimeoutMs);
                           zDriftMax = worstOf(zDriftMax,
                                               MotionQualificationMath::absDiffSteps(zSamples[rep].limitTriggerSteps,
@@ -7521,17 +7398,22 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           if (!runAxisHomeDiagnosticAttempt(stepper,
                                                             homeBit,
                                                             reference,
-                                                            kHomeFastHz,
-                                                            kHomeSlowHz,
-                                                            kHomeBackoffSteps,
                                                             kHomeTimeoutMs)) {
                             triggeredHomeTimeouts++;
                             return false;
                           }
-                          const int32_t triggeredTarget = reference.finalBackoffSteps - kTriggeredOffsetSteps;
+                          if (reference.finalBackoffSteps != GantryTestHome::position ||
+                              !GantryTestHome::readyForApproach(stepper->getPosition(),
+                                                                stepper->isLimitAssertedForDiagnostics()) ||
+                              !moveAxisToWithTimeout(stepper, moveBit, GantryTestHome::crossingStart,
+                                                     kTriggeredMoveHz, kTriggeredMoveTimeoutMs) ||
+                              !GantryTestHome::readyForCrossing(stepper->getPosition(), stepper->isLimitAssertedForDiagnostics())) {
+                            limitStartFailures++;
+                            return false;
+                          }
                           if (!moveAxisToWithTimeout(stepper,
                                                      moveBit,
-                                                     triggeredTarget,
+                                                     GantryTestHome::crossingEnd,
                                                      kTriggeredMoveHz,
                                                      kTriggeredMoveTimeoutMs)) {
                             triggeredMoveTimeouts++;
@@ -7543,9 +7425,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           if (!runAxisHomeDiagnosticAttempt(stepper,
                                                             homeBit,
                                                             measured,
-                                                            kHomeFastHz,
-                                                            kHomeSlowHz,
-                                                            kHomeBackoffSteps,
                                                             kHomeTimeoutMs)) {
                             triggeredHomeTimeouts++;
                             return false;
@@ -10652,9 +10531,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 						        goto selftest_done;
 						      }
 						    } else {
-						      static constexpr uint32_t kHomeFastHz = 30000u;
-						      static constexpr uint32_t kHomeSlowHz = 3000u;
-						      static constexpr uint32_t kHomeBackoffSteps = 400u;
+						      static constexpr uint32_t kRegHomeFastHz = 30000u;
+						      static constexpr uint32_t kRegHomeSlowHz = 3000u;
+						      static constexpr uint32_t kRegHomeBackoffSteps = 400u;
 						      static constexpr uint32_t kHomeTimeoutMs = 20000u;
 						      uint32_t homeSuccessAxes = 0u;
 						      const uint32_t expectedAxes = 2u + static_cast<uint32_t>(LC_PRESSURE_PORTS);
@@ -10670,11 +10549,11 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 						#endif
 
 						      xEventGroupClearBits(_doneEvents, homeBits);
-						      startHomeAsync(Stepper::stepperX(), kHomeFastHz, kHomeSlowHz, kHomeBackoffSteps, BIT_HOME_X_DONE);
-						      startHomeAsync(Stepper::stepperY(), kHomeFastHz, kHomeSlowHz, kHomeBackoffSteps, BIT_HOME_Y_DONE);
-						      startRegHomeAsync(&PressureRegulator::regP(), kHomeFastHz, kHomeSlowHz, kHomeBackoffSteps, BIT_HOME_P_DONE);
+						      startHomeAsync(Stepper::stepperX(), BIT_HOME_X_DONE);
+						      startHomeAsync(Stepper::stepperY(), BIT_HOME_Y_DONE);
+						      startRegHomeAsync(&PressureRegulator::regP(), kRegHomeFastHz, kRegHomeSlowHz, kRegHomeBackoffSteps, BIT_HOME_P_DONE);
 						#if (LC_PRESSURE_PORTS > 1)
-						      startRegHomeAsync(&PressureRegulator::regR(), kHomeFastHz, kHomeSlowHz, kHomeBackoffSteps, BIT_HOME_R_DONE);
+						      startRegHomeAsync(&PressureRegulator::regR(), kRegHomeFastHz, kRegHomeSlowHz, kRegHomeBackoffSteps, BIT_HOME_R_DONE);
 						#endif
 						      const bool homeCompleted = waitBitsWithTimeout(homeBits, kHomeTimeoutMs);
 						      const Stepper::HomeDiagnosticSnapshot xHome =
@@ -10682,11 +10561,11 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 						      const Stepper::HomeDiagnosticSnapshot yHome =
 						          Stepper::stepperY()->getLastHomeDiagnosticSnapshot();
 
-						      if (isHomedPosition(Stepper::stepperX()->getPosition())) homeSuccessAxes++;
-						      if (isHomedPosition(Stepper::stepperY()->getPosition())) homeSuccessAxes++;
-						      if (isHomedPosition(Stepper::stepperP()->getPosition())) homeSuccessAxes++;
+						      if (xHome.success && Stepper::stepperX()->getPosition() == GantryTestHome::position) homeSuccessAxes++;
+						      if (yHome.success && Stepper::stepperY()->getPosition() == GantryTestHome::position) homeSuccessAxes++;
+						      if (isRegulatorHomedPosition(Stepper::stepperP()->getPosition())) homeSuccessAxes++;
 						#if (LC_PRESSURE_PORTS > 1)
-						      if (isHomedPosition(Stepper::stepperR()->getPosition())) homeSuccessAxes++;
+						      if (isRegulatorHomedPosition(Stepper::stepperR()->getPosition())) homeSuccessAxes++;
 						#endif
 
 						      const uint32_t homeTimeMs = HAL_GetTick() - homeStartMs;
@@ -10799,11 +10678,8 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                               }
                             } else {
                               static constexpr uint32_t kRepeatCount = 3u;
-                              static constexpr uint32_t kHomeFastHz = 30000u;
-                              static constexpr uint32_t kHomeSlowHz = 3000u;
-                              static constexpr uint32_t kHomeBackoffSteps = 400u;
                               static constexpr uint32_t kHomeTimeoutMs = 20000u;
-                              static constexpr int32_t kExpectedBackoffSteps = 100;
+                              static constexpr int32_t kExpectedBackoffSteps = GantryTestHome::position;
                               MotionQualificationMath::AxisHomeSample xSamples[kRepeatCount]{};
                               MotionQualificationMath::AxisHomeSample ySamples[kRepeatCount]{};
                               bool allHomesPassed = true;
@@ -10811,9 +10687,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                                 sendProgressStage("motion_home_repeatability");
                                 const bool homesPassed = runXyHomeDiagnosticAttempt(xSamples[rep],
                                                                                      ySamples[rep],
-                                                                                     kHomeFastHz,
-                                                                                     kHomeSlowHz,
-                                                                                     kHomeBackoffSteps,
                                                                                      kHomeTimeoutMs);
                                 allHomesPassed = allHomesPassed && homesPassed;
                                 if (_selfTestAbortRequested) {
@@ -10873,9 +10746,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                               static constexpr uint32_t kPatternPoints = 4u;
                               static constexpr uint32_t kPatternFeedHz = 4000u;
                               static constexpr uint32_t kPatternMoveTimeoutMs = 5000u;
-                              static constexpr uint32_t kHomeFastHz = 30000u;
-                              static constexpr uint32_t kHomeSlowHz = 3000u;
-                              static constexpr uint32_t kHomeBackoffSteps = 400u;
                               static constexpr uint32_t kHomeTimeoutMs = 20000u;
                               static constexpr int32_t kPatternStep = 200;
                               static constexpr int32_t kAllowedMin = 0;
@@ -10917,9 +10787,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                                 MotionQualificationMath::AxisHomeSample yHome{};
                                 const bool homePassed = runXyHomeDiagnosticAttempt(xHome,
                                                                                    yHome,
-                                                                                   kHomeFastHz,
-                                                                                   kHomeSlowHz,
-                                                                                   kHomeBackoffSteps,
                                                                                    kHomeTimeoutMs);
                                 MotionQualificationMath::recordPatternReturn(patternStats,
                                                                              homeX,

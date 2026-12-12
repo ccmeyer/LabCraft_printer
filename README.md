@@ -4144,6 +4144,22 @@ restoration, and a deterministic checksum. The manifest enforces the 180 MHz,
 225-cycle maximum, 4x speedup, 1,800-cycle preparation, two-tick error, and
 interrupt-restoration gates.
 
+### Gantry homing in current diagnostics
+
+Routine firmware tests and the camera flash benchmark use the app's
+`HOME_XY` and `HOME_Z` parameters for the axes they home. The coarse rate is
+10,000 Hz, the fine rate is 1,000 Hz and the requested backoff is 1,000
+logical units. The final release is one quarter of that request, so the
+normal home position is +250. [GantryTestHome.h](firmware/Core/Inc/GantryTestHome.h)
+defines this once for the MCU. Tests keep their own axis order, bounded
+travel, timeouts and measurement speeds. The home drift limit stays at 25
+units. Pressure-regulator homes and the separate low-speed DRIVER1
+commissioning fixtures retain their settings.
+
+Camera transition result `2071` now requires +250, 125 complete STEP cycles
+and 251 timer entries on the final X backoff. Use manifest v5 for new
+reports. Manifest v4 retains the +100 expectations for historical reports.
+
 ### Coordinated XY production closeout
 
 Milestone 7 makes one coordinated-XY implementation permanent. Normal
@@ -4223,8 +4239,8 @@ python3 tools/run_qualification.py --manifest coordinated_xy_shallow_edge_v4 --o
 python3 tools/run_selftest.py --port /dev/ttyAMA0 --profile FULL --direct-xyz-lut-suite --timeout-ms 240000 --status-only-timeout-ms 120000 --out hil_reports/direct_xyz_lut.json
 python3 tools/run_qualification.py --manifest direct_xyz_lut_v1 --operator-prompts --fixture direct_xyz_lut_envelope_clear --machine-id LC-001 --raw-report hil_reports/direct_xyz_lut.json
 
-python3 tools/run_selftest.py --port /dev/ttyAMA0 --profile FULL --coordinated-xy-camera-transition-suite --timeout-ms 180000 --status-only-timeout-ms 120000 --out hil_reports/coordinated_xy_camera_transition_v4.json
-python3 tools/run_qualification.py --manifest coordinated_xy_camera_transition_v4 --operator-prompts --fixture coordinated_xy_camera_transition_envelope_clear --machine-id LC-001 --raw-report hil_reports/coordinated_xy_camera_transition_v4.json
+python3 tools/run_selftest.py --port /dev/ttyAMA0 --profile FULL --coordinated-xy-camera-transition-suite --timeout-ms 180000 --status-only-timeout-ms 120000 --out hil_reports/coordinated_xy_camera_transition_v5.json
+python3 tools/run_qualification.py --manifest coordinated_xy_camera_transition_v5 --operator-prompts --fixture coordinated_xy_camera_transition_envelope_clear --machine-id LC-001 --raw-report hil_reports/coordinated_xy_camera_transition_v5.json
 ```
 
 Production selector `2097` now emits results
@@ -4241,8 +4257,8 @@ reference and post-run homes share the same calibrated coordinate frame.
 Status telemetry is enabled only across the XY and Z motion windows so the
 focused run also provides a real cadence gate. Operator-gated result `2105`
 then performs one bounded physical
-crossing per axis at 3 kHz. Each axis starts at the normal 100-step home
-backoff, receives only a 200-step command toward the optical trigger, must
+crossing per axis at 3 kHz. Each axis must first move from +250 to +100
+with its switch clear. It then receives a 200-unit command toward -100, must
 report the correct terminal axis with both STEP outputs low and no more than
 50 post-edge steps, and must release/home successfully before the next axis.
 

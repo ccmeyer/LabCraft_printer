@@ -2422,6 +2422,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                                           production_service=bool(args.production_service_id))
                 if driver1 and plan[0]["sha256"] not in driver_images:
                     raise FirmwareWorkflowError("Wrong candidate for the DRIVER1 fixture")
+                if envelope and plan[0]["sha256"] == pilot_contract.RETIRED_STALLGUARD_IMAGE:
+                    raise FirmwareWorkflowError("Retired fast-home StallGuard 2019 candidate")
                 if timing2097 and plan[0]["sha256"] != pilot_contract.TIMING_IMAGE:
                     raise FirmwareWorkflowError("Wrong candidate for the guarded 2097 fixture")
                 if envelope and not timing2097 and plan[0]["sha256"] in (

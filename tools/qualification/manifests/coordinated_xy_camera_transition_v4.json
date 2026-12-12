@@ -3,7 +3,7 @@
   "manifest_id": "coordinated_xy_camera_transition_v4",
   "name": "Production Camera/Home Transition v4",
   "profile": "FULL",
-  "lifecycle": "active",
+  "lifecycle": "archived",
   "description": "Production active-edge camera-ratio round trip followed immediately by a bounded X home, with an exact coordinated failure mask, the evidence-based 2,600-cycle active-handler regression gate, and the shared 3,500-cycle post-motion terminal-handler gate.",
   "expected_test_ids": [2071],
   "enforce_expected_test_ids": true,

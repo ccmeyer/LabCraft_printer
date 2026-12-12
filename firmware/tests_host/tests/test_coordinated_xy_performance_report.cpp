@@ -428,10 +428,10 @@ TEST(CoordinatedXyPerformanceReport, CameraTransitionMetricsReportExactTiming) {
   evidence.failureStage = 2u;
   evidence.stepsLow = true;
   evidence.homeStartPositionSteps = 25000;
-  evidence.homeEndPositionSteps = 100;
+  evidence.homeEndPositionSteps = 250;
   evidence.homeGuardSteps = 48000u;
-  evidence.homeIsrEntries = 101u;
-  evidence.homeCompletedPulses = 50u;
+  evidence.homeIsrEntries = 251u;
+  evidence.homeCompletedPulses = 125u;
   evidence.homeDriftSteps = std::numeric_limits<uint32_t>::max();
 
   char metrics[224] = {};
@@ -496,10 +496,10 @@ TEST(CoordinatedXyPerformanceReport, CameraTransitionMetricsFitFailureFrame) {
   evidence.failureStage = 2u;
   evidence.stepsLow = true;
   evidence.homeStartPositionSteps = 25000;
-  evidence.homeEndPositionSteps = 100;
+  evidence.homeEndPositionSteps = 250;
   evidence.homeGuardSteps = 48000u;
-  evidence.homeIsrEntries = 101u;
-  evidence.homeCompletedPulses = 50u;
+  evidence.homeIsrEntries = 251u;
+  evidence.homeCompletedPulses = 125u;
   evidence.homeDriftSteps = std::numeric_limits<uint32_t>::max();
 
   char metrics[224] = {};

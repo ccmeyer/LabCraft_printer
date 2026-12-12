@@ -798,8 +798,8 @@ def test_shallow_edge_manifest_rejects_count_timing_and_safety_regressions():
         assert _analyze(host_failure, manifest)["verdict"]["status"] == "fail"
 
 
-def test_camera_transition_v4_rejects_motion_timing_and_home_regressions():
-    manifest = load_manifest("coordinated_xy_camera_transition_v4")
+def test_camera_transition_v5_rejects_motion_timing_and_home_regressions():
+    manifest = load_manifest("coordinated_xy_camera_transition_v5")
     rules = manifest.analysis_rules["2071"]["metrics"]
     metrics = {
         name: rule.get("equals", rule.get("min", 0))
@@ -830,7 +830,7 @@ def test_camera_transition_v4_rejects_motion_timing_and_home_regressions():
     for metric, value in (
         ("xe", 16831), ("ye", 59999), ("i2", 59999), ("pu", 1),
         ("en", 0), ("sl", 0), ("ow", 1), ("lb", 1),
-        ("hi", 100), ("hpc", 49), ("hpu", 1), ("hd", 26),
+        ("he", 100), ("hi", 101), ("hpc", 50), ("hi", 250), ("hpc", 124), ("hpu", 1), ("hd", 26),
         ("mf", 262144), ("ab", 2025), ("am", 2601), ("tm", 3501),
         ("sf", 1), ("to", 1),
     ):

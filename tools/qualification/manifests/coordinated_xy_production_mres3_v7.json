@@ -19,7 +19,7 @@
     {
       "fixture_id": "coordinated_xy_production_mres3_limit_crossings_ready",
       "required_for": [2105],
-      "operator_note": "Confirm the normal optical X and Y limits and hard-stop margins are available for the controlled crossing. Firmware will start each axis at the 100-step home backoff, command only 200 steps toward its limit at 3 kHz, require the correct coordinated limit terminal with both STEP outputs low, and home/release X before attempting Y. Stop immediately for contact, excessive travel, a missing limit stop, or communication loss."
+      "operator_note": "Confirm the normal optical X and Y limits and hard-stop margins are available for the controlled crossing. Firmware will stage each axis from +250 to +100 at 3 kHz with the switch clear, command the 200-unit crossing toward -100 at 3 kHz, require the correct coordinated limit terminal with both STEP outputs low, and home/release X before attempting Y. Stop immediately for contact, excessive travel, a missing limit stop, or communication loss."
     }
   ],
   "analysis_rules": {

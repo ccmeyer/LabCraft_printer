@@ -768,6 +768,10 @@ def test_coordinated_flash_preflight_sends_expected_monotonic_commands(monkeypat
         mod.CMD_GRIPPER_OPEN,
     ]
     assert [_write_seq32(mod, frame) for frame in serial.writes] == list(range(1, 10))
+    for payload, expected in zip(payloads[1:3], [(10000, 1000, 1000), (30000, 3000, 400)]):
+        fields = mod._parse_tlvs(payload[2:])
+        assert tuple(int.from_bytes(fields[tag], "little") for tag in
+                     (mod.TAG_P1, mod.TAG_P2, mod.TAG_P3)) == expected
     set_print_tlv = mod._parse_tlvs(payloads[3][2:])
     set_refuel_tlv = mod._parse_tlvs(payloads[4][2:])
     set_gripper_tlv = mod._parse_tlvs(payloads[7][2:])

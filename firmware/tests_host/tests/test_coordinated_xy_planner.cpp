@@ -2,6 +2,8 @@
 #include "CoordinatedXyTimerSchedulePolicy.h"
 #include "XyStepTiming.h"
 #include "XyHomeTrace.h"
+#include "GantryTestHome.h"
+#include "MotionUnitScale.h"
 #include "CppUTest/TestHarness.h"
 
 #include <algorithm>
@@ -250,17 +252,31 @@ TEST(CoordinatedXyPlanner, Guarded2097IsolatesPairsAndPreservesFailedCombinedRes
   [](unsigned) { return true; }, [](unsigned, unsigned, bool ok) { return ok; }));
 }
 
+TEST(CoordinatedXyPlanner, ProductionBackoffPreservesTheBoundedLimitCrossing) {
+  using namespace GantryTestHome;
+  CHECK_TRUE(readyForApproach(250, false));
+  CHECK_FALSE(readyForApproach(250, true));
+  CHECK_FALSE(readyForApproach(100, false));
+  CHECK_FALSE(readyForCrossing(250, false));
+  CHECK_FALSE(readyForCrossing(100, true));
+  CHECK_FALSE(readyForCrossing(99, false));
+  CHECK_TRUE(readyForCrossing(100, false));
+  LONGS_EQUAL(200, crossingWindow);
+  LONGS_EQUAL(-100, crossingStart - crossingWindow);
+  UNSIGNED_LONGS_EQUAL(125, MotionUnitScale::toNativeStepCycles(position));
+}
+
 TEST(CoordinatedXyPlanner, Guarded2097UsesProductionHomeAndOnlyPositionsYBeforeTravel) {
-  UNSIGNED_LONGS_EQUAL(10000, XyHomeTrace::fastHz);
-  UNSIGNED_LONGS_EQUAL(1000, XyHomeTrace::slowHz);
-  UNSIGNED_LONGS_EQUAL(1000, XyHomeTrace::backoffSteps);
-  LONGS_EQUAL(250, XyHomeTrace::homePosition);
-  const auto anchor = readyPlan(normalRequest(0, 500 - XyHomeTrace::homePosition));
+  UNSIGNED_LONGS_EQUAL(10000, GantryTestHome::fastHz);
+  UNSIGNED_LONGS_EQUAL(1000, GantryTestHome::slowHz);
+  UNSIGNED_LONGS_EQUAL(1000, GantryTestHome::backoffSteps);
+  LONGS_EQUAL(250, GantryTestHome::position);
+  const auto anchor = readyPlan(normalRequest(0, 500 - GantryTestHome::position));
   UNSIGNED_LONGS_EQUAL(250, anchor.masterEdges);
 }
 
 TEST(CoordinatedXyPlanner, Guarded2097DistinguishesPlannedTimingFromRestartsAcrossDwtWrap) {
-  constexpr int dx = 44000 - XyHomeTrace::homePosition;
+  constexpr int dx = 44000 - GantryTestHome::position;
   const int geometry[][2] = {{dx, 0}, {0, 33500}, {dx, 33500}};
   for (auto& pair : geometry) for (int dir : {-1, 1}) {
     const auto plan = readyPlan(normalRequest(dir * pair[0], dir * pair[1]));

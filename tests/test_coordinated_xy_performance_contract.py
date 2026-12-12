@@ -1,3 +1,4 @@
+import ast
 import json
 from pathlib import Path
 
@@ -384,11 +385,32 @@ def test_xy_confirmation_clean_path_is_optimized_and_has_no_nested_policy_calls(
     assert "MotionLimitDebouncePolicy::hardwareGenerationMatches(" not in confirmation
 
 
+def test_gantry_diagnostics_match_normal_and_recovery_homing_in_the_app():
+    machine = ast.parse(_read("FreeRTOS-interface/Machine_FreeRTOS.py"))
+    home = next(node for node in ast.walk(machine)
+                if isinstance(node, ast.FunctionDef) and node.name == "home_motors")
+    expected = (10000, 1000, 1000)
+    for command in ("HOME_Z", "HOME_XY"):
+        settings = [tuple(ast.literal_eval(arg) for arg in call.args[1:4])
+                    for call in ast.walk(home)
+                    if isinstance(call, ast.Call) and call.args
+                    and isinstance(call.args[0], ast.Constant) and call.args[0].value == command]
+        assert settings == [expected, expected]
+    header = _read("firmware/Core/Inc/GantryTestHome.h")
+    for key, value in zip(("fastHz", "slowHz", "backoffSteps"), expected):
+        assert f"{key} = {value}u;" in header
+    diagnostics = _read("firmware/Core/Src/Diagnostics.cpp")
+    assert diagnostics.count("orchestrator.startHomeAsync(") == 1
+    assert "orchestrator.startHomeAsync(s, GantryTestHome::fastHz, GantryTestHome::slowHz," in diagnostics
+    assert "GantryTestHome::backoffSteps" in diagnostics
+    assert diagnostics.count("GantryTestHome::readyForCrossing(") == 2
+
+
 def test_camera_transition_uses_production_scaling_and_direct_home_counts():
     diagnostics = _read("firmware/Core/Src/Diagnostics.cpp")
     assert "aggregate, 2u, 16832u, 60000u, 60000u, limits" in diagnostics
-    assert "homeIsr.totalEntries == 101u" in diagnostics
-    assert "homeIsr.completedPulses == 50u" in diagnostics
+    assert "homeIsr.totalEntries == 2u * kHomePulses + 1u" in diagnostics
+    assert "homeIsr.completedPulses == kHomePulses" in diagnostics
     assert 'runOne(2071u' in diagnostics
 
 
@@ -455,7 +477,7 @@ def test_shallow_result_metrics_fit_frame_at_acceptance_domain_maxima():
 def test_camera_transition_failure_metrics_fit_frame_with_exact_timing():
     metrics = (
         "fs=2;n=1;xe=8416;ye=30000;i2=30000;i7=0;pu=0;en=0;sl=1;ow=0;"
-        "lb=0;hs=25000;he=100;hg=48000;hi=101;hpc=50;hpu=0;"
+        "lb=0;hs=25000;he=250;hg=48000;hi=251;hpc=125;hpu=0;"
         "hd=4294967295;mf=4294967295;ab=2600;"
         "am=4294967295;tm=4294967295;sf=0;to=1"
     )
@@ -503,7 +525,7 @@ def test_active_coordinated_manifests_share_timing_budgets_and_archive_predecess
         _read("tools/qualification/manifests/coordinated_xy_production_mres3_v6.json")
     )
     camera = json.loads(
-        _read("tools/qualification/manifests/coordinated_xy_camera_transition_v4.json")
+        _read("tools/qualification/manifests/coordinated_xy_camera_transition_v5.json")
     )
     camera_v3 = json.loads(
         _read("tools/qualification/manifests/coordinated_xy_camera_transition_v3.json")
@@ -548,7 +570,7 @@ def test_active_coordinated_manifests_share_timing_budgets_and_archive_predecess
     assert camera["lifecycle"] == "active"
     assert camera_v3["lifecycle"] == "archived"
     assert camera["analysis_rules"]["2071"]["metrics"]["xe"]["equals"] == 16832
-    assert camera["analysis_rules"]["2071"]["metrics"]["hi"]["equals"] == 101
+    assert camera["analysis_rules"]["2071"]["metrics"]["hi"]["equals"] == 251
     assert camera["analysis_rules"]["2071"]["metrics"]["mf"]["equals"] == 0
     assert camera["analysis_rules"]["2071"]["metrics"]["ab"]["equals"] == 2600
     assert camera["analysis_rules"]["2071"]["metrics"]["am"]["max"] == 2600
@@ -579,6 +601,7 @@ def test_historical_manifests_are_archived_without_deleting_catalog_data():
         "coordinated_xy_camera_transition_v1",
         "coordinated_xy_camera_transition_v2",
         "coordinated_xy_camera_transition_v3",
+        "coordinated_xy_camera_transition_v4",
         "coordinated_xy_shallow_edge_v1",
         "coordinated_xy_shallow_edge_v2",
         "coordinated_xy_shallow_edge_v3",

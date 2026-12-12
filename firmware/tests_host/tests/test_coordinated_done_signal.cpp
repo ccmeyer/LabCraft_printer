@@ -111,12 +111,20 @@ TEST_GROUP(CoordinatedDoneSignalTests) {
 
 TEST(CoordinatedDoneSignalTests, HeadFree2002NormalInjectedAndNextNormalReachTerminalOnce) {
   int32_t pos = MotionBounds2002::home;
+  LONGS_EQUAL(250, pos);
+  const int32_t targets[] = {400, 250, 350};
+  unsigned index = 0;
   for (auto leg : MotionBounds2002::headFreeLegs) {
     const auto movement = MotionUnitScale::quantizeDisplacement(pos, leg.xyTarget - pos);
     CHECK_TRUE(movement.valid && movement.target == leg.xyTarget);
     const auto edges = static_cast<int32_t>(MotionUnitScale::toCoordinatedActiveEdges(movement.logicalMagnitude));
     const int32_t delta = movement.positive ? edges : -edges;
     const bool inject = leg.rejectPost;
+    CHECK_TRUE(index < 3u);
+    LONGS_EQUAL(targets[index], movement.target);
+    CHECK_EQUAL(index == 1u, inject);
+    CHECK_EQUAL(!inject, movement.positive);
+    ++index;
     signal.beginObservation(inject);
     CHECK_TRUE(runMove(false, false, inject, delta, delta) == OrchestratorCompletionPolicy::AbsXyDisposition::Completed);
     pos = movement.target;

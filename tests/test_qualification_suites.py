@@ -22,7 +22,7 @@ def test_discover_suite_entries_lists_current_manifests():
         "xy_motion_v1",
         "motion_timing_v1",
         "profile_lut_benchmark_v1",
-        "coordinated_xy_camera_transition_v4",
+        "coordinated_xy_camera_transition_v5",
         "coordinated_xy_production_mres3_v7",
         "motion_pause_resume_v1",
         "coordinated_xy_shallow_edge_v4",
@@ -281,6 +281,7 @@ def test_archived_coordinated_suites_are_not_discoverable():
         "coordinated_xy_camera_transition_v1",
         "coordinated_xy_camera_transition_v2",
         "coordinated_xy_camera_transition_v3",
+        "coordinated_xy_camera_transition_v4",
     ):
         assert manifest_id not in entries
 
@@ -320,12 +321,12 @@ def test_z_speed_ladder_suite_is_archived_and_not_launchable():
     assert manifest.expected_test_ids == (2195, 2196, 2197, 2194)
 
 
-def test_camera_transition_v4_is_single_production_scaled_gate():
+def test_camera_transition_v5_is_single_production_scaled_gate():
     entries = {
         entry.manifest_id: entry
         for entry in discover_suite_entries(MANIFEST_ROOT)
     }
-    focused = entries["coordinated_xy_camera_transition_v4"].manifest
+    focused = entries["coordinated_xy_camera_transition_v5"].manifest
 
     assert focused.lifecycle == "active"
     assert focused.profile == "FULL"
@@ -339,8 +340,9 @@ def test_camera_transition_v4_is_single_production_scaled_gate():
     assert rules["xe"]["equals"] == 16832
     assert rules["ye"]["equals"] == 60000
     assert rules["i2"]["equals"] == 60000
-    assert rules["hi"]["equals"] == 101
-    assert rules["hpc"]["equals"] == 50
+    assert rules["he"]["equals"] == 250
+    assert rules["hi"]["equals"] == 251
+    assert rules["hpc"]["equals"] == 125
     assert rules["mf"]["equals"] == 0
     assert rules["ab"]["equals"] == 2600
     assert rules["am"]["max"] == 2600

@@ -328,11 +328,12 @@ def test_windows_supervisor_to_native_driver_proof(pilot, bench, monkeypatch, bo
 def test_dual_x_uses_dedicated_wired_grant_and_exact_candidate():
     key = str(uuid4())
     image = hashlib.sha256((firmware.REPO_ROOT / firmware.ARTIFACT_RELATIVE_PATH).read_bytes()).hexdigest()
-    assert image == contract.TIMING_IMAGE
+    assert image == contract.STALLGUARD_IMAGE
+    image = contract.TIMING_IMAGE
     assert contract.verify_motion_image(image, contract.ATTENDED_TIMING, timing=True)
     for phrase, timing in ((contract.ATTENDED_TIMING, True), (contract.ATTENDED_2019, False),
                            (contract.ATTENDED_STALLGUARD, False)):
-        for retired in (contract.TIMING_BASELINE_IMAGE, contract.TIMING_OPTIMIZED_IMAGE, contract.TIMING_FAST_HOME_IMAGE):
+        for retired in (*contract.RETIRED_TIMING_IMAGES, contract.RETIRED_STALLGUARD_IMAGE):
             with pytest.raises(ValueError):
                 contract.verify_motion_image(retired, phrase, timing=timing)
     with pytest.raises(ValueError):

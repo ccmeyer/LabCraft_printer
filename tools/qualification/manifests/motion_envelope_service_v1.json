@@ -27,7 +27,7 @@
         2015,
         2016
       ],
-      "operator_note": "Use the production diagnostic profile. Remove all heads, plates and fixtures. Confirm the full X/Y/Z envelope and the Z travel volume at X=43000, Y=13000 are clear. The firmware requires a second attended confirmation before long Z travel to 80000 steps."
+      "operator_note": "Use the production diagnostic profile. Remove all heads, plates and fixtures. Confirm the full X/Y/Z envelope and the Z travel volume at X=43000, Y=13000 are clear. The firmware requires a second attended confirmation before long Z travel to 80000 steps. Row 2016 stages each axis from +250 to +100 with its switch clear before the 200-unit crossing and triggered-switch home."
     }
   ],
   "analysis_rules": {
