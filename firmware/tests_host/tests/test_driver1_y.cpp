@@ -43,6 +43,55 @@ struct Snapshot {
 
 TEST_GROUP(Driver1Y) {};
 
+TEST(Driver1Y, NormalMotionChecksAllWindowsAndNeverSelectsASensitiveProof) {
+    for (unsigned fault = 0; fault <= 4; ++fault) {
+        Carrier z, y, right, left;
+        Carrier *drivers[] = {&z, &y, &right, &left};
+        if (fault) drivers[fault-1]->ack = false;
+        GantryUart::Counts before{}, after{};
+        DualX::Identity pair;
+        const auto failure = GantryUart::checkout(z, y, right, left, before, after, pair, GantryUart::motion);
+        CHECK_EQUAL(fault != 0, failure != nullptr);
+        if (fault) continue;
+        LONGS_EQUAL(108, z.transactions + y.transactions + right.transactions + left.transactions);
+        for (auto *driver : drivers) {
+            LONGS_EQUAL(1000, driver->registers[0x14]);
+            LONGS_EQUAL(6, driver->writes);
+        }
+        LONGS_EQUAL(24, right.registers[0x40]);
+        LONGS_EQUAL(24, left.registers[0x40]);
+        LONGS_EQUAL(20, y.registers[0x40]);
+        LONGS_EQUAL(16, z.registers[0x40]);
+    }
+}
+
+TEST(Driver1Y, NativeDiagPulsesFreezesZPhaseAndBlocksAllFollowingDispatch) {
+    LONGS_EQUAL(0, GantryUart::sources(0xfff1, 0x7fff, 0x7ff1));
+    LONGS_EQUAL(15, GantryUart::sources(2, 1u << 15, 12));
+    for (unsigned pin : {1u, 2u, 3u, 15u}) {
+        const auto mask = pin == 1 ? 8u : pin == 2 ? 1u : pin == 3 ? 2u : 4u;
+        LONGS_EQUAL(mask, GantryUart::sources(0, 0, 1u << pin));
+        LONGS_EQUAL(mask, GantryUart::sources(pin == 15 ? 0 : 1u << pin, pin == 15 ? 1u << pin : 0, 0));
+        for (unsigned edge = 0; edge <= 40; ++edge) {
+            Driver1Y::Interlock lock;
+            CHECK(lock.begin());
+            lock.finish(true);
+            Snapshot snapshot;
+            bool inhibited = false, stopped = false, notified = false, reported = false;
+            lock.trip([&] { inhibited = true; });
+            CHECK(Driver1Y::stopDirectIfBlocked(!lock.ready(), snapshot, edge/2, edge,
+                [&] { stopped = true; }, [] {}, [&] { notified = true; }));
+            CHECK(inhibited && stopped && notified);
+            LONGS_EQUAL(edge, snapshot.emittedEdges);
+            unsigned cancels = 0;
+            for (int i=0; i<3; ++i)
+                CHECK(Driver1Y::blockFaultedDispatch(lock.faulted(), reported, [&] { ++cancels; }));
+            LONGS_EQUAL(1, cancels);
+            CHECK_FALSE(lock.begin());
+        }
+    }
+}
+
 TEST(Driver1Y, NativePortsVerifyAllPeersBeforeWritingAndDetectCrossWiring) {
     for (unsigned fault = 0; fault < 7; ++fault) {
         Carrier z, y, right, left;
@@ -354,9 +403,9 @@ TEST(Driver1Y, TripWhileArmingOrAfterArmingCannotBeOverwrittenBySetupOrReconnect
     CHECK_FALSE(failed.begin());
 }
 
-TEST(Driver1Y, DirectTripFromYOrEitherXStopsAtEveryEdgeBoundaryWithoutAnotherDrivenEdgeOrSuccess) {
+TEST(Driver1Y, DirectTripFromAnyGantryDriverStopsAtEveryEdgeBoundaryWithoutAnotherDrivenEdgeOrSuccess) {
     constexpr unsigned total = 40;
-    for (unsigned pin : {2u, 3u, 15u}) for (unsigned tripAt = 0; tripAt <= total; ++tripAt) {
+    for (unsigned pin : {1u, 2u, 3u, 15u}) for (unsigned tripAt = 0; tripAt <= total; ++tripAt) {
         Driver1Y::Interlock lock;
         CHECK(lock.begin());
         lock.finish(true);
@@ -367,7 +416,7 @@ TEST(Driver1Y, DirectTripFromYOrEitherXStopsAtEveryEdgeBoundaryWithoutAnotherDri
         unsigned driven = 0, done = 0;
         while (timer) {
             const unsigned pending = done == tripAt ? 1u << pin : 0u;
-            if ((pending & (1u << 15)) || DualX::sources(0, pending))
+            if (GantryUart::sources(0, 0, pending))
                 lock.trip([&] { bridge = false; });
             if (Driver1Y::stopDirectIfBlocked(!lock.ready(), snapshot, done / 2, done,
                     [&] { DirectStepperProfile::abort(profile); timer = false; },
@@ -398,7 +447,7 @@ TEST(Driver1Y, CoordinatedTripCutsBothAxesAndOnlyCleansUpHighPinsInEitherDirecti
         req.timer = {90000000, UINT32_MAX, 2000};
         CoordinatedXyPlanner::CoordinatedXyPlan plan{};
         CHECK(CoordinatedXyPlanner::prepare(req, plan) == CoordinatedXyPlanner::PlanStatus::Ready);
-        for (unsigned pin : {2u, 3u}) for (unsigned tripAt = 0; tripAt < 41; ++tripAt) {
+        for (unsigned pin : {1u, 2u, 3u, 15u}) for (unsigned tripAt = 0; tripAt < 41; ++tripAt) {
             Cursor cursor{};
             CHECK(arm(plan, cursor) == ArmStatus::Ready);
             CHECK(start(cursor) == ControlDisposition::Deferred);
@@ -410,7 +459,7 @@ TEST(Driver1Y, CoordinatedTripCutsBothAxesAndOnlyCleansUpHighPinsInEitherDirecti
             CHECK(interlock.begin());
             interlock.finish(true);
             bool inhibited = false;
-            if (DualX::sources(0, 1u << pin)) interlock.trip([&] { inhibited = true; });
+            if (GantryUart::sources(0, 0, 1u << pin)) interlock.trip([&] { inhibited = true; });
             CHECK(inhibited && !interlock.ready());
             CHECK(Driver1Y::trippedXyTick(plan, cursor, tick) == TickStatus::Faulted);
             CHECK(tick.stopTimer && tick.signalDone);

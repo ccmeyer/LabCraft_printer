@@ -1,6 +1,8 @@
 from contextlib import closing, redirect_stdout
 from datetime import datetime, timedelta, timezone
 import io
+import hashlib
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
@@ -206,6 +208,24 @@ class EnvelopePort(PressurePort):
         self.clearances = 0
         self.waits = 0
 
+    def progress(self, stage):
+        if self.scope is attended.StallGuardSession and stage == "service_motion_ready":
+            super().progress("sg_ready_24_20_16")
+        super().progress(stage)
+
+    def row(self, row):
+        super().row(row)
+        test = row["test_id"]
+        if self.scope is attended.StallGuardSession and test in (2012, 2013, 2015, 2016):
+            if test == 2013 and self.fault == "sg-missing":
+                return
+            if test == 2012 and self.fault == "sg-trip":
+                self.progress("sg_fault_8")
+                return
+            self.progress(f"sg_clear_{test}")
+            if test == 2016:
+                self.progress("sg_clear_end")
+
     def write(self, data):
         cmd, seq = data[2:4]
         if cmd != self.uart.CMD_RESUME:
@@ -245,7 +265,7 @@ class EnvelopePort(PressurePort):
         return len(data)
 
 
-@pytest.mark.parametrize("fault", [None, "observer-loss", "torn-reply", "revoke", "cancel-fixture", "deny-z", "late-z", "wrong-run",
+@pytest.mark.parametrize("fault", [None, "sg-pass", "sg-trip", "sg-missing", "observer-loss", "torn-reply", "revoke", "cancel-fixture", "deny-z", "late-z", "wrong-run",
                                    "missing-prompt", "missing-stop", "loss-at-gate", "loss-in-travel", "deny-recovery"])
 def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, fault):
     session = str(uuid4())
@@ -255,6 +275,13 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
     rows[1]["metrics"]["boot"] = 1
     rows += [r for r in _raw_motion_envelope_selftest()["results"] if r["test_id"] != 2014]
     port = EnvelopePort(rows, fault)
+    guarded = str(fault).startswith("sg-")
+    if guarded:
+        port.scope = attended.StallGuardSession
+        rows[0]["metrics"]["sg_xyz"] = 1
+        digest = hashlib.sha256(pilot.corrected).hexdigest()
+        monkeypatch.setattr(contract, "STALLGUARD_IMAGE", digest)
+        monkeypatch.setitem(pilot.worker, "STALLGUARD_IMAGE", digest)
     if fault == "revoke":
         port.stop = lambda _: control.hil_request_close(root, session)
         original_progress = port.progress
@@ -299,11 +326,11 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
 
     def collector(cmd, **kw):
         if any(str(p).endswith("attended_pressure.py") for p in cmd):
-            assert cmd[-1] == "motion-2019" and "LABCRAFT_DFU_PERMIT" not in kw["env"]
+            assert cmd[-1] == ("stallguard-2019" if guarded else "motion-2019") and "LABCRAFT_DFU_PERMIT" not in kw["env"]
             monkeypatch.setenv("LABCRAFT_MOTION_PERMIT", kw["env"]["LABCRAFT_MOTION_PERMIT"])
             try:
                 with redirect_stdout(io.StringIO()):
-                    code = attended.collect(session, Path(cmd[-2]), attended.ServiceMotionSession)
+                    code = attended.collect(session, Path(cmd[-2]), port.scope)
             except OSError:
                 code = 3
             return subprocess.CompletedProcess(cmd, code, "", "")
@@ -316,6 +343,8 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
             if path.parent.name == "candidate-1":
                 raw = json.loads(path.read_bytes())
                 next(r for r in raw["results"] if r["test_id"] == 1006)["metrics"]["service_2019"] = 1
+                if guarded:
+                    next(r for r in raw["results"] if r["test_id"] == 1006)["metrics"]["sg_xyz"] = 1
                 path.write_text(json.dumps(raw))
         return result
 
@@ -341,12 +370,14 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
         monkeypatch.setattr(firmware, "run_remote_roundtrip", drop_reply)
     expiry = (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()
     code, original, report = pilot.attempt("--action", "attended-2019", "--candidate-commit", pilot.commit,
-        "--attended-2019-id", session, "--attended-confirmation", contract.ATTENDED_2019,
+        "--attended-2019-id", session, "--attended-confirmation", contract.ATTENDED_STALLGUARD if guarded else contract.ATTENDED_2019,
         "--pilot-machine-uuid", pilot.uuid, "--execute", "--bench-mode", "--pilot-expires-utc", expiry)
     remote = report["remote_roundtrip"]
     assert "windows_attendance" not in report and "attendance" not in remote
-    assert (code == 0) == (fault is None or lost_reply), remote
-    assert port.clearances == int(lost_reply or fault in (None, "loss-in-travel", "missing-stop", "deny-recovery"))
+    assert (code == 0) == (fault in (None, "sg-pass") or lost_reply), remote
+    assert port.clearances == int(lost_reply or fault in (None, "sg-pass", "loss-in-travel", "missing-stop", "deny-recovery"))
+    if fault in ("sg-trip", "sg-missing"):
+        assert gates == ["fixture", "recovery"] and port.aborts == 1
     assert port.starts == ([] if fault == "cancel-fixture" else ["SAFE", "FULL"])
     if fault == "deny-recovery":
         assert pilot.dispatched == [pilot.corrected] and "leave" not in bench[0]
@@ -365,10 +396,34 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
         collected = json.loads(original.with_name("observed-roundtrip.json").read_bytes())
         assert collected["status"] == "retrieved" and collected["remote_roundtrip"] == remote
         assert before == original.read_bytes() and calls[-1] == "session-status"
-    if fault is None or lost_reply:
+    if fault in (None, "sg-pass") or lost_reply:
         assert gates == ["fixture", "long-z", "recovery"]
         raw = remote["attended_2019"]["motion_report"]
         assert service_motion.analyze(raw)["session"] == session
+        if guarded:
+            checked = service_motion.analyze(raw, stallguard=True)
+            assert checked["stallguard"] == dict(sgthrs=dict(xr=24, xl=24, y=20, z=16),
+                                                 cleared=[2012, 2013, 2015, 2016], trips=0, uart_idle=True)
+            for damage in ("missing", "duplicate", "different-run", "wrong-window", "fault", "threshold"):
+                edited = deepcopy(raw)
+                checks = edited["host_checks"]
+                events = [r for r in checks if r["name"] == "gantry_stallguard"]
+                if damage == "missing":
+                    checks.remove(events[-1])
+                elif damage == "duplicate":
+                    checks.append(events[2])
+                elif damage == "different-run":
+                    events[2]["details"]["run_id"] ^= 1
+                elif damage == "wrong-window":
+                    events[3]["details"]["prior_ids"].pop()
+                elif damage == "fault":
+                    events[3]["details"]["stage"] = "sg_fault_1"
+                else:
+                    events[0]["details"]["stage"] = "sg_ready_255_20_16"
+                with pytest.raises(ValueError):
+                    service_motion.analyze(edited, stallguard=True)
+            with pytest.raises(ValueError):
+                service_motion.analyze(raw, stallguard=False)
         raw["operator_interactions"].clear()
         with pytest.raises(ValueError):
             service_motion.analyze(raw)
@@ -411,7 +466,8 @@ def test_generic_runner_refuses_live_production_manifest_and_unwitnessed_replay(
     assert any(c["name"] == "service_z_clearance" and not c["pass"] for c in result.report["host_checks"])
 
 
-@pytest.mark.parametrize("damage", [None, "missing-stop", "stale-clearance", "wrong-session", "early-handoff"])
+@pytest.mark.parametrize("damage", [None, "sg-clean", "sg-wrong-grant", "sg-lost-end", "missing-stop",
+                                   "stale-clearance", "wrong-session", "early-handoff"])
 def test_timed_windows_command_replays_motion_evidence(campaign, cadence_report, damage):
     raw = cadence_report
     remote = campaign.pilot["remote_roundtrip"]
@@ -428,6 +484,13 @@ def test_timed_windows_command_replays_motion_evidence(campaign, cadence_report,
                     deadline=start+60, nonce=uuid4().hex[:16])
     raw["operator_interactions"] = [dict(gate("long-z", raw["run_id"], 120),
                                          prior_ids=[1006, 1041, 2012, 2013], mcu_confirmed=True)]
+    guarded = str(damage).startswith("sg-")
+    if guarded:
+        raw["results"][0]["metrics"]["sg_xyz"] = 1
+        raw["host_checks"][-1:-1] = [
+            {"name": "gantry_stallguard", "pass": True,
+             "details": dict(stage=name, prior_ids=prior, run_id=raw["run_id"])}
+            for name, prior in service_motion.GUARD_STAGES]
     checked = service_motion.analyze(raw)
     remote["motion_fixture"] = gate("fixture", 1, 100)
     remote["motion_handoff"] = gate("recovery", 0, 140)
@@ -436,6 +499,8 @@ def test_timed_windows_command_replays_motion_evidence(campaign, cadence_report,
         motion_validation=dict(checked, report_sha256="sha"), mcu_boot_count=checked["boot"], collector_evidence={"sha256":"sha"})
     if damage == "missing-stop":
         raw["host_checks"].pop()
+    elif damage == "sg-lost-end":
+        raw["host_checks"].pop(-2)
     elif damage == "stale-clearance":
         raw["operator_interactions"][0]["answered"] += 100
     elif damage == "wrong-session":
@@ -443,6 +508,7 @@ def test_timed_windows_command_replays_motion_evidence(campaign, cadence_report,
     elif damage == "early-handoff":
         remote["motion_handoff"] = gate("recovery", 0, 101)
     campaign.args.envelope_candidate = candidate["source_commit"]
-    campaign.args.attended_confirmation = contract.ATTENDED_2019
-    assert (campaign.run() == 0) == (damage is None)
+    campaign.args.attended_confirmation = (contract.ATTENDED_STALLGUARD if guarded and damage != "sg-wrong-grant"
+                                           else contract.ATTENDED_2019)
+    assert (campaign.run() == 0) == (damage in (None, "sg-clean"))
     assert campaign.calls == ["initial-status", "sync", "validate", "lock-check", "attended-2019", "final-status"]

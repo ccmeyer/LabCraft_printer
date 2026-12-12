@@ -1725,7 +1725,7 @@ void Orchestrator::_run() {
 
     Command cmd;
 #if LC_DRIVER1_Y
-    // Leave the first XY/enable command in the queue throughout the UART
+    // Leave the first motion/enable command in the queue throughout the UART
     // handshake. A PAUSE, CLEAR or GOODBYE arriving there is handled normally.
     if (!Driver1Y_Ready() || !Driver1Y_SharedReady()) {
       if (Driver1Y_Faulted() || xQueuePeek(_cmdQueue, &cmd, pdMS_TO_TICKS(50)) != pdPASS)
@@ -1734,6 +1734,13 @@ void Orchestrator::_run() {
           cmd.cmd == CMD_HOME_XY || cmd.cmd == CMD_MOVE_X || cmd.cmd == CMD_ABS_X ||
           cmd.cmd == CMD_ABS_XY;
       const bool usesY = cmd.cmd == CMD_HOME_Y || cmd.cmd == CMD_MOVE_Y || cmd.cmd == CMD_ABS_Y;
+#if LC_GANTRY_STALLGUARD
+      const bool usesZ = cmd.cmd == CMD_HOME_Z || cmd.cmd == CMD_MOVE_Z || cmd.cmd == CMD_ABS_Z;
+      if (usesX || usesY || usesZ) {
+        (void)GantryGuard_Prepare();
+        continue; // Revisit pause, clear, fault and shutdown before dispatch.
+      }
+#else
       if ((usesX || usesY) && !Driver1Y_Ready()) {
         (void)Driver1Y_Prepare();
         continue;
@@ -1742,6 +1749,7 @@ void Orchestrator::_run() {
         Driver1Y_PrepareShared();
         continue;
       }
+#endif
     }
 #endif
     // 1) always block here until there’s anything in the queue

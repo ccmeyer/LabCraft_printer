@@ -1180,6 +1180,10 @@ def execute_firmware(request, owner):
                     import service_motion
                     capability = "service_2019" if envelope else "motion_2002" if motion else "attended_2104"
                     collector_mode = ["motion-2019" if envelope else "motion-2002"] if motion else []
+                    guarded = envelope and verify_motion_image(request["development_artifact_sha256"],
+                                                              request["attended_confirmation"])
+                    if guarded:
+                        collector_mode = ["stallguard-2019"]
                     if motor6:
                         capability = "s6sg" if sweep else "s6motor"
                         collector_mode = ["socket6-sweep" if sweep else "motion-socket6"]
@@ -1194,6 +1198,8 @@ def execute_firmware(request, owner):
                     pilot_live_stamp(prior_raw, stamp)
                     if not any(r["test_id"] == 1006 and r["metrics"].get(capability) == 1 for r in prior_raw["results"]):
                         raise ValueError("Candidate SAFE lacks the selected attended capability")
+                    if envelope:
+                        service_motion.verify_profile(prior_raw["results"], guarded)
                     folder = session / role
                     folder.mkdir(exist_ok=False)
                     if envelope or motor6:
@@ -1211,7 +1217,7 @@ def execute_firmware(request, owner):
                         continuity(335 if motor6 else 660)
                     def collect_once(folder, pull, previous_run, trial=None):
                         token = attended_pressure.issue(owner, stamp, boot, previous_run, motion=motion, envelope=envelope, socket6_motor=motor6, socket6_sweep=sweep, socket6_diag=diag, socket6_y=y_sweep,
-                                                        y_start_in_contact=y_contact, search_trial=trial, y_free=y_free)
+                                                        y_start_in_contact=y_contact, search_trial=trial, y_free=y_free, stallguard=guarded)
                         env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
                         env["LABCRAFT_MOTION_PERMIT" if motion else "LABCRAFT_PRESSURE_PERMIT"] = token
                         env.pop("LABCRAFT_DFU_PERMIT", None)
@@ -1235,6 +1241,8 @@ def execute_firmware(request, owner):
                         raw = pull[evidence_key + "_report"]
                         analyzer = service_motion if envelope else motion_completion_report if motion else pressure_cadence_report
                         analyze = analyzer.analyze
+                        if envelope:
+                            analyze = lambda raw: service_motion.analyze(raw, stallguard=guarded)
                         if motor6:
                             analyze = motion_completion_report.analyze_sweep if sweep else motion_completion_report.analyze_socket6
                             if diag:
@@ -1524,6 +1532,8 @@ def session_grant(request):
     ):
         raise ValueError("Invalid LC-001 idle qualification suite grant")
     key = fixture_grant(request["action"], request)
+    if envelope:
+        verify_motion_image(request["development_artifact_sha256"], request["attended_confirmation"])
     motor_image = SOCKET6_SWEEP_IMAGE if request.get("socket6_sweep") else SOCKET6_MOTOR_IMAGE
     if request.get("socket6_diag_stop"):
         motor_image = SOCKET6_DIAG_IMAGE
@@ -2630,6 +2640,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 report["pilot_expires_utc"] = args.pilot_expires_utc
                 if driver1 and report["pilot_candidates"][0]["sha256"] not in driver_images:
                     raise FirmwareWorkflowError("Wrong candidate for the DRIVER1 fixture")
+                if envelope:
+                    pilot_contract.verify_motion_image(report["pilot_candidates"][0]["sha256"], args.attended_confirmation)
                 if motor6 and report["pilot_candidates"][0]["sha256"] != motor6_image:
                     raise FirmwareWorkflowError("Wrong candidate for the selected socket 6 fixture")
                 if socket6 and report["pilot_candidates"][0]["sha256"] != pilot_contract.SOCKET6_IMAGE:

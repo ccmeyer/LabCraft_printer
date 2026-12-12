@@ -1,6 +1,9 @@
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
+#if LC_GANTRY_STALLGUARD && (!LC_GANTRY_UART || !LC_DUAL_X || !LC_DRIVER1_Y || LC_Z_PROOF)
+#error "Gantry StallGuard requires the four native UARTs and normal motion"
+#endif
 
 #if LC_DRIVER1_Y
 #if LC_SOCKET6_PILOT || !LC_PRODUCTION_DIAGNOSTICS
@@ -10,6 +13,11 @@
 extern "C" {
 #endif
 void Driver1Y_Init(void);
+#if LC_GANTRY_STALLGUARD
+bool GantryGuard_Prepare(void);
+bool GantryGuard_Verify(void);
+unsigned GantryGuard_TripMask(void);
+#endif
 #if LC_Z_PROOF
 bool ZProof_Configure(bool sensitive);
 bool ZProof_Move(uint32_t seq, unsigned dir, uint32_t distance, uint32_t rate);

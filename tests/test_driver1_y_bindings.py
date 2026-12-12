@@ -18,7 +18,7 @@ def body(file, signature):
 
 def test_driver0_irq_and_step_timer_hold_the_actual_z_bridge_and_share_the_queue_fault():
     module = "Driver1Y.cpp"
-    irq = body(module, 'extern "C" void EXTI1_IRQHandler(void)')
+    irq = body(module, 'extern "C" void EXTI1_IRQHandler(void) {\n    if (EXTI->PR')
     assert irq.index("zProof.observe(true)") < irq.index("EXTI->PR = GPIO_PIN_1")
     assert "GPIO_PIN_1" in body(module, "bool zSignal()")
     edge = body(module, "bool ZProof_Edge()")
@@ -30,6 +30,27 @@ def test_driver0_irq_and_step_timer_hold_the_actual_z_bridge_and_share_the_queue
     assert "if (!ZProof_Edge()) return;" in tick
     assert "disableMotor" not in body("Stepper.cpp", "void Stepper::stop()")
     assert "Phase::Fault) return true" in body(module, "bool Driver1Y_Faulted()")
+
+
+def test_normal_gantry_arms_all_diags_and_stops_z_without_lowering_step():
+    source = (SRC / "Driver1Y.cpp").read_text()
+    assert 'extern "C" void EXTI1_IRQHandler(void) { xDiagIrq(); }' in source
+    assert "gpio.Pin |= GPIO_PIN_1;" in body("Driver1Y.cpp", "void Driver1Y_Init()")
+    assert "GantryUart::sources(GPIOE->IDR, GPIOG->IDR, EXTI->PR)" in body("Driver1Y.cpp", "void observeXDiag()")
+    check = body("Driver1Y.cpp", "bool GantryGuard_Verify()")
+    assert "xRouteReady()" in check and "GantryUart::idle()" in check
+    assert "transfers == armedTransfers" in check and "interrupts == armedInterrupts" in check
+    tick = body("Stepper.cpp", "void Stepper::_stepTick()")
+    assert "LC_Z_PROOF || LC_GANTRY_STALLGUARD" in tick
+    assert "[&] { stop(); }, [] {}" in tick
+    assert tick.index("if (!Driver1Y_Ready())") < tick.index("HAL_GPIO_TogglePin(_stepPort, _stepPin)")
+    assert "GPIO_PIN_14" not in body("Driver1Y.cpp", "void inhibitXY()")
+    queue = (SRC / "Orchestrator.cpp").read_text(encoding="utf-8")
+    start = queue.index("const bool usesZ = cmd.cmd == CMD_HOME_Z")
+    assert queue.index("GantryGuard_Prepare()", start) < queue.index("xQueueReceive(_cmdQueue", start)
+    runner = (SRC / "Diagnostics.cpp").read_text(encoding="utf-8")
+    assert runner.index("!GantryGuard_Prepare()") < runner.index("_motionSessionLease.beginService")
+    assert "sg_clear_%u" in runner and "sg_fault_%u" in runner
 
 
 def test_driver1_exti_cuts_actual_xy_enables_preserving_y_home_and_other_exti():

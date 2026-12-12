@@ -17,6 +17,8 @@ PRODUCTION_SERVICE_CONFIRMATION = "I authorize the attended passive Production c
 PRODUCTION_SERVICE_IMAGE = "6b934b22bf6bd60e366454e432694883a816a50e6eb916e64d501ea725fd9fca"
 RECOVER_2019 = "I confirm LC-001 is stationary with Z supported and motor power inhibited for release-only recovery"
 ATTENDED_2019 = "I authorize one attended Production 2019 on inhibited LC-001"
+ATTENDED_STALLGUARD = "I authorize one attended XYZ StallGuard 2019 on LC-001 with motor power initially off"
+STALLGUARD_IMAGE = "bb6a3f9ee0653acb822262c6d4d9f344892d1de7dfcc3819f73eca26317486bc"
 ATTENDED_PRINT = "I authorize one attended printer head calibration and full array on LC-001"
 PRINT_IMAGE = "d39162bb1150ceec0331b344221c79e443055f2c987f0cfc43a7f9e88d84daa5"
 PRINT_CHECKOUT = "/home/labcraft/LabCraft_printer-dev"
@@ -149,7 +151,9 @@ def fixture_grant(action, request, *, preview=False):
     if selected != [ATTENDED_FIXTURES.get(action)]:
         raise ValueError("Conflicting attended fixture or missing session ID")
     key, phrase = selected[0]
-    if native:
+    if action == "attended-2019" and request.get("attended_confirmation") == ATTENDED_STALLGUARD:
+        phrase = ATTENDED_STALLGUARD
+    elif native:
         phrase = NATIVE_GANTRY_CONFIRMATION
     elif z_proof:
         phrase = Z_PROOF_CONFIRMATION
@@ -176,6 +180,13 @@ def fixture_grant(action, request, *, preview=False):
             or (not preview and request.get("attended_confirmation") != phrase)):
         raise ValueError("Invalid attended fixture session grant")
     return session
+
+
+def verify_motion_image(sha256, confirmation):
+    guarded = sha256 == STALLGUARD_IMAGE
+    if sha256 == NATIVE_GANTRY_IMAGE or confirmation != (ATTENDED_STALLGUARD if guarded else ATTENDED_2019):
+        raise ValueError("Wrong image for the attended 2019 fixture")
+    return guarded
 
 
 def idle_session_id(request):

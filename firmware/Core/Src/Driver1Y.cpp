@@ -76,27 +76,53 @@ DualX::Identity identity;
 constexpr uint16_t xSearchHello = 0x5853;
 
 bool checkoutPassed = false, proofUsed = false;
+#if LC_GANTRY_STALLGUARD
+volatile unsigned tripMask = 0;
+#endif
 
 void observeXDiag() {
     // Task, step timer and either EXTI vector may see the same pending pulse.
     const auto saved = __get_PRIMASK();
     __disable_irq();
+#if LC_GANTRY_STALLGUARD
+    const unsigned mask = GantryUart::sources(GPIOE->IDR, GPIOG->IDR, EXTI->PR);
+    if (mask) interlock.trip([&] {
+        tripMask = mask;
+        xTrip = mask & (DualX::right | DualX::left);
+        inhibitXY(); // Z retains holding torque, the step ISR freezes its phase.
+    });
+#else
     const unsigned mask = DualX::sources(GPIOE->IDR, EXTI->PR);
     if (mask) interlock.trip([&] { xTrip = mask; inhibitXY(); });
+#endif
     __set_PRIMASK(saved);
 }
 void xDiagIrq() {
-    const uint32_t pending = EXTI->PR & (GPIO_PIN_2 | GPIO_PIN_3);
+    const uint32_t pending = EXTI->PR & (GPIO_PIN_2 | GPIO_PIN_3
+#if LC_GANTRY_STALLGUARD
+        | GPIO_PIN_1
+#endif
+    );
     observeXDiag();
     EXTI->PR = pending;
     __DSB();
 }
 bool xRouteReady() {
+#if LC_GANTRY_STALLGUARD
+    constexpr uint32_t pins = GPIO_PIN_1 | GPIO_PIN_2 | GPIO_PIN_3 | GPIO_PIN_15;
+    return ((SYSCFG->EXTICR[0] >> 4) & 0xfffu) == 0x444u &&
+        ((SYSCFG->EXTICR[3] >> 12) & 15u) == 6u &&
+        (EXTI->IMR & EXTI->RTSR & pins) == pins && !(EXTI->FTSR & pins) &&
+        NVIC_GetEnableIRQ(EXTI1_IRQn) && NVIC_GetEnableIRQ(EXTI2_IRQn) &&
+        NVIC_GetEnableIRQ(EXTI3_IRQn) && NVIC_GetEnableIRQ(EXTI15_10_IRQn) &&
+        !GantryUart::sources(GPIOE->IDR, GPIOG->IDR, EXTI->PR);
+#else
     constexpr uint32_t pins = GPIO_PIN_2 | GPIO_PIN_3;
     return ((SYSCFG->EXTICR[0] >> 8) & 255u) == 0x44u &&
         (EXTI->IMR & EXTI->RTSR & pins) == pins && !(EXTI->FTSR & pins) &&
         NVIC_GetEnableIRQ(EXTI2_IRQn) && NVIC_GetEnableIRQ(EXTI3_IRQn) &&
         !DualX::sources(GPIOE->IDR, EXTI->PR);
+#endif
 }
 const char *configurationGuard(void *) {
     observeXDiag();
@@ -105,6 +131,9 @@ const char *configurationGuard(void *) {
 }
 extern "C" void EXTI2_IRQHandler(void) { xDiagIrq(); }
 extern "C" void EXTI3_IRQHandler(void) { xDiagIrq(); }
+#if LC_GANTRY_STALLGUARD
+extern "C" void EXTI1_IRQHandler(void) { xDiagIrq(); }
+#endif
 #endif
 #if LC_Z_PROOF
 namespace {
@@ -227,6 +256,11 @@ void Driver1Y_Init() {
 #endif
 #if LC_DUAL_X
     gpio.Pin = GPIO_PIN_2 | GPIO_PIN_3;
+#if LC_GANTRY_STALLGUARD
+    gpio.Pin |= GPIO_PIN_1;
+    HAL_NVIC_SetPriority(EXTI1_IRQn, 5, 0);
+    HAL_NVIC_EnableIRQ(EXTI1_IRQn);
+#endif
     gpio.Pull = GPIO_PULLDOWN; // Active-high DIAG remains idle while motor power is off.
     HAL_GPIO_Init(GPIOE, &gpio);
     HAL_NVIC_SetPriority(EXTI2_IRQn, 5, 0);
@@ -241,7 +275,11 @@ void Driver1Y_DiagIRQ() {
 #if LC_DUAL_X
         if (search.owned && search.xAxis) conflictingSearchFault = true;
 #endif
+#if LC_GANTRY_STALLGUARD
+        observeXDiag();
+#else
         interlock.trip(inhibitXY);
+#endif
         __HAL_GPIO_EXTI_CLEAR_IT(GPIO_PIN_15);
     }
 }
@@ -251,7 +289,9 @@ bool Driver1Y_Ready() {
 #endif
     // A pending EXTI and an update timer can have the same NVIC priority.
     // Cover either dispatch order, including a pulse that is already low.
+#if !LC_GANTRY_STALLGUARD
     if (interlock.ready() && diagAsserted()) interlock.trip(inhibitXY);
+#endif
     return interlock.ready();
 }
 bool Driver1Y_Faulted() {
@@ -263,6 +303,9 @@ bool Driver1Y_Faulted() {
     return interlock.faulted();
 }
 const char *Driver1Y_FaultName() {
+#if LC_GANTRY_STALLGUARD
+    if (tripMask & GantryUart::zDiag) return "Z PE1 DIAG";
+#endif
 #if LC_Z_PROOF
     if (zProof.phase == ZStallGuard::Phase::Fault) return zProof.diag ? "Z PE1 DIAG" : "Z proof setup";
 #endif
@@ -494,7 +537,11 @@ bool Driver1Y_Prepare() {
     Bus z(zPad, 0, configurationGuard);
     GantryUart::Counts before{};
     const uint32_t start = HAL_GetTick();
-    const char *failure = GantryUart::checkout(z, bus, r, l, before, verified, identity);
+    const char *failure = GantryUart::checkout(z, bus, r, l, before, verified, identity
+#if LC_GANTRY_STALLGUARD
+        , GantryUart::motion
+#endif
+    );
     if (!failure && (!GantryUart::idle() || configurationGuard(nullptr))) failure = "native bus busy";
     Logger::instance()->log("[GantryUART] ms=%lu transfers=%lu irq=%lu cycles=%lu idle=%u\r\n",
         (unsigned long)(HAL_GetTick() - start), (unsigned long)GantryUart::transfers,
@@ -518,7 +565,9 @@ bool Driver1Y_Prepare() {
         (unsigned long)identity.afterLeft[0], (unsigned long)identity.afterLeft[1]);
 #endif
     taskENTER_CRITICAL();
+#if !LC_GANTRY_STALLGUARD
     if (diagAsserted()) interlock.trip(inhibitXY);
+#endif
 #if LC_DUAL_X
     observeXDiag();
 #endif
@@ -541,6 +590,34 @@ bool DualX_Checkout() {
     checkoutPassed = Driver1Y_Ready() && Driver1Y_SharedReady() && installedBridgesDisabled() && xRouteReady();
     return checkoutPassed;
 }
+#if LC_GANTRY_STALLGUARD
+unsigned GantryGuard_TripMask() { return tripMask; }
+
+bool GantryGuard_Verify() {
+    if (checkoutPassed && Driver1Y_Ready() && Driver1Y_SharedReady() &&
+        xRouteReady() && GantryUart::idle() && GantryUart::transfers == armedTransfers &&
+        GantryUart::interrupts == armedInterrupts && Driver1Y_Ready()) return true;
+    taskENTER_CRITICAL();
+    observeXDiag();
+    if (!interlock.faulted()) {
+        setupFailure = "gantry checkout, EXTI or UART idle";
+        if (interlock.begin()) interlock.finish(false);
+        else interlock.failSharedSetup();
+    }
+    inhibitXY();
+    taskEXIT_CRITICAL();
+    return false;
+}
+
+bool GantryGuard_Prepare() {
+    // Never reconfigure a live bridge or reset a fault at a command boundary.
+    if (!checkoutPassed && DualX_Checkout()) {
+        armedTransfers = GantryUart::transfers;
+        armedInterrupts = GantryUart::interrupts;
+    }
+    return GantryGuard_Verify();
+}
+#endif
 bool DualX_ArmProof(unsigned selector) {
     if (!checkoutPassed || proofUsed || !Driver1Y_Ready() || !installedBridgesDisabled() ||
         !xRouteReady() || (selector != 2752 && selector != 2753)) return false;

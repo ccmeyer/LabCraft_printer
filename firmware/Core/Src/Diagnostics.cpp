@@ -8,6 +8,9 @@
 #include "DiagnosticProfile.h"
 #include "Socket6Pilot.h"
 #include "Driver1Y.h"
+#if LC_GANTRY_STALLGUARD
+#include "GantryUartPolicy.h"
+#endif
 #if LC_SOCKET6_PILOT
 #include "Socket6Progress.h"
 #include <new>
@@ -164,7 +167,7 @@ static constexpr DiagnosticTestDescriptor kDiagnosticTests[] = {
     {2754u, "z_driver_checkout", "configuration", "FULL", "explicit_selection"},
     {2755u, "z_diag_arm", "configuration", "FULL", "explicit_selection"},
 #endif
-#if LC_DUAL_X
+#if LC_DUAL_X && !LC_GANTRY_STALLGUARD
     {2751u, "dual_x_driver_checkout", "configuration", "FULL", "explicit_selection"},
     {2752u, "dual_x_right_arm", "configuration", "FULL", "explicit_selection"},
     {2753u, "dual_x_left_arm", "configuration", "FULL", "explicit_selection"},
@@ -324,6 +327,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
     bool pressureGrantActive = false;
     const auto cadenceFault = [&]() {
       if (serviceMotion && (_selfTestAbortRequested || orchestrator._gantryMotionFailureLatched ||
+#if LC_GANTRY_STALLGUARD
+                            Driver1Y_Faulted() ||
+#endif
                             !orchestrator.motionSessionLive())) {
         _selfTestAbortRequested = true;
         return true;
@@ -436,6 +442,17 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 				    total++;
 				    if (pass) passed++; else failed++;
 				    sendResult(testId, name, pass, metrics);
+#if LC_GANTRY_STALLGUARD
+                    if (serviceMotionStarted && pass && testId >= 2012 && testId <= 2016) {
+                      if (!GantryGuard_Verify()) {
+                        aborted = true;
+                        return false;
+                      }
+                      char marker[64];
+                      snprintf(marker, sizeof(marker), "kind=progress;stage=sg_clear_%u", unsigned(testId));
+                      sendResult(0u, "selftest_progress", true, marker);
+                    }
+#endif
 				    if (_selfTestAbortRequested) {
 				      aborted = true;
 				      return false;
@@ -450,6 +467,16 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                       const bool stopped = orchestrator.waitForHomesSettled(1000u) &&
                           !Stepper::stepperX()->isBusy() && !Stepper::stepperY()->isBusy() &&
                           !Stepper::stepperZ()->isBusy();
+#if LC_GANTRY_STALLGUARD
+                      if (!GantryGuard_Verify()) {
+                        aborted = true;
+                        char marker[64];
+                        snprintf(marker, sizeof(marker), "kind=progress;stage=sg_fault_%u", GantryGuard_TripMask());
+                        sendResult(0u, "selftest_progress", false, marker);
+                      } else if (stopped && !aborted && !failed) {
+                        sendResult(0u, "selftest_progress", true, "kind=progress;stage=sg_clear_end");
+                      }
+#endif
                       if (stopped)
                         sendResult(0u, "selftest_progress", true, "kind=progress;stage=service_motion_stopped");
                       else
@@ -491,7 +518,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
       static const char stamp[] = __DATE__ " " __TIME__;
       char metrics[140];
       snprintf(metrics, sizeof(metrics), "version_len=%u;build_epoch=%s;attended_2104=%u;motion_2002=%u;service_2019=%u"
-#if LC_SOCKET6_DIAG_STOP
+#if LC_GANTRY_STALLGUARD
+               ";sg_xyz=1"
+#elif LC_SOCKET6_DIAG_STOP
                ";s6diag=1"
 #elif LC_SOCKET6_Y_SWEEP
                ";s6foam=1;s6search=1;s6free=1"
@@ -511,7 +540,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
       const bool pass = BuildCrashRecordSelfTestResult(snap, metrics, sizeof(metrics));
       return runOne(1041, "crash_record_retained_safe", pass, metrics);
     };
-#if LC_DUAL_X
+#if LC_DUAL_X && !LC_GANTRY_STALLGUARD
     if (selectedDiagnosticId >= 2751u && selectedDiagnosticId <= 2753u) {
       const bool ok = request.fullProfile && !request.runPressureDiagnostics &&
           !_selfTestAbortRequested && (selectedDiagnosticId == 2751u ? DualX_Checkout() : DualX_ArmProof(selectedDiagnosticId));
@@ -6523,6 +6552,19 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             aborted = true;
                             return finishSelfTestNow(false);
                           }
+#if LC_GANTRY_STALLGUARD
+                          // No lease or motion until all disabled drivers have been checked.
+                          if (!GantryGuard_Prepare() || _selfTestAbortRequested) {
+                            sendProgressStage("sg_setup_failed");
+                            aborted = true;
+                            return finishSelfTestNow(false);
+                          }
+                          char setupStage[48];
+                          const auto thresholds = GantryUart::motion;
+                          snprintf(setupStage, sizeof(setupStage), "sg_ready_%u_%u_%u",
+                              unsigned(thresholds.x), unsigned(thresholds.y), unsigned(thresholds.z));
+                          sendProgressStage(setupStage);
+#endif
                           taskENTER_CRITICAL();
                           serviceMotionStarted = true;
                           orchestrator._motionSessionLease.beginService(runId, HAL_GetTick());

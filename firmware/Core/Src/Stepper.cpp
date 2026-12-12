@@ -1560,7 +1560,10 @@ bool Stepper::_readCoordinatedStepHigh(bool& high) const
 
 #if LC_DRIVER1_Y
 bool Stepper::_driver1BlocksStart() const {
-#if LC_Z_PROOF
+#if LC_GANTRY_STALLGUARD
+  return (_axis != X_AXIS && _axis != Y_AXIS && _axis != Z_AXIS) ||
+      !Driver1Y_Ready() || !Driver1Y_SharedReady();
+#elif LC_Z_PROOF
   // The Z qualification carrier is the only bridge this image may enable.
   return _axis != Z_AXIS || !ZProof_Ready() || Driver1Y_Faulted();
 #else
@@ -1601,6 +1604,9 @@ void Stepper::disableMotor() {
 }
 
 bool Stepper::_rearmDriverForResume() {
+#if LC_GANTRY_STALLGUARD
+  if (_driver1BlocksStart()) return false;
+#endif
 #if LC_Z_PROOF
   if (_axis == Z_AXIS) { ZProof_Abort(); return false; }
 #endif
@@ -1636,6 +1642,13 @@ void Stepper::pauseMove() {
   HAL_TIM_Base_Stop_IT(_htim);
   bool completedWhilePausing = false;
   taskENTER_CRITICAL();
+#if LC_GANTRY_STALLGUARD
+  if (Driver1Y_Faulted()) {
+    taskEXIT_CRITICAL();
+    cancelMove();
+    return;
+  }
+#endif
   if (_directMoveSnapshot.state == DirectMoveState::Running) {
     // Do not leave STEP asserted across a pause. A rising edge has already
     // moved the motor, so finish and account that pulse before resuming from
@@ -1772,7 +1785,7 @@ void Stepper::cancelMove() {
 }
 
 void Stepper::_stepTick() {
-#if LC_Z_PROOF
+#if LC_Z_PROOF || LC_GANTRY_STALLGUARD
   if (_axis == Z_AXIS && Driver1Y_Faulted()) {
     Driver1Y::stopDirectIfBlocked(true, _directMoveSnapshot, _pos, _directMoveEmittedOffset + _togglesDone,
         [&] { stop(); }, [] {}, [&] {
@@ -1909,7 +1922,10 @@ void Stepper::_stepTick() {
           ((done & 1u) != 0u ? 1u : 0u);
       _directMoveSnapshot.limitSeen = _limitSeenThisMove;
       stop();
-      _stepPort->BSRR = static_cast<uint32_t>(_stepPin) << 16u;
+#if LC_GANTRY_STALLGUARD
+      if (_axis != Z_AXIS || !Driver1Y_Faulted())
+#endif
+        _stepPort->BSRR = static_cast<uint32_t>(_stepPin) << 16u;
       if (_dualDriver) {
         _stepPort2->BSRR = static_cast<uint32_t>(_stepPin2) << 16u;
       }
@@ -1940,6 +1956,16 @@ void Stepper::_stepTick() {
   __HAL_TIM_SET_AUTORELOAD(_htim, uint32_t(arr));
 
   // toggle STEP
+#if LC_GANTRY_STALLGUARD
+  // A Z falling edge also moves the carriage. Serialize the last DIAG
+  // observation and GPIO write, then let the next tick retire a blocked move.
+  const uint32_t mask = __get_PRIMASK();
+  __disable_irq();
+  if (!Driver1Y_Ready()) {
+    __set_PRIMASK(mask);
+    return;
+  }
+#endif
 #if LC_Z_PROOF
   if (_axis == Z_AXIS) {
     if (!ZProof_Edge()) return;
@@ -1949,6 +1975,9 @@ void Stepper::_stepTick() {
   if (_dualDriver) {
     HAL_GPIO_TogglePin(_stepPort2, _stepPin2);
   }
+#if LC_GANTRY_STALLGUARD
+  __set_PRIMASK(mask);
+#endif
 //  HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_13);
 
   --_togglesRemaining;
@@ -2233,7 +2262,10 @@ bool Stepper::_stopForConfirmedLimitFromIsr()
         _pos);
   }
   stop();
-  _stepPort->BSRR = static_cast<uint32_t>(_stepPin) << 16u;
+#if LC_GANTRY_STALLGUARD
+  if (_axis != Z_AXIS || !Driver1Y_Faulted())
+#endif
+    _stepPort->BSRR = static_cast<uint32_t>(_stepPin) << 16u;
   if (_dualDriver) {
     _stepPort2->BSRR = static_cast<uint32_t>(_stepPin2) << 16u;
   }

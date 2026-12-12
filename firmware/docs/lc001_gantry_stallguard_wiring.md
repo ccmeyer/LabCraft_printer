@@ -69,7 +69,7 @@ The attended check on `8ffc5835` used the external X UART wires. Session `57136e
 
 ## Convert the tested Z fixture to native gantry UART
 
-Use this layout **only with the GantryUart candidate**. With Z supported, isolate motor and logic supplies including USB/Pi backfeed and verify zero VM and 3V3 before touching a driver. Photograph the initial jumpers and leads. Keep both drivers in their original sockets.
+Use this layout **only with the GantryUart or GantryStallGuard candidate**. With Z supported, isolate motor and logic supplies including USB/Pi backfeed and verify zero VM and 3V3 before touching a driver. Photograph the initial jumpers and leads. Keep both drivers in their original sockets.
 
 | Axis | Remove | Fit or retain | Private UART | DIAG |
 | --- | --- | --- | --- | --- |

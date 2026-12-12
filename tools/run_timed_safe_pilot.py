@@ -256,7 +256,11 @@ def execute(args, parent, *, started, started_utc, run=invoke):
             else:
                 record[measurement] = probe["motion_validation" if motion else "pressure_validation"]
             if motion:
-                checked = (service_motion if envelope else motion_completion_report).analyze(probe["motion_report"])
+                if envelope:
+                    guarded = args.attended_confirmation == contract.ATTENDED_STALLGUARD
+                    checked = service_motion.analyze(probe["motion_report"], stallguard=guarded)
+                else:
+                    checked = motion_completion_report.analyze(probe["motion_report"])
                 if envelope:
                     for name, stage, run in (("motion_fixture", "fixture", probe["prior_run_id"]),
                                              ("motion_handoff", "recovery", 0)):
@@ -336,7 +340,7 @@ def main(argv=None):
             raise ValueError("Use a canonical run UUID and a dedicated absolute evidence root outside Git")
         if args.execute and (not (args.operator or "").strip() or not args.expires_utc):
             raise ValueError("An attended operator and a current session deadline are required")
-        if args.envelope_candidate and args.execute and args.attended_confirmation != contract.ATTENDED_2019:
+        if args.envelope_candidate and args.execute and args.attended_confirmation not in (contract.ATTENDED_2019, contract.ATTENDED_STALLGUARD):
             raise ValueError("A fresh attended Production motion grant is required")
         if args.motion_candidate and args.execute and args.attended_confirmation != contract.ATTENDED_2002:
             raise ValueError("A fresh attended head-free motion grant is required")
@@ -357,6 +361,8 @@ def main(argv=None):
         release = firmware._git_bytes(firmware.REPO_ROOT, f"{RELEASE_TAG}:{firmware.ARTIFACT_RELATIVE_PATH}")
         if tag_commit != RELEASE_COMMIT or hashlib.sha256(release).hexdigest() != wired.RELEASE:
             raise ValueError("The local release differs from the matched legacy fixture")
+        if args.envelope_candidate and args.execute:
+            contract.verify_motion_image(images[0]["sha256"], args.attended_confirmation)
         if not candidate and {i["commit"]: i["sha256"] for i in images} != CANDIDATES:
             raise ValueError("Candidate images differ from the recorded comparison")
         if args.dry_run:

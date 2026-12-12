@@ -2,6 +2,17 @@
 #include "DualXQualification.h"
 
 namespace GantryUart {
+// DIAG can be a pulse shorter than one timer period. Include pending EXTI
+// bits even if a higher-priority step timer gets here first.
+constexpr unsigned yDiag = 4, zDiag = 8;
+inline unsigned sources(uint32_t portE, uint32_t portG, uint32_t pending) {
+    return DualX::sources(portE, pending) |
+        (((portG | pending) & (1u << 15)) ? yDiag : 0u) |
+        (((portE | pending) & (1u << 1)) ? zDiag : 0u);
+}
+struct Thresholds { uint8_t x, y, z; };
+constexpr Thresholds motion{24, 20, 16};
+constexpr Thresholds proof{20, 20, 0};
 // The long quiet and idle-high intervals are minima. Yield between checks,
 // while retaining the existing timeout even if the cycle counter stalls.
 template<class Clock, class Yield>
@@ -44,7 +55,7 @@ bool arm(Bus &z, Bus &y, Bus &right, Bus &left, const Counts &verified, bool rig
 // against the original baseline to detect a remaining PDN bridge.
 template<class Bus>
 const char *checkout(Bus &z, Bus &y, Bus &right, Bus &left, Counts &before,
-                     Counts &after, DualX::Identity &pair) {
+                     Counts &after, DualX::Identity &pair, Thresholds thresholds = proof) {
     auto identify = [](Bus &bus, uint32_t &count) {
         uint32_t io;
         return bus.read(6, io) && Socket6::validPins(io, 0) &&
@@ -53,9 +64,9 @@ const char *checkout(Bus &z, Bus &y, Bus &right, Bus &left, Counts &before,
     if (!identify(z, before.z) || !identify(y, before.y) ||
         !identify(right, before.right) || !identify(left, before.left))
         return "native address or identity";
-    if (Driver1Y::configure(z, 0, 0, false)) return "native Z configuration";
-    if (Driver1Y::configure(y, 0, 20)) return "native Y configuration";
-    if (const char *failure = DualX::configurePair(right, left, pair, 20, 20, true, 0))
+    if (Driver1Y::configure(z, 0, thresholds.z, thresholds.z != 0)) return "native Z configuration";
+    if (Driver1Y::configure(y, 0, thresholds.y)) return "native Y configuration";
+    if (const char *failure = DualX::configurePair(right, left, pair, thresholds.x, thresholds.x, true, 0))
         return failure;
     if (!identify(z, after.z) || !identify(y, after.y) ||
         !identify(right, after.right) || !identify(left, after.left))

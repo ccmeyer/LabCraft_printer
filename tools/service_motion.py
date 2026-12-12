@@ -265,11 +265,32 @@ def operator_console(session):
             time.sleep(0.2)
 
 
-def analyze(raw):
+MOTION_IDS = [1006, 1041, 2012, 2013, 2015, 2016]
+GUARD_STAGES = [
+    ("sg_ready_24_20_16", MOTION_IDS[:2]),
+    *((f"sg_clear_{test}", MOTION_IDS[:i+1]) for i, test in enumerate(MOTION_IDS) if i >= 2),
+    ("sg_clear_end", MOTION_IDS),
+]
+
+
+def verify_profile(rows, guarded):
+    builds = [r["metrics"] for r in rows if r["test_id"] == 1006]
+    if len(builds) != 1 or (builds[0].get("sg_xyz") != 1 if guarded else "sg_xyz" in builds[0]):
+        raise ValueError("Wrong StallGuard profile for this fixture")
+
+
+def analyze(raw, *, stallguard=None):
     validate_attended_handshake(raw)
     rows = raw["results"]
+    if stallguard is None:  # Offline replay. Live callers bind the expected profile to the artifact.
+        stallguard = any("sg_xyz" in r["metrics"] for r in rows if r["test_id"] == 1006)
+    verify_profile(rows, stallguard)
+    markers = [row["details"] for row in raw["host_checks"] if row["name"] == "gantry_stallguard"]
+    expected = [dict(run_id=raw["run_id"], stage=stage, prior_ids=prior) for stage, prior in GUARD_STAGES]
+    if markers != (expected if stallguard else []):
+        raise ValueError("Missing or inconsistent StallGuard motion evidence")
     ids = [r["test_id"] for r in rows]
-    if (ids != [1006, 1041, 2012, 2013, 2015, 2016] or raw["profile"] != "FULL"
+    if (ids != MOTION_IDS or raw["profile"] != "FULL"
             or raw["aborted"] is not False or raw.get("reset_report") or raw.get("startup_reset_report")
             or raw["summary"] != dict(total=6, passed=6, failed=0) or not all(r["pass"] is True for r in rows)
             or rows[0]["metrics"].get("service_2019") != 1):
@@ -291,8 +312,12 @@ def analyze(raw):
                     or value != rule.get("equals", value)):
                 raise ValueError(f"Failed motion metric {row['test_id']} {key}")
     stamp = rows[0]["metrics"]["build_epoch"]
-    return dict(run_id=raw["run_id"], session=clearance["session"], clearance=clearance,
-                boot=contract.safe_boot_count(raw), build_stamp=contract.pilot_live_stamp(raw, stamp))
+    result = dict(run_id=raw["run_id"], session=clearance["session"], clearance=clearance,
+                  boot=contract.safe_boot_count(raw), build_stamp=contract.pilot_live_stamp(raw, stamp))
+    if stallguard:
+        result["stallguard"] = dict(sgthrs={"xr": 24, "xl": 24, "y": 20, "z": 16},
+                                    cleared=ids[2:], trips=0, uart_idle=True)
+    return result
 
 
 if __name__ == "__main__":

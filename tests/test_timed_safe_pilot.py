@@ -103,7 +103,8 @@ def campaign(tmp_path, monkeypatch):
             (directory / "roundtrip.json").write_text(json.dumps(pilot))
             output = "Firmware wrapper elapsed_ms=260000\n"
         elif name == "attended-2019":
-            assert params["Attended2019Id"] == key and params["AttendedConfirmation"] == runner.contract.ATTENDED_2019
+            assert params["Attended2019Id"] == key and params["AttendedConfirmation"] == args.attended_confirmation
+            assert args.attended_confirmation in (runner.contract.ATTENDED_2019, runner.contract.ATTENDED_STALLGUARD)
             assert params["CandidateCommit"] == [args.envelope_candidate] and params["BenchMode"] and params["Execute"]
             (directory / "roundtrip.json").write_text(json.dumps(pilot))
             output = "Firmware wrapper elapsed_ms=420000"

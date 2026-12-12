@@ -1789,8 +1789,14 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
                         metrics_raw = tlv.get(TAG_METRICS, b"").decode("utf-8", errors="replace")
                         last_progress = parse_metrics(metrics_raw)
                         stage = str(last_progress.get("stage", ""))
+                        guard_marker = envelope and profile == "FULL" and stage.startswith("sg_")
+                        if guard_marker:
+                            host_checks.append({"name": "gantry_stallguard",
+                                                "pass": passed and not stage.startswith(("sg_fault", "sg_setup_failed")),
+                                                "details": dict(run_id=run_id, stage=stage,
+                                                                prior_ids=[r["test_id"] for r in results])})
                         if attended_pressure is not None and profile == "FULL" and not pressure_revoked:
-                            if not attended_pressure.progress(ser.write, run_id, stage, results):
+                            if (guard_marker and not passed) or not attended_pressure.progress(ser.write, run_id, stage, results):
                                 stop_pressure_run()
                         frame_snapshot["progress"] = True
                         frame_snapshot["stage"] = stage
