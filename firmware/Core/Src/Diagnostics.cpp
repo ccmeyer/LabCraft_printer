@@ -6826,14 +6826,23 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         // envelope and home checks above. No legacy TMC2208 checkout.
                         auto measure2097 = [&]() -> bool {
                           using namespace MotionQualificationMath;
-                          AxisHomeSample xRef{}, yRef{};
-                          const char* failure = nullptr;
+                          AxisHomeSample xSettle{}, ySettle{};
                           if (!serviceMotionStarted || cadenceFault() ||
                               !runZClearanceHomePreflight("timing_z_home", kHomeFastHz, kHomeSlowHz,
-                                                          kHomeBackoffSteps, kHomeTimeoutMs) ||
-                              !runXyReferenceHomeSequence(xRef, yRef, "timing_settle", "timing_reference", failure) ||
-                              xRef.finalBackoffSteps != kExpectedBackoffSteps ||
-                              yRef.finalBackoffSteps != kExpectedBackoffSteps) return false;
+                                                          kHomeBackoffSteps, kHomeTimeoutMs)) return false;
+                          auto ready = [&]() {
+                            return !_selfTestAbortRequested && !schedulingState.saturated &&
+                                !cadenceFault() && GantryGuard_Verify();
+                          };
+                          auto home = [&](AxisHomeSample& x, AxisHomeSample& y) {
+                            return ready() &&
+                                runXyHomeDiagnosticAttempt(x, y, kHomeFastHz, kHomeSlowHz,
+                                                           kHomeBackoffSteps, kHomeTimeoutMs) &&
+                                ready() && x.finalBackoffSteps == kExpectedBackoffSteps &&
+                                y.finalBackoffSteps == kExpectedBackoffSteps;
+                          };
+                          sendProgressStage("timing_settle");
+                          if (!home(xSettle, ySettle)) return false;
 
                           // Same ranges as 2012/2013, extended constant-speed sections
                           // for all three of the 2097 out-and-back geometries.
@@ -6843,16 +6852,36 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           XyMotionStats stats{};
                           bool bounds = false, guard = false;
                           auto travel = [&](const XyPoint& point) {
-                            if (!GantryGuard_Verify() ||
+                            if (!ready() ||
                                 !moveChecked(point, kLongFeedHz, kLongMoveTimeoutMs, stats, bounds, guard) ||
-                                cadenceFault() || !GantryGuard_Verify()) return false;
+                                !ready()) return false;
                             const auto pos = Gantry::instance()->getPosition();
                             return pos.x == point.x && pos.y == point.y;
                           };
-                          if (!travel(anchor)) return false;
                           char row[208];
                           unsigned leg = 0;
-                          for (const auto& end : ends) {
+                          auto measureHome = [&](unsigned seq, XyHomeTrace::Reading& reading) {
+                            sendProgressStage("timing_xy_home");
+                            AxisHomeSample x{}, y{};
+                            if (!home(x, y)) return false;
+                            const auto sx = Stepper::stepperX()->getLastHomeDiagnosticSnapshot();
+                            const auto sy = Stepper::stepperY()->getLastHomeDiagnosticSnapshot();
+                            reading.x = x.limitTriggerSteps;
+                            reading.y = y.limitTriggerSteps;
+                            const bool ok = sx.fine.valid && sy.fine.valid &&
+                                sx.startPositionSteps == anchor.x &&
+                                sy.startPositionSteps == (seq >= 4 && seq <= 7 ? anchor.y : kExpectedBackoffSteps);
+                            const int len = snprintf(row, sizeof(row),
+                                "seq=%u;legs=%u;xs=%ld;xr=%ld;xc=%ld;xf=%ld;xg=%lu;ys=%ld;yr=%ld;yc=%ld;yf=%ld;yg=%lu",
+                                seq, leg, long(sx.startPositionSteps), long(sx.fine.raw),
+                                long(sx.fine.confirmed), long(reading.x), (unsigned long)sx.fine.generation,
+                                long(sy.startPositionSteps), long(sy.fine.raw),
+                                long(sy.fine.confirmed), long(reading.y), (unsigned long)sy.fine.generation);
+                            return len > 0 && size_t(len) < sizeof(row) &&
+                                runOne(2097, "xy_timing_home", ok, row) && ok && ready();
+                          };
+                          auto measurePair = [&](unsigned index) {
+                            const auto& end = ends[index];
                             const uint32_t dx = absDiffSteps(anchor.x, end.x);
                             const uint32_t dy = absDiffSteps(anchor.y, end.y);
                             const uint32_t n = dx > dy ? dx : dy;
@@ -6901,19 +6930,14 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                               if (len <= 0 || size_t(len) >= sizeof(row) ||
                                   !runOne(2089, "xy_step_timer", true, row) || cadenceFault()) return false;
                             }
-                          }
-                          AxisHomeSample xEnd{}, yEnd{};
-                          sendProgressStage("timing_final_home");
-                          if (!runXyHomeDiagnosticAttempt(xEnd, yEnd, kHomeFastHz, kHomeSlowHz,
-                                                          kHomeBackoffSteps, kHomeTimeoutMs) || cadenceFault())
-                            return false;
-                          const unsigned xDrift = absDiffSteps(xEnd.limitTriggerSteps, xRef.limitTriggerSteps);
-                          const unsigned yDrift = absDiffSteps(yEnd.limitTriggerSteps, yRef.limitTriggerSteps);
-                          const bool passedHome = xDrift <= 25 && yDrift <= 25 &&
-                              xEnd.finalBackoffSteps == kExpectedBackoffSteps &&
-                              yEnd.finalBackoffSteps == kExpectedBackoffSteps && GantryGuard_Verify();
-                          snprintf(row, sizeof(row), "legs=%u;xd=%u;yd=%u", leg, xDrift, yDrift);
-                          return runOne(2097, "xy_timing_capture", passedHome, row) && passedHome;
+                            return ready();
+                          };
+                          auto score = [&](unsigned xd, unsigned yd, bool passed) {
+                            snprintf(row, sizeof(row), "legs=%u;xd=%u;yd=%u", leg, xd, yd);
+                            return runOne(2097, "xy_timing_capture", passed, row) && passed;
+                          };
+                          return XyHomeTrace::run(measureHome, [&]() { return travel(anchor); },
+                                                  measurePair, score);
                         };
                         if (!measure2097()) aborted = true;
                         return finishSelfTestNow();

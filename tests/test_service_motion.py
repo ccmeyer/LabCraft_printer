@@ -205,6 +205,12 @@ def firmware_session(request):
 def timing_rows(slow):
     def row(test, name, **metrics):
         return {"test_id": test, "name": name, "pass": True, "metrics": metrics}
+    def home(seq, legs, x, y):
+        return row(2097, "xy_timing_home", seq=seq, legs=legs, xs=100, ys=500 if 4 <= seq <= 7 else 100,
+                   xr=x+46, xc=x+2, xf=x, xg=10*seq, yr=y+46, yc=y, yf=y, yg=10*seq+1)
+    yield home(1, 0, -4, 2)
+    yield home(2, 0, 0, 2)
+    yield home(3, 0, -2, -2)
     for leg, (_, dx, dy) in enumerate(service_motion.TIMING_LEGS, 1):
         n = max(dx, dy)
         yield row(2087, "xy_step_move", leg=leg, x=dx, y=dy, hz=40000, acc=140000,
@@ -222,7 +228,44 @@ def timing_rows(slow):
                       cmax=1190 if slow_phase else 1124)
         yield row(2089, "xy_step_timer", leg=leg, r=n-20000 if slow else 0, pending=0,
                   rp=0, delay=500 if slow else 0, miss=0, slack=100, guard=1125, decisions=n-1)
-    yield row(2097, "xy_timing_capture", legs=6, xd=3, yd=0)
+        if leg in (2, 4, 6):
+            yield home(3 + leg//2, leg, -4-leg, 2+leg)
+    yield home(7, 12, 20, -2)
+    yield home(8, 12, -4, 2)
+    yield row(2097, "xy_timing_capture", legs=12, xd=24, yd=4)
+
+
+def test_timing_home_attribution_repeat_and_independent_drift_gate():
+    rows = [dict(test_id=i) for i in (1006, 1041)] + list(timing_rows(False))
+    def measure():
+        return service_motion.timing_measurements(rows)
+    data = measure()
+    assert data["within_limit"] and data["baseline_span"] == {"x": 4, "y": 4}
+    assert len(data["legs"]) == 12
+    assert [h["stage"] for h in data["homes"]] == [
+        "reference", "baseline_2", "baseline_3", "after_x", "after_y",
+        "after_xy", "after_combined", "immediate_repeat"]
+    assert [h["x"]["stopped_delta"] for h in data["homes"]] == [0, 4, 2, -2, -4, -6, 24, 0]
+    x = data["homes"][6]["x"]
+    assert (x["raw_delta"], x["confirmed_delta"], x["debounce_travel"], x["stop_travel"]) == (24, 24, 44, 2)
+    for drift in (25, 26, 28):
+        rows[-3]["metrics"].update(xr=42+drift, xc=drift-2, xf=drift-4)
+        rows[-1]["metrics"]["xd"] = drift
+        assert measure()["within_limit"] == (drift == 25)
+    rows[-1]["metrics"]["xd"] = 24
+    with pytest.raises(ValueError, match="combined drift"):
+        measure()
+
+
+@pytest.mark.parametrize("index,change", [
+    (2, {"xr": -3.0}), (3, {"xg": 10}), (3, {"yc": 0}), (4, {"yr": -10}),
+    (15, {"seq": 5}), (15, {"legs": 4}), (15, {"ys": 100}), (-2, {"xf": False}),
+])
+def test_timing_home_rejects_stale_reordered_and_invalid_samples(index, change):
+    rows = [dict(test_id=i) for i in (1006, 1041)] + list(timing_rows(False))
+    rows[index]["metrics"].update(change)
+    with pytest.raises(ValueError):
+        service_motion.timing_measurements(rows)
 
 
 class TimingPort(PressurePort):
@@ -246,10 +289,13 @@ class TimingPort(PressurePort):
             elif self.fault != "timing-loss":
                 for row in self.rows[2:]:
                     self.row(row)
-                self.progress("sg_clear_end")
+                drift = self.fault == "timing-drift"
+                if not drift:
+                    self.progress("sg_clear_end")
                 if self.fault != "timing-stop":
                     self.progress("service_motion_stopped")
-                self.frames.append(_selftest_done(self.uart, self.run, len(self.rows), len(self.rows)))
+                self.frames.append(_selftest_done(self.uart, self.run, len(self.rows),
+                                                  len(self.rows)-int(drift), int(drift), drift))
         return len(data)
 
 
@@ -317,7 +363,7 @@ class EnvelopePort(PressurePort):
 
 
 @pytest.mark.parametrize("fault", ["timing-normal", "timing-slow", "timing-missing", "timing-trip", "timing-loss", "timing-stop",
-                                   "timing-deny-recovery",
+                                   "timing-deny-recovery", "timing-drift",
                                    None, "sg-pass", "sg-trip", "sg-missing", "observer-loss", "torn-reply", "revoke", "cancel-fixture", "deny-z", "late-z", "wrong-run",
                                    "missing-prompt", "missing-stop", "loss-at-gate", "loss-in-travel", "deny-recovery"])
 def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, fault):
@@ -330,6 +376,10 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
     if timing:
         rows[0]["metrics"].update(service_2019=0, sg_timing=1, sg_xyz=1)
         rows += list(timing_rows(fault == "timing-slow"))
+        if fault == "timing-drift":
+            rows[-3]["metrics"].update(xr=70, xc=26, xf=24)
+            rows[-1]["metrics"]["xd"] = 28
+            rows[-1]["pass"] = False
         port = TimingPort(rows, fault, None, attended.TimingSession)
     else:
         rows += [r for r in _raw_motion_envelope_selftest()["results"] if r["test_id"] != 2014]
@@ -456,6 +506,15 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
         assert gates == ["fixture", "recovery"]
         if fault in ("timing-missing", "timing-trip"):
             assert port.aborts == 1
+        if fault == "timing-drift":
+            pull = remote["attended_2097"]
+            assert pull["status"] == "failed" and "motion_validation" not in pull
+            raw = pull["motion_report"]
+            evidence = service_motion.timing_measurements(raw["results"])
+            assert not evidence["within_limit"] and evidence["home"]["xd"] == 28
+            assert evidence["homes"][-1]["x"]["stopped_delta"] == 0
+            with pytest.raises(ValueError):
+                service_motion.analyze_timing(raw)
         if code == 0:
             raw = remote["attended_2097"]["motion_report"]
             check = service_motion.analyze_timing(raw)
@@ -464,8 +523,10 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
                 cruise = leg["phases"]["cruise"]
                 assert cruise["measured_us"] == (37.5 if fault == "timing-slow" else 25)
                 assert cruise["irq_mean_us"] == pytest.approx(3200/180)
-            for index, change in [(0, dict(sg_timing=0)), (2, dict(x=0)), (4, dict(ticks=1)),
-                                  (4, dict(irq=0)), (6, dict(r=99)), (-1, dict(xd=26))]:
+            assert check["within_limit"] and check["homes"][6]["x"]["stopped_delta"] == 24
+            for index, change in [(0, dict(sg_timing=0)), (5, dict(x=0)), (7, dict(ticks=1)),
+                                  (7, dict(irq=0)), (9, dict(r=99)), (-1, dict(xd=26)),
+                                  (15, dict(yf=-26)), (-2, dict(xf=-32)), (3, dict(xf=-28))]:
                 edited = json.loads(json.dumps(raw))
                 edited["results"][index]["metrics"].update(change)
                 with pytest.raises(ValueError):

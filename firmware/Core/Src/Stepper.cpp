@@ -1013,6 +1013,10 @@ HomeInterruptionPolicy::Outcome Stepper::home(
   _homeDiagnosticSnapshot.phase = HomeDiagnosticSnapshot::Phase::FinalBackoff;
   CrashLog_SetHomePhase(crashAxis, CRASH_HOME_PHASE_FINAL_BACKOFF);
   _homeDiagnosticSnapshot.fineLimitPositionSteps = _pos;
+#if LC_GANTRY_TIMING
+  if (_usesHardwareLimitDebounce())
+    _homeDiagnosticSnapshot.fine.finish(_moveGeneration, _limitHandledThisMove, _pos);
+#endif
   _pos = 0;
   _softstop_accel_override_sps2 = 0.f;
   const uint32_t finalBackoffSteps =
@@ -2291,6 +2295,11 @@ void Stepper::_onRawLimitInterruptFromIsr()
     }
     const bool moving = _togglesRemaining != 0u ||
         (_coordinatedReserved && _targetPos != _pos);
+#if LC_GANTRY_TIMING
+    if (asserted && moving && _direction == _homeTowardLimitDir && !_limitHandledThisMove &&
+        _homeDiagnosticSnapshot.phase == HomeDiagnosticSnapshot::Phase::FineSeek)
+      _homeDiagnosticSnapshot.fine.assertion(_moveGeneration, _pos);
+#endif
     MotionLimitDebounceTimer::onExtiFromIsr(
         _axis == X_AXIS
             ? MotionLimitDebounceTimer::Axis::X

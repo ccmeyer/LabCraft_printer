@@ -332,8 +332,11 @@ def test_dual_x_uses_dedicated_wired_grant_and_exact_candidate():
     assert contract.verify_motion_image(image, contract.ATTENDED_TIMING, timing=True)
     for phrase, timing in ((contract.ATTENDED_TIMING, True), (contract.ATTENDED_2019, False),
                            (contract.ATTENDED_STALLGUARD, False)):
-        with pytest.raises(ValueError):
-            contract.verify_motion_image(contract.TIMING_BASELINE_IMAGE, phrase, timing=timing)
+        for retired in (contract.TIMING_BASELINE_IMAGE, contract.TIMING_OPTIMIZED_IMAGE):
+            with pytest.raises(ValueError):
+                contract.verify_motion_image(retired, phrase, timing=timing)
+    with pytest.raises(ValueError):
+        contract.verify_motion_image(image, "I authorize one attended StallGuard 2097 XY timing run on LC-001 with motor power initially off", timing=True)
     for wrong in (contract.ATTENDED_STALLGUARD, contract.ATTENDED_2019, contract.ATTENDED_TIMING):
         with pytest.raises(ValueError):
             contract.verify_motion_image(image, wrong)

@@ -2425,7 +2425,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if timing2097 and plan[0]["sha256"] != pilot_contract.TIMING_IMAGE:
                     raise FirmwareWorkflowError("Wrong candidate for the guarded 2097 fixture")
                 if envelope and not timing2097 and plan[0]["sha256"] in (
-                        pilot_contract.TIMING_BASELINE_IMAGE, pilot_contract.TIMING_IMAGE):
+                        pilot_contract.TIMING_BASELINE_IMAGE, pilot_contract.TIMING_OPTIMIZED_IMAGE, pilot_contract.TIMING_IMAGE):
                     raise FirmwareWorkflowError("The guarded timing candidate requires attended-2097")
                 if motor6 and plan[0]["sha256"] != motor6_image:
                     raise FirmwareWorkflowError("Wrong candidate for the selected socket 6 fixture")
@@ -2448,7 +2448,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sequence = ["candidate SAFE", "SAFE capability probe", "head-free motion 2002" if motion else "FULL regulator homes and open-air 2104", "release SAFE"]
             if envelope:
                 sequence = ["candidate SAFE", "confirm powered empty fixture", "SAFE capability probe",
-                            "2097 home Z and XY, X/Y/diagonal timing pairs and XY rehome" if timing2097 else "2019 with live long-Z clearance",
+                            "2097 Z clearance and XY settle, three baseline homes, isolated X/Y/diagonal pairs with rehomes, six combined legs and two final homes" if timing2097 else "2019 with live long-Z clearance",
                             "confirm standstill and physically inhibited motor power", "release SAFE"]
             if args.z_proof:
                 sequence = ["candidate SAFE", "supported Z power-on gate and PC4 readback",

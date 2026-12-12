@@ -1,6 +1,7 @@
 #include "CoordinatedXyPlanner.h"
 #include "CoordinatedXyTimerSchedulePolicy.h"
 #include "XyStepTiming.h"
+#include "XyHomeTrace.h"
 #include "CppUTest/TestHarness.h"
 
 #include <algorithm>
@@ -168,6 +169,86 @@ void checkAccelerationBound(const CoordinatedXyPlan& plan) {
 
 TEST_GROUP(CoordinatedXyPlanner) {
 };
+
+TEST(CoordinatedXyPlanner, Guarded2097RequiresRawConfirmedAndHandledSameFineMove) {
+  XyHomeTrace::FineSeek s{};
+  s.assertion(11, 38);
+  s.assertion(11, 32);  // bounce
+  s.confirmation(10, -4);
+  s.finish(11, true, -6);
+  CHECK_FALSE(s.valid);
+  s.confirmation(11, -4);
+  s.finish(11, false, -6);
+  CHECK_FALSE(s.valid);
+  s.finish(11, true, -6);
+  CHECK(s.valid);
+  LONGS_EQUAL(38, s.raw);
+  LONGS_EQUAL(-4, s.confirmed);
+  s.finish(12, true, -6);
+  CHECK_FALSE(s.valid);
+  s.assertion(12, 25);
+  s.confirmation(12, 27);
+  s.finish(12, true, 0);
+  CHECK_FALSE(s.valid);
+  s.assertion(13, 28);
+  s.confirmation(13, -18);
+  s.finish(13, true, -16);
+  CHECK_FALSE(s.valid);
+}
+
+TEST(CoordinatedXyPlanner, Guarded2097IsolatesPairsAndPreservesFailedCombinedResult) {
+  // Positive entries are homes, zero is the short anchor move, negative
+  // entries stand for X, Y and diagonal pairs in that order.
+  const int order[] = {1,2,3,0,-1,4,0,-2,5,0,-3,6,0,-1,-2,-3,7,8};
+  const unsigned count = sizeof(order) / sizeof(order[0]);
+  for (unsigned fail = 0; fail <= count; ++fail) {
+    unsigned index = 0;
+    auto event = [&](int code) {
+      CHECK(index < count);
+      LONGS_EQUAL(order[index], code);
+      return index++ != fail;
+    };
+    bool scored = false;
+    const bool complete = XyHomeTrace::run(
+        [&](unsigned seq, XyHomeTrace::Reading&) { return event(int(seq)); },
+        [&]() { return event(0); }, [&](unsigned axis) { return event(-1-int(axis)); },
+        [&](unsigned x, unsigned y, bool ok) { scored = true; return ok && x == 0 && y == 0; });
+    CHECK_EQUAL(fail == count, complete);
+    CHECK_EQUAL(complete, scored);
+    LONGS_EQUAL(fail < count ? fail+1 : count, index);
+  }
+  for (unsigned stage = 2; stage <= 8; ++stage) {
+    for (int delta : {-28, -26, -25, 25, 26, 28}) {
+      unsigned last = 0;
+      bool scored = false;
+      const bool expect = delta >= -25 && delta <= 25;
+      CHECK_EQUAL(expect, XyHomeTrace::run(
+          [&](unsigned seq, XyHomeTrace::Reading& s) {
+            last = seq;
+            s.x = -4 + (stage == seq ? delta : 0);
+            s.y = 2 - (stage == seq ? delta : 0);
+            return true;
+          }, [] { return true; }, [](unsigned) { return true; },
+          [&](unsigned x, unsigned y, bool ok) {
+            scored = true;
+            CHECK_EQUAL(expect, ok);
+            if (stage == 7) {
+              LONGS_EQUAL(std::abs(delta), x);
+              LONGS_EQUAL(std::abs(delta), y);
+            }
+            return ok;
+          }));
+      CHECK(scored);
+      LONGS_EQUAL(expect || stage >= 7 ? 8 : stage, last);
+    }
+  }
+  // Both baseline offsets can be within 25 of the reference while their span fails.
+  CHECK_FALSE(XyHomeTrace::run([](unsigned seq, XyHomeTrace::Reading& s) {
+    s.y = seq == 2 ? -14 : seq == 3 ? 14 : 0;
+    return true;
+  }, [] { FAIL("baseline failure must prevent travel"); return true; },
+  [](unsigned) { return true; }, [](unsigned, unsigned, bool ok) { return ok; }));
+}
 
 TEST(CoordinatedXyPlanner, Guarded2097DistinguishesPlannedTimingFromRestartsAcrossDwtWrap) {
   const int geometry[][2] = {{43900, 0}, {0, 33500}, {43900, 33500}};

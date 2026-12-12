@@ -9,6 +9,9 @@
 #define INC_STEPPER_H_
 
 #include "BoardConfig.h"
+#if LC_GANTRY_TIMING
+#include "XyHomeTrace.h"
+#endif
 #include "DirectStepperProfile.h"
 #include "HomeInterruptionPolicy.h"
 #include "MotionLimitDebouncePolicy.h"
@@ -200,6 +203,9 @@ public:
     int32_t startPositionSteps = 0;
     int32_t endPositionSteps = 0;
     int32_t fineLimitPositionSteps = 0;
+#if LC_GANTRY_TIMING
+    XyHomeTrace::FineSeek fine{};
+#endif
     int32_t finalBackoffPositionSteps = 0;
     uint32_t coarseCommandSteps = 0;
     uint32_t coarseAccountedSteps = 0;
@@ -217,6 +223,12 @@ public:
   };
 
   HomeDiagnosticSnapshot getLastHomeDiagnosticSnapshot() const { return _homeDiagnosticSnapshot; }
+#if LC_GANTRY_TIMING
+  void recordFineConfirmationFromIsr(uint32_t generation) {
+    if (_homeDiagnosticSnapshot.phase == HomeDiagnosticSnapshot::Phase::FineSeek)
+      _homeDiagnosticSnapshot.fine.confirmation(generation, _pos);
+  }
+#endif
   StepperIsrInstrumentation::Snapshot getLastMoveInstrumentationSnapshot() const;
   DirectStepperProfile::Snapshot getLastDirectProfileSnapshot() const {
     return DirectStepperProfile::snapshot(_directProfileState);

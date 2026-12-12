@@ -1,4 +1,7 @@
 #include "MotionLimitDebounceTimer.h"
+#if LC_GANTRY_TIMING
+#include "Stepper.h"
+#endif
 
 #include "ExtiDebounce.h"
 #include "main.h"
@@ -273,6 +276,12 @@ void serviceAxis(Axis axis) {
   switch (decision) {
     case MotionLimitDebouncePolicy::HardwareDecision::Confirmed:
       recordConfirmation(axis, state, serviceCount, asserted);
+#if LC_GANTRY_TIMING
+      // Sample at real TIM5 expiry. Forced confirmations on timer failure
+      // and the subsequent STEP cleanup must not supply this measurement.
+      if (Stepper* motor = axis == Axis::X ? Stepper::stepperX() : Stepper::stepperY())
+        motor->recordFineConfirmationFromIsr(state.moveGeneration);
+#endif
       return;
     case MotionLimitDebouncePolicy::HardwareDecision::Restarted:
       clearExti(state);
