@@ -18,9 +18,11 @@ else:
     import run_selftest as uart
 
 
-def issue(owner, stamp, boot, prior_run, *, motion=False, envelope=False, socket6_motor=False, socket6_sweep=False, socket6_diag=False, socket6_y=False, y_start_in_contact=False, search_trial=None, y_free=False, stallguard=False):
+def issue(owner, stamp, boot, prior_run, *, motion=False, envelope=False, socket6_motor=False, socket6_sweep=False, socket6_diag=False, socket6_y=False, y_start_in_contact=False, search_trial=None, y_free=False, stallguard=False, timing=False):
+    if timing and not (stallguard and motion):
+        raise ValueError("2097 requires a guarded motion permit")
     if stallguard and (not envelope or socket6_motor or search_trial is not None):
-        raise ValueError("StallGuard requires the 2019 fixture")
+        raise ValueError("StallGuard requires a gantry fixture")
     token = os.urandom(32).hex()
     with owner.conn:
         owner.conn.execute("""CREATE TABLE IF NOT EXISTS pressure_trains(
@@ -70,7 +72,7 @@ def issue(owner, stamp, boot, prior_run, *, motion=False, envelope=False, socket
             if ready["run_id"] != prior_run or (y_free and owner.clock() >= ready["deadline"]):
                 raise ValueError("Y fixture readiness belongs to a different run")
         # The session primary key permits only one train, even after an interrupted START.
-        prefix = (StallGuardSession.token_prefix if stallguard else "yfree:" if y_free else "2750:" if socket6_y
+        prefix = (TimingSession.token_prefix if timing else StallGuardSession.token_prefix if stallguard else "yfree:" if y_free else "2750:" if socket6_y
                   else "2740:" if socket6_diag else "2710:" if socket6_sweep else "2196:" if socket6_motor
                   else "2019:" if envelope else "2002:" if motion else "")
         owner.conn.execute("INSERT INTO pressure_trains VALUES(?,?,?,?,?,?,'issued')",
@@ -251,10 +253,12 @@ class ServiceMotionSession(MotionSession):
     token_prefix = "2019:"
     ready_stage = "service_motion_ready"
     stallguard = False
+    timing = False
+    stages = service_motion.GUARD_STAGES
 
     def witnesses(self, rows):
         super().witnesses(rows)
-        service_motion.verify_profile(rows, self.stallguard)
+        service_motion.verify_profile(rows, self.stallguard, timing=self.timing)
 
     def __init__(self, db, session, token):
         super().__init__(db, session, token)
@@ -266,17 +270,24 @@ class ServiceMotionSession(MotionSession):
     def progress(self, write, run, stage, rows):
         if stage.startswith("sg_"):
             if (not self.stallguard or run != self.full_run or self.stopped or
-                    self.guard_index >= len(service_motion.GUARD_STAGES) or
-                    (stage, [r["test_id"] for r in rows]) != service_motion.GUARD_STAGES[self.guard_index] or
+                    self.guard_index >= len(self.stages) or
+                    (stage, [r["test_id"] for r in rows]) != self.stages[self.guard_index] or
                     self.confirmed != (self.guard_index > 0) or any(r["pass"] is not True for r in rows)):
                 return False
             self.guard_index += 1
             return True  # Evidence only. A marker cannot grant or renew motion.
         if self.stallguard:
             required = {self.ready_stage: 1, "service_z_travel_clear": 3, "service_z_confirmed": 3,
-                        "service_motion_stopped": len(service_motion.GUARD_STAGES)}
+                        "service_motion_stopped": len(self.stages)}
             if stage in required and self.guard_index != required[stage]:
                 return False
+        if self.timing:
+            if stage in ("service_z_travel_clear", "service_z_confirmed"):
+                return False
+            if stage == "service_motion_stopped":
+                self.stopped = bool(run == self.full_run and self.confirmed and not self.stopped and
+                                    [r["test_id"] for r in rows] == service_motion.TIMING_IDS)
+                return self.stopped
         if stage == "service_motion_stopped":
             self.stopped = bool(run == self.full_run and self.confirmed and self.clearance and
                                 self.clearance["mcu_confirmed"] and
@@ -312,6 +323,15 @@ class StallGuardSession(ServiceMotionSession):
     token_prefix = "sg2019:"
 
 
+class TimingSession(StallGuardSession):
+    selector = 2097
+    timing = True
+    stages = service_motion.TIMING_STAGES
+    token_prefix = "sg2097:"
+    capability = "sg_timing"
+    probe_name = "xy_timing_probe"
+
+
 def collect(session, directory, scope_type=PressureSession):
     uri = (hil.hil_control_root() / "sessions.sqlite").as_uri() + "?mode=rw"
     with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as db:
@@ -320,7 +340,7 @@ def collect(session, directory, scope_type=PressureSession):
             path = directory / filename
             args = uart.build_parser().parse_args([
                 "--profile", profile, "--port", contract.LC001_UART, "--fast-fail-on-missing-hello",
-                "--checkpoint-reset", "--timeout-ms", "600000" if scope.selector == 2019 else "160000", "--out", str(path),
+                "--checkpoint-reset", "--timeout-ms", "600000" if scope.selector in (2019, 2097) else "160000", "--out", str(path),
                 *(["--skip-goodbye"] if profile == "SAFE" else []),
             ])
             result = uart.run(args, attended_pressure=scope)
@@ -333,7 +353,7 @@ def collect(session, directory, scope_type=PressureSession):
 
 if __name__ == "__main__":
     scope_type = {(): PressureSession, ("motion-2002",): MotionSession,
-                  ("stallguard-2019",): StallGuardSession,
+                  ("stallguard-2019",): StallGuardSession, ("stallguard-2097",): TimingSession,
                   ("motion-2019",): ServiceMotionSession, ("motion-socket6",): Socket6MotorSession,
                   ("socket6-free",): Socket6YFreeSession, ("socket6-search",): Socket6YSearchSession, ("socket6-y",): Socket6YSession, ("socket6-sweep",): Socket6SweepSession, ("socket6-diag",): Socket6DiagSession}[tuple(sys.argv[3:])]
     sys.exit(collect(sys.argv[1], Path(sys.argv[2]), scope_type))

@@ -18,6 +18,8 @@ PRODUCTION_SERVICE_IMAGE = "6b934b22bf6bd60e366454e432694883a816a50e6eb916e64d50
 RECOVER_2019 = "I confirm LC-001 is stationary with Z supported and motor power inhibited for release-only recovery"
 ATTENDED_2019 = "I authorize one attended Production 2019 on inhibited LC-001"
 ATTENDED_STALLGUARD = "I authorize one attended XYZ StallGuard 2019 on LC-001 with motor power initially off"
+ATTENDED_TIMING = "I authorize one attended StallGuard 2097 XY timing run on LC-001 with motor power initially off"
+TIMING_IMAGE = "34620808a0fde110df24a7f89dd40d97455f309e747ffb533a0486e6fe5d89aa"
 STALLGUARD_IMAGE = "bb6a3f9ee0653acb822262c6d4d9f344892d1de7dfcc3819f73eca26317486bc"
 ATTENDED_PRINT = "I authorize one attended printer head calibration and full array on LC-001"
 PRINT_IMAGE = "d39162bb1150ceec0331b344221c79e443055f2c987f0cfc43a7f9e88d84daa5"
@@ -75,6 +77,7 @@ ATTENDED_FIXTURES = {
     "attended-print": ("attended_print_id", ATTENDED_PRINT),
     "attended-2002": ("attended_2002_id", ATTENDED_2002),
     "attended-2019": ("attended_2019_id", ATTENDED_2019),
+    "attended-2097": ("attended_2097_id", ATTENDED_TIMING),
     "attended-2104": ("attended_2104_id", ATTENDED_2104),
 }
 
@@ -182,9 +185,13 @@ def fixture_grant(action, request, *, preview=False):
     return session
 
 
-def verify_motion_image(sha256, confirmation):
+def verify_motion_image(sha256, confirmation, *, timing=False):
+    if timing:
+        if sha256 != TIMING_IMAGE or confirmation != ATTENDED_TIMING:
+            raise ValueError("Wrong image or grant for attended 2097")
+        return True
     guarded = sha256 == STALLGUARD_IMAGE
-    if sha256 == NATIVE_GANTRY_IMAGE or confirmation != (ATTENDED_STALLGUARD if guarded else ATTENDED_2019):
+    if sha256 in (NATIVE_GANTRY_IMAGE, TIMING_IMAGE) or confirmation != (ATTENDED_STALLGUARD if guarded else ATTENDED_2019):
         raise ValueError("Wrong image for the attended 2019 fixture")
     return guarded
 

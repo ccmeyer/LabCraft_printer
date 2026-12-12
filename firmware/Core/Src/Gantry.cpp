@@ -572,6 +572,9 @@ CoordinatedStartStatus Gantry::startCoordinatedXY(int64_t dx,
 }
 
 void Gantry::_resetCoordinatedInstrumentation(uint32_t firstArr) {
+#if LC_GANTRY_TIMING
+  _stepTiming = XyStepTiming::Capture{};
+#endif
   gantryEnableCycleCounter();
 #if LC_COORDINATED_XY_ISR_INSTRUMENTATION_ENABLE != 0
   g_lcCoordinatedTim2IrqTimingArmed = 0u;
@@ -992,6 +995,11 @@ bool Gantry::_handleCoordinatedTim2BodyFromIsr() {
       entryCycle,
       updatePending,
       terminal);
+#if LC_GANTRY_TIMING
+  if (physicalEdgeEmitted)
+    _stepTiming.edge(static_cast<uint8_t>(timingPhase), emittedEdgeCycle,
+                     timingArr, timerCount, shouldRearm, terminal);
+#endif
 #endif
   portYIELD_FROM_ISR(woken);
   return true;
@@ -1016,6 +1024,10 @@ void Gantry::recordCoordinatedTim2IrqExitFromIsr(uint32_t irqExitCycle) {
         timerValid ? timer->Instance->CNT : 0u,
         timerValid ? timer->Instance->ARR : 0u,
         timerValid && (timer->Instance->SR & TIM_SR_UIF) != 0u);
+#if LC_GANTRY_TIMING
+    if (_instance->_coordinatedTiming.irqPathSampleOpen)
+      _instance->_stepTiming.irqExit(irqExitCycle - _instance->_coordinatedTiming.irqPathEntryCycle);
+#endif
     CoordinatedXyIsrInstrumentation::completeIrqPath(
         _instance->_coordinatedTiming, irqExitCycle);
   }
@@ -1555,6 +1567,9 @@ CoordinatedXySnapshot Gantry::coordinatedSnapshot() const {
   snapshot.timerScheduleSaturationFlags =
       _coordinatedTimerScheduleSaturationFlags;
   snapshot.selectedMasterRateHz = _coordinatedPlan.masterRateHz;
+#if LC_GANTRY_TIMING
+  snapshot.timerHz = _coordinatedPlan.timer.inputClockHz;
+#endif
   snapshot.selectedMasterAccelerationEdgesPerSec2 =
       _coordinatedPlan.masterAccelerationEdgesPerSec2;
   snapshot.accelerationEdges = _coordinatedPlan.accelerationEdges;

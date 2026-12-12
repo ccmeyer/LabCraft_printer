@@ -202,6 +202,57 @@ def firmware_session(request):
         firmware.motion_receipt(receipt, str(uuid4()), grant_sha)
 
 
+def timing_rows(slow):
+    def row(test, name, **metrics):
+        return {"test_id": test, "name": name, "pass": True, "metrics": metrics}
+    for leg, (_, dx, dy) in enumerate(service_motion.TIMING_LEGS, 1):
+        n = max(dx, dy)
+        yield row(2087, "xy_step_move", leg=leg, x=dx, y=dy, hz=40000, acc=140000,
+                  arr=2249, cpu=180000000, tim=90000000, irq=n, peak=3800, end=6000, late=12)
+        for p, count in enumerate((10000, n-20000, 10000)):
+            intervals = count - (p == 0)
+            irqs = count - (p == 2)
+            slow_phase = slow and p == 1
+            ticks = 2250 if p == 1 else 4400
+            dt = 2 * ticks + (2250 if slow_phase else 0)
+            yield row(2088, "xy_step_phase", leg=leg, p=p, n=intervals, ticks=intervals*ticks,
+                      cy=intervals*dt, lo=dt, hi=dt, irq=irqs, sum=irqs*3200, max=3800,
+                      r=irqs if slow_phase else 0, first=10001 if slow_phase else 0,
+                      last=n-10000 if slow_phase else 0, cmin=1125 if slow_phase else 900,
+                      cmax=1190 if slow_phase else 1124)
+        yield row(2089, "xy_step_timer", leg=leg, r=n-20000 if slow else 0, pending=0,
+                  rp=0, delay=500 if slow else 0, miss=0, slack=100, guard=1125, decisions=n-1)
+    yield row(2097, "xy_timing_capture", legs=6, xd=3, yd=0)
+
+
+class TimingPort(PressurePort):
+    clearances = 0
+
+    def progress(self, stage):
+        if stage == self.scope.ready_stage and self.fault != "timing-missing":
+            super().progress("sg_ready_24_20_16")
+        super().progress(stage)
+
+    def write(self, data):
+        if data[2] != self.uart.CMD_RESUME:
+            return super().write(data)
+        assert data[3] == 0x7c
+        self.resumes += 1
+        if self.resumes == 1:
+            self.progress("timing_z_home")
+        elif self.resumes == 2:
+            if self.fault == "timing-trip":
+                self.progress("sg_fault_1")
+            elif self.fault != "timing-loss":
+                for row in self.rows[2:]:
+                    self.row(row)
+                self.progress("sg_clear_end")
+                if self.fault != "timing-stop":
+                    self.progress("service_motion_stopped")
+                self.frames.append(_selftest_done(self.uart, self.run, len(self.rows), len(self.rows)))
+        return len(data)
+
+
 class EnvelopePort(PressurePort):
     def __init__(self, rows, fault):
         super().__init__(rows, fault, None, attended.ServiceMotionSession)
@@ -265,7 +316,9 @@ class EnvelopePort(PressurePort):
         return len(data)
 
 
-@pytest.mark.parametrize("fault", [None, "sg-pass", "sg-trip", "sg-missing", "observer-loss", "torn-reply", "revoke", "cancel-fixture", "deny-z", "late-z", "wrong-run",
+@pytest.mark.parametrize("fault", ["timing-normal", "timing-slow", "timing-missing", "timing-trip", "timing-loss", "timing-stop",
+                                   "timing-deny-recovery",
+                                   None, "sg-pass", "sg-trip", "sg-missing", "observer-loss", "torn-reply", "revoke", "cancel-fixture", "deny-z", "late-z", "wrong-run",
                                    "missing-prompt", "missing-stop", "loss-at-gate", "loss-in-travel", "deny-recovery"])
 def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, fault):
     session = str(uuid4())
@@ -273,15 +326,23 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
     rows = cadence_report["results"][:2]
     rows[0]["metrics"].update(build_epoch=contract.pilot_build_stamp(pilot.corrected), service_2019=1)
     rows[1]["metrics"]["boot"] = 1
-    rows += [r for r in _raw_motion_envelope_selftest()["results"] if r["test_id"] != 2014]
-    port = EnvelopePort(rows, fault)
-    guarded = str(fault).startswith("sg-")
+    timing = str(fault).startswith("timing-")
+    if timing:
+        rows[0]["metrics"].update(service_2019=0, sg_timing=1, sg_xyz=1)
+        rows += list(timing_rows(fault == "timing-slow"))
+        port = TimingPort(rows, fault, None, attended.TimingSession)
+    else:
+        rows += [r for r in _raw_motion_envelope_selftest()["results"] if r["test_id"] != 2014]
+        port = EnvelopePort(rows, fault)
+    guarded = timing or str(fault).startswith("sg-")
     if guarded:
-        port.scope = attended.StallGuardSession
+        if not timing:
+            port.scope = attended.StallGuardSession
         rows[0]["metrics"]["sg_xyz"] = 1
         digest = hashlib.sha256(pilot.corrected).hexdigest()
-        monkeypatch.setattr(contract, "STALLGUARD_IMAGE", digest)
-        monkeypatch.setitem(pilot.worker, "STALLGUARD_IMAGE", digest)
+        key = "TIMING_IMAGE" if timing else "STALLGUARD_IMAGE"
+        monkeypatch.setattr(contract, key, digest)
+        monkeypatch.setitem(pilot.worker, key, digest)
     if fault == "revoke":
         port.stop = lambda _: control.hil_request_close(root, session)
         original_progress = port.progress
@@ -316,7 +377,8 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
             return
         with pytest.raises(ValueError):
             service_motion.answer_gate(db, key, run + 1, stage, nonce, True)
-        deny = (fault, stage) in {("cancel-fixture", "fixture"), ("deny-z", "long-z"), ("deny-recovery", "recovery")}
+        deny = (fault, stage) in {("cancel-fixture", "fixture"), ("deny-z", "long-z"),
+                                  ("deny-recovery", "recovery"), ("timing-deny-recovery", "recovery")}
         service_motion.answer_gate(db, key, run, stage, nonce, not deny)
         with pytest.raises(ValueError):
             service_motion.answer_gate(db, key, run, stage, nonce, True)
@@ -326,7 +388,8 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
 
     def collector(cmd, **kw):
         if any(str(p).endswith("attended_pressure.py") for p in cmd):
-            assert cmd[-1] == ("stallguard-2019" if guarded else "motion-2019") and "LABCRAFT_DFU_PERMIT" not in kw["env"]
+            assert cmd[-1] == ("stallguard-2097" if timing else "stallguard-2019" if guarded else "motion-2019")
+            assert "LABCRAFT_DFU_PERMIT" not in kw["env"]
             monkeypatch.setenv("LABCRAFT_MOTION_PERMIT", kw["env"]["LABCRAFT_MOTION_PERMIT"])
             try:
                 with redirect_stdout(io.StringIO()):
@@ -336,13 +399,16 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
             return subprocess.CompletedProcess(cmd, code, "", "")
         if ("bash" in cmd and Path(cmd[cmd.index("--report") + 1]).parent.name == "released-restore"
                 and not pilot.last_request.get("motion_recovery")):
-            assert gates[-1] == "recovery" and fault != "deny-recovery"
+            assert gates[-1] == "recovery" and fault not in ("deny-recovery", "timing-deny-recovery")
         result = real_run(cmd, **kw)
         if "bash" in cmd:
             path = Path(cmd[cmd.index("--report") + 1])
             if path.parent.name == "candidate-1":
                 raw = json.loads(path.read_bytes())
-                next(r for r in raw["results"] if r["test_id"] == 1006)["metrics"]["service_2019"] = 1
+                build = next(r for r in raw["results"] if r["test_id"] == 1006)["metrics"]
+                build["service_2019"] = int(not timing)
+                if timing:
+                    build["sg_timing"] = 1
                 if guarded:
                     next(r for r in raw["results"] if r["test_id"] == 1006)["metrics"]["sg_xyz"] = 1
                 path.write_text(json.dumps(raw))
@@ -369,22 +435,41 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
         expected_grant = []
         monkeypatch.setattr(firmware, "run_remote_roundtrip", drop_reply)
     expiry = (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()
-    code, original, report = pilot.attempt("--action", "attended-2019", "--candidate-commit", pilot.commit,
-        "--attended-2019-id", session, "--attended-confirmation", contract.ATTENDED_STALLGUARD if guarded else contract.ATTENDED_2019,
+    action = "attended-2097" if timing else "attended-2019"
+    code, original, report = pilot.attempt("--action", action, "--candidate-commit", pilot.commit,
+        f"--{action}-id", session, "--attended-confirmation", contract.ATTENDED_TIMING if timing else contract.ATTENDED_STALLGUARD if guarded else contract.ATTENDED_2019,
         "--pilot-machine-uuid", pilot.uuid, "--execute", "--bench-mode", "--pilot-expires-utc", expiry)
     remote = report["remote_roundtrip"]
     assert "windows_attendance" not in report and "attendance" not in remote
-    assert (code == 0) == (fault in (None, "sg-pass") or lost_reply), remote
+    assert (code == 0) == (fault in (None, "sg-pass", "timing-normal", "timing-slow") or lost_reply), remote
     assert port.clearances == int(lost_reply or fault in (None, "sg-pass", "loss-in-travel", "missing-stop", "deny-recovery"))
     if fault in ("sg-trip", "sg-missing"):
         assert gates == ["fixture", "recovery"] and port.aborts == 1
     assert port.starts == ([] if fault == "cancel-fixture" else ["SAFE", "FULL"])
-    if fault == "deny-recovery":
+    if fault in ("deny-recovery", "timing-deny-recovery"):
         assert pilot.dispatched == [pilot.corrected] and "leave" not in bench[0]
         assert remote["final_firmware_role"] == "recovery-required"
     else:
         assert pilot.dispatched == [pilot.corrected, pilot.release] and bench[0][-1] == "leave"
         assert remote["final_evidence_verified"] and remote["stages"][-1]["safe_validation"]["result_count"] == 30
+    if timing:
+        assert gates == ["fixture", "recovery"]
+        if fault in ("timing-missing", "timing-trip"):
+            assert port.aborts == 1
+        if code == 0:
+            raw = remote["attended_2097"]["motion_report"]
+            check = service_motion.analyze_timing(raw)
+            assert check["timing_alert"] == (fault == "timing-slow")
+            for leg in check["legs"]:
+                cruise = leg["phases"]["cruise"]
+                assert cruise["measured_us"] == (37.5 if fault == "timing-slow" else 25)
+                assert cruise["irq_mean_us"] == pytest.approx(3200/180)
+            for index, change in [(0, dict(sg_timing=0)), (2, dict(x=0)), (4, dict(ticks=1)),
+                                  (4, dict(irq=0)), (6, dict(r=99)), (-1, dict(xd=26))]:
+                edited = json.loads(json.dumps(raw))
+                edited["results"][index]["metrics"].update(change)
+                with pytest.raises(ValueError):
+                    service_motion.analyze_timing(edited)
     if lost_reply:
         assert calls == ["attended-2019", "session-status"] and report["observer_reply_error"]
         before = original.read_bytes()
@@ -429,7 +514,7 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
             service_motion.analyze(raw)
     with pytest.raises(RuntimeError, match="already claimed"):
         pilot.dispatch(request=pilot.last_request)
-    if fault == "deny-recovery":
+    if fault in ("deny-recovery", "timing-deny-recovery"):
         monkeypatch.setattr(firmware, "_git_text", lambda *unused: pilot.commit)
         def blob(repo, ref):
             name = ref.split(":", 1)[1]

@@ -432,7 +432,7 @@ def prepare_pilot(request, production, development, session, released_bytes):
         return git_bytes(development, f'{revision}:{request["artifact_relative_path"]}')
     if pilot_images(commits, read_candidate, released_bytes,
                     single_candidate=bool(request.get("socket6_id") or request.get("pressure_freshness_id") or request.get("attended_2104_id") or
-                                          request.get("attended_driver1_id") or request.get("attended_socket6_id") or request.get("attended_2002_id") or request.get("attended_2019_id") or request.get("attended_print_id") or idle_session_id(request)),
+                                          request.get("attended_driver1_id") or request.get("attended_socket6_id") or request.get("attended_2002_id") or request.get("attended_2019_id") or request.get("attended_2097_id") or request.get("attended_print_id") or idle_session_id(request)),
                     production_service=bool(request.get("production_service_id"))) != candidates:
         raise ValueError("Pi candidate provenance differs from Windows")
     for row in candidates:
@@ -673,7 +673,8 @@ def execute_firmware(request, owner):
     workflow_config = Path(request["workflow_config"]).resolve()
     remote_root = Path(request["remote_session_root"]).resolve()
     session_id = owner.id
-    envelope = request["action"] == "attended-2019"
+    timing2097 = request["action"] == "attended-2097"
+    envelope = timing2097 or request["action"] == "attended-2019"
     driver1 = request["action"] == "attended-driver1"
     motor6 = request["action"] == "attended-socket6"
     motion = envelope or motor6 or request["action"] == "attended-2002"
@@ -693,7 +694,7 @@ def execute_firmware(request, owner):
     socket6_key = "socket6_y_threshold_search" if y_search else "socket6_y_sweep" if y_sweep else "socket6_diag_stop" if diag else "socket6_sweep" if sweep else "socket6_motor"
     if y_free:
         socket6_key = "socket6_y_free"
-    probe_key = ("driver1_y" if driver1 else "operator_print" if operator_print else "production_service" if service else "app_mcu" if idle else "attended_2019" if envelope else socket6_key if motor6 else "attended_2002" if motion else "attended_2104" if attended else
+    probe_key = ("driver1_y" if driver1 else "operator_print" if operator_print else "production_service" if service else "app_mcu" if idle else "attended_2097" if timing2097 else "attended_2019" if envelope else socket6_key if motor6 else "attended_2002" if motion else "attended_2104" if attended else
                  "socket6_config" if request.get("socket6_id") else "pressure_freshness" if request.get("pressure_freshness_id") else
                  "same_image_retest" if comparison_leg == 3 else None)
     single_roundtrip = comparison_leg is not None or probe_key is not None
@@ -1181,8 +1182,10 @@ def execute_firmware(request, owner):
                     capability = "service_2019" if envelope else "motion_2002" if motion else "attended_2104"
                     collector_mode = ["motion-2019" if envelope else "motion-2002"] if motion else []
                     guarded = envelope and verify_motion_image(request["development_artifact_sha256"],
-                                                              request["attended_confirmation"])
-                    if guarded:
+                                                              request["attended_confirmation"], timing=timing2097)
+                    if timing2097:
+                        capability, collector_mode = "sg_timing", ["stallguard-2097"]
+                    elif guarded:
                         collector_mode = ["stallguard-2019"]
                     if motor6:
                         capability = "s6sg" if sweep else "s6motor"
@@ -1199,7 +1202,7 @@ def execute_firmware(request, owner):
                     if not any(r["test_id"] == 1006 and r["metrics"].get(capability) == 1 for r in prior_raw["results"]):
                         raise ValueError("Candidate SAFE lacks the selected attended capability")
                     if envelope:
-                        service_motion.verify_profile(prior_raw["results"], guarded)
+                        service_motion.verify_profile(prior_raw["results"], guarded, timing=timing2097)
                     folder = session / role
                     folder.mkdir(exist_ok=False)
                     if envelope or motor6:
@@ -1217,7 +1220,7 @@ def execute_firmware(request, owner):
                         continuity(335 if motor6 else 660)
                     def collect_once(folder, pull, previous_run, trial=None):
                         token = attended_pressure.issue(owner, stamp, boot, previous_run, motion=motion, envelope=envelope, socket6_motor=motor6, socket6_sweep=sweep, socket6_diag=diag, socket6_y=y_sweep,
-                                                        y_start_in_contact=y_contact, search_trial=trial, y_free=y_free, stallguard=guarded)
+                                                        y_start_in_contact=y_contact, search_trial=trial, y_free=y_free, stallguard=guarded, timing=timing2097)
                         env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
                         env["LABCRAFT_MOTION_PERMIT" if motion else "LABCRAFT_PRESSURE_PERMIT"] = token
                         env.pop("LABCRAFT_DFU_PERMIT", None)
@@ -1241,7 +1244,11 @@ def execute_firmware(request, owner):
                         raw = pull[evidence_key + "_report"]
                         analyzer = service_motion if envelope else motion_completion_report if motion else pressure_cadence_report
                         analyze = analyzer.analyze
-                        if envelope:
+                        if timing2097:
+                            if report["motion_fixture"] != service_motion.gate_receipt(owner.conn, owner.id, "fixture"):
+                                raise ValueError("Motion fixture changed")
+                            analyze = service_motion.analyze_timing
+                        elif envelope:
                             analyze = lambda raw: service_motion.analyze(raw, stallguard=guarded)
                         if motor6:
                             analyze = motion_completion_report.analyze_sweep if sweep else motion_completion_report.analyze_socket6
@@ -1255,7 +1262,7 @@ def execute_firmware(request, owner):
                                 analyze = motion_completion_report.analyze_foam_pull
                         pull[evidence_key + "_validation"] = dict(analyze(raw),
                             report_sha256=pull["collector_evidence"]["sha256"])
-                        if envelope and (pull["motion_validation"]["session"] != owner.id or
+                        if envelope and not timing2097 and (pull["motion_validation"]["session"] != owner.id or
                                 service_motion.gate_receipt(owner.conn, owner.id, "long-z") != {
                                     k: v for k, v in pull["motion_validation"]["clearance"].items()
                                     if k not in ("prior_ids", "mcu_confirmed")}):
@@ -1509,7 +1516,8 @@ def session_grant(request):
     socket6 = socket6_grant(request)
     if socket6 and request.get("development_artifact_sha256") != SOCKET6_IMAGE:
         raise ValueError("Socket 6 requires the offline-qualified pilot image")
-    envelope = request["action"] == "attended-2019"
+    timing2097 = request["action"] == "attended-2097"
+    envelope = timing2097 or request["action"] == "attended-2019"
     driver1 = request["action"] == "attended-driver1"
     motor6 = request["action"] == "attended-socket6"
     motion = envelope or motor6 or request["action"] == "attended-2002"
@@ -1533,7 +1541,7 @@ def session_grant(request):
         raise ValueError("Invalid LC-001 idle qualification suite grant")
     key = fixture_grant(request["action"], request)
     if envelope:
-        verify_motion_image(request["development_artifact_sha256"], request["attended_confirmation"])
+        verify_motion_image(request["development_artifact_sha256"], request["attended_confirmation"], timing=timing2097)
     motor_image = SOCKET6_SWEEP_IMAGE if request.get("socket6_sweep") else SOCKET6_MOTOR_IMAGE
     if request.get("socket6_diag_stop"):
         motor_image = SOCKET6_DIAG_IMAGE
@@ -1767,6 +1775,8 @@ def firmware_session(request, attendance_fd=None):
                         stages = original.get("stages", [])
                         expected_action = "attended-print" if request.get("attended_confirmation") == PRINT_RECOVERY else (
                             "attended-socket6" if request.get("attended_confirmation") == SOCKET6_MOTOR_RECOVERY else "attended-2019")
+                        if request.get("attended_confirmation") == RECOVER_2019 and request["development_artifact_sha256"] == TIMING_IMAGE:
+                            expected_action = "attended-2097"
                         if request.get("attended_confirmation") in (DRIVER1_RECOVERY, Z_PROOF_RECOVERY):
                             expected_action = "attended-driver1"
                             if (request["attended_confirmation"] == Z_PROOF_RECOVERY) != (request["development_artifact_sha256"] == Z_PROOF_IMAGE):
@@ -1965,7 +1975,7 @@ def run_remote_roundtrip(
     encoded = base64.urlsafe_b64encode(
         json.dumps(dict(request), sort_keys=True).encode("utf-8")
     ).decode("ascii")
-    observer = request.get("action") in ("attended-2019", "attended-print", "attended-socket6", "attended-driver1", "session-status")
+    observer = request.get("action") in ("attended-2019", "attended-2097", "attended-print", "attended-socket6", "attended-driver1", "session-status")
     command = [
         "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
         "-o", f"ServerAliveInterval={5 if observer else 15}", "-o", f"ServerAliveCountMax={2 if observer else 8}",
@@ -2227,6 +2237,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--z-proof", action="store_true", help="Supported DRIVER0 Z free-space hold and queue check")
     parser.add_argument("--attended-driver1-id", help="Single-use DRIVER1 Y home-side frame-stop session UUID")
     parser.add_argument("--attended-socket6-id", help="Single-use unloaded motor session UUID")
+    parser.add_argument("--attended-2097-id", help="Single-use guarded XY timing session UUID")
     parser.add_argument("--attended-2019-id", help="Single-use Production motion session UUID")
     parser.add_argument("--attended-print-id", help="Single-use Production operator print session UUID")
     parser.add_argument("--attended-2002-id", help="Single-use head-free LC-001 motion session UUID")
@@ -2262,7 +2273,8 @@ def _identity(path: Path | None) -> Path | None:
 def main(argv: Sequence[str] | None = None) -> int:
     timing = SupervisorTiming()
     args = build_parser().parse_args(argv)
-    envelope = args.action == "attended-2019"
+    timing2097 = args.action == "attended-2097"
+    envelope = timing2097 or args.action == "attended-2019"
     driver1 = args.action == "attended-driver1"
     driver_images = pilot_contract.driver1_images(args.x_threshold_search, args.dual_x_proof, args.z_proof, args.native_gantry)
     motor6 = args.action == "attended-socket6"
@@ -2334,9 +2346,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise FirmwareWorkflowError("Fresh socket 6 motor-power isolation confirmation required")
             if recovery_parent["action"] == "attended-print" and args.attended_confirmation != pilot_contract.PRINT_RECOVERY:
                 raise FirmwareWorkflowError("Fresh unloaded, vented, stationary and inhibited confirmation required")
-            if recovery_parent["action"] == "attended-2019" and args.attended_confirmation != pilot_contract.RECOVER_2019:
-                raise FirmwareWorkflowError("Fresh standstill and inhibited-power confirmation required for 2019 recovery")
-            if (recovery_parent["schema_name"] != SCHEMA_NAME or recovery_parent["action"] not in ("safe-pilot", "attended-2019", "attended-print", "attended-socket6", "attended-driver1")
+            if recovery_parent["action"] in ("attended-2019", "attended-2097") and args.attended_confirmation != pilot_contract.RECOVER_2019:
+                raise FirmwareWorkflowError("Fresh standstill and inhibited-power confirmation required for gantry motion recovery")
+            if (recovery_parent["schema_name"] != SCHEMA_NAME or recovery_parent["action"] not in ("safe-pilot", "attended-2019", "attended-2097", "attended-print", "attended-socket6", "attended-driver1")
                     or recovery_parent["pi_target"] != [args.pi_user, args.pi_host] or not remote.get("bench_entry")
                     or remote["final_firmware_role"] != "recovery-required" or
                     str(UUID(recovery_parent["transaction_id"])) != remote["transaction_id"]):
@@ -2410,6 +2422,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                                           production_service=bool(args.production_service_id))
                 if driver1 and plan[0]["sha256"] not in driver_images:
                     raise FirmwareWorkflowError("Wrong candidate for the DRIVER1 fixture")
+                if timing2097 and plan[0]["sha256"] != pilot_contract.TIMING_IMAGE:
+                    raise FirmwareWorkflowError("Wrong candidate for the guarded 2097 fixture")
+                if envelope and not timing2097 and plan[0]["sha256"] == pilot_contract.TIMING_IMAGE:
+                    raise FirmwareWorkflowError("The guarded timing candidate requires attended-2097")
                 if motor6 and plan[0]["sha256"] != motor6_image:
                     raise FirmwareWorkflowError("Wrong candidate for the selected socket 6 fixture")
                 if socket6 and plan[0]["sha256"] != pilot_contract.SOCKET6_IMAGE:
@@ -2430,7 +2446,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             if attended:
                 sequence = ["candidate SAFE", "SAFE capability probe", "head-free motion 2002" if motion else "FULL regulator homes and open-air 2104", "release SAFE"]
             if envelope:
-                sequence = ["candidate SAFE", "confirm powered empty fixture", "SAFE capability probe", "2019 with live long-Z clearance",
+                sequence = ["candidate SAFE", "confirm powered empty fixture", "SAFE capability probe",
+                            "2097 home Z and XY, X/Y/diagonal timing pairs and XY rehome" if timing2097 else "2019 with live long-Z clearance",
                             "confirm standstill and physically inhibited motor power", "release SAFE"]
             if args.z_proof:
                 sequence = ["candidate SAFE", "supported Z power-on gate and PC4 readback",
@@ -2641,7 +2658,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if driver1 and report["pilot_candidates"][0]["sha256"] not in driver_images:
                     raise FirmwareWorkflowError("Wrong candidate for the DRIVER1 fixture")
                 if envelope:
-                    pilot_contract.verify_motion_image(report["pilot_candidates"][0]["sha256"], args.attended_confirmation)
+                    pilot_contract.verify_motion_image(report["pilot_candidates"][0]["sha256"], args.attended_confirmation, timing=timing2097)
                 if motor6 and report["pilot_candidates"][0]["sha256"] != motor6_image:
                     raise FirmwareWorkflowError("Wrong candidate for the selected socket 6 fixture")
                 if socket6 and report["pilot_candidates"][0]["sha256"] != pilot_contract.SOCKET6_IMAGE:
@@ -2739,7 +2756,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             original_sha = _sha256_bytes(_git_bytes(REPO_ROOT, f"{runner_commit}:{ARTIFACT_RELATIVE_PATH}"))
             if original_sha != prior["development"]["sha256"] or provenance["released"] != prior["released"]:
                 raise FirmwareWorkflowError("Original runner or pinned recovery release provenance changed")
-            if recovery_parent["action"] in ("attended-2019", "attended-print", "attended-socket6", "attended-driver1"):
+            if recovery_parent["action"] in ("attended-2019", "attended-2097", "attended-print", "attended-socket6", "attended-driver1"):
                 request.update(motion_recovery=True, pilot_target_policy=pilot_contract.LC001_WIRED_POLICY,
                                attended_confirmation=args.attended_confirmation)
             request.update(recovery_of=report["recovery_of"], bench_mode=True, pilot_expires_utc=args.pilot_expires_utc,

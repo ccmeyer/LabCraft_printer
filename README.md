@@ -4851,6 +4851,8 @@ For four native gantry UARTs, build with `-DiagnosticsProfile GantryUart` and us
 
 For ordinary X, Y, Z and coordinated XY motion with the same four private UARTs, build the opt-in `GantryStallGuard` profile. Use [attended XYZ StallGuard 2019](docs/pi_development_workflow_plan.md#attended-xyz-stallguard-2019) to check for unexpected stops on the empty gantry. It requires a separate image and confirmation. Leave motor power OFF on the restored release with this wiring.
 
+For the observed XY cruise slowdown, use [attended StallGuard timing 2097](docs/pi_development_workflow_plan.md#attended-stallguard-timing-2097) with the separate `GantryTiming` image. The six long legs report planned and measured STEP intervals, TIM2 interrupt duration and timer restarts by phase. Review `timing_alert` even if capture and recovery pass.
+
 After the power-off RESET, the paired-X supervisor collects the one-time startup response before starting SAFE. If that response is absent, the [paired-X reset check](docs/pi_development_workflow_plan.md#paired-x-reset-evidence) requires agreement between the live debug log and SAFE 1041. Keep motor power off until the Windows terminal explicitly requests the second power-on.
 
 Use `-Action Attended-Driver1 -XThresholdSearch` with the paired-X contact candidate for the X home-side frame campaign. The Pi starts both X drivers at SGTHRS 24 and searches 1–48 at matched speeds. A protection pass requires DIAG within 320 commanded X edges of earliest contact. The MCU records late trips out to 2,000 edges after the raw X switch at the slow speed and 2,500 at the fast speed. [Fixture, reference acceptance, motion limits and evidence](firmware/docs/lc001_gantry_stallguard_wiring.md#paired-x-threshold-search)

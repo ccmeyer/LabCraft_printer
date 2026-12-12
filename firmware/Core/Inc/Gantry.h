@@ -14,6 +14,9 @@
 #include "CoordinatedXyExecutor.h"
 #include "CoordinatedXyIsrInstrumentation.h"
 #include "CoordinatedXyTimerSchedulePolicy.h"
+#if LC_GANTRY_TIMING
+#include "XyStepTiming.h"
+#endif
 
 struct GantryPosition {
   int32_t x, y, z;
@@ -76,6 +79,9 @@ struct CoordinatedXySnapshot {
   uint32_t conditionalNonRearmSlackMinTicks = 0u;
   uint32_t timerScheduleSaturationFlags = 0u;
   uint32_t selectedMasterRateHz = 0u;
+#if LC_GANTRY_TIMING
+  uint32_t timerHz = 0u;
+#endif
   uint32_t selectedMasterAccelerationEdgesPerSec2 = 0u;
   uint32_t accelerationEdges = 0u;
   uint32_t cruiseEdges = 0u;
@@ -117,6 +123,10 @@ public:
                                              int64_t dy,
                                              uint32_t requestedRateHz = 0u);
   CoordinatedXySnapshot coordinatedSnapshot() const;
+#if LC_GANTRY_TIMING
+  // Diagnostics reads only after completion, before starting the next leg.
+  const XyStepTiming::Capture& stepTiming() const { return _stepTiming; }
+#endif
   static void beginDoneObservation(bool inject);
   static CoordinatedDoneSignal::Observation endDoneObservation();
   static EventBits_t waitForCoordinatedDone(BaseType_t clearOnExit, TickType_t ticks);
@@ -193,6 +203,9 @@ private:
   uint32_t _coordinatedResumeDriverRearmCount = 0u;
   uint32_t _coordinatedResumeDriverRearmFailures = 0u;
   CoordinatedXyIsrInstrumentation::State _coordinatedTiming{};
+#if LC_GANTRY_TIMING
+  XyStepTiming::Capture _stepTiming{};
+#endif
 
 };
 

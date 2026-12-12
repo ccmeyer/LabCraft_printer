@@ -1,4 +1,4 @@
-"""LC-001 Production 2019 operator confirmations and offline report checks."""
+"""LC-001 motion operator confirmations and offline report checks."""
 from contextlib import closing
 import json
 import hashlib
@@ -273,10 +273,91 @@ GUARD_STAGES = [
 ]
 
 
-def verify_profile(rows, guarded):
+TIMING_LEGS = [("X+", 43900, 0), ("X-", 43900, 0), ("Y+", 0, 33500),
+               ("Y-", 0, 33500), ("XY+", 43900, 33500), ("XY-", 43900, 33500)]
+TIMING_IDS = [1006, 1041] + [2087, 2088, 2088, 2088, 2089] * len(TIMING_LEGS) + [2097]
+TIMING_STAGES = [("sg_ready_24_20_16", TIMING_IDS[:2]), ("sg_clear_end", TIMING_IDS)]
+
+
+def verify_profile(rows, guarded, *, timing=False):
     builds = [r["metrics"] for r in rows if r["test_id"] == 1006]
-    if len(builds) != 1 or (builds[0].get("sg_xyz") != 1 if guarded else "sg_xyz" in builds[0]):
+    if (len(builds) != 1 or (builds[0].get("sg_xyz") != 1 if guarded else "sg_xyz" in builds[0])
+            or ("sg_timing" in builds[0]) != timing
+            or (timing and (not guarded or builds[0].get("sg_timing") != 1 or builds[0].get("service_2019") != 0))):
         raise ValueError("Wrong StallGuard profile for this fixture")
+
+
+def _timing_row(row, name, keys, **expected):
+    values = row["metrics"]
+    if (row["name"] != name or set(values) != set(keys.split()) | set(expected)
+            or any(type(v) is not int or not 0 <= v <= 0xffffffff for v in values.values())
+            or any(values[k] != v for k, v in expected.items())):
+        raise ValueError(f"Invalid 2097 {name} evidence")
+    return values
+
+
+def _timing_leg(leg, rows, label, dx, dy):
+    edges = max(dx, dy)
+    move = _timing_row(rows[0], "xy_step_move", "peak end late", leg=leg, x=dx, y=dy,
+                       hz=40000, acc=140000, arr=2249, cpu=180000000, tim=90000000, irq=edges)
+    timer = _timing_row(rows[4], "xy_step_timer", "r pending rp delay miss slack",
+                        leg=leg, guard=1125, decisions=edges-1)
+    phases = {}
+    first, restarts, peak = 1, 0, 0
+    for i, (name, count) in enumerate(zip(("accel", "cruise", "decel"), (10000, edges-20000, 10000))):
+        p = _timing_row(rows[i+1], "xy_step_phase", "ticks cy lo hi sum max r first last cmin cmax",
+                        leg=leg, p=i, n=count-int(i == 0), irq=count-int(i == 2))
+        if (not 0 < p["lo"] * p["n"] <= p["cy"] <= p["hi"] * p["n"]
+                or not 0 < p["max"] <= p["sum"] <= p["max"] * p["irq"]
+                or p["ticks"] < 2250 * p["n"] or (i == 1 and p["ticks"] != 2250 * p["n"])
+                or (not p["r"] and (p["first"] or p["last"]))
+                or (p["r"] and not first <= p["first"] <= p["last"] < first+p["irq"])
+                or p["r"] > p["last"] - p["first"] + 1 or p["cmin"] > p["cmax"]):
+            raise ValueError("Inconsistent STEP interval, IRQ or restart evidence")
+        first += count
+        restarts += p["r"]
+        peak = max(peak, p["max"])
+        phases[name] = dict(intervals=p["n"], planned_us=p["ticks"]/90/p["n"],
+                            measured_us=p["cy"]/180/p["n"], rate_hz=180000000*p["n"]/p["cy"],
+                            min_us=p["lo"]/180, max_us=p["hi"]/180,
+                            irq_mean_us=p["sum"]/180/p["irq"], irq_peak_us=p["max"]/180,
+                            decision_min_ticks=p["cmin"], decision_max_ticks=p["cmax"],
+                            restarts=p["r"], first_restart=p["first"], last_restart=p["last"])
+    if (peak != move["peak"] or not move["end"] or timer["r"] != restarts
+            or bool(timer["delay"]) != bool(restarts) or timer["rp"] > min(restarts, timer["pending"])
+            or max(timer["pending"], timer["miss"]) >= edges or move["late"] > edges):
+        raise ValueError("Inconsistent move totals")
+    # The capture remains useful when timing is bad. Flag, don't discard,
+    # departures from the legacy 2097 1% time tolerance at cruise.
+    cruise_error = phases["cruise"]["measured_us"] / 25 - 1
+    return dict(leg=label, phases=phases, restart_count=restarts, pending=timer["pending"],
+                pending_restarts=timer["rp"], max_restart_delay_us=timer["delay"]/180,
+                terminal_irq_us=move["end"]/180, late_entries=move["late"],
+                deadline_misses=timer["miss"], min_slack_us=timer["slack"]/90,
+                cruise_error_pct=100*cruise_error, cruise_outside_1pct=abs(phases["cruise"]["measured_us"] - 25) > .25)
+
+
+def analyze_timing(raw):
+    validate_attended_handshake(raw)
+    rows = raw["results"]
+    verify_profile(rows, True, timing=True)
+    markers = [c["details"] for c in raw["host_checks"] if c["name"] == "gantry_stallguard"]
+    stopped = [c["details"] for c in raw["host_checks"] if c["name"] == "service_motion_stopped"]
+    if (raw["profile"] != "FULL" or raw["aborted"] is not False or raw.get("reset_report")
+            or raw.get("startup_reset_report") or raw.get("operator_interactions")
+            or raw["summary"] != dict(total=len(TIMING_IDS), passed=len(TIMING_IDS), failed=0)
+            or [r["test_id"] for r in rows] != TIMING_IDS or any(r["pass"] is not True for r in rows)
+            or markers != [dict(run_id=raw["run_id"], stage=s, prior_ids=p) for s, p in TIMING_STAGES]
+            or stopped != [dict(run_id=raw["run_id"])]):
+        raise ValueError("Missing guarded 2097 run or standstill witness")
+    home = _timing_row(rows[-1], "xy_timing_capture", "xd yd", legs=len(TIMING_LEGS))
+    if max(home["xd"], home["yd"]) > 25:
+        raise ValueError("Excessive XY rehome drift")
+    legs = [_timing_leg(i+1, rows[2+i*5:7+i*5], *spec) for i, spec in enumerate(TIMING_LEGS)]
+    return dict(run_id=raw["run_id"], boot=contract.safe_boot_count(raw),
+                build_stamp=contract.pilot_live_stamp(raw, rows[0]["metrics"]["build_epoch"]),
+                legs=legs, home=home, stallguard=dict(xr=24, xl=24, y=20, z=16, trips=0),
+                timing_alert=any(l["cruise_outside_1pct"] or l["pending"] or l["deadline_misses"] for l in legs))
 
 
 def analyze(raw, *, stallguard=None):

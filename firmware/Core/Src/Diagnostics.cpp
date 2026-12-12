@@ -6,6 +6,9 @@
 #include "BoardConfig.h"
 #include "Diagnostics.h"
 #include "DiagnosticProfile.h"
+#if LC_GANTRY_TIMING && (!LC_GANTRY_STALLGUARD || !LC_PRODUCTION_DIAGNOSTICS)
+#error "Attended 2097 requires the guarded Production motion path"
+#endif
 #include "Socket6Pilot.h"
 #include "Driver1Y.h"
 #if LC_GANTRY_STALLGUARD
@@ -322,7 +325,8 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
     const uint16_t selectedPressureTraceTest = request.selectedPressureTraceTest;
     const bool openAirCadence = DiagnosticProfile::Developer && selectedDiagnosticId == 2149u;
     const bool headFreeMotion = DiagnosticProfile::Developer && selectedDiagnosticId == 2002u;
-    const bool serviceMotion = !DiagnosticProfile::Developer && selectedDiagnosticId == 2019u;
+    const bool serviceMotion = !DiagnosticProfile::Developer &&
+                               selectedDiagnosticId == DiagnosticProfile::ServiceSelector;
     bool serviceMotionStarted = false;
     bool pressureGrantActive = false;
     const auto cadenceFault = [&]() {
@@ -347,7 +351,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
     const bool runGripperSealSuite = (selectedDiagnosticId == 2500u);
     const bool runGripperSealStressSuite = DiagnosticProfile::Developer && (selectedDiagnosticId == 2599u);
     const bool runXyMotionSuite = (selectedDiagnosticId == 2009u);
-    const bool runMotionEnvelopeSuite = (selectedDiagnosticId == 2019u);
+    const bool runMotionEnvelopeSuite = serviceMotion || (selectedDiagnosticId == 2019u);
     const bool runMotionTimingSuite = DiagnosticProfile::Developer && (selectedDiagnosticId == 2029u);
     const bool runProfileLutBenchmark = DiagnosticProfile::Developer && (selectedDiagnosticId == 2039u);
     const bool runCoordinatedXyProductionMres3Suite =
@@ -520,6 +524,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
       snprintf(metrics, sizeof(metrics), "version_len=%u;build_epoch=%s;attended_2104=%u;motion_2002=%u;service_2019=%u"
 #if LC_GANTRY_STALLGUARD
                ";sg_xyz=1"
+#if LC_GANTRY_TIMING
+               ";sg_timing=1"
+#endif
 #elif LC_SOCKET6_DIAG_STOP
                ";s6diag=1"
 #elif LC_SOCKET6_Y_SWEEP
@@ -530,7 +537,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                ,
                unsigned(strlen(stamp)), stamp, unsigned(DiagnosticProfile::Developer && LC_PRESSURE_PORTS == 2),
                unsigned(DiagnosticProfile::Developer && LC_COORDINATED_XY_ISR_INSTRUMENTATION_ENABLE != 0),
-               unsigned(!DiagnosticProfile::Developer));
+               unsigned(!DiagnosticProfile::Developer && DiagnosticProfile::ServiceSelector == 2019));
       return runOne(1006, "fw_build_info", true, metrics);
     };
     auto emitBoot = [&]() {
@@ -783,7 +790,11 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
     }
     if (serviceMotion && !request.fullProfile) {
       if (emitBuild() && emitBoot() && !failed)
+#if LC_GANTRY_TIMING
+        runOne(2097, "xy_timing_probe", true, "selector=2097;actuated=0");
+#else
         runOne(2019, "service_motion_probe", true, "selector=2019;actuated=0");
+#endif
       return finishSelfTestNow(false);
     }
     if (headFreeMotion && (!request.fullProfile || request.runPressureDiagnostics)) {
@@ -6810,6 +6821,103 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           return runOne(testId, name, pass, metrics) && pass;
                         };
 
+#if LC_GANTRY_TIMING
+                        // 2097 on the native drivers uses the attended service lease,
+                        // envelope and home checks above. No legacy TMC2208 checkout.
+                        auto measure2097 = [&]() -> bool {
+                          using namespace MotionQualificationMath;
+                          AxisHomeSample xRef{}, yRef{};
+                          const char* failure = nullptr;
+                          if (!serviceMotionStarted || cadenceFault() ||
+                              !runZClearanceHomePreflight("timing_z_home", kHomeFastHz, kHomeSlowHz,
+                                                          kHomeBackoffSteps, kHomeTimeoutMs) ||
+                              !runXyReferenceHomeSequence(xRef, yRef, "timing_settle", "timing_reference", failure) ||
+                              xRef.finalBackoffSteps != kExpectedBackoffSteps ||
+                              yRef.finalBackoffSteps != kExpectedBackoffSteps) return false;
+
+                          // Same ranges as 2012/2013, extended constant-speed sections
+                          // for all three of the 2097 out-and-back geometries.
+                          constexpr XyPoint anchor{kExpectedBackoffSteps, kCableGuardMinY};
+                          constexpr XyPoint ends[] = {{kLongXMax, anchor.y}, {anchor.x, kLongYMax},
+                                                      {kLongXMax, kLongYMax}};
+                          XyMotionStats stats{};
+                          bool bounds = false, guard = false;
+                          auto travel = [&](const XyPoint& point) {
+                            if (!GantryGuard_Verify() ||
+                                !moveChecked(point, kLongFeedHz, kLongMoveTimeoutMs, stats, bounds, guard) ||
+                                cadenceFault() || !GantryGuard_Verify()) return false;
+                            const auto pos = Gantry::instance()->getPosition();
+                            return pos.x == point.x && pos.y == point.y;
+                          };
+                          if (!travel(anchor)) return false;
+                          char row[208];
+                          unsigned leg = 0;
+                          for (const auto& end : ends) {
+                            const uint32_t dx = absDiffSteps(anchor.x, end.x);
+                            const uint32_t dy = absDiffSteps(anchor.y, end.y);
+                            const uint32_t n = dx > dy ? dx : dy;
+                            for (unsigned back = 0; back < 2; ++back) {
+                              ++leg;
+                              if (!travel(back ? anchor : end)) return false;
+                              const auto s = Gantry::instance()->coordinatedSnapshot();
+                              const auto& t = s.timing;
+                              const auto& capture = Gantry::instance()->stepTiming();
+                              const bool ok = s.terminalReason == CoordinatedXyExecutor::TerminalReason::Completed &&
+                                  !s.timerOwned && s.xStepLow && s.yStepLow && !s.resumeCount &&
+                                  s.masterEdges == n && s.emittedXEdges == dx && s.emittedYEdges == dy &&
+                                  !s.cleanupEdgeEvents && !s.xSpacingViolations && !s.ySpacingViolations &&
+                                  !s.timer7Interrupts && s.timer2Interrupts == n &&
+                                  s.conditionalDecisionCount == n - 1 && !s.conditionalDecisionMissingCount &&
+                                  !s.timerScheduleSaturationFlags && !t.saturationFlags &&
+                                  t.valid && !t.aborted && !t.active && t.terminalCallbacks == 1 &&
+                                  t.totalCallbacks == n && t.activeEdgeEvents == n &&
+                                  t.irqPathSamples == n && !t.irqPathMissing &&
+                                  t.entryTimerSamples == n && !t.entryTimerMissing &&
+                                  t.deadlineSamples == n - 1 && !t.deadlineMissing &&
+                                  capture.complete(s.accelerationEdges, s.cruiseEdges, s.decelerationEdges,
+                                                   s.timerRearmCount);
+                              int len = snprintf(row, sizeof(row),
+                                  "leg=%u;x=%u;y=%u;hz=%u;acc=%u;arr=%u;cpu=%u;tim=%u;irq=%u;peak=%u;end=%u;late=%u",
+                                  leg, unsigned(s.emittedXEdges), unsigned(s.emittedYEdges),
+                                  unsigned(s.selectedMasterRateHz), unsigned(s.selectedMasterAccelerationEdgesPerSec2),
+                                  unsigned(s.arrMin), unsigned(HAL_RCC_GetHCLKFreq()), unsigned(s.timerHz),
+                                  unsigned(t.irqPathSamples),
+                                  unsigned(t.activeFullIrqMaxCycles), unsigned(t.terminalFullIrqMaxCycles),
+                                  unsigned(t.lateEntryCount));
+                              if (len <= 0 || size_t(len) >= sizeof(row) ||
+                                  !runOne(2087, "xy_step_move", ok, row) || !ok) return false;
+                              for (unsigned phase = 0; phase < 3; ++phase) {
+                                len = XyStepTiming::format(row, sizeof(row), leg, phase, capture.phases[phase]);
+                                if (len <= 0 || size_t(len) >= sizeof(row) ||
+                                    !runOne(2088, "xy_step_phase", true, row)) return false;
+                              }
+                              len = snprintf(row, sizeof(row),
+                                  "leg=%u;r=%u;pending=%u;rp=%u;delay=%u;miss=%u;slack=%u;guard=%u;decisions=%u",
+                                  leg, unsigned(s.timerRearmCount), unsigned(s.pendingUpdateCount),
+                                  unsigned(s.timerRearmPendingCount), unsigned(s.timerRearmDelayMaxCycles),
+                                  unsigned(t.deadlineMisses), unsigned(t.deadlineSlackMinTicks),
+                                  unsigned(CoordinatedXyTimerSchedulePolicy::kConditionalGuardTicks),
+                                  unsigned(s.conditionalDecisionCount));
+                              if (len <= 0 || size_t(len) >= sizeof(row) ||
+                                  !runOne(2089, "xy_step_timer", true, row) || cadenceFault()) return false;
+                            }
+                          }
+                          AxisHomeSample xEnd{}, yEnd{};
+                          sendProgressStage("timing_final_home");
+                          if (!runXyHomeDiagnosticAttempt(xEnd, yEnd, kHomeFastHz, kHomeSlowHz,
+                                                          kHomeBackoffSteps, kHomeTimeoutMs) || cadenceFault())
+                            return false;
+                          const unsigned xDrift = absDiffSteps(xEnd.limitTriggerSteps, xRef.limitTriggerSteps);
+                          const unsigned yDrift = absDiffSteps(yEnd.limitTriggerSteps, yRef.limitTriggerSteps);
+                          const bool passedHome = xDrift <= 25 && yDrift <= 25 &&
+                              xEnd.finalBackoffSteps == kExpectedBackoffSteps &&
+                              yEnd.finalBackoffSteps == kExpectedBackoffSteps && GantryGuard_Verify();
+                          snprintf(row, sizeof(row), "legs=%u;xd=%u;yd=%u", leg, xDrift, yDrift);
+                          return runOne(2097, "xy_timing_capture", passedHome, row) && passedHome;
+                        };
+                        if (!measure2097()) aborted = true;
+                        return finishSelfTestNow();
+#endif
                         MotionQualificationMath::AxisHomeSample xReference{};
                         MotionQualificationMath::AxisHomeSample yReference{};
                         const char* referenceHomeFailureStage = nullptr;

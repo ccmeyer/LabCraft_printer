@@ -3,7 +3,7 @@ param(
   [string]$CubeIde = "C:\ST\STM32CubeIDE_1.18.1\STM32CubeIDE",
   [string]$ProjectDir = "",
   [string]$ArtifactFileName,
-  [ValidateSet("Developer","Production","Socket6Pilot","Socket6DiagStop","Socket6YSweep","Driver1Y","DualX","ZProof","GantryUart","GantryStallGuard")]
+  [ValidateSet("Developer","Production","Socket6Pilot","Socket6DiagStop","Socket6YSweep","Driver1Y","DualX","ZProof","GantryUart","GantryStallGuard","GantryTiming")]
   [string]$DiagnosticsProfile = "Production",
   [string]$ProductionBuildDirectory = ""
 )
@@ -13,7 +13,8 @@ Set-StrictMode -Version Latest
 
 $ProjName = "LabCraft_firmware"
 
-$stallGuard = $DiagnosticsProfile -eq "GantryStallGuard"
+$gantryTiming = $DiagnosticsProfile -eq "GantryTiming"
+$stallGuard = $gantryTiming -or $DiagnosticsProfile -eq "GantryStallGuard"
 $nativeGantry = $stallGuard -or $DiagnosticsProfile -eq "GantryUart"
 $dualX = $nativeGantry -or $DiagnosticsProfile -eq "DualX"
 $zProof = $DiagnosticsProfile -eq "ZProof"
@@ -31,6 +32,7 @@ if (!$developer -and $Config -ne "Debug") {
 }
 if (-not $PSBoundParameters.ContainsKey("ArtifactFileName")) {
   $ArtifactFileName = if ($zProof) { "LabCraft_firmware_z_proof.bin" }
+                      elseif ($gantryTiming) { "LabCraft_firmware_gantry_timing.bin" }
                       elseif ($stallGuard) { "LabCraft_firmware_gantry_stallguard.bin" }
                       elseif ($nativeGantry) { "LabCraft_firmware_gantry_uart.bin" }
                       elseif ($dualX) { "LabCraft_firmware_dual_x.bin" }
@@ -69,6 +71,7 @@ if ($developer) {
   if ($dualX) { $profileOptions += @("-D", "LC_DUAL_X=1") }
   if ($nativeGantry) { $profileOptions += @("-D", "LC_GANTRY_UART=1") }
   if ($stallGuard) { $profileOptions += @("-D", "LC_GANTRY_STALLGUARD=1") }
+  if ($gantryTiming) { $profileOptions += @("-D", "LC_GANTRY_TIMING=1") }
   if ($zProof) { $profileOptions += @("-D", "LC_Z_PROOF=1") }
   if ($socket6) { $profileOptions += @("-D", "LC_SOCKET6_PILOT=1") }
   if ($ySweep) { $profileOptions += @("-D", "LC_SOCKET6_Y_SWEEP=1") }
@@ -153,6 +156,8 @@ if ($Config -eq "Debug") {
       $imageText.Contains("[Driver1Y] setup=") -ne $driver1 -or
       $imageText.Contains("dual_x_driver_checkout") -ne ($dualX -and !$stallGuard) -or
       $imageText.Contains("sg_xyz=1") -ne $stallGuard -or
+      $imageText.Contains("sg_timing=1") -ne $gantryTiming -or
+      $imageText.Contains("xy_step_phase") -ne $gantryTiming -or
       $imageText.Contains("[GantryUART] motion") -ne $nativeGantry -or
       $imageText.Contains("z_driver_checkout") -ne $zProof -or
       $imageText.Contains("socket6_y_search_move") -ne $ySweep -or

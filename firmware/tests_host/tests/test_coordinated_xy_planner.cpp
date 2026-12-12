@@ -1,4 +1,6 @@
 #include "CoordinatedXyPlanner.h"
+#include "CoordinatedXyTimerSchedulePolicy.h"
+#include "XyStepTiming.h"
 #include "CppUTest/TestHarness.h"
 
 #include <algorithm>
@@ -166,6 +168,58 @@ void checkAccelerationBound(const CoordinatedXyPlan& plan) {
 
 TEST_GROUP(CoordinatedXyPlanner) {
 };
+
+TEST(CoordinatedXyPlanner, Guarded2097DistinguishesPlannedTimingFromRestartsAcrossDwtWrap) {
+  const int geometry[][2] = {{43900, 0}, {0, 33500}, {43900, 33500}};
+  for (auto& pair : geometry) for (int dir : {-1, 1}) {
+    const auto plan = readyPlan(normalRequest(dir * pair[0], dir * pair[1]));
+    const auto events = runTrace(plan);
+    UNSIGNED_LONGS_EQUAL(10000, plan.accelerationEdges);
+    UNSIGNED_LONGS_EQUAL(10000, plan.decelerationEdges);
+    UNSIGNED_LONGS_EQUAL(2249, plan.targetArr);
+    for (uint32_t count : {1124u, 1125u}) {
+      XyStepTiming::Capture capture{};
+      uint32_t cycle = UINT32_MAX - 500000u, restarts = 0;
+      for (size_t i = 0; i < events.size(); ++i) {
+        const auto& e = events[i];
+        const bool last = i + 1 == events.size();
+        const auto decision = CoordinatedXyTimerSchedulePolicy::decide(
+            true, last, true, count, last ? e.arr : events[i + 1].arr, false);
+        cycle += 2u * (e.arr + 1u);
+        capture.edge(static_cast<uint8_t>(e.phase), cycle, e.arr, count, decision.rearm, last);
+        if (!last) capture.irqExit(3000);
+        if (decision.rearm) { ++restarts; cycle += 2 * count; }
+      }
+      CHECK(capture.complete(plan.accelerationEdges, plan.cruiseEdges, plan.decelerationEdges, restarts));
+      const auto& cruise = capture.phases[1];
+      UNSIGNED_LONGS_EQUAL(plan.cruiseEdges * 2250u, cruise.ticks);
+      UNSIGNED_LONGS_EQUAL(plan.cruiseEdges * 3000u, cruise.irqTotal);
+      UNSIGNED_LONGS_EQUAL(count, cruise.cntMin);
+      UNSIGNED_LONGS_EQUAL(count, cruise.cntMax);
+      UNSIGNED_LONGS_EQUAL(count == 1124 ? 4500 : 6750, cruise.shortest);
+      UNSIGNED_LONGS_EQUAL(cruise.shortest, cruise.longest);
+      UNSIGNED_LONGS_EQUAL(cruise.shortest * cruise.intervals, cruise.cycles);
+      CHECK(count == 1124 ? restarts == 0 : cruise.restarts >= plan.cruiseEdges - 1);
+      char row[208]{};
+      const int length = XyStepTiming::format(row, sizeof(row), 6, 1, cruise);
+      CHECK(length > 0 && length < int(sizeof(row)));
+    }
+  }
+}
+
+TEST(CoordinatedXyPlanner, Guarded2097RejectsMissingIrqAndOverflow) {
+  XyStepTiming::Capture c{};
+  c.edge(0, 12, 10, 1, false, false);
+  c.edge(0, 24, 10, 1, false, false);
+  CHECK(c.invalid);
+  c = {};
+  c.edge(0, 10, 10, 1, false, false);
+  c.irqExit(UINT32_MAX);
+  c.edge(0, 25, 10, 1, false, false);
+  c.irqExit(1);
+  CHECK(c.invalid);
+  CHECK_FALSE(c.complete(2, 2, 2, 0));
+}
 
 TEST(CoordinatedXyPlanner, ZeroMoveAndInvalidRequestsHaveExplicitResults) {
   CoordinatedXyPlan plan{};

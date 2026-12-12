@@ -1279,7 +1279,8 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
     if collect_boot and (profile != "SAFE" or not getattr(args, "checkpoint_reset", False)
                          or attended_pressure is not None or service_permit is not None):
         raise ValueError("Boot reset collection requires a checkpointed SAFE run")
-    envelope = attended_pressure is not None and attended_pressure.selector == 2019
+    timing2097 = attended_pressure is not None and attended_pressure.selector == 2097
+    envelope = timing2097 or (attended_pressure is not None and attended_pressure.selector == 2019)
     profile_map = {"SAFE": 0, "FULL": 1}
     if profile not in profile_map:
         print(f"Unsupported profile '{profile}'. Supported profiles: SAFE, FULL.")
@@ -2009,7 +2010,7 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
                 operator_interactions.append(attended_pressure.clearance)
             host_checks.append(dict(name="service_motion_stopped", **{"pass": attended_pressure.stopped},
                                     details={"run_id": run_id}))
-            if not (attended_pressure.clearance and attended_pressure.clearance["mcu_confirmed"] and attended_pressure.stopped):
+            if not (attended_pressure.stopped and (timing2097 or (attended_pressure.clearance and attended_pressure.clearance["mcu_confirmed"]))):
                 rc = 3
         if service:
             matched = len(results) == 1 and (results[0]["test_id"], results[0]["name"]) == service
