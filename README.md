@@ -4849,6 +4849,8 @@ For the supported DRIVER0 Z check, use the `ZProof` build and `-Action Attended-
 
 For four native gantry UARTs, build with `-DiagnosticsProfile GantryUart` and use `-Action Attended-Driver1 -DualXProof -NativeGantry`. This separate candidate requires all four gantry drivers at address 0. It verifies driver isolation and records TIM11 activity during paired-X free-space checks. [Native jumper map, test and rollback](firmware/docs/lc001_gantry_stallguard_wiring.md#convert-the-tested-z-fixture-to-native-gantry-uart)
 
+After the power-off RESET, the paired-X supervisor collects the one-time startup response before starting SAFE. If that response is absent, the [paired-X reset check](docs/pi_development_workflow_plan.md#paired-x-reset-evidence) requires agreement between the live debug log and SAFE 1041. Keep motor power off until the Windows terminal explicitly requests the second power-on.
+
 Use `-Action Attended-Driver1 -XThresholdSearch` with the paired-X contact candidate for the X home-side frame campaign. The Pi starts both X drivers at SGTHRS 24 and searches 1–48 at matched speeds. A protection pass requires DIAG within 320 commanded X edges of earliest contact. The MCU records late trips out to 2,000 edges after the raw X switch at the slow speed and 2,500 at the fast speed. [Fixture, reference acceptance, motion limits and evidence](firmware/docs/lc001_gantry_stallguard_wiring.md#paired-x-threshold-search)
 
 ```powershell

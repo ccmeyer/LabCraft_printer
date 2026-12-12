@@ -1275,6 +1275,10 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
         return 3
 
     profile = args.profile.upper()
+    collect_boot = getattr(args, "collect_boot_reset", False)
+    if collect_boot and (profile != "SAFE" or not getattr(args, "checkpoint_reset", False)
+                         or attended_pressure is not None or service_permit is not None):
+        raise ValueError("Boot reset collection requires a checkpointed SAFE run")
     envelope = attended_pressure is not None and attended_pressure.selector == 2019
     profile_map = {"SAFE": 0, "FULL": 1}
     if profile not in profile_map:
@@ -1362,6 +1366,8 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
             details = decode_reset_report(parse_tlvs(frame[2:]))
             if details.get("reset_seq32") != run_id:
                 return False
+            if collect_boot and startup_reset_report is not None:
+                raise ValueError("Repeated startup reset report during boot verification")
             if startup_reset_report is None:
                 startup_reset_report = details
                 _emit_selftest_event(
@@ -1400,6 +1406,8 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
                 frame = frame_inbox.popleft()
                 if frame[0] == CMD_HELLO_ACK and frame[1] == hello_seq8:
                     hello_tlv = parse_tlvs(frame[2:])
+                    if collect_boot and _tlv_u32(hello_tlv, TAG_SEQ32) != run_id:
+                        raise ValueError("Boot HELLO acknowledgment is for another run")
                     hello_ack_capabilities = _tlv_u32(hello_tlv, TAG_CAPABILITIES)
                     got_hello_ack = True
                 elif not capture_startup_reset_report(frame):
@@ -1408,6 +1416,20 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
                 break
         frame_inbox.extend(hello_deferred_frames)
         use_selftest_transport = supports_selftest_transport(hello_ack_capabilities)
+        if collect_boot:
+            if not got_hello_ack or not use_selftest_transport:
+                raise ValueError("Boot verification requires a fresh queue-capable HELLO")
+            # The MCU sends this packet only once. Finish reading the first reply
+            # before START, without resending HELLO or dropping deferred frames.
+            deadline = time.monotonic() + 0.250
+            while startup_reset_report is None and time.monotonic() < deadline:
+                pending = deque()
+                _read_completed_frames(ser, reader, pending, 128)
+                for frame in pending:
+                    if not capture_startup_reset_report(frame):
+                        frame_inbox.append(frame)
+            if any(frame[0] == CMD_RESET_REPORT for frame in frame_inbox):
+                raise ValueError("Unrelated reset during boot verification")
         host_checks.append(
             {
                 "name": "hello_ack",
@@ -2276,6 +2298,8 @@ def build_parser():
     p.add_argument("--fast-fail-on-missing-hello", action="store_true")
     p.add_argument("--checkpoint-reset", action="store_true",
                    help="Save an unexpected in-test reset immediately beside the raw report")
+    p.add_argument("--collect-boot-reset", action="store_true",
+                   help="Collect the one-shot response before START for the paired-X SAFE reset check")
     p.add_argument("--camera-benchmark", action="store_true")
     p.add_argument("--camera-benchmark-cycles", type=int, default=100)
     p.add_argument("--camera-benchmark-exposure-us", type=int, default=16500)

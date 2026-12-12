@@ -13,13 +13,57 @@ RATE, X_TRAVEL, Y_TRAVEL = 2000, 1200, 200
 WAIT, MOVE_X, DISABLE = 0x50, 0x02, 0x09
 
 
+def check_retained_boot(raw, boot, lines, metrics, cause):
+    """Cross-check the independent debug UART and retained SAFE record.
+
+    Only called for an explicitly absent one-shot packet after full SAFE and
+    image validation. Never manufacture a packet or change the raw report.
+    """
+    def unique(rows, description):
+        if len(rows) != 1:
+            raise ValueError(f"Missing unique {description}")
+        return rows[0]
+
+    checks = raw.get("host_checks", [])
+    for name in ("hello_ack", "selftest_start_ack", "goodbye_ack", "goodbye_done"):
+        check = unique([c for c in checks if c["name"] == name], name)
+        details = check["details"]
+        if (check.get("pass") is not True or details.get("run_id") != raw["run_id"]
+                or (name == "goodbye_done" and details.get("observed_seq32") != raw["run_id"])):
+            raise ValueError("Reset SAFE handshake belongs to another run")
+
+    expected = dict(pending=0, fault="none", task="none", wdg_late="none")
+    if any(type(metrics.get(k)) is not type(v) or metrics[k] != v for k, v in expected.items()):
+        raise ValueError("Inconsistent retained SAFE reset history")
+    for key in ("sticky", "sticky_ct", "raw_sr"):
+        if type(metrics.get(key)) is not int or not 0 <= metrics[key] <= 0xffffffff:
+            raise ValueError("Incomplete watchdog evidence")
+    summary = unique([s for s in lines if s.startswith("[BOOT]")], "live HELLO boot summary")
+    expected_line = (
+        f"[BOOT] stage=hello_ack reset={cause} pending=0 sticky={metrics['sticky']} fault=none "
+        f"task=none late=none cmd=0x00 fault_stage=reset boot={boot} sticky_ct={metrics['sticky_ct']} "
+        f"raw_sr={metrics['raw_sr']} cfsr=0 hfsr=0 mmfar=0 bfar=0")
+    if summary != expected_line:
+        raise ValueError("Debug boot summary disagrees with SAFE 1041")
+
+
 def check_reset(raw, prior_boot, boot, used_runs, lines, prior_reset):
-    reset = raw.get("startup_reset_report") or {}
-    if (reset.get("boot_count") != boot or raw.get("reset_report") is not None
-            or reset.get("reset_seq32") != raw["run_id"] or raw["run_id"] in used_runs):
+    if (type(raw.get("run_id")) is not int or not 0 < raw["run_id"] <= 0xffffffff
+            or raw["run_id"] in used_runs or raw.get("reset_report", False) is not None
+            or "startup_reset_report" not in raw):
         raise ValueError("Expected a fresh SAFE run on the witnessed MCU boot")
-    for key in ("fault_count", "watchdog_count"):
-        if type(prior_reset.get(key)) is not int or reset.get(key) != prior_reset[key]:
+    reset = raw["startup_reset_report"]
+    if reset is not None and (not isinstance(reset, dict) or reset.get("boot_count") != boot
+                              or reset.get("reset_seq32") != raw["run_id"]):
+        raise ValueError("Startup reset report belongs to another boot or run")
+    retained = [r for r in raw["results"] if r["test_id"] == 1041]
+    if (len(retained) != 1 or retained[0]["name"] != "crash_record_retained_safe"
+            or retained[0]["pass"] is not True):
+        raise ValueError("Missing unique retained SAFE boot")
+    metrics = retained[0]["metrics"]
+    for key, field in (("fault_count", "fault_ct"), ("watchdog_count", "wdg_ct")):
+        if (type(prior_reset.get(key)) is not int or type(metrics.get(field)) is not int
+                or metrics[field] != prior_reset[key] or (reset is not None and reset.get(key) != prior_reset[key])):
             raise ValueError("Fault or watchdog history changed across the reset")
     records = [line for line in lines if line.startswith("[YFixture] boot=")]
     pattern = r"\[YFixture\] boot=(\d+) csr=([a-f0-9]{8}) prior=(\d+) prior_csr=([a-f0-9]{8})"
@@ -30,13 +74,22 @@ def check_reset(raw, prior_boot, boot, used_runs, lines, prior_reset):
     # reset can also set PINRSTF, so exclude all other reset source bits.
     mask, pin, soft = 0xfe000000, 0x04000000, 0x10000000
     flags, predecessor, first_flags = int(row[2], 16) & mask, int(row[3]), int(row[4], 16)
-    if (boot == prior_boot+1 and flags == pin and predecessor == first_flags == 0
-            and reset.get("reset_cause") == 2 and reset.get("recovery_boot") == 0):
-        return "pin"
-    if (boot == prior_boot+2 and predecessor == prior_boot+1 and first_flags & mask == pin
-            and flags in (soft, soft | pin) and reset.get("reset_cause") == 3 and reset.get("recovery_boot") == 1):
-        return "pin_then_startup_recovery"
-    raise ValueError("Reset sequence does not originate at the expected physical pin reset")
+    if boot == prior_boot+1 and flags == pin and predecessor == first_flags == 0:
+        path, cause, recovery = "pin", 2, 0
+    elif (boot == prior_boot+2 and predecessor == prior_boot+1 and first_flags & mask == pin
+          and flags in (soft, soft | pin)):
+        # CrashLog emits a predecessor only for a validated startup recovery.
+        path, cause, recovery = "pin_then_startup_recovery", 3, 1
+    else:
+        raise ValueError("Reset sequence does not originate at the expected physical pin reset")
+    cause_name = "soft" if recovery else "pin"
+    if metrics.get("boot") != boot or metrics.get("reset") != cause_name:
+        raise ValueError("Retained SAFE history contradicts the physical reset sequence")
+    if reset is None:
+        check_retained_boot(raw, boot, lines, metrics, cause_name)
+    elif reset.get("reset_cause") != cause or reset.get("recovery_boot") != recovery:
+        raise ValueError("Startup reset report contradicts the physical reset sequence")
+    return path
 
 
 def check_pair(lines):

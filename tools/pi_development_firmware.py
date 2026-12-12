@@ -558,6 +558,8 @@ def run_stage(request, *, role, artifact, session, permit=None, device_witness=N
                    "--port", request["port"], "--baud", "115200", "--profile", "SAFE", "--checkpoint-reset",
                    "--timeout-ms", "120000", "--progress-timeout-ms", "30000", "--activity-timeout-ms", "120000",
                    "--status-only-timeout-ms", "10000", "--out", str(raw_path)]
+        if x_witness:
+            command.append("--collect-boot-reset")
         if pressure:
             command.append("--pressure-freshness-suite")
         if socket6:
@@ -1074,10 +1076,14 @@ def execute_firmware(request, owner):
                                     raise ValueError("Reset SAFE evidence changed")
                                 raw = json.loads(data)
                                 next_boot = safe_boot_count(raw)
-                                trial.wait(lambda: any(s.startswith("[YFixture] boot=") for s in trial.lines), 2)
+                                retained = raw["startup_reset_report"] is None
+                                trial.wait(lambda: any(s.startswith("[YFixture] boot=") for s in trial.lines)
+                                           and (not retained or any(s.startswith("[BOOT]") for s in trial.lines)), 2)
                                 observed["reset_path"] = dual_x_run.check_reset(
                                     raw, previous_boot, next_boot, {prior_raw["run_id"]}, trial.lines,
                                     origin)
+                                observed["reset_source"] = "debug_and_safe_1041" if retained else "startup_reset_report"
+                                observed["reset_boot"] = next_boot
                                 return next_boot, raw["run_id"]
                             result["trials"] = dual_x_run.run_trials(owner, folder, boot, prior_raw["run_id"],
                                                                     gate, continuity, x_witness,

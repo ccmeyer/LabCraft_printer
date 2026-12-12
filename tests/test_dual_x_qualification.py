@@ -17,6 +17,52 @@ from test_hil_safe_pilot import pilot, bench
 from test_pi_development_firmware import firmware
 
 
+# Minimal excerpts of LC-001 session f5c7d613. The command UART missed its
+# one-shot packet, while both independent boot records survived.
+ORIGIN = "[YFixture] boot=6 csr=14000003 prior=5 prior_csr=04000003"
+BOOT = ("[BOOT] stage=hello_ack reset=soft pending=0 sticky=1 fault=none task=none late=none "
+        "cmd=0x00 fault_stage=reset boot=6 sticky_ct=5 raw_sr=3 cfsr=0 hfsr=0 mmfar=0 bfar=0")
+
+
+def retained_report(run_id, boot):
+    checks = [{"name": name, "pass": True, "details": {"run_id": run_id}}
+              for name in ("hello_ack", "selftest_start_ack", "goodbye_ack", "goodbye_done")]
+    checks[-1]["details"]["observed_seq32"] = run_id
+    return {"run_id": run_id, "startup_reset_report": None, "reset_report": None, "host_checks": checks,
+            "results": [{"test_id": 1041, "name": "crash_record_retained_safe", "pass": True,
+                         "metrics": dict(reset="soft", boot=boot, pending=0, sticky=1, fault="none", task="none",
+                                         fault_ct=0, wdg_ct=0, sticky_ct=5, raw_sr=3, wdg_late="none")}]}
+
+
+def test_retained_boot_requires_both_uarts_and_fresh_safe_evidence():
+    def replay(raw, lines):
+        return dual.check_reset(raw, 4, 6, {1749915497}, lines, dict(fault_count=0, watchdog_count=0))
+    raw = retained_report(1749957828, 6)
+    assert replay(raw, [ORIGIN, BOOT]) == "pin_then_startup_recovery"
+    assert raw["startup_reset_report"] is None
+    for bad in ([BOOT], [ORIGIN], [ORIGIN, ORIGIN, BOOT], [ORIGIN, BOOT, BOOT],
+                [ORIGIN.replace("prior=5", "prior=4"), BOOT],
+                [ORIGIN.replace("04000003", "24000003"), BOOT],
+                [ORIGIN, BOOT.replace("boot=6", "boot=4")], [ORIGIN, BOOT.replace("soft", "pin")]):
+        with pytest.raises(ValueError):
+            replay(raw, bad)
+    for change in (dict(reset_report={}), dict(startup_reset_report={}), dict(host_checks=[]),
+                   dict(results=raw["results"]*2), dict(run_id=1749915497),
+                   dict(startup_reset_report=dict(reset_seq32=1749957828, boot_count=6, reset_cause=2,
+                                                  recovery_boot=0, fault_count=0, watchdog_count=0))):
+        with pytest.raises(ValueError):
+            replay(dict(raw, **change), [ORIGIN, BOOT])
+    for change in (dict(pending=1), dict(fault_ct=1), dict(wdg_ct=1), dict(sticky_ct=2), dict(reset="wdg"),
+                   dict(boot=4), dict(wdg_late="orch"), dict(raw_sr=None), dict(fault="hard")):
+        bad = retained_report(raw["run_id"], 6)
+        bad["results"][0]["metrics"].update(change)
+        with pytest.raises(ValueError):
+            replay(bad, [ORIGIN, BOOT])
+    raw["host_checks"][-1]["details"]["observed_seq32"] -= 1
+    with pytest.raises(ValueError):
+        replay(raw, [ORIGIN, BOOT])
+
+
 class XBoard(SimulatedBoard):
     fixture = "XFixture"
     selectors = dual.NAMES
@@ -27,6 +73,11 @@ class XBoard(SimulatedBoard):
             self.seq = 0
             self.pos = [0, 0]
             self.log.clear()
+            if self.fault in ("missing packet", "changed history"):
+                self.boot += 1
+                self.log.extend([ORIGIN.replace("boot=6", f"boot={self.boot}").replace("prior=5", f"prior={self.boot-1}"),
+                                 BOOT.replace("boot=6", f"boot={self.boot}")])
+                return receipt
             csr = "20000000" if self.fault == "watchdog" else "04000000"
             self.log.append(f"[YFixture] boot={self.boot} csr={csr} prior=0 prior_csr=00000000")
         return receipt
@@ -152,7 +203,7 @@ class ZBoard(XBoard):
 @pytest.mark.parametrize("board_class,fault", [(XBoard,f) for f in
     (None, "alias", "readback", "crossed", "no trip", "completed", "watchdog")] +
     [(ZBoard,f) for f in (None, "readback", "prestart", "lost hold", "follower", "no trip", "declined")] +
-    [(NativeBoard,f) for f in (None, "pdn bridge", "busy")])
+    [(NativeBoard,f) for f in (None, "pdn bridge", "busy", "missing packet", "changed history")])
 def test_windows_supervisor_to_native_driver_proof(pilot, bench, monkeypatch, board_class, fault):
     board = board_class(fault)
     z = board_class is ZBoard
@@ -188,9 +239,17 @@ def test_windows_supervisor_to_native_driver_proof(pilot, bench, monkeypatch, bo
                     board.boot = row["metrics"]["boot"]
                     row["metrics"].update(wdg_ct=0, fault_ct=0)
                 else:
-                    row["metrics"]["boot"] = board.boot
+                    assert "--collect-boot-reset" in command
+                    row["metrics"].update(boot=board.boot, reset="pin", fault_ct=0, wdg_ct=0)
+                raw["reset_report"] = None
                 raw["startup_reset_report"] = dict(boot_count=board.boot, reset_seq32=raw["run_id"],
                     watchdog_count=0, fault_count=0, recovery_boot=0, reset_cause=2)
+                if path.parent.name == "dual-x-reset-witness" and fault in ("missing packet", "changed history"):
+                    sample = retained_report(raw["run_id"], board.boot)
+                    raw.update(host_checks=sample["host_checks"], startup_reset_report=None)
+                    row["metrics"] = sample["results"][0]["metrics"]
+                    if fault == "changed history":
+                        row["metrics"]["wdg_ct"] += 1
                 path.write_text(json.dumps(raw))
             elif path.parent.name == "released-restore":
                 assert board.gates[-1] == "recovery"
@@ -213,7 +272,8 @@ def test_windows_supervisor_to_native_driver_proof(pilot, bench, monkeypatch, bo
     remote = report["remote_roundtrip"]
     assert remote["final_evidence_verified"] and remote["final_firmware_role"] == "released", remote.get("error")
     suite = remote["z_proof" if z else "dual_x"]
-    assert (code == 0) == (fault is None), suite
+    success = fault in (None, "missing packet")
+    assert (code == 0) == success, suite
     assert [s["safe_validation"]["result_count"] for s in remote["stages"]] == [30, 30]
     assert pilot.dispatched == [pilot.corrected, pilot.release]
     assert board.gates[-1] == "recovery"
@@ -230,7 +290,7 @@ def test_windows_supervisor_to_native_driver_proof(pilot, bench, monkeypatch, bo
             assert errors[fault] in suite["error"], suite
             if fault in ("declined", "readback"):
                 assert not any(c[0] == 4 for c in board.commands)
-    elif fault is None:
+    elif success:
         assert board.gates == ["native-x-power" if native else "x-right-power", "x-reset", "x-left-power", "recovery"]
         if native:
             for leg in suite["trials"]:
@@ -238,14 +298,17 @@ def test_windows_supervisor_to_native_driver_proof(pilot, bench, monkeypatch, bo
                 assert leg["native_uart"]["after"] == [6, 2, 4, 51]
         assert [(r["source"], r["x_edges"], r["y_edges"]) for r in suite["trials"]] == [
             (dual.SOURCE["right"], 300, 0), (dual.SOURCE["left"], 300, 50)]
-        assert suite["reset_witness"]["reset_path"] == "pin"
+        recovered = fault == "missing packet"
+        assert suite["reset_witness"]["reset_path"] == ("pin_then_startup_recovery" if recovered else "pin")
+        assert suite["reset_witness"]["reset_source"] == ("debug_and_safe_1041" if recovered else "startup_reset_report")
         assert suite["reset_witness"]["safe_validation"]["result_count"] == 30
         assert suite["flash_count"] == 0
     else:
         assert "x-left-power" not in board.gates
         if fault in ("alias", "readback", "pdn bridge"):
             assert not any(c[0] in (dual.MOVE_X, dual.driver.ABS_XY) for c in board.commands)
-        expected = {"pdn bridge": "write counters", "busy": "idle gantry uart",
+        expected = {"changed history": "watchdog history changed",
+                    "pdn bridge": "write counters", "busy": "idle gantry uart",
                     "alias": "isolate", "readback": "configuration or arm", "watchdog": "reset sequence",
                     "crossed": "side-specific", "no trip": "without", "completed": "without"}
         assert expected[fault] in suite["error"].lower(), suite

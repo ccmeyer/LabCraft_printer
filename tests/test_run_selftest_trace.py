@@ -2120,6 +2120,45 @@ def test_selftest_reset_decoder_decodes_direct_z_motion_context():
     assert context["axis_end"] == 2400
 
 
+@pytest.mark.parametrize("case", ["split", "absent", "stale hello", "wrong reset", "duplicate"])
+def test_paired_x_collects_first_boot_reply_before_start(monkeypatch, tmp_path, case):
+    mod = _load_run_selftest()
+    clock = FakeClock()
+    run = int(clock.time()*1000) & 0xffffffff
+    caps = bytes([mod.TAG_CAPABILITIES, 4]) + mod.SELFTEST_TRANSPORT_CAPS.to_bytes(4, "little")
+    hello = mod.build_control(mod.CMD_HELLO_ACK, 1, run - int(case == "stale hello"), caps)
+    reset = _reset_report(mod, seq32=run - int(case == "wrong reset"), seq8=1)
+    packets = [hello]
+    if case != "absent":
+        packets += [reset[:12], reset[12:]]
+
+    class Port(ChunkedFakeSerial):
+        def write(self, data):
+            if data[2] == mod.CMD_SELFTEST_START:
+                assert not any(self._chunks), "START raced the one-shot reset response"
+                if case == "duplicate":
+                    self._chunks.append(bytearray(reset))
+                self._chunks.extend(map(bytearray, [
+                    _queue_ack(mod, 2, 1, mod.ACK_RESULT_ACCEPTED), _selftest_done(mod, run),
+                    _bye_ack(mod, 3), _bye_done(mod, 3, run)]))
+            return super().write(data)
+
+    port = Port(packets)
+    monkeypatch.setattr(mod, "time", clock)
+    monkeypatch.setattr(mod, "serial", SimpleNamespace(Serial=lambda *a, **k: port))
+    args = _basic_run_args(tmp_path / "safe.json")
+    args.checkpoint_reset = args.collect_boot_reset = True
+    if case in ("stale hello", "wrong reset", "duplicate"):
+        with pytest.raises(ValueError, match="another run|Unrelated reset|Repeated startup"):
+            mod.run(args)
+        assert len(port.writes) == (2 if case == "duplicate" else 1)
+        return
+    assert mod.run(args) == 0
+    result = mod.json.loads(Path(args.out).read_text())
+    assert (result["startup_reset_report"] is None) == (case == "absent")
+    assert sum(msg[2] == mod.CMD_HELLO for msg in port.writes) == 1
+
+
 def test_startup_reset_report_trailing_hello_ack_in_same_read_is_retained(
     monkeypatch, tmp_path, capsys
 ):

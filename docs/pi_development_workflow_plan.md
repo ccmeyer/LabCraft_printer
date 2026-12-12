@@ -2016,6 +2016,14 @@ For DRIVER0 Z, the separate `-ZProof` fixture binds the exact Z qualification ar
 
 The native gantry qualification uses `-Action Attended-Driver1 -DualXProof -NativeGantry` with a separate image and confirmation. The paired-X runner checks four native ports before either move and preserves the disabled-bridge, physical reset, SAFE, stop-source and queue evidence requirements. Each leg stores four IFCNT pairs, setup timing and interrupt counters in `native_uart`. Missing records or activity during the armed move fail the proof. After recovery keep motor power inhibited on this harness. [Wiring and rollback](../firmware/docs/lc001_gantry_stallguard_wiring.md#convert-the-tested-z-fixture-to-native-gantry-uart)
 
+### Paired-X reset evidence
+
+After the right trip and the operator's power-off RESET, the Pi adds `--collect-boot-reset` only to the second SAFE collector. It checks the HELLO echo against the run ID and listens for the one-time startup packet for a 250 ms window before START. It continues processing delayed packets during SAFE. This adds no flash, reset or motion command.
+
+The supervisor verifies the same MCU image, a fresh SAFE 30/30 run and a unique live reset origin on the debug UART. The origin must be the next pin reset or that pin reset followed immediately by the MCU's documented software recovery. The second power prompt also requires a fresh native handshake on that boot and clear fixture inputs.
+
+The receipt records `dual_x.reset_witness.reset_path`, `reset_boot` and `reset_source`. Normally the source is `startup_reset_report`. Only an explicit null permits the `debug_and_safe_1041` source. It requires the matching SAFE handshake through GOODBYE, a unique live HELLO boot summary and matching retained boot, reset cause, watchdog state and unchanged fault and watchdog counts. The raw packet field stays null. Missing corroboration, a conflicting packet, another reset or changed fault history ends the trial before the second power prompt. Keep motor power off for verified release recovery.
+
 ### LC-001 dual-X frame threshold search
 
 Use the attended DRIVER1 wrapper with `-XThresholdSearch`, one pinned candidate, the LC-001 bench grant and exact released recovery. The Windows console provides power-on, one observation of the first verified frame stop, and power-off. Each search starts at SGTHRS 24 and can select 1–48 on one boot. A verified late or missed trip increases sensitivity, and a free-space trip lowers it. The qualification limit is 320 commanded edges after earliest contact. The local observation cutoffs are 2,000 and 2,500 edges after the raw switch at 2,000 and 7,589 X edges/s, respectively. Reconnection retrieves its journal. The Pi records the fixture bounds, matched-speed controls and contact evidence before restoring the release. [Fixture and scoring contract](../firmware/docs/lc001_gantry_stallguard_wiring.md#paired-x-threshold-search)
