@@ -484,8 +484,8 @@ TEST(Driver1Y, Timing2097PreservesChecksumsAndInhibitsAtPhaseBoundaries) {
         }
         return hash;
     };
-    const int legs[][2] = {{43900, 0}, {-43900, 0}, {0, 33500},
-                           {0, -33500}, {43900, 33500}, {-43900, -33500}};
+    const int legs[][2] = {{43750, 0}, {-43750, 0}, {0, 33500},
+                           {0, -33500}, {43750, 33500}, {-43750, -33500}};
     for (const auto& leg : legs) {
         CoordinatedXyPlanner::PlanRequest req{};
         req.deltaX = leg[0];

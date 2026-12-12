@@ -6828,25 +6828,26 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           using namespace MotionQualificationMath;
                           AxisHomeSample xSettle{}, ySettle{};
                           if (!serviceMotionStarted || cadenceFault() ||
-                              !runZClearanceHomePreflight("timing_z_home", kHomeFastHz, kHomeSlowHz,
-                                                          kHomeBackoffSteps, kHomeTimeoutMs)) return false;
+                              !runZClearanceHomePreflight("timing_z_home", XyHomeTrace::fastHz, XyHomeTrace::slowHz,
+                                                          XyHomeTrace::backoffSteps, kHomeTimeoutMs) ||
+                              Stepper::stepperZ()->getLastHomeDiagnosticSnapshot().finalBackoffPositionSteps !=
+                                  XyHomeTrace::homePosition) return false;
                           auto ready = [&]() {
                             return !_selfTestAbortRequested && !schedulingState.saturated &&
                                 !cadenceFault() && GantryGuard_Verify();
                           };
                           auto home = [&](AxisHomeSample& x, AxisHomeSample& y) {
                             return ready() &&
-                                runXyHomeDiagnosticAttempt(x, y, kHomeFastHz, kHomeSlowHz,
-                                                           kHomeBackoffSteps, kHomeTimeoutMs) &&
-                                ready() && x.finalBackoffSteps == kExpectedBackoffSteps &&
-                                y.finalBackoffSteps == kExpectedBackoffSteps;
+                                runXyHomeDiagnosticAttempt(x, y, XyHomeTrace::fastHz, XyHomeTrace::slowHz,
+                                                           XyHomeTrace::backoffSteps, kHomeTimeoutMs) &&
+                                ready() && x.finalBackoffSteps == XyHomeTrace::homePosition &&
+                                y.finalBackoffSteps == XyHomeTrace::homePosition;
                           };
                           sendProgressStage("timing_settle");
                           if (!home(xSettle, ySettle)) return false;
 
-                          // Same ranges as 2012/2013, extended constant-speed sections
-                          // for all three of the 2097 out-and-back geometries.
-                          constexpr XyPoint anchor{kExpectedBackoffSteps, kCableGuardMinY};
+                          // Keep X at the app's post-home position. Only Y moves to clear the cable guard.
+                          constexpr XyPoint anchor{XyHomeTrace::homePosition, kCableGuardMinY};
                           constexpr XyPoint ends[] = {{kLongXMax, anchor.y}, {anchor.x, kLongYMax},
                                                       {kLongXMax, kLongYMax}};
                           XyMotionStats stats{};
@@ -6870,7 +6871,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             reading.y = y.limitTriggerSteps;
                             const bool ok = sx.fine.valid && sy.fine.valid &&
                                 sx.startPositionSteps == anchor.x &&
-                                sy.startPositionSteps == (seq >= 4 && seq <= 7 ? anchor.y : kExpectedBackoffSteps);
+                                sy.startPositionSteps == (seq >= 4 && seq <= 7 ? anchor.y : XyHomeTrace::homePosition);
                             const int len = snprintf(row, sizeof(row),
                                 "seq=%u;legs=%u;xs=%ld;xr=%ld;xc=%ld;xf=%ld;xg=%lu;ys=%ld;yr=%ld;yc=%ld;yf=%ld;yg=%lu",
                                 seq, leg, long(sx.startPositionSteps), long(sx.fine.raw),

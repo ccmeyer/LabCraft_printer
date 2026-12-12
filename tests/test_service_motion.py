@@ -206,12 +206,13 @@ def timing_rows(slow):
     def row(test, name, **metrics):
         return {"test_id": test, "name": name, "pass": True, "metrics": metrics}
     def home(seq, legs, x, y):
-        return row(2097, "xy_timing_home", seq=seq, legs=legs, xs=100, ys=500 if 4 <= seq <= 7 else 100,
-                   xr=x+46, xc=x+2, xf=x, xg=10*seq, yr=y+46, yc=y, yf=y, yg=10*seq+1)
+        return row(2097, "xy_timing_home", seq=seq, legs=legs, xs=250, ys=500 if 4 <= seq <= 7 else 250,
+                   xr=x+16, xc=x+2, xf=x, xg=10*seq, yr=y+16, yc=y, yf=y, yg=10*seq+1)
     yield home(1, 0, -4, 2)
     yield home(2, 0, 0, 2)
     yield home(3, 0, -2, -2)
-    for leg, (_, dx, dy) in enumerate(service_motion.TIMING_LEGS, 1):
+    pairs = [(43750, 0), (0, 33500), (43750, 33500)]
+    for leg, (dx, dy) in enumerate([pair for pair in pairs for _ in range(2)] * 2, 1):
         n = max(dx, dy)
         yield row(2087, "xy_step_move", leg=leg, x=dx, y=dy, hz=40000, acc=140000,
                   arr=2249, cpu=180000000, tim=90000000, irq=n, peak=3800, end=6000, late=12)
@@ -247,9 +248,9 @@ def test_timing_home_attribution_repeat_and_independent_drift_gate():
         "after_xy", "after_combined", "immediate_repeat"]
     assert [h["x"]["stopped_delta"] for h in data["homes"]] == [0, 4, 2, -2, -4, -6, 24, 0]
     x = data["homes"][6]["x"]
-    assert (x["raw_delta"], x["confirmed_delta"], x["debounce_travel"], x["stop_travel"]) == (24, 24, 44, 2)
+    assert (x["raw_delta"], x["confirmed_delta"], x["debounce_travel"], x["stop_travel"]) == (24, 24, 14, 2)
     for drift in (25, 26, 28):
-        rows[-3]["metrics"].update(xr=42+drift, xc=drift-2, xf=drift-4)
+        rows[-3]["metrics"].update(xr=12+drift, xc=drift-2, xf=drift-4)
         rows[-1]["metrics"]["xd"] = drift
         assert measure()["within_limit"] == (drift == 25)
     rows[-1]["metrics"]["xd"] = 24
@@ -259,7 +260,8 @@ def test_timing_home_attribution_repeat_and_independent_drift_gate():
 
 @pytest.mark.parametrize("index,change", [
     (2, {"xr": -3.0}), (3, {"xg": 10}), (3, {"yc": 0}), (4, {"yr": -10}),
-    (15, {"seq": 5}), (15, {"legs": 4}), (15, {"ys": 100}), (-2, {"xf": False}),
+    (2, {"xs": 100}), (3, {"ys": 100}), (5, {"x": 43900}), (15, {"xs": 100}),
+    (15, {"seq": 5}), (15, {"legs": 4}), (15, {"ys": 250}), (-2, {"xf": False}),
 ])
 def test_timing_home_rejects_stale_reordered_and_invalid_samples(index, change):
     rows = [dict(test_id=i) for i in (1006, 1041)] + list(timing_rows(False))
@@ -377,7 +379,7 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
         rows[0]["metrics"].update(service_2019=0, sg_timing=1, sg_xyz=1)
         rows += list(timing_rows(fault == "timing-slow"))
         if fault == "timing-drift":
-            rows[-3]["metrics"].update(xr=70, xc=26, xf=24)
+            rows[-3]["metrics"].update(xr=40, xc=26, xf=24)
             rows[-1]["metrics"]["xd"] = 28
             rows[-1]["pass"] = False
         port = TimingPort(rows, fault, None, attended.TimingSession)

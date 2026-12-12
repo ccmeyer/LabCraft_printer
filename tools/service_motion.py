@@ -273,8 +273,12 @@ GUARD_STAGES = [
 ]
 
 
-_COMBINED = [("X+", 43900, 0), ("X-", 43900, 0), ("Y+", 0, 33500),
-             ("Y-", 0, 33500), ("XY+", 43900, 33500), ("XY-", 43900, 33500)]
+# HOME_XY backs off by one quarter of the app's 1000-unit request.
+_HOME_POSITION = 250
+_ANCHOR_Y = 500
+_DX, _DY = 44000 - _HOME_POSITION, 34000 - _ANCHOR_Y
+_COMBINED = [("X+", _DX, 0), ("X-", _DX, 0), ("Y+", 0, _DY),
+             ("Y-", 0, _DY), ("XY+", _DX, _DY), ("XY-", _DX, _DY)]
 TIMING_LEGS = [("isolated " + label, x, y) for label, x, y in _COMBINED] + _COMBINED
 # Cumulative long legs before each home. No intermediate home in the last six.
 TIMING_HOMES = [("reference", 0), ("baseline_2", 0), ("baseline_3", 0),
@@ -364,7 +368,7 @@ def timing_measurements(rows):
                 or set(m) != set("seq legs xs xr xc xf xg ys yr yc yf yg".split())
                 or any(type(v) is not int for v in m.values())
                 or (m["seq"], m["legs"]) != (seq, count)
-                or (m["xs"], m["ys"]) != (100, 500 if 4 <= seq <= 7 else 100)):
+                or (m["xs"], m["ys"]) != (_HOME_POSITION, _ANCHOR_Y if 4 <= seq <= 7 else _HOME_POSITION)):
             raise ValueError("Invalid 2097 home order or start position")
         sample = dict(stage=stage, legs=count)
         for axis in ("x", "y"):

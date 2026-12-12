@@ -250,8 +250,18 @@ TEST(CoordinatedXyPlanner, Guarded2097IsolatesPairsAndPreservesFailedCombinedRes
   [](unsigned) { return true; }, [](unsigned, unsigned, bool ok) { return ok; }));
 }
 
+TEST(CoordinatedXyPlanner, Guarded2097UsesProductionHomeAndOnlyPositionsYBeforeTravel) {
+  UNSIGNED_LONGS_EQUAL(10000, XyHomeTrace::fastHz);
+  UNSIGNED_LONGS_EQUAL(1000, XyHomeTrace::slowHz);
+  UNSIGNED_LONGS_EQUAL(1000, XyHomeTrace::backoffSteps);
+  LONGS_EQUAL(250, XyHomeTrace::homePosition);
+  const auto anchor = readyPlan(normalRequest(0, 500 - XyHomeTrace::homePosition));
+  UNSIGNED_LONGS_EQUAL(250, anchor.masterEdges);
+}
+
 TEST(CoordinatedXyPlanner, Guarded2097DistinguishesPlannedTimingFromRestartsAcrossDwtWrap) {
-  const int geometry[][2] = {{43900, 0}, {0, 33500}, {43900, 33500}};
+  constexpr int dx = 44000 - XyHomeTrace::homePosition;
+  const int geometry[][2] = {{dx, 0}, {0, 33500}, {dx, 33500}};
   for (auto& pair : geometry) for (int dir : {-1, 1}) {
     const auto plan = readyPlan(normalRequest(dir * pair[0], dir * pair[1]));
     const auto events = runTrace(plan);

@@ -1,9 +1,15 @@
 #pragma once
 
+#include "StepperLimitPolicy.h"
 #include <cstdint>
 
 // Guarded 2097 only. All positions use the firmware's signed logical units.
 namespace XyHomeTrace {
+// Match the HOME_Z and HOME_XY commands issued by Machine.home_motors().
+constexpr uint32_t fastHz = 10000u;
+constexpr uint32_t slowHz = 1000u;
+constexpr uint32_t backoffSteps = 1000u;
+constexpr int32_t homePosition = StepperLimitPolicy::finalHomeBackoffSteps(backoffSteps);
 constexpr uint32_t limit = 25;
 
 struct FineSeek {
