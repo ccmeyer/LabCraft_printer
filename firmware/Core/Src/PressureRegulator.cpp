@@ -1129,6 +1129,34 @@ void PressureRegulator::requestSafetyHome() {
 }
 
 
+#if LC_SIX_DRIVER_UART
+bool PressureRegulator::driveFaulted() {
+  const auto* p = tryGet(0);
+  const auto* r = tryGet(1);
+  return !p || !r || p->_drive.failed() || r->_drive.failed();
+}
+
+void PressureRegulator::markSetupStart() {
+  _setupStartMs = HAL_GetTick();
+  _setupStartEdges = _stepper->regulatorStepEdges();
+}
+
+RegulatorDrive::Observation PressureRegulator::observeSetup() const {
+  taskENTER_CRITICAL();
+  const auto sample = PressureSensor::instance()->getControlSample(_sensorPort);
+  const uint32_t now = HAL_GetTick();
+  const RegulatorDrive::Observation row{
+      now - _setupStartMs, sample.raw, getTarget(), getControlTarget(),
+      _drive.hz, _drive.attempts, _stepper->regulatorStepEdges() - _setupStartEdges,
+      _sensorPort, sample.freshAt(now), _drive.direction, _drive.status,
+      _stepper->isBusy(), _stepper->regulatorTimerActive(), _stepper->enableOutputsAssertedForDiagnostics(),
+      _stepper->isLimitAssertedForDiagnostics(), _innerPort && _isInnerLimitAsserted(),
+      _homing, static_cast<unsigned>(_drive.fault)};
+  taskEXIT_CRITICAL();
+  return row;
+}
+#endif
+
 bool PressureRegulator::isPressureOk(PressureAdmission* observation) const {
   const auto* sensor = PressureSensor::instance();
   if (sensor == nullptr) {
@@ -1160,6 +1188,19 @@ void PressureRegulator::controlLoop() {
   for (;;) {
     _checkInWatchdogIfEligible();
 
+#if LC_SIX_DRIVER_UART
+    // A stop at a limit can retire the timer between iterations. Do not
+    // keep changing its rate or allow another start on either regulator.
+    if (_stepping) _drive.running(*_stepper);
+    if (driveFaulted()) {
+      if (_stepping) _stepper->stop();
+      _stepping = false;
+      _pressureOk = false;
+      _pulseReadiness = {};
+      vTaskDelay(period);
+      continue;
+    }
+#endif
     if (_motionHoldActive) {
       if (_stepping && _stepper != nullptr) {
         _stepper->stop();
@@ -1380,15 +1421,39 @@ void PressureRegulator::controlLoop() {
     }
 
     // 3) command stepper
+#if LC_SIX_DRIVER_UART
+    // Do not launch a move just to cancel it in the deadband below.
+    if (!_stepping && llabs((long long)error) <= _tol) {
+      _integral = 0;
+      recordTraceSample(controlSample, controlTarget, error, dErr, requestedHz, 0, dir);
+      vTaskDelay(period);
+      continue;
+    }
+#endif
     if (!_stepping) {
+#if LC_SIX_DRIVER_UART
+      _stepping = _drive.start(*_stepper, dir, MAX_STEPS, requestedHz);
+      if (!_stepping) {
+        // This diagnostic owns the regulator exclusively after both homes.
+        _stepper->stop();
+        _pressureOk = false;
+        _pulseReadiness = {};
+        vTaskDelay(period);
+        continue;
+      }
+#else
       _stepper->enableMotor();
       _stepper->move(dir, MAX_STEPS, requestedHz, /*accel*/1);
       _stepping  = true;
+#endif
       _lastRateHz= requestedHz;
       _lastDir   = dir;
     } else {
       if (requestedHz != _lastRateHz) {
         _stepper->setSpeedHz(requestedHz);
+#if LC_SIX_DRIVER_UART
+        _drive.hz = requestedHz;
+#endif
         _lastRateHz = requestedHz;
       }
       if (dir != _lastDir) {

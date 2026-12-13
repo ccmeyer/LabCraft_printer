@@ -59,6 +59,20 @@ class PressurePort:
     def progress(self, stage):
         self.row(dict(test_id=0, name="selftest_progress", metrics=dict(kind="progress", stage=stage), **{"pass": True}))
 
+    def regulator_setup(self, ms):
+        for ch in (1, 0):
+            rejected = self.fault == "drive-fault" and ch == 1 and ms > 0
+            moving = ch == 1 and ms > 0 and not rejected
+            metrics = dict(kind="progress", stage="reg_setup", ch=ch, ms=ms,
+                           raw=2075 if not self.fault and moving else 1639, fresh=1,
+                           target=2075 if ch else 1638, ctl=2075 if ch else 1638,
+                           hz=2000 if ch and ms else 0, dir=ch,
+                           start=(6 if rejected else 0) if ch and ms else 255,
+                           tries=int(bool(ch and ms)), edges=ms*2 if moving else 0,
+                           busy=int(moving), tmr=int(moving), en=1, home=0, inner=0,
+                           homing=0, fault=int(rejected))
+            self.row(dict(test_id=0, name="selftest_progress", metrics=metrics, **{"pass": True}))
+
     def write(self, data):
         u = self.uart
         cmd, seq = data[2:4]
@@ -101,10 +115,23 @@ class PressurePort:
                     self.progress("socket6_motor")
                 else:
                     self.progress("valve_char_reg_home" if stage == "home" else "trace_wait_ready")
-            elif self.fault != "uart-loss":
+            elif self.fault != "uart-loss" and self.resumes == 3:
                 rows = self.rows
+                if self.scope is attended.SixPressureSession and self.fault in ("refuel-setup", "drive-fault"):
+                    rejected = self.fault == "drive-fault"
+                    self.row(rows[2])
+                    for ms in ([0, 6] if rejected else range(0, 15001, 500)):
+                        self.regulator_setup(ms)
+                    self.row(dict(rows[3], metrics=dict(idle=1, count=0, complete=0, ready_miss=0,
+                                  slip=0, p_setup=0, r_setup=6 if rejected else 15026,
+                                  limit="drive_fault" if rejected else "refuel_setup"), **{"pass": False}))
+                    self.frames.append(_selftest_done(u, self.run, 4, 3, 1))
+                    return len(data)
                 for row in rows[2:]:
                     self.row(row)
+                    if self.scope is attended.SixPressureSession and row["test_id"] == 2148 and not self.fault:
+                        self.regulator_setup(0)
+                        self.regulator_setup(1358)
                 if self.scope is attended.SixPressureSession and self.fault != "no-idle":
                     self.progress("uart6_idle")
                 passed = sum(row["pass"] for row in rows)
@@ -300,7 +327,8 @@ def free_rows(fault):
 
 
 @pytest.mark.parametrize("fault", [None, "cross-write", "no-checkout", "duplicate", "no-idle",
-                                   "deny-fixture", "deny-recovery", "boot", "revoke-pressure"])
+                                   "deny-fixture", "deny-recovery", "boot", "revoke-pressure",
+                                   "refuel-setup", "drive-fault"])
 def test_six_regulators(pilot, bench, cadence_report, monkeypatch, fault):
     check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, False, six=True)
 
@@ -506,11 +534,28 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion,
         assert port.starts == ([] if fault == "deny-fixture" else ["SAFE"] if fault == "probe" else ["SAFE", "FULL"]), remote
     if six:
         assert gates == ["six-pressure", "six-recovery"]
+        if fault in ("refuel-setup", "drive-fault"):
+            raw = diagnosis["pressure_report"]
+            assert raw["summary"] == dict(total=4, passed=3, failed=1)
+            assert raw["results"][-1]["metrics"]["limit"] == fault.replace("-", "_")
+            watchdog = next(c for c in raw["host_checks"] if c["name"] == "selftest_progress_watchdog")
+            samples = watchdog["details"]["regulator_setup"]
+            assert len(samples) == (4 if fault == "drive-fault" else 62)
+            assert [s["ch"] for s in samples] == [1, 0] * (len(samples) // 2)
+            assert samples[0]["ms"] == 0
+            r = samples[-2]
+            assert (r["start"], r["fault"], r["edges"]) == ((6, 1, 0) if fault == "drive-fault" else (0, 0, 30000))
+            assert r["tmr"] == int(fault == "refuel-setup")
+            assert remote["final_firmware_role"] == "released" and remote["final_evidence_verified"]
         if fault in ("cross-write", "no-checkout", "duplicate"):
             assert port.resumes == 0 and port.aborts == 1
         if passed:
             assert diagnosis["six_driver_uart"]["ifcnt"] == dict.fromkeys(attended.SIX_AXES, [254, 4])
             raw = diagnosis["pressure_report"]
+            watchdog = next(c for c in raw["host_checks"] if c["name"] == "selftest_progress_watchdog")
+            samples = watchdog["details"]["regulator_setup"]
+            assert [(s["ch"], s["ms"]) for s in samples] == [(1, 0), (0, 0), (1, 1358), (0, 1358)]
+            assert samples[0]["start"] == 255 and samples[2]["raw"] == 2075
             assert attended.verify_six_report(raw, False) == diagnosis["six_driver_uart"]
             for name in attended.SIX_AXES:
                 check = next(c for c in raw["host_checks"] if c["name"] == "six_driver_uart")

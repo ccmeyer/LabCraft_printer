@@ -1568,7 +1568,8 @@ bool Stepper::_driver1BlocksStart() const {
   const bool regulator = _axis == P_AXIS || _axis == R_AXIS;
   return (!regulator && _axis != X_AXIS && _axis != Y_AXIS && _axis != Z_AXIS) ||
       !SixDriver_Allows(regulator) || !Driver1Y_Ready() ||
-      (regulator && !Orchestrator::instance()->pressureSessionLive());
+      (regulator && (!Orchestrator::instance()->pressureSessionLive() ||
+                     PressureRegulator::driveFaulted()));
 #elif LC_GANTRY_STALLGUARD
   return (_axis != X_AXIS && _axis != Y_AXIS && _axis != Z_AXIS) ||
       !Driver1Y_Ready() || !Driver1Y_SharedReady();
@@ -1995,6 +1996,9 @@ void Stepper::_stepTick() {
 
   --_togglesRemaining;
   ++_togglesDone;
+#if LC_SIX_DRIVER_UART
+  if (_axis == P_AXIS || _axis == R_AXIS) ++_regulatorStepEdges;
+#endif
 
   // every two toggles = one full step
   if ((_togglesDone & 1) == 0) {
@@ -2267,6 +2271,10 @@ bool Stepper::_stopForConfirmedLimitFromIsr()
       _directMoveEmittedOffset + _togglesDone +
       ((_togglesDone & 1u) != 0u ? 1u : 0u);
   _directMoveSnapshot.limitSeen = true;
+#if LC_SIX_DRIVER_UART
+  // The limit handler below also forces a high STEP output low.
+  if ((_axis == P_AXIS || _axis == R_AXIS) && !stepIsLow()) ++_regulatorStepEdges;
+#endif
   if (_usesHardwareLimitDebounce()) {
     MotionLimitDebounceTimer::recordStopPositionFromIsr(
         _axis == X_AXIS

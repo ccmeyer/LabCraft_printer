@@ -17,6 +17,9 @@
 #include "task.h"
 #include <cmath>
 #include "BoardConfig.h"
+#if LC_SIX_DRIVER_UART
+#include "RegulatorDrive.h"
+#endif
 
 class PressureRegulator {
 public:
@@ -118,6 +121,11 @@ public:
 
   bool isActive() const { return _active; }
   bool idleForSensorDiagnostic() const { return !_active && !_homing && !_resetting && !_stepping; }
+#if LC_SIX_DRIVER_UART
+  static bool driveFaulted();
+  void markSetupStart();
+  RegulatorDrive::Observation observeSetup() const;
+#endif
 
   /// Perform homing sequence with valve open/close around stepper home.
   HomeInterruptionPolicy::Outcome homeWithValve(
@@ -266,6 +274,10 @@ private:
   void _recordTelemetryEvent(RegulatorTelemetryEvent event);
 
   // control state
+#if LC_SIX_DRIVER_UART
+  RegulatorDrive::Drive _drive{};
+  uint32_t _setupStartMs = 0, _setupStartEdges = 0;
+#endif
   bool     _stepping    = false;
   uint32_t _lastRateHz  = 0;
   bool     _lastDir     = false;

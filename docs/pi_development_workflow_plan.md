@@ -1072,6 +1072,21 @@ The Pi and Windows report `six_driver_uart` with the six counter pairs (initial 
 
 Always restore `v1.3.1`, verify SAFE 30/30 and host access. If power-off confirmation expires, leave the bench locked until attended release-only recovery. For this 2104 image the required fresh recovery confirmation is `I confirm LC-001 is vented and stationary with Z supported and motor power inhibited for regulator release recovery`. Use the original receipt and the 2019 recovery procedure. **Leave motor power OFF after restoration.** The released image expects the original shared TMC2208 harness.
 
+#### Reading the six-driver 2104 setup trace
+
+After both homes, selector 2149 sends `reg_setup` samples through the existing self-test progress frames while 2104 waits for R and then P. The collector keeps up to 128 rows in the `selftest_progress_watchdog` check under `details.regulator_setup` in `remote_roundtrip.attended_2104.pressure_report.host_checks`. Look here even when the pulse count is zero. Samples are observational and do not replace any scored row, grant, heartbeat or recovery check.
+
+| Fields | Meaning |
+| --- | --- |
+| `ch`, `ms` | Channel 0 is P and 1 is R. Time is milliseconds since the post-home baseline. Both channels are sampled about every 500 ms during setup and again at setup exit. |
+| `raw`, `fresh`, `target`, `ctl` | Last pressure reading, whether it is valid and at most 20 ms old, requested target and ramped target. All three pressure values use sensor counts. A stale reading cannot qualify a pulse. |
+| `hz`, `dir`, `tries`, `start` | Latest requested rate in logical units/s, logical direction (1 increases pressure), number of continuous move requests and last start result. 255 means no request, 0 started, 1 immediate, 2 unavailable, 3 busy, 4 invalid, 5 position out of range and 6 blocked by limit. The rate and direction persist after stopping. |
+| `edges`, `busy`, `tmr`, `en` | Cumulative STEP transitions commanded since the baseline, steps pending, timer counter and update interrupt enabled, and driver enable output asserted. These are MCU observations. Shaft travel requires independent observation. |
+| `home`, `inner`, `homing` | Current home switch, inner limit and homing state. Brief transitions may occur between samples. |
+| `fault` | 0 clear, 1 continuous start rejected, 2 unexpected stop or inactive timer. A drive fault blocks further regulator starts and pulses on both channels for this boot and fails 2104 with `drive_fault` when teardown completes normally. |
+
+Compare the first nonzero request, timer state and edge deltas with observed motor travel and fresh pressure. A growing edge count alone cannot distinguish a stalled motor from a pressure-path issue. If the drive is healthy but R never becomes ready, the existing 15 s `refuel_setup` timeout still applies. The normal 20-pulse inventory and final idle check remain mandatory for a pass.
+
 ### Attended XYZ StallGuard 2019
 
 Use the [four native gantry UARTs](../firmware/docs/lc001_gantry_stallguard_wiring.md#convert-the-tested-z-fixture-to-native-gantry-uart) unchanged from the paired-X UART proof. The `GantryStallGuard` build is for the head-free LC-001 gantry only. Pressure motor starts are blocked. All four TMC2209s use address zero on separate lines. P/R retain the PF2 broadcast. No collision, pad, pressure change, threshold search, diagnostic override of the optical switches or deliberate trip is part of this run.

@@ -20,6 +20,7 @@ add_executable(fw_tests
     tests/test_driver1_y.cpp
     tests/test_nvm_codec.cpp
     tests/test_pressure_regulator_math.cpp
+    tests/test_regulator_drive.cpp
     tests/test_pressure_pulse_freshness.cpp
     tests/test_regulator_profile_command_policy.cpp
     tests/test_pressure_qualification_math.cpp

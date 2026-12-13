@@ -151,7 +151,8 @@ bool Printer::startPressurePulses(bool print, bool refuel, bool requireReady, Pr
   bool allowStart = true;
 #if LC_SIX_DRIVER_UART
   // Only a recorded, pressure-qualified half-cycle of the leased 2104 train.
-  allowStart = row && requireReady && SixDriver_Allows(true) && Driver1Y_Ready();
+  allowStart = row && requireReady && SixDriver_Allows(true) && Driver1Y_Ready() &&
+               !PressureRegulator::driveFaulted();
 #endif
   if (row) {
     const auto* sensor = PressureSensor::instance();

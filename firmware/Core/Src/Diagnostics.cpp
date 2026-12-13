@@ -341,7 +341,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
       if (headFreeMotion) return !orchestrator.motionSessionLive();
       if (!openAirCadence) return false;
 #if LC_SIX_DRIVER_UART
-      if (Driver1Y_Faulted()) return true;
+      if (Driver1Y_Faulted() || PressureRegulator::driveFaulted()) return true;
 #endif
       if (pressureGrantActive && !orchestrator.pressureSessionLive()) {
         _selfTestAbortRequested = true;
@@ -1204,10 +1204,30 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         }
                       };
 
+#if LC_SIX_DRIVER_UART
+                  // Keep the pre-pulse observations separate from the 20 scored
+                  // cadence rows. Formatting and UART transmission run in task context.
+                  auto sendSetupPair = [&]() {
+                    char metrics[199];
+                    for (auto* regulator : {&PressureRegulator::regR(), &PressureRegulator::regP()}) {
+                      const auto row = regulator->observeSetup();
+                      if (!row.format(metrics, sizeof(metrics))) {
+                        _selfTestAbortRequested = true;
+                        return;
+                      }
+                      sendResult(0u, "selftest_progress", true, metrics);
+                    }
+                  };
+#endif
 						  auto waitBitsWithTimeout = [&](EventBits_t bits, uint32_t timeoutMs) {
                             sendProgressStage("wait_bits_enter");
 						    const TickType_t pollTicks = msToAtLeast1Tick(10u);
                             const uint32_t startMs = HAL_GetTick();
+#if LC_SIX_DRIVER_UART
+                            const bool setup = openAirCadence && pressureGrantActive &&
+                                (bits == BIT_PRESSURE_R_READY || bits == BIT_PRESSURE_P_READY);
+                            uint32_t lastObservationMs = startMs - 500u;
+#endif
 							    while ((HAL_GetTick() - startMs) < timeoutMs) {
 							      Watchdog_CheckIn(CRASH_TASK_ORCH);
                                   maybeSendProgress("wait_bits");
@@ -1215,6 +1235,13 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 							        return false;
 							      }
                                   if (cadenceFault()) return false;
+#if LC_SIX_DRIVER_UART
+                                  if (setup && HAL_GetTick() - lastObservationMs >= 500u) {
+                                    lastObservationMs = HAL_GetTick();
+                                    sendSetupPair();
+                                    if (_selfTestAbortRequested || cadenceFault()) return false;
+                                  }
+#endif
                                   const EventBits_t result = bits == (BIT_STEPPER1_DONE | BIT_STEPPER2_DONE)
                                       ? Gantry::waitForCoordinatedDone(pdFALSE, 0)
                                       : xEventGroupGetBits(_doneEvents);
@@ -9241,6 +9268,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         }
                         bool printDone = false;
                         bool queued = false;
+#if LC_SIX_DRIVER_UART
+                        if (openAirCadence && !_selfTestAbortRequested) sendSetupPair();
+#endif
                         if (secondaryReadyOk && readyOk) {
                           sendProgressStage("trace_stabilize");
                           if (!delayWithWatchdog(kPressureStabilizationMs, "trace_stabilize")) {
@@ -10074,6 +10104,10 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           }
 
                           auto savedRate = printer->getDispenseHz();
+#if LC_SIX_DRIVER_UART
+                          PressureRegulator::regP().markSetupStart();
+                          PressureRegulator::regR().markSetupStart();
+#endif
                           PressureTraceCaseMetrics result{};
                           runDualPressureTrace(&result, false, false);
                           if (!printer->idleForSensorDiagnostic()) printer->cancelDispense();
@@ -10100,6 +10134,12 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                               trace.size == PressureCadence::Capacity;
                           if (trace.size && trace.rows[trace.size - 1].timedOut)
                             result.cadenceLimit = "pulse_ready";
+#if LC_SIX_DRIVER_UART
+                          if (PressureRegulator::driveFaulted()) {
+                            result.cadenceLimit = "drive_fault";
+                            if (!_selfTestAbortRequested) sendSetupPair();
+                          }
+#endif
                           char metrics[200];
                           snprintf(metrics, sizeof(metrics), "idle=%u;count=%u;complete=%u;ready_miss=%lu;slip=%lu;p_setup=%lu;r_setup=%lu;limit=%s",
                                    unsigned(idle), trace.size, unsigned(result.pass),

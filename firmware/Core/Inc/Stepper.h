@@ -234,6 +234,12 @@ public:
     return DirectStepperProfile::snapshot(_directProfileState);
   }
   bool isLimitAssertedForDiagnostics() const { return _isLimitAsserted(); }
+#if LC_SIX_DRIVER_UART
+  uint32_t regulatorStepEdges() const { return _regulatorStepEdges; }
+  bool regulatorTimerActive() const {
+    return _htim && (_htim->Instance->CR1 & TIM_CR1_CEN) && (_htim->Instance->DIER & TIM_DIER_UIE);
+  }
+#endif
   MotionLimitDebouncePolicy::Snapshot getLimitDebounceSnapshot() const;
   bool limitDebounceTimebaseValid() const;
   bool homeDirectionTowardLimitForDiagnostics() const {
@@ -343,6 +349,10 @@ private:
   uint32_t _totalToggles     = 0;   // 2×full steps
   uint32_t _togglesRemaining = 0;
   uint32_t _togglesDone      = 0;
+#if LC_SIX_DRIVER_UART
+  // Unlike _togglesDone this survives a stop, reversal or re-home.
+  volatile uint32_t _regulatorStepEdges = 0;
+#endif
   uint32_t _accelToggles     = 0;   // 2×accelSteps
   uint32_t _decelToggles     = 0;
 

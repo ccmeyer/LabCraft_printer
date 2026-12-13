@@ -1662,6 +1662,9 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
         timeout_reason = "hard_timeout"
         progress_count = 0
         last_progress = {}
+        # Keep both 15 s setup windows even when the ordinary frame history
+        # rolls over. This is evidence only, never a readiness or pass signal.
+        regulator_setup = deque(maxlen=128)
         operator_prompted_stages: set[str] = set()
         operator_control_seq8 = 4
         recent_frames = deque(maxlen=64)
@@ -1797,6 +1800,9 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
                                                 "details": dict(run_id=run_id, stage=stage,
                                                                 prior_ids=[r["test_id"] for r in results])})
                         if attended_pressure is not None and profile == "FULL" and not pressure_revoked:
+                            if (stage == "reg_setup" and getattr(attended_pressure, "six", False)
+                                    and attended_pressure.selector == 2149):
+                                regulator_setup.append(last_progress)
                             if stage.startswith("uart6_"):
                                 accepted = (passed and getattr(attended_pressure, "six", False) and
                                             attended_pressure.uart_marker(run_id, last_progress, results))
@@ -2184,6 +2190,7 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
                 "details": {
                     "progress_count": progress_count,
                     "last_progress": last_progress,
+                    **({"regulator_setup": list(regulator_setup)} if regulator_setup else {}),
                     "recent_frames": list(recent_frames),
                     "frame_counts": {str(k): v for k, v in sorted(frame_counts.items())},
                     "progress_timeout_ms": progress_timeout_ms,
