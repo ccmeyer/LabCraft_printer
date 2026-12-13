@@ -59,6 +59,23 @@ class PressurePort:
     def progress(self, stage):
         self.row(dict(test_id=0, name="selftest_progress", metrics=dict(kind="progress", stage=stage), **{"pass": True}))
 
+    def regulator_home(self, home):
+        summary = dict(channels=2, home_ms=11009)
+        for ch, name in enumerate(("p", "r")):
+            failed = self.fault in (f"{name}-home", "both-home")
+            rejected = failed and ch == 0
+            phase = ("release" if rejected else "probe") if failed else "backoff"
+            why = ("start_rejected" if rejected else "switch_missing") if failed else "ok"
+            summary.update({f"{name}_ok": int(not failed), f"{name}_phase": phase, f"{name}_why": why})
+            metrics = dict(kind="progress", stage="reg_home", ch=ch, ok=int(not failed),
+                           phase=phase, why=why, ms=11009 if failed else 320,
+                           sw0=int(rejected), sw1=int(rejected), on=0 if failed else 2,
+                           off=0 if failed else 2, seen=int(not failed), tries=1 if rejected else 4,
+                           starts=0 if rejected else 4, last=6 if rejected else 0, en=int(not rejected),
+                           tmr=int(not rejected), edges=0 if rejected else 65000 if failed else 1600)
+            self.row(dict(test_id=0, name="selftest_progress", metrics=metrics, **{"pass": True}))
+        return dict(home, metrics=summary, **{"pass": bool(summary["p_ok"] and summary["r_ok"])})
+
     def regulator_setup(self, ms):
         for ch in (1, 0):
             rejected = self.fault == "drive-fault" and ch == 1 and ms > 0
@@ -117,6 +134,13 @@ class PressurePort:
                     self.progress("valve_char_reg_home" if stage == "home" else "trace_wait_ready")
             elif self.fault != "uart-loss" and self.resumes == 3:
                 rows = self.rows
+                if self.scope is attended.SixPressureSession:
+                    home = self.regulator_home(rows[2])
+                    if not home["pass"]:
+                        self.row(home)
+                        self.frames.append(_selftest_done(u, self.run, 3, 2, 1))
+                        return len(data)
+                    rows = [*rows[:2], home, *rows[3:]]
                 if self.scope is attended.SixPressureSession and self.fault in ("refuel-setup", "drive-fault"):
                     rejected = self.fault == "drive-fault"
                     self.row(rows[2])
@@ -328,7 +352,7 @@ def free_rows(fault):
 
 @pytest.mark.parametrize("fault", [None, "cross-write", "no-checkout", "duplicate", "no-idle",
                                    "deny-fixture", "deny-recovery", "boot", "revoke-pressure",
-                                   "refuel-setup", "drive-fault"])
+                                   "refuel-setup", "drive-fault", "p-home", "r-home", "both-home"])
 def test_six_regulators(pilot, bench, cadence_report, monkeypatch, fault):
     check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, False, six=True)
 
@@ -534,6 +558,24 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion,
         assert port.starts == ([] if fault == "deny-fixture" else ["SAFE"] if fault == "probe" else ["SAFE", "FULL"]), remote
     if six:
         assert gates == ["six-pressure", "six-recovery"]
+        if fault in (None, "p-home", "r-home", "both-home", "refuel-setup", "drive-fault"):
+            raw = diagnosis["pressure_report"]
+            details = next(c["details"] for c in raw["host_checks"] if c["name"] == "selftest_progress_watchdog")
+            p, r = details["regulator_home"]
+            assert [p["ch"], r["ch"]] == [0, 1]
+            assert raw["results"][2]["test_id"] == 2148
+            summary = raw["results"][2]["metrics"]
+            for channel, row in (("p", p), ("r", r)):
+                assert row["ok"] == int(fault not in (f"{channel}-home", "both-home"))
+                for key in ("ok", "phase", "why"):
+                    assert summary[f"{channel}_{key}"] == row[key]
+            if not p["ok"] or not r["ok"]:
+                assert raw["summary"] == dict(total=3, passed=2, failed=1)
+                assert raw["results"][-1]["pass"] is False and "regulator_setup" not in details
+                if not p["ok"]:
+                    assert (p["why"], p["last"], p["starts"], p["edges"]) == ("start_rejected", 6, 0, 0)
+                if not r["ok"]:
+                    assert (r["why"], r["tmr"], r["edges"], r["on"]) == ("switch_missing", 1, 65000, 0)
         if fault in ("refuel-setup", "drive-fault"):
             raw = diagnosis["pressure_report"]
             assert raw["summary"] == dict(total=4, passed=3, failed=1)

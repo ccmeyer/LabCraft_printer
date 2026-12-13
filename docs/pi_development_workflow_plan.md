@@ -1074,6 +1074,18 @@ Always restore `v1.3.1`, verify SAFE 30/30 and host access. If power-off confirm
 
 #### Reading the six-driver 2104 setup trace
 
+For the SixDriver selector 2149, start with test 2148 (`pressure_home`). Its single scored result includes the pair duration `home_ms` and a separate `ok`, `phase` and `why` under each prefix `p_` and `r_`. A worker can finish with a failed home. Both must succeed before pressure setup or any pulse. A gate failure before dispatch has no home observations.
+
+Find the two `reg_home` progress records in `remote_roundtrip.attended_2104.pressure_report.host_checks` under `selftest_progress_watchdog.details.regulator_home`. A progress frame's pass flag describes the report. Use its `ok` field for the channel outcome. A missing record means the evidence is incomplete.
+
+| Fields | Meaning |
+| --- | --- |
+| `ch`, `ms` | P is 0 and R is 1. Elapsed time runs from the common dispatch window to each stepper's own exit, or collection if it never finished. The workers run concurrently. |
+| `phase`, `why` | Last stage is `none`, `check`, `release`, `coarse`, `probe`, `pre_fine`, `fine` or `backoff`. Reasons include `ok`, `no_worker`, `busy`, `start_rejected`, `move_timeout`, `terminal` (unexpected motion outcome or endpoint), `release_stuck`, `switch_missing`, `worker_failed`, `canceled`, `interrupted` and `pair_timeout`. The pair deadline uses the completion bits captured before cancellation. |
+| `sw0`, `sw1`, `on`, `off`, `seen` | Initial and final asserted switch levels, sampled assertion and release counts during stepping and at exit, and the home algorithm's latched limit observation. Brief changes between samples can be missed. |
+| `tries`, `starts`, `last` | Move attempts, accepted timer-driven starts and last start status, using the `start` codes below. Includes release moves and retries. |
+| `en`, `tmr`, `edges` | Whether the MCU enable output was ever asserted and the timer with update interrupt ever observed active at a move start, plus total commanded STEP transitions since dispatch. The count includes both edges and a final return low. These signals cannot verify motor current or shaft travel. |
+
 After both homes, selector 2149 sends `reg_setup` samples through the existing self-test progress frames while 2104 waits for R and then P. The collector keeps up to 128 rows in the `selftest_progress_watchdog` check under `details.regulator_setup` in `remote_roundtrip.attended_2104.pressure_report.host_checks`. Look here even when the pulse count is zero. Samples are observational and do not replace any scored row, grant, heartbeat or recovery check.
 
 | Fields | Meaning |

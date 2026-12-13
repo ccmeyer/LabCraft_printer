@@ -4869,7 +4869,7 @@ For ordinary X, Y, Z and coordinated XY motion with the same four private UARTs,
 
 For LC-001 with six isolated TMC2209 carriers, use the [SixDriver qualification image and power gates](docs/pi_development_workflow_plan.md#six-driver-qualification-on-lc-001). Both open-air 2104 and gantry 2019 verify all six UARTs before movement. Only XYZ uses StallGuard. Keep motor power OFF after recovery on this harness.
 
-For a six-driver 2104 failure before the first pulse, inspect the [regulator setup samples](docs/pi_development_workflow_plan.md#reading-the-six-driver-2104-setup-trace) in the saved pressure report. The MCU records both regulators during setup, including rejected moves and interrupted stepping.
+For a six-driver 2104 failure before the first pulse, inspect the [2148 homing records and pressure setup samples](docs/pi_development_workflow_plan.md#reading-the-six-driver-2104-setup-trace) in the saved pressure report. Check the P and R results independently. Pressure setup starts only after both homes pass.
 
 Use [attended StallGuard timing 2097](docs/pi_development_workflow_plan.md#attended-stallguard-timing-2097) with the separate `GantryTiming` image to compare three baseline XY homes, returns after isolated X, Y and diagonal pairs, and a six-leg sequence with an immediate repeat home. Z and XY use the app's homing settings (10,000 coarse, 1,000 fine, 1,000 backoff). All twelve long legs report STEP intervals, TIM2 interrupt duration and restarts by phase. Review the signed fine-home readings, 25-unit drift checks and `timing_alert` separately.
 

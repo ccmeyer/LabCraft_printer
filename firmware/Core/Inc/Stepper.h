@@ -9,6 +9,9 @@
 #define INC_STEPPER_H_
 
 #include "BoardConfig.h"
+#if LC_SIX_DRIVER_UART
+#include "RegulatorHome.h"
+#endif
 #if LC_GANTRY_TIMING
 #include "XyHomeTrace.h"
 #endif
@@ -235,6 +238,16 @@ public:
   }
   bool isLimitAssertedForDiagnostics() const { return _isLimitAsserted(); }
 #if LC_SIX_DRIVER_UART
+  void beginRegulatorHomeTrace() {
+    _regHome.begin(HAL_GetTick(), _regulatorStepEdges, _isLimitAsserted());
+  }
+  RegulatorHome::Trace takeRegulatorHomeTrace(HomeInterruptionPolicy::Outcome worker,
+                                               bool done, bool timedOut) {
+    // Freeze even a worker which never entered home() or failed to settle.
+    _regHome.finish(HAL_GetTick(), _regulatorStepEdges, _isLimitAsserted());
+    _regHome.resolve(_homeDiagnosticSnapshot, worker, done, timedOut);
+    return _regHome;
+  }
   uint32_t regulatorStepEdges() const { return _regulatorStepEdges; }
   bool regulatorTimerActive() const {
     return _htim && (_htim->Instance->CR1 & TIM_CR1_CEN) && (_htim->Instance->DIER & TIM_DIER_UIE);
@@ -352,6 +365,13 @@ private:
 #if LC_SIX_DRIVER_UART
   // Unlike _togglesDone this survives a stop, reversal or re-home.
   volatile uint32_t _regulatorStepEdges = 0;
+  RegulatorHome::Trace _regHome{};
+  void _recordRegulatorStart(DirectMoveStartStatus status) {
+    if (_regHome.armed) {
+      _regHome.move(static_cast<uint8_t>(status), enableOutputsAssertedForDiagnostics(),
+                    regulatorTimerActive());
+    }
+  }
 #endif
   uint32_t _accelToggles     = 0;   // 2×accelSteps
   uint32_t _decelToggles     = 0;

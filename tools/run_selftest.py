@@ -1664,6 +1664,7 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
         last_progress = {}
         # Keep both 15 s setup windows even when the ordinary frame history
         # rolls over. This is evidence only, never a readiness or pass signal.
+        regulator_home = deque(maxlen=2)
         regulator_setup = deque(maxlen=128)
         operator_prompted_stages: set[str] = set()
         operator_control_seq8 = 4
@@ -1799,6 +1800,11 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
                                                 "pass": passed and not stage.startswith(("sg_fault", "sg_setup_failed")),
                                                 "details": dict(run_id=run_id, stage=stage,
                                                                 prior_ids=[r["test_id"] for r in results])})
+                        # A late cancellation report is still evidence. Recording
+                        # it must never renew a revoked pressure lease.
+                        if (stage == "reg_home" and profile == "FULL" and getattr(attended_pressure, "six", False)
+                                and attended_pressure.selector == 2149):
+                            regulator_home.append(last_progress)
                         if attended_pressure is not None and profile == "FULL" and not pressure_revoked:
                             if (stage == "reg_setup" and getattr(attended_pressure, "six", False)
                                     and attended_pressure.selector == 2149):
@@ -2190,6 +2196,7 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
                 "details": {
                     "progress_count": progress_count,
                     "last_progress": last_progress,
+                    **({"regulator_home": list(regulator_home)} if regulator_home else {}),
                     **({"regulator_setup": list(regulator_setup)} if regulator_setup else {}),
                     "recent_frames": list(recent_frames),
                     "frame_counts": {str(k): v for k, v in sorted(frame_counts.items())},

@@ -669,7 +669,13 @@ HomeInterruptionPolicy::Outcome Stepper::home(
   _homeDiagnosticSnapshot.endPositionSteps = _pos;
 
   taskENTER_CRITICAL();
+#if LC_SIX_DRIVER_UART
+  if (_regHome.armed) _regHome.entered = true;
+#endif
   if (_coordinatedReserved || _homeSequenceActive) {
+#if LC_SIX_DRIVER_UART
+    if (_regHome.armed) _regHome.finish(HAL_GetTick(), _regulatorStepEdges, _isLimitAsserted());
+#endif
     taskEXIT_CRITICAL();
     _homeDiagnosticSnapshot.outcome = Outcome::Failed;
     return Outcome::Failed;
@@ -692,6 +698,9 @@ HomeInterruptionPolicy::Outcome Stepper::home(
   auto finishOutcome = [&](Outcome outcome) {
 	taskENTER_CRITICAL();
 	_homeSequenceActive = false;
+#if LC_SIX_DRIVER_UART
+    if (_regHome.armed) _regHome.finish(HAL_GetTick(), _regulatorStepEdges, _isLimitAsserted());
+#endif
 	taskEXIT_CRITICAL();
     _homeDiagnosticSnapshot.endPositionSteps = _pos;
     _homeDiagnosticSnapshot.outcome = outcome;
@@ -784,6 +793,9 @@ HomeInterruptionPolicy::Outcome Stepper::home(
       setHomeCheckpoint(CRASH_HOME_CHECKPOINT_BEFORE_MOVE);
       result.startStatus = move(direction, steps, freqHz, 0u);
       _homeDiagnosticSnapshot.lastMoveStartStatus = result.startStatus;
+#if LC_SIX_DRIVER_UART
+      _recordRegulatorStart(result.startStatus);
+#endif
 
       const StepperLimitPolicy::HomeMoveStartAction startAction =
           StepperLimitPolicy::classifyHomeMoveStart(
@@ -956,6 +968,9 @@ HomeInterruptionPolicy::Outcome Stepper::home(
 
     coarseDetected = StepperLimitPolicy::homeLimitDetected(probe.limitSeen, probe.limitAsserted);
     if (!coarseDetected) {
+#if LC_SIX_DRIVER_UART
+      if (_regHome.armed) _regHome.why = "switch_missing";
+#endif
       Logger::instance()->log("[Home] Limit not detected on %d — abort\r\n", (int)_axis);
       _logLimitDebug("limit not detected after probe");
       restoreHomeState();
@@ -1003,6 +1018,9 @@ HomeInterruptionPolicy::Outcome Stepper::home(
   }
   _softStopOnLimit = false;
   if (!StepperLimitPolicy::fineHomeLimitDetected(true, fine.limitSeen, fine.limitAsserted)) {
+#if LC_SIX_DRIVER_UART
+    if (_regHome.armed) _regHome.why = "switch_missing";
+#endif
     Logger::instance()->log("[Home %d] Fine limit not detected abort\r\n", (int)_axis);
     _logLimitDebug("fine limit not detected");
     restoreHomeState();
@@ -1287,6 +1305,9 @@ bool Stepper::_backOffLimitUntilReleased(uint32_t chunkSteps,
     const DirectMoveStartStatus startStatus =
         move(!_homeTowardLimitDir, stepThisMove, freqHz, 0u);
     _homeDiagnosticSnapshot.lastMoveStartStatus = startStatus;
+#if LC_SIX_DRIVER_UART
+    _recordRegulatorStart(startStatus);
+#endif
     const StepperLimitPolicy::HomeMoveStartAction startAction =
         StepperLimitPolicy::classifyHomeMoveStart(
             homeMoveStartKind(startStatus),
@@ -1355,6 +1376,9 @@ bool Stepper::_backOffLimitUntilReleased(uint32_t chunkSteps,
 
   CrashLog_SetHomeCheckpoint(crashAxis, CRASH_HOME_CHECKPOINT_BEFORE_LIMIT_SAMPLE);
   if (!_confirmReleasedForNextApproach(cancelToken)) {
+#if LC_SIX_DRIVER_UART
+    if (_regHome.armed) _regHome.why = "release_stuck";
+#endif
     CrashLog_SetHomeCheckpoint(crashAxis, CRASH_HOME_CHECKPOINT_AFTER_LIMIT_SAMPLE);
     Logger::instance()->log("[Home %d] limit release not detected phase=%s after %lu steps\r\n",
                             (int)_axis,
@@ -1833,6 +1857,9 @@ void Stepper::_stepTick() {
 
   if (_togglesRemaining != 0u) {
     const bool asserted = _isLimitAsserted();
+#if LC_SIX_DRIVER_UART
+    if ((_axis == P_AXIS || _axis == R_AXIS) && _homeSequenceActive) _regHome.sample(asserted);
+#endif
     if (_usesHardwareLimitDebounce()) {
       if (_limitDebounceIgnoreUntilRelease) {
         _observeLimitLevelFromIsr(asserted, stepperCycleNow());

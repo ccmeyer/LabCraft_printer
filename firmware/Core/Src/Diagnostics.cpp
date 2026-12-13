@@ -9468,6 +9468,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 #endif
                         };
 
+#if LC_SIX_DRIVER_UART
+                        EventBits_t regulatorDoneAtWait = 0;
+#endif
                         auto homeValveCharPressureRegulators = [&]() -> bool {
                           closeValveCharPressurePaths();
                           sendProgressStage("valve_char_reg_home");
@@ -9490,6 +9493,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 #endif
                           const bool homesDone = waitBitsWithTimeout(homeBits, kValveCharRegHomeTimeoutMs);
                           const EventBits_t doneBits = xEventGroupGetBits(_doneEvents);
+#if LC_SIX_DRIVER_UART
+                          regulatorDoneAtWait = doneBits & homeBits;
+#endif
                           bool homeOk = homesDone &&
                               ((doneBits & BIT_HOME_P_DONE) != 0u) &&
                               (Stepper::stepperP() != nullptr) &&
@@ -10052,6 +10058,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 #if (LC_PRESSURE_PORTS > 1)
                           auto& gripper = Gripper::instance();
                           if (!emitBuild() || !emitBoot() || failed || !printer || cadenceFault() ||
+#if LC_SIX_DRIVER_UART
+                              !Stepper::stepperP() || !Stepper::stepperR() ||
+#endif
                               !PressureRegulator::tryGet(0) || !PressureRegulator::tryGet(1) || gripper.isRefreshing() ||
                               gripper.isRefreshTimerArmed() || gripper.isDeferredRefreshEnabled() || gripper.hasPendingRefresh() ||
                               !printer->idleForSensorDiagnostic() || !PressureRegulator::regP().idleForSensorDiagnostic() ||
@@ -10085,16 +10094,44 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 #endif
                           pressureGrantActive = true;
                           const uint32_t homeStarted = HAL_GetTick();
+#if LC_SIX_DRIVER_UART
+                          Stepper::stepperP()->beginRegulatorHomeTrace();
+                          Stepper::stepperR()->beginRegulatorHomeTrace();
+#endif
                           selectedPressureHomePass = homeValveCharPressureRegulators() &&
                               orchestrator._argsHomeP.outcome == HomeInterruptionPolicy::Outcome::Succeeded &&
                               orchestrator._argsHomeR.outcome == HomeInterruptionPolicy::Outcome::Succeeded;
-                          char homeMetrics[56];
-                          snprintf(homeMetrics, sizeof(homeMetrics), "channels=2;home_ms=%lu",
-                                   (unsigned long)(HAL_GetTick() - homeStarted));
+                          const uint32_t homeMs = HAL_GetTick() - homeStarted;
                           if (!selectedPressureHomePass) {
                             cancelActiveHomesAndWait(BIT_HOME_P_DONE | BIT_HOME_R_DONE);
                             closeValveCharPressurePaths();
                           }
+#if LC_SIX_DRIVER_UART
+                          // Preserve the pre-cancel completion mask. Format only after
+                          // both workers returned or the existing bounded stop ran.
+                          const bool timedOut = !_selfTestAbortRequested && homeMs >= kValveCharRegHomeTimeoutMs;
+                          taskENTER_CRITICAL();
+                          const auto pHome = Stepper::stepperP()->takeRegulatorHomeTrace(
+                              orchestrator._argsHomeP.outcome, regulatorDoneAtWait & BIT_HOME_P_DONE, timedOut);
+                          const auto rHome = Stepper::stepperR()->takeRegulatorHomeTrace(
+                              orchestrator._argsHomeR.outcome, regulatorDoneAtWait & BIT_HOME_R_DONE, timedOut);
+                          taskEXIT_CRITICAL();
+                          char homeMetrics[199];
+                          for (const auto* row : {&pHome, &rHome}) {
+                            if (!row->format(row == &pHome ? 0u : 1u, homeMetrics, sizeof(homeMetrics))) {
+                              aborted = true;
+                              return finishSelfTestNow();
+                            }
+                            sendResult(0u, "selftest_progress", true, homeMetrics);
+                          }
+                          snprintf(homeMetrics, sizeof(homeMetrics),
+                                   "channels=2;home_ms=%lu;p_ok=%u;p_phase=%s;p_why=%s;r_ok=%u;r_phase=%s;r_why=%s",
+                                   (unsigned long)homeMs, unsigned(pHome.ok), pHome.phase, pHome.why,
+                                   unsigned(rHome.ok), rHome.phase, rHome.why);
+#else
+                          char homeMetrics[56];
+                          snprintf(homeMetrics, sizeof(homeMetrics), "channels=2;home_ms=%lu", (unsigned long)homeMs);
+#endif
                           if (!runOne(2148, "pressure_home", selectedPressureHomePass, homeMetrics) ||
                               !selectedPressureHomePass)
                             return finishSelfTestNow();

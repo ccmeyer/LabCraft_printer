@@ -1,5 +1,6 @@
 #include "CppUTest/TestHarness.h"
 #include "RegulatorDrive.h"
+#include "RegulatorHome.h"
 #include "DiagnosticResultEmitter.h"
 #include <cstring>
 #include <initializer_list>
@@ -22,9 +23,127 @@ struct Motor {
 };
 using Start = Motor::DirectMoveStartStatus;
 using Fault = RegulatorDrive::Fault;
+struct Home {
+  enum class Phase { NotStarted, InitialCheck, InitialRelease, CoarseSeek, Probe,
+                     PreFineRelease, FineSeek, FinalBackoff };
+  Phase phase = Phase::FinalBackoff;
+  bool success = true, limitSeen = true;
+  unsigned moveTimeoutCount = 0, moveStartFailureCount = 0;
+};
+using RegulatorHome::Trace;
+using RegulatorHome::Outcome;
 }
 
 TEST_GROUP(RegulatorDrive) {};
+
+TEST(RegulatorDrive, HomeTracksBothChannelsIndependentlyAndFreezesBeforeSetup) {
+  Trace p, r;
+  p.begin(10, 100, false);
+  r.begin(10, 900, true);
+  p.entered = r.entered = true;
+  p.move(0, true, true);
+  p.sample(true);
+  p.sample(true);
+  p.sample(false);
+  p.move(0, true, true);
+  p.sample(true);
+  p.finish(110, 700, false);
+  p.sample(true);
+  p.finish(11019, 8000, true);
+  p.resolve(Home{}, Outcome::Succeeded, true, false);
+  r.move(6, false, false);
+  r.finish(11019, 900, true);
+  Home failed;
+  failed.phase = Home::Phase::InitialRelease;
+  failed.success = failed.limitSeen = false;
+  failed.moveStartFailureCount = 1;
+  r.resolve(failed, Outcome::Failed, true, false);
+  char buf[199];
+  CHECK(p.format(0, buf, sizeof(buf)));
+  STRCMP_CONTAINS("ch=0;ok=1;phase=backoff;why=ok;ms=100;sw0=0;sw1=0;on=2;off=2;seen=1", buf);
+  STRCMP_CONTAINS("tries=2;starts=2;last=0;en=1;tmr=1;edges=600", buf);
+  CHECK(r.format(1, buf, sizeof(buf)));
+  STRCMP_CONTAINS("ch=1;ok=0;phase=release;why=start_rejected;ms=11009;sw0=1;sw1=1;on=0;off=0;seen=0", buf);
+  STRCMP_CONTAINS("tries=1;starts=0;last=6;en=0;tmr=0;edges=0", buf);
+}
+
+TEST(RegulatorDrive, MissingCanceledAndTimedOutWorkerCannotInheritEarlierSuccess) {
+  Trace t;
+  Home home;
+  t.begin(1, 10, false);
+  t.entered = true;
+  t.move(0, true, true);
+  t.finish(5, 60, true);
+  t.resolve(home, Outcome::Succeeded, true, false);
+  CHECK(t.ok);
+  t.begin(6, 60, true);
+  t.finish(7, 60, true);
+  t.resolve(home, Outcome::Failed, true, false);
+  CHECK_FALSE(t.ok);
+  CHECK_FALSE(t.seen);
+  CHECK_FALSE(t.enabled);
+  STRCMP_EQUAL("none", t.phase);
+  STRCMP_EQUAL("no_worker", t.why);
+  UNSIGNED_LONGS_EQUAL(255, t.last);
+  UNSIGNED_LONGS_EQUAL(0, t.edges);
+  t.entered = true;
+  t.resolve(home, Outcome::Canceled, true, false);
+  STRCMP_EQUAL("canceled", t.why);
+  t.resolve(home, Outcome::Canceled, false, true);
+  STRCMP_EQUAL("pair_timeout", t.why);
+  t.resolve(home, Outcome::Succeeded, false, false);
+  CHECK_FALSE(t.ok);
+  STRCMP_EQUAL("interrupted", t.why);
+}
+
+TEST(RegulatorDrive, AcceptedMoveWithNoEdgesIsDistinctFromMissingSwitch) {
+  Home home;
+  home.phase = Home::Phase::CoarseSeek;
+  home.success = home.limitSeen = false;
+  home.moveTimeoutCount = 1;
+  Trace t;
+  t.begin(0, 50, false);
+  t.entered = true;
+  t.move(0, true, false);
+  t.finish(11009, 50, false);
+  t.resolve(home, Outcome::Failed, true, false);
+  STRCMP_EQUAL("move_timeout", t.why);
+  CHECK_FALSE(t.timer);
+  UNSIGNED_LONGS_EQUAL(1, t.starts);
+  UNSIGNED_LONGS_EQUAL(0, t.edges);
+  home.moveTimeoutCount = 0;
+  home.phase = Home::Phase::Probe;
+  t.begin(0xfffffff0u, 0xfffffffeu, false);
+  t.entered = true;
+  t.move(0, true, true);
+  t.why = "switch_missing";
+  t.finish(4, 100, false);
+  t.resolve(home, Outcome::Failed, true, false);
+  STRCMP_EQUAL("switch_missing", t.why);
+  STRCMP_EQUAL("probe", t.phase);
+  UNSIGNED_LONGS_EQUAL(20, t.ms);
+  UNSIGNED_LONGS_EQUAL(102, t.edges);
+}
+
+TEST(RegulatorDrive, MaximumHomeRecordFitsProgressPayload) {
+  Trace t;
+  t.entered = true;
+  t.ms = t.edges = UINT32_MAX;
+  t.tries = t.starts = t.assertions = t.releases = UINT16_MAX;
+  t.sample(true);
+  Home home;
+  home.phase = Home::Phase::PreFineRelease;
+  home.success = false;
+  t.why = "switch_missing";
+  t.resolve(home, Outcome::Failed, true, false);
+  char buf[199];
+  CHECK_FALSE(t.format(1, buf, 40));
+  CHECK(t.format(1, buf, sizeof(buf)));
+  uint8_t payload[256]{};
+  const auto count = DiagnosticResultEmitter::buildResultPayload(
+      payload, sizeof(payload), 2, 37, 0, "selftest_progress", true, buf, 30100);
+  UNSIGNED_LONGS_EQUAL(25 + std::strlen("selftest_progress") + std::strlen(buf), count);
+}
 
 TEST(RegulatorDrive, RejectedStartNeverClaimsMotionOrRetries) {
   for (auto status : {Start::Immediate, Start::Unavailable, Start::Busy,
