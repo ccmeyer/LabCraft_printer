@@ -190,6 +190,10 @@ for _index, (_, _legs) in enumerate(TIMING_HOMES):
     _previous = TIMING_HOMES[_index - 1][1] if _index else 0
     TIMING_IDS.extend([2087, 2088, 2088, 2088, 2089] * (_legs - _previous) + [2097])
 TIMING_IDS.append(2097)
+HOME_REPEATS = 10
+# Build, boot, settling home, measured homes, then the signed-span score.
+HOME_IDS = [1006, 1041] + [2097] * (HOME_REPEATS + 2)
+HOME_STAGES = [("sg_ready_24_20_16", HOME_IDS[:2]), ("sg_clear_end", HOME_IDS)]
 TIMING_STAGES = [("sg_ready_24_20_16", TIMING_IDS[:2]), ("sg_clear_end", TIMING_IDS)]
 
 
@@ -251,6 +255,74 @@ def _timing_leg(leg, rows, label, dx, dy):
                 cruise_error_pct=100*cruise_error, cruise_outside_1pct=abs(phases["cruise"]["measured_us"] - 25) > .25)
 
 
+def _append_home(samples, row, seq, count, stage, start_xy):
+    m = row["metrics"]
+    if (row["name"] != "xy_timing_home" or row["pass"] is not True
+            or set(m) != set("seq legs xs xr xc xf xg ys yr yc yf yg".split())
+            or any(type(v) is not int for v in m.values())
+            or (m["seq"], m["legs"]) != (seq, count)
+            or (start_xy is not None and (m["xs"], m["ys"]) != start_xy)):
+        raise ValueError("Invalid 2097 home order or start position")
+    sample = dict(stage=stage, legs=count)
+    for axis in ("x", "y"):
+        start, raw, confirmed, stopped, generation = (m[axis + k] for k in "srcfg")
+        if (not -(2**31) <= start < 2**31 or not -(2**31) <= stopped <= confirmed <= raw < 2**31
+                or not 0 < generation <= 0xffffffff
+                or (samples and generation <= samples[-1][axis]["generation"])):
+            raise ValueError("Invalid or stale fine-home evidence")
+        sample[axis] = dict(start=start, raw=raw, confirmed=confirmed, stopped=stopped,
+                            generation=generation, debounce_travel=raw-confirmed,
+                            stop_travel=confirmed-stopped)
+        reference = samples[0][axis] if samples else sample[axis]
+        for key in ("raw", "confirmed", "stopped"):
+            sample[axis][key+"_delta"] = sample[axis][key] - reference[key]
+    samples.append(sample)
+
+
+def repeat_measurements(raw):
+    rows = raw["results"]
+    traces = [c["details"] for c in raw["host_checks"] if c["name"] == "xy_home_trace"]
+    if [r["test_id"] for r in rows] != HOME_IDS or len(traces) != 4 * (HOME_REPEATS + 1):
+        raise ValueError("Incomplete repeated-home inventory")
+    samples = []
+    for seq, row in enumerate(rows[2:-1]):
+        pair = samples if seq else []
+        _append_home(pair, row, seq, 0, f"repeat_{seq}" if seq else "settle",
+                     (_HOME_POSITION, _HOME_POSITION) if seq else None)
+        if not seq:
+            settling = pair[0]
+        for index, axis in enumerate(("x", "y")):
+            start = 4 * seq + 2 * index
+            witnesses = traces[start:start+2]
+            if any(t["run_id"] != raw["run_id"] or t["seq"] != seq for t in witnesses):
+                raise ValueError("Wrong home cycle or run ID")
+            home, move = [t["metrics"] for t in witnesses]
+            reading = pair[-1][axis]
+            required = dict(kind="progress", axis=axis)
+            for evidence, expected in (
+                (home, dict(required, stage="gantry_home", phase="backoff", why="ok", ok=1,
+                            done=1, sw0=0, sw1=0, fs=1, seen=1, sat=0)),
+                (move, dict(required, stage="gantry_move", pos0=reading["start"], pos1=_HOME_POSITION,
+                            cmd=_HOME_POSITION, toward=0, start=0, term=1, fail=0, to=0)),
+            ):
+                if any(type(evidence.get(k)) is not type(v) or evidence[k] != v for k, v in expected.items()):
+                    raise ValueError(f"Invalid {axis} home or switch release on cycle {seq}")
+            if (seq and reading["generation"] <= settling[axis]["generation"]) or any(
+                    type(home.get(k)) is not int or not 0 <= home[k] <= 0xffffffff
+                    for k in ("ms", "cand", "conf", "rej", "leg_ms")):
+                raise ValueError("Invalid generation or debounce counters")
+            reading.update(elapsed_ms=home["ms"], release=move["pos1"], candidates=home["cand"],
+                           confirmed_count=home["conf"], rejected=home["rej"])
+    spans = {}
+    for axis in ("x", "y"):
+        values = [sample[axis]["stopped"] for sample in samples]
+        spans[axis] = max(values) - min(values)
+    score = _timing_row(rows[-1], "xy_timing_capture", "xd yd", legs=0)
+    if any(score[axis+"d"] != spans[axis] for axis in ("x", "y")):
+        raise ValueError("Repeated-home spans disagree with MCU")
+    return dict(settling=settling, homes=samples, span=spans, within_limit=max(spans.values()) <= 25)
+
+
 def timing_measurements(rows):
     """Decode measurements independently of the session verdict, including a failed final score."""
     if [r["test_id"] for r in rows] != TIMING_IDS:
@@ -264,27 +336,8 @@ def timing_measurements(rows):
             offset += 5
         row = rows[offset]
         offset += 1
-        m = row["metrics"]
-        if (row["name"] != "xy_timing_home" or row["pass"] is not True
-                or set(m) != set("seq legs xs xr xc xf xg ys yr yc yf yg".split())
-                or any(type(v) is not int for v in m.values())
-                or (m["seq"], m["legs"]) != (seq, count)
-                or (m["xs"], m["ys"]) != (_HOME_POSITION, _ANCHOR_Y if 4 <= seq <= 7 else _HOME_POSITION)):
-            raise ValueError("Invalid 2097 home order or start position")
-        sample = dict(stage=stage, legs=count)
-        for axis in ("x", "y"):
-            start, raw, confirmed, stopped, generation = (m[axis + k] for k in "srcfg")
-            if (not -(2**31) <= stopped <= confirmed <= raw < 2**31
-                    or not 0 < generation <= 0xffffffff
-                    or (samples and generation <= samples[-1][axis]["generation"])):
-                raise ValueError("Invalid or stale fine-home evidence")
-            sample[axis] = dict(start=start, raw=raw, confirmed=confirmed, stopped=stopped,
-                                generation=generation, debounce_travel=raw-confirmed,
-                                stop_travel=confirmed-stopped)
-            reference = samples[0][axis] if samples else sample[axis]
-            for key in ("raw", "confirmed", "stopped"):
-                sample[axis][key+"_delta"] = sample[axis][key] - reference[key]
-        samples.append(sample)
+        start_xy = (_HOME_POSITION, _ANCHOR_Y if 4 <= seq <= 7 else _HOME_POSITION)
+        _append_home(samples, row, seq, count, stage, start_xy)
     spans = {}
     for axis in ("x", "y"):
         baseline = [s[axis]["stopped"] for s in samples[:3]]
@@ -297,7 +350,8 @@ def timing_measurements(rows):
     return dict(legs=legs, home=home, homes=samples, baseline_span=spans, within_limit=within)
 
 
-def analyze_timing(raw):
+def analyze_timing(raw, *, home_only=False):
+    inventory, stages = (HOME_IDS, HOME_STAGES) if home_only else (TIMING_IDS, TIMING_STAGES)
     validate_attended_handshake(raw)
     rows = raw["results"]
     verify_profile(rows, True, timing=True)
@@ -305,19 +359,21 @@ def analyze_timing(raw):
     stopped = [c["details"] for c in raw["host_checks"] if c["name"] == "service_motion_stopped"]
     if (raw["profile"] != "FULL" or raw["aborted"] is not False or raw.get("reset_report")
             or raw.get("startup_reset_report") or raw.get("operator_interactions")
-            or raw["summary"] != dict(total=len(TIMING_IDS), passed=len(TIMING_IDS), failed=0)
-            or [r["test_id"] for r in rows] != TIMING_IDS or any(r["pass"] is not True for r in rows)
-            or markers != [dict(run_id=raw["run_id"], stage=s, prior_ids=p) for s, p in TIMING_STAGES]
+            or raw["summary"] != dict(total=len(inventory), passed=len(inventory), failed=0)
+            or [r["test_id"] for r in rows] != inventory or any(r["pass"] is not True for r in rows)
+            or markers != [dict(run_id=raw["run_id"], stage=s, prior_ids=p) for s, p in stages]
             or stopped != [dict(run_id=raw["run_id"])]):
         raise ValueError("Missing guarded 2097 run or standstill witness")
-    measurements = timing_measurements(rows)
+    measurements = repeat_measurements(raw) if home_only else timing_measurements(rows)
     if not measurements["within_limit"]:
         raise ValueError("Excessive XY rehome drift")
-    return dict(run_id=raw["run_id"], boot=contract.safe_boot_count(raw),
+    report = dict(run_id=raw["run_id"], boot=contract.safe_boot_count(raw),
                 build_stamp=contract.pilot_live_stamp(raw, rows[0]["metrics"]["build_epoch"]),
-                **measurements, stallguard=dict(xr=24, xl=24, y=20, z=16, trips=0),
-                timing_alert=any(l["cruise_outside_1pct"] or l["pending"] or l["deadline_misses"]
-                                 for l in measurements["legs"]))
+                  **measurements, stallguard=dict(xr=24, xl=24, y=20, z=16, trips=0))
+    if not home_only:
+        report["timing_alert"] = any(leg["cruise_outside_1pct"] or leg["pending"] or leg["deadline_misses"]
+                                     for leg in measurements["legs"])
+    return report
 
 
 def analyze(raw, *, stallguard=None):

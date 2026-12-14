@@ -278,6 +278,62 @@ def test_timing_home_rejects_stale_reordered_and_invalid_samples(index, change):
         service_motion.timing_measurements(rows)
 
 
+def repeat_rows():
+    for seq in range(11):
+        start = 250 if seq else 0
+        x, y = (seq - 2, 2 * seq - 3) if seq else (4300, 3400)
+        yield dict(test_id=2097, name="xy_timing_home", **{"pass": True},
+                   metrics=dict(seq=seq, legs=0, xs=start, xr=x+16, xc=x+2, xf=x, xg=10*seq+1,
+                                ys=start, yr=y+16, yc=y, yf=y, yg=10*seq+2))
+    yield dict(test_id=2097, name="xy_timing_capture", **{"pass": True}, metrics=dict(legs=0, xd=9, yd=18))
+
+
+def home_traces(seq):
+    for axis in ("x", "y"):
+        yield dict(kind="progress", stage="gantry_home", axis=axis, ok=1, done=1, phase="backoff",
+                   why="ok", ms=1800, sw0=0, sw1=0, cand=2, conf=2, rej=0, sat=0, seen=1, raw=1, fs=1, leg_ms=180)
+        yield dict(kind="progress", stage="gantry_move", axis=axis, pos0=250 if seq else 0, pos1=250,
+                   coarse=256, cs=1, cr=1, cmd=250, toward=0, start=0, term=1, fail=0, to=0, arr=65535,
+                   **{"from": 0})
+
+
+def add_home_traces(raw):
+    for seq in range(11):
+        for metrics in home_traces(seq):
+            raw["host_checks"].append({"name": "xy_home_trace", "pass": True,
+                "details": dict(run_id=raw["run_id"], seq=seq, metrics=metrics)})
+
+
+def test_repeat_home_span_excludes_settling_and_includes_every_measured_home():
+    raw = dict(results=[dict(test_id=i) for i in (1006, 1041)] + list(repeat_rows()),
+               run_id=17, host_checks=[])
+    add_home_traces(raw)
+    for span in (25, 26):
+        raw["results"][-2]["metrics"].update(xr=span+1, xc=span, xf=span-1)
+        raw["results"][-1]["metrics"]["xd"] = span
+        score = service_motion.repeat_measurements(raw)
+        assert score["span"] == dict(x=span, y=18)
+        assert score["within_limit"] is (span == 25)
+    for index, edit in [(2, dict(legs=2)), (3, dict(seq=2)), (4, dict(ys=0)),
+                        (3, dict(xg=1)), (4, dict(yg=12)), (5, dict(xc=32)),
+                        (-1, dict(yd=17)), (-1, dict(legs=12))]:
+        damaged = deepcopy(raw)
+        damaged["results"][index]["metrics"].update(edit)
+        with pytest.raises(ValueError):
+            service_motion.repeat_measurements(damaged)
+    for index, edit in [(0, dict(sw0=1)), (1, dict(pos1=249)), (2, dict(fs=0)),
+                        (4, dict(axis="y")), (13, dict(term=3)), (-2, dict(sw1=1))]:
+        damaged = deepcopy(raw)
+        damaged["host_checks"][index]["details"]["metrics"].update(edit)
+        with pytest.raises(ValueError):
+            service_motion.repeat_measurements(damaged)
+    for edit in [dict(seq=0), dict(run_id=2)]:
+        damaged = deepcopy(raw)
+        damaged["host_checks"][-1]["details"].update(edit)
+        with pytest.raises(ValueError):
+            service_motion.repeat_measurements(damaged)
+
+
 class TimingPort(PressurePort):
     clearances = 0
 
@@ -294,10 +350,19 @@ class TimingPort(PressurePort):
         if self.resumes == 1:
             self.progress("timing_z_home")
         elif self.resumes == 2:
-            if self.fault == "timing-trip":
+            if self.fault in ("timing-trip", "home-trip"):
                 self.progress("sg_fault_1")
             elif self.fault != "timing-loss":
                 for row in self.rows[2:]:
+                    if self.scope is attended.RepeatHomeSession and row["name"] == "xy_timing_home":
+                        seq = row["metrics"]["seq"]
+                        for m in home_traces(seq):
+                            if seq == 3 and m["axis"] == "y" and m["stage"] == "gantry_home":
+                                if self.fault == "home-release":
+                                    m["sw1"] = 1
+                                if self.fault == "home-missing":
+                                    continue
+                            self.row(dict(test_id=0, name="selftest_progress", metrics=m, **{"pass": True}))
                     self.row(row)
                 drift = self.fault == "timing-drift"
                 if not drift:
@@ -393,7 +458,8 @@ class EnvelopePort(PressurePort):
         return len(data)
 
 
-@pytest.mark.parametrize("fault", ["timing-normal", "timing-slow", "timing-missing", "timing-trip", "timing-loss", "timing-stop",
+@pytest.mark.parametrize("fault", ["home-normal", "home-missing", "home-release", "home-trip", "home-deny-recovery",
+                                   "home-probe", "timing-normal", "timing-slow", "timing-missing", "timing-trip", "timing-loss", "timing-stop",
                                    "timing-deny-recovery", "timing-drift", "timing-no-idle", "timing-no-uart",
                                    None, "six-home", "cross-write", "sg-trip", "sg-missing", "observer-loss", "torn-reply", "revoke", "cancel-fixture", "deny-z", "late-z", "wrong-run",
                                    "missing-prompt", "missing-stop", "loss-at-gate", "loss-in-travel", "deny-recovery"])
@@ -403,21 +469,23 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
     rows = cadence_report["results"][:2]
     rows[0]["metrics"].update(build_epoch=contract.pilot_build_stamp(pilot.corrected), service_2019=1)
     rows[1]["metrics"]["boot"] = 1
-    timing = str(fault).startswith("timing-")
+    home_only = str(fault).startswith("home-")
+    timing = home_only or str(fault).startswith("timing-")
     if timing:
         rows[0]["metrics"].update(service_2019=0, sg_timing=1, sg_xyz=1)
-        rows += list(timing_rows(fault == "timing-slow"))
+        rows += list(repeat_rows() if home_only else timing_rows(fault == "timing-slow"))
         if fault == "timing-drift":
             rows[-3]["metrics"].update(xr=40, xc=26, xf=24)
             rows[-1]["metrics"]["xd"] = 28
             rows[-1]["pass"] = False
-        port = TimingPort(rows, fault, None, attended.TimingSession)
+        scope = attended.RepeatHomeSession if home_only else attended.TimingSession
+        port = TimingPort(rows, fault, None, attended.TimingSession if fault == "home-probe" else scope)
     else:
         rows += [r for r in _raw_motion_envelope_selftest()["results"] if r["test_id"] != 2014]
         port = EnvelopePort(rows, fault)
     rows[0]["metrics"].update(uart6=1, attended_2104=int(not timing), sg_xyz=1)
     digest = hashlib.sha256(pilot.corrected).hexdigest()
-    key = "TIMING_IMAGE" if timing else "SIX_DRIVER_IMAGE"
+    key = "HOME_IMAGE" if home_only else "TIMING_IMAGE" if timing else "SIX_DRIVER_IMAGE"
     monkeypatch.setattr(contract, key, digest)
     monkeypatch.setitem(pilot.worker, key, digest)
     if fault == "revoke":
@@ -455,7 +523,8 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
         with pytest.raises(ValueError):
             service_motion.answer_gate(db, key, run + 1, stage, nonce, True)
         deny = (fault, stage) in {("cancel-fixture", "fixture"), ("deny-z", "long-z"),
-                                  ("deny-recovery", "recovery"), ("timing-deny-recovery", "recovery")}
+                                  ("deny-recovery", "recovery"), ("timing-deny-recovery", "recovery"),
+                                  ("home-deny-recovery", "recovery")}
         service_motion.answer_gate(db, key, run, stage, nonce, not deny)
         with pytest.raises(ValueError):
             service_motion.answer_gate(db, key, run, stage, nonce, True)
@@ -465,7 +534,7 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
 
     def collector(cmd, **kw):
         if any(str(p).endswith("attended_pressure.py") for p in cmd):
-            assert cmd[-1] == ("attended-2097" if timing else "attended-2019")
+            assert cmd[-1] == action
             assert "LABCRAFT_DFU_PERMIT" not in kw["env"]
             monkeypatch.setenv("LABCRAFT_MOTION_PERMIT", kw["env"]["LABCRAFT_MOTION_PERMIT"])
             try:
@@ -479,7 +548,7 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
             if fault == "timing-no-uart":
                 assert not gates and not port.starts
             else:
-                assert gates[-1] == "recovery" and fault not in ("deny-recovery", "timing-deny-recovery")
+                assert gates[-1] == "recovery" and fault not in ("deny-recovery", "timing-deny-recovery", "home-deny-recovery")
         result = real_run(cmd, **kw)
         if "bash" in cmd:
             path = Path(cmd[cmd.index("--report") + 1])
@@ -516,13 +585,13 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
         expected_grant = []
         monkeypatch.setattr(firmware, "run_remote_roundtrip", drop_reply)
     expiry = (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()
-    action = "attended-2097" if timing else "attended-2019"
+    action = "attended-xy-home" if home_only else "attended-2097" if timing else "attended-2019"
     code, original, report = pilot.attempt("--action", action, "--candidate-commit", pilot.commit,
         f"--{action}-id", session, "--attended-confirmation", contract.SIX_GRANTS[action],
         "--pilot-machine-uuid", pilot.uuid, "--execute", "--bench-mode", "--pilot-expires-utc", expiry)
     remote = report["remote_roundtrip"]
     assert "windows_attendance" not in report and "attendance" not in remote
-    assert (code == 0) == (fault in (None, "timing-normal", "timing-slow") or lost_reply), remote
+    assert (code == 0) == (fault in (None, "timing-normal", "timing-slow", "home-normal") or lost_reply), remote
     assert port.clearances == int(lost_reply or fault in (None, "loss-in-travel", "missing-stop", "deny-recovery"))
     if fault is None:
         assert remote["attended_2019"]["six_driver_uart"]["transfers"] == 156
@@ -545,8 +614,8 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
             assert "gantry_home" not in watch
     if fault in ("sg-trip", "sg-missing", "cross-write"):
         assert gates == ["fixture", "recovery"] and port.aborts == 1
-    assert port.starts == ([] if fault in ("cancel-fixture", "timing-no-uart") else ["SAFE", "FULL"])
-    if fault in ("deny-recovery", "timing-deny-recovery"):
+    assert port.starts == ([] if fault in ("cancel-fixture", "timing-no-uart") else ["SAFE"] if fault == "home-probe" else ["SAFE", "FULL"])
+    if fault in ("deny-recovery", "timing-deny-recovery", "home-deny-recovery"):
         assert pilot.dispatched == [pilot.corrected] and "leave" not in bench[0]
         assert remote["final_firmware_role"] == "recovery-required"
     else:
@@ -557,7 +626,7 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
             assert not gates and not port.starts
             return
         assert gates == ["fixture", "recovery"]
-        if fault in ("timing-missing", "timing-trip"):
+        if fault in ("timing-missing", "timing-trip", "home-trip"):
             assert port.aborts == 1
         if fault == "timing-drift":
             pull = remote["attended_2097"]
@@ -568,7 +637,16 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
             assert evidence["homes"][-1]["x"]["stopped_delta"] == 0
             with pytest.raises(ValueError):
                 service_motion.analyze_timing(raw)
-        if code == 0:
+        if code == 0 and home_only:
+            probe = remote["attended_xy_home"]
+            raw = probe["motion_report"]
+            check = service_motion.analyze_timing(raw, home_only=True)
+            assert check["span"] == {"x": 9, "y": 18}
+            assert check["settling"]["x"]["stopped"] == 4300 and len(check["homes"]) == 10
+            assert probe["six_driver_uart"] == attended.verify_six_report(raw, True, timing=True, home_only=True)
+            with pytest.raises(ValueError):
+                service_motion.analyze_timing(raw)
+        elif code == 0:
             raw = remote["attended_2097"]["motion_report"]
             check = service_motion.analyze_timing(raw)
             assert remote["attended_2097"]["six_driver_uart"] == attended.verify_six_report(raw, True, timing=True)
@@ -629,7 +707,7 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
             service_motion.analyze(raw)
     with pytest.raises(RuntimeError, match="already claimed"):
         pilot.dispatch(request=pilot.last_request)
-    if fault in ("deny-recovery", "timing-deny-recovery"):
+    if fault in ("deny-recovery", "timing-deny-recovery", "home-deny-recovery"):
         monkeypatch.setattr(firmware, "_git_text", lambda *unused: pilot.commit)
         def blob(repo, ref):
             name = ref.split(":", 1)[1]
@@ -666,16 +744,17 @@ def test_generic_runner_refuses_live_production_manifest_and_unwitnessed_replay(
     assert any(c["name"] == "service_z_clearance" and not c["pass"] for c in result.report["host_checks"])
 
 
-@pytest.mark.parametrize("timing", [False, True], ids=["2019", "2097"])
+@pytest.mark.parametrize("mode", ["2019", "2097", "home"])
 @pytest.mark.parametrize("damage", [None, "sg-six-stale", "sg-wrong-grant", "sg-lost-end", "missing-stop",
                                     "bad-interaction", "wrong-session", "early-handoff", "missing-idle"])
-def test_timed_windows_command_replays_motion_evidence(campaign, cadence_report, timing, damage):
+def test_timed_windows_command_replays_motion_evidence(campaign, cadence_report, mode, damage):
+    timing, home_only = mode != "2019", mode == "home"
     raw = cadence_report
     remote = campaign.pilot["remote_roundtrip"]
     candidate, release = remote["stages"][0], remote["stages"][-1]
     remote["stages"] = [candidate, release]
     stamp = candidate["live_build_stamp"]
-    legs = list(timing_rows(False)) if timing else [
+    legs = list(repeat_rows() if home_only else timing_rows(False)) if timing else [
         r for r in _raw_motion_envelope_selftest()["results"] if r["test_id"] != 2014]
     raw["results"] = raw["results"][:2] + legs
     build = raw["results"][0]["metrics"]
@@ -691,18 +770,20 @@ def test_timed_windows_command_replays_motion_evidence(campaign, cadence_report,
                     deadline=start+60, nonce=uuid4().hex[:16])
     clearance = dict(gate("long-z", raw["run_id"], 120), prior_ids=[1006, 1041, 2012, 2013], mcu_confirmed=True)
     raw["operator_interactions"] = [] if timing else [clearance]
-    stages = service_motion.TIMING_STAGES if timing else service_motion.GUARD_STAGES
+    if home_only:
+        add_home_traces(raw)
+    stages = service_motion.HOME_STAGES if home_only else service_motion.TIMING_STAGES if timing else service_motion.GUARD_STAGES
     raw["host_checks"][-1:-1] = [
         {"name": "gantry_stallguard", "pass": True,
          "details": dict(stage=name, prior_ids=prior, run_id=raw["run_id"])}
         for name, prior in stages]
-    candidate["artifact_sha256"] = contract.TIMING_IMAGE if timing else contract.SIX_DRIVER_IMAGE
-    add_six_markers(raw, service_motion.TIMING_IDS if timing else service_motion.MOTION_IDS)
-    checked = service_motion.analyze_timing(raw) if timing else service_motion.analyze(raw)
+    candidate["artifact_sha256"] = contract.HOME_IMAGE if home_only else contract.TIMING_IMAGE if timing else contract.SIX_DRIVER_IMAGE
+    add_six_markers(raw, stages[-1][1])
+    checked = service_motion.analyze_timing(raw, home_only=home_only) if timing else service_motion.analyze(raw)
     remote["motion_fixture"] = gate("fixture", 1, 100)
     remote["motion_handoff"] = gate("recovery", 0, 140)
-    action = "attended-2097" if timing else "attended-2019"
-    checkout = attended.verify_six_report(raw, True, timing=timing)
+    action = "attended-xy-home" if home_only else "attended-2097" if timing else "attended-2019"
+    checkout = attended.verify_six_report(raw, True, timing=timing, home_only=home_only)
     remote[action.replace("-", "_")] = dict(status="passed", flash_count=0, motion_report=raw, prior_run_id=1,
         six_driver_uart=checkout,
         motion_payload_sha256=service_motion.report_digest(raw),
@@ -720,7 +801,9 @@ def test_timed_windows_command_replays_motion_evidence(campaign, cadence_report,
         remote["motion_handoff"]["session"] = str(uuid4())
     elif damage == "early-handoff":
         remote["motion_handoff"] = gate("recovery", 0, 101)
-    if timing:
+    if home_only:
+        campaign.args.home_candidate = candidate["source_commit"]
+    elif timing:
         campaign.args.timing_candidate = candidate["source_commit"]
     else:
         campaign.args.envelope_candidate = candidate["source_commit"]
@@ -728,6 +811,6 @@ def test_timed_windows_command_replays_motion_evidence(campaign, cadence_report,
     if damage == "sg-six-stale":
         checkout["ifcnt"]["r"][1] += 1
     elif damage == "sg-wrong-grant":
-        candidate["artifact_sha256"] = contract.SIX_DRIVER_IMAGE if timing else contract.TIMING_IMAGE
+        candidate["artifact_sha256"] = contract.SIX_DRIVER_IMAGE if mode == "2097" else contract.TIMING_IMAGE
     assert (campaign.run() == 0) == (damage is None)
     assert campaign.calls == ["initial-status", "sync", "validate", "lock-check", action, "final-status"]

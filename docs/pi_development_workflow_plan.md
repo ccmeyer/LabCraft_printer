@@ -1051,6 +1051,7 @@ Use the [six isolated TMC2209 UARTs](../firmware/docs/lc001_gantry_stallguard_wi
 | Windows candidate argument | Pi action | Required Debug profile | Coverage |
 | --- | --- | --- | --- |
 | `--envelope-candidate` | `Attended-2019` | `SixDriver` | Normal XYZ travel, guarded long Z, triggered-switch homing |
+| `--home-candidate` | `Attended-XY-Home` | `GantryHome` | Home-only 2097, Z clearance then one settling and ten scored XY homes |
 | `--timing-candidate` | `Attended-2097` | `GantryTiming` | Homing repeatability, drift and coordinated XY interrupt timing |
 | `--open-air-candidate` | `Attended-2104` | `SixDriver` | Selector 2149, independent 2148 regulator homes and one 2104 train |
 
@@ -1064,23 +1065,43 @@ $runId = [guid]::NewGuid().ToString()
 .\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host 192.168.0.51 --run-id $runId --envelope-candidate $candidate --dry-run
 ```
 
-For 2097 or 2104, replace `--envelope-candidate` with the appropriate argument in the table. Start each new campaign with a new `$runId`. A rejected preview grants no hardware authority.
+For the home, timing or pressure checks, replace `--envelope-candidate` with the appropriate argument in the table. Start each new campaign with a new `$runId`. A rejected preview grants no hardware authority.
 
 Follow the [2019 procedure](#attended-production-motion-2019) for publication, sync, lock verification, interactive operator terminal and the 45-minute grant including the last ten minutes for recovery. Keep motor power OFF until prompted. Logic stays on, pressure starts at ambient, Z must remain safe with power removed, and the operator attends at the independent cutoff and E-stop. Remove heads, plate and fixtures, empty the gripper and verify clear travel and safe venting. Keep the sole Octopus on USB 3-1 with fixed wiring. Each fixture has its own confirmation and power checks.
 
 - **Open-air 2104** uses `I authorize one attended six-driver open-air 2104 on LC-001 with motor power initially off`. Confirm two connected sensors, two clear outlets, clear P/R homing travel and independent Z support. At the Windows terminal's `six-pressure` prompt switch motor power on and confirm with Y and Enter. Selector 2149 runs [the existing 2104 train](#lab-18-attended-open-air-2104) at 1.0/0.5 psi, with both regulator homes and 20 alternating pulses. The gantry remains disabled. Require both home outcomes, all 24 rows and the existing pulse freshness and settling checks. At `six-recovery` turn motor power OFF and confirm standstill, venting and reset safety.
 - **Gantry 2019** uses `I authorize one attended six-driver 2019 on LC-001 with motor power initially off`. Follow the [guarded gantry procedure](#attended-xyz-stallguard-2019) with the six-driver wiring and image. P/R remain disabled. Confirm the fixture, clearance before long Z and inhibited power at recovery. The four motion checks and 25-unit limit are unchanged.
+- **Repeated XY homes** use `I authorize one attended six-driver XY repeat-home check on LC-001 with motor power initially off`. Follow the [home-only procedure](#repeated-xy-homing-on-lc-001). The only prompts are fixture and recovery.
 - **XY timing 2097** uses `I authorize one attended six-driver 2097 on LC-001 with motor power initially off`. Follow the [timing procedure](#attended-stallguard-timing-2097). This test has the fixture and recovery prompts only. P/R remain disabled.
 
 The candidate reports `uart6=1` in SAFE, probe and FULL. Before granting the first lease, verify the same boot and build and the `uart6_ready` progress record after 1006 and 1041. With all bridges disabled the MCU reads six identities and counters, programs one device at a time and rereads all six. GCONF and CHOPCONF use readback. Write-only registers use per-write IFCNT acknowledgment. P/R use the gantry current register value `0x00081f08` and zero SGTHRS and TCOOLTHRS. These checks do not measure winding current.
 
-The Pi owns each of these three six-driver sessions and retains its lock and results across Windows sleep or SSH loss. A disconnect cannot confirm a prompt. Once the operator confirms the fixture, the Pi can continue the confirmed run without a Windows heartbeat. Stay at the cutoff and E-stop. Closing the terminal does not cancel the run. An explicit session close, expiry, loss of Pi-to-MCU renewal or a fault still stops further work. Use the physical cutoff or E-stop if necessary.
+The Pi owns each of these six-driver sessions and retains its lock and results across Windows sleep or SSH loss. A disconnect cannot confirm a prompt. Once the operator confirms the fixture, the Pi can continue the confirmed run without a Windows heartbeat. Stay at the cutoff and E-stop. Closing the terminal does not cancel the run. An explicit session close, expiry, loss of Pi-to-MCU renewal or a fault still stops further work. Use the physical cutoff or E-stop if necessary.
 
 Windows reconnects by looking up the original session and grant. Follow the [2019 reconnection procedure](#attended-production-motion-2019) to reopen the operator terminal with the same UUID or retrieve the original receipt. Each power prompt retains its original 120-second deadline, subject to session expiry. Never restart the timed command to reconnect. If a reply is lost, check the current prompt and actual power state before acting. The six-driver report omits the Windows heartbeat fields.
 
 The Pi and Windows report `six_driver_uart` with the six counter pairs (initial high byte and final low byte on the wire, +6 modulo 256), 156 UART transactions, setup milliseconds, TIM11 interrupt count and handler cycles. The final `uart6_idle` requires no additional UART transfers or interrupts, TIM11 off, no gantry DIAG fault and inactive unused bridges. The two records must belong to this FULL run. Missing evidence fails qualification.
 
 Always restore `v1.3.1`, verify SAFE 30/30 and host access. If power-off confirmation expires, leave the bench locked until attended release-only recovery. For this 2104 image the required fresh recovery confirmation is `I confirm LC-001 is vented and stationary with Z supported and motor power inhibited for regulator release recovery`. Use the original receipt and the 2019 recovery procedure. **Leave motor power OFF after restoration.** The released image expects the original shared TMC2208 harness.
+
+### Repeated XY homing on LC-001
+
+Use this first Milestone 4 check to isolate the earlier unexplained Y homing failure from travel. The `GantryHome` build selects a fixed home-only sequence in the guarded 2097 path. The ordinary `GantryTiming` image cannot satisfy this grant. Both the exact image and the non-actuating `xy_home_probe` are required. Preview on the reviewed qualification commit carrying this image.
+
+```powershell
+$runId = [guid]::NewGuid().ToString()
+.\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host 192.168.0.51 --run-id $runId --home-candidate (git rev-parse HEAD) --dry-run
+```
+
+Follow the [six-driver prerequisites](#six-driver-qualification-on-lc-001), [operator console and recovery](#attended-production-motion-2019) with the home-only grant. Start with motor power OFF and logic ON. Verify both X motors connected, gantry square, all home flags clear, optical switches working, unobstructed XYZ travel and Z safe anywhere on loss of holding torque. Keep the machine unloaded and depressurized. Stay at the independent cutoff and E-stop. The Pi can finish the confirmed sequence if Windows disconnects.
+
+1. After candidate SAFE 30/30, use the visible Windows fixture prompt to enable motor power once when safe. The Pi checks the probe, the same boot and all six drivers. P/R remain disabled. XYZ StallGuard stays at 24/20/16.
+2. Z homes once for clearance. The XY workers then home together up to eleven times using the application settings, with a 20-second deadline per home. Cycle zero establishes the origin. The next ten start from the released +250 position. There are no intervening travel legs, long Z clearance prompts, triggered-switch starts, deliberate impacts or operator scores.
+3. A failed worker, stale fine capture, asserted switch, bad release, DIAG fault, lost MCU lease or excessive span ends further attempts. At recovery verify standstill and Z support, turn motor power OFF and confirm only when reset is safe. Verify `v1.3.1` and SAFE 30/30, then leave motor power OFF on the six-driver harness.
+
+In `remote_roundtrip.attended_xy_home.motion_report` expect 1006, 1041, eleven `xy_timing_home` rows and one `xy_timing_capture` score with zero travel legs. Each cycle includes the [two home and two move records](#reading-a-six-driver-2019-home-failure) in `host_checks` under `xy_home_trace` with run ID and zero-based cycle index. Check partial reports there even when a failed worker cannot provide a final reading. A missing worker can report only its home status. These rows never renew the motion lease.
+
+The Pi and Windows independently calculate the maximum minus minimum signed fine-stop position for each axis over cycles 1–10. Both spans must be at most 25 logical units. Inspect `motion_validation.settling`, `homes` and `span` for the individual raw, confirmed and stopped readings, debounce counts, duration and release. The measurement uses controller positions and optical feedback. It cannot prove absolute mechanical position or eliminate an intermittent fault.
 
 #### Reading a six-driver 2019 home failure
 

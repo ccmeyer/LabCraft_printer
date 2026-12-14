@@ -30,11 +30,14 @@ PREVIOUS_SIX_IMAGE = "bbc549711ca2e5d265a0a10304f007cada6ac16c7b9416d910e47aec69
 # the pushed session HEAD are eligible. Never read ignored build outputs here.
 SIX_DRIVER_IMAGE = "9c94bfa2cad1a6bc67c517c3de5d97b415548e21af9453d91641c2a3d3c4fa79"
 TIMING_IMAGE = "c0cc5c91e03a0b556e51519f66b3e127158140e8a4596ec8633d55634ed390dc"
+HOME_IMAGE = "0e37b6cbc35746ae2457f59b03b9cca493daa28fbf810a64adce47ff1f76a07f"
+SIX_HOME = "I authorize one attended six-driver XY repeat-home check on LC-001 with motor power initially off"
 SIX_MOTION = "I authorize one attended six-driver 2019 on LC-001 with motor power initially off"
 SIX_PRESSURE = "I authorize one attended six-driver open-air 2104 on LC-001 with motor power initially off"
 SIX_PRESSURE_RECOVERY = "I confirm LC-001 is vented and stationary with Z supported and motor power inhibited for regulator release recovery"
 SIX_TIMING = "I authorize one attended six-driver 2097 on LC-001 with motor power initially off"
-SIX_GRANTS = {"attended-2019": SIX_MOTION, "attended-2097": SIX_TIMING, "attended-2104": SIX_PRESSURE}
+SIX_GRANTS = {"attended-2019": SIX_MOTION, "attended-2097": SIX_TIMING, "attended-2104": SIX_PRESSURE,
+              "attended-xy-home": SIX_HOME}
 LC001_UART = "/dev/ttyAMA0"
 # Immutable optimized leg of the matched LAB-84 measurement.
 LC001_OPTIMIZED_SESSION = "46a905c8-38b6-47ce-9a41-5c514cfa0f01"
@@ -78,12 +81,14 @@ def fixture_grant(action, request, *, preview=False):
 def six_image(action):
     if action not in SIX_GRANTS:
         raise ValueError("Unknown six-driver fixture")
+    if action == "attended-xy-home":
+        return HOME_IMAGE
     return TIMING_IMAGE if action == "attended-2097" else SIX_DRIVER_IMAGE
 
 
 def verify_six_fixture(action, sha256, confirmation, *, preview=False):
     if action not in SIX_GRANTS:
-        if sha256 in (SIX_DRIVER_IMAGE, TIMING_IMAGE) or confirmation in SIX_GRANTS.values():
+        if sha256 in (SIX_DRIVER_IMAGE, TIMING_IMAGE, HOME_IMAGE) or confirmation in SIX_GRANTS.values():
             raise ValueError("A six-driver fixture requires its own action")
         return False
     if sha256 != six_image(action):
@@ -96,6 +101,7 @@ def verify_six_fixture(action, sha256, confirmation, *, preview=False):
 def six_sequence(action):
     check = {
         "attended-2019": "2019 app homing, XY reversals, diagonals, live long-Z clearance and triggered home",
+        "attended-xy-home": "2097 Z clearance, one settling XY home and ten scored XY homes, no travel legs",
         "attended-2097": "2097 app homing, baseline homes, isolated X/Y/diagonal pairs, six combined legs and repeat home",
         "attended-2104": "2148 P/R homes, R then P readiness, ten alternating open-air 2104 pairs",
     }[action]

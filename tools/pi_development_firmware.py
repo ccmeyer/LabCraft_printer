@@ -658,7 +658,8 @@ def execute_firmware(request, owner):
     workflow_config = Path(request["workflow_config"]).resolve()
     remote_root = Path(request["remote_session_root"]).resolve()
     session_id = owner.id
-    timing2097 = request["action"] == "attended-2097"
+    home_only = request["action"] == "attended-xy-home"
+    timing2097 = home_only or request["action"] == "attended-2097"
     envelope = timing2097 or request["action"] == "attended-2019"
     motion = envelope or request["action"] == "attended-2002"
     six = request["action"] in SIX_GRANTS
@@ -1117,7 +1118,7 @@ def execute_firmware(request, owner):
                         raise ValueError("Attended diagnostic stopped; inspect the collector evidence")
                     raw = result[evidence_key + "_report"]
                     if timing2097:
-                        checked = service_motion.analyze_timing(raw)
+                        checked = service_motion.analyze_timing(raw, home_only=home_only)
                     elif envelope:
                         checked = service_motion.analyze(raw, stallguard=True)
                     elif motion:
@@ -1128,7 +1129,8 @@ def execute_firmware(request, owner):
                     if six:
                         if report["motion_fixture"] != service_motion.gate_receipt(owner.conn, owner.id, fixture):
                             raise ValueError("Changed six-driver power confirmation")
-                        result["six_driver_uart"] = attended_pressure.verify_six_report(raw, envelope, timing=timing2097)
+                        result["six_driver_uart"] = attended_pressure.verify_six_report(
+                            raw, envelope, timing=timing2097, home_only=home_only)
                     if envelope and not timing2097 and (result["motion_validation"]["session"] != owner.id or
                             service_motion.gate_receipt(owner.conn, owner.id, "long-z") != {
                                 k: v for k, v in result["motion_validation"]["clearance"].items()
@@ -1530,6 +1532,8 @@ def firmware_session(request, attendance_fd=None):
                             "attended-socket6" if request.get("attended_confirmation") == SOCKET6_MOTOR_RECOVERY else "attended-2019")
                         if request.get("attended_confirmation") == RECOVER_2019 and request["development_artifact_sha256"] in (TIMING_IMAGE, PREVIOUS_TIMING_IMAGE):
                             expected_action = "attended-2097"
+                        if request.get("attended_confirmation") == RECOVER_2019 and request["development_artifact_sha256"] == HOME_IMAGE:
+                            expected_action = "attended-xy-home"
                         if request.get("attended_confirmation") == SIX_PRESSURE_RECOVERY:
                             if request["development_artifact_sha256"] not in (SIX_DRIVER_IMAGE, PREVIOUS_SIX_IMAGE):
                                 raise RuntimeError("Wrong six-driver pressure recovery image")
@@ -1978,6 +1982,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--app-mcu-id", help="Single-use attended app-to-MCU suite UUID")
     parser.add_argument("--production-service-id", help="Single-use passive Production service UUID")
     parser.add_argument("--pressure-freshness-id", help="Single-use attended LC-001 pressure diagnostic UUID")
+    parser.add_argument("--attended-xy-home-id", help="Single-use GantryHome session UUID")
     parser.add_argument("--attended-2097-id", help="Single-use GantryTiming session UUID")
     parser.add_argument("--attended-2019-id", help="Single-use SixDriver motion session UUID")
     parser.add_argument("--attended-print-id", help="Single-use Production operator print session UUID")
@@ -2075,9 +2080,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise FirmwareWorkflowError("Fresh socket 6 motor-power isolation confirmation required")
             if recovery_parent["action"] == "attended-print" and args.attended_confirmation != pilot_contract.PRINT_RECOVERY:
                 raise FirmwareWorkflowError("Fresh unloaded, vented, stationary and inhibited confirmation required")
-            if recovery_parent["action"] in ("attended-2019", "attended-2097") and args.attended_confirmation != pilot_contract.RECOVER_2019:
+            if recovery_parent["action"] in ("attended-2019", "attended-2097", "attended-xy-home") and args.attended_confirmation != pilot_contract.RECOVER_2019:
                 raise FirmwareWorkflowError("Fresh standstill and inhibited-power confirmation required for gantry motion recovery")
-            if (recovery_parent["schema_name"] != SCHEMA_NAME or recovery_parent["action"] not in ("safe-pilot", "attended-2019", "attended-2097", "attended-2104", "attended-print", "attended-socket6", "attended-driver1")
+            if (recovery_parent["schema_name"] != SCHEMA_NAME or recovery_parent["action"] not in ("safe-pilot", "attended-2019", "attended-2097", "attended-xy-home", "attended-2104", "attended-print", "attended-socket6", "attended-driver1")
                     or recovery_parent["pi_target"] != [args.pi_user, args.pi_host] or not remote.get("bench_entry")
                     or remote["final_firmware_role"] != "recovery-required" or
                     str(UUID(recovery_parent["transaction_id"])) != remote["transaction_id"]):
@@ -2386,7 +2391,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             original_sha = _sha256_bytes(_git_bytes(REPO_ROOT, f"{runner_commit}:{ARTIFACT_RELATIVE_PATH}"))
             if original_sha != prior["development"]["sha256"] or provenance["released"] != prior["released"]:
                 raise FirmwareWorkflowError("Original runner or pinned recovery release provenance changed")
-            if recovery_parent["action"] in ("attended-2019", "attended-2097", "attended-2104", "attended-print", "attended-socket6", "attended-driver1"):
+            if recovery_parent["action"] in ("attended-2019", "attended-2097", "attended-xy-home", "attended-2104", "attended-print", "attended-socket6", "attended-driver1"):
                 request.update(motion_recovery=True, pilot_target_policy=pilot_contract.LC001_WIRED_POLICY,
                                attended_confirmation=args.attended_confirmation)
             request.update(recovery_of=report["recovery_of"], bench_mode=True, pilot_expires_utc=args.pilot_expires_utc,

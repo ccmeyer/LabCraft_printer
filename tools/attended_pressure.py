@@ -62,11 +62,14 @@ def valid_checkout(metrics):
                     (metrics[k] & 255) == ((metrics[k] >> 8) + 6) % 256 for k in SIX_AXES))
 
 
-def verify_six_report(raw, motion, *, timing=False):
+def verify_six_report(raw, motion, *, timing=False, home_only=False):
+    if home_only and not timing:
+        raise ValueError("Repeated homes require the guarded 2097 fixture")
     if timing and not motion:
         raise ValueError("Timing requires the gantry fixture")
     verify_six_build(raw["results"], True, timing=timing)
-    ids = service_motion.TIMING_IDS if timing else service_motion.MOTION_IDS if motion else PRESSURE_IDS
+    ids = (service_motion.HOME_IDS if home_only else service_motion.TIMING_IDS if timing
+           else service_motion.MOTION_IDS if motion else PRESSURE_IDS)
     checks = [c for c in raw["host_checks"] if c["name"] == "six_driver_uart"]
     if (len(checks) != 2 or [r["test_id"] for r in raw["results"]] != ids or
             any(c["pass"] is not True or c["details"]["run_id"] != raw["run_id"] or
@@ -217,7 +220,7 @@ class ServiceMotionSession(MotionSession):
                 return False
             if stage == "service_motion_stopped":
                 self.stopped = bool(run == self.full_run and self.confirmed and not self.stopped and
-                                    [r["test_id"] for r in rows] == service_motion.TIMING_IDS)
+                                    [r["test_id"] for r in rows] == self.inventory)
                 return self.stopped
         if stage == "service_motion_stopped":
             self.stopped = bool(run == self.full_run and self.confirmed and self.clearance and
@@ -296,10 +299,19 @@ class TimingSession(SixMotionSession):
     probe_name = "xy_timing_probe"
 
 
+class RepeatHomeSession(TimingSession):
+    inventory = service_motion.HOME_IDS
+    stages = service_motion.HOME_STAGES
+    token_prefix = "six-xy-home:"
+    probe_name = "xy_home_probe"
+    home_only = True
+
+
 # Each action binds the selector, admission token namespace, capability and
 # fixture together. The child can only consume a permit issued for its action.
 SCOPES = {"attended-2002": MotionSession, "attended-2019": SixMotionSession,
-          "attended-2097": TimingSession, "attended-2104": SixPressureSession}
+          "attended-2097": TimingSession, "attended-xy-home": RepeatHomeSession,
+          "attended-2104": SixPressureSession}
 
 
 def collect(session, directory, scope_type):

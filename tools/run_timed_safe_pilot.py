@@ -139,7 +139,8 @@ def execute(args, parent, *, started, started_utc, run=invoke):
         common["SshIdentityFile"] = str(args.ssh_identity_file.resolve(strict=True))
     root = parent / args.run_id
     root.mkdir(parents=True, exist_ok=False)  # Atomic claim. A disconnect must never restart the campaign.
-    timing = getattr(args, "timing_candidate", None)
+    home_only = getattr(args, "home_candidate", None)
+    timing = home_only or getattr(args, "timing_candidate", None)
     envelope = timing or getattr(args, "envelope_candidate", None)
     motion = envelope or getattr(args, "motion_candidate", None)
     open_air = getattr(args, "open_air_candidate", None)
@@ -147,7 +148,7 @@ def execute(args, parent, *, started, started_utc, run=invoke):
     service = getattr(args, "production_service_candidate", None)
     idle = app_mcu or service
     candidate = motion or idle or open_air or getattr(args, "pressure_candidate", None)
-    motor_action = ("attended-2097" if timing else "attended-2019" if envelope else
+    motor_action = ("attended-xy-home" if home_only else "attended-2097" if timing else "attended-2019" if envelope else
                     "attended-2104" if open_air else None)
     measurement = ("production_service" if service else "app_mcu" if app_mcu else
                    motor_action.replace("-", "_") if motor_action else "attended_2002" if motion else "pressure_freshness")
@@ -195,7 +196,9 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                 scope = dict(Attended2104Id=args.run_id, CandidateCommit=[candidate],
                              AttendedConfirmation=args.attended_confirmation)
             if motion:
-                scope = dict({"Attended2097Id" if timing else "Attended2019Id" if envelope else "Attended2002Id": args.run_id}, CandidateCommit=[candidate],
+                id_key = ("AttendedXyHomeId" if home_only else "Attended2097Id" if timing else
+                          "Attended2019Id" if envelope else "Attended2002Id")
+                scope = dict({id_key: args.run_id}, CandidateCommit=[candidate],
                              AttendedConfirmation=args.attended_confirmation)
             output = step(pilot_step, FIRMWARE, pilot_step.title(), BenchMode=True, Execute=True,
                           PilotExpiresUtc=args.expires_utc, ReleasedTag=RELEASE_TAG,
@@ -262,7 +265,8 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                 import attended_pressure
                 contract.verify_six_fixture(motor_action, stages[0]["artifact_sha256"], args.attended_confirmation)
                 checkout = attended_pressure.verify_six_report(
-                    probe["motion_report" if motion else "pressure_report"], bool(envelope), timing=bool(timing))
+                    probe["motion_report" if motion else "pressure_report"], bool(envelope), timing=bool(timing),
+                    home_only=bool(home_only))
                 if checkout != probe["six_driver_uart"]:
                     raise ValueError("Windows could not reproduce six-driver checkout")
                 fixture = remote["motion_fixture"]
@@ -275,7 +279,7 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                 record["six_driver_uart"] = checkout
             if motion:
                 if envelope:
-                    checked = (service_motion.analyze_timing(probe["motion_report"]) if timing else
+                    checked = (service_motion.analyze_timing(probe["motion_report"], home_only=bool(home_only)) if timing else
                                service_motion.analyze(probe["motion_report"], stallguard=True))
                 else:
                     checked = motion_completion_report.analyze(probe["motion_report"])
@@ -336,6 +340,7 @@ def main(argv=None):
     candidates.add_argument("--app-mcu-candidate", help="Exact reviewed HEAD for the attended app transport suite")
     candidates.add_argument("--pressure-candidate", help="Exact reviewed HEAD for the count-only sensor diagnostic")
     candidates.add_argument("--envelope-candidate", help="Exact SixDriver HEAD for attended 2019")
+    candidates.add_argument("--home-candidate", help="Exact GantryHome HEAD for repeated XY homes only")
     candidates.add_argument("--timing-candidate", help="Exact GantryTiming HEAD for attended 2097")
     candidates.add_argument("--motion-candidate", help="Exact reviewed HEAD for attended head-free 2002")
     candidates.add_argument("--open-air-candidate", help="Exact SixDriver HEAD for attended open-air 2104")
@@ -355,7 +360,8 @@ def main(argv=None):
             raise ValueError("Use a canonical run UUID and a dedicated absolute evidence root outside Git")
         if args.execute and (not (args.operator or "").strip() or not args.expires_utc):
             raise ValueError("An attended operator and a current session deadline are required")
-        motor_action = ("attended-2097" if args.timing_candidate else "attended-2019" if args.envelope_candidate
+        motor_action = ("attended-xy-home" if args.home_candidate else
+                        "attended-2097" if args.timing_candidate else "attended-2019" if args.envelope_candidate
                         else "attended-2104" if args.open_air_candidate else None)
         if motor_action and args.execute and args.attended_confirmation != contract.SIX_GRANTS[motor_action]:
             raise ValueError("A fresh six-driver fixture confirmation is required")
@@ -368,7 +374,7 @@ def main(argv=None):
             raise ValueError("A fresh attended app-to-MCU fixture confirmation is required")
         if args.production_service_candidate and args.execute and args.attended_confirmation != contract.PRODUCTION_SERVICE_CONFIRMATION:
             raise ValueError("A fresh attended passive Production fixture confirmation is required")
-        candidate = args.timing_candidate or args.envelope_candidate or args.production_service_candidate or args.motion_candidate or args.app_mcu_candidate or args.open_air_candidate or args.pressure_candidate
+        candidate = args.home_candidate or args.timing_candidate or args.envelope_candidate or args.production_service_candidate or args.motion_candidate or args.app_mcu_candidate or args.open_air_candidate or args.pressure_candidate
         images = (firmware.local_pilot_images([candidate], RELEASE_TAG, head, single_candidate=True,
                                               production_service=bool(args.production_service_candidate))
                   if candidate else firmware.local_pilot_images(list(CANDIDATES), RELEASE_TAG, head))
@@ -388,7 +394,7 @@ def main(argv=None):
                 return 0
             if motor_action:
                 print(json.dumps({"run_id": args.run_id, "action": motor_action, "images": images,
-                    "selector": 2149 if args.open_air_candidate else int(motor_action[-4:]),
+                    "selector": 2149 if args.open_air_candidate else 2097 if args.home_candidate else int(motor_action[-4:]),
                     **({"train_count": 1} if args.open_air_candidate else {}),
                     "sequence": contract.six_sequence(motor_action), "release": RELEASE_TAG,
                     "recovery_reserve_s": 600}, indent=2))

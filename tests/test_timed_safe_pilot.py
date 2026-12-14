@@ -73,7 +73,7 @@ def campaign(tmp_path, monkeypatch):
         calls.append(name)
         assert script == (runner.FIRMWARE if name in ("lock-check", "safe-pilot") or name.startswith("attended-") else runner.HOST)
         actions = dict(zip(runner.STEPS, ["Status", "Sync", "Validate", "Pilot-Lock-Status", "Safe-Pilot", "Status"]))
-        assert params["Action"] == (name.capitalize() if name.startswith("attended-") else actions[name])
+        assert params["Action"] == (name.title() if name.startswith("attended-") else actions[name])
         directory = root / "fresh"
         directory.mkdir(parents=True)
         output = ""
@@ -102,12 +102,14 @@ def campaign(tmp_path, monkeypatch):
             assert params["PilotExpiresUtc"] == args.expires_utc
             (directory / "roundtrip.json").write_text(json.dumps(pilot))
             output = "Firmware wrapper elapsed_ms=260000\n"
-        elif name in ("attended-2019", "attended-2097"):
-            timing = name == "attended-2097"
-            assert params["Attended2097Id" if timing else "Attended2019Id"] == key
+        elif name in ("attended-2019", "attended-2097", "attended-xy-home"):
+            arg, id_key = {"attended-2019": ("envelope_candidate", "Attended2019Id"),
+                           "attended-2097": ("timing_candidate", "Attended2097Id"),
+                           "attended-xy-home": ("home_candidate", "AttendedXyHomeId")}[name]
+            assert params[id_key] == key
             assert params["AttendedConfirmation"] == args.attended_confirmation
             assert args.attended_confirmation == runner.contract.SIX_GRANTS[name]
-            assert params["CandidateCommit"] == [args.timing_candidate if timing else args.envelope_candidate] and params["BenchMode"] and params["Execute"]
+            assert params["CandidateCommit"] == [getattr(args, arg)] and params["BenchMode"] and params["Execute"]
             (directory / "roundtrip.json").write_text(json.dumps(pilot))
             output = "Firmware wrapper elapsed_ms=420000"
         elif name == "attended-2002":
@@ -229,6 +231,7 @@ def test_pressure_session_requires_release_and_separate_pressure_receipt(campaig
 @pytest.mark.parametrize("option,action,selector", [
     ("envelope", "attended-2019", 2019),
     ("timing", "attended-2097", 2097),
+    ("home", "attended-xy-home", 2097),
     ("open-air", "attended-2104", 2149),
 ])
 def test_six_driver_preview_is_local_and_image_specific(option, action, selector, tmp_path, monkeypatch, capsys):

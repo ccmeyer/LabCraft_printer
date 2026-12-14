@@ -128,6 +128,14 @@ The focused simulated sessions cover interrupted START, a wrong fixture permit, 
 
 The separate `tests/test_pi_development_firmware.py` provenance checks compare the working binary with Git HEAD. Run them on the completed milestone commit after every timestamped rebuild. A staged binary alone cannot satisfy the identity check.
 
+## Milestone 4 repeated XY homing
+
+The first physical check is [home-only 2097](../../docs/pi_development_workflow_plan.md#repeated-xy-homing-on-lc-001). Build with `powershell -ExecutionPolicy Bypass -File firmware/scripts/build_firmware_headless.ps1 -Config Debug -DiagnosticsProfile GantryHome`. This isolated build uses the existing timing probes for the fine seek, a dedicated non-actuating selector response and the same six-driver controller. The application and the twelve-leg timing test keep their original paths. No driver configuration, home rates, limit logic or control messages change.
+
+The reviewed Debug image `LabCraft_firmware_gantry_home.bin` is 328,024 bytes with 97,984 bytes of linked RAM. Its SHA-256 is `0e37b6cbc35746ae2457f59b03b9cca493daa28fbf810a64adce47ff1f76a07f`. Only an exact tracked qualification revision is eligible. The consolidation branch keeps Production. Roll back the source and tooling together to `30a909ae` if necessary. Hardware recovery always uses the prevalidated released image, inhibited power and strict SAFE.
+
+The first XY home verifies release and establishes the origin. A successful repeat must finish with both switches clear and both logical positions at +250. The MCU stops at the first failed attempt or span above 25 units. Ten scored repeats with per-axis records are required for a pass. Keep any incomplete trace and investigate before another session. The earlier Y incident remains unexplained pending physical evidence.
+
 ## Complete change inventory
 
 Paths are relative to the repository at 6ae9437e. The action applies to the changed portion of each file.

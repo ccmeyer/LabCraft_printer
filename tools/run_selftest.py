@@ -1659,6 +1659,7 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
         # rolls over. This is evidence only, never a readiness or pass signal.
         regulator_home = deque(maxlen=2)
         regulator_setup = deque(maxlen=128)
+        home_trace_count = 0
         gantry_home = deque(maxlen=4)  # One home and one last-move row per axis.
         operator_prompted_stages: set[str] = set()
         operator_control_seq8 = 4
@@ -1800,9 +1801,16 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
                                 and attended_pressure.selector == 2149):
                             regulator_home.append(last_progress)
                         if (stage in ("gantry_home", "gantry_move") and profile == "FULL"
-                                and getattr(attended_pressure, "six", False) and attended_pressure.selector == 2019):
-                            # Failure evidence only. Do not issue a RESUME for either row.
+                                and getattr(attended_pressure, "six", False) and envelope):
+                            # Evidence only. Never issue RESUME for either row.
                             gantry_home.append(last_progress)
+                            if getattr(attended_pressure, "home_only", False):
+                                home_trace_count += 1
+                                if home_trace_count <= 4 * (len(attended_pressure.inventory) - 3):
+                                    host_checks.append({"name": "xy_home_trace", "pass": passed,
+                                        "details": dict(run_id=run_id, seq=len(results)-2, metrics=last_progress)})
+                                elif not pressure_revoked:
+                                    stop_pressure_run()
                         elif attended_pressure is not None and profile == "FULL" and not pressure_revoked:
                             if (stage == "reg_setup" and getattr(attended_pressure, "six", False)
                                     and attended_pressure.selector == 2149):

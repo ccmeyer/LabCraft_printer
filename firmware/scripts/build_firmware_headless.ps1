@@ -5,7 +5,7 @@ param(
   [string]$ArtifactFileName,
   [ValidateSet("Native2209","Legacy2208")]
   [string]$HardwareProfile = "Native2209",
-  [ValidateSet("Developer","Production","GantryTiming","SixDriver")]
+  [ValidateSet("Developer","Production","GantryTiming","GantryHome","SixDriver")]
   [string]$DiagnosticsProfile = "Production",
   [string]$ProductionBuildDirectory = ""
 )
@@ -15,7 +15,8 @@ Set-StrictMode -Version Latest
 
 $ProjName = "LabCraft_firmware"
 
-$gantryTiming = $DiagnosticsProfile -eq "GantryTiming"
+$homeRepeat = $DiagnosticsProfile -eq "GantryHome"
+$gantryTiming = $homeRepeat -or $DiagnosticsProfile -eq "GantryTiming"
 $leased = $gantryTiming -or $DiagnosticsProfile -eq "SixDriver"
 $native = $HardwareProfile -eq "Native2209"
 $developer = $DiagnosticsProfile -ne "Production" -or !$native
@@ -29,6 +30,7 @@ if ($DiagnosticsProfile -eq "Production" -and $Config -ne "Debug") {
 }
 if (-not $PSBoundParameters.ContainsKey("ArtifactFileName")) {
   $ArtifactFileName = if (!$native) { "LabCraft_firmware_legacy2208_$DiagnosticsProfile.bin" }
+                      elseif ($homeRepeat) { "LabCraft_firmware_gantry_home.bin" }
                       elseif ($gantryTiming) { "LabCraft_firmware_gantry_timing.bin" }
                       elseif ($leased) { "LabCraft_firmware_six_driver.bin" }
                       elseif ($developer) { "LabCraft_firmware_developer.bin" }
@@ -59,6 +61,7 @@ if ($developer) {
   $profileOptions = @("-D", "LC_PRODUCTION_DIAGNOSTICS=$diagnosticBase",
                       "-D", "LC_SIX_DRIVER_UART=$([int]$native)",
                       "-D", "LC_LEASED_DRIVERS=$([int]$leased)")
+  if ($homeRepeat) { $profileOptions += @("-D", "LC_XY_HOME_REPEAT=1") }
   if ($gantryTiming) { $profileOptions += @("-D", "LC_GANTRY_TIMING=1") }
   $buildDirectory = Join-Path $env:TEMP ("labcraft_developer_" + [guid]::NewGuid())
   $artifactDir = Join-Path $artifactDir "developer"
@@ -142,7 +145,8 @@ if ($Config -eq "Debug") {
       $imageText.Contains("[MotorGuard] setup=") -ne $native -or
       $imageText.Contains("sg_xyz=1") -ne $native -or
       $imageText.Contains("sg_timing=1") -ne $gantryTiming -or
-      $imageText.Contains("xy_step_phase") -ne $gantryTiming -or
+      $imageText.Contains("xy_home_probe") -ne $homeRepeat -or
+      $imageText.Contains("xy_step_phase") -ne ($gantryTiming -and !$homeRepeat) -or
       ($native -and ($imageText.Contains("tmc2208_production_mres3_config") -or
                      !$imageText.Contains("stage=uart6_ready") -or !$imageText.Contains("stage=uart6_idle"))) -or
       ($leased -and !$imageText.Contains("service_motion_ready")) -or

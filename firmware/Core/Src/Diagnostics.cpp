@@ -573,7 +573,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
     }
     if (serviceMotion && !request.fullProfile) {
       if (emitBuild() && emitBoot() && !failed)
-#if LC_GANTRY_TIMING
+#if LC_XY_HOME_REPEAT
+        runOne(2097, "xy_home_probe", true, "selector=2097;actuated=0");
+#elif LC_GANTRY_TIMING
         runOne(2097, "xy_timing_probe", true, "selector=2097;actuated=0");
 #else
         runOne(2019, "service_motion_probe", true, "selector=2019;actuated=0");
@@ -1098,7 +1100,8 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                                 orchestrator._argsHomeX, xNext, *Stepper::stepperX(), xDiag);
                             const bool haveY = GantryHomeTrace::readCompleted(
                                 orchestrator._argsHomeY, yNext, *Stepper::stepperY(), yDiag);
-                            if (serviceMotion && !(bothDone && xDone && yDone && xDiag.success && yDiag.success)) {
+                            if (serviceMotion && (LC_XY_HOME_REPEAT ||
+                                !(bothDone && xDone && yDone && xDiag.success && yDiag.success))) {
                               reportHome('x', haveX ? &xDiag : nullptr, BIT_HOME_X_DONE);
                               reportHome('y', haveY ? &yDiag : nullptr, BIT_HOME_Y_DONE);
                             }
@@ -6601,11 +6604,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         // envelope and home checks above. No legacy TMC2208 checkout.
                         auto measure2097 = [&]() -> bool {
                           using namespace MotionQualificationMath;
-                          AxisHomeSample xSettle{}, ySettle{};
-                          if (!serviceMotionStarted || cadenceFault() ||
-                              !runZClearanceHomePreflight("timing_z_home", kHomeTimeoutMs) ||
-                              Stepper::stepperZ()->getLastHomeDiagnosticSnapshot().finalBackoffPositionSteps !=
-                                  GantryTestHome::position) return false;
                           auto ready = [&]() {
                             return !_selfTestAbortRequested && !schedulingState.saturated &&
                                 !cadenceFault() && MotorGuard_Verify();
@@ -6616,6 +6614,21 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                                 ready() && x.finalBackoffSteps == GantryTestHome::position &&
                                 y.finalBackoffSteps == GantryTestHome::position;
                           };
+#if LC_XY_HOME_REPEAT
+                          XyHomeTrace::RepeatAxis xAxis{}, yAxis{};
+                          auto clear = [&]() {
+                            for (auto* motor : {Stepper::stepperX(), Stepper::stepperY(), Stepper::stepperZ()})
+                              if (motor->isBusy() || motor->isLimitAssertedForDiagnostics()) return false;
+                            return ready();
+                          };
+                          if (!clear()) return false;
+#endif
+                          if (!serviceMotionStarted || cadenceFault() ||
+                              !runZClearanceHomePreflight("timing_z_home", kHomeTimeoutMs) ||
+                              Stepper::stepperZ()->getLastHomeDiagnosticSnapshot().finalBackoffPositionSteps !=
+                                  GantryTestHome::position) return false;
+#if !LC_XY_HOME_REPEAT
+                          AxisHomeSample xSettle{}, ySettle{};
                           sendProgressStage("timing_settle");
                           if (!home(xSettle, ySettle)) return false;
 
@@ -6632,19 +6645,29 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             const auto pos = Gantry::instance()->getPosition();
                             return pos.x == point.x && pos.y == point.y;
                           };
+#endif
                           char row[208];
                           unsigned leg = 0;
                           auto measureHome = [&](unsigned seq, XyHomeTrace::Reading& reading) {
                             sendProgressStage("timing_xy_home");
                             AxisHomeSample x{}, y{};
+#if LC_XY_HOME_REPEAT
+                            if (!clear()) return false;
+#endif
                             if (!home(x, y)) return false;
                             const auto sx = Stepper::stepperX()->getLastHomeDiagnosticSnapshot();
                             const auto sy = Stepper::stepperY()->getLastHomeDiagnosticSnapshot();
                             reading.x = x.limitTriggerSteps;
                             reading.y = y.limitTriggerSteps;
+#if LC_XY_HOME_REPEAT
+                            const bool ok = clear() &&
+                                xAxis.accept(sx, seq == 0, GantryTestHome::position) &&
+                                yAxis.accept(sy, seq == 0, GantryTestHome::position);
+#else
                             const bool ok = sx.fine.valid && sy.fine.valid &&
                                 sx.startPositionSteps == anchor.x &&
                                 sy.startPositionSteps == (seq >= 4 && seq <= 7 ? anchor.y : GantryTestHome::position);
+#endif
                             const int len = snprintf(row, sizeof(row),
                                 "seq=%u;legs=%u;xs=%ld;xr=%ld;xc=%ld;xf=%ld;xg=%lu;ys=%ld;yr=%ld;yc=%ld;yf=%ld;yg=%lu",
                                 seq, leg, long(sx.startPositionSteps), long(sx.fine.raw),
@@ -6654,6 +6677,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             return len > 0 && size_t(len) < sizeof(row) &&
                                 runOne(2097, "xy_timing_home", ok, row) && ok && ready();
                           };
+#if !LC_XY_HOME_REPEAT
                           auto measurePair = [&](unsigned index) {
                             const auto& end = ends[index];
                             const uint32_t dx = absDiffSteps(anchor.x, end.x);
@@ -6706,12 +6730,17 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             }
                             return ready();
                           };
+#endif
                           auto score = [&](unsigned xd, unsigned yd, bool passed) {
                             snprintf(row, sizeof(row), "legs=%u;xd=%u;yd=%u", leg, xd, yd);
                             return runOne(2097, "xy_timing_capture", passed, row) && passed;
                           };
+#if LC_XY_HOME_REPEAT
+                          return XyHomeTrace::repeat(measureHome, score);
+#else
                           return XyHomeTrace::run(measureHome, [&]() { return travel(anchor); },
                                                   measurePair, score);
+#endif
                         };
                         if (!measure2097()) aborted = true;
                         return finishSelfTestNow();

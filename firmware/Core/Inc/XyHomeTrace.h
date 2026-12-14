@@ -45,6 +45,45 @@ inline bool within(const Reading& a, const Reading& b) {
     return distance(a.x, b.x) <= limit && distance(a.y, b.y) <= limit;
 }
 
+// Home-only 2097 uses the same guarded workers and fine-seek snapshots.
+// Cycle zero establishes the origin. It must release correctly, but its
+// arbitrary starting coordinate cannot be compared to subsequent stops.
+constexpr unsigned repeats = 10;
+
+struct RepeatAxis {
+    uint32_t generation = 0;
+
+    template<typename Snapshot>
+    bool accept(const Snapshot& s, bool settling, int32_t position) {
+        if (!s.success || !s.fine.valid || s.fine.generation <= generation ||
+            s.trace.initial || s.trace.finalRaw || s.trace.saturated || !s.trace.fineSeen ||
+            s.moveTimeoutCount || s.moveStartFailureCount ||
+            (!settling && s.startPositionSteps != position) ||
+            s.finalBackoffPositionSteps != position || s.endPositionSteps != position)
+            return false;
+        generation = s.fine.generation;
+        return true;
+    }
+};
+
+template<typename Home, typename Result>
+bool repeat(Home home, Result result) {
+    Reading low{}, high{}, sample{};
+    if (!home(0u, sample)) return false;
+    for (unsigned seq = 1; seq <= repeats; ++seq) {
+        if (!home(seq, sample)) return false;
+        if (seq == 1) low = high = sample;
+        if (sample.x < low.x) low.x = sample.x;
+        if (sample.x > high.x) high.x = sample.x;
+        if (sample.y < low.y) low.y = sample.y;
+        if (sample.y > high.y) high.y = sample.y;
+        const bool pass = within(low, high);
+        if (!pass || seq == repeats)
+            return result(distance(high.x, low.x), distance(high.y, low.y), pass) && pass;
+    }
+    return false;
+}
+
 // Each measured home re-zeroes the axes. Compare stopped positions against
 // the original reference, never against a potentially displaced travel run.
 // The final return and its no-travel repeat are a single measurement pair.

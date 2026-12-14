@@ -15,6 +15,12 @@
 #ifndef LC_GANTRY_TIMING
 #define LC_GANTRY_TIMING 0
 #endif
+#ifndef LC_XY_HOME_REPEAT
+#define LC_XY_HOME_REPEAT 0
+#endif
+#if LC_XY_HOME_REPEAT && !LC_GANTRY_TIMING
+#error "Repeat homes require the leased six-driver 2097 build"
+#endif
 #if (LC_SIX_DRIVER_UART != 0 && LC_SIX_DRIVER_UART != 1) || (LC_LEASED_DRIVERS != 0 && LC_LEASED_DRIVERS != 1)
 #error "Invalid motor hardware or fixture selection"
 #endif

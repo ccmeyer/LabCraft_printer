@@ -172,6 +172,82 @@ void checkAccelerationBound(const CoordinatedXyPlan& plan) {
 TEST_GROUP(CoordinatedXyPlanner) {
 };
 
+TEST(CoordinatedXyPlanner, RepeatHomeSeparatesSettlingAndScoresFullSpans) {
+  unsigned calls = 0, scores = 0;
+  const bool pass = XyHomeTrace::repeat([&](unsigned seq, XyHomeTrace::Reading& sample) {
+    CHECK_EQUAL(calls, seq);
+    ++calls;
+    sample.x = seq ? int32_t(seq) - 2 : 99999;
+    sample.y = seq ? (seq == 10 ? -13 : 12) : -99999;
+    return true;
+  }, [&](unsigned dx, unsigned dy, bool ok) {
+    ++scores;
+    CHECK_EQUAL(9, dx);
+    CHECK_EQUAL(25, dy);
+    return ok;
+  });
+  CHECK(pass);
+  CHECK_EQUAL(11, calls);
+  CHECK_EQUAL(1, scores);
+}
+
+TEST(CoordinatedXyPlanner, RepeatStopsAtFirstExcessSpanOrIncompleteHome) {
+  for (unsigned mode = 0; mode < 4; ++mode) {
+    unsigned calls = 0, scores = 0;
+    const bool pass = XyHomeTrace::repeat([&](unsigned seq, XyHomeTrace::Reading& sample) {
+      ++calls;
+      if (mode == 0 || (mode == 1 && seq == 5)) return false;
+      int32_t pos = seq == 2 ? -13 : seq == 3 ? 13 : 0;
+      if (mode == 2) sample.x = pos;
+      if (mode == 3) sample.y = pos;
+      return true;
+    }, [&](unsigned dx, unsigned dy, bool ok) {
+      ++scores;
+      CHECK_FALSE(ok);
+      CHECK_EQUAL(26, dx + dy);
+      return true;
+    });
+    CHECK_FALSE(pass);
+    CHECK_EQUAL(mode == 0 ? 1 : mode == 1 ? 6 : 4, calls);
+    CHECK_EQUAL(mode >= 2 ? 1 : 0, scores);
+  }
+}
+
+TEST(CoordinatedXyPlanner, RepeatRequiresFreshFineStopAndReleasedSwitch) {
+  struct Snapshot {
+    bool success = true;
+    struct { bool valid = true; unsigned generation = 1; } fine;
+    struct { bool initial = false, finalRaw = false, saturated = false, fineSeen = true; } trace;
+    unsigned moveTimeoutCount = 0, moveStartFailureCount = 0;
+    int startPositionSteps = 0, finalBackoffPositionSteps = 250, endPositionSteps = 250;
+  } s;
+  XyHomeTrace::RepeatAxis axis{};
+  CHECK(axis.accept(s, true, 250));
+  ++s.fine.generation;
+  CHECK_FALSE(axis.accept(s, false, 250));
+  s.startPositionSteps = 250;
+  CHECK(axis.accept(s, false, 250));
+  CHECK_FALSE(axis.accept(s, false, 250));
+  ++s.fine.generation;
+  for (unsigned fault = 0; fault < 10; ++fault) {
+    auto bad = s;
+    switch (fault) {
+      case 0: bad.trace.initial = true; break;
+      case 1: bad.trace.finalRaw = true; break;
+      case 2: bad.trace.fineSeen = false; break;
+      case 3: bad.trace.saturated = true; break;
+      case 4: bad.fine.valid = false; break;
+      case 5: bad.finalBackoffPositionSteps--; break;
+      case 6: bad.endPositionSteps--; break;
+      case 7: bad.moveStartFailureCount++; break;
+      case 8: bad.moveTimeoutCount++; break;
+      case 9: bad.success = false; break;
+    }
+    CHECK_FALSE(axis.accept(bad, false, 250));
+  }
+  CHECK(axis.accept(s, false, 250));
+}
+
 TEST(CoordinatedXyPlanner, Guarded2097RequiresRawConfirmedAndHandledSameFineMove) {
   XyHomeTrace::FineSeek s{};
   s.assertion(11, 38);

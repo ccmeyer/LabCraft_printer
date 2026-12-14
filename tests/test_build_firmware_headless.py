@@ -52,12 +52,14 @@ out.parent.mkdir(exist_ok=True)
 native = ('LC_SIX_DRIVER_UART=0' not in sys.argv) != (mode == 'wrong-hardware')
 leased = ('LC_LEASED_DRIVERS=1' in sys.argv) != (mode == 'wrong-lease')
 timing = 'LC_GANTRY_TIMING=1' in sys.argv
+repeat = ('LC_XY_HOME_REPEAT=1' in sys.argv) != (mode == 'wrong-repeat')
 """ + f"""image = {BASE!r}
 if native:
     image += {NATIVE!r}
     if leased:
         image += b'service_motion_ready'
-        image += b'sg_timing=1 xy_step_phase' if timing else b'pressure_session_ready'
+        timing_marker = b'xy_home_probe' if repeat else b'xy_step_phase'
+        image += b'sg_timing=1 ' + timing_marker if timing else b'pressure_session_ready'
     else:
         image += {APP!r}
 out.write_bytes(b'junk' if mode == 'incomplete' else image + ({SWEEP!r} if dev else b''))
@@ -130,10 +132,12 @@ def test_explicit_production_comparison_stays_external(builder, tmp_path):
     assert (external / "artifacts/LabCraft_firmware_production.bin").read_bytes() == COMMON
     assert (project / PRODUCTION).read_bytes() == b"previous Production"
 
-@pytest.mark.parametrize("profile", ["SixDriver", "GantryTiming"])
+@pytest.mark.parametrize("profile", ["SixDriver", "GantryTiming", "GantryHome"])
 def test_leased_native_builds_never_replace_or_accept_application_builds(builder, profile):
     project, run = builder
     assert run("-DiagnosticsProfile", profile).returncode == 0
+    if profile != "SixDriver":
+        assert run("-DiagnosticsProfile", profile, mode="wrong-repeat").returncode != 0
     assert run("-DiagnosticsProfile", profile, mode="wrong-lease").returncode != 0
     assert run("-DiagnosticsProfile", profile, "-HardwareProfile", "Legacy2208").returncode != 0
     assert (project / PRODUCTION).read_bytes() == b"previous Production"

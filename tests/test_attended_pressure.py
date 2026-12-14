@@ -458,7 +458,7 @@ def test_windows_attendance_loss_revokes_owner_without_another_request(pilot, mo
         owner.finish({"status": "failed"}, verified=True)
 
 
-@pytest.mark.parametrize("action", ["attended-2019", "attended-2097", "attended-2104"])
+@pytest.mark.parametrize("action", ["attended-2019", "attended-2097", "attended-xy-home", "attended-2104"])
 def test_uncertain_uart_start_is_consumed_before_write(tmp_path, monkeypatch, action):
     key = str(uuid4())
     grant = {"restore_on_close": True, "candidates": [], "max_attempts": 0}
