@@ -1219,12 +1219,23 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                       sendResult(0u, "selftest_progress", true, metrics);
                     }
                   };
+                  bool waitExpired = false;
+                  EventBits_t observedBits = 0;
+                  auto reportHome = [&](char axis, const Stepper::HomeDiagnosticSnapshot* snapshot,
+                                        EventBits_t bit) {
+                    if (!GantryHomeTrace::report(axis, snapshot, (observedBits & bit) != 0u,
+                                                waitExpired, [&](const char* row) {
+                          sendResult(0u, "selftest_progress", true, row);
+                        })) aborted = true;
+                  };
 #endif
 						  auto waitBitsWithTimeout = [&](EventBits_t bits, uint32_t timeoutMs) {
                             sendProgressStage("wait_bits_enter");
 						    const TickType_t pollTicks = msToAtLeast1Tick(10u);
                             const uint32_t startMs = HAL_GetTick();
 #if LC_SIX_DRIVER_UART
+                            waitExpired = false;
+                            observedBits = 0;
                             const bool setup = openAirCadence && pressureGrantActive &&
                                 (bits == BIT_PRESSURE_R_READY || bits == BIT_PRESSURE_P_READY);
                             uint32_t lastObservationMs = startMs - 500u;
@@ -1246,6 +1257,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                                   const EventBits_t result = bits == (BIT_STEPPER1_DONE | BIT_STEPPER2_DONE)
                                       ? Gantry::waitForCoordinatedDone(pdFALSE, 0)
                                       : xEventGroupGetBits(_doneEvents);
+#if LC_SIX_DRIVER_UART
+                              observedBits = result; // Freeze at the last poll, before cancellation.
+#endif
                               // READY bits latch. A channel that lost its fresh in-band
                               // sample must requalify within the same setup deadline.
                               if ((result & bits) == bits &&
@@ -1258,6 +1272,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                               maybeSendProgress("wait_bits_tick");
                               vTaskDelay(pollTicks);
 						    }
+#if LC_SIX_DRIVER_UART
+                            waitExpired = true;
+#endif
                             sendProgressStage("wait_bits_to");
 						    return false;
 						  };
@@ -1301,6 +1318,10 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             Stepper::stepperX()->enableMotor();
                             Stepper::stepperY()->enableMotor();
                             xEventGroupClearBits(_doneEvents, BIT_HOME_X_DONE | BIT_HOME_Y_DONE);
+#if LC_SIX_DRIVER_UART
+                            const auto xNext = orchestrator._argsHomeX.cancelToken.generation + 1u;
+                            const auto yNext = orchestrator._argsHomeY.cancelToken.generation + 1u;
+#endif
                             startHomeAsync(Stepper::stepperX(), BIT_HOME_X_DONE);
                             startHomeAsync(Stepper::stepperY(), BIT_HOME_Y_DONE);
                             const bool bothDone = waitBitsWithTimeout(BIT_HOME_X_DONE | BIT_HOME_Y_DONE, timeoutMs);
@@ -1310,10 +1331,22 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             const EventBits_t doneBits = xEventGroupGetBits(_doneEvents);
                             const bool xDone = (doneBits & BIT_HOME_X_DONE) != 0u;
                             const bool yDone = (doneBits & BIT_HOME_Y_DONE) != 0u;
+#if LC_SIX_DRIVER_UART
+                            Stepper::HomeDiagnosticSnapshot xDiag{}, yDiag{};
+                            const bool haveX = GantryHomeTrace::readCompleted(
+                                orchestrator._argsHomeX, xNext, *Stepper::stepperX(), xDiag);
+                            const bool haveY = GantryHomeTrace::readCompleted(
+                                orchestrator._argsHomeY, yNext, *Stepper::stepperY(), yDiag);
+                            if (serviceMotion && !(bothDone && xDone && yDone && xDiag.success && yDiag.success)) {
+                              reportHome('x', haveX ? &xDiag : nullptr, BIT_HOME_X_DONE);
+                              reportHome('y', haveY ? &yDiag : nullptr, BIT_HOME_Y_DONE);
+                            }
+#else
                             const Stepper::HomeDiagnosticSnapshot xDiag =
                                 Stepper::stepperX()->getLastHomeDiagnosticSnapshot();
                             const Stepper::HomeDiagnosticSnapshot yDiag =
                                 Stepper::stepperY()->getLastHomeDiagnosticSnapshot();
+#endif
                             xSample.success = xDone && xDiag.success;
                             xSample.limitTriggerSteps = xDiag.fineLimitPositionSteps;
                             xSample.finalBackoffSteps = xDiag.finalBackoffPositionSteps;
@@ -1332,6 +1365,12 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             if (serviceMotion && cadenceFault()) return false;
                             stepper->enableMotor();
                             xEventGroupClearBits(_doneEvents, homeBit);
+#if LC_SIX_DRIVER_UART
+                            const auto& worker = homeBit == BIT_HOME_X_DONE ? orchestrator._argsHomeX :
+                                                 homeBit == BIT_HOME_Y_DONE ? orchestrator._argsHomeY :
+                                                                              orchestrator._argsHomeZ;
+                            const auto next = worker.cancelToken.generation + 1u;
+#endif
                             startHomeAsync(stepper, homeBit);
                             const bool done = waitBitsWithTimeout(homeBit, timeoutMs);
                             if (!done) {
@@ -1339,7 +1378,16 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             }
                             const EventBits_t doneBits = xEventGroupGetBits(_doneEvents);
                             const bool axisDone = (doneBits & homeBit) != 0u;
+#if LC_SIX_DRIVER_UART
+                            Stepper::HomeDiagnosticSnapshot diag{};
+                            const bool have = GantryHomeTrace::readCompleted(worker, next, *stepper, diag);
+                            if (serviceMotion && !(done && axisDone && diag.success)) {
+                              const char axis = homeBit == BIT_HOME_X_DONE ? 'x' : homeBit == BIT_HOME_Y_DONE ? 'y' : 'z';
+                              reportHome(axis, have ? &diag : nullptr, homeBit);
+                            }
+#else
                             const Stepper::HomeDiagnosticSnapshot diag = stepper->getLastHomeDiagnosticSnapshot();
+#endif
                             sample.success = axisDone && diag.success;
                             sample.limitTriggerSteps = diag.fineLimitPositionSteps;
                             sample.finalBackoffSteps = diag.finalBackoffPositionSteps;

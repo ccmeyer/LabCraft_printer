@@ -667,6 +667,13 @@ HomeInterruptionPolicy::Outcome Stepper::home(
   _homeDiagnosticSnapshot = HomeDiagnosticSnapshot{};
   _homeDiagnosticSnapshot.startPositionSteps = _pos;
   _homeDiagnosticSnapshot.endPositionSteps = _pos;
+#if LC_SIX_DRIVER_UART
+  const bool traceGantry = cancelToken && (_axis == X_AXIS || _axis == Y_AXIS || _axis == Z_AXIS);
+  auto& trace = _homeDiagnosticSnapshot.trace;
+  if (traceGantry) {
+    trace.begin(cancelToken->generation, HAL_GetTick(), _isLimitAsserted(), getLimitDebounceSnapshot());
+  }
+#endif
 
   taskENTER_CRITICAL();
 #if LC_SIX_DRIVER_UART
@@ -678,6 +685,9 @@ HomeInterruptionPolicy::Outcome Stepper::home(
 #endif
     taskEXIT_CRITICAL();
     _homeDiagnosticSnapshot.outcome = Outcome::Failed;
+#if LC_SIX_DRIVER_UART
+    if (traceGantry) trace.finish(HAL_GetTick(), _isLimitAsserted(), getLimitDebounceSnapshot());
+#endif
     return Outcome::Failed;
   }
   _homeSequenceActive = true;
@@ -705,6 +715,16 @@ HomeInterruptionPolicy::Outcome Stepper::home(
     _homeDiagnosticSnapshot.endPositionSteps = _pos;
     _homeDiagnosticSnapshot.outcome = outcome;
     _homeDiagnosticSnapshot.success = (outcome == Outcome::Succeeded);
+#if LC_SIX_DRIVER_UART
+    if (traceGantry) {
+      trace.finish(HAL_GetTick(), _isLimitAsserted(), getLimitDebounceSnapshot());
+      // Busy does not replace the preceding move snapshot.
+      if (trace.command && _homeDiagnosticSnapshot.lastMoveStartStatus != DirectMoveStartStatus::Busy)
+        trace.terminal = static_cast<uint8_t>(getLastDirectMoveSnapshot().terminalReason);
+      if (_homeDiagnosticSnapshot.lastMoveStartStatus == DirectMoveStartStatus::Started)
+        trace.targetArr = _targetARR;
+    }
+#endif
     CrashHomePhase phase = CRASH_HOME_PHASE_FAILED;
     if (outcome == Outcome::Succeeded) phase = CRASH_HOME_PHASE_SUCCEEDED;
     else if (outcome == Outcome::Canceled) phase = CRASH_HOME_PHASE_CANCELED;
@@ -791,6 +811,9 @@ HomeInterruptionPolicy::Outcome Stepper::home(
       setHomeCheckpoint(CRASH_HOME_CHECKPOINT_BEFORE_EVENT_CLEAR);
       xEventGroupClearBits(Orchestrator::getDoneEvents(), _doneBit);
       setHomeCheckpoint(CRASH_HOME_CHECKPOINT_BEFORE_MOVE);
+#if LC_SIX_DRIVER_UART
+      if (traceGantry) trace.move(_pos, steps, movingTowardLimit, HAL_GetTick());
+#endif
       result.startStatus = move(direction, steps, freqHz, 0u);
       _homeDiagnosticSnapshot.lastMoveStartStatus = result.startStatus;
 #if LC_SIX_DRIVER_UART
@@ -946,6 +969,10 @@ HomeInterruptionPolicy::Outcome Stepper::home(
       coarseDelta < 0 ? -coarseDelta : coarseDelta);
   _homeDiagnosticSnapshot.limitSeen = coarse.limitSeen;
   _homeDiagnosticSnapshot.limitAsserted = coarse.limitAsserted;
+#if LC_SIX_DRIVER_UART
+  trace.coarseSeen = coarse.limitSeen;
+  trace.coarseRaw = coarse.limitAsserted;
+#endif
   if (!coarse.completed) {
     return finishOutcome(cancellationRequested() ? Outcome::Canceled : Outcome::Failed);
   }
@@ -969,6 +996,7 @@ HomeInterruptionPolicy::Outcome Stepper::home(
     coarseDetected = StepperLimitPolicy::homeLimitDetected(probe.limitSeen, probe.limitAsserted);
     if (!coarseDetected) {
 #if LC_SIX_DRIVER_UART
+      if (traceGantry) trace.failure = "switch_missing";
       if (_regHome.armed) _regHome.why = "switch_missing";
 #endif
       Logger::instance()->log("[Home] Limit not detected on %d — abort\r\n", (int)_axis);
@@ -1013,6 +1041,9 @@ HomeInterruptionPolicy::Outcome Stepper::home(
   _homeDiagnosticSnapshot.limitSeen =
       _homeDiagnosticSnapshot.limitSeen || fine.limitSeen;
   _homeDiagnosticSnapshot.limitAsserted = fine.limitAsserted;
+#if LC_SIX_DRIVER_UART
+  if (traceGantry) trace.fine(fine.completed, fine.limitSeen, fine.limitAsserted);
+#endif
   if (!fine.completed) {
     return finishOutcome(cancellationRequested() ? Outcome::Canceled : Outcome::Failed);
   }
@@ -1302,6 +1333,10 @@ bool Stepper::_backOffLimitUntilReleased(uint32_t chunkSteps,
     CrashLog_SetHomeCheckpoint(crashAxis, CRASH_HOME_CHECKPOINT_BEFORE_EVENT_CLEAR);
     xEventGroupClearBits(Orchestrator::getDoneEvents(), _doneBit);
     CrashLog_SetHomeCheckpoint(crashAxis, CRASH_HOME_CHECKPOINT_BEFORE_MOVE);
+#if LC_SIX_DRIVER_UART
+    if (_axis == X_AXIS || _axis == Y_AXIS || _axis == Z_AXIS)
+      _homeDiagnosticSnapshot.trace.move(_pos, stepThisMove, false, HAL_GetTick());
+#endif
     const DirectMoveStartStatus startStatus =
         move(!_homeTowardLimitDir, stepThisMove, freqHz, 0u);
     _homeDiagnosticSnapshot.lastMoveStartStatus = startStatus;
@@ -1377,6 +1412,7 @@ bool Stepper::_backOffLimitUntilReleased(uint32_t chunkSteps,
   CrashLog_SetHomeCheckpoint(crashAxis, CRASH_HOME_CHECKPOINT_BEFORE_LIMIT_SAMPLE);
   if (!_confirmReleasedForNextApproach(cancelToken)) {
 #if LC_SIX_DRIVER_UART
+    _homeDiagnosticSnapshot.trace.failure = "release_stuck";
     if (_regHome.armed) _regHome.why = "release_stuck";
 #endif
     CrashLog_SetHomeCheckpoint(crashAxis, CRASH_HOME_CHECKPOINT_AFTER_LIMIT_SAMPLE);

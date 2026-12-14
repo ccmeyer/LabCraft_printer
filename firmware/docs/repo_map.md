@@ -604,6 +604,8 @@ Notes:
 
 `OpenAirPressure.h` defines the app-matched regulator homing parameters for 2148 and sequences open-air 2104 setup. `Diagnostics.cpp` waits for fresh R readiness before enabling P and pauses both channels before restoring their targets. These changes apply to selector 2149. Ordinary app calibration and autonomous homing use their own paths.
 
+`GantryHomeTrace.h` formats failure-only SixDriver 2019 home records. `Stepper.cpp` samples existing counters and move details in task context. `Diagnostics.cpp` associates the records with the dispatched worker generation and reports each affected axis. See [gantry home evidence](../../docs/pi_development_workflow_plan.md#reading-a-six-driver-2019-home-failure).
+
 `RegulatorHome.h` records each P/R home in the SixDriver image. `Stepper.cpp` samples the switch and move starts. `Diagnostics.cpp` retains the worker completion mask before cancellation and emits the two `reg_home` rows and the single scored 2148 result. See [homing evidence](../../docs/pi_development_workflow_plan.md#reading-the-six-driver-2104-setup-trace).
 
 `SixDriverPolicy.h` checks six independent address-zero drivers and restricts each boot to gantry or regulator motion. `Driver1Y.cpp` owns the TIM11 transactions. `Diagnostics.cpp` emits checkout and idle evidence for 2019 and 2149 (open-air 2104). `Stepper.cpp`, `Gantry.cpp` and `Printer.cpp` guard actuation. See the [six-socket wiring](lc001_gantry_stallguard_wiring.md#six-independent-tmc2209-uarts) and [attended procedure](../../docs/pi_development_workflow_plan.md#six-driver-qualification-on-lc-001).

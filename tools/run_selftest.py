@@ -1666,6 +1666,7 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
         # rolls over. This is evidence only, never a readiness or pass signal.
         regulator_home = deque(maxlen=2)
         regulator_setup = deque(maxlen=128)
+        gantry_home = deque(maxlen=4)  # One home and one last-move row per axis.
         operator_prompted_stages: set[str] = set()
         operator_control_seq8 = 4
         recent_frames = deque(maxlen=64)
@@ -1805,7 +1806,11 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
                         if (stage == "reg_home" and profile == "FULL" and getattr(attended_pressure, "six", False)
                                 and attended_pressure.selector == 2149):
                             regulator_home.append(last_progress)
-                        if attended_pressure is not None and profile == "FULL" and not pressure_revoked:
+                        if (stage in ("gantry_home", "gantry_move") and profile == "FULL"
+                                and getattr(attended_pressure, "six", False) and attended_pressure.selector == 2019):
+                            # Failure evidence only. Do not issue a RESUME for either row.
+                            gantry_home.append(last_progress)
+                        elif attended_pressure is not None and profile == "FULL" and not pressure_revoked:
                             if (stage == "reg_setup" and getattr(attended_pressure, "six", False)
                                     and attended_pressure.selector == 2149):
                                 regulator_setup.append(last_progress)
@@ -2198,6 +2203,7 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
                     "last_progress": last_progress,
                     **({"regulator_home": list(regulator_home)} if regulator_home else {}),
                     **({"regulator_setup": list(regulator_setup)} if regulator_setup else {}),
+                    **({"gantry_home": list(gantry_home)} if gantry_home else {}),
                     "recent_frames": list(recent_frames),
                     "frame_counts": {str(k): v for k, v in sorted(frame_counts.items())},
                     "progress_timeout_ms": progress_timeout_ms,

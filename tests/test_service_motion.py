@@ -354,6 +354,24 @@ class EnvelopePort(PressurePort):
             assert seq == 0x7c
             self.resumes += 1
             if self.resumes == 1:
+                if self.fault == "six-home":
+                    # Replay the early 2019 stop with synthetic per-axis evidence.
+                    for axis in ("x", "y"):
+                        failed = axis == "y"
+                        home = dict(stage="gantry_home", ok=int(not failed), done=1,
+                                    phase="fine" if failed else "backoff",
+                                    why="fine_unconfirmed" if failed else "ok", sw1=int(failed))
+                        move = dict(stage="gantry_move", pos1=-702 if failed else 250,
+                                    cmd=8000 if failed else 250, term=1, to=0)
+                        for fields in (home, move):
+                            super().row(dict(test_id=0, name="selftest_progress",
+                                             metrics=dict(kind="progress", axis=axis, **fields), **{"pass": True}))
+                    for row in self.rows[2:]:
+                        super().row(dict(row, metrics=dict(phase="xy_reverse_reference_home", home_to=1),
+                                         **{"pass": False}))
+                    self.progress("service_motion_stopped")
+                    self.frames.append(_selftest_done(self.uart, self.run, 6, 2, 4, True))
+                    return len(data)
                 for row in self.rows[2:4]:
                     self.row(row)
                 if self.fault == "missing-prompt":
@@ -375,7 +393,7 @@ class EnvelopePort(PressurePort):
 
 @pytest.mark.parametrize("fault", ["timing-normal", "timing-slow", "timing-missing", "timing-trip", "timing-loss", "timing-stop",
                                    "timing-deny-recovery", "timing-drift",
-                                   None, "six-pass", "cross-write", "sg-pass", "sg-trip", "sg-missing", "observer-loss", "torn-reply", "revoke", "cancel-fixture", "deny-z", "late-z", "wrong-run",
+                                   None, "six-pass", "six-home", "cross-write", "sg-pass", "sg-trip", "sg-missing", "observer-loss", "torn-reply", "revoke", "cancel-fixture", "deny-z", "late-z", "wrong-run",
                                    "missing-prompt", "missing-stop", "loss-at-gate", "loss-in-travel", "deny-recovery"])
 def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, fault):
     session = str(uuid4())
@@ -395,7 +413,7 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
     else:
         rows += [r for r in _raw_motion_envelope_selftest()["results"] if r["test_id"] != 2014]
         port = EnvelopePort(rows, fault)
-    six = fault in ("six-pass", "cross-write")
+    six = fault in ("six-pass", "six-home", "cross-write")
     guarded = six or timing or str(fault).startswith("sg-")
     if guarded:
         if not timing:
@@ -513,6 +531,23 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
     assert port.clearances == int(lost_reply or fault in (None, "six-pass", "sg-pass", "loss-in-travel", "missing-stop", "deny-recovery"))
     if fault == "six-pass":
         assert remote["attended_2019"]["six_driver_uart"]["transfers"] == 156
+    if fault in ("six-pass", "six-home"):
+        raw = remote["attended_2019"]["motion_report"]
+        watch = next(c["details"] for c in raw["host_checks"] if c["name"] == "selftest_progress_watchdog")
+        if fault == "six-home":
+            assert gates == ["fixture", "recovery"] and port.resumes == 1
+            # The simulated ABORT reply replaces the queued DONE counters.
+            # Verify the actual failed rows received before that reply.
+            assert raw["aborted"] and port.aborts == 1
+            assert [r["test_id"] for r in raw["results"] if not r["pass"]] == [2012, 2013, 2015, 2016]
+            x, xm, y, ym = watch["gantry_home"]
+            assert x["axis"] == xm["axis"] == "x" and x["ok"] == 1 and xm["pos1"] == 250
+            assert y["axis"] == ym["axis"] == "y" and y["why"] == "fine_unconfirmed" and y["sw1"] == 1
+            assert ym["cmd"] == 8000 and ym["pos1"] == -702 and ym["to"] == 0
+            with pytest.raises(ValueError):
+                service_motion.analyze(raw)
+        else:
+            assert "gantry_home" not in watch
     if fault in ("sg-trip", "sg-missing", "cross-write"):
         assert gates == ["fixture", "recovery"] and port.aborts == 1
     assert port.starts == ([] if fault == "cancel-fixture" else ["SAFE", "FULL"])

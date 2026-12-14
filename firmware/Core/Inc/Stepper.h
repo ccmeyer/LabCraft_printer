@@ -10,6 +10,7 @@
 
 #include "BoardConfig.h"
 #if LC_SIX_DRIVER_UART
+#include "GantryHomeTrace.h"
 #include "RegulatorHome.h"
 #endif
 #if LC_GANTRY_TIMING
@@ -205,6 +206,9 @@ public:
 
     int32_t startPositionSteps = 0;
     int32_t endPositionSteps = 0;
+#if LC_SIX_DRIVER_UART
+    GantryHomeTrace::Trace trace{};
+#endif
     int32_t fineLimitPositionSteps = 0;
 #if LC_GANTRY_TIMING
     XyHomeTrace::FineSeek fine{};

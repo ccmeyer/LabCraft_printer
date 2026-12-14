@@ -1076,6 +1076,23 @@ The Pi and Windows report `six_driver_uart` with the six counter pairs (initial 
 
 Always restore `v1.3.1`, verify SAFE 30/30 and host access. If power-off confirmation expires, leave the bench locked until attended release-only recovery. For this 2104 image the required fresh recovery confirmation is `I confirm LC-001 is vented and stationary with Z supported and motor power inhibited for regulator release recovery`. Use the original receipt and the 2019 recovery procedure. **Leave motor power OFF after restoration.** The released image expects the original shared TMC2208 harness.
 
+#### Reading a six-driver 2019 home failure
+
+Follow the normal power-off and recovery procedure first. In `roundtrip.json`, look in `remote_roundtrip.attended_2019.motion_report.host_checks` for `selftest_progress_watchdog`, then `details.gantry_home`. These failure-only progress records require no new command or user input. They cannot grant motion. The scored inventory and home settings are unchanged.
+
+For a failed XY pair, read both axes, including the one that may have succeeded. A single-axis home reports only that axis. A failure before dispatch has no home trace. A missing or unfinished worker has no trustworthy motion snapshot. The collector retains up to four records even if the recent frame list rolls over.
+
+| Record | Interpretation |
+| --- | --- |
+| `gantry_home` | `axis`, `phase`, `why`, `ok`, and `done` at the last poll before cancellation. `ms` covers that worker's home. `leg_ms` runs from the last move request through home exit, including any following checks. |
+| Switch fields | `sw0/sw1` are raw active levels at entry and exit. `cand/conf/rej` count debounce candidates, confirmations and rejections during this home, including restarts. `sat=1` means a counter saturated. `seen` combines the seek latches, `raw` is the last reported seek level and `fs` is the fine latch alone. Interpret seek fields only for phases reached. |
+| `gantry_move` | `pos0/pos1` are logical positions at entry and exit. Successful fine homing zeros the axis before the final backoff. `coarse` is the absolute position change over the coarse phase, `cs/cr` are the coarse latch and raw level. `from/cmd/toward` describe the last move's start, requested magnitude and direction (1 toward home). `arr` is its target timer reload when started. |
+| Move outcome | `start` and `term` use [Stepper's direct move enums](../firmware/Core/Inc/Stepper.h). Start 0 means started, 6 means limit blocked. Terminal 0 means no terminal reason, 1 completed, 3 stopped on a limit and 5 start rejected. `fail/to` are move-start failures and individual move timeouts. Positions are controller accounting without encoder feedback. |
+
+Use the first failed scored row's `phase` for the suite stage. A skipped row's `home_to=1` alone cannot establish a timeout. `wait_timeout` means the worker missed the outer deadline. `move_timeout` means a move inside the home expired. `fine_unconfirmed` means the fine leg completed with the raw input active and no confirmed fine stop. `release_stuck` means the release search could not prove a stable clear input. Even a completed final backoff can leave `sw1=1`. Inspect the flag, sensor and drive with power inhibited before another attended attempt.
+
+The current Y direct-drive TIM7 setup uses a 90 MHz clock, prescaler 0 and a 16-bit reload. At double-edge stepping the requested 1,000 logical units/s would require ARR 89,999. The planner caps it at 65,535 (about 1,373 units/s). A full 1,000-unit release and an uninterrupted 8,000-unit fine approach would account for about 0.728 and 5.825 seconds respectively, excluding coarse travel, debounce and scheduling. X uses 32-bit TIM2. These are planning estimates. Use the recorded phase and switch evidence to diagnose a specific run.
+
 #### Reading the six-driver 2104 setup trace
 
 For the SixDriver selector 2149, start with test 2148 (`pressure_home`). Its single scored result includes the pair duration `home_ms` and a separate `ok`, `phase` and `why` under each prefix `p_` and `r_`. A worker can finish with a failed home. Both must succeed before pressure setup or any pulse. A gate failure before dispatch has no home observations.

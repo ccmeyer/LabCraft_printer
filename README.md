@@ -4869,6 +4869,8 @@ For ordinary X, Y, Z and coordinated XY motion with the same four private UARTs,
 
 For LC-001 with six isolated TMC2209 carriers, use the [SixDriver qualification image and power gates](docs/pi_development_workflow_plan.md#six-driver-qualification-on-lc-001). Both open-air 2104 and gantry 2019 verify all six UARTs before movement. Only XYZ uses StallGuard. Keep motor power OFF after recovery on this harness.
 
+If six-driver 2019 stops during homing, check the [individual gantry home records](docs/pi_development_workflow_plan.md#reading-a-six-driver-2019-home-failure). The settling home and reference home are separate attempts. A single failed prerequisite can skip all four motion checks.
+
 For six-driver 2104 the Pi can finish the one confirmed run during a Windows Wi-Fi outage. Remain at the cutoff and E-stop. Reconnect the operator terminal with the original session UUID for any pending prompt. Windows retrieves the original result by status lookup. Never relaunch the test to retrieve results. The Pi still requires explicit confirmation of power OFF and venting before restoration.
 
 For a six-driver 2104 failure before the first pulse, inspect the [2148 homing records and pressure setup samples](docs/pi_development_workflow_plan.md#reading-the-six-driver-2104-setup-trace) in the saved pressure report. Check the P and R results independently. Pressure setup starts only after both homes pass.
