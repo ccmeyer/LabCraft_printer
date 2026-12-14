@@ -351,10 +351,49 @@ def free_rows(fault):
 
 
 @pytest.mark.parametrize("fault", [None, "cross-write", "no-checkout", "duplicate", "no-idle",
-                                   "deny-fixture", "deny-recovery", "boot", "revoke-pressure",
+                                   "deny-fixture", "deny-recovery", "boot", "revoke-home", "revoke-pressure",
+                                   "expire-home", "expire-pressure", "uart-loss", "silent-fixture", "silent-recovery",
                                    "refuel-setup", "drive-fault", "p-home", "r-home", "both-home"])
 def test_six_regulators(pilot, bench, cadence_report, monkeypatch, fault):
     check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, False, six=True)
+
+
+def test_only_bound_six_driver_pressure_uses_the_observer_transport(pilot):
+    session = str(uuid4())
+    request = dict(action="attended-2104", bench_mode=True, windows_transaction_id=session,
+                   attended_2104_id=session, attended_confirmation=contract.SIX_PRESSURE,
+                   development_artifact_sha256=contract.SIX_DRIVER_IMAGE)
+    for requires in (contract.requires_windows_heartbeat, pilot.worker["requires_windows_heartbeat"]):
+        assert not requires(request)
+        for change in (dict(attended_confirmation=contract.ATTENDED_2104),
+                       dict(development_artifact_sha256="0" * 64), dict(bench_mode=False),
+                       dict(attended_2104_id=None), dict(windows_transaction_id=str(uuid4())),
+                       dict(app_mcu_id=session), dict(production_service_id=session), dict(action="attended-2002")):
+            assert requires(dict(request, **change))
+
+
+@pytest.mark.parametrize("fault", [None, "r-home"])
+def test_six_driver_lost_reply_recovers_original_verdict(pilot, bench, cadence_report, monkeypatch, fault):
+    calls = []
+    def lose_reply(*, request, **kwargs):
+        calls.append(request["action"])
+        if request["action"] == "session-status":
+            original = pilot.last_request
+            session = original["windows_transaction_id"]
+            assert request == {"action": "session-status", "windows_transaction_id": session}
+            receipt = control.hil_lookup(pilot.root / "control", session)
+            # The simulated Pi translates checkout paths into its temporary root.
+            assert receipt["request_digest"] == control.hil_digest(pilot.worker["session_grant"](original))
+            return dict(receipt, request_digest=grant[0])
+        assert calls == ["attended-2104"]
+        grant.append(control.hil_digest(contract.candidate_grant(request, 1)))
+        pilot.dispatch(request=request)
+        raise firmware.FirmwareTransportError("lost pressure observer reply")
+
+    grant = []
+    monkeypatch.setattr(firmware, "run_remote_roundtrip", lose_reply)
+    check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, False, six=True)
+    assert calls == ["attended-2104", "session-status"]
 
 
 def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion, six=False):
@@ -408,6 +447,11 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion,
             real_open(db, session, run, stage, limit)
             nonce, = db.execute("SELECT nonce FROM motion_2019_gates WHERE session=? AND stage=?", (session, stage)).fetchone()
             gates.append(stage)
+            if six and (fault, stage) in {("silent-fixture", "six-pressure"), ("silent-recovery", "six-recovery")}:
+                assert limit == 120 and service_motion.gate_status(db, session, stage) == "pending"
+                offset[0] += limit + 1
+                assert service_motion.gate_status(db, session, stage) == "expired"
+                return
             accepted = (fault, stage) not in {("deny-fixture", fixture_gate), ("deny-recovery", "socket6-recovery"), ("deny-recovery", "six-recovery")}
             if stage == service_motion.Y_FREE_RETURN and fault == "observe-denied":
                 accepted = False
@@ -469,7 +513,10 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion,
     monkeypatch.setattr(attended.hil, "hil_control_root", lambda: root)
     monkeypatch.setattr(attended.os, "getppid", os.getpid)
     monkeypatch.setitem(pilot.worker, "LC001_UART", str(pilot.port))
-    monkeypatch.setitem(pilot.worker, "watch_attendance", lambda *_: None)
+    def watch_attendance(*_):
+        if six:
+            pytest.fail("Six-driver 2104 started a Windows heartbeat monitor")
+    monkeypatch.setitem(pilot.worker, "watch_attendance", watch_attendance)
     previous = pilot.worker["run"]
     def worker_run(command, **kwargs):
         if any(str(part).endswith("attended_pressure.py") for part in command):
@@ -555,8 +602,9 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion,
         if fault == "false-free":
             assert rows[-1]["classification"] == "early" and not remote["socket6_y_threshold_search"]["qualified_threshold"]
     else:
-        assert port.starts == ([] if fault == "deny-fixture" else ["SAFE"] if fault == "probe" else ["SAFE", "FULL"]), remote
+        assert port.starts == ([] if fault in ("deny-fixture", "silent-fixture") else ["SAFE"] if fault == "probe" else ["SAFE", "FULL"]), remote
     if six:
+        assert "windows_attendance" not in report and "attendance" not in remote
         assert gates == ["six-pressure", "six-recovery"]
         if fault in (None, "p-home", "r-home", "both-home", "refuel-setup", "drive-fault"):
             raw = diagnosis["pressure_report"]
@@ -605,7 +653,7 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion,
                 with pytest.raises(ValueError):
                     attended.verify_six_report(raw, False)
                 check["details"]["metrics"][name] ^= 1
-    if fault == "deny-recovery":
+    if fault in ("deny-recovery", "silent-recovery"):
         assert remote["final_firmware_role"] == "recovery-required" and "leave" not in bench[0]
         assert pilot.dispatched == [pilot.corrected]
         if six:

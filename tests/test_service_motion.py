@@ -129,9 +129,13 @@ def test_unclaimed_motion_grant_is_never_replayed(pilot, bench, monkeypatch):
     assert not pilot.dispatched and "remote_roundtrip" not in report
 
 
-def test_lost_transport_during_motion_rejoins_detached_owner(tmp_path, monkeypatch):
+@pytest.mark.parametrize("action", ["attended-2019", "attended-2104"])
+def test_lost_transport_during_motion_rejoins_detached_owner(tmp_path, monkeypatch, action):
     session = str(uuid4())
-    request = dict(action="attended-2019", windows_transaction_id=session, pilot_candidates=[dict(commit="A", sha256="a")])
+    request = dict(action=action, windows_transaction_id=session, pilot_candidates=[dict(commit="A", sha256="a")])
+    if action == "attended-2104":
+        request.update(bench_mode=True, attended_2104_id=session, attended_confirmation=contract.SIX_PRESSURE,
+                       development_artifact_sha256=contract.SIX_DRIVER_IMAGE)
     grant_sha = control.hil_digest(contract.candidate_grant(request, 1))
     connection = dict(pi_host="offline.invalid", pi_user="fixture", identity_file=None)
     # Use the real SSH bootstrap and journal. Replace the remote endpoint with a
@@ -156,7 +160,7 @@ def firmware_session(request):
         assert (root / "finish-move").exists()
         record("move completed")
         owner.execute("close", "restore", "R", lambda: record("restore"), timeout_s=1)
-        owner.finish(dict(action="attended-2019", transaction_id=key, windows_transaction_id=key, status="passed",
+        owner.finish(dict(action=request["action"], transaction_id=key, windows_transaction_id=key, status="passed",
                           final_evidence_verified=True, final_firmware_role="released", bench_exit={"result":{"restored":True}}),
                      verified=True)
 '''
@@ -191,11 +195,14 @@ def firmware_session(request):
     with pytest.raises(firmware.FirmwareTransportError):
         firmware.run_remote_roundtrip(request=request, **connection)
     assert (tmp_path / "steps").read_text().splitlines() == ["flash", "FULL start"]
-    result = firmware.reconnect_motion_observer(session, grant_sha, time.monotonic() + 20, connection)
+    result = firmware.reconnect_motion_observer(session, grant_sha, time.monotonic() + 20, connection, action)
     assert len(lookups) >= 2 and result["final_firmware_role"] == "released"
     assert (tmp_path / "steps").read_text().splitlines() == ["flash", "FULL start", "move completed", "restore"]
     receipt = control.hil_lookup(tmp_path, session)
-    assert not receipt["close_requested"] and firmware.motion_receipt(receipt, session, grant_sha) == result
+    assert not receipt["close_requested"] and firmware.motion_receipt(receipt, session, grant_sha, action) == result
+    if action == "attended-2104":
+        with pytest.raises(firmware.FirmwareWorkflowError, match="no matching motion report"):
+            firmware.motion_receipt(receipt, session, grant_sha, "attended-2019")
     with pytest.raises(firmware.FirmwareWorkflowError, match="different motion grant"):
         firmware.motion_receipt(receipt, session, "different")
     with pytest.raises(firmware.FirmwareWorkflowError, match="identity differs"):

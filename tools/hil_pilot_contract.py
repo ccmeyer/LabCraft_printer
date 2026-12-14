@@ -263,7 +263,18 @@ def socket6_evidence(raw):
 
 
 def requires_windows_heartbeat(request):
-    return request.get("action") in ("attended-2002", "attended-2104") or bool(idle_session_id(request))
+    if idle_session_id(request) or request.get("action") == "attended-2002":
+        return True
+    if request.get("action") != "attended-2104":
+        return False
+    # Only the six-driver fixture has both local power gates and a single-use
+    # pressure permit. Windows observes its detached Pi owner like 2019.
+    # This selects the transport only. session_grant still verifies the request.
+    return not (request.get("bench_mode") is True
+                and request.get("attended_confirmation") == SIX_PRESSURE
+                and request.get("development_artifact_sha256") == SIX_DRIVER_IMAGE
+                and request.get("attended_2104_id")
+                and request["attended_2104_id"] == request.get("windows_transaction_id"))
 
 
 def candidate_grant(request, max_attempts):
