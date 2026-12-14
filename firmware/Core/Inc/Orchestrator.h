@@ -1,6 +1,7 @@
 #ifndef ORCHESTRATOR_H
 #define ORCHESTRATOR_H
 
+#include "MotorHardware.h"
 #include "stm32f4xx_hal.h"
 #include "FreeRTOS.h"
 #include "queue.h"
@@ -510,10 +511,9 @@ private:
   void latchGantryMotionFailure(const XyMotionFaultContext& context);
   void clearGantryMotionFailure();
   void retireCompletedCommand();
-#if LC_DRIVER1_Y
-  bool serviceDriver1Fault();
-  bool serviceDriver1Marker(const Command& marker);
-  bool _driver1FaultReported = false;
+#if LC_SIX_DRIVER_UART
+  bool serviceMotorGuardFault();
+  bool _motorGuardFaultReported = false;
 #endif
 
   QueueHandle_t          _cmdQueue;

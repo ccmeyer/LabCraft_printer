@@ -90,7 +90,7 @@ After recovery keep motor power off. To return to the Z-test harness, isolate al
 
 ## Six independent TMC2209 UARTs
 
-This is the LC-001 layout for the `SixDriver` HIL candidate. Use six BTT TMC2209 v1.3 carriers. Both regulator motors match the 1.5 A gantry motors. Each UART has one driver at address zero. Keep the four gantry DIAG leads, the DRIVER6 routing shunt and the six motor connections unchanged.
+This is the LC-001 layout for [Native2209](six_driver_consolidation.md#consolidated-builds), including the earlier `SixDriver` HIL candidate. Use six BTT TMC2209 v1.3 carriers. Both regulator motors match the 1.5 A gantry motors. Each UART has one driver at address zero. Keep the four gantry DIAG leads, the DRIVER6 routing shunt and the six motor connections unchanged.
 
 | Socket | Motor | Private UART | Only carrier setup shunt | StallGuard |
 | --- | --- | --- | --- | --- |
@@ -106,6 +106,8 @@ Support Z and isolate **all** supplies including USB/Pi backfeed before changing
 With the six-driver harness, leave motor power **OFF** through boot, flashing, SAFE and after restoration. Use the [attended procedure](../../docs/pi_development_workflow_plan.md#six-driver-qualification-on-lc-001) for power transitions. Restoring `v1.3.1` restores software only. Before running the released app, restore and verify its original TMC2208 hardware and PC6 shared wiring with all supplies isolated.
 
 ## Firmware handoff and recovery
+
+The following sections describe archived mixed harnesses. Do not apply those instructions to the six-driver layout.
 
 Released `v1.3.1` and the Y-only `246c37a7` send TMC2208 settings on USART6 TX / PC6. The dual-X build sends the existing four register packets on PF2 at 115200 baud, 8N1. It repeats them after motor power returns with all six enables inactive, checks the MCU pin level for each transmitted bit, and refuses motion if transmission fails. The shared TMC2208s have no individual acknowledgments. Verify the signal at a carrier before relying on powered Z, P or R. Those axes stay disabled during this X test.
 

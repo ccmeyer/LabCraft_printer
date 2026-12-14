@@ -1,11 +1,11 @@
 #pragma once
-#include "GantryUartPolicy.h"
+#include "MotorUartPolicy.h"
 #include "TmcFrameTimer.h"
 #include "WatchdogSupervisor.h"
 
-// One command-task transport for all gantry sockets. A reservation includes
+// One command-task transport for all six sockets. A reservation includes
 // line conditioning and reply decoding, even while TIM11 is stopped.
-namespace GantryUart {
+namespace MotorUart {
 struct Pad {
     GPIO_TypeDef *gpio;
     unsigned bit;
@@ -17,7 +17,7 @@ public:
     explicit Line(Pad pad) { gpio = pad.gpio; bit = pad.bit; }
     const char *pause(uint32_t cycles) const {
         if (cycles < SystemCoreClock / configTICK_RATE_HZ)
-            return Socket6::uartPause(*this, cycles);
+            return Tmc2209::uartPause(*this, cycles);
         return waitMinimum(*this, cycles, [] { vTaskDelay(1); });
     }
 };
@@ -25,21 +25,15 @@ public:
 static Line *volatile owner = nullptr;
 static volatile uint32_t interrupts = 0;
 static uint32_t transfers = 0;
-#if LC_GANTRY_UART
 static volatile uint32_t irqCycles = 0;
-#endif
 
 inline void irq() {
     auto *line = owner;
     if (line) {
-#if LC_GANTRY_UART
         const uint32_t start = DWT->CYCCNT;
-#endif
         ++interrupts;
         TmcFrameTimer::irq(*line, [] {});
-#if LC_GANTRY_UART
         irqCycles += DWT->CYCCNT - start;
-#endif
     }
 }
 
@@ -50,7 +44,7 @@ inline bool idle() {
 
 class Bus {
     Line line;
-    Socket6::Uart<Line> uart;
+    Tmc2209::Uart<Line> uart;
     template<class Operation> bool exchange(Operation operation) {
         if (__get_IPSR()) return false;
         taskENTER_CRITICAL();
@@ -81,10 +75,10 @@ public:
     bool read(uint8_t reg, uint32_t &value) {
         return exchange([&] { return uart.read(reg, value); });
     }
-    bool writeRegister(Socket6::WriteReg reg, uint32_t value) {
+    bool writeRegister(Tmc2209::WriteReg reg, uint32_t value) {
         return exchange([&] { return uart.writeRegister(reg, value); });
     }
-    const Socket6::UartFailure &failure() const { return uart.firstFailure; }
+    const Tmc2209::UartFailure &failure() const { return uart.firstFailure; }
     const char *service() const { return line.service(); }
 };
 }

@@ -31,7 +31,7 @@ param(
   [int]$CameraBenchmarkPreflightPressureTimeoutMs = 1000,
 
   # Local paths (defaults assume you run from repo root)
-  [string]$LocalBin = "firmware\artifacts\developer\LabCraft_firmware_developer.bin",
+  [string]$LocalBin = "firmware\artifacts\developer\LabCraft_firmware_legacy2208_Developer.bin",
   [string]$LocalSelfTest = "tools\run_selftest.py",
   [string]$LocalCameraBenchmark = "tools\camera_flash_benchmark.py",
   [string]$LocalFlashAndTest = "firmware\hil\flash_and_test.sh",
@@ -77,7 +77,7 @@ try {
 
   # 1) Local checks: host tests + headless build
   Write-Host "=== Local firmware checks ==="
-  & powershell -ExecutionPolicy Bypass -File "firmware/scripts/run_fw_checks.ps1" -Config $Config -DiagnosticsProfile Developer
+  & powershell -ExecutionPolicy Bypass -File "firmware/scripts/run_fw_checks.ps1" -Config $Config -HardwareProfile Legacy2208 -DiagnosticsProfile Developer
   if ($LASTEXITCODE -ne 0) { Fail "Local firmware checks failed." }
   $LocalBinAbs = Resolve-Path -LiteralPath $LocalBin
 

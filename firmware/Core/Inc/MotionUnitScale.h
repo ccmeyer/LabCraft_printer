@@ -1,13 +1,13 @@
 #pragma once
 
-#include "TMC2208Configuration.h"
+#include "MotorStepMode.h"
 
 #include <cstdint>
 #include <limits>
 
 // The application and wire protocol continue to use the historical MRES=2
 // coordinate system. This boundary converts those logical units to the
-// complete STEP cycles required by the configured TMC2208 microstep setting.
+// complete STEP cycles required by the shared microstep setting.
 namespace MotionUnitScale {
 
 struct QuantizedDisplacement {
@@ -24,14 +24,14 @@ inline constexpr uint32_t logicalUnitsPerNativeStepForMres(uint8_t mres) {
 
 inline constexpr uint32_t logicalUnitsPerNativeStep() {
   return logicalUnitsPerNativeStepForMres(
-      TMC2208Configuration::kMres);
+      MotorStepMode::mres);
 }
 
-// The configured TMC2208 DEDGE mode consumes both STEP transitions.  At
+// The configured DEDGE mode consumes both STEP transitions.  At
 // MRES=3 each active edge therefore advances one historical MRES=2 logical
 // coordinate unit, while a complete high/low cycle still advances two.
 inline constexpr uint32_t coordinatedActiveEdgesPerNativeStep() {
-  return TMC2208Configuration::buildValues().doubleEdge ? 2u : 1u;
+  return MotorStepMode::doubleEdge ? 2u : 1u;
 }
 
 inline constexpr uint32_t logicalUnitsPerCoordinatedActiveEdge() {

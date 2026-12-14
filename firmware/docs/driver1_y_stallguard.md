@@ -1,5 +1,7 @@
 # DRIVER1 Y on LC-001
 
+> Archived experiment at `6ae9437e`. The firmware selectors and fixture are retired. See the [consolidation inventory](six_driver_consolidation.md) for the current hardware and test matrix.
+
 This qualification image moves the previously tested BTT TMC2209 V1.3 and Y motor from DRIVER6 back to the printer's ordinary Y socket. The only custom signal wire on the new driver is DIAG. The Octopus routes its UART, STEP, DIR and EN through the socket. The mechanical home switch remains independently usable on J29.
 
 For the proposed X pair and later Z conversion, see the [four-driver wiring and jumper map](lc001_gantry_stallguard_wiring.md). It retains this Y connection on PG15.

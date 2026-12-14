@@ -38,6 +38,55 @@ The exact source, original test cases and fixture instructions remain available 
 - Retire temporary target paths via Git history. Keep host-side evidence readers, leases, Windows prompts, pinned images and recovery contracts intact for milestone 3. Requalify new images before binding them to any runner.
 - Hardware qualification remains separate. Repeat at least ten XY home cycles with switch release and per-axis diagnostics because the earlier Y event remains unexplained. Then qualify 2019, 2097, 2148/2104, application reconnect and Clear Queue, trace export, head calibration and a full array. Confirm stack margin, no UART activity in motion and no false trips. Physical threshold performance is still provisional. Keep motor power inhibited on the old released image with the isolated wiring.
 
+## Consolidated builds
+
+The tracked Debug image now targets the [six private TMC2209 lines](lc001_gantry_stallguard_wiring.md#six-independent-tmc2209-uarts) in application mode. The name Production describes the diagnostic subset. The image has only been tested offline. The original branch, release, Pi bindings, grants and the previous qualification artifact are unchanged.
+
+| Debug hardware and diagnostics | Flash .bin | .data | size bss | Linked RAM | Flash free | RAM free |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Native2209 Production | 332368 | 1656 | 96072 | 97728 | 60848 | 33344 |
+| Native2209 SixDriver | 335448 | 1656 | 96072 | 97728 | 57768 | 33344 |
+| Native2209 Developer | 376096 | 1656 | 96072 | 97728 | 17120 | 33344 |
+| Native2209 GantryTiming | 329744 | 1656 | 96328 | 97984 | 63472 | 33088 |
+| Legacy2208 Production | 312264 | 1608 | 95592 | 97200 | 80952 | 33872 |
+| Legacy2208 Developer | 374496 | 1608 | 95600 | 97208 | 18720 | 33864 |
+
+All sizes in bytes. Same toolchain, Debug optimization and memory regions as the baseline.
+
+- **Equivalent six-driver qualification.** SixDriver saves 12,760 flash and 160 linked RAM bytes versus the original SixDriver. This includes the removal of experimental firmware. The size of deleted source alone does not predict the linked savings.
+- **Tracked binary.** Native application Production saves 15,840 flash and 160 RAM bytes versus the prior tracked qualification build. These images serve different purposes. The full savings cannot be attributed to cleanup alone.
+- **Application comparison.** The previous default Production build used shared TMC2208s. Upgrading to native Production costs 20,000 flash and 528 RAM bytes versus that build. There was no general six-driver application baseline. Developer has just 17,120 free flash bytes. Keep expensive instrumentation in focused profiles.
+- **Continuity.** Rebuilding Production and Developer for the old wiring saves 104 and 48 flash bytes respectively, with unchanged RAM.
+
+### Ownership and verification
+
+The default gate is `powershell -ExecutionPolicy Bypass -File firmware/scripts/run_fw_checks.ps1 -Config Debug`. Only the default Production image updates the tracked path. To reproduce the additional images use `powershell -ExecutionPolicy Bypass -File firmware/scripts/build_firmware_headless.ps1 -Config Debug -DiagnosticsProfile SixDriver` and substitute `Developer` or `GantryTiming`. Use `-HardwareProfile Legacy2208` only with Production or Developer for the old wiring. These comparison images go under the ignored `firmware/artifacts/developer/` directory. The legacy Windows launcher explicitly requests Legacy2208 Developer.
+
+- The [command task](../Core/Src/Orchestrator.cpp) examines the queued command before dispatch. The first app command requiring the motors opens the application scope with every bridge disabled. It rechecks cancellation before dispatch. Disable and shutdown discard that checkout. The next activation requires another successful checkout. Passive SAFE and probes do not open this scope.
+- [MotorGuard](../Core/Src/MotorGuard.cpp) and [SixDriverPolicy](../Core/Inc/SixDriverPolicy.h) check all identities before writing, verify individual register writes, and compare all six final counters, including wraparound. The shared TIM11 transport releases the line and stops its interrupts between frames. Continued readiness checks use DIAG levels, pending bits, routing and unchanged UART counts. No continuous serial polling is required.
+- The first setup failure or DIAG trip latches a fault. A DIAG stop inhibits both X bridges, Y and P/R. Z stops stepping without a final cleanup transition. Queued work cannot restart motion through Clear Queue or reconnect. A regulator drive fault also blocks pressure pulses. Normal optical limits stay active. No experimental frame-contact exemption remains.
+- The [selector policy](../Core/Inc/DiagnosticProfile.h) retains SAFE, 1054, 2210, pressure calibration and trace selections 2101–2104 and 2110. Native 2019 uses a separate service scope on a fresh boot. Native builds reject unnamed FULL, old driver-config 2090 and experimental selectors. Legacy benchmarks 2078 and 2099 remain on Legacy2208 Developer. The native timing check is 2097 on GantryTiming.
+- SixDriver admits only the 2019 gantry or 2149 regulator suite per boot in addition to non-actuating checks. Selector 2149 includes independent 2148 home evidence, R then P readiness and the 2104 pulse train. GantryTiming isolates the instrumented 2097 sequence. Neither fixture image admits normal application motion.
+
+The final Debug gate passed 563 C++ host tests. The smaller suite retires experiment-only cases and retains the applicable wire, counter, isolation, interlock, queue, step timing, home, configuration and lease regressions. The two disjoint Python groups passed 244 and 227 tests (471 total). They exercise firmware bindings, build selection, motion contracts and simulated host sessions. The PowerShell argument test ran as an offline dry run outside the sandbox after the sandbox denied script execution. No hardware or live Pi workflow ran.
+
+Reproduce with the worktree test helper from the repository root.
+
+```powershell
+.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests/test_motor_guard_bindings.py','tests/test_attended_pressure.py','tests/test_service_motion.py')
+.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests/test_build_firmware_headless.py','tests/test_run_selftest_trace.py','tests/test_coordinated_xy_performance_contract.py','tests/test_qualification_suites.py','tests/test_run_selftest_camera_benchmark.py','tests/test_hil_safe_pilot.py','tests/test_timed_safe_pilot.py')
+```
+
+The tracked Production binary measured here has SHA-256 `e806d6b17b734f583719b1ed1c82573608a808cb24c1956c46d46abb1b7d2132`. The generated Debug binary and staged artifact matched byte for byte. A rebuild includes a new timestamp.
+
+All six builds linked successfully. The three existing warnings are an unused watchdog diagnostic and two C++17 extension warnings in `callbacks.cpp`. Inspection with `arm-none-eabi-nm -C` found MotorGuard and no TMC2208, Socket6, Driver1Y, Driver1Search, FrameStop or DualX symbols in any native ELF. The legacy builds contain TMC2208 symbols and omit MotorGuard. The compiler's static frame for `DiagnosticsRunner::runSelfTest` is 3,120 bytes for both SixDriver builds, 3,112 for native Production, 3,712 for native Developer and 2,680 for GantryTiming. These are single-function frames. Verify task high-water marks and timing on target.
+
+### Next gates and rollback
+
+Keep the development branch local until publication is requested. Reconcile the Pi and Windows wrappers and pinned image checks before any physical qualification. A successful offline build does not establish driver communication, mechanical stall detection, motion quality or application behavior. Include the repeat-home campaign above before accepting the Y result. Continue to require fresh attended authorization and verified release recovery.
+
+For source rollback use the retained revision `6ae9437e` and its matched artifact. That artifact is a single-suite qualification image. For physical recovery use the approved released bytes and SAFE checks with motor power inhibited. The old release requires the original harness for powered use. No new test authorizations are implied.
+
 ## Complete change inventory
 
 Paths are relative to the repository at 6ae9437e. The action applies to the changed portion of each file.

@@ -8,6 +8,7 @@
 #ifndef INC_STEPPER_H_
 #define INC_STEPPER_H_
 
+#include "MotorHardware.h"
 #include "BoardConfig.h"
 #if LC_SIX_DRIVER_UART
 #include "GantryHomeTrace.h"
@@ -408,8 +409,8 @@ private:
 
   // called each timer tick
   void          _stepTick();
-#if LC_DRIVER1_Y
-  bool _driver1BlocksStart() const;
+#if LC_SIX_DRIVER_UART
+  bool _motorGuardBlocksStart() const;
 #endif
   bool          _tryReserveCoordinated();
   void          _releaseCoordinatedReservation();

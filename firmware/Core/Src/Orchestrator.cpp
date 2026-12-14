@@ -6,9 +6,9 @@
  */
 #include "BoardConfig.h"
 #include "Orchestrator.h"
-#include "Driver1Y.h"
-#if LC_DRIVER1_Y
-#include "Driver1YPolicy.h"
+#include "MotorGuard.h"
+#if LC_SIX_DRIVER_UART
+#include "MotorGuardPolicy.h"
 #endif
 #include "MotionLimitDebounceTimer.h"
 #include "Diagnostics.h"
@@ -33,7 +33,7 @@
 #include "CrashLog.h"
 #include "CrashLogCodec.h"
 #include "WatchdogSupervisor.h"
-#include "TMC2208Configuration.h"
+#include "DiagnosticProfile.h"
 #include "cmsis_os.h"         // for portMAX_DELAY, pdTRUE, etc.
 #include "task.h"
 #include <cstdio>
@@ -289,12 +289,6 @@ void Orchestrator::applyPauseAfterWatermark() {
 }
 
 BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigherPriorityTaskWoken) {
-#if LC_DRIVER1_Y
-    if (cmd.cmd == CMD_HELLO || cmd.cmd == CMD_GOODBYE || cmd.cmd == CMD_PAUSE ||
-        cmd.cmd == CMD_CLEAR) Driver1Y_CancelFrameSession();
-    if (Driver1Y_SearchOwned() && (cmd.cmd == CMD_RESUME || cmd.cmd == CMD_SELFTEST_ABORT ||
-        cmd.cmd == CMD_PAUSE_AFTER_SEQ32)) Driver1Y_CancelFrameSession();
-#endif
 	// special commands — handle immediately
 
 	    switch (cmd.cmd) {
@@ -313,7 +307,7 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
 			  _gripperRefreshResetRequested = true;
 			  // Reset any stale state and request HELLO_ACK
 			  discardPressureRegulatorResume();
-			  _paused = _gantryMotionFailureLatched || Driver1Y_Faulted(); _pauseRequested = false;
+			  _paused = _gantryMotionFailureLatched || MotorGuard_Faulted(); _pauseRequested = false;
 		  _seqEpoch=0; _lastSeq8=0; _currentCmdNum=0; _lastExecutedCmdNum=0;
 		  _resumeRequested = false; _clearRequested = false;
 		  _shutdownRequested = false;
@@ -428,22 +422,11 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
 	// A terminal gantry failure is recoverable only through CMD_CLEAR. Keep the
 	// expected frontier fixed so no normal command can become accepted while
 	// the failure latch is active. Control commands were handled above.
-#if LC_DRIVER1_Y
-    bool blocked = _gantryMotionFailureLatched || Driver1Y_Faulted();
-    Driver1Y_ClaimSearch(cmd.seq32, cmd.cmd, cmd.p1u(), cmd.p2u(), cmd.p3u());
-    if (Driver1Y_SearchOwned()) {
-      if (Driver1Y_SearchMarker(cmd.seq32, cmd.cmd, cmd.p1u(), cmd.p2u(), cmd.p3u())) {
-        blocked = _homeFailureLatched || _hasInFlightCommand || _lastAcceptedCmdNum != _lastRetiredCmdNum ||
-            !Driver1Y_SearchRetired(_lastExecutedCmdNum, _lastRetiredCmdNum, blocked);
-      } else {
-        blocked |= !Driver1Y_SearchAdmits(cmd.seq32, cmd.cmd, cmd.p1u(), cmd.p2u(), cmd.p3u(), _lastExecutedCmdNum);
-      }
-    }
-    if (blocked)
-#else
-    if (_gantryMotionFailureLatched || Driver1Y_Faulted())
+    if (_gantryMotionFailureLatched || MotorGuard_Faulted()
+#if LC_LEASED_DRIVERS
+        || cmd.cmd != CMD_SELFTEST_START
 #endif
-    {
+        ) {
 		ack.ackResult = ACK_RESULT_BUSY;
 		return enqueueAckFromISR(ack, pxHigherPriorityTaskWoken);
 	}
@@ -1088,35 +1071,12 @@ void Orchestrator::latchGantryMotionFailure(
                           XyMotionFaultContext_ReasonName(context.reason));
 }
 
-#if LC_DRIVER1_Y
-bool Orchestrator::serviceDriver1Marker(const Command& marker) {
-  if (!Driver1Y_SearchOwned() || marker.cmd != CMD_SELFTEST_START) return false;
-  const bool fault = _gantryMotionFailureLatched || Driver1Y_Faulted();
-  if (!_homeFailureLatched && !_hasInFlightCommand && (!fault || _driver1FaultReported) &&
-      _lastAcceptedCmdNum == marker.seq32 && _lastRetiredCmdNum+1 == marker.seq32 &&
-      Driver1Y_SearchMarker(marker.seq32, marker.cmd, marker.p1u(), marker.p2u(), marker.p3u()) &&
-      Driver1Y_SearchBegin(marker.seq32, marker.p3u(), _lastExecutedCmdNum, _lastRetiredCmdNum, _gantryMotionFailureLatched)) {
-    taskENTER_CRITICAL();
-    if (!Driver1Y_Faulted()) {
-      _gantryMotionFailureLatched = _driver1FaultReported = _paused = false;
-      _currentCmdNum = _lastExecutedCmdNum = _lastRetiredCmdNum = marker.seq32;
-    }
-    taskEXIT_CRITICAL();
-  } else {
-    Driver1Y_CancelFrameSession();
-    _paused = true;
-  }
-  return true;
-}
-
-bool Orchestrator::serviceDriver1Fault() {
-  return Driver1Y::blockFaultedDispatch(Driver1Y_Faulted(), _driver1FaultReported, [&] {
-#if LC_Z_PROOF
-    ZProof_LogStop();
-#endif
-    Driver1Y_LogStoppedEdges();
-    Logger::instance()->log("[Driver1Y] fault=%s; position invalid; reset and re-home required\r\n",
-                            Driver1Y_FaultName());
+#if LC_SIX_DRIVER_UART
+bool Orchestrator::serviceMotorGuardFault() {
+  return MotorGuard::blockFaultedDispatch(MotorGuard_Faulted(), _motorGuardFaultReported, [&] {
+    MotorGuard_LogStoppedEdges();
+    Logger::instance()->log("[MotorGuard] fault=%s; position invalid; reset and re-home required\r\n",
+                            MotorGuard_FaultName());
     if (_gantryMotionFailureLatched) return; // active move already captured its detailed snapshot
     XyMotionFaultContext context{};
     XyMotionFaultContext_Init(&context);
@@ -1133,7 +1093,7 @@ bool Orchestrator::serviceDriver1Fault() {
 #endif
 
 void Orchestrator::clearGantryMotionFailure() {
-  _gantryMotionFailureLatched = Driver1Y_Faulted();
+  _gantryMotionFailureLatched = MotorGuard_Faulted();
   _directMotionContextValid = false;
 }
 
@@ -1342,7 +1302,7 @@ bool Orchestrator::pauseAwareDelayTicks(TickType_t& remainingTicks)
     Watchdog_CheckIn(CRASH_TASK_ORCH);
     drainAckQueue();
     // Interrupt conditions (match your waitForBit() intent)
-    if (Driver1Y_Faulted() || _paused || _pauseRequested || _clearRequested || _shutdownRequested) {
+    if (MotorGuard_Faulted() || _paused || _pauseRequested || _clearRequested || _shutdownRequested) {
       return false;
     }
 
@@ -1380,7 +1340,7 @@ bool Orchestrator::waitForBit(EventBits_t bit, uint8_t orchStackPhase) {
 //    if (_paused) {
 //      return false;
 //    }
-	if (Driver1Y_Faulted() || _paused || _pauseRequested || _clearRequested || _shutdownRequested) return false;
+	if (MotorGuard_Faulted() || _paused || _pauseRequested || _clearRequested || _shutdownRequested) return false;
     // Wait in small chunks
     EventBits_t result = xEventGroupWaitBits(
       _doneEvents,
@@ -1410,11 +1370,8 @@ bool Orchestrator::waitForBits(EventBits_t bits)
   while (true) {
     Watchdog_CheckIn(CRASH_TASK_ORCH);
     drainAckQueue();
-#if LC_DRIVER1_Y
-    Driver1Y_SampleSpeed();
-#endif
 		// If a PAUSE came in, stop waiting immediately.
-		if (Driver1Y_Faulted() || _paused || _pauseRequested || _clearRequested || _shutdownRequested) {
+		if (MotorGuard_Faulted() || _paused || _pauseRequested || _clearRequested || _shutdownRequested) {
 		  return false;
 	}
 	// Wait in small chunks
@@ -1441,9 +1398,6 @@ void Orchestrator::drainAckQueue() {
   while (xQueueReceive(_ackQueue, &ack, 0) == pdTRUE) {
     if (ack.ackCmd == CMD_HELLO_ACK) {
       CrashLog_SetBootStage(CRASH_BOOT_STAGE_HELLO_ACK);
-#if LC_DRIVER1_Y
-      Driver1Y_FrameHello(ack.seq32);
-#endif
       Watchdog_Arm();
       CrashLog_LogBootSummary();
       Comm::instance()->setStatusPaused(false);
@@ -1481,12 +1435,38 @@ void Orchestrator::drainAckQueue() {
   }
 }
 
+#if LC_SIX_DRIVER_UART && !LC_LEASED_DRIVERS
+static bool requiresMotorCheckout(const Orchestrator::Command& cmd) {
+  using C = Orchestrator::CmdType;
+  switch (cmd.cmd) {
+    case C::CMD_ENABLE_MOTORS:
+    case C::CMD_MOVE_X: case C::CMD_MOVE_Y: case C::CMD_MOVE_Z:
+    case C::CMD_ABS_X: case C::CMD_ABS_Y: case C::CMD_ABS_Z:
+    case C::CMD_ABS_XY: case C::CMD_REL_XY:
+    case C::CMD_HOME_X: case C::CMD_HOME_Y: case C::CMD_HOME_Z: case C::CMD_HOME_XY:
+    case C::CMD_HOME_PRINT: case C::CMD_HOME_REFUEL: case C::CMD_HOME_PR_BOTH:
+    case C::CMD_P_REG_START: case C::CMD_R_REG_START:
+    case C::CMD_RESET_PRINT: case C::CMD_RESET_REFUEL:
+    case C::CMD_PRINT: case C::CMD_REFUEL: case C::CMD_DISPENSE:
+    case C::CMD_DISPENSE_PRINT: case C::CMD_DISPENSE_REFUEL:
+    case C::CMD_REFUEL_VACUUM_ENTER: case C::CMD_REFUEL_VACUUM_EXIT:
+    case C::CMD_INIT_FLASH:
+      return true;
+    case C::CMD_SELFTEST_START:
+      return DiagnosticProfile::requiresApplication(cmd.p3Len >= 2u ? uint16_t(cmd.p3u()) : 0u, cmd.p1Len && cmd.p1u() == 1u,
+                                                   cmd.p2Len && cmd.p2u() != 0);
+    default:
+      return false;
+  }
+}
+#endif
+
 void Orchestrator::_run() {
   Watchdog_EnableTask(CRASH_TASK_ORCH);
   for (;;) {
 	  Watchdog_CheckIn(CRASH_TASK_ORCH);
-#if LC_DRIVER1_Y
-      serviceDriver1Fault();
+#if LC_SIX_DRIVER_UART
+      serviceMotorGuardFault();
 #endif
 	  if (_gripperRefreshResetRequested) {
 	    _gripperRefreshResetRequested = false;
@@ -1520,7 +1500,7 @@ void Orchestrator::_run() {
 			_resumeRequested = false;
 			continue;
 		}
-		if (_gantryMotionFailureLatched || Driver1Y_Faulted()) {
+		if (_gantryMotionFailureLatched || MotorGuard_Faulted()) {
 			Logger::instance()->log("[Gantry] Resume ignored while motion failure is latched\r\n");
 			_resumeRequested = false;
 			continue;
@@ -1629,7 +1609,7 @@ void Orchestrator::_run() {
 			  break;
 		  }
 		}
-		if (!Driver1Y_Faulted() && _hasInFlightCommand && resumedCommandCompleted &&
+		if (!MotorGuard_Faulted() && _hasInFlightCommand && resumedCommandCompleted &&
 		    !_pauseRequested && !_clearRequested) {
 		  sampleOrchStack(ORCH_STACK_PHASE_CMD_DONE);
 		  retireCompletedCommand();
@@ -1670,7 +1650,7 @@ void Orchestrator::_run() {
 		if (clearSettled) {
 		  clearGantryMotionFailure();
 		}
-        _paused = !clearSettled || Driver1Y_Faulted();
+        _paused = !clearSettled || MotorGuard_Faulted();
         _homeFailureLatched = !homesSettled;
         _clearRequested = false;
         Logger::instance()->log(clearSettled
@@ -1696,19 +1676,6 @@ void Orchestrator::_run() {
 
 	applyPauseAfterWatermark();
 
-#if LC_DRIVER1_Y
-    // Only the next numbered FULL search selector can enter here while a
-    // qualified contact fault is latched. All ordinary commands remain blocked.
-    if (_paused && Driver1Y_SearchOwned()) {
-      Command marker{};
-      if (xQueuePeek(_cmdQueue, &marker, 0) == pdPASS && marker.cmd == CMD_SELFTEST_START &&
-          xQueueReceive(_cmdQueue, &marker, 0) == pdPASS) {
-        drainAckQueue();
-        serviceDriver1Marker(marker);
-        continue;
-      }
-    }
-#endif
 	if (_paused) {
 	  if (_pressurePauseDeferred && Printer::instance()->hasReachedPauseBoundary()) {
 	    pausePressureRegulators();
@@ -1724,33 +1691,22 @@ void Orchestrator::_run() {
     }
 
     Command cmd;
-#if LC_DRIVER1_Y && !LC_SIX_DRIVER_UART
-    // The six-driver qualification image performs checkout only inside its leased suites.
-    // Leave the first motion/enable command in the queue throughout the UART
-    // handshake. A PAUSE, CLEAR or GOODBYE arriving there is handled normally.
-    if (!Driver1Y_Ready() || !Driver1Y_SharedReady()) {
-      if (Driver1Y_Faulted() || xQueuePeek(_cmdQueue, &cmd, pdMS_TO_TICKS(50)) != pdPASS)
-        continue;
-      const bool usesX = cmd.cmd == CMD_ENABLE_MOTORS || cmd.cmd == CMD_HOME_X ||
-          cmd.cmd == CMD_HOME_XY || cmd.cmd == CMD_MOVE_X || cmd.cmd == CMD_ABS_X ||
-          cmd.cmd == CMD_ABS_XY;
-      const bool usesY = cmd.cmd == CMD_HOME_Y || cmd.cmd == CMD_MOVE_Y || cmd.cmd == CMD_ABS_Y;
-#if LC_GANTRY_STALLGUARD
-      const bool usesZ = cmd.cmd == CMD_HOME_Z || cmd.cmd == CMD_MOVE_Z || cmd.cmd == CMD_ABS_Z;
-      if (usesX || usesY || usesZ) {
-        (void)GantryGuard_Prepare();
-        continue; // Revisit pause, clear, fault and shutdown before dispatch.
-      }
-#else
-      if ((usesX || usesY) && !Driver1Y_Ready()) {
-        (void)Driver1Y_Prepare();
+#if LC_SIX_DRIVER_UART && !LC_LEASED_DRIVERS
+    // Do not dequeue during checkout. Revisit pause, CLEAR and shutdown after
+    // UART I/O, including when the command was canceled during configuration.
+    if (!SixDriver_Application()) {
+      if (xQueuePeek(_cmdQueue, &cmd, pdMS_TO_TICKS(50)) != pdPASS) continue;
+      if (requiresMotorCheckout(cmd)) {
+        if (!SixDriver_OpenApplication() && !MotorGuard_Faulted()) {
+          // A closed service scope cannot be repurposed by a later command.
+          XyMotionFaultContext context{};
+          XyMotionFaultContext_Init(&context);
+          context.valid = 1;
+          context.reason = XY_MOTION_FAULT_START_REJECTED;
+          latchGantryMotionFailure(context);
+        }
         continue;
       }
-      if (usesX && !Driver1Y_SharedReady()) {
-        Driver1Y_PrepareShared();
-        continue;
-      }
-#endif
     }
 #endif
     // 1) always block here until there’s anything in the queue
@@ -1759,9 +1715,6 @@ void Orchestrator::_run() {
         // handler like CMD_SELFTEST_START enters its execution path.
         drainAckQueue();
         // We got a real command—execute it
-#if LC_DRIVER1_Y
-        if (serviceDriver1Marker(cmd)) continue;
-#endif
         _inFlight = cmd;
         CrashLog_SetActiveContext(CRASH_TASK_ORCH, static_cast<uint8_t>(cmd.cmd));
         executeCommand(cmd);
@@ -1772,15 +1725,18 @@ void Orchestrator::_run() {
 
 /// factor out all your “case CMD_MOVE_X / CMD_LED / etc” into this:
 void Orchestrator::executeCommand(const Command &cmd) {
-#if LC_DRIVER1_Y
+#if LC_SIX_DRIVER_UART
   // Also covers a command already dequeued when EXTI ran. CLEAR/HELLO never
   // reset the independent interlock. Non-actuating SAFE needs no motor rail.
-  if (serviceDriver1Fault()) return;
-  if (!Driver1Y_SearchDispatch(cmd.seq32, cmd.cmd, cmd.p1u(), cmd.p2u(), cmd.p3u())) {
-    Driver1Y_CancelFrameSession();
-    serviceDriver1Fault();
+  if (serviceMotorGuardFault()) return;
+#if LC_LEASED_DRIVERS
+  if (cmd.cmd != CMD_SELFTEST_START) return;
+#else
+  if (requiresMotorCheckout(cmd) && (!SixDriver_Application() || !MotorGuard_Verify())) {
+    serviceMotorGuardFault();
     return;
   }
+#endif
 #endif
   bool commandCompleted = true;
 	_hasInFlightCommand = true;
@@ -1796,22 +1752,12 @@ void Orchestrator::executeCommand(const Command &cmd) {
 	    _currentCmdNum = (uint32_t(_seqEpoch) << 8) | uint32_t(cmd.seq8);
 	  }
   sampleOrchStack(ORCH_STACK_PHASE_CMD_START);
-#if LC_DRIVER1_Y
-  Driver1Move path = DRIVER1_NO_TRIAL_MOVE;
-#if LC_DUAL_X
-  if (cmd.cmd == CMD_MOVE_X || cmd.cmd == CMD_ABS_X) path = DRIVER_DIRECT_X;
-#endif
-  if (cmd.cmd == CMD_MOVE_Y || cmd.cmd == CMD_ABS_Y) path = DRIVER1_DIRECT_Y;
-  if (cmd.cmd == CMD_ABS_XY) path = DRIVER1_COORD_XY;
-  Driver1Y_BeginMoveWitness(path, _currentCmdNum);
-#if LC_DUAL_X
-  if (path == DRIVER_DIRECT_X || path == DRIVER1_COORD_XY) {
-    Logger::instance()->log("[DualX] dispatch=%lu depth=%lu accepted=%lu retired=%lu\r\n",
-        (unsigned long)_currentCmdNum, (unsigned long)uxQueueMessagesWaiting(_cmdQueue),
-        (unsigned long)_lastAcceptedCmdNum, (unsigned long)_lastRetiredCmdNum);
-  }
-#endif
-  Driver1Y_FrameCommand(_currentCmdNum, cmd.cmd, cmd.p1u(), cmd.p2u(), cmd.p3u());
+#if LC_SIX_DRIVER_UART
+  MotorGuardMove path = MOTOR_NO_XY_MOVE;
+  if (cmd.cmd == CMD_MOVE_X || cmd.cmd == CMD_ABS_X) path = MOTOR_DIRECT_X;
+  if (cmd.cmd == CMD_MOVE_Y || cmd.cmd == CMD_ABS_Y) path = MOTOR_DIRECT_Y;
+  if (cmd.cmd == CMD_ABS_XY) path = MOTOR_COORD_XY;
+  MotorGuard_BeginMoveWitness(path, _currentCmdNum);
 #endif
 //  _currentCmdNum = cmd.seq;
 
@@ -1845,15 +1791,6 @@ void Orchestrator::executeCommand(const Command &cmd) {
           break;
         }
         case CMD_MOVE_Z: {
-#if LC_Z_PROOF
-          if (!ZProof_Move(_currentCmdNum, cmd.p1u(), cmd.p2u(), cmd.p3u())) {
-            serviceDriver1Fault();
-            return;
-          }
-          Logger::instance()->log("[ZProof] dispatch=%lu depth=%lu accepted=%lu retired=%lu\r\n",
-              (unsigned long)_currentCmdNum, (unsigned long)uxQueueMessagesWaiting(_cmdQueue),
-              (unsigned long)_lastAcceptedCmdNum, (unsigned long)_lastRetiredCmdNum);
-#endif
           const DirectAxisExecutionResult result = executeDirectAxis(
               cmd, Stepper::stepperZ(), BIT_STEPPER3_DONE);
           commandCompleted = result.disposition ==
@@ -1933,13 +1870,22 @@ void Orchestrator::executeCommand(const Command &cmd) {
 		  break;
 		}
         case CMD_DISABLE_MOTORS: {
+#if LC_SIX_DRIVER_UART
+          // Prevent a regulator task restarting a disabled bridge.
+          PressureRegulator::regP().pause();
+          PressureRegulator::regR().pause();
+          discardPressureRegulatorResume();
+#endif
           Stepper::stepperX()->disableMotor();
           Stepper::stepperY()->disableMotor();
           Stepper::stepperZ()->disableMotor();
           Stepper::stepperP()->disableMotor();
 		#if (LC_PRESSURE_PORTS > 1)
           Stepper::stepperR()->disableMotor();
-		#endif
+        #endif
+#if LC_SIX_DRIVER_UART
+          SixDriver_DisableApplication();
+#endif
           break;
         }
         case CMD_ABS_XY: {
@@ -2537,9 +2483,8 @@ void Orchestrator::executeCommand(const Command &cmd) {
       	HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_13);
           break;
       }
-#if LC_DRIVER1_Y
-  if (serviceDriver1Fault()) return;
-  if (commandCompleted) Driver1Y_ReportClearDiagonal();
+#if LC_SIX_DRIVER_UART
+  if (serviceMotorGuardFault()) return;
 #endif
   if (commandCompleted && isHomeCommand(cmd.cmd) && !homeCommandSucceeded(cmd.cmd)) {
       latchHomeFailure("home_attempt_failed");
@@ -2559,13 +2504,13 @@ void Orchestrator::executeCommand(const Command &cmd) {
 }
 
 void Orchestrator::retireCompletedCommand() {
-#if LC_DRIVER1_Y
+#if LC_SIX_DRIVER_UART
   taskENTER_CRITICAL();
-  if (!Driver1Y_Faulted()) {
+  if (!MotorGuard_Faulted()) {
 #endif
     OrchestratorCompletionPolicy::retireCurrentCommand(_currentCmdNum, _lastExecutedCmdNum, _lastRetiredCmdNum);
     _hasInFlightCommand = false;
-#if LC_DRIVER1_Y
+#if LC_SIX_DRIVER_UART
   }
   taskEXIT_CRITICAL();
 #endif
@@ -2609,6 +2554,9 @@ void Orchestrator::performShutdown(uint8_t byeSeq8, uint32_t byeSeq32, bool have
   Stepper::stepperP()->disableMotor();
 #if (LC_PRESSURE_PORTS > 1)
   Stepper::stepperR()->disableMotor();
+#endif
+#if LC_SIX_DRIVER_UART
+  SixDriver_DisableApplication();
 #endif
   // 6) Drain queue (no xQueueReset)
   if (_cmdQueue) {

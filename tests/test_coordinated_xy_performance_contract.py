@@ -32,15 +32,21 @@ def test_production_mres3_and_motion_unit_scaling_are_fixed():
     gantry = _read("firmware/Core/Src/Gantry.cpp")
     stepper = _read("firmware/Core/Src/Stepper.cpp")
 
-    assert "kMres = 3u" in config
-    assert "doubleEdge = true" in config
-    assert "multistepFilter = false" in config
-    assert "0x30000053u" in config
-    assert "static_cast<uint32_t>(kMres) << 24u" in config
+    mode = _read("firmware/Core/Inc/MotorStepMode.h")
+    native = _read("firmware/Core/Inc/Tmc2209Configuration.h")
+    assert "mres = 3" in mode
+    assert "doubleEdge = true" in mode
+    assert "multistepFilter = false" in mode
+    assert "uint32_t(mres) << 24" in mode
+    assert "uint32_t(doubleEdge) << 29" in mode
+    assert "0x53u | MotorStepMode::chopBits" in config
+    assert "kMres = MotorStepMode::mres" in config
+    assert "MotorStepMode::chopBits" in native
+    assert "MotorStepMode::multistepFilter" in native
     assert "LC_TMC2208" not in config
     assert "logicalUnitsPerNativeStepForMres" in scale
     assert "mres == 3u ? 2u : 1u" in scale
-    assert "TMC2208Configuration::kMres" in scale
+    assert "MotorStepMode::mres" in scale and "MotorStepMode::doubleEdge" in scale
     assert "coordinatedActiveEdgesPerNativeStep" in scale
     assert "logicalUnitsPerCoordinatedActiveEdge" in scale
     assert "toCoordinatedActiveEdges" in gantry
@@ -625,7 +631,7 @@ def test_diagnostic_build_configuration_and_binary_are_removed():
 
 def test_legacy_hil_runner_uses_the_separate_developer_build():
     script = _read("firmware/scripts/run_fw_hil_windows.ps1")
-    assert r'firmware\artifacts\developer\LabCraft_firmware_developer.bin' in script
-    build = script.index("-DiagnosticsProfile Developer")
+    assert r'firmware\artifacts\developer\LabCraft_firmware_legacy2208_Developer.bin' in script
+    build = script.index("-HardwareProfile Legacy2208 -DiagnosticsProfile Developer")
     resolve = script.index("Resolve-Path -LiteralPath $LocalBin", build)
     assert build < resolve < script.index("=== Upload to Pi ===")

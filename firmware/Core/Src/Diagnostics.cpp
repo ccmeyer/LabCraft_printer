@@ -6,17 +6,12 @@
 #include "BoardConfig.h"
 #include "Diagnostics.h"
 #include "DiagnosticProfile.h"
-#if LC_GANTRY_TIMING && (!LC_GANTRY_STALLGUARD || !LC_PRODUCTION_DIAGNOSTICS)
+#if LC_GANTRY_TIMING && (!LC_SIX_DRIVER_UART || !LC_PRODUCTION_DIAGNOSTICS)
 #error "Attended 2097 requires the guarded Production motion path"
 #endif
-#include "Socket6Pilot.h"
-#include "Driver1Y.h"
-#if LC_GANTRY_STALLGUARD
-#include "GantryUartPolicy.h"
-#endif
-#if LC_SOCKET6_PILOT
-#include "Socket6Progress.h"
-#include <new>
+#include "MotorGuard.h"
+#if LC_SIX_DRIVER_UART
+#include "MotorUartPolicy.h"
 #endif
 #include "GantryTestHome.h"
 #include "MotionBounds2002.h"
@@ -34,6 +29,7 @@
 #include "PressureRegulator.h"
 #include "MotionQualificationMath.h"
 #include "MotionUnitScale.h"
+#include "MotorStepMode.h"
 #include "MotionLimitDebounceTimer.h"
 #include "NormalizedCosineProfile.h"
 #include "StepperProfileMath.h"
@@ -169,26 +165,6 @@ static constexpr DiagnosticTestDescriptor kDiagnosticTests[] = {
 #endif
 #if !LC_SIX_DRIVER_UART
     {2090u, "tmc2208_production_mres3_config", "configuration", "FULL", "explicit_selection"},
-#endif
-#if LC_Z_PROOF
-    {2754u, "z_driver_checkout", "configuration", "FULL", "explicit_selection"},
-    {2755u, "z_diag_arm", "configuration", "FULL", "explicit_selection"},
-#endif
-#if LC_DUAL_X && !LC_GANTRY_STALLGUARD
-    {2751u, "dual_x_driver_checkout", "configuration", "FULL", "explicit_selection"},
-    {2752u, "dual_x_right_arm", "configuration", "FULL", "explicit_selection"},
-    {2753u, "dual_x_left_arm", "configuration", "FULL", "explicit_selection"},
-#endif
-#if LC_SOCKET6_PILOT
-#if LC_SOCKET6_DIAG_STOP
-    {2740u, "socket6_diag_stop", "motion", "FULL", "explicit_selection"},
-#elif LC_SOCKET6_Y_SWEEP
-    {2750u, "socket6_y_foam", "motion", "FULL", "explicit_selection"},
-#else
-    {2710u, "socket6_sg_sweep", "motion", "FULL", "explicit_selection"},
-    {2196u, "socket6_unloaded_motor", "motion", "FULL", "explicit_selection"},
-#endif
-    {1096u, "socket6_tmc2209_config", "configuration", "SAFE", "explicit_selection"},
 #endif
 #if !LC_PRODUCTION_DIAGNOSTICS
     {2098u, "coord_xy_limit_debounce", "safety", "FULL", "explicit_selection"},
@@ -326,14 +302,14 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
     const uint16_t selectedPressureTraceTest = request.selectedPressureTraceTest;
     const bool openAirCadence = DiagnosticProfile::OpenAir && selectedDiagnosticId == 2149u;
     const bool headFreeMotion = DiagnosticProfile::Developer && selectedDiagnosticId == 2002u;
-    const bool serviceMotion = !DiagnosticProfile::Developer &&
+    const bool serviceMotion = (LC_SIX_DRIVER_UART || !DiagnosticProfile::Developer) &&
                                selectedDiagnosticId == DiagnosticProfile::ServiceSelector;
     bool serviceMotionStarted = false;
     bool pressureGrantActive = false;
     const auto cadenceFault = [&]() {
       if (serviceMotion && (_selfTestAbortRequested || orchestrator._gantryMotionFailureLatched ||
-#if LC_GANTRY_STALLGUARD
-                            Driver1Y_Faulted() ||
+#if LC_SIX_DRIVER_UART
+                            MotorGuard_Faulted() ||
 #endif
                             !orchestrator.motionSessionLive())) {
         _selfTestAbortRequested = true;
@@ -342,7 +318,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
       if (headFreeMotion) return !orchestrator.motionSessionLive();
       if (!openAirCadence) return false;
 #if LC_SIX_DRIVER_UART
-      if (Driver1Y_Faulted() || PressureRegulator::driveFaulted()) return true;
+      if (MotorGuard_Faulted() || PressureRegulator::driveFaulted()) return true;
 #endif
       if (pressureGrantActive && !orchestrator.pressureSessionLive()) {
         _selfTestAbortRequested = true;
@@ -359,12 +335,12 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
     const bool runMotionTimingSuite = DiagnosticProfile::Developer && (selectedDiagnosticId == 2029u);
     const bool runProfileLutBenchmark = DiagnosticProfile::Developer && (selectedDiagnosticId == 2039u);
     const bool runCoordinatedXyProductionMres3Suite =
-        DiagnosticProfile::Developer && (selectedDiagnosticId == 2097u);
+        DiagnosticProfile::Developer && !LC_SIX_DRIVER_UART && (selectedDiagnosticId == 2097u);
     const bool runCoordinatedXyShallowEdgeSuite =
-        DiagnosticProfile::Developer && (selectedDiagnosticId == 2099u);
+        DiagnosticProfile::Developer && !LC_SIX_DRIVER_UART && (selectedDiagnosticId == 2099u);
     const bool runDirectXyzLutSuite = DiagnosticProfile::Developer && (selectedDiagnosticId == 2096u);
     const bool runMotionPauseResumeSuite = DiagnosticProfile::Developer && (selectedDiagnosticId == 2109u);
-    const bool runCoordinatedXyTransitionSuite = DiagnosticProfile::Developer && (selectedDiagnosticId == 2078u);
+    const bool runCoordinatedXyTransitionSuite = DiagnosticProfile::Developer && !LC_SIX_DRIVER_UART && (selectedDiagnosticId == 2078u);
     const bool runCoordinatedXyPerformanceSuite =
         runCoordinatedXyProductionMres3Suite ||
         runCoordinatedXyTransitionSuite ||
@@ -450,9 +426,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 				    total++;
 				    if (pass) passed++; else failed++;
 				    sendResult(testId, name, pass, metrics);
-#if LC_GANTRY_STALLGUARD
+#if LC_SIX_DRIVER_UART
                     if (serviceMotionStarted && pass && testId >= 2012 && testId <= 2016) {
-                      if (!GantryGuard_Verify()) {
+                      if (!MotorGuard_Verify()) {
                         aborted = true;
                         return false;
                       }
@@ -475,11 +451,11 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                       const bool stopped = orchestrator.waitForHomesSettled(1000u) &&
                           !Stepper::stepperX()->isBusy() && !Stepper::stepperY()->isBusy() &&
                           !Stepper::stepperZ()->isBusy();
-#if LC_GANTRY_STALLGUARD
-                      if (!GantryGuard_Verify()) {
+#if LC_SIX_DRIVER_UART
+                      if (!MotorGuard_Verify()) {
                         aborted = true;
                         char marker[64];
-                        snprintf(marker, sizeof(marker), "kind=progress;stage=sg_fault_%u", GantryGuard_TripMask());
+                        snprintf(marker, sizeof(marker), "kind=progress;stage=sg_fault_%u", MotorGuard_TripMask());
                         sendResult(0u, "selftest_progress", false, marker);
                       } else if (stopped && !aborted && !failed) {
                         sendResult(0u, "selftest_progress", true, "kind=progress;stage=sg_clear_end");
@@ -533,31 +509,20 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                   };
 
     auto emitBuild = [&]() {
-#if LC_SOCKET6_Y_SWEEP
-      if (!request.fullProfile && !selectedDiagnosticId) Socket6_BeginYProof();
-#endif
       static const char stamp[] = __DATE__ " " __TIME__;
       char metrics[140];
       snprintf(metrics, sizeof(metrics), "version_len=%u;build_epoch=%s;attended_2104=%u;motion_2002=%u;service_2019=%u"
-#if LC_GANTRY_STALLGUARD
-               ";sg_xyz=1"
 #if LC_SIX_DRIVER_UART
+               ";sg_xyz=1"
                ";uart6=1"
-#endif
 #if LC_GANTRY_TIMING
                ";sg_timing=1"
 #endif
-#elif LC_SOCKET6_DIAG_STOP
-               ";s6diag=1"
-#elif LC_SOCKET6_Y_SWEEP
-               ";s6foam=1;s6search=1;s6free=1"
-#elif LC_SOCKET6_PILOT
-               ";s6motor=1;s6sg=1"
 #endif
                ,
                unsigned(strlen(stamp)), stamp, unsigned(DiagnosticProfile::OpenAir && LC_PRESSURE_PORTS == 2),
                unsigned(DiagnosticProfile::Developer && LC_COORDINATED_XY_ISR_INSTRUMENTATION_ENABLE != 0),
-               unsigned(!DiagnosticProfile::Developer && DiagnosticProfile::ServiceSelector == 2019));
+               unsigned((LC_SIX_DRIVER_UART || !DiagnosticProfile::Developer) && DiagnosticProfile::ServiceSelector == 2019));
       return runOne(1006, "fw_build_info", true, metrics);
     };
     auto emitBoot = [&]() {
@@ -567,217 +532,13 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
       const bool pass = BuildCrashRecordSelfTestResult(snap, metrics, sizeof(metrics));
       return runOne(1041, "crash_record_retained_safe", pass, metrics);
     };
-#if LC_DUAL_X && !LC_GANTRY_STALLGUARD
-    if (selectedDiagnosticId >= 2751u && selectedDiagnosticId <= 2753u) {
-      const bool ok = request.fullProfile && !request.runPressureDiagnostics &&
-          !_selfTestAbortRequested && (selectedDiagnosticId == 2751u ? DualX_Checkout() : DualX_ArmProof(selectedDiagnosticId));
-      const char *name = selectedDiagnosticId == 2751u ? "dual_x_driver_checkout" :
-                         selectedDiagnosticId == 2752u ? "dual_x_right_arm" : "dual_x_left_arm";
-      runOne(selectedDiagnosticId, name, ok, ok ? "drivers_disabled=1" : "checkout_failed=1");
-      auto result = finishSelfTestNow(false);
-      comm->setStatusPaused(false); // Native command/queue witnesses continue on the same link.
-      return result;
-    }
+    if (DiagnosticProfile::retired(selectedDiagnosticId)
+#if LC_SIX_DRIVER_UART
+        || !DiagnosticProfile::acceptsNative(selectedDiagnosticId, request.fullProfile,
+                                            request.runPressureDiagnostics, DiagnosticProfile::Developer)
 #endif
-#if LC_Z_PROOF
-    if (selectedDiagnosticId == 2754u || selectedDiagnosticId == 2755u) {
-      const bool arm = selectedDiagnosticId == 2755u;
-      const bool ok = request.fullProfile && !request.runPressureDiagnostics &&
-          !_selfTestAbortRequested && ZProof_Configure(arm);
-      runOne(selectedDiagnosticId, arm ? "z_diag_arm" : "z_driver_checkout", ok,
-             ok ? (arm ? "z_holding=1" : "drivers_disabled=1") : "checkout_failed=1");
-      auto result = finishSelfTestNow(false);
-      comm->setStatusPaused(false);
-      return result;
-    }
-#endif
-    const bool freeSelector = selectedDiagnosticId == Socket6::yFreeSelector;
-#if LC_SOCKET6_Y_SWEEP
-    const bool searchSelector = selectedDiagnosticId >= Socket6::ProfileY::selectorBase &&
-        selectedDiagnosticId < Socket6::ProfileY::selectorBase + Socket6::ProfileY::maxPulls * 64;
-#else
-    constexpr bool searchSelector = false;
-#endif
-    if (freeSelector || searchSelector || selectedDiagnosticId == 2196u || selectedDiagnosticId == 2710u || selectedDiagnosticId == 2740u || selectedDiagnosticId == 2750u) {
-#if LC_SOCKET6_PILOT
-#if LC_SOCKET6_Y_SWEEP
-      constexpr bool paired = true, sweep = true, diag = false;
-      const bool supported = freeSelector || selectedDiagnosticId == 2750u || Socket6::ProfileY::decode(selectedDiagnosticId).valid();
-#elif LC_SOCKET6_DIAG_STOP
-      constexpr bool paired = false;
-      constexpr bool diag = true, sweep = false;
-      const bool supported = selectedDiagnosticId == 2740u;
-#else
-      constexpr bool diag = false, paired = false;
-      const bool sweep = selectedDiagnosticId == 2710u;
-      const bool supported = sweep || selectedDiagnosticId == 2196u;
-#endif
-      if (supported && !request.runPressureDiagnostics && emitBuild() && emitBoot() && !failed) {
-        if (!request.fullProfile) {
-          if (diag) runOne(2740, "socket6_diag_probe", true, "selector=2740;actuated=0");
-          else if (paired) {
-            char probe[40];
-            snprintf(probe, sizeof(probe), "selector=%u;actuated=0", unsigned(selectedDiagnosticId));
-            runOne(selectedDiagnosticId, "socket6_y_probe", true, probe);
-          }
-          else if (sweep) runOne(2710, "socket6_sg_probe", true, "selector=2710;actuated=0");
-          else runOne(2196, "socket6_motor_probe", true, "selector=2196;actuated=0");
-          return finishSelfTestNow(false);
-        }
-        auto &gripper = Gripper::instance();
-        bool idle = Printer::instance() && Printer::instance()->idleForSensorDiagnostic() &&
-            !orchestrator._gantryMotionFailureLatched && orchestrator.waitForHomesSettled(0) &&
-            !gripper.isRefreshing() && !gripper.isRefreshTimerArmed() && !gripper.hasPendingRefresh() &&
-            PressureRegulator::tryGet(0) && PressureRegulator::regP().idleForSensorDiagnostic();
-#if LC_PRESSURE_PORTS > 1
-        idle = idle && PressureRegulator::tryGet(1) && PressureRegulator::regR().idleForSensorDiagnostic();
-#endif
-        for (auto *axis : {Stepper::stepperX(), Stepper::stepperY(), Stepper::stepperZ()})
-          idle = idle && axis && !axis->isBusy();
-#if LC_SOCKET6_Y_SWEEP
-        static Socket6::ProfileY::Result readings;
-        new (&readings) Socket6::ProfileY::Result{};
-#else
-        static Socket6::SweepResult readings; // Owned by the single diagnostics task.
-        if (sweep) new (&readings) Socket6::SweepResult{}; // Reset in place without a stack-sized copy.
-#endif
-        static Socket6::DiagResult stop;
-        if (diag) new (&stop) Socket6::DiagResult{};
-        char metrics[210] = "stage=admission";
-        bool ok = false;
-        if (idle && !_selfTestAbortRequested) {
-          taskENTER_CRITICAL();
-          orchestrator._motionSessionLease.begin(runId, HAL_GetTick());
-          taskEXIT_CRITICAL();
-          sendResult(0, "selftest_progress", true, diag ? "kind=progress;stage=socket6_diag_ready" : paired ? "kind=progress;stage=socket6_y_ready" : sweep ? "kind=progress;stage=socket6_sg_ready" : "kind=progress;stage=socket6_motor_ready");
-          const auto start = HAL_GetTick();
-          while (!orchestrator.motionSessionLive() && !_selfTestAbortRequested && HAL_GetTick()-start < 3000u) {
-            Watchdog_CheckIn(CRASH_TASK_ORCH);
-            vTaskDelay(1);
-          }
-          auto live = [&] {
-            Watchdog_CheckIn(CRASH_TASK_ORCH);
-            if (!orchestrator.motionSessionLive() || orchestrator._gantryMotionFailureLatched) return false;
-            const auto now = HAL_GetTick();
-            if (now - lastProgressEmitMs >= Socket6::progressPeriodMs) {
-              lastProgressEmitMs = now;
-#if LC_SOCKET6_DIAG_STOP || LC_SOCKET6_Y_SWEEP
-              comm->postSocket6Progress(runId, outSeq8, now);
-#else
-              sendResult(0, "selftest_progress", true, "kind=progress;stage=socket6_motor");
-#endif
-            }
-            return orchestrator.motionSessionLive();
-          };
-          if (live()) {
-            auto guard = [](void *ctx) { return (*static_cast<decltype(live)*>(ctx))(); };
-#if LC_SOCKET6_Y_SWEEP
-            ok = Socket6_RunYProfile(selectedDiagnosticId, readings, metrics, sizeof(metrics), guard, &live);
-#else
-            ok = diag ? Socket6_RunDiag(stop, metrics, sizeof(metrics), guard, &live)
-                      : sweep ? Socket6_RunSweep(readings, metrics, sizeof(metrics), guard, &live)
-                       : Socket6_RunMotor(metrics, sizeof(metrics), guard, &live);
-#endif
-          }
-#if LC_SOCKET6_DIAG_STOP || LC_SOCKET6_Y_SWEEP
-          comm->cancelSocket6Progress();
-#endif
-          taskENTER_CRITICAL();
-          orchestrator._motionSessionLease.end();
-          taskEXIT_CRITICAL();
-        }
-        if (diag) {
-          for (unsigned i = 0; i < 2; ++i) {
-            const auto &r = stop.legs[i];
-            char row[144];
-            snprintf(row, sizeof(row), "thr=%u;sg=%u;tstep=%u;drv=%u;arm=%u;n=%u;held=%u;edges=%u;at=%u;cycles=%u;latch=%u;off=%u",
-                     unsigned(r.threshold), unsigned(r.sg), unsigned(r.tstep), unsigned(r.status),
-                     unsigned(r.armAt), unsigned(r.pulses), unsigned(r.observed), unsigned(r.edges),
-                     unsigned(r.edgeAt), unsigned(r.cutCycles), unsigned(r.latched), unsigned(r.off));
-            runOne(2741 + i, "socket6_diag_leg", Socket6::validStop(r), row);
-          }
-          runOne(2740, "socket6_diag_stop", ok, metrics);
-        } else if (sweep) {
-#if LC_SOCKET6_Y_SWEEP
-          if (freeSelector) {
-            for (unsigned i = 0; i < readings.attempted; ++i) {
-              const auto &leg = readings.free[i];
-              char row[180];
-              snprintf(row, sizeof(row), "i=%u;dir=%u;n=%u;peak=%u;dt=%lu;ref=%lu;ts=%lu;drv=%lu;m0=%u;m1=%u;irq=%u;gs=%lu;ds=%lu;stage=%s",
-                       i, leg.direction, leg.edges, leg.peak, (unsigned long)leg.cycles, (unsigned long)leg.planned,
-                       (unsigned long)leg.tstep, (unsigned long)leg.driver, leg.m0, leg.m1, leg.irq,
-                       (unsigned long)leg.stopGlobal, (unsigned long)leg.stopDriver, leg.stage);
-              runOne(2751 + i, "socket6_y_free_leg", strcmp(leg.stage, "ok") == 0, row);
-            }
-            char row[160];
-            snprintf(row, sizeof(row), "%s;thr=%u;cool=%u;neutral=%u", metrics, Socket6::ProfileY::freeThreshold,
-                     Socket6::ProfileY::freeCool, unsigned(readings.neutral));
-            runOne(2750, "socket6_y_free", ok, row);
-            return finishSelfTestNow(false);
-          }
-          if (searchSelector) {
-            const auto &d = readings.stop;
-            const auto pull = Socket6::ProfileY::decode(selectedDiagnosticId);
-            char row[176];
-            snprintf(row, sizeof(row), "i=%u;thr=%u;arm=%u;tstep=%u;sg=%u;drv=%u;n=%u;held=%u;at=%u;irq=%u;cut=%u;off=%u;neutral=%u",
-                     pull.number, unsigned(d.threshold), unsigned(d.armAt), unsigned(d.tstep), unsigned(d.sg),
-                     unsigned(d.status), unsigned(d.pulses), unsigned(d.observed), unsigned(d.edgeAt),
-                     unsigned(d.edges), unsigned(d.cutCycles), unsigned(d.off), unsigned(readings.neutral));
-            runOne(2799, "socket6_y_search_move", ok, row);
-            runOne(2750, "socket6_y_search", ok, metrics);
-            return finishSelfTestNow(false);
-          }
-          const auto &r = readings.leg;
-          char row[152];
-          for (unsigned i = 0; i < r.taken; ++i) {
-            const auto &s = r.samples[i];
-            snprintf(row, sizeof(row), "i=%u;phase=%u;p0=%u;p1=%u;t0=%lu;dt=%lu;ref=%lu;sg=%lu",
-                     i, s.phase, s.first, s.last, (unsigned long)s.startCycles, (unsigned long)s.cycles,
-                     (unsigned long)s.plannedCycles, (unsigned long)s.sg);
-            runOne(2751 + i, "socket6_y_load_sample", true, row);
-          }
-          snprintf(row, sizeof(row), "dir=%u;n=%u;peak=%u;ramp=%u;m0=%lu;m1=%lu;drv=%lu;win=%lu;dt=%lu;stage=%s",
-                   r.direction, r.edges, r.peak, r.ramp, (unsigned long)r.m0, (unsigned long)r.m1,
-                   (unsigned long)r.status, (unsigned long)r.windowCycles, (unsigned long)r.motionCycles, r.stage);
-          runOne(2799, "socket6_y_move", strcmp(r.stage, "ok") == 0, row);
-          runOne(2750, "socket6_y_foam", ok, metrics);
-#else
-          for (unsigned leg = 0; leg < readings.attempted && !_selfTestAbortRequested; ++leg) {
-            const auto &r = readings.speeds[leg];
-            const auto hz = Socket6::sweepHz[paired ? leg / 2 : leg];
-            char row[132];
-            for (unsigned i = 0; i < r.taken && !_selfTestAbortRequested; ++i) {
-              const auto &s = r.samples[i];
-              snprintf(row, sizeof(row), "hz=%u;i=%u;p0=%lu;p1=%lu;sg=%lu;tstep=%lu;drv=%lu",
-                       hz, i, (unsigned long)s.first, (unsigned long)s.last, (unsigned long)s.sg,
-                       (unsigned long)s.tstep, (unsigned long)s.status);
-              runOne((paired ? 2751 : 2711) + leg * Socket6::sweepSamples + i, "socket6_sg_sample", true, row);
-            }
-            snprintf(row, sizeof(row), "hz=%u;n=%lu;samples=%lu;m0=%lu;m1=%lu;stage=%s", hz,
-                     (unsigned long)r.pulses, (unsigned long)r.taken, (unsigned long)r.phaseBefore,
-                     (unsigned long)r.phaseAfter, r.stage);
-            if (paired) snprintf(row + strlen(row), sizeof(row) - strlen(row), ";dir=%u", r.direction);
-            runOne((paired ? 2799 : 2735) + leg, "socket6_sg_plateau", strcmp(r.stage, "ok") == 0, row);
-          }
-          runOne(paired ? 2750 : 2710, paired ? "socket6_y_sweep" : "socket6_sg_sweep", ok, metrics);
-#endif
-        } else runOne(2196, "socket6_unloaded_motor", ok, metrics);
-      } else
-#endif
-        runOne(selectedDiagnosticId, "unsupported_diagnostic", false, "gate=socket6_motor_selector");
-      return finishSelfTestNow(false);
-    }
-    if (selectedDiagnosticId == 1096u) {
-#if LC_SOCKET6_PILOT
-      if (!request.fullProfile && !request.runPressureDiagnostics && !_selfTestAbortRequested) {
-        if (emitBuild() && emitBoot() && failed == 0) {
-          char metrics[160]{};
-          const bool ok = Socket6_Check(metrics, sizeof(metrics));
-          runOne(1096, "socket6_tmc2209_config", ok, metrics);
-        }
-      } else
-#endif
-        runOne(1096, "unsupported_diagnostic", false, "gate=socket6_selector");
+        ) {
+      runOne(selectedDiagnosticId, "unsupported_diagnostic", false, "gate=production_selector");
       return finishSelfTestNow(false);
     }
     if (!DiagnosticProfile::Developer || selectedDiagnosticId == 1054u ||
@@ -887,7 +648,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 #if LC_SIX_DRIVER_UART
                   auto prepareSix = [&]() {
                     static_assert(LC_PRESSURE_PORTS == 2, "Six drivers require both regulator ports");
-                    const bool ok = GantryGuard_Prepare() && !_selfTestAbortRequested;
+                    const bool ok = !SixDriver_Application() && !_selfTestAbortRequested && MotorGuard_Prepare();
                     char metrics[160];
                     SixDriver_Report(metrics, sizeof(metrics), ok);
                     sendResult(0u, "selftest_progress", ok, metrics);
@@ -5928,14 +5689,12 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         const int32_t rDelta = (stepperR != nullptr)
                             ? (stepperR->getPosition() - rStart)
                             : 0;
-                        constexpr TMC2208Configuration::Values driverConfig =
-                            TMC2208Configuration::buildValues();
                         const bool isolationPass = preHomesLegacy &&
                             postHomesLegacy && zHomeOk && xyHomeOk &&
                             pDelta == 0 && rDelta == 0 &&
-                            TMC2208Configuration::kMres == 3u &&
-                            driverConfig.doubleEdge &&
-                            !driverConfig.multistepFilter &&
+                            MotorStepMode::mres == 3u &&
+                            MotorStepMode::doubleEdge &&
+                            !MotorStepMode::multistepFilter &&
                             directStatusPass;
                         char isolationMetrics[208];
                         const int isolationLength = snprintf(
@@ -5948,9 +5707,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                                  static_cast<unsigned>(xyHomeOk ? 1u : 0u),
                                  static_cast<long>(pDelta),
                                  static_cast<long>(rDelta),
-                                 static_cast<unsigned>(TMC2208Configuration::kMres),
-                                 static_cast<unsigned>(driverConfig.doubleEdge ? 1u : 0u),
-                                 static_cast<unsigned>(driverConfig.multistepFilter ? 1u : 0u),
+                                 static_cast<unsigned>(MotorStepMode::mres),
+                                 static_cast<unsigned>(MotorStepMode::doubleEdge ? 1u : 0u),
+                                 static_cast<unsigned>(MotorStepMode::multistepFilter ? 1u : 0u),
                                  static_cast<unsigned long>(directStatusFrames),
                                  static_cast<unsigned long>(directStatusGapMs),
                                  static_cast<unsigned long>(directStatusAgeMaxMs),
@@ -6589,19 +6348,14 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             aborted = true;
                             return finishSelfTestNow(false);
                           }
-#if LC_GANTRY_STALLGUARD
-                          // No lease or motion until all disabled drivers have been checked.
 #if LC_SIX_DRIVER_UART
+                          // No lease or motion until all disabled drivers have been checked.
                           if (!prepareSix()) {
-#else
-                          if (!GantryGuard_Prepare() || _selfTestAbortRequested) {
-                            sendProgressStage("sg_setup_failed");
-#endif
                             aborted = true;
                             return finishSelfTestNow(false);
                           }
                           char setupStage[48];
-                          const auto thresholds = GantryUart::motion;
+                          const auto thresholds = MotorUart::motion;
                           snprintf(setupStage, sizeof(setupStage), "sg_ready_%u_%u_%u",
                               unsigned(thresholds.x), unsigned(thresholds.y), unsigned(thresholds.z));
                           sendProgressStage(setupStage);
@@ -6854,7 +6608,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                                   GantryTestHome::position) return false;
                           auto ready = [&]() {
                             return !_selfTestAbortRequested && !schedulingState.saturated &&
-                                !cadenceFault() && GantryGuard_Verify();
+                                !cadenceFault() && MotorGuard_Verify();
                           };
                           auto home = [&](AxisHomeSample& x, AxisHomeSample& y) {
                             return ready() &&

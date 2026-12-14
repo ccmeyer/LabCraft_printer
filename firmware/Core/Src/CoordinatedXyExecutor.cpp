@@ -1,3 +1,4 @@
+#include "MotorHardware.h"
 #include "CoordinatedXyExecutor.h"
 
 #include <limits>
@@ -23,7 +24,7 @@ bool anyStepHigh(const Cursor& cursor) {
   return cursor.xStepHigh || cursor.yStepHigh;
 }
 
-#if LC_GANTRY_STALLGUARD
+#if LC_SIX_DRIVER_UART
 LC_COORDINATED_EDGE_ALWAYS_INLINE
 #else
 LC_COORDINATED_EDGE_OPTIMIZED
@@ -31,7 +32,7 @@ LC_COORDINATED_EDGE_OPTIMIZED
 uint32_t hashWord(uint32_t checksum, uint32_t value) {
   // Both hashes are required on every edge. Unroll the four byte updates
   // so the mask's three zero bytes and the constant shifts fold away.
-#if LC_GANTRY_STALLGUARD && defined(__GNUC__) && !defined(UNIT_TEST)
+#if LC_SIX_DRIVER_UART && defined(__GNUC__) && !defined(UNIT_TEST)
 #pragma GCC unroll 4
 #endif
   for (uint32_t shift = 0u; shift < 32u; shift += 8u) {

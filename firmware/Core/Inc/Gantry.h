@@ -8,6 +8,7 @@
 #ifndef INC_GANTRY_H_
 #define INC_GANTRY_H_
 
+#include "MotorHardware.h"
 #include <cstdint>
 #include "Stepper.h"
 #include "CoordinatedDoneSignal.h"

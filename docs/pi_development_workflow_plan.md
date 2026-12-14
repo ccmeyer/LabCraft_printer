@@ -1050,6 +1050,8 @@ The app receives a one-use authorization bound to the local owner, child PID, de
 
 ### Six-driver qualification on LC-001
 
+> The following procedure describes the pinned qualification branch through `6ae9437e`. The [consolidation branch](../firmware/docs/six_driver_consolidation.md#consolidated-builds) defaults to Native2209 Production for offline verification. Its tracked binary is an application image. Keep the existing candidate hashes and receipts intact until the new runner and artifacts are separately qualified.
+
 Use the [six isolated native UARTs](../firmware/docs/lc001_gantry_stallguard_wiring.md#six-independent-tmc2209-uarts). This is an opt-in HIL image. Production stays on its existing release hardware path. The candidate retains the app homing parameters, pressure freshness checks, regulator limit switches and existing STEP/DIR scaling. It has no general app motion mode. A boot admits only one of the two suites below. Start with 2104 to check the new hardware without gantry travel.
 
 Build with `powershell -ExecutionPolicy Bypass -File firmware/scripts/build_firmware_headless.ps1 -Config Debug -DiagnosticsProfile SixDriver` after the normal Debug gate. Pin the SHA-256 of `firmware/artifacts/developer/LabCraft_firmware_six_driver.bin` as `SIX_DRIVER_IMAGE` and track exactly those bytes at `firmware/artifacts/LabCraft_firmware.bin` on the qualification branch. Every rebuild changes the timestamp. Verify the pinned candidate and the known-good release before sync.

@@ -3,8 +3,7 @@
 #include <cstdint>
 #include <cstdio>
 
-// One pressure train per boot in the six-driver qualification image. Preserve
-// the first rejection even if the task is paused or the target changes.
+// Preserve the first rejection even if the task is paused or the target changes.
 namespace RegulatorDrive {
 enum class Fault : uint8_t { None, Rejected, Stopped };
 

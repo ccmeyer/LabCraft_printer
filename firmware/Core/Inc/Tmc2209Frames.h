@@ -1,7 +1,7 @@
 #pragma once
 #include <stdint.h>
 
-namespace Socket6 {
+namespace Tmc2209 {
 // TMC2209 single-wire UART, strapped address 0. CRC consumes each byte LSB first.
 inline uint8_t crc(const uint8_t *data, unsigned size) {
     uint8_t result = 0;
@@ -37,30 +37,9 @@ inline void configFrame(uint32_t value, uint8_t (&frame)[8], bool chop = false) 
     registerFrame(chop ? WriteReg::Chop : WriteReg::Config, value, frame);
 }
 
-struct Result {
-    uint32_t pins = 0, original = 0, observed = 0, finalConfig = 0;
-    uint32_t before = 0, after = 0, finalCount = 0;
-    bool restored = false;
-};
-
-// The only writable register is volatile GCONF. Toggle its step-input filter
-// with the bridge disabled and STEP low, then return it to the captured value.
-constexpr uint32_t filter = 1u << 8;
 inline bool validPins(uint32_t pins, uint8_t address = 0) {
     // IOIN bits 2 and 3 reflect MS1 and MS2, respectively.
     return address < 4 && (pins & 0xff00009du) == (0x21000001u | (uint32_t(address) << 2));
 }
 
-template<class Bus> bool check(Bus &bus, Result &r) {
-    if (!bus.read(0x06, r.pins) || !validPins(r.pins) ||
-        !bus.read(0x00, r.original) || !bus.read(0x02, r.before) || r.before > 255) return false;
-    const uint32_t test = r.original ^ filter;
-    const bool changed = bus.writeConfig(test) && bus.read(0x00, r.observed) &&
-        r.observed == test && bus.read(0x02, r.after) && r.after == uint8_t(r.before + 1);
-    // Even a failed transmission may have reached the chip. One bounded restore.
-    r.restored = bus.writeConfig(r.original) && bus.read(0x00, r.finalConfig) &&
-        r.finalConfig == r.original && bus.read(0x02, r.finalCount);
-    return changed && r.restored && r.finalCount == uint8_t(r.before + 2) &&
-        bus.read(0x06, r.pins) && validPins(r.pins);
-}
 }

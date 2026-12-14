@@ -1,10 +1,11 @@
 #pragma once
 
 #include <cstdint>
+#include "MotorStepMode.h"
 
 namespace TMC2208Configuration {
 
-static constexpr uint8_t kMres = 3u;
+static constexpr uint8_t kMres = MotorStepMode::mres;
 
 struct Values {
   uint8_t mres = 2u;
@@ -17,11 +18,10 @@ struct Values {
 inline constexpr Values buildValues() {
   return Values{
       kMres,
-      false,
-      true,
+      MotorStepMode::multistepFilter,
+      MotorStepMode::doubleEdge,
       0x000000C1u,
-      static_cast<uint32_t>(0x30000053u |
-                            (static_cast<uint32_t>(kMres) << 24u)),
+      static_cast<uint32_t>(0x53u | MotorStepMode::chopBits),
   };
 }
 

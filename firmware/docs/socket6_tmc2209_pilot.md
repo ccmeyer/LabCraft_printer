@@ -1,5 +1,7 @@
 # LC-001 socket 6 TMC2209 checkout
 
+> Archived experiment at `6ae9437e`. The firmware selectors and fixture are retired. See the [consolidation inventory](six_driver_consolidation.md) for the current hardware and test matrix.
+
 The first attended checkout establishes whether the Octopus can identify, configure and read back one BTT TMC2209 V1.3 on its own UART, and whether the firmware can service the PG15 interrupt while preserving the PG14 regulator limit. Leave MOTOR6 disconnected. An unloaded motor, a StallGuard threshold and a printer axis are three later qualifications.
 
 ## Wire the Octopus v1.1 with all power off

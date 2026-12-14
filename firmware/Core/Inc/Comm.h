@@ -16,9 +16,6 @@
 #include <cstddef>
 #include "FreeRTOS.h"
 #include "semphr.h"
-#if LC_SOCKET6_DIAG_STOP || LC_SOCKET6_Y_SWEEP
-#include "Socket6Progress.h"
-#endif
 
 static constexpr uint8_t CMD_STATUS        = 0x02;
 static constexpr uint8_t TAG_LED_TOTAL     = 0x10;
@@ -171,10 +168,6 @@ public:
 
     // briefly pause status spam (optional)
     void setStatusPaused(bool p);
-#if LC_SOCKET6_DIAG_STOP || LC_SOCKET6_Y_SWEEP
-    void postSocket6Progress(uint32_t run, uint8_t seq, uint32_t tick);
-    void cancelSocket6Progress();
-#endif
 
     void resetReceiveState();
 
@@ -229,10 +222,6 @@ private:
 
     SemaphoreHandle_t _txMutex = nullptr;
     volatile bool     _statusPaused = false;
-#if LC_SOCKET6_DIAG_STOP || LC_SOCKET6_Y_SWEEP
-    Socket6::PendingProgress _socket6Progress;
-    void sendPendingSocket6Progress();
-#endif
 
     // transport write (UART or USB)
     bool txWrite(const uint8_t* data, size_t len, uint32_t timeout_ms);

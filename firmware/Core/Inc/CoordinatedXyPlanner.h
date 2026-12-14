@@ -1,6 +1,7 @@
 #ifndef INC_COORDINATEDXYPLANNER_H_
 #define INC_COORDINATEDXYPLANNER_H_
 
+#include "MotorHardware.h"
 #include "NormalizedCosineProfile.h"
 
 #include <cstdint>
@@ -124,7 +125,7 @@ struct Cursor {
 // These tiny mask operations otherwise call out to Debug wrappers, even
 // inside the locally optimized TIM2 executor. Keep the change scoped to
 // the guarded gantry builds.
-#if LC_GANTRY_STALLGUARD && defined(__GNUC__) && !defined(UNIT_TEST)
+#if LC_SIX_DRIVER_UART && defined(__GNUC__) && !defined(UNIT_TEST)
 #define LC_XY_MASK_INLINE __attribute__((always_inline))
 #else
 #define LC_XY_MASK_INLINE

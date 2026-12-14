@@ -1,6 +1,7 @@
 #ifndef INC_COORDINATEDXYTIMERSCHEDULEPOLICY_H_
 #define INC_COORDINATEDXYTIMERSCHEDULEPOLICY_H_
 
+#include "MotorHardware.h"
 #include <cstdint>
 
 namespace CoordinatedXyTimerSchedulePolicy {
@@ -15,7 +16,7 @@ struct Decision {
 };
 
 // Minimize time between sampling CNT and acting on the unchanged guard.
-#if LC_GANTRY_STALLGUARD && defined(__GNUC__) && !defined(UNIT_TEST)
+#if LC_SIX_DRIVER_UART && defined(__GNUC__) && !defined(UNIT_TEST)
 __attribute__((always_inline))
 #endif
 constexpr Decision decide(bool physicalEdgeEmitted,

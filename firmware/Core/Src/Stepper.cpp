@@ -6,9 +6,9 @@
  */
 
 #include "Stepper.h"
-#include "Driver1Y.h"
-#if LC_DRIVER1_Y
-#include "Driver1YPolicy.h"
+#include "MotorGuard.h"
+#if LC_SIX_DRIVER_UART
+#include "MotorGuardPolicy.h"
 #endif
 #include "ExtiDebounce.h"
 #include "MotionLimitDebounceTimer.h"
@@ -302,11 +302,8 @@ Stepper::DirectMoveStartStatus Stepper::_moveWithInitialRate(
     uint32_t /*accelSteps ignored*/,
     uint32_t initialRateHz) {
   if (!_htim
-#if LC_Z_PROOF
-      || (_axis == Z_AXIS && !ZProof_ConsumeStart(direction, steps, freqHz))
-#endif
-#if LC_DRIVER1_Y
-      || _driver1BlocksStart()
+#if LC_SIX_DRIVER_UART
+      || _motorGuardBlocksStart()
 #endif
   ) {
     taskENTER_CRITICAL();
@@ -1081,13 +1078,6 @@ HomeInterruptionPolicy::Outcome Stepper::home(
     return finishOutcome(Outcome::Canceled);
   }
   _homeDiagnosticSnapshot.finalBackoffPositionSteps = _pos;
-#if LC_DRIVER1_Y
-  if (_axis == X_AXIS || _axis == Y_AXIS) {
-    Logger::instance()->log("[YFixture] homed axis=%u start=%ld fine=%ld end=%ld\r\n",
-        (unsigned)_axis, (long)_homeDiagnosticSnapshot.startPositionSteps,
-        (long)_homeDiagnosticSnapshot.fineLimitPositionSteps, (long)_pos);
-  }
-#endif
 
   restoreHomeState();
   return finishOutcome(Outcome::Succeeded);
@@ -1622,37 +1612,23 @@ bool Stepper::_readCoordinatedStepHigh(bool& high) const
 
 #undef LC_COORDINATED_GPIO_OPTIMIZED
 
-#if LC_DRIVER1_Y
-bool Stepper::_driver1BlocksStart() const {
 #if LC_SIX_DRIVER_UART
+bool Stepper::_motorGuardBlocksStart() const {
   const bool regulator = _axis == P_AXIS || _axis == R_AXIS;
-  return (!regulator && _axis != X_AXIS && _axis != Y_AXIS && _axis != Z_AXIS) ||
-      !SixDriver_Allows(regulator) || !Driver1Y_Ready() ||
-      (regulator && (!Orchestrator::instance()->pressureSessionLive() ||
-                     PressureRegulator::driveFaulted()));
-#elif LC_GANTRY_STALLGUARD
-  return (_axis != X_AXIS && _axis != Y_AXIS && _axis != Z_AXIS) ||
-      !Driver1Y_Ready() || !Driver1Y_SharedReady();
-#elif LC_Z_PROOF
-  // The Z qualification carrier is the only bridge this image may enable.
-  return _axis != Z_AXIS || !ZProof_Ready() || Driver1Y_Faulted();
-#else
-#if LC_GANTRY_UART
-  if (_axis != X_AXIS && _axis != Y_AXIS) return true;
-#endif
-  if (Driver1Y_SharedSending()) return true;
-  if (_axis == X_AXIS) return !Driver1Y_Ready() || !Driver1Y_SharedReady();
-  if (_axis == Y_AXIS) return !Driver1Y_Ready();
-  return _axis == Z_AXIS && Driver1Y_Faulted();
-#endif
+  if ((!regulator && _axis != X_AXIS && _axis != Y_AXIS && _axis != Z_AXIS) ||
+      !SixDriver_Allows(regulator) || !MotorGuard_Ready()) return true;
+  if (regulator && PressureRegulator::driveFaulted()) return true;
+  if (SixDriver_Application()) return false;
+  return regulator ? !Orchestrator::instance()->pressureSessionLive()
+                   : !Orchestrator::instance()->motionSessionLive();
 }
 #endif
 
 void Stepper::enableMotor() {
-#if LC_DRIVER1_Y
+#if LC_SIX_DRIVER_UART
   // Serialize active-low enable writes with the priority-5 DIAG interrupt.
   taskENTER_CRITICAL();
-  if (_driver1BlocksStart()) {
+  if (_motorGuardBlocksStart()) {
     taskEXIT_CRITICAL();
     return;
   }
@@ -1661,7 +1637,7 @@ void Stepper::enableMotor() {
   if (_dualDriver) {
 	HAL_GPIO_WritePin(_enPort2, _enPin2, GPIO_PIN_RESET);
   }
-#if LC_DRIVER1_Y
+#if LC_SIX_DRIVER_UART
   taskEXIT_CRITICAL();
 #endif
 }
@@ -1674,11 +1650,8 @@ void Stepper::disableMotor() {
 }
 
 bool Stepper::_rearmDriverForResume() {
-#if LC_GANTRY_STALLGUARD
-  if (_driver1BlocksStart()) return false;
-#endif
-#if LC_Z_PROOF
-  if (_axis == Z_AXIS) { ZProof_Abort(); return false; }
+#if LC_SIX_DRIVER_UART
+  if (_motorGuardBlocksStart()) return false;
 #endif
   if (!stepIsLow()) {
     _stepPort->BSRR = static_cast<uint32_t>(_stepPin) << 16u;
@@ -1705,15 +1678,11 @@ bool Stepper::_rearmDriverForResume() {
 
 void Stepper::pauseMove() {
   if (!_htim || _coordinatedReserved || _togglesRemaining == 0u) return;
-#if LC_Z_PROOF
-  // The one-shot proof cannot resume. Keep the current STEP phase and EN.
-  if (_axis == Z_AXIS) { ZProof_Abort(); return; }
-#endif
   HAL_TIM_Base_Stop_IT(_htim);
   bool completedWhilePausing = false;
   taskENTER_CRITICAL();
-#if LC_GANTRY_STALLGUARD
-  if (Driver1Y_Faulted()) {
+#if LC_SIX_DRIVER_UART
+  if (MotorGuard_Faulted()) {
     taskEXIT_CRITICAL();
     cancelMove();
     return;
@@ -1855,13 +1824,11 @@ void Stepper::cancelMove() {
 }
 
 void Stepper::_stepTick() {
-#if LC_Z_PROOF || LC_GANTRY_STALLGUARD
-  if ((_axis == Z_AXIS
 #if LC_SIX_DRIVER_UART
+  if ((_axis == Z_AXIS
        || _axis == P_AXIS || _axis == R_AXIS
-#endif
-      ) && Driver1Y_Faulted()) {
-    Driver1Y::stopDirectIfBlocked(true, _directMoveSnapshot, _pos, _directMoveEmittedOffset + _togglesDone,
+      ) && MotorGuard_Faulted()) {
+    MotorGuard::stopDirectIfBlocked(true, _directMoveSnapshot, _pos, _directMoveEmittedOffset + _togglesDone,
         [&] { stop(); }, [] {}, [&] {
             BaseType_t woken = pdFALSE;
             xEventGroupSetBitsFromISR(Orchestrator::getDoneEvents(), _doneBit, &woken);
@@ -1870,17 +1837,15 @@ void Stepper::_stepTick() {
     return;
   }
 #endif
-#if LC_DRIVER1_Y
+#if LC_SIX_DRIVER_UART
   const bool xy = _axis == X_AXIS || _axis == Y_AXIS;
-  if (xy && Driver1Y::stopDirectIfBlocked(!Driver1Y_Ready(),
+  if (xy && MotorGuard::stopDirectIfBlocked(!MotorGuard_Ready(),
           _directMoveSnapshot, _pos, _directMoveEmittedOffset + _togglesDone,
           [&] { stop(); }, [&] { _writeCoordinatedStep(false); }, [&] {
               if (_axis == Y_AXIS)
-                  Driver1Y_RecordStoppedEdges(DRIVER1_DIRECT_Y, 0, _directMoveSnapshot.emittedEdges);
-#if LC_DUAL_X
+                  MotorGuard_RecordStoppedEdges(MOTOR_DIRECT_Y, 0, _directMoveSnapshot.emittedEdges);
               else if (_axis == X_AXIS)
-                  Driver1Y_RecordStoppedEdges(DRIVER_DIRECT_X, _directMoveSnapshot.emittedEdges, 0);
-#endif
+                  MotorGuard_RecordStoppedEdges(MOTOR_DIRECT_X, _directMoveSnapshot.emittedEdges, 0);
               BaseType_t woken = pdFALSE;
               xEventGroupSetBitsFromISR(Orchestrator::getDoneEvents(), _doneBit, &woken);
               portYIELD_FROM_ISR(woken);
@@ -1981,9 +1946,6 @@ void Stepper::_stepTick() {
     DirectStepperProfile::Sample sample{};
     if (!DirectStepperProfile::nextSample(
             _directProfileState, done, rem, sample)) {
-#if LC_Z_PROOF
-      if (_axis == Z_AXIS) { ZProof_Abort(); return; }
-#endif
       // A corrupt cursor must not emit an edge using untrusted timing. If the
       // prior callback raised STEP, finish that pulse low and account it once
       // before failing the move closed.
@@ -1999,8 +1961,8 @@ void Stepper::_stepTick() {
           ((done & 1u) != 0u ? 1u : 0u);
       _directMoveSnapshot.limitSeen = _limitSeenThisMove;
       stop();
-#if LC_GANTRY_STALLGUARD
-      if (_axis != Z_AXIS || !Driver1Y_Faulted())
+#if LC_SIX_DRIVER_UART
+      if (_axis != Z_AXIS || !MotorGuard_Faulted())
 #endif
         _stepPort->BSRR = static_cast<uint32_t>(_stepPin) << 16u;
       if (_dualDriver) {
@@ -2033,26 +1995,21 @@ void Stepper::_stepTick() {
   __HAL_TIM_SET_AUTORELOAD(_htim, uint32_t(arr));
 
   // toggle STEP
-#if LC_GANTRY_STALLGUARD
+#if LC_SIX_DRIVER_UART
   // A Z falling edge also moves the carriage. Serialize the last DIAG
   // observation and GPIO write, then let the next tick retire a blocked move.
   const uint32_t mask = __get_PRIMASK();
   __disable_irq();
-  if (!Driver1Y_Ready()) {
+  if (!MotorGuard_Ready()) {
     __set_PRIMASK(mask);
     return;
   }
-#endif
-#if LC_Z_PROOF
-  if (_axis == Z_AXIS) {
-    if (!ZProof_Edge()) return;
-  } else
 #endif
   HAL_GPIO_TogglePin(_stepPort, _stepPin);
   if (_dualDriver) {
     HAL_GPIO_TogglePin(_stepPort2, _stepPin2);
   }
-#if LC_GANTRY_STALLGUARD
+#if LC_SIX_DRIVER_UART
   __set_PRIMASK(mask);
 #endif
 //  HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_13);
@@ -2314,9 +2271,6 @@ bool Stepper::_takeConfirmedLimitFromIsr()
 
 bool Stepper::_stopForConfirmedLimitFromIsr()
 {
-#if LC_Z_PROOF
-  if (_axis == Z_AXIS) { ZProof_Abort(); return true; }
-#endif
   if (_togglesRemaining == 0u) {
     return false;
   }
@@ -2346,8 +2300,8 @@ bool Stepper::_stopForConfirmedLimitFromIsr()
         _pos);
   }
   stop();
-#if LC_GANTRY_STALLGUARD
-  if (_axis != Z_AXIS || !Driver1Y_Faulted())
+#if LC_SIX_DRIVER_UART
+  if (_axis != Z_AXIS || !MotorGuard_Faulted())
 #endif
     _stepPort->BSRR = static_cast<uint32_t>(_stepPin) << 16u;
   if (_dualDriver) {
@@ -2516,7 +2470,7 @@ extern "C" void MX_STEPPERX_Init(void) {
 		   invertDir,				// Invert direction
 		   homeDir);				// Home direction
   s1.attachLimitSwitch(GPIOG, GPIO_PIN_6);
-#if LC_DRIVER1_Y
+#if LC_SIX_DRIVER_UART
   s1.setHomeGuardSteps(65000u);
 #endif
   s1.addDriver(GPIOG, GPIO_PIN_4,    // STEP
@@ -2543,7 +2497,7 @@ extern "C" void MX_STEPPERY_Init(void) {
 		   invertDir,			// Invert direction
 		   homeDir);			// Home direction
   s2.attachLimitSwitch(GPIOG, GPIO_PIN_9);
-#if LC_DRIVER1_Y
+#if LC_SIX_DRIVER_UART
   s2.setHomeGuardSteps(65000u);
 #endif
 }

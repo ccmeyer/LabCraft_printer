@@ -4,9 +4,10 @@
  *  Created on: Jun 20, 2025
  *      Author: conar
  */
+#include "MotorHardware.h"
 #include "Printer.h"
 #if LC_SIX_DRIVER_UART
-#include "Driver1Y.h"
+#include "MotorGuard.h"
 #endif
 #include "Orchestrator.h"
 #include "PressureRegulator.h"
@@ -150,9 +151,10 @@ bool Printer::startPressurePulses(bool print, bool refuel, bool requireReady, Pr
   taskENTER_CRITICAL();
   bool allowStart = true;
 #if LC_SIX_DRIVER_UART
-  // Only a recorded, pressure-qualified half-cycle of the leased 2104 train.
-  allowStart = row && requireReady && SixDriver_Allows(true) && Driver1Y_Ready() &&
-               !PressureRegulator::driveFaulted();
+  // Normal manual pulses still check freshness. A leased train additionally
+  // requires a recorded, pressure-qualified row and a live lease below.
+  allowStart = SixDriver_Allows(true) && MotorGuard_Ready() && !PressureRegulator::driveFaulted() &&
+               (SixDriver_Application() || (row && requireReady));
 #endif
   if (row) {
     const auto* sensor = PressureSensor::instance();

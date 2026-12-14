@@ -1,3 +1,4 @@
+#include "MotorHardware.h"
 #include "MotionLimitDebounceTimer.h"
 #if LC_GANTRY_TIMING
 #include "Stepper.h"

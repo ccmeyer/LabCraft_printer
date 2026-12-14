@@ -5,6 +5,7 @@
  *      Author: conar
  */
 
+#include "MotorGuard.h"
 #include "PressureRegulator.h"
 #include "ExtiDebounce.h"
 #include "PressureRegulatorMath.h"
@@ -1193,6 +1194,7 @@ void PressureRegulator::controlLoop() {
     // keep changing its rate or allow another start on either regulator.
     if (_stepping) _drive.running(*_stepper);
     if (driveFaulted()) {
+      MotorGuard_RegulatorFault();
       if (_stepping) _stepper->stop();
       _stepping = false;
       _pressureOk = false;
@@ -1434,7 +1436,7 @@ void PressureRegulator::controlLoop() {
 #if LC_SIX_DRIVER_UART
       _stepping = _drive.start(*_stepper, dir, MAX_STEPS, requestedHz);
       if (!_stepping) {
-        // This diagnostic owns the regulator exclusively after both homes.
+        // A rejected regulator move must never be treated as active.
         _stepper->stop();
         _pressureOk = false;
         _pulseReadiness = {};

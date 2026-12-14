@@ -1,13 +1,13 @@
 #pragma once
-#include "Socket6Uart.h"
+#include "Tmc2209Uart.h"
 #include "main.h"
 #include "FreeRTOS.h"
 #include "task.h"
 
-// Exactly one private board UART owns this timer in either qualification image.
+// Only the command task owns the frame timer. Release it after each exchange.
 namespace TmcFrameTimer {
 constexpr IRQn_Type uartIRQ = TIM1_TRG_COM_TIM11_IRQn;
-Socket6::ClockedFrame *volatile activeFrame = nullptr;
+Tmc2209::ClockedFrame *volatile activeFrame = nullptr;
 volatile bool frameDone = false;
 volatile uint32_t missedCycles = 0;
 uint32_t previousTick = 0, quarterCycles = 0;
@@ -39,7 +39,7 @@ template<class Pin, class OnSpeedEnable> void irq(Pin &pin, OnSpeedEnable onSpee
     frameDone = true;
 }
 
-template<class Pin> const char *clockFrame(Pin &pin, Socket6::ClockedFrame &frame, uint32_t quarter, uint32_t &late) {
+template<class Pin> const char *clockFrame(Pin &pin, Tmc2209::ClockedFrame &frame, uint32_t quarter, uint32_t &late) {
     if (activeFrame || __HAL_RCC_TIM11_IS_CLK_ENABLED() || NVIC_GetEnableIRQ(uartIRQ) ||
         NVIC_GetPendingIRQ(uartIRQ) || (TIM1->DIER & (TIM_DIER_TIE | TIM_DIER_COMIE)))
         return "timer_busy";
@@ -107,10 +107,10 @@ public:
         MODIFY_REG(this->port()->MODER, mode(), 1u << (2 * this->bit));
     }
     void release() { CLEAR_BIT(this->port()->MODER, mode()); }
-    const char *clockFrame(Socket6::ClockedFrame &frame, uint32_t quarter, uint32_t &late) {
+    const char *clockFrame(Tmc2209::ClockedFrame &frame, uint32_t quarter, uint32_t &late) {
         return TmcFrameTimer::clockFrame(*this, frame, quarter, late);
     }
-    const char *pause(uint32_t cycles) const { return Socket6::uartPause(*this, cycles); }
+    const char *pause(uint32_t cycles) const { return Tmc2209::uartPause(*this, cycles); }
 };
 
 }

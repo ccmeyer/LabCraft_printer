@@ -570,13 +570,7 @@ candidate keeps its failed verdict after a successful release restore.
 
 ### Multi-candidate SAFE pilot
 
-For the socket 6 TMC2209 pilot, use the [wiring and session guide](firmware/docs/socket6_tmc2209_pilot.md). It describes the motor-disconnected register check, unloaded quarter-turn test, SG_RESULT speed sweep and two-threshold DIAG stop test at 37.5 RPM. Each powered test has its own attended grant. The adaptive 2750 mode uses one candidate flash for a series of operator-gated, nominal 30 mm Y pulls. The Pi selects SGTHRS and the Windows terminal collects the mechanical observations. [Y threshold search and operator controls](firmware/docs/socket6_tmc2209_pilot.md#adaptive-y-threshold-search)
-
-For a repeated 2750 comparison at SGTHRS 16, 18, 20, 22 and 24, use `-Socket6YRepeat`. Each setting gets one free-space control and three padded pulls on the same candidate flash. Enter **F** when a free control completes smoothly in clear space. The Windows terminal shows the observation choices for the active mark. [Start marks and receipt fields](firmware/docs/socket6_tmc2209_pilot.md#repeatability-between-sgthrs-16-and-24)
-
-For the SGTHRS 20 free-space check, use `-Action Attended-Socket6 -Socket6YFree`. Center the carriage with the pad removed. One fixture confirmation covers four cycles of a well hop out and back followed by a longer move out and back. The first DIAG or guard stop ends the sequence. [Fixture, speeds and evidence](firmware/docs/socket6_tmc2209_pilot.md#sgthrs-20-during-normal-y-motion)
-
-The DIAG stop test establishes neutral thresholds with the bridge disabled and verifies driver writes from the observed UART counter, including rollover. To measure the installed Y carriage with the same TMC2209, use the [socket 6 Y pull and SG_RESULT capture, including the start-in-contact option](firmware/docs/socket6_tmc2209_pilot.md#installed-y-carriage-on-socket-6-2750).
+The [socket 6 pilot](firmware/docs/socket6_tmc2209_pilot.md) and temporary DRIVER1, dual-X and Z fixtures are archived at `6ae9437e`. Those recipes require their original hardware and images. See [six-driver consolidation](firmware/docs/six_driver_consolidation.md) for the current build matrix and wiring.
 
 For LAB-18, the [attended LC-001 pressure freshness diagnostic](docs/pi_development_workflow_plan.md#attended-lc-001-pressure-freshness-diagnostic) uses one reviewed firmware revision, an additional UART-only sensor test and verified release restoration.
 
@@ -4855,45 +4849,27 @@ Prerequisites:
 
 The integration gate runs the host firmware tests and builds the Production diagnostics profile with the F446 Debug compiler settings. It publishes the verified binary to `firmware/artifacts/LabCraft_firmware.bin`.
 
-For LC-001's privately wired Y driver, select `-DiagnosticsProfile Driver1Y` on the headless build script. The Windows firmware wrapper uses `-Action Attended-Driver1 -AttendedDriver1Id <session-uuid> -Driver1FrameGapEdges 800` for the earlier single-pull fixture estimate. One homed diagonal allows up to 1,000 further Y edges after expected frame contact. [Wiring, operator prompts, evidence and rollback](firmware/docs/driver1_y_stallguard.md)
+On this development branch the default hardware is `Native2209` for [LC-001's six isolated UARTs](firmware/docs/lc001_gantry_stallguard_wiring.md#six-independent-tmc2209-uarts). Production describes the application diagnostics included in the image. The consolidated software still needs attended qualification. Keep motor power inhibited on the restored `v1.3.1` release with this wiring.
 
-For the automatic Y threshold comparison, use `-Driver1ThresholdSearch -Driver1FrameGapEdges 708`. This is LC-001’s observed distance from the raw optical crossing to frame contact (about 7 mm). The search counts a verified stop within ±20 edges (±0.2 mm) as accurate. The Pi compares SGTHRS 30, 40 and conditionally 35. It screens each setting in clear space before frame contact at 2,000 and 7,589 Y edges/s, with up to 20 trials on one candidate flash. The Windows terminal asks for motor power ON at the start and OFF for recovery. [Search procedure and result interpretation](firmware/docs/driver1_y_stallguard.md#automatic-driver1-threshold-search)
-
-For LC-001’s dual-X free-space checkout, build with `-DiagnosticsProfile DualX` and use `-Action Attended-Driver1 -DualXProof`. One candidate flash covers independent X-driver readback, the right DIAG during direct X and the left DIAG during coordinated XY. Windows prompts for motor power and one power-off RESET. [Wiring, limits, evidence and restoration](firmware/docs/lc001_gantry_stallguard_wiring.md#attended-dual-x-checkout)
-
-For the supported DRIVER0 Z check, use the `ZProof` build and `-Action Attended-Driver1 -ZProof`. One attended session covers Z UART checkout, free travel in both directions, a sensitive PE1 stop with a real reverse move queued, and verified release restoration after power-off. [Z wiring and test bounds](firmware/docs/lc001_gantry_stallguard_wiring.md#install-driver0-for-the-z-free-space-check)
-
-For four native gantry UARTs, build with `-DiagnosticsProfile GantryUart` and use `-Action Attended-Driver1 -DualXProof -NativeGantry`. This separate candidate requires all four gantry drivers at address 0. It verifies driver isolation and records TIM11 activity during paired-X free-space checks. [Native jumper map, test and rollback](firmware/docs/lc001_gantry_stallguard_wiring.md#convert-the-tested-z-fixture-to-native-gantry-uart)
-
-For ordinary X, Y, Z and coordinated XY motion with the same four private UARTs, build the opt-in `GantryStallGuard` profile. Use [attended XYZ StallGuard 2019](docs/pi_development_workflow_plan.md#attended-xyz-stallguard-2019) to check for unexpected stops on the empty gantry. It requires a separate image and confirmation. Leave motor power OFF on the restored release with this wiring.
-
-For LC-001 with six isolated TMC2209 carriers, use the [SixDriver qualification image and power gates](docs/pi_development_workflow_plan.md#six-driver-qualification-on-lc-001). Both open-air 2104 and gantry 2019 verify all six UARTs before movement. Only XYZ uses StallGuard. Keep motor power OFF after recovery on this harness.
-
-If six-driver 2019 stops during homing, check the [individual gantry home records](docs/pi_development_workflow_plan.md#reading-a-six-driver-2019-home-failure). The settling home and reference home are separate attempts. A single failed prerequisite can skip all four motion checks.
-
-For six-driver 2104 the Pi can finish the one confirmed run during a Windows Wi-Fi outage. Remain at the cutoff and E-stop. Reconnect the operator terminal with the original session UUID for any pending prompt. Windows retrieves the original result by status lookup. Never relaunch the test to retrieve results. The Pi still requires explicit confirmation of power OFF and venting before restoration.
-
-For a six-driver 2104 failure before the first pulse, inspect the [2148 homing records and pressure setup samples](docs/pi_development_workflow_plan.md#reading-the-six-driver-2104-setup-trace) in the saved pressure report. Check the P and R results independently. Pressure setup starts only after both homes pass.
-
-Use [attended StallGuard timing 2097](docs/pi_development_workflow_plan.md#attended-stallguard-timing-2097) with the separate `GantryTiming` image to compare three baseline XY homes, returns after isolated X, Y and diagonal pairs, and a six-leg sequence with an immediate repeat home. Z and XY use the app's homing settings (10,000 coarse, 1,000 fine, 1,000 backoff). All twelve long legs report STEP intervals, TIM2 interrupt duration and restarts by phase. Review the signed fine-home readings, 25-unit drift checks and `timing_alert` separately.
-
-After the power-off RESET, the paired-X supervisor collects the one-time startup response before starting SAFE. If that response is absent, the [paired-X reset check](docs/pi_development_workflow_plan.md#paired-x-reset-evidence) requires agreement between the live debug log and SAFE 1041. Keep motor power off until the Windows terminal explicitly requests the second power-on.
-
-Use `-Action Attended-Driver1 -XThresholdSearch` with the paired-X contact candidate for the X home-side frame campaign. The Pi starts both X drivers at SGTHRS 24 and searches 1–48 at matched speeds. A protection pass requires DIAG within 320 commanded X edges of earliest contact. The MCU records late trips out to 2,000 edges after the raw X switch at the slow speed and 2,500 at the fast speed. [Fixture, reference acceptance, motion limits and evidence](firmware/docs/lc001_gantry_stallguard_wiring.md#paired-x-threshold-search)
+Use `-DiagnosticsProfile SixDriver` for isolated 2019 or 2149 (2148 and open-air 2104) and `-DiagnosticsProfile GantryTiming` for isolated 2097. The two images use the same driver policy as the application. They cannot start ordinary app motion. The existing Pi workflows still identify earlier candidates. Never substitute the new bytes for an approved image. See [build matrix and offline results](firmware/docs/six_driver_consolidation.md#consolidated-builds) and the existing [2019 home](docs/pi_development_workflow_plan.md#reading-a-six-driver-2019-home-failure) and [2148 regulator](docs/pi_development_workflow_plan.md#reading-the-six-driver-2104-setup-trace) evidence guides.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File firmware/scripts/run_fw_checks.ps1 -Config Debug
 ```
 
-To build the full Developer diagnostics with the same compiler settings, select that profile explicitly:
+To build the native Developer diagnostics with the same compiler settings, select that profile explicitly:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File firmware/scripts/run_fw_checks.ps1 -Config Debug -DiagnosticsProfile Developer
 ```
 
-Developer builds use a fresh temporary CubeIDE project and publish to the ignored `firmware/artifacts/developer/LabCraft_firmware_developer.bin`. The legacy Windows HIL script explicitly builds this profile. Both gates report the profile, size, SHA-256 and paths. The ELF and link map are beside the raw build output. For a standalone Production comparison, pass `-ProductionBuildDirectory <new-external-directory>` to `build_firmware_headless.ps1`. This writes the comparison project and its `artifacts/LabCraft_firmware_production.bin` under that directory.
+Developer builds use a fresh temporary CubeIDE project and publish to the ignored `firmware/artifacts/developer/LabCraft_firmware_developer.bin`. For a shared-bus comparison, pass `-HardwareProfile Legacy2208` explicitly. The old Windows HIL script selects Legacy2208 Developer and its separate `LabCraft_firmware_legacy2208_Developer.bin`. Keep that launcher off the upgraded LC-001. Both gates report the profile, size, SHA-256 and paths. The ELF and link map are beside the raw build output. For a standalone Production comparison, pass `-ProductionBuildDirectory <new-external-directory>` to `build_firmware_headless.ps1`. This writes the comparison project and its `artifacts/LabCraft_firmware_production.bin` under that directory.
 
-Both profiles support ordinary SAFE recovery and the app calibration selections 2101–2104 and 2110. The non-actuating service observations use `tools/run_selftest.py` with `--profile SAFE` and `--service-check sample-timing`, `ambient-pressure` or `driver-config`. The collector requires the selected result ID and name from the current run. [Profile measurements and verification](firmware/docs/audit/production_diagnostic_profile_build.md)
+Both native application profiles support ordinary SAFE, the passive `sample-timing` and `ambient-pressure` observations and app calibration selections 2101–2104 and 2110. The former `driver-config` (2090) observation is specific to TMC2208. Native driver verification requires the six powered drivers with their bridges disabled. [Earlier profile measurements](firmware/docs/audit/production_diagnostic_profile_build.md)
+
+#### Historical attended procedures
+
+These commands describe the original fixtures and pinned images only. They do not qualify the consolidated image or grant access to LC-001.
 
 For powered LC-001 Production selector 2019 use the timed Windows command with `--envelope-candidate`. The Pi owns the run and supervises MCU communication during a Windows disconnect. Windows reconnects to retrieve the original journal. If the Windows command exited, use `-StatusOf` with its original receipt. The operator terminal can rejoin the same UUID and accepts `Y` or `N` followed by Enter at each physical check for the head-free fixture, clearance before long Z travel, and standstill and inhibited motor power before release recovery. Each prompt retains its original deadline. The service manifest also supports offline analysis of the resulting report. Developer motion uses `motion_envelope_v1`. [Attended Production motion procedure](docs/pi_development_workflow_plan.md#attended-production-motion-2019)
 

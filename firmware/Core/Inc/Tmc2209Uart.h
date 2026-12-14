@@ -1,7 +1,7 @@
 #pragma once
-#include "Socket6Config.h"
+#include "Tmc2209Frames.h"
 
-namespace Socket6 {
+namespace Tmc2209 {
 struct UartFailure {
     const char *reason = nullptr;
     const char *phase = "none";

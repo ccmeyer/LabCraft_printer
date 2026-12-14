@@ -1,6 +1,8 @@
 param(
   [string]$Config = "Debug",
-  [ValidateSet("Production","Developer","Socket6Pilot")]
+  [ValidateSet("Native2209","Legacy2208")]
+  [string]$HardwareProfile = "Native2209",
+  [ValidateSet("Production","Developer","SixDriver","GantryTiming")]
   [string]$DiagnosticsProfile = "Production"
 )
 
@@ -13,7 +15,7 @@ try {
   powershell -ExecutionPolicy Bypass -File firmware/scripts/run_fw_unit_tests.ps1 -Config $Config
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-  powershell -ExecutionPolicy Bypass -File firmware/scripts/build_firmware_headless.ps1 -Config $Config -DiagnosticsProfile $DiagnosticsProfile
+  powershell -ExecutionPolicy Bypass -File firmware/scripts/build_firmware_headless.ps1 -Config $Config -HardwareProfile $HardwareProfile -DiagnosticsProfile $DiagnosticsProfile
   exit $LASTEXITCODE
 } finally {
   Pop-Location

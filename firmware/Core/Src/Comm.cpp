@@ -22,9 +22,6 @@
 #include "CrashLog.h"
 #include "ResetReportPolicy.h"
 #include "WatchdogSupervisor.h"
-#if LC_SOCKET6_DIAG_STOP || LC_SOCKET6_Y_SWEEP
-#include "SelfTestSchedulingPolicy.h"
-#endif
 
 #if (LC_HAS_IMAGING == 1)
 #include "Flash.hpp"
@@ -186,35 +183,6 @@ void Comm::setStatusPaused(bool p) {
     _statusPaused = p;
 }
 
-#if LC_SOCKET6_DIAG_STOP || LC_SOCKET6_Y_SWEEP
-void Comm::postSocket6Progress(uint32_t run, uint8_t seq, uint32_t tick) {
-    taskENTER_CRITICAL();
-    _socket6Progress.post(run, seq, tick);
-    taskEXIT_CRITICAL();
-}
-
-void Comm::cancelSocket6Progress() {
-    taskENTER_CRITICAL();
-    _socket6Progress.cancel();
-    taskEXIT_CRITICAL();
-}
-
-void Comm::sendPendingSocket6Progress() {
-    // Claim only under the TX mutex. A notice already claimed goes on the
-    // wire before the final results. Teardown discards an unclaimed notice.
-    if (xSemaphoreTake(_txMutex, 0) != pdTRUE) return;
-    Socket6::ProgressNotice notice;
-    taskENTER_CRITICAL();
-    const bool fresh = _socket6Progress.take(HAL_GetTick(), notice);
-    taskEXIT_CRITICAL();
-    if (fresh) {
-        uint8_t frame[100];
-        const auto len = notice.encode(frame, sizeof(frame));
-        if (len) sendRawFrame(_huart, frame, len, SELFTEST_COOPERATIVE_TX_TIMEOUT_MS);
-    }
-    xSemaphoreGive(_txMutex);
-}
-#endif
 
 void Comm::handlePacket(const uint8_t* buf, uint8_t len) {
   if (len < 2) return;
@@ -591,18 +559,6 @@ void Comm::statusTask() {
     for (;;) {
         Watchdog_CheckIn(CRASH_TASK_STATUS);
         vTaskDelay(pdMS_TO_TICKS(50));
-#if LC_DRIVER1_Y
-        // Passive fixture witness: record both mechanical inputs and the
-        // independent DIAG level. No UART traffic to the driver or actuator I/O.
-        static unsigned previous = 8;
-        unsigned switches = Stepper::stepperX()->isLimitAssertedForDiagnostics() ? 1u : 0u;
-        if (Stepper::stepperY()->isLimitAssertedForDiagnostics()) switches |= 2u;
-        if (GPIOG->IDR & GPIO_PIN_15) switches |= 4u;
-        if (switches != previous) {
-            Logger::instance()->log("[YFixture] inputs=%u\r\n", switches);
-            previous = switches;
-        }
-#endif
 
         if (_needRxRearm) {
           if (HAL_UART_Receive_IT(_huart, &_rxByte, 1) == HAL_OK) {
@@ -611,9 +567,6 @@ void Comm::statusTask() {
           }
         }
         if (_statusPaused) {
-#if LC_SOCKET6_DIAG_STOP || LC_SOCKET6_Y_SWEEP
-            sendPendingSocket6Progress();
-#endif
             continue;
         }
 

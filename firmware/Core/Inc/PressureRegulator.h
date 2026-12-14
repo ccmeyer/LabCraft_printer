@@ -7,6 +7,7 @@
 
 #ifndef INC_PRESSUREREGULATOR_H_
 #define INC_PRESSUREREGULATOR_H_
+#include "MotorHardware.h"
 #include "CrashLog.h"
 #include "Stepper.h"
 #include "PressureSensor.h"

@@ -22,8 +22,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-#include "Socket6Pilot.h"
-#include "Driver1Y.h"
+#include "MotorGuard.h"
 #include "nvm.h"
 #include "BoardConfig.h"
 #include "CrashLog.h"
@@ -1189,7 +1188,7 @@ static void MX_USART6_UART_Init(void)
 {
 
   /* USER CODE BEGIN USART6_Init 0 */
-#if LC_GANTRY_UART
+#if LC_SIX_DRIVER_UART
   // The native single-wire X ports own PC6 and PC7. P/R use PF2 and, on the six-driver harness, PE4.
   return;
 #endif
@@ -1242,7 +1241,7 @@ static void MX_GPIO_Init(void)
 {
   GPIO_InitTypeDef GPIO_InitStruct = {0};
   /* USER CODE BEGIN MX_GPIO_Init_1 */
-#if LC_SOCKET6_PILOT || LC_DRIVER1_Y
+#if LC_SIX_DRIVER_UART
   __HAL_RCC_GPIOA_CLK_ENABLE();
   if (((GPIOA->MODER >> 26) & 15u) != 10u || ((GPIOA->AFR[1] >> 20) & 255u) ||
       HAL_GPIO_LockPin(GPIOA, GPIO_PIN_13 | GPIO_PIN_14) != HAL_OK) Error_Handler();
@@ -1356,9 +1355,6 @@ static void MX_GPIO_Init(void)
   HAL_NVIC_EnableIRQ(EXTI15_10_IRQn);
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
-#if LC_SOCKET6_PILOT
-  Socket6_Init();
-#endif
   // Force all stepper drivers disabled immediately after GPIO init.
   // The generated pin defaults above drive these active-low ENABLE lines low,
   // which can briefly energize the motors during boot before Stepper::begin()
@@ -1366,8 +1362,8 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_WritePin(GPIOA, GPIO_PIN_0, GPIO_PIN_SET);
   HAL_GPIO_WritePin(GPIOF, GPIO_PIN_1 | GPIO_PIN_14 | GPIO_PIN_15, GPIO_PIN_SET);
   HAL_GPIO_WritePin(GPIOG, GPIO_PIN_2 | GPIO_PIN_5, GPIO_PIN_SET);
-#if LC_DRIVER1_Y
-  Driver1Y_Init();
+#if LC_SIX_DRIVER_UART
+  MotorGuard_Init();
 #endif
   Configure_PE8_TriggerPulldown();
   /* USER CODE END MX_GPIO_Init_2 */

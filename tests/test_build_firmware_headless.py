@@ -12,7 +12,10 @@ PRODUCTION = Path("artifacts/LabCraft_firmware.bin")
 DEVELOPER = Path("artifacts/developer/LabCraft_firmware_developer.bin")
 SETTINGS = Path(".settings/language.settings.xml")
 ORIGINAL = b'<project env-hash="old"><language id="original"/></project>\n'
-COMMON = b"fw_build_info\0pressure_recovery_trace_custom\0"
+BASE = b"fw_build_info\0pressure_recovery_trace_custom\0"
+NATIVE = b"uart6=1\0sg_xyz=1\0[MotorGuard] setup=\0stage=uart6_ready\0stage=uart6_idle\0"
+APP = b"[MotorGuard] application ready\0"
+COMMON = BASE + NATIVE + APP
 SWEEP = b"pressure_sweep_summary_s2301"
 
 
@@ -46,7 +49,19 @@ if mode == 'wrong-profile':
     dev = not dev
 out = p / 'Debug/LabCraft_firmware.bin'
 out.parent.mkdir(exist_ok=True)
-""" + f"out.write_bytes(b'junk' if mode == 'incomplete' else {COMMON!r} + ({SWEEP!r} if dev else b''))\n"
+native = ('LC_SIX_DRIVER_UART=0' not in sys.argv) != (mode == 'wrong-hardware')
+leased = ('LC_LEASED_DRIVERS=1' in sys.argv) != (mode == 'wrong-lease')
+timing = 'LC_GANTRY_TIMING=1' in sys.argv
+""" + f"""image = {BASE!r}
+if native:
+    image += {NATIVE!r}
+    if leased:
+        image += b'service_motion_ready'
+        image += b'sg_timing=1 xy_step_phase' if timing else b'pressure_session_ready'
+    else:
+        image += {APP!r}
+out.write_bytes(b'junk' if mode == 'incomplete' else image + ({SWEEP!r} if dev else b''))
+"""
     )
     (cube / "headless-build.bat").write_text(
         f'@echo off\n"{sys.executable}" "{helper}" %*\nexit /b %errorlevel%\n'
@@ -63,7 +78,7 @@ out.parent.mkdir(exist_ok=True)
     return project, run
 
 
-@pytest.mark.parametrize("mode", ["cache", "semantic", "failure", "stale", "incomplete", "wrong-profile"])
+@pytest.mark.parametrize("mode", ["cache", "semantic", "failure", "stale", "incomplete", "wrong-profile", "wrong-hardware", "wrong-lease"])
 def test_default_production_publishes_only_a_fresh_verified_build(builder, mode):
     project, run = builder
     if mode == "stale":
@@ -113,4 +128,22 @@ def test_explicit_production_comparison_stays_external(builder, tmp_path):
     result = run("-DiagnosticsProfile", "Production", "-ProductionBuildDirectory", external)
     assert result.returncode == 0, result.stdout + result.stderr
     assert (external / "artifacts/LabCraft_firmware_production.bin").read_bytes() == COMMON
+    assert (project / PRODUCTION).read_bytes() == b"previous Production"
+
+@pytest.mark.parametrize("profile", ["SixDriver", "GantryTiming"])
+def test_leased_native_builds_never_replace_or_accept_application_builds(builder, profile):
+    project, run = builder
+    assert run("-DiagnosticsProfile", profile).returncode == 0
+    assert run("-DiagnosticsProfile", profile, mode="wrong-lease").returncode != 0
+    assert run("-DiagnosticsProfile", profile, "-HardwareProfile", "Legacy2208").returncode != 0
+    assert (project / PRODUCTION).read_bytes() == b"previous Production"
+
+
+def test_legacy_hardware_cannot_replace_default_native_build(builder):
+    project, run = builder
+    assert run("-HardwareProfile", "Legacy2208").returncode == 0
+    legacy = project / "artifacts/developer/LabCraft_firmware_legacy2208_Production.bin"
+    assert legacy.read_bytes() == BASE
+    assert run("-HardwareProfile", "Legacy2208", mode="wrong-hardware").returncode != 0
+    assert run("-HardwareProfile", "Legacy2208", "-ArtifactFileName", PRODUCTION.name).returncode != 0
     assert (project / PRODUCTION).read_bytes() == b"previous Production"

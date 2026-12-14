@@ -32,19 +32,11 @@ This document maps the `firmware/` directory, startup/runtime entry points, majo
 - Build/IDE metadata present in-tree:
   - `.project`, `.cproject`, `.mxproject`, `.ioc`, `.settings/`, `.metadata/`, `Debug/`, `Debug_Legacy/`.
 
-The [socket 6 pilot](socket6_tmc2209_pilot.md) uses `Socket6Pilot.cpp` for the private UART, STEP timer and PG15 interrupt. `Socket6Diag.h` owns the two threshold settings, first-edge stop latch and acceptance checks for the dedicated DIAG image. Selector 2740 enters through `Diagnostics.cpp`. Its motion task posts progress through `Socket6Progress.h`. The `Comm.cpp` status task sends that report to the Pi. Test 2750 uses the same progress delivery and `Socket6YProfile.h` for the outward foam trace, numbered threshold pulls and fixed bidirectional free-space sequence. Its physical switch witness is in `Socket6Sweep.h`, and the PG9 interrupt in `stm32f4xx_it.c` guards the Y limit.
+The [six-driver runtime](six_driver_consolidation.md#consolidated-builds) uses [MotorHardware.h](../Core/Inc/MotorHardware.h) for hardware selection and [DiagnosticProfile.h](../Core/Inc/DiagnosticProfile.h) for selector admission. [MotorStepMode.h](../Core/Inc/MotorStepMode.h) fixes the edge mode shared by both hardware generations.
 
-The optional DRIVER1 Y build uses `Driver1Y.cpp` for private PD11 setup and PG15 bridge inhibition. TMC qualification builds use `TmcFrameTimer.h` for TIM11 UART framing. `Stepper.cpp`, `Gantry.cpp` and `Orchestrator.cpp` apply the latched fault to ordinary direct motion, coordinated motion and command dispatch. [Fixture and qualification guide](driver1_y_stallguard.md). The DualX profile also uses the shared search recipe with X as the primary axis and tracks the learned edge reference in [DualXQualification.h](../Core/Inc/DualXQualification.h). [Paired X threshold search](lc001_gantry_stallguard_wiring.md#paired-x-threshold-search)
+[MotorGuard.cpp](../Core/Src/MotorGuard.cpp) owns checkout and the PE1, PE2, PE3 and PG15 interrupts. [MotorUart.h](../Core/Inc/MotorUart.h) serializes TIM11 requests. [Tmc2209Configuration.h](../Core/Inc/Tmc2209Configuration.h) programs and checks each disabled driver. [SixDriverPolicy.h](../Core/Inc/SixDriverPolicy.h) cross-checks all six counters and separates application and single-suite use. [MotorGuardPolicy.h](../Core/Inc/MotorGuardPolicy.h) latches the first fault. Stepper and Gantry stop direct and coordinated motion, inhibit X/Y and P/R, and preserve Z holding phase. The command task retires queued work.
 
-[GantryUart.h](../Core/Inc/GantryUart.h) reserves one line for each request, yields during long guard intervals and routes TIM11 to its owner. [GantryUartPolicy.h](../Core/Inc/GantryUartPolicy.h) checks four address-zero ports and reuses verified settings. The GantryUart profile reserves PC6/PC7 at boot and keeps the two legacy regulators on PF2. [Native wiring and measurements](lc001_gantry_stallguard_wiring.md#convert-the-tested-z-fixture-to-native-gantry-uart)
-
-The opt-in `GantryStallGuard` build uses that harness for ordinary direct, coordinated and homing commands. [Driver1Y.cpp](../Core/Src/Driver1Y.cpp) configures the disabled bridges once and checks PE1, PE2, PE3 and PG15 for live and pending DIAG. A trip inhibits both X bridges and Y, freezes Z without a cleanup step and latches the queue fault until reset. The proof selectors 2751–2753 are absent. [Attended 2019](../../docs/pi_development_workflow_plan.md#attended-xyz-stallguard-2019) reuses the existing service paths with explicit checks for unintended trips.
-
-The separate `GantryTiming` build uses the same driver settings and service lease for [attended 2097](../../docs/pi_development_workflow_plan.md#attended-stallguard-timing-2097). [XyStepTiming.h](../Core/Inc/XyStepTiming.h) groups STEP and TIM2 samples by planner phase. [Gantry.cpp](../Core/Src/Gantry.cpp) records them after the scheduling decision. [Diagnostics.cpp](../Core/Src/Diagnostics.cpp) emits each leg only after standstill. The ordinary Production and Developer profiles omit these counters.
-
-The `DualX` qualification build adds independent X readback on PD3/PE6, side-specific EXTI2/EXTI3 stops, and a PF2 transmitter for the remaining shared TMC2208s. `Core/Inc/DualXQualification.h` contains the register-counter and transmit logic. `tools/qualification/dual_x_run.py` checks the native direct and coordinated motion paths. [Pin assignments and procedure](lc001_gantry_stallguard_wiring.md#attended-dual-x-checkout)
-
-`Core/Inc/Driver1Search.h` defines the numbered native motion recipes and the required queue state before re-arming the DRIVER1 diagnostic. `Core/Inc/Driver1Measurement.h` measures the approach speed and bounds contact using raw and debounced optical inputs and timer cycles. The Pi chooses thresholds in `tools/y_threshold_search.py` and scores the two UART records in `tools/qualification/driver1_y_report.py`.
+The separate `GantryTiming` build uses the same guard for 2097. [XyStepTiming.h](../Core/Inc/XyStepTiming.h) groups STEP and TIM2 samples by planner phase. [Gantry.cpp](../Core/Src/Gantry.cpp) records them after the scheduling decision. [Diagnostics.cpp](../Core/Src/Diagnostics.cpp) emits each leg after standstill. Ordinary Production and Developer builds omit these counters.
 
 ## 2) Runtime Entry Points and Forever Loops
 
@@ -56,7 +48,7 @@ The `DualX` qualification build adds independent X readback on PD3/PE6, side-spe
   - `int main(void)`
   - `SystemClock_Config(void)`
   - Peripheral init sequence (`MX_GPIO_Init`, `MX_DMA_Init`, `MX_USART*_Init`, `MX_TIM*_Init`, etc.)
-  - Module init calls (`MX_LED_Init`, `MX_GRIPPER_Init`, `MX_PRINTER_Init`, `MX_FLASH_Init`, `MX_ORCH_Init`, `MX_LOGGER_Init`, `MX_TMC2208_Init`, `MX_LEDSTRIP_Init`)
+  - Module init calls (`MX_LED_Init`, `MX_GRIPPER_Init`, `MX_PRINTER_Init`, `MX_FLASH_Init`, `MX_ORCH_Init`, `MX_LOGGER_Init`, `MX_TMC2208_Init` on legacy hardware, `MX_LEDSTRIP_Init`)
   - Creates default RTOS thread: `StartDefaultTask`
   - Starts scheduler: `osKernelStart()`
 
@@ -82,7 +74,7 @@ The `DualX` qualification build adds independent X readback on PD3/PE6, side-spe
   - Timer IRQ handlers: `TIM1_BRK_TIM9_IRQHandler`, `TIM1_UP_TIM10_IRQHandler`, `TIM2_IRQHandler`, the user-block `TIM5_IRQHandler`, `TIM3_IRQHandler`, `TIM4_IRQHandler`, `TIM6_DAC_IRQHandler`, `TIM7_IRQHandler`, `TIM8_*`, etc.
   - UART IRQ handlers: `USART1_IRQHandler`, `USART2_IRQHandler`
   - DMA IRQ handler: `DMA2_Stream7_IRQHandler`
-- The Socket6Pilot build uses `TIM1_TRG_COM_TIM11_IRQHandler` in `firmware/Core/Src/Socket6Pilot.cpp` for the private register UART. It claims TIM11 only for a frame and checks that the shared vector is free. The quarter-bit state machine and reply decoder are in `firmware/Core/Inc/Socket6Uart.h`. For selector 2710 only, TIM8 uses its dedicated CC vector as an internal clock for the bounded STEP train while TIM11 reads the driver. TIM8 has no enabled output channel. The sample windows and validity checks are in `firmware/Core/Inc/Socket6Sweep.h`.
+- Native TMC2209 builds use `TIM1_TRG_COM_TIM11_IRQHandler` in `MotorGuard.cpp` for one frame at a time. `TmcFrameTimer.h` releases the timer between frames. `Tmc2209Uart.h` performs bit timing and reply decoding.
 - HAL callback fan-out in `firmware/Core/Src/main.c`
   - `HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)` -> `MX_FLASH_TriggerCallback` or limit/home handlers (`MX_ATTACH_LIMIT`, `MX_REG_INNER_LIMIT`)
   - `HAL_TIM_OC_DelayElapsedCallback(TIM_HandleTypeDef* htim)` -> flash one-shot path (`MX_FLASH_ONCE`, `MX_FLASH_Acknowledge`)
@@ -109,7 +101,7 @@ The `DualX` qualification build adds independent X readback on PD3/PE6, side-spe
   - `firmware/Core/Inc/CoordinatedXyIsrInstrumentation.h`, `firmware/Core/Src/CoordinatedXyIsrInstrumentation.cpp`
   - `firmware/Core/Inc/CoordinatedXyPerformanceReport.h`, `firmware/Core/Src/CoordinatedXyPerformanceReport.cpp`
   - `firmware/Core/Inc/Gantry.h`, `firmware/Core/Src/Gantry.cpp`
-  - `firmware/Core/Inc/TMC2208Driver.h`, `firmware/Core/Src/TMC2208Driver.cpp`
+  - `MotorGuard.cpp` on native hardware. `TMC2208Driver.cpp` on legacy hardware.
 - Key functions:
   - `Stepper::move`, `Stepper::moveTo`, `Stepper::home`, `Stepper::dispatch`, `Stepper::handleExtiFromIsr`
   - `MotionUnitScale` is the pure logical/native boundary for the MRES=3 migration. Public commands, stored positions, targets, speeds, accelerations, homes, and status remain in legacy MRES=2 logical units; native cycle count, rate, and acceleration are divided by two. Odd signed displacements truncate toward zero, and targets/status use the resulting reachable logical coordinate.
@@ -608,10 +600,6 @@ Notes:
 
 `RegulatorHome.h` records each P/R home in the SixDriver image. `Stepper.cpp` samples the switch and move starts. `Diagnostics.cpp` retains the worker completion mask before cancellation and emits the two `reg_home` rows and the single scored 2148 result. See [homing evidence](../../docs/pi_development_workflow_plan.md#reading-the-six-driver-2104-setup-trace).
 
-`SixDriverPolicy.h` checks six independent address-zero drivers and restricts each boot to gantry or regulator motion. `Driver1Y.cpp` owns the TIM11 transactions. `Diagnostics.cpp` emits checkout and idle evidence for 2019 and 2149 (open-air 2104). `Stepper.cpp`, `Gantry.cpp` and `Printer.cpp` guard actuation. See the [six-socket wiring](lc001_gantry_stallguard_wiring.md#six-independent-tmc2209-uarts) and [attended procedure](../../docs/pi_development_workflow_plan.md#six-driver-qualification-on-lc-001).
+The `SixDriver` qualification image permits one gantry or regulator session per boot. `Diagnostics.cpp` emits checkout and idle evidence for 2019 and 2149 (open-air 2104). `Stepper.cpp`, `Gantry.cpp` and `Printer.cpp` guard actuation. See the [six-socket wiring](lc001_gantry_stallguard_wiring.md#six-independent-tmc2209-uarts) and [attended procedure](../../docs/pi_development_workflow_plan.md#six-driver-qualification-on-lc-001).
 
 `RegulatorDrive.h` handles continuous P/R move admission and formats the SixDriver 2104 setup observations. `PressureRegulator.cpp` checks each start and monitors the running timer. `Stepper.cpp` counts commanded STEP transitions. The first drive fault blocks both regulators and pulse admission for that boot. See [setup evidence](../../docs/pi_development_workflow_plan.md#reading-the-six-driver-2104-setup-trace).
-
-## DRIVER0 Z qualification
-
-`ZStallGuardProof.h` bounds the direct Z moves for the optional `ZProof` image. `Driver1Y.cpp` owns its private PC4/TIM11 UART and PE1 interrupt. `Stepper.cpp` guards each TIM10 STEP transition and `Orchestrator.cpp` uses the existing latched gantry fault and queue retirement. [Fixture, selectors and wiring](lc001_gantry_stallguard_wiring.md#install-driver0-for-the-z-free-space-check)

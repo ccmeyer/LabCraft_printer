@@ -6,9 +6,9 @@
  */
 
 #include "Gantry.h"
-#include "Driver1Y.h"
-#if LC_DRIVER1_Y
-#include "Driver1YPolicy.h"
+#include "MotorGuard.h"
+#if LC_SIX_DRIVER_UART
+#include "MotorGuardPolicy.h"
 #endif
 #include "CoordinatedDoneSignal.h"
 #include "MotionLimitDebounceTimer.h"
@@ -16,7 +16,6 @@
 #include "Stepper.h"
 #include "MotionUnitScale.h"
 #include "Orchestrator.h"
-#include "TMC2208Configuration.h"
 #include "cmsis_os.h"      // for osDelay
 #include "task.h"
 #include <algorithm>       // for std::max
@@ -212,11 +211,7 @@ CoordinatedStartStatus Gantry::moveTo(int32_t x,
 	return startCoordinatedXY(
 	    static_cast<int64_t>(canonicalX) - current.x,
 	    static_cast<int64_t>(canonicalY) - current.y,
-#if LC_DRIVER1_Y
-	    Driver1Y_SearchOwned() ? feedHz : 0u);
-#else
 	    0u);
-#endif
 }
 //----------------------------------------------------------------------
 CoordinatedStartStatus Gantry::moveBy(int32_t dx,
@@ -272,12 +267,8 @@ CoordinatedStartStatus Gantry::startCoordinatedXY(int64_t dx,
   Stepper* sx = Stepper::stepperX();
   Stepper* sy = Stepper::stepperY();
   Stepper* sz = Stepper::stepperZ();
-#if LC_DRIVER1_Y
-  if (!Driver1Y_Ready() || !Driver1Y_SharedReady()
 #if LC_SIX_DRIVER_UART
-      || !SixDriver_Allows(false)
-#endif
-      ) {
+  if (!MotorGuard_Ready() || !SixDriver_Allows(false)) {
     _coordinatedStartStatus = CoordinatedStartStatus::HardwareMismatch;
     return _coordinatedStartStatus;
   }
@@ -388,12 +379,6 @@ CoordinatedStartStatus Gantry::startCoordinatedXY(int64_t dx,
     return _coordinatedStartStatus;
   }
   const bool xParticipates = plan.xEdges != 0u;
-#if LC_DRIVER1_Y
-  if (!Driver1Y_FrameSpeedAllowed(plan.masterRateHz)) {
-    _coordinatedStartStatus = CoordinatedStartStatus::InvalidPlan;
-    return _coordinatedStartStatus;
-  }
-#endif
   const bool yParticipates = plan.yEdges != 0u;
   const bool xDirection =
       plan.xDirection == CoordinatedXyPlanner::Direction::Positive;
@@ -498,15 +483,8 @@ CoordinatedStartStatus Gantry::startCoordinatedXY(int64_t dx,
     return _coordinatedStartStatus;
   }
   const uint32_t firstProgrammedArr = executorCursor.cachedEvent.arr;
-#if LC_DRIVER1_Y
-  const bool needsFrameGuard = yMove.target < 0
-#if LC_DUAL_X
-      || (Driver1Y_XSearchActive() && xMove.target < 0)
-#endif
-      ;
-  if (needsFrameGuard && !Driver1Y_ArmFrame(initialX, initialY, xMove.target,
-          yMove.target, plan.masterRateHz, sx->getLastHomeDiagnosticSnapshot().success &&
-          sy->getLastHomeDiagnosticSnapshot().success)) {
+#if LC_SIX_DRIVER_UART
+  if (xMove.target < 0 || yMove.target < 0) {
     sy->_releaseCoordinatedReservation();
     sx->_releaseCoordinatedReservation();
     _coordinatedStartStatus = CoordinatedStartStatus::PositionOutOfRange;
@@ -617,9 +595,6 @@ void Gantry::_observeCoordinatedArr(uint32_t arr) {
 LC_COORDINATED_HW_ALWAYS_INLINE
 void Gantry::_finishCoordinatedHardware(bool aborted,
                                         bool stepStateKnownLow) {
-#if LC_DRIVER1_Y
-  Driver1Y_EndFrame();
-#endif
   gantryStopAndClearUpdateTimer(_coordinatedMasterTimer);
   if (_coordinatedY != nullptr) {
     gantryStopAndClearUpdateTimer(_coordinatedY->_htim);
@@ -727,29 +702,13 @@ bool Gantry::_handleCoordinatedTim2BodyFromIsr() {
       _coordinatedY->_observeLimitLevelFromIsr(
           _coordinatedY->_coordinatedLimitAssertedFast(), entryCycle);
     }
-    if (!xLimitConfirmed
-#if LC_DUAL_X && !LC_GANTRY_STALLGUARD
-        || Driver1Y_XSearchActive()
-#endif
-        ) {
+    if (!xLimitConfirmed) {
       yLimitConfirmed = _coordinatedY->_takeConfirmedLimitFromIsr();
     }
   }
-#if LC_DRIVER1_Y
-  // The normal four-driver harness cannot own a frame search. Never
-  // consume an optical limit as a calibration crossing on this path.
-#if !LC_GANTRY_STALLGUARD
-#if LC_DUAL_X
-  if (Driver1Y_XSearchActive()) {
-    if (Driver1Y_FrameTick(_coordinatedXEdgeOffset + _coordinatedCursor.xActiveEdges,
-                           xLimitConfirmed, yLimitConfirmed)) xLimitConfirmed = false;
-  } else
-#endif
-  if (Driver1Y_FrameTick(_coordinatedYEdgeOffset + _coordinatedCursor.yActiveEdges,
-                         yLimitConfirmed, xLimitConfirmed)) yLimitConfirmed = false;
-#endif
-  const bool driver1Tripped = !Driver1Y_Ready();
-  if (driver1Tripped) {
+#if LC_SIX_DRIVER_UART
+  const bool motorGuardTripped = !MotorGuard_Ready();
+  if (motorGuardTripped) {
     // A DIAG fault takes precedence over an endstop reported on the same tick.
     xLimitConfirmed = yLimitConfirmed = false;
   }
@@ -807,14 +766,14 @@ bool Gantry::_handleCoordinatedTim2BodyFromIsr() {
 
   CoordinatedXyExecutor::TickResult tick{};
   CoordinatedXyExecutor::TickStatus status;
-#if LC_DRIVER1_Y
-  if (driver1Tripped) {
+#if LC_SIX_DRIVER_UART
+  if (motorGuardTripped) {
     // Fault cleanup can lower a high STEP pin after its bridge has been inhibited.
     const uint32_t stopX = _coordinatedXEdgeOffset + _coordinatedCursor.xActiveEdges;
     const uint32_t stopY = _coordinatedYEdgeOffset + _coordinatedCursor.yActiveEdges;
-    status = Driver1Y::trippedXyTick(_coordinatedPlan, _coordinatedCursor, tick);
+    status = MotorGuard::trippedXyTick(_coordinatedPlan, _coordinatedCursor, tick);
     if (status == CoordinatedXyExecutor::TickStatus::Faulted) {
-      Driver1Y_RecordStoppedEdges(DRIVER1_COORD_XY, stopX, stopY);
+      MotorGuard_RecordStoppedEdges(MOTOR_COORD_XY, stopX, stopY);
     }
   } else
 #endif
@@ -839,16 +798,6 @@ bool Gantry::_handleCoordinatedTim2BodyFromIsr() {
   const uint32_t emittedEdgeCycle =
       physicalEdgeEmitted ? gantryCycleNow() : 0u;
 
-#if LC_DRIVER1_Y && !LC_GANTRY_STALLGUARD
-#if LC_DUAL_X
-  if (Driver1Y_XSearchActive()) {
-    if ((accountMask & xMask) != 0u)
-      Driver1Y_FrameEdgeEmitted(_coordinatedXEdgeOffset + _coordinatedCursor.xActiveEdges, emittedEdgeCycle);
-  } else
-#endif
-  if ((accountMask & yMask) != 0u)
-    Driver1Y_FrameEdgeEmitted(_coordinatedYEdgeOffset + _coordinatedCursor.yActiveEdges, emittedEdgeCycle);
-#endif
 
   // DEDGE makes every physical transition an active motor step. Account it
   // immediately so a later scheduling fault can never discard real travel.
@@ -1177,9 +1126,6 @@ void Gantry::setAccelProfileAll(Stepper::AccelProfile p) {
 
 void Gantry::_pauseCoordinatedTask() {
   taskENTER_CRITICAL();
-#if LC_DRIVER1_Y
-  Driver1Y_EndFrame();
-#endif
   const CoordinatedXyExecutor::ControlDisposition disposition =
       CoordinatedXyExecutor::requestPause(_coordinatedCursor);
   if (disposition == CoordinatedXyExecutor::ControlDisposition::StopNow &&
