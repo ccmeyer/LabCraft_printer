@@ -1535,7 +1535,7 @@ def firmware_session(request, attendance_fd=None):
                         if request.get("attended_confirmation") == RECOVER_2019 and request["development_artifact_sha256"] == HOME_IMAGE:
                             expected_action = "attended-xy-home"
                         if request.get("attended_confirmation") == SIX_PRESSURE_RECOVERY:
-                            if request["development_artifact_sha256"] not in (SIX_DRIVER_IMAGE, PREVIOUS_SIX_IMAGE):
+                            if not six_pressure_recovery_image(request["development_artifact_sha256"]):
                                 raise RuntimeError("Wrong six-driver pressure recovery image")
                             expected_action = "attended-2104"
                         if request.get("attended_confirmation") in (DRIVER1_RECOVERY, Z_PROOF_RECOVERY):
@@ -2074,7 +2074,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     raise FirmwareWorkflowError("Fresh fixture-specific power-off recovery confirmation required")
             if recovery_parent["action"] == "attended-2104" and (
                     args.attended_confirmation != pilot_contract.SIX_PRESSURE_RECOVERY or
-                    not remote.get("stages") or remote["stages"][0].get("artifact_sha256") not in (pilot_contract.SIX_DRIVER_IMAGE, pilot_contract.PREVIOUS_SIX_IMAGE)):
+                    not remote.get("stages") or not pilot_contract.six_pressure_recovery_image(remote["stages"][0].get("artifact_sha256"))):
                 raise FirmwareWorkflowError("Fresh six-driver vented and inhibited confirmation required")
             if recovery_parent["action"] == "attended-socket6" and args.attended_confirmation != pilot_contract.SOCKET6_MOTOR_RECOVERY:
                 raise FirmwareWorkflowError("Fresh socket 6 motor-power isolation confirmation required")

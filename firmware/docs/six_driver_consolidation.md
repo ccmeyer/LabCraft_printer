@@ -101,12 +101,18 @@ All three require matching SAFE, selector probe and FULL build/boot witnesses. V
 
 ### Image custody
 
-These SHA-256 pins identify the offline Debug builds from Milestone 2. They are eligible only when the exact bytes are reviewed and committed at `firmware/artifacts/LabCraft_firmware.bin` on a matching qualification revision. Publishing and attended operation still require separate authorization. The consolidated application branch carries Production. A different timestamp changes the binary and requires a new image review.
+These SHA-256 pins identify the reviewed offline Debug qualification builds. They are eligible only when the exact bytes are reviewed and committed at `firmware/artifacts/LabCraft_firmware.bin` on a matching qualification revision. Publishing and attended operation still require separate authorization. The consolidated application branch carries Production. A different timestamp changes the binary and requires a new image review.
 
 | Profile | SHA-256 |
 | --- | --- |
-| SixDriver | `9c94bfa2cad1a6bc67c517c3de5d97b415548e21af9453d91641c2a3d3c4fa79` |
+| SixDriver | `11407413e104a9cd8de79a49fa52128966942c9fe2b63519b1d4b79ec3f8f23c` |
 | GantryTiming | `c0cc5c91e03a0b556e51519f66b3e127158140e8a4596ec8633d55634ed390dc` |
+
+### 2104 pulse spacing
+
+The `32f4e34b` LC-001 trace had eight intervals shorter than 25 ms. Refuel starts at 26,699 and 26,844 ms were followed by print starts at 26,699 and 26,846 ms. The original millisecond data cannot establish the exact physical overlap. The [new 2104 checks](../../docs/pi_development_workflow_plan.md#lab-18-attended-open-air-2104) require verified timer completion and microsecond spacing on each transition.
+
+Replaying the recorded poll-to-start waits with simulated timer completion gave a minimum gap of 25,000 microseconds. First to last start took 784 ms in that model, compared with 553 ms recorded. Pressure recovery may change with the new spacing. Measure it again on the attended fixture. The revised SixDriver Debug image uses 337,400 bytes of flash and 97,912 bytes of linked RAM. The previous SixDriver image remains recognized for recovery of its original session only. Use `32f4e34b` for historical analysis, and restore the exact released image with motor power inhibited after the rerun.
 
 ### Archive and rollback
 

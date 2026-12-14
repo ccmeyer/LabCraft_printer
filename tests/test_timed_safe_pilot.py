@@ -254,6 +254,19 @@ def test_six_driver_preview_is_local_and_image_specific(option, action, selector
     assert "Wrong image" in capsys.readouterr().err
 
 
+def test_old_pressure_images_are_for_release_recovery_only():
+    c = runner.contract
+    assert c.six_pressure_recovery_image(c.SIX_DRIVER_IMAGE)
+    assert not c.six_pressure_recovery_image(None)
+    assert not c.six_pressure_recovery_image(c.TIMING_IMAGE)
+    for digest in (c.PRE_SPACING_SIX_IMAGE, c.PREVIOUS_SIX_IMAGE):
+        assert c.six_pressure_recovery_image(digest)
+        with pytest.raises(ValueError):
+            c.verify_six_fixture("attended-2104", digest, c.SIX_PRESSURE)
+        with pytest.raises(ValueError):
+            c.verify_six_fixture("safe-pilot", digest, None)
+
+
 @pytest.mark.parametrize("action,extras", [
     ("attended-driver1", {}), ("attended-socket6", {}),
     ("safe-pilot", {"socket6_id": str(uuid4())}),

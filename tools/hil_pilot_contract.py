@@ -28,7 +28,8 @@ ATTENDED_2002 = "I authorize one attended head-free 2002 on LC-001"
 PREVIOUS_SIX_IMAGE = "bbc549711ca2e5d265a0a10304f007cada6ac16c7b9416d910e47aec69ab52d1"
 # Measured Debug qualification builds. Only the exact tracked bytes at
 # the pushed session HEAD are eligible. Never read ignored build outputs here.
-SIX_DRIVER_IMAGE = "9c94bfa2cad1a6bc67c517c3de5d97b415548e21af9453d91641c2a3d3c4fa79"
+SIX_DRIVER_IMAGE = "11407413e104a9cd8de79a49fa52128966942c9fe2b63519b1d4b79ec3f8f23c"
+PRE_SPACING_SIX_IMAGE = "9c94bfa2cad1a6bc67c517c3de5d97b415548e21af9453d91641c2a3d3c4fa79"
 TIMING_IMAGE = "c0cc5c91e03a0b556e51519f66b3e127158140e8a4596ec8633d55634ed390dc"
 HOME_IMAGE = "0e37b6cbc35746ae2457f59b03b9cca493daa28fbf810a64adce47ff1f76a07f"
 SIX_HOME = "I authorize one attended six-driver XY repeat-home check on LC-001 with motor power initially off"
@@ -86,9 +87,13 @@ def six_image(action):
     return TIMING_IMAGE if action == "attended-2097" else SIX_DRIVER_IMAGE
 
 
+def six_pressure_recovery_image(sha256):
+    return sha256 in (SIX_DRIVER_IMAGE, PRE_SPACING_SIX_IMAGE, PREVIOUS_SIX_IMAGE)
+
+
 def verify_six_fixture(action, sha256, confirmation, *, preview=False):
     if action not in SIX_GRANTS:
-        if sha256 in (SIX_DRIVER_IMAGE, TIMING_IMAGE, HOME_IMAGE) or confirmation in SIX_GRANTS.values():
+        if six_pressure_recovery_image(sha256) or sha256 in (TIMING_IMAGE, HOME_IMAGE) or confirmation in SIX_GRANTS.values():
             raise ValueError("A six-driver fixture requires its own action")
         return False
     if sha256 != six_image(action):
