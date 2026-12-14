@@ -1080,6 +1080,10 @@ Always restore `v1.3.1`, verify SAFE 30/30 and host access. If power-off confirm
 
 For the SixDriver selector 2149, start with test 2148 (`pressure_home`). Its single scored result includes the pair duration `home_ms` and a separate `ok`, `phase` and `why` under each prefix `p_` and `r_`. A worker can finish with a failed home. Both must succeed before pressure setup or any pulse. A gate failure before dispatch has no home observations.
 
+2148 uses the app's `HOME_PR_BOTH` settings for each regulator. The fast and slow seeks request 10,000 and 1,000 units/s. The 1,000-unit backoff parameter gives a final commanded withdrawal of 250 units from the confirmed fine stop. Actual switch clearance depends on the motion during switch confirmation.
+
+For the open-air 2104 sequence, R receives 0.5 psi before activation. While R settles, P stays paused. Expect no P start requests or STEP transitions (`tries=0`, `start=255`, `edges=0`) during this phase, even if P reports its saved ambient target or the motor remains enabled after homing. Only after R qualifies does P receive 1.0 psi and start. Each channel has 15 seconds to qualify with a current reading. A failed R setup leaves P idle. Both regulators pause before the saved setpoints are restored. The normal shutdown and operator vent check still apply.
+
 Find the two `reg_home` progress records in `remote_roundtrip.attended_2104.pressure_report.host_checks` under `selftest_progress_watchdog.details.regulator_home`. A progress frame's pass flag describes the report. Use its `ok` field for the channel outcome. A missing record means the evidence is incomplete.
 
 | Fields | Meaning |

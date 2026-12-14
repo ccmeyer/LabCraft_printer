@@ -40,6 +40,7 @@
 #include "StepperInstrumentationReport.h"
 #include "PressureRegulatorMath.h"
 #include "PressureQualificationMath.h"
+#include "OpenAirPressure.h"
 #include "GripperSealQualificationMath.h"
 #include "PressureTargetPolicy.h"
 #include "ValvePulseQualificationMath.h"
@@ -1245,7 +1246,12 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                                   const EventBits_t result = bits == (BIT_STEPPER1_DONE | BIT_STEPPER2_DONE)
                                       ? Gantry::waitForCoordinatedDone(pdFALSE, 0)
                                       : xEventGroupGetBits(_doneEvents);
-						      if ((result & bits) == bits) {
+                              // READY bits latch. A channel that lost its fresh in-band
+                              // sample must requalify within the same setup deadline.
+                              if ((result & bits) == bits &&
+                                  (!openAirCadence ||
+                                   ((bits != BIT_PRESSURE_R_READY || PressureRegulator::regR().isPressureOk()) &&
+                                    (bits != BIT_PRESSURE_P_READY || PressureRegulator::regP().isPressureOk())))) {
                                 sendProgressStage("wait_bits_set");
 						        return true;
 						      }
@@ -9220,25 +9226,21 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         const uint16_t baselineTarget = static_cast<uint16_t>(reg.getTarget());
                         uint16_t secondaryBaselineTarget = 0u;
                         const uint32_t targetWaitMs = openAirCadence ? 15000u : 5000u;
-                        if (cadenceFault()) return false;
-                        reg.start(!openAirCadence);
+                        if (cadenceFault() || (openAirCadence && (channel != 0u || !requireBothReady))) return false;
+                        if (!openAirCadence) reg.start();
                         printer->setDiagnosticReadyTimeout(true, openAirCadence ? targetWaitMs : 4500u);
                         if (requireBothReady) {
 #if (LC_PRESSURE_PORTS > 1)
                           secondaryReg = (channel == 0u) ? &PressureRegulator::regR() : &PressureRegulator::regP();
                           secondaryBaselineTarget = static_cast<uint16_t>(secondaryReg->getTarget());
-                          secondaryReg->start(!openAirCadence);
-                          xEventGroupClearBits(_doneEvents, (channel == 0u) ? BIT_PRESSURE_R_READY : BIT_PRESSURE_P_READY);
-                          const uint16_t secTarget = (secondaryTargetRaw == 0u)
-                                                       ? ((channel == 0u) ? psiToRaw(500u) : psiToRaw(1000u))
-                                                       : secondaryTargetRaw;
-                          const uint32_t sinceTarget = HAL_GetTick();
-                          secondaryReg->setTargetSafe(secTarget);
-                          secondaryReadyOk = waitBitsWithTimeout((channel == 0u) ? BIT_PRESSURE_R_READY : BIT_PRESSURE_P_READY, targetWaitMs);
-                          if (openAirCadence) {
-                            computed.refuelSettleMs = HAL_GetTick() - sinceTarget;
-                            if (!secondaryReadyOk && computed.refuelSettleMs >= targetWaitMs)
-                              computed.cadenceLimit = "refuel_setup";
+                          if (!openAirCadence) {
+                            secondaryReg->start();
+                            const EventBits_t bit = (channel == 0u) ? BIT_PRESSURE_R_READY : BIT_PRESSURE_P_READY;
+                            xEventGroupClearBits(_doneEvents, bit);
+                            const uint16_t secTarget = (secondaryTargetRaw == 0u)
+                                ? ((channel == 0u) ? psiToRaw(500u) : psiToRaw(1000u)) : secondaryTargetRaw;
+                            secondaryReg->setTargetSafe(secTarget);
+                            secondaryReadyOk = waitBitsWithTimeout(bit, targetWaitMs);
                           }
 #endif
                         }
@@ -9257,14 +9259,28 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           }
                         }
                         xEventGroupClearBits(_doneEvents, BIT_PRINTING_DONE | BIT_FLASH_PRINT_DONE | ((channel == 0u) ? BIT_PRESSURE_P_READY : BIT_PRESSURE_R_READY));
-                        const uint32_t sinceTarget = HAL_GetTick();
-                        if (!openAirCadence || secondaryReadyOk) reg.setTargetSafe(targetRaw);
-                        sendProgressStage("trace_wait_ready");
-                        const bool readyOk = (!openAirCadence || secondaryReadyOk) &&
-                            waitBitsWithTimeout((channel == 0u) ? BIT_PRESSURE_P_READY : BIT_PRESSURE_R_READY, targetWaitMs);
-                        if (openAirCadence && secondaryReadyOk) {
-                          computed.printSettleMs = HAL_GetTick() - sinceTarget;
-                          if (!readyOk && computed.printSettleMs >= targetWaitMs) computed.cadenceLimit = "print_setup";
+                        bool readyOk = false;
+                        if (openAirCadence) {
+                          xEventGroupClearBits(_doneEvents, BIT_PRESSURE_R_READY);
+                          auto allowed = [&]() { return !_selfTestAbortRequested && !cadenceFault(); };
+                          auto waitReady = [&](PressureRegulator& active) {
+                            const bool print = &active == &reg;
+                            const uint32_t started = HAL_GetTick();
+                            if (print) sendProgressStage("trace_wait_ready");
+                            const bool ready = waitBitsWithTimeout(print ? BIT_PRESSURE_P_READY : BIT_PRESSURE_R_READY,
+                                                                   targetWaitMs);
+                            auto& elapsed = print ? computed.printSettleMs : computed.refuelSettleMs;
+                            elapsed = HAL_GetTick() - started;
+                            if (!ready && elapsed >= targetWaitMs)
+                              computed.cadenceLimit = print ? "print_setup" : "refuel_setup";
+                            return ready;
+                          };
+                          readyOk = secondaryReg && OpenAirPressure::prepare(
+                              reg, targetRaw, *secondaryReg, secondaryTargetRaw, allowed, waitReady);
+                        } else {
+                          reg.setTargetSafe(targetRaw);
+                          sendProgressStage("trace_wait_ready");
+                          readyOk = waitBitsWithTimeout((channel == 0u) ? BIT_PRESSURE_P_READY : BIT_PRESSURE_R_READY, targetWaitMs);
                         }
                         bool printDone = false;
                         bool queued = false;
@@ -9314,6 +9330,13 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           (void)waitPrinterIdleWithTimeout(printer, 500u);
                         }
                         sendProgressStage("trace_restore");
+                        // Restoring ambient setpoints must not command a move back
+                        // toward the switches during the 50 ms cleanup delay.
+                        auto pauseChannels = [&]() {
+                          reg.pause();
+                          if (secondaryReg) secondaryReg->pause();
+                        };
+                        if (openAirCadence) pauseChannels();
                         reg.setTargetSafe(baselineTarget);
 #if (LC_PRESSURE_PORTS > 1)
                         if (secondaryReg != nullptr) {
@@ -9326,12 +9349,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         printer->setRefuelPulse(originalRefuelPulse);
                         printer->setDiagnosticReadyTimeout(false, 0u);
                         sendProgressStage("trace_pause_regs");
-                        reg.pause();
-#if (LC_PRESSURE_PORTS > 1)
-                        if (secondaryReg != nullptr) {
-                          secondaryReg->pause();
-                        }
-#endif
+                        if (!openAirCadence) pauseChannels();
 
                         computed.traceSampleCount = recorder.sampleCount();
                         computed.traceEventCount = recorder.eventCount();
@@ -9433,9 +9451,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         static constexpr uint16_t kValveGapControlReplicates = 4u;
                         static constexpr uint16_t kValveGapControlConditionCount = 4u;
                         static constexpr uint32_t kValveCharStabilizeMs = 500u;
-                        static constexpr uint32_t kValveCharRegHomeFastHz = 30000u;
-                        static constexpr uint32_t kValveCharRegHomeSlowHz = 3000u;
-                        static constexpr uint32_t kValveCharRegHomeBackoffSteps = 400u;
+                        const uint32_t homeFastHz = openAirCadence ? OpenAirPressure::fastHz : 30000u;
+                        const uint32_t homeSlowHz = openAirCadence ? OpenAirPressure::slowHz : 3000u;
+                        const uint32_t homeBackoff = openAirCadence ? OpenAirPressure::backoffSteps : 400u;
                         static constexpr uint32_t kValveCharRegHomeTimeoutMs = 20000u;
                         static constexpr uint16_t kValveCharPsiMilli = 2000u;
                         static constexpr uint32_t kValveCharFocusedSampleMs = 5u;
@@ -9480,15 +9498,11 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 #endif
                           xEventGroupClearBits(_doneEvents, homeBits);
                           startRegHomeAsync(&PressureRegulator::regP(),
-                                            kValveCharRegHomeFastHz,
-                                            kValveCharRegHomeSlowHz,
-                                            kValveCharRegHomeBackoffSteps,
+                                            homeFastHz, homeSlowHz, homeBackoff,
                                             BIT_HOME_P_DONE);
 #if (LC_PRESSURE_PORTS > 1)
                           startRegHomeAsync(&PressureRegulator::regR(),
-                                            kValveCharRegHomeFastHz,
-                                            kValveCharRegHomeSlowHz,
-                                            kValveCharRegHomeBackoffSteps,
+                                            homeFastHz, homeSlowHz, homeBackoff,
                                             BIT_HOME_R_DONE);
 #endif
                           const bool homesDone = waitBitsWithTimeout(homeBits, kValveCharRegHomeTimeoutMs);

@@ -1,3 +1,4 @@
+import ast
 from collections import deque
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
@@ -21,6 +22,26 @@ from test_timed_safe_pilot import campaign
 from test_run_selftest_trace import (_bye_ack, _bye_done, _hello_ack, _queue_ack,
                                     _selftest_done, _selftest_result_metrics)
 from tools import attended_pressure as attended
+
+
+def test_open_air_setup_matches_app_home_and_pauses_before_restoring_targets():
+    root = Path(__file__).resolve().parents[1]
+    machine = ast.parse((root / "FreeRTOS-interface/Machine_FreeRTOS.py").read_text(encoding="utf-8"))
+    settings = [tuple(ast.literal_eval(a) for a in call.args[1:4])
+                for call in ast.walk(machine) if isinstance(call, ast.Call) and call.args
+                and isinstance(call.args[0], ast.Constant) and call.args[0].value == "HOME_PR_BOTH"]
+    assert settings == [(10000, 1000, 1000)] * 3  # normal, recovery, regulators only
+    header = (root / "firmware/Core/Inc/OpenAirPressure.h").read_text(encoding="utf-8")
+    source = (root / "firmware/Core/Src/Diagnostics.cpp").read_text(encoding="utf-8")
+    for key, value in zip(("fastHz", "slowHz", "backoffSteps"), settings[0]):
+        assert f"{key} = {value}u;" in header
+        assert f"openAirCadence ? OpenAirPressure::{key}" in source
+    assert source.count("homeFastHz, homeSlowHz, homeBackoff,") == 2
+    trace = source.split("auto runPressureTraceCase =", 1)[1].split("auto runDualPressureTrace =", 1)[0]
+    assert "if (!openAirCadence) reg.start();" in trace
+    assert "OpenAirPressure::prepare(" in trace
+    assert trace.index("if (openAirCadence) pauseChannels();") < trace.index("reg.setTargetSafe(baselineTarget)")
+    assert trace.index("if (openAirCadence) pauseChannels();") < trace.index("secondaryReg->setTargetSafe(secondaryBaselineTarget)")
 
 
 class PressurePort:
