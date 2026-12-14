@@ -9217,6 +9217,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         computed.pass = secondaryReadyOk &&
                                         readyOk &&
                                         printDone &&
+                                        (testId != 2104u || printer->getLastDispenseResult() == PrinterDispenseResult::Completed) &&
                                         (computed.maxDeadlineSlipMs <= 250u) &&
                                         (computed.readyMissCount == 0u);
                         if (openAirCadence) {
@@ -10012,8 +10013,13 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             runOne(2104, "pressure_recovery_trace_dual_interleaved", false, "idle=0;gate=teardown");
                             return finishSelfTestNow();
                           }
-                          const bool complete = !cadenceFault() && result.pass && !trace.overflow &&
+                          bool separated = true;
+                          for (unsigned i = 0; i < trace.size; ++i) {
+                            if (!trace.separated(i)) separated = false;
+                          }
+                          const bool complete = separated && !cadenceFault() && result.pass && !trace.overflow &&
                               trace.size == PressureCadence::Capacity;
+                          if (!separated && result.pass) result.cadenceLimit = "pulse_spacing";
                           if (trace.size && trace.rows[trace.size - 1].timedOut)
                             result.cadenceLimit = "pulse_ready";
 #if LC_SIX_DRIVER_UART
@@ -10024,20 +10030,22 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 #endif
                           char metrics[200];
                           snprintf(metrics, sizeof(metrics), "idle=%u;count=%u;complete=%u;ready_miss=%lu;slip=%lu;p_setup=%lu;r_setup=%lu;limit=%s",
-                                   unsigned(idle), trace.size, unsigned(result.pass),
+                                   unsigned(idle), trace.size, unsigned(complete),
                                    (unsigned long)result.readyMissCount, (unsigned long)result.maxDeadlineSlipMs,
                                    (unsigned long)result.printSettleMs, (unsigned long)result.refuelSettleMs, result.cadenceLimit);
                           if (!runOne(2104, "pressure_recovery_trace_dual_interleaved", complete, metrics))
                             return finishSelfTestNow();
                           for (unsigned i = 0; i < trace.size; ++i) {
                             const auto& row = trace.rows[i];
-                            snprintf(metrics, sizeof(metrics),
-                                "ch=%u;due=%lu;first=%lu;age=%lu;valid=%u;start=%lu;start_age=%lu;fresh=%u;mask=%u;other_ms=%lu;reg_ms=%lu;stale_ms=%lu;mixed_ms=%lu",
+                            const int length = snprintf(metrics, sizeof(metrics),
+                                "ch=%u;due=%lu;first=%lu;age=%lu;valid=%u;start=%lu;start_age=%lu;fresh=%u;mask=%u;other_ms=%lu;reg_ms=%lu;stale_ms=%lu;mixed_ms=%lu;start_us=%lu;done=%u",
                                 unsigned(row.port), (unsigned long)row.due, (unsigned long)row.first, (unsigned long)row.firstAge,
                                 unsigned(row.firstValid), (unsigned long)row.start, (unsigned long)row.startAge,
                                 unsigned(row.startFresh), unsigned(row.observedReasons), (unsigned long)row.waitMs[0], (unsigned long)row.waitMs[1],
-                                (unsigned long)row.waitMs[2], (unsigned long)row.waitMs[3]);
-                            const bool pass = row.seen && row.started && row.startFresh &&
+                                (unsigned long)row.waitMs[2], (unsigned long)row.waitMs[3],
+                                (unsigned long)row.startUs, unsigned(row.completed));
+                            const bool pass = length > 0 && static_cast<size_t>(length) < sizeof(metrics) &&
+                                row.seen && trace.separated(i) && row.startFresh &&
                                 row.startAge <= PressureControlSample::MaxPulseAgeMs && row.port == i % 2u;
                             if (!runOne(2150u + i, "queued_pulse", pass, metrics)) break;
                           }

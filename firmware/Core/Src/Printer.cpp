@@ -108,18 +108,24 @@ bool configureValveTimerLongPulse(TIM_HandleTypeDef* htim,
 }
 
 bool startValveTimer(TIM_HandleTypeDef* htim, uint32_t channel) {
-  if (htim == nullptr) {
+  if (!htim || (htim->Instance->CR1 & (TIM_CR1_CEN | TIM_CR1_OPM)) != TIM_CR1_OPM) {
     return false;
   }
+  // Latch the preloaded compare after programming the new width, including
+  // the first shot. Clear the software update before watching for rollover.
+  htim->Instance->EGR = TIM_EGR_UG;
   __HAL_TIM_DISABLE_IT(htim, TIM_IT_CC1);
   __HAL_TIM_CLEAR_FLAG(htim, TIM_FLAG_CC1);
   __HAL_TIM_CLEAR_FLAG(htim, TIM_FLAG_UPDATE);
   __HAL_TIM_SET_COUNTER(htim, 0);
-  if (HAL_TIM_PWM_Start(htim, channel) != HAL_OK) {
-    return false;
-  }
-  (void)HAL_TIM_OnePulse_Start(htim, channel);
-  return true;
+  if (htim->Instance->SR & TIM_SR_UIF) return false;
+  // OPM was set by OnePulse_Init. PWM_Start enables the counter in software.
+  return HAL_TIM_PWM_Start(htim, channel) == HAL_OK;
+}
+
+bool pulseClockRunning() {
+  // Read only. Motion debounce owns this free-running 1 MHz timer.
+  return (TIM5->CR1 & TIM_CR1_CEN) && TIM5->PSC == 89u && TIM5->ARR == UINT32_MAX;
 }
 
 bool freshPressure(uint8_t port, PressureCadencePulse* row = nullptr) {
@@ -135,6 +141,11 @@ bool freshPressure(uint8_t port, PressureCadencePulse* row = nullptr) {
 
 }  // namespace
 
+bool Printer::valveTimersIdle() const {
+  return _htimPrint && !(_htimPrint->Instance->CR1 & TIM_CR1_CEN) &&
+         (!_htimRefuel || !(_htimRefuel->Instance->CR1 & TIM_CR1_CEN));
+}
+
 bool Printer::startPressurePulses(bool print, bool refuel, bool requireReady, PressureCadencePulse* row) {
   PressureAdmission sample{};
   auto eligible = [&](uint8_t port) {
@@ -144,16 +155,20 @@ bool Printer::startPressurePulses(bool print, bool refuel, bool requireReady, Pr
     if (row) row->observe(sample, ok);
     return ok;
   };
-  auto start = [this](uint8_t port) {
-    return port == 0u ? startValveTimer(_htimPrint, _printChannel)
-                      : startValveTimer(_htimRefuel, _refuelChannel);
+  auto start = [this, requireReady](uint8_t port) {
+    const bool ok = port == 0u ? startValveTimer(_htimPrint, _printChannel)
+                               : startValveTimer(_htimRefuel, _refuelChannel);
+    if (requireReady && !ok) _timerFailed = true;
+    return ok;
   };
   taskENTER_CRITICAL();
-  bool allowStart = true;
+  bool allowStart = valveTimersIdle() && (!requireReady ||
+      (!PrinterControlPolicy::isCommandCancelled(_control, _activeGeneration) &&
+       !(_pauseBeforePulse && _control.pauseRequested)));
 #if LC_SIX_DRIVER_UART
   // Normal manual pulses still check freshness. A leased train additionally
   // requires a recorded, pressure-qualified row and a live lease below.
-  allowStart = SixDriver_Allows(true) && MotorGuard_Ready() && !PressureRegulator::driveFaulted() &&
+  allowStart = allowStart && SixDriver_Allows(true) && MotorGuard_Ready() && !PressureRegulator::driveFaulted() &&
                (SixDriver_Application() || (row && requireReady));
 #endif
   if (row) {
@@ -162,7 +177,10 @@ bool Printer::startPressurePulses(bool print, bool refuel, bool requireReady, Pr
                  !sensor->isSafetyFaultLatched(1);
   }
   const bool started = allowStart && startEligiblePressurePulses(print, refuel, eligible, start);
-  if (row && started) row->timerStarted(sample, HAL_GetTick());
+  if (started && requireReady) {
+    _pairedClock.started(TIM5->CNT);
+    if (row) row->timerStarted(sample, HAL_GetTick(), _pairedClock.lastUs);
+  }
   taskEXIT_CRITICAL();
   return started;
 }
@@ -215,8 +233,8 @@ void Printer::begin(
               tskIDLE_PRIORITY + 1, &_taskHandle);
 }
 
-void Printer::configureTimerPrint() {
-	if (!_htimPrint) return;
+bool Printer::configureTimerPrint() {
+	if (!_htimPrint) return false;
     restoreValvePinAlternate(_htimPrint, _printPort, _printPin);
 
     TIM_OC_InitTypeDef sConfigOC = {0};
@@ -227,22 +245,22 @@ void Printer::configureTimerPrint() {
     _htimPrint->Init.CounterMode       = TIM_COUNTERMODE_UP;
     _htimPrint->Init.ClockDivision     = TIM_CLOCKDIVISION_DIV1;
     _htimPrint->Init.RepetitionCounter = 0;
-    HAL_TIM_Base_Init(_htimPrint);
+    if (HAL_TIM_Base_Init(_htimPrint) != HAL_OK) return false;
 
     // 2) Re-enable one-pulse mode on EVERY reconfigure
-    HAL_TIM_OnePulse_Init(_htimPrint, TIM_OPMODE_SINGLE);
+    if (HAL_TIM_OnePulse_Init(_htimPrint, TIM_OPMODE_SINGLE) != HAL_OK) return false;
 
     // 3) Set up PWM1 compare value
     sConfigOC.OCMode     = TIM_OCMODE_PWM1;
     sConfigOC.Pulse      = _printPulseUs;         // CCR
     sConfigOC.OCPolarity = TIM_OCPOLARITY_LOW;
     sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
-    HAL_TIM_PWM_ConfigChannel(_htimPrint, &sConfigOC, _printChannel);
+    return HAL_TIM_PWM_ConfigChannel(_htimPrint, &sConfigOC, _printChannel) == HAL_OK;
 }
 
-void Printer::configureTimerRefuel() {
+bool Printer::configureTimerRefuel() {
 #if (LC_PRESSURE_PORTS > 1)
-  if (!_htimRefuel) return;
+  if (!_htimRefuel) return false;
   restoreValvePinAlternate(_htimRefuel, _refuelPort, _refuelPin);
 
   TIM_OC_InitTypeDef sConfigOC = {0};
@@ -252,18 +270,17 @@ void Printer::configureTimerRefuel() {
   _htimRefuel->Init.CounterMode       = TIM_COUNTERMODE_UP;
   _htimRefuel->Init.ClockDivision     = TIM_CLOCKDIVISION_DIV1;
   _htimRefuel->Init.RepetitionCounter = 0;
-  HAL_TIM_Base_Init(_htimRefuel);
+  if (HAL_TIM_Base_Init(_htimRefuel) != HAL_OK) return false;
 
-  HAL_TIM_OnePulse_Init(_htimRefuel, TIM_OPMODE_SINGLE);
+  if (HAL_TIM_OnePulse_Init(_htimRefuel, TIM_OPMODE_SINGLE) != HAL_OK) return false;
 
   sConfigOC.OCMode     = TIM_OCMODE_PWM1;
   sConfigOC.Pulse      = _refuelPulseUs;
   sConfigOC.OCPolarity = TIM_OCPOLARITY_LOW;
   sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
-  HAL_TIM_PWM_ConfigChannel(_htimRefuel, &sConfigOC, _refuelChannel);
+  return HAL_TIM_PWM_ConfigChannel(_htimRefuel, &sConfigOC, _refuelChannel) == HAL_OK;
 #else
-  // Legacy: no refuel valve/timer
-  (void)0;
+  return false;
 #endif
 }
 
@@ -359,6 +376,8 @@ void Printer::taskLoop() {
     if (xQueueReceive(_queue, &cmd, portMAX_DELAY) == pdTRUE) {
 
       _commandActive = true;
+      _activeGeneration = cmd.controlGeneration;
+      _timerFailed = false;
       _remaining = cmd.count;
       bool internalCancelRequested = false;
       PrinterDispenseResult commandResult = PrinterDispenseResult::Completed;
@@ -456,8 +475,8 @@ void Printer::taskLoop() {
       const uint32_t rateHz = (_dispenseHz == 0u) ? 1u : _dispenseHz;
       TickType_t periodTicks = pdMS_TO_TICKS(1000u / rateHz);
       if (periodTicks == 0) periodTicks = 1;
-      TickType_t halfPeriodTicks = periodTicks / 2;
-      if (halfPeriodTicks == 0) halfPeriodTicks = 1;
+      const bool paired = cmd.mode == PulseMode::BOTH && LC_PRESSURE_PORTS > 1;
+      const uint32_t spacingUs = paired ? PairedPulseClock::intervalUs(rateHz) : 0u;
       TickType_t nextPhaseTick = xTaskGetTickCount();
       const TickType_t readyPollTicks = pdMS_TO_TICKS(2);
 
@@ -476,31 +495,54 @@ void Printer::taskLoop() {
           (void)ulTaskNotifyTake(pdTRUE, targetTick - now);
         }
       };
-      auto advancePhase = [&](TickType_t stepTicks, bool rebaseOnAnyLate) {
-        nextPhaseTick += stepTicks;
-        TickType_t now = xTaskGetTickCount();
-        const int32_t lateTicks = static_cast<int32_t>(now - nextPhaseTick);
-        const int32_t threshold = rebaseOnAnyLate ? 0 : static_cast<int32_t>(stepTicks);
-        if (lateTicks > threshold) {
-          // Rebase late schedules to avoid burst catch-up.
-          nextPhaseTick = now + stepTicks;
+      // Wait outside the critical section. A stuck valve or a stopped
+      // microsecond clock cannot keep the command alive indefinitely.
+      auto waitForWindow = [&](uint32_t intervalUs, bool prepareRefuel) {
+        const TickType_t begin = xTaskGetTickCount();
+        while (!commandCancelled()) {
+          const uint32_t left = _pairedClock.remaining(TIM5->CNT, intervalUs, prepareRefuel);
+          const auto state = PairedPulseClock::check(!paired || pulseClockRunning(),
+              valveTimersIdle(), left, xTaskGetTickCount() - begin, intervalUs);
+          if (state == PairedPulseClock::Window::Ready) return true;
+          if (state == PairedPulseClock::Window::Fault) break;
+          (void)ulTaskNotifyTake(pdTRUE, left >= 1000u ? left / 1000u : 1u);
         }
+        if (!commandCancelled()) _timerFailed = true;
+        internalCancelRequested = true;
+        return false;
+      };
+      // A quiet-period notification is not an electrical completion. Require
+      // rollover and stopped counters before another HAL init or command done.
+      auto finishQueuedPulse = [&](TIM_HandleTypeDef* timer) {
+        if (!waitForWindow(0u, false)) return false;
+        const bool done = (timer->Instance->SR & TIM_SR_UIF) != 0u;
+        if (_cadence.active && _cadence.size) _cadence.rows[_cadence.size - 1].completed = done;
+        if (!done) {
+          _timerFailed = true;
+          internalCancelRequested = true;
+        }
+        return done;
       };
 
       // Retry only the half-cycle that has not fired, including after a pause
       // or a lost reading during the refuel quiet delay.
       auto startQueuedPulse = [&](PressureRegulator& reg, bool print, PressureRegulator::DisturbanceEvent& event) {
+        _pauseBeforePulse = print || cmd.mode == PulseMode::REFUEL_ONLY;
+        if (!waitForWindow(spacingUs, !print)) return false;
         TickType_t waitStart = xTaskGetTickCount();
         PressureCadencePulse* row = nullptr;
         if (_cadence.active) {
           static_assert(configTICK_RATE_HZ == 1000, "Cadence timestamps require millisecond RTOS ticks");
-          row = _cadence.next(print ? 0u : 1u, HAL_GetTick() - (waitStart - nextPhaseTick));
+          // Report the firing deadline, even when refuel preparation starts early.
+          const uint32_t due = _cadence.size
+              ? _cadence.rows[_cadence.size - 1].start + spacingUs / 1000u : HAL_GetTick();
+          row = _cadence.next(print ? 0u : 1u, due);
           if (!row) {
             internalCancelRequested = true;
             return false;
           }
         }
-        const bool honorPause = print || cmd.mode == PulseMode::REFUEL_ONLY;
+        const bool honorPause = _pauseBeforePulse;
         while (!commandCancelled()) {
           if (honorPause && _control.pauseRequested) {
             if (!waitAtDropletBoundary()) return false;
@@ -511,7 +553,12 @@ void Printer::taskLoop() {
           if (row) row->observe(sample, ready);
           if (ready) {
             reg.beginDispenseQuiet(0);
-            if (!print) vTaskDelay(pdMS_TO_TICKS(2));
+            if (!print) vTaskDelay(pdMS_TO_TICKS(PairedPulseClock::RefuelPrepUs / 1000u));
+            // Recheck the actual microsecond deadline after the RTOS quiet delay.
+            if (!waitForWindow(spacingUs, false)) {
+              reg.endDispenseQuiet(2);
+              return false;
+            }
             if (!commandCancelled() && !(honorPause && _control.pauseRequested)) {
               event.type = print ? PressureRegulator::PulseType::Print : PressureRegulator::PulseType::Refuel;
               event.pulseWidthUs = static_cast<uint16_t>(print ? _printPulseUs : _refuelPulseUs);
@@ -523,6 +570,10 @@ void Printer::taskLoop() {
               }
             }
             reg.endDispenseQuiet(2);
+            if (_timerFailed) {
+              internalCancelRequested = true;
+              return false;
+            }
           }
           if (_diagReadyTimeoutEnabled && (xTaskGetTickCount() - waitStart >= _diagReadyTimeoutTicks)) {
             if (row) row->timedOut = true;
@@ -538,7 +589,7 @@ void Printer::taskLoop() {
         if (!waitAtDropletBoundary()) {
           break;
         }
-        if (!delayUntil(nextPhaseTick, true)) {
+        if (!paired && !delayUntil(nextPhaseTick, true)) {
           if (commandCancelled()) {
             break;
           }
@@ -565,18 +616,11 @@ void Printer::taskLoop() {
             disturbance.tickMs = HAL_GetTick();
             disturbance.pressureAtTrigger = PressureSensor::instance()->getLatestRaw(0u);
             PressureRegulator::regP().notifyPulseEnd(disturbance);
+            if (!finishQueuedPulse(_htimPrint)) break;
             if (commandResult == PrinterDispenseResult::FlashScheduleFailed) {
               break;
             }
         }
-        if (cmd.mode == PulseMode::BOTH) {
-          advancePhase(halfPeriodTicks, false);
-          if (!delayUntil(nextPhaseTick, false)) {
-            break;
-          }
-        }
-
-        // if someone hit “cancel” during the delay…
 		if (commandCancelled()) {
 			break;
 		}
@@ -590,16 +634,16 @@ void Printer::taskLoop() {
           disturbance.tickMs = HAL_GetTick();
           disturbance.pressureAtTrigger = PressureSensor::instance()->getLatestRaw(1u);
           PressureRegulator::regR().notifyPulseEnd(disturbance);
+          if (!finishQueuedPulse(_htimRefuel)) break;
 		#else
           // Legacy: no refuel channel exists. Treat as no-op so host never hangs.
           (void)0;
 		#endif
         }
-        if (cmd.mode == PulseMode::BOTH) {
-          advancePhase(halfPeriodTicks, false);
-        }
-        if (cmd.mode != PulseMode::BOTH) {
-          advancePhase(periodTicks, true);
+        if (!paired) {
+          nextPhaseTick += periodTicks;
+          const TickType_t now = xTaskGetTickCount();
+          if (static_cast<int32_t>(now - nextPhaseTick) > 0) nextPhaseTick = now + periodTicks;
         }
 
         if (commandCancelled()) break;
@@ -607,6 +651,11 @@ void Printer::taskLoop() {
         _totalDispensed++;
         _remaining--;
       }
+#if LC_SIX_DRIVER_UART
+      // Block application retirement before waking the command task. A normal
+      // pause, cancellation or rejected pressure sample is not a timer fault.
+      if (_timerFailed) MotorGuard_ValveTimerFault();
+#endif
       if (commandResult == PrinterDispenseResult::Completed && commandCancelled()) {
         commandResult = PrinterDispenseResult::Cancelled;
       }
@@ -674,9 +723,9 @@ bool Printer::hasReachedPauseBoundary() const {
 }
 
 bool Printer::beginDiagnosticLongPulse(PulseMode mode, uint32_t pulseMs, uint32_t tickUs) {
-  if (_diagnosticLongPulseActive) {
-    endDiagnosticLongPulse();
-  }
+  if (_commandActive || _preparingValve) return false;
+  if (_diagnosticLongPulseActive) endDiagnosticLongPulse();
+  if (!valveTimersIdle()) return false;
 
   _diagnosticPulsePrint = false;
   _diagnosticPulseRefuel = false;
@@ -747,19 +796,32 @@ void Printer::endDiagnosticLongPulse() {
   _diagnosticLongPulseActive = false;
 }
 
+bool Printer::pulseNormal(bool print, bool requireReady, PressureCadencePulse* row) {
+  if (!freshPressure(print ? 0u : 1u, row)) return false;
+  // Reserve both channels before any HAL init, which itself resets a timer.
+  taskENTER_CRITICAL();
+  const bool reserved = !_preparingValve && !_diagnosticLongPulseActive &&
+                        (requireReady || !_commandActive) && valveTimersIdle();
+  if (reserved) _preparingValve = true;
+  taskEXIT_CRITICAL();
+  if (!reserved) return false;
+  const bool configured = print ? configureTimerPrint() : configureTimerRefuel();
+  if (!configured && requireReady) _timerFailed = true;
+  const bool started = configured && startPressurePulses(print, !print, requireReady, row);
+  taskENTER_CRITICAL();
+  _preparingValve = false;
+  taskEXIT_CRITICAL();
+  return started;
+}
+
 bool Printer::pulsePrint(bool requireReady, PressureCadencePulse* row) {
-  if (!_htimPrint || !freshPressure(0u, row)) return false;
-  configureTimerPrint();
-  return startPressurePulses(true, false, requireReady, row);
+  return pulseNormal(true, requireReady, row);
 }
 
 bool Printer::pulseRefuel(bool requireReady, PressureCadencePulse* row) {
 #if (LC_PRESSURE_PORTS > 1)
-  if (!_htimRefuel || !freshPressure(1u, row)) return false;
-  configureTimerRefuel();
-  return startPressurePulses(false, true, requireReady, row);
+  return pulseNormal(false, requireReady, row);
 #else
-  (void)requireReady;
   return false;
 #endif
 }

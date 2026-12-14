@@ -271,15 +271,18 @@ bool SixDriver_OpenApplication() {
 
 // A regulator start rejection or premature timer stop must also release
 // a command task waiting for pressure readiness. Preserve the first fault.
-void MotorGuard_RegulatorFault() {
+static void pressureHardwareFault(const char* reason) {
     taskENTER_CRITICAL();
     if (sixGate.application() && interlock.ready()) {
-        setupFailure = "regulator drive";
+        setupFailure = reason;
         interlock.failVerification();
         inhibitHorizontalAndRegulators();
     }
     taskEXIT_CRITICAL();
 }
+
+void MotorGuard_RegulatorFault() { pressureHardwareFault("regulator drive"); }
+void MotorGuard_ValveTimerFault() { pressureHardwareFault("dispense timer"); }
 
 void SixDriver_DisableApplication() {
     taskENTER_CRITICAL();

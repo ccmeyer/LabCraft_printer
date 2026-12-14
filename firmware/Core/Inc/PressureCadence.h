@@ -2,6 +2,35 @@
 
 #include <cstdint>
 
+// TIM5 is a free-running 1 MHz counter. A successful start, including a
+// delayed one, is the only anchor for the next paired phase.
+struct PairedPulseClock {
+  static constexpr uint32_t RefuelPrepUs = 2000;
+  enum class Window { Wait, Ready, Fault };
+  static Window check(bool clockOk, bool idle, uint32_t leftUs,
+                      uint32_t waitMs, uint32_t intervalUs) {
+    if (!clockOk) return Window::Fault;
+    if (idle && leftUs == 0u) return Window::Ready;
+    // At 1 MHz even a full 16-bit one-shot ends within 66 ms.
+    return waitMs >= intervalUs / 1000u + 70u ? Window::Fault : Window::Wait;
+  }
+  uint32_t lastUs = 0;
+  bool armed = false;
+
+  static uint32_t intervalUs(uint32_t hz) {
+    return hz ? 500000u / hz + (500000u % hz != 0u) : 500000u;
+  }
+  void started(uint32_t now) { lastUs = now; armed = true; }
+  uint32_t remaining(uint32_t now, uint32_t interval, bool prepareRefuel) const {
+    if (!armed) return 0;
+    const uint32_t elapsed = now - lastUs;
+    if (elapsed >= interval) return 0;
+    const uint32_t left = interval - elapsed;
+    if (!prepareRefuel) return left;
+    return left > RefuelPrepUs ? left - RefuelPrepUs : 0u;
+  }
+};
+
 class PressureSessionLease {
 public:
   void begin(uint32_t run, uint32_t now) {
@@ -73,6 +102,8 @@ struct PressureAdmission {
 
 struct PressureCadencePulse {
   uint32_t due = 0, first = 0, firstAge = 0, start = 0, startAge = 0;
+  uint32_t startUs = 0;
+  bool completed = false;
   uint32_t waitMs[static_cast<unsigned>(PressureWait::Count)]{};
   uint32_t previous = 0;
   PressureWait reason = PressureWait::Ready;
@@ -93,8 +124,9 @@ struct PressureCadencePulse {
     observedReasons |= static_cast<uint8_t>(1u << static_cast<unsigned>(reason));
   }
 
-  void timerStarted(const PressureAdmission& sample, uint32_t timerTick) {
+  void timerStarted(const PressureAdmission& sample, uint32_t timerTick, uint32_t us) {
     started = true;
+    startUs = us;
     start = timerTick;
     startAge = timerTick - sample.sampleTick;
     startFresh = sample.fresh;
@@ -106,6 +138,12 @@ struct PressureCadence {
   PressureCadencePulse rows[Capacity]{};
   unsigned size = 0;
   bool active = false, overflow = false;
+
+  bool separated(unsigned i) const {
+    return i < size && rows[i].started && rows[i].completed &&
+        (i == 0 || (rows[i - 1].completed &&
+                    rows[i].startUs - rows[i - 1].startUs >= PairedPulseClock::intervalUs(20)));
+  }
 
   PressureCadencePulse* next(uint8_t port, uint32_t due) {
     if (!active) return nullptr;

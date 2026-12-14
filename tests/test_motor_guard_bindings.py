@@ -138,3 +138,22 @@ def test_native_app_and_qualification_are_separate_and_retain_limits():
     for name in ("Gantry.cpp", "Orchestrator.cpp", "MotorGuard.cpp"):
         source = (SRC / name).read_text(encoding="utf-8")
         assert "SearchOwned" not in source and "ArmFrame" not in source
+
+
+def test_queued_valves_require_current_timer_evidence_before_completion():
+    low = body("Printer.cpp", "bool startValveTimer(")
+    assert low.index("TIM_EGR_UG") < low.index("TIM_FLAG_UPDATE") < low.index("TIM_SR_UIF") < low.index("HAL_TIM_PWM_Start")
+    pulse = body("Printer.cpp", "bool Printer::pulseNormal(")
+    assert pulse.index("valveTimersIdle()") < pulse.index("configureTimerPrint()") < pulse.index("startPressurePulses(")
+    launch = body("Printer.cpp", "bool Printer::startPressurePulses(")
+    assert launch.index("isCommandCancelled(") < launch.index("startEligiblePressurePulses(") < launch.index("_pairedClock.started(TIM5->CNT)")
+    assert "if (started && requireReady)" in launch
+    task = body("Printer.cpp", "void Printer::taskLoop()")
+    assert task.index("waitForWindow(spacingUs, !print)") < task.index("reg.beginDispenseQuiet(")
+    assert task.index("reg.beginDispenseQuiet(") < task.index("waitForWindow(spacingUs, false)") < task.index("pulsePrint(true, row)")
+    assert task.index("scheduleFlashIn(") < task.index("finishQueuedPulse(_htimPrint)") < task.index("finishQueuedPulse(_htimRefuel)")
+    assert task.index("waitForWindow(0u, false)") < task.index("TIM_SR_UIF") < task.index(".completed = done")
+    assert task.index("finishQueuedPulse(_htimRefuel)") < task.index("_totalDispensed++")
+    assert task.index("MotorGuard_ValveTimerFault()") < task.rindex("xEventGroupSetBits(")
+    assert "interlock.failVerification()" in body("MotorGuard.cpp", "void pressureHardwareFault(")
+    assert "inhibitHorizontalAndRegulators()" in body("MotorGuard.cpp", "void pressureHardwareFault(")

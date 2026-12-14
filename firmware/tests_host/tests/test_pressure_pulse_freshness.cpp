@@ -74,7 +74,7 @@ TEST(PressurePulseFreshness, OpenAirPressureRecoveryDoesNotCountAsStaleTime) {
   row->observe(sample, true);
   sample.now = 184;
   row->observe(sample, true);   // Refuel quiet interval.
-  row->timerStarted(sample, 184);
+  row->timerStarted(sample, 184, 184000);
   UNSIGNED_LONGS_EQUAL(80, row->waitMs[static_cast<unsigned>(PressureWait::Pressure)]);
   UNSIGNED_LONGS_EQUAL(0, row->waitMs[static_cast<unsigned>(PressureWait::Freshness)]);
   UNSIGNED_LONGS_EQUAL(2, row->waitMs[static_cast<unsigned>(PressureWait::Ready)]);
@@ -117,13 +117,97 @@ TEST(PressurePulseFreshness, CadenceSeparatesLateReadFromUnknownPressureAndBound
   row->observe(sample, false);
   sample.now = sample.sampleTick = 14; sample.valid = sample.fresh = true;
   row->observe(sample, true);
-  row->timerStarted(sample, 14);
+  row->timerStarted(sample, 14, 14000);
   UNSIGNED_LONGS_EQUAL(10, row->waitMs[static_cast<unsigned>(PressureWait::Freshness)]);
   UNSIGNED_LONGS_EQUAL(10, row->waitMs[static_cast<unsigned>(PressureWait::Mixed)]);
   UNSIGNED_LONGS_EQUAL(21, row->firstAge);
   for (unsigned i = 1; i < PressureCadence::Capacity; ++i) CHECK(trace.next(i % 2, i));
   POINTERS_EQUAL(nullptr, trace.next(0, 21));
   CHECK(trace.overflow);
+}
+
+TEST(PressurePulseFreshness, LC001RecoveryNeverCompressesNextPhase) {
+  // 32f4e34b, 2104. Actual starts 9-11 and 15-17. The capture was in ms.
+  const uint32_t gap = PairedPulseClock::intervalUs(20);
+  UNSIGNED_LONGS_EQUAL(25000u, gap);
+  for (const auto refuel : {26699u, 26844u}) {
+    PairedPulseClock clock{};
+    const uint32_t print = refuel == 26699u ? 26696u : 26836u;
+    const uint32_t nextPrint = refuel == 26699u ? 26699u : 26846u;
+    clock.started(print * 1000u);
+    CHECK(clock.remaining(refuel * 1000u, gap, true) > 0);
+    // Replay each late refuel independently as an accepted start.
+    clock.started(refuel * 1000u);
+    UNSIGNED_LONGS_EQUAL(refuel == 26699u ? 25000u : 23000u,
+                        clock.remaining(nextPrint * 1000u, gap, false));
+    UNSIGNED_LONGS_EQUAL(0, clock.remaining(refuel * 1000u + gap, gap, false));
+  }
+}
+
+TEST(PressurePulseFreshness, RefuelQuietIsInsideHalfPeriodAndOnlyRealStartsReanchor) {
+  PairedPulseClock clock{};
+  const uint32_t t = UINT32_MAX - 137u;
+  const uint32_t gap = PairedPulseClock::intervalUs(20);
+  UNSIGNED_LONGS_EQUAL(0, clock.remaining(t, gap, false));
+  for (unsigned i = 0; i < 20; ++i) {
+    const uint32_t now = t + i * gap;
+    UNSIGNED_LONGS_EQUAL(0, clock.remaining(now, gap, false));
+    clock.started(now);
+    UNSIGNED_LONGS_EQUAL(1, clock.remaining(now + 22999, gap, true));
+    UNSIGNED_LONGS_EQUAL(0, clock.remaining(now + 23000, gap, true));
+    UNSIGNED_LONGS_EQUAL(2000, clock.remaining(now + 23000, gap, false));
+    UNSIGNED_LONGS_EQUAL(1, clock.remaining(now + 24999, gap, false));
+  }
+  UNSIGNED_LONGS_EQUAL(475000, clock.lastUs - t);
+  UNSIGNED_LONGS_EQUAL(0, clock.remaining(t + 15000000, gap, false));
+  UNSIGNED_LONGS_EQUAL(16667, PairedPulseClock::intervalUs(30));
+}
+
+TEST(PressurePulseFreshness, QualificationNeedsEveryRolloverAndFullSpacing) {
+  PressureCadence trace{};
+  trace.active = true;
+  auto* prior = trace.next(1, 0);
+  auto* next = trace.next(0, 0);
+  prior->started = next->started = true;
+  prior->startUs = UINT32_MAX - 12000u;
+  next->startUs = prior->startUs + 25000u;
+  CHECK_FALSE(trace.separated(0));
+  prior->completed = true;
+  CHECK_TRUE(trace.separated(0));
+  CHECK_FALSE(trace.separated(1)); // Final timer never rolled over.
+  next->completed = true;
+  CHECK_TRUE(trace.separated(1));
+  for (const auto gap : {0u, 2000u, 24999u}) {
+    next->startUs = prior->startUs + gap;
+    CHECK_FALSE(trace.separated(1));
+  }
+}
+
+TEST(PressurePulseFreshness, BusyCounterAndBrokenClockDoNotAdmitAnotherShot) {
+  using Clock = PairedPulseClock;
+  using Window = Clock::Window;
+  CHECK(Clock::check(false, true, 0, 0, 25000) == Window::Fault);
+  CHECK(Clock::check(true, false, 0, 69, 0) == Window::Wait);
+  CHECK(Clock::check(true, false, 0, 70, 0) == Window::Fault);
+  CHECK(Clock::check(true, true, 1, 25, 25000) == Window::Wait);
+  CHECK(Clock::check(true, true, 1, 95, 25000) == Window::Fault);
+  CHECK(Clock::check(true, true, 0, 25, 25000) == Window::Ready);
+}
+
+TEST(PressurePulseFreshness, LostReadingDuringRefuelPreparationCannotFireOrAdvanceClock) {
+  PairedPulseClock clock{};
+  clock.started(100000);
+  read(1, 3000, 123);
+  CHECK(poll(1, 123));
+  CHECK_FALSE(channels[1].observe(false, 3000, 124, config));
+  CHECK_FALSE(pulse(false, true, 125, true));
+  UNSIGNED_LONGS_EQUAL(100000, clock.lastUs);
+  read(1, 3000, 158);
+  CHECK(poll(1, 158));
+  CHECK(pulse(false, true, 160, true));
+  clock.started(160000);
+  UNSIGNED_LONGS_EQUAL(25000, clock.remaining(160000, 25000, false));
+  UNSIGNED_LONGS_EQUAL(1, starts[1]);
 }
 TEST(PressurePulseFreshness, RefuelRequiresItsOwnGoodReadAfterReceiveFailure) { verifyReceiveFailure(1); }
 

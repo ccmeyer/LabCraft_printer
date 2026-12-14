@@ -19,6 +19,7 @@ bool SixDriver_Application(void);
 bool SixDriver_OpenApplication(void);
 void SixDriver_DisableApplication(void);
 void MotorGuard_RegulatorFault(void);
+void MotorGuard_ValveTimerFault(void);
 bool SixDriver_Begin(bool regulators, bool live);
 bool SixDriver_Allows(bool regulator);
 bool SixDriver_End(bool regulators);

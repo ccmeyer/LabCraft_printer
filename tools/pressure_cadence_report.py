@@ -46,18 +46,37 @@ def analyze(report):
                        "overlapping_or_unknown_ms": 0} for name in ("print", "refuel")}
     first_due = rows[4]["metrics"]["due"]
     previous_start = None
+    first_us = previous_us = None
+    gaps_us = []
     for i, row in enumerate(rows[4:]):
         m = row["metrics"]
         if not all(type(v) is int and 0 <= v <= 0xffffffff for v in m.values()):
             raise ValueError("Malformed timing observation")
+        if m.get("done") != 1 or "start_us" not in m:
+            raise ValueError(f"Missing timer completion or microsecond evidence for pulse {i + 1}")
+        if first_us is None:
+            first_us = m["start_us"]
+        if previous_us is not None:
+            gap = (m["start_us"] - previous_us) % (2**32)
+            if not 25000 <= gap <= 90000000:
+                raise ValueError(f"Invalid pulse spacing before pulse {i + 1} ({gap} us)")
+            gaps_us.append(gap)
+        previous_us = m["start_us"]
         duration = (m["start"] - m["first"]) % (2**32)
         waits = [m[k] for k in ("other_ms", "reg_ms", "stale_ms", "mixed_ms")]
         late = (m["start"] - m["due"]) % (2**32)
         elapsed = (m["start"] - first_due) % (2**32)
+        # TIM5 and the HAL millisecond tick have independent origins and wrap.
+        since_first = (m["start"] - rows[4]["metrics"]["start"]) % (2**32)
+        elapsed_us = (m["start_us"] - first_us) % (2**32)
+        if abs(elapsed_us - since_first * 1000) > 2000:
+            raise ValueError(f"Inconsistent timer clocks for pulse {i + 1}")
+        # Refuel preparation may begin two ticks before its firing deadline.
+        prep_ms = 2 if i % 2 else 0
         if (m["ch"] != i % 2 or m["fresh"] != 1 or m["start_age"] > 20 or m["valid"] not in (0, 1)
                 or row["name"] != "queued_pulse" or not (0 < m["mask"] < 16 and m["mask"] & 1)
                 or any(wait and not (m["mask"] & (1 << k)) for k, wait in enumerate(waits))
-                or abs(sum(waits) - duration) > 1 or duration > late or late > 90000 or elapsed > 90000
+                or abs(sum(waits) - duration) > 1 or duration > late + prep_ms or late > 90000 or elapsed > 90000
                 or (previous_start is not None and elapsed <= previous_start)):
             raise ValueError(f"Inconsistent evidence for pulse {i + 1}")
         previous_start = elapsed
@@ -71,6 +90,7 @@ def analyze(report):
         ch["fresh_but_unready_ms"] += m["reg_ms"]
         ch["overlapping_or_unknown_ms"] += m["mixed_ms"]
     return {"channels": channels, "build_stamp": stamp, "boot": boot, "home_ms": rows[2]["metrics"].get("home_ms"),
+            "min_start_gap_us": min(gaps_us), "completed_timers": len(rows) - 4,
             "first_due_to_last_start_ms": previous_start, "print_setup_ms": summary["p_setup"],
             "refuel_setup_ms": summary["r_setup"], "status": "complete"}
 

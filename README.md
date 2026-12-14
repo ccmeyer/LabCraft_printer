@@ -576,7 +576,7 @@ The socket 6, temporary DRIVER1, dual-X, Z proof and threshold-search workflows 
 
 For LAB-18, the [attended LC-001 pressure freshness diagnostic](docs/pi_development_workflow_plan.md#attended-lc-001-pressure-freshness-diagnostic) uses one reviewed firmware revision, an additional UART-only sensor test and verified release restoration.
 
-The [attended open-air 2104 pilot](docs/pi_development_workflow_plan.md#lab-18-attended-open-air-2104) uses `--open-air-candidate` to home both pressure regulators and measure one queued print/refuel train under a single LC-001 grant. Its offline report reader is `tools/pressure_cadence_report.py`.
+The [attended open-air 2104 pilot](docs/pi_development_workflow_plan.md#lab-18-attended-open-air-2104) uses `--open-air-candidate` to home both pressure regulators and measure one queued print/refuel train under a single LC-001 grant. Its offline reader `tools/pressure_cadence_report.py` requires all 20 timer completions and at least 25,000 microseconds between consecutive starts.
 
 The [attended head-free motion check](docs/pi_development_workflow_plan.md#lab-94-head-free-motion-2002) uses `--motion-candidate` to qualify coordinated XY completion on LC-001. Selected 2002 homes Z, X and Y and checks three short moves with one rejected completion post.
 

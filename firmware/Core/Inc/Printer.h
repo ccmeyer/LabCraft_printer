@@ -146,6 +146,13 @@ public:
 
 private:
   bool startPressurePulses(bool print, bool refuel, bool requireReady, PressureCadencePulse* row = nullptr);
+  bool valveTimersIdle() const;
+  bool pulseNormal(bool print, bool requireReady, PressureCadencePulse* row);
+  PairedPulseClock _pairedClock{};
+  bool _preparingValve = false;
+  bool _timerFailed = false;
+  uint32_t _activeGeneration = 0;
+  bool _pauseBeforePulse = false;
   PressureCadence _cadence{};
   // hardware
   TIM_HandleTypeDef* _htimRefuel = nullptr;
@@ -188,8 +195,8 @@ private:
   static void taskEntry(void* pv);
   void recordDispenseResult(PrinterDispenseResult result, uint32_t flashCycleId);
 
-  void configureTimerPrint();
-  void configureTimerRefuel();
+  bool configureTimerPrint();
+  bool configureTimerRefuel();
 
   /// compare-match handler (from HAL IRQ)
   friend void HAL_TIM_OC_DelayElapsedCallback(TIM_HandleTypeDef *htim);
