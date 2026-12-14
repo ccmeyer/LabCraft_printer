@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-  [ValidateSet("Roundtrip", "Safe-Pilot", "Attended-2002", "Attended-Socket6", "Attended-Driver1", "Attended-2019", "Attended-2097", "Attended-2104", "Attended-Print", "Pilot-Lock-Status", "Restore-Released", "Activate-Development")]
+  [ValidateSet("Roundtrip", "Safe-Pilot", "Attended-2002", "Attended-2019", "Attended-2097", "Attended-2104", "Attended-Print", "Pilot-Lock-Status", "Restore-Released", "Activate-Development")]
   [string]$Action = "Roundtrip",
   [Parameter(Mandatory = $true)]
   [string]$PiHost,
@@ -27,25 +27,9 @@ param(
   [string]$AppMcuId = "",
   [string]$ProductionServiceId = "",
   [string]$PressureFreshnessId = "",
-  [string]$Socket6Id = "",
   [string]$Attended2019Id = "",
   [string]$Attended2097Id = "",
   [string]$AttendedPrintId = "",
-  [string]$AttendedSocket6Id = "",
-  [string]$AttendedDriver1Id = "",
-  [int]$Driver1FrameGapEdges,
-  [switch]$Driver1ThresholdSearch,
-  [switch]$DualXProof,
-  [switch]$NativeGantry,
-  [switch]$ZProof,
-  [switch]$XThresholdSearch,
-  [switch]$Socket6YSweep,
-  [switch]$Socket6YThresholdSearch,
-  [switch]$Socket6YRepeat,
-  [switch]$Socket6YFree,
-  [switch]$Socket6YStartInContact,
-  [switch]$Socket6Sweep,
-  [switch]$Socket6DiagStop,
   [string]$Attended2002Id = "",
   [string]$Attended2104Id = "",
   [string]$PilotExpiresUtc = "",
@@ -56,7 +40,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-if ($Action -in @("Safe-Pilot", "Attended-2002", "Attended-Socket6", "Attended-Driver1", "Attended-2019", "Attended-2097", "Attended-2104", "Attended-Print") -and -not $PSBoundParameters.ContainsKey("ReleasedTag")) {
+if ($Action -in @("Safe-Pilot", "Attended-2002", "Attended-2019", "Attended-2097", "Attended-2104", "Attended-Print") -and -not $PSBoundParameters.ContainsKey("ReleasedTag")) {
   throw "Safe-Pilot requires the explicitly granted recovery release tag."
 }
 $wrapperClock = [Diagnostics.Stopwatch]::StartNew()
@@ -108,7 +92,6 @@ if ($ProductionServiceId) {
 if ($PressureFreshnessId) {
   $arguments += @("--pressure-freshness-id", $PressureFreshnessId)
 }
-if ($Socket6Id) { $arguments += @("--socket6-id", $Socket6Id) }
 if ($Attended2097Id) {
   $arguments += @("--attended-2097-id", $Attended2097Id)
 }
@@ -116,23 +99,6 @@ if ($Attended2019Id) {
   $arguments += @("--attended-2019-id", $Attended2019Id)
 }
 if ($AttendedPrintId) { $arguments += @("--attended-print-id", $AttendedPrintId) }
-if ($Socket6DiagStop) { $arguments += "--socket6-diag-stop" }
-if ($Socket6YRepeat) { $arguments += "--socket6-y-repeat" }
-if ($Socket6YFree) { $arguments += "--socket6-y-free" }
-if ($Socket6YThresholdSearch -or $Socket6YRepeat) { $arguments += "--socket6-y-threshold-search" }
-if ($Socket6YSweep -or $Socket6YThresholdSearch -or $Socket6YRepeat -or $Socket6YFree) { $arguments += "--socket6-y-sweep" }
-if ($Socket6YStartInContact) { $arguments += "--socket6-y-start-in-contact" }
-if ($Socket6Sweep) { $arguments += "--socket6-sweep" }
-if ($PSBoundParameters.ContainsKey("Driver1FrameGapEdges")) { $arguments += @("--driver1-frame-gap-edges", "$Driver1FrameGapEdges") }
-if ($AttendedDriver1Id) { $arguments += @("--attended-driver1-id", $AttendedDriver1Id) }
-if ($Driver1ThresholdSearch) { $arguments += "--driver1-threshold-search" }
-if ($XThresholdSearch) { $arguments += "--x-threshold-search" }
-if ($DualXProof) { $arguments += "--dual-x-proof" }
-if ($NativeGantry) { $arguments += "--native-gantry" }
-if ($ZProof) { $arguments += "--z-proof" }
-if ($AttendedSocket6Id) {
-  $arguments += @("--attended-socket6-id", $AttendedSocket6Id)
-}
 if ($Attended2002Id) {
   $arguments += @("--attended-2002-id", $Attended2002Id)
 }

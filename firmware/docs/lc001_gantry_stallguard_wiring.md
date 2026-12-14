@@ -1,10 +1,27 @@
 # LC-001 gantry StallGuard wiring
 
-For the current pressure-regulator conversion see [Six independent TMC2209 UARTs](#six-independent-tmc2209-uarts). The harnesses below document earlier stages.
+**Current LC-001 wiring** is documented under [Six independent TMC2209 UARTs](#six-independent-tmc2209-uarts). See [attended qualification](../../docs/pi_development_workflow_plan.md#six-driver-qualification-on-lc-001) for the matching profiles. This map is for the non-Pro BIGTREETECH Octopus v1.1, STM32F446ZE and BTT TMC2209 V1.3 carriers.
 
-For the **non-Pro BIGTREETECH Octopus v1.1, STM32F446ZE, and BTT TMC2209 V1.3 carriers**. LC-001 has a qualified Y installation and a hardware-verified dual-X free-space checkout. To convert the paired-X fixture for the first Z trial, follow [Install DRIVER0 for the Z free-space check](#install-driver0-for-the-z-free-space-check). Keep motor power off until the attended runner asks for power.
+## Six independent TMC2209 UARTs
 
-For the earlier four-driver native-socket build, see [Convert the tested Z fixture to native gantry UART](#convert-the-tested-z-fixture-to-native-gantry-uart). The four-wire X instructions and socket drawing describe the earlier external-UART harness used for the first Z check.
+This is the LC-001 layout for [Native2209](six_driver_consolidation.md#consolidated-builds), including the earlier `SixDriver` HIL candidate. Use six BTT TMC2209 v1.3 carriers. Both regulator motors match the 1.5 A gantry motors. Each UART has one driver at address zero. Keep the four gantry DIAG leads, the DRIVER6 routing shunt and the six motor connections unchanged.
+
+| Socket | Motor | Private UART | Only carrier setup shunt | StallGuard |
+| --- | --- | --- | --- | --- |
+| DRIVER0 | Z | PC4 | J1C 7–8 | PE1, SGTHRS 16 |
+| DRIVER1 | Y | PD11 | J2C 7–8 | PG15, SGTHRS 20 |
+| DRIVER2 | X right | PC6 | J8C 7–8 | PE2, SGTHRS 24 |
+| DRIVER3 | X left | PC7 | J9C 7–8 | PE3, SGTHRS 24 |
+| DRIVER4 | P (print) | PF2 | J14C 7–8 | Off, J20 open |
+| DRIVER5 | R (refuel) | PE4 | J15C 7–8 | Off, J21 open |
+
+Support Z and isolate **all** supplies including USB/Pi backfeed before changing wiring. The six top PDN posts must be isolated, including removal of the former P–R link. Leave the regulator DIAG posts unconnected. Keep the P and R home switches on PG11 and PG12. The earlier PF2 broadcast instructions apply only to the mixed harness.
+
+With the six-driver harness, leave motor power **OFF** through boot, flashing, SAFE and after restoration. Use the [attended procedure](../../docs/pi_development_workflow_plan.md#six-driver-qualification-on-lc-001) for power transitions. Restoring `v1.3.1` restores software only. Before running the released app, restore and verify its original TMC2208 hardware and PC6 shared wiring with all supplies isolated.
+
+## Archived conversion stages
+
+The following mixed-driver layouts through the four-driver native UART checkout describe historical hardware at `6ae9437e`. Their launch options have been removed. Leave the six-driver wiring intact.
 
 ## Connect the four X signal wires
 
@@ -87,23 +104,6 @@ Build with `-DiagnosticsProfile GantryUart`. Use the Windows firmware wrapper wi
 Each leg records checkout milliseconds, TIM11 handler cycles and interrupts, transfer count and four write-counter pairs under `native_uart`. The timer services 84 reads and 24 writes at checkout. The handler cycle sum measures time inside the handler body, excluding entry/exit and task work. Arming rechecks all counters and writes only the two X sensitivities. Between arming and the logged fault the acceptance limit is zero transfers, zero TIM11 interrupts and an idle timer. The Pi rejects incomplete records. No frame contact or threshold search is part of this check.
 
 After recovery keep motor power off. To return to the Z-test harness, isolate all power, open J8C and J9C, restore J9A 2–3 and J24C 7–8, then restore both external X UART wires using the table above. Ordinary released operation needs the original released harness and drivers as described below.
-
-## Six independent TMC2209 UARTs
-
-This is the LC-001 layout for [Native2209](six_driver_consolidation.md#consolidated-builds), including the earlier `SixDriver` HIL candidate. Use six BTT TMC2209 v1.3 carriers. Both regulator motors match the 1.5 A gantry motors. Each UART has one driver at address zero. Keep the four gantry DIAG leads, the DRIVER6 routing shunt and the six motor connections unchanged.
-
-| Socket | Motor | Private UART | Only carrier setup shunt | StallGuard |
-| --- | --- | --- | --- | --- |
-| DRIVER0 | Z | PC4 | J1C 7–8 | PE1, SGTHRS 16 |
-| DRIVER1 | Y | PD11 | J2C 7–8 | PG15, SGTHRS 20 |
-| DRIVER2 | X right | PC6 | J8C 7–8 | PE2, SGTHRS 24 |
-| DRIVER3 | X left | PC7 | J9C 7–8 | PE3, SGTHRS 24 |
-| DRIVER4 | P (print) | PF2 | J14C 7–8 | Off, J20 open |
-| DRIVER5 | R (refuel) | PE4 | J15C 7–8 | Off, J21 open |
-
-Support Z and isolate **all** supplies including USB/Pi backfeed before changing wiring. The six top PDN posts must be isolated, including removal of the former P–R link. Leave the regulator DIAG posts unconnected. Keep the P and R home switches on PG11 and PG12. The earlier PF2 broadcast instructions apply only to the mixed harness.
-
-With the six-driver harness, leave motor power **OFF** through boot, flashing, SAFE and after restoration. Use the [attended procedure](../../docs/pi_development_workflow_plan.md#six-driver-qualification-on-lc-001) for power transitions. Restoring `v1.3.1` restores software only. Before running the released app, restore and verify its original TMC2208 hardware and PC6 shared wiring with all supplies isolated.
 
 ## Firmware handoff and recovery
 

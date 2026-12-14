@@ -102,10 +102,12 @@ def campaign(tmp_path, monkeypatch):
             assert params["PilotExpiresUtc"] == args.expires_utc
             (directory / "roundtrip.json").write_text(json.dumps(pilot))
             output = "Firmware wrapper elapsed_ms=260000\n"
-        elif name == "attended-2019":
-            assert params["Attended2019Id"] == key and params["AttendedConfirmation"] == args.attended_confirmation
-            assert args.attended_confirmation in (runner.contract.ATTENDED_2019, runner.contract.ATTENDED_STALLGUARD, runner.contract.SIX_MOTION)
-            assert params["CandidateCommit"] == [args.envelope_candidate] and params["BenchMode"] and params["Execute"]
+        elif name in ("attended-2019", "attended-2097"):
+            timing = name == "attended-2097"
+            assert params["Attended2097Id" if timing else "Attended2019Id"] == key
+            assert params["AttendedConfirmation"] == args.attended_confirmation
+            assert args.attended_confirmation == runner.contract.SIX_GRANTS[name]
+            assert params["CandidateCommit"] == [args.timing_candidate if timing else args.envelope_candidate] and params["BenchMode"] and params["Execute"]
             (directory / "roundtrip.json").write_text(json.dumps(pilot))
             output = "Firmware wrapper elapsed_ms=420000"
         elif name == "attended-2002":
@@ -115,7 +117,7 @@ def campaign(tmp_path, monkeypatch):
             output = "Firmware wrapper elapsed_ms=40000"
         elif name == "attended-2104":
             assert params["Attended2104Id"] == key and params["AttendedConfirmation"] == args.attended_confirmation
-            assert args.attended_confirmation in (runner.contract.ATTENDED_2104, runner.contract.SIX_PRESSURE)
+            assert args.attended_confirmation == runner.contract.SIX_PRESSURE
             assert params["CandidateCommit"] == [args.open_air_candidate] and params["BenchMode"] and params["Execute"]
             assert "PressureFreshnessId" not in params and "TimedPilotId" not in params
             (directory / "roundtrip.json").write_text(json.dumps(pilot))
@@ -222,3 +224,42 @@ def test_pressure_session_requires_release_and_separate_pressure_receipt(campaig
     assert campaign.run() == 0
     assert Path(campaign.result()["qualification_report"]).is_file()
     assert campaign.result()["pressure_freshness"] == {"report_sha256": "probe"} and "comparison" not in campaign.result()
+
+
+@pytest.mark.parametrize("option,action,selector", [
+    ("envelope", "attended-2019", 2019),
+    ("timing", "attended-2097", 2097),
+    ("open-air", "attended-2104", 2149),
+])
+def test_six_driver_preview_is_local_and_image_specific(option, action, selector, tmp_path, monkeypatch, capsys):
+    # Keep real HEAD and release lookup. Only the candidate image is simulated.
+    head = runner.firmware._git_text(runner.firmware.REPO_ROOT, "rev-parse", "HEAD")
+    sha = runner.contract.six_image(action)
+    def images(commits, tag, revision, **options):
+        assert commits == [head] and revision == head and tag == runner.RELEASE_TAG and options["single_candidate"]
+        return [dict(commit=head, sha256=sha)]
+    monkeypatch.setattr(runner.firmware, "local_pilot_images", images)
+    monkeypatch.setattr(runner, "execute", lambda *a, **kw: pytest.fail("preview tried to execute"))
+    args = ["--pi-host", "offline.invalid", "--run-id", str(uuid4()), "--output-root", str(tmp_path),
+            f"--{option}-candidate", head, "--dry-run"]
+    assert runner.main(args) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert (plan["action"], plan["selector"], plan["recovery_reserve_s"]) == (action, selector, 600)
+    assert plan["sequence"][-1] == "release SAFE"
+    sha = runner.contract.PREVIOUS_TIMING_IMAGE if selector == 2097 else runner.contract.PREVIOUS_SIX_IMAGE
+    assert runner.main(args) == 1
+    assert "Wrong image" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("action,extras", [
+    ("attended-driver1", {}), ("attended-socket6", {}),
+    ("safe-pilot", {"socket6_id": str(uuid4())}),
+    ("safe-pilot", {"native_gantry": True}),
+    ("attended-2019", {"dual_x_proof": True}),
+])
+def test_retired_requests_cannot_fall_back_to_a_permitted_action(action, extras):
+    request = dict(action=action, bench_mode=True, **extras)
+    if action == "attended-2019":
+        request.update(attended_2019_id=str(uuid4()), attended_confirmation=runner.contract.SIX_MOTION)
+    with pytest.raises(ValueError, match="Retired"):
+        runner.contract.fixture_grant(action, request)

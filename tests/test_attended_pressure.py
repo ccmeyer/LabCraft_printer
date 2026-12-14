@@ -149,10 +149,7 @@ class PressurePort:
                 stage = "home" if self.resumes == 1 else "pressure"
                 if self.fault in (f"revoke-{stage}", f"expire-{stage}"):
                     self.pending_stop = self.fault
-                if self.scope.selector in (2740, 2750, attended.Socket6YFreeSession.selector):
-                    self.progress("socket6_motor")
-                else:
-                    self.progress("valve_char_reg_home" if stage == "home" else "trace_wait_ready")
+                self.progress("valve_char_reg_home" if stage == "home" else "trace_wait_ready")
             elif self.fault != "uart-loss" and self.resumes == 3:
                 rows = self.rows
                 if self.scope is attended.SixPressureSession:
@@ -194,189 +191,16 @@ class PressurePort:
 
 @pytest.mark.parametrize("fault", [None, "probe", "boot", "revoke-home", "revoke-pressure",
                                    "expire-home", "expire-pressure", "uart-loss"])
-@pytest.mark.parametrize("motion", [False, True, "socket6", "sweep", "diag"], ids=["pressure2104", "motion2002", "socket6", "sweep", "diag"])
-def test_attended_dispatch_to_release(pilot, bench, cadence_report, monkeypatch, fault, motion):
-    check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion)
+def test_attended_dispatch_to_release(pilot, bench, cadence_report, monkeypatch, fault):
+    check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, True)
 
 
-@pytest.mark.parametrize("fault", ["deny-fixture", "deny-recovery", "wrong-phase"])
-def test_unloaded_motor_failure_paths(pilot, bench, cadence_report, monkeypatch, fault):
-    check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, "socket6")
-
-
-@pytest.mark.parametrize("fault", ["deny-fixture", "deny-recovery", "wrong-phase", "stale-sample", "out-of-range",
-                                   "wrong-speed", "duplicate-row", "still", "missing-sample", "failed-restore"])
-def test_sweep_evidence_and_power_gates(pilot, bench, cadence_report, monkeypatch, fault):
-    check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, "sweep")
-
-
-@pytest.mark.parametrize("fault", ["deny-fixture", "deny-recovery", "control-edge", "missed-edge", "early",
-                                   "late", "extra-pulse", "slow-cut", "lost-latch", "wrong-speed", "bad-sg",
-                                   "driver-fault", "failed-restore", "missing-row", "missing-counts", "bad-baseline", "bad-final",
-                                   "line_low", "wait_timeout", "motion_done"])
-def test_diag_stop_evidence_and_power_gates(pilot, bench, cadence_report, monkeypatch, fault):
-    check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, "diag")
-
-
-@pytest.mark.parametrize("fault", [None, "probe", "boot", "deny-fixture", "same-direction", "wrong-phase",
-                                   "missing-sample", "revoke-home", "failed-restore", "deny-recovery", "old-report",
-                                   "wrong-speed", "cross-phase", "bad-sg", "stale-sample", "wrong-budget", "overlap-time",
-                                   "stall", "carriage-only", "no-start", "cut-power", "contact-time", "travel-time", "missed",
-                                   "negative-phase", "uncertain-contact", "cut-contact"])
-def test_installed_y_sweep(pilot, bench, cadence_report, monkeypatch, fault):
-    check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, "y")
-
-
-def diag_rows(fault):
-    def row(test_id, name, **metrics):
-        return dict(test_id=test_id, name=name, metrics=metrics, **{"pass": True})
-    common = dict(sg=160, drv=1 << 30, tstep=376, arm=1000, off=1)
-    control = row(2741, "socket6_diag_leg", **common, thr=32, n=4000, held=4000, edges=0, at=0, cycles=0, latch=0)
-    trip = row(2742, "socket6_diag_leg", **common, thr=96, n=1050, held=1050, edges=1, at=1050, cycles=86, latch=1)
-    finish = row(2740, "socket6_diag_stop", stage="restore", restore=1, thresholds=1, off=1, irq=1, uart="ok", op=0,
-                 ic=254, base=2, end=11)
-    if fault in ("line_low", "wait_timeout", "motion_done"):
-        trip["pass"] = finish["pass"] = False
-        trip["metrics"].update(arm=0, at=0, n=910, held=0, edges=0, latch=0, cycles=0, sg=0, tstep=0, off=0)
-        finish["metrics"] = dict(stage="sensitive", uart=fault, phase="hold", op=18,
-                                 timer="step_timing" if fault == "motion_done" else "none",
-                                 dt=58000 if fault == "motion_done" else 0, off=1, ic=12, base=16, end=24)
-    if fault == "missing-counts":
-        for field in ("ic", "base", "end"):
-            del finish["metrics"][field]
-    failures = {"control-edge": (control, dict(edges=1)), "missed-edge": (trip, dict(edges=0)),
-                "early": (trip, dict(at=999, n=999, held=999)), "late": (trip, dict(at=1201, n=1201, held=1201)),
-                "extra-pulse": (trip, dict(held=1051)), "slow-cut": (trip, dict(cycles=45001)),
-                "lost-latch": (trip, dict(latch=0)), "wrong-speed": (trip, dict(tstep=760)),
-                "bad-baseline": (finish, dict(base=3)), "bad-final": (finish, dict(end=10)),
-                "bad-sg": (trip, dict(sg=220)), "driver-fault": (trip, dict(drv=0x40000008)),
-                "failed-restore": (finish, dict(thresholds=0))}
-    if fault in failures:
-        target, change = failures[fault]
-        target["metrics"].update(change)
-    return [control, finish] if fault == "missing-row" else [control, trip, finish]
-
-
-def sweep_rows(fault, paired=False):
-    rows = []
-    phase = 8
-    def add(test_id, name, **metrics):
-        rows.append(dict(test_id=test_id, name=name, metrics=metrics, **{"pass": True}))
-    selector = 2750 if paired else 2710
-    rates = (500, 500, 1000, 1000, 2000, 2000) if paired else (500, 1000, 2000)
-    for leg, hz in enumerate(rates):
-        for i in range(8):
-            pos = hz * (2 + i) // 5
-            add(selector + 1 + leg * 8 + i, "socket6_sg_sample", hz=hz, i=i, p0=pos, p1=pos + hz // 10,
-                sg=i * 20, tstep=12_000_000 // (hz * 16), drv=0x40100000)
-        end = (phase + hz * 2 * 16 * (-1 if paired and leg % 2 else 1)) % 1024
-        add((2799 if paired else 2735) + leg, "socket6_sg_plateau", hz=hz, n=hz * 2, samples=8, m0=phase, m1=end, stage="ok")
-        if paired:
-            rows[-1]["metrics"]["dir"] = leg % 2
-        phase = end
-    add(selector, "socket6_y_sweep" if paired else "socket6_sg_sweep", stage="restore", legs=len(rates), restore=1, off=1, irq=1, uart="ok", op=0)
-    if fault == "same-direction":
-        rows[17]["metrics"]["dir"] = 0
-    elif fault == "missing-sample":
-        del rows[1]
-    elif fault == "duplicate-row":
-        rows[1] = rows[0]
-    elif fault == "stale-sample":
-        rows[1]["metrics"]["p0"] = rows[0]["metrics"]["p1"]
-    elif fault == "wrong-phase":
-        rows[8]["metrics"]["m1"] ^= 1
-    elif fault == "out-of-range":
-        rows[0]["metrics"]["sg"] = 512
-    elif fault == "wrong-speed":
-        rows[0]["metrics"]["tstep"] = 0xfffff
-    elif fault == "still":
-        rows[0]["metrics"]["drv"] |= 1 << 31
-    elif fault == "failed-restore":
-        rows[-1]["metrics"]["restore"] = 0
-    return rows
-
-
-@pytest.mark.parametrize("fault", [None, "stall", "no-start", "missed", "deny-fixture", "cut-contact", "deny-recovery"])
-def test_installed_y_start_in_contact(pilot, bench, cadence_report, monkeypatch, fault):
-    check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, "y-contact")
-
-
-@pytest.mark.parametrize("fault", [None, "wrong-echo", "uncertain", "false-free", "probe", "deny-recovery", "decline-second", "boot-second"])
-def test_y_threshold_search_roundtrip(pilot, bench, cadence_report, monkeypatch, fault):
-    check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, "y-search")
-
-
-@pytest.mark.parametrize("fault", [None, "decline-pad", "boot-second", "uncertain"])
-def test_y_repeat_roundtrip(pilot, bench, cadence_report, monkeypatch, fault):
-    check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, "y-repeat")
-
-
-def loaded_rows(fault):
-    if fault == "old-report":
-        return sweep_rows(None, paired=True)
-    rows = []
-    def add(test_id, name, **metrics):
-        rows.append(dict(test_id=test_id, name=name, metrics=metrics, **{"pass": True}))
-    for i, pos in enumerate((100, 450, 770, 850, 930, 1010, 1090, 1170, 1250, 1330, 1410, 1490, 1570, 1650, 1730, 1810, 1890)):
-        add(2751+i, "socket6_y_load_sample", i=i, phase=1, p0=pos, p1=pos+70,
-            t0=(pos-1)*90000+4500000, dt=6300000, ref=6300000, sg=176 - i*8)
-    add(2799, "socket6_y_move", dir=0, n=2000, peak=2000, ramp=25, m0=4, m1=644,
-        win=100800000, dt=184500000, drv=0x40100000, stage="ok")
-    add(2750, "socket6_y_foam", stage="restore", legs=1, restore=1, off=1, irq=1, uart="ok", op=0)
-    faults = {"same-direction": (-2, dict(dir=1)), "wrong-phase": (-2, dict(m1=1)),
-              "wrong-speed": (0, dict(dt=12345)), "cross-phase": (-3, dict(p1=1975)),
-              "stale-sample": (0, dict(p1=40)), "bad-sg": (0, dict(sg=511)),
-              "wrong-budget": (-2, dict(n=1000)), "failed-restore": (-1, dict(restore=0)),
-              "overlap-time": (2, dict(t0=5)), "contact-time": (-2, dict(win=108000000)),
-              "travel-time": (-2, dict(dt=201600000)), "negative-phase": (-2, dict(m1=388)),
-              "stall": (-3, dict(sg=0)), "carriage-only": (-3, dict(sg=0))}
-    if fault in faults:
-        i, changes = faults[fault]
-        rows[i]["metrics"].update(changes)
-    if fault == "missing-sample":
-        del rows[0]
-    if fault in ("cut-power", "cut-contact"):
-        kept = 3 if fault == "cut-power" else 15
-        rows = rows[:kept] + rows[-2:]
-        rows[-2]["metrics"].update(n=850 if fault == "cut-power" else 1820, stage="fixture")
-        rows[-2]["pass"] = rows[-1]["pass"] = False
-    return rows
-
-
-@pytest.mark.parametrize("fault", [None, "false-diag", "wrong-dir", "bad-speed", "observe-denied", "probe",
-                                   "deny-fixture", "deny-recovery", "revoke-home", "uart-loss"])
-def test_y_free_roundtrip(pilot, bench, cadence_report, monkeypatch, fault):
-    check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, "y-free")
-
-
-def free_rows(fault):
-    rows = []
-    phase = 256
-    for i in range(16):
-        short = i % 4 < 2
-        edges, peak, cycles = (720, 7589, 32670648) if short else (4800, 19595, 84613368)
-        tripped = fault == "false-diag" and i == 3
-        final = (phase + 8 * edges * (-1 if i % 2 else 1)) % 1024
-        m = dict(i=i, dir=(i % 2) ^ int(fault == "wrong-dir" and i == 1), n=200 if tripped else edges,
-                 peak=peak, dt=cycles*2 if fault == "bad-speed" else cycles, ref=cycles, ts=240,
-                 drv=0x40000000, m0=phase, m1=final, irq=int(tripped), stage="diag" if tripped else "ok")
-        rows.append({"test_id": 2751+i, "name": "socket6_y_free_leg", "pass": not tripped, "metrics": m})
-        phase = final
-        if tripped:
-            break
-    passed = fault != "false-diag"
-    rows.append({"test_id": 2750, "name": "socket6_y_free", "pass": passed,
-                 "metrics": dict(stage="restore" if passed else "free_move", legs=len(rows), thr=20, cool=1000,
-                                 neutral=1, restore=1, off=1, irq=1, uart="ok", op=0)})
-    return rows
-
-
-@pytest.mark.parametrize("fault", [None, "cross-write", "no-checkout", "duplicate", "no-idle",
+@pytest.mark.parametrize("fault", [None, "probe", "cross-write", "no-checkout", "duplicate", "no-idle",
                                    "deny-fixture", "deny-recovery", "boot", "revoke-home", "revoke-pressure",
                                    "expire-home", "expire-pressure", "uart-loss", "silent-fixture", "silent-recovery",
                                    "refuel-setup", "drive-fault", "p-home", "r-home", "both-home"])
 def test_six_regulators(pilot, bench, cadence_report, monkeypatch, fault):
-    check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, False, six=True)
+    check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, False)
 
 
 def test_only_bound_six_driver_pressure_uses_the_observer_transport(pilot):
@@ -386,7 +210,7 @@ def test_only_bound_six_driver_pressure_uses_the_observer_transport(pilot):
                    development_artifact_sha256=contract.SIX_DRIVER_IMAGE)
     for requires in (contract.requires_windows_heartbeat, pilot.worker["requires_windows_heartbeat"]):
         assert not requires(request)
-        for change in (dict(attended_confirmation=contract.ATTENDED_2104),
+        for change in (dict(attended_confirmation=contract.SIX_TIMING),
                        dict(development_artifact_sha256="0" * 64), dict(bench_mode=False),
                        dict(attended_2104_id=None), dict(windows_transaction_id=str(uuid4())),
                        dict(app_mcu_id=session), dict(production_service_id=session), dict(action="attended-2002")):
@@ -413,53 +237,21 @@ def test_six_driver_lost_reply_recovers_original_verdict(pilot, bench, cadence_r
 
     grant = []
     monkeypatch.setattr(firmware, "run_remote_roundtrip", lose_reply)
-    check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, False, six=True)
+    check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, False)
     assert calls == ["attended-2104", "session-status"]
 
 
-def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion, six=False):
-    scope = attended.MotionSession if motion else attended.PressureSession
+def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion):
+    six = not motion
+    scope = attended.MotionSession if motion else attended.SixPressureSession
     action = "attended-2002" if motion else "attended-2104"
-    confirmation = contract.ATTENDED_2002 if motion else contract.ATTENDED_2104
-    sweep = motion == "sweep"
-    diag = motion == "diag"
-    contact = motion == "y-contact"
-    repeat = motion == "y-repeat"
-    search = repeat or motion == "y-search"
-    free = motion == "y-free"
-    paired = motion == "y" or contact or search or free
-    motor6 = motion == "socket6" or sweep or diag or paired
-    fixture_gate = "socket6-sweep-fixture" if sweep else "socket6-fixture"
-    if diag:
-        fixture_gate = "socket6-diag-fixture"
-    if paired:
-        fixture_gate = "socket6-y-contact-fixture" if contact else "socket6-y-fixture"
+    confirmation = contract.ATTENDED_2002 if motion else contract.SIX_PRESSURE
     gates = []
-    if motor6 or six:
+    if six:
         import hashlib
         from tools import service_motion
-        scope = attended.Socket6SweepSession if sweep else attended.Socket6MotorSession
-        action = "attended-socket6"
-        confirmation = contract.SOCKET6_SWEEP_CONFIRMATION if sweep else contract.SOCKET6_MOTOR_CONFIRMATION
         digest = hashlib.sha256(pilot.corrected).hexdigest()
-        binding = "SOCKET6_SWEEP_IMAGE" if sweep else "SOCKET6_MOTOR_IMAGE"
-        if diag:
-            scope, binding = attended.Socket6DiagSession, "SOCKET6_DIAG_IMAGE"
-            confirmation = contract.SOCKET6_DIAG_CONFIRMATION
-        if paired:
-            scope, binding = attended.Socket6YSession, "SOCKET6_Y_IMAGE"
-            confirmation = contract.SOCKET6_Y_CONTACT_CONFIRMATION if contact else contract.SOCKET6_Y_CONFIRMATION
-        if search:
-            scope, binding = attended.Socket6YSearchSession, "SOCKET6_Y_SEARCH_IMAGE"
-            confirmation = contract.SOCKET6_Y_REPEAT_CONFIRMATION if repeat else contract.SOCKET6_Y_SEARCH_CONFIRMATION
-            fixture_gate = service_motion.SEARCH_FIXTURE
-        if free:
-            scope, binding = attended.Socket6YFreeSession, "SOCKET6_Y_FREE_IMAGE"
-            confirmation = contract.SOCKET6_Y_FREE_CONFIRMATION
-            fixture_gate = service_motion.Y_FREE_READY
-        if six:
-            action, scope, binding = "attended-2104", attended.SixPressureSession, "SIX_DRIVER_IMAGE"
-            confirmation, fixture_gate = contract.SIX_PRESSURE, "six-pressure"
+        binding, fixture_gate = "SIX_DRIVER_IMAGE", "six-pressure"
         monkeypatch.setattr(contract, binding, digest)
         monkeypatch.setitem(pilot.worker, binding, digest)
         monkeypatch.setitem(sys.modules, "service_motion", service_motion)
@@ -473,29 +265,7 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion,
                 offset[0] += limit + 1
                 assert service_motion.gate_status(db, session, stage) == "expired"
                 return
-            accepted = (fault, stage) not in {("deny-fixture", fixture_gate), ("deny-recovery", "socket6-recovery"), ("deny-recovery", "six-recovery")}
-            if stage == service_motion.Y_FREE_RETURN and fault == "observe-denied":
-                accepted = False
-            if paired and stage == service_motion.Y_FOAM_OBSERVE:
-                accepted = {"stall": "stalled", "cut-contact": "stalled", "cut-power": "failed_start",
-                            "carriage-only": "carriage_stopped", "missed": "missed", "no-start": "failed_start",
-                            "uncertain-contact": False}.get(fault, True)
-            if stage in service_motion.MARK_ANSWERS:
-                accepted = False if stage == "y-mark-contact" and fault == "decline-pad" else service_motion.MARK_ANSWERS[stage]
-            trial = service_motion.y_search.parse_gate(stage)
-            if trial and trial.number == 2 and stage.endswith("-ready") and fault == "decline-second":
-                accepted = False
-            if trial and stage.endswith("-observe"):
-                if repeat and trial.number == 1 and fault is None:
-                    with pytest.raises(ValueError, match="Invalid operator answer"):
-                        service_motion.answer_gate(db, session, run, stage, nonce, "did_not_reach_or_stall")
-                    assert service_motion.gate_status(db, session, stage) == "pending"
-                if fault == "uncertain":
-                    accepted = "uncertain"
-                elif trial.fixture == "free":
-                    accepted = "stopped_before_pad" if fault == "false-free" else "free_move_completed"
-                else:
-                    accepted = "stopped_at_pad" if trial.threshold >= 18 else "skipped_at_pad"
+            accepted = (fault, stage) not in {("deny-fixture", fixture_gate), ("deny-recovery", "six-recovery")}
             service_motion.answer_gate(db, session, run, stage, nonce, accepted)
         monkeypatch.setattr(service_motion, "open_gate", operator)
     key = str(uuid4())
@@ -509,18 +279,7 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion,
 
     rows = cadence_report["results"]
     stamp = contract.pilot_build_stamp(pilot.corrected)
-    if diag:
-        rows = rows[:2] + diag_rows(fault)
-    elif free:
-        rows = rows[:2] + free_rows(fault)
-    elif paired:
-        rows = rows[:2] + loaded_rows(fault)
-    elif sweep:
-        rows = rows[:2] + sweep_rows(fault)
-    elif motor6:
-        rows = rows[:2] + [dict(test_id=2196, name="socket6_unloaded_motor",
-            metrics=dict(stage="restore", n0=800, n1=800, m0=16, m1=528, m2=17 if fault == "wrong-phase" else 16, off=1, restore=1, irq=1), **{"pass": True})]
-    elif motion:
+    if motion:
         rows = rows[:2] + [dict(test_id=2002, name="motion_absolute_move_bounds_full",
             metrics=dict(home=3, legs=3, normal=5, inject=2, recover=2, ep=7, stop=7, t0=2100, t1=2090, t2=2180), **{"pass": True})]
     rows[0]["metrics"].update(build_epoch=stamp, **{scope.capability: 1})
@@ -544,35 +303,13 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion,
             assert command[:3] == ["/usr/bin/setpriv", "--no-new-privs", "--"]
             assert "LABCRAFT_DFU_PERMIT" not in kwargs["env"]
             monkeypatch.setenv(scope.permit_env, kwargs["env"][scope.permit_env])
-            if search:
-                trial = service_motion.y_search.parse_gate(gates[-1])
-                assert trial is not None and gates[-1] == trial.gate("ready")
-                port.scope = SimpleNamespace(selector=trial.selector, probe_name=scope.probe_name, ready_stage=scope.ready_stage)
-                trip = trial.threshold >= 18 and (trial.fixture == "contact" or fault == "false-free")
-                edges = 1500 if trip else 3000
-                metrics = dict(i=trial.number, thr=trial.threshold + int(fault == "wrong-echo"), arm=320,
-                               tstep=750, sg=82, drv=0x40000000, n=edges, held=edges, at=edges if trip else 0,
-                               irq=int(trip), cut=380 if trip else 0, off=1, neutral=1)
-                port.rows = [*rows[:2], dict(test_id=2799, name="socket6_y_search_move", metrics=metrics, **{"pass": True}),
-                             dict(test_id=2750, name="socket6_y_search", metrics=dict(stage="restore", legs=1, restore=1,
-                                  off=1, irq=1, uart="ok", op=0), **{"pass": True})]
-                if fault == "boot-second" and trial.number == 2:
-                    port.rows[1] = dict(port.rows[1], metrics={"boot": 2})
-                port.resumes = 0
             try:
                 with redirect_stdout(io.StringIO()):
-                    if six:
-                        assert command[-1] == "six-2104"
-                    code = attended.collect(key, Path(command[-2] if motion or six else command[-1]), scope)
-                    if motion:
-                        assert command[-1] == ("socket6-free" if free else "socket6-search" if search else "socket6-y" if paired else "socket6-diag" if diag else "socket6-sweep" if sweep else "motion-socket6" if motor6 else "motion-2002")
+                    assert command[-1] == action
+                    code = attended.collect(key, Path(command[-2]), attended.SCOPES[command[-1]])
             except (ValueError, OSError) as exc:
                 return subprocess.CompletedProcess(command, 1, "", str(exc))
             return subprocess.CompletedProcess(command, code, "", "")
-        if motor6 and "bash" in command and Path(command[command.index("--report")+1]).parent.name == "released-restore":
-            assert gates[0] == fixture_gate and gates[-1] == "socket6-recovery" and fault != "deny-recovery"
-            if not paired:
-                assert gates == [fixture_gate, "socket6-recovery"]
         result = previous(command, **kwargs)
         if "bash" in command:
             out = Path(command[command.index("--report") + 1])
@@ -587,43 +324,13 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion,
     monkeypatch.setitem(pilot.worker, "run", worker_run)
     expiry = (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()
     code, original, report = pilot.attempt("--action", action, "--candidate-commit", pilot.commit,
-        f"--{action}-id", key, "--attended-confirmation", confirmation, *(["--socket6-y-sweep"] if paired else ["--socket6-diag-stop"] if diag else ["--socket6-sweep"] if sweep else []),
-        *(["--socket6-y-start-in-contact"] if contact else []), *(["--socket6-y-threshold-search"] if search else []),
-        *(["--socket6-y-repeat"] if repeat else []),
-        *(["--socket6-y-free"] if free else []),
+        f"--{action}-id", key, "--attended-confirmation", confirmation,
         "--pilot-machine-uuid", pilot.uuid, "--execute", "--bench-mode", "--pilot-expires-utc", expiry)
     remote = report["remote_roundtrip"]
-    passed = fault in (None, "stall", "carriage-only", "negative-phase") or (fault == "missed" and not contact)
-    diagnosis = remote.get("socket6_y_threshold_search", {}) if search else remote.get(action.replace("-", "_"), remote)
+    passed = fault is None
+    diagnosis = remote.get(action.replace("-", "_"), remote)
     assert (code == 0) == passed, (diagnosis.get("error"), remote.get("error"), remote.get("failure"))
-    if search:
-        rows = remote["socket6_y_threshold_search"]["pulls"]
-        expected_starts = ["SAFE", "FULL"] * len(rows)
-        if fault in ("probe", "boot-second"):
-            expected_starts.pop()
-        if fault == "decline-second":
-            expected_starts = ["SAFE", "FULL"]
-        if fault == "decline-pad":
-            expected_starts = ["SAFE", "FULL"] * 5
-        assert port.starts == expected_starts
-        if repeat and fault is None:
-            result = remote["socket6_y_threshold_search"]
-            assert result["flash_count"] == 0 and result["qualified_threshold"] is None
-            assert result["search_status"] == "comparison_complete"
-            assert [p["mark"]["mark"] for p in rows if "mark" in p] == ["free", "pad"]
-            assert len(rows) == 20 and result["counts"]["16"] == {"contact": {"miss": 3}, "free": {"clear": 1}}
-            assert result["counts"]["22"] == {"contact": {"hit": 3}, "free": {"clear": 1}}
-        elif fault is None:
-            result = remote["socket6_y_threshold_search"]
-            assert result["qualified_threshold"] == 18 and result["flash_count"] == 0
-            assert len(rows) <= 20 and [p["threshold"] for p in rows[:2]] == [24, 16]
-            assert sum(p["classification"] == "clear" for p in rows) == 5
-        if fault in ("uncertain", "wrong-echo", "probe"):
-            assert len(rows) == 1
-        if fault == "false-free":
-            assert rows[-1]["classification"] == "early" and not remote["socket6_y_threshold_search"]["qualified_threshold"]
-    else:
-        assert port.starts == ([] if fault in ("deny-fixture", "silent-fixture") else ["SAFE"] if fault == "probe" else ["SAFE", "FULL"]), remote
+    assert port.starts == ([] if fault in ("deny-fixture", "silent-fixture") else ["SAFE"] if fault == "probe" else ["SAFE", "FULL"]), remote
     if six:
         assert "windows_attendance" not in report and "attendance" not in remote
         assert gates == ["six-pressure", "six-recovery"]
@@ -705,84 +412,7 @@ def check_attended_run(pilot, bench, cadence_report, monkeypatch, fault, motion,
     with pytest.raises(RuntimeError, match="already claimed"):
         pilot.dispatch(request=pilot.last_request)
     assert len(pilot.downloads) == 2
-    if diag:
-        if fault is None:
-            result = remote["socket6_diag_stop"]["motion_validation"]
-            assert result["control"]["n"] == 4000 and result["trip"]["n"] == 1050
-            assert result["write_counter"] == dict(initial=254, baseline=2, final=11)
-        if fault in ("line_low", "wait_timeout", "motion_done"):
-            report = remote["socket6_diag_stop"]["motion_report"]
-            assert report["summary"] == dict(total=5, passed=3, failed=2)
-            assert report["results"][-1]["metrics"] == diag_rows(fault)[-1]["metrics"]
-        for changed in (dict(socket6_sweep=True), dict(socket6_diag_stop=False), dict(socket6_diag_stop=1),
-                        dict(attended_confirmation=contract.SOCKET6_SWEEP_CONFIRMATION),
-                        dict(development_artifact_sha256=contract.SOCKET6_SWEEP_IMAGE)):
-            with pytest.raises(ValueError):
-                pilot.worker["session_grant"](dict(pilot.last_request, **changed))
-    if sweep:
-        if fault is None:
-            measured = remote["socket6_sweep"]["motion_validation"]["speeds"]
-            assert [(r["minimum"], r["median"], r["maximum"]) for r in measured] == [(0, 70, 140)] * 3
-            assert [len(r["samples"]) for r in measured] == [8, 8, 8]
-        for changed in (dict(attended_confirmation=contract.SOCKET6_MOTOR_CONFIRMATION),
-                        dict(socket6_sweep=False), dict(socket6_sweep="true"),
-                        dict(development_artifact_sha256=contract.SOCKET6_MOTOR_IMAGE)):
-            with pytest.raises(ValueError):
-                pilot.worker["session_grant"](dict(pilot.last_request, **changed))
-    if search:
-        for change in (dict(socket6_y_repeat=not repeat), dict(socket6_y_repeat=1), dict(socket6_y_threshold_search=False), dict(socket6_y_start_in_contact=True),
-                       dict(attended_confirmation=contract.SOCKET6_Y_CONFIRMATION), dict(development_artifact_sha256=contract.SOCKET6_Y_IMAGE)):
-            with pytest.raises(ValueError):
-                pilot.worker["session_grant"](dict(pilot.last_request, **change))
-    elif free:
-        result = remote["socket6_y_free"]
-        if fault is None:
-            assert gates == [fixture_gate, service_motion.Y_FREE_RETURN, "socket6-recovery"]
-            assert len(result["motion_validation"]["moves"]) == 16 and result["flash_count"] == 0
-        if fault == "false-diag":
-            leg = result["motion_report"]["results"][-2]
-            assert leg["metrics"]["i"] == 3 and leg["metrics"]["stage"] == "diag"
-            assert service_motion.Y_FREE_RETURN not in gates
-        for change in (dict(socket6_y_free=False), dict(socket6_y_free=1), dict(socket6_y_sweep=False),
-                       dict(socket6_y_threshold_search=True), dict(socket6_y_start_in_contact=True),
-                       dict(attended_confirmation=contract.SOCKET6_Y_REPEAT_CONFIRMATION),
-                       dict(development_artifact_sha256=contract.SOCKET6_Y_SEARCH_IMAGE)):
-            with pytest.raises(ValueError):
-                pilot.worker["session_grant"](dict(pilot.last_request, **change))
-    elif paired:
-        pulls = remote["socket6_y_sweep"].get("pulls", [])
-        if fault in (None, "stall", "carriage-only", "missed", "uncertain-contact", "no-start", "negative-phase"):
-            assert gates == [fixture_gate, service_motion.Y_FOAM_OBSERVE, "socket6-recovery"]
-            assert len(pulls) == 1 and pulls[0]["trial"] == ("pad at fixed frame stop" if contact else "dense foam")
-            samples = pulls[0]["motion_validation"]["samples"]
-            assert len(samples) == 17 and all(s["rpm"] == 18.75 for s in samples)
-            assert samples[2]["commanded_end_mm"] < 10 and samples[-1]["commanded_start_mm"] > 17
-            assert pulls[0]["nominal_fixture_mm"] == (dict(gap=0) if contact else dict(
-                gap=10, relaxed_thickness=12, approximate_compressed_thickness=5, commanded_travel=20))
-            expected = {"stall": "observed_motor_stall", "carriage-only": "carriage_loss_only", "missed": "no_contact",
-                        "uncertain-contact": "uncertain_stop", "no-start": "failed_to_start"}
-            assert pulls[0]["outcome"]["observation"] == expected.get(fault, "contact_with_travel")
-            if fault in ("stall", "carriage-only"):
-                assert samples[-1]["sg"] == 0
-        if fault in ("cut-power", "cut-contact"):
-            assert len(pulls) == 1 and pulls[0]["status"] == "failed"
-            assert pulls[0]["outcome"]["observation"] == ("observed_motor_stall" if fault == "cut-contact" else "failed_to_start")
-            kept = [r for r in pulls[0]["motion_report"]["results"] if r["name"] == "socket6_y_load_sample"]
-            assert len(kept) == (15 if fault == "cut-contact" else 3)
-        for change in (dict(socket6_y_sweep=False), dict(socket6_y_sweep=1), dict(socket6_sweep=True),
-                       dict(socket6_y_start_in_contact=not contact), dict(socket6_y_start_in_contact=1),
-                       dict(socket6_diag_stop=True), dict(attended_confirmation=contract.SOCKET6_SWEEP_CONFIRMATION),
-                       dict(development_artifact_sha256="63825ec694429ff891185574fbdb49bbcf2b6dcb0d4508a183c2d9fbd461111b"),
-                       dict(attended_confirmation="I authorize the attended Y free-space control and bounded cushioned pull through socket 6 with motor power initially off"),
-                       dict(development_artifact_sha256="49cdd6eab45171907d97bd89370a08672d634a0dc5a73e35f5c7940dc562aa2d"),
-                       dict(attended_confirmation="I authorize the attended loaded Y sled pulls through socket 6 with motor power initially off"),
-                       dict(attended_confirmation="I authorize the attended no-drag Y well hop and longer move through socket 6 with motor power initially off"),
-                       dict(development_artifact_sha256="3c7b27ba25456785e3294ff70428b450c7ca7ceeae43de84933c9f1bab6950ef"),
-                       dict(development_artifact_sha256="e85155f8dabf1093c7f7a9f93598f7db087faadf5887bf379c4d6a57a9204a9b"),
-                       dict(development_artifact_sha256=contract.SOCKET6_SWEEP_IMAGE)):
-            with pytest.raises(ValueError):
-                pilot.worker["session_grant"](dict(pilot.last_request, **change))
-    other_grant = contract.ATTENDED_2104 if motion else contract.ATTENDED_2002
+    other_grant = contract.SIX_PRESSURE if motion else contract.ATTENDED_2002
     for change in ({"attended_confirmation": ""}, {"attended_confirmation": other_grant},
                    {"action": "safe-pilot"}, {action.replace("-", "_") + "_id": str(uuid4())},
                    {"comparison_leg": 1}, {"bench_mode": False}, {"expected_commit": "a" * 40}):
@@ -828,48 +458,8 @@ def test_windows_attendance_loss_revokes_owner_without_another_request(pilot, mo
         owner.finish({"status": "failed"}, verified=True)
 
 
-@pytest.mark.parametrize("contact", [False, True])
-def test_foam_pull_permit_is_single_use_even_after_full_start(tmp_path, monkeypatch, contact):
-    import sqlite3
-    from tools import service_motion
-    session = str(uuid4())
-    monkeypatch.setattr(attended.hil, "hil_boot_id", lambda: "test-boot")
-    monkeypatch.setattr(attended.hil, "hil_clock", time.monotonic)
-    monkeypatch.setattr(attended.os, "getppid", os.getpid)
-    grant = {"restore_on_close": True, "candidates": [], "max_attempts": 0}
-    with control.PiHilSession.open(tmp_path, session, grant, boot="test-boot", clock=time.monotonic,
-            duration=1200, reserve=600, recovery_binding={"release": ["r", "s"]}) as owner:
-        def confirm(stage, run):
-            service_motion.open_gate(owner.conn, session, run, stage, 120)
-            nonce, = owner.conn.execute("SELECT nonce FROM motion_2019_gates WHERE session=? AND stage=?",
-                                        (session, stage)).fetchone()
-            service_motion.answer_gate(owner.conn, session, run, stage, nonce, True)
-        def issue(run):
-            return attended.issue(owner, "candidate", 3, run, socket6_y=True, y_start_in_contact=contact)
-        first_gate, other_gate = service_motion.Y_FOAM_READY, service_motion.Y_CONTACT_READY
-        if contact:
-            first_gate, other_gate = other_gate, first_gate
-        confirm(other_gate, 50)
-        with pytest.raises(ValueError):
-            issue(50)
-        confirm(first_gate, 50)
-        with pytest.raises(ValueError, match="different run"):
-            issue(99)
-        first = issue(50)
-        with pytest.raises(sqlite3.IntegrityError):
-            issue(50)
-        scope = attended.Socket6YSession(owner.conn, session, first)
-        scope.start(len, b"probe", 51, "SAFE")
-        scope.probe_run = 51
-        scope.start(len, b"pull", 52, "FULL")
-        with pytest.raises(ValueError):
-            scope.start(len, b"repeat", 53, "FULL")
-        with pytest.raises(sqlite3.IntegrityError):
-            issue(50)
-        owner.finish({"status": "passed"}, verified=True)
-
-
-def test_uncertain_uart_start_is_consumed_before_write(tmp_path, monkeypatch):
+@pytest.mark.parametrize("action", ["attended-2019", "attended-2097", "attended-2104"])
+def test_uncertain_uart_start_is_consumed_before_write(tmp_path, monkeypatch, action):
     key = str(uuid4())
     grant = {"restore_on_close": True, "candidates": [], "max_attempts": 0}
     monkeypatch.setattr(attended.hil, "hil_boot_id", lambda: "test-boot")
@@ -877,10 +467,19 @@ def test_uncertain_uart_start_is_consumed_before_write(tmp_path, monkeypatch):
     monkeypatch.setattr(attended.os, "getppid", os.getpid)
     with control.PiHilSession.open(tmp_path, key, grant, boot="test-boot", clock=time.monotonic,
             duration=900, reserve=600, recovery_binding={"release": ["r", "s"]}) as owner:
-        token = attended.issue(owner, "candidate", 3, 50)
-        with pytest.raises(ValueError, match="Missing owner permit"):
-            attended.MotionSession(owner.conn, key, token)
-        scope = attended.PressureSession(owner.conn, key, token)
+        from tools import service_motion
+        scope_type = attended.SCOPES[action]
+        stage = scope_type.fixture
+        service_motion.open_gate(owner.conn, key, 50, stage, 120)
+        nonce, = owner.conn.execute("SELECT nonce FROM motion_2019_gates").fetchone()
+        service_motion.answer_gate(owner.conn, key, 50, stage, nonce, True)
+        token = attended.issue(owner, "candidate", 3, 50, action=action)
+        # 2019 and 2097 share the same fixture gate. Their permits must still differ.
+        for other, other_scope in attended.SCOPES.items():
+            if other != action:
+                with pytest.raises(ValueError, match="Missing owner permit"):
+                    other_scope(owner.conn, key, token)
+        scope = scope_type(owner.conn, key, token)
         scope.start(len, b"probe", 51, "SAFE")
         scope.probe_run = 51
         def broken_wire(frame):
@@ -904,7 +503,7 @@ def test_single_windows_command_collects_and_checks_open_air_timing(campaign, ca
     from tools.pressure_cadence_report import analyze
     remote = campaign.pilot["remote_roundtrip"]
     campaign.args.open_air_candidate = remote["stages"][0]["source_commit"]
-    campaign.args.attended_confirmation = contract.ATTENDED_2104
+    campaign.args.attended_confirmation = contract.SIX_PRESSURE
     remote["stages"] = [remote["stages"][0], remote["stages"][-1]]
     cadence_report["results"][2]["metrics"]["home_ms"] = 1570
     remote["attended_2104"] = {"status": "passed", "flash_count": 0, "pressure_report": cadence_report,
@@ -919,6 +518,9 @@ def test_single_windows_command_collects_and_checks_open_air_timing(campaign, ca
                 deadline=now+60, nonce=uuid4().hex[:16])
         add_six_markers(cadence_report, attended.PRESSURE_IDS)
         remote["attended_2104"].update(prior_run_id=51, six_driver_uart=attended.verify_six_report(cadence_report, False))
+    if not six:
+        assert campaign.run() != 0  # Historical report lacks checkout and vented recovery.
+        return
     assert campaign.run() == 0
     assert campaign.calls == ["initial-status", "sync", "validate", "lock-check", "attended-2104", "final-status"]
     assert campaign.result()["attended_2104"]["home_ms"] == 1570

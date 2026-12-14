@@ -35,12 +35,12 @@ The exact source, original test cases and fixture instructions remain available 
 
 - One fixed socket map and one command-task UART owner. Verify every identity and cross-check counters with all bridges disabled. No UART polling while moving. Keep MRES 3, double edge, original currents and timings. Both X drivers use 24, Y uses 20 and Z uses 16. P and R have both StallGuard registers cleared.
 - Keep native application operation separate from single-fixture HIL. A service lease cannot grant application operation. A fault blocks further dispatch and preserves Z holding phase. Reinitialize and home after recovery. Keep the 2208 build explicit, with no automatic driver fallback.
-- Retire temporary target paths via Git history. Keep host-side evidence readers, leases, Windows prompts, pinned images and recovery contracts intact for milestone 3. Requalify new images before binding them to any runner.
+- Retire temporary target paths via Git history. Keep the active evidence readers, leases, Windows prompts and recovery checks. Archive fixture-specific scoring with the corresponding firmware. Review candidate bytes and the hardware scope before admitting a new session.
 - Hardware qualification remains separate. Repeat at least ten XY home cycles with switch release and per-axis diagnostics because the earlier Y event remains unexplained. Then qualify 2019, 2097, 2148/2104, application reconnect and Clear Queue, trace export, head calibration and a full array. Confirm stack margin, no UART activity in motion and no false trips. Physical threshold performance is still provisional. Keep motor power inhibited on the old released image with the isolated wiring.
 
 ## Consolidated builds
 
-The tracked Debug image now targets the [six private TMC2209 lines](lc001_gantry_stallguard_wiring.md#six-independent-tmc2209-uarts) in application mode. The name Production describes the diagnostic subset. The image has only been tested offline. The original branch, release, Pi bindings, grants and the previous qualification artifact are unchanged.
+The tracked Debug image now targets the [six private TMC2209 lines](lc001_gantry_stallguard_wiring.md#six-independent-tmc2209-uarts) in application mode. The name Production describes the diagnostic subset. The image has only been tested offline. The original branch, deployed release and physical printer remain unchanged. The host changes below apply to new qualification commits only.
 
 | Debug hardware and diagnostics | Flash .bin | .data | size bss | Linked RAM | Flash free | RAM free |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -77,15 +77,56 @@ Reproduce with the worktree test helper from the repository root.
 .\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests/test_build_firmware_headless.py','tests/test_run_selftest_trace.py','tests/test_coordinated_xy_performance_contract.py','tests/test_qualification_suites.py','tests/test_run_selftest_camera_benchmark.py','tests/test_hil_safe_pilot.py','tests/test_timed_safe_pilot.py')
 ```
 
-The tracked Production binary measured here has SHA-256 `e806d6b17b734f583719b1ed1c82573608a808cb24c1956c46d46abb1b7d2132`. The generated Debug binary and staged artifact matched byte for byte. A rebuild includes a new timestamp.
+The Milestone 2 Production binary at `1bd41dfa` has SHA-256 `e806d6b17b734f583719b1ed1c82573608a808cb24c1956c46d46abb1b7d2132`. The generated Debug binary and staged artifact matched byte for byte. A rebuild includes a new timestamp.
 
 All six builds linked successfully. The three existing warnings are an unused watchdog diagnostic and two C++17 extension warnings in `callbacks.cpp`. Inspection with `arm-none-eabi-nm -C` found MotorGuard and no TMC2208, Socket6, Driver1Y, Driver1Search, FrameStop or DualX symbols in any native ELF. The legacy builds contain TMC2208 symbols and omit MotorGuard. The compiler's static frame for `DiagnosticsRunner::runSelfTest` is 3,120 bytes for both SixDriver builds, 3,112 for native Production, 3,712 for native Developer and 2,680 for GantryTiming. These are single-function frames. Verify task high-water marks and timing on target.
 
 ### Next gates and rollback
 
-Keep the development branch local until publication is requested. Reconcile the Pi and Windows wrappers and pinned image checks before any physical qualification. A successful offline build does not establish driver communication, mechanical stall detection, motion quality or application behavior. Include the repeat-home campaign above before accepting the Y result. Continue to require fresh attended authorization and verified release recovery.
+Keep the development branch local until publication is requested. Use separate reviewed qualification commits and the [six-driver procedure](../../docs/pi_development_workflow_plan.md#six-driver-qualification-on-lc-001) for physical work. A successful offline build does not establish driver communication, mechanical stall detection, motion quality or application behavior. Include the repeat-home campaign above before accepting the Y result. Continue to require fresh attended authorization and verified release recovery.
 
 For source rollback use the retained revision `6ae9437e` and its matched artifact. That artifact is a single-suite qualification image. For physical recovery use the approved released bytes and SAFE checks with motor power inhibited. The old release requires the original harness for powered use. No new test authorizations are implied.
+
+## Milestone 3 host and HIL consolidation
+
+The [timed Windows command](../../tools/run_timed_safe_pilot.py) uses the [PowerShell entry point](../../tools/run_pi_development_firmware.ps1) and [Pi supervisor](../../tools/pi_development_firmware.py). The [shared contract](../../tools/hil_pilot_contract.py) binds each action to one grant, session UUID and qualification image. The [collector](../../tools/attended_pressure.py) consumes one action-specific permit before sending FULL START. A lost reply cannot authorize a second start. The Pi owns the machine, monitors the MCU and retains the report. The operator can rejoin the original terminal. Rejoining preserves the original deadlines.
+
+| Workload | Retained evidence | Windows replay |
+| --- | --- | --- |
+| SixDriver 2019 | Per-axis home failures, reversals, diagonals, live long-Z clearance, triggered-switch homes, DIAG and standstill | [Motion checks](../../tools/service_motion.py) |
+| GantryTiming 2097 | Home repeatability versus post-move drift, 25-unit limit, twelve legs, timer restarts, interrupt timing, DIAG and standstill | [Timing checks](../../tools/service_motion.py) |
+| SixDriver 2149 | Both 2148 home records, R then P readiness, 2104 alternating train and pressure freshness | [Pressure checks](../../tools/pressure_cadence_report.py) |
+
+All three require matching SAFE, selector probe and FULL build/boot witnesses. Verify six independent IFCNT deltas, 156 transfers and the final idle record against the suite's row sequence. An MCU fault, missing evidence, wrong image, changed boot, stale permit or incorrect power handoff fails qualification. A failed test remains failed even if release recovery succeeds. SAFE-only campaigns, operator print, transport, passive diagnostics and the separate 2002 regression keep their own image and fixture requirements. Their old hardware assumptions require review before use on a changed machine.
+
+### Image custody
+
+These SHA-256 pins identify the offline Debug builds from Milestone 2. They are eligible only when the exact bytes are reviewed and committed at `firmware/artifacts/LabCraft_firmware.bin` on a matching qualification revision. Publishing and attended operation still require separate authorization. The consolidated application branch carries Production. A different timestamp changes the binary and requires a new image review.
+
+| Profile | SHA-256 |
+| --- | --- |
+| SixDriver | `9c94bfa2cad1a6bc67c517c3de5d97b415548e21af9453d91641c2a3d3c4fa79` |
+| GantryTiming | `c0cc5c91e03a0b556e51519f66b3e127158140e8a4596ec8633d55634ed390dc` |
+
+### Archive and rollback
+
+Use `git show 1bd41dfa:tools/y_threshold_search.py` to inspect the old Pi search. The same snapshot contains `tools/qualification/driver1_y_run.py`, `driver1_y_report.py`, `dual_x_run.py` and the associated tests and wrapper flags. For the matched pre-consolidation firmware and historical host source use `6ae9437e`. The [experiment archive](#experiment-archive) identifies earlier fixtures and revisions. Historical evidence belongs with the originating revision. Do not rerun these workflows on the six-driver harness.
+
+The launchers no longer accept socket 6, mixed DRIVER1, dual-X/Z proof, shared-bus, temporary UART, manual threshold, frame-contact or repeated pull options. Historical session IDs, power-gate records and recovery-only checks remain readable for reconciliation. Preserve external session records. To roll back this tooling change, use `1bd41dfa` and its matched artifact offline. Do not use an old checkout to infer installed firmware or to retry an interrupted flash.
+
+### Offline verification
+
+The Debug gate passed all 563 firmware host tests. The rebuilt Production artifact has SHA-256 `72ea0188736dc0186880f9cb4ce7e694942fd978a5c3eeb1ddcc919c1ec2e51b`. Only the embedded timestamp differs from `1bd41dfa`. Flash remains 332,368 bytes and linked RAM remains 97,728 bytes. The three known compiler warnings remain.
+
+Both qualification builds matched their reviewed digests, boot flags, selector probes and ready/idle markers. The timed command and PowerShell wrapper independently refused Production for all three powered fixtures in offline previews. No live printer state was queried or changed.
+
+The focused simulated sessions cover interrupted START, a wrong fixture permit, lost observer replies, expiry, failed setup, home faults, missing UART or motion evidence, changed boot and recovery refusal. Reproduce them from the repository root with the worktree environment.
+
+```powershell
+.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests/test_service_motion.py','tests/test_attended_pressure.py','tests/test_timed_safe_pilot.py')
+```
+
+The separate `tests/test_pi_development_firmware.py` provenance checks compare the working binary with Git HEAD. Run them on the completed milestone commit after every timestamped rebuild. A staged binary alone cannot satisfy the identity check.
 
 ## Complete change inventory
 
@@ -161,37 +202,37 @@ Paths are relative to the repository at 6ae9437e. The action applies to the chan
 | `firmware/tests_host/tests/test_gantry_home_trace.cpp` | 163 / 0 | Keep and verify in consolidated runtime or host suite |
 | `firmware/tests_host/tests/test_regulator_drive.cpp` | 326 / 0 | Keep and verify in consolidated runtime or host suite |
 | `firmware/tests_host/tests/test_socket6_config.cpp` | 1124 / 0 | Port live regression coverage, archive fixture-only cases |
-| `tests/test_attended_pressure.py` | 677 / 14 | Preserve host contract and evidence. Reconcile in milestone 3 |
-| `tests/test_coordinated_xy_performance_contract.py` | 28 / 5 | Preserve host contract and evidence. Reconcile in milestone 3 |
+| `tests/test_attended_pressure.py` | 677 / 14 | Retained host coverage and evidence, reviewed in Milestone 3 |
+| `tests/test_coordinated_xy_performance_contract.py` | 28 / 5 | Retained host coverage and evidence, reviewed in Milestone 3 |
 | `tests/test_driver1_y_bindings.py` | 197 / 0 | Replace target bindings with native guard checks |
-| `tests/test_driver1_y_report.py` | 153 / 0 | Historical fixture or scoring. Review for archival in milestone 3 |
-| `tests/test_driver1_y_run.py` | 408 / 0 | Historical fixture or scoring. Review for archival in milestone 3 |
-| `tests/test_dual_x_qualification.py` | 404 / 0 | Historical fixture or scoring. Review for archival in milestone 3 |
-| `tests/test_hil_safe_pilot.py` | 41 / 0 | Preserve host contract and evidence. Reconcile in milestone 3 |
-| `tests/test_qualification_analyzers.py` | 3 / 3 | Preserve host contract and evidence. Reconcile in milestone 3 |
-| `tests/test_qualification_runner.py` | 3 / 3 | Preserve host contract and evidence. Reconcile in milestone 3 |
-| `tests/test_qualification_suites.py` | 7 / 5 | Preserve host contract and evidence. Reconcile in milestone 3 |
-| `tests/test_run_selftest_camera_benchmark.py` | 4 / 0 | Preserve host contract and evidence. Reconcile in milestone 3 |
-| `tests/test_run_selftest_trace.py` | 65 / 0 | Preserve host contract and evidence. Reconcile in milestone 3 |
-| `tests/test_service_motion.py` | 302 / 24 | Preserve host contract and evidence. Reconcile in milestone 3 |
-| `tests/test_timed_safe_pilot.py` | 4 / 2 | Preserve host contract and evidence. Reconcile in milestone 3 |
-| `tests/test_x_threshold_search.py` | 199 / 0 | Historical fixture or scoring. Review for archival in milestone 3 |
-| `tests/test_y_threshold_search.py` | 194 / 0 | Historical fixture or scoring. Review for archival in milestone 3 |
-| `tools/attended_pressure.py` | 258 / 9 | Preserve host contract and evidence. Reconcile in milestone 3 |
-| `tools/camera_flash_benchmark.py` | 10 / 11 | Preserve host contract and evidence. Reconcile in milestone 3 |
-| `tools/hil_pilot_contract.py` | 216 / 1 | Preserve host contract and evidence. Reconcile in milestone 3 |
-| `tools/motion_completion_report.py` | 290 / 0 | Preserve host contract and evidence. Reconcile in milestone 3 |
-| `tools/pi_development_firmware.py` | 534 / 76 | Preserve host contract and evidence. Reconcile in milestone 3 |
-| `tools/qualification/driver1_y_report.py` | 354 / 0 | Historical fixture or scoring. Review for archival in milestone 3 |
-| `tools/qualification/driver1_y_run.py` | 521 / 0 | Historical fixture or scoring. Review for archival in milestone 3 |
-| `tools/qualification/dual_x_run.py` | 373 / 0 | Historical fixture or scoring. Review for archival in milestone 3 |
-| `tools/qualification/manifests/coordinated_xy_camera_transition_v4.json` | 1 / 1 | Preserve host contract and evidence. Reconcile in milestone 3 |
-| `tools/qualification/manifests/coordinated_xy_camera_transition_v5.json` | 52 / 0 | Preserve host contract and evidence. Reconcile in milestone 3 |
-| `tools/qualification/manifests/coordinated_xy_production_mres3_v7.json` | 1 / 1 | Preserve host contract and evidence. Reconcile in milestone 3 |
-| `tools/qualification/manifests/motion_envelope_service_v1.json` | 1 / 1 | Preserve host contract and evidence. Reconcile in milestone 3 |
-| `tools/qualification/manifests/motion_envelope_v1.json` | 1 / 1 | Preserve host contract and evidence. Reconcile in milestone 3 |
-| `tools/run_pi_development_firmware.ps1` | 40 / 2 | Preserve host contract and evidence. Reconcile in milestone 3 |
-| `tools/run_selftest.py` | 78 / 5 | Preserve host contract and evidence. Reconcile in milestone 3 |
-| `tools/run_timed_safe_pilot.py` | 29 / 6 | Preserve host contract and evidence. Reconcile in milestone 3 |
-| `tools/service_motion.py` | 302 / 20 | Preserve host contract and evidence. Reconcile in milestone 3 |
-| `tools/y_threshold_search.py` | 318 / 0 | Historical fixture or scoring. Review for archival in milestone 3 |
+| `tests/test_driver1_y_report.py` | 153 / 0 | Archived in Git at `1bd41dfa` |
+| `tests/test_driver1_y_run.py` | 408 / 0 | Archived in Git at `1bd41dfa` |
+| `tests/test_dual_x_qualification.py` | 404 / 0 | Archived in Git at `1bd41dfa` |
+| `tests/test_hil_safe_pilot.py` | 41 / 0 | Retained host coverage and evidence, reviewed in Milestone 3 |
+| `tests/test_qualification_analyzers.py` | 3 / 3 | Retained host coverage and evidence, reviewed in Milestone 3 |
+| `tests/test_qualification_runner.py` | 3 / 3 | Retained host coverage and evidence, reviewed in Milestone 3 |
+| `tests/test_qualification_suites.py` | 7 / 5 | Retained host coverage and evidence, reviewed in Milestone 3 |
+| `tests/test_run_selftest_camera_benchmark.py` | 4 / 0 | Retained host coverage and evidence, reviewed in Milestone 3 |
+| `tests/test_run_selftest_trace.py` | 65 / 0 | Retained host coverage and evidence, reviewed in Milestone 3 |
+| `tests/test_service_motion.py` | 302 / 24 | Retained host coverage and evidence, reviewed in Milestone 3 |
+| `tests/test_timed_safe_pilot.py` | 4 / 2 | Retained host coverage and evidence, reviewed in Milestone 3 |
+| `tests/test_x_threshold_search.py` | 199 / 0 | Archived in Git at `1bd41dfa` |
+| `tests/test_y_threshold_search.py` | 194 / 0 | Archived in Git at `1bd41dfa` |
+| `tools/attended_pressure.py` | 258 / 9 | Retained host coverage and evidence, reviewed in Milestone 3 |
+| `tools/camera_flash_benchmark.py` | 10 / 11 | Retained host coverage and evidence, reviewed in Milestone 3 |
+| `tools/hil_pilot_contract.py` | 216 / 1 | Retained host coverage and evidence, reviewed in Milestone 3 |
+| `tools/motion_completion_report.py` | 290 / 0 | Retained host coverage and evidence, reviewed in Milestone 3 |
+| `tools/pi_development_firmware.py` | 534 / 76 | Retained host coverage and evidence, reviewed in Milestone 3 |
+| `tools/qualification/driver1_y_report.py` | 354 / 0 | Archived in Git at `1bd41dfa` |
+| `tools/qualification/driver1_y_run.py` | 521 / 0 | Archived in Git at `1bd41dfa` |
+| `tools/qualification/dual_x_run.py` | 373 / 0 | Archived in Git at `1bd41dfa` |
+| `tools/qualification/manifests/coordinated_xy_camera_transition_v4.json` | 1 / 1 | Retained host coverage and evidence, reviewed in Milestone 3 |
+| `tools/qualification/manifests/coordinated_xy_camera_transition_v5.json` | 52 / 0 | Retained host coverage and evidence, reviewed in Milestone 3 |
+| `tools/qualification/manifests/coordinated_xy_production_mres3_v7.json` | 1 / 1 | Retained host coverage and evidence, reviewed in Milestone 3 |
+| `tools/qualification/manifests/motion_envelope_service_v1.json` | 1 / 1 | Retained host coverage and evidence, reviewed in Milestone 3 |
+| `tools/qualification/manifests/motion_envelope_v1.json` | 1 / 1 | Retained host coverage and evidence, reviewed in Milestone 3 |
+| `tools/run_pi_development_firmware.ps1` | 40 / 2 | Retained host coverage and evidence, reviewed in Milestone 3 |
+| `tools/run_selftest.py` | 78 / 5 | Retained host coverage and evidence, reviewed in Milestone 3 |
+| `tools/run_timed_safe_pilot.py` | 29 / 6 | Retained host coverage and evidence, reviewed in Milestone 3 |
+| `tools/service_motion.py` | 302 / 20 | Retained host coverage and evidence, reviewed in Milestone 3 |
+| `tools/y_threshold_search.py` | 318 / 0 | Archived in Git at `1bd41dfa` |

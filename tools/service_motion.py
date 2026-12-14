@@ -13,30 +13,15 @@ import time
 from uuid import UUID
 
 if __package__:
-    from . import y_threshold_search as y_search
     from . import hil_pilot_contract as contract, pi_hil_session as hil
     from .pressure_cadence_report import validate_attended_handshake
 else:
-    import y_threshold_search as y_search
     import hil_pilot_contract as contract
     import pi_hil_session as hil
     from pressure_cadence_report import validate_attended_handshake
 
 
 PROMPTS = {
-    "driver1-native-x-power": "Check four isolated address-0 sockets, X on J8C/J9C 7-8, no X PDN jump wires, PF2 for P/R. Both X motors connected, gantry square and centered, both switches clear, at least 50 mm free each way. Z independently supported, pressure ambient, gripper empty, heads and plate removed. Stay at the cutoff. Turn motor power ON for native readback and one short X move.",
-    "driver1-z-power": "Verify Z is independently supported against a drop, the support allows both short free moves, Z home is clear, heads and plate are removed, other axes are stationary, gripper empty and pressure ambient. Keep clear with independent cutoff and E-stop in reach. Enable motor power for DRIVER0 readback, 800 units out and back, then one sensitive 800-unit move with a 50-unit reverse queued. Cut power if motion is unexpected.",
-    "driver1-x-search-power": "Both X drives connected, gantry square, both switches clear, Z supported, gripper empty, heads and plate removed, pressure ambient. Confirm clear XY paths through (8000,8000) and even frame contact on both X sides over the diagonal. Before enabling power, verify the raw X switch-to-frame distance falls within 5.8 to 6.2 mm including measurement uncertainty (928 to 992 active X edges). If uncertain, enter N. The frame must accept repeated square approaches with local limits of 2000 edges after the raw switch at 2000 X edges/s and 2500 at 7589 X edges/s (up to 1072 or 1572 commanded edges after earliest contact). Keep clear for the 3200-edge release and re-home. Stand at the cutoff. Turn motor power ON for up to 20 automatic trials within SGTHRS 1-48 starting at 24. Watch for the first frame contact.",
-    "driver1-x-search-reference": "Did the gantry actually reach the home-side X frame squarely on this pull, without visible racking? A brief click before stopping is acceptable. Y confirms physical contact. N or uncertainty ends the search. Keep clear for automatic release and re-homing.",
-    "driver1-x-right-power": "Both X motors connected, gantry square and centered, both switches clear, at least 50 mm free each way. Z supported, pressure ambient, gripper empty, no heads or plate. Verify the PF2 shared feed and X wiring. Stand clear at the cutoff. Turn motor power ON for driver readback and ONE short X move in free space.",
-    "driver1-x-reset": "Turn motor power OFF. Once stationary, check the gantry is square and both switches are clear with full X/Y homing travel clear. Leave motor power OFF, Pi and logic ON. Press and release the Octopus RESET once. Confirm for the fresh SAFE check.",
-    "driver1-x-left-power": "After reset and SAFE, verify clear X/Y homing paths, both switches clear and the gantry square. Stand clear at the cutoff. Turn motor power ON for driver checks, X/Y homing and ONE short positive diagonal away from home. Cut power on unexpected motion.",
-    "driver1-search-power": "Confirm the same Y home-side frame used for the 708-edge contact reference (about 7 mm), both switches clear, full X/Y homing paths and the free-space paths through X/Y 8,000 edges clear. The frame must accept repeated home-side contact at 2,000 and 7,589 edges/s. Keep Z supported, heads and plate removed, pressure at ambient, and the independent cutoff and E-stop within reach. Stand clear and turn motor power ON for up to 20 automatic trials. The machine will release and re-home between contacts. Cut power for unexpected motion.",
-    "driver1-frame-power": "Verify the LC-001 optical-to-frame gap matches the grant and the frame can take the load for up to 1,000 commanded Y edges past expected contact. Both axes must start clear of their switches, with clear homing and diagonal paths. With Z supported and the independent cutoff in reach, stand clear and switch motor power ON. Confirm to home X and Y and run ONE diagonal toward the Y home-side frame. Cut power on unexpected motion.",
-    "socket6-diag-fixture": "Confirm the other axes are inhibited, Z supported and the uncoupled motor secured. Keep hands and tools clear of the shaft throughout. Switch motor power ON. Watch one full control run and one shorter automatic stop at the same speed.",
-    "socket6-sweep-fixture": "Verify other axes are inhibited and the unloaded motor is secured with its shaft clear. Switch motor power ON. Watch three two-second runs in one direction at increasing speeds. Keep clear; do not apply a load.",
-    "socket6-fixture": "Verify the other axes are inhibited, the unloaded motor is secured and the shaft is clear. Switch socket 6 motor power ON, stay clear and watch the shaft turn out and return.",
-    "socket6-recovery": "Switch motor power OFF. Verify the shaft is stationary, motor power is isolated and the Pi and Octopus logic remain on for release restoration. If Y is on J13, keep motor power OFF until restoration is verified and Y is returned to J4 with all board power isolated.",
     "print-fixture": "Verify the familiar head, fluid and plate, calibrated rack and plate positions, clear travel and safe venting. Keep motor power inhibited until the app opens. Enable it yourself when ready to home.",
     "print-recovery": "Verify the app has closed, the head is unloaded, pressure is vented to ambient, axes are stationary, Z is safe, motor power is inhibited and reset is safe.",
     "six-pressure": "Verify BOTH sensors connected, both outlets vent freely with no heads, pressure at ambient, P/R home travel clear, Z independently supported and gantry clear. Switch motor power ON only when safe for regulator homes and ten open-air print/refuel pairs.",
@@ -47,58 +32,7 @@ PROMPTS = {
 }
 
 
-Y_FOAM_READY = "socket6-y-fixture"
-Y_FREE_READY = "socket6-y-free-fixture"
-Y_FREE_RETURN = "socket6-y-free-return"
-PROMPTS[Y_FREE_READY] = (
-    "Motor power OFF, logic ON. Center Y at a visible mark with at least 100 mm clear each way, including cables. "
-    "Remove pad, sled, plate and heads. Y on J13, J4 empty. Press J29 for one second and release for one second. "
-    "With other axes inhibited, Z supported, cutoff within reach and hands clear, switch power ON. "
-    "Watch four cycles of short out/back then long out/back. Cut power for unexpected movement or a missed return.")
-PROMPTS[Y_FREE_RETURN] = (
-    "Switch motor power OFF. Did all four short and four long out-and-back pairs move smoothly in clear travel "
-    "and return to the mark? Y only if confirmed; N for lost travel, contact or uncertainty.")
-Y_CONTACT_READY = "socket6-y-contact-fixture"
-Y_FOAM_OBSERVE = "foam-observe"
-FOAM_FIXTURE_MM = dict(gap=10, relaxed_thickness=12, approximate_compressed_thickness=5,
-                       commanded_travel=20)
-FOAM_OBSERVATIONS = {"confirmed": "contact_with_travel", "missed": "no_contact",
-                     "stalled": "observed_motor_stall", "carriage_stopped": "carriage_loss_only",
-                     "failed_start": "failed_to_start", "denied": "uncertain_stop"}
-PROMPTS[Y_FOAM_READY] = (
-    "Motor power OFF, logic ON. Y on J13, J4 empty, J29 connected. Press the Y home switch for "
-    "one second and release for one second. Secure the 12 mm dense foam against the far end. "
-    "Set 10 mm from the carriage to the relaxed face and verify at least 22 mm to the rigid backing "
-    "along the actual path. Remove the gauge. No sled, other axes inhibited, Z supported. "
-    "Observe the carriage and marked motor pulley. Hands clear, cutoff in reach. "
-    "Power ON, Y for ONE 20 mm outward command. Cut power for a shifting fixture or unexpected motion.")
-PROMPTS[Y_CONTACT_READY] = (
-    "Motor power OFF, logic ON. Y on J13, J4 empty, switch on J29. Press J29 for one second "
-    "and release for one second. The carriage already touches the secured pad against the fixed frame "
-    "stop away from home. Check the pad and stop can take the full motor load for this one-second "
-    "command without shifting or damaging the machine. No hands holding the fixture, no sled, other "
-    "axes inhibited, Z supported. Watch the marked pulley, keep the cutoff in reach, and cut power for "
-    "unexpected movement or fixture slip. With hands clear, power ON and enter Y for one 2000-edge command.")
-PROMPTS[Y_FOAM_OBSERVE] = (
-    "Motor power OFF, logic ON. S = saw the marked pulley lose advance or visibly strain against "
-    "the pad without advancing during the command. L = carriage stopped, pulley unconfirmed. "
-    "Y = compression with continued travel, M = missed contact, F = failed to drive, N = uncertain.")
-
-
-MARK_ANSWERS = {"y-mark-free": "free", "y-mark-contact": "pad"}
-PROMPTS["y-mark-free"] = (
-    "FREE-SPACE BLOCK (pulls 1-5). Motor power OFF. Place Y at the FREE mark with more than "
-    "the full 30 mm plus coast clear away from home. Verify the pad is out of reach. "
-    "Identify the mark you are actually using. Leave power OFF until the pull-ready prompt.")
-PROMPTS["y-mark-contact"] = (
-    "PADDED BLOCK (pulls 6-20). Motor power OFF. Change to the PAD mark about 10 mm from "
-    "the secured pad, away from home. Verify the pad and backing are secure. "
-    "Identify the mark you are actually using. Leave power OFF until the pull-ready prompt.")
-
-SEARCH_FIXTURE = "socket6-y-search-fixture"
-PROMPTS[SEARCH_FIXTURE] = ("Keep motor power OFF. Verify Y on J13, J4 empty, J29 connected. "
-    "Press J29 for one second and release for one second. Verify the padded stop is secure and "
-    "can take full load for a 30 mm command. Confirm with Y, leaving motor power OFF.")
+RECOVERY_GATES = frozenset(("recovery", "print-recovery", "six-recovery"))
 
 
 def open_gate(db, session, run, stage, max_seconds):
@@ -110,9 +44,9 @@ def open_gate(db, session, run, stage, max_seconds):
             answer TEXT, answered REAL, PRIMARY KEY(session,stage))""")
         state, close, boot, expiry = db.execute(
             "SELECT state,close_requested,boot,expires FROM sessions WHERE id=?", (session,)).fetchone()
-        recovery = stage in ("recovery", "print-recovery", "socket6-recovery", "six-recovery")
+        recovery = stage in RECOVERY_GATES
         deadline = min(now + max_seconds, expiry - (340 if recovery else 600))
-        if ((stage not in PROMPTS and not y_search.parse_gate(stage)) or boot != hil.hil_boot_id() or now >= deadline
+        if (stage not in PROMPTS or boot != hil.hil_boot_id() or now >= deadline
                 or state != ("closing" if recovery else "open") or (close and not recovery)):
             raise ValueError(f"Cannot open {stage} confirmation")
         db.execute("INSERT INTO motion_2019_gates VALUES(?,?,?,?,?,?,NULL,NULL)",
@@ -123,7 +57,7 @@ def gate_status(db, session, stage):
     row = db.execute("""SELECT g.answer,g.deadline,s.state,s.close_requested,s.boot
         FROM motion_2019_gates g JOIN sessions s ON s.id=g.session
         WHERE g.session=? AND g.stage=?""", (session, stage)).fetchone()
-    recovery = stage in ("recovery", "print-recovery", "socket6-recovery", "six-recovery")
+    recovery = stage in RECOVERY_GATES
     if (not row or hil.hil_clock() >= row[1] or row[4] != hil.hil_boot_id()
             or row[2] != ("closing" if recovery else "open")
             or (row[3] and not recovery)):
@@ -134,14 +68,7 @@ def gate_status(db, session, stage):
 def answer_gate(db, session, run, stage, nonce, affirmative):
     answer = "confirmed" if affirmative is True else "denied" if affirmative is False else affirmative
     valid = {"confirmed", "denied"}
-    if stage == Y_FOAM_OBSERVE:
-        valid.update(FOAM_OBSERVATIONS)
-    trial = y_search.parse_gate(stage)
-    if trial and stage.endswith("-observe"):
-        valid = set(trial.observations.values())
-    if stage in MARK_ANSWERS:
-        valid = {MARK_ANSWERS[stage], "denied"}
-    if answer not in valid:
+    if stage not in PROMPTS or answer not in valid:
         raise ValueError("Invalid operator answer")
     with db:
         db.execute("BEGIN IMMEDIATE")
@@ -158,13 +85,6 @@ def wait_for_operator(db, session, run, stage):
     open_gate(db, session, run, stage, 120)
     while (status := gate_status(db, session, stage)) == "pending":
         time.sleep(0.1)
-    if stage == Y_FOAM_OBSERVE and status in FOAM_OBSERVATIONS:
-        return dict(gate_receipt(db, session, stage, expected=status), observation=FOAM_OBSERVATIONS[status])
-    trial = y_search.parse_gate(stage)
-    if trial and stage.endswith("-observe") and status in trial.observations.values():
-        return dict(gate_receipt(db, session, stage, expected=status), observation=status)
-    if stage in MARK_ANSWERS and status == MARK_ANSWERS[stage]:
-        return dict(gate_receipt(db, session, stage, expected=status), mark=status)
     if status != "confirmed":
         raise ValueError(f"Operator {stage} confirmation {status}")
     return gate_receipt(db, session, stage)
@@ -217,18 +137,11 @@ def operator_console(session):
                     seen.add(stage)
                     # Discard type-ahead, including an unfinished line from the preceding prompt.
                     termios.tcflush(fd, termios.TCIFLUSH)
-                    choices = "Y/M/F/L/S/N" if stage == Y_FOAM_OBSERVE else "Y/N"
-                    trial = y_search.parse_gate(stage)
-                    observing = bool(trial and stage.endswith("-observe"))
-                    mark = MARK_ANSWERS.get(stage)
-                    if mark:
-                        choices = mark.upper() + " or N"
-                    if observing:
-                        choices = "/".join(trial.observations).upper()
-                    prompt = y_search.prompt(trial, stage.split("-")[-1]) if trial else PROMPTS[stage]
-                    instruction = ("Type Y to confirm or N to decline, then press Enter."
-                                   if choices == "Y/N" else f"Enter {choices} and press Enter.")
-                    retry = "Please enter Y or N." if choices == "Y/N" else f"Please enter {choices}."
+                    if stage not in PROMPTS:
+                        raise ValueError("Retired operator prompt. Use the original session for recovery.")
+                    prompt = PROMPTS[stage]
+                    instruction = "Type Y to confirm or N to decline, then press Enter."
+                    retry = "Please enter Y or N."
                     print(f"{prompt}\n{instruction}", flush=True)
                     try:
                         while gate_status(db, session, stage) == "pending":
@@ -240,29 +153,15 @@ def operator_console(session):
                                 return  # Terminal detached. The Pi owns the pending gate and deadline.
                             reply = line.strip().lower()
                             affirmative = reply in (b"y", b"yes")
-                            observed = None
-                            if mark:
-                                if reply == mark.encode():
-                                    observed = mark
-                                elif reply not in (b"n", b"no", b"abort"):
-                                    print(retry, flush=True)
-                                    continue
-                            if stage == Y_FOAM_OBSERVE:
-                                observed = {b"s": "stalled", b"l": "carriage_stopped", b"f": "failed_start", b"m": "missed"}.get(reply)
-                            if observing:
-                                observed = trial.observations.get(reply.decode("ascii", errors="replace"))
-                                if not observed:
-                                    print(f"{prompt}\n{retry}", flush=True)
-                                    continue
-                            if not line.endswith(b"\n") or not (observed or affirmative or reply in (b"n", b"no", b"abort")):
+                            if not line.endswith(b"\n") or not (affirmative or reply in (b"n", b"no", b"abort")):
                                 print(retry, flush=True)
                                 continue
-                            answer_gate(db, session, run, stage, nonce, observed or affirmative)
-                            print("Recorded." if observing or (mark and observed == mark) or stage == Y_FOAM_OBSERVE else "Confirmed." if affirmative else "Declined.", flush=True)
+                            answer_gate(db, session, run, stage, nonce, affirmative)
+                            print("Confirmed." if affirmative else "Declined.", flush=True)
                             break
                     except ValueError as exc:
                         print(exc, flush=True)
-                    if stage in ("recovery", "print-recovery", "socket6-recovery", "six-recovery"):
+                    if stage in RECOVERY_GATES:
                         return
             time.sleep(0.2)
 

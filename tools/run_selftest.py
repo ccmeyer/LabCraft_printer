@@ -1296,11 +1296,6 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
         run_id = attended_pressure.new_run_id()
     effective_timeout_ms = int(args.timeout_ms)
     service = SERVICE_CHECKS.get(getattr(args, "service_check", None))
-    socket6 = getattr(args, "socket6_config", False)
-    if socket6 and (profile != "SAFE" or service_permit is not None or attended_pressure is not None
-                    or custom_trace_config or getattr(args, "pressure_trace", False) or getattr(args, "camera_benchmark", False)):
-        print("Socket 6 requires the dedicated motor-disconnected SAFE request.")
-        return 3
     if service_permit is not None and (profile != "SAFE" or attended_pressure is not None
             or bool(service) == bool(getattr(args, "pressure_freshness_suite", False))):
         raise ValueError("Production service permit requires exactly one fixed SAFE selector")
@@ -1535,8 +1530,6 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
             selector = 1049
         if service:
             selector = service[0]
-        if socket6:
-            selector = 1096
         if attended_pressure is not None:
             if selector is not None or pressure_trace_requested or run_benchmark:
                 raise ValueError("An attended diagnostic cannot be combined with another selection")
@@ -1776,7 +1769,7 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
                     break
 
                 if cmd == CMD_SELFTEST_RESULT:
-                    if (socket6 or service or attended_pressure is not None or getattr(args, "pressure_freshness_suite", False)) and _tlv_u32(tlv, TAG_RUN_ID) != run_id:
+                    if (service or attended_pressure is not None or getattr(args, "pressure_freshness_suite", False)) and _tlv_u32(tlv, TAG_RUN_ID) != run_id:
                         continue
                     # Status is enabled only within a measured motion window for
                     # motion timing diagnostics. Do not count the intentional
@@ -2041,12 +2034,6 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
             matched = len(results) == 1 and (results[0]["test_id"], results[0]["name"]) == service
             host_checks.append({"name": "service_result_identity", "pass": matched, "details": {"selector": service[0]}})
             if rc == 0 and not (matched and results[0]["pass"] and summary["total"] == 1):
-                rc = 2
-        if socket6:
-            expected = [(1006, "fw_build_info"), (1041, "crash_record_retained_safe"), (1096, "socket6_tmc2209_config")]
-            matched = [(r["test_id"], r["name"]) for r in results] == expected
-            host_checks.append({"name": "socket6_result_identity", "pass": matched, "details": {"selector": 1096}})
-            if rc == 0 and not (matched and all(r["pass"] for r in results) and summary["passed"] == 3):
                 rc = 2
 
         if done_seen and run_benchmark and bench_order == "post_selftest":
@@ -2357,7 +2344,6 @@ def build_parser():
     selector_group.add_argument("--pressure-trace-custom", action="store_true")
     selector_group.add_argument("--pressure-sweep-suite", type=int, choices=(2301, 2302, 2303, 2304))
     selector_group.add_argument("--pressure-freshness-suite", action="store_true")
-    selector_group.add_argument("--socket6-config", action="store_true")
     selector_group.add_argument("--service-check", choices=tuple(SERVICE_CHECKS))
     selector_group.add_argument("--pressure-regulator-suite", action="store_true")
     selector_group.add_argument("--refuel-vacuum-suite", action="store_true")

@@ -1,4 +1,4 @@
-"""Single-use Pi collector for the attended LC-001 open-air 2104 fixture."""
+"""One-shot Pi collector for six-driver motion, timing, pressure and legacy 2002."""
 
 from contextlib import closing
 import json
@@ -18,16 +18,10 @@ else:
     import run_selftest as uart
 
 
-def issue(owner, stamp, boot, prior_run, *, motion=False, envelope=False, socket6_motor=False, socket6_sweep=False, socket6_diag=False, socket6_y=False, y_start_in_contact=False, search_trial=None, y_free=False, stallguard=False, timing=False, six=False):
-    if timing and not (stallguard and motion):
-        raise ValueError("2097 requires a guarded motion permit")
-    if stallguard and (not envelope or socket6_motor or search_trial is not None):
-        raise ValueError("StallGuard requires a gantry fixture")
-    if six:
-        if (motion != envelope or envelope != stallguard or timing or socket6_motor or socket6_sweep or
-                socket6_diag or socket6_y or y_start_in_contact or search_trial is not None or y_free):
-            raise ValueError("Conflicting six-driver fixture")
-        ready = service_motion.gate_receipt(owner.conn, owner.id, "fixture" if motion else "six-pressure")
+def issue(owner, stamp, boot, prior_run, *, action):
+    scope = SCOPES[action]
+    if scope.six:
+        ready = service_motion.gate_receipt(owner.conn, owner.id, scope.fixture)
         if ready["run_id"] != prior_run or owner.clock() >= ready["deadline"]:
             raise ValueError("Stale six-driver fixture confirmation")
     token = os.urandom(32).hex()
@@ -35,55 +29,8 @@ def issue(owner, stamp, boot, prior_run, *, motion=False, envelope=False, socket
         owner.conn.execute("""CREATE TABLE IF NOT EXISTS pressure_trains(
             session TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL, stamp TEXT NOT NULL,
             mcu_boot INTEGER NOT NULL, prior_run INTEGER NOT NULL, owner_pid INTEGER NOT NULL, state TEXT NOT NULL)""")
-        if y_free and (not socket6_y or y_start_in_contact or search_trial is not None):
-            raise ValueError("Conflicting free-space Y permit")
-        if search_trial is not None:
-            if not socket6_y or y_start_in_contact:
-                raise ValueError("Conflicting Y search permit")
-            trial = search_trial
-            ready = service_motion.gate_receipt(owner.conn, owner.id, trial.gate("ready"))
-            if ready["run_id"] != prior_run or owner.clock() >= ready["deadline"]:
-                raise ValueError("Stale Y search fixture confirmation")
-            owner.conn.execute("""CREATE TABLE IF NOT EXISTS y_search_pulls(
-                session TEXT, number INTEGER, threshold INTEGER, fixture TEXT, token TEXT UNIQUE,
-                prior_run INTEGER, full_run INTEGER, PRIMARY KEY(session,number), UNIQUE(session,prior_run), UNIQUE(session,full_run))""")
-            if trial.number > 1:
-                last = owner.conn.execute("""SELECT threshold,fixture,token FROM y_search_pulls
-                    WHERE session=? AND number=? AND full_run=?""", (owner.id, trial.number-1, prior_run)).fetchone()
-                if not last:
-                    raise ValueError("Missing preceding Y pull")
-                previous = service_motion.y_search.Trial(trial.number-1, last[0], last[1])
-                stage = previous.gate("observe")
-                # The prior answer may have aged out while repositioning. Check its original time-bound receipt.
-                row = owner.conn.execute("SELECT answer FROM motion_2019_gates WHERE session=? AND stage=?",
-                                         (owner.id, stage)).fetchone()
-                if (not row or row[0] not in previous.observations.values()
-                    or service_motion.gate_receipt(owner.conn, owner.id, stage, expected=row[0])["run_id"] != prior_run):
-                    raise ValueError("Missing preceding Y observation")
-                changed = owner.conn.execute("""DELETE FROM pressure_trains WHERE session=? AND token=?
-                    AND state='started' AND stamp=? AND mcu_boot=? AND owner_pid=?""",
-                    (owner.id, last[2], stamp, boot, os.getpid()))
-                if changed.rowcount != 1:
-                    raise ValueError("Y permit continuity changed")
-            digest = hil.hil_digest("ys:" + token)
-            owner.conn.execute("INSERT INTO y_search_pulls VALUES(?,?,?,?,?,?,NULL)",
-                               (owner.id, trial.number, trial.threshold, trial.fixture, digest, prior_run))
-            owner.conn.execute("INSERT INTO pressure_trains VALUES(?,?,?,?,?,?,'issued')",
-                               (owner.id, digest, stamp, boot, prior_run, os.getpid()))
-            return token
-        if socket6_y:
-            stage = service_motion.Y_CONTACT_READY if y_start_in_contact else service_motion.Y_FOAM_READY
-            if y_free:
-                stage = service_motion.Y_FREE_READY
-            ready = service_motion.gate_receipt(owner.conn, owner.id, stage)
-            if ready["run_id"] != prior_run or (y_free and owner.clock() >= ready["deadline"]):
-                raise ValueError("Y fixture readiness belongs to a different run")
-        # The session primary key permits only one train, even after an interrupted START.
-        prefix = (TimingSession.token_prefix if timing else StallGuardSession.token_prefix if stallguard else "yfree:" if y_free else "2750:" if socket6_y
-                  else "2740:" if socket6_diag else "2710:" if socket6_sweep else "2196:" if socket6_motor
-                  else "2019:" if envelope else "2002:" if motion else "")
-        if six:
-            prefix = SixMotionSession.token_prefix if motion else SixPressureSession.token_prefix
+        # The primary key is per session, including after an interrupted START.
+        prefix = scope.token_prefix
         owner.conn.execute("INSERT INTO pressure_trains VALUES(?,?,?,?,?,?,'issued')",
                            (owner.id, hil.hil_digest(prefix + token), stamp, boot, prior_run, os.getpid()))
     return token
@@ -93,12 +40,15 @@ SIX_AXES = ("z", "y", "xr", "xl", "p", "r")
 PRESSURE_IDS = [1006, 1041, 2148, 2104, *range(2150, 2170)]
 
 
-def verify_six_build(rows, expected):
+def verify_six_build(rows, expected, *, timing=False):
     builds = [r["metrics"] for r in rows if r["test_id"] == 1006]
     if len(builds) != 1 or ("uart6" in builds[0]) != expected:
         raise ValueError("Unexpected six-driver build")
-    if expected and (any(builds[0].get(k) != 1 for k in ("uart6", "sg_xyz", "attended_2104", "service_2019"))
-                     or "sg_timing" in builds[0]):
+    required = {"uart6": 1, "sg_xyz": 1, "attended_2104": int(not timing), "service_2019": int(not timing)}
+    if timing:
+        required["sg_timing"] = 1
+    if expected and (any(type(builds[0].get(k)) is not int or builds[0][k] != v for k, v in required.items())
+                     or ("sg_timing" in builds[0]) != timing):
         raise ValueError("Incomplete six-driver capabilities")
 
 
@@ -112,9 +62,11 @@ def valid_checkout(metrics):
                     (metrics[k] & 255) == ((metrics[k] >> 8) + 6) % 256 for k in SIX_AXES))
 
 
-def verify_six_report(raw, motion):
-    verify_six_build(raw["results"], True)
-    ids = service_motion.MOTION_IDS if motion else PRESSURE_IDS
+def verify_six_report(raw, motion, *, timing=False):
+    if timing and not motion:
+        raise ValueError("Timing requires the gantry fixture")
+    verify_six_build(raw["results"], True, timing=timing)
+    ids = service_motion.TIMING_IDS if timing else service_motion.MOTION_IDS if motion else PRESSURE_IDS
     checks = [c for c in raw["host_checks"] if c["name"] == "six_driver_uart"]
     if (len(checks) != 2 or [r["test_id"] for r in raw["results"]] != ids or
             any(c["pass"] is not True or c["details"]["run_id"] != raw["run_id"] or
@@ -129,7 +81,7 @@ def verify_six_report(raw, motion):
 
 
 class PressureSession:
-    six = False
+    six = timing = False
     selector = 2149
     capability = "attended_2104"
     probe_name = "pressure_session_probe"
@@ -172,9 +124,6 @@ class PressureSession:
                 raise OSError("Incomplete UART write")
         return True
 
-    def bind_full_run(self, run):
-        pass
-
     def start(self, write, frame, run, profile):
         if not run or run in (self.prior_run, self.probe_run) or profile not in ("SAFE", "FULL"):
             raise ValueError("Invalid pressure run identity or profile")
@@ -186,8 +135,6 @@ class PressureSession:
                     "UPDATE pressure_trains SET state=? WHERE session=? AND state=? AND token=?",
                     (after, self.session, before, self.permit_digest)).rowcount != 1:
                 raise ValueError("Pressure request already used or closed")
-            if profile == "FULL":
-                self.bind_full_run(run)
         # Commit consumption before sending, including when write outcome is uncertain.
         if not self.guarded_write(write, frame):
             raise ValueError("Pressure session revoked or expired before START")
@@ -197,7 +144,7 @@ class PressureSession:
     def witnesses(self, rows):
         raw = {"results": rows}
         contract.pilot_live_stamp(raw, self.stamp)
-        verify_six_build(rows, self.six)
+        verify_six_build(rows, self.six, timing=self.timing)
         if contract.safe_boot_count(raw) != self.boot or rows[0]["metrics"].get(self.capability) != 1:
             raise ValueError("Changed MCU boot or unsupported attended selector")
 
@@ -234,81 +181,16 @@ class MotionSession(PressureSession):
     token_prefix = "2002:"
 
 
-class Socket6MotorSession(MotionSession):
-    selector = 2196
-    capability = "s6motor"
-    probe_name = "socket6_motor_probe"
-    ready_stage = "socket6_motor_ready"
-    token_prefix = "2196:"
-
-
-class Socket6SweepSession(MotionSession):
-    selector = 2710
-    capability = "s6sg"
-    probe_name = "socket6_sg_probe"
-    ready_stage = "socket6_sg_ready"
-    token_prefix = "2710:"
-
-
-class Socket6YSession(MotionSession):
-    selector = 2750
-    capability = "s6foam"
-    probe_name = "socket6_y_probe"
-    ready_stage = "socket6_y_ready"
-    token_prefix = "2750:"
-
-    def allowed(self):
-        return super().allowed() and self.db.execute(
-            "SELECT 1 FROM pressure_trains WHERE session=? AND token=?", (self.session, self.permit_digest)
-        ).fetchone() is not None
-
-
-class Socket6YFreeSession(Socket6YSession):
-    selector = 0x8fff
-    capability = "s6free"
-    token_prefix = "yfree:"
-
-
-class Socket6YSearchSession(Socket6YSession):
-    capability = "s6search"
-    token_prefix = "ys:"
-
-    def __init__(self, db, session, token):
-        super().__init__(db, session, token)
-        row = db.execute("SELECT number,threshold,fixture FROM y_search_pulls WHERE session=? AND token=?",
-                         (session, self.permit_digest)).fetchone()
-        if not row:
-            raise ValueError("Missing numbered Y search permit")
-        self.selector = service_motion.y_search.Trial(*row).selector
-
-    def bind_full_run(self, run):
-        changed = self.db.execute("UPDATE y_search_pulls SET full_run=? WHERE session=? AND token=? AND full_run IS NULL",
-                                  (run, self.session, self.permit_digest))
-        if changed.rowcount != 1:
-            raise ValueError("Numbered Y pull already consumed")
-
-
-class Socket6DiagSession(MotionSession):
-    selector = 2740
-    capability = "s6diag"
-    probe_name = "socket6_diag_probe"
-    ready_stage = "socket6_diag_ready"
-    token_prefix = "2740:"
-
-
 class ServiceMotionSession(MotionSession):
     selector = 2019
     capability = "service_2019"
     probe_name = "service_motion_probe"
-    token_prefix = "2019:"
     ready_stage = "service_motion_ready"
-    stallguard = False
-    timing = False
     stages = service_motion.GUARD_STAGES
 
     def witnesses(self, rows):
         super().witnesses(rows)
-        service_motion.verify_profile(rows, self.stallguard, timing=self.timing)
+        service_motion.verify_profile(rows, True, timing=self.timing)
 
     def __init__(self, db, session, token):
         super().__init__(db, session, token)
@@ -319,18 +201,17 @@ class ServiceMotionSession(MotionSession):
 
     def progress(self, write, run, stage, rows):
         if stage.startswith("sg_"):
-            if (not self.stallguard or run != self.full_run or self.stopped or
+            if (run != self.full_run or self.stopped or
                     self.guard_index >= len(self.stages) or
                     (stage, [r["test_id"] for r in rows]) != self.stages[self.guard_index] or
                     self.confirmed != (self.guard_index > 0) or any(r["pass"] is not True for r in rows)):
                 return False
             self.guard_index += 1
             return True  # Evidence only. A marker cannot grant or renew motion.
-        if self.stallguard:
-            required = {self.ready_stage: 1, "service_z_travel_clear": 3, "service_z_confirmed": 3,
-                        "service_motion_stopped": len(self.stages)}
-            if stage in required and self.guard_index != required[stage]:
-                return False
+        required = {self.ready_stage: 1, "service_z_travel_clear": 3, "service_z_confirmed": 3,
+                    "service_motion_stopped": len(self.stages)}
+        if stage in required and self.guard_index != required[stage]:
+            return False
         if self.timing:
             if stage in ("service_z_travel_clear", "service_z_confirmed"):
                 return False
@@ -368,11 +249,6 @@ class ServiceMotionSession(MotionSession):
         return True
 
 
-class StallGuardSession(ServiceMotionSession):
-    stallguard = True
-    token_prefix = "sg2019:"
-
-
 class SixCheckout:
     six = True
     ready = False
@@ -399,25 +275,34 @@ class SixCheckout:
 
 
 class SixPressureSession(SixCheckout, PressureSession):
+    fixture = "six-pressure"
     inventory = PRESSURE_IDS
     token_prefix = "six2104:"
 
 
-class SixMotionSession(SixCheckout, StallGuardSession):
+class SixMotionSession(SixCheckout, ServiceMotionSession):
+    fixture = "fixture"
     inventory = service_motion.MOTION_IDS
     token_prefix = "six2019:"
 
 
-class TimingSession(StallGuardSession):
+class TimingSession(SixMotionSession):
+    inventory = service_motion.TIMING_IDS
     selector = 2097
     timing = True
     stages = service_motion.TIMING_STAGES
-    token_prefix = "sg2097:"
+    token_prefix = "six2097:"
     capability = "sg_timing"
     probe_name = "xy_timing_probe"
 
 
-def collect(session, directory, scope_type=PressureSession):
+# Each action binds the selector, admission token namespace, capability and
+# fixture together. The child can only consume a permit issued for its action.
+SCOPES = {"attended-2002": MotionSession, "attended-2019": SixMotionSession,
+          "attended-2097": TimingSession, "attended-2104": SixPressureSession}
+
+
+def collect(session, directory, scope_type):
     uri = (hil.hil_control_root() / "sessions.sqlite").as_uri() + "?mode=rw"
     with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as db:
         scope = scope_type(db, session, os.environ.pop(scope_type.permit_env))
@@ -437,9 +322,6 @@ def collect(session, directory, scope_type=PressureSession):
 
 
 if __name__ == "__main__":
-    scope_type = {(): PressureSession,
-                  ("six-2019",): SixMotionSession, ("six-2104",): SixPressureSession, ("motion-2002",): MotionSession,
-                  ("stallguard-2019",): StallGuardSession, ("stallguard-2097",): TimingSession,
-                  ("motion-2019",): ServiceMotionSession, ("motion-socket6",): Socket6MotorSession,
-                  ("socket6-free",): Socket6YFreeSession, ("socket6-search",): Socket6YSearchSession, ("socket6-y",): Socket6YSession, ("socket6-sweep",): Socket6SweepSession, ("socket6-diag",): Socket6DiagSession}[tuple(sys.argv[3:])]
-    sys.exit(collect(sys.argv[1], Path(sys.argv[2]), scope_type))
+    if len(sys.argv) != 4 or sys.argv[3] not in SCOPES:
+        raise SystemExit("Expected a supported attended action")
+    sys.exit(collect(sys.argv[1], Path(sys.argv[2]), SCOPES[sys.argv[3]]))

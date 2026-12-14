@@ -570,7 +570,9 @@ candidate keeps its failed verdict after a successful release restore.
 
 ### Multi-candidate SAFE pilot
 
-The [socket 6 pilot](firmware/docs/socket6_tmc2209_pilot.md) and temporary DRIVER1, dual-X and Z fixtures are archived at `6ae9437e`. Those recipes require their original hardware and images. See [six-driver consolidation](firmware/docs/six_driver_consolidation.md) for the current build matrix and wiring.
+For [LC-001 six-driver qualification](docs/pi_development_workflow_plan.md#six-driver-qualification-on-lc-001), choose one timed Windows command per grant. The `SixDriver` image supports `--envelope-candidate` (2019) and `--open-air-candidate` (2148/2104). The `GantryTiming` image supports `--timing-candidate` (2097). All three require the exact tracked qualification image, six isolated UART checks and a final idle check. Keep motor power off after returning to `v1.3.1` on this harness.
+
+The socket 6, temporary DRIVER1, dual-X, Z proof and threshold-search workflows are [archived in Git](firmware/docs/six_driver_consolidation.md#milestone-3-host-and-hil-consolidation). The active launchers reject the retired options.
 
 For LAB-18, the [attended LC-001 pressure freshness diagnostic](docs/pi_development_workflow_plan.md#attended-lc-001-pressure-freshness-diagnostic) uses one reviewed firmware revision, an additional UART-only sensor test and verified release restoration.
 
@@ -4147,14 +4149,15 @@ logical units. The final release is one quarter of that request, so the
 normal home position is +250. [GantryTestHome.h](firmware/Core/Inc/GantryTestHome.h)
 defines this once for the MCU. Tests keep their own axis order, bounded
 travel, timeouts and measurement speeds. The home drift limit stays at 25
-units. Pressure-regulator homes and the separate low-speed DRIVER1
-commissioning fixtures retain their settings.
+units. Pressure-regulator homes retain their separate settings.
 
 Camera transition result `2071` now requires +250, 125 complete STEP cycles
 and 251 timer entries on the final X backoff. Use manifest v5 for new
 reports. Manifest v4 retains the +100 expectations for historical reports.
 
 ### Coordinated XY production closeout
+
+> The coordinated-XY benchmark commands and manifests below describe the Legacy2208 Developer harness. On the six-driver harness use [GantryTiming 2097](docs/pi_development_workflow_plan.md#attended-stallguard-timing-2097) for XY timing. The number 2097 is reused across the two builds, with distinct probes and result inventories.
 
 Milestone 7 makes one coordinated-XY implementation permanent. Normal
 `ABSOLUTE_XY` commands use the fixed-point TIM2 executor with MRES=3,
@@ -4237,7 +4240,7 @@ python3 tools/run_selftest.py --port /dev/ttyAMA0 --profile FULL --coordinated-x
 python3 tools/run_qualification.py --manifest coordinated_xy_camera_transition_v5 --operator-prompts --fixture coordinated_xy_camera_transition_envelope_clear --machine-id LC-001 --raw-report hil_reports/coordinated_xy_camera_transition_v5.json
 ```
 
-Production selector `2097` now emits results
+Legacy2208 Developer selector `2097` emits results
 `[2087,2088,2089,2090,2098,2106,2107,2105]`. Result `2098` proves TIM5 is running at
 1 MHz, channel 3 services a 15 ms deadline within 15,000-16,000 us, the timing
 infrastructure has no failures, and ten clean production moves produce no X/Y
@@ -4851,7 +4854,7 @@ The integration gate runs the host firmware tests and builds the Production diag
 
 On this development branch the default hardware is `Native2209` for [LC-001's six isolated UARTs](firmware/docs/lc001_gantry_stallguard_wiring.md#six-independent-tmc2209-uarts). Production describes the application diagnostics included in the image. The consolidated software still needs attended qualification. Keep motor power inhibited on the restored `v1.3.1` release with this wiring.
 
-Use `-DiagnosticsProfile SixDriver` for isolated 2019 or 2149 (2148 and open-air 2104) and `-DiagnosticsProfile GantryTiming` for isolated 2097. The two images use the same driver policy as the application. They cannot start ordinary app motion. The existing Pi workflows still identify earlier candidates. Never substitute the new bytes for an approved image. See [build matrix and offline results](firmware/docs/six_driver_consolidation.md#consolidated-builds) and the existing [2019 home](docs/pi_development_workflow_plan.md#reading-a-six-driver-2019-home-failure) and [2148 regulator](docs/pi_development_workflow_plan.md#reading-the-six-driver-2104-setup-trace) evidence guides.
+Use `-DiagnosticsProfile SixDriver` for isolated 2019 or 2149 (2148 and open-air 2104) and `-DiagnosticsProfile GantryTiming` for isolated 2097. Both profiles use the application driver policy and exclude ordinary app motion. The default Production build stays separate. A preview checks the tracked SHA-256 against the reviewed qualification build. See the [build matrix](firmware/docs/six_driver_consolidation.md#consolidated-builds), [Windows preview](docs/pi_development_workflow_plan.md#six-driver-qualification-on-lc-001), [2019 home](docs/pi_development_workflow_plan.md#reading-a-six-driver-2019-home-failure) and [2148 setup](docs/pi_development_workflow_plan.md#reading-the-six-driver-2104-setup-trace) guides.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File firmware/scripts/run_fw_checks.ps1 -Config Debug
@@ -4871,7 +4874,7 @@ Both native application profiles support ordinary SAFE, the passive `sample-timi
 
 These commands describe the original fixtures and pinned images only. They do not qualify the consolidated image or grant access to LC-001.
 
-For powered LC-001 Production selector 2019 use the timed Windows command with `--envelope-candidate`. The Pi owns the run and supervises MCU communication during a Windows disconnect. Windows reconnects to retrieve the original journal. If the Windows command exited, use `-StatusOf` with its original receipt. The operator terminal can rejoin the same UUID and accepts `Y` or `N` followed by Enter at each physical check for the head-free fixture, clearance before long Z travel, and standstill and inhibited motor power before release recovery. Each prompt retains its original deadline. The service manifest also supports offline analysis of the resulting report. Developer motion uses `motion_envelope_v1`. [Attended Production motion procedure](docs/pi_development_workflow_plan.md#attended-production-motion-2019)
+For powered LC-001 SixDriver selector 2019 use the timed Windows command with `--envelope-candidate`. The Pi owns the run and supervises MCU communication during a Windows disconnect. Windows reconnects to retrieve the original journal. If the Windows command exited, use `-StatusOf` with its original receipt. The operator terminal can rejoin the same UUID and accepts `Y` or `N` followed by Enter at each physical check for the head-free fixture, clearance before long Z travel, and standstill and inhibited motor power before release recovery. Each prompt retains its original deadline. The service manifest also supports offline analysis of the resulting report. Developer motion uses `motion_envelope_v1`. [Attended Production motion procedure](docs/pi_development_workflow_plan.md#attended-production-motion-2019)
 
 For one familiar-head calibration and full print in the visible LC-001 app, use `tools/run_pi_development_hardware.ps1 -Action Operator-Print`. This session uses an isolated copy of the released geometry, one exclusive app handoff, an attended unload and vent check, and verified release recovery. [Operator print procedure](docs/pi_development_workflow_plan.md#attended-production-operator-print)
 

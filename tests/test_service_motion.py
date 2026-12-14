@@ -121,8 +121,9 @@ def test_unclaimed_motion_grant_is_never_replayed(pilot, bench, monkeypatch):
     monkeypatch.setattr(firmware, "run_remote_roundtrip", unreachable_at_launch)
     monkeypatch.setattr(firmware, "time", SimpleNamespace(monotonic=time.monotonic, monotonic_ns=time.monotonic_ns,
                                                          sleep=lambda _: None))
+    monkeypatch.setattr(contract, "SIX_DRIVER_IMAGE", hashlib.sha256(pilot.corrected).hexdigest())
     code, _, report = pilot.attempt("--action", "attended-2019", "--candidate-commit", pilot.commit,
-        "--attended-2019-id", session, "--attended-confirmation", contract.ATTENDED_2019,
+        "--attended-2019-id", session, "--attended-confirmation", contract.SIX_MOTION,
         "--pilot-machine-uuid", pilot.uuid, "--execute", "--bench-mode", "--pilot-expires-utc", expiry)
     assert code == 1 and report["status"] == "awaiting-pi-result"
     assert calls == ["attended-2019", "session-status", "session-status", "session-status"]
@@ -303,6 +304,8 @@ class TimingPort(PressurePort):
                     self.progress("sg_clear_end")
                 if self.fault != "timing-stop":
                     self.progress("service_motion_stopped")
+                    if self.fault != "timing-no-idle":
+                        self.progress("uart6_idle")
                 self.frames.append(_selftest_done(self.uart, self.run, len(self.rows),
                                                   len(self.rows)-int(drift), int(drift), drift))
         return len(data)
@@ -310,19 +313,19 @@ class TimingPort(PressurePort):
 
 class EnvelopePort(PressurePort):
     def __init__(self, rows, fault):
-        super().__init__(rows, fault, None, attended.ServiceMotionSession)
+        super().__init__(rows, fault, None, attended.SixMotionSession)
         self.clearances = 0
         self.waits = 0
 
     def progress(self, stage):
-        if self.scope.stallguard and stage == "service_motion_ready":
+        if stage == "service_motion_ready":
             super().progress("sg_ready_24_20_16")
         super().progress(stage)
 
     def row(self, row):
         super().row(row)
         test = row["test_id"]
-        if self.scope.stallguard and test in (2012, 2013, 2015, 2016):
+        if test in (2012, 2013, 2015, 2016):
             if test == 2013 and self.fault == "sg-missing":
                 return
             if test == 2012 and self.fault == "sg-trip":
@@ -347,8 +350,7 @@ class EnvelopePort(PressurePort):
                     self.row(row)
                 if self.fault != "missing-stop":
                     self.progress("service_motion_stopped")
-                    if self.scope.six:
-                        self.progress("uart6_idle")
+                    self.progress("uart6_idle")
                 self.frames.append(_selftest_done(self.uart, self.run, 6, 6))
         else:
             assert seq == 0x7c
@@ -392,8 +394,8 @@ class EnvelopePort(PressurePort):
 
 
 @pytest.mark.parametrize("fault", ["timing-normal", "timing-slow", "timing-missing", "timing-trip", "timing-loss", "timing-stop",
-                                   "timing-deny-recovery", "timing-drift",
-                                   None, "six-pass", "six-home", "cross-write", "sg-pass", "sg-trip", "sg-missing", "observer-loss", "torn-reply", "revoke", "cancel-fixture", "deny-z", "late-z", "wrong-run",
+                                   "timing-deny-recovery", "timing-drift", "timing-no-idle", "timing-no-uart",
+                                   None, "six-home", "cross-write", "sg-trip", "sg-missing", "observer-loss", "torn-reply", "revoke", "cancel-fixture", "deny-z", "late-z", "wrong-run",
                                    "missing-prompt", "missing-stop", "loss-at-gate", "loss-in-travel", "deny-recovery"])
 def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, fault):
     session = str(uuid4())
@@ -413,20 +415,11 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
     else:
         rows += [r for r in _raw_motion_envelope_selftest()["results"] if r["test_id"] != 2014]
         port = EnvelopePort(rows, fault)
-    six = fault in ("six-pass", "six-home", "cross-write")
-    guarded = six or timing or str(fault).startswith("sg-")
-    if guarded:
-        if not timing:
-            port.scope = attended.StallGuardSession
-        rows[0]["metrics"]["sg_xyz"] = 1
-        digest = hashlib.sha256(pilot.corrected).hexdigest()
-        key = "TIMING_IMAGE" if timing else "STALLGUARD_IMAGE"
-        if six:
-            key = "SIX_DRIVER_IMAGE"
-            port.scope = attended.SixMotionSession
-            rows[0]["metrics"].update(uart6=1, attended_2104=1)
-        monkeypatch.setattr(contract, key, digest)
-        monkeypatch.setitem(pilot.worker, key, digest)
+    rows[0]["metrics"].update(uart6=1, attended_2104=int(not timing), sg_xyz=1)
+    digest = hashlib.sha256(pilot.corrected).hexdigest()
+    key = "TIMING_IMAGE" if timing else "SIX_DRIVER_IMAGE"
+    monkeypatch.setattr(contract, key, digest)
+    monkeypatch.setitem(pilot.worker, key, digest)
     if fault == "revoke":
         port.stop = lambda _: control.hil_request_close(root, session)
         original_progress = port.progress
@@ -472,18 +465,21 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
 
     def collector(cmd, **kw):
         if any(str(p).endswith("attended_pressure.py") for p in cmd):
-            assert cmd[-1] == ("six-2019" if six else "stallguard-2097" if timing else "stallguard-2019" if guarded else "motion-2019")
+            assert cmd[-1] == ("attended-2097" if timing else "attended-2019")
             assert "LABCRAFT_DFU_PERMIT" not in kw["env"]
             monkeypatch.setenv("LABCRAFT_MOTION_PERMIT", kw["env"]["LABCRAFT_MOTION_PERMIT"])
             try:
                 with redirect_stdout(io.StringIO()):
-                    code = attended.collect(session, Path(cmd[-2]), port.scope)
+                    code = attended.collect(session, Path(cmd[-2]), attended.SCOPES[cmd[-1]])
             except OSError:
                 code = 3
             return subprocess.CompletedProcess(cmd, code, "", "")
         if ("bash" in cmd and Path(cmd[cmd.index("--report") + 1]).parent.name == "released-restore"
                 and not pilot.last_request.get("motion_recovery")):
-            assert gates[-1] == "recovery" and fault not in ("deny-recovery", "timing-deny-recovery")
+            if fault == "timing-no-uart":
+                assert not gates and not port.starts
+            else:
+                assert gates[-1] == "recovery" and fault not in ("deny-recovery", "timing-deny-recovery")
         result = real_run(cmd, **kw)
         if "bash" in cmd:
             path = Path(cmd[cmd.index("--report") + 1])
@@ -491,12 +487,11 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
                 raw = json.loads(path.read_bytes())
                 build = next(r for r in raw["results"] if r["test_id"] == 1006)["metrics"]
                 build["service_2019"] = int(not timing)
-                if six:
-                    build.update(uart6=1, attended_2104=1)
+                build.update(uart6=1, attended_2104=int(not timing), sg_xyz=1)
                 if timing:
                     build["sg_timing"] = 1
-                if guarded:
-                    next(r for r in raw["results"] if r["test_id"] == 1006)["metrics"]["sg_xyz"] = 1
+                if fault == "timing-no-uart":
+                    del build["uart6"]
                 path.write_text(json.dumps(raw))
         return result
 
@@ -523,15 +518,15 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
     expiry = (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()
     action = "attended-2097" if timing else "attended-2019"
     code, original, report = pilot.attempt("--action", action, "--candidate-commit", pilot.commit,
-        f"--{action}-id", session, "--attended-confirmation", contract.SIX_MOTION if six else contract.ATTENDED_TIMING if timing else contract.ATTENDED_STALLGUARD if guarded else contract.ATTENDED_2019,
+        f"--{action}-id", session, "--attended-confirmation", contract.SIX_GRANTS[action],
         "--pilot-machine-uuid", pilot.uuid, "--execute", "--bench-mode", "--pilot-expires-utc", expiry)
     remote = report["remote_roundtrip"]
     assert "windows_attendance" not in report and "attendance" not in remote
-    assert (code == 0) == (fault in (None, "six-pass", "sg-pass", "timing-normal", "timing-slow") or lost_reply), remote
-    assert port.clearances == int(lost_reply or fault in (None, "six-pass", "sg-pass", "loss-in-travel", "missing-stop", "deny-recovery"))
-    if fault == "six-pass":
+    assert (code == 0) == (fault in (None, "timing-normal", "timing-slow") or lost_reply), remote
+    assert port.clearances == int(lost_reply or fault in (None, "loss-in-travel", "missing-stop", "deny-recovery"))
+    if fault is None:
         assert remote["attended_2019"]["six_driver_uart"]["transfers"] == 156
-    if fault in ("six-pass", "six-home"):
+    if fault in (None, "six-home"):
         raw = remote["attended_2019"]["motion_report"]
         watch = next(c["details"] for c in raw["host_checks"] if c["name"] == "selftest_progress_watchdog")
         if fault == "six-home":
@@ -550,7 +545,7 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
             assert "gantry_home" not in watch
     if fault in ("sg-trip", "sg-missing", "cross-write"):
         assert gates == ["fixture", "recovery"] and port.aborts == 1
-    assert port.starts == ([] if fault == "cancel-fixture" else ["SAFE", "FULL"])
+    assert port.starts == ([] if fault in ("cancel-fixture", "timing-no-uart") else ["SAFE", "FULL"])
     if fault in ("deny-recovery", "timing-deny-recovery"):
         assert pilot.dispatched == [pilot.corrected] and "leave" not in bench[0]
         assert remote["final_firmware_role"] == "recovery-required"
@@ -558,6 +553,9 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
         assert pilot.dispatched == [pilot.corrected, pilot.release] and bench[0][-1] == "leave"
         assert remote["final_evidence_verified"] and remote["stages"][-1]["safe_validation"]["result_count"] == 30
     if timing:
+        if fault == "timing-no-uart":
+            assert not gates and not port.starts
+            return
         assert gates == ["fixture", "recovery"]
         if fault in ("timing-missing", "timing-trip"):
             assert port.aborts == 1
@@ -573,6 +571,7 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
         if code == 0:
             raw = remote["attended_2097"]["motion_report"]
             check = service_motion.analyze_timing(raw)
+            assert remote["attended_2097"]["six_driver_uart"] == attended.verify_six_report(raw, True, timing=True)
             assert check["timing_alert"] == (fault == "timing-slow")
             for leg in check["legs"]:
                 cruise = leg["phases"]["cruise"]
@@ -597,11 +596,11 @@ def test_attended_2019_roundtrip(pilot, bench, cadence_report, monkeypatch, faul
         collected = json.loads(original.with_name("observed-roundtrip.json").read_bytes())
         assert collected["status"] == "retrieved" and collected["remote_roundtrip"] == remote
         assert before == original.read_bytes() and calls[-1] == "session-status"
-    if fault in (None, "sg-pass", "six-pass") or lost_reply:
+    if fault is None or lost_reply:
         assert gates == ["fixture", "long-z", "recovery"]
         raw = remote["attended_2019"]["motion_report"]
         assert service_motion.analyze(raw)["session"] == session
-        if guarded:
+        if fault is None:
             checked = service_motion.analyze(raw, stallguard=True)
             assert checked["stallguard"] == dict(sgthrs=dict(xr=24, xl=24, y=20, z=16),
                                                  cleared=[2012, 2013, 2015, 2016], trips=0, uart_idle=True)
@@ -667,60 +666,68 @@ def test_generic_runner_refuses_live_production_manifest_and_unwitnessed_replay(
     assert any(c["name"] == "service_z_clearance" and not c["pass"] for c in result.report["host_checks"])
 
 
-@pytest.mark.parametrize("damage", [None, "sg-clean", "sg-six", "sg-six-stale", "sg-wrong-grant", "sg-lost-end", "missing-stop",
-                                   "stale-clearance", "wrong-session", "early-handoff"])
-def test_timed_windows_command_replays_motion_evidence(campaign, cadence_report, damage):
+@pytest.mark.parametrize("timing", [False, True], ids=["2019", "2097"])
+@pytest.mark.parametrize("damage", [None, "sg-six-stale", "sg-wrong-grant", "sg-lost-end", "missing-stop",
+                                    "bad-interaction", "wrong-session", "early-handoff", "missing-idle"])
+def test_timed_windows_command_replays_motion_evidence(campaign, cadence_report, timing, damage):
     raw = cadence_report
     remote = campaign.pilot["remote_roundtrip"]
     candidate, release = remote["stages"][0], remote["stages"][-1]
     remote["stages"] = [candidate, release]
     stamp = candidate["live_build_stamp"]
-    raw["results"] = raw["results"][:2] + [r for r in _raw_motion_envelope_selftest()["results"] if r["test_id"] != 2014]
-    raw["results"][0]["metrics"].update(service_2019=1, version_len=len(stamp), build_epoch=stamp)
-    raw["summary"] = dict(total=6, passed=6, failed=0)
+    legs = list(timing_rows(False)) if timing else [
+        r for r in _raw_motion_envelope_selftest()["results"] if r["test_id"] != 2014]
+    raw["results"] = raw["results"][:2] + legs
+    build = raw["results"][0]["metrics"]
+    build.update(service_2019=int(not timing), attended_2104=int(not timing), sg_xyz=1, uart6=1,
+                 version_len=len(stamp), build_epoch=stamp)
+    if timing:
+        build["sg_timing"] = 1
+    raw["summary"] = dict(total=len(legs)+2, passed=len(legs)+2, failed=0)
     raw["host_checks"].append({"name": "service_motion_stopped", "pass": True, "details": {"run_id": raw["run_id"]}})
     key = campaign.args.run_id
     def gate(stage, run, start):
         return dict(session=key, stage=stage, run_id=run, opened=start, answered=start+1,
                     deadline=start+60, nonce=uuid4().hex[:16])
-    raw["operator_interactions"] = [dict(gate("long-z", raw["run_id"], 120),
-                                         prior_ids=[1006, 1041, 2012, 2013], mcu_confirmed=True)]
-    guarded = str(damage).startswith("sg-")
-    if guarded:
-        raw["results"][0]["metrics"]["sg_xyz"] = 1
-        raw["host_checks"][-1:-1] = [
-            {"name": "gantry_stallguard", "pass": True,
-             "details": dict(stage=name, prior_ids=prior, run_id=raw["run_id"])}
-            for name, prior in service_motion.GUARD_STAGES]
-    six = damage in ("sg-six", "sg-six-stale")
-    if six:
-        candidate["artifact_sha256"] = contract.SIX_DRIVER_IMAGE
-        raw["results"][0]["metrics"].update(uart6=1, attended_2104=1)
-        add_six_markers(raw, service_motion.MOTION_IDS)
-    checked = service_motion.analyze(raw)
+    clearance = dict(gate("long-z", raw["run_id"], 120), prior_ids=[1006, 1041, 2012, 2013], mcu_confirmed=True)
+    raw["operator_interactions"] = [] if timing else [clearance]
+    stages = service_motion.TIMING_STAGES if timing else service_motion.GUARD_STAGES
+    raw["host_checks"][-1:-1] = [
+        {"name": "gantry_stallguard", "pass": True,
+         "details": dict(stage=name, prior_ids=prior, run_id=raw["run_id"])}
+        for name, prior in stages]
+    candidate["artifact_sha256"] = contract.TIMING_IMAGE if timing else contract.SIX_DRIVER_IMAGE
+    add_six_markers(raw, service_motion.TIMING_IDS if timing else service_motion.MOTION_IDS)
+    checked = service_motion.analyze_timing(raw) if timing else service_motion.analyze(raw)
     remote["motion_fixture"] = gate("fixture", 1, 100)
     remote["motion_handoff"] = gate("recovery", 0, 140)
-    remote["attended_2019"] = dict(status="passed", flash_count=0, motion_report=raw, prior_run_id=1,
+    action = "attended-2097" if timing else "attended-2019"
+    checkout = attended.verify_six_report(raw, True, timing=timing)
+    remote[action.replace("-", "_")] = dict(status="passed", flash_count=0, motion_report=raw, prior_run_id=1,
+        six_driver_uart=checkout,
         motion_payload_sha256=service_motion.report_digest(raw),
         motion_validation=dict(checked, report_sha256="sha"), mcu_boot_count=checked["boot"], collector_evidence={"sha256":"sha"})
     if damage == "missing-stop":
-        raw["host_checks"].pop()
+        raw["host_checks"].remove(next(c for c in raw["host_checks"] if c["name"] == "service_motion_stopped"))
     elif damage == "sg-lost-end":
-        raw["host_checks"].pop(-2)
-    elif damage == "stale-clearance":
-        raw["operator_interactions"][0]["answered"] += 100
+        raw["host_checks"].remove(next(c for c in raw["host_checks"] if c["name"] == "gantry_stallguard" and c["details"]["stage"] == "sg_clear_end"))
+    elif damage == "bad-interaction":
+        clearance["answered"] += 100
+        raw["operator_interactions"] = [clearance]
+    elif damage == "missing-idle":
+        raw["host_checks"].pop()
     elif damage == "wrong-session":
         remote["motion_handoff"]["session"] = str(uuid4())
     elif damage == "early-handoff":
         remote["motion_handoff"] = gate("recovery", 0, 101)
-    campaign.args.envelope_candidate = candidate["source_commit"]
-    campaign.args.attended_confirmation = (contract.ATTENDED_STALLGUARD if guarded and damage != "sg-wrong-grant"
-                                           else contract.ATTENDED_2019)
-    if six:
-        campaign.args.attended_confirmation = contract.SIX_MOTION
-        checkout = attended.verify_six_report(raw, True)
-        remote["attended_2019"]["six_driver_uart"] = checkout
-        if damage == "sg-six-stale":
-            checkout["ifcnt"]["r"][1] += 1
-    assert (campaign.run() == 0) == (damage in (None, "sg-clean", "sg-six"))
-    assert campaign.calls == ["initial-status", "sync", "validate", "lock-check", "attended-2019", "final-status"]
+    if timing:
+        campaign.args.timing_candidate = candidate["source_commit"]
+    else:
+        campaign.args.envelope_candidate = candidate["source_commit"]
+    campaign.args.attended_confirmation = contract.SIX_GRANTS[action]
+    if damage == "sg-six-stale":
+        checkout["ifcnt"]["r"][1] += 1
+    elif damage == "sg-wrong-grant":
+        candidate["artifact_sha256"] = contract.SIX_DRIVER_IMAGE if timing else contract.TIMING_IMAGE
+    assert (campaign.run() == 0) == (damage is None)
+    assert campaign.calls == ["initial-status", "sync", "validate", "lock-check", action, "final-status"]

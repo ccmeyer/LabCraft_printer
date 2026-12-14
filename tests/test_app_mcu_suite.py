@@ -186,7 +186,7 @@ def test_bench_case_failure_or_success_always_restores(pilot, bench, qapp, tmp_p
     assert remote["final_evidence_verified"] and bench[0][-1] == "leave"
     assert [stage["safe_validation"]["result_count"] for stage in remote["stages"]] == [30, 30]
     for changes in ({"app_mcu_id": str(uuid4())}, {"pressure_freshness_id": key},
-                    {"attended_confirmation": contract.ATTENDED_2104}, {"port": "wrong"}, {"bench_mode": False}):
+                    {"attended_confirmation": contract.SIX_PRESSURE}, {"port": "wrong"}, {"bench_mode": False}):
         with pytest.raises(ValueError):
             pilot.worker["session_grant"](dict(pilot.last_request, **changes))
     with pytest.raises(RuntimeError, match="already claimed"):
