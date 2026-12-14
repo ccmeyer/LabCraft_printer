@@ -1,0 +1,148 @@
+# Six TMC2209 consolidation on LC-001
+
+## Scope and reproducibility
+
+The starting point is `6ae9437e` on `codex/six-driver-uart`. The comparison starts at integration commit `4e4f428a`. The 69 commits changed 102 files, with 15,171 insertions and 477 deletions. Reproduce the inventory with `git diff --numstat 4e4f428a 6ae9437e` and `git log --reverse --oneline 4e4f428a..6ae9437e`. Source counts include tests, documentation and tooling. Use linked images for resource decisions.
+
+### Baseline measured at 6ae9437e
+
+Debug, STM32CubeIDE 1.18.1, same linker script and optimization settings for each build. Use `powershell -ExecutionPolicy Bypass -File firmware/scripts/run_fw_checks.ps1 -Config Debug` for Production and the host suite (621 passed). Use `powershell -ExecutionPolicy Bypass -File firmware/scripts/build_firmware_headless.ps1 -Config Debug -DiagnosticsProfile SixDriver` and repeat with `Developer`. The tracked starting binary is a special qualification build. These builds are offline comparisons only.
+
+| Original profile | Flash .bin | .data | size bss | Linked RAM | Flash free |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Production, shared 2208 | 312368 | 1608 | 95592 | 97200 | 80848 |
+| Developer, shared 2208 | 374544 | 1608 | 95600 | 97208 | 18672 |
+| SixDriver, leased 2209 | 348208 | 1728 | 96160 | 97888 | 45008 |
+
+Bytes. The linker allows 393216 flash and 131072 RAM. Binary length includes padding. RAM is GNU size data + bss including NOLOAD sections and linker reservations. This does not measure peak stack use or RTOS heap consumption. Rebuilt images contain a fresh timestamp.
+
+### Experiment archive
+
+The exact source, original test cases and fixture instructions remain available with `git show <commit>:<path>`. Historical binaries and grants have no authority on the rewired printer. Preserve external HIL evidence and the original branch.
+
+| Reference | Purpose | Disposition |
+| --- | --- | --- |
+| 61944960 through 8e38e03a | Disabled socket checkout, pull-up-free single-wire transport and TIM11 | Keep transport, stop reasons, CRC and timeout tests |
+| 630c7f99, 9626bd2b, 07d260ad | Unloaded motor, speed and sensitive DIAG proof | Archive motion recipes. Keep pending-edge and UART failure tests |
+| 5a29b998 through 878a2d1f | Selector 2750, temporary Y reroute, sled, foam, manual scoring and free moves | Archive fixtures, keep normal-load false-stop coverage in 2019 |
+| db9f4520 through 246c37a7 | DRIVER1, shared bus, padded and home-side trials | Keep latched stop, queue retirement and direct/coordinated tests. Remove frame exemptions |
+| 71f70431 through 8ffc5835 | Dual X, threshold searches and supported Z proof | Preserve separate DIAG sources and holding behavior. Revisit deliberate contact only in a separate attended engineering build |
+| 9ede52bc, 970390e9, 123e5a01 | Native UART, reset reports, XYZ protection | Extend to six private lines. Keep boot evidence and overhead counters |
+| 90c45f25 through f0c37892 | 2097 timing, interrupt optimization, production homing | Keep normal timer path, 25-unit bound, homing vs drift separation, camera and motion manifest alignment |
+| b685792a through 6ae9437e | P/R isolation, 2148, 2104, 2019, Pi continuity | Keep individual home evidence, pressure freshness, staged test targets and motion failure diagnostics |
+
+### Design decisions
+
+- One fixed socket map and one command-task UART owner. Verify every identity and cross-check counters with all bridges disabled. No UART polling while moving. Keep MRES 3, double edge, original currents and timings. Both X drivers use 24, Y uses 20 and Z uses 16. P and R have both StallGuard registers cleared.
+- Keep native application operation separate from single-fixture HIL. A service lease cannot grant application operation. A fault blocks further dispatch and preserves Z holding phase. Reinitialize and home after recovery. Keep the 2208 build explicit, with no automatic driver fallback.
+- Retire temporary target paths via Git history. Keep host-side evidence readers, leases, Windows prompts, pinned images and recovery contracts intact for milestone 3. Requalify new images before binding them to any runner.
+- Hardware qualification remains separate. Repeat at least ten XY home cycles with switch release and per-axis diagnostics because the earlier Y event remains unexplained. Then qualify 2019, 2097, 2148/2104, application reconnect and Clear Queue, trace export, head calibration and a full array. Confirm stack margin, no UART activity in motion and no false trips. Physical threshold performance is still provisional. Keep motor power inhibited on the old released image with the isolated wiring.
+
+## Complete change inventory
+
+Paths are relative to the repository at 6ae9437e. The action applies to the changed portion of each file.
+
+| File | Added / removed | Action |
+| --- | ---: | --- |
+| `README.md` | 54 / 4 | Preserve history and distinguish current wiring and build contracts |
+| `docs/pi_development_workflow_plan.md` | 157 / 3 | Preserve history and distinguish current wiring and build contracts |
+| `firmware/Core/Inc/Comm.h` | 11 / 0 | Remove interim shared-bus or fixture-only path |
+| `firmware/Core/Inc/CoordinatedXyPlanner.h` | 11 / 2 | Keep and verify in consolidated runtime or host suite |
+| `firmware/Core/Inc/CoordinatedXyTimerSchedulePolicy.h` | 4 / 0 | Keep and verify in consolidated runtime or host suite |
+| `firmware/Core/Inc/DiagnosticProfile.h` | 21 / 1 | Keep service evidence and SAFE, retire prototype selectors |
+| `firmware/Core/Inc/Driver1FrameStop.h` | 65 / 0 | Archive temporary target trial via Git |
+| `firmware/Core/Inc/Driver1Measurement.h` | 69 / 0 | Archive temporary target trial via Git |
+| `firmware/Core/Inc/Driver1Search.h` | 98 / 0 | Archive temporary target trial via Git |
+| `firmware/Core/Inc/Driver1Y.h` | 78 / 0 | Extract permanent communication, checkout or stop logic |
+| `firmware/Core/Inc/Driver1YPolicy.h` | 121 / 0 | Extract permanent communication, checkout or stop logic |
+| `firmware/Core/Inc/DualXQualification.h` | 67 / 0 | Archive temporary target trial via Git |
+| `firmware/Core/Inc/Gantry.h` | 13 / 0 | Keep and verify in consolidated runtime or host suite |
+| `firmware/Core/Inc/GantryHomeTrace.h` | 126 / 0 | Keep and verify in consolidated runtime or host suite |
+| `firmware/Core/Inc/GantryTestHome.h` | 29 / 0 | Keep and verify in consolidated runtime or host suite |
+| `firmware/Core/Inc/GantryUart.h` | 90 / 0 | Extract permanent communication, checkout or stop logic |
+| `firmware/Core/Inc/GantryUartPolicy.h` | 79 / 0 | Extract permanent communication, checkout or stop logic |
+| `firmware/Core/Inc/MotionBounds2002.h` | 4 / 2 | Keep and verify in consolidated runtime or host suite |
+| `firmware/Core/Inc/OpenAirPressure.h` | 26 / 0 | Keep and verify in consolidated runtime or host suite |
+| `firmware/Core/Inc/Orchestrator.h` | 6 / 0 | Keep and verify in consolidated runtime or host suite |
+| `firmware/Core/Inc/PressureRegulator.h` | 12 / 0 | Keep and verify in consolidated runtime or host suite |
+| `firmware/Core/Inc/RegulatorDrive.h` | 59 / 0 | Keep and verify in consolidated runtime or host suite |
+| `firmware/Core/Inc/RegulatorHome.h` | 95 / 0 | Keep and verify in consolidated runtime or host suite |
+| `firmware/Core/Inc/SixDriverPolicy.h` | 60 / 0 | Extract permanent communication, checkout or stop logic |
+| `firmware/Core/Inc/Socket6Config.h` | 66 / 0 | Extract permanent communication, checkout or stop logic |
+| `firmware/Core/Inc/Socket6Diag.h` | 142 / 0 | Archive temporary target trial via Git |
+| `firmware/Core/Inc/Socket6Motor.h` | 89 / 0 | Archive temporary target trial via Git |
+| `firmware/Core/Inc/Socket6Pilot.h` | 36 / 0 | Archive temporary target trial via Git |
+| `firmware/Core/Inc/Socket6Progress.h` | 35 / 0 | Archive temporary target trial via Git |
+| `firmware/Core/Inc/Socket6Sweep.h` | 128 / 0 | Archive temporary target trial via Git |
+| `firmware/Core/Inc/Socket6Uart.h` | 162 / 0 | Extract permanent communication, checkout or stop logic |
+| `firmware/Core/Inc/Socket6YProfile.h` | 273 / 0 | Archive temporary target trial via Git |
+| `firmware/Core/Inc/Stepper.h` | 49 / 0 | Keep and verify in consolidated runtime or host suite |
+| `firmware/Core/Inc/TmcFrameTimer.h` | 116 / 0 | Extract permanent communication, checkout or stop logic |
+| `firmware/Core/Inc/XyHomeTrace.h` | 70 / 0 | Keep and verify in consolidated runtime or host suite |
+| `firmware/Core/Inc/XyStepTiming.h` | 97 / 0 | Keep and verify in consolidated runtime or host suite |
+| `firmware/Core/Inc/ZStallGuardProof.h` | 55 / 0 | Archive temporary target trial via Git |
+| `firmware/Core/Src/Comm.cpp` | 51 / 1 | Remove interim shared-bus or fixture-only path |
+| `firmware/Core/Src/CoordinatedXyExecutor.cpp` | 11 / 1 | Keep and verify in consolidated runtime or host suite |
+| `firmware/Core/Src/CrashLog.c` | 28 / 0 | Keep and verify in consolidated runtime or host suite |
+| `firmware/Core/Src/Diagnostics.cpp` | 717 / 234 | Keep service evidence and SAFE, retire prototype selectors |
+| `firmware/Core/Src/Driver1Y.cpp` | 854 / 0 | Extract permanent communication, checkout or stop logic |
+| `firmware/Core/Src/Gantry.cpp` | 112 / 5 | Keep and verify in consolidated runtime or host suite |
+| `firmware/Core/Src/MotionLimitDebounceTimer.cpp` | 9 / 0 | Keep and verify in consolidated runtime or host suite |
+| `firmware/Core/Src/Orchestrator.cpp` | 187 / 14 | Keep and verify in consolidated runtime or host suite |
+| `firmware/Core/Src/PressureRegulator.cpp` | 65 / 0 | Keep and verify in consolidated runtime or host suite |
+| `firmware/Core/Src/Printer.cpp` | 9 / 1 | Keep and verify in consolidated runtime or host suite |
+| `firmware/Core/Src/Socket6Pilot.cpp` | 720 / 0 | Archive temporary target trial via Git |
+| `firmware/Core/Src/Stepper.cpp` | 222 / 5 | Keep and verify in consolidated runtime or host suite |
+| `firmware/Core/Src/TMC2208Driver.cpp` | 45 / 0 | Remove interim shared-bus or fixture-only path |
+| `firmware/Core/Src/main.c` | 19 / 0 | Keep and verify in consolidated runtime or host suite |
+| `firmware/Core/Src/stm32f4xx_it.c` | 10 / 0 | Keep and verify in consolidated runtime or host suite |
+| `firmware/artifacts/LabCraft_firmware.bin` | - / - | Rebuild from consolidated Production |
+| `firmware/docs/driver1_y_stallguard.md` | 126 / 0 | Preserve history and distinguish current wiring and build contracts |
+| `firmware/docs/lc001_gantry_stallguard_sockets.svg` | 62 / 0 | Preserve history and distinguish current wiring and build contracts |
+| `firmware/docs/lc001_gantry_stallguard_wiring.md` | 144 / 0 | Preserve history and distinguish current wiring and build contracts |
+| `firmware/docs/repo_map.md` | 34 / 2 | Preserve history and distinguish current wiring and build contracts |
+| `firmware/docs/socket6_tmc2209_pilot.md` | 191 / 0 | Preserve history and distinguish current wiring and build contracts |
+| `firmware/scripts/build_firmware_headless.ps1` | 53 / 5 | Separate hardware from diagnostic selection |
+| `firmware/scripts/run_fw_checks.ps1` | 1 / 1 | Separate hardware from diagnostic selection |
+| `firmware/tests_host/CMakeLists.txt` | 4 / 0 | Port live regression coverage, archive fixture-only cases |
+| `firmware/tests_host/tests/test_coordinated_done_signal.cpp` | 8 / 0 | Keep and verify in consolidated runtime or host suite |
+| `firmware/tests_host/tests/test_coordinated_xy_performance_report.cpp` | 6 / 6 | Keep and verify in consolidated runtime or host suite |
+| `firmware/tests_host/tests/test_coordinated_xy_planner.cpp` | 161 / 0 | Keep and verify in consolidated runtime or host suite |
+| `firmware/tests_host/tests/test_driver1_y.cpp` | 968 / 0 | Port live regression coverage, archive fixture-only cases |
+| `firmware/tests_host/tests/test_gantry_home_trace.cpp` | 163 / 0 | Keep and verify in consolidated runtime or host suite |
+| `firmware/tests_host/tests/test_regulator_drive.cpp` | 326 / 0 | Keep and verify in consolidated runtime or host suite |
+| `firmware/tests_host/tests/test_socket6_config.cpp` | 1124 / 0 | Port live regression coverage, archive fixture-only cases |
+| `tests/test_attended_pressure.py` | 677 / 14 | Preserve host contract and evidence. Reconcile in milestone 3 |
+| `tests/test_coordinated_xy_performance_contract.py` | 28 / 5 | Preserve host contract and evidence. Reconcile in milestone 3 |
+| `tests/test_driver1_y_bindings.py` | 197 / 0 | Replace target bindings with native guard checks |
+| `tests/test_driver1_y_report.py` | 153 / 0 | Historical fixture or scoring. Review for archival in milestone 3 |
+| `tests/test_driver1_y_run.py` | 408 / 0 | Historical fixture or scoring. Review for archival in milestone 3 |
+| `tests/test_dual_x_qualification.py` | 404 / 0 | Historical fixture or scoring. Review for archival in milestone 3 |
+| `tests/test_hil_safe_pilot.py` | 41 / 0 | Preserve host contract and evidence. Reconcile in milestone 3 |
+| `tests/test_qualification_analyzers.py` | 3 / 3 | Preserve host contract and evidence. Reconcile in milestone 3 |
+| `tests/test_qualification_runner.py` | 3 / 3 | Preserve host contract and evidence. Reconcile in milestone 3 |
+| `tests/test_qualification_suites.py` | 7 / 5 | Preserve host contract and evidence. Reconcile in milestone 3 |
+| `tests/test_run_selftest_camera_benchmark.py` | 4 / 0 | Preserve host contract and evidence. Reconcile in milestone 3 |
+| `tests/test_run_selftest_trace.py` | 65 / 0 | Preserve host contract and evidence. Reconcile in milestone 3 |
+| `tests/test_service_motion.py` | 302 / 24 | Preserve host contract and evidence. Reconcile in milestone 3 |
+| `tests/test_timed_safe_pilot.py` | 4 / 2 | Preserve host contract and evidence. Reconcile in milestone 3 |
+| `tests/test_x_threshold_search.py` | 199 / 0 | Historical fixture or scoring. Review for archival in milestone 3 |
+| `tests/test_y_threshold_search.py` | 194 / 0 | Historical fixture or scoring. Review for archival in milestone 3 |
+| `tools/attended_pressure.py` | 258 / 9 | Preserve host contract and evidence. Reconcile in milestone 3 |
+| `tools/camera_flash_benchmark.py` | 10 / 11 | Preserve host contract and evidence. Reconcile in milestone 3 |
+| `tools/hil_pilot_contract.py` | 216 / 1 | Preserve host contract and evidence. Reconcile in milestone 3 |
+| `tools/motion_completion_report.py` | 290 / 0 | Preserve host contract and evidence. Reconcile in milestone 3 |
+| `tools/pi_development_firmware.py` | 534 / 76 | Preserve host contract and evidence. Reconcile in milestone 3 |
+| `tools/qualification/driver1_y_report.py` | 354 / 0 | Historical fixture or scoring. Review for archival in milestone 3 |
+| `tools/qualification/driver1_y_run.py` | 521 / 0 | Historical fixture or scoring. Review for archival in milestone 3 |
+| `tools/qualification/dual_x_run.py` | 373 / 0 | Historical fixture or scoring. Review for archival in milestone 3 |
+| `tools/qualification/manifests/coordinated_xy_camera_transition_v4.json` | 1 / 1 | Preserve host contract and evidence. Reconcile in milestone 3 |
+| `tools/qualification/manifests/coordinated_xy_camera_transition_v5.json` | 52 / 0 | Preserve host contract and evidence. Reconcile in milestone 3 |
+| `tools/qualification/manifests/coordinated_xy_production_mres3_v7.json` | 1 / 1 | Preserve host contract and evidence. Reconcile in milestone 3 |
+| `tools/qualification/manifests/motion_envelope_service_v1.json` | 1 / 1 | Preserve host contract and evidence. Reconcile in milestone 3 |
+| `tools/qualification/manifests/motion_envelope_v1.json` | 1 / 1 | Preserve host contract and evidence. Reconcile in milestone 3 |
+| `tools/run_pi_development_firmware.ps1` | 40 / 2 | Preserve host contract and evidence. Reconcile in milestone 3 |
+| `tools/run_selftest.py` | 78 / 5 | Preserve host contract and evidence. Reconcile in milestone 3 |
+| `tools/run_timed_safe_pilot.py` | 29 / 6 | Preserve host contract and evidence. Reconcile in milestone 3 |
+| `tools/service_motion.py` | 302 / 20 | Preserve host contract and evidence. Reconcile in milestone 3 |
+| `tools/y_threshold_search.py` | 318 / 0 | Historical fixture or scoring. Review for archival in milestone 3 |
