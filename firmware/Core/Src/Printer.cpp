@@ -153,6 +153,13 @@ bool Printer::startPressurePulses(bool print, bool refuel, bool requireReady, Pr
   }
   const bool started = allowStart && startEligiblePressurePulses(print, refuel, eligible, start);
   if (row && started) row->timerStarted(sample, HAL_GetTick());
+#if LC_PRESSURE_QUALIFICATION
+  if (row && started) {
+    // Observe the same port immediately after the timer starts. No logging in this section.
+    row->position = (print ? Stepper::stepperP() : Stepper::stepperR())->getPosition();
+    row->vent = PressureRegulator::tryGet(row->port)->isValveOpen();
+  }
+#endif
   taskEXIT_CRITICAL();
   return started;
 }

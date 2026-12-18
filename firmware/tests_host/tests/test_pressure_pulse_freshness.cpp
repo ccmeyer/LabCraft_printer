@@ -2,7 +2,42 @@
 #include "PressureChannel.h"
 #include "PressureFreshnessProbe.h"
 #include "PressureCadence.h"
+#include "PressureQualification.h"
 #include <initializer_list>
+
+TEST_GROUP(SetupObservation) {};
+
+TEST(SetupObservation, DistinguishesSoftwareTravelAndFreshPressureAcrossTickWrap) {
+  PressureSetupObservation window;
+  PressureControlSample sample{};
+  sample.valid = true;
+  sample.raw = 200;
+  sample.tickMs = UINT32_MAX - 7u;
+  window.begin(UINT32_MAX - 5u, 100, sample);
+  sample.raw = 208;
+  window.observe(UINT32_MAX - 4u, 100, sample);
+  LONGS_EQUAL(-1, window.rise1Ms);
+  sample.tickMs = 0;
+  sample.raw = 201;
+  window.observe(1, 103, sample);
+  LONGS_EQUAL(7, window.movementMs);
+  LONGS_EQUAL(6, window.rise1Ms);
+  LONGS_EQUAL(-1, window.rise5Ms);
+  sample.tickMs = 10;
+  sample.raw = 209;
+  window.observe(12, 110, sample);
+  LONGS_EQUAL(16, window.rise5Ms);
+  LONGS_EQUAL(6, window.rise1Ms);
+  ++sample.continuity;
+  window.observe(13, 112, sample);
+  CHECK_FALSE(window.usable);
+  window.begin(32, 110, sample);
+  CHECK_FALSE(window.usable);
+  LONGS_EQUAL(-1, window.rise5Ms);
+  window.active = false;
+  window.observe(34, 40, sample);
+  LONGS_EQUAL(-1, window.movementMs);
+}
 
 TEST_GROUP(PressurePulseFreshness) {
   PressureChannel channels[2]{};

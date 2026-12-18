@@ -1,4 +1,4 @@
-"""Single-use Pi collector for the attended LC-001 open-air 2104 fixture."""
+"""One fresh, single-use UART permit per attended train or motion test."""
 
 from contextlib import closing
 import json
@@ -9,23 +9,31 @@ import sqlite3
 import sys
 
 if __package__:
-    from . import service_motion
+    from . import pressure_cadence_report, service_motion
     from . import hil_pilot_contract as contract, pi_hil_session as hil, run_selftest as uart
 else:
+    import pressure_cadence_report
     import service_motion
     import hil_pilot_contract as contract
     import pi_hil_session as hil
     import run_selftest as uart
 
 
-def issue(owner, stamp, boot, prior_run, *, motion=False, envelope=False):
-    token = os.urandom(32).hex()
+def issue(owner, stamp, boot, prior_run, *, motion=False, envelope=False, ordinal=1, qualification=False):
+    token = ("qual-" if qualification else "") + os.urandom(32).hex()
     with owner.conn:
         owner.conn.execute("""CREATE TABLE IF NOT EXISTS pressure_trains(
             session TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL, stamp TEXT NOT NULL,
             mcu_boot INTEGER NOT NULL, prior_run INTEGER NOT NULL, owner_pid INTEGER NOT NULL, state TEXT NOT NULL)""")
-        owner.conn.execute("INSERT INTO pressure_trains VALUES(?,?,?,?,?,?,'issued')",
-                           (owner.id, hil.hil_digest(("2019:" if envelope else "2002:" if motion else "") + token), stamp, boot, prior_run, os.getpid()))
+        digest = hil.hil_digest(("2019:" if envelope else "2002:" if motion else "") + token)
+        if ordinal == 1:
+            owner.conn.execute("INSERT INTO pressure_trains VALUES(?,?,?,?,?,?,'issued')",
+                               (owner.id, digest, stamp, boot, prior_run, os.getpid()))
+        elif (motion or envelope or not 2 <= ordinal <= 10 or owner.conn.execute(
+                """UPDATE pressure_trains SET token=?, state='issued'
+                WHERE session=? AND stamp=? AND mcu_boot=? AND prior_run=? AND owner_pid=? AND state=?""",
+                (digest, owner.id, stamp, boot, prior_run, os.getpid(), f"verified:{ordinal - 1}")).rowcount != 1):
+            raise ValueError("Missing verified predecessor for pressure train")
     return token
 
 
@@ -40,8 +48,10 @@ class PressureSession:
 
     def __init__(self, db, session, token):
         self.db, self.session = db, session
+        self.digest = hil.hil_digest(self.token_prefix + token)
+        self.qualification = token.startswith("qual-")
         row = db.execute("SELECT stamp,mcu_boot,prior_run,owner_pid FROM pressure_trains WHERE session=? AND token=?",
-                         (session, hil.hil_digest(self.token_prefix + token))).fetchone()
+                         (session, self.digest)).fetchone()
         if row is None:
             raise ValueError("Missing owner permit for the selected attended fixture")
         self.stamp, self.boot, self.prior_run, self.owner_pid = row
@@ -56,8 +66,9 @@ class PressureSession:
         return run
 
     def allowed(self):
-        row = self.db.execute("SELECT state,close_requested,boot,expires FROM sessions WHERE id=?",
-                              (self.session,)).fetchone()
+        row = self.db.execute("""SELECT s.state,s.close_requested,s.boot,s.expires FROM sessions s
+            JOIN pressure_trains p ON p.session=s.id WHERE s.id=? AND p.token=?
+            AND p.state IN ('issued','probing','started')""", (self.session, self.digest)).fetchone()
         return bool(row and os.getppid() == self.owner_pid and row[0] == "open" and not row[1] and row[2] == hil.hil_boot_id()
                     and hil.hil_clock() < row[3] - 600)
 
@@ -79,9 +90,15 @@ class PressureSession:
         before, after = ("issued", "probing") if profile == "SAFE" else ("probing", "started")
         with self.db:
             if not self.allowed() or self.db.execute(
-                    "UPDATE pressure_trains SET state=? WHERE session=? AND state=?",
-                    (after, self.session, before)).rowcount != 1:
+                    "UPDATE pressure_trains SET state=? WHERE session=? AND token=? AND state=?",
+                    (after, self.session, self.digest, before)).rowcount != 1:
                 raise ValueError("Pressure request already used or closed")
+            if self.selector == 2149:
+                self.db.execute("""CREATE TABLE IF NOT EXISTS pressure_run_ids(
+                    session TEXT NOT NULL, run INTEGER NOT NULL, PRIMARY KEY(session, run))""")
+                if not self.db.execute("INSERT OR IGNORE INTO pressure_run_ids VALUES(?,?)",
+                                       (self.session, run)).rowcount:
+                    raise ValueError("Pressure run ID was already consumed")
         # Commit consumption before sending, including when write outcome is uncertain.
         if not self.guarded_write(write, frame):
             raise ValueError("Pressure session revoked or expired before START")
@@ -93,6 +110,10 @@ class PressureSession:
         contract.pilot_live_stamp(raw, self.stamp)
         if contract.safe_boot_count(raw) != self.boot or rows[0]["metrics"].get(self.capability) != 1:
             raise ValueError("Changed MCU boot or unsupported attended selector")
+        if self.selector == 2149 and rows[0]["metrics"].get("trace_2104") != 1:
+            raise ValueError("The candidate lacks attended pressure trace export")
+        if self.qualification and rows[0]["metrics"].get("pr_qual") != 1:
+            raise ValueError("Missing live Pressure qualification capability")
 
     def accept_probe(self, raw):
         rows = raw["results"]
@@ -187,6 +208,9 @@ def collect(session, directory, scope_type=PressureSession):
                 return result
             if profile == "SAFE":
                 scope.accept_probe(json.loads(path.read_bytes()))
+            elif scope.selector == 2149:
+                artifact = pressure_cadence_report.decode_export(json.loads(path.read_bytes()))
+                (directory / pressure_cadence_report.TRACE_FILE).write_bytes(pressure_cadence_report.trace_bytes(artifact))
         return 0 if scope.confirmed else 3
 
 

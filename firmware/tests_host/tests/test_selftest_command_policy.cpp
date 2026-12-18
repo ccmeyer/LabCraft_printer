@@ -40,6 +40,18 @@ TEST(SelfTestCommandPolicy, ProductionRejectsUnknownAndDevelopmentSelectorsBefor
     }
 }
 
+TEST(SelfTestCommandPolicy, PressureAddsOnlyTheAttendedProbeAndTraceTrain) {
+    for (unsigned flags = 0; flags < 4; ++flags) {
+        for (unsigned id = 0; id <= 65535; ++id) {
+            const bool expected = id == 2149 ? (flags == 0 || flags == 3)
+                : DiagnosticProfile::acceptsProduction(id, flags & 1, flags & 2);
+            if (DiagnosticProfile::acceptsPressure(id, flags & 1, flags & 2) != expected)
+                FAIL("Pressure allowed a different diagnostic or flag combination");
+        }
+    }
+    CHECK_FALSE(DiagnosticProfile::acceptsProduction(2149, true, true));
+}
+
 TEST(SelfTestCommandPolicy, ResolveRunIdPrefersExplicitTag) {
     const uint32_t resolved = SelfTestCommandPolicy::resolveRunId(true, 0xCAFEBABEu, true, 0x12345678u, 0x00000009u);
     UNSIGNED_LONGS_EQUAL(0xCAFEBABEu, resolved);

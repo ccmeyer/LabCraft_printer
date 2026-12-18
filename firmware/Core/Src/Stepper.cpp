@@ -971,11 +971,17 @@ HomeInterruptionPolicy::Outcome Stepper::home(
 
   _softstop_accel_override_sps2 = 0.f;
   _homeDiagnosticSnapshot.phase = HomeDiagnosticSnapshot::Phase::PreFineRelease;
+#if LC_PRESSURE_QUALIFICATION
+  const uint32_t preFineStart = HAL_GetTick();
+#endif
   CrashLog_SetHomePhase(crashAxis, CRASH_HOME_PHASE_RELEASE);
   if (!_backOffLimitUntilReleased(releaseChunkSteps, slowHz, releaseGuardSteps, true, "pre-fine release", cancelToken)) {
     restoreHomeState();
     return finishOutcome(cancellationRequested() ? Outcome::Canceled : Outcome::Failed);
   }
+#if LC_PRESSURE_QUALIFICATION
+  _homeDiagnosticSnapshot.preFineMs = HAL_GetTick() - preFineStart;
+#endif
   _resetMoveLimitState();
 
   // Fine approach (short)
@@ -1322,6 +1328,10 @@ bool Stepper::_backOffLimitUntilReleased(uint32_t chunkSteps,
     }
 
     moved += stepThisMove;
+#if LC_PRESSURE_QUALIFICATION
+    if (_homeDiagnosticSnapshot.phase == HomeDiagnosticSnapshot::Phase::PreFineRelease)
+      _homeDiagnosticSnapshot.preFineSteps = moved;
+#endif
     CrashLog_SetHomeCheckpoint(crashAxis, CRASH_HOME_CHECKPOINT_BEFORE_LIMIT_SAMPLE);
     shouldMove = !_confirmReleasedForNextApproach(cancelToken);
     CrashLog_SetHomeCheckpoint(crashAxis, CRASH_HOME_CHECKPOINT_AFTER_LIMIT_SAMPLE);

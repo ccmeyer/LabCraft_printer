@@ -9,6 +9,7 @@
 #define INC_STEPPER_H_
 
 #include "BoardConfig.h"
+#include "DiagnosticProfile.h"
 #include "DirectStepperProfile.h"
 #include "HomeInterruptionPolicy.h"
 #include "MotionLimitDebouncePolicy.h"
@@ -203,6 +204,11 @@ public:
     int32_t finalBackoffPositionSteps = 0;
     uint32_t coarseCommandSteps = 0;
     uint32_t coarseAccountedSteps = 0;
+#if LC_PRESSURE_QUALIFICATION
+    // Software-accounted backoff at the last stable switch check, not a shaft encoder.
+    uint32_t preFineSteps = 0;
+    uint32_t preFineMs = 0;
+#endif
     uint32_t moveTimeoutCount = 0;
     uint32_t blockedStartRecoveryCount = 0;
     uint32_t moveStartFailureCount = 0;

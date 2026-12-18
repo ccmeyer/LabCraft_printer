@@ -89,7 +89,7 @@ class WiredTarget:
 class PilotPrinter(OfflinePrinter):
     release = b"release\x00Dec  3 2026 11:00:00\x00"
     first = b"candidate A\x00Dec  3 2026 11:00:01\x00"
-    corrected = b"candidate B\x00Dec  3 2026 11:00:02\x00"
+    corrected = b"candidate B\x00Dec  3 2026 11:00:02\x00pressure_session_probe\x00;trace_2104=1;pr_qual=1\x00"
 
     def __init__(self, root, patch):
         super().__init__(root, patch)

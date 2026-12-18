@@ -1,6 +1,6 @@
 param(
   [string]$Config = "Debug",
-  [ValidateSet("Production","Developer")]
+  [ValidateSet("Production","Developer","Pressure")]
   [string]$DiagnosticsProfile = "Production"
 )
 

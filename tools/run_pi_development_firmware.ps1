@@ -31,6 +31,7 @@ param(
   [string]$AttendedPrintId = "",
   [string]$Attended2002Id = "",
   [string]$Attended2104Id = "",
+  [ValidateRange(1,10)][int]$PressureTrains = 1,
   [string]$PilotExpiresUtc = "",
   [string]$PilotMachineUuid = "",
   [switch]$BenchMode,
@@ -100,6 +101,9 @@ if ($Attended2002Id) {
 }
 if ($Attended2104Id) {
   $arguments += @("--attended-2104-id", $Attended2104Id)
+}
+if ($PressureTrains -ne 1) {
+  $arguments += @("--pressure-trains", $PressureTrains)
 }
 if ($BenchMode.IsPresent) {
   $arguments += "--bench-mode"

@@ -10,10 +10,12 @@ import pytest
 SCRIPT = Path(__file__).resolve().parents[1] / "firmware/scripts/build_firmware_headless.ps1"
 PRODUCTION = Path("artifacts/LabCraft_firmware.bin")
 DEVELOPER = Path("artifacts/developer/LabCraft_firmware_developer.bin")
+PRESSURE = Path("artifacts/pressure/LabCraft_firmware_pressure.bin")
 SETTINGS = Path(".settings/language.settings.xml")
 ORIGINAL = b'<project env-hash="old"><language id="original"/></project>\n'
 COMMON = b"fw_build_info\0pressure_recovery_trace_custom\0"
 SWEEP = b"pressure_sweep_summary_s2301"
+PROBE = b"pressure_session_probe"
 
 
 @pytest.fixture
@@ -40,13 +42,14 @@ if mode == 'failure':
 if mode == 'stale':
     sys.exit(0)
 dev = 'LC_PRODUCTION_DIAGNOSTICS=0' in sys.argv
-if dev:
+pressure = 'LC_PRESSURE_QUALIFICATION=1' in sys.argv
+if dev or pressure:
     (p / '.cproject').write_text('CubeIDE persisted the command line override')
 if mode == 'wrong-profile':
     dev = not dev
 out = p / 'Debug/LabCraft_firmware.bin'
 out.parent.mkdir(exist_ok=True)
-""" + f"out.write_bytes(b'junk' if mode == 'incomplete' else {COMMON!r} + ({SWEEP!r} if dev else b''))\n"
+""" + f"out.write_bytes(b'junk' if mode == 'incomplete' else {COMMON!r} + ({SWEEP!r} if dev else b'') + ({PROBE!r} if dev or pressure and mode != 'ignored' else b'') + (bytes(393216) if mode == 'oversize' else b''))\n"
     )
     (cube / "headless-build.bat").write_text(
         f'@echo off\n"{sys.executable}" "{helper}" %*\nexit /b %errorlevel%\n'
@@ -88,13 +91,13 @@ def test_developer_gate_preserves_the_integration_image_and_project(builder):
     assert production.returncode == 0, production.stdout + production.stderr
     result = run("-DiagnosticsProfile", "Developer")
     assert result.returncode == 0, result.stdout + result.stderr
-    assert (project / DEVELOPER).read_bytes() == COMMON + SWEEP
+    assert (project / DEVELOPER).read_bytes() == COMMON + SWEEP + PROBE
     assert (project / PRODUCTION).read_bytes() == COMMON
     assert (project / "Debug/LabCraft_firmware.bin").read_bytes() == COMMON
     assert (project / ".cproject").read_bytes() == b""
     for mode in ("wrong-profile", "failure"):
         assert run("-DiagnosticsProfile", "Developer", mode=mode).returncode != 0
-        assert (project / DEVELOPER).read_bytes() == COMMON + SWEEP
+        assert (project / DEVELOPER).read_bytes() == COMMON + SWEEP + PROBE
         assert (project / PRODUCTION).read_bytes() == COMMON
 
 
@@ -105,6 +108,20 @@ def test_developer_rejects_reserved_or_nonlocal_filenames(builder, filename):
     assert result.returncode != 0
     assert (project / PRODUCTION).read_bytes() == b"previous Production"
     assert not (project / DEVELOPER).exists()
+
+
+def test_pressure_profile_is_isolated_and_checked_before_publication(builder):
+    project, run = builder
+    args = ("-DiagnosticsProfile", "Pressure")
+    result = run(*args)
+    assert result.returncode == 0, result.stdout + result.stderr
+    for mode in ("ignored", "wrong-profile", "oversize", "failure"):
+        assert run(*args, mode=mode).returncode != 0
+    assert run(*args, "-ArtifactFileName", PRODUCTION.name).returncode != 0
+    assert (project / PRESSURE).read_bytes() == COMMON + PROBE
+    assert (project / PRODUCTION).read_bytes() == b"previous Production"
+    assert not (project / DEVELOPER).exists()
+    assert (project / ".cproject").read_bytes() == b""
 
 
 def test_explicit_production_comparison_stays_external(builder, tmp_path):

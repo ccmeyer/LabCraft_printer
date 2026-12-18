@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include "DiagnosticProfile.h"
 
 class PressureSessionLease {
 public:
@@ -72,6 +73,10 @@ struct PressureAdmission {
 };
 
 struct PressureCadencePulse {
+#if LC_PRESSURE_QUALIFICATION
+  int32_t position = 0;
+  bool vent = false;
+#endif
   uint32_t due = 0, first = 0, firstAge = 0, start = 0, startAge = 0;
   uint32_t waitMs[static_cast<unsigned>(PressureWait::Count)]{};
   uint32_t previous = 0;

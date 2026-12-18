@@ -279,7 +279,8 @@ Script notes:
   1. `firmware/scripts/run_fw_unit_tests.ps1`
   2. `firmware/scripts/build_firmware_headless.ps1`
 - `run_fw_unit_tests.ps1` uses CMake in `firmware/tests_host` and runs `fw_tests*.exe` from `firmware/tests_host/build`.
-- `build_firmware_headless.ps1` clean-builds the CubeIDE project. The default Debug build verifies the Production image and updates the tracked binary. The Developer override builds from an isolated project copy and publishes to `artifacts/developer/`. [Build commands and output paths](../../README.md#firmware-local-checks)
+- `build_firmware_headless.ps1` clean-builds the CubeIDE project. Default Debug updates the tracked Production image. Pressure and Developer each use an isolated project and publish to `artifacts/pressure/` and `artifacts/developer/` respectively. [Build commands and output paths](../../README.md#firmware-local-checks)
+- `Core/Inc/DiagnosticProfile.h` keeps the Pressure profile on the Production allowlist plus selector 2149. `Core/Inc/PressureQualification.h` observes setup travel and fresh pressure rises. The existing 2148 home and 2104 cadence reports include backoff, pulse position and regulator vent commands. These are controller observations. Physical shaft travel, valve opening and liquid delivery need independent evidence.
 
 ## 7) HIL Host Tooling (Pi camera benchmark)
 

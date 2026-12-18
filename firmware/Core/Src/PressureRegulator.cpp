@@ -6,6 +6,7 @@
  */
 
 #include "PressureRegulator.h"
+#include "PressureQualification.h"
 #include "ExtiDebounce.h"
 #include "PressureRegulatorMath.h"
 #include "Orchestrator.h"
@@ -1256,6 +1257,10 @@ void PressureRegulator::controlLoop() {
     const int32_t controlTarget = advanceControlTarget(HAL_GetTick());
     taskENTER_CRITICAL();
     const auto controlSample = sensor->getControlSample(_sensorPort);
+#if LC_PRESSURE_QUALIFICATION
+    if (_sensorPort < 2 && pressureSetup(_sensorPort).active)
+      pressureSetup(_sensorPort).observe(HAL_GetTick(), _stepper->getPosition(), controlSample);
+#endif
     const int32_t pressure = controlSample.raw;
     const bool targetRamping = isTargetRamping();
     const bool inReadyBand = PressureRegulatorMath::pressureReadyForRequestedTarget(

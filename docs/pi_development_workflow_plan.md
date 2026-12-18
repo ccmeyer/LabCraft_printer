@@ -911,8 +911,10 @@ to powered operations. Offline replay evidence and fixture sources are under
 
 ### Passive Production checks
 
-Use a fresh UUID and the exact pushed HEAD carrying the measured 311,632-byte
-Production image. The attended fixture requires both pressure sensors connected,
+Use a fresh UUID and the exact pushed HEAD carrying the pinned 311,632-byte
+Production or 316,384-byte M1B Pressure image. Both paths check the complete
+SHA-256 in `tools/hil_pilot_contract.py`. Rebuilding changes the stamp and requires
+review of the new digest. The attended fixture requires both pressure sensors connected,
 both outlets head-free, empty gripper, ambient pressure, motor power inhibited
 throughout, safe shutdown and venting, clear envelope and reachable E-stop.
 Keep the sole Octopus on witnessed Pi USB port `3-1` with fixed BOOT/RESET and
@@ -1090,7 +1092,9 @@ The optional FULL firmware selector 2149 enters these operations directly. It re
 
 Inspect a collected JSON report on Windows with `env\Scripts\python.exe tools\pressure_cadence_report.py <report.json>`. It checks the ordered result inventory, handshake, 20 successful alternating starts, per-start age and wait accounting. It reports lateness against both the current scheduled pulse and the original 25 ms spacing, so rebasing the scheduler after a slow recovery cannot hide accumulated delay. Times with fresh but unready pressure, times with a stale sample as the only observed blocker and times with overlapping or unknown conditions have distinct totals. A wholly healthy train can report zero freshness waits. Timer-start timestamps describe MCU command timing. Droplet delivery requires a separate physical measurement.
 
-The separate `Attended-2104` entry point admits one train on LC-001 per grant. At entry the attending operator confirms both pressure sensors are connected, no head is fitted, the unobstructed outlets can vent safely, pressure starts at ambient, the regulator drives can home, the gripper is empty, the envelope is clear and the emergency stop is within reach. The fixed Octopus, Pi USB port 3-1, BOOT/RESET and UART connections must stay in place. Reset and vent must be safe throughout. Grant at most 45 minutes and reserve the last ten for recovery.
+The separate `Attended-2104` entry point defaults to one train on LC-001. At entry the attending operator confirms both pressure sensors are connected, no head is fitted, the unobstructed outlets can vent safely, pressure starts at ambient, the regulator drives can home, the gripper is empty, the envelope is clear and the emergency stop is within reach. The fixed Octopus, Pi USB port 3-1, BOOT/RESET and UART connections must stay in place. Reset and vent must be safe throughout. Grant at most 45 minutes and reserve the last ten for recovery.
+
+Prepare an untagged bench-only child of the reviewed Windows revision with only `firmware/artifacts/LabCraft_firmware.bin` changed to the verified Pressure output from that source. Compare the committed blob to the build and retain both hashes externally. Keep Production on the integration branch. Preview locally before publishing the candidate. A tagged release, an ignored file and a working-tree edit cannot substitute for a candidate. The passive and open-air grants remain separate.
 
 Dry-run the exact untagged build with the existing Windows command:
 
@@ -1100,9 +1104,17 @@ $runId = [guid]::NewGuid().ToString()
 .\env\Scripts\python.exe tools\run_timed_safe_pilot.py --open-air-candidate $candidate --pi-host $piHost --run-id $runId --dry-run
 ```
 
-For the approved session, use the same arguments with `--execute --operator $operator --expires-utc $expiresUtc --ssh-identity-file $key --output-root $evidenceRoot --attended-confirmation $confirmation`. Use the operator's current confirmation for this fixture. The accepted text is `I authorize one attended open-air 2104 on LC-001`. Take expiry from the grant time. Run the command once. It includes status, isolated sync and validation, installed writer exclusion, timing, one candidate flash and strict SAFE, a non-actuating probe, one FULL train, a verified v1.3.1 restoration and final status.
+For example, preview four trains on Ethernet entirely offline with
 
-The Pi consumes a SQLite permit before sending FULL START. A SAFE probe must first return the expected 2104 capability, build stamp and retained MCU boot count. The MCU emits build and boot again and waits for the first run-specific RESUME before homing. The Pi renews permission on correlated progress frames while the grant is active. A 1.5-second MCU deadline stops admission at the timer and cancels the diagnostic if renewals cease. The Windows command sends a heartbeat on the existing SSH connection. EOF or three seconds without a heartbeat requests closure. The Pi owner survives the client to perform recovery. A reset or fault ends this single-train attempt. A failed train keeps its failed verdict after successful restoration.
+```powershell
+.\env\Scripts\python.exe tools\run_timed_safe_pilot.py --open-air-candidate $candidate --pressure-trains 4 --pi-host 192.168.0.78 --run-id $runId --dry-run
+```
+
+For an approved session, replace `--dry-run` with `--execute --operator $operator --expires-utc $expiresUtc --ssh-identity-file $key --output-root $evidenceRoot --attended-confirmation $confirmation`. Use the operator's current confirmation for this fixture. For one train the accepted text is `I authorize one attended open-air 2104 on LC-001`. For 2–10 trains, supply `--pressure-trains N` (wrapper `-PressureTrains N`) and replace N in `I authorize N attended open-air 2104 trains on one image on LC-001` with the exact count. The grant covers one image and workload. Changes of candidate, fixture or count require a new grant. Take expiry from the grant time. The command runs status, isolated sync and validation, writer exclusion, one candidate flash and strict SAFE, then repeats the probe, FULL train and verification. It finishes with verified v1.3.1 restoration, SAFE and final status. The v1.3.4 tag carries the same firmware bytes. Check installed identity and recovery evidence independently before activation.
+
+The Pi consumes a fresh SQLite permit before each FULL START. Every SAFE probe must first return the expected 2104 trace capability, build stamp and retained MCU boot count. Repeats also require the live Pressure capability. The MCU emits build and boot again and waits for the first run-specific RESUME before homing. The Pi renews permission on correlated progress frames while the grant is active. A 1.5-second MCU deadline stops admission at the timer and cancels the diagnostic if renewals cease. The Windows command sends a heartbeat on the existing SSH connection. EOF or three seconds without a heartbeat requests closure. The Pi owner survives the client to perform recovery. A reset, fault, incomplete trace, failed shutdown or insufficient time ends the series. A failed train keeps its failed verdict after successful restoration.
+
+After idle, the Pi validates the trace export before permitting another train. Windows replays it and checks hashes and unique run IDs. Both regulators operate on every train. Pressure records one detailed channel at a time, starting with refuel and alternating with print. Each train rehomes both syringes. Home results include controller start, seek and backoff steps, release time and endpoint. The report includes elapsed milliseconds to software movement and to rises of one and five raw sensor counts during initial settling. A value of `-1` means unavailable. Those counts are observations for comparison with idle noise. Pulse positions and vent GPIO state describe commands. They cannot prove mechanical motion or delivery. These trains do not stage a syringe near its limit or qualify automatic homing during dispensing.
 
 Use the original roundtrip receipt with `-StatusOf` or `-CloseOf` for reconciliation or revocation. An emergency stop takes priority over software close. Raw probe, pressure results and any crash checkpoint are under the external Pi session's `attended-2104` directory. The Windows report includes the timing analysis and final released-state proof. The initial session qualifies only this fixture and workload. [Session capability design](hil_development_cycle_audit.md)
 

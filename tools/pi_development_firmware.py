@@ -118,7 +118,8 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def local_pilot_images(commits, tag, head, *, single_candidate=False, pressure_freshness=False, production_service=False):
+def local_pilot_images(commits, tag, head, *, single_candidate=False, pressure_freshness=False, production_service=False,
+                       pressure_trains=None):
     if (single_candidate or pressure_freshness or production_service) and list(commits) != [head]:
         raise FirmwareWorkflowError("A single-candidate session requires exactly the synced HEAD")
     def read(revision):
@@ -127,7 +128,8 @@ def local_pilot_images(commits, tag, head, *, single_candidate=False, pressure_f
             raise FirmwareWorkflowError("Candidate must be in the synced history with the reviewed SAFE handlers")
         return _git_bytes(REPO_ROOT, f"{revision}:{ARTIFACT_RELATIVE_PATH}")
     return pilot_contract.pilot_images(commits, read, _git_bytes(REPO_ROOT, f"{tag}:{ARTIFACT_RELATIVE_PATH}"),
-                                       single_candidate=single_candidate or pressure_freshness, production_service=production_service)
+                                       single_candidate=single_candidate or pressure_freshness, production_service=production_service,
+                                       pressure_trains=pressure_trains)
 
 
 def collect_local_artifact_provenance(
@@ -433,7 +435,8 @@ def prepare_pilot(request, production, development, session, released_bytes):
     if pilot_images(commits, read_candidate, released_bytes,
                     single_candidate=bool(request.get("pressure_freshness_id") or request.get("attended_2104_id") or
                                           request.get("attended_2002_id") or request.get("attended_2019_id") or request.get("attended_print_id") or idle_session_id(request)),
-                    production_service=bool(request.get("production_service_id"))) != candidates:
+                    production_service=bool(request.get("production_service_id")),
+                    pressure_trains=request.get("pressure_trains", 1) if request.get("attended_2104_id") else None) != candidates:
         raise ValueError("Pi candidate provenance differs from Windows")
     for row in candidates:
         pin_image(session / "images", read_candidate(row["commit"]), row["sha256"])
@@ -956,15 +959,26 @@ def execute_firmware(request, owner):
             development_stage["source_commit"] = binding[0]
             if probe_key and development_stage.get("status") == "passed":
                 retest_start = time.monotonic_ns()
-                report[probe_key] = same_image_retest(binding)
+                first = report[probe_key] = same_image_retest(binding)
+                if probe_key == "attended_2104" and request.get("pressure_trains", 1) > 1:
+                    first["additional_trains"] = []
+                    for ordinal in range(2, request["pressure_trains"] + 1):
+                        if first["status"] != "passed":
+                            break
+                        trial = same_image_retest(binding, ordinal)
+                        first["additional_trains"].append(trial)
+                        if trial["status"] != "passed":
+                            first.update(status="failed", error=f"Stopped at pressure train {ordinal}")
                 report["retest_excluded_ms"] = (time.monotonic_ns() - retest_start) / 1e6
 
-        def same_image_retest(binding):
+        def same_image_retest(binding, ordinal=1):
             nonlocal fixture_offered
             started = time.monotonic_ns()
             previous = development_stage
             pressure = bool(request.get("pressure_freshness_id"))
             role = probe_key.replace("_", "-")
+            if ordinal > 1:
+                role += f"-{ordinal:02d}"
             owner.attendance_phase = role
             result = {"role": role, "status": "failed"}
             try:
@@ -1082,7 +1096,8 @@ def execute_firmware(request, owner):
                         fixture_offered = True
                         report["motion_fixture"] = service_motion.wait_for_operator(owner.conn, owner.id, prior_raw["run_id"], "fixture")
                         continuity(660)
-                    token = attended_pressure.issue(owner, stamp, boot, prior_raw["run_id"], motion=motion, envelope=envelope)
+                    token = attended_pressure.issue(owner, stamp, boot, prior_raw["run_id"], motion=motion, envelope=envelope,
+                                                    ordinal=ordinal, qualification=request.get("pressure_trains", 1) > 1)
                     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
                     env["LABCRAFT_MOTION_PERMIT" if motion else "LABCRAFT_PRESSURE_PERMIT"] = token
                     env.pop("LABCRAFT_DFU_PERMIT", None)
@@ -1107,6 +1122,14 @@ def execute_firmware(request, owner):
                     analyzer = service_motion if envelope else motion_completion_report if motion else pressure_cadence_report
                     result[evidence_key + "_validation"] = dict(analyzer.analyze(raw),
                         report_sha256=result["collector_evidence"]["sha256"])
+                    if not motion:
+                        trace_path = folder / pressure_cadence_report.TRACE_FILE
+                        result["pressure_trace"] = {"path": str(trace_path), "sha256": sha_file(trace_path)}
+                        trace = pressure_cadence_report.decode_export(raw)
+                        if sha_bytes(pressure_cadence_report.trace_bytes(trace)) != result["pressure_trace"]["sha256"]:
+                            raise ValueError("Pressure evidence changed on the Pi")
+                        if request.get("pressure_trains", 1) > 1:
+                            pressure_cadence_report.verify_train(raw, ordinal)
                     if envelope and (result["motion_validation"]["session"] != owner.id or
                             service_motion.gate_receipt(owner.conn, owner.id, "long-z") != {
                                 k: v for k, v in result["motion_validation"]["clearance"].items()
@@ -1136,6 +1159,13 @@ def execute_firmware(request, owner):
                     result["qualification_raw"] = dict(raw, host_checks=raw.get("host_checks", []) + observed["host_checks"])
                 if continuity(0) != before:
                     raise ValueError("DFU permits changed during collector-only retest")
+                if probe_key == "attended_2104" and request.get("pressure_trains", 1) > 1:
+                    with owner.conn:
+                        if owner.conn.execute(
+                                "UPDATE pressure_trains SET state=? WHERE session=? AND state='started' AND token=?",
+                                (f"verified:{ordinal}", owner.id, hil_digest(token))).rowcount != 1:
+                            raise ValueError("Unverified or repeated pressure permit")
+                    result["ordinal"] = ordinal
                 result.update(flash_count=0, mcu_boot_count=boot, prior_run_id=prior_raw["run_id"],
                               firmware_state_sha256=current_state.sha256)
             except Exception as exc:
@@ -1276,7 +1306,7 @@ def session_grant(request):
         raise ValueError("The print grant requires the qualified Production image, app and fixture binding")
     service = request.get("production_service_id")
     if service is not None and (request.get("app_mcu_id") is not None or
-            request.get("development_artifact_sha256") != PRODUCTION_SERVICE_IMAGE):
+            not service_image_allowed(request.get("development_artifact_sha256"))):
         raise ValueError("Production service requires its exclusive grant and measured image")
     idle_id = idle_session_id(request)
     if idle_id is not None and (
@@ -1943,7 +1973,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--attended-2019-id", help="Single-use Production motion session UUID")
     parser.add_argument("--attended-print-id", help="Single-use Production operator print session UUID")
     parser.add_argument("--attended-2002-id", help="Single-use head-free LC-001 motion session UUID")
-    parser.add_argument("--attended-2104-id", help="Single-use LC-001 open-air pressure train UUID")
+    parser.add_argument("--attended-2104-id", help="Single-use LC-001 open-air pressure session UUID")
+    parser.add_argument("--pressure-trains", type=int, default=1)
     parser.add_argument("--timed-pilot-id", help="Single-use transaction UUID for a timed LC-001 SAFE pilot")
     parser.add_argument("--comparison-leg", type=int, choices=(1, 2, 3))
     parser.add_argument("--pilot-expires-utc")
@@ -2100,7 +2131,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             try:
                 plan = local_pilot_images(args.candidate_commit, args.released_tag, _git_text(REPO_ROOT, "rev-parse", "HEAD"),
                                           single_candidate=bool(args.pressure_freshness_id or attended or idle_id),
-                                          production_service=bool(args.production_service_id))
+                                          production_service=bool(args.production_service_id),
+                                          pressure_trains=args.pressure_trains if args.attended_2104_id else None)
             except (ValueError, FirmwareWorkflowError) as exc:
                 print(str(exc), file=sys.stderr)
                 return 1
@@ -2113,7 +2145,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             if comparison_key:
                 sequence = {1: ["A", "release"], 2: ["B", "release"], 3: ["A", "retest A (UART only)", "release"]}[args.comparison_leg]
             if attended:
-                sequence = ["candidate SAFE", "SAFE capability probe", "head-free motion 2002" if motion else "FULL regulator homes and open-air 2104", "release SAFE"]
+                sequence = ["candidate SAFE", "SAFE capability probe", "head-free motion 2002" if motion else "FULL regulator homes and open-air 2104 with post-idle trace export", "release SAFE"]
+                if args.pressure_trains > 1:
+                    sequence = [sequence[0], *(sequence[1:3] * args.pressure_trains), sequence[-1]]
             if envelope:
                 sequence = ["candidate SAFE", "confirm powered empty fixture", "SAFE capability probe", "2019 with live long-Z clearance",
                             "confirm standstill and physically inhibited motor power", "release SAFE"]
@@ -2267,7 +2301,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     raise FirmwareWorkflowError("Pi machine UUID differs from the operator grant")
                 report["pilot_candidates"] = local_pilot_images(args.candidate_commit, args.released_tag, str(local["head"]),
                     single_candidate=bool(args.pressure_freshness_id or attended or idle_id),
-                    production_service=bool(args.production_service_id))
+                    production_service=bool(args.production_service_id),
+                    pressure_trains=args.pressure_trains if args.attended_2104_id else None)
                 report["pilot_expires_utc"] = args.pilot_expires_utc
         if args.retest_of is not None:
             with timing.phase("crash_retest_evidence"):
@@ -2316,6 +2351,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             if attended:
                 request[pilot_contract.ATTENDED_FIXTURES[args.action][0]] = attended_id
                 request["attended_confirmation"] = args.attended_confirmation
+                if args.action == "attended-2104":
+                    request["pressure_trains"] = args.pressure_trains
             if comparison_key:
                 request.update(comparison_id=args.comparison_id, comparison_leg=args.comparison_leg)
             if args.app_mcu_id:

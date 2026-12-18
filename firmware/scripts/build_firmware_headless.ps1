@@ -3,7 +3,7 @@ param(
   [string]$CubeIde = "C:\ST\STM32CubeIDE_1.18.1\STM32CubeIDE",
   [string]$ProjectDir = "",
   [string]$ArtifactFileName,
-  [ValidateSet("Developer","Production")]
+  [ValidateSet("Developer","Production","Pressure")]
   [string]$DiagnosticsProfile = "Production",
   [string]$ProductionBuildDirectory = ""
 )
@@ -14,7 +14,8 @@ Set-StrictMode -Version Latest
 $ProjName = "LabCraft_firmware"
 
 $developer = $DiagnosticsProfile -eq "Developer"
-if ($developer -and $ProductionBuildDirectory) {
+$pressure = $DiagnosticsProfile -eq "Pressure"
+if (($developer -or $pressure) -and $ProductionBuildDirectory) {
   throw "ProductionBuildDirectory requires DiagnosticsProfile Production."
 }
 if (!$developer -and $Config -ne "Debug") {
@@ -22,10 +23,11 @@ if (!$developer -and $Config -ne "Debug") {
 }
 if (-not $PSBoundParameters.ContainsKey("ArtifactFileName")) {
   $ArtifactFileName = if ($developer) { "LabCraft_firmware_developer.bin" }
+                      elseif ($pressure) { "LabCraft_firmware_pressure.bin" }
                       elseif ($ProductionBuildDirectory) { "LabCraft_firmware_production.bin" }
                       else { "LabCraft_firmware.bin" }
 }
-if (($developer -or $ProductionBuildDirectory) -and $ArtifactFileName -ieq "LabCraft_firmware.bin") {
+if (($developer -or $pressure -or $ProductionBuildDirectory) -and $ArtifactFileName -ieq "LabCraft_firmware.bin") {
   throw "The integration artifact filename is reserved for the default Production build."
 }
 
@@ -43,11 +45,13 @@ if ([string]::IsNullOrWhiteSpace($ProjectDir)) {
 $artifactDir = Join-Path $ProjectDir "artifacts"
 $profileOptions = @()
 $buildDirectory = $ProductionBuildDirectory
-if ($developer) {
+if ($developer -or $pressure) {
   # CubeIDE's -D rewrites .cproject metadata. Apply it only to disposable inputs.
-  $profileOptions = @("-D", "LC_PRODUCTION_DIAGNOSTICS=0")
-  $buildDirectory = Join-Path $env:TEMP ("labcraft_developer_" + [guid]::NewGuid())
-  $artifactDir = Join-Path $artifactDir "developer"
+  $profileName = $DiagnosticsProfile.ToLowerInvariant()
+  $definition = if ($pressure) { "LC_PRESSURE_QUALIFICATION=1" } else { "LC_PRODUCTION_DIAGNOSTICS=0" }
+  $profileOptions = @("-D", $definition)
+  $buildDirectory = Join-Path $env:TEMP ("labcraft_" + $profileName + "_" + [guid]::NewGuid())
+  $artifactDir = Join-Path $artifactDir $profileName
 }
 if ($buildDirectory) {
   $buildDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($buildDirectory)
@@ -119,10 +123,12 @@ if ($bin.LastWriteTimeUtc -eq $previousBinTime) {
 
 # Verify the linked profile. This also detects a CubeIDE invocation that ignored -D.
 $imageBytes = [IO.File]::ReadAllBytes($bin.FullName)
+if ($imageBytes.Length -gt 384KB) { throw "Image exceeds the 384 KiB application partition." }
 if ($Config -eq "Debug") {
   $imageText = [Text.Encoding]::ASCII.GetString($imageBytes)
   if (!$imageText.Contains("fw_build_info") -or !$imageText.Contains("pressure_recovery_trace_custom") -or
-      $imageText.Contains("pressure_sweep_summary_s2301") -ne $developer) {
+      $imageText.Contains("pressure_sweep_summary_s2301") -ne $developer -or
+      $imageText.Contains("pressure_session_probe") -ne ($developer -or $pressure)) {
     throw "Linked diagnostic profile mismatch. Artifact was not copied."
   }
 }
@@ -146,6 +152,7 @@ try {
 }
 Write-Host "$DiagnosticsProfile ($Config): $($imageBytes.Length) bytes, SHA-256 $digest"
 Write-Host "Build output: $($bin.FullName)"
+Write-Host "Free application flash: $(384KB - $imageBytes.Length) bytes"
 Write-Host "Artifact: $artifactPath"
 
 exit $exit

@@ -8,9 +8,17 @@
 #if LC_PRODUCTION_DIAGNOSTICS != 0 && LC_PRODUCTION_DIAGNOSTICS != 1
 #error "Invalid LC_PRODUCTION_DIAGNOSTICS"
 #endif
+#ifndef LC_PRESSURE_QUALIFICATION
+#define LC_PRESSURE_QUALIFICATION 0
+#endif
+#if LC_PRESSURE_QUALIFICATION != 0 && (LC_PRESSURE_QUALIFICATION != 1 || !LC_PRODUCTION_DIAGNOSTICS)
+#error "Pressure qualification requires the Production base"
+#endif
 
 namespace DiagnosticProfile {
 constexpr bool Developer = !LC_PRODUCTION_DIAGNOSTICS;
+constexpr bool Pressure = LC_PRESSURE_QUALIFICATION;
+constexpr bool OpenAir = Developer || Pressure;
 
 // Check the complete request before entering the legacy default FULL sequence.
 inline bool acceptsProduction(uint16_t selector, bool full, bool pressure) {
@@ -22,5 +30,11 @@ inline bool acceptsProduction(uint16_t selector, bool full, bool pressure) {
     case 2009: case 2298: case 2299: case 2499: case 2500: return full;
     default: return false;
     }
+}
+
+inline bool acceptsPressure(uint16_t selector, bool full, bool pressure) {
+    // Only the existing probe and the attended, trace-enabled train are additional.
+    if (selector == 2149) return full == pressure;
+    return acceptsProduction(selector, full, pressure);
 }
 }

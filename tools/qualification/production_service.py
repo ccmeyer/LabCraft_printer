@@ -75,7 +75,7 @@ def collect(permit, session, folder):
     from tools import hil_pilot_contract as contract, run_selftest as uart
 
     bound = permit.binding
-    if (bound["suite"] != SUITE or bound["image"] != contract.PRODUCTION_SERVICE_IMAGE
+    if (bound["suite"] != SUITE or not contract.service_image_allowed(bound["image"])
             or bound["machine_uuid"] != contract.LC001_MACHINE_UUID):
         raise ValueError("Wrong Production service permit or image")
     report = dict(session=session, suite=SUITE, binding=bound, cases=[], status="failed", host_checks=[])

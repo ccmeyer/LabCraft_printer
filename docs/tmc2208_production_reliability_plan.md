@@ -59,6 +59,20 @@ Verify customer-equivalent TMC2208 wiring, build provenance and recoverability b
 
 Record repeats, outliers and unavailable measurements. Use these traces to propose bounds for review before tuning. A non-actuating SAFE check cannot supply these measurements.
 
+#### 1B.1 — Offline preparation
+
+Use the Production-based Pressure build for the [attended 2104 workflow](pi_development_workflow_plan.md#lab-18-attended-open-air-2104). Retain Production on the integration branch. Compare flash space for Production, Pressure and Developer. Exercise the grant, trace export, interrupted series and released recovery with simulated hardware. Do not change control thresholds, induce faults on hardware or count a simulated run as a measurement.
+
+#### 1B.2 — Attended fixture and normal response
+
+After separate approval, verify the shared-PDN TMC2208 fixture, installed identity, external evidence and recovery path. Start with inhibited passive sampling, idle noise and driver configuration. Under a separate open-air grant, measure ordinary reference homes and interleaved pulses. Start with a single train and review it before requesting repeats. Compare release backoff, steps to the first pulse, first movement, pressure rises, settling, sample ages and pulse gaps. Obtain repeats of both recorder channels. Keep idle, commanded home, manual reset and loaded observations separate. Record gaps where no approved fixture measures them.
+
+#### 1B.3 — Test 5, automatic home during dispensing
+
+The preferred short test would home the regulator, pause regulation, open the reset vent, verify ambient pressure, then advance toward the positive travel limit with the vent open. Verify the stopped position before closing the vent and restoring pressure. Start a bounded pulse sequence only after settling below the automatic home threshold. Let normal pulse recovery trigger the existing home. Capture the trigger, switch release, reversal, pressure recovery and next pulse timing. Stop after the first completed automatic home or at a reviewed time, travel or pulse cap. End safely on cancellation, stale sensors, unexpected pressure, loss of authority or failed motion.
+
+The 100,000-step software trigger is not a mechanical travel measurement. Before implementing that move, establish independent stroke and stopping margins, a vent and direction check, and an upper bound on repressurization travel at the proposed position. Screen the proposal offline with `assess_vented_staging` in [the cadence reader](../tools/pressure_cadence_report.py). Reject mixed evidence, inadequate physical margin or a possible home during setup. A successful screen cannot prove physical clearance. This test needs a separately reviewed fixture and grant. No near-limit move is available in the ordinary 2104 session.
+
 ### 2A — Fix execution_context errors when applying imaging calibrations
 
 [LAB-101](https://linear.app/labcraft-workspace/issue/LAB-101/2a-fix-execution-context-errors-when-applying-imaging-calibrations) · Requires 1A

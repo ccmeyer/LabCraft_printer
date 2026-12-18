@@ -15,6 +15,7 @@ LC001_WIRED_POLICY = "lc001-wired-readback-v1"
 APP_MCU_CONFIRMATION = "I authorize the attended app-to-MCU transport suite on idle LC-001"
 PRODUCTION_SERVICE_CONFIRMATION = "I authorize the attended passive Production checks on idle LC-001"
 PRODUCTION_SERVICE_IMAGE = "6b934b22bf6bd60e366454e432694883a816a50e6eb916e64d501ea725fd9fca"
+M1B_PRESSURE_IMAGE = "4a973e068f2869a57207fff5de24ff483e72279c2324cfcae06a24794234fd3f"
 RECOVER_2019 = "I confirm LC-001 is stationary with Z supported and motor power inhibited for release-only recovery"
 ATTENDED_2019 = "I authorize one attended Production 2019 on inhibited LC-001"
 ATTENDED_PRINT = "I authorize one attended printer head calibration and full array on LC-001"
@@ -39,13 +40,27 @@ ATTENDED_FIXTURES = {
 }
 
 
+def pressure_confirmation(count):
+    if type(count) is not int or not 1 <= count <= 10:
+        raise ValueError("Choose 1 to 10 open-air trains")
+    if count == 1:
+        return ATTENDED_2104
+    return f"I authorize {count} attended open-air 2104 trains on one image on LC-001"
+
+
 def fixture_grant(action, request, *, preview=False):
+    count = request.get("pressure_trains", 1)
+    pressure_phrase = pressure_confirmation(count)
+    if count != 1 and action != "attended-2104":
+        raise ValueError("Pressure train repetitions require their own attended 2104 grant")
     selected = [(key, phrase) for key, phrase in ATTENDED_FIXTURES.values() if request.get(key) is not None]
     if not selected and action not in ATTENDED_FIXTURES:
         return None
     if selected != [ATTENDED_FIXTURES.get(action)]:
         raise ValueError("Conflicting attended fixture or missing session ID")
     key, phrase = selected[0]
+    if action == "attended-2104":
+        phrase = pressure_phrase
     session = request[key]
     if (not isinstance(session, str) or str(UUID(session)) != session or request.get("bench_mode") is not True
             or (not preview and request.get("attended_confirmation") != phrase)):
@@ -102,7 +117,21 @@ def pilot_build_stamp(image):
     return stamp
 
 
-def pilot_images(commits, read_image, release, *, single_candidate=False, pressure_freshness=False, production_service=False):
+def service_image_allowed(digest):
+    # The passive suite may also qualify this exact Production-based bench build.
+    return digest in (PRODUCTION_SERVICE_IMAGE, M1B_PRESSURE_IMAGE)
+
+
+def check_pressure_profile(data, count):
+    pressure_confirmation(count)
+    if b"pressure_session_probe" not in data or b"trace_2104=1" not in data:
+        raise ValueError("Open-air 2104 requires the reviewed pressure trace build")
+    if count > 1 and (b"pr_qual=1" not in data or b"pressure_sweep_summary_s2301" in data):
+        raise ValueError("Multiple trains require the Pressure profile")
+
+
+def pilot_images(commits, read_image, release, *, single_candidate=False, pressure_freshness=False, production_service=False,
+                 pressure_trains=None):
     expected = 1 if single_candidate or pressure_freshness or production_service else 2
     if (len(commits) != expected or len(set(commits)) != expected
             or not all(re.fullmatch(r"[0-9a-f]{40}", item) for item in commits)):
@@ -111,13 +140,15 @@ def pilot_images(commits, read_image, release, *, single_candidate=False, pressu
     stamps = {pilot_build_stamp(release)}
     for commit in commits:
         data = read_image(commit)
+        if pressure_trains is not None:
+            check_pressure_profile(data, pressure_trains)
         stamp = pilot_build_stamp(data)
         if stamp in stamps:
             raise ValueError("The two candidates and release require distinguishable build stamps")
         stamps.add(stamp)
         images.append({"commit": commit, "sha256": hashlib.sha256(data).hexdigest(), "build_stamp": stamp})
-    if production_service and images[0]["sha256"] != PRODUCTION_SERVICE_IMAGE:
-        raise ValueError("The candidate differs from the measured Production image")
+    if production_service and not service_image_allowed(images[0]["sha256"]):
+        raise ValueError("The candidate differs from the pinned service images")
     return images
 
 

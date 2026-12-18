@@ -572,7 +572,7 @@ candidate keeps its failed verdict after a successful release restore.
 
 For LAB-18, the [attended LC-001 pressure freshness diagnostic](docs/pi_development_workflow_plan.md#attended-lc-001-pressure-freshness-diagnostic) uses one reviewed firmware revision, an additional UART-only sensor test and verified release restoration.
 
-The [attended open-air 2104 pilot](docs/pi_development_workflow_plan.md#lab-18-attended-open-air-2104) uses `--open-air-candidate` to home both pressure regulators and measure one queued print/refuel train under a single LC-001 grant. Its offline report reader is `tools/pressure_cadence_report.py`.
+The [attended open-air 2104 pilot](docs/pi_development_workflow_plan.md#lab-18-attended-open-air-2104) uses `--open-air-candidate` to home both pressure regulators and measure one queued print/refuel train by default. A Pressure build supports `--pressure-trains N` (1–10) under one attended, count-specific grant on one exact image. Each train homes both regulators. The first failure ends the series and starts recovery. Read the reports offline with `tools/pressure_cadence_report.py`.
 
 The [attended head-free motion check](docs/pi_development_workflow_plan.md#lab-94-head-free-motion-2002) uses `--motion-candidate` to qualify coordinated XY completion on LC-001. Selected 2002 homes Z, X and Y and checks three short moves with one rejected completion post.
 
@@ -594,7 +594,7 @@ session closes early, inspect `windows_attendance` and
 release SAFE and final status receipts.
 
 To preview the [passive Production checks](docs/pi_development_workflow_plan.md#passive-production-checks)
-on the same inhibited fixture, use the measured Production image and this offline command.
+on the same inhibited fixture, use the pinned Production or M1B Pressure candidate and this offline command.
 
 ```powershell
 .\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host 192.168.0.51 --run-id $run --production-service-candidate $candidate --output-root $evidence --dry-run
@@ -4834,6 +4834,14 @@ The integration gate runs the host firmware tests and builds the Production diag
 ```powershell
 powershell -ExecutionPolicy Bypass -File firmware/scripts/run_fw_checks.ps1 -Config Debug
 ```
+
+For regulator qualification, the Pressure profile adds only the existing attended 2149 probe and 2104 workload with trace and home measurements to Production. Build it in isolation with
+
+```powershell
+powershell -ExecutionPolicy Bypass -File firmware/scripts/run_fw_checks.ps1 -Config Debug -DiagnosticsProfile Pressure
+```
+
+The ignored output is `firmware/artifacts/pressure/LabCraft_firmware_pressure.bin`. Both optional profiles leave the tracked Production binary alone. HIL requires a separate reviewed candidate commit with the exact built bytes at the canonical artifact path. Never merge the bench image into the release branch. See the [attended workflow](docs/pi_development_workflow_plan.md#lab-18-attended-open-air-2104).
 
 To build the full Developer diagnostics with the same compiler settings, select that profile explicitly:
 

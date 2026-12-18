@@ -78,9 +78,12 @@ def simulated_permit():
     return SimpleNamespace(binding=binding(), check=lambda: None, write=lambda operation: operation())
 
 
-def test_each_case_on_wire_and_bound_evidence(tmp_path, monkeypatch):
+@pytest.mark.parametrize("image", [hil_pilot_contract.PRODUCTION_SERVICE_IMAGE, hil_pilot_contract.M1B_PRESSURE_IMAGE])
+def test_each_case_on_wire_and_bound_evidence(tmp_path, monkeypatch, image):
     ports = serial_fixture(monkeypatch)
-    assert service.collect(simulated_permit(), "offline", tmp_path) == 0
+    permit = simulated_permit()
+    permit.binding["image"] = image
+    assert service.collect(permit, "offline", tmp_path) == 0
     observed = json.loads((tmp_path / "production-service.json").read_bytes())
     assert [c["exit_code"] for c in observed["cases"]] == [0, 0, 0, 2]
     assert [r["name"] for r in service.analyze(observed["cases"])] == list(load_manifest(service.SUITE).required_host_checks)

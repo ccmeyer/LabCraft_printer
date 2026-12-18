@@ -1276,6 +1276,8 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
 
     profile = args.profile.upper()
     envelope = attended_pressure is not None and attended_pressure.selector == 2019
+    cadence_export = attended_pressure is not None and attended_pressure.selector == 2149 and profile == "FULL"
+    cadence_frames = []
     profile_map = {"SAFE": 0, "FULL": 1}
     if profile not in profile_map:
         print(f"Unsupported profile '{profile}'. Supported profiles: SAFE, FULL.")
@@ -1453,7 +1455,7 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
         # changing CommCodec TLV parsing rules. TAG_PROFILE remains authoritative.
         tlvs = bytes([TAG_P1, 1, profile_val])
         pressure_trace_requested = bool(getattr(args, "pressure_trace", False) or custom_trace_config is not None)
-        tlvs += bytes([TAG_P2, 1, 1 if pressure_trace_requested else 0])
+        tlvs += bytes([TAG_P2, 1, int(pressure_trace_requested or cadence_export)])
         pressure_trace_test = getattr(args, "pressure_trace_test", None)
         pressure_sweep_suite = getattr(args, "pressure_sweep_suite", None)
         gripper_seal_suite = bool(getattr(args, "gripper_seal_suite", False))
@@ -1846,6 +1848,10 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
                             )
                         continue
                     if TAG_TRACE_KIND in tlv:
+                        if cadence_export:
+                            # Preserve the CRC-checked result payload, including run and chunk headers.
+                            cadence_frames.append(frame.hex())
+                            continue
                         trace_kind = int.from_bytes(tlv.get(TAG_TRACE_KIND, b"\x00"), "little")
                         trace_format = int.from_bytes(tlv.get(TAG_TRACE_FORMAT, b"\x00"), "little")
                         chunk_index = int.from_bytes(tlv.get(TAG_TRACE_CHUNK_INDEX, b"\x00\x00"), "little")
@@ -2195,6 +2201,8 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
         }
         if reset_capture is not None:
             report["reset_capture"] = reset_capture
+        if cadence_export:
+            report["trace_frames_hex"] = cadence_frames
         write_json_atomic(args.out, report)
         if trace_chunks:
             result_name_by_id = {int(r["test_id"]): str(r.get("name") or "") for r in results}

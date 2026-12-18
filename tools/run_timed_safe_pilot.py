@@ -191,6 +191,8 @@ def execute(args, parent, *, started, started_utc, run=invoke):
             if open_air:
                 scope = dict(Attended2104Id=args.run_id, CandidateCommit=[candidate],
                              AttendedConfirmation=args.attended_confirmation)
+                if getattr(args, "pressure_trains", 1) > 1:
+                    scope["PressureTrains"] = str(args.pressure_trains)
             if motion:
                 scope = dict({"Attended2019Id" if envelope else "Attended2002Id": args.run_id}, CandidateCommit=[candidate],
                              AttendedConfirmation=args.attended_confirmation)
@@ -238,7 +240,7 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                 if service:
                     witness = probe["qualification_raw"]
                     ids = [r["details"]["run_id"] for r in rows] + [probe["prior_run_id"], witness["run_id"]]
-                    if (len(set(ids)) != len(ids) or stages[0]["artifact_sha256"] != contract.PRODUCTION_SERVICE_IMAGE
+                    if (len(set(ids)) != len(ids) or not contract.service_image_allowed(stages[0]["artifact_sha256"])
                             or observed["binding"]["suite"] != analyzer.SUITE
                             or observed["binding"]["machine_uuid"] != contract.LC001_MACHINE_UUID
                             or contract.safe_boot_count(witness) != probe["mcu_boot_count"]):
@@ -273,10 +275,9 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                         or checked["boot"] != probe["mcu_boot_count"]):
                     raise ValueError("Windows could not corroborate motion completion evidence")
             elif open_air:
-                checked = pressure_cadence_report.analyze(probe["pressure_report"])
-                if (dict(checked, report_sha256=probe["collector_evidence"]["sha256"]) != record[measurement]
-                        or type(checked["home_ms"]) is not int or checked["home_ms"] < 0):
-                    raise ValueError("Windows could not corroborate the Pi pressure timing report")
+                record["pressure_traces"] = replay_pressure_trains(
+                    probe, getattr(args, "pressure_trains", 1), stages[0]["live_build_stamp"], root)
+                record["pressure_trace"] = record["pressure_traces"][0]
             else:
                 artifacts = create_run_artifacts("LC-001", output_root=root / "qualification")
                 if idle:
@@ -306,6 +307,42 @@ def execute(args, parent, *, started, started_utc, run=invoke):
         workflow._atomic_json(path, record)
 
 
+def replay_pressure_trains(first, count, stamp, root):
+    contract.pressure_confirmation(count)
+    trials = [first, *first.get("additional_trains", [])]
+    if len(trials) != count:
+        raise ValueError("Incomplete pressure train inventory")
+    seen = {first.get("prior_run_id")}
+    records = []
+    for ordinal, trial in enumerate(trials, 1):
+        raw = trial["pressure_report"]
+        checked = pressure_cadence_report.analyze(raw)
+        if (trial["status"] != "passed" or trial["flash_count"] != 0 or raw["run_id"] in seen
+                or dict(checked, report_sha256=trial["collector_evidence"]["sha256"]) != trial["pressure_validation"]
+                or checked["build_stamp"] != stamp or checked["boot"] != first["mcu_boot_count"]
+                or trial["mcu_boot_count"] != checked["boot"] or type(checked["home_ms"]) is not int or checked["home_ms"] < 0):
+            raise ValueError("Windows could not corroborate the Pi pressure timing report")
+        if count > 1:
+            if (trial.get("ordinal") != ordinal or trial["firmware_state_sha256"] != first["firmware_state_sha256"]
+                    or trial["prior_run_id"] != first["prior_run_id"]):
+                raise ValueError("Pressure series lost its original SAFE witness or train order")
+            pressure_cadence_report.verify_train(raw, ordinal)
+        seen.add(raw["run_id"])
+        trace = pressure_cadence_report.decode_export(raw)
+        data = pressure_cadence_report.trace_bytes(trace)
+        digest = hashlib.sha256(data).hexdigest()
+        if digest != trial["pressure_trace"]["sha256"]:
+            raise ValueError("Decoded Windows trace differs from the Pi artifact")
+        filename = pressure_cadence_report.TRACE_FILE
+        path = root / (filename if ordinal == 1 else f"train-{ordinal:02d}-{filename}")
+        with path.open("xb") as output:
+            output.write(data)
+        records.append(dict(path=str(path), sha256=digest, run_id=trace["run_id"], channel=trace["recorded_channel"],
+                            samples=len(trace["samples"]), events=len(trace["events"]), chunks=trace["chunks"],
+                            timing=checked))
+    return records
+
+
 def main(argv=None):
     started = time.monotonic()
     started_utc = datetime.now(timezone.utc).isoformat()
@@ -314,12 +351,13 @@ def main(argv=None):
     parser.add_argument("--ssh-identity-file", type=Path)
     parser.add_argument("--run-id", required=True)
     candidates = parser.add_mutually_exclusive_group()
-    candidates.add_argument("--production-service-candidate", help="Exact HEAD carrying the measured Production image for passive service checks")
+    candidates.add_argument("--production-service-candidate", help="Exact HEAD carrying a pinned Production or Pressure image for passive service checks")
     candidates.add_argument("--app-mcu-candidate", help="Exact reviewed HEAD for the attended app transport suite")
     candidates.add_argument("--pressure-candidate", help="Exact reviewed HEAD for the count-only sensor diagnostic")
     candidates.add_argument("--envelope-candidate", help="Exact Production candidate for attended 2019")
     candidates.add_argument("--motion-candidate", help="Exact reviewed HEAD for attended head-free 2002")
     candidates.add_argument("--open-air-candidate", help="Exact reviewed HEAD for attended FULL 2104")
+    parser.add_argument("--pressure-trains", type=int, default=1, help="1-10 trains under a count-specific 2104 grant")
     parser.add_argument("--attended-confirmation")
     parser.add_argument("--operator")
     parser.add_argument("--expires-utc")
@@ -340,7 +378,10 @@ def main(argv=None):
             raise ValueError("A fresh attended Production motion grant is required")
         if args.motion_candidate and args.execute and args.attended_confirmation != contract.ATTENDED_2002:
             raise ValueError("A fresh attended head-free motion grant is required")
-        if args.open_air_candidate and args.execute and args.attended_confirmation != contract.ATTENDED_2104:
+        phrase = contract.pressure_confirmation(args.pressure_trains)
+        if args.pressure_trains != 1 and not args.open_air_candidate:
+            raise ValueError("Pressure train repetitions require --open-air-candidate")
+        if args.open_air_candidate and args.execute and args.attended_confirmation != phrase:
             raise ValueError("A fresh attended open-air fixture confirmation is required")
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.:-]*", args.pi_host):
             raise ValueError("Expected a Pi hostname or address")
@@ -351,7 +392,8 @@ def main(argv=None):
             raise ValueError("A fresh attended passive Production fixture confirmation is required")
         candidate = args.envelope_candidate or args.production_service_candidate or args.motion_candidate or args.app_mcu_candidate or args.open_air_candidate or args.pressure_candidate
         images = (firmware.local_pilot_images([candidate], RELEASE_TAG, head, single_candidate=True,
-                                              production_service=bool(args.production_service_candidate))
+                                              production_service=bool(args.production_service_candidate),
+                                              pressure_trains=args.pressure_trains if args.open_air_candidate else None)
                   if candidate else firmware.local_pilot_images(list(CANDIDATES), RELEASE_TAG, head))
         tag_commit = firmware._git_text(firmware.REPO_ROOT, "rev-parse", RELEASE_TAG + "^{commit}")
         release = firmware._git_bytes(firmware.REPO_ROOT, f"{RELEASE_TAG}:{firmware.ARTIFACT_RELATIVE_PATH}")
@@ -383,8 +425,9 @@ def main(argv=None):
                 return 0
             if args.open_air_candidate:
                 print(json.dumps({"run_id": args.run_id, "action": "attended-2104", "images": images, "release": RELEASE_TAG,
-                    "selector": 2149, "train_count": 1, "sequence": ["candidate SAFE", "SAFE selector probe",
-                    "home both regulators and run open-air 2104", "release SAFE"], "recovery_reserve_s": 600}, indent=2))
+                    "selector": 2149, "train_count": args.pressure_trains, "sequence": ["candidate SAFE", *(["SAFE selector probe",
+                    "home both regulators and run open-air 2104", "verify idle, export and check samples and events"] * args.pressure_trains),
+                    "release SAFE"], "recovery_reserve_s": 600}, indent=2))
                 return 0
             print(json.dumps({"run_id": args.run_id, "phases": STEPS, "images": images, "release": RELEASE_TAG,
                               **({"selector": 1049, "sequence": ["candidate SAFE", "count-only pressure diagnostic", "release SAFE"]}

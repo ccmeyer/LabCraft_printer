@@ -5,6 +5,10 @@ import json
 from pathlib import Path
 
 
+TRACE_FILE = "pressure-trace-2104.json"
+TRACE_NAME = "pressure_recovery_trace_dual_interleaved"
+
+
 def validate_attended_handshake(report):
     checks = report["host_checks"]
     required = {"hello_ack", "selftest_start_ack", "goodbye_ack", "goodbye_done"}
@@ -37,6 +41,9 @@ def analyze(report):
             or type(boot) is not int or not 0 < boot <= 0xffffffff):
         raise ValueError("Missing candidate build or boot witness")
     summary = rows[3]["metrics"]
+    qualified = rows[0]["metrics"].get("pr_qual") == 1
+    if qualified:
+        home = verify_train(report)
     if (rows[2]["metrics"].get("channels") != 2 or [summary[k] for k in ("idle", "count", "complete")] != [1, 20, 1]
             or summary.get("limit") != "none"):
         raise ValueError("Missing regulator home, command completion or idle teardown")
@@ -62,6 +69,9 @@ def analyze(report):
             raise ValueError(f"Inconsistent evidence for pulse {i + 1}")
         previous_start = elapsed
         ch = channels["refuel" if i % 2 else "print"]
+        if qualified:
+            # Software position and the GPIO command at the timer start.
+            ch.setdefault("positions", []).append(m["pos"])
         ch["starts"] += 1
         ch["worst_schedule_slip_ms"] = max(ch["worst_schedule_slip_ms"], late)
         ch["worst_nominal_slip_ms"] = max(ch["worst_nominal_slip_ms"], elapsed - 25 * i)
@@ -70,9 +80,166 @@ def analyze(report):
         ch["freshness_only_ms"] += m["stale_ms"]
         ch["fresh_but_unready_ms"] += m["reg_ms"]
         ch["overlapping_or_unknown_ms"] += m["mixed_ms"]
+    if qualified:
+        for name, ch in channels.items():
+            port = name[0]
+            ch["home"] = dict(start_steps=home[port + "_pos"], seek_steps=home[port + "_seek"],
+                              release_steps=home[port + "_rel"], release_ms=home[port + "_ms"],
+                              end_steps=home[port + "_end"])
+            ch["setup_ms"] = dict(first_position_change=summary[port + "m"], rise_1_count=summary[port + "1"],
+                                  rise_5_counts=summary[port + "5"], settled=summary[port + "_setup"])
     return {"channels": channels, "build_stamp": stamp, "boot": boot, "home_ms": rows[2]["metrics"].get("home_ms"),
             "first_due_to_last_start_ms": previous_start, "print_setup_ms": summary["p_setup"],
             "refuel_setup_ms": summary["r_setup"], "status": "complete"}
+
+
+def verify_train(report, ordinal=None):
+    """Pressure builds start on refuel and switch the recorder after each success."""
+    home = report["results"][2]["metrics"]
+    summary = report["results"][3]["metrics"]
+    if (report["results"][0]["metrics"].get("pr_qual") != 1
+            or type(home.get("trace_ch")) is not int or home["trace_ch"] not in (0, 1)
+            or (ordinal is not None and home["trace_ch"] != ordinal % 2)):
+        raise ValueError("Missing or unexpected pressure recorder channel")
+    if type(home.get("home_ms")) is not int or not 0 <= home["home_ms"] <= 0xffffffff:
+        raise ValueError("Missing home timing")
+    for port in ("p", "r"):
+        for field in ("pos", "seek", "rel", "ms", "end"):
+            value = home.get(f"{port}_{field}")
+            if type(value) is not int or not -(2**31) <= value < 2**31 or (field != "pos" and value < 0):
+                raise ValueError("Incomplete pressure home evidence")
+        if not 0 < home[f"{port}_rel"] <= 6400 or home[f"{port}_rel"] % 400:
+            raise ValueError("Unexpected pre-fine backoff")
+        if home[f"{port}_end"] != 100:
+            raise ValueError("Unexpected final home backoff")
+        if home[f"{port}_ms"] > home["home_ms"]:
+            raise ValueError("Release time exceeds total home time")
+        setup = summary.get(port + "_setup")
+        if type(setup) is not int or not 0 <= setup <= 0xffffffff:
+            raise ValueError("Missing setup duration")
+        for suffix in ("m", "1", "5"):
+            value = summary.get(port + suffix)
+            if type(value) is not int or not -1 <= value <= setup:
+                raise ValueError("Invalid setup observation")
+        if summary[port + "5"] >= 0 and not 0 <= summary[port + "1"] <= summary[port + "5"]:
+            raise ValueError("Pressure rise timestamps out of order")
+    for pulse in report["results"][4:]:
+        m = pulse["metrics"]
+        if (type(m.get("pos")) is not int or not 0 <= m["pos"] < 100000
+                or type(m.get("vent")) is not int or m["vent"] != 0):
+            raise ValueError("Missing position, travel boundary or vent open at pulse start")
+    return home
+
+
+def assess_vented_staging(traces, channel, *, proposed_position, verified_travel,
+                          stopping_allowance, setup_allowance):
+    """Screen a proposed Test 5 position offline. Never emit or authorize a move.
+
+    All input bounds are in controller steps from the same verified home.
+    Setup allowance must independently bound repressurization and settling.
+    Measurements at home can disprove a bound, but cannot establish it near end of travel.
+    """
+    limit = 100000  # PressureRegulator::_stepLimit, unchanged in qualification.
+    if channel not in ("print", "refuel") or not traces:
+        raise ValueError("Select one measured regulator")
+    bounds = (proposed_position, verified_travel, stopping_allowance, setup_allowance)
+    if not all(type(value) is int and 0 < value <= 0x7fffffff for value in bounds):
+        raise ValueError("Missing positive, independently verified travel bounds")
+    if limit + stopping_allowance >= verified_travel:
+        raise ValueError("Insufficient overrun margin at the automatic home threshold")
+    if proposed_position + setup_allowance >= limit:
+        raise ValueError("Repressurization could trigger homing before the first pulse")
+    seen = set()
+    starts, trains = [], []
+    for trace in traces:
+        if (trace["recorded_channel"] != channel or trace["run_id"] in seen
+                or trace["build_stamp"] != traces[0]["build_stamp"] or trace["boot"] != traces[0]["boot"]):
+            raise ValueError("Mixed or duplicate staging evidence")
+        seen.add(trace["run_id"])
+        positions = trace["pulse_positions"][channel]
+        end = trace["home"][channel[0] + "_end"]
+        if (len(positions) != 10 or end != 100
+                or not all(type(v) is int and end <= v < limit for v in positions)
+                or positions[-1] <= positions[0]):
+            raise ValueError("Missing or inconclusive forward travel evidence")
+        starts.append(positions[0] - end)
+        trains.append(positions[-1] - positions[0])
+    if max(starts) >= setup_allowance:
+        raise ValueError("Setup allowance does not cover the measured travel with margin")
+    return dict(channel=channel, observations=len(seen), maximum_observed_setup=max(starts),
+                minimum_observed_train_travel=min(trains), remaining_after_setup_bound=limit - proposed_position - setup_allowance,
+                physical_verification_required=True)
+
+
+def decode_export(report):
+    """Replay the CRC-checked UART payloads against the same train's frozen recorder counts."""
+    if __package__:
+        from . import run_selftest as uart
+    else:
+        import run_selftest as uart
+
+    cadence = analyze(report)
+    run = report["run_id"]
+    row = report["results"][3]
+    counts = row["metrics"]
+    if (not 0 < run <= 0xffffffff or row["name"] != TRACE_NAME[:32]
+            or report["results"][0]["metrics"].get("trace_2104") != 1):
+        raise ValueError("Missing attended 2104 trace identity")
+    # V1 wire record sizes, recorder capacities and 80-byte export chunks from Diagnostics.cpp.
+    streams = {uart.TRACE_KIND_SAMPLES: ("samples", uart.TRACE_FORMAT_SAMPLE_V1, counts.get("sc"), 20, 512),
+               uart.TRACE_KIND_EVENTS: ("events", uart.TRACE_FORMAT_EVENT_V1, counts.get("ec"), 8, 192)}
+    for name, _, count, _, capacity in streams.values():
+        if type(count) is not int or not 0 < count <= capacity:
+            raise ValueError(f"Invalid captured {name} count: {count}")
+    parts = {kind: {} for kind in streams}
+    for encoded in report["trace_frames_hex"]:
+        frame = bytes.fromhex(encoded)
+        fields = uart.parse_tlvs(frame[2:])
+        if (frame[:1] != bytes([uart.CMD_SELFTEST_RESULT]) or sum(2 + len(v) for v in fields.values()) != len(frame) - 2
+                or fields.get(uart.TAG_TEST_ID) != (2104).to_bytes(2, "little")
+                or fields.get(uart.TAG_NAME) != TRACE_NAME.encode() or fields.get(uart.TAG_PASS) != b"\x01"
+                or fields.get(uart.TAG_RUN_ID) != run.to_bytes(4, "little")):
+            raise ValueError("Malformed or unrelated 2104 trace frame")
+        kind = uart._tlv_u8(fields, uart.TAG_TRACE_KIND)
+        if kind not in streams:
+            raise ValueError("Unexpected 2104 trace kind")
+        name, fmt, count, size, _ = streams[kind]
+        total = (count * size + 79) // 80
+        index_bytes = fields.get(uart.TAG_TRACE_CHUNK_INDEX, b"")
+        index = int.from_bytes(index_bytes, "little")
+        chunk = fields.get(uart.TAG_TRACE_PAYLOAD, b"")
+        if (fields.get(uart.TAG_TRACE_FORMAT) != bytes([fmt]) or len(index_bytes) != 2 or index >= total
+                or fields.get(uart.TAG_TRACE_CHUNK_TOTAL) != total.to_bytes(2, "little")
+                or len(chunk) != min(80, count * size - index * 80)):
+            raise ValueError(f"Invalid {name} chunk header or length at index {index}")
+        if parts[kind].setdefault(index, chunk) != chunk:
+            raise ValueError(f"Conflicting {name} chunk at index {index}")
+    home = report["results"][2]["metrics"]
+    # Legacy LAB-95 images exported print only.
+    channel = home.get("trace_ch", 0)
+    if type(channel) is not int or channel not in (0, 1):
+        raise ValueError("Invalid recorded pressure channel")
+    artifact = dict(test_id=2104, selector=2149, recorded_channel=("print", "refuel")[channel], name=TRACE_NAME, run_id=run, build_stamp=cadence["build_stamp"],
+                    boot=cadence["boot"], summary=counts, chunks={})
+    if "trace_ch" in home and report["results"][0]["metrics"].get("pr_qual") != 1:
+        raise ValueError("Missing Pressure qualification capability")
+    if "trace_ch" in home:
+        artifact["home"] = dict(home)
+        artifact["pulse_positions"] = {port: row["positions"] for port, row in cadence["channels"].items()}
+    for kind, (name, fmt, count, size, _) in streams.items():
+        expected = range((count * size + 79) // 80)
+        missing = set(expected).difference(parts[kind])
+        if missing:
+            raise ValueError(f"Missing {name} chunks: {sorted(missing)}")
+        artifact[name] = uart.decode_trace_payload(kind, fmt, b"".join(parts[kind][i] for i in expected))
+        if len(artifact[name]) != count:
+            raise ValueError(f"Decoded {name} count differs from the MCU count")
+        artifact["chunks"][name] = len(expected)
+    return artifact
+
+
+def trace_bytes(artifact):
+    return (json.dumps(artifact, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
 
 
 if __name__ == "__main__":
@@ -80,6 +247,10 @@ if __name__ == "__main__":
     parser.add_argument("report", type=Path)
     args = parser.parse_args()
     try:
-        print(json.dumps(analyze(json.loads(args.report.read_bytes())), indent=2))
+        report = json.loads(args.report.read_bytes())
+        result = analyze(report)
+        if "trace_frames_hex" in report:
+            result["verified_trace_chunks"] = decode_export(report)["chunks"]
+        print(json.dumps(result, indent=2))
     except (OSError, KeyError, TypeError, ValueError) as exc:
         parser.exit(2, f"Invalid pressure report: {exc}\n")
