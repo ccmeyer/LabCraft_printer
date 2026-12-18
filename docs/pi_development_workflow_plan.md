@@ -912,7 +912,7 @@ to powered operations. Offline replay evidence and fixture sources are under
 ### Passive Production checks
 
 Use a fresh UUID and the exact pushed HEAD carrying the pinned 311,632-byte
-Production or 316,384-byte M1B Pressure image. Both paths check the complete
+Production or 319,376-byte M1B.2B Pressure image from `22426be6`. Both paths check the complete
 SHA-256 in `tools/hil_pilot_contract.py`. Rebuilding changes the stamp and requires
 review of the new digest. The attended fixture requires both pressure sensors connected,
 both outlets head-free, empty gripper, ambient pressure, motor power inhibited
