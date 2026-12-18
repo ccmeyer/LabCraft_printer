@@ -4835,7 +4835,7 @@ The integration gate runs the host firmware tests and builds the Production diag
 powershell -ExecutionPolicy Bypass -File firmware/scripts/run_fw_checks.ps1 -Config Debug
 ```
 
-For regulator qualification, the Pressure profile adds only the existing attended 2149 probe and 2104 workload with trace and home measurements to Production. Build it in isolation with
+For regulator qualification, the Pressure profile adds only the existing attended 2149 probe and 2104 workload with trace and home measurements to Production. The [2104 timing checks](docs/pi_development_workflow_plan.md#lab-18-attended-open-air-2104) require verified one-shot completion and microsecond spacing. Historical images without the timing marker cannot start this pilot. Build it in isolation with
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File firmware/scripts/run_fw_checks.ps1 -Config Debug -DiagnosticsProfile Pressure

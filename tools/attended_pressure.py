@@ -112,6 +112,8 @@ class PressureSession:
             raise ValueError("Changed MCU boot or unsupported attended selector")
         if self.selector == 2149 and rows[0]["metrics"].get("trace_2104") != 1:
             raise ValueError("The candidate lacks attended pressure trace export")
+        if self.selector == 2149 and rows[0]["metrics"].get("timer_2104") != 1:
+            raise ValueError("The candidate lacks verified valve timer evidence")
         if self.qualification and rows[0]["metrics"].get("pr_qual") != 1:
             raise ValueError("Missing live Pressure qualification capability")
 

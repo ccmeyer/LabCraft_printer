@@ -303,7 +303,7 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
 			  _gripperRefreshResetRequested = true;
 			  // Reset any stale state and request HELLO_ACK
 			  discardPressureRegulatorResume();
-			  _paused = _gantryMotionFailureLatched; _pauseRequested = false;
+			  _paused = _gantryMotionFailureLatched || _dispenseFailureLatched; _pauseRequested = false;
 		  _seqEpoch=0; _lastSeq8=0; _currentCmdNum=0; _lastExecutedCmdNum=0;
 		  _resumeRequested = false; _clearRequested = false;
 		  _shutdownRequested = false;
@@ -415,10 +415,10 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
 		return enqueueAckFromISR(ack, pxHigherPriorityTaskWoken);
 	}
 
-	// A terminal gantry failure is recoverable only through CMD_CLEAR. Keep the
+	// A terminal gantry or dispense failure requires CMD_CLEAR. Keep the
 	// expected frontier fixed so no normal command can become accepted while
 	// the failure latch is active. Control commands were handled above.
-	if (_gantryMotionFailureLatched) {
+	if (_gantryMotionFailureLatched || _dispenseFailureLatched) {
 		ack.ackResult = ACK_RESULT_BUSY;
 		return enqueueAckFromISR(ack, pxHigherPriorityTaskWoken);
 	}
@@ -1297,6 +1297,30 @@ void Orchestrator::sampleOrchStack(uint8_t phase) {
   _orchStackCmdNum = _currentCmdNum;
 }
 
+void Orchestrator::latchDispenseFailure() {
+  if (_dispenseFailureLatched) return;
+  _dispenseFailureLatched = true;
+  _paused = true;
+  _pressurePauseDeferred = false;
+  cancelCurrent();
+  PressureRegulator::regP().pause();
+#if (LC_PRESSURE_PORTS > 1)
+  PressureRegulator::regR().pause();
+#endif
+  discardPressureRegulatorResume();
+  Logger::instance()->log("[Dispense] stopped, result=%u timer_fault=%u\r\n",
+      unsigned(Printer::instance()->hostResult()), unsigned(Printer::instance()->timerFaulted()));
+}
+
+bool Orchestrator::waitForHostDispense() {
+  const bool signalled = waitForBit(BIT_PRINTING_DONE);
+  if (!signalled) return false; // Pause, clear or shutdown owns the interruption.
+  auto* printer = Printer::instance();
+  if (printerCommandSucceeded(signalled, printer->hostResult(), printer->timerFaulted())) return true;
+  if (!_clearRequested && !_shutdownRequested) latchDispenseFailure();
+  return false;
+}
+
 bool Orchestrator::waitForBit(EventBits_t bit, uint8_t orchStackPhase) {
   const TickType_t ticks = pdMS_TO_TICKS(50);
   const TickType_t sampleEvery = msToAtLeast1Tick(200u);
@@ -1415,6 +1439,8 @@ void Orchestrator::_run() {
 	    MX_GRIPPER_DisableDeferredRefresh();
 	  }
 	  drainAckQueue();
+    auto* printer = Printer::instance();
+    if (printer && printer->timerFaulted()) latchDispenseFailure();
 	  if (_autonomousHomeFailureRequested) {
 	    _autonomousHomeFailureRequested = false;
 	    latchHomeFailure("autonomous_home_failed");
@@ -1437,6 +1463,10 @@ void Orchestrator::_run() {
 	      }
 
 	  if (_resumeRequested) {
+		if (_dispenseFailureLatched) {
+		    _resumeRequested = false;
+		    continue;
+		}
 		if (_homeFailureLatched) {
 			Logger::instance()->log("[Home] Resume ignored while failure is latched\r\n");
 			_resumeRequested = false;
@@ -1525,7 +1555,7 @@ void Orchestrator::_run() {
 			case CMD_DISPENSE:
 			case CMD_DISPENSE_PRINT:
 			case CMD_DISPENSE_REFUEL:
-			  resumedCommandCompleted = waitForBit(BIT_PRINTING_DONE);
+			  resumedCommandCompleted = waitForHostDispense();
 			  break;
 			case CMD_GRIPPER_OPEN:
 			case CMD_GRIPPER_CLOSE:
@@ -1590,9 +1620,11 @@ void Orchestrator::_run() {
             BIT_LED_DONE|BIT_STEPPER1_DONE|BIT_STEPPER2_DONE|BIT_STEPPER3_DONE|BIT_PRINTING_DONE|BIT_FLASH_PRINT_DONE|BIT_GRIPPER_DONE|
             BIT_HOME_X_DONE|BIT_HOME_Y_DONE|BIT_HOME_Z_DONE|BIT_HOME_P_DONE|BIT_HOME_R_DONE);
 
-        const bool clearSettled = homesSettled && printerSettled;
+        const bool clearSettled = homesSettled && printerSettled &&
+            Printer::instance()->clearTimerFaultIfIdle();
 		if (clearSettled) {
 		  clearGantryMotionFailure();
+          _dispenseFailureLatched = false;
 		}
         _paused = !clearSettled;
         _homeFailureLatched = !homesSettled;
@@ -1631,7 +1663,8 @@ void Orchestrator::_run() {
 	// if a flash cycle is underway, wait until it's done
     if (_flashInProgress) {
       (void)waitForBit(BIT_FLASH_DONE);
-      // _flashInProgress is cleared by the flash task
+      // Check any timer fault or interruption before dispatching more work.
+      continue;
     }
 
     Command cmd;
@@ -1640,6 +1673,10 @@ void Orchestrator::_run() {
         // Flush any queue ACKs generated for this command before a long-running
         // handler like CMD_SELFTEST_START enters its execution path.
         drainAckQueue();
+        if (printer && printer->timerFaulted()) {
+          latchDispenseFailure();
+          continue;
+        }
         // We got a real command—execute it
         _inFlight = cmd;
         CrashLog_SetActiveContext(CRASH_TASK_ORCH, static_cast<uint8_t>(cmd.cmd));
@@ -1828,19 +1865,19 @@ void Orchestrator::executeCommand(const Command &cmd) {
         case CMD_DISPENSE: {
           // param p1 = pulse width in microseconds, p2 = rate in Hz
 			Printer::instance()->enqueue(cmd.p1, cmd.p2, PulseMode::BOTH, BIT_PRINTING_DONE);
-			commandCompleted = OrchestratorCompletionPolicy::didInterruptibleWaitComplete(waitForBit(BIT_PRINTING_DONE));
+			commandCompleted = waitForHostDispense();
           break;
         }
         case CMD_DISPENSE_PRINT: {
           // param p1 = pulse width in microseconds, p2 = rate in Hz
 			Printer::instance()->enqueue(cmd.p1, cmd.p2, PulseMode::PRINT_ONLY, BIT_PRINTING_DONE);
-			commandCompleted = OrchestratorCompletionPolicy::didInterruptibleWaitComplete(waitForBit(BIT_PRINTING_DONE));
+			commandCompleted = waitForHostDispense();
           break;
         }
         case CMD_DISPENSE_REFUEL: {
           // param p1 = pulse width in microseconds, p2 = rate in Hz
 			Printer::instance()->enqueue(cmd.p1, cmd.p2, PulseMode::REFUEL_ONLY, BIT_PRINTING_DONE);
-			commandCompleted = OrchestratorCompletionPolicy::didInterruptibleWaitComplete(waitForBit(BIT_PRINTING_DONE));
+			commandCompleted = waitForHostDispense();
           break;
         }
         case CMD_INIT_FLASH: {

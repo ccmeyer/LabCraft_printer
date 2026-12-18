@@ -33,6 +33,7 @@ TEST(PrinterCompletionBitsTests, RecoverableNoAckResultsAreClassified) {
     CHECK_TRUE(printerDispenseResultIsRecoverableNoAck(PrinterDispenseResult::Cancelled));
     CHECK_TRUE(printerDispenseResultIsRecoverableNoAck(PrinterDispenseResult::GateTimeout));
     CHECK_TRUE(printerDispenseResultIsRecoverableNoAck(PrinterDispenseResult::FlashScheduleFailed));
+    CHECK_TRUE(printerDispenseResultIsRecoverableNoAck(PrinterDispenseResult::TimerFailed));
 }
 
 TEST(PrinterCompletionBitsTests, OnlyCompletedDispenseCanClaimDeferredRefresh) {
@@ -41,4 +42,16 @@ TEST(PrinterCompletionBitsTests, OnlyCompletedDispenseCanClaimDeferredRefresh) {
     CHECK_FALSE(printerDispenseResultCanClaimDeferredRefresh(PrinterDispenseResult::Cancelled));
     CHECK_FALSE(printerDispenseResultCanClaimDeferredRefresh(PrinterDispenseResult::GateTimeout));
     CHECK_FALSE(printerDispenseResultCanClaimDeferredRefresh(PrinterDispenseResult::FlashScheduleFailed));
+    CHECK_FALSE(printerDispenseResultCanClaimDeferredRefresh(PrinterDispenseResult::TimerFailed));
+}
+
+TEST(PrinterCompletionBitsTests, DoneCannotOverrideFaultOrCreditCancelledWork) {
+    CHECK_FALSE(printerCommandSucceeded(false, PrinterDispenseResult::Completed, false));
+    CHECK_FALSE(printerCommandSucceeded(true, PrinterDispenseResult::Completed, true));
+    CHECK_TRUE(printerCommandSucceeded(true, PrinterDispenseResult::Completed, false));
+    CHECK_FALSE(printerCommandSucceeded(true, PrinterDispenseResult::Idle, false));
+    CHECK_FALSE(printerCommandSucceeded(true, PrinterDispenseResult::TimerFailed, false));
+    CHECK_FALSE(printerCommandSucceeded(true, PrinterDispenseResult::Cancelled, false));
+    CHECK_FALSE(printerCommandSucceeded(true, PrinterDispenseResult::GateTimeout, false));
+    CHECK_FALSE(printerCommandSucceeded(true, PrinterDispenseResult::FlashScheduleFailed, false));
 }

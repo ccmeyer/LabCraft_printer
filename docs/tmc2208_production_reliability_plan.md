@@ -63,11 +63,29 @@ Record repeats, outliers and unavailable measurements. Use these traces to propo
 
 Use the Production-based Pressure build for the [attended 2104 workflow](pi_development_workflow_plan.md#lab-18-attended-open-air-2104). Retain Production on the integration branch. Compare flash space for Production, Pressure and Developer. Exercise the grant, trace export, interrupted series and released recovery with simulated hardware. Do not change control thresholds, induce faults on hardware or count a simulated run as a measurement.
 
-#### 1B.2 — Attended fixture and normal response
+#### 1B.2 — Original attended baseline
 
-After separate approval, verify the shared-PDN TMC2208 fixture, installed identity, external evidence and recovery path. Start with inhibited passive sampling, idle noise and driver configuration. Under a separate open-air grant, measure ordinary reference homes and interleaved pulses. Start with a single train and review it before requesting repeats. Compare release backoff, steps to the first pulse, first movement, pressure rises, settling, sample ages and pulse gaps. Obtain repeats of both recorder channels. Keep idle, commanded home, manual reset and loaded observations separate. Record gaps where no approved fixture measures them.
+Retain the original passive and first open-air runs as the pre-fix baseline. The passive checks passed. The open-air collector rejected start 19 because it shared a millisecond with start 18 after a pressure wait. Keep that verdict and the original evidence. It does not establish electrical overlap or explain the customer's automatic-home failure.
+
+#### 1B.2A — Enforce paired spacing and verify timer completion locally
+
+[LAB-115](https://linear.app/labcraft-workspace/issue/LAB-115/1b2a-enforce-paired-pulse-spacing-and-verify-valve-timer-completion-on) · Local verification only
+
+Adapt the scheduler from `232fdc21` to the existing TMC2208 timers and fault handling. Leave the shared PDN wiring and driver setup unchanged. Measure each paired interval from the previous successful start, check pressure again after refuel preparation, and verify stopped counters and rollover before crediting completion. Preserve flash timing and the pressure recovery trigger. A failed timer must stop progression through both normal and resumed commands. Clear only after cancellation settles and the timers are idle.
+
+Extend 2104 and its reader. Reproduce compressed starts, wrap, late readiness, loss of freshness, timer failures and cancellation offline. Verify the three Debug profiles. Retain only the matching Production binary in integration. Hand off for review without a Pi sync, bench candidate or physical run.
+
+The Windows builds passed 522 firmware host tests per profile. Production has 77,872 bytes of flash free, Pressure has 73,840 and Developer has 15,608. The offline regression uses starts 17–19 from 1B.2 at 8,280, 8,283 and 8,283 ms. With the first of those starts held fixed and ideal timing, the next two would be due no earlier than 8,305 and 8,330 ms. These are test expectations. Hardware measurements remain open in 1B.2B.
+
+#### 1B.2B — Repeat the attended baseline with corrected timing
+
+[LAB-116](https://linear.app/labcraft-workspace/issue/LAB-116/1b2b-qualify-repaired-pulse-spacing-and-repeat-the-tmc2208-pressure) · Requires 1B.2A and a separate owner handoff
+
+Bind the reviewed Pressure image for the bench, verify the fixture, installed identity and recovery, and obtain separate fresh grants for inhibited passive checks and one head-free train. Require 20 completed timers, all 19 intervals at least 25,000 µs at 20 Hz, fresh starts and idle teardown. Review the first train before any repeats. Verify electrical edges independently where possible and record gaps. Compare throughput, jitter, release backoff, first software movement, pressure response, settling and sample ages with 1B.2. Obtain repeats for both recorder channels. Keep idle, commanded home, manual reset and loaded observations separate. Restore exact released firmware plus SAFE and verify final status after each session.
 
 #### 1B.3 — Test 5, automatic home during dispensing
+
+[LAB-117](https://linear.app/labcraft-workspace/issue/LAB-117/1b3-qualify-automatic-homing-during-dispensing-on-the-corrected) · Requires 1B.2B and independent motion bounds
 
 The preferred short test would home the regulator, pause regulation, open the reset vent, verify ambient pressure, then advance toward the positive travel limit with the vent open. Verify the stopped position before closing the vent and restoring pressure. Start a bounded pulse sequence only after settling below the automatic home threshold. Let normal pulse recovery trigger the existing home. Capture the trigger, switch release, reversal, pressure recovery and next pulse timing. Stop after the first completed automatic home or at a reviewed time, travel or pulse cap. End safely on cancellation, stale sensors, unexpected pressure, loss of authority or failed motion.
 
@@ -125,7 +143,7 @@ Inhibit pulses and further commands, limit drive under existing protections, ret
 
 [LAB-107](https://linear.app/labcraft-workspace/issue/LAB-107/5-preserve-partial-pulse-counts-and-distinguish-cancellation-from) · Requires 3B
 
-Follow [Printer.cpp](../firmware/Core/Src/Printer.cpp) through the orchestrator and [well completion](../FreeRTOS-interface/Controller.py). A completion signal can mean cancellation. Require a verified outcome for normal and resumed dispatch before crediting progress or extending lookahead.
+Build on 1B.2A timer completion and command checks and the 1B.2B timing reference. Follow [Printer.cpp](../firmware/Core/Src/Printer.cpp) through the orchestrator and [well completion](../FreeRTOS-interface/Controller.py). Require a correlated outcome for normal and resumed dispatch before crediting progress or extending lookahead.
 
 Correlate session, command, well, stock and calibration. Distinguish requested pulses, print starts, verified print completions, refuel completions, interrupted phase and termination reason. Design bounded result retention and idempotent receipt. Test missing, duplicate, reordered and incompatible results. Avoid per-pulse serial traffic or flash writes. Measure pulse spacing and resource cost against 1B. An electrical pulse does not prove liquid delivery.
 
@@ -189,7 +207,8 @@ Use synthetic faults first. Physical runs cover authorized operating conditions.
 
 | Scenario | Required result | Evidence |
 | --- | --- | --- |
-| Healthy sustained array with repeated automatic homes | Both channels recover within reviewed bounds. No false stall, cumulative drift in recorded counts or unacceptable pulse timing change. | 1B reference and 9 attended traces |
+| Pressure recovery delays either half of a pair | No catch-up pulses. A start requires fresh pressure and idle timers. A failed or cancelled timer cannot advance the command as successful. | 1B.2A regression and 1B.2B timing measurements |
+| Healthy sustained array with repeated automatic homes | Both channels recover within reviewed bounds. No false stall, cumulative drift in recorded counts or unacceptable pulse timing change. | 1B.2B, 1B.3 and 9 attended traces |
 | Switch stays asserted or motion never starts | A bounded fault identifies regulator and phase. No false success, advancing lookahead or endless soft stop. | 3A and 3B injected failure, normal bench reversal |
 | Fresh but flat, stale, wrong-way or slow pressure | Distinct reason, bounded containment, stable readiness before operator resume. | 4 synthetic traces and representative bench response |
 | Six of ten paired pulses complete, no seventh starts | Persist six once. With the same calibration, offer four only after verified recovery. | 5 and 6B command and reload tests |

@@ -11,14 +11,22 @@ enum class PrinterDispenseResult : uint8_t {
   Completed,
   Cancelled,
   GateTimeout,
-  FlashScheduleFailed
+  FlashScheduleFailed,
+  TimerFailed
 };
 
 constexpr bool printerDispenseResultIsRecoverableNoAck(PrinterDispenseResult result)
 {
   return result == PrinterDispenseResult::Cancelled ||
          result == PrinterDispenseResult::GateTimeout ||
-         result == PrinterDispenseResult::FlashScheduleFailed;
+         result == PrinterDispenseResult::FlashScheduleFailed ||
+         result == PrinterDispenseResult::TimerFailed;
+}
+
+// A done bit only wakes the waiting task. It also fires on cancellation.
+constexpr bool printerCommandSucceeded(bool signalled, PrinterDispenseResult result, bool timerFaulted)
+{
+  return signalled && !timerFaulted && result == PrinterDispenseResult::Completed;
 }
 
 constexpr bool printerDispenseResultCanClaimDeferredRefresh(

@@ -126,6 +126,8 @@ def check_pressure_profile(data, count):
     pressure_confirmation(count)
     if b"pressure_session_probe" not in data or b"trace_2104=1" not in data:
         raise ValueError("Open-air 2104 requires the reviewed pressure trace build")
+    if b"timer_2104=1" not in data:
+        raise ValueError("Open-air 2104 requires the verified valve timer build")
     if count > 1 and (b"pr_qual=1" not in data or b"pressure_sweep_summary_s2301" in data):
         raise ValueError("Multiple trains require the Pressure profile")
 

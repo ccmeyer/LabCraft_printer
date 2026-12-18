@@ -465,7 +465,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 
     auto emitBuild = [&]() {
       static const char stamp[] = __DATE__ " " __TIME__;
-      char metrics[DiagnosticProfile::Pressure ? 128 : 112];
+      char metrics[DiagnosticProfile::OpenAir ? 144 : 112];
       snprintf(metrics, sizeof(metrics), "version_len=%u;build_epoch=%s;attended_2104=%u;motion_2002=%u;service_2019=%u",
                unsigned(strlen(stamp)), stamp, unsigned(DiagnosticProfile::OpenAir && LC_PRESSURE_PORTS == 2),
                unsigned(DiagnosticProfile::Developer && LC_COORDINATED_XY_ISR_INSTRUMENTATION_ENABLE != 0),
@@ -474,7 +474,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
       if (openAirCadence) {
         const size_t n = strlen(metrics);
         snprintf(metrics + n, sizeof(metrics) - n, "%s",
-                 DiagnosticProfile::Pressure ? ";trace_2104=1;pr_qual=1" : ";trace_2104=1");
+                 DiagnosticProfile::Pressure ? ";trace_2104=1;pr_qual=1;timer_2104=1" : ";trace_2104=1;timer_2104=1");
       }
 #endif
       return runOne(1006, "fw_build_info", true, metrics);
@@ -9045,6 +9045,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         computed.pass = secondaryReadyOk &&
                                         readyOk &&
                                         printDone &&
+                                        (testId != 2104u || printer->getLastDispenseResult() == PrinterDispenseResult::Completed) &&
                                         (computed.maxDeadlineSlipMs <= 250u) &&
                                         (computed.readyMissCount == 0u);
                         if (openAirCadence) {
@@ -9815,19 +9816,29 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             runOne(2104, "pressure_recovery_trace_dual_interleaved", false, "idle=0;gate=teardown");
                             return finishSelfTestNow();
                           }
-                          const bool complete = !cadenceFault() && result.pass && !trace.overflow &&
+                          bool separated = true;
+                          for (unsigned i = 0; i < trace.size; ++i) {
+                            if (!trace.separated(i)) separated = false;
+                          }
+                          const bool captured = !cadenceFault() && result.pass && !trace.overflow &&
                               trace.size == PressureCadence::Capacity &&
                               (!exportPressureTrace || (result.traceSampleCount && result.traceEventCount));
+                          const bool complete = captured && separated;
+                          if (!separated && result.pass) result.cadenceLimit = "pulse_spacing";
+                          if (printer->timerFaulted()) result.cadenceLimit = "valve_timer";
                           if (trace.size && trace.rows[trace.size - 1].timedOut)
                             result.cadenceLimit = "pulse_ready";
-                          char metrics[200];
+                          // Full result text has a 230-byte budget including the name.
+                          constexpr size_t pulseBudget = DiagnosticResultEmitter::kResultMetricsFrameBudget -
+                              (sizeof("queued_pulse") - 1u);
+                          char metrics[pulseBudget + 1u];
                           snprintf(metrics, sizeof(metrics), "idle=%u;count=%u;complete=%u;sc=%lu;ec=%lu;ready_miss=%lu;slip=%lu;p_setup=%lu;r_setup=%lu;limit=%s",
-                                   unsigned(idle), trace.size, unsigned(result.pass),
+                                   unsigned(idle), trace.size, unsigned(complete),
                                    (unsigned long)result.traceSampleCount, (unsigned long)result.traceEventCount,
                                    (unsigned long)result.readyMissCount, (unsigned long)result.maxDeadlineSlipMs,
                                    (unsigned long)result.printSettleMs, (unsigned long)result.refuelSettleMs, result.cadenceLimit);
 #if LC_PRESSURE_QUALIFICATION
-                          if (complete) {
+                          if (captured) {
                             const auto& p = pressureSetup(0);
                             const auto& r = pressureSetup(1);
                             const size_t len = strlen(metrics);
@@ -9845,13 +9856,15 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             return finishSelfTestNow();
                           for (unsigned i = 0; i < trace.size; ++i) {
                             const auto& row = trace.rows[i];
-                            snprintf(metrics, sizeof(metrics),
-                                "ch=%u;due=%lu;first=%lu;age=%lu;valid=%u;start=%lu;start_age=%lu;fresh=%u;mask=%u;other_ms=%lu;reg_ms=%lu;stale_ms=%lu;mixed_ms=%lu",
+                            const int used = snprintf(metrics, sizeof(metrics),
+                                "ch=%u;due=%lu;first=%lu;age=%lu;valid=%u;start=%lu;start_age=%lu;fresh=%u;mask=%u;other_ms=%lu;reg_ms=%lu;stale_ms=%lu;mixed_ms=%lu;start_us=%lu;done=%u",
                                 unsigned(row.port), (unsigned long)row.due, (unsigned long)row.first, (unsigned long)row.firstAge,
                                 unsigned(row.firstValid), (unsigned long)row.start, (unsigned long)row.startAge,
                                 unsigned(row.startFresh), unsigned(row.observedReasons), (unsigned long)row.waitMs[0], (unsigned long)row.waitMs[1],
-                                (unsigned long)row.waitMs[2], (unsigned long)row.waitMs[3]);
-                            bool pass = row.seen && row.started && row.startFresh &&
+                                (unsigned long)row.waitMs[2], (unsigned long)row.waitMs[3],
+                                (unsigned long)row.startUs, unsigned(row.completed));
+                            bool pass = used > 0 && size_t(used) <= pulseBudget && trace.separated(i) &&
+                                row.seen && row.started && row.startFresh &&
                                 row.startAge <= PressureControlSample::MaxPulseAgeMs && row.port == i % 2u;
 #if LC_PRESSURE_QUALIFICATION
                             const size_t length = strlen(metrics);
@@ -9863,8 +9876,10 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           }
                           // The same stopped recorder survives teardown. Export only after
                           // both regulators, the dispense queue and the valves proved idle.
-                          if (exportPressureTrace && complete && !failed && !aborted &&
-                              !exportTrace(2104, "pressure_recovery_trace_dual_interleaved", true))
+                          // Keep raw timing evidence on a spacing failure, with a failed
+                          // verdict. Never export after a fault, cancellation or failed idle.
+                          if (exportPressureTrace && captured && !aborted &&
+                              !exportTrace(2104, "pressure_recovery_trace_dual_interleaved", complete && !failed))
                             aborted = true;
 #if LC_PRESSURE_QUALIFICATION
                           if (exportPressureTrace && complete && !failed && !aborted)

@@ -25,12 +25,45 @@ def validate_attended_handshake(report):
         raise ValueError("Missing correlated start or shutdown acknowledgement")
 
 
+def _timer_evidence(rows):
+    """Preserve the exact failing transition even when the MCU also rejected it."""
+    gaps = []
+    previous_us = first_us = None
+    for i, row in enumerate(rows):
+        m = row["metrics"]
+        if "start_us" not in m or "done" not in m:
+            raise ValueError(f"Missing timer completion or microsecond evidence for pulse {i + 1}")
+        if (type(m["done"]) is not int or m["done"] != 1
+                or any(type(m.get(key)) is not int or not 0 <= m[key] <= 0xffffffff
+                       for key in ("start_us", "start"))):
+            raise ValueError(f"Unverified timer completion or timestamp for pulse {i + 1}")
+        now = m["start_us"]
+        if first_us is None:
+            first_us = now
+        if previous_us is not None:
+            gap = (now - previous_us) % (2**32)
+            if not 25000 <= gap <= 90000000:
+                source, target = ("print", "refuel") if i % 2 else ("refuel", "print")
+                raise ValueError(f"Invalid spacing before pulse {i + 1}: {source} {i} at {previous_us} us "
+                                 f"to {target} {i + 1} at {now} us ({gap} us)")
+            gaps.append(gap)
+        previous_us = now
+        # TIM5 and the HAL tick have independent origins and wrap independently.
+        since_first = (m["start"] - rows[0]["metrics"]["start"]) % (2**32)
+        elapsed_us = (now - first_us) % (2**32)
+        if abs(elapsed_us - since_first * 1000) > 2000:
+            raise ValueError(f"Inconsistent timer clocks for pulse {i + 1}")
+    return gaps
+
+
 def analyze(report):
     rows = report["results"]
     ids = [1006, 1041, 2148, 2104, *range(2150, 2170)]
     if (report["profile"] != "FULL" or report["aborted"] is not False or report.get("reset_report")
-            or report.get("startup_reset_report") or [row["test_id"] for row in rows] != ids
-            or any(row["pass"] is not True for row in rows)
+            or report.get("startup_reset_report") or [row["test_id"] for row in rows] != ids):
+        raise ValueError("Incomplete or unsuccessful open-air pressure run")
+    gaps = _timer_evidence(rows[4:])
+    if (any(row["pass"] is not True for row in rows)
             or report["summary"] != {"total": 24, "passed": 24, "failed": 0}):
         raise ValueError("Incomplete or unsuccessful open-air pressure run")
     validate_attended_handshake(report)
@@ -64,7 +97,7 @@ def analyze(report):
         if (m["ch"] != i % 2 or m["fresh"] != 1 or m["start_age"] > 20 or m["valid"] not in (0, 1)
                 or row["name"] != "queued_pulse" or not (0 < m["mask"] < 16 and m["mask"] & 1)
                 or any(wait and not (m["mask"] & (1 << k)) for k, wait in enumerate(waits))
-                or abs(sum(waits) - duration) > 1 or duration > late or late > 90000 or elapsed > 90000
+                or abs(sum(waits) - duration) > 1 or duration > late + 2 * (i % 2) or late > 90000 or elapsed > 90000
                 or (previous_start is not None and elapsed <= previous_start)):
             raise ValueError(f"Inconsistent evidence for pulse {i + 1}")
         previous_start = elapsed
@@ -89,6 +122,7 @@ def analyze(report):
             ch["setup_ms"] = dict(first_position_change=summary[port + "m"], rise_1_count=summary[port + "1"],
                                   rise_5_counts=summary[port + "5"], settled=summary[port + "_setup"])
     return {"channels": channels, "build_stamp": stamp, "boot": boot, "home_ms": rows[2]["metrics"].get("home_ms"),
+            "min_start_gap_us": min(gaps), "completed_timers": len(gaps) + 1,
             "first_due_to_last_start_ms": previous_start, "print_setup_ms": summary["p_setup"],
             "refuel_setup_ms": summary["r_setup"], "status": "complete"}
 
@@ -221,6 +255,8 @@ def decode_export(report):
         raise ValueError("Invalid recorded pressure channel")
     artifact = dict(test_id=2104, selector=2149, recorded_channel=("print", "refuel")[channel], name=TRACE_NAME, run_id=run, build_stamp=cadence["build_stamp"],
                     boot=cadence["boot"], summary=counts, chunks={})
+    artifact["timer_starts_us"] = [row["metrics"]["start_us"] for row in report["results"][4:]]
+    artifact["completed_timers"] = cadence["completed_timers"]
     if "trace_ch" in home and report["results"][0]["metrics"].get("pr_qual") != 1:
         raise ValueError("Missing Pressure qualification capability")
     if "trace_ch" in home:

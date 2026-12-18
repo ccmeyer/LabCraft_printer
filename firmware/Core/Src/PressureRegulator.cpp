@@ -682,6 +682,18 @@ void PressureRegulator::notifyPulseStart(const DisturbanceEvent& ev) {
 }
 
 void PressureRegulator::notifyPulseEnd(const DisturbanceEvent& ev) {
+  // Preserve the original event order for standalone valve diagnostics.
+  recordCompletedPulse(ev);
+  beginPulseRecovery(ev);
+}
+
+void PressureRegulator::recordCompletedPulse(const DisturbanceEvent& ev) {
+  recordTraceEvent(PressureTraceEventType::PulseEnd, ev.pulseWidthUs, ev.pressureAtTrigger);
+}
+
+// Preserve the existing recovery trigger. A queued pulse records its end
+// separately, after the valve timer has stopped with an update event.
+void PressureRegulator::beginPulseRecovery(const DisturbanceEvent& ev) {
   _recoveryPressureAtTrigger = ev.pressureAtTrigger;
   _recoveryPulseWidthUs = ev.pulseWidthUs;
   _recoveryTriggerTickMs = ev.tickMs;
@@ -707,7 +719,6 @@ void PressureRegulator::notifyPulseEnd(const DisturbanceEvent& ev) {
   _recoveryBypassRemaining = _slewCfg.recoveryBypassSlewTicks;
   _recoveryCurrentBoostHz = _recoveryInitialBoostHz;
   _recoveryActive = (_recoveryCurrentBoostHz > 0u) && (_recoveryTicksRemaining > 0u);
-  recordTraceEvent(PressureTraceEventType::PulseEnd, ev.pulseWidthUs, ev.pressureAtTrigger);
   if (_recoveryActive) {
     recordTraceEvent(
         PressureTraceEventType::RecoveryStart,

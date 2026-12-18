@@ -289,6 +289,8 @@ public:
   static constexpr uint8_t ORCH_STACK_PHASE_CMD_DONE = 6;
 
   bool waitForBit(EventBits_t bit, uint8_t orchStackPhase = ORCH_STACK_PHASE_UNKNOWN);
+  bool waitForHostDispense();
+  void latchDispenseFailure();
   bool waitForBits(EventBits_t bits);
   void executeCommand(const Command &cmd);
 
@@ -335,6 +337,7 @@ public:
   bool _restartingInterruptedHome = false;
   bool _homeFailureLatched = false;
   volatile bool _gantryMotionFailureLatched = false;
+  volatile bool _dispenseFailureLatched = false;
   bool _directMotionContextValid = false;
   Stepper::Axis _directMotionAxis = Stepper::X_AXIS;
   int32_t _directMotionStart = 0;

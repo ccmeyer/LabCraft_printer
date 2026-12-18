@@ -281,6 +281,7 @@ Script notes:
 - `run_fw_unit_tests.ps1` uses CMake in `firmware/tests_host` and runs `fw_tests*.exe` from `firmware/tests_host/build`.
 - `build_firmware_headless.ps1` clean-builds the CubeIDE project. Default Debug updates the tracked Production image. Pressure and Developer each use an isolated project and publish to `artifacts/pressure/` and `artifacts/developer/` respectively. [Build commands and output paths](../../README.md#firmware-local-checks)
 - `Core/Inc/DiagnosticProfile.h` keeps the Pressure profile on the Production allowlist plus selector 2149. `Core/Inc/PressureQualification.h` observes setup travel and fresh pressure rises. The existing 2148 home and 2104 cadence reports include backoff, pulse position and regulator vent commands. These are controller observations. Physical shaft travel, valve opening and liquid delivery need independent evidence.
+- `Core/Inc/PressureCadence.h` calculates paired deadlines from successful starts on the read-only TIM5 clock. `Printer.cpp` waits for idle counters and a one-shot update before completion. `Orchestrator.cpp` checks the host result on initial and resumed waits. [Timing evidence and interruption handling](../../docs/pi_development_workflow_plan.md#lab-18-attended-open-air-2104)
 
 ## 7) HIL Host Tooling (Pi camera benchmark)
 

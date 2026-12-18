@@ -106,11 +106,15 @@ public:
 
   /// True once a pause request has reached a complete droplet boundary.
   bool hasReachedPauseBoundary() const;
+  bool timerFaulted() const { return _timerFailed; }
+  bool clearTimerFaultIfIdle();
+  PrinterDispenseResult hostResult() const { return _hostResult; }
 
   /// True if currently dispensing
   bool isBusy() const;
   bool idleForSensorDiagnostic() const {
-    return _queue && !isBusy() && !_commandActive && !_diagnosticLongPulseActive && uxQueueMessagesWaiting(_queue) == 0;
+    return _queue && !isBusy() && !_commandActive && !_diagnosticLongPulseActive &&
+           !_preparingValve && valveTimersIdle() && uxQueueMessagesWaiting(_queue) == 0;
   }
 
   /// Get total droplets ever dispensed
@@ -146,6 +150,14 @@ public:
 
 private:
   bool startPressurePulses(bool print, bool refuel, bool requireReady, PressureCadencePulse* row = nullptr);
+  bool valveTimersIdle() const;
+  bool pulseNormal(bool print, bool requireReady, PressureCadencePulse* row);
+  PairedPulseClock _pairedClock{};
+  volatile bool _preparingValve = false;
+  volatile bool _timerFailed = false;
+  volatile PrinterDispenseResult _hostResult = PrinterDispenseResult::Idle;
+  uint32_t _activeGeneration = 0;
+  bool _pauseBeforePulse = false;
   PressureCadence _cadence{};
   // hardware
   TIM_HandleTypeDef* _htimRefuel = nullptr;
@@ -186,10 +198,10 @@ private:
   // dispense loop
   void taskLoop();
   static void taskEntry(void* pv);
-  void recordDispenseResult(PrinterDispenseResult result, uint32_t flashCycleId);
+  void recordDispenseResult(PrinterDispenseResult result, const DispenseCommand& cmd);
 
-  void configureTimerPrint();
-  void configureTimerRefuel();
+  bool configureTimerPrint();
+  bool configureTimerRefuel();
 
   /// compare-match handler (from HAL IRQ)
   friend void HAL_TIM_OC_DelayElapsedCallback(TIM_HandleTypeDef *htim);

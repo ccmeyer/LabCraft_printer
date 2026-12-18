@@ -167,6 +167,8 @@ public:
   }
   ReadyConfig getReadyConfig() const { return _readyCfg; }
   void notifyPulseStart(const DisturbanceEvent& ev);
+  void beginPulseRecovery(const DisturbanceEvent& ev);
+  void recordCompletedPulse(const DisturbanceEvent& ev);
   void notifyPulseEnd(const DisturbanceEvent& ev);
   bool isRecoveryActive() const { return _recoveryActive; }
   uint32_t getCurrentRecoveryBoostHz() const { return _recoveryCurrentBoostHz; }

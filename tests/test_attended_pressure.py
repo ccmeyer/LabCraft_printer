@@ -177,8 +177,9 @@ class PressurePort:
 @pytest.mark.parametrize(("motion", "fault"), [
     (motion, fault) for motion in (False, True)
     for fault in (None, "probe", "boot", "revoke-home", "revoke-pressure", "expire-home", "expire-pressure", "uart-loss")
-] + [(False, fault) for fault in ("old-build", "changed-capability", "missing", "conflict",
-                                  "series", "series-loss", "series-wrong-channel", "series-missing-capability")])
+] + [(False, fault) for fault in ("old-build", "old-timers", "changed-capability", "missing", "conflict",
+                                  "series", "series-loss", "series-wrong-channel", "series-missing-capability",
+                                  "series-short-gap", "series-unfinished")])
 def test_attended_dispatch_to_release(pilot, bench, cadence_report, monkeypatch, fault, motion):
     scope = attended.MotionSession if motion else attended.PressureSession
     action = "attended-2002" if motion else "attended-2104"
@@ -203,6 +204,7 @@ def test_attended_dispatch_to_release(pilot, bench, cadence_report, monkeypatch,
     rows[0]["metrics"].update(build_epoch=stamp, **{scope.capability: 1})
     if not motion:
         rows[0]["metrics"]["trace_2104"] = int(fault != "old-build")
+        rows[0]["metrics"]["timer_2104"] = int(fault != "old-timers")
         rows[3]["metrics"].update(sc=9, ec=11)
     rows[1]["metrics"]["boot"] = 1
     port = PressurePort(rows, fault, stop, scope)
@@ -233,6 +235,10 @@ def test_attended_dispatch_to_release(pilot, bench, cadence_report, monkeypatch,
                     port.fault = "missing"
                 if ordinal == 2 and fault == "series-wrong-channel":
                     rows[2]["metrics"]["trace_ch"] = 1
+                if ordinal == 2 and fault == "series-short-gap":
+                    rows[4 + 18]["metrics"]["start_us"] = rows[4 + 17]["metrics"]["start_us"]
+                if ordinal == 2 and fault == "series-unfinished":
+                    rows[-1]["metrics"]["done"] = 0
             try:
                 with redirect_stdout(io.StringIO()):
                     code = attended.collect(key, Path(command[-2] if motion else command[-1]), scope)
@@ -257,8 +263,9 @@ def test_attended_dispatch_to_release(pilot, bench, cadence_report, monkeypatch,
         "--pilot-machine-uuid", pilot.uuid, "--execute", "--bench-mode", "--pilot-expires-utc", expiry)
     remote = report["remote_roundtrip"]
     assert (code == 0) == (fault in (None, "series")), remote.get(action.replace("-", "_"), remote)
-    attempted = 3 if fault == "series" else 2 if fault in ("series-loss", "series-wrong-channel") else 1
-    assert port.starts == (["SAFE"] if fault in ("probe", "old-build", "series-missing-capability")
+    second_failure = fault in ("series-loss", "series-wrong-channel", "series-short-gap", "series-unfinished")
+    attempted = 3 if fault == "series" else 2 if second_failure else 1
+    assert port.starts == (["SAFE"] if fault in ("probe", "old-build", "old-timers", "series-missing-capability")
                            else ["SAFE", "FULL"] * attempted), remote
     if count > 1:
         series = remote["attended_2104"]
@@ -360,6 +367,9 @@ def test_open_air_preflight_refuses_production_and_legacy_repetition():
     with pytest.raises(ValueError, match="trace build"):
         contract.check_pressure_profile(b"ordinary application", 1)
     developer = b"pressure_session_probe;trace_2104=1;pressure_sweep_summary_s2301"
+    with pytest.raises(ValueError, match="valve timer"):
+        contract.check_pressure_profile(developer, 1)
+    developer += b";timer_2104=1"
     contract.check_pressure_profile(developer, 1)
     with pytest.raises(ValueError, match="Pressure profile"):
         contract.check_pressure_profile(developer, 2)
