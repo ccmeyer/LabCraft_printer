@@ -1,0 +1,196 @@
+# TMC2208 production reliability and experiment recovery
+
+**Target** — v1.3.5, one coordinated application and firmware update for deployed TMC2208 printers. The version is a planning target. TMC2209 development stays on its separate branch.
+
+**Release tracking** — [LAB-98](https://linear.app/labcraft-workspace/issue/LAB-98/qualify-v135-for-tmc2208-production-reliability-and-experiment) in [MCU and control platform reliability](https://linear.app/labcraft-workspace/project/mcu-and-control-platform-reliability-f91606b26f51), under the Linear milestone **v1.3.5 — TMC2208 Production Reliability and Experiment Recovery**.
+
+**Git baseline** — `codex/tmc2208-production-reliability` starts at `4e4f428a722fc9d376822ad1a6570ee5e6cef264` from `origin/codex/control-platform-reliability`. This identifies the source inherited by the branch. Determine the firmware actually installed from machine-specific evidence.
+
+## Working agreement
+
+Milestone 0 establishes the branch, Linear tracking and this plan. It ends before 1A. No environment setup, baseline runs, candidate build, Pi activity or release operation is part of planning.
+
+Linear owns status, priority, dependencies, decisions, blockers and evidence references. This document owns the technical requirements and verification matrix. Update it when a requirement or recovery decision changes. Keep customer files, machine identifiers, raw logs and test reports outside Git and Linear. Use synthetic fixtures for regressions.
+
+1. Start one numbered section on the owner's instruction. Review the issue, applicable [repository rules](../AGENTS.md) and current branch. Identify expected files, verification and rollback before editing.
+2. Keep each coherent fix reviewable. Record the commit, artifact identity where applicable, test outcomes and unresolved limits in the issue.
+3. Distinguish implementation, offline verification, attended qualification and release acceptance. Record which checks remain open and who must perform them. A passing build alone cannot establish physical behavior.
+4. Hand off the results and stop before the next section. If the owner defers a physical check, link it to the qualification issue and keep that requirement open.
+
+## Why this release is needed
+
+The following evidence is a redacted engineering summary. It establishes reproduction targets without depending on a customer's archive.
+
+| Observation | What the evidence establishes | What remains open |
+| --- | --- | --- |
+| Automatic refuel home during an array | The switch was initially released. At pre-fine release the input was still asserted after 6,400 software-accounted backoff steps. Firmware canceled dispensing and latched a failure. The application remained waiting with pressure near zero. | Normal retraction sound and subsequent recovery cannot verify physical reversal. Separate stopping distance, input behavior, ineffective movement and task timing. The trigger was near the travel limit. |
+| Interrupted pass | The progress record credited 17 of 86 wells. Two commands were pending. The next command was queued about 41 ms after the fault latch. | The last credited well may have been prematurely completed. Actual delivery at the boundary is unknown. |
+| Recovery via editable copy | A hard abort ended the original plan. The copy resumed 69 wells and eventually marked all 114 complete. All 984 well and stock targets matched the final original plan despite the copy lacking that plan and its resume record. | Reproduce the editor transition that allowed the mixed state. Completed records alone cannot settle physical delivery. |
+| Calibration | Measurements survived, but the copy had no applied records and subsequent array requests used the calibration override. The reported exception names an unexpected `execution_context` argument. | Separate the editable application defect from the policy for already printed stock. Individual later exception messages were unavailable. |
+| Two later connection losses | Both exceeded the 2.5 s valid-frame timeout. The first had a responsive UI. The second coincided with a 7.4 s Qt heartbeat gap and synchronous history validation. Both bundles reused startup reset evidence and earlier logs. Flash counters continued across both incidents. | The evidence favors session loss over reboot. Neither byte loss nor a UI stall explains both events conclusively. A shifted synthetic stream reproduced loss of frame alignment. |
+
+### Existing work to carry forward
+
+Use the existing issues for their established scope. Review integration evidence again for this release, including any changes since the starting commit.
+
+| Existing work | Release use |
+| --- | --- |
+| [LAB-18](https://linear.app/labcraft-workspace/issue/LAB-18) and [LAB-95](https://linear.app/labcraft-workspace/issue/LAB-95) | Fresh pressure acquisition and pressure trace export support 1B and 4. Fresh samples can still be implausibly flat. |
+| [LAB-19](https://linear.app/labcraft-workspace/issue/LAB-19) and [LAB-20](https://linear.app/labcraft-workspace/issue/LAB-20) | Preserve explicit queue-clear evidence and retained gantry fault handling. Test the regulator latch independently in 3B and 6B. |
+| [LAB-33](https://linear.app/labcraft-workspace/issue/LAB-33) and [LAB-74](https://linear.app/labcraft-workspace/issue/LAB-74) | Reconcile earlier findings against the branch and attach the applicable regression and acceptance results. The release parent tracks the combined customer update. |
+
+## Engineering milestones
+
+Follow the sequence below. The prerequisites listed for each issue are technical dependencies. Bring forward measurements needed for diagnosis while keeping 8 responsible for integrated support reporting.
+
+### 1A — Establish the TMC2208 application and firmware baseline
+
+[LAB-99](https://linear.app/labcraft-workspace/issue/LAB-99/1a-establish-the-tmc2208-application-and-firmware-baseline) · Follows milestone 0 and a separate instruction to begin
+
+Use the [Windows worktree guide](windows_worktrees.md) to verify the independent environment. Inventory differences from v1.3.4, identify the relevant firmware profile and artifact, and capture the existing focused application and firmware checks before behavior changes. Record failures separately from new regressions.
+
+Agree on the identity, phase, outcome and persistence of interrupted work before implementing dependent features. Flag proposed device protocol or parsing changes for explicit authorization. Identify missing telemetry and specify how to compare any instrumented build to the unmodified reference.
+
+### 1B — Measure TMC2208 regulator and automatic homing behavior
+
+[LAB-100](https://linear.app/labcraft-workspace/issue/LAB-100/1b-measure-tmc2208-regulator-and-automatic-homing-behavior) · Requires 1A
+
+Verify customer-equivalent TMC2208 wiring, build provenance and recoverability before an attended baseline. Distinguish manual syringe reset from an automatic home during dispensing. Record normal noise, step progression, pressure response latency and settling by channel, target range and load. Measure switch transitions, reversal and dispensing timing. Keep observations from different builds separate.
+
+Record repeats, outliers and unavailable measurements. Use these traces to propose bounds for review before tuning. A non-actuating SAFE check cannot supply these measurements.
+
+### 2A — Fix execution_context errors when applying imaging calibrations
+
+[LAB-101](https://linear.app/labcraft-workspace/issue/LAB-101/2a-fix-execution-context-errors-when-applying-imaging-calibrations) · Requires 1A
+
+Trace the editable and locked execution paths in [Model.py](../FreeRTOS-interface/Model.py). Keep context validation at the execution boundary. Pass only supported arguments to the recording function. Reject an unexpected nonempty or stale context.
+
+Demonstrate the failure and fix on an editable copy and untouched later stock. Cover one stock, two stocks and fill. A failed apply must retain the selected result and previous record. A retry must persist once and survive reload. Keep historical runs read-only.
+
+### 2B — Record and apply mid-run recalibration at confirmed well boundaries
+
+[LAB-102](https://linear.app/labcraft-workspace/issue/LAB-102/2b-record-and-apply-mid-run-recalibration-at-confirmed-well-boundaries) · Requires 2A
+
+Permit an operator-confirmed change after dispensing has stopped, the queue is reconciled and no unresolved intent remains. Show old and new volumes, affected wells, count changes, concentration warnings and volume budgets. Validate the experiment revision, head, stock and settings again at commit. Record any replacement head explicitly.
+
+Keep earlier counts and estimates immutable. Save the reason, time, identity, measurement reference and effective boundary. Recompute outstanding whole-droplet instructions including shared stocks and fill. Preserve history across save, reload and export. Test cancellation, failed writes and suspect delivery after a dry head. Defer within-well changes to 6B.
+
+### 2C — Keep calibration history lookup off the Qt main thread
+
+[LAB-103](https://linear.app/labcraft-workspace/issue/LAB-103/2c-keep-calibration-history-lookup-off-the-qt-main-thread) · Requires 1A
+
+Profile [stream calibration startup](../FreeRTOS-interface/CalibrationClasses/Model.py) through [history lookup](../FreeRTOS-interface/CalibrationMemoryAggregator.py) and record validation. Move expensive lookup off the Qt thread. Bound repeated work and invalidate any cache when its authoritative inputs change.
+
+Use empty, representative, growing and damaged synthetic histories with simultaneous status traffic. Measure reads, validation time, heartbeat gaps and valid-frame delivery. Preserve integrity checks and prior selection. Cancel safely on disconnect or experiment switch and reject stale worker results. Keep the existing silence timeout.
+
+### 3A — Investigate TMC2208 regulator reversal and home switch release
+
+[LAB-104](https://linear.app/labcraft-workspace/issue/LAB-104/3a-investigate-tmc2208-regulator-reversal-and-home-switch-release) · Requires 1B
+
+Trace [regulator homing](../firmware/Core/Src/PressureRegulator.cpp) and [switch release](../firmware/Core/Src/Stepper.cpp). Compare both channels, repeated homes and reversal near maximum travel. Separate requested movement, software-accounted edges, physical observation and switch input. Record coarse detection, stopping distance, direction change, stable release, final position and pressure recovery.
+
+Simulate switch bounce, delayed or absent release, rejected movement, timeouts and cancellation. Preserve the travel guard. Document a supported explanation or the limits of reproduction. A repeatable failure-handling test is required even if the original physical event does not recur.
+
+### 3B — Verify regulator motion and report latched homing failures
+
+[LAB-105](https://linear.app/labcraft-workspace/issue/LAB-105/3b-verify-regulator-motion-and-report-latched-homing-failures) · Requires 3A
+
+For finite movement check acceptance, terminal reason, expected endpoint and phase-specific switch behavior. For active continuous regulation check timer activity and advancing steps. Handle zero movement, pauses and intentional stops. Shared TMC2208 UART wiring precludes relying on individual driver replies. Generated steps cannot prove plunger movement.
+
+Route a latched home fault through [Orchestrator.cpp](../firmware/Core/Src/Orchestrator.cpp), transport and controller to the operator. Identify channel and failed phase. Stop dispatch, capture the interrupted command and end waits for unreachable completion. Exercise HELLO, CLEAR, resume and disconnect separately. Only a verified recovery may restore readiness.
+
+### 4 — Detect ineffective pressure control and bound regulator recovery
+
+[LAB-106](https://linear.app/labcraft-workspace/issue/LAB-106/4-detect-ineffective-pressure-control-and-bound-regulator-recovery) · Requires 1B, 3B
+
+Separate invalid or stale readings, missing drive, ineffective or wrong-way response and slow convergence. When the valve is commanded closed and movement is expected, compare fresh pressure trends with direction and generated travel after measured response lag. Account for venting, settling, dispensing, pauses, reversals and small corrections. Enforce elapsed-time and travel bounds even with intermittent progress.
+
+Inhibit pulses and further commands, limit drive under existing protections, retain diagnostics and permit passive checks first. Require operator acknowledgement before bounded active recovery. Persistent faults stay latched. Require stable readiness, reconciled progress and explicit resume. No automatic board-reset loop.
+
+### 5 — Preserve partial pulse counts and distinguish cancellation from success
+
+[LAB-107](https://linear.app/labcraft-workspace/issue/LAB-107/5-preserve-partial-pulse-counts-and-distinguish-cancellation-from) · Requires 3B
+
+Follow [Printer.cpp](../firmware/Core/Src/Printer.cpp) through the orchestrator and [well completion](../FreeRTOS-interface/Controller.py). A completion signal can mean cancellation. Require a verified outcome for normal and resumed dispatch before crediting progress or extending lookahead.
+
+Correlate session, command, well, stock and calibration. Distinguish requested pulses, print starts, verified print completions, refuel completions, interrupted phase and termination reason. Design bounded result retention and idempotent receipt. Test missing, duplicate, reordered and incompatible results. Avoid per-pulse serial traffic or flash writes. Measure pulse spacing and resource cost against 1B. An electrical pulse does not prove liquid delivery.
+
+### 6A — Recover serial frame alignment and distinguish receive failures
+
+[LAB-108](https://linear.app/labcraft-workspace/issue/LAB-108/6a-recover-serial-frame-alignment-and-distinguish-receive-failures) · Requires 1A
+
+Exercise [SerialReader](../FreeRTOS-interface/Machine_FreeRTOS.py) with alternating status frames, short reads, one missing or extra byte, embedded start markers, invalid lengths, bad checksums and real silence. Preserve frame integrity, generation checks, handler order, callback backlog protection and the 2.5 s timeout. Follow the [MCU liveness contract](mcu_liveness_editor_milestone.md).
+
+Demonstrate bounded return to valid framing after a disruption on an approved parser design. Track raw input, decoder rejection, validated frames, reader scheduling and UI delivery independently. Reproduce both a responsive UI during silence and a stalled UI while traffic continues.
+
+### 6B — Reconcile experiment progress after communication loss and reconnect
+
+[LAB-109](https://linear.app/labcraft-workspace/issue/LAB-109/6b-reconcile-experiment-progress-after-communication-loss-and) · Requires 2B, 4, 5, 6A
+
+Distinguish orderly shutdown, link loss, ordinary HELLO, hardware reset after repeated handshake failure and confirmed reboot. A session change alone proves neither reboot nor completed dispensing. Reconcile retained faults, queue boundaries, motion trust and [durable intents](../FreeRTOS-interface/ExecutionResumeStore.py) before allowing work.
+
+Apply a proven result once. For a changed calibration retain the earlier contribution at its recorded volume and calculate the remaining target under the new calibration. Recheck rounding and budgets. Uncertain delivery stays visible across disconnect, restart and reload. Never blindly replay a request.
+
+### 7A — Isolate editable experiment copies from live plate and execution state
+
+[LAB-110](https://linear.app/labcraft-workspace/issue/LAB-110/7a-isolate-editable-experiment-copies-from-live-plate-and-execution) · Requires 2A
+
+Reproduce creating a copy from an aborted experiment, closing the editor without applying, switching experiments and reloading. Isolate draft publication from live wells, calibration references, heads and progress. A fresh copy starts without execution history. Require a matching finalized and loaded plan before printing.
+
+Test failed publication and cancellation. Verify source files remain intact and that no inherited live progress can be saved in a draft or used to bypass execution checkpoints.
+
+### 7B — Offer a traceable recovery workflow for interrupted experiments
+
+[LAB-111](https://linear.app/labcraft-workspace/issue/LAB-111/7b-offer-a-traceable-recovery-workflow-for-interrupted-experiments) · Requires 6B, 7A
+
+Offer separate actions for a fresh design and recovery of an interrupted run. Show confirmed, outstanding, uncertain and suspect deliveries. Preserve an aborted original as immutable history. Any supported continuation must link its source revision, calibration boundaries and operator decisions.
+
+Demonstrate fault handling, explicit reconciliation, rejection of mismatched heads or stock, restart during recovery and export. Prevent accidental reprinting of completed wells and explain why unresolved work cannot proceed.
+
+### 8 — Separate current and historical fault evidence in support bundles
+
+[LAB-112](https://linear.app/labcraft-workspace/issue/LAB-112/8-separate-current-and-historical-fault-evidence-in-support-bundles) · Requires 1A
+
+Keep current and retained MCU logs separate by connection generation. Timestamp reset reports and distinguish startup history, requested resets, communication loss and confirmed reboot. Include receive counters, UI heartbeat, fault phase, queue and command state, pulse progress, calibration references, software version and verified firmware identity when available.
+
+Reconstruct a prior home failure followed by two connection losses. Prove old evidence cannot masquerade as a new fault. Label gaps and truncation, bound storage, redact sensitive details and ensure capture failure cannot delay containment.
+
+### 9 — Qualify the combined release on production-equivalent TMC2208 hardware
+
+[LAB-113](https://linear.app/labcraft-workspace/issue/LAB-113/9-qualify-the-combined-release-on-production-equivalent-tmc2208) · Requires 1B, 2C, 4, 5, 6B, 7B, 8
+
+Execute the matrix below against the exact candidate. Record the authorized equipment, build identity, fixture, baseline, acceptance limits, trial counts, timing and exceptions. Compare physical observations with committed progress and exported history. Obtain owner disposition for deviations and repeat affected checks after changes.
+
+### 10 — Validate the combined v1.3.5 application and firmware release and rollback
+
+[LAB-114](https://linear.app/labcraft-workspace/issue/LAB-114/10-validate-the-combined-v135-application-and-firmware-release-and) · Requires 9
+
+Follow the [release runbook](release_process.md). Bind application, packaged binary, compatibility requirements and qualification evidence. Validate supported upgrade and failed-update paths, operator guidance, preservation of machine data, interrupted runs and rollback. Run the full application suite, combined firmware gate and required metadata checks. Requalify affected behavior if the candidate changes.
+
+Record readiness and the publication decision separately. Merging, protected pushes, tags and deployment require explicit release authority. Preserve existing release tags.
+
+## Qualification matrix
+
+Use synthetic faults first. Physical runs cover authorized operating conditions. Never induce a jam, leak or damaging travel on a printer. A simulated result and a measured bench result require separate evidence.
+
+| Scenario | Required result | Evidence |
+| --- | --- | --- |
+| Healthy sustained array with repeated automatic homes | Both channels recover within reviewed bounds. No false stall, cumulative drift in recorded counts or unacceptable pulse timing change. | 1B reference and 9 attended traces |
+| Switch stays asserted or motion never starts | A bounded fault identifies regulator and phase. No false success, advancing lookahead or endless soft stop. | 3A and 3B injected failure, normal bench reversal |
+| Fresh but flat, stale, wrong-way or slow pressure | Distinct reason, bounded containment, stable readiness before operator resume. | 4 synthetic traces and representative bench response |
+| Six of ten paired pulses complete, no seventh starts | Persist six once. With the same calibration, offer four only after verified recovery. | 5 and 6B command and reload tests |
+| Six print pulses, five refuel pulses | Preserve six electrical completions and mark refuel incomplete. Resolve the interrupted phase before continuing. | 5 timer and cancellation tests |
+| Seventh pulse in flight, lost result or uncertain pre-reset state | Show the known prefix and uncertainty. Neither grant full credit nor presume four remain. | 5 and 6B restart and transport fault tests |
+| Two-well lookahead across a cancellation | Check the last credited well and both pending intents. Persist only proven counts. | 5 through 7B synthetic plate replay |
+| Refilled head, changed calibration or suspect delivery | Record the boundary and warnings. Keep prior estimates and suspect wells visible after reload and export. | 2B, 6B and 7B persistence tests |
+| Long history lookup, startup report, reconnect and two link losses | Keep the UI responsive, distinguish raw silence from invalid data and preserve current and historical evidence separately. | 2C, 6A and 8 with representative Pi load in 9 |
+| Aborted source and editable draft | Copy and continuation remain distinct. No progress crosses experiment identities. | 7A and 7B simulated workflows plus 9 operator review |
+| Upgrade, incompatible pairing or interrupted rollback | Preserve device data and execution history. Refuse incompatible operation and preserve recovery evidence. | 10 isolated update and rollback fixtures |
+
+## Verification and rollback boundaries
+
+- **Windows.** Use isolated temporary data and focused failure-path checks per change. For firmware milestones follow the [firmware instructions](../firmware/AGENTS.md) and run `powershell -ExecutionPolicy Bypass -File firmware/scripts/run_fw_checks.ps1 -Config Debug`. Include the tracked binary rebuilt from the same source and configuration in each firmware milestone commit.
+- **Compatibility.** Document the reader and writer behavior for new execution records, including older applications. Block unsafe downgrade or resume. Scope for device protocol, payload, opcode or parser changes must be explicitly granted before implementation. Preserve an uncertain outcome when the peer cannot supply proof.
+- **Pi.** Follow the [development workflow](pi_development_workflow_plan.md) and [wrapper instructions](../README.md). Commit and push the exact authorized development revision before Pi sync. Use Status, Sync and Validate, isolated development data and external evidence. Default to no hardware. A SAFE roundtrip requires its own authority. Physical work needs fresh attended approval, preflight and a verified recovery path.
+- **Bench recovery.** After development activation or hardware testing, restore the exact released firmware, verify SAFE and final read-only status, and confirm no related processes remain. If restoration fails, preserve evidence, stop and keep both applications closed.
+- **Rollback.** Keep changes separable by commit. Revert the affected change on a reviewed branch and revalidate the paired application and firmware. Verify restored data using supported backup and recovery procedures. Never rewrite historical progress to make a prior reader accept it. Preserve the original experiment and check that a failed recovery cannot duplicate work.
