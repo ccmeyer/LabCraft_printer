@@ -1750,17 +1750,19 @@ def run_remote_roundtrip(
         bootstrap = attended_worker_bootstrap(len(source_packet))
         command.extend(["python3", "-u", "-c", "'" + bootstrap + "'", encoded])
     elif request.get("action") == "session-status":
-        source = SESSION_SUPPORT + r"""
-root = hil_control_root()
-receipt = hil_lookup(root, sys.argv[1])
-if receipt["state"] == "open" and receipt["boot_id"] == hil_boot_id() and not receipt["close_requested"]:
+        source = SESSION_SUPPORT + "\nroot = hil_control_root()\nreceipt = hil_lookup(root, sys.argv[1])\n"
+        if request.get("observe_switches") is True:
+            source += r"""
+if receipt["state"] == "open" and not receipt["close_requested"]:
     with closing(sqlite3.connect((root / "sessions.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='switch_checks'").fetchone():
             row = db.execute("SELECT started FROM switch_checks WHERE session=?", (receipt["session_id"],)).fetchone()
-            if row and row[0] is not None and 0 <= hil_clock() - row[0] < 35:
-                receipt["switch_window_remaining_s"] = int(45 - (hil_clock() - row[0]))
-print(json.dumps(receipt))
+            if row and row[0] is not None and receipt["boot_id"] == hil_boot_id():
+                elapsed = hil_clock() - row[0]
+                if 0 <= elapsed < 35:
+                    receipt["switch_window_remaining_s"] = int(45 - elapsed)
 """
+        source += "print(json.dumps(receipt))\n"
         command.extend(["python3", "-", str(UUID(request["windows_transaction_id"]))])
     else:
         command.extend(["python3", "-", encoded])
@@ -2241,8 +2243,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.close_of and original.get("action") not in {"roundtrip", "safe-pilot", *pilot_contract.ATTENDED_FIXTURES}:
                 raise ValueError("only a SAFE roundtrip or pilot can be closed through this interface")
             operation = "session-close" if args.close_of else "session-status"
+            lookup = {"action": operation, "windows_transaction_id": session_id}
+            if args.status_of and original.get("production_service_id") == session_id:
+                lookup["observe_switches"] = True
             result = run_remote_roundtrip(pi_host=args.pi_host, pi_user=args.pi_user, identity_file=identity,
-                                          request={"action": operation, "windows_transaction_id": session_id})
+                                          request=lookup)
             if result.get("session_id") != session_id:
                 raise ValueError("Pi session receipt identity differs")
             if args.status_of and original.get("motion_grant_sha256"):
