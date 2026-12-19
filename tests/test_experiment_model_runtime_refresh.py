@@ -381,12 +381,13 @@ def _configure_mutable_two_stock_design(em, *, include_other=False):
     return tuple(stock["stock_id"] for stock in plan["stocks"])
 
 
-def _apply_sequential_calibration(em, stock_id, *, factor="Signal", volume=12.0):
+def _apply_sequential_calibration(em, stock_id, *, factor="Signal", volume=12.0, execution_context=None):
     calibration = {
         "stock_id": stock_id,
         "printer_head": _printer_head(stock_id, printer_head_id=f"head-{stock_id}"),
         "measured_volume_nL": volume,
         "run_id": f"sequential-{stock_id}-{volume}",
+        "execution_context": execution_context,
     }
     if factor == "Water":
         return em.apply_fill_droplet_volume(
@@ -553,6 +554,24 @@ def test_clear_import_discards_calibration_before_same_design_reimport(
     assert not restored.calibrated_stock_allocation["active"]
     assert not restored.calibrated_stock_allocation_status["active"]
     pd.testing.assert_frame_equal(restored.get_reactions_dataframe(), em.get_reactions_dataframe())
+
+
+@pytest.mark.parametrize("factor", ["Signal", "Other", "Water"])
+def test_editable_calibration_rejects_execution_preview_before_changes(
+    experiment_model_factory, factor,
+):
+    em = experiment_model_factory().experiment_model
+    signal_ids = _configure_mutable_two_stock_design(em, include_other=True)
+    _apply_sequential_calibration(em, signal_ids[0])
+    selected = signal_ids[1] if factor == "Signal" else _stock_id_for_design_row(em, factor)
+    before = copy.deepcopy(em.to_dict())
+    saved = Path(em.experiment_file_path).read_bytes()
+    with pytest.raises(RuntimeError, match="changed after calibration preview"):
+        _apply_sequential_calibration(
+            em, selected, factor=factor, execution_context={"plan": {"plan_revision": 1}},
+        )
+    assert em.to_dict() == before
+    assert Path(em.experiment_file_path).read_bytes() == saved
 
 
 def test_sequential_calibrations_preserve_two_stock_allocation(experiment_model_factory):

@@ -6,6 +6,7 @@ from PySide6 import QtWidgets
 
 from test_execution_fill_workflow import _configure, _stock
 from test_execution_two_stock_workflow import _apply, _files, _print, _reload, _counts
+from test_experiment_model_runtime_refresh import _stock_id_for_design_row
 from test_initial_execution_plan_integration import _configure_calibratable_two_stock_execution
 
 
@@ -13,8 +14,10 @@ from test_initial_execution_plan_integration import _configure_calibratable_two_
 def _dialog(em, monkeypatch, qapp, tmp_path, *, fill=False):
     from CalibrationClasses.View import DropletImagingDialog
     from test_droplet_imaging_summary_table import _build_dialog, _make_run, _select_visible_row
-    selected = _stock(em, "Water" if fill else "Signal")
-    runs = [_make_run("recovery-result", stock=selected.stock_id, sweep_entries=[{
+    factor = "Water" if fill else "Signal"
+    stock_id = (_stock(em, factor).stock_id if em.get_execution_plan_snapshot() is not None
+                else _stock_id_for_design_row(em, factor))
+    runs = [_make_run("recovery-result", stock=stock_id, sweep_entries=[{
         "timestamp": "2026-09-08T09:00:00Z", "pw_us": 1400, "pressure_psi": 0.8,
         "mean_nL": 11.0 if fill else 25.0, "cv_pct": 4.0, "valid": True,
     }])]
@@ -23,10 +26,10 @@ def _dialog(em, monkeypatch, qapp, tmp_path, *, fill=False):
     monkeypatch.setattr(DropletImagingDialog, "_apply_print_settings_for_applied_calibration",
                         lambda *a, **kw: {"ok": True})
     dialog, _ = _build_dialog(monkeypatch, qapp, tmp_path, runs,
-        current_stock=selected.stock_id, active_run_id="recovery-result", experiment_model=em)
+        current_stock=stock_id, active_run_id="recovery-result", experiment_model=em)
     head = dialog.model.rack_model.get_gripper_printer_head()
-    head.get_reagent_name = lambda: selected.factor_name
-    head.printer_head_id = "head-" + selected.stock_id
+    head.get_reagent_name = lambda: factor
+    head.printer_head_id = "head-" + stock_id
     try:
         _select_visible_row(dialog, 0)
         dialog._refresh_bridge_preview_from_selection()
@@ -35,6 +38,47 @@ def _dialog(em, monkeypatch, qapp, tmp_path, *, fill=False):
         dialog.reject()
         dialog.deleteLater()
         qapp.processEvents()
+
+
+@pytest.mark.parametrize("fill", [False, True])
+def test_editable_copy_retains_selection_on_save_failure_and_retries_once(
+    experiment_model_factory, monkeypatch, qapp, tmp_path, fill,
+):
+    source = _configure(experiment_model_factory())
+    _print(source, _stock(source, "Other").stock_id, partial=True)
+    source_files = _files(source)
+    em = experiment_model_factory().experiment_model
+    assert em.create_editable_design_copy(source.experiment_dir_path, str(tmp_path / "copy"), "Copy")
+    assert em.get_execution_plan_snapshot() is None
+    before = _files(em)
+    emitted = []
+    em.applied_imaging_calibration_changed.connect(emitted.append)
+    with _dialog(em, monkeypatch, qapp, tmp_path, fill=fill) as dialog:
+        assert dialog.bridge_apply_btn.isEnabled(), dialog.bridge_status_label.text()
+        fingerprint = dialog._summary_row_fingerprint(dialog._selected_summary_row()[1])
+
+        def fail_save(*args, **kwargs):
+            raise OSError("injected save failure")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(em, "save_experiment", fail_save)
+            dialog._apply_previewed_droplet_volume()
+        assert "injected save failure" in dialog.bridge_status_label.text()
+        assert dialog._summary_row_fingerprint(dialog._selected_summary_row()[1]) == fingerprint
+        assert not emitted and not em.applied_imaging_calibrations["records"]
+        assert _files(em) == before
+        dialog._recover_calibration_application()
+        dialog._apply_previewed_droplet_volume()
+        assert len(emitted) == 1, dialog.bridge_status_label.text()
+
+    reloaded = experiment_model_factory().experiment_model
+    reloaded.load_experiment(em.experiment_file_path, em.experiment_dir_path)
+    record, = reloaded.applied_imaging_calibrations["records"].values()
+    assert record["factor_name"] == ("Water" if fill else "Signal")
+    assert record["run_id"] == "recovery-result"
+    assert record["applied_design_volume_nL"] == (11.0 if fill else 25.0)
+    assert "execution_context" not in record
+    assert _files(source) == source_files
 
 
 @pytest.mark.parametrize("reverse", [False, True])

@@ -10706,6 +10706,12 @@ class ExperimentModel(QObject):
                 "Execution progress or plan changed after calibration preview; refresh the preview."
             )
 
+    def _editable_calibration_payload(self, calibration: dict) -> dict:
+        """Check the preview before staging edits. Only measurement fields are recorded."""
+        payload = dict(calibration)
+        self.validate_calibration_execution_context(payload.pop("execution_context", None))
+        return payload
+
     def calibration_preview_needs_refresh(self, expected) -> bool:
         """Read-only stale check; integrity and pending-command guards still apply."""
         return expected is not None and expected != self._calibration_execution_context()
@@ -13466,6 +13472,8 @@ class ExperimentModel(QObject):
                 "volume_warning_audit_error": result.get("volume_warning_audit_error"),
                 "count_changes": copy.deepcopy(result.get("count_changes") or []),
             }
+        if applied_calibration:
+            applied_calibration = self._editable_calibration_payload(applied_calibration)
         key = (factor_name, option_name)
         plan = self.plans_per_option.get(key)
         if not plan:
@@ -19516,6 +19524,8 @@ class ExperimentModel(QObject):
                 "volume_warning_audit_error": result.get("volume_warning_audit_error"),
                 "execution_plan_status": result["status"],
             }
+        if applied_calibration:
+            applied_calibration = self._editable_calibration_payload(applied_calibration)
         metadata = getattr(self, "metadata", {}) or {}
         default_fill_droplet_nL = printing_mode_default_ejection_volume_nl(PRINTING_MODE_DROPLET)
         default_fill_getter = getattr(self, "_default_fill_droplet_volume_nl", None)
