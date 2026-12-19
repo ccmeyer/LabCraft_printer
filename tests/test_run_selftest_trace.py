@@ -249,11 +249,13 @@ def _selftest_result_trace(
     chunk_total: int,
     payload_raw: bytes,
     run_id: int | None = None,
+    *,
+    passed: bool = True,
 ) -> bytes:
     payload = bytearray([mod.CMD_SELFTEST_RESULT, 2])
     payload += bytes([mod.TAG_TEST_ID, 2]) + test_id.to_bytes(2, "little")
     payload += bytes([mod.TAG_NAME, len(name)]) + name.encode("utf-8")
-    payload += bytes([mod.TAG_PASS, 1, 1])
+    payload += bytes([mod.TAG_PASS, 1, int(passed)])
     payload += bytes([mod.TAG_TRACE_KIND, 1, trace_kind])
     payload += bytes([mod.TAG_TRACE_FORMAT, 1, trace_format])
     payload += bytes([mod.TAG_TRACE_CHUNK_INDEX, 2]) + chunk_index.to_bytes(2, "little")

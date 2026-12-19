@@ -9,6 +9,7 @@ TRACE_FILE = "pressure-trace-2104.json"
 TRACE_NAME = "pressure_recovery_trace_dual_interleaved"
 # PressureQualificationMath at 1.0/0.5 psi and the per-port defaultReadyTolRaw.
 HOME_BANDS = ((2512, 4), (2075, 8))
+PRINT_LIMIT, REFUEL_LIMIT, PARTNER_LIMIT = 12750, 7400, 13150
 
 
 def validate_attended_handshake(report):
@@ -142,22 +143,33 @@ def _automatic_home(rows):
             or any(build.get(k) != 1 for k in ("home_2104", "pr_qual", "trace_2104")) or "timer_2104" in build):
         raise ValueError("Missing or mismatched automatic home identity")
     pulses = [r["metrics"] for r in rows[4:]]
+    # Older captures do not advertise the interrupted print allowance.
+    summary = rows[3]["metrics"]
+    cap_after = summary.get("pcap", PRINT_LIMIT)
+    if any(k in summary for k in ("why", "fault", "was")):
+        raise ValueError("Unexpected failure fields in completed automatic home")
+    if "pcap" in summary and (type(cap_after) is not int or cap_after != (PARTNER_LIMIT if port else PRINT_LIMIT)):
+        raise ValueError("Unexpected automatic home travel allowance")
     fields = ({"h_after", "h_limit", "h_pos"}, {"h_trip", "h_pause"}, {"h_close", "h_vent"},
               {"h_ready", "h_age"}, {"h_raw", "h_from"}, {"h_seek", "h_end"}, {"h_rel", "h_ms"})
     h = {}
     for i, m in enumerate(pulses):
         values = {k: v for k, v in m.items() if k.startswith("h_")}
-        if values.keys() != (fields[i] if i < len(fields) else set()) or m["pos"] > (7400 if i % 2 else 12750):
-            raise ValueError("Incomplete automatic home witness or excessive travel")
+        if values.keys() != (fields[i] if i < len(fields) else set()):
+            raise ValueError("Incomplete automatic home witness")
         h.update(values)
     anchor = pulses[port]["pos"]
-    low, high, cap = (5800, 6800, 7400) if port else (11000, 12200, 12750)
+    low, high, cap = (5800, 6800, REFUEL_LIMIT) if port else (11000, 12200, PRINT_LIMIT)
     after = h["h_after"]
     if (after not in range(4, 17, 2) or not low <= anchor <= high or h["h_limit"] != anchor + 120
             or not h["h_limit"] <= h["h_pos"] <= cap or not 0 < h["h_from"] <= cap
             or not h["h_seek"] or h["h_rel"] not in range(400, 6401, 400) or h["h_end"] != 100
             or h["h_pause"] != 1 or h["h_vent"] != 1):
         raise ValueError("Invalid automatic home trip, pause or switch release")
+    for i, m in enumerate(pulses):
+        ceiling = REFUEL_LIMIT if i % 2 else cap_after if i >= after else PRINT_LIMIT
+        if m["pos"] > ceiling:
+            raise ValueError("Excessive automatic home travel")
 
     def elapsed(tick):
         return (tick - pulses[0]["start"]) % (2**32)
@@ -253,14 +265,13 @@ def assess_vented_staging(traces, channel, *, proposed_position, verified_travel
                 physical_verification_required=True)
 
 
-def decode_export(report):
-    """Replay the CRC-checked UART payloads against the same train's frozen recorder counts."""
+def _decode_streams(report, *, passed):
+    """The existing chunk verdict must agree with the requested evidence path."""
     if __package__:
         from . import run_selftest as uart
     else:
         import run_selftest as uart
 
-    cadence = analyze(report)
     run = report["run_id"]
     row = report["results"][3]
     counts = row["metrics"]
@@ -279,7 +290,7 @@ def decode_export(report):
         fields = uart.parse_tlvs(frame[2:])
         if (frame[:1] != bytes([uart.CMD_SELFTEST_RESULT]) or sum(2 + len(v) for v in fields.values()) != len(frame) - 2
                 or fields.get(uart.TAG_TEST_ID) != (2104).to_bytes(2, "little")
-                or fields.get(uart.TAG_NAME) != TRACE_NAME.encode() or fields.get(uart.TAG_PASS) != b"\x01"
+                or fields.get(uart.TAG_NAME) != TRACE_NAME.encode() or fields.get(uart.TAG_PASS) != bytes([passed])
                 or fields.get(uart.TAG_RUN_ID) != run.to_bytes(4, "little")):
             raise ValueError("Malformed or unrelated 2104 trace frame")
         kind = uart._tlv_u8(fields, uart.TAG_TRACE_KIND)
@@ -296,6 +307,24 @@ def decode_export(report):
             raise ValueError(f"Invalid {name} chunk header or length at index {index}")
         if parts[kind].setdefault(index, chunk) != chunk:
             raise ValueError(f"Conflicting {name} chunk at index {index}")
+    artifact = {"chunks": {}}
+    for kind, (name, fmt, count, size, _) in streams.items():
+        expected = range((count * size + 79) // 80)
+        missing = set(expected).difference(parts[kind])
+        if missing:
+            raise ValueError(f"Missing {name} chunks: {sorted(missing)}")
+        artifact[name] = uart.decode_trace_payload(kind, fmt, b"".join(parts[kind][i] for i in expected))
+        if len(artifact[name]) != count:
+            raise ValueError(f"Decoded {name} count differs from the MCU count")
+        artifact["chunks"][name] = len(expected)
+    return artifact
+
+
+def decode_export(report):
+    """A qualification trace always requires the full passing train."""
+    cadence = analyze(report)
+    run = report["run_id"]
+    counts = report["results"][3]["metrics"]
     home = report["results"][2]["metrics"]
     # Legacy LAB-95 images exported print only.
     channel = home.get("trace_ch", 0)
@@ -314,18 +343,63 @@ def decode_export(report):
     if "trace_ch" in home:
         artifact["home"] = dict(home)
         artifact["pulse_positions"] = {port: row["positions"] for port, row in cadence["channels"].items()}
-    for kind, (name, fmt, count, size, _) in streams.items():
-        expected = range((count * size + 79) // 80)
-        missing = set(expected).difference(parts[kind])
-        if missing:
-            raise ValueError(f"Missing {name} chunks: {sorted(missing)}")
-        artifact[name] = uart.decode_trace_payload(kind, fmt, b"".join(parts[kind][i] for i in expected))
-        if len(artifact[name]) != count:
-            raise ValueError(f"Decoded {name} count differs from the MCU count")
-        artifact["chunks"][name] = len(expected)
+    artifact.update(_decode_streams(report, passed=True))
     if "automatic_home" in artifact:
         _verify_home_trace(artifact, channel)
     return artifact
+
+
+def failure_evidence(report):
+    """Recover a failed 2104 snapshot independently of any qualification verdict."""
+    rows = report["results"]
+    if (len(rows) < 4 or len(rows) > 24 or report["profile"] != "FULL"
+            or report["aborted"] is not False or report.get("reset_report") or report.get("startup_reset_report")
+            or [r["test_id"] for r in rows] != [1006, 1041, 2148, 2104, *range(2150, 2150 + len(rows) - 4)]
+            or rows[3]["pass"] is not False or not all(r["pass"] is True for r in rows[:3])):
+        raise ValueError("Missing failed automatic home report")
+    validate_attended_handshake(report)
+    failures = sum(row["pass"] is False for row in rows)
+    if (not all(type(row["pass"]) is bool for row in rows)
+            or report["summary"] != dict(total=len(rows), passed=len(rows)-failures, failed=failures)):
+        raise ValueError("Uncorrelated automatic home failure counts")
+    build, boot, home, m = (row["metrics"] for row in rows[:4])
+    channel = build.get("h_port")
+    if (any(build.get(k) != 1 for k in ("home_2104", "trace_2104", "pr_qual"))
+            or type(channel) is not int or channel not in (0, 1) or channel != home.get("trace_ch")
+            or rows[3]["name"] != TRACE_NAME[:32] or m.get("complete") != 0 or m.get("idle") not in (0, 1)
+            or (m["idle"] and m.get("count") != len(rows) - 4)):
+        raise ValueError("Mismatched automatic home failure identity")
+    evidence = dict(status="failed", run_id=report["run_id"], build_stamp=build["build_epoch"],
+                    boot=boot["boot"], recorded_channel=("print", "refuel")[channel], summary=m,
+                    home=home, pulses=rows[4:], trace_status="absent")
+    if m.get("limit") == "guard" or "why" in m:
+        keys = ("ch", "pos", "at", "age", "valid", "live", "started", "done", "was", "cap", "after")
+        if (m.get("fault") != 1 or m.get("phase") != 5 or m.get("limit") != "guard"
+                or any(type(m.get(k)) is not int for k in keys) or m["ch"] not in (0, 1)
+                or m["valid"] not in (0, 1) or m["live"] not in (0, 1)
+                or not 0 <= m["done"] <= m["started"] <= m["count"] <= 20
+                or (m["after"] and m["after"] not in range(4, 17, 2)) or m["after"] > m["done"]
+                or m["started"] - m["done"] > 1 or not 0 <= m["at"] <= 0xffffffff
+                or not 0 <= m["age"] <= 0xffffffff or not 1 <= m["was"] <= 4):
+            raise ValueError("Invalid first guard snapshot")
+        expected = REFUEL_LIMIT if m["ch"] else PARTNER_LIMIT if channel and m["after"] else PRINT_LIMIT
+        reasons = {"lease": not m["live"], "invalid": not m["valid"], "stale": m["age"] > 20,
+                   "low": m["pos"] < 0, "high": m["pos"] > expected}
+        if (m["cap"] != expected or not reasons.get(m.get("why"), m.get("why") in
+                ("sensor", "safety", "vent", "missing", "anchor", "wiring", "inner", "switch"))):
+            raise ValueError("Inconsistent first guard reason or travel")
+        evidence["guard"] = dict(reason=m["why"], channel=("print", "refuel")[m["ch"]],
+                                 **{k: m[k] for k in keys})
+    if report.get("trace_frames_hex"):
+        try:
+            if m["idle"] != 1:
+                raise ValueError("No idle proof")
+            evidence.update(_decode_streams(report, passed=False))
+            evidence["trace_status"] = "capacity" if m["sc"] == 512 or m["ec"] == 192 else "captured"
+        except (KeyError, ValueError, TypeError) as exc:
+            # Keep the first fault even if the export itself was interrupted.
+            evidence.update(trace_status="unusable", trace_error=str(exc))
+    return evidence
 
 
 def _verify_home_trace(trace, port):

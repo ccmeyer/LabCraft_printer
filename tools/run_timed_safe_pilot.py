@@ -303,11 +303,44 @@ def execute(args, parent, *, started, started_utc, run=invoke):
         return 0
     except (OSError, ValueError, KeyError, TypeError, KeyboardInterrupt) as exc:
         record.update(status="failed", error=str(exc) or type(exc).__name__)
+        if open_air and getattr(args, "reduced_home", False):
+            try:
+                original = receipt(root / pilot_step, "*/roundtrip.json")
+                record["pressure_failure"] = save_pressure_failure(original, args.run_id, candidate, root)
+            except (OSError, KeyError, ValueError, TypeError, AttributeError, IndexError) as error:
+                # Decoding is best-effort. Never hide the original failure or retry the operation.
+                record["pressure_failure_error"] = str(error)
         print(f"Timed run failed: {record['error']}. Inspect the original receipt before further work.", file=sys.stderr)
         return 2
     finally:
         record["total_command_ms"] = (time.monotonic() - started) * 1000
         workflow._atomic_json(path, record)
+
+
+def save_pressure_failure(original, run_id, candidate, root):
+    """Extract the failed train from the original receipt, separate from passing traces."""
+    remote = original["remote_roundtrip"]
+    stage = remote["stages"][0]
+    if (original["transaction_id"] != run_id or remote["transaction_id"] != run_id
+            or stage["source_commit"] != candidate or stage["artifact_sha256"] != contract.REDUCED_HOME_IMAGE):
+        raise ValueError("Failure receipt does not match this session and candidate")
+    first = remote["attended_2104"]
+    trains = [first, *first.get("additional_trains", [])]
+    trial = trains[-1]
+    if len(trains) > 2 or trial["status"] != "failed" or any(t["status"] != "passed" for t in trains[:-1]):
+        raise ValueError("No failed train in the expected order")
+    evidence = pressure_cadence_report.failure_evidence(trial["pressure_report"])
+    if (evidence["build_stamp"] != stage["live_build_stamp"]
+            or evidence["recorded_channel"] != ("refuel", "print")[len(trains) - 1]):
+        raise ValueError("Wrong channel or build in failure evidence")
+    evidence.update(session=run_id, candidate=candidate, ordinal=len(trains),
+                    collector_sha256=trial["collector_evidence"]["sha256"])
+    path = root / "failed-pressure-2104.json"
+    data = pressure_cadence_report.trace_bytes(evidence)
+    with path.open("xb") as output:
+        output.write(data)
+    return dict(path=str(path), sha256=hashlib.sha256(data).hexdigest(), status="failed",
+                trace_status=evidence["trace_status"], guard=evidence.get("guard"))
 
 
 def replay_pressure_trains(first, count, stamp, root, *, reduced_home=False):

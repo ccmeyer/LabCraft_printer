@@ -576,6 +576,8 @@ The [attended open-air 2104 pilot](docs/pi_development_workflow_plan.md#lab-18-a
 
 The [early automatic home check](docs/pi_development_workflow_plan.md#reduced-threshold-automatic-home) uses a separately pinned PressureHome image and `--reduced-home`. Only the attended refuel trial or the separately approved refuel-then-print pair may use this mode. There is no near-limit staging.
 
+If the MCU rejects this test, review `timing.json` and the original roundtrip receipt. When a correlated 2104 failure is available, the timed runner saves `failed-pressure-2104.json` beside them with the first guard observation, available pulse records and any safely exported trace. A failed session still stops the series and requires verified released restoration.
+
 The [attended head-free motion check](docs/pi_development_workflow_plan.md#lab-94-head-free-motion-2002) uses `--motion-candidate` to qualify coordinated XY completion on LC-001. Selected 2002 homes Z, X and Y and checks three short moves with one rejected completion post.
 
 The [app-to-MCU transport suite](docs/pi_development_workflow_plan.md#app-to-mcu-transport-qualification)

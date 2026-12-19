@@ -310,6 +310,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
       if (!openAirCadence) return false;
 #if LC_REDUCED_HOME
       taskENTER_CRITICAL();
+      if (reducedHome().active()) reducedInterlocks(reducedHome().port, false);
       const bool failedHome = reducedHome().failed();
       taskEXIT_CRITICAL();
       if (failedHome || orchestrator._autonomousHomeFailureRequested) return true;
@@ -9843,11 +9844,27 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                               PressureRegulator::regR().idleForSensorDiagnostic() && areValvesClosed();
                           printer->setDispenseHz(savedRate);
                           const auto& trace = printer->endCadenceTrace();
+                          constexpr size_t pulseBudget = DiagnosticResultEmitter::kResultMetricsFrameBudget -
+                              (sizeof("queued_pulse") - 1u);
+                          char metrics[pulseBudget + 1u];
 #if LC_REDUCED_HOME
                           taskENTER_CRITICAL();
                           const auto witness = reducedHome();
                           reducedHome().phase = ReducedHomeTrial::Phase::Idle;
                           taskEXIT_CRITICAL();
+                          constexpr size_t summaryBudget = DiagnosticResultEmitter::kResultMetricsFrameBudget -
+                              DiagnosticResultEmitter::kMaxResultNameBytes;
+                          auto formatGuard = [&]() {
+                            const int written = witness.guardMetrics(metrics, sizeof(metrics), idle, trace.size,
+                                result.traceSampleCount, result.traceEventCount);
+                            if (written <= 0 || size_t(written) > summaryBudget)
+                              snprintf(metrics, sizeof(metrics), "gate=guard_size");
+                          };
+                          if (!idle && witness.first.reason) {
+                            formatGuard();
+                            runOne(2104, "pressure_recovery_trace_dual_interleaved", false, metrics);
+                            return finishSelfTestNow();
+                          }
 #endif
                           if (!idle) {
                             runOne(2104, "pressure_recovery_trace_dual_interleaved", false, "idle=0;gate=teardown");
@@ -9876,10 +9893,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           if (printer->timerFaulted()) result.cadenceLimit = "valve_timer";
                           if (trace.size && trace.rows[trace.size - 1].timedOut)
                             result.cadenceLimit = "pulse_ready";
-                          // Full result text has a 230-byte budget including the name.
-                          constexpr size_t pulseBudget = DiagnosticResultEmitter::kResultMetricsFrameBudget -
-                              (sizeof("queued_pulse") - 1u);
-                          char metrics[pulseBudget + 1u];
                           snprintf(metrics, sizeof(metrics), "idle=%u;count=%u;complete=%u;sc=%lu;ec=%lu;ready_miss=%lu;slip=%lu;p_setup=%lu;r_setup=%lu;limit=%s",
                                    unsigned(idle), trace.size, unsigned(complete),
                                    (unsigned long)result.traceSampleCount, (unsigned long)result.traceEventCount,
@@ -9901,12 +9914,23 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           }
 #endif
 #if LC_REDUCED_HOME
-                          if (!complete) {
+                          if (witness.first.reason) {
+                            formatGuard();
+                          } else if (!complete) {
                             snprintf(metrics, sizeof(metrics),
-                                "idle=1;complete=0;count=%u;limit=%s;fault=%u;phase=%u;after=%u;trip=%ld;rel=%lu;end=%ld",
+                                "idle=1;complete=0;count=%u;limit=%s;fault=%u;phase=%u;after=%u;trip=%ld;rel=%lu;end=%ld;sc=%lu;ec=%lu",
                                 unsigned(trace.size), result.cadenceLimit, unsigned(witness.fault),
                                 unsigned(witness.phase), unsigned(witness.after), (long)witness.tripPosition,
-                                (unsigned long)automatic.preFineSteps, (long)automatic.endPositionSteps);
+                                (unsigned long)automatic.preFineSteps, (long)automatic.endPositionSteps,
+                                (unsigned long)result.traceSampleCount, (unsigned long)result.traceEventCount);
+                          } else {
+                            const size_t n = strlen(metrics);
+                            const int added = snprintf(metrics + n, sizeof(metrics) - n, ";pcap=%ld",
+                                (long)witness.ceiling(0));
+                            if (added <= 0 || n + size_t(added) > summaryBudget) {
+                              runOne(2104, "pressure_recovery_trace_dual_interleaved", false, "gate=metrics_size");
+                              return finishSelfTestNow();
+                            }
                           }
 #endif
                           if (!runOne(2104, "pressure_recovery_trace_dual_interleaved", complete, metrics))
@@ -9958,9 +9982,18 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           }
                           // The same stopped recorder survives teardown. Export only after
                           // both regulators, the dispense queue and the valves proved idle.
-                          // Keep raw timing evidence on a spacing failure, with a failed
-                          // verdict. Never export after a fault, cancellation or failed idle.
-                          if (exportPressureTrace && captured && !aborted &&
+                          bool exportable = captured;
+#if LC_REDUCED_HOME
+                          // A stopped train can still provide a failed trace. Never resume it,
+                          // advance the channel, or export on abort, unsafe teardown or loss of authority.
+                          const auto& recorder = PressureTraceRecorder::instance();
+                          if (!complete && result.traceSampleCount && result.traceEventCount)
+                            exportable = witness.canExportFailure(idle,
+                                recorder.isComplete() && !recorder.isCapturing(),
+                                orchestrator.pressureSessionLive() && !cadenceFault() && !printer->timerFaulted(),
+                                aborted || _selfTestAbortRequested);
+#endif
+                          if (exportPressureTrace && exportable && !aborted &&
                               !exportTrace(2104, "pressure_recovery_trace_dual_interleaved", complete && !failed))
                             aborted = true;
 #if LC_PRESSURE_QUALIFICATION

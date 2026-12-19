@@ -99,6 +99,10 @@ Require a verified pause, vent GPIO, return to the home switch, release and fine
 
 After reviewing the exact bench image, qualify passive service with motor power inhibited. Use a fresh attended grant for one refuel train. Review its trace and operator observations before a separate grant for two trains on one flash, refuel then print. Restore exact released firmware, SAFE 30/30 and normal host access after each session and verify independent final status. Keep 1B.3A open until all three sessions pass.
 
+**First hardware attempt.** The passive suite passed on `83ed8f42`. During collector run `2912918595`, the early refuel home began after pair three. The return took 916 ms. Refuel recovered in 1,230 ms and fired 3 ms later. All 20 timer records passed, but a guard failed before the diagnostic acknowledged completion. The operator noticed nothing unusual and could not distinguish the reset. The release was restored and verified. The repeat pair was withheld.
+
+**Revised local trial.** The final print start was 12,742 steps, eight below the diagnostic ceiling. The failed build recorded neither a specific guard reason nor a continuous trace. An overrun is plausible and remains unconfirmed. During this interruption print advanced 674 steps between pulse starts, versus 300–360 in five ordinary trials. Allow another 400 print steps only after the refuel trip. Keep the original setup, refuel and print-home limits. Record the first guard failure before cancellation and retain failed traces when export is safe. Even a failure after 20 timer completions stops the series. Review the revised image and repeat the passive and single-refuel sessions before seeking approval for a pair.
+
 ##### 1B.3B — Normal 100,000-step trigger
 
 [LAB-119](https://linear.app/labcraft-workspace/issue/LAB-119/1b3b-qualify-the-production-step-threshold-after-independent-travel) · Requires 1B.3A and independent motion bounds

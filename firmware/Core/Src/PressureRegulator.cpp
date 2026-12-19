@@ -20,6 +20,36 @@
 #include "WatchdogSupervisor.h"
 #include <cmath>
 
+#if LC_REDUCED_HOME
+ReducedHomeTrial::Observation reducedObservation(uint8_t channel) {
+  auto* sensor = PressureSensor::instance();
+  const auto sample = sensor ? sensor->getControlSample(channel) : PressureControlSample{};
+  const auto* drive = channel == 0 ? Stepper::stepperP() : Stepper::stepperR();
+  const uint32_t now = HAL_GetTick();
+  return {channel, drive ? drive->getPosition() : 0, now, now - sample.tickMs, sample.valid,
+          Orchestrator::instance()->pressureSessionLive()};
+}
+
+bool reducedInterlocks(uint8_t channel, bool checkVents) {
+  auto& trial = reducedHome();
+  if (!trial.active()) return true;
+  if (trial.failed()) return false;
+  auto* sensor = PressureSensor::instance();
+  if (!sensor || sensor->numPorts() != 2)
+    return trial.stopFor("sensor", reducedObservation(channel));
+  for (uint8_t port = 0; port < 2; ++port) {
+    if (sensor->isSafetyFaultLatched(port))
+      return trial.stopFor("safety", reducedObservation(port));
+    if (checkVents) {
+      const auto* regulator = PressureRegulator::tryGet(port);
+      if (!regulator) return trial.stopFor("missing", reducedObservation(port));
+      if (regulator->isValveOpen()) return trial.stopFor("vent", reducedObservation(port));
+    }
+  }
+  return true;
+}
+#endif
+
 static inline uint8_t pr_port_code(GPIO_TypeDef* p) {
   if (p==GPIOA) return 0;
   if (p==GPIOB) return 1;
@@ -1273,20 +1303,15 @@ void PressureRegulator::controlLoop() {
     bool atLimit = (uint32_t)llabs((long long)pos) >= _stepLimit;
 #if LC_REDUCED_HOME
     auto& trial = reducedHome();
-    if (trial.active()) {
-      auto* sensor = PressureSensor::instance();
-      const bool live = Orchestrator::instance()->pressureSessionLive() && sensor &&
-          !sensor->isSafetyFaultLatched(0) && !sensor->isSafetyFaultLatched(1) &&
-          sensor->getControlSample(_sensorPort).freshAt(HAL_GetTick());
-      if (trial.guard(_sensorPort, pos, live) && !atLimit &&
-          trial.take(_sensorPort, pos, HAL_GetTick())) {
+    if (trial.active() && reducedInterlocks(_sensorPort, false)) {
+      const auto v = reducedObservation(_sensorPort);
+      if (trial.guard(v) && !atLimit && trial.take(_sensorPort, v.position, v.tick)) {
         // A pre-existing switch assertion cannot qualify as an early step trip.
-        if (!_innerPort || !_innerPin || _isInnerLimitAsserted() ||
-            _stepper->isLimitAssertedForDiagnostics() || isValveOpen()) {
-          trial.fail(ReducedHomeTrial::Fault::Guard);
-        } else {
-          atLimit = true;
-        }
+        if (!_innerPort || !_innerPin) trial.stopFor("wiring", v);
+        else if (_isInnerLimitAsserted()) trial.stopFor("inner", v);
+        else if (_stepper->isLimitAssertedForDiagnostics()) trial.stopFor("switch", v);
+        else if (isValveOpen()) trial.stopFor("vent", v);
+        else atLimit = true;
       }
     }
     const bool stopTrial = trial.failed();

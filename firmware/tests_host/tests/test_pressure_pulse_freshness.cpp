@@ -3,6 +3,7 @@
 #include "PressureFreshnessProbe.h"
 #include "PressureCadence.h"
 #include "PressureQualification.h"
+#include "DiagnosticResultEmitter.h"
 #include <initializer_list>
 
 TEST_GROUP(SetupObservation) {};
@@ -209,6 +210,10 @@ TEST(PressurePulseFreshness, RefuelQuietIsInsideHalfPeriodAndOnlyRealStartsReanc
   UNSIGNED_LONGS_EQUAL(16667, PairedPulseClock::intervalUs(30));
 }
 
+static ReducedHomeTrial::Observation observed(uint8_t ch, int32_t pos) {
+  return {ch, pos, 5000, 4, true, true};
+}
+
 TEST(PressurePulseFreshness, ReducedHomeReplaysAllTenRecordedPortTrajectoriesOnce) {
   // First through last positions from the five LAB-116 paired trains.
   const int32_t positions[][10] = {
@@ -230,8 +235,7 @@ TEST(PressurePulseFreshness, ReducedHomeReplaysAllTenRecordedPortTrajectoriesOnc
     unsigned homes = 0;
     for (unsigned i = 0; i < 20; ++i) {
       const int32_t pos = positions[t/2*2 + i%2][i/2];
-      CHECK_TRUE(h.guard(i%2, pos, true));
-      CHECK_TRUE(h.admit(i%2, pos));
+      CHECK_TRUE(h.admit(observed(i%2, pos)));
       h.started(i%2, pos);
       CHECK_FALSE(h.take(ch, 12500, 1));
       h.finished(true);
@@ -262,34 +266,133 @@ TEST(PressurePulseFreshness, ReducedHomeRejectsStallRevocationUnexpectedOrMissin
   ReducedHomeTrial h;
   CHECK_FALSE(h.take(0,12000,1));
   h.begin(1);
-  CHECK_FALSE(h.guard(1, 7401, true));
+  CHECK_FALSE(h.guard(observed(1, 7401)));
   h.begin(0);
-  CHECK_FALSE(h.guard(0, 12000, false));
+  auto expired = observed(0, 12000);
+  expired.live = false;
+  CHECK_FALSE(h.guard(expired));
+  STRCMP_EQUAL("lease", h.first.reason);
   h.begin(1);
-  CHECK_FALSE(h.admit(1,6600)); // wrong first valve
+  CHECK_FALSE(h.admit(observed(1,6600))); // wrong first valve
   h.begin(1);
   h.starts = h.completed = 4;
   h.threshold = 6500;
   CHECK_FALSE(h.take(1,6499,100));
   CHECK_TRUE(h.take(1,6500,101));
   auto f = h;
-  CHECK_FALSE(f.admit(0,12000)); // pulse during the return
+  CHECK_FALSE(f.admit(observed(0,12000))); // pulse during the return
   f = h; f.closed(true,800); CHECK(f.failed()); // no pause / vent witness
   h.vented = h.paused = true;
   f = h; f.closed(false,800); CHECK(f.failed());
   f = h; f.fail(ReducedHomeTrial::Fault::UnexpectedHome); f.closed(true,800); CHECK(f.failed());
   h.closed(true,800);
-  CHECK_TRUE(h.admit(0,12000)); // healthy partner remains independently gated
+  CHECK_TRUE(h.admit(observed(0,12000))); // healthy partner remains independently gated
   h.started(0,12000); h.finished(true);
-  CHECK_FALSE(h.admit(1,6400)); // selected pressure has not recovered
+  CHECK_FALSE(h.admit(observed(1,6400))); // selected pressure has not recovered
   h.begin(0);
   h.starts = h.completed = 16;
-  CHECK_FALSE(h.admit(0,12000));
+  CHECK_FALSE(h.admit(observed(0,12000)));
   CHECK(h.fault == ReducedHomeTrial::Fault::NoCrossing);
   h.begin(1);
   h.started(0,12000); h.finished(false);
   CHECK(h.failed());
   CHECK_FALSE(h.passed());
+}
+
+TEST(PressurePulseFreshness, InterruptedTrainReplaysLAB118AndLatchesFailureBeforeCommandAcknowledgement) {
+  // Recorded starts from collector 2912918595. No post-start positions were
+  // exported. The below-limit and over-limit tails are counterfactuals.
+  const int32_t positions[] = {12068,6464,12082,6490,12170,6584,12450,5242,12634,5376,
+                               12708,5442,12702,5486,12702,5468,12702,5602,12742,5718};
+  ReducedHomeTrial h;
+  h.begin(1);
+  for (unsigned i = 0; i < 20; i++) {
+    const auto ch = i % 2;
+    CHECK_TRUE(h.admit(observed(ch, positions[i])));
+    h.started(ch, positions[i]);
+    h.finished(true);
+    if (i == 5) {
+      LONGS_EQUAL(6584, h.threshold);
+      CHECK_TRUE(h.take(1, 6590, 8013));
+      h.paused = h.vented = true;
+      h.closed(true, 8929);
+    }
+    if (i == 6) {
+      PressureControlSample sample{};
+      sample.valid = true; sample.raw = 2067; sample.tickMs = 10157;
+      h.observeReady(1, true, 10159, sample);
+    }
+  }
+  CHECK_TRUE(h.guard(observed(0, 12751)));
+  CHECK_TRUE(h.guard(observed(0, 13150)));
+  CHECK_TRUE(h.passed());
+  auto over = observed(0, 13151);
+  over.tick = 10538;
+  CHECK_FALSE(h.guard(over));
+  CHECK_FALSE(h.passed());
+  h.fail(ReducedHomeTrial::Fault::Timeout);
+  CHECK_FALSE(h.guard(observed(1, 7401)));
+  STRCMP_EQUAL("high", h.first.reason);
+  LONGS_EQUAL(13151, h.first.sample.position);
+  UNSIGNED_LONGS_EQUAL(10538, h.first.sample.tick);
+  UNSIGNED_LONGS_EQUAL(0, h.first.sample.channel);
+  UNSIGNED_LONGS_EQUAL(20, h.first.done);
+  CHECK(h.first.phase == ReducedHomeTrial::Phase::Ready);
+  CHECK_TRUE(h.canExportFailure(true, true, true, false));
+  CHECK_FALSE(h.canExportFailure(false, true, true, false));
+  CHECK_FALSE(h.canExportFailure(true, false, true, false));
+  CHECK_FALSE(h.canExportFailure(true, true, false, false));
+  CHECK_FALSE(h.canExportFailure(true, true, true, true));
+}
+
+TEST(PressurePulseFreshness, GuardSnapshotSurvivesTimerDrainAndFitsSummaryEvenAtTickWrap) {
+  ReducedHomeTrial h;
+  CHECK_FALSE(h.admit(observed(0,12000)));
+  h.begin(1);
+  CHECK_FALSE(h.guard(observed(0,12751))); // setup
+  LONGS_EQUAL(12750, h.first.cap);
+  h.begin(0);
+  h.after = 6;
+  CHECK_FALSE(h.guard(observed(0,12751))); // print home
+  h.begin(1);
+  h.after = 6;
+  CHECK_FALSE(h.guard(observed(1,7401))); // refuel cap never changes
+  h.begin(1);
+  h.starts = 1; h.completed = 1;
+  CHECK_FALSE(h.admit(observed(1,6801)));
+  STRCMP_EQUAL("anchor", h.first.reason);
+  h.begin(1);
+  auto input = observed(0, 12000);
+  input.age = 21;
+  CHECK_FALSE(h.guard(input));
+  STRCMP_EQUAL("stale", h.first.reason);
+  h.begin(1);
+  h.after = 16; h.starts = 20; h.completed = 19;
+  input = {0, INT32_MIN, UINT32_MAX, UINT32_MAX, false, true};
+  CHECK_FALSE(h.guard(input));
+  h.finished(true);
+  UNSIGNED_LONGS_EQUAL(19, h.first.done);
+  UNSIGNED_LONGS_EQUAL(20, h.completed);
+  STRCMP_EQUAL("invalid", h.first.reason);
+  char buf[DiagnosticResultEmitter::kResultMetricsFrameBudget -
+           DiagnosticResultEmitter::kMaxResultNameBytes + 1]{};
+  const int n = h.guardMetrics(buf, sizeof(buf), true, 20, 512, 192);
+  CHECK(n > 0 && size_t(n) < sizeof(buf));
+  STRCMP_CONTAINS("at=4294967295;age=4294967295;valid=0;live=1;started=20;done=19;was=1;cap=13150", buf);
+  h.begin(0);
+  CHECK_FALSE(h.first.reason);
+  CHECK_FALSE(h.first.started);
+  CHECK(h.guardMetrics(buf, sizeof(buf), true, 0, 0, 0) < 0);
+  CHECK_FALSE(h.guard(observed(0, -1)));
+  STRCMP_EQUAL("low", h.first.reason);
+  for (const auto* reason : {"safety", "switch", "inner", "vent", "missing", "sensor", "wiring"}) {
+    h.begin(1);
+    CHECK_FALSE(h.stopFor(reason, observed(1, 6464)));
+    CHECK_FALSE(h.stopFor("lease", observed(0, 12200)));
+    STRCMP_EQUAL(reason, h.first.reason);
+    CHECK_FALSE(h.passed());
+    CHECK_FALSE(h.admit(observed(0, 12000)));
+  }
 }
 
 TEST(PressurePulseFreshness, QualificationNeedsEveryRolloverAndFullSpacing) {

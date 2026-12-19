@@ -176,14 +176,13 @@ bool Printer::startPressurePulses(bool print, bool refuel, bool requireReady, Pr
       (!PrinterControlPolicy::isCommandCancelled(_control, _activeGeneration) &&
        !(_pauseBeforePulse && _control.pauseRequested)));
   if (row) {
+#if LC_REDUCED_HOME
+    allowStart = allowStart && reducedInterlocks(row->port, true) &&
+        reducedHome().admit(reducedObservation(row->port));
+#else
     const auto* sensor = PressureSensor::instance();
     allowStart = allowStart && Orchestrator::instance()->pressureSessionLive() && sensor && sensor->numPorts() == 2 && !sensor->isSafetyFaultLatched(0) &&
                  !sensor->isSafetyFaultLatched(1);
-#if LC_REDUCED_HOME
-    const int32_t position = (print ? Stepper::stepperP() : Stepper::stepperR())->getPosition();
-    allowStart = allowStart && reducedHome().guard(row->port, position,
-        !PressureRegulator::regP().isValveOpen() && !PressureRegulator::regR().isValveOpen()) &&
-        reducedHome().admit(row->port, position);
 #endif
   }
   const bool started = allowStart && startEligiblePressurePulses(print, refuel, eligible, start);

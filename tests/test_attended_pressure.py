@@ -50,7 +50,7 @@ def trace_frames(run, sc=9, ec=11, fault=None, home_port=None):
             if fault == "missing" and kind == u.TRACE_KIND_SAMPLES and i == 1:
                 continue
             args = (u, 2104, cadence.TRACE_NAME, kind, fmt, i, len(chunks))
-            frames.append(_selftest_result_trace(*args, chunk, run))
+            frames.append(_selftest_result_trace(*args, chunk, run, passed=fault != "reduced-guard"))
             if fault == "conflict" and kind == u.TRACE_KIND_EVENTS and i == 0:
                 frames.append(_selftest_result_trace(*args, bytes([255]) + chunk[1:], run))
     return frames
@@ -174,7 +174,8 @@ class PressurePort:
                 if self.scope.selector == 2149:
                     self.frames.extend(trace_frames(self.run, fault=self.fault,
                                                    home_port=self.rows[0]["metrics"].get("h_port")))
-                self.frames.append(_selftest_done(u, self.run, len(self.rows), len(self.rows)))
+                failed = sum(not row["pass"] for row in self.rows)
+                self.frames.append(_selftest_done(u, self.run, len(self.rows), len(self.rows)-failed, failed))
         elif cmd == u.CMD_SELFTEST_ABORT:
             self.aborts += 1
             self.frames.clear()
@@ -231,6 +232,110 @@ def test_reduced_home_witness(cadence_report, index, key, value):
         cadence.analyze(cadence_report)
 
 
+def guard_failure(rows, port=1):
+    reduced_rows(rows, port)
+    rows[3]["pass"] = False
+    rows[3]["metrics"] = dict(idle=1, complete=0, count=20, sc=9, ec=22, limit="guard", fault=1,
+                              phase=5, after=6, why="high", ch=0, pos=13151 if port else 12751, at=3300,
+                              age=6, valid=1, live=1, started=20, done=19, was=4, cap=13150 if port else 12750)
+
+
+@pytest.mark.parametrize("port", [0, 1])
+def test_reduced_travel_allowance_requires_refuel_trip_and_new_summary(cadence_report, port):
+    rows = cadence_report["results"]
+    reduced_rows(rows, port)
+    rows[10]["metrics"]["pos"] = 12751
+    with pytest.raises(ValueError, match="travel"):
+        cadence.analyze(cadence_report)
+    rows[3]["metrics"]["pcap"] = 13150
+    if not port:
+        with pytest.raises(ValueError, match="allowance"):
+            cadence.analyze(cadence_report)
+        return
+    rows[10]["metrics"]["pos"] = 13150
+    assert cadence.analyze(cadence_report)["completed_timers"] == 20
+    for i, value in [(8, 12751), (10, 13151), (11, 7401)]:
+        pulse = rows[i]["metrics"]
+        old, pulse["pos"] = pulse["pos"], value
+        with pytest.raises(ValueError, match="travel"):
+            cadence.analyze(cadence_report)
+        pulse["pos"] = old
+
+
+@pytest.mark.parametrize("damage", [None, "missing", "different-run", "passing-frame", "no-export", "wrong-build"])
+def test_reduced_failure_is_retained_without_admitting_success(campaign, cadence_report, damage):
+    r = campaign.pilot["remote_roundtrip"]
+    stage = r["stages"][0]
+    campaign.args.open_air_candidate = stage["source_commit"]
+    campaign.args.reduced_home = True
+    campaign.args.attended_confirmation = contract.pressure_confirmation(1, True)
+    campaign.failures.add("attended-2104")
+    r["status"] = campaign.pilot["status"] = "failed"
+    stage["artifact_sha256"] = contract.REDUCED_HOME_IMAGE
+    rows = cadence_report["results"]
+    guard_failure(rows)
+    rows[0]["metrics"]["build_epoch"] = "other" if damage == "wrong-build" else stage["live_build_stamp"]
+    cadence_report["summary"].update(failed=1, passed=23)
+    frames = trace_frames(cadence_report["run_id"] + int(damage == "different-run"), home_port=1,
+                          fault=None if damage == "passing-frame" else "reduced-guard")
+    if damage == "missing":
+        frames.pop()
+    cadence_report["trace_frames_hex"] = [] if damage == "no-export" else [f[2:-2].hex() for f in frames]
+    r["attended_2104"] = dict(status="failed", pressure_report=cadence_report, collector_evidence={"sha256":"sha"})
+    with pytest.raises(ValueError):
+        cadence.decode_export(cadence_report)
+    assert campaign.run() == 2
+    record = campaign.result()
+    assert record["status"] == "failed" and record["final_released_state_sha256"] == "final"
+    assert campaign.calls[-1] == "final-status" and campaign.calls.count("attended-2104") == 1
+    if damage == "wrong-build":
+        assert "pressure_failure" not in record and "Wrong channel or build" in record["pressure_failure_error"]
+        return
+    saved = record["pressure_failure"]
+    data = Path(saved["path"]).read_bytes()
+    assert hashlib.sha256(data).hexdigest() == saved["sha256"]
+    failure = json.loads(data)
+    assert failure["guard"]["reason"] == "high" and failure["guard"]["done"] == 19
+    assert len(failure["pulses"]) == 20 and failure["status"] == "failed"
+    if damage is None:
+        assert failure["trace_status"] == "captured" and len(failure["samples"]) == 9 and len(failure["events"]) == 22
+    else:
+        assert failure["trace_status"] == ("absent" if damage == "no-export" else "unusable")
+        assert "samples" not in failure
+
+
+@pytest.mark.parametrize("damage", [dict(ch=3), dict(why="other"), dict(why="lease"), dict(pos=13150),
+                                    dict(why="stale"), dict(started=18), dict(done=21), dict(cap=12750),
+                                    dict(after=3), dict(was=5), dict(age=True)])
+def test_reduced_guard_rejects_contradictory_snapshots(cadence_report, damage):
+    guard_failure(cadence_report["results"])
+    cadence_report["summary"].update(failed=1, passed=23)
+    cadence_report["results"][3]["metrics"].update(damage)
+    with pytest.raises(ValueError, match="guard"):
+        cadence.failure_evidence(cadence_report)
+
+
+def test_reduced_failure_after_verified_refuel_keeps_print_guard(cadence_report, campaign, tmp_path):
+    receipt = campaign.pilot
+    remote = receipt["remote_roundtrip"]
+    stage = remote["stages"][0]
+    stage["artifact_sha256"] = contract.REDUCED_HOME_IMAGE
+    rows = cadence_report["results"]
+    rows[0]["metrics"]["build_epoch"] = stage["live_build_stamp"]
+    guard_failure(rows, port=0)
+    cadence_report["summary"].update(failed=1, passed=23)
+    cadence_report["trace_frames_hex"] = [f[2:-2].hex() for f in trace_frames(
+        cadence_report["run_id"], home_port=0, fault="reduced-guard")]
+    remote["attended_2104"] = dict(status="passed", additional_trains=[
+        dict(status="failed", pressure_report=cadence_report, collector_evidence={"sha256": "sha"})])
+    saved = runner.save_pressure_failure(receipt, receipt["transaction_id"], stage["source_commit"], tmp_path)
+    data = json.loads(Path(saved["path"]).read_bytes())
+    assert data["ordinal"] == 2 and data["guard"]["cap"] == 12750 and data["recorded_channel"] == "print"
+    assert data["trace_status"] == "captured"
+    with pytest.raises(FileExistsError):
+        runner.save_pressure_failure(receipt, receipt["transaction_id"], stage["source_commit"], tmp_path)
+
+
 def test_reduced_home_grant_is_exclusive():
     request = dict(attended_2104_id=str(uuid4()), bench_mode=True, reduced_home=True,
                    attended_confirmation=contract.pressure_confirmation(1, True))
@@ -252,7 +357,7 @@ def test_reduced_home_grant_is_exclusive():
 ] + [(False, fault) for fault in ("old-build", "old-timers", "changed-capability", "missing", "conflict",
                                   "series", "series-loss", "series-wrong-channel", "series-missing-capability",
                                   "series-short-gap", "series-unfinished", "reduced", "reduced-pair",
-                                  "reduced-wrong-port", "reduced-early")])
+                                  "reduced-wrong-port", "reduced-early", "reduced-guard")])
 def test_attended_dispatch_to_release(pilot, bench, cadence_report, monkeypatch, fault, motion):
     scope = attended.MotionSession if motion else attended.PressureSession
     action = "attended-2002" if motion else "attended-2104"
@@ -260,7 +365,7 @@ def test_attended_dispatch_to_release(pilot, bench, cadence_report, monkeypatch,
     count = 3 if (fault or "").startswith("series") else 1
     reduced = (fault or "").startswith("reduced")
     if reduced:
-        count = 2 if fault in ("reduced-pair", "reduced-early") else 1
+        count = 2 if fault in ("reduced-pair", "reduced-early", "reduced-guard") else 1
         confirmation = contract.pressure_confirmation(count, True)
         pilot.candidate = pilot.corrected = pilot.images[pilot.commit] = pilot.corrected.replace(
             b"timer_2104=1", b"home_2104=1")
@@ -310,6 +415,8 @@ def test_attended_dispatch_to_release(pilot, bench, cadence_report, monkeypatch,
                     rows[0]["metrics"]["h_port"] = 0
                 if fault == "reduced-early":
                     rows[7]["metrics"]["h_ready"] = 2976
+                if fault == "reduced-guard":
+                    guard_failure(rows)
             elif count > 1:
                 ordinal = 1 + port.starts.count("FULL")
                 port.resumes = 0
@@ -357,6 +464,10 @@ def test_attended_dispatch_to_release(pilot, bench, cadence_report, monkeypatch,
     attempted = 3 if fault == "series" else 2 if second_failure or fault == "reduced-pair" else 1
     assert port.starts == (["SAFE"] if fault in ("probe", "old-build", "old-timers", "series-missing-capability", "reduced-wrong-port")
                            else ["SAFE", "FULL"] * attempted), remote
+    if fault == "reduced-guard":
+        evidence = runner.save_pressure_failure(report, key, pilot.commit, pilot.root)
+        assert evidence["trace_status"] == "captured" and evidence["guard"]["pos"] == 13151
+        assert "pressure_validation" not in remote["attended_2104"]
     if reduced and code == 0:
         series = remote["attended_2104"]
         with pytest.raises(ValueError, match="grant"):
