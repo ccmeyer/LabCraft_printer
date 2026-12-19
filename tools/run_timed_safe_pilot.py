@@ -306,7 +306,7 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                 record["qualification_report"] = str(artifacts.report_path)
                 if qualification["overall_status"] != "pass":
                     raise ValueError("The qualification manifest rejected the measurements")
-            if (service or open_air) and stages[0]["artifact_sha256"] == contract.M45_PRESSURE_IMAGE:
+            if (service or open_air) and contract.performance_image(stages[0]["artifact_sha256"]):
                 if not log:
                     raise ValueError("Missing Pressure performance capture")
                 runs = [probe["prior_run_id"]]
@@ -316,7 +316,9 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                 else:
                     for train in [probe, *probe.get("additional_trains", [])]:
                         runs.extend([train["probe_run_id"], train["pressure_report"]["run_id"]])
-                record["performance"] = performance.verify(log, runs, open_air=bool(open_air))
+                record["performance"] = performance.verify(
+                    log, runs, open_air=bool(open_air),
+                    export_points=stages[0]["artifact_sha256"] == contract.M45_EXPORT_IMAGE)
         else:
             record["comparison"] = verified_comparison(initial, final, pilot, args.run_id, int(durations[0]) / 1000)
         record["status"] = "passed"
@@ -467,7 +469,7 @@ def main(argv=None):
         if not candidate and {i["commit"]: i["sha256"] for i in images} != CANDIDATES:
             raise ValueError("Candidate images differ from the recorded comparison")
         args.capture_performance = bool((args.production_service_candidate or args.open_air_candidate)
-                                        and images[0]["sha256"] == contract.M45_PRESSURE_IMAGE)
+                                        and contract.performance_image(images[0]["sha256"]))
         if args.dry_run:
             if args.production_service_candidate:
                 print(json.dumps({"run_id": args.run_id, "suite": production_service.SUITE, "images": images,

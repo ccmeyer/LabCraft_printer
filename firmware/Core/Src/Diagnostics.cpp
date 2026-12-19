@@ -6,6 +6,9 @@
 #include "BoardConfig.h"
 #include "Diagnostics.h"
 #include "DiagnosticProfile.h"
+#if LC_PRESSURE_QUALIFICATION == 1
+#include "PressureProbe.h"
+#endif
 #include "MotionBounds2002.h"
 #include "CrashWatchdogSelfTestPolicy.h"
 #include "DiagnosticResultEmitter.h"
@@ -634,6 +637,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                   static constexpr uint8_t TRACE_FORMAT_SAMPLE_V1 = 1u;
                   static constexpr uint8_t TRACE_FORMAT_EVENT_V1 = 2u;
                   const bool exportPressureTrace = request.exportPressureTrace;
+#if LC_PRESSURE_QUALIFICATION == 1
+                  bool traceSendFailed = false;
+#endif
 
                   auto sendTraceChunk = [&](uint16_t testId,
                                             const char* name,
@@ -663,7 +669,16 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         payloadBytes,
                         payloadLen);
                     Watchdog_CheckIn(CRASH_TASK_ORCH);
+#if LC_PRESSURE_QUALIFICATION == 1
+                    // A one-tick yield between polling UART sends alone can
+                    // interrupt I2C receives. Match cooperative result sends.
+                    ScopedSelfTestEmissionPriority priority(resultSchedulingMode);
+                    traceSendFailed = framePayloadLen == 0 || !comm->sendFrameWithTimeout(
+                        comm->handle(), payload, framePayloadLen,
+                        SelfTestScheduling_SelectTransmitTimeoutMs(resultSchedulingMode));
+#else
                     comm->sendFrame(comm->handle(), payload, framePayloadLen);
+#endif
                   };
 
                   auto exportTrace = [&](uint16_t testId, const char* name, bool pass) -> bool {
@@ -705,6 +720,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                       const uint16_t remain = static_cast<uint16_t>(totalSampleBytes - offset);
                       const uint8_t chunkLen = static_cast<uint8_t>((remain > kSampleChunkBytes) ? kSampleChunkBytes : remain);
                       sendTraceChunk(testId, name, pass, TRACE_KIND_SAMPLES, TRACE_FORMAT_SAMPLE_V1, chunkIndex, sampleChunks, samples + offset, chunkLen);
+#if LC_PRESSURE_QUALIFICATION == 1
+                      if (traceSendFailed) return false;
+#endif
                       vTaskDelay(exportYieldTicks);
                     }
                     const auto* events = reinterpret_cast<const uint8_t*>(recorder.events());
@@ -728,6 +746,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                       const uint16_t remain = static_cast<uint16_t>(totalEventBytes - offset);
                       const uint8_t chunkLen = static_cast<uint8_t>((remain > kEventChunkBytes) ? kEventChunkBytes : remain);
                       sendTraceChunk(testId, name, pass, TRACE_KIND_EVENTS, TRACE_FORMAT_EVENT_V1, chunkIndex, eventChunks, events + offset, chunkLen);
+#if LC_PRESSURE_QUALIFICATION == 1
+                      if (traceSendFailed) return false;
+#endif
                       vTaskDelay(exportYieldTicks);
                     }
                     return true;
@@ -9855,6 +9876,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                               PressureRegulator::regR().idleForSensorDiagnostic() && areValvesClosed();
                           printer->setDispenseHz(savedRate);
                           const auto& trace = printer->endCadenceTrace();
+#if LC_PRESSURE_QUALIFICATION == 1
+                          if (idle) PressureProbe::tracePoint(PressureProbe::TracePoint::Idle);
+#endif
                           constexpr size_t pulseBudget = DiagnosticResultEmitter::kResultMetricsFrameBudget -
                               (sizeof("queued_pulse") - 1u);
                           char metrics[pulseBudget + 1u];
@@ -10004,9 +10028,18 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                                 orchestrator.pressureSessionLive() && !cadenceFault() && !printer->timerFaulted(),
                                 aborted || _selfTestAbortRequested);
 #endif
+#if LC_PRESSURE_QUALIFICATION == 1
+                          if (exportPressureTrace && exportable && !aborted) {
+                            PressureProbe::tracePoint(PressureProbe::TracePoint::BeforeExport);
+                            if (!exportTrace(2104, "pressure_recovery_trace_dual_interleaved", complete && !failed))
+                              aborted = true;
+                            PressureProbe::tracePoint(PressureProbe::TracePoint::AfterExport);
+                          }
+#else
                           if (exportPressureTrace && exportable && !aborted &&
                               !exportTrace(2104, "pressure_recovery_trace_dual_interleaved", complete && !failed))
                             aborted = true;
+#endif
 #if LC_PRESSURE_QUALIFICATION
                           if (exportPressureTrace && complete && !failed && !aborted)
                             observeRefuel = !observeRefuel;

@@ -134,7 +134,7 @@ INTERVALS = "loopP loopR freshP freshR dispatch ackwait statusTx statusGap pulse
 SECTIONS = "sample target response quiet recovery admission arm".split()
 
 
-def verify(path, runs, *, open_air=False):
+def verify(path, runs, *, open_air=False, export_points=False):
     """Replay only after restoration. Missing, interrupted or mixed sessions never qualify."""
     data = path.read_bytes()
     lines = iter(data.decode("ascii").splitlines())
@@ -168,18 +168,39 @@ def verify(path, runs, *, open_air=False):
         if set(stack) != expected:
             raise ValueError("Unexpected live task inventory")
         take(r"status attempts=\d+,\d+ sent=\d+,\d+ pending=0")
+        rejects = []
         for port in (0, 1):
-            take(fr"port={port} rejects=\d+ starts=\d+ holds=\d+(?:,\d+){{6}}")
+            value, = take(fr"port={port} rejects=(\d+) starts=\d+ holds=\d+(?:,\d+){{6}}")
+            rejects.append(int(value))
+        totals = []
         for name in INTERVALS:
-            count, bins = take(name + r" n=(\d+) us=\d+,\d+,\d+ bins=(\d+(?:,\d+){5})")
+            count, high, bins = take(name + r" n=(\d+) us=\d+,\d+,(\d+) bins=(\d+(?:,\d+){5})")
             if sum(map(int, bins.split(","))) != int(count):
                 raise ValueError("Inconsistent interval histogram")
+            if name in ("freshP", "freshR"):
+                totals.append((int(count), int(high)))
         for name in SECTIONS:
             take("critical " + name + r" n=\d+ us=\d+,\d+,\d+")
+        points = []
+        if export_points and open_air and generation >= 3 and generation % 2 == 1:
+            # Initial SAFE, then one SAFE probe and one FULL workload per train.
+            keys = "ms n0 n1 gap0_us gap1_us rejects0 rejects1 loop_ms select read recover hal".split()
+            for i in range(3):
+                values = take(fr"export {i} ms=(\d+) n=(\d+),(\d+) gap_us=(\d+),(\d+) rejects=(\d+),(\d+) "
+                              r"valid=1 loop_ms=(\d+) select=(\d+) read=(\d+) recover=(\d+) hal=(\d+)")
+                point = dict(zip(keys, map(int, values), strict=True))
+                if (point["ms"] > int(elapsed)
+                        or (points and any(point[k] < points[-1][k] for k in keys[:-1]))
+                        or any(point[f"n{p}"] > n or point[f"gap{p}_us"] > high or point[f"rejects{p}"] > rejects[p]
+                               for p, (n, high) in enumerate(totals))):
+                    raise ValueError("Inconsistent pressure export snapshot")
+                points.append(point)
         take(r"updates n=\d+ us=\d+,\d+\.\d{3},\d+")
         take("end " + identity + " flags=0")
         summaries.append(dict(run_id=run, generation=generation, elapsed_ms=int(elapsed),
                               minimum_heap_bytes=minimum, scan_us=scan, stack_words=stack))
+        if points:
+            summaries[-1]["export"] = dict(zip(("idle", "before", "after"), points, strict=True))
     if list(lines) != ["CLOSED"]:
         raise ValueError("Unexpected extra sessions or incomplete debug capture")
     return dict(path=str(path), sha256=hashlib.sha256(data).hexdigest(), sessions=summaries)

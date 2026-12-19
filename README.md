@@ -648,7 +648,7 @@ on the same inhibited fixture, use a pinned Production or Pressure candidate and
 .\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host 192.168.0.51 --run-id $run --production-service-candidate $candidate --output-root $evidence --dry-run
 ```
 
-For the M4.5C Pressure image, `cp2102_capture: true` means the attended run
+For either M4.5C Pressure image, `cp2102_capture: true` means the attended run
 also needs the separate USART1 debug cable connected to the Pi. Confirm the
 [debug adapter and evidence requirements](docs/pi_development_workflow_plan.md#pressure-performance-capture)
 before granting a passive session or a separate open-air 2104 session.

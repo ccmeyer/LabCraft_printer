@@ -918,7 +918,7 @@ to powered operations. Offline replay evidence and fixture sources are under
 
 Use a fresh UUID and the exact pushed HEAD carrying the pinned 311,632-byte
 Production, 319,376-byte M1B.2B Pressure, 323,808-byte revised M1B.3A PressureHome,
-reviewed M1B.3B limit image or 340,816-byte M4.5C Pressure image. All paths check the complete
+reviewed M1B.3B limit image or either M4.5C Pressure image (340,816 or 341,264 bytes). All paths check the complete
 SHA-256 in `tools/hil_pilot_contract.py`. Rebuilding changes the stamp and requires
 review of the new digest. The attended fixture requires both pressure sensors connected,
 both outlets head-free, empty gripper, ambient pressure, motor power inhibited
@@ -953,7 +953,7 @@ $evidence = Join-Path $env:LOCALAPPDATA 'LabCraft\qualification\production-head-
 
 ### Pressure performance capture
 
-Only the M4.5C Pressure image pinned by `M45_PRESSURE_IMAGE` adds automatic
+Only the M4.5C Pressure images pinned by `M45_PRESSURE_IMAGE` and `M45_EXPORT_IMAGE` add automatic
 USART1 observation to the timed passive and open-air 2104 procedures. Keep the
 single CP2102 (USB `10c4:ea60`) connected to the Pi and close all serial viewers.
 Before requesting attendance, use the normal status, sync, validate and bench
@@ -979,6 +979,22 @@ zero flags, task inventory and histogram totals. A missing or partial report
 leaves performance unqualified even when the underlying service checks pass.
 Preserve partial logs and `debug-reader.stderr`. Confirm released firmware,
 SAFE and normal access before any further work. Do not automatically retry.
+
+The export comparison uses the same pressure targets, timers, selector, UART
+frames and attendance requirements. Only the standard Pressure build sends
+trace chunks at the cooperative result priority and stops export on a failed
+send. After each FULL 2104 workload, compare the three cumulative debug
+snapshots in `timing.json` under `performance.sessions[].export`. They cover
+confirmed idle, immediately before trace transmission and immediately after.
+The first interval includes result transmission. The second includes sample
+and event export. Check the final summary as well for changes during shutdown.
+The snapshot pairs give accepted sample interval counts, maximum intervals in
+microseconds and rejection counts for print then refuel. The watchdog supplies
+its maximum loop gap in milliseconds, multiplexer select failures, read
+failures, bus recoveries and the last failed read's HAL error mask. Its
+diagnostic window starts at self-test entry. The other counters start at HELLO.
+Compare deltas within each series. The observer checks completeness and order.
+Review delays, errors and missing progress separately before any further run.
 
 ### LC-001 bench mode
 

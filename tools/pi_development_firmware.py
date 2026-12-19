@@ -1098,7 +1098,7 @@ def execute_firmware(request, owner):
                         report["motion_fixture"] = service_motion.wait_for_operator(owner.conn, owner.id, prior_raw["run_id"], "fixture")
                         continuity(660)
                     token = attended_pressure.issue(owner, stamp, boot, prior_raw["run_id"], motion=motion, envelope=envelope,
-                                                    performance=not motion and binding[1] == M45_PRESSURE_IMAGE,
+                                                    performance=not motion and performance_image(binding[1]),
                                                     ordinal=ordinal, qualification=request.get("pressure_trains", 1) > 1,
                                                     reduced_home=request.get("reduced_home", False), staged_home=request.get("staged_home"))
                     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
@@ -1145,7 +1145,7 @@ def execute_firmware(request, owner):
                     if envelope:
                         result["motion_payload_sha256"] = service_motion.report_digest(raw)
                     pilot_live_stamp(raw, stamp)
-                    if not motion and binding[1] == M45_PRESSURE_IMAGE:
+                    if not motion and performance_image(binding[1]):
                         result["probe_run_id"] = json.loads((folder / "probe.json").read_bytes())["run_id"]
                     result["status"] = "passed"
                 else:
@@ -1155,7 +1155,7 @@ def execute_firmware(request, owner):
                     previous["cleanup_unverified"] = True
                 if result["status"] != "passed":
                     raise ValueError("Collector-only SAFE or live build verification failed")
-                if binding[1] == M45_PRESSURE_IMAGE and (service or attended):
+                if performance_image(binding[1]) and (service or attended):
                     time.sleep(PERF_DRAIN_S)
                 out = session / (role + "-witness" if idle else role) / ("motion-report.json" if motion else "pressure-report.json" if pressure or attended else "safe-report.json")
                 if sha_file(out) != result["collector_evidence"]["sha256"]:

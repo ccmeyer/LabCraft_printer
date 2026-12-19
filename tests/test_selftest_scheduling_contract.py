@@ -24,6 +24,21 @@ def test_selftest_scheduler_selectors_and_default_cooperative_mode_are_local():
     assert priority_guard < transmit < delay
 
 
+def test_pressure_trace_transmission_yields_to_sensor_and_stops_on_failure():
+    source = _read("firmware/Core/Src/Diagnostics.cpp")
+    chunk = source[source.index("auto sendTraceChunk ="):source.index("auto exportTrace =")]
+    assert chunk.index("#if LC_PRESSURE_QUALIFICATION == 1") < chunk.index("ScopedSelfTestEmissionPriority")
+    assert "traceSendFailed = framePayloadLen == 0 || !comm->sendFrameWithTimeout(" in chunk
+    assert "SelfTestScheduling_SelectTransmitTimeoutMs(resultSchedulingMode)" in chunk
+    assert chunk.index("#else") < chunk.index("comm->sendFrame(")
+    for kind in ("SAMPLES", "EVENTS"):
+        start = source.index("sendTraceChunk(testId, name, pass, TRACE_KIND_" + kind)
+        assert "if (traceSendFailed) return false;" in source[start:source.index("vTaskDelay(exportYieldTicks)", start)]
+    first = source.index("if (idle) PressureProbe::tracePoint")
+    before = source.index("TracePoint::BeforeExport", first)
+    assert first < before < source.index("!exportTrace(2104", before) < source.index("TracePoint::AfterExport")
+
+
 def test_scheduler_results_are_safe_only_and_emitted_before_done():
     diagnostics = _read("firmware/Core/Src/Diagnostics.cpp")
     label = diagnostics.index("selftest_done:")

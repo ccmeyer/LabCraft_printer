@@ -20,6 +20,8 @@ struct Tx {
 Stamp now();
 void begin(uint32_t id);
 void shutdown();
+enum class TracePoint : uint8_t { Idle, BeforeExport, AfterExport };
+void tracePoint(TracePoint point);
 void retiringFlashTask(void* handle);
 void latency(bool ack, Stamp queued);
 void statusPaused(bool paused);

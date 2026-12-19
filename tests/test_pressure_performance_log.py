@@ -10,7 +10,7 @@ from test_timed_safe_pilot import campaign, runner
 log = runner.performance
 
 
-def session(run, generation, tasks=log.TASKS):
+def session(run, generation, tasks=log.TASKS, extra=()):
     identity = f"id={run} generation={generation}"
     lines = [
         f"begin v=1 {identity} ms=100 flags=0",
@@ -20,6 +20,7 @@ def session(run, generation, tasks=log.TASKS):
         *[f"port={port} rejects=0 starts=0 holds=0,0,0,0,0,0,0" for port in (0, 1)],
         *[f"{name} n=1 us=3,3,3 bins=1,0,0,0,0,0" for name in log.INTERVALS],
         *[f"critical {name} n=0 us=0,0,0" for name in log.SECTIONS],
+        *extra,
         "updates n=200 us=0,0.125,1", f"end {identity} flags=0",
     ]
     return "".join(f"[Perf] {i} {line}\n" for i, line in enumerate(lines))
@@ -51,6 +52,28 @@ def test_workers_only_after_first_home(tmp_path):
     with pytest.raises(ValueError, match="inventory"):
         log.verify(path, [1, 2, 3])
     assert len(log.verify(path, [1, 2, 3], open_air=True)["sessions"][2]["stack_words"]) == 18
+
+
+@pytest.mark.parametrize("change", [None, ("valid=1", "valid=0"), ("export 2", "export 1"),
+                                    ("ms=30", "ms=19"), ("gap_us=3", "gap_us=4"), ("rejects=0,0", "rejects=1,0")])
+def test_export_observations_bound_to_full_workload(tmp_path, change):
+    path = tmp_path / "perf.log"
+    points = [f"export {i} ms={10*(i+1)} n=1,1 gap_us=3,3 rejects=0,0 valid=1 loop_ms=6 "
+              "select=0 read=0 recover=0 hal=0" for i in range(3)]
+    tasks = log.TASKS | log.HOME_TASKS
+    raw = ("CP2102 /dev/ttyUSB1 123\nREADY\n" + session(1, 1) + session(2, 2)
+           + session(3, 3, tasks, points) + session(4, 4, tasks)
+           + session(5, 5, tasks, points) + "CLOSED\n")
+    path.write_bytes((raw.replace(*change, 1) if change else raw).encode())
+    if change:
+        with pytest.raises(ValueError):
+            log.verify(path, [1, 2, 3, 4, 5], open_air=True, export_points=True)
+    else:
+        sessions = log.verify(path, [1, 2, 3, 4, 5], open_air=True, export_points=True)["sessions"]
+        assert [s["generation"] for s in sessions if "export" in s] == [3, 5]
+        assert sessions[2]["export"]["after"]["ms"] == 30
+        with pytest.raises(ValueError):
+            log.verify(path, [1, 2, 3, 4, 5], open_air=True)
 
 
 def test_inventory_does_not_open_serial():

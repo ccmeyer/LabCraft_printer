@@ -3,6 +3,7 @@
 #include "Orchestrator.h"
 #include "Logger.h"
 #include "WatchdogSupervisor.h"
+#include "PressureSensorWatchdogTelemetry.h"
 #include <cstring>
 
 #if defined(__GNUC__) && defined(__arm__)
@@ -18,6 +19,12 @@ uint32_t session, generation;
 bool collecting;
 Stamp opened;
 uint32_t flashWords, flashTasks;
+struct ExportSnapshot {
+  PressureSensorWatchdogSnapshot bus;
+  uint32_t ms, gap[2], rejected[2], count[2];
+  bool taken;
+};
+ExportSnapshot snapshots[3];
 
 bool clockRunning() {
   return (TIM5->CR1 & TIM_CR1_CEN) && TIM5->PSC == 89u && TIM5->ARR == UINT32_MAX;
@@ -69,6 +76,7 @@ void begin(uint32_t id) {
   taskEXIT_CRITICAL();
   // Only the orchestrator starts and exports sessions. Other writers now skip.
   std::memset(&data, 0, sizeof(data));
+  std::memset(snapshots, 0, sizeof(snapshots));
   if (interrupted) data.errors |= Interrupted;
   if (!clockRunning()) data.errors |= Clock;
   flashWords = UINT32_MAX;
@@ -78,6 +86,23 @@ void begin(uint32_t id) {
   if (!++generation) { ++generation; data.errors |= Saturated; }
   opened = now();
   collecting = true;
+  taskEXIT_CRITICAL();
+}
+
+// Orchestrator only, after idle has been established. The watchdog snapshot
+// can scan stack and yield, so keep it outside the short counter copy.
+void tracePoint(TracePoint point) {
+  if (!collecting) return;
+  auto& snap = snapshots[static_cast<unsigned>(point)];
+  PressureSensorWatchdog_GetSnapshot(&snap.bus);
+  taskENTER_CRITICAL();
+  snap.ms = HAL_GetTick() - opened.ms;
+  for (unsigned i = 0; i < 2; ++i) {
+    snap.count[i] = data.times[FreshP + i].stats.count;
+    snap.gap[i] = data.times[FreshP + i].stats.high;
+    snap.rejected[i] = data.rejected[i];
+  }
+  snap.taken = true;
   taskEXIT_CRITICAL();
 }
 
@@ -213,6 +238,15 @@ void shutdown() {
     REPORT("critical %s n=%lu us=%lu,%lu,%lu", sections[i], s.count, s.low, s.mean(), s.high);
   }
   const auto& cost = data.overhead;
+  for (unsigned i = 0; i < 3; ++i) {
+    const auto& s = snapshots[i];
+    if (!s.taken) continue;
+    const auto& b = s.bus;
+    REPORT("export %u ms=%lu n=%lu,%lu gap_us=%lu,%lu rejects=%lu,%lu valid=%u loop_ms=%lu select=%lu read=%lu recover=%lu hal=%lu",
+           i, s.ms, s.count[0], s.count[1], s.gap[0], s.gap[1], s.rejected[0], s.rejected[1],
+           unsigned(b.valid && b.diagnosticWindowActive && !b.saturated), b.maxCheckInGapMs,
+           b.selectFailureCount, b.readFailureCount, b.recoveryCount, b.lastReadHalError);
+  }
   REPORT("updates n=%lu us=%lu,%lu.%03lu,%lu",
          cost.count, cost.low, cost.mean(), cost.fraction(), cost.high);
   REPORT("end id=%lu generation=%lu flags=%lu", session, generation, data.errors);

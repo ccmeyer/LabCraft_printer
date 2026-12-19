@@ -17,6 +17,7 @@ PRODUCTION_SERVICE_CONFIRMATION = "I authorize the attended passive Production c
 PRODUCTION_SERVICE_IMAGE = "6b934b22bf6bd60e366454e432694883a816a50e6eb916e64d501ea725fd9fca"
 M1B_PRESSURE_IMAGE = "1179ab8fb3149be0d6cea49b5d0ba80aebdaaf66463b1b40bb40868a60bdff3b"
 M45_PRESSURE_IMAGE = "4fe749c405a9f508bd01737e87966b4514f642fbe5b07cfac7a9edfafa3a11d3"
+M45_EXPORT_IMAGE = "c4cbfbf3a6cee1f5c8e58f3e25616e174ba5700f52aad071645aeb71fac31bf9"
 # The Pressure logger exports for at most one second after BYE_DONE.
 PERF_DRAIN_S = 1.1
 REDUCED_HOME_IMAGE = "d89c55cbfdaf12fcb274a35f018b00b3341c23b995671097ad1586677255276a"
@@ -147,10 +148,14 @@ def pilot_build_stamp(image):
     return stamp
 
 
+def performance_image(digest):
+    return digest in (M45_PRESSURE_IMAGE, M45_EXPORT_IMAGE)
+
+
 def service_image_allowed(digest):
     # The passive suite may also qualify this exact Production-based bench build.
-    return digest in (PRODUCTION_SERVICE_IMAGE, M1B_PRESSURE_IMAGE, M45_PRESSURE_IMAGE,
-                      REDUCED_HOME_IMAGE, *STAGED_IMAGES.values())
+    return performance_image(digest) or digest in (
+        PRODUCTION_SERVICE_IMAGE, M1B_PRESSURE_IMAGE, REDUCED_HOME_IMAGE, *STAGED_IMAGES.values())
 
 
 def check_pressure_profile(data, count, reduced_home=False, staged_home=None):
