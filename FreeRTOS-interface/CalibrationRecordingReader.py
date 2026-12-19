@@ -673,6 +673,13 @@ class CalibrationRecordingReader:
             payloads.extend(dict(update.get("payload") or {}) for update in validated["updates"])
         return payloads
 
+    def _session_events(self, session_id):
+        return [event for event in self._index_events()
+                if str(event.get("calibration_session_id") or "") == session_id]
+
+    def _validate_session_run(self, directory):
+        return CalibrationRecordingStore.validate_run(directory)
+
     def resolve_session(
         self,
         calibration_session_id: str,
@@ -700,12 +707,7 @@ class CalibrationRecordingReader:
         migrated_updates: list[dict[str, Any]] = []
 
         try:
-            events = self._index_events()
-            matching = [
-                dict(event)
-                for event in events
-                if str(event.get("calibration_session_id") or "") == session_id
-            ]
+            matching = [dict(event) for event in self._session_events(session_id)]
             if expected_by_result:
                 matching = [
                     event
@@ -734,7 +736,7 @@ class CalibrationRecordingReader:
                     raise CalibrationStoreCorruptionError(
                         "indexed result path escaped the experiment"
                     )
-                validated = CalibrationRecordingStore.validate_run(result_path.parent)
+                validated = self._validate_session_run(result_path.parent)
                 bundle_read_count += 1
                 result = dict(validated["result"])
                 meta = dict(validated.get("run_meta") or {})

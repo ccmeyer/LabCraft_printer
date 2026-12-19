@@ -4966,6 +4966,8 @@ class DropletImagingDialog(QtWidgets.QDialog):
             return
         camera = self.model.droplet_camera_model
         manager = self.model.calibration_manager
+        if hasattr(manager, "historyReady"):
+            self._connect_session_signal(manager.historyReady, self._on_history_ready)
         machine = getattr(self.model, "machine_model", None)
         rack = getattr(self.model, "rack_model", None)
 
@@ -13929,7 +13931,7 @@ class DropletImagingDialog(QtWidgets.QDialog):
 
         if not prior:
             self.memory_recommendation_status_label.setText(
-                "No prior found for the current reagent / printer-head / pulse-width context."
+                preview.get("history_message") or "No prior found for the current reagent / printer-head / pulse-width context."
             )
             self.memory_recommendation_seed_label.setText("Seed: -")
             self.memory_recommendation_expected_label.setText("Expected: -")
@@ -14024,6 +14026,17 @@ class DropletImagingDialog(QtWidgets.QDialog):
             self.memory_recommendation_apply_btn.setEnabled(False)
             self.memory_recommendation_apply_btn.setToolTip("Unavailable while calibration is running.")
 
+    def _on_history_ready(self, error):
+        if error:
+            manager = self._bridge_get_calibration_manager()
+            self._memory_recommendation_preview = {
+                "history_message": error,
+                "memory_enabled": manager.get_calibration_memory_enabled(),
+            }
+            self._render_calibration_memory_recommendation(self._memory_recommendation_preview)
+            return
+        self.refresh_calibration_memory_recommendation()
+
     def refresh_calibration_memory_recommendation(self, *, force_log: bool = False):
         if getattr(self, "_memory_recommendation_refresh_active", False):
             return dict(getattr(self, "_memory_recommendation_preview", {}) or {})
@@ -14041,6 +14054,11 @@ class DropletImagingDialog(QtWidgets.QDialog):
                 target_pulse = None
             target_volume = self._get_calibration_memory_target_volume_nL()
             try:
+                prepare = getattr(cm, "prepare_advisory_index", None)
+                if callable(prepare) and prepare():
+                    self._memory_recommendation_preview = {"history_message": "Checking calibration history…"}
+                    self._render_calibration_memory_recommendation(self._memory_recommendation_preview)
+                    return self._memory_recommendation_preview
                 preview = cm.preview_calibration_memory_recommendation(
                     target_pulse_width_us=target_pulse,
                     target_volume_nl=target_volume,

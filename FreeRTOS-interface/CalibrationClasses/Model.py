@@ -50,6 +50,7 @@ from tools.stream_analysis import online_fit as online_fit_mod
 from tools.stream_analysis import online_runtime as online_runtime_mod
 from tools.stream_analysis import online_tail as online_tail_mod
 from CaptureTypes import CaptureResult, CaptureSource, CaptureStatus
+from CalibrationHistoryLookup import HistoryJob
 from GravimetricLedger import (
     EjectionCommandEvent,
     EjectionLedgerSnapshot,
@@ -1581,6 +1582,7 @@ class RefuelDatasetCaptureStore:
 
 
 class CalibrationManager(QObject):
+    historyReady = Signal(str)
     calibrationStageChanged = Signal(str, str)  # (message, color_name)
     calibrationCompleted = Signal()
     calibrationError = Signal(str)
@@ -1697,6 +1699,8 @@ class CalibrationManager(QObject):
     def __init__(self, model, parent=None):
         super().__init__(parent)
         self.activeCalibration = None
+        self._advisory_job = None
+        self._starting_stream = False
         self.model = model
 
         # Recorder mode: captures per-process runtime telemetry for offline replay/debug.
@@ -2957,7 +2961,7 @@ class CalibrationManager(QObject):
         runtime["usefulness_summary"] = usefulness
         return runtime
 
-    def resolve_online_stream_calibration_prior(self, *, condition: dict | None = None):
+    def resolve_online_stream_calibration_prior(self, *, condition: dict | None = None, candidate_result=...):
         runtime = self._reset_online_stream_prior_runtime()
         runtime["memory_enabled"] = bool(self._calibration_memory_enabled())
         runtime["capture_level"] = str(self._get_calibration_memory_capture_level() or "compact")
@@ -2998,15 +3002,16 @@ class CalibrationManager(QObject):
             runtime["lookup_skipped_reason"] = "missing_condition_target"
         else:
             try:
-                context = store.context_builder.build(
-                    model=self.model,
-                    calibration_file_path=self.calibration_file_path,
-                )
-                candidate = store.get_best_online_stream_prior(
-                    context,
-                    target_pulse_width_us=target_pulse_width_us,
-                    target_print_pressure_psi=target_print_pressure_psi,
-                )
+                if candidate_result is ...:
+                    # Synchronous API for offline callers. The process supplies
+                    # its worker result, including an explicit empty result.
+                    context = store.context_builder.build(
+                        model=self.model, calibration_file_path=self.calibration_file_path)
+                    candidate = store.get_best_online_stream_prior(
+                        context, target_pulse_width_us=target_pulse_width_us,
+                        target_print_pressure_psi=target_print_pressure_psi)
+                else:
+                    candidate = candidate_result
                 runtime["looked_up"] = True
                 runtime["candidate_found"] = bool(candidate)
                 runtime["candidate"] = dict(candidate or {}) if candidate else None
@@ -3146,6 +3151,40 @@ class CalibrationManager(QObject):
         summary.pop("pending_events", None)
         return summary
 
+    def _cancel_advisory_lookup(self):
+        job = getattr(self, "_advisory_job", None)
+        if job is not None:
+            self._advisory_job = None
+            job.cancel()
+
+    def prepare_advisory_index(self):
+        """Coalesce dialog refreshes. Do not rebuild a dirty index in a UI callback."""
+        store = self._get_calibration_memory_store()
+        if not self._calibration_memory_enabled() or not store.needs_advisory_refresh():
+            return False
+        if getattr(self.activeCalibration, "_prior_job", None) is not None:
+            return True
+        if self._advisory_job is None:
+            self._advisory_job = HistoryJob(self, store, self._advisory_ready, rebuild=True)
+        return True
+
+    def _advisory_ready(self, job):
+        if job is not self._advisory_job:
+            return
+        self._advisory_job = None
+        store = self._get_calibration_memory_store()
+        try:
+            _, snapshots, _ = job.result()
+            if not job.current(store) or not self._calibration_memory_enabled():
+                self.historyReady.emit("History changed. Refresh to try again.")
+                return
+            store.publish_advisory_index(snapshots)
+        except Exception as exc:
+            self._warn_calibration_memory("history", exc)
+            self.historyReady.emit("Could not read calibration history. Refresh to retry.")
+            return
+        self.historyReady.emit("")
+
     def _start_calibration_memory_run(self, *, notes: str = None):
         store = self._get_calibration_memory_store()
         if store is None or not self._run_id:
@@ -3158,7 +3197,14 @@ class CalibrationManager(QObject):
                 model=self.model,
                 calibration_file_path=self.calibration_file_path,
             )
-            prior = self._lookup_calibration_memory_prior(context)
+            if ((self._starting_stream or self.has_open_stream_calibration_sequence()
+                 or self._advisory_job is not None)
+                    and self._get_calibration_memory_mode() != "off"
+                    and store.needs_advisory_refresh()):
+                runtime["lookup_skipped_reason"] = "history_pending"
+                prior = None
+            else:
+                prior = self._lookup_calibration_memory_prior(context)
             store.create_run(
                 self._run_id,
                 context=context,
@@ -3426,10 +3472,11 @@ class CalibrationManager(QObject):
             except Exception:
                 pass
 
-    def _cleanup_finished_process(self, process_obj):
+    def _cleanup_finished_process(self, process_obj, *, callbacks_disconnected=False):
         if process_obj is None:
             return
-        self._disconnect_process_callbacks(process_obj)
+        if not callbacks_disconnected:
+            self._disconnect_process_callbacks(process_obj)
         try:
             release_fn = getattr(process_obj, "release_runtime_resources", None)
             if callable(release_fn):
@@ -4605,6 +4652,9 @@ class CalibrationManager(QObject):
         ) + 1
 
     def _require_idle_for_experiment_transition(self):
+        self._cancel_advisory_lookup()
+        if getattr(self.activeCalibration, "_prior_job", None) is not None:
+            self.stop()
         busy = bool(
             self.activeCalibration is not None
             or self.calibration_queue
@@ -5026,6 +5076,7 @@ class CalibrationManager(QObject):
         boundary.  It only releases manager-owned in-memory/process resources;
         controller capture cancellation is deliberately performed first.
         """
+        self._cancel_advisory_lookup()
         reason_text = str(reason or "machine_workflow_interrupted")
         error_message = f"Calibration interrupted by machine workflow: {reason_text}"
         process_obj = getattr(self, "activeCalibration", None)
@@ -5082,7 +5133,7 @@ class CalibrationManager(QObject):
                 outcome="error",
                 error_message=error_message,
             )
-            self._cleanup_finished_process(process_obj)
+            self._cleanup_finished_process(process_obj, callbacks_disconnected=True)
             self.activeCalibration = None
 
         if had_open_capture:
@@ -5134,6 +5185,7 @@ class CalibrationManager(QObject):
 
     def shutdown(self):
         """Idempotently release application-lifetime calibration resources."""
+        self._cancel_advisory_lookup()
         if self._shutdown_complete:
             return False
         if not self.is_idle():
@@ -9762,6 +9814,9 @@ class CalibrationManager(QObject):
         return True
 
     def _try_start_process(self, proc_cls, *args, **kwargs) -> bool:
+        if getattr(getattr(self, "activeCalibration", None), "_prior_job", None) is not None:
+            self.calibrationStageChanged.emit("Wait for calibration history or press Stop.", "orange")
+            return False
         kwargs = dict(kwargs or {})
         diagnostic_only_confirmed = bool(
             kwargs.pop("diagnostic_only_confirmed", False)
@@ -9942,10 +9997,14 @@ class CalibrationManager(QObject):
 
         session_started = False
         if self._process_owns_calibration_memory_session(proc_cls) and self._run_idx is None:
-            self.begin_session(
-                self.model.experiment_model.get_calibration_file_path(),
-                notes=f"auto-started {phase_name}",
-            )
+            self._starting_stream = proc_cls is OnlineStreamCalibrationProcess
+            try:
+                self.begin_session(
+                    self.model.experiment_model.get_calibration_file_path(),
+                    notes=f"auto-started {phase_name}",
+                )
+            finally:
+                self._starting_stream = False
             session_started = self._run_idx is not None
 
         kwargs = dict(kwargs or {})
@@ -12246,12 +12305,12 @@ class OnlineStreamCalibrationProcess(BaseCalibrationProcess):
         self._prior_resolution = {}
         self._prior_resolution_artifact = {}
         self._prior_resolution_path = None
+        self._prior_job = None
+        self._configure_prior({})
+        self._initialize_acquisition()
+
+    def _configure_prior(self, resolved_prior):
         condition = self._build_condition()
-        prior_resolver = getattr(self.calibration_manager, "resolve_online_stream_calibration_prior", None)
-        if callable(prior_resolver):
-            resolved_prior = dict(prior_resolver(condition=condition) or {})
-        else:
-            resolved_prior = {}
         self.priors = dict(
             resolved_prior.get("normalized_prior")
             or online_cal_mod.normalize_online_stream_prior(None)
@@ -12279,16 +12338,17 @@ class OnlineStreamCalibrationProcess(BaseCalibrationProcess):
             emergence_time_us=self.emergence_time_us,
             prior=self.priors,
         )
+        self._flow_delay_sequence = list(self.flow_plan.get("delays_us") or [])
+        self._flow_target_delay_offsets_from_emergence_us = list(
+            self.flow_plan.get("delay_offsets_from_emergence_us") or [])
+
+    def _initialize_acquisition(self):
         self.capture_budget = online_cal_mod.new_online_stream_budget()
         self.analysis_config = dict(online_cal_mod.DEFAULT_ONLINE_STREAM_ANALYSIS_CONFIG)
 
         self._measurement_rows = []
         self._flow_delay_summaries = []
         self._flow_mode = "scout"
-        self._flow_delay_sequence = list(self.flow_plan.get("delays_us") or [])
-        self._flow_target_delay_offsets_from_emergence_us = list(
-            self.flow_plan.get("delay_offsets_from_emergence_us") or []
-        )
         self._flow_captured_delay_offsets_from_emergence_us = []
         self._flow_confidence_boundary_delay_from_emergence_us = None
         self._flow_scout_boundary_reason = None
@@ -12501,6 +12561,77 @@ class OnlineStreamCalibrationProcess(BaseCalibrationProcess):
         ):
             self.state_machine.addState(st)
         self.state_machine.setInitialState(self.state_prepare)
+
+    def _lookup_binding(self, store):
+        cm = self.calibration_manager
+        experiment = self.model.experiment_model
+        plan = getattr(experiment, "get_execution_plan_snapshot", lambda: None)()
+        return (
+            cm._run_id, cm._run_idx, cm.calibration_file_path, cm._calibration_history_revision,
+            id(experiment), experiment.get_calibration_file_path(), getattr(plan, "plan_id", None),
+            getattr(plan, "plan_revision", None), getattr(plan, "state", None),
+            cm._get_calibration_memory_mode(),
+            cm._calibration_memory_enabled(), cm._safe_get_stock_solution(), cm._safe_get_printer_head_id(),
+            cm.get_emergence_time(), self._snapshot_original_settings(),
+            store.context_builder.build(model=self.model, calibration_file_path=cm.calibration_file_path),
+        )
+
+    def start(self):
+        # The recorder and execution lock already exist. No settings, timer for
+        # acknowledgments, capture, or state-machine transitions until accepted.
+        cm = self.calibration_manager
+        condition = self._build_condition()
+        try:
+            store = cm._get_calibration_memory_store()
+            if (store is None or not cm._calibration_memory_enabled()
+                    or cm._get_calibration_memory_mode() == "off"
+                    or condition["print_pulse_width_us"] is None or condition["print_pressure_psi"] is None):
+                self._configure_prior(cm.resolve_online_stream_calibration_prior(
+                    condition=condition, candidate_result=None))
+                return super().start()
+            cm._cancel_advisory_lookup()
+            self._prior_binding = self._lookup_binding(store)
+            stream = dict(context=self._prior_binding[-1],
+                          target_pulse_width_us=condition["print_pulse_width_us"],
+                          target_print_pressure_psi=condition["print_pressure_psi"])
+            self._prior_job = HistoryJob(self, store, self._history_ready, stream=stream,
+                                         rebuild=store.needs_advisory_refresh())
+            self.stageChanged.emit("Checking calibration history… Press Stop to cancel.")
+        except Exception as exc:
+            self.calibrationError.emit(f"Calibration history lookup could not start. Retry calibration. {exc}")
+
+    def _history_ready(self, job):
+        cm = self.calibration_manager
+        if job is not self._prior_job or self._stop_requested or cm.activeCalibration is not self:
+            return
+        try:
+            candidate, snapshots, metrics = job.result()
+            store = cm._get_calibration_memory_store()
+            eligibility = cm._get_calibration_process_start_eligibility(result_producing=True)
+            if (not job.current(store) or self._prior_binding != self._lookup_binding(store)
+                    or not cm._calibration_start_policy_allows(
+                        eligibility, diagnostic_only_confirmed=getattr(self, "_diagnostic_only_confirmed", False),
+                        emit_error=False)
+                    or not getattr(self.model.machine_model, "is_connected", lambda: True)()
+                    or self.missing_requirements(cm) or cm.get_calibration_storage_start_block_message()):
+                raise RuntimeError("The session, printer, settings or history changed during lookup.")
+            if snapshots is not None:
+                store.publish_advisory_index(snapshots)
+                if cm._get_calibration_memory_prior_runtime().get("lookup_skipped_reason") == "history_pending":
+                    cm._lookup_calibration_memory_prior(self._prior_binding[-1])
+            self._configure_prior(cm.resolve_online_stream_calibration_prior(
+                condition=self._build_condition(), candidate_result=candidate))
+            self._record_event("stream_history_lookup", metrics)
+        except Exception as exc:
+            self._prior_job = None
+            cm.historyReady.emit("Calibration history unavailable. Refresh to retry.")
+            self.calibrationError.emit(f"Calibration history unavailable. Check the setup and retry. {exc}")
+            return
+        self._prior_job = None
+        if cm.activeCalibration is self and not self._stop_requested:
+            super().start()
+            if snapshots is not None:
+                cm.historyReady.emit("")
 
     def _build_condition(self) -> dict:
         return {
@@ -15716,11 +15847,22 @@ class OnlineStreamCalibrationProcess(BaseCalibrationProcess):
         self._stop_requested = True
         self._stop_reason = str(reason)
         self._set_pending_terminal_outcome("stopped", "Calibration terminated by user")
+        if getattr(self, "_prior_job", None) is not None:
+            self._prior_job.cancel()
+            self._prior_job = None
+            # Nothing was changed, so emitting finalize would issue spurious
+            # restoration commands for a state machine that never started.
+            self.calibration_manager.historyReady.emit("History check stopped. Refresh to retry.")
+            self.calibrationError.emit("Calibration terminated by user")
+            return
         self._clear_settings_wait_guard(cancel_pending=True)
         self.stageChanged.emit("Online stream calibration: graceful stop requested")
         self.finalize.emit()
 
     def release_runtime_resources(self):
+        if getattr(self, "_prior_job", None) is not None:
+            self._prior_job.cancel()
+            self._prior_job = None
         self._clear_settings_wait_guard(cancel_pending=True)
         self._restore_in_progress = False
         super().release_runtime_resources()

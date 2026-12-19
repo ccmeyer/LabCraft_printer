@@ -376,6 +376,7 @@ class CalibrationMemoryStore:
         self.runtime_config_path = os.path.join(self.root_dir, "config.json")
         self.run_catalog_path = os.path.join(self.indices_dir, "run_catalog.jsonl")
         self.derived_dirty_path = os.path.join(self.indices_dir, ".derived_memory_dirty")
+        self.history_revision = 0
         self.identity_registry = CalibrationIdentityRegistry(self.root_dir)
         self.aggregator = CalibrationMemoryAggregator(self.root_dir)
         self.context_builder = CalibrationContextBuilder(model, identity_registry=self.identity_registry)
@@ -578,6 +579,13 @@ class CalibrationMemoryStore:
         run_timing = record.get("run_timing") or {}
         return bool(run_timing.get("ended_at_utc"))
 
+    def needs_advisory_refresh(self):
+        return self.is_derived_memory_dirty() or not os.path.isfile(self.aggregator.recommendation_index_path)
+
+    def publish_advisory_index(self, snapshots):
+        snapshots.publish_to(self.aggregator)
+        self._clear_derived_memory_dirty()
+
     def refresh_derived_memory(self):
         self.ensure_initialized()
         result = self.aggregator.rebuild()
@@ -599,11 +607,8 @@ class CalibrationMemoryStore:
 
     def get_best_online_stream_prior(self, context, *, target_pulse_width_us=None, target_print_pressure_psi=None):
         self.ensure_initialized()
-        if self.is_derived_memory_dirty():
-            try:
-                self.refresh_derived_memory()
-            except Exception as e:
-                self._warn("refresh_derived_memory", e)
+        # This selector reads authoritative runs directly. Rebuilding the
+        # unrelated advisory index first would validate all of them twice.
         return self.aggregator.get_best_online_stream_prior(
             context,
             target_pulse_width_us=target_pulse_width_us,
@@ -1091,6 +1096,7 @@ class CalibrationMemoryStore:
         record["run_id"] = str(run_id)
         record.setdefault("last_updated_at_utc", self._now_utc())
         self._write_json_atomic(self._get_run_summary_path(run_id), record)
+        self.history_revision += 1
         if self._summary_is_completed(record):
             try:
                 self._mark_derived_memory_dirty()

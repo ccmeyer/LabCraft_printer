@@ -166,7 +166,8 @@ class CalibrationMemoryAggregator:
 
     FEATURE_EXTRACTION_VERSION = 3
 
-    def __init__(self, root_dir):
+    def __init__(self, root_dir, *, scan=None):
+        self._scan = scan
         self.root_dir = os.path.abspath(root_dir)
         self.indices_dir = os.path.join(self.root_dir, "indices")
         self.runs_dir = os.path.join(self.root_dir, "runs")
@@ -660,6 +661,8 @@ class CalibrationMemoryAggregator:
         paths = []
         for run_name in sorted(os.listdir(self.runs_dir)):
             path = os.path.join(self.runs_dir, run_name, "run_summary.json")
+            if self._scan is not None:
+                self._scan.observe(path)
             if os.path.exists(path):
                 paths.append(path)
         return paths
@@ -667,6 +670,8 @@ class CalibrationMemoryAggregator:
     def _load_legacy_authoritative_run(self, summary, cache):
         refs = summary.get("authoritative_refs") or {}
         calibration_path = _clean_str(refs.get("calibration_json_path"))
+        if calibration_path and self._scan is not None:
+            self._scan.observe(calibration_path)
         if calibration_path is None or not os.path.exists(calibration_path):
             return None
 
@@ -730,7 +735,8 @@ class CalibrationMemoryAggregator:
         reader_key = ("canonical_reader", os.path.abspath(experiment_dir))
         reader = cache.get(reader_key)
         if reader is None:
-            reader = CalibrationRecordingReader(
+            reader_type = CalibrationRecordingReader if self._scan is None else self._scan.reader
+            reader = reader_type(
                 experiment_dir,
                 primary="canonical",
                 allow_legacy_fallback=self.allow_legacy_fallback,
@@ -777,6 +783,9 @@ class CalibrationMemoryAggregator:
         run_records = []
         source_diagnostics = []
         for summary_path in self._iter_run_summary_paths():
+            if self._scan is not None:
+                self._scan.check_cancelled()
+                self._scan.summary_reads += 1
             try:
                 summary = self._load_json(summary_path)
             except Exception:
@@ -784,7 +793,12 @@ class CalibrationMemoryAggregator:
             if not isinstance(summary, dict):
                 continue
 
-            source = self._load_authoritative_run(summary, cache)
+            try:
+                source = self._load_authoritative_run(summary, cache)
+            except (ValueError, TypeError, AttributeError) as exc:
+                source_diagnostics.append({"run_id": _clean_str(summary.get("run_id")),
+                                           "usable": False, "issues": [str(exc)], "reader_state": "invalid"})
+                continue
             authoritative_run = source.get("run")
             source_diagnostics.append(
                 {
@@ -1221,6 +1235,9 @@ class CalibrationMemoryAggregator:
     def rebuild(self):
         self.ensure_initialized()
         run_records = self._build_run_records()
+        return self.publish_snapshots(self.build_snapshots(run_records))
+
+    def build_snapshots(self, run_records):
         exact_pair_entries, dataset_latest_ts = self._build_aggregate_entries(run_records, self.AGGREGATION_LEVEL_EXACT_PAIR)
         pair_type_entries_exact, dataset_latest_ts_exact = self._build_aggregate_entries(run_records, self.AGGREGATION_LEVEL_REAGENT_HEAD_TYPE)
         pair_type_entries_family, dataset_latest_ts_family = self._build_aggregate_entries(run_records, self.AGGREGATION_LEVEL_REAGENT_FAMILY_HEAD_TYPE)
@@ -1244,6 +1261,10 @@ class CalibrationMemoryAggregator:
             [pair_memory, pair_type_memory, reagent_memory, head_type_memory]
         )
 
+        return pair_memory, pair_type_memory, reagent_memory, head_type_memory, recommendation_index
+
+    def publish_snapshots(self, snapshots):
+        pair_memory, pair_type_memory, reagent_memory, head_type_memory, recommendation_index = snapshots
         self._write_json_atomic(self.pair_memory_path, pair_memory)
         self._write_json_atomic(self.pair_type_memory_path, pair_type_memory)
         self._write_json_atomic(self.reagent_memory_path, reagent_memory)
@@ -1407,14 +1428,16 @@ class CalibrationMemoryAggregator:
 
         return None
 
-    def get_best_online_stream_prior(self, context, *, target_pulse_width_us=None, target_print_pressure_psi=None):
+    def get_best_online_stream_prior(self, context, *, target_pulse_width_us=None, target_print_pressure_psi=None,
+                                     run_records=None):
         context = normalize_legacy_context(context or {})
         target_pulse_width_us = _int_or_none(target_pulse_width_us)
         target_print_pressure_psi = _float_or_none(target_print_pressure_psi)
         if target_pulse_width_us is None or target_print_pressure_psi is None:
             return None
 
-        run_records = self._build_run_records()
+        if run_records is None:
+            run_records = self._build_run_records()
         if not run_records:
             return None
 

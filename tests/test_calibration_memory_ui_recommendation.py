@@ -179,6 +179,30 @@ def test_recommendation_panel_shows_exact_pair_prior(qapp):
     assert manager.preview_requests[0]["target_volume_nl"] == pytest.approx(10.0)
 
 
+def test_pending_history_disables_previous_seed_and_refreshes_current_target(qapp):
+    dialog, manager = _make_dialog_stub(_make_preview(), qapp)
+    dialog.refresh_calibration_memory_recommendation()
+    assert dialog.memory_recommendation_apply_btn.isEnabled()
+    manager.prepare_advisory_index = lambda: True
+    dialog.refresh_calibration_memory_recommendation()
+    assert "Checking" in dialog.memory_recommendation_status_label.text()
+    assert not dialog.memory_recommendation_apply_btn.isEnabled()
+    assert len(manager.preview_requests) == 1
+    DropletImagingDialog._on_history_ready(dialog, "History changed. Refresh to retry.")
+    assert "retry" in dialog.memory_recommendation_status_label.text()
+    assert not dialog.memory_recommendation_apply_btn.isEnabled()
+    manager.prepare_advisory_index = lambda: False
+    dialog.print_pulse_width_spinbox.setValue(1580)
+    DropletImagingDialog._on_history_ready(dialog, "")
+    assert manager.preview_requests[-1]["target_pulse_width_us"] == 1580
+    assert dialog.memory_recommendation_apply_btn.isEnabled()
+    assert not dialog.print_pulse_width_changes and not dialog.start_pressure_changes
+    manager.memory_enabled = False
+    DropletImagingDialog._on_history_ready(dialog, "History changed. Refresh to retry.")
+    assert "disabled" in dialog.memory_recommendation_status_label.text()
+    assert not dialog.memory_recommendation_apply_btn.isEnabled()
+
+
 def test_recommendation_panel_shows_no_prior_state_without_changing_controls(qapp):
     dialog, manager = _make_dialog_stub(_make_preview(candidate_found=False), qapp)
 

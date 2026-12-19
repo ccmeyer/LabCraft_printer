@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import json
-import sys
-import types
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,13 +11,6 @@ from tests.calibration_test_utils import Recorder, SignalStub, ensure_calibratio
 
 
 ensure_calibration_import_stubs()
-
-if "Model" not in sys.modules:
-    fake_model = types.ModuleType("Model")
-    fake_model.Model = object
-    fake_model.PrinterHead = object
-    fake_model.Slot = object
-    sys.modules["Model"] = fake_model
 
 import CalibrationClasses.Model as calibration_model  # noqa: E402
 from CalibrationClasses.Model import (  # noqa: E402
