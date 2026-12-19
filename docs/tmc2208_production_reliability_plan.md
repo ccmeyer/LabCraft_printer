@@ -16,6 +16,7 @@ Linear owns status, priority, dependencies, decisions, blockers and evidence ref
 2. Keep each coherent fix reviewable. Record the commit, artifact identity where applicable, test outcomes and unresolved limits in the issue.
 3. Distinguish implementation, offline verification, attended qualification and release acceptance. Record which checks remain open and who must perform them. A passing build alone cannot establish physical behavior.
 4. Hand off the results and stop before the next section. If the owner defers a physical check, link it to the qualification issue and keep that requirement open.
+5. For the remaining milestones, prefer Python-driven HIL through the production command interface and reuse MCU diagnostics. Retain existing HIL coverage and acceptance criteria. Add a firmware-resident sequence only when the required timing, internal observation or hardware protection cannot be achieved that way. Flag substantial new firmware test requirements for owner review before implementation, explaining the gap, resource cost and verification plan.
 
 ## Why this release is needed
 
@@ -695,6 +696,49 @@ original files for reconciliation in 6B.
 Exercise [SerialReader](../FreeRTOS-interface/Machine_FreeRTOS.py) with alternating status frames, short reads, one missing or extra byte, embedded start markers, invalid lengths, bad checksums and real silence. Preserve frame integrity, generation checks, handler order, callback backlog protection and the 2.5 s timeout. Follow the [MCU liveness contract](mcu_liveness_editor_milestone.md).
 
 Demonstrate bounded return to valid framing after a disruption on an approved parser design. Track raw input, decoder rejection, validated frames, reader scheduling and UI delivery independently. Reproduce both a responsive UI during silence and a stalled UI while traffic continues.
+
+#### Local implementation and qualification boundary
+
+The owner approved the application parser change. The receive path runs
+from MCU status, ACK and reset frames through SerialReader, Machine and
+Controller to the model and connection-loss UI. The wire format, payload
+handlers, retry policy, heartbeat monitoring and 2.5 s timeout are unchanged.
+
+- Keep at most 259 bytes, including the two-byte header and checksum.
+  Preserve short reads. Give the earliest plausible frame priority, even
+  when a valid-looking packet occurs inside its payload. After a zero length
+  or bad checksum advance one byte and search the retained suffix. An
+  incomplete candidate can wait for at most its declared size or an empty
+  read after 100 ms without input. Preserve the read time of the last byte
+  so recovery cannot make older traffic look fresh.
+- Stamp every validated frame in a read before delivering the first callback.
+  Keep ordinary queue dispatch blocked during decoding and until all handlers
+  finish in order. Keep the generation check, failed-handler block and
+  stopped-reader block. No input flush, controller reset or command replay
+  is part of alignment recovery.
+- [Framing tests](../tests/test_serial_reader_failures.py) and
+  [reader liveness tests](../tests/test_mcu_reader_liveness.py) exercise
+  shifted alternating frames, interruption of every byte position, dense
+  noise, reset and fault ordering, busy and idle reads, a blocked Qt thread
+  and an unchanged silence cutoff. The previous reader missed all 120
+  intact frames with a one-byte prefix and all 119 after loss of the first
+  byte. Both sets now recover completely on synthetic input. The original
+  customer byte stream was unavailable.
+- The local regression and supplemental runs passed 697 distinct cases.
+  All 662 synthetic frames were delivered across 21 history workloads.
+  The longest worker heartbeat gap was 11.4 ms. A separate UI stall held
+  52 callbacks past the silence timeout without losing the link or allowing
+  premature dispatch. These are Windows results. The checksum lookup table
+  matches the original bitwise calculation and existing wire vectors.
+- Use [the receive diagnostics](../README.md#mcu-receive-diagnostics) to compare read
+  timing, rejected bytes, validated traffic, callback backlog and UI heartbeat.
+  Snapshot counters describe the current reader generation. A read delay can
+  include OS scheduling. These observations alone cannot identify a reset.
+- Section 9 still requires representative Pi traffic, history load, status and
+  acknowledgment timing under the 4.5D criteria. Keep corrupt input on fake
+  links. Use existing Python and MCU facilities for live checks. There is no
+  new firmware test requirement. Revert the 6A application commit as a unit
+  for rollback. The M5 binary and experiment data need no change.
 
 ### 6B — Reconcile experiment progress after communication loss and reconnect
 

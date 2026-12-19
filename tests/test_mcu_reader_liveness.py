@@ -566,3 +566,211 @@ def test_snapshot_carries_reader_and_separately_timestamped_ui_stall(qapp, test_
     assert snapshot["last_ui_stall"] == stall
     assert snapshot["transport"]["response_observation"]["qt_heartbeat_age_ms"] >= 1000
     assert snapshot["transport"]["response_observation"]["reader_receive"]["frame_count"] == 0
+
+
+@pytest.mark.parametrize("fault", ["reset", "status"])
+def test_recovered_burst_stamps_later_fault_before_first_ack_dispatch(
+        qapp, test_profile, tmp_path, fault):
+    machine = _make_machine(qapp, test_profile, tmp_path)
+    ack = _frame(bytes([mfr.CLEAR_ACK, 7, mfr.ACK_TLV_SEQ32, 4]) + struct.pack("<I", 7))
+    if fault == "reset":
+        later = _frame(_reset_report_payload(0))
+    else:
+        counters = b"".join(_tlv(tag, struct.pack("<I", value)) for tag, value in (
+            (mfr.TAG_CMD_DEPTH, 0), (mfr.TAG_CURR_CMD, 1), (mfr.TAG_LAST_ACCEPTED_CMD, 1),
+            (mfr.TAG_LAST_RETIRED_CMD, 1), (mfr.TAG_LAST_CMD, 0)))
+        later = _frame(bytes([mfr.CMD_STATUS]) + counters + _tlv(mfr.TAG_TRANSPORT_PAUSED, b"\x01"))
+
+    class Burst(LiveSerial):
+        @property
+        def in_waiting(self):
+            return len(self._buf)
+
+    # One lost checksum byte immediately before the intact ACK.
+    machine.ser = Burst(ack[:-1] + ack + later)
+    reader = machine.reader = mfr.SerialReader(machine.ser)
+    reader.ackReceived.connect(machine._on_any_ack)
+    reader.status_received.connect(machine.update_status)
+    reader.resetReportReceived.connect(machine._on_reset_report)
+    machine._transport_ready = True
+    machine._tx_paused = False
+    machine.command_queue.add_command("ABSOLUTE_XY", 0, 0, 0)
+    machine.send_command_to_board = Mock(return_value=False)
+    first = []
+    machine._start_ack_wait(mfr.CLEAR_ACK, 7, 10000, on_ok=lambda: first.append(
+        machine._mcu_response_observation()), on_timeout=lambda: None)
+    batch = reader._read_batch()
+    assert len(batch) == 2
+    for i, (signal, frame) in enumerate(batch, 1):
+        signal.emit(frame)
+        assert reader.receive_snapshot()["processed_count"] == i
+        machine.send_command_to_board.assert_not_called()
+    assert first[0]["pending_callbacks"] == 2
+    assert first[0]["reader_receive"]["crc_errors"] == 1
+    assert machine._tx_paused or not machine._transport_ready
+
+
+@pytest.mark.parametrize("traffic", ["empty", "damaged", "incomplete", "stalled"])
+def test_timeout_distinguishes_receive_stages_with_responsive_ui(
+        qapp, test_profile, tmp_path, monkeypatch, traffic):
+    now = time.monotonic_ns()
+    monkeypatch.setattr(qapp, "_labcraft_ui_heartbeat", {"last": now / 1e9}, raising=False)
+    machine = _make_machine(qapp, test_profile, tmp_path)
+    lost = []
+    machine.serial_connection_lost.connect(lost.append)
+    frame = _frame(bytes([mfr.CMD_STATUS]))
+    stream = {"empty": b"", "damaged": frame[:-1] + bytes([frame[-1] ^ 1]),
+              "incomplete": frame[:1], "stalled": b""}[traffic]
+    machine.ser = LiveSerial(stream)
+    reader = machine.reader = mfr.SerialReader(machine.ser)
+    machine._transport_ready = True
+    machine._transport_ready_monotonic_ns = now - 2_500_000_000
+    with monkeypatch.context() as clock:
+        clock.setattr(mfr.time, "monotonic_ns", lambda: now - 3_000_000_000)
+        if traffic != "stalled":
+            clock.setattr(mfr.time, "monotonic_ns", lambda: now - 10_000_000)
+        assert not reader._read_batch()
+        if traffic == "damaged":
+            assert not reader._read_batch()
+    machine._check_mcu_response_health(now_ns=now - 1)
+    assert not lost and machine._transport_ready
+    machine._check_mcu_response_health(now_ns=now)
+    assert len(lost) == 1 and not machine._transport_ready and not machine.ser.writes
+    obs = _read_single_snapshot(tmp_path)["trigger"]
+    state = obs["reader_receive"]
+    assert obs["qt_heartbeat_age_ms"] < 1 and obs["last_frame_age_ms"] == 2500
+    assert state["raw_bytes"] == len(stream) and state["frame_count"] == 0
+    assert obs["pending_callbacks"] == 0
+    if traffic == "stalled":
+        assert obs["reader_last_return_age_ms"] == 3000
+        assert "reader has not returned" in lost[0]["summary"]
+    elif traffic == "empty":
+        assert state["empty_reads"] == 1 and obs["raw_input_age_ms"] is None
+        assert "no recent serial data" in lost[0]["summary"]
+    else:
+        assert obs["raw_input_age_ms"] == 10
+        assert "Serial data arrived" in lost[0]["summary"]
+        assert state["buffered_bytes"] == int(traffic == "incomplete")
+        assert state["crc_errors"] == int(traffic == "damaged")
+        assert obs["decoder_rejection_age_ms"] == (10 if traffic == "damaged" else None)
+
+
+def test_reader_and_callback_timings_are_independent(qapp, test_profile, tmp_path, monkeypatch):
+    now = time.monotonic_ns()
+    machine = _make_machine(qapp, test_profile, tmp_path)
+    stream = _frame(bytes([mfr.CMD_STATUS]))
+    machine.ser = LiveSerial(stream)
+    reader = machine.reader = mfr.SerialReader(machine.ser)
+    reader.status_received.connect(machine.update_status, Qt.QueuedConnection)
+    # Two read durations and a separate scheduling gap between them.
+    stamps = iter(now + ms * 1_000_000 for ms in (0, 2, 52, 55))
+    with monkeypatch.context() as clock:
+        clock.setattr(mfr.time, "monotonic_ns", lambda: next(stamps))
+        assert not reader._read_batch()
+        (signal, frame), = reader._read_batch()
+    signal.emit(frame)
+    obs = machine._mcu_response_observation(now_ns=now + 65_000_000)
+    assert obs["raw_input_age_ms"] == obs["last_frame_age_ms"] == 10
+    assert obs["reader_receive"]["max_read_ns"] == 3_000_000
+    assert obs["reader_receive"]["max_between_reads_ns"] == 50_000_000
+    assert obs["pending_callbacks"] == 1 and not machine._reader_dispatch_ready()
+    with monkeypatch.context() as clock:
+        clock.setattr(mfr.time, "monotonic_ns", lambda: now + 155_000_000)
+        qapp.processEvents()
+        obs = machine._mcu_response_observation()
+    assert obs["last_callback_lag_ms"] == 100
+    assert obs["pending_callbacks"] == 0 and obs["last_frame_age_ms"] == 100
+
+
+def test_replacing_reader_discards_partial_frame_and_counters(qapp, test_profile, tmp_path):
+    machine = _make_machine(qapp, test_profile, tmp_path)
+    header = _frame(bytes([mfr.CLEAR_ACK, 7]))
+    machine.ser = LiveSerial(header[:2])
+    old = machine.reader = mfr.SerialReader(machine.ser)
+    assert not old._read_batch()
+    assert old.receive_snapshot()["buffered_bytes"] == 2
+    machine.ser.append_inbound(header[2:] + _frame(bytes([mfr.CMD_STATUS])))
+    fresh = machine.reader = mfr.SerialReader(machine.ser)
+    frames = []
+    while machine.ser._buf:
+        frames.extend(fresh._read_batch())
+    assert len(frames) == 1 and frames[0][1]["__host_rx_sequence"] == 1
+    state = fresh.receive_snapshot()
+    assert state["kind"] == "status" and state["discarded_bytes"] == len(header) - 2
+    assert state["generation"] != old.generation and not state["buffered_bytes"]
+
+
+def test_continuous_recovered_frames_during_qt_stall_do_not_allow_dispatch(
+        qapp, qtbot, test_profile, tmp_path, monkeypatch):
+    machine = _make_machine(qapp, test_profile, tmp_path)
+    machine.ser = LiveSerial()
+    reader = _connect_queued_reader(machine)
+    machine._transport_ready = True
+    machine._tx_paused = False
+    machine.command_queue.add_command("LED_ON", 0, 0, 0)
+    machine.send_command_to_board = Mock(return_value=False)
+    lost = []
+    machine.serial_connection_lost.connect(lost.append)
+    arrived = threading.Event()
+    reader.status_received.connect(lambda _: arrived.set(), Qt.DirectConnection)
+    machine._mark_mcu_rx("status")
+    monkeypatch.setattr(qapp, "_labcraft_ui_heartbeat", {"last": time.monotonic()}, raising=False)
+    reader.start()
+    try:
+        # Hold Qt delivery past the link timeout while the real QThread
+        # receives one shifted packet every 50 ms on an in-memory port.
+        packet = b"\x00" + _frame(bytes([mfr.CMD_STATUS]))
+        for _ in range(52):
+            arrived.clear()
+            machine.ser.append_inbound(packet)
+            assert arrived.wait(2)
+            time.sleep(0.05)
+        machine._check_mcu_response_health()
+        machine.pump_send_queue()
+        obs = machine._mcu_response_observation()
+        assert obs["qt_heartbeat_age_ms"] >= 2500 and obs["main_thread_frame_age_ms"] >= 2500
+        assert obs["pending_callbacks"] == 52 and obs["last_frame_age_ms"] < 2500
+        assert obs["reader_receive"]["discarded_bytes"] == 52
+        assert not lost and machine._transport_ready
+        machine.send_command_to_board.assert_not_called()
+        qtbot.waitUntil(lambda: reader.receive_snapshot()["processed_count"] == 52)
+        assert machine._mcu_response_observation()["pending_callbacks"] == 0
+        assert machine.send_command_to_board.called and not lost
+    finally:
+        reader.request_stop()
+        assert reader.wait(5000)
+
+
+def test_read_in_progress_remains_observable_and_cancel_cannot_publish(
+        qapp, test_profile, tmp_path):
+    started = threading.Event()
+    release = threading.Event()
+    packet = _frame(bytes([mfr.CMD_STATUS]))
+
+    class BlockedRead(LiveSerial):
+        in_waiting = len(packet)
+
+        def read(self, size):
+            started.set()
+            release.wait(5)
+            return packet[:size]
+
+        def cancel_read(self):
+            release.set()
+
+    machine = _make_machine(qapp, test_profile, tmp_path)
+    machine.ser = BlockedRead()
+    reader = machine.reader = mfr.SerialReader(machine.ser)
+    reader.start()
+    try:
+        assert started.wait(2)
+        obs = machine._mcu_response_observation()
+        assert obs["reader_in_read_ms"] is not None
+        assert obs["reader_last_return_age_ms"] is None
+        assert obs["raw_input_age_ms"] is None
+    finally:
+        reader.request_stop()
+        assert reader.wait(5000)
+    state = reader.receive_snapshot()
+    assert state["stopped"] and not state["frame_count"] and not state["decoding"]
+    assert state["raw_bytes"] == len(packet) and not machine._reader_dispatch_ready()

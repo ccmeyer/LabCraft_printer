@@ -3718,16 +3718,22 @@ def _regulator_context_summary(context):
         )
     return " Regulator context: " + "; ".join(parts) + "."
 
+def _crc16_entry(value):
+    for _ in range(8):
+        value = (value >> 1) ^ (0xA001 if value & 1 else 0)
+    return value
+
+
+# Resync may check overlapping candidates. Precompute the original eight
+# shifts for each possible low byte. Keep the legacy wire checksum unchanged.
+_CRC16_TABLE = tuple(_crc16_entry(n) for n in range(256))
+
+
 def crc16_x25(data: bytes) -> int:
     crc = 0xFFFF
     for b in data:
-        crc ^= b
-        for _ in range(8):
-            if crc & 1:
-                crc = (crc >> 1) ^ 0xA001
-            else:
-                crc >>= 1
-    return crc & 0xFFFF
+        crc = (crc >> 8) ^ _CRC16_TABLE[(crc ^ b) & 0xFF]
+    return crc
 
 def build_frame(cmd, seq32, *, p1=None, p2=None, p3=None):
     TAG_SEQ32 = ACK_TLV_SEQ32
@@ -3958,6 +3964,74 @@ def orch_stack_phase_name(phase) -> str:
     return ORCH_STACK_PHASE_NAMES.get(value, "unknown")
 
 
+class _SerialFrameBuffer:
+    """Single-reader stream framing. Never look inside a plausible live frame."""
+
+    LIMIT = 2 + 255 + 2  # start, one-byte length, payload and CRC
+    IDLE_NS = 100_000_000  # one empty production read (100 ms)
+
+    def __init__(self):
+        self.data = bytearray()
+        # A bad length can delay validation of a later, already complete frame.
+        # Its age must still start when we read its last byte.
+        self.arrivals = []
+        self.stats = dict(discarded_bytes=0, invalid_lengths=0, crc_errors=0,
+                          expired_fragments=0, payload_rejections=0,
+                          last_rejection_ns=None, peak_buffered_bytes=0)
+
+    def read_size(self, available):
+        # Normally two reads per frame. Drain an already queued burst without
+        # waiting for the next frame to fill the buffer.
+        n = len(self.data)
+        needed = (2 if n < 2 else self.data[1] + 4) - n
+        return min(self.LIMIT - n, max(needed, available))
+
+    def feed(self, chunk, now_ns, *, closed=False):
+        data = self.data
+        if len(data) + len(chunk) > self.LIMIT:
+            raise ValueError("Serial read exceeded requested capacity")
+        expired = not chunk and data and (closed or now_ns - self.arrivals[-1] >= self.IDLE_NS)
+        data.extend(chunk)
+        self.arrivals.extend([now_ns] * len(chunk))
+        stats = self.stats
+        stats["peak_buffered_bytes"] = max(stats["peak_buffered_bytes"], len(data))
+        frames = []
+        pos = 0
+        while pos < len(data):
+            start = data.find(START_BYTE, pos)
+            if start < 0:
+                start = len(data)
+            if start != pos:
+                stats["discarded_bytes"] += start - pos
+                stats["last_rejection_ns"] = now_ns
+                pos = start
+            if pos == len(data):
+                break
+            length = data[pos + 1] if pos + 1 < len(data) else None
+            end = pos + 4 + (length or 0)
+            if length == 0:
+                stats["invalid_lengths"] += 1
+            elif end > len(data):
+                if not expired:
+                    break
+                stats["expired_fragments"] += 1
+            else:
+                payload = bytes(data[pos + 2:end - 2])
+                if crc16_x25(payload) == struct.unpack_from("<H", data, end - 2)[0]:
+                    frames.append((payload, self.arrivals[end - 1]))
+                    pos = end
+                    continue
+                stats["crc_errors"] += 1
+            # Only this candidate failed. A missing byte can put the next
+            # start marker inside its apparent payload or checksum.
+            stats["last_rejection_ns"] = now_ns
+            stats["discarded_bytes"] += 1
+            pos += 1
+        del data[:pos]
+        del self.arrivals[:pos]
+        return frames
+
+
 class SerialReader(QThread):
     status_received = Signal(dict)
     ackReceived     = Signal(object)  # dict with ack_cmd, seq8, seq32
@@ -3973,26 +4047,29 @@ class SerialReader(QThread):
         self._receive_lock = threading.Lock()
         self.generation = uuid.uuid4().hex
         self._completed_frames = set()
+        self._decoder = _SerialFrameBuffer()
         self._receive_state = {"monotonic_ns": None, "kind": None, "frame_count": 0,
                                "processed_count": 0, "stopped": False, "delivery_failed": False,
-                               "generation": self.generation}
+                               "generation": self.generation,
+                               "read_started_ns": None, "read_returned_ns": None,
+                               "max_read_ns": 0, "max_between_reads_ns": 0,
+                               "reads": 0, "empty_reads": 0, "short_reads": 0,
+                               "raw_bytes": 0, "last_raw_ns": None, "buffered_bytes": 0,
+                               "decoding": False, **self._decoder.stats}
 
     def receive_snapshot(self):
         with self._receive_lock:
             return dict(self._receive_state)
 
-    def _record_valid_frame(self, kind):
-        now_ns = time.monotonic_ns()
+    def _record_valid_frame(self, kind, received_ns=None):
+        now_ns = time.monotonic_ns() if received_ns is None else received_ns
         with self._receive_lock:
-            self._receive_state = {
-                **self._receive_state,
-                "monotonic_ns": now_ns, "kind": kind,
-                "frame_count": self._receive_state["frame_count"] + 1,
-            }
+            state = self._receive_state
+            state.update(monotonic_ns=now_ns, kind=kind, frame_count=state["frame_count"] + 1)
         return now_ns
 
-    def stamp_frame(self, frame, kind):
-        frame["__host_rx_monotonic_ns"] = self._record_valid_frame(kind)
+    def stamp_frame(self, frame, kind, received_ns=None):
+        frame["__host_rx_monotonic_ns"] = self._record_valid_frame(kind, received_ns)
         frame["__host_rx_generation"] = self.generation
         frame["__host_rx_sequence"] = self.receive_snapshot()["frame_count"]
 
@@ -4208,48 +4285,69 @@ class SerialReader(QThread):
         }
 
 
+    def _read_batch(self):
+        """Validate and stamp the entire bounded read before publishing its first ACK."""
+        decoder = self._decoder
+        start = time.monotonic_ns()
+        with self._receive_lock:
+            state = self._receive_state
+            previous = state["read_returned_ns"]
+            if previous is not None:
+                state["max_between_reads_ns"] = max(state["max_between_reads_ns"], start - previous)
+            state["read_started_ns"] = start
+        size = decoder.read_size(getattr(self.ser, "in_waiting", 0))
+        chunk = self.ser.read(size)
+        now = time.monotonic_ns()
+        with self._receive_lock:
+            state["read_returned_ns"] = now
+            state["max_read_ns"] = max(state["max_read_ns"], now - start)
+            state["reads"] += 1
+            if chunk:
+                state["last_raw_ns"] = now
+                state["raw_bytes"] += len(chunk)
+                state["short_reads"] += int(len(chunk) < size)
+            else:
+                state["empty_reads"] += 1
+            if self._stop_requested or (not chunk and not decoder.data):
+                return []
+            state["decoding"] = True
+
+        batch = []
+        for payload, received_ns in decoder.feed(chunk, now, closed=not self.ser.is_open):
+            if payload[0] == CMD_STATUS:
+                frame = parse_tlv_payload(payload[1:])
+                kind, signal = "status", self.status_received
+            elif payload[0] == RESET_REPORT:
+                frame = self._parse_reset_report(payload)
+                kind, signal = "reset_report", self.resetReportReceived
+            else:
+                frame = self._parse_ack(payload)
+                kind, signal = "ack", self.ackReceived
+            if frame is None:
+                decoder.stats["payload_rejections"] += 1
+                decoder.stats["last_rejection_ns"] = now
+                continue
+            self.stamp_frame(frame, kind, received_ns)
+            batch.append((signal, frame))
+        with self._receive_lock:
+            state.update(decoder.stats, buffered_bytes=len(decoder.data), decoding=False)
+        return batch
+
     def run(self):
         stop_info = None
         try:
             while True:
-                if self.isInterruptionRequested():
+                if self._stop_requested or self.isInterruptionRequested():
                     stop_info = self._reader_stop_info("requested_stop")
                     break
                 if not self.ser or not self.ser.is_open:
                     reason = "requested_stop" if self._stop_requested else "serial_closed"
                     stop_info = self._reader_stop_info(reason)
                     break
-                hdr = self.ser.read(2)
-                if len(hdr)!=2 or hdr[0]!=START_BYTE: continue
-                length = hdr[1]
-                payload = self.ser.read(length)
-                if len(payload) != length: continue
-                if length == 0:
-                    continue
-                tail = self.ser.read(2)
-                if len(tail) != 2: continue
-                rec_crc = tail[0] | (tail[1]<<8)
-                if crc16_x25(payload)!=rec_crc: continue
-
-                cmd = payload[0]
-                if cmd == CMD_STATUS:
-                    data = parse_tlv_payload(payload[1:])
-                    self.stamp_frame(data, "status")
-                    self.status_received.emit(data)
-                elif cmd == RESET_REPORT:
-                    report = self._parse_reset_report(payload)
-                    if report is not None:
-                        self.stamp_frame(report, "reset_report")
-                        self.resetReportReceived.emit(report)
-                else:
-                    # HELLO_ACK, BYE_ACK, CLEAR_ACK, etc
-                    # print(f"Non-status frame: cmd=0x{cmd:02X}, len={length}")
-                    ack = self._parse_ack(payload)
-                    if ack.get("ack_cmd") is None:
-                        continue
-                    self.stamp_frame(ack, "ack")
-                    print(f"Ack received: {ack['ack_cmd']} seq8={ack['seq8']} seq32={ack['seq32']}")
-                    self.ackReceived.emit(ack)
+                for signal, frame in self._read_batch():
+                    if self._stop_requested:
+                        break
+                    signal.emit(frame)
 
         except (serial.SerialException, OSError, TypeError, ValueError, IndexError) as exc:
             reason = "requested_stop" if self._stop_requested else "exception"
@@ -4259,7 +4357,7 @@ class SerialReader(QThread):
                 reason = "requested_stop" if self._stop_requested else "completed"
                 stop_info = self._reader_stop_info(reason)
             with self._receive_lock:
-                self._receive_state["stopped"] = True
+                self._receive_state.update(stopped=True, decoding=False)
             self.readerStopped.emit(stop_info)
 
     def request_stop(self):
@@ -5037,14 +5135,26 @@ class Machine(QObject):
             kind = getattr(self, "_last_mcu_rx_kind", None)
         heartbeat = getattr(QApplication.instance(), "_labcraft_ui_heartbeat", {})
         heartbeat_ns = heartbeat.get("last", None)
+        processed_ns = getattr(self, "_last_mcu_processed_rx_ns", None)
+        receive = snapshot or {}
+        started, returned = receive.get("read_started_ns"), receive.get("read_returned_ns")
+        reading = started is not None and (returned is None or started > returned)
         return {
+            "reader_last_return_age_ms": age(returned),
+            "reader_in_read_ms": age(started) if reading else None,
+            "raw_input_age_ms": age(receive.get("last_raw_ns")),
+            "decoder_rejection_age_ms": age(receive.get("last_rejection_ns")),
+            "pending_callbacks": (snapshot["frame_count"] - snapshot["processed_count"]
+                                  if snapshot is not None else None),
+            "last_callback_lag_ms": (max(0, delivered_ns - processed_ns) / 1e6
+                                     if delivered_ns is not None and processed_ns is not None else None),
             "receive_source": "serial_reader" if snapshot is not None else "callback",
             "reader_receive": snapshot,
             "last_frame_monotonic_ns": last_ns,
             "last_frame_kind": kind,
             "last_frame_age_ms": age(last_ns),
             "main_thread_frame_age_ms": age(delivered_ns),
-            "processed_frame_receive_age_ms": age(getattr(self, "_last_mcu_processed_rx_ns", None)),
+            "processed_frame_receive_age_ms": age(processed_ns),
             "qt_heartbeat_age_ms": age(int(heartbeat_ns * 1e9)) if heartbeat_ns is not None else None,
             "watchdog_check_gap_ms": age(getattr(self, "_last_mcu_watchdog_check_ns", None)),
         }
@@ -5344,7 +5454,16 @@ class Machine(QObject):
         if trigger_reason == "ack_timeout":
             summary = "MCU command transport stopped responding while waiting for a command ACK."
         elif age_ms is not None:
-            summary = f"MCU stopped responding; no valid frames received for {int(round(age_ms))} ms."
+            summary = f"MCU link interrupted, no valid frames received for {int(round(age_ms))} ms."
+            if trigger.get("reader_receive"):
+                raw_age = trigger.get("raw_input_age_ms")
+                read_age = trigger.get("reader_last_return_age_ms")
+                if read_age is None or read_age >= timeout_ms:
+                    summary += " The serial reader has not returned from a read recently."
+                elif raw_age is not None and raw_age < timeout_ms:
+                    summary += " Serial data arrived without a valid frame."
+                else:
+                    summary += " The reader received no recent serial data."
         else:
             summary = "MCU stopped responding; no valid frames are being received."
         return {
@@ -8405,9 +8524,12 @@ class Machine(QObject):
             return True
         if reader.ser is not self.ser:
             return False
-        state = reader.receive_snapshot()
-        age = self._last_mcu_rx_age_ms()
-        return (not state["stopped"] and not state["delivery_failed"]
+        # Read the age and delivery watermark from the same generation snapshot.
+        observation = self._mcu_response_observation()
+        state = observation["reader_receive"]
+        age = observation["last_frame_age_ms"]
+        return (state is not None and not state["decoding"]
+                and not state["stopped"] and not state["delivery_failed"]
                 and state["processed_count"] == state["frame_count"]
                 and age is not None and age < self._mcu_response_timeout_ms)
 

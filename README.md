@@ -244,6 +244,8 @@ the worker. Publication checks the source bytes and destination again, renames
 the staged folder and adopts the prepared model state. Cancel or rejected
 publication cleans up the owned staging folder and preserves the source.
 
+### MCU receive diagnostics
+
 MCU response monitoring uses validated frame reception in the serial-reader
 thread, independently of Qt callback delivery. The response timeout remains
 2.5 seconds. Queued commands wait until every received frame has completed its
@@ -253,12 +255,23 @@ handler or stopped reader cannot authorize dispatch. Genuine silence retains
 the existing blocked-transport/reconnect behavior. A connection
 loss warning is not itself proof of an MCU reset.
 
-Black-box snapshots now include `transport.response_observation` (reader receipt,
-main-thread processing, Qt heartbeat and watchdog-check ages) and `last_ui_stall`
-(the most recent timestamped stack dump, bounded to 64 KiB). A previous stall may
-predate the fault: compare timestamps before attributing causality. Passive UI
-stack capture starts at one second, with the existing repeat limit. The bundle
-includes this evidence through its existing black-box snapshot.
+The reader keeps short reads and looks for the next frame after a bad length,
+a checksum failure or an incomplete frame followed by an idle read. It holds
+at most one maximum-size frame (259 bytes). Noise cannot extend the timeout.
+The existing debug bundle includes `transport.response_observation` in the
+black-box snapshot. Compare these fields for the same reader generation.
+
+| Observation | How to interpret it |
+| --- | --- |
+| `reader_last_return_age_ms`, `reader_in_read_ms` | An ongoing read and the last return from the serial driver. A long gap can include thread scheduling delays. |
+| `raw_input_age_ms`, `decoder_rejection_age_ms`, `last_frame_age_ms` | Recent bytes with old validated traffic point to incomplete or rejected frames. Recent empty reads with old raw input indicate silence at the reader. |
+| `reader_receive` | Cumulative reads, raw bytes, short and empty reads, buffered and discarded bytes, zero lengths, checksum errors, expired fragments, payload rejections, valid frames and completed handlers. Peak read time and time between reads are in nanoseconds. Raw serial contents are omitted. |
+| `pending_callbacks`, `last_callback_lag_ms` | Frames awaiting completion and the receive-to-callback delay for the last delivered frame. |
+| `qt_heartbeat_age_ms`, `watchdog_check_gap_ms` | Compare UI and watchdog delays with the reader timestamps. |
+
+Passive UI stack capture starts at one second. The most recent timestamped
+stack dump in `last_ui_stall` is limited to 64 KiB and can predate the fault.
+Compare timestamps before attributing a connection loss to a stall.
 
 Focused no-hardware regression checks for this behavior:
 
