@@ -368,6 +368,9 @@ public:
   volatile uint32_t _regulatorClearPending = 0;
   void recoverRegulators();
   uint8_t _activeOpcode = 0;
+#if LC_PRESSURE_QUALIFICATION == 1
+  PressurePerformance::HelloSequence _probeHello{};
+#endif
 #if LC_PRODUCTION_DIAGNOSTICS
   SelfTestCommandPolicy::RetainedSafe _retainedSafe;
   bool retainedSafeIdle() const;
@@ -392,6 +395,9 @@ public:
   struct AckMessage {
       uint8_t ackCmd = 0;
       uint8_t seq8 = 0;
+#if LC_PRESSURE_QUALIFICATION == 1
+      bool adjacentIdentityHello = false; // Internal only, occupies alignment padding.
+#endif
       uint32_t seq32 = 0;
       bool includeSeq32 = false;
       bool includeAckResult = false;

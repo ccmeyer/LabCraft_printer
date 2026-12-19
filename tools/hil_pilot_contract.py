@@ -20,6 +20,7 @@ M45_PRESSURE_IMAGE = "4fe749c405a9f508bd01737e87966b4514f642fbe5b07cfac7a9edfafa
 M45_EXPORT_IMAGE = "c4cbfbf3a6cee1f5c8e58f3e25616e174ba5700f52aad071645aeb71fac31bf9"
 M45_STARTUP_IMAGE = "d7362bfee9ca79e177a4d88ada5c42c1c8c91eca2e2860a3ff3ddcb81de5eb49"
 M45_RECOVERY_IMAGE = "3dc1377d58ce77f0aa8f47f59c90f8a3b13ec81cf91cdfd8f73482b81b84511f"
+M45_RECORDER_IMAGE = "e54b60458ae62bbdff3816c35f026f1ac8fb9113b7f25ab9d8e4ae0d87d91de9"
 ATTENDED_REGULATORS = "I authorize one attended Clear Queue and Rehome Regulators recovery for the retained print limit on LC-001"
 # The Pressure logger exports for at most one second after BYE_DONE.
 PERF_DRAIN_S = 1.1
@@ -153,7 +154,7 @@ def pilot_build_stamp(image):
 
 
 def measures_trace_export(digest):
-    return digest in (M45_EXPORT_IMAGE, M45_STARTUP_IMAGE, M45_RECOVERY_IMAGE)
+    return digest in (M45_EXPORT_IMAGE, M45_STARTUP_IMAGE, M45_RECOVERY_IMAGE, M45_RECORDER_IMAGE)
 
 
 def performance_image(digest):

@@ -27,6 +27,27 @@ struct Stamp {
   uint32_t us, ms;
 };
 
+// Observe receive order, including commands which never enqueue an ACK.
+// Only the ISR owns this bit. The task receives the decision in the ACK.
+struct HelloSequence {
+  bool previous = false;
+
+  bool observe(bool identityHello) {
+    const bool adjacent = previous && identityHello;
+    previous = identityHello;
+    return adjacent;
+  }
+
+  enum class Action { Start, Retry, Interrupt };
+  static Action classify(bool collecting, bool adjacent, uint32_t activeId,
+                         uint32_t id, uint32_t ageMs) {
+    if (!collecting) return Action::Start;
+    // Match the collector's initial 8 s HELLO window. Retries never extend it.
+    if (adjacent && id && id == activeId && ageMs < 8000u) return Action::Retry;
+    return Action::Interrupt;
+  }
+};
+
 // The 1 MHz counter wraps in ~71 minutes. Use unsigned deltas on both clocks
 // and discard ambiguous intervals (including a halted or reset timer).
 inline bool elapsed(Stamp first, Stamp last, uint32_t& us) {

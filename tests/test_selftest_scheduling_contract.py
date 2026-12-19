@@ -24,6 +24,25 @@ def test_selftest_scheduler_selectors_and_default_cooperative_mode_are_local():
     assert priority_guard < transmit < delay
 
 
+def test_pressure_hello_retry_preserves_recording_and_still_sends_ack():
+    source = _read("firmware/Core/Src/Orchestrator.cpp")
+    receive = source[source.index("BaseType_t Orchestrator::enqueueFromISR("):source.index("case CMD_GOODBYE:")]
+    assert receive.index("_probeHello.observe(") < receive.index("switch (cmd.cmd)")
+    assert "cmd.cmd == CMD_HELLO && cmd.identityFrame && cmd.hasSeq32 && cmd.seq32 != 0" in receive
+    assert "ack.adjacentIdentityHello = adjacentHello" in receive
+    assert "if (queued != pdPASS) _probeHello.observe(false)" in receive
+    drain = source[source.index("void Orchestrator::drainAckQueue()"):]
+    assert drain.index("ack.adjacentIdentityHello") < drain.index("PressureProbe::latency(true, ack.created)")
+    assert drain.index("PressureProbe::latency(true, ack.created)") < drain.index("sendAckWithSeq32(")
+    probe = _read("firmware/Core/Src/PressureProbe.cpp")
+    begin = probe[probe.index("void begin("):probe.index("void tracePoint(")]
+    retry = begin.index("action == HelloSequence::Action::Retry")
+    assert retry < begin.index("return;") < begin.index("collecting = false")
+    for mutation in ("std::memset", "++generation", "opened = now()", "session = id"):
+        assert begin.index("return;") < begin.index(mutation)
+    assert "if (action == HelloSequence::Action::Interrupt) data.errors |= Interrupted;" in begin
+
+
 def test_pressure_trace_transmission_yields_to_sensor_and_stops_on_failure():
     source = _read("firmware/Core/Src/Diagnostics.cpp")
     chunk = source[source.index("auto sendTraceChunk ="):source.index("auto exportTrace =")]

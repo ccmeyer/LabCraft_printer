@@ -660,6 +660,9 @@ also needs the separate USART1 debug cable connected to the Pi. Confirm the
 [debug adapter and evidence requirements](docs/pi_development_workflow_plan.md#pressure-performance-capture)
 before granting a passive session or a separate open-air 2104 session.
 Inspect `debug-reader.stderr` for controller fault messages even if the run aborts.
+The M4.5C recorder build keeps one timing summary when the collector repeats
+its initial HELLO for the same run. Continue to reject missing generations
+or nonzero flags. The passive and powered grants remain separate.
 
 Both heartbeat receipts list gaps over 1.5 seconds. Each valid Pi read must
 finish within three seconds of the last accepted heartbeat. A late batch closes

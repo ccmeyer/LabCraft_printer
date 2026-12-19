@@ -69,15 +69,21 @@ static_assert(sizeof(sections)/sizeof(*sections) == SectionCount, "section label
 
 Stamp now() { return {TIM5->CNT, HAL_GetTick()}; }
 
-void begin(uint32_t id) {
+void begin(uint32_t id, bool adjacentIdentityHello) {
   taskENTER_CRITICAL();
-  const bool interrupted = collecting;
+  const auto action = HelloSequence::classify(collecting, adjacentIdentityHello,
+                                              session, id, HAL_GetTick() - opened.ms);
+  if (action == HelloSequence::Action::Retry) {
+    // Keep generation, timestamps, in-flight status, counters and any prior errors.
+    taskEXIT_CRITICAL();
+    return;
+  }
   collecting = false;
   taskEXIT_CRITICAL();
   // Only the orchestrator starts and exports sessions. Other writers now skip.
   std::memset(&data, 0, sizeof(data));
   std::memset(snapshots, 0, sizeof(snapshots));
-  if (interrupted) data.errors |= Interrupted;
+  if (action == HelloSequence::Action::Interrupt) data.errors |= Interrupted;
   if (!clockRunning()) data.errors |= Clock;
   flashWords = UINT32_MAX;
   flashTasks = 0;

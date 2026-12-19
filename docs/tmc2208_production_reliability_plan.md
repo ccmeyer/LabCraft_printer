@@ -367,10 +367,36 @@ actual memory and scheduling on hardware. Roll back the recovery change,
 tooling and matching Production binary together to `cd2d2fad` and rerun
 the firmware gate. That revision will again refuse SAFE on a retained fault.
 
-Keep 4.5C open. First require the [attended retained-limit recovery](pi_development_workflow_plan.md#retained-print-limit-recovery-on-lc-001).
-After verified release restoration use the [fault capture procedure](pi_development_workflow_plan.md#pressure-performance-capture)
-with fresh separate passive and powered grants. Check both homes, refuel
-before print, ten completed pairs and sampling before and after export.
+**Recovery and timing checkpoint on LC-001, 2026-12-19.** On `286aa378`
+the retained print limit survived SAFE. The separately confirmed clear
+and rehome operations verified both references and ambient readings.
+Passive qualification passed. The powered run homed both channels in
+407 ms, started refuel before print and completed all 20 timers. The
+705.932 ms span was within the five corrected 1B.2B runs. The maximum
+sampling gaps were 11.362 ms print and 12 ms refuel. Each channel added
+101 intervals during trace export without a rejection. All three sessions
+restored v1.3.1 and passed released SAFE 30/30.
+
+The timed qualification for `f43764fc-92d2-4b2e-97b2-4abc54c48271`
+failed. The initial SAFE sent two identical HELLOs before START. The
+recorder restarted on the second acknowledgment and reported generation
+2 with the interruption flag. The powered trace remained intact. The
+cause of the delayed acknowledgment is unknown.
+
+**Local recorder change.** Only the standard Pressure build preserves
+the recording for consecutive identical collector HELLOs before work
+begins, within the original eight-second handshake. Keep normal command
+handling and the strict evidence checks. All six profiles built and
+passed 580 host tests. The Pressure image grew by 176 bytes to 344,080,
+leaving 49,136 bytes free. Production remained 332,048 bytes. To roll
+back, restore the integration source and paired binary at `7c8bb902`.
+
+Keep 4.5C open. Use the [fault capture procedure](pi_development_workflow_plan.md#pressure-performance-capture)
+on the recorder build with fresh separate passive and powered grants.
+Require uninterrupted timing summaries beginning with generation 1.
+Check both homes, refuel before print, ten completed pairs and sampling
+before and after export. Record the HELLO count. A first-try connection
+alone does not exercise the hardware retry path.
 Stop on any unexplained fault. Verify the production enable-before-target
 path separately, including idle sensor offsets, target-before-enable,
 independent channels and deliberate stop/start. Restore released firmware

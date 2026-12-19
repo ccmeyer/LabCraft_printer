@@ -83,7 +83,8 @@ def simulated_permit():
 
 @pytest.mark.parametrize("image", [hil_pilot_contract.PRODUCTION_SERVICE_IMAGE, hil_pilot_contract.M1B_PRESSURE_IMAGE,
                                    hil_pilot_contract.M45_PRESSURE_IMAGE, hil_pilot_contract.M45_EXPORT_IMAGE,
-                                   hil_pilot_contract.M45_STARTUP_IMAGE])
+                                   hil_pilot_contract.M45_STARTUP_IMAGE, hil_pilot_contract.M45_RECOVERY_IMAGE,
+                                   hil_pilot_contract.M45_RECORDER_IMAGE])
 def test_each_case_on_wire_and_bound_evidence(tmp_path, monkeypatch, image):
     ports = serial_fixture(monkeypatch)
     pauses = []
@@ -93,7 +94,9 @@ def test_each_case_on_wire_and_bound_evidence(tmp_path, monkeypatch, image):
     assert service.collect(permit, "offline", tmp_path) == 0
     assert pauses == ([1.1] * 5 if image in (hil_pilot_contract.M45_PRESSURE_IMAGE,
                                              hil_pilot_contract.M45_EXPORT_IMAGE,
-                                             hil_pilot_contract.M45_STARTUP_IMAGE) else [])
+                                             hil_pilot_contract.M45_STARTUP_IMAGE,
+                                             hil_pilot_contract.M45_RECOVERY_IMAGE,
+                                             hil_pilot_contract.M45_RECORDER_IMAGE) else [])
     observed = json.loads((tmp_path / "production-service.json").read_bytes())
     assert [c["exit_code"] for c in observed["cases"]] == [0, 0, 0, 2]
     assert [r["name"] for r in service.analyze(observed["cases"])] == list(load_manifest(service.SUITE).required_host_checks)
@@ -109,15 +112,18 @@ def test_each_case_on_wire_and_bound_evidence(tmp_path, monkeypatch, image):
         service.analyze(observed["cases"])
 
 
-def test_only_reviewed_export_and_startup_images_require_trace_snapshots():
+def test_only_reviewed_trace_export_images_require_snapshots():
     contract = hil_pilot_contract
     assert not contract.measures_trace_export(contract.M45_PRESSURE_IMAGE)
-    assert contract.measures_trace_export(contract.M45_EXPORT_IMAGE)
-    assert contract.measures_trace_export(contract.M45_STARTUP_IMAGE)
-    invalid = contract.M45_STARTUP_IMAGE[:-1] + "0"
-    assert not contract.measures_trace_export(invalid)
-    assert not contract.performance_image(invalid)
-    assert not contract.service_image_allowed(invalid)
+    images = (contract.M45_EXPORT_IMAGE, contract.M45_STARTUP_IMAGE,
+              contract.M45_RECOVERY_IMAGE, contract.M45_RECORDER_IMAGE)
+    assert len(set(images)) == len(images)
+    for image in images:
+        assert contract.measures_trace_export(image)
+        invalid = image[:-1] + ("0" if image[-1] != "0" else "1")
+        assert not contract.measures_trace_export(invalid)
+        assert not contract.performance_image(invalid)
+        assert not contract.service_image_allowed(invalid)
 
 
 def test_pressure_capture_never_starts_with_wrong_image_or_revoked_permit(tmp_path, monkeypatch):

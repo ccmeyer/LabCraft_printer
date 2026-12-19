@@ -295,6 +295,10 @@ void Orchestrator::applyPauseAfterWatermark() {
 }
 
 BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigherPriorityTaskWoken) {
+#if LC_PRESSURE_QUALIFICATION == 1
+    const bool adjacentHello = _probeHello.observe(
+        cmd.cmd == CMD_HELLO && cmd.identityFrame && cmd.hasSeq32 && cmd.seq32 != 0);
+#endif
 #if LC_PRODUCTION_DIAGNOSTICS
     if (_regulatorFault.blocked() &&
         _retainedSafe.observe(cmd.identityFrame && cmd.cmd == CMD_HELLO && cmd.seq32 != 0,
@@ -346,7 +350,14 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
 		  ack.includeSeq32 = cmd.hasSeq32;
 		  ack.includeCapabilities = true;
 		  ack.capabilities = TRANSPORT_CAPABILITIES | (optIn ? TRANSPORT_CAP_REGULATOR_MOTION : 0u);
+#if LC_PRESSURE_QUALIFICATION == 1
+          ack.adjacentIdentityHello = adjacentHello;
+          const auto queued = enqueueAckFromISR(ack, pxHigherPriorityTaskWoken);
+          if (queued != pdPASS) _probeHello.observe(false);
+          return queued;
+#else
 		  return enqueueAckFromISR(ack, pxHigherPriorityTaskWoken);
+#endif
 		}
 		case CMD_GOODBYE: {
 		  _regulatorClearPending = 0;
@@ -1473,7 +1484,7 @@ void Orchestrator::drainAckQueue() {
   while (xQueueReceive(_ackQueue, &ack, 0) == pdTRUE) {
 #if LC_PRESSURE_QUALIFICATION == 1
     if (ack.ackCmd == CMD_HELLO_ACK)
-      PressureProbe::begin(ack.includeSeq32 ? ack.seq32 : ack.seq8);
+      PressureProbe::begin(ack.includeSeq32 ? ack.seq32 : ack.seq8, ack.adjacentIdentityHello);
     PressureProbe::latency(true, ack.created);
 #endif
     if (ack.ackCmd == CMD_HELLO_ACK) {

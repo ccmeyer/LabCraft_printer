@@ -13,6 +13,35 @@
 
 TEST_GROUP(PressureResponse) {};
 
+TEST(PressureResponse, ProbeKeepsOneRecordingForCollectorHelloRetries) {
+  using namespace PressurePerformance;
+  using Action = HelloSequence::Action;
+  HelloSequence rx{};
+  // The initial SAFE on LC-001 sent the same HELLO twice before START.
+  constexpr uint32_t run = 2405499688u;
+  CHECK(HelloSequence::classify(false, rx.observe(true), 0, run, 0) == Action::Start);
+  CHECK(HelloSequence::classify(true, rx.observe(true), run, run, 250) == Action::Retry);
+  CHECK(HelloSequence::classify(true, rx.observe(true), run, run, 7999) == Action::Retry);
+  CHECK(HelloSequence::classify(true, rx.observe(true), run, run, 8000) == Action::Interrupt);
+  CHECK(HelloSequence::classify(true, rx.observe(true), run, run + 1u, 250) == Action::Interrupt);
+  CHECK(HelloSequence::classify(true, rx.observe(true), 0, 0, 250) == Action::Interrupt);
+  CHECK(HelloSequence::classify(false, rx.observe(true), run, run, 250) == Action::Start);
+}
+
+TEST(PressureResponse, ProbeUsesReceiveOrderEvenWithBufferedAcks) {
+  using namespace PressurePerformance;
+  using Action = HelloSequence::Action;
+  HelloSequence rx{};
+  CHECK_FALSE(rx.observe(true));
+  const bool retry = rx.observe(true);
+  CHECK_FALSE(rx.observe(false)); // START, another control or non-identity HELLO
+  const bool restart = rx.observe(true);
+  CHECK(HelloSequence::classify(true, retry, 42, 42, 250) == Action::Retry);
+  CHECK(HelloSequence::classify(true, restart, 42, 42, 251) == Action::Interrupt);
+  CHECK_FALSE(rx.observe(false)); // lost queue admission breaks the chain
+  CHECK_FALSE(rx.observe(true));
+}
+
 TEST(PressureResponse, ProbeDistinguishesWrapFromStoppedClockAndMissingConversions) {
   using namespace PressurePerformance;
   Measurements b{};
