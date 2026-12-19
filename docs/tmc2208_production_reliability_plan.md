@@ -308,13 +308,43 @@ reader saved timing data and discarded separate controller fault lines.
 All four sessions restored v1.3.1, passed released SAFE 30/30 and left no
 related processes.
 
-Keep 4.5C open. Review how both regulators start while only refuel has its
-new target and how the controller checks the session permit. Use the
-[fault capture procedure](pi_development_workflow_plan.md#pressure-performance-capture)
-for a separately authorized investigation. Preserve interlocks and obtain
-an explanation for the stop before extending the workload. A completed
-comparison must cover sampling before and after export. The remaining
-fixture work above and 4.5D are still pending.
+**Startup investigation.** Enabling regulation resumes a higher-priority
+task. The previous trace enabled both channels before assigning the refuel
+target and kept print active at its old target until refuel settled. Cleanup
+also allowed 50 ms of active regulation toward the old targets. With a
+constant input of 1,644–1,646 counts from the separate passive check, the
+5 ms ramp toward the boot reference of 1,638 produces a 6–8 count error
+toward home, outside the three-count drive tolerance. This reproduces the
+direction decision only. The failed run did not preserve the readings or
+switch state at that instant. A controller abort remains possible.
+
+The corrected trace starts refuel at its requested target and leaves print
+paused until refuel is ready. It checks the permit between stages and
+pauses both channels before restoring their prior settings. The app's
+regulation toggle enables each channel independently of pressure commands.
+An enabled channel with only its boot reference now monitors the sensor and
+waits for its first target without regulating or signaling ready. Explicit
+zero, preset targets and deliberate resume retain their normal meaning.
+See the [firmware map](../firmware/docs/repo_map.md) for the setup record.
+
+**Local startup checks.** All six profiles passed 575 host tests and the
+Windows checks passed 427 tests. Production uses 330,280 bytes of flash
+(+640) and 101,264 bytes of linked RAM including reservations. The static
+regulator and pressure sensor stack margins after context are unchanged
+at 816 and 288 bytes. The orchestrator estimate dropped from 14,072 to
+13,752 bytes spare. Confirm real stack usage and loop timing on the bench.
+Pressure has 51,080 bytes free. Developer has only 480 bytes free. Keep
+the setup failure record in the focused Pressure image.
+
+Keep 4.5C open. Use the [fault capture procedure](pi_development_workflow_plan.md#pressure-performance-capture)
+with fresh separate passive and powered grants. Check both homes, refuel
+before print, ten completed pairs and sampling before and after export.
+Stop on any unexplained fault. Verify the production enable-before-target
+path separately, including idle sensor offsets, target-before-enable,
+independent channels and deliberate stop/start. Restore released firmware
+and verify SAFE after each session. The remaining fixture work above and
+4.5D are pending. Roll back the startup change as a unit with its matching
+Production binary to `6f5554ad` and repeat the local gate.
 
 ### 4.5D — Establish the regression criteria for later milestones
 

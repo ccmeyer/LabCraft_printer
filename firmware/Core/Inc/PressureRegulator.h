@@ -11,6 +11,7 @@
 #include "Stepper.h"
 #include "PressureSensor.h"
 #include "PressureResponsePolicy.h"
+#include "PressureTargetPolicy.h"
 #include "PressureCadence.h"
 #include "PressureTraceRecorder.h"
 #include "PressureRegulatorWatchdogPolicy.h"
@@ -112,6 +113,9 @@ public:
   void cancelVacuumMode();
   uint32_t getCurrentArr() const { return _currentArr; }
   uint32_t getTarget() const { return _target; }
+  struct TraceTarget { int32_t raw; bool waiting; };
+  TraceTarget traceTarget() const { return {_target, _startup.waiting}; }
+  void restoreTraceTarget(TraceTarget saved);
   uint32_t getControlTarget() const;
   bool isTargetRamping() const;
   bool enterMotionHold();
@@ -247,6 +251,7 @@ private:
   uint32_t             _doneBit   = 0;
 
   volatile bool		 _active	 = false;
+  PressureTargetPolicy::Startup _startup{};
   uint8_t			 _sensorPort = 0;
 
   uint32_t			 _printTol	 = 0;
@@ -383,6 +388,7 @@ private:
   uint32_t computeRecoveryBoostHz() const;
   void loadDefaultRuntimeConfig();
   void seedControlTarget(int32_t targetRaw, uint32_t tickMs);
+  int32_t seedFromMeasurement(uint32_t tickMs);
   int32_t advanceControlTarget(uint32_t tickMs);
   int32_t controlTargetRaw() const;
   void updateRequestedTarget(int32_t requestedTarget);

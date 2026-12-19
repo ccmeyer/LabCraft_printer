@@ -1593,10 +1593,8 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         auto prepareStressPressure = [&](uint16_t targetRaw,
                                                          GripperStressRowSummary& row) -> bool {
                           PressureRegulator::regP().closeValve();
-                          PressureRegulator::regP().start();
 #if (LC_PRESSURE_PORTS > 1)
                           PressureRegulator::regR().closeValve();
-                          PressureRegulator::regR().start();
 #endif
                           xEventGroupClearBits(_doneEvents, BIT_PRESSURE_P_READY
 #if (LC_PRESSURE_PORTS > 1)
@@ -1604,8 +1602,10 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 #endif
                           );
                           PressureRegulator::regP().setTargetSafe(targetRaw);
+                          PressureRegulator::regP().start();
 #if (LC_PRESSURE_PORTS > 1)
                           PressureRegulator::regR().setTargetSafe(targetRaw);
+                          PressureRegulator::regR().start();
 #endif
                           const PressureWaitResult pWait = waitPressureReady(PressureRegulator::regP(),
                                                                               0u,
@@ -2542,9 +2542,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           PressureRegulator& regP = PressureRegulator::regP();
                           const bool stepUpP = static_cast<int32_t>(sensor->getControlSample(0u).raw) <= kSealTargetRaw;
                           regP.closeValve();
-                          regP.start();
                           xEventGroupClearBits(_doneEvents, BIT_PRESSURE_P_READY);
                           regP.setTargetSafe(kSealTargetRaw);
+                          regP.start();
                           run.targetRaw = static_cast<int32_t>(regP.getTarget());
                           const PressureWaitResult readyP = waitPressureReady(regP,
                                                                               0u,
@@ -2558,9 +2558,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           PressureRegulator& regR = PressureRegulator::regR();
                           const bool stepUpR = static_cast<int32_t>(sensor->getControlSample(1u).raw) <= kSealTargetRaw;
                           regR.closeValve();
-                          regR.start();
                           xEventGroupClearBits(_doneEvents, BIT_PRESSURE_R_READY);
                           regR.setTargetSafe(kSealTargetRaw);
+                          regR.start();
                           const PressureWaitResult readyR = waitPressureReady(regR,
                                                                               1u,
                                                                               static_cast<int32_t>(regR.getTarget()),
@@ -2637,12 +2637,12 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           printer->endDiagnosticLongPulse();
                           if (run.setupOk) {
                             regP.closeValve();
-                            regP.start();
                             regP.setTargetSafe(kSealTargetRaw);
+                            regP.start();
 #if (LC_PRESSURE_PORTS > 1)
                             regR.closeValve();
-                            regR.start();
                             regR.setTargetSafe(kSealTargetRaw);
+                            regR.start();
 #endif
                           }
                           return run;
@@ -7922,7 +7922,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                                                          uint32_t& errMax,
                                                          uint32_t* overMax,
                                                          uint32_t* underMax,
-                                                         PressureQualificationMath::MotorTravelGuardState& guardState) -> PressureWaitResult {
+                                                         PressureQualificationMath::MotorTravelGuardState& guardState, bool enable) -> PressureWaitResult {
                           PressureRegulator& reg = regulatorFor(channel);
                           Stepper* stepper = stepperFor(channel);
                           const auto startSample = sensor->getControlSample(channel);
@@ -7936,6 +7936,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                               guardState);
                           xEventGroupClearBits(_doneEvents, readyBitFor(channel));
                           reg.setTargetSafe(targetRaw);
+                          if (enable && !_selfTestAbortRequested && !pressureMotorGuardTripped) reg.start();
                           const int32_t acceptedTarget = static_cast<int32_t>(reg.getTarget());
                           PressureWaitResult wait{};
                           const uint32_t startMs = HAL_GetTick();
@@ -8009,7 +8010,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                                                                  uint32_t* overMax,
                                                                  uint32_t* underMax,
                                                                  PressureQualificationMath::MotorTravelGuardState& guardState,
-                                                                 uint32_t& maxJumpRaw) -> PressureWaitResult {
+                                                                 uint32_t& maxJumpRaw, bool enable = false) -> PressureWaitResult {
                           PressureWaitResult lastWait{};
                           int32_t targets[kPressureTargetSequenceCapacity]{};
                           const int32_t currentTarget = static_cast<int32_t>(regulatorFor(channel).getTarget());
@@ -8027,7 +8028,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                                                          errMax,
                                                          overMax,
                                                          underMax,
-                                                         guardState);
+                                                         guardState, enable);
                           }
                           int32_t previousTarget = currentTarget;
                           for (size_t idx = 0u; idx < count; ++idx) {
@@ -8040,7 +8041,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                                                              errMax,
                                                              overMax,
                                                              underMax,
-                                                             guardState);
+                                                             guardState, enable && idx == 0u);
                             previousTarget = static_cast<int32_t>(regulatorFor(channel).getTarget());
                             if (!lastWait.accepted || lastWait.motorGuarded || pressureMotorGuardTripped || _selfTestAbortRequested) {
                               break;
@@ -8320,7 +8321,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           int32_t motorStart = 0;
                           int32_t motorEnd = 0;
                           reg.closeValve();
-                          reg.start();
                           const PressureWaitResult ready = waitForAdjacentPressureTarget(channel,
                                                                                          kPressure2Raw,
                                                                                          exec,
@@ -8329,7 +8329,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                                                                                          nullptr,
                                                                                          nullptr,
                                                                                          guardState,
-                                                                                         maxJumpRaw);
+                                                                                         maxJumpRaw, true);
                           const int32_t targetRaw = static_cast<int32_t>(reg.getTarget());
                           if (ready.accepted && !_selfTestAbortRequested) {
                             const PressurePositionSample startSample = readPressurePositionSample(channel);
@@ -8402,7 +8402,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           uint32_t underMax = 0u;
                           uint32_t maxJumpRaw = 0u;
                           reg.closeValve();
-                          reg.start();
                           const PressureWaitResult setupWait = waitForAdjacentPressureTarget(channel,
                                                                                              kPressure2Raw,
                                                                                              exec,
@@ -8411,7 +8410,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                                                                                              &overMax,
                                                                                              &underMax,
                                                                                              guardState,
-                                                                                             maxJumpRaw);
+                                                                                             maxJumpRaw, true);
                           for (uint32_t cycle = 0u; cycle < kCycleCount; ++cycle) {
                             if (!setupWait.accepted || pressureMotorGuardTripped || _selfTestAbortRequested) break;
                             const PressureWaitResult lowWait = waitForAdjacentPressureTarget(channel,
@@ -8520,7 +8519,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           uint32_t errMax = 0u;
                           uint32_t maxJumpRaw = 0u;
                           reg.closeValve();
-                          reg.start();
                           for (uint32_t rep = 0u; rep < kHysteresisReps; ++rep) {
                             const PressureWaitResult lowWait = waitForAdjacentPressureTarget(channel,
                                                                                              kPressure1Raw,
@@ -8530,7 +8528,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                                                                                              nullptr,
                                                                                              nullptr,
                                                                                              guardState,
-                                                                                             maxJumpRaw);
+                                                                                             maxJumpRaw, rep == 0u);
                             if (!lowWait.accepted || pressureMotorGuardTripped || _selfTestAbortRequested) break;
                             const PressureWaitResult fromBelow = waitForAdjacentPressureTarget(channel,
                                                                                                kPressure2Raw,
@@ -8641,7 +8639,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           uint32_t underMax = 0u;
                           uint32_t maxJumpRaw = 0u;
                           reg.closeValve();
-                          reg.start();
                           for (uint32_t idx = 0u; idx < kLadderPointCount; ++idx) {
                             const uint16_t target = targets[idx];
                             const PressureWaitResult wait = waitForAdjacentPressureTarget(channel,
@@ -8652,7 +8649,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                                                                                           &overMax,
                                                                                           &underMax,
                                                                                           guardState,
-                                                                                          maxJumpRaw);
+                                                                                          maxJumpRaw, idx == 0u);
                             if (!wait.accepted || pressureMotorGuardTripped || _selfTestAbortRequested) break;
                             if (allCount < kLadderPointCount) allCount++;
                           }
@@ -8920,17 +8917,16 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         bool secondaryReadyOk = true;
                         const uint32_t originalPrintPulse = printer->getPrintPulse();
                         const uint32_t originalRefuelPulse = printer->getRefuelPulse();
-                        const uint16_t baselineTarget = static_cast<uint16_t>(reg.getTarget());
-                        uint16_t secondaryBaselineTarget = 0u;
+                        const auto baselineTarget = reg.traceTarget();
+                        PressureRegulator::TraceTarget secondaryBaselineTarget{};
                         const uint32_t targetWaitMs = openAirCadence ? 15000u : 5000u;
-                        if (cadenceFault()) return false;
-                        reg.start(!openAirCadence);
+                        auto permitted = [&]() { return !_selfTestAbortRequested && !cadenceFault(); };
+                        if (!permitted()) return false;
                         printer->setDiagnosticReadyTimeout(true, openAirCadence ? targetWaitMs : 4500u);
                         if (requireBothReady) {
 #if (LC_PRESSURE_PORTS > 1)
                           secondaryReg = (channel == 0u) ? &PressureRegulator::regR() : &PressureRegulator::regP();
-                          secondaryBaselineTarget = static_cast<uint16_t>(secondaryReg->getTarget());
-                          secondaryReg->start(!openAirCadence);
+                          secondaryBaselineTarget = secondaryReg->traceTarget();
                           xEventGroupClearBits(_doneEvents, (channel == 0u) ? BIT_PRESSURE_R_READY : BIT_PRESSURE_P_READY);
                           const uint16_t secTarget = (secondaryTargetRaw == 0u)
                                                        ? ((channel == 0u) ? psiToRaw(500u) : psiToRaw(1000u))
@@ -8939,8 +8935,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 #if LC_PRESSURE_QUALIFICATION
                           if (openAirCadence) beginSetup(1, Stepper::stepperR());
 #endif
-                          secondaryReg->setTargetSafe(secTarget);
-                          secondaryReadyOk = waitBitsWithTimeout((channel == 0u) ? BIT_PRESSURE_R_READY : BIT_PRESSURE_P_READY, targetWaitMs);
+                          secondaryReadyOk = PressureTargetPolicy::startTrace(
+                              *secondaryReg, secTarget, true, openAirCadence, permitted) &&
+                              waitBitsWithTimeout((channel == 0u) ? BIT_PRESSURE_R_READY : BIT_PRESSURE_P_READY, targetWaitMs);
                           if (openAirCadence) {
                             computed.refuelSettleMs = HAL_GetTick() - sinceTarget;
 #if LC_PRESSURE_QUALIFICATION
@@ -8970,9 +8967,10 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 #if LC_PRESSURE_QUALIFICATION
                         if (openAirCadence && secondaryReadyOk) beginSetup(0, Stepper::stepperP());
 #endif
-                        if (!openAirCadence || secondaryReadyOk) reg.setTargetSafe(targetRaw);
-                        sendProgressStage("trace_wait_ready");
-                        const bool readyOk = (!openAirCadence || secondaryReadyOk) &&
+                        const bool started = PressureTargetPolicy::startTrace(
+                            reg, targetRaw, secondaryReadyOk, openAirCadence, permitted);
+                        if (started) sendProgressStage("trace_wait_ready");
+                        const bool readyOk = started &&
                             waitBitsWithTimeout((channel == 0u) ? BIT_PRESSURE_P_READY : BIT_PRESSURE_R_READY, targetWaitMs);
                         if (openAirCadence && secondaryReadyOk) {
                           computed.printSettleMs = HAL_GetTick() - sinceTarget;
@@ -8983,7 +8981,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         }
                         bool printDone = false;
                         bool queued = false;
-                        if (secondaryReadyOk && readyOk) {
+                        if (secondaryReadyOk && readyOk && permitted()) {
                           sendProgressStage("trace_stabilize");
                           if (!delayWithWatchdog(kPressureStabilizationMs, "trace_stabilize")) {
                             sendProgressStage("trace_abort_pre_enqueue");
@@ -8992,7 +8990,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           } else {
                             recorder.arm();
                             recorder.start(HAL_GetTick());
-                            if (!delayWithWatchdog(traceCfg.preRollMs, "trace_preroll")) {
+                            if (!delayWithWatchdog(traceCfg.preRollMs, "trace_preroll") || !permitted()) {
                               sendProgressStage("trace_abort_pre_enqueue");
                             } else {
                               sendProgressStage("trace_enqueue");
@@ -9034,25 +9032,43 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           printer->cancelDispense();
                           (void)waitPrinterIdleWithTimeout(printer, 500u);
                         }
-                        sendProgressStage("trace_restore");
-                        reg.setTargetSafe(baselineTarget);
+                        // Do not regulate toward the old target during teardown.
+                        reg.pause();
 #if (LC_PRESSURE_PORTS > 1)
-                        if (secondaryReg != nullptr) {
-                          secondaryReg->setTargetSafe(secondaryBaselineTarget);
+                        if (secondaryReg != nullptr) secondaryReg->pause();
+#endif
+#if LC_PRESSURE_QUALIFICATION == 1
+                        if (openAirCadence && (!secondaryReadyOk || !readyOk)) {
+                          // The wait port and the faulting regulator may differ.
+                          // Read the lease separately from the combined interlock.
+                          taskENTER_CRITICAL();
+                          const auto fault = orchestrator._regulatorFault.blocked()
+                              ? orchestrator._regulatorFault.fault : RegulatorMotion::Fault{};
+                          const bool lease = orchestrator._pressureSessionLease.live(HAL_GetTick());
+                          const bool stopped = _selfTestAbortRequested;
+                          const auto* sensor = PressureSensor::instance();
+                          const unsigned safety = sensor && sensor->numPorts() == 2
+                              ? unsigned(sensor->isSafetyFaultLatched(0)) |
+                                (unsigned(sensor->isSafetyFaultLatched(1)) << 1) : 255u;
+                          taskEXIT_CRITICAL();
+                          FaultLine line("[PReg] setup wait=");
+                          line.number(secondaryReadyOk ? 0 : 1).append(" lease=").number(lease)
+                              .append(" abort=").number(stopped).append(" port=").number(fault.channel)
+                              .append(" phase=").number(uint8_t(fault.phase)).append(" reason=")
+                              .number(uint8_t(fault.reason)).append(" safety=").number(safety).append("\r\n");
+                          Logger::instance()->fault(line);
                         }
 #endif
-                        vTaskDelay(pdMS_TO_TICKS(50));
+                        sendProgressStage("trace_pause_regs");
+                        sendProgressStage("trace_restore");
+                        reg.restoreTraceTarget(baselineTarget);
+#if (LC_PRESSURE_PORTS > 1)
+                        if (secondaryReg) secondaryReg->restoreTraceTarget(secondaryBaselineTarget);
+#endif
                         sendProgressStage("trace_restore_pulses");
                         printer->setPrintPulse(originalPrintPulse);
                         printer->setRefuelPulse(originalRefuelPulse);
                         printer->setDiagnosticReadyTimeout(false, 0u);
-                        sendProgressStage("trace_pause_regs");
-                        reg.pause();
-#if (LC_PRESSURE_PORTS > 1)
-                        if (secondaryReg != nullptr) {
-                          secondaryReg->pause();
-                        }
-#endif
 
                         computed.traceSampleCount = recorder.sampleCount();
                         computed.traceEventCount = recorder.eventCount();
@@ -9307,9 +9323,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             } else {
                               printer->setRefuelPulse(pulseWidthUs);
                             }
-                            reg.start();
                             xEventGroupClearBits(_doneEvents, pressureBitForChannel(channel));
                             reg.setTargetSafe(targetRaw);
+                            reg.start();
                             const bool readyOk = waitBitsWithTimeout(pressureBitForChannel(channel), 7000u);
                             if (!readyOk) {
                               row.ready++;
@@ -9586,9 +9602,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             } else {
                               printer->setRefuelPulse(pulseWidthUs);
                             }
-                            reg.start();
                             xEventGroupClearBits(_doneEvents, pressureBitForChannel(channel));
                             reg.setTargetSafe(targetRaw);
+                            reg.start();
                             const bool readyOk = waitBitsWithTimeout(pressureBitForChannel(channel), 7000u);
                             if (!readyOk) {
                               row.ready++;
@@ -10849,8 +10865,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                               const uint32_t readyTol = reg.getReadyConfig().readyTolRaw;
 
 						      if (sensor && targetPressure != baselineTarget) {
-						        reg.start();
+						        reg.setTargetSafe(baselineTarget);
 						        xEventGroupClearBits(_doneEvents, BIT_PRESSURE_P_READY);
+						        reg.start();
 						        const PressureWaitResult baselineWait = waitPressureReady(reg,
 						                                                                  0u,
 						                                                                  baselineTarget,
@@ -10949,9 +10966,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                               int32_t motorEnd = 0;
 
                               if (sensor && holdTarget != baselineTarget) {
-                                reg.start();
                                 xEventGroupClearBits(_doneEvents, BIT_PRESSURE_P_READY);
                                 reg.setTargetSafe(holdTarget);
+                                reg.start();
                                 holdTarget = static_cast<int32_t>(reg.getTarget());
                                 const PressureWaitResult ready = waitPressureReady(reg,
                                                                                    0u,
@@ -11047,11 +11064,11 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                               uint32_t errMax = 0u;
 
                               if (sensor && targetB != targetA) {
-                                reg.start();
                                 for (uint32_t cycle = 0; cycle < kCycleCount; ++cycle) {
                                   sendProgressStage("pressure_cycle_repeat");
                                   xEventGroupClearBits(_doneEvents, BIT_PRESSURE_P_READY);
                                   reg.setTargetSafe(targetA);
+                                  if (cycle == 0 && !_selfTestAbortRequested) reg.start();
                                   targetA = static_cast<int32_t>(reg.getTarget());
                                   const PressureWaitResult waitA = waitPressureReady(reg,
                                                                                      0u,
@@ -11176,11 +11193,11 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                               uint32_t errMax = 0u;
 
                               if (sensor && (lowTarget != highTarget) && (targetRaw != baselineTarget)) {
-                                reg.start();
                                 for (uint32_t rep = 0; rep < kHysteresisReps; ++rep) {
                                   sendProgressStage("pressure_hysteresis");
                                   xEventGroupClearBits(_doneEvents, BIT_PRESSURE_P_READY);
                                   reg.setTargetSafe(lowTarget);
+                                  if (rep == 0 && !_selfTestAbortRequested) reg.start();
                                   lowTarget = static_cast<int32_t>(reg.getTarget());
                                   const PressureWaitResult lowWait = waitPressureReady(reg,
                                                                                        0u,

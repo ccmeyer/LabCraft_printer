@@ -197,7 +197,8 @@ struct Monitor {
   }
 
   Failure observe(uint8_t port, const PressureControlSample& s, Vent vent, uint32_t now,
-                  int32_t position, int32_t requested, int32_t control, int8_t drive, bool qualified) {
+                  int32_t position, int32_t requested, int32_t control, int8_t drive, bool qualified,
+                  bool waitingForTarget = false) {
     if (vent.open) return fail(Failure::VentOpen, port, s, vent, now);
     if (!s.freshAt(now)) {
       if (!invalid) {
@@ -211,6 +212,9 @@ struct Monitor {
       first = {};
       invalid = false;
     }
+    // An enabled channel without a request still supervises its sensor and
+    // valve. No pressure change is due and no readiness can be earned yet.
+    if (waitingForTarget) return Failure::None;
     if (!active) {
       budget = limits(port, distance(requested, s.raw));
       active = true;

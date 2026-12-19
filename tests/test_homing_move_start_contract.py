@@ -176,6 +176,37 @@ def test_pressure_response_checks_precede_drive_and_cover_both_waiters():
     assert "regulator->ventCommand().opening(readTick)" in sensor and "regulator->isValveOpen()" in sensor
 
 
+def test_start_without_a_command_supervises_pressure_without_moving_or_claiming_ready():
+    source = _read("firmware/Core/Src/PressureRegulator.cpp")
+    assert "_startup.waiting = (targetPressure == _minTarget)" in source
+    publish = _function_body(source, "void PressureRegulator::updateRequestedTarget(",
+                             "void PressureRegulator::updateTargetTransitionMonitor(")
+    assert publish.index("taskENTER_CRITICAL") < publish.index("seedFromMeasurement(nowMs)") < publish.index(
+        "_startup.publish(") < publish.index("_response.begin(") < publish.index("taskEXIT_CRITICAL")
+    for start, end in (("start(", "pause("), ("pause(", "enterMotionHold(")):
+        body = _function_body(source, "PressureRegulator::" + start, "PressureRegulator::" + end)
+        assert "_startup.publish" not in body and "_startup.waiting =" not in body
+    loop = source.split("void PressureRegulator::controlLoop()", 1)[1]
+    assert "const bool waiting = _startup.waiting;" in loop
+    assert "!waiting && !safety && inReadyBand" in loop
+    assert loop.index("_response.observe(") < loop.index("const bool inhibit = waiting") < loop.index(
+        "if (inhibit") < loop.index("xEventGroupSetBits(") < loop.index("_stepper->move(")
+    assert "_active && !_startup.waiting, _vent.open" in source
+
+
+def test_dual_trace_starts_refuel_first_and_stops_both_before_restoring_targets():
+    source = _read("firmware/Core/Src/Diagnostics.cpp")
+    trace = _function_body(source, "auto runPressureTraceCase =", "auto runDualPressureTrace =")
+    assert "reg.start(" not in trace and "secondaryReg->start(" not in trace
+    assert trace.index("*secondaryReg, secTarget, true,") < trace.index("waitBitsWithTimeout(") < trace.index(
+        "reg, targetRaw, secondaryReadyOk,") < trace.index("printer->enqueueWithTimeout(")
+    assert "secondaryReadyOk && readyOk && permitted()" in trace
+    assert trace.index("reg.pause();") < trace.index("reg.restoreTraceTarget(")
+    assert trace.index("secondaryReg->pause();") < trace.index("reg.restoreTraceTarget(")
+    assert trace.index("secondaryReg->pause();") < trace.index("secondaryReg->restoreTraceTarget(")
+    assert "orchestrator._pressureSessionLease.live(" in trace and "fault.reason" in trace
+
+
 def test_homing_waits_for_a_terminal_move_not_only_zero_remaining_toggles():
     source = _read("firmware/Core/Src/Stepper.cpp")
     wait = _function_body(

@@ -268,6 +268,37 @@ PressureControlSample measurement(uint32_t tick, uint16_t raw) {
 }
 }
 
+TEST(PressureResponse, IdleAmbientOffsetCannotEarnReadinessOrSpendResponseBudget) {
+  PressureResponse::Monitor monitor;
+  monitor.begin(0);
+  // LC-001 passive readings were 6-8 counts above nominal on print.
+  for (uint32_t tick = 10; tick <= 20000; tick += 10) {
+    const auto sample = measurement(tick, 1644 + (tick / 10) % 3);
+    CHECK(monitor.observe(0, sample, {}, tick, 100, 1638, 1638, 0, true, true) == PressureFault::None);
+  }
+  CHECK(monitor.settling);
+  LONGS_EQUAL(0, monitor.elapsed);
+  LONGS_EQUAL(0, monitor.travel);
+  monitor.begin(20000);
+  CHECK_FALSE(monitor.afterBoundary(measurement(20000, 1644), 20000));
+  CHECK(monitor.observe(0, measurement(20010, 1644), {}, 20010, 100, 2512, 1661, 0, false) == PressureFault::None);
+  CHECK(monitor.observe(0, measurement(25010, 1644), {}, 25010, 100, 2512, 2512, 0, false) == PressureFault::Slow);
+}
+
+TEST(PressureResponse, WaitingForFirstTargetStillSupervisesTheSensorAndValve) {
+  PressureResponse::Monitor monitor;
+  const auto stale = measurement(1, 1638);
+  monitor.begin(1);
+  CHECK(monitor.observe(1, stale, {}, 30, 100, 1638, 1638, 0, false, true) == PressureFault::None);
+  CHECK(monitor.sensorBlocked());
+  CHECK(monitor.observe(1, stale, {}, 180, 100, 1638, 1638, 0, false, true) == PressureFault::Stale);
+  monitor.begin(180);
+  PressureResponse::Vent vent;
+  vent.command(true, 181);
+  CHECK(monitor.observe(1, measurement(182, 1638), vent, 182, 100, 1638, 1638, 0, false, true)
+        == PressureFault::VentOpen);
+}
+
 TEST(PressureResponse, OnlyPlausibleFreshVentingDropsAreAccepted) {
   PressureResponse::Vent vent;
   vent.command(true, UINT32_MAX - 80u);

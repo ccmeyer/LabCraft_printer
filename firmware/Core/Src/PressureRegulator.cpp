@@ -122,6 +122,7 @@ void PressureRegulator::begin(
   _htim    = htim;
   _sensorPort = sensorPort;
   _target  = targetPressure;
+  _startup.waiting = (targetPressure == _minTarget);
   seedControlTarget(_target, HAL_GetTick());
   _minHz   = minRateHz;
   _maxHz   = maxRateHz;
@@ -430,15 +431,31 @@ int32_t PressureRegulator::advanceControlTarget(uint32_t tickMs) {
   return controlTargetRaw();
 }
 
+int32_t PressureRegulator::seedFromMeasurement(uint32_t tickMs) {
+  const auto* sensor = PressureSensor::instance();
+  const int32_t measured = sensor ? sensor->getLatestRaw(_sensorPort) : _target;
+  int32_t start = measured;
+  if (start < activeMinTarget()) start = activeMinTarget();
+  if (start > _maxTarget) start = _maxTarget;
+  seedControlTarget(start, tickMs);
+  return measured;
+}
+
 void PressureRegulator::updateRequestedTarget(int32_t requestedTarget) {
   // The higher-priority control task must see one consistent ramp, target,
   // readiness and response budget. No waits or logging while publishing.
   taskENTER_CRITICAL();
   LC_PROBE_START();
   const uint32_t nowMs = HAL_GetTick();
-  (void)advanceControlTarget(nowMs);
-
-  const bool changed = (requestedTarget != _target);
+  if (_startup.waiting && _active) {
+    // Treat the first command after enable like a target queued before start.
+    // Do not slew from the nominal boot value after a long idle interval.
+    const int32_t measured = seedFromMeasurement(nowMs);
+    _lastError = measured - controlTargetRaw();
+  } else {
+    (void)advanceControlTarget(nowMs);
+  }
+  const bool changed = _startup.publish(_target, requestedTarget);
   if (changed) _response.begin(nowMs, _response.awaitingReturn);
   _target = requestedTarget;
   _pressureOk = false;
@@ -515,15 +532,8 @@ void PressureRegulator::start(bool clearSafetyFault) {
   }
   if (_stepper) _stepper->enableMotor();  // <-- ensure enabled
 
-  int32_t measured = _target;
-  if (PressureSensor::instance()) {
-    measured = static_cast<int32_t>(PressureSensor::instance()->getLatestRaw(_sensorPort));
-  }
-  int32_t rampStart = measured;
-  if (rampStart < activeMinTarget()) rampStart = activeMinTarget();
-  if (rampStart > _maxTarget) rampStart = _maxTarget;
-  seedControlTarget(rampStart, HAL_GetTick());
-  _targetTransitionMonitorActive = (rampStart != _target) && (_stepper != nullptr);
+  const int32_t measured = seedFromMeasurement(HAL_GetTick());
+  _targetTransitionMonitorActive = !_startup.waiting && controlTargetRaw() != _target && _stepper;
   _targetTransitionTravelLogged = false;
   _targetTransitionStartPosition = (_stepper != nullptr) ? _stepper->getPosition() : 0;
 
@@ -616,17 +626,9 @@ void PressureRegulator::exitMotionHold() {
     return;
   }
 
-  int32_t measured = _target;
-  if (PressureSensor::instance()) {
-    measured = static_cast<int32_t>(PressureSensor::instance()->getLatestRaw(_sensorPort));
-  }
-  int32_t rampStart = measured;
-  if (rampStart < activeMinTarget()) rampStart = activeMinTarget();
-  if (rampStart > _maxTarget) rampStart = _maxTarget;
-
   taskENTER_CRITICAL();
-  seedControlTarget(rampStart, HAL_GetTick());
-  _targetTransitionMonitorActive = (rampStart != _target) && (_stepper != nullptr);
+  const int32_t measured = seedFromMeasurement(HAL_GetTick());
+  _targetTransitionMonitorActive = !_startup.waiting && controlTargetRaw() != _target && _stepper;
   _targetTransitionTravelLogged = false;
   _targetTransitionStartPosition = (_stepper != nullptr) ? _stepper->getPosition() : 0;
   _lastError = measured - controlTargetRaw();
@@ -795,6 +797,14 @@ void PressureRegulator::beginPulseRecovery(const DisturbanceEvent& ev) {
         static_cast<uint16_t>((_recoveryCurrentBoostHz > 0xFFFFu) ? 0xFFFFu : _recoveryCurrentBoostHz),
         _recoveryTicksRemaining);
   }
+}
+
+void PressureRegulator::restoreTraceTarget(TraceTarget saved) {
+  // A diagnostic must not convert the factory reference into a request
+  // for a later restart. Only restore a captured value while stopped.
+  if (_active || saved.raw < activeMinTarget() || saved.raw > _maxTarget) return;
+  setTargetSafe(saved.raw);
+  _startup.waiting = saved.waiting && saved.raw == _minTarget;
 }
 
 void PressureRegulator::setTarget(int32_t p) {
@@ -1389,7 +1399,7 @@ bool PressureRegulator::continuePressureWait(PressureResponse::ReadyWait& wait) 
   taskENTER_CRITICAL();
   const uint32_t now = HAL_GetTick();
   const auto failure = wait.check(now, _homing || _resetting || _motionHoldActive ||
-      Orchestrator::isTransportPaused(), _active, _vent.open);
+      Orchestrator::isTransportPaused(), _active && !_startup.waiting, _vent.open);
   PressureResponse::Evidence evidence;
   if (failure != PressureResponse::Failure::None) {
     const auto* sensor = PressureSensor::instance();
@@ -1646,13 +1656,14 @@ void PressureRegulator::controlLoop() {
     const bool safety = sensor->isSafetyFaultLatched(_sensorPort);
     const uint8_t required = _response.settling && _readyCfg.consecutiveSamples < 2u
         ? 2u : _readyCfg.consecutiveSamples;
+    const bool waiting = _startup.waiting;
     const bool qualified = _pulseReadiness.update(controlSample, now,
-        !safety && inReadyBand && _response.afterBoundary(controlSample, now), required);
+        !waiting && !safety && inReadyBand && _response.afterBoundary(controlSample, now), required);
     auto vent = _vent;
     vent.open = vent.open || isValveOpen();
     const auto failure = _response.observe(_sensorPort, controlSample, vent, now, pos,
-        _target, controlTarget, _stepping ? (_lastDir ? 1 : -1) : 0, qualified);
-    const bool inhibit = safety || _response.sensorBlocked() || !_response.afterBoundary(controlSample, now);
+        _target, controlTarget, _stepping ? (_lastDir ? 1 : -1) : 0, qualified, waiting);
+    const bool inhibit = waiting || safety || _response.sensorBlocked() || !_response.afterBoundary(controlSample, now);
     _pressureOk = qualified && !inhibit && failure == PressureResponse::Failure::None;
     if (inhibit || failure != PressureResponse::Failure::None) {
       const auto evidence = _response.first;
