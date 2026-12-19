@@ -419,17 +419,201 @@ and verified shutdown. Review throughput against the short baseline with the
 different duration and status traffic identified. Do not treat a commanded
 start as proof of delivered volume or partial command completion.
 
-Keep 4.5C open until both cases and restoration evidence are reviewed.
-Stop on any unexplained fault. Reverting the host cases leaves the short
-2104 and the original passive service available. Roll back the startup
-change as a unit with its matching Production binary to `6f5554ad` and
-repeat the local gate.
+**4.5C completed on 2026-12-19.** The passive, 2104 and both app sessions passed on
+the same recorder binary. Each restored verified v1.3.1 and final SAFE 30/30.
+The observed vacuum transition and sustained cadence are recorded below.
+Reverting the host cases leaves the short 2104 and the original passive
+service available. To roll back the startup fix, return to `6f5554ad` with
+its matching Production binary and repeat the local gate.
 
 ### 4.5D — Establish the regression criteria for later milestones
 
 [LAB-124](https://linear.app/labcraft-workspace/issue/LAB-124/45d-set-regression-criteria-and-record-the-pre-m5-performance-baseline) · Requires 4.5C
 
-Review comparable workloads and resolve deviations. Consider a minimum 25% measured task stack margin with additional analysis of unexercised fault paths. Investigate throughput loss above 5% at equivalent settings. Require no unexplained reset, fault, link loss, missed pulse or overlap. Agree on latency limits and a repeatable subset for subsequent changes. These are proposed engineering criteria only. Keep runtime thresholds independent.
+**Decision, 2026-12-19.** Accept the following reference for normal shared-PDN
+TMC2208 operation before milestone 5. Use these limits to review changes
+offline. They never command a reset, change a timeout or relax a firmware
+interlock. The four current runs pass the checks below. The older five
+trains establish the short reference. Qualification of the integrated
+release remains in section 9.
+
+#### Reference workloads and evidence
+
+Use [LAB-116](https://linear.app/labcraft-workspace/issue/LAB-116) for the
+five corrected 2104 trains on `2c0117b0`. [LAB-123](https://linear.app/labcraft-workspace/issue/LAB-123)
+identifies the four accepted sessions below. The passive and short runs used
+`5db695e5`. The two app trials used `4a5c3c1f`. Both bench commits contain
+the same firmware tree and 344,080-byte Pressure image (SHA-256
+`e54b60458ae62bbdff3816c35f026f1ac8fb9113b7f25ab9d8e4ae0d87d91de9`).
+Production at `0f8d5f86` is the source and build reference. Only Pressure
+records these timings. Production runtime cost remains unmeasured.
+
+All dispensing runs used open air, 1.0/0.5 psi print/refuel, 1,300/3,000 µs
+and a requested 20 pairs/s. Times between starts are controller measurements.
+App stage times include status confirmation. Keep each workload separate.
+
+| Workload | Measured result | Interpretation |
+| --- | --- | --- |
+| Corrected 1B.2B, five 10-pair trains | 100 completed timers, 95 gaps of 25.113–64.042 ms. First-to-last spans 547.914–705.958 ms, median 619.914 ms. | Use the median for the short comparison. Setup and export are outside these spans. |
+| Passive, six summaries | Both channels returned 100 samples in 1 s and 1,000 in 10 s. Maximum gap 12 ms in each check, 19.001 ms including initial SAFE. Four driver transmissions succeeded and unsupported 1049 was refused. | Zero starts. Shared driver writes cannot prove individual motor travel. |
+| Short 2104, three summaries | 20 completed timers, 19 gaps of 25.252–63.246 ms, span 601.861 ms. Oldest start sample 8 ms. Each channel added 92 intervals during 918 ms of export. | Inside the corrected range. The diagnostic pauses normal status traffic. Use the app cases for communication under load. |
+| App startup, three summaries | 11 stages, 15 accepted commands. Both positions held at 250 before targets. Refuel held there while print rose. Measured 0.998/0.494 psi, then 0.752/0.498 after restart. | Vacuum, ambient and positive recovery took 6.367, 1.722 and 3.581 s. Three readings met the −1 psi tolerance of ±120 counts (±0.137 psi). The minimum was −0.916 psi just after the ambient command. Refuel reached −0.003 at ambient and +0.501 after reset. A steady −1 psi hold remains untested. |
+| Sustained app command, three summaries | 200 starts per valve. All 94 count reports reconciled, ending at 200 complete and 0 remaining. 399 intervals of 25.053–65.015 ms, mean 30.852 ms. First to last ≈12.31 s, host confirmation 12.635 s. | About 16.2 pairs/s. 18 gaps exceeded 50 ms. The controller recorded 385/583 pressure-readiness waits and no stale or invalid holds. Wait counts are polls. The command and timer records cannot establish liquid delivery. |
+
+**Deviations reviewed.** The new short train homed in 1,171 ms and settled
+in 1,933/1,399 ms, 21/22/40 ms above the respective older maxima. All three
+differences are under 3% of those maxima. Starting travel and the corrected
+target sequence affect setup. Keep the new values visible for repeat comparison.
+The longer train maintained comparable mean spacing during ordinary status
+traffic. One trial per app case cannot establish variability or a production
+speedup. Keep the earlier same-tick starts, 527 ms sampling gap, retained limit
+and interrupted recorder reports as historical failures. Their data do
+not contribute to passing reference values.
+
+#### Timing and resource limits
+
+Print/refuel pairs below are maxima in milliseconds during the indicated
+workload. The final row includes the surrounding SAFE checks and probes.
+The recorder measures dispatch from complete command reception and ACK wait
+from creation to dequeue. Host observations use the app's own clock.
+
+| Window | Sensor gaps P/R | Regulator loop P/R | Dispatch / ACK wait | Status send / gap | Received by app |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2104 including export | 14.000 / 13.421 | 5.013 / 5.016 | 1.378 / 9.608 | 13.746 / unobserved | No app |
+| Startup | 12.494 / 13.002 | 5.011 / 5.054 | 1.382 / 9.585 | 18.797 / 68.260 | 336 of 336 |
+| Sustained | 12.038 / 12.002 | 5.015 / 5.017 | 1.390 / 32.405 | 18.793 / 68.364 | 287 of 287 |
+| All 15 summaries | 18.278 / 19.001 | 5.015 / 5.054 | 8.882 / 47.905 | 18.797 / 68.364 | 623 of 623 during app windows |
+
+The largest dispatch and ACK waits occurred during initial SAFE sessions.
+In the sustained session the host waited 36.32 ms for HELLO. All ten
+queued commands were acknowledged within 5.63 ms of the app's transmit
+record. Across both app cases that maximum was 5.705 ms
+and the longest observed host status gap was 71.994 ms.
+Keep handshake, ordinary commands and queue backlog distinct.
+
+**Memory.** Production uses 332,048/393,216 bytes of flash and
+101,264/131,072 bytes of linked RAM including reservations. Pressure has
+49,136 bytes of flash free. Developer has only 464 bytes free. Prefer a
+focused profile for new measurement work. All 15 snapshots show a 12,648-byte
+minimum free RTOS heap. Linked RAM headroom and free RTOS heap are separate.
+
+Minimum unused stack across observed tasks, in 32-bit words. Each percentage
+uses that task's own allocation from the [resource check](../firmware/scripts/check_firmware_resources.py).
+
+| Task | Free / allocated | Free |
+| --- | ---: | ---: |
+| Status, lowest fraction | 213 / 512 | 41.6% |
+| Regulator home, print / refuel | 360 / 768 and 346 / 768 | 46.9% / 45.1% |
+| Printer | 208 / 384 | 54.2% |
+| Motor initialization, fewest words | 143 / 256 | 55.9% |
+| Pressure sampling | 147 / 256 | 57.4% |
+| Each regulator | 660 / 1,024 | 64.5% |
+| Orchestrator | 3,636 / 5,120 | 71.0% |
+
+The Production static check found positive margins for all 18 modeled entries
+after the 208-byte context allowance. The smallest was 160 bytes at startup.
+Regulator home had 328 bytes per task and the printer had 400 bytes. Static
+worst paths and observed free stack answer different questions. XYZ workers
+were idle, FlashMon did not run and fault handling was not stressed. Check
+indirect calls, dynamic frames, interrupt nesting and any changed error or
+timer paths separately before relying on the observed margin.
+
+#### Acceptance and review procedure
+
+**Block acceptance** if any check below fails on these normal workloads.
+Stop on a live failure, preserve the first failure and complete the authorized
+restoration. Never average away a failure or replay an interrupted command.
+
+- Require the approved fixture and build, passing tests, complete samples,
+  consecutive reports and zero recorder flags. Require matching boot and
+  session evidence, all acknowledgments and no unexplained reset, fault,
+  communication or status loss. Verify orderly shutdown, exact released
+  identity, SAFE 30/30, normal access, unchanged protected state and zero
+  related processes.
+- Stop on unrequested movement, sensor rejection, stale readings, readiness
+  timeout, unexpected home, invalid start, overlap, catch-up or lost counts.
+  Keep pressure-readiness polling separate from stale or rejected readings.
+  Require the existing idle, target, vacuum and stop assertions. During 2104
+  require fresh samples at every start (age ≤20 ms), 20 completed timers,
+  alternating order and continuing sampling on both channels through export.
+- At the stated 20 Hz request, require every adjacent start interval ≥25 ms
+  and each same-valve interval ≥50 ms. For the app train require one command,
+  monotonic progress, completed plus remaining equal to 200 throughout the
+  count reports, 200/0 at retirement, 200 starts per valve, 399 phase gaps,
+  199 gaps per valve and host confirmation within 30 s. Aggregate counters
+  cannot identify every edge or prove partial execution.
+- Require every needed profile to fit, no stack overflow or allocation
+  failure, positive modeled margins after context and at least 25% measured
+  free stack on **each exercised task**. Compare free words with one quarter
+  of allocated words without rounding. A required but unmeasured path needs
+  evidence before sign-off. An idle snapshot cannot qualify an active task.
+
+**Hold for review** when a trigger below is met. These are engineering
+budgets selected from the observed peaks with room for scheduling variation.
+They are screening limits, with too few runs to estimate a failure probability.
+They apply to matched runs only. A single excursion prompts investigation
+before sign-off. Keep the observed value, disposition and owner decision in
+Linear. Do not increase a runtime limit to make a regression pass.
+
+| Check | Review trigger |
+| --- | --- |
+| Throughput | More than 5% loss in rate against the matching reference below. Also review any adjacent gap over 75 ms or same-valve gap over 110 ms in normal open air. Peaks here were 65.015 and 99.991 ms. |
+| Setup | More than 25% longer at comparable starting travel and sequencing. Use 1.171/1.933/1.399 s for short home/print/refuel setup. For the app compare home separately (3.247 s startup, 3.053 s sustained), independent print/refuel targets (2.250/1.732 s), restart (0.987 s), enable with preset targets (1.861 s) and the vacuum stages above. |
+| Sensor and control timing | Accepted sample gap over 15 ms in active workloads including export, or over 20 ms in passive and SAFE windows. Loop interval over 6 ms during continuous regulation. These correspond to nominal 10 ms sampling and 5 ms regulation. Separate commanded pauses and compare only observed intervals. |
+| Command latency | Dispatch over 2 ms in app work or 12 ms in SAFE/diagnostics. Firmware ACK queue wait over 50 ms in app work or 60 ms in SAFE/diagnostics. Host queued-command acknowledgment over 10 ms, excluding handshakes. |
+| Status traffic | Controller send over 25 ms or interval over 85 ms at controller or host during normal app streaming. Compare sent and received totals and check sequence continuity. Exclude intentional suspension in 2104. |
+| Resource headroom | Minimum free heap below 12,000 bytes, declining headroom across equivalent repetitions, or reduced static margin on a changed fault path. Recheck linked sizes and stack estimates after each relevant build. |
+| Measurement cost | Measured critical-section body over 25 µs, counter update over 5 µs, shutdown stack scan over 5 ms. Observed maxima were 20 µs, 4 µs and 3.784 ms. These measurements exclude some instrumentation overhead. |
+
+For a fixed number of intervals, throughput loss is
+`1 − reference duration / candidate duration`. Apply the same formula to
+mean interval when the interval count is fixed. Use the original units
+and recorded precision.
+
+- For **2104**, use the five-train median of 619,914 µs. Review above
+  `619914 / 0.95` µs (about 652.54 ms). Two individual baseline runs
+  exceeded this value. Compare a median of matched trains to resolve an
+  alert, keeping all valid runs and reporting the spread.
+- For **200 pairs**, use the recorder's mean alternating interval of 30,852 µs.
+  Review above `30852 / 0.95` µs (first integer mean 32,476 µs). The
+  recorder truncates its mean to whole microseconds. Keep app confirmation
+  time separate. Never compare a 200-pair command to repeated 10-pair homes.
+
+If a rate alert remains unexplained, compare at least three matched runs per
+revision using the same count, profile, pressure, widths, fixture, startup
+sequence and status load. Use the original five for the corrected short
+reference where comparable. The sustained reference is a single trial, so
+collect matched reference repeats if a decision requires them. A confirmed
+loss above 5% blocks acceptance until corrected or explicitly accepted by
+the owner. This exception concerns performance only. Additional trials
+require separate authorization. No automatic reruns.
+
+#### Repeatable subset for later changes
+
+1. **Local first.** Run focused tests for changed paths, including timeout,
+   cancellation, adverse ordering and evidence refusal. For firmware or HIL
+   changes follow the combined gate below, compare Production and the
+   relevant diagnostic builds, review the resource report and verify exact
+   artifacts. A new image needs a reviewed qualification pin.
+2. **Bench entry.** When the change requires hardware results, use the
+   [attended procedure](pi_development_workflow_plan.md#attended-app-pressure-checks)
+   with fresh preflight, status, sensor/driver checks and verified passive
+   evidence for the exact image. Check the debug adapter. Require a fresh
+   grant, shutdown, restoration and final status for each campaign.
+3. **Select the affected cases.** Repeat the [short 2104](pi_development_workflow_plan.md#lab-18-attended-open-air-2104)
+   and sustained app case for pulse timing, counting or queue changes.
+   Repeat startup for homing, target, vacuum or regulator state changes.
+   For shared scheduling, pressure sampling, transport or memory changes,
+   run all three. Preserve original receipts, app events and debug logs
+   externally. Recheck the [timing summaries](../tools/pressure_performance_log.py)
+   and [app stages](../tools/qualification/app_pressure_report.py) against
+   the recorded build and workload.
+4. **Handoff.** Record build IDs, run IDs, settings, repetitions, measurements,
+   deviations, restoration and remaining gaps in Linear. Return the affected
+   change and paired binary to the last accepted revision if needed. Never
+   substitute the Pressure image for Production. Keep loaded heads, arrays,
+   automatic returns, interruption recovery and history under traffic in
+   section 9. Stop here for owner direction before milestone 5.
 
 ### 5 — Preserve partial pulse counts and distinguish cancellation from success
 
