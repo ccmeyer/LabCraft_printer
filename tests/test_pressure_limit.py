@@ -143,6 +143,40 @@ def test_passive_window_receipt_and_restoration_are_required(monkeypatch, tmp_pa
         contract.verify_switch_session(*args)
 
 
+def test_switch_cue_is_exclusive_to_live_passive_observation(tmp_path, monkeypatch):
+    key = str(uuid4())
+    with closing(sqlite3.connect(tmp_path / "sessions.sqlite")) as db:
+        db.executescript("""
+            CREATE TABLE sessions(id,state,report,binding,boot,expires,close_requested);
+            CREATE TABLE requests(id,kind,state,started,completed,session);
+            CREATE TABLE switch_checks(session,started);
+        """)
+        db.execute("INSERT INTO sessions VALUES(?,?,?,?,?,?,?)", (key, "open", None, "test", "boot", 9999, 0))
+        db.execute("INSERT INTO switch_checks VALUES(?,?)", (key, None))
+        def simulate_status(command, *, input, **kwargs):
+            assert command[-1] == key
+            overrides = (f"\nhil_control_root = lambda: Path({str(tmp_path)!r})\n"
+                         "hil_boot_id = lambda: 'boot'\nhil_clock = lambda: 100\n")
+            with redirect_stdout(io.StringIO()) as output:
+                exec(input.replace(fake.firmware.SESSION_SUPPORT, fake.firmware.SESSION_SUPPORT + overrides),
+                     {"__name__": "simulated_status", "__builtins__": __builtins__})
+            return subprocess.CompletedProcess(command, 0, output.getvalue(), "")
+        monkeypatch.setattr(subprocess, "run", simulate_status)
+        monkeypatch.setattr("sys.argv", ["test", key])
+        for observe, state, revoked, boot, started, expected in [
+                (False, "open", 0, "boot", 88, None), (True, "open", 0, "boot", None, None),
+                (True, "open", 0, "boot", 88, 33), (True, "open", 0, "boot", 65, None),
+                (True, "open", 1, "boot", 88, None), (True, "closed", 0, "boot", 88, None),
+                (True, "open", 0, "other", 88, None)]:
+            with db:
+                db.execute("UPDATE sessions SET state=?,close_requested=?,boot=?", (state, revoked, boot))
+                db.execute("UPDATE switch_checks SET started=?", (started,))
+            request = dict(action="session-status", windows_transaction_id=key, observe_switches=observe)
+            result = fake.firmware.run_remote_roundtrip(pi_host="offline.invalid", pi_user="test",
+                                                        identity_file=None, request=request)
+            assert result.get("switch_window_remaining_s") == expected
+
+
 def test_staged_dispatch_after_passive_and_release(pilot, bench, monkeypatch, report):
     """Exercise the two real session owners with simulated USB, pressure and UART."""
     passive, powered = str(uuid4()), str(uuid4())
