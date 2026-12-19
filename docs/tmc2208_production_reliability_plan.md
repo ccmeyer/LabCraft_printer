@@ -295,6 +295,27 @@ Timing rows show count and minimum, mean and maximum in microseconds from the ex
 
 Reuse the corrected 1B measurements. Measure passive communication and memory, ordinary pressure transitions and vacuum, sustained alternating dispensing, automatic return, representative loaded-head and array operation, pause, clear, deliberate resume and calibration history lookup under traffic. Record build, fixture, load, latency distributions, pulse intervals and any faults. Restore verified released firmware and SAFE after each campaign. Leave full print recovery and independent extent paths for 9. Avoid repeating manual switch exercises.
 
+**Checkpoint on LC-001, 2026-12-19.** Both passive runs passed. On `cd94010a`
+the ten open-air pairs completed with 25.118 ms minimum spacing and an
+oldest pressure reading of 8 ms at pulse start. Across the entire run both
+sensors also showed two gaps over 50 ms each, peaking at 527 ms. The record
+cannot locate those gaps relative to trace export.
+
+The Pressure-only comparison on `f94edd53` completed both homes in 1.170 s
+and stopped during the refuel readiness wait with zero pulses. It never
+reached the changed trace sender. The reason is unresolved. The original
+reader saved timing data and discarded separate controller fault lines.
+All four sessions restored v1.3.1, passed released SAFE 30/30 and left no
+related processes.
+
+Keep 4.5C open. Review how both regulators start while only refuel has its
+new target and how the controller checks the session permit. Use the
+[fault capture procedure](pi_development_workflow_plan.md#pressure-performance-capture)
+for a separately authorized investigation. Preserve interlocks and obtain
+an explanation for the stop before extending the workload. A completed
+comparison must cover sampling before and after export. The remaining
+fixture work above and 4.5D are still pending.
+
 ### 4.5D — Establish the regression criteria for later milestones
 
 [LAB-124](https://linear.app/labcraft-workspace/issue/LAB-124/45d-set-regression-criteria-and-record-the-pre-m5-performance-baseline) · Requires 4.5C

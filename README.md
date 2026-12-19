@@ -652,6 +652,7 @@ For either M4.5C Pressure image, `cp2102_capture: true` means the attended run
 also needs the separate USART1 debug cable connected to the Pi. Confirm the
 [debug adapter and evidence requirements](docs/pi_development_workflow_plan.md#pressure-performance-capture)
 before granting a passive session or a separate open-air 2104 session.
+Inspect `debug-reader.stderr` for controller fault messages even if the run aborts.
 
 Both heartbeat receipts list gaps over 1.5 seconds. Each valid Pi read must
 finish within three seconds of the last accepted heartbeat. A late batch closes

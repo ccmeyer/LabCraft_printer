@@ -977,7 +977,11 @@ Open-air runs have initial SAFE and a probe and workload summary per train.
 The release does not export these summaries. Check the run IDs, generations,
 zero flags, task inventory and histogram totals. A missing or partial report
 leaves performance unqualified even when the underlying service checks pass.
-Preserve partial logs and `debug-reader.stderr`. Confirm released firmware,
+Preserve partial logs and `debug-reader.stderr`. The latter retains selected
+regulator, pressure, homing and stepper messages with the `LC-DIAG` prefix,
+including when a failed session cannot be replayed. Review port, phase and
+reason together with any pressure evidence before considering another grant.
+Missing log lines cannot exclude a fault. Confirm released firmware,
 SAFE and normal access before any further work. Do not automatically retry.
 
 The export comparison uses the same pressure targets, timers, selector, UART

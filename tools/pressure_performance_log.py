@@ -37,7 +37,21 @@ if busy.returncode != 1 or busy.stdout or busy.stderr:
 print('CP2102', node, device, flush=True)
 """
 
-READER = r"""
+# Keep the control fault record even if a failed pilot never reaches replay.
+# Only known controller prefixes go to the observer's separate error stream.
+ROUTING = r"""
+def route(line, performance, diagnostics):
+    prefixes = (b'[Pressure]', b'[Regulator]', b'[PReg]', b'[Home]', b'[Home ', b'[Stepper ')
+    start = line.find(b'[Perf]')
+    if start >= 0:
+        performance.write(line[start:].rstrip(b'\r') + b'\n')
+    pos = min((line.find(p) for p in prefixes if p in line), default=-1)
+    if pos >= 0:
+        diagnostics.write(b'LC-DIAG ' + line[pos:].rstrip(b'\r') + b'\n')
+    return len(line) if start >= 0 or pos >= 0 else 0
+"""
+
+READER = ROUTING + r"""
 import fcntl, select, sys, termios, time
 
 fd = os.open(node, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK | os.O_NOFOLLOW)
@@ -67,12 +81,9 @@ try:
             *lines, tail = (tail + data).split(b'\n')
             tail = tail[-1024:]
             for line in lines:
-                start = line.find(b'[Perf]')
-                if start != -1:
-                    remaining -= len(line)
-                    if remaining < 0:
-                        raise RuntimeError('Debug export exceeded limit')
-                    sys.stdout.buffer.write(line[start:].rstrip(b'\r') + b'\n')
+                remaining -= route(line, sys.stdout.buffer, sys.stderr.buffer)
+                if remaining < 0:
+                    raise RuntimeError('Debug export exceeded limit')
         else:
             raise RuntimeError('Debug capture expired')
     finally:
@@ -124,6 +135,10 @@ def capture(root, host, key, seconds):
                 raise ValueError("Debug reader cleanup unverified")
         if proc.returncode or not path.read_bytes().endswith(b"CLOSED\n"):
             raise ValueError("Incomplete CP2102 capture. Inspect the log and release receipts")
+    diagnostics = (root / "debug-reader.stderr").read_bytes()
+    if any(marker in diagnostics for marker in (
+            b"LC-DIAG [Regulator] fault", b"LC-DIAG [Pressure] source=", b"LC-DIAG [Home] failure latched")):
+        raise ValueError("Controller fault during capture. Inspect debug-reader.stderr and release receipts")
 
 
 TASKS = {"IDLE", "Tmr Svc", "LED", "LEDFade", "Orch", "MotorInit", "Heartbeat", "PRNT",

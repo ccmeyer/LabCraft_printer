@@ -76,6 +76,20 @@ def test_export_observations_bound_to_full_workload(tmp_path, change):
             log.verify(path, [1, 2, 3, 4, 5], open_air=True)
 
 
+def test_separate_debug_faults_and_exclude_unrelated_traffic():
+    scope = {}
+    exec(log.ROUTING, scope)
+    perf, errors = io.BytesIO(), io.BytesIO()
+    for line in [b"other traffic", b"[Perf] 1 memory\r", b"[Regulator] fault port=0 phase=10 reason=9\r",
+                 b"[Pressure] source=control check=flat", b"[Home 3] canceled", b"[Stepper 1] wait timeout"]:
+        scope["route"](line, perf, errors)
+    assert perf.getvalue() == b"[Perf] 1 memory\n"
+    assert errors.getvalue().splitlines() == [
+        b"LC-DIAG [Regulator] fault port=0 phase=10 reason=9",
+        b"LC-DIAG [Pressure] source=control check=flat", b"LC-DIAG [Home 3] canceled",
+        b"LC-DIAG [Stepper 1] wait timeout"]
+
+
 def test_inventory_does_not_open_serial():
     args = log.command("offline.invalid", None)
     assert args[-2] == "labcraft@offline.invalid"
@@ -88,8 +102,8 @@ def test_inventory_does_not_open_serial():
         log.command("offline.invalid", None, seconds=3000)
 
 
-@pytest.mark.parametrize("fault", [None, "busy", "interrupted", "lost"])
-def test_owned_observer_cleanup_and_postflight(campaign, monkeypatch, fault):
+@pytest.mark.parametrize("fault", [None, "busy", "interrupted", "lost", "regulator"])
+def test_owned_observer_cleanup_and_postflight(campaign, monkeypatch, tmp_path, fault):
     args = campaign.args
     args.capture_performance = True
     args.production_service_candidate = campaign.pilot["remote_roundtrip"]["stages"][0]["source_commit"]
@@ -107,6 +121,8 @@ def test_owned_observer_cleanup_and_postflight(campaign, monkeypatch, fault):
         def finish(timeout):
             assert pipe.closed
             closed.append(True)
+            if fault in ("interrupted", "regulator"):
+                stderr.write(b"LC-DIAG [Regulator] fault port=1 phase=10 reason=13\n")
             if fault != "lost":
                 stdout.write(b"CLOSED\n")
                 stdout.flush()
@@ -123,3 +139,6 @@ def test_owned_observer_cleanup_and_postflight(campaign, monkeypatch, fault):
     assert campaign.result()["final_released_state_sha256"] == "final"
     if fault in ("busy", "lost"):
         assert "CP2102" in campaign.result()["error"]
+    if fault in ("interrupted", "regulator"):
+        assert b"reason=13" in (tmp_path / args.run_id / "debug-reader.stderr").read_bytes()
+        assert ("safe-pilot exited" if fault == "interrupted" else "Controller fault") in campaign.result()["error"]
