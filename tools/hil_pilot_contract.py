@@ -47,7 +47,25 @@ LC001_OPTIMIZED_SESSION = "46a905c8-38b6-47ce-9a41-5c514cfa0f01"
 LC001_OPTIMIZED_REPORT_SHA = "340cdf3b86145faf5aa53ce3469a51fe5bbf18c5c9bef1eda3eae497626b5b13"
 
 
+APP_PRESSURE = {
+    "attended-startup": "I authorize one attended regulator startup and dry refuel vacuum to -1 psi on LC-001",
+    "attended-sustained": "I authorize one attended 200-pair open-air dispense at 20 Hz on LC-001",
+}
+
+
+def app_pressure_preview(action, image):
+    if action not in APP_PRESSURE or image != M45_RECORDER_IMAGE:
+        raise ValueError("App pressure checks require the reviewed recorder image")
+    work = (["enable before targets, independent 1.0/0.5 psi, stop, preset 0.75 psi print, restart",
+             "dry refuel home, vented positioning at 20000, -1 psi, ambient, reset and restore 0.5 psi"]
+            if action == "attended-startup" else
+            ["preset 1.0/0.5 psi, enable, 1300/3000 us", "one 200-pair open-air command at 20 Hz, 30 s host deadline"])
+    return ["candidate SAFE", "app connect and regulator home", *work,
+            "stop, shutdown and vent", "same-image SAFE witness", "release SAFE"]
+
+
 ATTENDED_FIXTURES = {
+    **{name: (name.replace("-", "_") + "_id", phrase) for name, phrase in APP_PRESSURE.items()},
     "attended-regulators": ("attended_regulators_id", ATTENDED_REGULATORS),
     "attended-print": ("attended_print_id", ATTENDED_PRINT),
     "attended-2002": ("attended_2002_id", ATTENDED_2002),
@@ -110,7 +128,7 @@ def idle_session_id(request):
 
 
 def requires_windows_heartbeat(request):
-    return request.get("action") in ("attended-2002", "attended-2104", "attended-regulators") or bool(idle_session_id(request))
+    return request.get("action") in ("attended-2002", "attended-2104", "attended-regulators", *APP_PRESSURE) or bool(idle_session_id(request))
 
 
 def candidate_grant(request, max_attempts):

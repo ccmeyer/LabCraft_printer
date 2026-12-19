@@ -1231,6 +1231,75 @@ Use the dedicated LC-001 Octopus on the witnessed USB port 3-1 with fixed BOOT/R
 
 The selected test homes Z for clearance, then X and Y individually. Each coarse seek retains the configured guard and is additionally limited to the fixture envelope plus 3,000 controller units (Z 25,000, X 45,000, Y 35,000), with 20 seconds per home. From the verified (100,100) home backoff, three bounded coordinated XY commands target (400,400), (100,100) and (200,200). Only the second terminal interrupt suppresses its own event-group post. The production waiter must publish the rejected completion exactly once. The test checks exact endpoints and edges, low STEP outputs, released timer ownership, one terminal callback per move and the existing 3,500-cycle ceiling. The per-leg masks and terminal cycle counts travel in result 2002. A host replay rejects missing or out-of-order path evidence. The test exercises the effects of a rejected post. Its result measures neither the frequency of real queue saturation nor the timing distribution of the broader 2100 suite.
 
+### Attended app pressure checks
+
+Use one of the following offline previews at a time. They require a clean
+bench child with the **same** reviewed `M45_RECORDER_IMAGE` bytes as
+`5db695e5` (SHA-256 `e54b60458ae62bbdff3816c35f026f1ac8fb9113b7f25ab9d8e4ae0d87d91de9`).
+Keep Production on the integration branch. Both cases run the app Controller,
+model, queue, serial reader and Qt loop through the isolated app-to-MCU
+session. The host supplies the button actions. No camera, balance, gantry,
+experiment or manual switch operation is part of either case.
+
+```powershell
+$candidate = git rev-parse HEAD
+$piHost = '192.168.0.78'
+.\env\Scripts\python.exe tools\run_timed_safe_pilot.py --startup-candidate $candidate --pi-host $piHost --run-id ([guid]::NewGuid().ToString()) --dry-run
+.\env\Scripts\python.exe tools\run_timed_safe_pilot.py --sustained-candidate $candidate --pi-host $piHost --run-id ([guid]::NewGuid().ToString()) --dry-run
+```
+
+Before requesting **each** grant, check status, sync and validate the
+published revision, run the bench lock trial and the
+[debug adapter inventory](#pressure-performance-capture). Verify passive
+qualification and restoration for the same image. Confirm LC-001, sole
+Octopus on USB 3-1, unchanged wiring, both sensors, CP2102, empty gripper,
+no heads or reagent, clear space and both syringes free to home. Begin at
+ambient, extent switches released. Close apps and serial viewers. The
+operator enables both regulator drives only after preflight, stays clear
+with E-stop in reach and attends through automatic restoration. Reset and
+venting must be safe with drives powered.
+
+1. **Startup and vacuum.** Confirm the dry refuel path supports −1 psi
+   and safe venting. An ordinary open-air confirmation is insufficient.
+   Require `I authorize one attended regulator startup and dry refuel vacuum to -1 psi on LC-001`.
+   Home both regulators. Enable both before targets, check position
+   estimates, command print 1.0 psi then refuel 0.5 psi, stop, preset
+   print 0.75 psi while stopped and restart. Enter vacuum once. This homes
+   refuel, moves it vented to position 20,000 at 5,000 steps/s and targets
+   −1 psi. Command ambient, exit vacuum with the normal syringe reset and
+   verify return to +0.5 psi. No dispensing. This checks one app transition.
+   The separate factory tests 2220 and 2221 characterize 20 cycles.
+2. **Sustained dispensing.** Review startup and restoration first.
+   Confirm both outlets unobstructed and open to air. Require
+   `I authorize one attended 200-pair open-air dispense at 20 Hz on LC-001`.
+   Home once, preset print/refuel 1.0/0.5 psi and enable. Verify widths of
+   1,300/3,000 µs. Send one command for 200 alternating pairs at requested
+   20 Hz. No staging, forced reset or automatic retry. Check progress,
+   completion, 200 starts per valve and a minimum 25 ms between starts.
+   The 30 s host deadline includes final status confirmation.
+
+Use the same execution options as [2104](#lab-18-attended-open-air-2104)
+with the selected candidate switch and a fresh UUID, operator, exact
+confirmation and expiry up to 45 minutes including the 10-minute recovery
+reserve. The pilot uses the normal app command path. **The 30 s timeout
+is enforced by the host.** The controller receives a fixed count and
+does not run the 2104 lease on an app command. On timeout the runner requests
+GOODBYE to cancel and vent if authorized and connected. A lost connection
+can leave a command running until completion or reset. Use the E-stop
+immediately for unexpected motion, pressure or failure to stop. Do not
+rely on a remote cancellation to stop the machine.
+
+Review `timing.json`, the app report in the original roundtrip receipt,
+`pressure-performance.log` and `debug-reader.stderr`. Require candidate SAFE,
+the app handshake, ordered commands with acknowledgments and matching status,
+orderly shutdown, a same-boot SAFE witness, three intact timing summaries,
+verified released SAFE and final status. The app command uses a 1,000-step
+home backoff with a 250-step endpoint. Position reports sample controller
+estimates. Timer spacing and completed pair counts cannot establish fluid
+delivery. Review sampling gaps, latency, memory and any unexpected resets
+before proceeding. Use the existing session reconciliation and recovery
+procedure on failure. Never replay an interrupted workload.
+
 ### LAB-18 attended open-air 2104
 
 The ordinary timed pilot requires the `timer_2104=1` image marker and live probe before an open-air run. [PressureHome](#reduced-threshold-automatic-home) uses a mutually exclusive marker and grant. Earlier reports without timer evidence remain historical. Keep their original verdicts. A new candidate needs a separate review of its passive image pin before use.

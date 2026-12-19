@@ -416,8 +416,12 @@ def test_windows_qualification_replays_trace_and_emits_standard_report(campaign,
     assert Path(campaign.result()["app_trace"]).read_bytes() == report.evidence_bytes(probe["app_report"])
 
 
-@pytest.mark.parametrize("regulators", [False, True])
-def test_collector_bootstraps_bound_development_store_before_uart(qapp, tmp_path, monkeypatch, regulators):
+@pytest.mark.parametrize("mode", ["idle", "recovery", "attended-startup", "attended-sustained"])
+def test_collector_bootstraps_bound_development_store_before_uart(qapp, tmp_path, monkeypatch, mode):
+    from test_app_pressure import PressureBoard
+    from tools.qualification import app_pressure_report
+    regulators = mode == "recovery"
+    pressure = mode in contract.APP_PRESSURE
     import serial
     from PySide6.QtCore import QTimer
     from tools import hil_pilot_contract as pinned
@@ -451,17 +455,24 @@ def test_collector_bootstraps_bound_development_store_before_uart(qapp, tmp_path
         return original(command, **kwargs)
     monkeypatch.setattr(subprocess, "check_output", git)
     opened = []
-    class LocalPort(RetainedBoard if regulators else Board):
+    class LocalPort(PressureBoard if pressure else RetainedBoard if regulators else Board):
         def __init__(self, port, baud, **kwargs):
             assert port == suite.PORT and baud == 115200 and kwargs["exclusive"]
             opened.append(self)
-            if regulators:
+            if regulators or pressure:
                 super().__init__(None)
             else:
                 super().__init__(True, None)
     monkeypatch.setattr(serial, "Serial", LocalPort)
     with closing(sqlite3.connect(":memory:")) as db:
         timer = QTimer()
+        if pressure:
+            bound.update(suite=app_pressure_report.SUITE, action=mode, safe_run=88)
+            with pytest.raises(ValueError, match="reviewed recorder image"):
+                session.collect(permit, key, folder)
+            assert not opened
+            monkeypatch.setattr(pinned, "LC001_MACHINE_UUID", machine_uuid)
+            monkeypatch.setattr(pinned, "M45_RECORDER_IMAGE", bound["image"])
         if regulators:
             bound.update(suite=recovery_report.SUITE, safe_run=88)
             with pytest.raises(ValueError, match="Wrong regulator recovery"):
@@ -482,15 +493,16 @@ def test_collector_bootstraps_bound_development_store_before_uart(qapp, tmp_path
             code = session.collect(permit, key, folder)
         finally:
             timer.stop()
-    filename = "attended-regulators.json" if regulators else "app-mcu.json"
+    filename = mode + ".json" if pressure else "attended-regulators.json" if regulators else "app-mcu.json"
     observed = json.loads((folder / filename).read_bytes())
     assert code == 0, observed.get("error")
     analyzer = recovery_report if regulators else report
-    assert len(opened) == (1 if regulators else 2)
-    assert observed["host_checks"] == analyzer.analyze(observed["events"])
+    assert len(opened) == (1 if regulators or pressure else 2)
+    assert observed["host_checks"] == (app_pressure_report.analyze(observed["events"], mode) if pressure
+                                      else analyzer.analyze(observed["events"]))
     assert [json.loads(line) for line in (folder / "events.jsonl").read_text().splitlines()] == observed["events"]
     folder = tmp_path / "stale"
     folder.mkdir()
     bound.update(folder=str(folder), state_sha256="0" * 64)
     assert session.collect(permit, key, folder) == 2
-    assert len(opened) == (1 if regulators else 2)
+    assert len(opened) == (1 if regulators or pressure else 2)

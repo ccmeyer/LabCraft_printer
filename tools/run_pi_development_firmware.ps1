@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-  [ValidateSet("Roundtrip", "Safe-Pilot", "Attended-2002", "Attended-2019", "Attended-2104", "Attended-Print", "Attended-Regulators", "Pilot-Lock-Status", "Restore-Released", "Activate-Development")]
+  [ValidateSet("Roundtrip", "Safe-Pilot", "Attended-2002", "Attended-2019", "Attended-2104", "Attended-Print", "Attended-Startup", "Attended-Sustained", "Attended-Regulators", "Pilot-Lock-Status", "Restore-Released", "Activate-Development")]
   [string]$Action = "Roundtrip",
   [Parameter(Mandatory = $true)]
   [string]$PiHost,
@@ -29,6 +29,8 @@ param(
   [string]$PressureFreshnessId = "",
   [string]$Attended2019Id = "",
   [string]$AttendedPrintId = "",
+  [string]$AttendedStartupId = "",
+  [string]$AttendedSustainedId = "",
   [string]$AttendedRegulatorsId = "",
   [string]$Attended2002Id = "",
   [string]$Attended2104Id = "",
@@ -43,7 +45,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-if ($Action -in @("Safe-Pilot", "Attended-2002", "Attended-2019", "Attended-2104", "Attended-Print", "Attended-Regulators") -and -not $PSBoundParameters.ContainsKey("ReleasedTag")) {
+if ($Action -in @("Safe-Pilot", "Attended-2002", "Attended-2019", "Attended-2104", "Attended-Print", "Attended-Startup", "Attended-Sustained", "Attended-Regulators") -and -not $PSBoundParameters.ContainsKey("ReleasedTag")) {
   throw "Safe-Pilot requires the explicitly granted recovery release tag."
 }
 $wrapperClock = [Diagnostics.Stopwatch]::StartNew()
@@ -99,6 +101,8 @@ if ($Attended2019Id) {
   $arguments += @("--attended-2019-id", $Attended2019Id)
 }
 if ($AttendedPrintId) { $arguments += @("--attended-print-id", $AttendedPrintId) }
+if ($AttendedStartupId) { $arguments += @("--attended-startup-id", $AttendedStartupId) }
+if ($AttendedSustainedId) { $arguments += @("--attended-sustained-id", $AttendedSustainedId) }
 if ($AttendedRegulatorsId) { $arguments += @("--attended-regulators-id", $AttendedRegulatorsId) }
 if ($Attended2002Id) {
   $arguments += @("--attended-2002-id", $Attended2002Id)

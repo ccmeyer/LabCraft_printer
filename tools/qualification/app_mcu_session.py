@@ -53,12 +53,18 @@ class Permit:
 def collect(permit, session, folder):
     from tools import hil_pilot_contract as contract
     from . import regulator_recovery_report as recovery
+    from . import app_pressure_report as pressure
     bound = permit.binding
+    app_pressure = bound.get("suite") == pressure.SUITE
+    if app_pressure:
+        contract.app_pressure_preview(bound["action"], bound["image"])
+        if bound["machine_uuid"] != contract.LC001_MACHINE_UUID or not bound.get("safe_run"):
+            raise ValueError("Missing pressure fixture or SAFE witness")
     regulators = bound.get("suite") == recovery.SUITE
     if regulators and (bound["image"] != contract.M45_RECOVERY_IMAGE or
                        bound["machine_uuid"] != contract.LC001_MACHINE_UUID or not bound.get("safe_run")):
         raise ValueError("Wrong regulator recovery image, machine or SAFE witness")
-    if not regulators and bound.get("suite", report.SUITE) != report.SUITE:
+    if not app_pressure and not regulators and bound.get("suite", report.SUITE) != report.SUITE:
         raise ValueError("Permit belongs to a different suite")
     from tools import firmware_state
     from AppVersion import get_app_version
@@ -74,7 +80,7 @@ def collect(permit, session, folder):
 
     stream = (folder / "events.jsonl").open("x", encoding="utf-8")
     trace = Trace(stream)
-    analyzer = recovery if regulators else report
+    analyzer = pressure if app_pressure else recovery if regulators else report
     repo = Path(__file__).resolve().parents[2]
     evidence = {"suite": analyzer.SUITE, "session": session, "binding": bound,
                 "status": "failed", "events": trace.events}
@@ -121,14 +127,22 @@ def collect(permit, session, folder):
             if regulators:
                 from .regulator_recovery import RecoveryMachine, run_recovery
             machine_type = RecoveryMachine if regulators else ObservedMachine
+            if app_pressure:
+                from functools import partial
+                from .app_pressure import PressureMachine, run_pressure
+                machine_type = partial(PressureMachine, action=bound["action"])
             machine = machine_type(model, trace, permit.write, serial_factory=serial_factory, black_box_log_dir=folder)
             controller = Controller(machine, model, profile=UART_PROFILE, runtime_context=DEVELOPMENT_HARDWARE_RUNTIME_CONTEXT,
                                     machine_data_paths=context.paths, authorized_machine_context=context)
-            if regulators:
-                run_recovery(machine, controller, trace, permit)
+            if app_pressure:
+                run_pressure(machine, controller, trace, permit)
+                evidence["host_checks"] = pressure.analyze(trace.events, bound["action"])
             else:
-                run_cases(machine, controller, trace, permit.check)
-            evidence["host_checks"] = analyzer.analyze(trace.events)
+                if regulators:
+                    run_recovery(machine, controller, trace, permit)
+                else:
+                    run_cases(machine, controller, trace, permit.check)
+                evidence["host_checks"] = analyzer.analyze(trace.events)
             if not all(row["pass"] for row in evidence["host_checks"]):
                 raise ValueError("App transport assertions failed")
             evidence["status"] = "passed"
@@ -136,9 +150,11 @@ def collect(permit, session, folder):
         evidence["error"] = str(exc)
     finally:
         stream.close()
-        if not regulators:
+        if not regulators and not app_pressure:
             evidence.setdefault("host_checks", report.analyze(trace.events))
         filename = "attended-regulators.json" if regulators else "app-mcu.json"
+        if app_pressure:
+            filename = bound["action"] + ".json"
         with (folder / filename).open("xb") as stream:
             stream.write(report.evidence_bytes(evidence))
     return 0 if evidence["status"] == "passed" else 2

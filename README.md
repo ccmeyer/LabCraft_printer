@@ -664,6 +664,12 @@ The M4.5C recorder build keeps one timing summary when the collector repeats
 its initial HELLO for the same run. Continue to reject missing generations
 or nonzero flags. The passive and powered grants remain separate.
 
+The [attended app pressure checks](docs/pi_development_workflow_plan.md#attended-app-pressure-checks)
+reuse the recorder image and isolated app runner. Use `--startup-candidate`
+for one dry vacuum transition and `--sustained-candidate` for one 200-pair
+open-air command. Each needs its own fixture confirmation and grant. The
+dispense timeout runs on the host. Read the loss-of-link procedure before use.
+
 Both heartbeat receipts list gaps over 1.5 seconds. Each valid Pi read must
 finish within three seconds of the last accepted heartbeat. A late batch closes
 the session and starts recovery. For slow reads, the [heartbeat margin investigation](docs/pi_development_workflow_plan.md#heartbeat-margin-on-lc-001)

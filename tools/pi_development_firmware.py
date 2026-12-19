@@ -435,7 +435,7 @@ def prepare_pilot(request, production, development, session, released_bytes):
     if pilot_images(commits, read_candidate, released_bytes,
                     single_candidate=bool(request.get("pressure_freshness_id") or request.get("attended_2104_id") or
                                           request.get("attended_2002_id") or request.get("attended_2019_id") or request.get("attended_print_id") or
-                                          request.get("attended_regulators_id") or idle_session_id(request)),
+                                          request.get("attended_regulators_id") or request["action"] in APP_PRESSURE or idle_session_id(request)),
                     production_service=bool(request.get("production_service_id")),
                     pressure_trains=request.get("pressure_trains", 1) if request.get("attended_2104_id") else None,
                     reduced_home=request.get("reduced_home", False), staged_home=request.get("staged_home")) != candidates:
@@ -546,7 +546,9 @@ def run_stage(request, *, role, artifact, session, permit=None, device_witness=N
     pressure = collector_only and role == "pressure-freshness" and bool(request.get("pressure_freshness_id"))
     raw_path = stage_dir / ("pressure-report.json" if pressure else "safe-report.json")
     if collector_only:
-        app_witness = ((role == "app-mcu-witness" and request.get("app_mcu_id")) or
+        app_witness = ((request.get("action") in APP_PRESSURE and role == request["action"] + "-witness"
+                        and fixture_grant(request["action"], request)) or
+                       (role == "app-mcu-witness" and request.get("app_mcu_id")) or
                        (role == "attended-regulators-witness" and request.get("attended_regulators_id")) or
                        (role == "production-service-witness" and request.get("production_service_id")))
         if permit is not None or not (app_witness or pressure or (role == "same-image-retest" and request.get("comparison_leg") == 3)):
@@ -667,13 +669,15 @@ def execute_firmware(request, owner):
     envelope = request["action"] == "attended-2019"
     motion = envelope or request["action"] == "attended-2002"
     operator_print = request["action"] == "attended-print"
+    app_pressure = request["action"] in APP_PRESSURE
     regulators = request["action"] == "attended-regulators"
     attended = request["action"] in ATTENDED_FIXTURES
     service = bool(request.get("production_service_id"))
     idle = bool(idle_session_id(request))
     pilot = attended or request["action"] == "safe-pilot"
     comparison_leg = request.get("comparison_leg")
-    probe_key = ("attended_regulators" if regulators else "operator_print" if operator_print else "production_service" if service else "app_mcu" if idle else "attended_2019" if envelope else "attended_2002" if motion else "attended_2104" if attended else
+    probe_key = (request["action"].replace("-", "_") if app_pressure else
+                 "attended_regulators" if regulators else "operator_print" if operator_print else "production_service" if service else "app_mcu" if idle else "attended_2019" if envelope else "attended_2002" if motion else "attended_2104" if attended else
                  "pressure_freshness" if request.get("pressure_freshness_id") else
                  "same_image_retest" if comparison_leg == 3 else None)
     single_roundtrip = comparison_leg is not None or probe_key is not None
@@ -1005,7 +1009,7 @@ def execute_firmware(request, owner):
                     return owner.conn.execute("SELECT request,used,sha FROM dfu_permits WHERE session=? ORDER BY rowid",
                                               (owner.id,)).fetchall()
                 bench_control(request, "status")
-                before = continuity(860 if envelope else 680 if regulators else 490 if service else 335)
+                before = continuity(860 if envelope else 680 if regulators or app_pressure else 490 if service else 335)
                 if before != [(previous["role"], 1, binding[1])] or not previous.get("rom_identity"):
                     raise ValueError("Missing original candidate download")
                 prior_raw = json.loads(Path(current_state.payload["safe_evidence_path"]).read_bytes())
@@ -1032,7 +1036,7 @@ def execute_firmware(request, owner):
                         raise ValueError("Flash permits changed during the operator app session")
                     result.update(flash_count=0, prior_run_id=prior_raw["run_id"], firmware_state_sha256=current_state.sha256)
                     return result
-                if idle or regulators:
+                if idle or regulators or app_pressure:
                     if worktree_state(development) != {"head": binding[0], "branch": None, "status": []}:
                         raise ValueError("App qualification checkout changed after candidate SAFE")
                     sys.path.insert(0, str(development))
@@ -1053,6 +1057,11 @@ def execute_firmware(request, owner):
                         from tools.qualification import regulator_recovery_report as analyzer
                         pilot_live_stamp(prior_raw, pilot_build_stamp(artifact.read_bytes()))
                         bound.update(suite=analyzer.SUITE, safe_run=prior_raw["run_id"])
+                    if app_pressure:
+                        from tools.qualification import app_pressure_report as analyzer
+                        app_pressure_preview(role, binding[1])
+                        pilot_live_stamp(prior_raw, pilot_build_stamp(artifact.read_bytes()))
+                        bound.update(suite=analyzer.SUITE, action=role, safe_run=prior_raw["run_id"])
                     token = app_mcu_session.issue(owner, bound)
                     env = dict(os.environ, QT_QPA_PLATFORM="offscreen",
                                XDG_CACHE_HOME=str(folder / "cache"), XDG_CONFIG_HOME=str(folder / "config"),
@@ -1064,7 +1073,7 @@ def execute_firmware(request, owner):
                                  "runpy.run_module(sys.argv.pop(1),run_name='__main__')")
                         proc = run(["/usr/bin/setpriv", "--no-new-privs", "--", request["shared_python"],
                                     "-I", "-B", "-c", entry, str(development), f"tools.qualification.{module}", owner.id],
-                                   env=env, cwd=folder, owned_group=True, timeout=340 if regulators else 180 if service else 90)
+                                   env=env, cwd=folder, owned_group=True, timeout=340 if regulators or app_pressure else 180 if service else 90)
                     except HilCleanupUnverified:
                         previous["cleanup_unverified"] = True
                         raise
@@ -1075,11 +1084,14 @@ def execute_firmware(request, owner):
                     result[report_key + "_sha256"] = sha_file(path)
                     if (proc.returncode or observed["status"] != "passed" or observed["binding"] != bound
                             or observed["session"] != owner.id or observed["suite"] != analyzer.SUITE
-                            or observed["host_checks"] != analyzer.analyze(observed["cases" if service else "events"])
+                            or observed["host_checks"] != (analyzer.analyze(observed["events"], role) if app_pressure
+                                else analyzer.analyze(observed["cases" if service else "events"]))
                             or not all(row["pass"] for row in observed["host_checks"])):
                         raise ValueError(observed.get("error") or "App qualification suite failed")
                     if regulators:
                         analyzer.verify_gates(owner.conn, owner.id, prior_raw["run_id"], observed["events"])
+                    if app_pressure:
+                        time.sleep(PERF_DRAIN_S)
                     if continuity(305) != before:
                         raise ValueError("Session continuity changed during idle qualification")
                     # Reuse the normal collector-only SAFE path to witness the MCU
@@ -1166,7 +1178,7 @@ def execute_firmware(request, owner):
                     raise ValueError("Collector-only SAFE or live build verification failed")
                 if performance_image(binding[1]) and (service or attended):
                     time.sleep(PERF_DRAIN_S)
-                if idle or regulators:
+                if idle or regulators or app_pressure:
                     out = session / (role + "-witness") / "safe-report.json"
                 else:
                     out = session / role / ("motion-report.json" if motion else "pressure-report.json" if pressure or attended else "safe-report.json")
@@ -1175,7 +1187,7 @@ def execute_firmware(request, owner):
                 raw = json.loads(out.read_bytes())
                 if safe_boot_count(raw) != boot or raw["run_id"] == prior_raw["run_id"] or raw.get("startup_reset_report"):
                     raise ValueError("MCU boot changed or SAFE run ID was reused")
-                if idle or regulators:
+                if idle or regulators or app_pressure:
                     if service and {raw["run_id"], prior_raw["run_id"]}.intersection(
                             row["details"]["run_id"] for row in observed["host_checks"]):
                         raise ValueError("Service selector reused a SAFE witness run ID")
@@ -1327,6 +1339,8 @@ def session_grant(request):
     envelope = request["action"] == "attended-2019"
     motion = envelope or request["action"] == "attended-2002"
     attended = request["action"] in ATTENDED_FIXTURES
+    if request["action"] in APP_PRESSURE:
+        app_pressure_preview(request["action"], request.get("development_artifact_sha256"))
     if request["action"] == "attended-regulators" and request.get("development_artifact_sha256") != M45_RECOVERY_IMAGE:
         raise ValueError("Regulator recovery requires the exact reviewed Pressure image")
     if request["action"] == "attended-print" and (
@@ -2005,6 +2019,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pressure-freshness-id", help="Single-use attended LC-001 pressure diagnostic UUID")
     parser.add_argument("--attended-2019-id", help="Single-use Production motion session UUID")
     parser.add_argument("--attended-print-id", help="Single-use Production operator print session UUID")
+    parser.add_argument("--attended-startup-id", help="Single-use app pressure startup and dry vacuum session")
+    parser.add_argument("--attended-sustained-id", help="Single-use app 200-pair open-air session")
     parser.add_argument("--attended-regulators-id", help="Single-use LC-001 retained print limit recovery UUID")
     parser.add_argument("--attended-2002-id", help="Single-use head-free LC-001 motion session UUID")
     parser.add_argument("--attended-2104-id", help="Single-use LC-001 open-air pressure session UUID")
@@ -2199,6 +2215,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             if operator_print:
                 sequence = ["candidate SAFE", "print fixture confirmation", "operator calibrates head and prints array in app",
                             "close app and confirm unloaded, vented and inhibited", "release SAFE"]
+            if args.action in pilot_contract.APP_PRESSURE:
+                sequence = pilot_contract.app_pressure_preview(args.action, plan[0]["sha256"])
             if regulators:
                 sequence = ["candidate SAFE", "verify retained print limit", "confirm Clear Queue",
                             "confirm Rehome Regulators", "same-image SAFE witness", "release SAFE"]
@@ -2353,6 +2371,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     production_service=bool(args.production_service_id),
                     pressure_trains=args.pressure_trains if args.attended_2104_id else None, reduced_home=args.reduced_home, staged_home=args.staged_home)
                 report["pilot_expires_utc"] = args.pilot_expires_utc
+                if args.action in pilot_contract.APP_PRESSURE:
+                    pilot_contract.app_pressure_preview(args.action, report["pilot_candidates"][0]["sha256"])
                 if regulators and report["pilot_candidates"][0]["sha256"] != pilot_contract.M45_RECOVERY_IMAGE:
                     raise FirmwareWorkflowError("Regulator recovery requires the exact reviewed Pressure image")
         if args.retest_of is not None:

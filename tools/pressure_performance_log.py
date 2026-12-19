@@ -149,8 +149,11 @@ INTERVALS = "loopP loopR freshP freshR dispatch ackwait statusTx statusGap pulse
 SECTIONS = "sample target response quiet recovery admission arm".split()
 
 
-def verify(path, runs, *, open_air=False, export_points=False):
+def verify(path, runs, *, open_air=False, export_points=False, app_pairs=None):
     """Replay only after restoration. Missing, interrupted or mixed sessions never qualify."""
+    if app_pairs is not None and (type(app_pairs) is not int or app_pairs not in (0, 200)
+                                  or open_air or export_points or len(runs) != 3):
+        raise ValueError("Invalid pressure app workload")
     data = path.read_bytes()
     lines = iter(data.decode("ascii").splitlines())
     if (not re.fullmatch(r"CP2102 /dev/ttyUSB\d+ \d+", next(lines, "")) or next(lines, "") != "READY"
@@ -173,7 +176,9 @@ def verify(path, runs, *, open_air=False, export_points=False):
         elapsed, = take(r"begin v=1 " + identity + r" ms=(\d+) flags=0")
         heap, minimum, scan, tasks, retired, words = map(int, take(
             r"memory heap=(\d+) minimum=(\d+) scan_us=(\d+) tasks=(\d+) flash_n=(\d+) flash_words=(\d+)"))
-        expected = TASKS | HOME_TASKS if open_air and generation >= 3 else TASKS
+        app_work = app_pairs is not None and generation == 2
+        home = (open_air and generation >= 3) or (app_pairs is not None and generation >= 2)
+        expected = TASKS | HOME_TASKS if home else TASKS
         if tasks != len(expected) or not 0 < minimum <= heap or bool(retired) != bool(words):
             raise ValueError("Invalid memory inventory")
         stack = {}
@@ -183,15 +188,20 @@ def verify(path, runs, *, open_air=False, export_points=False):
         if set(stack) != expected:
             raise ValueError("Unexpected live task inventory")
         take(r"status attempts=\d+,\d+ sent=\d+,\d+ pending=0")
-        rejects = []
+        rejects, starts, gaps = [], [], {}
         for port in (0, 1):
-            value, = take(fr"port={port} rejects=(\d+) starts=\d+ holds=\d+(?:,\d+){{6}}")
+            value, fired = take(fr"port={port} rejects=(\d+) starts=(\d+) holds=\d+(?:,\d+){{6}}")
             rejects.append(int(value))
+            starts.append(int(fired))
         totals = []
         for name in INTERVALS:
-            count, high, bins = take(name + r" n=(\d+) us=\d+,\d+,(\d+) bins=(\d+(?:,\d+){5})")
+            count, low, mean, high, bins = take(name + r" n=(\d+) us=(\d+),(\d+),(\d+) bins=(\d+(?:,\d+){5})")
             if sum(map(int, bins.split(","))) != int(count):
                 raise ValueError("Inconsistent interval histogram")
+            if app_pairs is not None:
+                if not int(low) <= int(mean) <= int(high):
+                    raise ValueError("Invalid app pressure interval")
+                gaps[name] = dict(n=int(count), min_us=int(low), mean_us=int(mean), max_us=int(high))
             if name in ("freshP", "freshR"):
                 totals.append((int(count), int(high)))
         for name in SECTIONS:
@@ -214,6 +224,17 @@ def verify(path, runs, *, open_air=False, export_points=False):
         take("end " + identity + " flags=0")
         summaries.append(dict(run_id=run, generation=generation, elapsed_ms=int(elapsed),
                               minimum_heap_bytes=minimum, scan_us=scan, stack_words=stack))
+        if app_pairs is not None:
+            count = app_pairs if app_work else 0
+            if starts != [count, count] or any(rejects):
+                raise ValueError("Unexpected valve start count or pressure rejection")
+            for metric, n in (("phase", 2 * count), ("pulseP", count), ("pulseR", count)):
+                minimum_us = 25000 if metric == "phase" else 50000
+                if gaps[metric]["n"] != max(0, n - 1) or (n and gaps[metric]["min_us"] < minimum_us):
+                    raise ValueError("Missing or compressed app pulse intervals")
+            if app_work and any(not gaps[name]["n"] for name in ("freshP", "freshR", "loopP", "loopR", "statusGap")):
+                raise ValueError("Missing pressure sampling or status traffic")
+            summaries[-1].update(starts=starts, intervals=gaps, rejects=rejects)
         if points:
             summaries[-1]["export"] = dict(zip(("idle", "before", "after"), points, strict=True))
     if list(lines) != ["CLOSED"]:

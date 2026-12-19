@@ -293,7 +293,7 @@ Timing rows show count and minimum, mean and maximum in microseconds from the ex
 
 [LAB-123](https://linear.app/labcraft-workspace/issue/LAB-123/45c-qualify-the-accumulated-firmware-on-an-attended-tmc2208-fixture) · Requires 4.5B and separate attended authority
 
-Reuse the corrected 1B measurements. Measure passive communication and memory, ordinary pressure transitions and vacuum, sustained alternating dispensing, automatic return, representative loaded-head and array operation, pause, clear, deliberate resume and calibration history lookup under traffic. Record build, fixture, load, latency distributions, pulse intervals and any faults. Restore verified released firmware and SAFE after each campaign. Leave full print recovery and independent extent paths for 9. Avoid repeating manual switch exercises.
+Use the corrected 1B baseline. Before 4.5D, qualify passive communication and memory, open-air timing, app pressure startup and vacuum (4.5C.1), and sustained alternating dispensing (4.5C.2). Record build, fixture, latency, memory, pulse intervals and faults. Restore verified released firmware and SAFE after each campaign. Keep the integrated checks below as mandatory release work in 9. Avoid repeating manual switch exercises.
 
 **Checkpoint on LC-001, 2026-12-19.** Both passive runs passed. On `cd94010a`
 the ten open-air pairs completed with 25.118 ms minimum spacing and an
@@ -391,18 +391,39 @@ passed 580 host tests. The Pressure image grew by 176 bytes to 344,080,
 leaving 49,136 bytes free. Production remained 332,048 bytes. To roll
 back, restore the integration source and paired binary at `7c8bb902`.
 
-Keep 4.5C open. Use the [fault capture procedure](pi_development_workflow_plan.md#pressure-performance-capture)
-on the recorder build with fresh separate passive and powered grants.
-Require uninterrupted timing summaries beginning with generation 1.
-Check both homes, refuel before print, ten completed pairs and sampling
-before and after export. Record the HELLO count. A first-try connection
-alone does not exercise the hardware retry path.
-Stop on any unexplained fault. Verify the production enable-before-target
-path separately, including idle sensor offsets, target-before-enable,
-independent channels and deliberate stop/start. Restore released firmware
-and verify SAFE after each session. The remaining fixture work above and
-4.5D are pending. Roll back the startup change as a unit with its matching
-Production binary to `6f5554ad` and repeat the local gate.
+**Recorder checkpoint on LC-001.** On `5db695e5` the six passive and three
+powered reports passed with consecutive generations and zero flags. Initial
+SAFE sent HELLO once on both runs, leaving retries covered by offline replay.
+Both regulators homed. Refuel settled before print. The ten pairs completed
+in 601.861 ms from first to last start, with at least 25.252 ms separation.
+Sampling gaps peaked at 14.000 ms print and 13.421 ms refuel, including trace
+export. Both sessions restored v1.3.1 and passed SAFE 30/30.
+
+#### 4.5C.1 — App startup and one dry vacuum transition
+
+Use the [attended app pressure procedure](pi_development_workflow_plan.md#attended-app-pressure-checks)
+on the same recorder bytes. Observe both position estimates at ambient after
+enable and the untargeted channel during the first pressure command. Check
+independent targets, stop, preset and restart. With a confirmed dry path,
+exercise one refuel transition to −1 psi, return to ambient, exit with a
+syringe reset and verify normal positive regulation. No dispensing. Check
+for unexpected travel, rejects, pressure faults and missing status.
+
+#### 4.5C.2 — One sustained open-air dispense
+
+After review of 4.5C.1, obtain a separate grant for one 200-pair command.
+Use the short 2104 pressures, widths and requested rate. Require both app
+and controller evidence of progress and completion, 200 starts per channel,
+399 alternating intervals of at least 25 ms, intact timing and memory reports
+and verified shutdown. Review throughput against the short baseline with the
+different duration and status traffic identified. Do not treat a commanded
+start as proof of delivered volume or partial command completion.
+
+Keep 4.5C open until both cases and restoration evidence are reviewed.
+Stop on any unexplained fault. Reverting the host cases leaves the short
+2104 and the original passive service available. Roll back the startup
+change as a unit with its matching Production binary to `6f5554ad` and
+repeat the local gate.
 
 ### 4.5D — Establish the regression criteria for later milestones
 
@@ -463,6 +484,8 @@ Reconstruct a prior home failure followed by two connection losses. Prove old ev
 [LAB-113](https://linear.app/labcraft-workspace/issue/LAB-113/9-qualify-the-combined-release-on-production-equivalent-tmc2208) · Requires 1B, 2C, 4, 5, 6B, 7B, 8
 
 Execute the matrix below against the exact candidate. Record the authorized equipment, build identity, fixture, baseline, acceptance limits, trial counts, timing and exceptions. Compare physical observations with committed progress and exported history. Obtain owner disposition for deviations and repeat affected checks after changes.
+
+Include automatic regulator returns during extended dispensing, representative loaded-head arrays, pause, clear, deliberate resume and calibration history lookup under traffic deferred from 4.5C. Require recovery, pulse accounting, communication and timing evidence on the combined release.
 
 Include the deferred print return from 1B.3B and the independent extent paths from 1B.3C. Verify the vent transition and return diagnostics offline before the attended checks. Compare with the original measurements and keep qualification images separate from the release binary.
 
