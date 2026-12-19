@@ -642,11 +642,16 @@ session closes early, inspect `windows_attendance` and
 release SAFE and final status receipts.
 
 To preview the [passive Production checks](docs/pi_development_workflow_plan.md#passive-production-checks)
-on the same inhibited fixture, use the pinned Production or M1B Pressure candidate and this offline command.
+on the same inhibited fixture, use a pinned Production or Pressure candidate and this offline command.
 
 ```powershell
 .\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host 192.168.0.51 --run-id $run --production-service-candidate $candidate --output-root $evidence --dry-run
 ```
+
+For the M4.5C Pressure image, `cp2102_capture: true` means the attended run
+also needs the separate USART1 debug cable connected to the Pi. Confirm the
+[debug adapter and evidence requirements](docs/pi_development_workflow_plan.md#pressure-performance-capture)
+before granting a passive session or a separate open-air 2104 session.
 
 Both heartbeat receipts list gaps over 1.5 seconds. Each valid Pi read must
 finish within three seconds of the last accepted heartbeat. A late batch closes

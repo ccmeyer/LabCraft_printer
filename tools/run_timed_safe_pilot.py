@@ -1,6 +1,7 @@
 """Run the matched SAFE pilot or a scoped LC-001 pressure session."""
 
 import argparse
+from contextlib import nullcontext
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -18,6 +19,7 @@ import lc001_restore_dfu as wired
 import pi_development_firmware as firmware
 import pi_development_workflow as workflow
 import pressure_cadence_report
+import pressure_performance_log as performance
 import motion_completion_report
 import service_motion
 from qualification import app_mcu_report, production_service
@@ -200,9 +202,15 @@ def execute(args, parent, *, started, started_utc, run=invoke):
             if motion:
                 scope = dict({"Attended2019Id" if envelope else "Attended2002Id": args.run_id}, CandidateCommit=[candidate],
                              AttendedConfirmation=args.attended_confirmation)
-            output = step(pilot_step, FIRMWARE, pilot_step.title(), BenchMode=True, Execute=True,
-                          PilotExpiresUtc=args.expires_utc, ReleasedTag=RELEASE_TAG,
-                          PilotMachineUuid=contract.LC001_MACHINE_UUID, **scope)
+            observer = nullcontext()
+            if (service or open_air) and getattr(args, "capture_performance", False):
+                observer = performance.capture(root, args.pi_host, args.ssh_identity_file,
+                                               int(contract.pilot_seconds_left(args.expires_utc)))
+            with observer as log:
+                contract.pilot_seconds_left(args.expires_utc)
+                output = step(pilot_step, FIRMWARE, pilot_step.title(), BenchMode=True, Execute=True,
+                              PilotExpiresUtc=args.expires_utc, ReleasedTag=RELEASE_TAG,
+                              PilotMachineUuid=contract.LC001_MACHINE_UUID, **scope)
         finally:
             # Always collect the independent read-only postflight after attempted setup/firmware.
             # Preserve the earlier error even if postflight also fails.
@@ -298,6 +306,17 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                 record["qualification_report"] = str(artifacts.report_path)
                 if qualification["overall_status"] != "pass":
                     raise ValueError("The qualification manifest rejected the measurements")
+            if (service or open_air) and stages[0]["artifact_sha256"] == contract.M45_PRESSURE_IMAGE:
+                if not log:
+                    raise ValueError("Missing Pressure performance capture")
+                runs = [probe["prior_run_id"]]
+                if service:
+                    runs.extend(row["details"]["run_id"] for row in rows)
+                    runs.append(witness["run_id"])
+                else:
+                    for train in [probe, *probe.get("additional_trains", [])]:
+                        runs.extend([train["probe_run_id"], train["pressure_report"]["run_id"]])
+                record["performance"] = performance.verify(log, runs, open_air=bool(open_air))
         else:
             record["comparison"] = verified_comparison(initial, final, pilot, args.run_id, int(durations[0]) / 1000)
         record["status"] = "passed"
@@ -447,9 +466,12 @@ def main(argv=None):
             raise ValueError("The local release differs from the matched legacy fixture")
         if not candidate and {i["commit"]: i["sha256"] for i in images} != CANDIDATES:
             raise ValueError("Candidate images differ from the recorded comparison")
+        args.capture_performance = bool((args.production_service_candidate or args.open_air_candidate)
+                                        and images[0]["sha256"] == contract.M45_PRESSURE_IMAGE)
         if args.dry_run:
             if args.production_service_candidate:
                 print(json.dumps({"run_id": args.run_id, "suite": production_service.SUITE, "images": images,
+                    "cp2102_capture": args.capture_performance,
                     "release": RELEASE_TAG, "sequence": ["candidate SAFE", *production_service.CASES,
                     "same-image SAFE witness", "release SAFE"], "recovery_reserve_s": 600}, indent=2))
                 return 0
@@ -471,7 +493,7 @@ def main(argv=None):
                 return 0
             if args.open_air_candidate:
                 print(json.dumps({"run_id": args.run_id, "action": "attended-2104", "images": images, "release": RELEASE_TAG,
-                    "selector": 2149, "train_count": args.pressure_trains,
+                    "selector": 2149, "train_count": args.pressure_trains, "cp2102_capture": args.capture_performance,
                     "staged_home": args.staged_home,
                     "reduced_home_channels": (["refuel", "print"][:args.pressure_trains] if args.reduced_home else []),
                     "sequence": ["candidate SAFE", *(["SAFE selector probe",

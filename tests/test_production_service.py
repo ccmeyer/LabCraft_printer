@@ -81,12 +81,16 @@ def simulated_permit():
     return SimpleNamespace(binding=binding(), check=lambda: None, write=lambda operation: operation())
 
 
-@pytest.mark.parametrize("image", [hil_pilot_contract.PRODUCTION_SERVICE_IMAGE, hil_pilot_contract.M1B_PRESSURE_IMAGE])
+@pytest.mark.parametrize("image", [hil_pilot_contract.PRODUCTION_SERVICE_IMAGE, hil_pilot_contract.M1B_PRESSURE_IMAGE,
+                                   hil_pilot_contract.M45_PRESSURE_IMAGE])
 def test_each_case_on_wire_and_bound_evidence(tmp_path, monkeypatch, image):
     ports = serial_fixture(monkeypatch)
+    pauses = []
+    monkeypatch.setattr(service, "time", SimpleNamespace(monotonic=service.time.monotonic, sleep=pauses.append))
     permit = simulated_permit()
     permit.binding["image"] = image
     assert service.collect(permit, "offline", tmp_path) == 0
+    assert pauses == ([1.1] * 5 if image == hil_pilot_contract.M45_PRESSURE_IMAGE else [])
     observed = json.loads((tmp_path / "production-service.json").read_bytes())
     assert [c["exit_code"] for c in observed["cases"]] == [0, 0, 0, 2]
     assert [r["name"] for r in service.analyze(observed["cases"])] == list(load_manifest(service.SUITE).required_host_checks)
@@ -100,6 +104,20 @@ def test_each_case_on_wire_and_bound_evidence(tmp_path, monkeypatch, image):
     observed["cases"][1]["raw"]["run_id"] = observed["cases"][0]["raw"]["run_id"]
     with pytest.raises(ValueError, match="repeated"):
         service.analyze(observed["cases"])
+
+
+def test_pressure_capture_never_starts_with_wrong_image_or_revoked_permit(tmp_path, monkeypatch):
+    permit = simulated_permit()
+    ports = serial_fixture(monkeypatch)
+    permit.binding["image"] = "0" + hil_pilot_contract.M45_PRESSURE_IMAGE[1:]
+    with pytest.raises(ValueError, match="image"):
+        service.collect(permit, "offline", tmp_path)
+    permit.binding["image"] = hil_pilot_contract.M45_PRESSURE_IMAGE
+    def revoke():
+        raise ValueError("revoked")
+    monkeypatch.setattr(service, "time", SimpleNamespace(sleep=lambda _: setattr(permit, "check", revoke)))
+    assert service.collect(permit, "offline", tmp_path) == 2
+    assert not ports
 
 
 @pytest.mark.parametrize("fault,count", [("stale-port", 1), ("duplicate", 1), ("bad-goodbye", 1),

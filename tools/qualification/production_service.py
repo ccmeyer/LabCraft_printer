@@ -85,6 +85,10 @@ def collect(permit, session, folder):
     try:
         for case in CASES:
             permit.check()
+            if bound["image"] == contract.M45_PRESSURE_IMAGE:
+                # Includes the preceding SAFE witness. Never interrupt a report with a new HELLO.
+                time.sleep(contract.PERF_DRAIN_S)
+                permit.check()
             path = folder / (case + ".json")
             selection = ["--pressure-freshness-suite"] if case == "reject-1049" else ["--service-check", case]
             args = uart.build_parser().parse_args(["--profile", "SAFE", "--port", contract.LC001_UART,
@@ -99,6 +103,8 @@ def collect(permit, session, folder):
                 raise ValueError(f"{case}: reset checkpoint present")
             validate_case(case, raw, code)
         report["host_checks"] = analyze(report["cases"])
+        if bound["image"] == contract.M45_PRESSURE_IMAGE:
+            time.sleep(contract.PERF_DRAIN_S)
         permit.check()
         report["status"] = "passed"
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:

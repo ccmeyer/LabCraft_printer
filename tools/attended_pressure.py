@@ -7,6 +7,7 @@ from pathlib import Path
 import secrets
 import sqlite3
 import sys
+import time
 
 if __package__:
     from . import pressure_cadence_report, service_motion
@@ -20,10 +21,14 @@ else:
 
 
 def issue(owner, stamp, boot, prior_run, *, motion=False, envelope=False, ordinal=1, qualification=False,
-          reduced_home=False, staged_home=None):
+          reduced_home=False, staged_home=None, performance=False):
     if reduced_home and (motion or envelope or ordinal not in (1, 2)):
         raise ValueError("Invalid reduced home train")
     prefix = f"home{ordinal % 2}-" if reduced_home else "qual-" if qualification else ""
+    if performance:
+        if motion or envelope or reduced_home or staged_home:
+            raise ValueError("Unexpected performance fixture")
+        prefix = "perf-"
     if staged_home is not None:
         contract.pressure_confirmation(ordinal, reduced_home, staged_home)
         if motion or envelope or qualification:
@@ -60,7 +65,8 @@ class PressureSession:
         self.digest = hil.hil_digest(self.token_prefix + token)
         self.home_port = 1 if token.startswith("home1-") else 0 if token.startswith("home0-") else None
         self.limit_port = 1 if token.startswith("limit1-") else 0 if token.startswith("limit0-") else None
-        self.qualification = self.limit_port is not None or self.home_port is not None or token.startswith("qual-")
+        self.performance = token.startswith("perf-")
+        self.qualification = self.limit_port is not None or self.home_port is not None or token.startswith(("qual-", "perf-"))
         row = db.execute("SELECT stamp,mcu_boot,prior_run,owner_pid FROM pressure_trains WHERE session=? AND token=?",
                          (session, self.digest)).fetchone()
         if row is None:
@@ -141,6 +147,8 @@ class PressureSession:
             raise ValueError("Missing live Pressure qualification capability")
 
     def accept_probe(self, raw):
+        if self.performance:
+            pressure_cadence_report.validate_attended_handshake(raw)
         rows = raw["results"]
         if (raw["profile"] != "SAFE" or raw["aborted"] is not False or raw.get("reset_report")
                 or raw.get("startup_reset_report") or raw["summary"] != dict(total=3, passed=3, failed=0)
@@ -222,11 +230,15 @@ def collect(session, directory, scope_type=PressureSession):
     with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as db:
         scope = scope_type(db, session, os.environ.pop(scope_type.permit_env))
         for profile, filename in (("SAFE", "probe.json"), ("FULL", scope.filename)):
+            if scope.performance:
+                time.sleep(contract.PERF_DRAIN_S)
+                if not scope.allowed():
+                    raise ValueError("Pressure permit expired during log export")
             path = directory / filename
             args = uart.build_parser().parse_args([
                 "--profile", profile, "--port", contract.LC001_UART, "--fast-fail-on-missing-hello",
                 "--checkpoint-reset", "--timeout-ms", "600000" if scope.selector == 2019 else "160000", "--out", str(path),
-                *(["--skip-goodbye"] if profile == "SAFE" else []),
+                *(["--skip-goodbye"] if profile == "SAFE" and not scope.performance else []),
             ])
             result = uart.run(args, attended_pressure=scope)
             if result:

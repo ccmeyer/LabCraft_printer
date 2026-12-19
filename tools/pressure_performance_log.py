@@ -1,0 +1,185 @@
+"""Read the separate USART1 observer on the attended LC-001 Pressure image."""
+from contextlib import contextmanager
+import hashlib
+import re
+import shlex
+import subprocess
+import time
+
+
+# A fixed, unprivileged command. Preflight ends here, before opening any tty.
+INVENTORY = r"""
+from pathlib import Path
+import os, stat, subprocess
+
+def adapter():
+    matches = []
+    for tty in Path('/sys/class/tty').glob('ttyUSB[0-9]*'):
+        for usb in (tty / 'device').resolve(strict=True).parents:
+            if (usb / 'idVendor').exists():
+                if [(usb / key).read_text().strip() for key in ('idVendor','idProduct')] == ['10c4','ea60']:
+                    matches.append(tty)
+                break
+    if len(matches) != 1:
+        raise RuntimeError('Expected exactly one CP2102 debug adapter')
+    tty, = matches
+    node = Path('/dev') / tty.name
+    device = os.makedev(*map(int, (tty / 'dev').read_text().split(':')))
+    info = node.lstat()
+    if not stat.S_ISCHR(info.st_mode) or info.st_rdev != device or not os.access(node, os.R_OK):
+        raise RuntimeError('Debug adapter unavailable')
+    return node, device
+
+node, device = adapter()
+busy = subprocess.run(['fuser', str(node)], capture_output=True)
+if busy.returncode != 1 or busy.stdout or busy.stderr:
+    raise RuntimeError('Cannot confirm unused debug adapter')
+print('CP2102', node, device, flush=True)
+"""
+
+READER = r"""
+import fcntl, select, sys, termios, time
+
+fd = os.open(node, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK | os.O_NOFOLLOW)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if os.fstat(fd).st_rdev != device or adapter() != (node, device):
+        raise RuntimeError('Debug device changed')
+    saved = termios.tcgetattr(fd)
+    raw = termios.tcgetattr(fd)
+    raw[:6] = [0, 0, termios.CLOCAL | termios.CREAD | termios.CS8, 0, termios.B115200, termios.B115200]
+    raw[6][termios.VMIN], raw[6][termios.VTIME] = 1, 0
+    try:
+        termios.tcsetattr(fd, termios.TCSANOW, raw)
+        end = time.monotonic() + int(sys.argv[1])
+        tail = b''
+        remaining = 1024 * 1024
+        print('READY', flush=True)
+        while time.monotonic() < end:
+            ready, _, _ = select.select([0, fd], [], [], 0.5)
+            if 0 in ready:
+                break
+            if fd not in ready:
+                continue
+            data = os.read(fd, 4096)
+            if not data:
+                raise RuntimeError('Debug adapter disconnected')
+            *lines, tail = (tail + data).split(b'\n')
+            tail = tail[-1024:]
+            for line in lines:
+                start = line.find(b'[Perf]')
+                if start != -1:
+                    remaining -= len(line)
+                    if remaining < 0:
+                        raise RuntimeError('Debug export exceeded limit')
+                    sys.stdout.buffer.write(line[start:].rstrip(b'\r') + b'\n')
+        else:
+            raise RuntimeError('Debug capture expired')
+    finally:
+        termios.tcsetattr(fd, termios.TCSANOW, saved)
+finally:
+    os.close(fd)
+print('CLOSED', flush=True)
+"""
+
+
+def command(host, key, *, seconds=None):
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.:-]*", host):
+        raise ValueError("Invalid Pi hostname")
+    cmd = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+           "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"]
+    if key:
+        cmd.extend(["-i", str(key.resolve(strict=True))])
+    source = INVENTORY
+    if seconds is not None:
+        if type(seconds) is not int or not 600 <= seconds <= 2700:
+            raise ValueError("Invalid debug observer lifetime")
+        source += READER
+    return cmd + ["labcraft@" + host, "python3 -I -B -u -c " + shlex.quote(source)
+                  + (f" {seconds}" if seconds is not None else "")]
+
+
+@contextmanager
+def capture(root, host, key, seconds):
+    path = root / "pressure-performance.log"
+    with path.open("xb") as log, (root / "debug-reader.stderr").open("xb") as errors:
+        proc = subprocess.Popen(command(host, key, seconds=seconds), stdin=subprocess.PIPE,
+                                stdout=log, stderr=errors)
+        try:
+            deadline = time.monotonic() + 15
+            while proc.poll() is None and time.monotonic() < deadline:
+                if path.read_bytes().splitlines()[1:2] == [b"READY"]:
+                    break
+                time.sleep(0.1)
+            else:
+                raise ValueError("CP2102 observer unavailable before flash. See debug-reader.stderr")
+            yield path
+        finally:
+            proc.stdin.close()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()  # Only our own local ssh child. Remote EOF and lifetime also bound the reader.
+                proc.wait(timeout=5)
+                raise ValueError("Debug reader cleanup unverified")
+        if proc.returncode or not path.read_bytes().endswith(b"CLOSED\n"):
+            raise ValueError("Incomplete CP2102 capture. Inspect the log and release receipts")
+
+
+TASKS = {"IDLE", "Tmr Svc", "LED", "LEDFade", "Orch", "MotorInit", "Heartbeat", "PRNT",
+         "Wdog", "Status", "Pressure", "PRegP", "PRegR"}
+# Orchestrator::createHomeWorkers allocates all five workers at the first home.
+HOME_TASKS = {"HomeX", "HomeY", "HomeZ", "HomePR_P", "HomePR_R"}
+INTERVALS = "loopP loopR freshP freshR dispatch ackwait statusTx statusGap pulseP pulseR phase".split()
+SECTIONS = "sample target response quiet recovery admission arm".split()
+
+
+def verify(path, runs, *, open_air=False):
+    """Replay only after restoration. Missing, interrupted or mixed sessions never qualify."""
+    data = path.read_bytes()
+    lines = iter(data.decode("ascii").splitlines())
+    if (not re.fullmatch(r"CP2102 /dev/ttyUSB\d+ \d+", next(lines, "")) or next(lines, "") != "READY"
+            or not runs or len(set(runs)) != len(runs)):
+        raise ValueError("Missing observer identity or repeated run")
+    summaries = []
+    for generation, run in enumerate(runs, 1):
+        number = 0
+
+        def take(pattern):
+            nonlocal number
+            row = next(lines, "")
+            match = re.fullmatch(r"\[Perf\] " + str(number) + " " + pattern, row)
+            if not match:
+                raise ValueError(f"Incomplete or invalid pressure summary for run {run} line {number}: {row[:150]}")
+            number += 1
+            return match.groups()
+
+        identity = f"id={run} generation={generation}"
+        elapsed, = take(r"begin v=1 " + identity + r" ms=(\d+) flags=0")
+        heap, minimum, scan, tasks, retired, words = map(int, take(
+            r"memory heap=(\d+) minimum=(\d+) scan_us=(\d+) tasks=(\d+) flash_n=(\d+) flash_words=(\d+)"))
+        expected = TASKS | HOME_TASKS if open_air and generation >= 3 else TASKS
+        if tasks != len(expected) or not 0 < minimum <= heap or bool(retired) != bool(words):
+            raise ValueError("Invalid memory inventory")
+        stack = {}
+        for _ in range(tasks):
+            name, spare = take(r"stack (.+) words=([1-9]\d*)")
+            stack[name] = int(spare)
+        if set(stack) != expected:
+            raise ValueError("Unexpected live task inventory")
+        take(r"status attempts=\d+,\d+ sent=\d+,\d+ pending=0")
+        for port in (0, 1):
+            take(fr"port={port} rejects=\d+ starts=\d+ holds=\d+(?:,\d+){{6}}")
+        for name in INTERVALS:
+            count, bins = take(name + r" n=(\d+) us=\d+,\d+,\d+ bins=(\d+(?:,\d+){5})")
+            if sum(map(int, bins.split(","))) != int(count):
+                raise ValueError("Inconsistent interval histogram")
+        for name in SECTIONS:
+            take("critical " + name + r" n=\d+ us=\d+,\d+,\d+")
+        take(r"updates n=\d+ us=\d+,\d+\.\d{3},\d+")
+        take("end " + identity + " flags=0")
+        summaries.append(dict(run_id=run, generation=generation, elapsed_ms=int(elapsed),
+                              minimum_heap_bytes=minimum, scan_us=scan, stack_words=stack))
+    if list(lines) != ["CLOSED"]:
+        raise ValueError("Unexpected extra sessions or incomplete debug capture")
+    return dict(path=str(path), sha256=hashlib.sha256(data).hexdigest(), sessions=summaries)

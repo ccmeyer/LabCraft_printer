@@ -181,6 +181,8 @@ class PressurePort:
             self.frames.clear()
             self.frames.append(_selftest_done(u, self.run, 2, 2, aborted=True))
         elif cmd == u.CMD_GOODBYE:
+            if self.fault == "perf-bad-bye" and self.starts == ["SAFE"]:
+                number += 1
             self.frames.extend([_bye_ack(u, seq), _bye_done(u, seq, number)])
         else:
             pytest.fail(f"Unexpected control command {cmd}")
@@ -354,7 +356,7 @@ def test_reduced_home_grant_is_exclusive():
 @pytest.mark.parametrize(("motion", "fault"), [
     (motion, fault) for motion in (False, True)
     for fault in (None, "probe", "boot", "revoke-home", "revoke-pressure", "expire-home", "expire-pressure", "uart-loss")
-] + [(False, fault) for fault in ("old-build", "old-timers", "changed-capability", "missing", "conflict",
+] + [(False, fault) for fault in ("perf", "perf-bad-bye", "old-build", "old-timers", "changed-capability", "missing", "conflict",
                                   "series", "series-loss", "series-wrong-channel", "series-missing-capability",
                                   "series-short-gap", "series-unfinished", "reduced", "reduced-pair",
                                   "reduced-wrong-port", "reduced-early", "reduced-guard")])
@@ -384,6 +386,10 @@ def test_attended_dispatch_to_release(pilot, bench, cadence_report, monkeypatch,
             control.hil_request_close(root, key)
 
     rows = cadence_report["results"]
+    if fault in ("perf", "perf-bad-bye"):
+        monkeypatch.setitem(pilot.worker, "M45_PRESSURE_IMAGE", hashlib.sha256(pilot.corrected).hexdigest())
+        monkeypatch.setattr(attended, "time", SimpleNamespace(sleep=lambda _: None))
+        monkeypatch.setitem(pilot.worker, "PERF_DRAIN_S", 0)
     stamp = contract.pilot_build_stamp(pilot.corrected)
     if motion:
         rows = rows[:2] + [dict(test_id=2002, name="motion_absolute_move_bounds_full",
@@ -417,7 +423,7 @@ def test_attended_dispatch_to_release(pilot, bench, cadence_report, monkeypatch,
                     rows[7]["metrics"]["h_ready"] = 2976
                 if fault == "reduced-guard":
                     guard_failure(rows)
-            elif count > 1:
+            elif count > 1 or fault in ("perf", "perf-bad-bye"):
                 ordinal = 1 + port.starts.count("FULL")
                 port.resumes = 0
                 rows[0]["metrics"]["pr_qual"] = int(fault != "series-missing-capability")
@@ -459,10 +465,12 @@ def test_attended_dispatch_to_release(pilot, bench, cadence_report, monkeypatch,
         f"--{action}-id", key, "--attended-confirmation", confirmation, "--pressure-trains", str(count),
         "--pilot-machine-uuid", pilot.uuid, "--execute", "--bench-mode", "--pilot-expires-utc", expiry)
     remote = report["remote_roundtrip"]
-    assert (code == 0) == (fault in (None, "series", "reduced", "reduced-pair")), remote.get(action.replace("-", "_"), remote)
+    assert (code == 0) == (fault in (None, "perf", "series", "reduced", "reduced-pair")), remote.get(action.replace("-", "_"), remote)
+    if fault == "perf":
+        assert remote["attended_2104"]["probe_run_id"] not in (0, port.run)
     second_failure = fault in ("series-loss", "series-wrong-channel", "series-short-gap", "series-unfinished")
     attempted = 3 if fault == "series" else 2 if second_failure or fault == "reduced-pair" else 1
-    assert port.starts == (["SAFE"] if fault in ("probe", "old-build", "old-timers", "series-missing-capability", "reduced-wrong-port")
+    assert port.starts == (["SAFE"] if fault in ("probe", "perf-bad-bye", "old-build", "old-timers", "series-missing-capability", "reduced-wrong-port")
                            else ["SAFE", "FULL"] * attempted), remote
     if fault == "reduced-guard":
         evidence = runner.save_pressure_failure(report, key, pilot.commit, pilot.root)

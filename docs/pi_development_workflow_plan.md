@@ -917,7 +917,8 @@ to powered operations. Offline replay evidence and fixture sources are under
 ### Passive Production checks
 
 Use a fresh UUID and the exact pushed HEAD carrying the pinned 311,632-byte
-Production, 319,376-byte M1B.2B Pressure or 323,808-byte revised M1B.3A PressureHome image. All paths check the complete
+Production, 319,376-byte M1B.2B Pressure, 323,808-byte revised M1B.3A PressureHome,
+reviewed M1B.3B limit image or 340,816-byte M4.5C Pressure image. All paths check the complete
 SHA-256 in `tools/hil_pilot_contract.py`. Rebuilding changes the stamp and requires
 review of the new digest. The attended fixture requires both pressure sensors connected,
 both outlets head-free, empty gripper, ambient pressure, motor power inhibited
@@ -949,6 +950,35 @@ $evidence = Join-Path $env:LOCALAPPDATA 'LabCraft\qualification\production-head-
 # Use the attending operator and the actual approved expiry for the live run.
 .\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host 192.168.0.51 --run-id $run --production-service-candidate $candidate --output-root $evidence --operator $operator --expires-utc $expiry --attended-confirmation "I authorize the attended passive Production checks on idle LC-001" --execute
 ```
+
+### Pressure performance capture
+
+Only the M4.5C Pressure image pinned by `M45_PRESSURE_IMAGE` adds automatic
+USART1 observation to the timed passive and open-air 2104 procedures. Keep the
+single CP2102 (USB `10c4:ea60`) connected to the Pi and close all serial viewers.
+Before requesting attendance, use the normal status, sync, validate and bench
+lock trial. With the same host and key, `pressure_performance_log.command(host, key)`
+builds the read-only SSH inventory command. It checks the USB identity, device
+node, read access and `fuser` results without opening a port. No manual switch
+exercise is needed. Include debug observation in each attended grant.
+
+After the repeated lock trial, a separate unprivileged SSH reader must open
+the unique CP2102 for input at 115200 8N1 and signal readiness before the
+firmware wrapper runs. It sends nothing to the controller. It restores the
+terminal settings and closes on stdin EOF or expiry. The reader cannot command
+the main UART, grant a permit or delay the wrapper's automatic release recovery.
+Allow 1.1 seconds for each post-shutdown export before the next session. The
+2104 selector probe also requires a correlated orderly shutdown on this image.
+
+Review `pressure-performance.log` in the external timed run directory alongside
+`timing.json`, the original qualification receipts and final status. The passive
+sequence has six summaries (initial SAFE, four selectors and same-image SAFE).
+Open-air runs have initial SAFE and a probe and workload summary per train.
+The release does not export these summaries. Check the run IDs, generations,
+zero flags, task inventory and histogram totals. A missing or partial report
+leaves performance unqualified even when the underlying service checks pass.
+Preserve partial logs and `debug-reader.stderr`. Confirm released firmware,
+SAFE and normal access before any further work. Do not automatically retry.
 
 ### LC-001 bench mode
 
