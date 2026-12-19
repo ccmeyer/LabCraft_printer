@@ -8,6 +8,7 @@
 #include "Orchestrator.h"
 #include "PressureRegulator.h"
 #include "PressureQualification.h"
+#include "PressureLimitTrial.h"
 #include "stm32f4xx_hal.h"
 #include "FreeRTOS.h"
 #include "queue.h"
@@ -176,6 +177,15 @@ bool Printer::startPressurePulses(bool print, bool refuel, bool requireReady, Pr
       (!PrinterControlPolicy::isCommandCancelled(_control, _activeGeneration) &&
        !(_pauseBeforePulse && _control.pauseRequested)));
   if (row) {
+#if LC_STAGED_LIMIT
+    if (limitTrial().active()) {
+      auto* selected = PressureRegulator::tryGet(row->port);
+      auto* drive = row->port ? Stepper::stepperR() : Stepper::stepperP();
+      allowStart = allowStart && selected && drive && !selected->isValveOpen() &&
+                   !(GPIOG->IDR & (GPIO_PIN_13 | GPIO_PIN_14)) &&
+                   limitTrial().admit(row->port, drive->getPosition());
+    }
+#endif
 #if LC_REDUCED_HOME
     allowStart = allowStart && reducedInterlocks(row->port, true) &&
         reducedHome().admit(reducedObservation(row->port));
@@ -195,6 +205,10 @@ bool Printer::startPressurePulses(bool print, bool refuel, bool requireReady, Pr
     // Observe the same port immediately after the timer starts. No logging in this section.
     row->position = (print ? Stepper::stepperP() : Stepper::stepperR())->getPosition();
     row->vent = PressureRegulator::tryGet(row->port)->isValveOpen();
+#if LC_STAGED_LIMIT
+    if (limitTrial().active())
+      limitTrial().pulse(row->position, row->start, row->startUs, row->startAge);
+#endif
 #if LC_REDUCED_HOME
     reducedHome().started(row->port, row->position);
 #endif
@@ -409,6 +423,9 @@ void Printer::taskLoop() {
         while (PrinterControlPolicy::shouldPauseAtDropletBoundary(
             _control, cmd.controlGeneration, _remaining)) {
           PrinterControlPolicy::acknowledgePause(_control, true);
+#if LC_STAGED_LIMIT
+          if (limitTrial().phase == PressureLimitTrial::Returning) limitTrial().paused = true;
+#endif
 #if LC_REDUCED_HOME
           taskENTER_CRITICAL();
           if (reducedHome().phase == ReducedHomeTrial::Phase::Homing) reducedHome().paused = true;
@@ -500,7 +517,11 @@ void Printer::taskLoop() {
       TickType_t periodTicks = pdMS_TO_TICKS(1000u / rateHz);
       if (periodTicks == 0) periodTicks = 1;
       const bool paired = cmd.mode == PulseMode::BOTH && LC_PRESSURE_PORTS > 1;
-      const uint32_t spacingUs = paired ? PairedPulseClock::intervalUs(rateHz) : 0u;
+      const uint32_t spacingUs = paired ? PairedPulseClock::intervalUs(rateHz) :
+#if LC_STAGED_LIMIT
+          limitTrial().active() ? 50000u :
+#endif
+          0u;
       TickType_t nextPhaseTick = xTaskGetTickCount();
       const TickType_t readyPollTicks = pdMS_TO_TICKS(2);
 
@@ -526,7 +547,12 @@ void Printer::taskLoop() {
         // Once armed, drain the one-shot even on cancel. Never admit a new start here.
         while (finishing || !commandCancelled()) {
           const uint32_t left = _pairedClock.remaining(TIM5->CNT, intervalUs, prepareRefuel);
-          const auto state = PairedPulseClock::check(!paired || pulseClockRunning(),
+          const auto state = PairedPulseClock::check(
+#if LC_STAGED_LIMIT
+              !spacingUs || pulseClockRunning(),
+#else
+              !paired || pulseClockRunning(),
+#endif
               valveTimersIdle(), left, xTaskGetTickCount() - begin, intervalUs);
           if (state == PairedPulseClock::Window::Ready) return true;
           if (state == PairedPulseClock::Window::Fault) {
@@ -544,6 +570,11 @@ void Printer::taskLoop() {
         if (!waitForWindow(0u, false, true)) return false;
         const bool done = (timer->Instance->SR & TIM_SR_UIF) != 0u;
         if (_cadence.active && _cadence.size) _cadence.rows[_cadence.size - 1].completed = done;
+#if LC_STAGED_LIMIT
+        taskENTER_CRITICAL();
+        if (limitTrial().active()) limitTrial().finish(done);
+        taskEXIT_CRITICAL();
+#endif
 #if LC_REDUCED_HOME
         taskENTER_CRITICAL();
         if (_cadence.active) reducedHome().finished(done);
@@ -563,6 +594,13 @@ void Printer::taskLoop() {
         if (!waitForWindow(spacingUs, !print)) return false;
         TickType_t waitStart = xTaskGetTickCount();
         PressureCadencePulse* row = nullptr;
+#if LC_STAGED_LIMIT
+        PressureCadencePulse single{};
+        if (limitTrial().active()) {
+          single.port = print ? 0 : 1;
+          row = &single;
+        }
+#endif
         if (_cadence.active) {
           static_assert(configTICK_RATE_HZ == 1000, "Cadence timestamps require millisecond RTOS ticks");
           // Report the firing deadline, even when refuel preparation starts early.
@@ -684,6 +722,9 @@ void Printer::taskLoop() {
 
         _totalDispensed++;
         _remaining--;
+#if LC_STAGED_LIMIT
+        if (limitTrial().phase == PressureLimitTrial::Finished) _remaining = 0;
+#endif
       }
       if (_timerFailed) {
         // A failed start or missing rollover cannot leave a valve driven.

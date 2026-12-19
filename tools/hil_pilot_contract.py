@@ -17,6 +17,7 @@ PRODUCTION_SERVICE_CONFIRMATION = "I authorize the attended passive Production c
 PRODUCTION_SERVICE_IMAGE = "6b934b22bf6bd60e366454e432694883a816a50e6eb916e64d501ea725fd9fca"
 M1B_PRESSURE_IMAGE = "1179ab8fb3149be0d6cea49b5d0ba80aebdaaf66463b1b40bb40868a60bdff3b"
 REDUCED_HOME_IMAGE = "d89c55cbfdaf12fcb274a35f018b00b3341c23b995671097ad1586677255276a"
+STAGED_IMAGES = {"refuel": "7bcb410c77b07e204413e44a459aac9f586a273bc87bc37eef7579226045c27a", "print": "42e9ecd9a922d3e9901a849bd1720b9784ed274d0c7e3130c2368ce3636a1684"}
 RECOVER_2019 = "I confirm LC-001 is stationary with Z supported and motor power inhibited for release-only recovery"
 ATTENDED_2019 = "I authorize one attended Production 2019 on inhibited LC-001"
 ATTENDED_PRINT = "I authorize one attended printer head calibration and full array on LC-001"
@@ -41,11 +42,15 @@ ATTENDED_FIXTURES = {
 }
 
 
-def pressure_confirmation(count, reduced_home=False):
+def pressure_confirmation(count, reduced_home=False, staged_home=None):
     if type(count) is not int or not 1 <= count <= 10:
         raise ValueError("Choose 1 to 10 open-air trains")
     if type(reduced_home) is not bool or (reduced_home and count > 2):
         raise ValueError("Reduced home permits refuel once or refuel then print")
+    if staged_home is not None:
+        if reduced_home or count != 1 or staged_home not in ("print", "refuel"):
+            raise ValueError("Staged home permits exactly one selected regulator")
+        return f"I authorize one attended {staged_home} limit trial staged at 70000 on LC-001 after passive switch verification"
     if reduced_home:
         if count == 1:
             return "I authorize one attended reduced-threshold refuel home during 2104 on LC-001"
@@ -58,8 +63,9 @@ def pressure_confirmation(count, reduced_home=False):
 def fixture_grant(action, request, *, preview=False):
     count = request.get("pressure_trains", 1)
     reduced = request.get("reduced_home", False)
-    pressure_phrase = pressure_confirmation(count, reduced)
-    if (reduced or count != 1) and action != "attended-2104":
+    staged = request.get("staged_home")
+    pressure_phrase = pressure_confirmation(count, reduced, staged)
+    if (reduced or staged or count != 1) and action != "attended-2104":
         raise ValueError("Pressure train repetitions require their own attended 2104 grant")
     selected = [(key, phrase) for key, phrase in ATTENDED_FIXTURES.values() if request.get(key) is not None]
     if not selected and action not in ATTENDED_FIXTURES:
@@ -127,13 +133,22 @@ def pilot_build_stamp(image):
 
 def service_image_allowed(digest):
     # The passive suite may also qualify this exact Production-based bench build.
-    return digest in (PRODUCTION_SERVICE_IMAGE, M1B_PRESSURE_IMAGE, REDUCED_HOME_IMAGE)
+    return digest in (PRODUCTION_SERVICE_IMAGE, M1B_PRESSURE_IMAGE, REDUCED_HOME_IMAGE, *STAGED_IMAGES.values())
 
 
-def check_pressure_profile(data, count, reduced_home=False):
-    pressure_confirmation(count, reduced_home)
+def check_pressure_profile(data, count, reduced_home=False, staged_home=None):
+    pressure_confirmation(count, reduced_home, staged_home)
     if b"pressure_session_probe" not in data or b"trace_2104=1" not in data:
         raise ValueError("Open-air 2104 requires the reviewed pressure trace build")
+    if staged_home:
+        marker = b"limit_2104=1;l_port=" + (b"1" if staged_home == "refuel" else b"0")
+        if (hashlib.sha256(data).hexdigest() != STAGED_IMAGES[staged_home] or marker not in data
+                or b"pr_qual=1" not in data or b"home_2104=" in data or b"timer_2104=" in data
+                or b"pressure_sweep_summary_s2301" in data):
+            raise ValueError("Staged home requires the exact reviewed image for this regulator")
+        return
+    if b"limit_2104=" in data:
+        raise ValueError("Staged image requires its own attended grant")
     if reduced_home:
         if (hashlib.sha256(data).hexdigest() != REDUCED_HOME_IMAGE or b"home_2104=1" not in data
                 or b"pr_qual=1" not in data or b"timer_2104=" in data or b"pressure_sweep_summary_s2301" in data):
@@ -146,7 +161,9 @@ def check_pressure_profile(data, count, reduced_home=False):
 
 
 def pilot_images(commits, read_image, release, *, single_candidate=False, pressure_freshness=False, production_service=False,
-                 pressure_trains=None, reduced_home=False):
+                 pressure_trains=None, reduced_home=False, staged_home=None):
+    if staged_home is not None and (pressure_trains is None or not single_candidate or production_service or pressure_freshness):
+        raise ValueError("Staged home requires a dedicated 2104 grant")
     if reduced_home and pressure_trains is None:
         raise ValueError("Reduced home requires attended 2104")
     expected = 1 if single_candidate or pressure_freshness or production_service else 2
@@ -158,7 +175,7 @@ def pilot_images(commits, read_image, release, *, single_candidate=False, pressu
     for commit in commits:
         data = read_image(commit)
         if pressure_trains is not None:
-            check_pressure_profile(data, pressure_trains, reduced_home)
+            check_pressure_profile(data, pressure_trains, reduced_home, staged_home)
         stamp = pilot_build_stamp(data)
         if stamp in stamps:
             raise ValueError("The two candidates and release require distinguishable build stamps")
@@ -167,6 +184,31 @@ def pilot_images(commits, read_image, release, *, single_candidate=False, pressu
     if production_service and not service_image_allowed(images[0]["sha256"]):
         raise ValueError("The candidate differs from the pinned service images")
     return images
+
+
+def verify_switch_session(db, current, candidate, port, boot):
+    """Under exclusive custody, require the preceding closed service session on this Pi."""
+    import json
+
+    row = db.execute("SELECT id,state,close_requested,boot,report FROM sessions WHERE id<>? ORDER BY rowid DESC LIMIT 1",
+                     (current,)).fetchone()
+    if not row or row[1:4] != ("closed", 0, boot):
+        raise ValueError("Missing closed passive session on this Pi boot")
+    report = json.loads(row[4] or "{}")
+    service = report.get("production_service", {})
+    observed = service.get("service_report", {})
+    binding = observed.get("binding", {})
+    switches = [r["details"] for r in observed.get("host_checks", []) if r.get("name") == "ambient-pressure"
+                and r.get("pass") is True]
+    if (report.get("status") != "passed" or report.get("final_evidence_verified") is not True
+            or report.get("bench_exit", {}).get("result", {}).get("restored") is not True
+            or service.get("status") != "passed" or observed.get("status") != "passed" or observed.get("session") != row[0]
+            or binding.get("machine_uuid") != LC001_MACHINE_UUID or binding.get("commit") != candidate["commit"]
+            or binding.get("image") != candidate["sha256"] or candidate["sha256"] != STAGED_IMAGES[port]
+            or len(switches) != 1 or switches[0].get("sw") != 5 or switches[0].get("lp") != int(port == "refuel")
+            or any(not 100 <= switches[0].get(k, 0) < 45000 for k in ("ph", "rh"))):
+        raise ValueError("Staged home requires the preceding verified switch check and restoration on this image")
+    return row[0]
 
 
 def pressure_freshness_evidence(raw):

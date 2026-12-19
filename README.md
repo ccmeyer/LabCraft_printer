@@ -4853,6 +4853,15 @@ powershell -ExecutionPolicy Bypass -File firmware/scripts/run_fw_checks.ps1 -Con
 
 This produces `firmware/artifacts/pressure/LabCraft_firmware_pressure_home.bin`. All optional profiles leave the tracked Production binary alone. HIL requires a separate reviewed candidate commit with the exact built bytes at the canonical artifact path. Never merge the bench image into the release branch. See the [attended workflow](docs/pi_development_workflow_plan.md#lab-18-attended-open-air-2104).
 
+For [M1B.3B staged automatic home](docs/pi_development_workflow_plan.md#staged-automatic-home), build each fixed bench profile separately.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File firmware/scripts/run_fw_checks.ps1 -Config Debug -DiagnosticsProfile PressureLimitRefuel
+powershell -ExecutionPolicy Bypass -File firmware/scripts/run_fw_checks.ps1 -Config Debug -DiagnosticsProfile PressureLimitPrint
+```
+
+These produce `LabCraft_firmware_limit_refuel.bin` and `LabCraft_firmware_limit_print.bin` under the ignored `firmware/artifacts/pressure/` directory. Each image requires an inhibited manual switch check before its own attended powered trial. Use `--staged-home refuel` or `--staged-home print` with its matching candidate. Never combine this with repeats or reduced home.
+
 To build the full Developer diagnostics with the same compiler settings, select that profile explicitly:
 
 ```powershell

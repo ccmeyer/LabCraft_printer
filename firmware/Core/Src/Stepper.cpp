@@ -6,6 +6,7 @@
  */
 
 #include "Stepper.h"
+#include "PressureLimitTrial.h"
 #include "ExtiDebounce.h"
 #include "MotionLimitDebounceTimer.h"
 #include "MotionResumePolicy.h"
@@ -1730,6 +1731,15 @@ void Stepper::cancelMove() {
 }
 
 void Stepper::_stepTick() {
+#if LC_STAGED_LIMIT
+  // The regulator task may be suspended during vented positioning. Withhold
+  // the very next STEP toggle on contact, through debounce and dispatch.
+  if (_togglesRemaining && _axis == (PressureLimitTrial::Port ? R_AXIS : P_AXIS)) {
+    auto& trial = limitTrial();
+    const auto pin = PressureLimitTrial::Port ? GPIO_PIN_14 : GPIO_PIN_13;
+    if (trial.blockEdge(_direction, _pos, (GPIOG->IDR & pin) != 0, HAL_GetTick())) return;
+  }
+#endif
   #if (LC_STEPPER_ISR_INSTRUMENTATION_ENABLE != 0)
   const bool instrumentThisAxis = stepperInstrumentationAxis(_axis);
   const uint32_t instrumentationEntryCycle = instrumentThisAxis ? stepperCycleNow() : 0u;

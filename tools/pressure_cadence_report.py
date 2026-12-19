@@ -61,13 +61,14 @@ def _timer_evidence(rows):
 
 def analyze(report):
     rows = report["results"]
-    ids = [1006, 1041, 2148, 2104, *range(2150, 2170)]
+    staged = bool(rows and {"limit_2104", "l_port"} & rows[0]["metrics"].keys())
+    ids = [1006, 1041, 2148, 2104, *range(2150, 2153 if staged else 2170)]
     if (report["profile"] != "FULL" or report["aborted"] is not False or report.get("reset_report")
             or report.get("startup_reset_report") or [row["test_id"] for row in rows] != ids):
         raise ValueError("Incomplete or unsuccessful open-air pressure run")
-    gaps = _timer_evidence(rows[4:])
+    gaps = [] if staged else _timer_evidence(rows[4:])
     if (any(row["pass"] is not True for row in rows)
-            or report["summary"] != {"total": 24, "passed": 24, "failed": 0}):
+            or report["summary"] != {"total": len(ids), "passed": len(ids), "failed": 0}):
         raise ValueError("Incomplete or unsuccessful open-air pressure run")
     validate_attended_handshake(report)
     stamp = rows[0]["metrics"].get("build_epoch")
@@ -78,6 +79,13 @@ def analyze(report):
         raise ValueError("Missing candidate build or boot witness")
     summary = rows[3]["metrics"]
     qualified = rows[0]["metrics"].get("pr_qual") == 1
+    if staged:
+        try:
+            result = _staged_limit(report)
+        except KeyError as exc:
+            raise ValueError(f"Missing staged observation {exc}") from exc
+        return dict(status="complete", build_stamp=stamp, boot=boot, home_ms=rows[2]["metrics"]["home_ms"],
+                    min_start_gap_us=summary["min_us"], completed_timers=summary["done"], staged_limit=result)
     if qualified:
         home = verify_train(report)
     if (rows[2]["metrics"].get("channels") != 2 or [summary[k] for k in ("idle", "count", "complete")] != [1, 20, 1]
@@ -187,7 +195,62 @@ def _automatic_home(rows):
                 partner_started_before_ready=restart < ready, witness=h)
 
 
-def verify_train(report, ordinal=None):
+def _staged_limit(report):
+    rows = report["results"]
+    build = rows[0]["metrics"]
+    port = build.get("l_port")
+    if (type(port) is not int or port not in (0, 1) or rows[2]["name"] != "pressure_home"
+            or any(build.get(k) != 1 for k in ("limit_2104", "attended_2104", "pr_qual", "trace_2104"))
+            or {"home_2104", "timer_2104", "h_port"} & build.keys()):
+        raise ValueError("Wrong staged build or channel")
+    home = verify_train(report, staged=True)
+    m, a, b, c = (r["metrics"] for r in rows[3:])
+    if (home["channels"] != 2 or home["trace_ch"] != port
+            or any(type(n) is not int or not 0 <= n <= 0xffffffff for r in rows[3:] for n in r["metrics"].values())
+            or any(r["name"] != "queued_pulse" or r["metrics"]["ch"] != port for r in rows[4:])):
+        raise ValueError("Invalid staged measurements")
+    target, tolerance = HOME_BANDS[port]
+    if (m["idle"] != 1 or m["complete"] != 1 or m["fault"] or m["phase"] != 8 or m["stage"] != 70000
+            or not 0 < m["after"] <= 997 or m["after"] + 3 != m["count"] or m["count"] != m["done"]
+            or not 50000 <= m["min_us"] <= 15000000 or m["age"] > 20 or not 0 < m["run"] <= 80000
+            or not 0 < m["sc"] < 512 or not 0 < m["ec"] < 192 or not 1550 <= a["ambient"] <= 1725
+            or not 0 < a["move"] <= 25021 or not 100 <= a["setup"] <= 15001
+            or abs(a["settled"] - target) > tolerance or not 70000 <= a["first"] < 95000
+            or not a["first"] <= a["trip"] == a["stop"] <= 100000):
+        raise ValueError("Incomplete staged travel, timer or idle evidence")
+    if m["origin"] == 2:
+        matched = (b["raw"] == b["confirm"] == 1 and b["edge"] == a["trip"] < 100000
+                   and (a["at"] - b["edge_at"]) % (2**32) <= 150 and not (b["step"] or b["limit"] or b["limit_at"]))
+    else:
+        matched = (m["origin"] == b["step"] == 1 and b["limit"] == a["trip"] == 100000
+                   and (a["at"] - b["limit_at"]) % (2**32) <= 150 and not (b["raw"] or b["confirm"] or b["edge"] or b["edge_at"]))
+    if not matched:
+        raise ValueError("Ambiguous or missing natural trigger")
+    closed = (c["close"] - a["at"]) % (2**32)
+    recovered = (c["ready"] - c["close"]) % (2**32)
+    delay = (a["start"] - c["ready"]) % (2**32)
+    if (b["release"] != 1 or c["pause"] != 1 or c["vent"] != 1 or not c["seek"]
+            or c["rel"] not in range(400, 6401, 400) or c["end"] != 100 or not 0 < closed <= 12000
+            or not c["fresh"] < recovered <= 10000 or c["fresh"] > 20 or delay >= 10000
+            or abs(c["sample"] - target) > tolerance):
+        raise ValueError("Missing home, switch release or fresh recovery")
+    for i, pulse in enumerate((a, b, c)):
+        if pulse["age"] > m["age"] or not 0 < pulse["pos"] < 20000:
+            raise ValueError("Stale or out-of-range continuation")
+        if i:
+            prior = (a, b)[i-1]
+            gap = (pulse["start_us"] - prior["start_us"]) % (2**32)
+            dt = (pulse["start"] - prior["start"]) % (2**32)
+            if not m["min_us"] <= gap <= 15000000 or abs(dt * 1000 - gap) > 2000:
+                raise ValueError("Invalid continuation timing")
+    if (c["start"] - a["at"]) % (2**32) > m["run"]:
+        raise ValueError("Continuation exceeds train time")
+    return dict(channel=("print", "refuel")[port], origin="switch" if m["origin"] == 2 else "step",
+                first_steps=a["first"], stop_steps=a["stop"], completed_before=m["after"],
+                home_ms=closed, recovery_ms=recovered, next_selected_ms=delay, continuation=[a, b, c])
+
+
+def verify_train(report, ordinal=None, *, staged=False):
     """Pressure builds start on refuel and switch the recorder after each success."""
     home = report["results"][2]["metrics"]
     summary = report["results"][3]["metrics"]
@@ -208,6 +271,8 @@ def verify_train(report, ordinal=None):
             raise ValueError("Unexpected final home backoff")
         if home[f"{port}_ms"] > home["home_ms"]:
             raise ValueError("Release time exceeds total home time")
+        if staged:
+            continue
         setup = summary.get(port + "_setup")
         if type(setup) is not int or not 0 <= setup <= 0xffffffff:
             raise ValueError("Missing setup duration")
@@ -217,6 +282,8 @@ def verify_train(report, ordinal=None):
                 raise ValueError("Invalid setup observation")
         if summary[port + "5"] >= 0 and not 0 <= summary[port + "1"] <= summary[port + "5"]:
             raise ValueError("Pressure rise timestamps out of order")
+    if staged:
+        return home
     for pulse in report["results"][4:]:
         m = pulse["metrics"]
         if (type(m.get("pos")) is not int or not 0 <= m["pos"] < 100000
@@ -334,6 +401,12 @@ def decode_export(report):
                     boot=cadence["boot"], summary=counts, chunks={})
     artifact["timer_starts_us"] = [row["metrics"]["start_us"] for row in report["results"][4:]]
     artifact["completed_timers"] = cadence["completed_timers"]
+    if "staged_limit" in cadence:
+        artifact.update(home=dict(home), staged_limit=cadence["staged_limit"])
+        artifact["continuation_starts_us"] = artifact.pop("timer_starts_us")
+        artifact.update(_decode_streams(report, passed=True))
+        _verify_home_trace(artifact, channel)
+        return artifact
     if "automatic_home" in cadence:
         if counts["sc"] >= 512 or counts["ec"] >= 192:
             raise ValueError("Automatic home recorder reached capacity")
@@ -404,23 +477,27 @@ def failure_evidence(report):
 
 def _verify_home_trace(trace, port):
     events = trace["events"]
+    staged = "staged_limit" in trace
     width = (1300, 3000)[port]
     valves = [e for e in events if e["event_type"] in (2, 3)]
     if (events[0]["event_type"] != 0 or events[-1]["event_type"] != 1
-            or [e["event_type"] for e in valves] != [2, 3] * 10
+            or [e["event_type"] for e in valves] != [2, 3] * (3 if staged else 10)
             or any(e["value0"] != width for e in valves)
             or any(b["dt_ms"] < a["dt_ms"] for a, b in zip(valves, valves[1:]))):
         raise ValueError("Missing or inconsistent automatic home valve trace")
-    starts = trace["timer_starts_us"][port::2]
+    starts = trace["continuation_starts_us"] if staged else trace["timer_starts_us"][port::2]
     if any(abs((t - starts[0]) % (2**32) - 1000 * (e["dt_ms"] - valves[0]["dt_ms"])) > 2000
            for t, e in zip(starts, valves[::2])):
         raise ValueError("Automatic home valve trace differs from the timer starts")
-    index = trace["automatic_home"]["completed_pairs"] * 2
+    info = trace["staged_limit" if staged else "automatic_home"]
+    index = 0 if staged else info["completed_pairs"] * 2
     target, tolerance = HOME_BANDS[port]
     restarted = valves[index]["dt_ms"]
     # Look for the pressure loss after the vent closed. The regulator task
     # cannot record samples while it is executing the return stroke.
-    closed = restarted - trace["automatic_home"]["next_selected_ms"] - trace["automatic_home"]["recovery_ms"]
+    closed = restarted - info["next_selected_ms"] - info["recovery_ms"]
+    if staged and abs(closed - info["home_ms"]) > 2:
+        raise ValueError("Staged trace and automatic home timestamps differ")
     if not any(closed <= s["dt_ms"] < restarted and s["target"] == target and not s["flags"] & 0x20
                and 0 < s["control_pressure"] < target - tolerance for s in trace["samples"]):
         raise ValueError("No measured pressure loss before automatic home recovery")

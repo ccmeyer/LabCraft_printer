@@ -12,7 +12,8 @@
 #define LC_PRESSURE_QUALIFICATION 0
 #endif
 #define LC_REDUCED_HOME (LC_PRESSURE_QUALIFICATION == 2)
-#if LC_PRESSURE_QUALIFICATION != 0 && ((LC_PRESSURE_QUALIFICATION != 1 && !LC_REDUCED_HOME) || !LC_PRODUCTION_DIAGNOSTICS)
+#define LC_STAGED_LIMIT (LC_PRESSURE_QUALIFICATION == 3 || LC_PRESSURE_QUALIFICATION == 4)
+#if LC_PRESSURE_QUALIFICATION != 0 && ((LC_PRESSURE_QUALIFICATION != 1 && !LC_REDUCED_HOME && !LC_STAGED_LIMIT) || !LC_PRODUCTION_DIAGNOSTICS)
 #error "Pressure qualification requires the Production base"
 #endif
 
@@ -36,6 +37,7 @@ inline bool acceptsProduction(uint16_t selector, bool full, bool pressure) {
 inline bool acceptsPressure(uint16_t selector, bool full, bool pressure) {
     // Only the existing probe and the attended, trace-enabled train are additional.
     if (selector == 2149) return full == pressure;
+    if (LC_STAGED_LIMIT && (full || selector == 2019)) return false;
     return acceptsProduction(selector, full, pressure);
 }
 }

@@ -54,6 +54,10 @@ def serial_fixture(monkeypatch, fault=None):
         frames = [_hello_ack(uart, uart.SELFTEST_TRANSPORT_CAPS),
                   _queue_ack(uart, 2, 1, uart.ACK_RESULT_DUPLICATE if fault == "duplicate" else uart.ACK_RESULT_ACCEPTED)]
         if fault != "timeout" or ok:
+            if fault == "switches" and selector == 2210:
+                frames.append(_selftest_result_metrics(uart, 0, "selftest_progress", True,
+                                                       "kind=progress;stage=limit_switch_window", run_id))
+                metrics += ";sw=5;lp=1;ph=200;rh=210"
             if fault == "prompt":
                 frames.append(_selftest_result_metrics(uart, 0, "selftest_progress", True, "stage=service_z_travel_clear", run_id))
             frames.append(_selftest_result_metrics(uart, selector, name[:32], ok, metrics, run_id))

@@ -43,14 +43,16 @@ if mode == 'stale':
     sys.exit(0)
 dev = 'LC_PRODUCTION_DIAGNOSTICS=0' in sys.argv
 home = 'LC_PRESSURE_QUALIFICATION=2' in sys.argv
-pressure = home or 'LC_PRESSURE_QUALIFICATION=1' in sys.argv
+limit = next((i for i in (3, 4) if 'LC_PRESSURE_QUALIFICATION=' + str(i) in sys.argv), None)
+marker = b'limit_2104=1;l_port=' + (b'1' if (limit == 3) != (mode == 'swap-limit') else b'0') if limit else b''
+pressure = home or limit or 'LC_PRESSURE_QUALIFICATION=1' in sys.argv
 if dev or pressure:
     (p / '.cproject').write_text('CubeIDE persisted the command line override')
 if mode == 'wrong-profile':
     dev = not dev
 out = p / 'Debug/LabCraft_firmware.bin'
 out.parent.mkdir(exist_ok=True)
-""" + f"out.write_bytes(b'junk' if mode == 'incomplete' else {COMMON!r} + ({SWEEP!r} if dev else b'') + ({PROBE!r} if dev or pressure and mode != 'ignored' else b'') + (b'home_2104=1' if home != (mode == 'swap-home') else b'') + (bytes(393216) if mode == 'oversize' else b''))\n"
+""" + f"out.write_bytes(b'junk' if mode == 'incomplete' else {COMMON!r} + marker + ({SWEEP!r} if dev else b'') + ({PROBE!r} if dev or pressure and mode != 'ignored' else b'') + (b'home_2104=1' if home != (mode == 'swap-home') else b'') + (bytes(393216) if mode == 'oversize' else b''))\n"
     )
     (cube / "headless-build.bat").write_text(
         f'@echo off\n"{sys.executable}" "{helper}" %*\nexit /b %errorlevel%\n'
@@ -135,6 +137,21 @@ def test_reduced_home_profile_is_separate(builder):
     assert run(*args, "-ArtifactFileName", PRESSURE.name).returncode != 0
     assert run("-DiagnosticsProfile", "Pressure", "-ArtifactFileName", "LabCraft_firmware_pressure_home.bin").returncode != 0
     assert (project / PRESSURE.with_name("LabCraft_firmware_pressure_home.bin")).read_bytes() == COMMON + PROBE + b"home_2104=1"
+    assert not (project / PRESSURE).exists()
+    assert (project / PRODUCTION).read_bytes() == b"previous Production"
+
+
+@pytest.mark.parametrize("channel,port", [("refuel", 1), ("print", 0)])
+def test_limit_profile_requires_correct_channel_and_own_path(builder, channel, port):
+    project, run = builder
+    args = ("-DiagnosticsProfile", "PressureLimit" + channel.title())
+    result = run(*args)
+    assert result.returncode == 0, result.stdout + result.stderr
+    output = PRESSURE.with_name(f"LabCraft_firmware_limit_{channel}.bin")
+    assert run(*args, mode="swap-limit").returncode != 0
+    assert run(*args, "-ArtifactFileName", PRESSURE.name).returncode != 0
+    assert run("-DiagnosticsProfile", "Pressure", "-ArtifactFileName", output.name).returncode != 0
+    assert (project / output).read_bytes() == COMMON + f"limit_2104=1;l_port={port}".encode() + PROBE
     assert not (project / PRESSURE).exists()
     assert (project / PRODUCTION).read_bytes() == b"previous Production"
 

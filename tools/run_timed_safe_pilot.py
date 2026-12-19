@@ -193,6 +193,8 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                              AttendedConfirmation=args.attended_confirmation)
                 if getattr(args, "reduced_home", False):
                     scope["ReducedHome"] = True
+                if getattr(args, "staged_home", None):
+                    scope["StagedHome"] = args.staged_home
                 if getattr(args, "pressure_trains", 1) > 1:
                     scope["PressureTrains"] = str(args.pressure_trains)
             if motion:
@@ -237,7 +239,7 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                 analyzer = production_service if service else app_mcu_report
                 report_key = "service_report" if service else "app_report"
                 observed = probe[report_key]
-                rows = analyzer.analyze(observed["cases"] if service else observed["events"])
+                rows = (analyzer.analyze(observed["cases"], stages[0]["artifact_sha256"]) if service else analyzer.analyze(observed["events"]))
                 required = load_manifest(analyzer.SUITE).required_host_checks
                 if service:
                     witness = probe["qualification_raw"]
@@ -279,7 +281,7 @@ def execute(args, parent, *, started, started_utc, run=invoke):
             elif open_air:
                 record["pressure_traces"] = replay_pressure_trains(
                     probe, getattr(args, "pressure_trains", 1), stages[0]["live_build_stamp"], root,
-                    reduced_home=getattr(args, "reduced_home", False))
+                    reduced_home=getattr(args, "reduced_home", False), staged_home=getattr(args, "staged_home", None))
                 record["pressure_trace"] = record["pressure_traces"][0]
             else:
                 artifacts = create_run_artifacts("LC-001", output_root=root / "qualification")
@@ -343,8 +345,8 @@ def save_pressure_failure(original, run_id, candidate, root):
                 trace_status=evidence["trace_status"], guard=evidence.get("guard"))
 
 
-def replay_pressure_trains(first, count, stamp, root, *, reduced_home=False):
-    contract.pressure_confirmation(count, reduced_home)
+def replay_pressure_trains(first, count, stamp, root, *, reduced_home=False, staged_home=None):
+    contract.pressure_confirmation(count, reduced_home, staged_home)
     trials = [first, *first.get("additional_trains", [])]
     if len(trials) != count:
         raise ValueError("Incomplete pressure train inventory")
@@ -353,6 +355,8 @@ def replay_pressure_trains(first, count, stamp, root, *, reduced_home=False):
     for ordinal, trial in enumerate(trials, 1):
         raw = trial["pressure_report"]
         checked = pressure_cadence_report.analyze(raw)
+        if checked.get("staged_limit", {}).get("channel") != staged_home:
+            raise ValueError("Staged limit channel differs from the grant")
         if ("automatic_home" in checked) != reduced_home:
             raise ValueError("Pressure replay differs from the attended home grant")
         if (trial["status"] != "passed" or trial["flash_count"] != 0 or raw["run_id"] in seen
@@ -397,6 +401,7 @@ def main(argv=None):
     candidates.add_argument("--motion-candidate", help="Exact reviewed HEAD for attended head-free 2002")
     candidates.add_argument("--open-air-candidate", help="Exact reviewed HEAD for attended FULL 2104")
     parser.add_argument("--pressure-trains", type=int, default=1, help="1-10 trains under a count-specific 2104 grant")
+    parser.add_argument("--staged-home", choices=("refuel", "print"), help="One reviewed 70000-position limit trial")
     parser.add_argument("--reduced-home", action="store_true", help="PressureHome only, refuel or refuel then print")
     parser.add_argument("--attended-confirmation")
     parser.add_argument("--operator")
@@ -418,8 +423,8 @@ def main(argv=None):
             raise ValueError("A fresh attended Production motion grant is required")
         if args.motion_candidate and args.execute and args.attended_confirmation != contract.ATTENDED_2002:
             raise ValueError("A fresh attended head-free motion grant is required")
-        phrase = contract.pressure_confirmation(args.pressure_trains, args.reduced_home)
-        if (args.reduced_home or args.pressure_trains != 1) and not args.open_air_candidate:
+        phrase = contract.pressure_confirmation(args.pressure_trains, args.reduced_home, args.staged_home)
+        if (args.staged_home or args.reduced_home or args.pressure_trains != 1) and not args.open_air_candidate:
             raise ValueError("Pressure train repetitions require --open-air-candidate")
         if args.open_air_candidate and args.execute and args.attended_confirmation != phrase:
             raise ValueError("A fresh attended open-air fixture confirmation is required")
@@ -434,7 +439,7 @@ def main(argv=None):
         images = (firmware.local_pilot_images([candidate], RELEASE_TAG, head, single_candidate=True,
                                               production_service=bool(args.production_service_candidate),
                                               pressure_trains=args.pressure_trains if args.open_air_candidate else None,
-                                              reduced_home=args.reduced_home)
+                                              reduced_home=args.reduced_home, staged_home=args.staged_home)
                   if candidate else firmware.local_pilot_images(list(CANDIDATES), RELEASE_TAG, head))
         tag_commit = firmware._git_text(firmware.REPO_ROOT, "rev-parse", RELEASE_TAG + "^{commit}")
         release = firmware._git_bytes(firmware.REPO_ROOT, f"{RELEASE_TAG}:{firmware.ARTIFACT_RELATIVE_PATH}")
@@ -446,6 +451,8 @@ def main(argv=None):
             if args.production_service_candidate:
                 print(json.dumps({"run_id": args.run_id, "suite": production_service.SUITE, "images": images,
                     "release": RELEASE_TAG, "sequence": ["candidate SAFE", *production_service.CASES,
+                    *(["2210 includes inhibited print then refuel switch presses"]
+                      if images[0]["sha256"] in contract.STAGED_IMAGES.values() else []),
                     "same-image SAFE witness", "release SAFE"], "recovery_reserve_s": 600}, indent=2))
                 return 0
             if args.envelope_candidate:
@@ -467,9 +474,11 @@ def main(argv=None):
             if args.open_air_candidate:
                 print(json.dumps({"run_id": args.run_id, "action": "attended-2104", "images": images, "release": RELEASE_TAG,
                     "selector": 2149, "train_count": args.pressure_trains,
+                    "staged_home": args.staged_home,
                     "reduced_home_channels": (["refuel", "print"][:args.pressure_trains] if args.reduced_home else []),
                     "sequence": ["candidate SAFE", *(["SAFE selector probe",
-                    "home both regulators and run open-air 2104", "verify idle, export and check samples and events"] * args.pressure_trains),
+                    (f"home both, stage {args.staged_home} vented at 70000, run selected outlet to first limit and 3 more pulses"
+                     if args.staged_home else "home both regulators and run open-air 2104"), "verify idle, export and check samples and events"] * args.pressure_trains),
                     "release SAFE"], "recovery_reserve_s": 600}, indent=2))
                 return 0
             print(json.dumps({"run_id": args.run_id, "phases": STEPS, "images": images, "release": RELEASE_TAG,

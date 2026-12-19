@@ -20,10 +20,15 @@ else:
 
 
 def issue(owner, stamp, boot, prior_run, *, motion=False, envelope=False, ordinal=1, qualification=False,
-          reduced_home=False):
+          reduced_home=False, staged_home=None):
     if reduced_home and (motion or envelope or ordinal not in (1, 2)):
         raise ValueError("Invalid reduced home train")
     prefix = f"home{ordinal % 2}-" if reduced_home else "qual-" if qualification else ""
+    if staged_home is not None:
+        contract.pressure_confirmation(ordinal, reduced_home, staged_home)
+        if motion or envelope or qualification:
+            raise ValueError("Mixed staged home scope")
+        prefix = "limit1-" if staged_home == "refuel" else "limit0-"
     token = prefix + os.urandom(32).hex()
     with owner.conn:
         owner.conn.execute("""CREATE TABLE IF NOT EXISTS pressure_trains(
@@ -54,7 +59,8 @@ class PressureSession:
         self.db, self.session = db, session
         self.digest = hil.hil_digest(self.token_prefix + token)
         self.home_port = 1 if token.startswith("home1-") else 0 if token.startswith("home0-") else None
-        self.qualification = self.home_port is not None or token.startswith("qual-")
+        self.limit_port = 1 if token.startswith("limit1-") else 0 if token.startswith("limit0-") else None
+        self.qualification = self.limit_port is not None or self.home_port is not None or token.startswith("qual-")
         row = db.execute("SELECT stamp,mcu_boot,prior_run,owner_pid FROM pressure_trains WHERE session=? AND token=?",
                          (session, self.digest)).fetchone()
         if row is None:
@@ -119,7 +125,13 @@ class PressureSession:
             raise ValueError("The candidate lacks attended pressure trace export")
         if self.selector == 2149:
             build = rows[0]["metrics"]
-            if self.home_port is not None:
+            if self.limit_port is not None:
+                if (build.get("limit_2104") != 1 or type(build.get("l_port")) is not int
+                        or build["l_port"] != self.limit_port or {"timer_2104", "home_2104", "h_port"} & build.keys()):
+                    raise ValueError("Wrong staged limit profile or channel")
+            elif "limit_2104" in build or "l_port" in build:
+                raise ValueError("Unapproved staged limit capability")
+            elif self.home_port is not None:
                 if (build.get("home_2104") != 1 or "timer_2104" in build
                         or type(build.get("h_port")) is not int or build["h_port"] != self.home_port):
                     raise ValueError("Wrong reduced home profile or channel")

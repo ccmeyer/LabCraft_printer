@@ -50,6 +50,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include "PressureLimitDiagnostic.h"
 #include <cstring>
 #include <limits>
 
@@ -297,7 +298,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
     const bool serviceMotion = !DiagnosticProfile::Developer && selectedDiagnosticId == 2019u;
     bool serviceMotionStarted = false;
     bool pressureGrantActive = false;
-#if LC_PRESSURE_QUALIFICATION
+#if LC_STAGED_LIMIT
+    constexpr bool observeRefuel = PressureLimitTrial::Port == 1;
+#elif LC_PRESSURE_QUALIFICATION
     static bool observeRefuel = true;
 #endif
     const auto cadenceFault = [&]() {
@@ -475,7 +478,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 
     auto emitBuild = [&]() {
       static const char stamp[] = __DATE__ " " __TIME__;
-      char metrics[LC_REDUCED_HOME ? 160 : DiagnosticProfile::OpenAir ? 144 : 112];
+      char metrics[LC_STAGED_LIMIT ? 180 : LC_REDUCED_HOME ? 160 : DiagnosticProfile::OpenAir ? 144 : 112];
       snprintf(metrics, sizeof(metrics), "version_len=%u;build_epoch=%s;attended_2104=%u;motion_2002=%u;service_2019=%u",
                unsigned(strlen(stamp)), stamp, unsigned(DiagnosticProfile::OpenAir && LC_PRESSURE_PORTS == 2),
                unsigned(DiagnosticProfile::Developer && LC_COORDINATED_XY_ISR_INSTRUMENTATION_ENABLE != 0),
@@ -483,7 +486,11 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 #if !LC_PRODUCTION_DIAGNOSTICS || LC_PRESSURE_QUALIFICATION
       if (openAirCadence) {
         const size_t n = strlen(metrics);
-#if LC_REDUCED_HOME
+#if LC_STAGED_LIMIT
+        snprintf(metrics + n, sizeof(metrics)-n, "%s", observeRefuel
+            ? ";trace_2104=1;pr_qual=1;limit_2104=1;l_port=1"
+            : ";trace_2104=1;pr_qual=1;limit_2104=1;l_port=0");
+#elif LC_REDUCED_HOME
         // A legacy timer-only permit must fail before the FULL request.
         snprintf(metrics + n, sizeof(metrics) - n, ";trace_2104=1;pr_qual=1;home_2104=1;h_port=%u",
                  unsigned(observeRefuel));
@@ -514,7 +521,13 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
       }
       if (selectedDiagnosticId == 1054u || selectedDiagnosticId == 2210u) {
         char metrics[192]{};
-        const bool pass = runPassivePressureDiagnostic(selectedDiagnosticId, _selfTestAbortRequested, metrics, sizeof(metrics));
+        bool pass = runPassivePressureDiagnostic(selectedDiagnosticId, _selfTestAbortRequested, metrics, sizeof(metrics));
+#if LC_STAGED_LIMIT
+        if (pass && selectedDiagnosticId == 2210u) {
+          sendResult(0u, "selftest_progress", true, "kind=progress;stage=limit_switch_window");
+          pass = PressureLimitDiagnostic::switches(_selfTestAbortRequested, metrics, sizeof(metrics));
+        }
+#endif
         runOne(selectedDiagnosticId, selectedDiagnosticId == 1054u ? "pressure_round_robin" : "pressure_sensor_idle_stability_factory", pass, metrics);
         return finishSelfTestNow(false);
       }
@@ -9780,6 +9793,12 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             return finishSelfTestNow();
                           }
                           pressureGrantActive = true;
+#if LC_STAGED_LIMIT
+                          if (!exportPressureTrace || (GPIOG->IDR & (GPIO_PIN_13 | GPIO_PIN_14))) {
+                            runOne(2148, "pressure_home", false, "gate=limit_inputs");
+                            return finishSelfTestNow();
+                          }
+#endif
                           const uint32_t homeStarted = HAL_GetTick();
                           selectedPressureHomePass = homeValveCharPressureRegulators() &&
                               orchestrator._argsHomeP.outcome == HomeInterruptionPolicy::Outcome::Succeeded &&
@@ -9815,6 +9834,15 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           if (!runOne(2148, "pressure_home", selectedPressureHomePass, homeMetrics) ||
                               !selectedPressureHomePass)
                             return finishSelfTestNow();
+#if LC_STAGED_LIMIT
+                          const bool stagedTrace = PressureLimitDiagnostic::run([&]() {
+                            maybeSendProgress("limit_2104");
+                            return !cadenceFault() && orchestrator.pressureSessionLive() && !_selfTestAbortRequested;
+                          }, [&]() { return orchestrator.waitForHomesSettled(1000u); }, runOne);
+                          if (stagedTrace && !aborted &&
+                              !exportTrace(2104, "pressure_recovery_trace_dual_interleaved", !failed))
+                            aborted = true;
+#else
                           if (!printer->beginCadenceTrace()) {
                             runOne(2104, "pressure_recovery_trace_dual_interleaved", false, "gate=recorder_busy");
                             return finishSelfTestNow();
@@ -9999,6 +10027,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 #if LC_PRESSURE_QUALIFICATION
                           if (exportPressureTrace && complete && !failed && !aborted)
                             observeRefuel = !observeRefuel;
+#endif
 #endif
 #endif
                           return finishSelfTestNow();

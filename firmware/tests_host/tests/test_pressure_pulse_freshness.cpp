@@ -6,7 +6,124 @@
 #include "DiagnosticResultEmitter.h"
 #include <initializer_list>
 
+#include "PressureLimitTrial.h"
+
 TEST_GROUP(SetupObservation) {};
+
+TEST(SetupObservation, InhibitedSwitchChecksRequireSeparateStablePressAndRelease) {
+  LimitSwitchCheck check{};
+  unsigned tick = 0;
+  for (unsigned mask : {0u,1u,0u,2u,0u}) {
+    CHECK_FALSE(check.update(mask, tick));
+    CHECK_EQUAL(tick == 800u, check.update(mask, tick + 100));
+    tick += 200;
+  }
+  CHECK_EQUAL(200u, check.held[0]);
+  CHECK_EQUAL(200u, check.held[1]);
+  for (unsigned mask : {1u,2u,3u,4u}) {
+    LimitSwitchCheck wrong{};
+    wrong.update(mask, 0);
+    CHECK_FALSE(wrong.update(mask, 100));
+    CHECK(wrong.failed);
+  }
+  LimitSwitchCheck wrong{};
+  wrong.update(0, 100);
+  wrong.update(2, 110);
+  wrong.update(2, 210);
+  CHECK(wrong.failed);
+}
+
+TEST(SetupObservation, StagedStopsAtFirstContactOrCapEvenBeforeRegulation) {
+  using T = PressureLimitTrial;
+  T t{};
+  CHECK_FALSE(t.blockEdge(true, 0, true, 1));
+  t.phase = T::Advance;
+  CHECK_FALSE(t.blockEdge(true, 69998, false, 1));
+  CHECK(t.blockEdge(true, 69998, true, 2));
+  CHECK_EQUAL(69998, t.edgePos);
+  CHECK_EQUAL(T::Switch, t.fault);
+  t = {}; t.phase = T::Advance;
+  CHECK(t.blockEdge(true, 70000, false, 2));
+  CHECK_EQUAL(T::Move, t.fault);
+  t = {}; t.phase = T::Settle;
+  CHECK(t.blockEdge(true, 95000, false, 3));
+  CHECK_EQUAL(T::Setup, t.fault);
+  t = {}; t.phase = T::Train;
+  t.edge(1-T::Port, 82000, 2);
+  CHECK_EQUAL(T::Switch, t.fault);
+  t = {}; t.phase = T::Train;
+  CHECK(t.blockEdge(true, 100000, true, 3));
+  CHECK_EQUAL(T::Ambiguous, t.fault);
+  CHECK_FALSE(t.trip(false, 100000, 4));
+  t = {}; t.phase = T::Recover;
+  CHECK(t.blockEdge(true, 20000, false, 4));
+  CHECK_EQUAL(T::Overrun, t.fault);
+}
+
+TEST(SetupObservation, StagedNaturalOriginsRequireDrainPauseVentingFreshRecoveryAndThreeTimers) {
+  using T = PressureLimitTrial;
+  for (bool inner : {false,true}) {
+    T t{};
+    t.staged = true; t.phase = T::Train;
+    CHECK_FALSE(t.admit(1-T::Port, 79000));
+    CHECK(t.admit(T::Port, 79000));
+    t.pulse(79000, 90, UINT32_MAX-70000, 5);
+    const int pos = inner ? 85400 : 100000;
+    CHECK(t.blockEdge(true, pos, inner, 100));
+    CHECK(t.draining());
+    t.finish(true);
+    CHECK_FALSE(t.admit(T::Port, pos));
+    T bad = t;
+    CHECK_FALSE(bad.trip(!inner, pos, 115));
+    if (inner) {
+      bad = t;
+      CHECK_FALSE(bad.trip(true, pos, 115));
+      t.confirmed = true;
+    }
+    CHECK(t.trip(inner, pos, 115));
+    CHECK_FALSE(t.blockEdge(false, pos, inner, 120));
+    bad = t;
+    bad.close(true, 120);
+    CHECK_EQUAL(T::Home, bad.fault);
+    t.paused = t.vented = t.released = true;
+    t.close(true, 3315);
+    t.ready(3320, 5, 2512);
+    t.ready(3400, 21, 2512);
+    CHECK_FALSE(t.admit(T::Port, 12000));
+    t.ready(3515, 4, 2512);
+    for (unsigned i=0; i<3; ++i) {
+      CHECK(t.admit(T::Port, 12000));
+      t.pulse(12000, 3520+i*50, 3360000+i*50000, 4);
+      CHECK_FALSE(t.passed());
+      t.finish(true);
+    }
+    CHECK(t.passed());
+    CHECK_FALSE(t.admit(T::Port, 12000));
+    CHECK_FALSE(t.trip(inner, pos, 3800));
+    CHECK_FALSE(t.passed());
+  }
+}
+
+TEST(SetupObservation, StagedCannotPassWithoutElectricalCompletionOrWithinBadTiming) {
+  using T = PressureLimitTrial;
+  T t{};
+  t.phase = T::Train;
+  t.pulse(80000, 10, 100, 5);
+  T bad = t;
+  bad.finish(false);
+  CHECK_EQUAL(T::Sequence, bad.fault);
+  t.finish(true);
+  bad = t;
+  bad.pulse(81000, 60, 50099, 5);
+  CHECK_EQUAL(T::Sequence, bad.fault);
+  bad = t;
+  bad.pulse(81000, 60, 50100, 21);
+  CHECK_EQUAL(T::Pressure, bad.fault);
+  t.started = t.completed = T::MaxPulses-1;
+  t.pulse(90000, 60, 50100, 5);
+  t.finish(true);
+  CHECK_EQUAL(T::Timeout, t.fault);
+}
 
 TEST(SetupObservation, DistinguishesSoftwareTravelAndFreshPressureAcrossTickWrap) {
   PressureSetupObservation window;

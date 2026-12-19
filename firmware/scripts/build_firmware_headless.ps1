@@ -3,7 +3,7 @@ param(
   [string]$CubeIde = "C:\ST\STM32CubeIDE_1.18.1\STM32CubeIDE",
   [string]$ProjectDir = "",
   [string]$ArtifactFileName,
-  [ValidateSet("Developer","Production","Pressure","PressureHome")]
+  [ValidateSet("Developer","Production","Pressure","PressureHome","PressureLimitRefuel","PressureLimitPrint")]
   [string]$DiagnosticsProfile = "Production",
   [string]$ProductionBuildDirectory = ""
 )
@@ -15,7 +15,15 @@ $ProjName = "LabCraft_firmware"
 
 $developer = $DiagnosticsProfile -eq "Developer"
 $reducedHome = $DiagnosticsProfile -eq "PressureHome"
-$pressure = $reducedHome -or $DiagnosticsProfile -eq "Pressure"
+$limitRefuel = $DiagnosticsProfile -eq "PressureLimitRefuel"
+$limitPrint = $DiagnosticsProfile -eq "PressureLimitPrint"
+$pressure = $limitRefuel -or $limitPrint -or $reducedHome -or $DiagnosticsProfile -eq "Pressure"
+if (($limitRefuel -or $limitPrint) -and $PSBoundParameters.ContainsKey("ArtifactFileName")) {
+  throw "Staged profiles require their fixed artifact filenames."
+}
+if ($PSBoundParameters.ContainsKey("ArtifactFileName") -and $ArtifactFileName -like "LabCraft_firmware_limit_*") {
+  throw "Reserved staged profile filename."
+}
 if (($developer -or $pressure) -and $ProductionBuildDirectory) {
   throw "ProductionBuildDirectory requires DiagnosticsProfile Production."
 }
@@ -24,6 +32,8 @@ if (!$developer -and $Config -ne "Debug") {
 }
 if (-not $PSBoundParameters.ContainsKey("ArtifactFileName")) {
   $ArtifactFileName = if ($developer) { "LabCraft_firmware_developer.bin" }
+                      elseif ($limitRefuel) { "LabCraft_firmware_limit_refuel.bin" }
+                      elseif ($limitPrint) { "LabCraft_firmware_limit_print.bin" }
                       elseif ($reducedHome) { "LabCraft_firmware_pressure_home.bin" }
                       elseif ($pressure) { "LabCraft_firmware_pressure.bin" }
                       elseif ($ProductionBuildDirectory) { "LabCraft_firmware_production.bin" }
@@ -54,7 +64,9 @@ $buildDirectory = $ProductionBuildDirectory
 if ($developer -or $pressure) {
   # CubeIDE's -D rewrites .cproject metadata. Apply it only to disposable inputs.
   $profileName = if ($pressure) { "pressure" } else { "developer" }
-  $definition = if ($reducedHome) { "LC_PRESSURE_QUALIFICATION=2" }
+  $definition = if ($limitRefuel) { "LC_PRESSURE_QUALIFICATION=3" }
+                elseif ($limitPrint) { "LC_PRESSURE_QUALIFICATION=4" }
+                elseif ($reducedHome) { "LC_PRESSURE_QUALIFICATION=2" }
                 elseif ($pressure) { "LC_PRESSURE_QUALIFICATION=1" } else { "LC_PRODUCTION_DIAGNOSTICS=0" }
   $profileOptions = @("-D", $definition)
   $buildDirectory = Join-Path $env:TEMP ("labcraft_" + $profileName + "_" + [guid]::NewGuid())
@@ -136,6 +148,9 @@ if ($Config -eq "Debug") {
   if (!$imageText.Contains("fw_build_info") -or !$imageText.Contains("pressure_recovery_trace_custom") -or
       $imageText.Contains("pressure_sweep_summary_s2301") -ne $developer -or
       $imageText.Contains("home_2104=1") -ne $reducedHome -or
+      $imageText.Contains("limit_2104=1") -ne ($limitPrint -or $limitRefuel) -or
+      $imageText.Contains("limit_2104=1;l_port=1") -ne $limitRefuel -or
+      $imageText.Contains("limit_2104=1;l_port=0") -ne $limitPrint -or
       $imageText.Contains("pressure_session_probe") -ne ($developer -or $pressure)) {
     throw "Linked diagnostic profile mismatch. Artifact was not copied."
   }

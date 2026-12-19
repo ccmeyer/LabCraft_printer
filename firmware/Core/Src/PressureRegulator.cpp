@@ -7,6 +7,7 @@
 
 #include "PressureRegulator.h"
 #include "PressureQualification.h"
+#include "PressureLimitTrial.h"
 #include "ExtiDebounce.h"
 #include "PressureRegulatorMath.h"
 #include "Orchestrator.h"
@@ -815,6 +816,28 @@ HomeInterruptionPolicy::Outcome PressureRegulator::homeWithValve(
       reducedHome().fail(ReducedHomeTrial::Fault::UnexpectedHome);
     taskEXIT_CRITICAL();
 #endif
+#if LC_STAGED_LIMIT
+    auto& trial = limitTrial();
+    const bool measured = trial.active();
+    if (measured) {
+      taskENTER_CRITICAL();
+      const bool inner = origin == HomeInterruptionPolicy::Origin::InnerLimit;
+      const bool valid = _sensorPort == trial.Port &&
+          (inner || origin == HomeInterruptionPolicy::Origin::StepLimit) &&
+          Orchestrator::instance()->pressureSessionLive() && !isValveOpen() &&
+          !_stepper->isLimitAssertedForDiagnostics() && inner == _isInnerLimitAsserted() &&
+          trial.trip(inner, _stepper->getPosition(), HAL_GetTick());
+      if (!valid) trial.fail(PressureLimitTrial::Home);
+      _stepper->stop();
+      _stepping = false;
+      trial.stopPos = _stepper->getPosition();
+      taskEXIT_CRITICAL();
+      if (!valid) return Outcome::Failed;
+      auto& recorder = PressureTraceRecorder::instance();
+      recorder.arm();
+      recorder.start(trial.tripMs);
+    }
+#endif
     _homing = true;
     _homeOrigin = origin;
     if (cancelToken == nullptr) {
@@ -838,6 +861,16 @@ HomeInterruptionPolicy::Outcome PressureRegulator::homeWithValve(
 
     auto finishHome = [&]() {
       closeValve();
+#if LC_STAGED_LIMIT
+      if (measured) {
+        taskENTER_CRITICAL();
+        trial.released = !_isInnerLimitAsserted() && !_stepper->isLimitAssertedForDiagnostics();
+        trial.close(outcome == Outcome::Succeeded && !isValveOpen() &&
+                    Orchestrator::instance()->pressureSessionLive(), HAL_GetTick());
+        if (trial.fault && outcome == Outcome::Succeeded) outcome = Outcome::Failed;
+        taskEXIT_CRITICAL();
+      }
+#endif
 #if LC_REDUCED_HOME
       if (measuredHome) {
         taskENTER_CRITICAL();
@@ -880,6 +913,15 @@ HomeInterruptionPolicy::Outcome PressureRegulator::homeWithValve(
     }
 
     openValve();
+#if LC_STAGED_LIMIT
+    if (measured) {
+      trial.vented = isValveOpen();
+      if (!trial.vented || trial.fault || !Orchestrator::instance()->pressureSessionLive()) {
+        finishHome();
+        return outcome;
+      }
+    }
+#endif
 #if LC_REDUCED_HOME
     if (measuredHome) {
       taskENTER_CRITICAL();
@@ -1270,6 +1312,22 @@ void PressureRegulator::controlLoop() {
 	// Handle asynchronous requests (inner limit → home)
 	uint32_t notif = 0;
 	(void)xTaskNotifyWait(0, 0xFFFFFFFFu, &notif, 0);
+#if LC_STAGED_LIMIT
+    auto& limit = limitTrial();
+    if (limit.active() && _sensorPort == limit.Port) {
+      if (notif & NOTIF_SAFETY_HOME) limit.fail(PressureLimitTrial::Pressure);
+      // A timer already admitted must finish before venting. Keep the
+      // debounced notification pending until the printer acknowledges it.
+      if (limit.draining() && (notif & NOTIF_INNER_LIMIT))
+        xTaskNotify(_taskHandle, NOTIF_INNER_LIMIT, eSetBits);
+      if (limit.fault || limit.draining() || limit.phase == PressureLimitTrial::Finished ||
+          (limit.phase == PressureLimitTrial::Train && limit.raw && !(notif & NOTIF_INNER_LIMIT))) {
+        if (_stepping) { _stepper->stop(); _stepping = false; }
+        vTaskDelay(period);
+        continue;
+      }
+    }
+#endif
 	if (notif & NOTIF_INNER_LIMIT) {
 	  _recordTelemetryEvent(REG_TEL_EVENT_INNER_LIMIT);
 //	  Logger::instance()->log("[PReg] Inner limit tripped → homing now\r\n");
@@ -1279,6 +1337,9 @@ void PressureRegulator::controlLoop() {
 	    Orchestrator::notifyAutonomousHomeFailure();
 	  }
 	  // After homing, continue loop; we will re-enter _active flow as usual.
+#if LC_STAGED_LIMIT
+      if (limit.active()) { vTaskDelay(period); continue; }
+#endif
 	}
 	if (notif & NOTIF_SAFETY_HOME) {
 	  Logger::instance()->log("[PReg] Safety home requested\r\n");
@@ -1301,6 +1362,10 @@ void PressureRegulator::controlLoop() {
 #endif
     const int32_t pos = _stepper->getPosition();
     bool atLimit = (uint32_t)llabs((long long)pos) >= _stepLimit;
+#if LC_STAGED_LIMIT
+    if (atLimit && limit.active() && _sensorPort == limit.Port)
+      limit.blockEdge(true, pos, _isInnerLimitAsserted(), HAL_GetTick());
+#endif
 #if LC_REDUCED_HOME
     auto& trial = reducedHome();
     if (trial.active() && reducedInterlocks(_sensorPort, false)) {
@@ -1367,6 +1432,12 @@ void PressureRegulator::controlLoop() {
         _printTol,
         targetRamping);
     _pressureOk = _pulseReadiness.update(controlSample, HAL_GetTick(), inReadyBand, _readyCfg.consecutiveSamples);
+#if LC_STAGED_LIMIT
+    if (_sensorPort == limit.Port && _pressureOk && controlSample.freshAt(HAL_GetTick())) {
+      const auto tick = HAL_GetTick();
+      limit.ready(tick, tick - controlSample.tickMs, controlSample.raw);
+    }
+#endif
 #if LC_REDUCED_HOME
     reducedHome().observeReady(_sensorPort, _pressureOk, HAL_GetTick(), controlSample);
 #endif
@@ -1639,6 +1710,17 @@ void PressureRegulator::attachInnerLimitSwitch(GPIO_TypeDef* port,
 
 void PressureRegulator::_onRawInnerLimitInterruptFromIsr()
 {
+#if LC_STAGED_LIMIT
+  // During inhibited service no contact may schedule a future home.
+  auto& trial = limitTrial();
+  if (trial.active()) {
+    trial.edge(_sensorPort, _stepper->getPosition(), HAL_GetTick());
+    if (trial.fault || trial.phase != PressureLimitTrial::Train) return;
+  } else if (!_active) {
+    __HAL_GPIO_EXTI_CLEAR_FLAG(_innerPin);
+    return;
+  }
+#endif
   // If RTOS isn't running yet, just clear and bail. We'll catch it later.
   if (!rtos_running()) {
     __HAL_GPIO_EXTI_CLEAR_FLAG(_innerPin);
@@ -1663,6 +1745,9 @@ void PressureRegulator::_onRawInnerLimitInterruptFromIsr()
     return;
   }
 
+#if LC_STAGED_LIMIT
+  limitTrial().fail(PressureLimitTrial::Switch); // timer could not be armed
+#endif
   const bool pressed = _isInnerLimitAsserted();
   __HAL_GPIO_EXTI_CLEAR_FLAG(_innerPin);
   _unmaskInnerExtiLineFromIsr();
@@ -1722,6 +1807,17 @@ void PressureRegulator::_innerDebounceTimerCb(TimerHandle_t timer)
 
   __HAL_GPIO_EXTI_CLEAR_FLAG(self->_innerPin);
   self->_unmaskInnerExtiLine();
+#if LC_STAGED_LIMIT
+  auto& trial = limitTrial();
+  if (trial.active()) {
+    if (!trial.raw || trial.fault || trial.phase != PressureLimitTrial::Train ||
+        self->_sensorPort != trial.Port || !self->_isInnerLimitAsserted()) {
+      trial.fail(PressureLimitTrial::Switch);
+      return;
+    }
+    trial.confirmed = true;
+  } else if (!self->_active) return;
+#endif
   if (self->_isInnerLimitAsserted() && self->_taskHandle != nullptr) {
     xTaskNotify(self->_taskHandle, NOTIF_INNER_LIMIT, eSetBits);
   }
