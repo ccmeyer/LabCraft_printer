@@ -777,6 +777,14 @@ HomeInterruptionPolicy::Outcome PressureRegulator::homeWithValve(
     HomeInterruptionPolicy::CancellationToken* cancelToken,
     bool restoreDispenseOnSuccess) {
     using HomeInterruptionPolicy::Outcome;
+#if LC_REDUCED_HOME
+    taskENTER_CRITICAL();
+    const bool measuredHome = reducedHome().phase == ReducedHomeTrial::Phase::Homing &&
+        reducedHome().port == _sensorPort && origin == HomeInterruptionPolicy::Origin::StepLimit;
+    if (reducedHome().active() && !measuredHome)
+      reducedHome().fail(ReducedHomeTrial::Fault::UnexpectedHome);
+    taskEXIT_CRITICAL();
+#endif
     _homing = true;
     _homeOrigin = origin;
     if (cancelToken == nullptr) {
@@ -800,6 +808,15 @@ HomeInterruptionPolicy::Outcome PressureRegulator::homeWithValve(
 
     auto finishHome = [&]() {
       closeValve();
+#if LC_REDUCED_HOME
+      if (measuredHome) {
+        taskENTER_CRITICAL();
+        reducedHome().closed(outcome == Outcome::Succeeded && !isValveOpen() &&
+            Orchestrator::instance()->pressureSessionLive(), HAL_GetTick());
+        if (reducedHome().failed() && outcome == Outcome::Succeeded) outcome = Outcome::Failed;
+        taskEXIT_CRITICAL();
+      }
+#endif
       _homing = false;
       _homeOrigin = HomeInterruptionPolicy::Origin::None;
       _activeHomeCancelToken = nullptr;
@@ -833,6 +850,21 @@ HomeInterruptionPolicy::Outcome PressureRegulator::homeWithValve(
     }
 
     openValve();
+#if LC_REDUCED_HOME
+    if (measuredHome) {
+      taskENTER_CRITICAL();
+      reducedHome().vented = isValveOpen();
+      const bool permitted = reducedHome().vented && !reducedHome().failed() &&
+          Orchestrator::instance()->pressureSessionLive();
+      taskEXIT_CRITICAL();
+      if (!permitted) {
+        _stepper->stop();
+        _stepping = false;
+        finishHome();
+        return outcome;
+      }
+    }
+#endif
 	Logger::instance()->log("homing-valve open\r\n");
 
     if (_stepping) {
@@ -1234,8 +1266,38 @@ void PressureRegulator::controlLoop() {
     }
     if (_homing || _resetting) { vTaskDelay(period); continue; }
 
-    int32_t pos = _stepper->getPosition();
-    if ( (uint32_t)llabs((long long)pos) >= _stepLimit ) {
+#if LC_REDUCED_HOME
+    taskENTER_CRITICAL();
+#endif
+    const int32_t pos = _stepper->getPosition();
+    bool atLimit = (uint32_t)llabs((long long)pos) >= _stepLimit;
+#if LC_REDUCED_HOME
+    auto& trial = reducedHome();
+    if (trial.active()) {
+      auto* sensor = PressureSensor::instance();
+      const bool live = Orchestrator::instance()->pressureSessionLive() && sensor &&
+          !sensor->isSafetyFaultLatched(0) && !sensor->isSafetyFaultLatched(1) &&
+          sensor->getControlSample(_sensorPort).freshAt(HAL_GetTick());
+      if (trial.guard(_sensorPort, pos, live) && !atLimit &&
+          trial.take(_sensorPort, pos, HAL_GetTick())) {
+        // A pre-existing switch assertion cannot qualify as an early step trip.
+        if (!_innerPort || !_innerPin || _isInnerLimitAsserted() ||
+            _stepper->isLimitAssertedForDiagnostics() || isValveOpen()) {
+          trial.fail(ReducedHomeTrial::Fault::Guard);
+        } else {
+          atLimit = true;
+        }
+      }
+    }
+    const bool stopTrial = trial.failed();
+    taskEXIT_CRITICAL();
+    if (stopTrial && !atLimit) {
+      if (_stepping) { _stepper->stop(); _stepping = false; }
+      vTaskDelay(period);
+      continue;
+    }
+#endif
+    if (atLimit) {
 //      Logger::instance()->log("[PReg] Position exceeded, auto-reset syringe\r\n");
       _recordTelemetryEvent(REG_TEL_EVENT_STEP_LIMIT);
       const auto outcome = homeWithValveFast(HomeInterruptionPolicy::Origin::StepLimit);
@@ -1280,6 +1342,9 @@ void PressureRegulator::controlLoop() {
         _printTol,
         targetRamping);
     _pressureOk = _pulseReadiness.update(controlSample, HAL_GetTick(), inReadyBand, _readyCfg.consecutiveSamples);
+#if LC_REDUCED_HOME
+    reducedHome().observeReady(_sensorPort, _pressureOk, HAL_GetTick(), controlSample);
+#endif
     taskEXIT_CRITICAL();
     const int32_t error = pressure - controlTarget;
     if (_pressureOk != _traceLastPressureOk) {

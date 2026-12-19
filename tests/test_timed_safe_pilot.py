@@ -113,7 +113,9 @@ def campaign(tmp_path, monkeypatch):
             (directory / "roundtrip.json").write_text(json.dumps(pilot))
             output = "Firmware wrapper elapsed_ms=40000"
         elif name == "attended-2104":
-            assert params["Attended2104Id"] == key and params["AttendedConfirmation"] == runner.contract.ATTENDED_2104
+            reduced = getattr(args, "reduced_home", False)
+            assert params["Attended2104Id"] == key and params["AttendedConfirmation"] == runner.contract.pressure_confirmation(1, reduced)
+            assert params.get("ReducedHome", False) is reduced
             assert params["CandidateCommit"] == [args.open_air_candidate] and params["BenchMode"] and params["Execute"]
             assert "PressureFreshnessId" not in params and "TimedPilotId" not in params
             (directory / "roundtrip.json").write_text(json.dumps(pilot))

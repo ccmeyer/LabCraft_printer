@@ -26,12 +26,23 @@ from tools import attended_pressure as attended
 from tools import pressure_cadence_report as cadence
 
 
-def trace_frames(run, sc=9, ec=11, fault=None):
+def trace_frames(run, sc=9, ec=11, fault=None, home_port=None):
     u = attended.uart
     frames = []
+    samples = [struct.pack("<H18x", i) for i in range(sc)]
+    events = [struct.pack("<H6x", i) for i in range(ec)]
+    if home_port is not None:
+        target, width = (2075, 3000) if home_port else (2512, 1300)
+        samples[4] = struct.pack("<5H10x", 2000, 1650, 1650, 1650, target)
+        events = [struct.pack("<H6x", 0)]
+        for i in range(10):
+            tick = i * 50 + home_port * 25 + (3000 if i >= 3 else 0)
+            events.append(struct.pack("<HBBHH", tick, 2, 0, width, target))
+            events.append(struct.pack("<HBBHH", tick + 3, 3, 0, width, target))
+        events.append(struct.pack("<HB5x", 3600, 1))
     for kind, fmt, records in (
-        (u.TRACE_KIND_SAMPLES, u.TRACE_FORMAT_SAMPLE_V1, [struct.pack("<H18x", i) for i in range(sc)]),
-        (u.TRACE_KIND_EVENTS, u.TRACE_FORMAT_EVENT_V1, [struct.pack("<H6x", i) for i in range(ec)]),
+        (u.TRACE_KIND_SAMPLES, u.TRACE_FORMAT_SAMPLE_V1, samples),
+        (u.TRACE_KIND_EVENTS, u.TRACE_FORMAT_EVENT_V1, events),
     ):
         stream = b"".join(records)
         chunks = [stream[offset:offset + 80] for offset in range(0, len(stream), 80)]
@@ -161,7 +172,8 @@ class PressurePort:
                 for row in self.rows[2:]:
                     self.row(row)
                 if self.scope.selector == 2149:
-                    self.frames.extend(trace_frames(self.run, fault=self.fault))
+                    self.frames.extend(trace_frames(self.run, fault=self.fault,
+                                                   home_port=self.rows[0]["metrics"].get("h_port")))
                 self.frames.append(_selftest_done(u, self.run, len(self.rows), len(self.rows)))
         elif cmd == u.CMD_SELFTEST_ABORT:
             self.aborts += 1
@@ -174,18 +186,88 @@ class PressurePort:
         return len(data)
 
 
+def reduced_rows(rows, port):
+    build = rows[0]["metrics"]
+    build.pop("timer_2104", None)
+    build.update(home_2104=1, h_port=port, trace_2104=1, pr_qual=1)
+    rows[2]["metrics"].update(home_ms=1120, trace_ch=port,
+        p_pos=1200, p_seek=1400, p_rel=400, p_ms=175, r_pos=1100, r_seek=1250, r_rel=800, r_ms=302,
+        p_end=100, r_end=100)
+    rows[3]["metrics"].update(pm=5, p1=18, p5=75, rm=7, r1=19, r5=38, sc=9, ec=22)
+    base = (11500, 6200)
+    for i, pulse in enumerate(rows[4:]):
+        m = pulse["metrics"]
+        m.update(pos=base[i % 2] + i // 2 * 55, vent=0)
+        # Trigger after three pairs, wrapping both clocks during the return stroke.
+        elapsed = i * 25 + (3000 if i >= 6 else 0)
+        m["first"] = m["due"] = (elapsed - 214) % 2**32
+        m["start"] = (elapsed - 200) % 2**32
+        m["start_us"] = ((elapsed - 180) * 1000) % 2**32
+    rows[4]["metrics"].update(h_after=6, h_limit=base[port]+120, h_pos=base[port]+141)
+    rows[5]["metrics"].update(h_trip=2**32-70, h_pause=1)
+    rows[6]["metrics"].update(h_close=1620, h_vent=1)
+    rows[7]["metrics"].update(h_ready=2960 if port else 2940, h_age=4)
+    rows[8]["metrics"].update(h_raw=(2512, 2075)[port], h_from=base[port]+145)
+    rows[9]["metrics"].update(h_seek=base[port]+155, h_end=100)
+    rows[10]["metrics"].update(h_rel=800, h_ms=310)
+
+
+@pytest.mark.parametrize("index,key,value", [
+    (0,"h_port",0), (0,"timer_2104",1), (4,"h_after",5), (4,"h_after",18), (4,"h_limit",6321),
+    (4,"h_pos",6319), (5,"h_pause",0), (6,"h_close",2951), (6,"h_vent",0), (7,"h_age",21),
+    (7,"h_ready",1624), (7,"h_ready",2976), (8,"h_from",7401), (8,"h_raw",2066), (9,"h_end",0), (9,"h_seek",0),
+    (10,"h_rel",401), (11,"h_ms",310), (23,"pos",7401), (10,"h_ms",None)])
+def test_reduced_home_witness(cadence_report, index, key, value):
+    rows = cadence_report["results"]
+    reduced_rows(rows, 1)
+    home = cadence.analyze(cadence_report)["automatic_home"]
+    assert home["completed_pairs"] == 3 and home["home_ms"] == 1690 and home["recovery_ms"] == 1340
+    assert home["partner_started_before_ready"] and home["next_selected_ms"] == 15
+    if value is None:
+        del rows[index]["metrics"][key]
+    else:
+        rows[index]["metrics"][key] = value
+    with pytest.raises(ValueError):
+        cadence.analyze(cadence_report)
+
+
+def test_reduced_home_grant_is_exclusive():
+    request = dict(attended_2104_id=str(uuid4()), bench_mode=True, reduced_home=True,
+                   attended_confirmation=contract.pressure_confirmation(1, True))
+    assert contract.fixture_grant("attended-2104", request) == request["attended_2104_id"]
+    for change in (dict(reduced_home=False), dict(pressure_trains=2), dict(pressure_trains=3),
+                   dict(reduced_home=1), dict(attended_confirmation=contract.ATTENDED_2104)):
+        with pytest.raises(ValueError):
+            contract.fixture_grant("attended-2104", dict(request, **change))
+    with pytest.raises(ValueError):
+        contract.fixture_grant("safe-pilot", {"reduced_home": True})
+    for reduced in (True, False):
+        with pytest.raises(ValueError):
+            contract.check_pressure_profile(b"pressure_session_probe;trace_2104=1;pr_qual=1;home_2104=1", 1, reduced)
+
+
 @pytest.mark.parametrize(("motion", "fault"), [
     (motion, fault) for motion in (False, True)
     for fault in (None, "probe", "boot", "revoke-home", "revoke-pressure", "expire-home", "expire-pressure", "uart-loss")
 ] + [(False, fault) for fault in ("old-build", "old-timers", "changed-capability", "missing", "conflict",
                                   "series", "series-loss", "series-wrong-channel", "series-missing-capability",
-                                  "series-short-gap", "series-unfinished")])
+                                  "series-short-gap", "series-unfinished", "reduced", "reduced-pair",
+                                  "reduced-wrong-port", "reduced-early")])
 def test_attended_dispatch_to_release(pilot, bench, cadence_report, monkeypatch, fault, motion):
     scope = attended.MotionSession if motion else attended.PressureSession
     action = "attended-2002" if motion else "attended-2104"
     confirmation = contract.ATTENDED_2002 if motion else contract.ATTENDED_2104
     count = 3 if (fault or "").startswith("series") else 1
-    if count > 1:
+    reduced = (fault or "").startswith("reduced")
+    if reduced:
+        count = 2 if fault in ("reduced-pair", "reduced-early") else 1
+        confirmation = contract.pressure_confirmation(count, True)
+        pilot.candidate = pilot.corrected = pilot.images[pilot.commit] = pilot.corrected.replace(
+            b"timer_2104=1", b"home_2104=1")
+        digest = hashlib.sha256(pilot.corrected).hexdigest()
+        monkeypatch.setattr(contract, "REDUCED_HOME_IMAGE", digest)
+        monkeypatch.setitem(pilot.worker, "REDUCED_HOME_IMAGE", digest)
+    elif count > 1:
         confirmation = contract.pressure_confirmation(count)
     key = str(uuid4())
     root = pilot.root / "control"
@@ -221,7 +303,14 @@ def test_attended_dispatch_to_release(pilot, bench, cadence_report, monkeypatch,
             assert command[:3] == ["/usr/bin/setpriv", "--no-new-privs", "--"]
             assert "LABCRAFT_DFU_PERMIT" not in kwargs["env"]
             monkeypatch.setenv(scope.permit_env, kwargs["env"][scope.permit_env])
-            if count > 1:
+            if reduced:
+                port.resumes = 0
+                reduced_rows(rows, (1 + port.starts.count("FULL")) % 2)
+                if fault == "reduced-wrong-port":
+                    rows[0]["metrics"]["h_port"] = 0
+                if fault == "reduced-early":
+                    rows[7]["metrics"]["h_ready"] = 2976
+            elif count > 1:
                 ordinal = 1 + port.starts.count("FULL")
                 port.resumes = 0
                 rows[0]["metrics"]["pr_qual"] = int(fault != "series-missing-capability")
@@ -259,14 +348,28 @@ def test_attended_dispatch_to_release(pilot, bench, cadence_report, monkeypatch,
     monkeypatch.setitem(pilot.worker, "run", worker_run)
     expiry = (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()
     code, _, report = pilot.attempt("--action", action, "--candidate-commit", pilot.commit,
+        *(["--reduced-home"] if reduced else []),
         f"--{action}-id", key, "--attended-confirmation", confirmation, "--pressure-trains", str(count),
         "--pilot-machine-uuid", pilot.uuid, "--execute", "--bench-mode", "--pilot-expires-utc", expiry)
     remote = report["remote_roundtrip"]
-    assert (code == 0) == (fault in (None, "series")), remote.get(action.replace("-", "_"), remote)
+    assert (code == 0) == (fault in (None, "series", "reduced", "reduced-pair")), remote.get(action.replace("-", "_"), remote)
     second_failure = fault in ("series-loss", "series-wrong-channel", "series-short-gap", "series-unfinished")
-    attempted = 3 if fault == "series" else 2 if second_failure else 1
-    assert port.starts == (["SAFE"] if fault in ("probe", "old-build", "old-timers", "series-missing-capability")
+    attempted = 3 if fault == "series" else 2 if second_failure or fault == "reduced-pair" else 1
+    assert port.starts == (["SAFE"] if fault in ("probe", "old-build", "old-timers", "series-missing-capability", "reduced-wrong-port")
                            else ["SAFE", "FULL"] * attempted), remote
+    if reduced and code == 0:
+        series = remote["attended_2104"]
+        with pytest.raises(ValueError, match="grant"):
+            runner.replay_pressure_trains(series, count, stamp, pilot.root)
+        output = runner.replay_pressure_trains(series, count, stamp, pilot.root, reduced_home=True)
+        assert [trial["channel"] for trial in output] == ["refuel", "print"][:count]
+        trace = cadence.decode_export(series["pressure_report"])
+        trace["samples"][4]["control_pressure"] = 2075
+        with pytest.raises(ValueError, match="pressure loss"):
+            cadence._verify_home_trace(trace, 1)
+        trace["events"][1]["value0"] = 1300
+        with pytest.raises(ValueError, match="valve trace"):
+            cadence._verify_home_trace(trace, 1)
     if count > 1:
         series = remote["attended_2104"]
         assert len(series.get("additional_trains", [])) == attempted - 1
@@ -459,17 +562,21 @@ def test_uncertain_uart_start_is_consumed_before_write(tmp_path, monkeypatch):
             scope.start(lambda frame: pytest.fail("repeated FULL"), b"full", 53, "FULL")
 
 
-@pytest.mark.parametrize("damage", [None, "changed-digest", "wrong-boot", "truncated"])
+@pytest.mark.parametrize("damage", [None, "changed-digest", "wrong-boot", "truncated", "reduced", "reduced-missing"])
 def test_single_windows_command_collects_and_checks_open_air_timing(campaign, cadence_report, damage):
     remote = campaign.pilot["remote_roundtrip"]
     campaign.args.open_air_candidate = remote["stages"][0]["source_commit"]
-    campaign.args.attended_confirmation = contract.ATTENDED_2104
+    campaign.args.reduced_home = (damage or "").startswith("reduced")
+    campaign.args.attended_confirmation = contract.pressure_confirmation(1, campaign.args.reduced_home)
     remote["stages"] = [remote["stages"][0], remote["stages"][-1]]
     cadence_report["results"][2]["metrics"]["home_ms"] = 1570
     stamp = remote["stages"][0]["live_build_stamp"]
     cadence_report["results"][0]["metrics"].update(trace_2104=1, build_epoch=stamp, version_len=len(stamp))
     cadence_report["results"][3]["metrics"].update(sc=9, ec=11)
-    cadence_report["trace_frames_hex"] = [f[2:-2].hex() for f in trace_frames(cadence_report["run_id"])]
+    if damage == "reduced":
+        reduced_rows(cadence_report["results"], 1)
+    cadence_report["trace_frames_hex"] = [f[2:-2].hex() for f in trace_frames(
+        cadence_report["run_id"], home_port=1 if damage == "reduced" else None)]
     digest = hashlib.sha256(cadence.trace_bytes(cadence.decode_export(cadence_report))).hexdigest()
     remote["attended_2104"] = {"status": "passed", "flash_count": 0, "pressure_report": cadence_report,
         "pressure_validation": dict(cadence.analyze(cadence_report), report_sha256="sha"), "collector_evidence": {"sha256": "sha"},
@@ -477,8 +584,10 @@ def test_single_windows_command_collects_and_checks_open_air_timing(campaign, ca
         "pressure_trace": {"sha256": "bad" if damage == "changed-digest" else digest}}
     if damage == "truncated":
         cadence_report["trace_frames_hex"].pop()
-    assert (campaign.run() == 0) == (damage is None)
+    assert (campaign.run() == 0) == (damage in (None, "reduced"))
     assert campaign.calls == ["initial-status", "sync", "validate", "lock-check", "attended-2104", "final-status"]
+    if damage == "reduced":
+        assert campaign.result()["pressure_trace"]["timing"]["automatic_home"]["channel"] == "refuel"
     if damage is None:
         assert campaign.result()["attended_2104"]["home_ms"] == 1570
         output = campaign.result()["pressure_trace"]

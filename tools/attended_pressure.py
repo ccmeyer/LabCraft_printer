@@ -19,8 +19,12 @@ else:
     import run_selftest as uart
 
 
-def issue(owner, stamp, boot, prior_run, *, motion=False, envelope=False, ordinal=1, qualification=False):
-    token = ("qual-" if qualification else "") + os.urandom(32).hex()
+def issue(owner, stamp, boot, prior_run, *, motion=False, envelope=False, ordinal=1, qualification=False,
+          reduced_home=False):
+    if reduced_home and (motion or envelope or ordinal not in (1, 2)):
+        raise ValueError("Invalid reduced home train")
+    prefix = f"home{ordinal % 2}-" if reduced_home else "qual-" if qualification else ""
+    token = prefix + os.urandom(32).hex()
     with owner.conn:
         owner.conn.execute("""CREATE TABLE IF NOT EXISTS pressure_trains(
             session TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL, stamp TEXT NOT NULL,
@@ -49,7 +53,8 @@ class PressureSession:
     def __init__(self, db, session, token):
         self.db, self.session = db, session
         self.digest = hil.hil_digest(self.token_prefix + token)
-        self.qualification = token.startswith("qual-")
+        self.home_port = 1 if token.startswith("home1-") else 0 if token.startswith("home0-") else None
+        self.qualification = self.home_port is not None or token.startswith("qual-")
         row = db.execute("SELECT stamp,mcu_boot,prior_run,owner_pid FROM pressure_trains WHERE session=? AND token=?",
                          (session, self.digest)).fetchone()
         if row is None:
@@ -112,8 +117,14 @@ class PressureSession:
             raise ValueError("Changed MCU boot or unsupported attended selector")
         if self.selector == 2149 and rows[0]["metrics"].get("trace_2104") != 1:
             raise ValueError("The candidate lacks attended pressure trace export")
-        if self.selector == 2149 and rows[0]["metrics"].get("timer_2104") != 1:
-            raise ValueError("The candidate lacks verified valve timer evidence")
+        if self.selector == 2149:
+            build = rows[0]["metrics"]
+            if self.home_port is not None:
+                if (build.get("home_2104") != 1 or "timer_2104" in build
+                        or type(build.get("h_port")) is not int or build["h_port"] != self.home_port):
+                    raise ValueError("Wrong reduced home profile or channel")
+            elif "home_2104" in build or "h_port" in build or build.get("timer_2104") != 1:
+                raise ValueError("The candidate lacks verified valve timer evidence")
         if self.qualification and rows[0]["metrics"].get("pr_qual") != 1:
             raise ValueError("Missing live Pressure qualification capability")
 

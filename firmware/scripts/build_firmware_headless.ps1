@@ -3,7 +3,7 @@ param(
   [string]$CubeIde = "C:\ST\STM32CubeIDE_1.18.1\STM32CubeIDE",
   [string]$ProjectDir = "",
   [string]$ArtifactFileName,
-  [ValidateSet("Developer","Production","Pressure")]
+  [ValidateSet("Developer","Production","Pressure","PressureHome")]
   [string]$DiagnosticsProfile = "Production",
   [string]$ProductionBuildDirectory = ""
 )
@@ -14,7 +14,8 @@ Set-StrictMode -Version Latest
 $ProjName = "LabCraft_firmware"
 
 $developer = $DiagnosticsProfile -eq "Developer"
-$pressure = $DiagnosticsProfile -eq "Pressure"
+$reducedHome = $DiagnosticsProfile -eq "PressureHome"
+$pressure = $reducedHome -or $DiagnosticsProfile -eq "Pressure"
 if (($developer -or $pressure) -and $ProductionBuildDirectory) {
   throw "ProductionBuildDirectory requires DiagnosticsProfile Production."
 }
@@ -23,12 +24,17 @@ if (!$developer -and $Config -ne "Debug") {
 }
 if (-not $PSBoundParameters.ContainsKey("ArtifactFileName")) {
   $ArtifactFileName = if ($developer) { "LabCraft_firmware_developer.bin" }
+                      elseif ($reducedHome) { "LabCraft_firmware_pressure_home.bin" }
                       elseif ($pressure) { "LabCraft_firmware_pressure.bin" }
                       elseif ($ProductionBuildDirectory) { "LabCraft_firmware_production.bin" }
                       else { "LabCraft_firmware.bin" }
 }
 if (($developer -or $pressure -or $ProductionBuildDirectory) -and $ArtifactFileName -ieq "LabCraft_firmware.bin") {
   throw "The integration artifact filename is reserved for the default Production build."
+}
+if (($reducedHome -and $ArtifactFileName -ieq "LabCraft_firmware_pressure.bin") -or
+    (!$reducedHome -and $ArtifactFileName -ieq "LabCraft_firmware_pressure_home.bin")) {
+  throw "The two pressure profiles require distinct artifact filenames."
 }
 
 if ([string]::IsNullOrWhiteSpace($ArtifactFileName) -or
@@ -47,8 +53,9 @@ $profileOptions = @()
 $buildDirectory = $ProductionBuildDirectory
 if ($developer -or $pressure) {
   # CubeIDE's -D rewrites .cproject metadata. Apply it only to disposable inputs.
-  $profileName = $DiagnosticsProfile.ToLowerInvariant()
-  $definition = if ($pressure) { "LC_PRESSURE_QUALIFICATION=1" } else { "LC_PRODUCTION_DIAGNOSTICS=0" }
+  $profileName = if ($pressure) { "pressure" } else { "developer" }
+  $definition = if ($reducedHome) { "LC_PRESSURE_QUALIFICATION=2" }
+                elseif ($pressure) { "LC_PRESSURE_QUALIFICATION=1" } else { "LC_PRODUCTION_DIAGNOSTICS=0" }
   $profileOptions = @("-D", $definition)
   $buildDirectory = Join-Path $env:TEMP ("labcraft_" + $profileName + "_" + [guid]::NewGuid())
   $artifactDir = Join-Path $artifactDir $profileName
@@ -128,6 +135,7 @@ if ($Config -eq "Debug") {
   $imageText = [Text.Encoding]::ASCII.GetString($imageBytes)
   if (!$imageText.Contains("fw_build_info") -or !$imageText.Contains("pressure_recovery_trace_custom") -or
       $imageText.Contains("pressure_sweep_summary_s2301") -ne $developer -or
+      $imageText.Contains("home_2104=1") -ne $reducedHome -or
       $imageText.Contains("pressure_session_probe") -ne ($developer -or $pressure)) {
     throw "Linked diagnostic profile mismatch. Artifact was not copied."
   }

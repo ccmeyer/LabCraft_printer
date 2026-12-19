@@ -7,6 +7,7 @@
 #include "Printer.h"
 #include "Orchestrator.h"
 #include "PressureRegulator.h"
+#include "PressureQualification.h"
 #include "stm32f4xx_hal.h"
 #include "FreeRTOS.h"
 #include "queue.h"
@@ -178,6 +179,12 @@ bool Printer::startPressurePulses(bool print, bool refuel, bool requireReady, Pr
     const auto* sensor = PressureSensor::instance();
     allowStart = allowStart && Orchestrator::instance()->pressureSessionLive() && sensor && sensor->numPorts() == 2 && !sensor->isSafetyFaultLatched(0) &&
                  !sensor->isSafetyFaultLatched(1);
+#if LC_REDUCED_HOME
+    const int32_t position = (print ? Stepper::stepperP() : Stepper::stepperR())->getPosition();
+    allowStart = allowStart && reducedHome().guard(row->port, position,
+        !PressureRegulator::regP().isValveOpen() && !PressureRegulator::regR().isValveOpen()) &&
+        reducedHome().admit(row->port, position);
+#endif
   }
   const bool started = allowStart && startEligiblePressurePulses(print, refuel, eligible, start);
   if (started && requireReady) {
@@ -189,6 +196,9 @@ bool Printer::startPressurePulses(bool print, bool refuel, bool requireReady, Pr
     // Observe the same port immediately after the timer starts. No logging in this section.
     row->position = (print ? Stepper::stepperP() : Stepper::stepperR())->getPosition();
     row->vent = PressureRegulator::tryGet(row->port)->isValveOpen();
+#if LC_REDUCED_HOME
+    reducedHome().started(row->port, row->position);
+#endif
   }
 #endif
   taskEXIT_CRITICAL();
@@ -400,6 +410,11 @@ void Printer::taskLoop() {
         while (PrinterControlPolicy::shouldPauseAtDropletBoundary(
             _control, cmd.controlGeneration, _remaining)) {
           PrinterControlPolicy::acknowledgePause(_control, true);
+#if LC_REDUCED_HOME
+          taskENTER_CRITICAL();
+          if (reducedHome().phase == ReducedHomeTrial::Phase::Homing) reducedHome().paused = true;
+          taskEXIT_CRITICAL();
+#endif
           (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         }
         PrinterControlPolicy::acknowledgePause(_control, false);
@@ -530,6 +545,11 @@ void Printer::taskLoop() {
         if (!waitForWindow(0u, false, true)) return false;
         const bool done = (timer->Instance->SR & TIM_SR_UIF) != 0u;
         if (_cadence.active && _cadence.size) _cadence.rows[_cadence.size - 1].completed = done;
+#if LC_REDUCED_HOME
+        taskENTER_CRITICAL();
+        if (_cadence.active) reducedHome().finished(done);
+        taskEXIT_CRITICAL();
+#endif
         if (!done) {
           _timerFailed = true;
           internalCancelRequested = true;

@@ -75,7 +75,7 @@ Adapt the scheduler from `232fdc21` to the existing TMC2208 timers and fault han
 
 Extend 2104 and its reader. Reproduce compressed starts, wrap, late readiness, loss of freshness, timer failures and cancellation offline. Verify the three Debug profiles. Retain only the matching Production binary in integration. Hand off for review without a Pi sync, bench candidate or physical run.
 
-The Windows builds passed 522 firmware host tests per profile. Production has 77,872 bytes of flash free, Pressure has 73,840 and Developer has 15,608. The offline regression uses starts 17–19 from 1B.2 at 8,280, 8,283 and 8,283 ms. With the first of those starts held fixed and ideal timing, the next two would be due no earlier than 8,305 and 8,330 ms. These are test expectations. Hardware measurements remain open in 1B.2B.
+The Windows builds passed 522 firmware host tests per profile. Production has 77,872 bytes of flash free, Pressure has 73,840 and Developer has 15,608. The offline regression uses starts 17–19 from 1B.2 at 8,280, 8,283 and 8,283 ms. With the first of those starts held fixed and ideal timing, the next two would be due no earlier than 8,305 and 8,330 ms. These are test expectations. See 1B.2B for the hardware measurements.
 
 #### 1B.2B — Repeat the attended baseline with corrected timing
 
@@ -83,13 +83,35 @@ The Windows builds passed 522 firmware host tests per profile. Production has 77
 
 Bind the reviewed Pressure image for the bench, verify the fixture, installed identity and recovery, and obtain separate fresh grants for inhibited passive checks and one head-free train. Require 20 completed timers, all 19 intervals at least 25,000 µs at 20 Hz, fresh starts and idle teardown. Review the first train before any repeats. Verify electrical edges independently where possible and record gaps. Compare throughput, jitter, release backoff, first software movement, pressure response, settling and sample ages with 1B.2. Obtain repeats for both recorder channels. Keep idle, commanded home, manual reset and loaded observations separate. Restore exact released firmware plus SAFE and verify final status after each session.
 
+The corrected LC-001 baseline passed five attended trains with 100 timer completions and 95 intervals. The shortest was 25,113 µs. Sample age at start was at most 8 ms. First-to-last starts spanned 548–706 ms. The 10 recorded position sequences include three refuel and two print detailed pressure traces. These measurements qualify the MCU timing on the open-air fixture. Electrical edges and mechanical travel were not measured independently.
+
 #### 1B.3 — Test 5, automatic home during dispensing
 
-[LAB-117](https://linear.app/labcraft-workspace/issue/LAB-117/1b3-qualify-automatic-homing-during-dispensing-on-the-corrected) · Requires 1B.2B and independent motion bounds
+[LAB-117](https://linear.app/labcraft-workspace/issue/LAB-117/1b3-qualify-automatic-homing-during-dispensing-on-the-corrected) · Requires 1B.2B. Review and authorize each stage separately.
+
+##### 1B.3A — Early step-limit home
+
+[LAB-118](https://linear.app/labcraft-workspace/issue/LAB-118/1b3a-verify-automatic-syringe-homing-at-reduced-travel-during-a-paired) · Windows implementation and validation, then attended qualification
+
+Use the isolated [PressureHome profile](pi_development_workflow_plan.md#reduced-threshold-automatic-home) on the shared-PDN TMC2208 fixture. Home both syringes normally and settle at 1.0 psi print and 0.5 psi refuel. The selected regulator can enter the existing automatic `StepLimit` path once, at least 120 accounted steps beyond its first pulse position, between completed pairs 2–8. All ten recorded 1B.2B trajectories cross this offset in time. Keep the normal 100,000-step check, physical switches and pressure safety active. No position rewrite, manual reset or staging move.
+
+Require a verified pause, vent GPIO, return to the home switch, release and fine approach, closure, pressure loss and fresh recovery, followed by the correct next pulse. Verify 20 completed timers, all 19 gaps ≥25,000 µs, idle teardown and intact evidence. Stop the series on any failure. Record when the other channel can resume. Step counts, GPIO and timer evidence cannot establish actual shaft travel, valve motion or liquid delivery.
+
+After reviewing the exact bench image, qualify passive service with motor power inhibited. Use a fresh attended grant for one refuel train. Review its trace and operator observations before a separate grant for two trains on one flash, refuel then print. Restore exact released firmware, SAFE 30/30 and normal host access after each session and verify independent final status. Keep 1B.3A open until all three sessions pass.
+
+##### 1B.3B — Normal 100,000-step trigger
+
+[LAB-119](https://linear.app/labcraft-workspace/issue/LAB-119/1b3b-qualify-the-production-step-threshold-after-independent-travel) · Requires 1B.3A and independent motion bounds
 
 The preferred short test would home the regulator, pause regulation, open the reset vent, verify ambient pressure, then advance toward the positive travel limit with the vent open. Verify the stopped position before closing the vent and restoring pressure. Start a bounded pulse sequence only after settling below the automatic home threshold. Let normal pulse recovery trigger the existing home. Capture the trigger, switch release, reversal, pressure recovery and next pulse timing. Stop after the first completed automatic home or at a reviewed time, travel or pulse cap. End safely on cancellation, stale sensors, unexpected pressure, loss of authority or failed motion.
 
 The 100,000-step software trigger is not a mechanical travel measurement. Before implementing that move, establish independent stroke and stopping margins, a vent and direction check, and an upper bound on repressurization travel at the proposed position. Screen the proposal offline with `assess_vented_staging` in [the cadence reader](../tools/pressure_cadence_report.py). Reject mixed evidence, inadequate physical margin or a possible home during setup. A successful screen cannot prove physical clearance. This test needs a separately reviewed fixture and grant. No near-limit move is available in the ordinary 2104 session.
+
+##### 1B.3C — Independent inner-limit inputs
+
+[LAB-120](https://linear.app/labcraft-workspace/issue/LAB-120/1b3c-verify-the-independent-inner-limit-switches-and-automatic-home) · Requires 1B.3B and separate fixture review
+
+With motor power inhibited, verify PG13 print and PG14 refuel polarity and debounce separately from the PG11/PG12 home references. Establish the trip order against the production threshold from measured geometry. If needed, review a fixture for early switch actuation. Never override the software limit or advance beyond safe travel to reach a switch. Require a genuine `InnerLimit` origin and compare the same automatic return and recovery evidence. Exclude deliberate overpressure, jams and leaks.
 
 ### 2A — Fix execution_context errors when applying imaging calibrations
 

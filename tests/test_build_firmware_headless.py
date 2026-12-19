@@ -42,14 +42,15 @@ if mode == 'failure':
 if mode == 'stale':
     sys.exit(0)
 dev = 'LC_PRODUCTION_DIAGNOSTICS=0' in sys.argv
-pressure = 'LC_PRESSURE_QUALIFICATION=1' in sys.argv
+home = 'LC_PRESSURE_QUALIFICATION=2' in sys.argv
+pressure = home or 'LC_PRESSURE_QUALIFICATION=1' in sys.argv
 if dev or pressure:
     (p / '.cproject').write_text('CubeIDE persisted the command line override')
 if mode == 'wrong-profile':
     dev = not dev
 out = p / 'Debug/LabCraft_firmware.bin'
 out.parent.mkdir(exist_ok=True)
-""" + f"out.write_bytes(b'junk' if mode == 'incomplete' else {COMMON!r} + ({SWEEP!r} if dev else b'') + ({PROBE!r} if dev or pressure and mode != 'ignored' else b'') + (bytes(393216) if mode == 'oversize' else b''))\n"
+""" + f"out.write_bytes(b'junk' if mode == 'incomplete' else {COMMON!r} + ({SWEEP!r} if dev else b'') + ({PROBE!r} if dev or pressure and mode != 'ignored' else b'') + (b'home_2104=1' if home != (mode == 'swap-home') else b'') + (bytes(393216) if mode == 'oversize' else b''))\n"
     )
     (cube / "headless-build.bat").write_text(
         f'@echo off\n"{sys.executable}" "{helper}" %*\nexit /b %errorlevel%\n'
@@ -122,6 +123,20 @@ def test_pressure_profile_is_isolated_and_checked_before_publication(builder):
     assert (project / PRODUCTION).read_bytes() == b"previous Production"
     assert not (project / DEVELOPER).exists()
     assert (project / ".cproject").read_bytes() == b""
+
+
+def test_reduced_home_profile_is_separate(builder):
+    project, run = builder
+    args = ("-DiagnosticsProfile", "PressureHome")
+    result = run(*args)
+    assert result.returncode == 0, result.stdout + result.stderr
+    for profile in ("PressureHome", "Pressure", "Production"):
+        assert run("-DiagnosticsProfile", profile, mode="swap-home").returncode != 0
+    assert run(*args, "-ArtifactFileName", PRESSURE.name).returncode != 0
+    assert run("-DiagnosticsProfile", "Pressure", "-ArtifactFileName", "LabCraft_firmware_pressure_home.bin").returncode != 0
+    assert (project / PRESSURE.with_name("LabCraft_firmware_pressure_home.bin")).read_bytes() == COMMON + PROBE + b"home_2104=1"
+    assert not (project / PRESSURE).exists()
+    assert (project / PRODUCTION).read_bytes() == b"previous Production"
 
 
 def test_explicit_production_comparison_stays_external(builder, tmp_path):

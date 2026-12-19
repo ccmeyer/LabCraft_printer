@@ -32,6 +32,7 @@ param(
   [string]$Attended2002Id = "",
   [string]$Attended2104Id = "",
   [ValidateRange(1,10)][int]$PressureTrains = 1,
+  [switch]$ReducedHome,
   [string]$PilotExpiresUtc = "",
   [string]$PilotMachineUuid = "",
   [switch]$BenchMode,
@@ -102,6 +103,7 @@ if ($Attended2002Id) {
 if ($Attended2104Id) {
   $arguments += @("--attended-2104-id", $Attended2104Id)
 }
+if ($ReducedHome) { $arguments += "--reduced-home" }
 if ($PressureTrains -ne 1) {
   $arguments += @("--pressure-trains", $PressureTrains)
 }

@@ -7,6 +7,8 @@ from pathlib import Path
 
 TRACE_FILE = "pressure-trace-2104.json"
 TRACE_NAME = "pressure_recovery_trace_dual_interleaved"
+# PressureQualificationMath at 1.0/0.5 psi and the per-port defaultReadyTolRaw.
+HOME_BANDS = ((2512, 4), (2075, 8))
 
 
 def validate_attended_handshake(report):
@@ -121,10 +123,56 @@ def analyze(report):
                               end_steps=home[port + "_end"])
             ch["setup_ms"] = dict(first_position_change=summary[port + "m"], rise_1_count=summary[port + "1"],
                                   rise_5_counts=summary[port + "5"], settled=summary[port + "_setup"])
-    return {"channels": channels, "build_stamp": stamp, "boot": boot, "home_ms": rows[2]["metrics"].get("home_ms"),
-            "min_start_gap_us": min(gaps), "completed_timers": len(gaps) + 1,
-            "first_due_to_last_start_ms": previous_start, "print_setup_ms": summary["p_setup"],
-            "refuel_setup_ms": summary["r_setup"], "status": "complete"}
+    result = {"channels": channels, "build_stamp": stamp, "boot": boot, "home_ms": rows[2]["metrics"].get("home_ms"),
+              "min_start_gap_us": min(gaps), "completed_timers": len(gaps) + 1,
+              "first_due_to_last_start_ms": previous_start, "print_setup_ms": summary["p_setup"],
+              "refuel_setup_ms": summary["r_setup"], "status": "complete"}
+    build = rows[0]["metrics"]
+    if "home_2104" in build or "h_port" in build or any(
+            k.startswith("h_") for row in rows[4:] for k in row["metrics"]):
+        result["automatic_home"] = _automatic_home(rows)
+    return result
+
+
+def _automatic_home(rows):
+    """Independently replay the one-shot witness, including HAL tick wrap."""
+    build = rows[0]["metrics"]
+    port = build.get("h_port")
+    if (type(port) is not int or port not in (0, 1) or port != rows[2]["metrics"].get("trace_ch")
+            or any(build.get(k) != 1 for k in ("home_2104", "pr_qual", "trace_2104")) or "timer_2104" in build):
+        raise ValueError("Missing or mismatched automatic home identity")
+    pulses = [r["metrics"] for r in rows[4:]]
+    fields = ({"h_after", "h_limit", "h_pos"}, {"h_trip", "h_pause"}, {"h_close", "h_vent"},
+              {"h_ready", "h_age"}, {"h_raw", "h_from"}, {"h_seek", "h_end"}, {"h_rel", "h_ms"})
+    h = {}
+    for i, m in enumerate(pulses):
+        values = {k: v for k, v in m.items() if k.startswith("h_")}
+        if values.keys() != (fields[i] if i < len(fields) else set()) or m["pos"] > (7400 if i % 2 else 12750):
+            raise ValueError("Incomplete automatic home witness or excessive travel")
+        h.update(values)
+    anchor = pulses[port]["pos"]
+    low, high, cap = (5800, 6800, 7400) if port else (11000, 12200, 12750)
+    after = h["h_after"]
+    if (after not in range(4, 17, 2) or not low <= anchor <= high or h["h_limit"] != anchor + 120
+            or not h["h_limit"] <= h["h_pos"] <= cap or not 0 < h["h_from"] <= cap
+            or not h["h_seek"] or h["h_rel"] not in range(400, 6401, 400) or h["h_end"] != 100
+            or h["h_pause"] != 1 or h["h_vent"] != 1):
+        raise ValueError("Invalid automatic home trip, pause or switch release")
+
+    def elapsed(tick):
+        return (tick - pulses[0]["start"]) % (2**32)
+    trip, closed, ready = (elapsed(h[k]) for k in ("h_trip", "h_close", "h_ready"))
+    restart = elapsed(pulses[after]["start"])
+    selected = elapsed(pulses[after + port]["start"])
+    target, tolerance = HOME_BANDS[port]
+    if (not elapsed(pulses[after - 1]["start"]) < trip < closed <= restart
+            or not closed < ready <= selected or h["h_age"] > 20 or h["h_age"] >= ready - closed
+            or abs(h["h_raw"] - target) > tolerance or not 0 < h["h_ms"] <= closed - trip
+            or elapsed(pulses[-1]["start"]) >= 12000):
+        raise ValueError("Invalid automatic home timing, vent closure or fresh pressure recovery")
+    return dict(channel=("print", "refuel")[port], completed_pairs=after // 2, first_steps=anchor,
+                home_ms=closed - trip, recovery_ms=ready - closed, next_selected_ms=selected - ready,
+                partner_started_before_ready=restart < ready, witness=h)
 
 
 def verify_train(report, ordinal=None):
@@ -257,6 +305,10 @@ def decode_export(report):
                     boot=cadence["boot"], summary=counts, chunks={})
     artifact["timer_starts_us"] = [row["metrics"]["start_us"] for row in report["results"][4:]]
     artifact["completed_timers"] = cadence["completed_timers"]
+    if "automatic_home" in cadence:
+        if counts["sc"] >= 512 or counts["ec"] >= 192:
+            raise ValueError("Automatic home recorder reached capacity")
+        artifact["automatic_home"] = cadence["automatic_home"]
     if "trace_ch" in home and report["results"][0]["metrics"].get("pr_qual") != 1:
         raise ValueError("Missing Pressure qualification capability")
     if "trace_ch" in home:
@@ -271,7 +323,33 @@ def decode_export(report):
         if len(artifact[name]) != count:
             raise ValueError(f"Decoded {name} count differs from the MCU count")
         artifact["chunks"][name] = len(expected)
+    if "automatic_home" in artifact:
+        _verify_home_trace(artifact, channel)
     return artifact
+
+
+def _verify_home_trace(trace, port):
+    events = trace["events"]
+    width = (1300, 3000)[port]
+    valves = [e for e in events if e["event_type"] in (2, 3)]
+    if (events[0]["event_type"] != 0 or events[-1]["event_type"] != 1
+            or [e["event_type"] for e in valves] != [2, 3] * 10
+            or any(e["value0"] != width for e in valves)
+            or any(b["dt_ms"] < a["dt_ms"] for a, b in zip(valves, valves[1:]))):
+        raise ValueError("Missing or inconsistent automatic home valve trace")
+    starts = trace["timer_starts_us"][port::2]
+    if any(abs((t - starts[0]) % (2**32) - 1000 * (e["dt_ms"] - valves[0]["dt_ms"])) > 2000
+           for t, e in zip(starts, valves[::2])):
+        raise ValueError("Automatic home valve trace differs from the timer starts")
+    index = trace["automatic_home"]["completed_pairs"] * 2
+    target, tolerance = HOME_BANDS[port]
+    restarted = valves[index]["dt_ms"]
+    # Look for the pressure loss after the vent closed. The regulator task
+    # cannot record samples while it is executing the return stroke.
+    closed = restarted - trace["automatic_home"]["next_selected_ms"] - trace["automatic_home"]["recovery_ms"]
+    if not any(closed <= s["dt_ms"] < restarted and s["target"] == target and not s["flags"] & 0x20
+               and 0 < s["control_pressure"] < target - tolerance for s in trace["samples"]):
+        raise ValueError("No measured pressure loss before automatic home recovery")
 
 
 def trace_bytes(artifact):

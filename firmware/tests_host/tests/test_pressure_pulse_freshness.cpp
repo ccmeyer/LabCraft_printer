@@ -209,6 +209,89 @@ TEST(PressurePulseFreshness, RefuelQuietIsInsideHalfPeriodAndOnlyRealStartsReanc
   UNSIGNED_LONGS_EQUAL(16667, PairedPulseClock::intervalUs(30));
 }
 
+TEST(PressurePulseFreshness, ReducedHomeReplaysAllTenRecordedPortTrajectoriesOnce) {
+  // First through last positions from the five LAB-116 paired trains.
+  const int32_t positions[][10] = {
+    {12044,12092,12112,12172,12192,12232,12272,12292,12332,12372},
+    {6636,6638,6764,6798,6866,6864,6912,6980,7012,7078},
+    {12028,12056,12116,12136,12196,12196,12276,12276,12356,12376},
+    {6670,6630,6650,6668,6766,6844,6884,6926,6982,7000},
+    {11434,11488,11548,11568,11608,11628,11668,11688,11748,11768},
+    {6232,6252,6306,6354,6416,6482,6516,6580,6630,6676},
+    {11434,11468,11482,11536,11550,11618,11632,11686,11700,11734},
+    {6248,6270,6274,6396,6376,6312,6384,6530,6550,6554},
+    {11446,11446,11526,11546,11626,11626,11646,11726,11726,11806},
+    {6048,6080,6198,6284,6382,6362,6400,6518,6538,6640}
+  };
+  for (unsigned t = 0; t < 10; ++t) {
+    ReducedHomeTrial h;
+    const uint8_t ch = t % 2;
+    h.begin(ch);
+    unsigned homes = 0;
+    for (unsigned i = 0; i < 20; ++i) {
+      const int32_t pos = positions[t/2*2 + i%2][i/2];
+      CHECK_TRUE(h.guard(i%2, pos, true));
+      CHECK_TRUE(h.admit(i%2, pos));
+      h.started(i%2, pos);
+      CHECK_FALSE(h.take(ch, 12500, 1));
+      h.finished(true);
+      CHECK_FALSE(h.take(1-ch, 12500, 1));
+      if (h.take(ch, positions[t][i/2], UINT32_MAX - 500u)) {
+        ++homes;
+        CHECK(i%2 == 1 && i >= 3 && i <= 15);
+        h.paused = h.vented = true;
+        h.closed(true, 500);
+        PressureControlSample s{};
+        s.valid = true; s.tickMs = 499;
+        h.observeReady(ch, true, 501, s);
+        CHECK(h.phase == ReducedHomeTrial::Phase::Recovering);
+        s.tickMs = 550;
+        h.observeReady(ch, true, 571, s);
+        h.observeReady(1-ch, true, 555, s);
+        CHECK(h.phase == ReducedHomeTrial::Phase::Recovering);
+        h.observeReady(ch, true, 560, s);
+        CHECK(h.phase == ReducedHomeTrial::Phase::Ready);
+      }
+    }
+    UNSIGNED_LONGS_EQUAL(1, homes);
+    CHECK_TRUE(h.passed());
+  }
+}
+
+TEST(PressurePulseFreshness, ReducedHomeRejectsStallRevocationUnexpectedOrMissingEvidence) {
+  ReducedHomeTrial h;
+  CHECK_FALSE(h.take(0,12000,1));
+  h.begin(1);
+  CHECK_FALSE(h.guard(1, 7401, true));
+  h.begin(0);
+  CHECK_FALSE(h.guard(0, 12000, false));
+  h.begin(1);
+  CHECK_FALSE(h.admit(1,6600)); // wrong first valve
+  h.begin(1);
+  h.starts = h.completed = 4;
+  h.threshold = 6500;
+  CHECK_FALSE(h.take(1,6499,100));
+  CHECK_TRUE(h.take(1,6500,101));
+  auto f = h;
+  CHECK_FALSE(f.admit(0,12000)); // pulse during the return
+  f = h; f.closed(true,800); CHECK(f.failed()); // no pause / vent witness
+  h.vented = h.paused = true;
+  f = h; f.closed(false,800); CHECK(f.failed());
+  f = h; f.fail(ReducedHomeTrial::Fault::UnexpectedHome); f.closed(true,800); CHECK(f.failed());
+  h.closed(true,800);
+  CHECK_TRUE(h.admit(0,12000)); // healthy partner remains independently gated
+  h.started(0,12000); h.finished(true);
+  CHECK_FALSE(h.admit(1,6400)); // selected pressure has not recovered
+  h.begin(0);
+  h.starts = h.completed = 16;
+  CHECK_FALSE(h.admit(0,12000));
+  CHECK(h.fault == ReducedHomeTrial::Fault::NoCrossing);
+  h.begin(1);
+  h.started(0,12000); h.finished(false);
+  CHECK(h.failed());
+  CHECK_FALSE(h.passed());
+}
+
 TEST(PressurePulseFreshness, QualificationNeedsEveryRolloverAndFullSpacing) {
   PressureCadence trace{};
   trace.active = true;

@@ -912,7 +912,7 @@ to powered operations. Offline replay evidence and fixture sources are under
 ### Passive Production checks
 
 Use a fresh UUID and the exact pushed HEAD carrying the pinned 311,632-byte
-Production or 319,376-byte M1B.2B Pressure image from `22426be6`. Both paths check the complete
+Production, 319,376-byte M1B.2B Pressure or 322,288-byte M1B.3A PressureHome image. All paths check the complete
 SHA-256 in `tools/hil_pilot_contract.py`. Rebuilding changes the stamp and requires
 review of the new digest. The attended fixture requires both pressure sensors connected,
 both outlets head-free, empty gripper, ambient pressure, motor power inhibited
@@ -1086,7 +1086,7 @@ The selected test homes Z for clearance, then X and Y individually. Each coarse 
 
 ### LAB-18 attended open-air 2104
 
-The timed pilot requires the `timer_2104=1` image marker and live probe before an open-air run. Earlier reports without timer evidence remain historical. Keep their original verdicts. A new candidate needs a separate review of its passive image pin before use.
+The ordinary timed pilot requires the `timer_2104=1` image marker and live probe before an open-air run. [PressureHome](#reduced-threshold-automatic-home) uses a mutually exclusive marker and grant. Earlier reports without timer evidence remain historical. Keep their original verdicts. A new candidate needs a separate review of its passive image pin before use.
 
 Each successful start sets the next paired deadline. At 20 Hz, print and refuel starts must be at least 25,000 µs apart. Refuel preparation may start 2 ms early. The final eligibility check still requires fresh pressure, both timers idle and the full interval elapsed. A pressure wait can lengthen the train. The firmware checks the stopped one-shot and update flag, including the final pulse. The existing pressure recovery trigger remains independent of that completion check. In queued traces, `pulse_end` marks observation of completed timer operation. It cannot establish electrical edge time, physical valve motion or liquid volume.
 
@@ -1123,6 +1123,30 @@ The Pi consumes a fresh SQLite permit before each FULL START. Every SAFE probe m
 After idle, the Pi validates the trace export before permitting another train. Windows replays it and checks hashes and unique run IDs. Both regulators operate on every train. Pressure records one detailed channel at a time, starting with refuel and alternating with print. Each train rehomes both syringes. Home results include controller start, seek and backoff steps, release time and endpoint. The report includes elapsed milliseconds to software movement and to rises of one and five raw sensor counts during initial settling. A value of `-1` means unavailable. Those counts are observations for comparison with idle noise. Pulse positions and vent GPIO state describe commands. They cannot prove mechanical motion or delivery. These trains do not stage a syringe near its limit or qualify automatic homing during dispensing.
 
 Use the original roundtrip receipt with `-StatusOf` or `-CloseOf` for reconciliation or revocation. An emergency stop takes priority over software close. Raw probe, pressure results and any crash checkpoint are under the external Pi session's `attended-2104` directory. The Windows report includes the timing analysis and final released-state proof. The initial session qualifies only this fixture and workload. [Session capability design](hil_development_cycle_audit.md)
+
+#### Reduced-threshold automatic home
+
+M1B.3A uses a bench-only child carrying the exact PressureHome build pinned as `REDUCED_HOME_IMAGE`. Use the normal preflight, writer exclusion, release recovery and attended fixture rules above. Start with the separate passive service check on this candidate with motor power inhibited. Review restoration and status before enabling the two regulator drives. Keep both outlets empty and unobstructed. Never fit a head or move a syringe by hand for this test.
+
+Preview each stage offline from the clean bench revision with a unique run ID.
+
+```powershell
+$candidate = git rev-parse HEAD
+.\env\Scripts\python.exe tools\run_timed_safe_pilot.py --production-service-candidate $candidate --pi-host 192.168.0.78 --run-id ([guid]::NewGuid().ToString()) --dry-run
+.\env\Scripts\python.exe tools\run_timed_safe_pilot.py --open-air-candidate $candidate --reduced-home --pressure-trains 1 --pi-host 192.168.0.78 --run-id ([guid]::NewGuid().ToString()) --dry-run
+.\env\Scripts\python.exe tools\run_timed_safe_pilot.py --open-air-candidate $candidate --reduced-home --pressure-trains 2 --pi-host 192.168.0.78 --run-id ([guid]::NewGuid().ToString()) --dry-run
+```
+
+For attendance and recovery, use the same execution options and time bounds as the ordinary pilot. The wrapper forwards `-ReducedHome`. The open-air grants are distinct.
+
+1. `I authorize one attended reduced-threshold refuel home during 2104 on LC-001`
+2. After reviewing the first trace, operator observations and released-state proof, obtain a new grant. `I authorize two attended reduced-threshold 2104 trains, refuel then print, on LC-001`
+
+The exact image, SAFE probe and FULL admission must agree on the mode. The live marker is `home_2104=1` with `pr_qual=1`, `trace_2104=1` and the channel bound to that train's permit (`h_port=1` refuel, then `0` print). A reboot or incorrect order blocks continuation. The ordinary timer-only grant cannot run this build. No automatic retries.
+
+Each train uses the normal two reference homes, pressure targets, widths and ten alternating pairs. During setup and dispensing the diagnostic monitors controller positions up to 12,750 print and 7,400 refuel. The selected first pulse must be inside 11,000–12,200 print or 5,800–6,800 refuel. The diagnostic observes one early crossing 120 steps above that position after two to eight completed pairs. It checks that both selected limit inputs and the vent are inactive before invoking the existing step-limit path. The normal home routine owns the return stroke. There is no write to the 100,000-step limit, real position counter or switch inputs. A missing crossing stops the trial before pair nine. The queued train has a 12-second deadline. This limit is specific to the bench workload.
+
+The first seven pulse results carry the automatic home observations as `h_*` metrics. The offline reader reports completed pairs, milliseconds from trip to closure and closure to fresh readiness, delay to the next selected start, and whether the partner resumed first. Both starts are forbidden until the home closes the vent. The unaffected print channel can then run on its own readiness while refuel recovers. Require a fresh selected sample after closure within the default target band and before its next start. The detailed recorder samples every other control iteration outside the blocking home. Require a pressure drop in the recovery interval, ten matching start/end event pairs on that channel, the full timer evidence on both channels and idle teardown. Treat truncated or ambiguous records as failures. On any failure stop, retain evidence, restore the released image and require SAFE 30/30 and final status. Do not proceed to full stroke or switch qualification.
 
 ### Multi-candidate SAFE pilot
 

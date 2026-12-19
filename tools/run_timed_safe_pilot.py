@@ -191,6 +191,8 @@ def execute(args, parent, *, started, started_utc, run=invoke):
             if open_air:
                 scope = dict(Attended2104Id=args.run_id, CandidateCommit=[candidate],
                              AttendedConfirmation=args.attended_confirmation)
+                if getattr(args, "reduced_home", False):
+                    scope["ReducedHome"] = True
                 if getattr(args, "pressure_trains", 1) > 1:
                     scope["PressureTrains"] = str(args.pressure_trains)
             if motion:
@@ -276,7 +278,8 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                     raise ValueError("Windows could not corroborate motion completion evidence")
             elif open_air:
                 record["pressure_traces"] = replay_pressure_trains(
-                    probe, getattr(args, "pressure_trains", 1), stages[0]["live_build_stamp"], root)
+                    probe, getattr(args, "pressure_trains", 1), stages[0]["live_build_stamp"], root,
+                    reduced_home=getattr(args, "reduced_home", False))
                 record["pressure_trace"] = record["pressure_traces"][0]
             else:
                 artifacts = create_run_artifacts("LC-001", output_root=root / "qualification")
@@ -307,8 +310,8 @@ def execute(args, parent, *, started, started_utc, run=invoke):
         workflow._atomic_json(path, record)
 
 
-def replay_pressure_trains(first, count, stamp, root):
-    contract.pressure_confirmation(count)
+def replay_pressure_trains(first, count, stamp, root, *, reduced_home=False):
+    contract.pressure_confirmation(count, reduced_home)
     trials = [first, *first.get("additional_trains", [])]
     if len(trials) != count:
         raise ValueError("Incomplete pressure train inventory")
@@ -317,6 +320,8 @@ def replay_pressure_trains(first, count, stamp, root):
     for ordinal, trial in enumerate(trials, 1):
         raw = trial["pressure_report"]
         checked = pressure_cadence_report.analyze(raw)
+        if ("automatic_home" in checked) != reduced_home:
+            raise ValueError("Pressure replay differs from the attended home grant")
         if (trial["status"] != "passed" or trial["flash_count"] != 0 or raw["run_id"] in seen
                 or dict(checked, report_sha256=trial["collector_evidence"]["sha256"]) != trial["pressure_validation"]
                 or checked["build_stamp"] != stamp or checked["boot"] != first["mcu_boot_count"]
@@ -326,6 +331,7 @@ def replay_pressure_trains(first, count, stamp, root):
             if (trial.get("ordinal") != ordinal or trial["firmware_state_sha256"] != first["firmware_state_sha256"]
                     or trial["prior_run_id"] != first["prior_run_id"]):
                 raise ValueError("Pressure series lost its original SAFE witness or train order")
+        if count > 1 or reduced_home:
             pressure_cadence_report.verify_train(raw, ordinal)
         seen.add(raw["run_id"])
         trace = pressure_cadence_report.decode_export(raw)
@@ -358,6 +364,7 @@ def main(argv=None):
     candidates.add_argument("--motion-candidate", help="Exact reviewed HEAD for attended head-free 2002")
     candidates.add_argument("--open-air-candidate", help="Exact reviewed HEAD for attended FULL 2104")
     parser.add_argument("--pressure-trains", type=int, default=1, help="1-10 trains under a count-specific 2104 grant")
+    parser.add_argument("--reduced-home", action="store_true", help="PressureHome only, refuel or refuel then print")
     parser.add_argument("--attended-confirmation")
     parser.add_argument("--operator")
     parser.add_argument("--expires-utc")
@@ -378,8 +385,8 @@ def main(argv=None):
             raise ValueError("A fresh attended Production motion grant is required")
         if args.motion_candidate and args.execute and args.attended_confirmation != contract.ATTENDED_2002:
             raise ValueError("A fresh attended head-free motion grant is required")
-        phrase = contract.pressure_confirmation(args.pressure_trains)
-        if args.pressure_trains != 1 and not args.open_air_candidate:
+        phrase = contract.pressure_confirmation(args.pressure_trains, args.reduced_home)
+        if (args.reduced_home or args.pressure_trains != 1) and not args.open_air_candidate:
             raise ValueError("Pressure train repetitions require --open-air-candidate")
         if args.open_air_candidate and args.execute and args.attended_confirmation != phrase:
             raise ValueError("A fresh attended open-air fixture confirmation is required")
@@ -393,7 +400,8 @@ def main(argv=None):
         candidate = args.envelope_candidate or args.production_service_candidate or args.motion_candidate or args.app_mcu_candidate or args.open_air_candidate or args.pressure_candidate
         images = (firmware.local_pilot_images([candidate], RELEASE_TAG, head, single_candidate=True,
                                               production_service=bool(args.production_service_candidate),
-                                              pressure_trains=args.pressure_trains if args.open_air_candidate else None)
+                                              pressure_trains=args.pressure_trains if args.open_air_candidate else None,
+                                              reduced_home=args.reduced_home)
                   if candidate else firmware.local_pilot_images(list(CANDIDATES), RELEASE_TAG, head))
         tag_commit = firmware._git_text(firmware.REPO_ROOT, "rev-parse", RELEASE_TAG + "^{commit}")
         release = firmware._git_bytes(firmware.REPO_ROOT, f"{RELEASE_TAG}:{firmware.ARTIFACT_RELATIVE_PATH}")
@@ -425,7 +433,9 @@ def main(argv=None):
                 return 0
             if args.open_air_candidate:
                 print(json.dumps({"run_id": args.run_id, "action": "attended-2104", "images": images, "release": RELEASE_TAG,
-                    "selector": 2149, "train_count": args.pressure_trains, "sequence": ["candidate SAFE", *(["SAFE selector probe",
+                    "selector": 2149, "train_count": args.pressure_trains,
+                    "reduced_home_channels": (["refuel", "print"][:args.pressure_trains] if args.reduced_home else []),
+                    "sequence": ["candidate SAFE", *(["SAFE selector probe",
                     "home both regulators and run open-air 2104", "verify idle, export and check samples and events"] * args.pressure_trains),
                     "release SAFE"], "recovery_reserve_s": 600}, indent=2))
                 return 0

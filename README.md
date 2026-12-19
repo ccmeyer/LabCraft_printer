@@ -574,6 +574,8 @@ For LAB-18, the [attended LC-001 pressure freshness diagnostic](docs/pi_developm
 
 The [attended open-air 2104 pilot](docs/pi_development_workflow_plan.md#lab-18-attended-open-air-2104) uses `--open-air-candidate` to home both pressure regulators and measure one queued print/refuel train by default. A Pressure build supports `--pressure-trains N` (1–10) under one attended, count-specific grant on one exact image. Each train homes both regulators. The first failure ends the series and starts recovery. Read the reports offline with `tools/pressure_cadence_report.py`.
 
+The [early automatic home check](docs/pi_development_workflow_plan.md#reduced-threshold-automatic-home) uses a separately pinned PressureHome image and `--reduced-home`. Only the attended refuel trial or the separately approved refuel-then-print pair may use this mode. There is no near-limit staging.
+
 The [attended head-free motion check](docs/pi_development_workflow_plan.md#lab-94-head-free-motion-2002) uses `--motion-candidate` to qualify coordinated XY completion on LC-001. Selected 2002 homes Z, X and Y and checks three short moves with one rejected completion post.
 
 The [app-to-MCU transport suite](docs/pi_development_workflow_plan.md#app-to-mcu-transport-qualification)
@@ -4841,7 +4843,13 @@ For regulator qualification, the Pressure profile adds only the existing attende
 powershell -ExecutionPolicy Bypass -File firmware/scripts/run_fw_checks.ps1 -Config Debug -DiagnosticsProfile Pressure
 ```
 
-The ignored output is `firmware/artifacts/pressure/LabCraft_firmware_pressure.bin`. Both optional profiles leave the tracked Production binary alone. HIL requires a separate reviewed candidate commit with the exact built bytes at the canonical artifact path. Never merge the bench image into the release branch. See the [attended workflow](docs/pi_development_workflow_plan.md#lab-18-attended-open-air-2104).
+The ignored output is `firmware/artifacts/pressure/LabCraft_firmware_pressure.bin`. For the M1B.3A variant use
+
+```powershell
+powershell -ExecutionPolicy Bypass -File firmware/scripts/run_fw_checks.ps1 -Config Debug -DiagnosticsProfile PressureHome
+```
+
+This produces `firmware/artifacts/pressure/LabCraft_firmware_pressure_home.bin`. All optional profiles leave the tracked Production binary alone. HIL requires a separate reviewed candidate commit with the exact built bytes at the canonical artifact path. Never merge the bench image into the release branch. See the [attended workflow](docs/pi_development_workflow_plan.md#lab-18-attended-open-air-2104).
 
 To build the full Developer diagnostics with the same compiler settings, select that profile explicitly:
 

@@ -16,6 +16,7 @@ APP_MCU_CONFIRMATION = "I authorize the attended app-to-MCU transport suite on i
 PRODUCTION_SERVICE_CONFIRMATION = "I authorize the attended passive Production checks on idle LC-001"
 PRODUCTION_SERVICE_IMAGE = "6b934b22bf6bd60e366454e432694883a816a50e6eb916e64d501ea725fd9fca"
 M1B_PRESSURE_IMAGE = "1179ab8fb3149be0d6cea49b5d0ba80aebdaaf66463b1b40bb40868a60bdff3b"
+REDUCED_HOME_IMAGE = "346c4b2da403ca77642aa1c7256f79deca3b99e27259c1fa3a4565b514585ada"
 RECOVER_2019 = "I confirm LC-001 is stationary with Z supported and motor power inhibited for release-only recovery"
 ATTENDED_2019 = "I authorize one attended Production 2019 on inhibited LC-001"
 ATTENDED_PRINT = "I authorize one attended printer head calibration and full array on LC-001"
@@ -40,9 +41,15 @@ ATTENDED_FIXTURES = {
 }
 
 
-def pressure_confirmation(count):
+def pressure_confirmation(count, reduced_home=False):
     if type(count) is not int or not 1 <= count <= 10:
         raise ValueError("Choose 1 to 10 open-air trains")
+    if type(reduced_home) is not bool or (reduced_home and count > 2):
+        raise ValueError("Reduced home permits refuel once or refuel then print")
+    if reduced_home:
+        if count == 1:
+            return "I authorize one attended reduced-threshold refuel home during 2104 on LC-001"
+        return "I authorize two attended reduced-threshold 2104 trains, refuel then print, on LC-001"
     if count == 1:
         return ATTENDED_2104
     return f"I authorize {count} attended open-air 2104 trains on one image on LC-001"
@@ -50,8 +57,9 @@ def pressure_confirmation(count):
 
 def fixture_grant(action, request, *, preview=False):
     count = request.get("pressure_trains", 1)
-    pressure_phrase = pressure_confirmation(count)
-    if count != 1 and action != "attended-2104":
+    reduced = request.get("reduced_home", False)
+    pressure_phrase = pressure_confirmation(count, reduced)
+    if (reduced or count != 1) and action != "attended-2104":
         raise ValueError("Pressure train repetitions require their own attended 2104 grant")
     selected = [(key, phrase) for key, phrase in ATTENDED_FIXTURES.values() if request.get(key) is not None]
     if not selected and action not in ATTENDED_FIXTURES:
@@ -119,21 +127,28 @@ def pilot_build_stamp(image):
 
 def service_image_allowed(digest):
     # The passive suite may also qualify this exact Production-based bench build.
-    return digest in (PRODUCTION_SERVICE_IMAGE, M1B_PRESSURE_IMAGE)
+    return digest in (PRODUCTION_SERVICE_IMAGE, M1B_PRESSURE_IMAGE, REDUCED_HOME_IMAGE)
 
 
-def check_pressure_profile(data, count):
-    pressure_confirmation(count)
+def check_pressure_profile(data, count, reduced_home=False):
+    pressure_confirmation(count, reduced_home)
     if b"pressure_session_probe" not in data or b"trace_2104=1" not in data:
         raise ValueError("Open-air 2104 requires the reviewed pressure trace build")
-    if b"timer_2104=1" not in data:
+    if reduced_home:
+        if (hashlib.sha256(data).hexdigest() != REDUCED_HOME_IMAGE or b"home_2104=1" not in data
+                or b"pr_qual=1" not in data or b"timer_2104=" in data or b"pressure_sweep_summary_s2301" in data):
+            raise ValueError("Reduced home requires the exact reviewed PressureHome image")
+        return
+    if b"home_2104=" in data or b"timer_2104=1" not in data:
         raise ValueError("Open-air 2104 requires the verified valve timer build")
     if count > 1 and (b"pr_qual=1" not in data or b"pressure_sweep_summary_s2301" in data):
         raise ValueError("Multiple trains require the Pressure profile")
 
 
 def pilot_images(commits, read_image, release, *, single_candidate=False, pressure_freshness=False, production_service=False,
-                 pressure_trains=None):
+                 pressure_trains=None, reduced_home=False):
+    if reduced_home and pressure_trains is None:
+        raise ValueError("Reduced home requires attended 2104")
     expected = 1 if single_candidate or pressure_freshness or production_service else 2
     if (len(commits) != expected or len(set(commits)) != expected
             or not all(re.fullmatch(r"[0-9a-f]{40}", item) for item in commits)):
@@ -143,7 +158,7 @@ def pilot_images(commits, read_image, release, *, single_candidate=False, pressu
     for commit in commits:
         data = read_image(commit)
         if pressure_trains is not None:
-            check_pressure_profile(data, pressure_trains)
+            check_pressure_profile(data, pressure_trains, reduced_home)
         stamp = pilot_build_stamp(data)
         if stamp in stamps:
             raise ValueError("The two candidates and release require distinguishable build stamps")

@@ -11,13 +11,14 @@
 #ifndef LC_PRESSURE_QUALIFICATION
 #define LC_PRESSURE_QUALIFICATION 0
 #endif
-#if LC_PRESSURE_QUALIFICATION != 0 && (LC_PRESSURE_QUALIFICATION != 1 || !LC_PRODUCTION_DIAGNOSTICS)
+#define LC_REDUCED_HOME (LC_PRESSURE_QUALIFICATION == 2)
+#if LC_PRESSURE_QUALIFICATION != 0 && ((LC_PRESSURE_QUALIFICATION != 1 && !LC_REDUCED_HOME) || !LC_PRODUCTION_DIAGNOSTICS)
 #error "Pressure qualification requires the Production base"
 #endif
 
 namespace DiagnosticProfile {
 constexpr bool Developer = !LC_PRODUCTION_DIAGNOSTICS;
-constexpr bool Pressure = LC_PRESSURE_QUALIFICATION;
+constexpr bool Pressure = LC_PRESSURE_QUALIFICATION != 0;
 constexpr bool OpenAir = Developer || Pressure;
 
 // Check the complete request before entering the legacy default FULL sequence.
