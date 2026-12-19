@@ -460,8 +460,8 @@ Applying a distinct calibration creates the next immutable plan revision. It:
 
 - verifies the unchanged `experiment_design.json` hash and frozen execution
   identities;
-- requires the exact loaded stock identity and rejects a selected stock
-  that already has positive printed progress;
+- requires the exact loaded stock identity and an explicit version 2 review
+  if that stock has completed wells
 - for a two-stock reagent with neither leg printed, jointly re-quantizes both
   committed count maps; once the companion has any printed progress, freezes
   its **entire** map, including remaining planned drops in every well, and
@@ -493,8 +493,8 @@ calibrated fill volume; any positive fill progress freezes that well's complete
 fill allocation, including remaining drops. It does not freeze fill in other
 wells. A zero-count fill allocation has not started and may gain drops later.
 Preserving fill can leave a volume excess or shortfall after a later reagent
-measurement; this is reported, not grounds to reject the measurement. Calibrating
-fill itself remains possible only before any of that stock has printed.
+measurement. The review reports that difference. After fill has started, the
+operator can recalibrate remaining wells through the same version 2 review.
 If the finalized plan contains no fill stock, calibration leaves fill absent.
 It does not add an identity or reject a valid measurement to eliminate a volume
 shortfall. Preview and Apply report per-well expected volumes and shortfalls;
@@ -571,6 +571,22 @@ version. A declaration is a release contract, not proof of reader correctness;
 the target reader, allocation behavior and resume workflow must be tested.
 Never downgrade or rewrite experiment documents in place, manually switch code,
 or remove the declaration to bypass a blocked rollback.
+
+### Version 2 extension for mid-run recalibration
+
+Plans without a mid-run change retain the version 1 representation. Version 2
+adds a nonempty `calibration_boundaries` array ordered by revision. Each entry
+binds a stock to its previous and new head, measurement reference and ejection
+volume, the UTC time, reason, cumulative completed wells and any suspect wells.
+The earliest entry covering a stock and well supplies its previous volume.
+All other allocations use the current stock estimate. Flags accumulate and
+do not reopen completed work. A later revision cannot remove history or
+alter a completed count. Progress and the version 4 calibration document
+retain their existing formats.
+
+The updater requires `execution_plan_boundaries_v2` in addition to the two
+capabilities above. Keep all revisions, progress, resume and measurement files
+together. See the [operator workflow and CSV exports](tmc2208_production_reliability_plan.md#2b--record-and-apply-mid-run-recalibration-at-confirmed-well-boundaries).
 
 Single-stock, two-stock and fill previews carry the exact plan and durable/live progress context.
 The model refuses stale previews, unsaved live progress and pending print commands.
@@ -761,8 +777,9 @@ identity, and any referenced calibration record must match the latest plan. A
 previously unbound, unprinted stock is bound through a new immutable plan
 revision before its first dispense. Existing bindings cannot silently change.
 Calibration of an unprinted stock remains available after authoritative
-activation and uses the Slice 4 revision path; stocks with positive added counts
-remain immutable.
+activation through the Slice 4 revision path. A confirmed version 2 change
+can rebind a started stock for remaining wells. It preserves the earlier
+binding and estimate for each completed allocation.
 
 ## Reset, copies, archival conversion, and terminal states in Slice 6
 

@@ -153,6 +153,11 @@ Windows wrapper
    `git reset --hard`, `git clean`, or an automatic deletion to recover it.
 9. Reports, logs, session files, and future HIL staging stay outside tracked
    worktree paths or beneath existing ignored report roots.
+
+Keep mid-run calibration fixtures in the isolated development store. A
+version 2 execution plan requires a compatible reader. Validate update and
+rollback refusal in [isolated release tests](release_process.md) with the
+development launcher’s updater block left in place.
 10. Checking out a firmware binary does not flash it. Firmware flashing starts
     only in Slice 5 with separate attended authorization and rollback.
 11. No release metadata, release tag, `main`, `stable`, device protocol,

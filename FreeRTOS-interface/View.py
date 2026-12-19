@@ -7553,8 +7553,10 @@ class WellPlateWidget(QtWidgets.QGroupBox):
             max_concentration = 0
             color = 'grey'
 
+        history = getattr(self.model, "get_well_stock_calibration_history", None)
         return {
             "stock_id": stock_id,
+            "calibration_history": history(stock_id) if stock_id and callable(history) else {},
             "max_concentration": max_concentration,
             "color": color,
             "enable_tooltips": enable_tooltips,
@@ -7570,7 +7572,9 @@ class WellPlateWidget(QtWidgets.QGroupBox):
         if well.assigned_reaction:
             concentration = well.assigned_reaction.get_target_droplets_for_stock(stock_id)
             state = well.assigned_reaction.check_stock_complete(stock_id)
-            outline = 'white' if state else 'black'
+            prior = context.get("calibration_history", {}).get(well.well_id)
+            suspect = prior and prior["suspect"]
+            outline = 'orange' if suspect else 'white' if state else 'black'
             if concentration is not None:
                 opacity = (0 if max_concentration <= 0 else
                            min(1.0, max(0.0, concentration / max_concentration)))
@@ -7599,13 +7603,18 @@ class WellPlateWidget(QtWidgets.QGroupBox):
                     except Exception:
                         units = ""
                     conc_text = f"{final_conc:.4f} {units}".strip()
-                label.setToolTip(
+                tooltip = (
                     f"Well {well.well_id}\n"
                     f"Target droplets: {int(concentration or 0)}\n"
                     f"Final concentration: {conc_text}"
                 )
+                if prior:
+                    tooltip += f"\nEarlier estimate {prior['volume_nL']:g} nL per ejection"
+                if suspect:
+                    tooltip += "\nDelivery uncertain. Concentration is an estimate."
+                label.setToolTip(tooltip)
             else:
-                label.setToolTip("")
+                label.setToolTip("Delivery uncertain" if suspect else "")
         else:
             label.setStyleSheet(
                 "background-color: none; border: 1px solid black;"

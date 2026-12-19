@@ -741,8 +741,9 @@ def _validate_execution_data_target(
     """
     path = repo_root / EXECUTION_DATA_COMPATIBILITY_PATH
     recovery = (
-        "This installation requires version-4 execution calibration support and "
-        "volume-bounded allocation. Keep using the current version, or choose a "
+        "This installation requires version-4 execution calibration support, "
+        "volume-bounded allocation and version-2 plans with mid-run calibration history. "
+        "Keep using the current version, or choose a "
         "qualified release/bundle with those capabilities. If the app has closed, "
         "use Reopen Current Version. Experiment files must not be downgraded."
     )

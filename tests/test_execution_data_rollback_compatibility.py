@@ -13,12 +13,13 @@ from tests.test_update_and_restart import _git
 
 
 POLICY_PATH = "FreeRTOS-interface/execution_data_compatibility.json"
-POLICY = {
+PRE_BOUNDARY_POLICY = {
     "schema_name": "labcraft.execution_data_compatibility",
     "schema_version": 1,
     "capabilities": ["execution_calibrations_v4", "execution_volume_budget_v1"],
     "required_capabilities": ["execution_calibrations_v4", "execution_volume_budget_v1"],
 }
+POLICY = json.loads((Path(__file__).parents[1] / POLICY_PATH).read_text())
 
 
 def _release(repo, version, rollback, policy, *, schema="labcraft_release_v1", channel="stable"):
@@ -164,6 +165,8 @@ def test_calibrate_save_rollback_reopen_and_resume(tmp_path, experiment_model_fa
 
 
 @pytest.mark.parametrize("policy", [
+    PRE_BOUNDARY_POLICY,
+    {**POLICY, "required_capabilities": PRE_BOUNDARY_POLICY["required_capabilities"]},
     {**POLICY, "capabilities": ["execution_calibrations_v4"], "required_capabilities": ["execution_calibrations_v4"]},
     {**POLICY, "required_capabilities": ["execution_calibrations_v4"]},
     {**POLICY, "schema_version": True},
@@ -178,11 +181,36 @@ def test_incomplete_or_invalid_target_contract_is_not_available(tmp_path, policy
 
 def test_shipped_contract_matches_calibration_reader_and_allocation_policy():
     from ExecutionCalibrationStore import SCHEMA_VERSION
+    from ExecutionPlan import BOUNDARY_SCHEMA_VERSION
     from Model import EXECUTION_CALIBRATION_ALLOCATION_POLICY
     payload = json.loads((Path(__file__).parents[1] / POLICY_PATH).read_text())
     supported, required = updater._parse_execution_data_compatibility(payload)
     assert f"execution_calibrations_v{SCHEMA_VERSION}" in required <= supported
+    assert f"execution_plan_boundaries_v{BOUNDARY_SCHEMA_VERSION}" in required
     assert EXECUTION_CALIBRATION_ALLOCATION_POLICY in required
+
+
+@pytest.mark.parametrize("compatible", [False, True])
+def test_midrun_plan_survives_rollback_or_refusal(tmp_path, experiment_model_factory, compatible):
+    from test_execution_recalibration import _started, _review, _commit, _files, _reload
+    policy = POLICY if compatible else PRE_BOUNDARY_POLICY
+    _, repo, target, current, config = _repositories(tmp_path, target_policy=policy)
+    config, _ = _protected_config(tmp_path, config, current)
+    em, stock, first = _started(experiment_model_factory)
+    _, payload = _review(em, stock, 13.0, suspect=(first,))
+    _commit(em, stock, payload)
+    files = _files(em)
+    result = updater.run_rollback(config)
+    assert result.status == (updater.STATUS_ROLLED_BACK if compatible else updater.STATUS_ROLLBACK_TARGET_INVALID)
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == (target if compatible else current)
+    assert _files(em) == files
+    reader = subprocess.run([sys.executable, "-B", "-c",
+        "import sys; sys.path.insert(0, sys.argv[1]); from ExecutionPlan import load_execution_plan; "
+        "p=load_execution_plan(sys.argv[2]); assert p.calibration_boundaries[0].suspect_wells==(sys.argv[3],)",
+        str(repo / "FreeRTOS-interface"), em.execution_plan_file_path, first], capture_output=True, text=True)
+    assert reader.returncode == 0, reader.stderr
+    _, restored = _reload(experiment_model_factory, em)
+    assert restored.validate_authoritative_print_context(payload["printer_head"])["ok"]
 
 
 @pytest.mark.parametrize("receipt_failure", [False, True])

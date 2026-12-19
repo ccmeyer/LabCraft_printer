@@ -7,6 +7,7 @@ from typing import Mapping
 import uuid
 
 from ExecutionPlan import (
+    CalibrationBoundary,
     ExecutionDispense,
     ExecutionPlan,
     ExecutionPlanState,
@@ -149,7 +150,7 @@ def validate_revision_successor(
     if previous.state is ExecutionPlanState.PREPARED:
         if candidate.state is not ExecutionPlanState.ACTIVE:
             raise RuntimeError("Prepared execution plans may transition only to active.")
-        if previous.stocks != candidate.stocks or previous.wells != candidate.wells:
+        if previous.stocks != candidate.stocks or previous.wells != candidate.wells or candidate.calibration_boundaries:
             raise RuntimeError(
                 "The prepared-to-active lock transition changed execution facts."
             )
@@ -159,7 +160,8 @@ def validate_revision_successor(
     }:
         if previous.state is not ExecutionPlanState.ACTIVE:
             raise RuntimeError("Only active execution plans may become terminal.")
-        if previous.stocks != candidate.stocks or previous.wells != candidate.wells:
+        if (previous.stocks != candidate.stocks or previous.wells != candidate.wells
+                or previous.calibration_boundaries != candidate.calibration_boundaries):
             raise RuntimeError("A terminal transition changed frozen execution facts.")
     elif (
         candidate.state is not previous.state
@@ -216,6 +218,23 @@ def _validate_active_revision_transition(previous: ExecutionPlan, current: Execu
     calibration_record_changed = (
         new_stock.calibration_record_key != old_stock.calibration_record_key
     )
+    history = previous.calibration_boundaries
+    appended = current.calibration_boundaries[len(history):]
+    if current.calibration_boundaries[:len(history)] != history or len(appended) > 1:
+        raise RuntimeError("A revision rewrote prior calibration boundaries.")
+    if appended:
+        event = appended[0]
+        if (not calibration_record_changed or event.stock_id != stock_id
+                or event.revision != current.plan_revision or event.recorded_at_utc != current.updated_at_utc
+                or event.previous_head_id != old_stock.printer_head_id
+                or event.previous_volume_nL != old_stock.effective_volume_nL
+                or event.previous_record_id != old_stock.calibration_record_key
+                or event.printer_head_id != new_stock.printer_head_id
+                or event.volume_nL != new_stock.effective_volume_nL
+                or event.record_id != new_stock.calibration_record_key):
+            raise RuntimeError("Calibration boundary does not match the plan transition.")
+    elif any(b.stock_id == stock_id for b in history):
+        raise RuntimeError("A started stock requires a calibration boundary.")
     if previous.wells == current.wells and not calibration_record_changed:
         if replace(old_stock, printer_head_id=new_stock.printer_head_id) != new_stock:
             raise RuntimeError("A printer-head binding revision changed unsupported stock fields.")
@@ -231,6 +250,11 @@ def _validate_active_revision_transition(previous: ExecutionPlan, current: Execu
         raise RuntimeError("A calibration revision changes frozen stock identity or concentration.")
     old_targets = _well_target_map(previous)
     new_targets = _well_target_map(current)
+    for boundary in current.calibration_boundaries:
+        for wid in boundary.completed_wells:
+            sid = boundary.stock_id
+            if old_targets[wid].get(sid) != new_targets[wid].get(sid):
+                raise RuntimeError("A calibration revision changed a completed allocation.")
     fill_ids = {stock.stock_id for stock in current.stocks if stock.units == "--"}
     related_stocks = {
         stock.stock_id
@@ -324,6 +348,7 @@ def build_calibrated_revision(
     target_counts_by_well: Mapping[str, Mapping[str, int]],
     timestamp_utc: str | None = None,
     added_counts_by_well: Mapping[str, Mapping[str, int]] | None = None,
+    boundary: CalibrationBoundary | None = None,
 ) -> ExecutionPlan:
     if plan.state is not ExecutionPlanState.ACTIVE:
         raise ValueError("Calibration revisions require an active execution plan.")
@@ -356,6 +381,8 @@ def build_calibrated_revision(
     if set(target_counts_by_well) != expected_wells:
         raise ValueError("Calibration target map must contain exactly the execution-plan wells.")
 
+    if boundary is not None and added_counts_by_well is None:
+        raise ValueError("A calibration boundary requires verified progress.")
     if added_counts_by_well is not None:
         if set(added_counts_by_well) != expected_wells:
             raise ValueError("Calibration progress must contain exactly the execution-plan wells.")
@@ -372,17 +399,26 @@ def build_calibrated_revision(
                 if isinstance(count, bool) or not isinstance(count, int) or not 0 <= count <= old[sid]:
                     raise ValueError("Calibration progress count is invalid.")
                 if count:
+                    if boundary is not None and count != old[sid]:
+                        raise ValueError("A partial allocation prevents mid-run recalibration.")
                     started.add(sid)
                     if target_counts_by_well[well.well_id].get(sid, 0) != old[sid]:
                         raise ValueError("Calibration changes an allocation already underway.")
-        if stock_id in started:
+        if boundary is not None:
+            completed = {wid for wid, added in added_counts_by_well.items() if added.get(stock_id)}
+            if (boundary.stock_id != stock_id or completed != set(boundary.completed_wells)
+                    or any(added_counts_by_well[wid][stock_id] != target_counts_by_well[wid][stock_id]
+                           for wid in completed)):
+                raise ValueError("Calibration requires a confirmed well boundary.")
+        elif stock_id in started:
             raise ValueError("The calibrated stock has already dispensed droplets.")
         for well in plan.wells:
             old = {d.stock_id: d.target_dispenses for d in well.dispenses}
-            for sid in related & started:
+            for sid in (related & started) - {stock_id}:
                 if target_counts_by_well[well.well_id].get(sid, 0) != old.get(sid, 0):
                     raise ValueError("Calibration changes the committed companion count map.")
 
+    volumes = {s.stock_id: s.effective_volume_nL for s in stocks}
     wells = []
     for old_well in plan.wells:
         counts = target_counts_by_well[old_well.well_id]
@@ -392,11 +428,10 @@ def build_calibrated_revision(
             ExecutionDispense(stock_id=str(target_stock_id), target_dispenses=count)
             for target_stock_id, count in counts.items()
         )
-        expected = sum(
-            dispense.target_dispenses
-            * revised_stock_lookup[dispense.stock_id].effective_volume_nL
-            for dispense in dispenses
-        )
+        local = plan.well_volumes(old_well.well_id, volumes)
+        if boundary and old_well.well_id in boundary.completed_wells:
+            local = plan.well_volumes(old_well.well_id, {**volumes, stock_id: boundary.previous_volume_nL})
+        expected = sum(d.target_dispenses * local[d.stock_id] for d in dispenses)
         wells.append(
             ExecutionWell(
                 well_id=old_well.well_id,
@@ -412,6 +447,7 @@ def build_calibrated_revision(
         updated_at_utc=timestamp,
         stocks=stocks,
         wells=tuple(wells),
+        calibration_boundaries=plan.calibration_boundaries + ((boundary,) if boundary else ()),
     )
 
 

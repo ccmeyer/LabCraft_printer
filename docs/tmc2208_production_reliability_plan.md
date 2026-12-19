@@ -147,6 +147,14 @@ Permit an operator-confirmed change after dispensing has stopped, the queue is r
 
 Keep earlier counts and estimates immutable. Save the reason, time, identity, measurement reference and effective boundary. Recompute outstanding whole-droplet instructions including shared stocks and fill. Preserve history across save, reload and export. Test cancellation, failed writes and suspect delivery after a dry head. Defer within-well changes to 6B.
 
+**Operator workflow.** Stop at a completed well and wait for the connected printer to finish clearing its queue. Leave the same execution active. Select a new measurement in Droplet Imaging and choose Apply. The review compares the heads and volumes and shows per-well counts, projected concentrations and printed volumes against the budget. Enter a reason, confirm the measurement and any replacement head, and apply to the remaining wells. Cancel leaves the selected measurement available. A changed queue, head, setting, result or checkpoint requires a fresh review. An interrupted allocation, unresolved command or missing prior head binding blocks the change.
+
+If the head may have run dry, flag the affected completed wells during review. A blank list with the warning checked flags all completed wells for that stock. The plate shows an orange outline and a delivery warning for that stock after reload. Counts and estimated concentrations cannot establish liquid delivery. The app does not reprint flagged wells.
+
+**Storage and rollback.** The first confirmed change creates a version 2 execution plan. Untouched plans stay at version 1. Each immutable revision records the completed well IDs for the stock, any new delivery flags, reason, time, old and new head IDs, volume estimates and measurement references. A missing prior measurement means the nominal estimate was used. Settings remain in the referenced calibration records. The earliest boundary covering a well fixes that stock's estimate. Later flags accumulate. The key CSV separates distinct ejection volumes, the concentration key uses each well's estimates and `calibration_boundaries.csv` exports the change history and settings.
+
+Failed publication restores the previous files and runtime, or blocks further work if restoration fails. Before deployment the application change can be reverted independently. Older applications reject version 2. Updates and rollback from this build require `execution_plan_boundaries_v2` even before the first change. Keep the full experiment directory and a compatible build for any run with a recorded change. Never strip history or replace live progress with a pre-change copy. The combined qualification in 9 still needs to verify the stopped pass, head exchange and resumed print on the machine.
+
 ### 2C — Keep calibration history lookup off the Qt main thread
 
 [LAB-103](https://linear.app/labcraft-workspace/issue/LAB-103/2c-keep-calibration-history-lookup-off-the-qt-main-thread) · Requires 1A

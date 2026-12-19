@@ -25,6 +25,7 @@ from pathlib import Path
 import cv2
 from utilities import ShortcutManager, apply_pressure_plot_style
 from CalibrationRecordExport import CalibrationRecordExportError, export_calibration_records
+from CalibrationClasses.RecalibrationReview import review_recalibration
 from CalibrationResultGrouping import (
     characterization_candidate_rollup,
     characterization_result_set_options,
@@ -10227,6 +10228,8 @@ class DropletImagingDialog(QtWidgets.QDialog):
             loaded_head_getter = getattr(self, "_get_loaded_printer_head", None)
             printer_head = loaded_head_getter() if callable(loaded_head_getter) else None
             result = getter(printer_head=printer_head)
+            if isinstance(result, dict) and result.get("code") == "printed_progress":
+                result = getter(printer_head=printer_head, allow_recalibration=True)
         except Exception as exc:
             return {
                 "ok": False,
@@ -14375,6 +14378,7 @@ class DropletImagingDialog(QtWidgets.QDialog):
                 "is_fill": True,
                 "new_fill_nL": float(mean_nL),
                 "execution_context": copy.deepcopy(preview.get("execution_context")),
+                "target_counts_by_well": preview.get("target_counts_by_well"),
             }
             self.bridge_apply_btn.setEnabled(True)
             self.bridge_apply_btn.setToolTip("")
@@ -14416,6 +14420,7 @@ class DropletImagingDialog(QtWidgets.QDialog):
             "allocation_policy": preview.get("allocation_policy"),
             "stock_id": eligibility.get("stock_id"),
             "execution_context": copy.deepcopy(preview.get("execution_context")),
+            "target_counts_by_well": preview.get("target_counts_by_well"),
         }
         can_apply = bool(eligibility.get("ok")) and self._bridge_preview_payload["n_stocks"] in (1, 2)
         self.bridge_apply_btn.setEnabled(can_apply)
@@ -14692,6 +14697,9 @@ class DropletImagingDialog(QtWidgets.QDialog):
             applied_calibration["printing_mode"] = applied_mode
             applied_calibration["execution_context"] = payload.get("execution_context")
             try:
+                if eligibility.get("code") == "recalibration_review" and not review_recalibration(
+                        self, em, payload, applied_calibration, eligibility["stock_id"]):
+                    return
                 out = self._apply_calibration_with_retry(lambda: em.apply_fill_droplet_volume(
                     new_fill_nL,
                     write_keys_if_assigned=True,
@@ -14835,6 +14843,9 @@ class DropletImagingDialog(QtWidgets.QDialog):
             payload.get("stock_id") or eligibility.get("stock_id")
         )
         try:
+            if eligibility.get("code") == "recalibration_review" and not review_recalibration(
+                    self, em, payload, applied_calibration, eligibility["stock_id"]):
+                return
             apply_result = self._apply_calibration_with_retry(lambda: em.apply_droplet_volume_for_option(
                 payload["factor_name"],
                 payload["option_name"],
@@ -16158,6 +16169,7 @@ class DropletImagingDialog(QtWidgets.QDialog):
                 "is_fill": True,
                 "new_fill_nL": float(mean_nL),
                 "execution_context": copy.deepcopy(preview.get("execution_context")),
+                "target_counts_by_well": preview.get("target_counts_by_well"),
                 "source_row_fingerprint": selected_fingerprint,
                 "original_printing_mode": original_mode,
                 "applied_printing_mode": applied_mode,
@@ -16231,6 +16243,7 @@ class DropletImagingDialog(QtWidgets.QDialog):
             "applied_printing_mode": applied_mode,
             "stock_id": eligibility.get("stock_id"),
             "execution_context": copy.deepcopy(preview.get("execution_context")),
+            "target_counts_by_well": preview.get("target_counts_by_well"),
             "volume_warning": copy.deepcopy(preview.get("volume_warning")),
         }
         can_apply = self._bridge_preview_payload["n_stocks"] in (1, 2)

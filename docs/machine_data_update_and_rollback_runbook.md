@@ -206,7 +206,10 @@ The rc.2, rc.3, and rc.4 releases declare `transition: none`.
 ## Execution calibration compatibility during rollback
 
 Releases carrying `FreeRTOS-interface/execution_data_compatibility.json` require
-`execution_calibrations_v4` and `execution_volume_budget_v1`. The declaration
+`execution_calibrations_v4` and `execution_volume_budget_v1`. Builds supporting
+mid-run recalibration additionally require `execution_plan_boundaries_v2` even
+before the first change. Keep a compatible reader for removable experiments.
+The declaration
 describes supported capabilities and a minimum set that subsequent installations
 must preserve. Targets must preserve both the reader/allocation capabilities and
 the rollback floor, preventing a chained rollback through an intermediate reader

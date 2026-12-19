@@ -266,6 +266,17 @@ def inspect_authoritative_execution(
             raise ValueError("execution calibration sidecar is missing")
         if calibrations is not None and referenced - set(calibrations.records):
             raise ValueError("execution plan references missing calibration records")
+        for event in plan.calibration_boundaries:
+            for key, head, volume in (
+                (event.previous_record_id, event.previous_head_id, event.previous_volume_nL),
+                (event.record_id, event.printer_head_id, event.volume_nL),
+            ):
+                if key is None:
+                    continue
+                record = calibrations.records[key]
+                if (record.stock_id, record.printer_head_id, record.effective_volume_nL) != (
+                        event.stock_id, head, volume):
+                    raise ValueError("calibration boundary does not match the recorded measurement")
         if calibrations is not None:
             manual_references = {
                 record.get("calibration_record_id")

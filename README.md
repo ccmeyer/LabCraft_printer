@@ -2,6 +2,11 @@
 
 This repository contains the LabCraft Printer project.
 
+Mid-run recalibration preserves earlier per-well estimates in a version 2
+execution plan. Read the [review and recovery procedure](docs/tmc2208_production_reliability_plan.md#2b--record-and-apply-mid-run-recalibration-at-confirmed-well-boundaries)
+before changing calibration on a stopped pass. Updates and rollback from
+this build require a reader with `execution_plan_boundaries_v2` support.
+
 ## Prerequisites
 
 Before you can run the LabCraft Printer project, make sure you have the following software installed:

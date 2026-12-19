@@ -198,7 +198,16 @@ def _validate_canonical_progress_wells(
             "reagents": normalized_reagents,
             "completed": completed,
         }
+    _validate_calibration_boundaries(plan, validated)
     return validated
+
+
+def _validate_calibration_boundaries(plan, wells):
+    for boundary in plan.calibration_boundaries:
+        for wid in boundary.completed_wells:
+            row = wells[wid]["reagents"][boundary.stock_id]
+            if row["added_droplets"] != row["target_droplets"]:
+                raise _error(f"progress.{wid}", "cannot reopen a completed calibration boundary")
 
 
 def _decode_v1(plan: ExecutionPlan, payload: Mapping[str, Any]) -> DecodedExecutionProgress:
@@ -314,6 +323,7 @@ def _decode_v2(plan: ExecutionPlan, payload: Mapping[str, Any]) -> DecodedExecut
                 for details in reagents.values()
             ),
         }
+    _validate_calibration_boundaries(plan, wells)
     return DecodedExecutionProgress(
         schema_version=SCHEMA_VERSION,
         payload=dict(payload),
@@ -482,6 +492,9 @@ def copy_execution_progress_payload(
     target = targets[stock_id]
     if added > target:
         raise _error("added_droplets", "exceeds the frozen target")
+    if added != target and any(
+            b.stock_id == stock_id and well_id in b.completed_wells for b in plan.calibration_boundaries):
+        raise _error("added_droplets", "cannot reopen a completed calibration boundary")
 
     obj = _object(payload, "progress")
     if detect_execution_progress_schema(obj) == SCHEMA_VERSION:

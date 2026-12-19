@@ -546,7 +546,10 @@ For a release carrying `FreeRTOS-interface/execution_data_compatibility.json`,
 qualify the rollback target's declaration and implementation as well. It must
 support the source release's required capabilities and retain those requirements
 in its own rollback floor. The first version-4 calibration release requires
-`execution_calibrations_v4` and `execution_volume_budget_v1`. An old machine-data
+`execution_calibrations_v4` and `execution_volume_budget_v1`. Releases with mid-run
+recalibration also require `execution_plan_boundaries_v2`. Include a stopped
+pass with a changed calibration and suspect wells in the rollback campaign.
+Verify the old and new per-well estimates before resuming. An old machine-data
 preservation contract alone does not establish experiment compatibility.
 
 Run an isolated upgrade -> calibrate/save version 4 -> rollback -> reload/resume

@@ -7,7 +7,7 @@ import os
 import re
 import tempfile
 import uuid
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -16,6 +16,7 @@ from typing import Any, Mapping
 
 SCHEMA_NAME = "labcraft.execution_plan"
 SCHEMA_VERSION = 1
+BOUNDARY_SCHEMA_VERSION = 2
 PROGRESS_REFERENCE_SCHEMA_VERSION = 1
 PRINTING_MODES = frozenset({"droplet", "stream"})
 
@@ -343,6 +344,47 @@ class ExecutionWell:
 
 
 @dataclass(frozen=True)
+class CalibrationBoundary:
+    """Cumulative completed wells at a confirmed change. The first covering entry wins."""
+
+    revision: int
+    stock_id: str
+    recorded_at_utc: str
+    reason: str
+    previous_record_id: str | None
+    previous_head_id: str
+    previous_volume_nL: float
+    record_id: str
+    printer_head_id: str
+    volume_nL: float
+    completed_wells: tuple[str, ...]
+    suspect_wells: tuple[str, ...]
+
+    def __post_init__(self):
+        _require_int(self.revision, "boundary.revision", minimum=3)
+        _parse_utc_timestamp(self.recorded_at_utc, "boundary.recorded_at_utc")
+        for name in ("stock_id", "reason", "previous_head_id", "record_id", "printer_head_id"):
+            _require_string(getattr(self, name), f"boundary.{name}")
+        _optional_string(self.previous_record_id, "boundary.previous_record_id")
+        for name in ("previous_volume_nL", "volume_nL"):
+            if _optional_positive_number(getattr(self, name), f"boundary.{name}") is None:
+                raise _error("boundary", "missing ejection volume")
+        for name in ("completed_wells", "suspect_wells"):
+            wells = getattr(self, name)
+            if not isinstance(wells, (tuple, list)) or not all(isinstance(w, str) for w in wells):
+                raise _error("boundary", "expected a list of well IDs")
+            if len(set(wells)) != len(wells):
+                raise _error("boundary", "duplicate well")
+            object.__setattr__(self, name, tuple(wells))
+        if not self.completed_wells or not set(self.suspect_wells) <= set(self.completed_wells):
+            raise _error("boundary", "invalid completed or suspect wells")
+
+    def to_dict(self):
+        return {**asdict(self), "completed_wells": list(self.completed_wells),
+                "suspect_wells": list(self.suspect_wells)}
+
+
+@dataclass(frozen=True)
 class ExecutionPlan:
     plan_id: str
     plan_revision: int
@@ -356,6 +398,17 @@ class ExecutionPlan:
     volume_basis: ExecutionVolumeBasis
     stocks: tuple[ExecutionStock, ...]
     wells: tuple[ExecutionWell, ...]
+    calibration_boundaries: tuple[CalibrationBoundary, ...] = ()
+
+    def well_volumes(self, well_id, volumes):
+        """Resolve historic estimates before using the current or proposed volumes."""
+        if not self.calibration_boundaries:
+            return volumes
+        result = dict(volumes)
+        for boundary in reversed(self.calibration_boundaries):
+            if well_id in boundary.completed_wells:
+                result[boundary.stock_id] = boundary.previous_volume_nL
+        return result
 
     def __post_init__(self) -> None:
         plan_id = _require_string(self.plan_id, "plan_id")
@@ -414,7 +467,39 @@ class ExecutionPlan:
             raise _error("wells", "contains duplicate well IDs")
 
         stock_lookup = {item.stock_id: item for item in stocks}
+        if not isinstance(self.calibration_boundaries, (tuple, list)) or any(
+                not isinstance(item, CalibrationBoundary) for item in self.calibration_boundaries):
+            raise _error("calibration_boundaries", "expected calibration boundary entries")
+        object.__setattr__(self, "calibration_boundaries", tuple(self.calibration_boundaries))
+        previous = {}
+        revision = 0
+        by_well = {w.well_id: w for w in wells}
+        for boundary in self.calibration_boundaries:
+            sid = boundary.stock_id
+            if (sid not in stock_lookup or not revision < boundary.revision <= self.plan_revision
+                    or self.state is ExecutionPlanState.PREPARED):
+                raise _error("calibration_boundaries", "invalid stock or revision")
+            prior = previous.get(sid)
+            if prior:
+                if not set(prior.completed_wells) <= set(boundary.completed_wells):
+                    raise _error("calibration_boundaries", "previous wells cannot be removed")
+                if (prior.record_id, prior.printer_head_id, prior.volume_nL) != (
+                        boundary.previous_record_id, boundary.previous_head_id, boundary.previous_volume_nL):
+                    raise _error("calibration_boundaries", "discontinuous calibration history")
+            for wid in boundary.completed_wells:
+                if wid not in by_well or not any(d.stock_id == sid and d.target_dispenses
+                                                  for d in by_well[wid].dispenses):
+                    raise _error("calibration_boundaries", "missing completed allocation")
+            previous[sid] = boundary
+            revision = boundary.revision
+        for sid, event in previous.items():
+            stock = stock_lookup[sid]
+            if (event.record_id, event.printer_head_id, event.volume_nL) != (
+                    stock.calibration_record_key, stock.printer_head_id, stock.effective_volume_nL):
+                raise _error("calibration_boundaries", "current calibration differs from history")
+        volumes = {sid: s.effective_volume_nL for sid, s in stock_lookup.items()}
         for well in wells:
+            local_volumes = self.well_volumes(well.well_id, volumes)
             _validate_well_id(well.well_id, self.plate, f"wells.{well.well_id}")
             expected = 0.0
             for dispense in well.dispenses:
@@ -424,7 +509,7 @@ class ExecutionPlan:
                         f"wells.{well.well_id}.reagents.{dispense.stock_id}",
                         "references an undeclared stock",
                     )
-                expected += dispense.target_dispenses * stock.effective_volume_nL
+                expected += dispense.target_dispenses * local_volumes[stock.stock_id]
             tolerance = max(1e-6, 1e-9 * max(1.0, expected))
             if not math.isclose(
                 well.expected_printed_volume_nL,
@@ -443,7 +528,9 @@ class ExecutionPlan:
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_name": SCHEMA_NAME,
-            "schema_version": SCHEMA_VERSION,
+            "schema_version": BOUNDARY_SCHEMA_VERSION if self.calibration_boundaries else SCHEMA_VERSION,
+            **({"calibration_boundaries": [b.to_dict() for b in self.calibration_boundaries]}
+               if self.calibration_boundaries else {}),
             "plan_id": self.plan_id,
             "plan_revision": self.plan_revision,
             "state": self.state.value,
@@ -520,7 +607,16 @@ class ExecutionPlan:
         if "schema_version" not in raw_obj:
             raise _error("execution_plan", "missing required field(s): schema_version")
         version = _require_int(raw_obj["schema_version"], "schema_version", minimum=1)
-        if version != SCHEMA_VERSION:
+        boundaries = ()
+        if version == BOUNDARY_SCHEMA_VERSION and "calibration_boundaries" in raw_obj:
+            top_fields.add("calibration_boundaries")
+            entries = raw_obj["calibration_boundaries"]
+            if not isinstance(entries, list) or not entries:
+                raise _error("calibration_boundaries", "expected nonempty history")
+            boundaries = tuple(CalibrationBoundary(**_require_fields(
+                item, fields=set(CalibrationBoundary.__annotations__), path="calibration_boundaries"
+            )) for item in entries)
+        elif version != SCHEMA_VERSION:
             raise _error("schema_version", f"unsupported version {version}")
         obj = _require_fields(raw_obj, fields=top_fields, path="execution_plan")
 
@@ -642,6 +738,7 @@ class ExecutionPlan:
             volume_basis=volume_basis,
             stocks=tuple(stocks),
             wells=tuple(wells),
+            calibration_boundaries=boundaries,
         )
 
 
