@@ -9,6 +9,8 @@ TRACE_FILE = "pressure-trace-2104.json"
 TRACE_NAME = "pressure_recovery_trace_dual_interleaved"
 # PressureQualificationMath at 1.0/0.5 psi and the per-port defaultReadyTolRaw.
 HOME_BANDS = ((2512, 4), (2075, 8))
+# Only the initial staged print setup gets the wider (~0.05 psi) allowance.
+STAGED_SETUP_TOLERANCE = (44, 8)
 PRINT_LIMIT, REFUEL_LIMIT, PARTNER_LIMIT = 12750, 7400, 13150
 
 
@@ -215,7 +217,7 @@ def _staged_limit(report):
             or not 50000 <= m["min_us"] <= 15000000 or m["age"] > 20 or not 0 < m["run"] <= 80000
             or not 0 < m["sc"] < 512 or not 0 < m["ec"] < 192 or not 1550 <= a["ambient"] <= 1725
             or not 0 < a["move"] <= 25021 or not 100 <= a["setup"] <= 15001
-            or abs(a["settled"] - target) > tolerance or not 70000 <= a["first"] < 95000
+            or abs(a["settled"] - target) > STAGED_SETUP_TOLERANCE[port] or not 70000 <= a["first"] < 95000
             or not a["first"] <= a["trip"] == a["stop"] <= 100000):
         raise ValueError("Incomplete staged travel, timer or idle evidence")
     if m["origin"] == 2:

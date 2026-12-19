@@ -15,7 +15,7 @@
 namespace PressureLimitDiagnostic {
 using Trial = PressureLimitTrial;
 constexpr uint8_t port = Trial::Port;
-constexpr uint16_t target = port ? 2075 : 2512;
+constexpr uint16_t target = Trial::Target;
 constexpr uint16_t width = port ? 3000 : 1300;
 constexpr uint32_t stepHz = 5000;
 
@@ -66,7 +66,7 @@ bool run(Poll poll, Settle settle, Emit emit) {
   recorder.configure(cfg);
   t = {};
   t.phase = Trial::Vent;
-  auto check = [&]() {
+  auto check = [&](PressureControlSample* observed = nullptr) {
     Watchdog_CheckIn(CRASH_TASK_ORCH);
     if (t.fault || !poll() || printer.timerFaulted()) return t.fail(Trial::Scope);
     const auto a = sensor.getControlSample(port);
@@ -90,6 +90,7 @@ bool run(Poll poll, Settle settle, Emit emit) {
     if (t.phase == Trial::Train && t.raw && HAL_GetTick() - t.edgeTick > 150u) return t.fail(Trial::Switch);
     if (t.phase == Trial::Returning && HAL_GetTick() - t.tripMs > 12000u) return t.fail(Trial::Timeout);
     if (t.phase == Trial::Recover && HAL_GetTick() - t.closedMs > 10000u) return t.fail(Trial::Timeout);
+    if (observed) *observed = a;
     return !t.fault;
   };
   auto work = [&]() {
@@ -135,18 +136,22 @@ bool run(Poll poll, Settle settle, Emit emit) {
     if (reg.getTarget() != target) return t.fail(Trial::Setup);
     reg.start(false);
     const auto setup = HAL_GetTick();
-    uint32_t since = setup;
-    do {
-      if (!check()) return false;
-      if (HAL_GetTick() - setup > 15000u || drive.getPosition() >= 95000) return t.fail(Trial::Setup);
-      if (!reg.isPressureOk()) since = HAL_GetTick();
+    Trial::SetupWindow window{};
+    for (;;) {
+      PressureControlSample sample{};
+      if (!check(&sample)) return false;
+      const auto now = HAL_GetTick();
+      t.setupMs = now - setup;
+      t.settled = sample.raw;
+      const auto position = drive.getPosition();
+      if (t.setupMs > 15000u || position >= Trial::SetupLimit) return t.fail(Trial::Setup);
+      const bool eligible = port ? reg.isPressureOk() : !reg.isTargetRamping();
+      if (window.observe(sample, now, eligible)) {
+        if (position <= Trial::Stage) return t.fail(Trial::Setup);
+        break;
+      }
       vTaskDelay(1);
-    } while (HAL_GetTick() - since < 100);
-    t.setupMs = HAL_GetTick() - setup;
-    t.settled = sensor.getControlSample(port).raw;
-    const unsigned tolerance = port ? 8u : 4u;
-    if (!check() || !reg.isPressureOk() || drive.getPosition() <= Trial::Stage ||
-        t.settled + tolerance < target || t.settled > target + tolerance) return t.fail(Trial::Setup);
+    }
     if (port) printer.setRefuelPulse(width);
     else printer.setPrintPulse(width);
     printer.setDiagnosticReadyTimeout(true, 15000);

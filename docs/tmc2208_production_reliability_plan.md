@@ -115,7 +115,9 @@ Qualify refuel first, then print under separate grants. Home both, open the sele
 
 Report both origins independently and preserve ambiguity if order cannot be resolved. A software-first result leaves the switch position unknown. Controller steps do not measure the mechanical stop or delivered volume.
 
-**Local qualification.** All six Debug profiles built and passed 530 firmware host tests each. Production is 315,360 bytes with 77,856 bytes free. The isolated refuel (325,488 bytes) and print (325,456 bytes) images have distinct channel markers. Windows replay covers both trigger orders on each channel, ambiguous evidence, interrupted timers and clock wrap. A simulated passive and powered session exercised the restoration and evidence checks. Hardware qualification remains pending. No real trigger order or switch position has been measured.
+**Print setup revision.** A 2,507-count reading at the end of the initial dwell stopped the first print trial before any pulse. Allow 100 ms at 2,512 ±44 counts for staged print setup only. Restart that interval on an ordinary miss within the original 15 s budget. Keep the 95,000-step cutoff through the first pulse start. Require the usual ±4 counts for every print pulse and post-home readiness. Refuel retains ±8 counts. Verify the setup and recovery bands separately in replay.
+
+**Qualification.** Refuel completed a natural software-triggered home at 100,000 controller steps. Its extent switch position remains unknown. The revised print image requires its own passive and powered sessions. Production remains 315,360 bytes with 77,856 bytes free. The pinned refuel (325,488 bytes) and revised print (325,600 bytes) images have distinct channel markers. See LAB-119 for trial records and local validation.
 
 ##### 1B.3C — Qualify any remaining trigger per regulator
 

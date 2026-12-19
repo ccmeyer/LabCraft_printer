@@ -33,6 +33,37 @@ TEST(SetupObservation, InhibitedSwitchChecksRequireSeparateStablePressAndRelease
   CHECK(wrong.failed);
 }
 
+TEST(SetupObservation, StagedPrintSetupAllowsJitterButDoesNotQualifyAPulse) {
+  using T = PressureLimitTrial;
+  T::SetupWindow window{};
+  PressureControlSample sample{};
+  sample.valid = true;
+  auto observe = [&](uint32_t tick, uint16_t raw, bool eligible = true) {
+    sample.tickMs = tick;
+    sample.raw = raw;
+    return window.observe(sample, tick, eligible);
+  };
+  const uint32_t start = UINT32_MAX - 50;
+  for (unsigned i = 0; i < 100; i += 10)
+    CHECK_FALSE(observe(start + i, i % 20 ? 2468 : 2556));
+  CHECK(observe(start + 100, 2507));  // Actual failed setup sample
+  CHECK_FALSE(PressureRegulatorMath::pressureReadyForRequestedTarget(
+      2507, T::Target, PressureRegulatorMath::defaultReadyTolRaw(0), false));
+  CHECK_FALSE(observe(60, 2467));
+  CHECK_FALSE(observe(70, 2512));
+  CHECK_FALSE(observe(170, 2557));  // Miss on the last poll restarts the dwell
+  for (unsigned i = 180; i < 280; i += 10) CHECK_FALSE(observe(i, 2507));
+  CHECK(observe(280, 2507));
+  CHECK_FALSE(window.observe(sample, 301, true));  // Stale
+  CHECK_FALSE(observe(310, 2512));
+  ++sample.continuity;
+  CHECK_FALSE(observe(410, 2512));
+  CHECK_FALSE(observe(510, 2512, false));  // Target ramp still active
+  CHECK_FALSE(observe(520, 2512));
+  sample.lastReadRejected = true;
+  CHECK_FALSE(observe(620, 2512));
+}
+
 TEST(SetupObservation, StagedStopsAtFirstContactOrCapEvenBeforeRegulation) {
   using T = PressureLimitTrial;
   T t{};
@@ -48,6 +79,15 @@ TEST(SetupObservation, StagedStopsAtFirstContactOrCapEvenBeforeRegulation) {
   t = {}; t.phase = T::Settle;
   CHECK(t.blockEdge(true, 95000, false, 3));
   CHECK_EQUAL(T::Setup, t.fault);
+  t = {}; t.phase = T::Train;
+  CHECK(t.blockEdge(true, 95000, false, 3));
+  CHECK_EQUAL(T::Setup, t.fault);
+  t = {}; t.phase = T::Train;
+  CHECK_FALSE(t.admit(T::Port, 95000));
+  CHECK_EQUAL(T::Setup, t.fault);
+  t = {}; t.phase = T::Train; t.started = t.completed = 1;
+  CHECK_FALSE(t.blockEdge(true, 95000, false, 3));
+  CHECK(t.admit(T::Port, 95000));
   t = {}; t.phase = T::Train;
   t.edge(1-T::Port, 82000, 2);
   CHECK_EQUAL(T::Switch, t.fault);

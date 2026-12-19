@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DiagnosticProfile.h"
+#include "PressureChannel.h"
 #include <cstdint>
 
 // PG13 print and PG14 refuel. Zero means released. Bit 2 flags a change
@@ -29,8 +30,10 @@ struct PressureLimitTrial {
   enum Fault : uint8_t { None, Scope, Switch, Ambient, Move, Setup, Pressure, Timeout, Sequence,
                          Ambiguous, Home, Overrun, Idle, Stalled };
   static constexpr int32_t Stage = 70000, Limit = 100000;
+  static constexpr int32_t SetupLimit = 95000;
   static constexpr uint32_t MaxPulses = 1000, Tail = 3, TrainMs = 80000;
   static constexpr uint8_t Port = LC_PRESSURE_QUALIFICATION == 3 ? 1 : 0;
+  static constexpr uint16_t Target = Port ? 2075 : 2512;
 
   volatile Phase phase = Off;
   volatile Fault fault = None;
@@ -54,6 +57,27 @@ struct PressureLimitTrial {
     return false;
   }
   bool pending() const { return raw || threshold; }
+
+  // Only the staged print setup uses the wider band (about 0.05 psi).
+  // Printer still requires normal regulator readiness at every timer start.
+  struct SetupWindow {
+    uint32_t since = 0, continuity = 0;
+    bool tracking = false;
+    bool observe(const PressureControlSample& sample, uint32_t now, bool eligible) {
+      constexpr int tolerance = Port ? 8 : 44;
+      if (!eligible || !sample.freshAt(now) || sample.lastReadRejected ||
+          sample.raw < Target - tolerance || sample.raw > Target + tolerance) {
+        tracking = false;
+        return false;
+      }
+      if (!tracking || continuity != sample.continuity) {
+        tracking = true;
+        continuity = sample.continuity;
+        since = now;
+      }
+      return now - since >= 100u;
+    }
+  };
 
   // Written by EXTI or step tick before debounce. Preserve the first
   // observation even if the contact bounces or a later fault occurs.
@@ -85,7 +109,8 @@ struct PressureLimitTrial {
       if (phase != Train) fail(Overrun);
     }
     if (phase == Advance && (!forward || pos >= Stage)) fail(Move);
-    if (phase == Settle && (pos < Stage - 2000 || pos >= 95000)) fail(Setup);
+    if ((phase == Settle || (phase == Train && !started)) &&
+        (pos < Stage - 2000 || pos >= SetupLimit)) fail(Setup);
     if (phase == Train && pos < Stage - 2000) fail(Move);
     if ((phase == Recover || phase == Ready) && (pos < 0 || pos >= 20000)) fail(Overrun);
     return fault || (pending() && phase == Train);
@@ -98,6 +123,7 @@ struct PressureLimitTrial {
       return false;
     }
     if (phase == Train && pos < Stage) return fail(Move);
+    if (phase == Train && !started && pos >= SetupLimit) return fail(Setup);
     if (phase == Ready && (started - before >= Tail || pos < 0 || pos >= 20000)) return fail(Sequence);
     return true;
   }

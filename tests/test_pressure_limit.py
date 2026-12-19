@@ -71,6 +71,21 @@ def test_replay_either_natural_origin_including_tick_wrap(report, port, switch):
     assert trace["staged_limit"]["origin"] == ("switch" if switch else "step")
     assert trace["staged_limit"]["channel"] == ("print", "refuel")[port]
     assert trace["staged_limit"]["recovery_ms"] == 250
+    setup = raw["results"][4]["metrics"]
+    recovery = raw["results"][6]["metrics"]
+    target, band = (2075, 8) if port else (2512, 44)
+    for value in (target - band, target + band, 2070 if port else 2507):
+        setup["settled"] = value
+        cadence.decode_export(raw)
+    for value in (target - band - 1, target + band + 1):
+        setup["settled"] = value
+        with pytest.raises(ValueError, match="Incomplete staged travel"):
+            cadence.decode_export(raw)
+    setup["settled"] = target
+    recovery["sample"] = 2066 if port else 2507
+    with pytest.raises(ValueError, match="fresh recovery"):
+        cadence.decode_export(raw)
+    recovery["sample"] = target
     raw["trace_frames_hex"].pop()
     with pytest.raises(ValueError):
         cadence.decode_export(raw)
@@ -80,7 +95,8 @@ def test_replay_either_natural_origin_including_tick_wrap(report, port, switch):
     (0, "l_port", 0), (0, "timer_2104", 1), (2, "trace_ch", 0), (2, "r_end", 0), (3, "min_us", 49999),
     (3, "count", 94), (3, "done", 92), (3, "idle", 0), (3, "after", 0), (3, "origin", 1), (3, "age", 21),
     (3, "run", 80001), (3, "fault", 7), (3, "stage", 69999), (4, "ambient", 2050), (4, "settled", 1600),
-    (4, "move", 27000), (4, "trip", 99999), (5, "raw", 0), (5, "confirm", 0), (5, "step", 1),
+    (4, "move", 27000), (4, "setup", 99), (4, "setup", 15002), (4, "first", 95000),
+    (4, "trip", 99999), (5, "raw", 0), (5, "confirm", 0), (5, "step", 1),
     (5, "edge", 100000), (5, "release", 0), (5, "pos", 20000), (5, "start_us", 34000),
     (6, "vent", 0), (6, "pause", 0), (6, "ready", 3405), (6, "sample", 1610), (6, "seek", 0),
     (6, "end", 50), (6, "ch", 0), (6, "age", 21)])
@@ -177,14 +193,15 @@ def test_switch_cue_is_exclusive_to_live_passive_observation(tmp_path, monkeypat
             assert result.get("switch_window_remaining_s") == expected
 
 
-def test_staged_dispatch_after_passive_and_release(pilot, bench, monkeypatch, report):
+@pytest.mark.parametrize("channel,port", [("print", 0), ("refuel", 1)])
+def test_staged_dispatch_after_passive_and_release(pilot, bench, monkeypatch, report, channel, port):
     """Exercise the two real session owners with simulated USB, pressure and UART."""
     passive, powered = str(uuid4()), str(uuid4())
     root = pilot.root / "control"
-    image = pilot.corrected.replace(b"timer_2104=1", b"limit_2104=1;l_port=1")
+    image = pilot.corrected.replace(b"timer_2104=1", f"limit_2104=1;l_port={port}".encode())
     pilot.candidate = pilot.corrected = pilot.images[pilot.commit] = image
     for pins in (contract.STAGED_IMAGES, fake.contract.STAGED_IMAGES, pilot.worker["STAGED_IMAGES"]):
-        monkeypatch.setitem(pins, "refuel", hashlib.sha256(image).hexdigest())
+        monkeypatch.setitem(pins, channel, hashlib.sha256(image).hexdigest())
     monkeypatch.setattr(contract, "LC001_MACHINE_UUID", pilot.uuid)
     monkeypatch.setattr(os, "getppid", os.getpid)
     monkeypatch.setattr(attended_pressure.hil, "hil_control_root", lambda: root)
@@ -220,20 +237,22 @@ def test_staged_dispatch_after_passive_and_release(pilot, bench, monkeypatch, re
         return ["--bench-mode", "--execute", "--candidate-commit", pilot.commit, "--pilot-machine-uuid", pilot.uuid,
                 "--pilot-expires-utc", (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()]
     with monkeypatch.context() as patch:
-        serial_fixture(patch, "switches")
+        serial_fixture(patch, "switches", limit_port=port)
         code, _, receipt = pilot.attempt("--action", "safe-pilot", *common(), "--production-service-id", passive,
                                          "--attended-confirmation", contract.PRODUCTION_SERVICE_CONFIRMATION)
         assert code == 0, receipt.get("error") or receipt["remote_roundtrip"].get("production_service")
-    rows = staged(report, 1, True)["results"]
+    rows = staged(report, port, True)["results"]
+    if channel == "print":
+        rows[4]["metrics"]["settled"] = 2507
     rows[0]["metrics"]["build_epoch"] = stamp
     rows[1]["metrics"]["boot"] = len(pilot.dispatched) + 1  # Passive image and restoration each booted.
     serial = fake.PressurePort(rows, None, None)
     monkeypatch.setattr(attended_pressure.uart.serial, "Serial", lambda *a, **k: serial)
     def frames(run, **kwargs):
-        return staged_frames(run, 2075, 3000)
+        return staged_frames(run, 2075, 3000) if port else staged_frames(run, 2512, 1300)
     monkeypatch.setattr(fake, "trace_frames", frames)
     code, _, receipt = pilot.attempt("--action", "attended-2104", *common(), "--attended-2104-id", powered,
-        "--staged-home", "refuel", "--attended-confirmation", contract.pressure_confirmation(1, False, "refuel"))
+        "--staged-home", channel, "--attended-confirmation", contract.pressure_confirmation(1, False, channel))
     remote = receipt["remote_roundtrip"]
     assert code == 0, receipt.get("error") or remote.get("attended_2104")
     assert pilot.dispatched == [image, pilot.release, image, pilot.release]
@@ -241,5 +260,6 @@ def test_staged_dispatch_after_passive_and_release(pilot, bench, monkeypatch, re
     assert remote["final_firmware_role"] == "released" and remote["final_evidence_verified"]
     assert [s["safe_validation"]["result_count"] for s in remote["stages"]] == [30, 30]
     assert serial.starts == ["SAFE", "FULL"]
-    replay = fake.runner.replay_pressure_trains(remote["attended_2104"], 1, stamp, pilot.root, staged_home="refuel")
+    replay = fake.runner.replay_pressure_trains(remote["attended_2104"], 1, stamp, pilot.root, staged_home=channel)
     assert replay[0]["timing"]["staged_limit"]["origin"] == "switch"
+    assert replay[0]["timing"]["staged_limit"]["channel"] == channel

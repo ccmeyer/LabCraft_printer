@@ -30,7 +30,7 @@ FIRMWARE_CASES = [
 ]
 
 
-def serial_fixture(monkeypatch, fault=None):
+def serial_fixture(monkeypatch, fault=None, *, limit_port=1):
     clock = FakeClock(step=0.001)
     ports = []
     monkeypatch.setattr(uart, "time", SimpleNamespace(monotonic=clock.monotonic, time=lambda: clock.time() + len(ports)))
@@ -57,7 +57,7 @@ def serial_fixture(monkeypatch, fault=None):
             if fault == "switches" and selector == 2210:
                 frames.append(_selftest_result_metrics(uart, 0, "selftest_progress", True,
                                                        "kind=progress;stage=limit_switch_window", run_id))
-                metrics += ";sw=5;lp=1;ph=200;rh=210"
+                metrics += f";sw=5;lp={limit_port};ph=200;rh=210"
             if fault == "prompt":
                 frames.append(_selftest_result_metrics(uart, 0, "selftest_progress", True, "stage=service_z_travel_clear", run_id))
             frames.append(_selftest_result_metrics(uart, selector, name[:32], ok, metrics, run_id))
