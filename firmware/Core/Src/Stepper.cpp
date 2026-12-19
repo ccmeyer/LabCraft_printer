@@ -573,6 +573,7 @@ Stepper::DirectMoveStartStatus Stepper::_moveWithInitialRate(
   // Keep waits, profile preparation and event dispatch outside this section.
   const bool regulator = _axis == P_AXIS || _axis == R_AXIS;
   taskENTER_CRITICAL();
+  LC_PROBE_START();
   _directMoveSnapshot.state = DirectMoveState::Running;
   bool armed = false;
   if (regulator) {
@@ -582,6 +583,7 @@ Stepper::DirectMoveStartStatus Stepper::_moveWithInitialRate(
         stopGeneration != _regulatorStopGeneration, canceled, Orchestrator::regulatorBlocked(),
         _homeSequenceActive && Orchestrator::recoveringRegulators());
     armed = admitted && HAL_TIM_Base_Start_IT(_htim) == HAL_OK;
+    LC_PROBE_END(Arm);
   }
   taskEXIT_CRITICAL();
   if (!regulator) armed = HAL_TIM_Base_Start_IT(_htim) == HAL_OK;

@@ -4899,11 +4899,19 @@ allowance for a context save. It cannot certify runtime stack use, interrupt
 stack headroom, available heap or scheduling latency. See the
 [qualification plan](docs/tmc2208_production_reliability_plan.md#45a--correct-stack-risks-vacuum-validation-and-regulator-synchronization).
 
-For regulator qualification, the Pressure profile adds only the existing attended 2149 probe and 2104 workload with trace and home measurements to Production. The [2104 timing checks](docs/pi_development_workflow_plan.md#lab-18-attended-open-air-2104) require verified one-shot completion and microsecond spacing. Historical images without the timing marker cannot start this pilot. Build it in isolation with
+For regulator qualification, the Pressure profile adds the existing attended 2149 probe and 2104 workload with trace and home measurements to Production. The [2104 timing checks](docs/pi_development_workflow_plan.md#lab-18-attended-open-air-2104) require verified one-shot completion and microsecond spacing. Historical images without the timing marker cannot start this pilot. Build it in isolation with
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File firmware/scripts/run_fw_checks.ps1 -Config Debug -DiagnosticsProfile Pressure
 ```
+
+Only the standard Pressure profile includes the [M4.5B performance summary](docs/tmc2208_production_reliability_plan.md#45b--add-lightweight-diagnostic-measurements).
+It collects bounded counters during a session and emits numbered `[Perf]` lines
+on the separate USART1 debug log after an orderly shutdown. Preserve that
+log through the matching end line. The self-test report alone does not
+contain these measurements. The build checks both summary markers before
+publishing the image and rejects either marker in the other profiles.
+The app protocol, SAFE inventory and attended permissions are unchanged.
 
 The ignored output is `firmware/artifacts/pressure/LabCraft_firmware_pressure.bin`. For the M1B.3A variant use
 

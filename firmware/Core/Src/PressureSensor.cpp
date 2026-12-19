@@ -167,6 +167,9 @@ void PressureSensor::taskLoop() {
         if (selectPort(port) != HAL_OK) {
             taskENTER_CRITICAL();
             _channels[port].reject(RejectReason::Acquisition);
+#if LC_PRESSURE_QUALIFICATION == 1
+            PressureProbe::sensor(port, false);
+#endif
             taskEXIT_CRITICAL();
             PressureSensorWatchdogTelemetry_NoteSelectFailure(&g_pressureWatchdogTelemetry);
             setTelemetryPhase(PRESSURE_SENSOR_WDG_PHASE_RECOVER_SELECT);
@@ -187,6 +190,7 @@ void PressureSensor::taskLoop() {
         const uint32_t readElapsedMs = readTick - readStartMs;
         const uint16_t word = (static_cast<uint16_t>(frame[0]) << 8) | frame[1];
         taskENTER_CRITICAL();
+        LC_PROBE_START();
         const auto* regulator = PressureRegulator::tryGet(port);
         const bool ventOpening = regulator && regulator->ventCommand().opening(readTick) &&
                                  regulator->isValveOpen();
@@ -196,6 +200,10 @@ void PressureSensor::taskLoop() {
         const bool observation = _channels[port].observe(readStatus == HAL_OK, word, readTick,
                                                           limits, ventOpening);
         if (_probe.measuring && _channels[port].sample.valid) _probe.measurement(port, readTick);
+        LC_PROBE_END(Sample);
+#if LC_PRESSURE_QUALIFICATION == 1
+        PressureProbe::sensor(port, _channels[port].sample.valid);
+#endif
         taskEXIT_CRITICAL();
         if (readStatus != HAL_OK) {
           const uint32_t readHalError = HAL_I2C_GetError(_hi2c);

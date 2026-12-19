@@ -173,6 +173,7 @@ bool Printer::startPressurePulses(bool print, bool refuel, bool requireReady, Pr
     return ok;
   };
   taskENTER_CRITICAL();
+  LC_PROBE_START();
   bool allowStart = !Orchestrator::regulatorBlocked() && !_timerFailed && valveTimersIdle() && (!requireReady ||
       (!PrinterControlPolicy::isCommandCancelled(_control, _activeGeneration) &&
        !(_pauseBeforePulse && _control.pauseRequested)));
@@ -213,6 +214,10 @@ bool Printer::startPressurePulses(bool print, bool refuel, bool requireReady, Pr
     reducedHome().started(row->port, row->position);
 #endif
   }
+#endif
+  LC_PROBE_END(Admission);
+#if LC_PRESSURE_QUALIFICATION == 1
+  if (started && requireReady) PressureProbe::pulse(print ? 0 : 1, _pairedClock.lastUs);
 #endif
   taskEXIT_CRITICAL();
   return started;
@@ -521,6 +526,9 @@ void Printer::taskLoop() {
       TickType_t periodTicks = pdMS_TO_TICKS(1000u / rateHz);
       if (periodTicks == 0) periodTicks = 1;
       const bool paired = cmd.mode == PulseMode::BOTH && LC_PRESSURE_PORTS > 1;
+#if LC_PRESSURE_QUALIFICATION == 1
+      PressureProbe::newTrain();
+#endif
       const uint32_t spacingUs = paired ? PairedPulseClock::intervalUs(rateHz) :
 #if LC_STAGED_LIMIT
           limitTrial().active() ? 50000u :

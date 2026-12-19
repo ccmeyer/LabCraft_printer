@@ -434,6 +434,7 @@ void PressureRegulator::updateRequestedTarget(int32_t requestedTarget) {
   // The higher-priority control task must see one consistent ramp, target,
   // readiness and response budget. No waits or logging while publishing.
   taskENTER_CRITICAL();
+  LC_PROBE_START();
   const uint32_t nowMs = HAL_GetTick();
   (void)advanceControlTarget(nowMs);
 
@@ -450,6 +451,7 @@ void PressureRegulator::updateRequestedTarget(int32_t requestedTarget) {
     _targetTransitionMonitorActive = false;
     _targetTransitionTravelLogged = false;
   }
+  LC_PROBE_END(Target);
   taskEXIT_CRITICAL();
 }
 
@@ -541,6 +543,9 @@ void PressureRegulator::start(bool clearSafetyFault) {
   _pressureOk = false;
   _response.begin(HAL_GetTick());
 
+#if LC_PRESSURE_QUALIFICATION == 1
+  PressureProbe::loop(_sensorPort, true);
+#endif
   if (_taskHandle) vTaskResume(_taskHandle);
   _releaseWatchdog(WatchdogHold::Inactive, true);
   _recordTelemetryEvent(REG_TEL_EVENT_START);
@@ -693,7 +698,9 @@ void PressureRegulator::setPrintProfile(bool enabled) {
 
 bool PressureRegulator::beginDispenseQuiet(uint32_t /*pre_ms*/) {
   taskENTER_CRITICAL();
+  LC_PROBE_START();
   if (!_active || _homing || _resetting || _motionHoldActive || Orchestrator::regulatorBlocked()) {
+    LC_PROBE_END(Quiet);
     taskEXIT_CRITICAL();
     return false;
   }
@@ -711,6 +718,7 @@ bool PressureRegulator::beginDispenseQuiet(uint32_t /*pre_ms*/) {
     p = static_cast<int32_t>(PressureSensor::instance()->getLatestRaw(_sensorPort));
   }
   _lastError = p - controlTargetRaw();
+  LC_PROBE_END(Quiet);
   taskEXIT_CRITICAL();
   _recordTelemetryEvent(REG_TEL_EVENT_QUIET_BEGIN);
   recordTraceEvent(PressureTraceEventType::QuietStart);
@@ -746,7 +754,9 @@ void PressureRegulator::recordCompletedPulse(const DisturbanceEvent& ev) {
 // separately, after the valve timer has stopped with an update event.
 void PressureRegulator::beginPulseRecovery(const DisturbanceEvent& ev) {
   taskENTER_CRITICAL();
+  LC_PROBE_START();
   if (!_active || _homing || _resetting || _motionHoldActive || Orchestrator::regulatorBlocked()) {
+    LC_PROBE_END(Recovery);
     taskEXIT_CRITICAL();
     return;
   }
@@ -777,6 +787,7 @@ void PressureRegulator::beginPulseRecovery(const DisturbanceEvent& ev) {
   _recoveryCurrentBoostHz = _recoveryInitialBoostHz;
   _recoveryActive = (_recoveryCurrentBoostHz > 0u) && (_recoveryTicksRemaining > 0u);
   const bool recovering = _recoveryActive;
+  LC_PROBE_END(Recovery);
   taskEXIT_CRITICAL();
   if (recovering) {
     recordTraceEvent(
@@ -961,6 +972,9 @@ HomeInterruptionPolicy::Outcome PressureRegulator::homeWithValve(
       _homing = false;
       _homeOrigin = HomeInterruptionPolicy::Origin::None;
       _activeHomeCancelToken = nullptr;
+#if LC_PRESSURE_QUALIFICATION == 1
+      PressureProbe::loop(_sensorPort, true);
+#endif
       taskEXIT_CRITICAL();
       _releaseWatchdog(WatchdogHold::Recovery, true);
       _recordTelemetryEvent(outcome == Outcome::Succeeded
@@ -1389,9 +1403,17 @@ bool PressureRegulator::continuePressureWait(PressureResponse::ReadyWait& wait) 
 }
 
 bool PressureRegulator::isPressureOk(PressureAdmission* observation) const {
-  if (Orchestrator::regulatorBlocked()) return false;
+  if (Orchestrator::regulatorBlocked()) {
+#if LC_PRESSURE_QUALIFICATION == 1
+    PressureProbe::denied(_sensorPort, PressurePerformance::Safety);
+#endif
+    return false;
+  }
   const auto* sensor = PressureSensor::instance();
   if (sensor == nullptr) {
+#if LC_PRESSURE_QUALIFICATION == 1
+    PressureProbe::denied(_sensorPort, PressurePerformance::Invalid);
+#endif
     if (observation) observation->now = HAL_GetTick();
     return false;
   }
@@ -1401,6 +1423,12 @@ bool PressureRegulator::isPressureOk(PressureAdmission* observation) const {
   const bool ready = _active && pressurePathAvailable() && _pressureOk &&
       _pulseReadiness.qualifiedFor(sample, now, _readyCfg.consecutiveSamples) &&
       PressureRegulatorMath::pressureReadyForRequestedTarget(sample.raw, _target, _printTol, isTargetRamping());
+#if LC_PRESSURE_QUALIFICATION == 1
+  if (!ready) PressureProbe::denied(_sensorPort, PressurePerformance::reason(
+      sample.valid, sample.freshAt(now), sensor->isSafetyFaultLatched(_sensorPort),
+      !_active || _homing || _resetting || _motionHoldActive, _vent.open || isValveOpen(),
+      _response.sensorBlocked() || _response.settling));
+#endif
   if (observation) {
     observation->now = now;
     observation->sampleTick = sample.tickMs;
@@ -1419,6 +1447,9 @@ void PressureRegulator::controlLoop() {
   _synchronizeWatchdogParticipation();
   Logger::instance()->log("CONTROL LOOP\r\n");
   for (;;) {
+#if LC_PRESSURE_QUALIFICATION == 1
+    PressureProbe::loop(_sensorPort);
+#endif
     _checkInWatchdogIfEligible();
 
     if (Orchestrator::regulatorBlocked()) {
@@ -1598,6 +1629,7 @@ void PressureRegulator::controlLoop() {
 
     const int32_t controlTarget = advanceControlTarget(HAL_GetTick());
     taskENTER_CRITICAL();
+    LC_PROBE_START();
     const auto controlSample = sensor->getControlSample(_sensorPort);
 #if LC_PRESSURE_QUALIFICATION
     if (_sensorPort < 2 && pressureSetup(_sensorPort).active)
@@ -1624,6 +1656,7 @@ void PressureRegulator::controlLoop() {
     _pressureOk = qualified && !inhibit && failure == PressureResponse::Failure::None;
     if (inhibit || failure != PressureResponse::Failure::None) {
       const auto evidence = _response.first;
+      LC_PROBE_END(Response);
       taskEXIT_CRITICAL();
       if (_stepping) { _stepper->stop(); _stepping = false; }
       // A pending overpressure notification owns the existing safety home.
@@ -1640,6 +1673,7 @@ void PressureRegulator::controlLoop() {
 #if LC_REDUCED_HOME
     reducedHome().observeReady(_sensorPort, _pressureOk, HAL_GetTick(), controlSample);
 #endif
+    LC_PROBE_END(Response);
     taskEXIT_CRITICAL();
     const int32_t error = pressure - controlTarget;
     if (_pressureOk != _traceLastPressureOk) {

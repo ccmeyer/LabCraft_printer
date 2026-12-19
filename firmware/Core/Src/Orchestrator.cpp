@@ -1449,6 +1449,11 @@ void Orchestrator::drainAckQueue() {
   }
   AckMessage ack{};
   while (xQueueReceive(_ackQueue, &ack, 0) == pdTRUE) {
+#if LC_PRESSURE_QUALIFICATION == 1
+    if (ack.ackCmd == CMD_HELLO_ACK)
+      PressureProbe::begin(ack.includeSeq32 ? ack.seq32 : ack.seq8);
+    PressureProbe::latency(true, ack.created);
+#endif
     if (ack.ackCmd == CMD_HELLO_ACK) {
       CrashLog_SetBootStage(CRASH_BOOT_STAGE_HELLO_ACK);
       Watchdog_Arm();
@@ -1766,6 +1771,9 @@ void Orchestrator::_run() {
         // We got a real command—execute it
         _inFlight = cmd;
         CrashLog_SetActiveContext(CRASH_TASK_ORCH, static_cast<uint8_t>(cmd.cmd));
+#if LC_PRESSURE_QUALIFICATION == 1
+        PressureProbe::latency(false, cmd.received);
+#endif
         executeCommand(cmd);
         CrashLog_ClearActiveContext();
     }
@@ -2111,6 +2119,9 @@ void Orchestrator::executeCommand(const Command &cmd) {
           // Ends the flash trigger monitoring task
             _disarmFlashSession("stop", true);
         	if (_flashTaskHandle) {
+#if LC_PRESSURE_QUALIFICATION == 1
+            PressureProbe::retiringFlashTask(_flashTaskHandle);
+#endif
         		vTaskDelete(_flashTaskHandle);
         		_flashTaskHandle = nullptr;
         	}
@@ -2635,6 +2646,9 @@ void Orchestrator::performShutdown(uint8_t byeSeq8, uint32_t byeSeq32, bool have
   // 2) Stop background tasks/services
   _disarmFlashSession("shutdown", true);
   if (_flashTaskHandle) {
+#if LC_PRESSURE_QUALIFICATION == 1
+    PressureProbe::retiringFlashTask(_flashTaskHandle);
+#endif
     vTaskDelete(_flashTaskHandle);
     _flashTaskHandle = nullptr;
   }
@@ -2699,6 +2713,9 @@ void Orchestrator::performShutdown(uint8_t byeSeq8, uint32_t byeSeq32, bool have
 //  Comm::instance()->sendCommandByte(CMD_BYE_DONE, byeSeq);
   Watchdog_CheckIn(CRASH_TASK_ORCH);
   Comm::instance()->sendAckWithSeq32(CMD_BYE_DONE, byeSeq8, byeSeq32, have32);
+#if LC_PRESSURE_QUALIFICATION == 1
+  PressureProbe::shutdown();
+#endif
 }
 
 void Orchestrator::_logHomeTaskStackUsage(const char* taskName,

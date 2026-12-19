@@ -10,6 +10,7 @@
 #include "Stepper.h"
 #include "PressureRegulator.h"
 #include "PressureCadence.h"
+#include "PressureProbe.h"
 #include "BoardConfig.h"
 #include "FlashSafety.h"
 #include "FlashCyclePolicy.h"
@@ -186,6 +187,9 @@ public:
     uint8_t tracePulseUsLen = 0;
     uint8_t tracePulseCountLen = 0;
     uint8_t traceFrequencyHzLen = 0;
+#if LC_PRESSURE_QUALIFICATION == 1
+    PressurePerformance::Stamp received{}; // Internal only, never serialized.
+#endif
 
     // Integer views (unsigned and signed)
     inline uint32_t p1u() const { return p1; }
@@ -384,6 +388,9 @@ public:
       uint32_t expectedSeq32 = 0;
       bool includeCapabilities = false;
       uint32_t capabilities = 0;
+#if LC_PRESSURE_QUALIFICATION == 1
+      PressurePerformance::Stamp created = PressureProbe::now();
+#endif
   };
 
   void clearQueue();

@@ -147,6 +147,8 @@ if ($Config -eq "Debug") {
   $imageText = [Text.Encoding]::ASCII.GetString($imageBytes)
   if (!$imageText.Contains("fw_build_info") -or !$imageText.Contains("pressure_recovery_trace_custom") -or
       $imageText.Contains("pressure_sweep_summary_s2301") -ne $developer -or
+      $imageText.Contains("[Perf] %u begin v=1 ") -ne ($DiagnosticsProfile -eq "Pressure") -or
+      $imageText.Contains("[Perf] %u end id=") -ne ($DiagnosticsProfile -eq "Pressure") -or
       $imageText.Contains("home_2104=1") -ne $reducedHome -or
       $imageText.Contains("limit_2104=1") -ne ($limitPrint -or $limitRefuel) -or
       $imageText.Contains("limit_2104=1;l_port=1") -ne $limitRefuel -or

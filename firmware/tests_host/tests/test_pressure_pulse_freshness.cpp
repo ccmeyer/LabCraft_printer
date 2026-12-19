@@ -5,12 +5,135 @@
 #include "PressureFreshnessProbe.h"
 #include "PressureCadence.h"
 #include "PressureQualification.h"
+#include "PressurePerformance.h"
 #include "DiagnosticResultEmitter.h"
 #include <initializer_list>
 
 #include "PressureLimitTrial.h"
 
 TEST_GROUP(PressureResponse) {};
+
+TEST(PressureResponse, ProbeDistinguishesWrapFromStoppedClockAndMissingConversions) {
+  using namespace PressurePerformance;
+  Measurements b{};
+  b.sensor(0, true, {UINT32_MAX - 4999u, UINT32_MAX - 4u});
+  b.sensor(1, true, {200u, 0u});
+  b.sensor(0, false, {0u, 0u});
+  b.sensor(0, true, {10000u, 10u});
+  LONGS_EQUAL(1, b.rejected[0]);
+  LONGS_EQUAL(0, b.times[FreshR].stats.count);
+  LONGS_EQUAL(15000, b.times[FreshP].stats.mean());
+  LONGS_EQUAL(0, b.errors);
+  b.sensor(0, true, {10000u, 20u});
+  LONGS_EQUAL(Clock, b.errors);
+  LONGS_EQUAL(1, b.times[FreshP].stats.count);
+  b.duration(Dispatch, {42, 0}, {42, 4294967});
+  LONGS_EQUAL(0, b.times[Dispatch].stats.count);
+}
+
+TEST(PressureResponse, ProbeUsesExactBinsAndCannotSilentlyWrap) {
+  using namespace PressurePerformance;
+  Measurements b{};
+  auto& d = b.times[AckWait];
+  for (uint32_t us : {0u,1000u,1001u,5000u,5001u,10000u,10001u,20000u,
+                      20001u,50000u,50001u,UINT32_MAX}) CHECK(d.add(us));
+  for (auto bin : d.bins) LONGS_EQUAL(2, bin);
+  LONGS_EQUAL(0, d.stats.low);
+  CHECK(d.stats.high == UINT32_MAX);
+  CHECK(d.stats.sum > UINT32_MAX);
+  d.stats.count = UINT32_MAX;
+  const auto sum = d.stats.sum;
+  b.duration(AckWait, {0,0}, {100,0});
+  LONGS_EQUAL(Saturated, b.errors);
+  CHECK(sum == d.stats.sum);
+  LONGS_EQUAL(2, d.bins[0]);
+  b.starts[1] = UINT32_MAX;
+  b.pulse(1, {42,0});
+  CHECK(b.starts[1] == UINT32_MAX);
+}
+
+TEST(PressureResponse, ProbeDoesNotCreditFailedOrUnfinishedStatusOrCountPausedGaps) {
+  using namespace PressurePerformance;
+  Measurements b{};
+  b.attempt(0);
+  b.result(0, true, {0,0}, {10000,10});
+  b.attempt(1);
+  b.result(1, false, {50000,50}, {75000,75});
+  b.attempt(0);
+  b.result(0, true, {120000,120}, {130000,130});
+  LONGS_EQUAL(120000, b.times[StatusGap].stats.high);
+  LONGS_EQUAL(15000, b.times[StatusTx].stats.mean());
+  b.attempt(1);
+  b.setStatusPaused(true);
+  b.result(1, true, {160000,160}, {170000,170});
+  b.setStatusPaused(false);
+  b.attempt(0);
+  b.result(0, true, {910000,910}, {920000,920});
+  LONGS_EQUAL(1, b.times[StatusGap].stats.count);
+  LONGS_EQUAL(2, b.attempts[1]);
+  LONGS_EQUAL(1, b.sent[1]);
+  LONGS_EQUAL(0, b.errors);
+  b.attempt(1);
+  b.finish();
+  LONGS_EQUAL(InFlight, b.errors);
+  LONGS_EQUAL(1, b.sent[1]);
+}
+
+TEST(PressureResponse, ProbeSeparatesPhaseAndPortSpacingAndStartsANewTrainAfterCancel) {
+  using namespace PressurePerformance;
+  Measurements b{};
+  for (uint32_t i = 0; i < 20; ++i) b.pulse(i % 2, {i * 25000u, i * 25u});
+  b.newTrain();
+  b.pulse(1, {900000,900});
+  LONGS_EQUAL(10, b.starts[0]);
+  LONGS_EQUAL(11, b.starts[1]);
+  LONGS_EQUAL(19, b.times[PhaseGap].stats.count);
+  LONGS_EQUAL(25000, b.times[PhaseGap].stats.high);
+  LONGS_EQUAL(9, b.times[PulseP].stats.count);
+  LONGS_EQUAL(50000, b.times[PulseR].stats.low);
+  LONGS_EQUAL(0, b.errors);
+}
+
+TEST(PressureResponse, ProbeAttributesOneObservedCausePerDeniedReadinessPoll) {
+  using namespace PressurePerformance;
+  CHECK(reason(false,false,true,true,true,true) == Safety);
+  CHECK(reason(false,false,false,true,true,true) == Inactive);
+  CHECK(reason(false,false,false,false,true,true) == Vent);
+  CHECK(reason(false,false,false,false,false,true) == Invalid);
+  CHECK(reason(true,false,false,false,false,true) == Stale);
+  CHECK(reason(true,true,false,false,false,true) == Settling);
+  CHECK(reason(true,true,false,false,false,false) == Pressure);
+}
+
+TEST(PressureResponse, ProbeRemainsBoundedThroughALongRun) {
+  using namespace PressurePerformance;
+  Measurements b{};
+  // Two hours at the regulator's nominal 200 Hz. Cross several TIM5 wraps.
+  for (uint32_t i = 0; i < 1440000; ++i)
+    b.gap(LoopP, {i * 5000u, i * 5u});
+  LONGS_EQUAL(1439999, b.times[LoopP].stats.count);
+  LONGS_EQUAL(5000, b.times[LoopP].stats.mean());
+  LONGS_EQUAL(5000, b.times[LoopP].stats.high);
+  LONGS_EQUAL(0, b.errors);
+}
+
+TEST(PressureResponse, ProbePreservesSubMicrosecondMeanAndSeparatesCommandStages) {
+  using namespace PressurePerformance;
+  Measurements b{};
+  LONGS_EQUAL(0, b.overhead.fraction());
+  CHECK(b.overhead.add(0));
+  CHECK(b.overhead.add(1));
+  CHECK(b.overhead.add(1));
+  LONGS_EQUAL(0, b.overhead.mean());
+  LONGS_EQUAL(666, b.overhead.fraction());
+  b.duration(AckWait, {100,0}, {5100,5});
+  b.duration(Dispatch, {100,0}, {20100,20});
+  LONGS_EQUAL(5000, b.times[AckWait].stats.high);
+  LONGS_EQUAL(20000, b.times[Dispatch].stats.high);
+  b.result(0, true, {100,0}, {1100,1});
+  LONGS_EQUAL(InFlight, b.errors);
+  LONGS_EQUAL(0, b.sent[0]);
+}
 
 TEST(PressureResponse, StopOrPeerTripDuringPreparationPreventsALateTimerStart) {
   using RegulatorMotion::mayArmTimer;

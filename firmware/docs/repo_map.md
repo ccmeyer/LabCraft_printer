@@ -125,6 +125,8 @@ This document maps the `firmware/` directory, startup/runtime entry points, majo
 
 ### Pressure sensing and regulation (including valve behavior)
 
+`PressurePerformance.h` holds the fixed-size timing and counter calculations. `PressureProbe.h` and `PressureProbe.cpp` connect them to the standard Pressure build only. Comm, Orchestrator, PressureSensor, PressureRegulator, Printer and Stepper supply observations. The orchestrator collects the task inventory after shutdown and sends the [performance summary](../../docs/tmc2208_production_reliability_plan.md#45b--add-lightweight-diagnostic-measurements) to the debug logger. The summary has no control authority.
+
 `PressureFreshnessDiagnostic.cpp` runs the opt-in LC-001 diagnostic (selector 1049). It collects live sensor data and substitutes an in-memory counter for valve timer starts. `PressureFreshnessProbe.h` holds the one-shot mux omission and acquisition interval counters. See the [attended workflow](../../docs/pi_development_workflow_plan.md#attended-lc-001-pressure-freshness-diagnostic).
 
 `PressureCadence.h` owns the run-bound attendance timer and records the 20 queued timer starts for the open-air variant of test 2104. Selector 2149 identifies itself under SAFE. Under FULL it verifies attendance and regulator homing, then returns per-pulse observations. See [attended open-air 2104](../../docs/pi_development_workflow_plan.md#lab-18-attended-open-air-2104).

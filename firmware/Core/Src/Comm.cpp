@@ -180,7 +180,14 @@ extern "C" void HAL_UART_RxCpltCallback(UART_HandleTypeDef* huart) {
 }
 
 void Comm::setStatusPaused(bool p) {
+#if LC_PRESSURE_QUALIFICATION == 1
+    taskENTER_CRITICAL();
+    PressureProbe::statusPaused(p);
+#endif
     _statusPaused = p;
+#if LC_PRESSURE_QUALIFICATION == 1
+    taskEXIT_CRITICAL();
+#endif
 }
 
 void Comm::handlePacket(const uint8_t* buf, uint8_t len) {
@@ -189,6 +196,9 @@ void Comm::handlePacket(const uint8_t* buf, uint8_t len) {
   if (buf[0] == RegulatorMotion::Recover && !RegulatorMotion::recoveryFrame(buf, len)) return;
 
   Orchestrator::Command oc{};
+#if LC_PRESSURE_QUALIFICATION == 1
+  oc.received = PressureProbe::now();
+#endif
   const auto decoded = CommCodec::decodeCommand(buf, len);
   oc.cmd = static_cast<Orchestrator::CmdType>(decoded.cmd);
   oc.seq8 = decoded.seq8;
@@ -660,7 +670,13 @@ void Comm::statusTask() {
 				appendU8(payload, idx, TAG_ORCH_STACK_PHASE, orchStackPhase);
 				appendU32(payload, idx, TAG_ORCH_STACK_CMD, orchStackCmd);
 
+#if LC_PRESSURE_QUALIFICATION == 1
+          const auto tx = PressureProbe::attempt(0);
+          const bool sent = sendFrameWithTimeout(_huart, payload, idx, kCommTxTimeoutMs);
+          PressureProbe::result(0, tx, sent);
+#else
 					sendFrame(_huart, payload, idx);
+#endif
 					recordStatusSend(CHUNK_0);
 					chunk = static_cast<Chunk>((chunk + 1) % CHUNK_COUNT);
 
@@ -763,7 +779,13 @@ void Comm::statusTask() {
 				appendU8(payload, idx, TAG_ORCH_STACK_PHASE, orchStackPhase);
 				appendU32(payload, idx, TAG_ORCH_STACK_CMD, orchStackCmd);
 
+#if LC_PRESSURE_QUALIFICATION == 1
+          const auto tx = PressureProbe::attempt(1);
+          const bool sent = sendFrameWithTimeout(_huart, payload, idx, kCommTxTimeoutMs);
+          PressureProbe::result(1, tx, sent);
+#else
 			        sendFrame(_huart, payload, idx);
+#endif
 			        recordStatusSend(CHUNK_1);
 					chunk = static_cast<Chunk>((chunk + 1) % CHUNK_COUNT);
 

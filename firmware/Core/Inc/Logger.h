@@ -33,6 +33,9 @@ public:
   /// Enqueue a formatted log line
   void log(const char* fmt, ...);
   void fault(const FaultLine& line) { enqueue(line.data(), line.size()); }
+#if defined(LC_PRESSURE_QUALIFICATION) && LC_PRESSURE_QUALIFICATION == 1
+  bool idleForReport() const { return !_dmaBusy && _head == _tail; }
+#endif
 
   void _flush();
   void _dmaComplete();

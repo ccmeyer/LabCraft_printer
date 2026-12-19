@@ -16,6 +16,7 @@ ORIGINAL = b'<project env-hash="old"><language id="original"/></project>\n'
 COMMON = b"fw_build_info\0pressure_recovery_trace_custom\0"
 SWEEP = b"pressure_sweep_summary_s2301"
 PROBE = b"pressure_session_probe"
+PERF = b"[Perf] %u begin v=1 \0[Perf] %u end id="
 
 
 @pytest.fixture
@@ -46,13 +47,22 @@ home = 'LC_PRESSURE_QUALIFICATION=2' in sys.argv
 limit = next((i for i in (3, 4) if 'LC_PRESSURE_QUALIFICATION=' + str(i) in sys.argv), None)
 marker = b'limit_2104=1;l_port=' + (b'1' if (limit == 3) != (mode == 'swap-limit') else b'0') if limit else b''
 pressure = home or limit or 'LC_PRESSURE_QUALIFICATION=1' in sys.argv
+perf = ('LC_PRESSURE_QUALIFICATION=1' in sys.argv) != (mode == 'swap-perf')
 if dev or pressure:
     (p / '.cproject').write_text('CubeIDE persisted the command line override')
 if mode == 'wrong-profile':
     dev = not dev
 out = p / 'Debug/LabCraft_firmware.bin'
 out.parent.mkdir(exist_ok=True)
-""" + f"out.write_bytes(b'junk' if mode == 'incomplete' else {COMMON!r} + marker + ({SWEEP!r} if dev else b'') + ({PROBE!r} if dev or pressure and mode != 'ignored' else b'') + (b'home_2104=1' if home != (mode == 'swap-home') else b'') + (bytes(393216) if mode == 'oversize' else b''))\n"
+""" + f"""summary = {PERF!r} if perf else b''
+if mode == 'partial-perf':
+    summary = summary.split(bytes(1))[0]
+image = {COMMON!r} + marker + ({SWEEP!r} if dev else b'')
+image += {PROBE!r} if dev or pressure and mode != 'ignored' else b''
+image += b'home_2104=1' if home != (mode == 'swap-home') else b''
+image += summary + (bytes(393216) if mode == 'oversize' else b'')
+out.write_bytes(b'junk' if mode == 'incomplete' else image)
+"""
     )
     (cube / "headless-build.bat").write_text(
         f'@echo off\n"{sys.executable}" "{helper}" %*\nexit /b %errorlevel%\n'
@@ -118,10 +128,12 @@ def test_pressure_profile_is_isolated_and_checked_before_publication(builder):
     args = ("-DiagnosticsProfile", "Pressure")
     result = run(*args)
     assert result.returncode == 0, result.stdout + result.stderr
-    for mode in ("ignored", "wrong-profile", "oversize", "failure"):
+    for mode in ("ignored", "wrong-profile", "oversize", "failure", "swap-perf", "partial-perf"):
         assert run(*args, mode=mode).returncode != 0
+    for profile in ("Production", "Developer", "PressureHome", "PressureLimitPrint", "PressureLimitRefuel"):
+        assert run("-DiagnosticsProfile", profile, mode="swap-perf").returncode != 0
     assert run(*args, "-ArtifactFileName", PRODUCTION.name).returncode != 0
-    assert (project / PRESSURE).read_bytes() == COMMON + PROBE
+    assert (project / PRESSURE).read_bytes() == COMMON + PROBE + PERF
     assert (project / PRODUCTION).read_bytes() == b"previous Production"
     assert not (project / DEVELOPER).exists()
     assert (project / ".cproject").read_bytes() == b""

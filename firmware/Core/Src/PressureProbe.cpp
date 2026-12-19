@@ -1,0 +1,222 @@
+#include "PressureProbe.h"
+#if LC_PRESSURE_QUALIFICATION == 1
+#include "Orchestrator.h"
+#include "Logger.h"
+#include "WatchdogSupervisor.h"
+#include <cstring>
+
+#if defined(__GNUC__) && defined(__arm__)
+#pragma GCC optimize ("Os")
+#endif
+
+namespace PressureProbe {
+using namespace PressurePerformance;
+
+namespace {
+Measurements data;
+uint32_t session, generation;
+bool collecting;
+Stamp opened;
+uint32_t flashWords, flashTasks;
+
+bool clockRunning() {
+  return (TIM5->CR1 & TIM_CR1_CEN) && TIM5->PSC == 89u && TIM5->ARR == UINT32_MAX;
+}
+
+// Task context only. Keep the counter mutation indivisible even if a peer
+// fails or a new HELLO arrives. Never include a wait or a log call here.
+template<typename Action>
+inline void record(Action update) {
+  taskENTER_CRITICAL();
+  if (collecting) {
+    const uint32_t start = TIM5->CNT;
+    update();
+    if (!data.overhead.add(TIM5->CNT - start)) data.errors |= Saturated;
+  }
+  taskEXIT_CRITICAL();
+}
+
+bool logReady(uint32_t reportStartMs) {
+  // Only after BYE_DONE. Never wait on the debug UART during the workload.
+  // Bound a bad/missing logger and abandon export on a new session.
+  Logger* log = Logger::instance();
+  if (!log || !log->handle()) return false;
+  for (unsigned i = 0; i < 30; ++i) {
+    if (Orchestrator::instance()->_sessionResetRequested ||
+        HAL_GetTick() - reportStartMs >= 1000u) return false;
+    Watchdog_CheckIn(CRASH_TASK_ORCH);
+    if (log->idleForReport()) return true;
+    vTaskDelay(1);
+  }
+  return false;
+}
+
+const char* const metrics[] = {
+  "loopP", "loopR", "freshP", "freshR", "dispatch", "ackwait", "statusTx",
+  "statusGap", "pulseP", "pulseR", "phase"
+};
+const char* const sections[] = {"sample", "target", "response", "quiet", "recovery", "admission", "arm"};
+static_assert(sizeof(metrics)/sizeof(*metrics) == IntervalCount, "interval labels");
+static_assert(sizeof(sections)/sizeof(*sections) == SectionCount, "section labels");
+}
+
+Stamp now() { return {TIM5->CNT, HAL_GetTick()}; }
+
+void begin(uint32_t id) {
+  taskENTER_CRITICAL();
+  const bool interrupted = collecting;
+  collecting = false;
+  taskEXIT_CRITICAL();
+  // Only the orchestrator starts and exports sessions. Other writers now skip.
+  std::memset(&data, 0, sizeof(data));
+  if (interrupted) data.errors |= Interrupted;
+  if (!clockRunning()) data.errors |= Clock;
+  flashWords = UINT32_MAX;
+  flashTasks = 0;
+  session = id;
+  taskENTER_CRITICAL();
+  if (!++generation) { ++generation; data.errors |= Saturated; }
+  opened = now();
+  collecting = true;
+  taskEXIT_CRITICAL();
+}
+
+void latency(bool ack, Stamp queued) {
+  record([&] { data.duration(ack ? AckWait : Dispatch, queued, now()); });
+}
+
+void statusPaused(bool paused) {
+  record([&] { data.setStatusPaused(paused); });
+}
+
+Tx attempt(uint8_t chunk) {
+  Tx tx{};
+  record([&] {
+    data.attempt(chunk);
+    tx = {now(), generation};
+  });
+  return tx;
+}
+
+void result(uint8_t chunk, Tx tx, bool success) {
+  record([&] {
+    if (tx.generation && tx.generation == generation)
+      data.result(chunk, success, tx.start, now());
+  });
+}
+
+void loop(uint8_t port, bool restart) {
+  record([&] {
+    if (restart) data.previous[LoopP + port].known = false;
+    else data.gap(LoopP + port, now());
+  });
+}
+
+void sensor(uint8_t port, bool accepted) {
+  record([&] { data.sensor(port, accepted, now()); });
+}
+
+void denied(uint8_t port, Hold why) {
+  record([&] { data.increment(data.denied[port][why]); });
+}
+
+void newTrain() { record([] { data.newTrain(); }); }
+
+void pulse(uint8_t port, uint32_t startUs) {
+  record([&] { data.pulse(port, {startUs, HAL_GetTick()}); });
+}
+
+void section(Section site, uint32_t startUs) {
+  // Already inside the measured task critical section. Sample before adding
+  // the observation, so this is the body duration, not the exit cost.
+  const uint32_t duration = TIM5->CNT - startUs;
+  record([&] {
+    if (!data.critical[site].add(duration)) data.errors |= Saturated;
+  });
+}
+
+void retiringFlashTask(void* handle) {
+  // The orchestrator is the sole deleter. Do not retain a freed task handle.
+  if (!collecting || !handle) return;
+  TaskStatus_t info{};
+  vTaskGetInfo(static_cast<TaskHandle_t>(handle), &info, pdTRUE, eInvalid);
+  if (!info.usStackHighWaterMark) data.errors |= StackInventory;
+  if (info.usStackHighWaterMark < flashWords) flashWords = info.usStackHighWaterMark;
+  data.increment(flashTasks);
+}
+
+void shutdown() {
+  if (!collecting) return;
+  taskENTER_CRITICAL();
+  collecting = false;
+  const auto closed = now();
+  taskEXIT_CRITICAL();
+  data.finish();
+  if (!clockRunning()) data.errors |= Clock;
+
+  // No stack walk in a control loop. The shutdown path has disabled the
+  // motors, paused the pressure tasks and sent BYE_DONE before reaching here.
+  constexpr unsigned Capacity = 24;
+  TaskStatus_t tasks[Capacity]{};
+  Watchdog_CheckIn(CRASH_TASK_ORCH);
+  const uint32_t scan = TIM5->CNT;
+  const auto expected = uxTaskGetNumberOfTasks();
+  const unsigned count = uxTaskGetSystemState(tasks, Capacity, nullptr);
+  const uint32_t scanUs = TIM5->CNT - scan;
+  if (!count || count != expected) data.errors |= StackInventory;
+  unsigned live = 0;
+  for (unsigned i = 0; i < count; ++i) {
+    if (tasks[i].eCurrentState == eDeleted) continue;
+    if (!tasks[i].pcTaskName || !tasks[i].usStackHighWaterMark) data.errors |= StackInventory;
+    ++live;
+  }
+  const unsigned heap = xPortGetFreeHeapSize(), minimum = xPortGetMinimumEverFreeHeapSize();
+  unsigned line = 0;
+  auto* log = Logger::instance();
+  const uint32_t reportStartMs = HAL_GetTick();
+  // Numbered, bounded lines on the existing independent logger. A missing
+  // END, gap or nonzero flags makes the report unsuitable for acceptance.
+#define REPORT(format, ...) do { \
+    if (!logReady(reportStartMs)) return; \
+    log->log("[Perf] %u " format "\r\n", line++, __VA_ARGS__); \
+  } while (0)
+  REPORT("begin v=1 id=%lu generation=%lu ms=%lu flags=%lu", session, generation,
+         closed.ms - opened.ms, data.errors);
+  REPORT("memory heap=%u minimum=%u scan_us=%lu tasks=%u flash_n=%lu flash_words=%lu",
+         heap, minimum, scanUs, live, flashTasks, flashTasks ? flashWords : 0u);
+  for (unsigned i = 0; i < count; ++i) {
+    const auto& task = tasks[i];
+    if (task.eCurrentState == eDeleted) continue;
+    const char* name = task.pcTaskName ? task.pcTaskName : "unknown";
+    if (PressureRegulator::regP().ownsProbeTask(task.xHandle)) name = "PRegP";
+#if LC_PRESSURE_PORTS > 1
+    if (PressureRegulator::regR().ownsProbeTask(task.xHandle)) name = "PRegR";
+#endif
+    REPORT("stack %s words=%u", name, unsigned(task.usStackHighWaterMark));
+  }
+  REPORT("status attempts=%lu,%lu sent=%lu,%lu pending=%lu", data.attempts[0], data.attempts[1],
+         data.sent[0], data.sent[1], data.pending);
+  for (unsigned port = 0; port < 2; ++port) {
+    const auto* h = data.denied[port];
+    REPORT("port=%u rejects=%lu starts=%lu holds=%lu,%lu,%lu,%lu,%lu,%lu,%lu",
+           port, data.rejected[port], data.starts[port], h[Invalid], h[Stale], h[Safety],
+           h[Inactive], h[Vent], h[Settling], h[Pressure]);
+  }
+  for (unsigned i = 0; i < IntervalCount; ++i) {
+    const auto& s = data.times[i].stats;
+    const auto* bins = data.times[i].bins;
+    REPORT("%s n=%lu us=%lu,%lu,%lu bins=%lu,%lu,%lu,%lu,%lu,%lu", metrics[i],
+           s.count, s.low, s.mean(), s.high, bins[0], bins[1], bins[2], bins[3], bins[4], bins[5]);
+  }
+  for (unsigned i = 0; i < SectionCount; ++i) {
+    const auto& s = data.critical[i];
+    REPORT("critical %s n=%lu us=%lu,%lu,%lu", sections[i], s.count, s.low, s.mean(), s.high);
+  }
+  const auto& cost = data.overhead;
+  REPORT("updates n=%lu us=%lu,%lu.%03lu,%lu",
+         cost.count, cost.low, cost.mean(), cost.fraction(), cost.high);
+  REPORT("end id=%lu generation=%lu flags=%lu", session, generation, data.errors);
+#undef REPORT
+}
+} // namespace PressureProbe
+#endif

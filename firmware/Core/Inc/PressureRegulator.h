@@ -119,6 +119,9 @@ public:
   bool isMotionHoldActive() const { return _motionHoldActive; }
 
   bool isActive() const { return _active; }
+#if defined(LC_PRESSURE_QUALIFICATION) && LC_PRESSURE_QUALIFICATION == 1
+  bool ownsProbeTask(TaskHandle_t handle) const { return handle == _taskHandle; }
+#endif
   bool idleForSensorDiagnostic() const { return !_active && !_homing && !_resetting && !_stepping; }
 
   /// Perform homing sequence with valve open/close around stepper home.
