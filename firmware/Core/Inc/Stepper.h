@@ -14,6 +14,7 @@
 #include "HomeInterruptionPolicy.h"
 #include "MotionLimitDebouncePolicy.h"
 #include "StepperLimitPolicy.h"
+#include "RegulatorMotionPolicy.h"
 #include "StepperIsrInstrumentation.h"
 #include "stm32f4xx_hal.h"
 #include "FreeRTOS.h"
@@ -184,9 +185,13 @@ public:
   int32_t getPosition() const { return _pos; }
   int32_t getTargetPosition() const { return _targetPos; }
   DirectMoveSnapshot getLastDirectMoveSnapshot() const;
+  bool regulatorDriveIdle() const;
+  RegulatorMotion::Reason checkRegulatorProgress(RegulatorMotion::Progress& progress,
+                                                uint32_t rateHz, bool finite) const;
   bool stepIsLow() const;
 
   struct HomeDiagnosticSnapshot {
+    RegulatorMotion::Reason failure = RegulatorMotion::Reason::None;
     enum class Phase : uint8_t {
       NotStarted = 0,
       InitialCheck,

@@ -173,7 +173,7 @@ bool Printer::startPressurePulses(bool print, bool refuel, bool requireReady, Pr
     return ok;
   };
   taskENTER_CRITICAL();
-  bool allowStart = !_timerFailed && valveTimersIdle() && (!requireReady ||
+  bool allowStart = !Orchestrator::regulatorBlocked() && !_timerFailed && valveTimersIdle() && (!requireReady ||
       (!PrinterControlPolicy::isCommandCancelled(_control, _activeGeneration) &&
        !(_pauseBeforePulse && _control.pauseRequested)));
   if (row) {
@@ -416,7 +416,7 @@ void Printer::taskLoop() {
       bool internalCancelRequested = false;
       PrinterDispenseResult commandResult = PrinterDispenseResult::Completed;
       auto commandCancelled = [&]() {
-        return _timerFailed || internalCancelRequested ||
+        return Orchestrator::regulatorBlocked() || _timerFailed || internalCancelRequested ||
                PrinterControlPolicy::isCommandCancelled(_control, cmd.controlGeneration);
       };
       auto waitAtDropletBoundary = [&]() {
@@ -766,6 +766,7 @@ void Printer::pauseDispense() {
 }
 
 void Printer::resumeDispense() {
+  if (Orchestrator::regulatorBlocked()) return;
   PrinterControlPolicy::requestResume(_control);
   if (_taskHandle) {
     xTaskNotifyGive(_taskHandle);

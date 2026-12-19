@@ -186,6 +186,29 @@ Stepper::DirectMoveSnapshot Stepper::getLastDirectMoveSnapshot() const
   return snapshot;
 }
 
+bool Stepper::regulatorDriveIdle() const {
+  taskENTER_CRITICAL();
+  const bool idle = _htim && !(_htim->Instance->CR1 & TIM_CR1_CEN) &&
+                    !_homeSequenceActive && !isBusy() && _directMoveSnapshot.state != DirectMoveState::Armed;
+  taskEXIT_CRITICAL();
+  return idle;
+}
+
+RegulatorMotion::Reason Stepper::checkRegulatorProgress(
+    RegulatorMotion::Progress& progress, uint32_t rateHz, bool finite) const {
+  taskENTER_CRITICAL();
+  const auto state = _directMoveSnapshot.state;
+  const bool active = _htim && (_htim->Instance->CR1 & TIM_CR1_CEN) &&
+                      (_htim->Instance->DIER & TIM_DIER_UIE);
+  const uint32_t edges = _togglesDone;
+  taskEXIT_CRITICAL();
+  // A finite move may have just finished between polls. The caller checks
+  // its terminal reason, endpoint and switch evidence separately.
+  if (finite && state != DirectMoveState::Running) return RegulatorMotion::Reason::None;
+  if (state == DirectMoveState::LimitAborted) return RegulatorMotion::Reason::UnexpectedLimit;
+  return progress.check(HAL_GetTick(), state == DirectMoveState::Running, active, edges, rateHz);
+}
+
 MotionLimitDebouncePolicy::Snapshot Stepper::getLimitDebounceSnapshot() const
 {
   if (_usesHardwareLimitDebounce()) {
@@ -656,12 +679,15 @@ HomeInterruptionPolicy::Outcome Stepper::home(
     const HomeInterruptionPolicy::CancellationToken* cancelToken) {
   using HomeInterruptionPolicy::Outcome;
   _homeDiagnosticSnapshot = HomeDiagnosticSnapshot{};
+  using RegulatorMotion::Reason;
+  const bool regulator = _axis == P_AXIS || _axis == R_AXIS;
   _homeDiagnosticSnapshot.startPositionSteps = _pos;
   _homeDiagnosticSnapshot.endPositionSteps = _pos;
 
   taskENTER_CRITICAL();
   if (_coordinatedReserved || _homeSequenceActive) {
     taskEXIT_CRITICAL();
+    _homeDiagnosticSnapshot.failure = Reason::StartRejected;
     _homeDiagnosticSnapshot.outcome = Outcome::Failed;
     return Outcome::Failed;
   }
@@ -823,6 +849,7 @@ HomeInterruptionPolicy::Outcome Stepper::home(
       }
 
       _homeDiagnosticSnapshot.moveStartFailureCount++;
+      _homeDiagnosticSnapshot.failure = Reason::StartRejected;
       Logger::instance()->log(
           "[Home %d] move start failed phase=%s status=%u toward=%u retry=%u\r\n",
           (int)_axis,
@@ -853,7 +880,8 @@ HomeInterruptionPolicy::Outcome Stepper::home(
           snapshot.terminalReason == DirectMoveTerminalReason::LimitAborted;
       const bool endpointMatches =
           snapshot.endPosition == snapshot.targetPosition &&
-          _pos == snapshot.targetPosition;
+          _pos == snapshot.targetPosition &&
+          (!regulator || RegulatorMotion::allEdgesGenerated(snapshot.requestedEdges, snapshot.emittedEdges));
       result.completed = movingTowardLimit
           ? ((terminalCompleted && endpointMatches) || terminalLimitAborted)
           : (terminalCompleted && endpointMatches);
@@ -863,6 +891,7 @@ HomeInterruptionPolicy::Outcome Stepper::home(
       setHomeCheckpoint(CRASH_HOME_CHECKPOINT_AFTER_LIMIT_SAMPLE);
       result.limitDroppedAfterLatch = _limitDroppedAfterLatch;
       if (!result.completed) {
+        _homeDiagnosticSnapshot.failure = terminalCompleted ? Reason::Endpoint : Reason::EarlyStop;
         Logger::instance()->log(
             "[Home %d] invalid terminal phase=%s state=%u reason=%u pos=%ld target=%ld\r\n",
             (int)_axis,
@@ -875,13 +904,16 @@ HomeInterruptionPolicy::Outcome Stepper::home(
       }
       return result;
     }
-    Logger::instance()->log("[Home %d] move timeout phase=%s steps=%lu hz=%lu\r\n",
+    Logger::instance()->log("[Home %d] move wait failed phase=%s steps=%lu hz=%lu\r\n",
                             (int)_axis,
                             (phaseLabel != nullptr) ? phaseLabel : "move",
                             (unsigned long)steps,
                             (unsigned long)freqHz);
-    _homeDiagnosticSnapshot.moveTimeoutCount++;
-    _logLimitDebug("move timeout");
+    if (_homeDiagnosticSnapshot.failure == Reason::None) {
+      _homeDiagnosticSnapshot.failure = Reason::Timeout;
+      _homeDiagnosticSnapshot.moveTimeoutCount++;
+    }
+    _logLimitDebug("move wait failed");
     restoreHomeState();
     result.limitSeen = _limitSeenThisMove;
     result.limitAsserted = _isLimitAsserted();
@@ -947,6 +979,7 @@ HomeInterruptionPolicy::Outcome Stepper::home(
 
     coarseDetected = StepperLimitPolicy::homeLimitDetected(probe.limitSeen, probe.limitAsserted);
     if (!coarseDetected) {
+      _homeDiagnosticSnapshot.failure = Reason::SwitchNotFound;
       Logger::instance()->log("[Home] Limit not detected on %d — abort\r\n", (int)_axis);
       _logLimitDebug("limit not detected after probe");
       restoreHomeState();
@@ -1000,6 +1033,7 @@ HomeInterruptionPolicy::Outcome Stepper::home(
   }
   _softStopOnLimit = false;
   if (!StepperLimitPolicy::fineHomeLimitDetected(true, fine.limitSeen, fine.limitAsserted)) {
+    _homeDiagnosticSnapshot.failure = Reason::SwitchNotFound;
     Logger::instance()->log("[Home %d] Fine limit not detected abort\r\n", (int)_axis);
     _logLimitDebug("fine limit not detected");
     restoreHomeState();
@@ -1025,6 +1059,11 @@ HomeInterruptionPolicy::Outcome Stepper::home(
     return finishOutcome(Outcome::Canceled);
   }
   _homeDiagnosticSnapshot.finalBackoffPositionSteps = _pos;
+  if (regulator && !_sampleLimitLevelStable(false, cancelToken).stable) {
+    _homeDiagnosticSnapshot.failure = Reason::SwitchNotReleased;
+    restoreHomeState();
+    return finishOutcome(cancellationRequested() ? Outcome::Canceled : Outcome::Failed);
+  }
 
   restoreHomeState();
   return finishOutcome(Outcome::Succeeded);
@@ -1045,6 +1084,8 @@ bool Stepper::waitUntilDone(
 
   const TickType_t pollTicks = stepperMsToAtLeast1Tick(kMoveWaitPollMs);
   const uint32_t startMs = HAL_GetTick();
+  RegulatorMotion::Progress progress;
+  progress.begin(startMs);
   for (;;) {
     if (HomeInterruptionPolicy::cancellationRequested(cancelToken)) {
       stop();
@@ -1075,6 +1116,15 @@ bool Stepper::waitUntilDone(
         snapshot.state == DirectMoveState::Faulted;
     if (terminal && _togglesRemaining == 0u) {
       return true;
+    }
+    if (_homeSequenceActive && (_axis == P_AXIS || _axis == R_AXIS)) {
+      const auto fault = checkRegulatorProgress(progress, _lastFreqHz, true);
+      if (fault != RegulatorMotion::Reason::None) {
+        _homeDiagnosticSnapshot.failure = fault;
+        stop();
+        xEventGroupClearBits(Orchestrator::getDoneEvents(), _doneBit);
+        return false;
+      }
     }
     if ((HAL_GetTick() - startMs) >= timeoutMs) {
       Logger::instance()->log("[Stepper %d] wait timeout rem=%lu pos=%ld target=%ld\r\n",
@@ -1272,6 +1322,7 @@ bool Stepper::_backOffLimitUntilReleased(uint32_t chunkSteps,
     if (startAction != StepperLimitPolicy::HomeMoveStartAction::WaitForMotion) {
       xEventGroupClearBits(Orchestrator::getDoneEvents(), _doneBit);
       _homeDiagnosticSnapshot.moveStartFailureCount++;
+      _homeDiagnosticSnapshot.failure = RegulatorMotion::Reason::StartRejected;
       Logger::instance()->log(
           "[Home %d] release start failed phase=%s status=%u steps=%lu\r\n",
           (int)_axis,
@@ -1292,12 +1343,15 @@ bool Stepper::_backOffLimitUntilReleased(uint32_t chunkSteps,
         xEventGroupClearBits(Orchestrator::getDoneEvents(), _doneBit);
         return false;
       }
-      Logger::instance()->log("[Home %d] release move timeout phase=%s steps=%lu hz=%lu\r\n",
+      Logger::instance()->log("[Home %d] release wait failed phase=%s steps=%lu hz=%lu\r\n",
                               (int)_axis,
                               (phaseLabel != nullptr) ? phaseLabel : "release",
                               (unsigned long)stepThisMove,
                               (unsigned long)freqHz);
-      _homeDiagnosticSnapshot.moveTimeoutCount++;
+      if (_homeDiagnosticSnapshot.failure == RegulatorMotion::Reason::None) {
+        _homeDiagnosticSnapshot.failure = RegulatorMotion::Reason::Timeout;
+        _homeDiagnosticSnapshot.moveTimeoutCount++;
+      }
       return false;
     }
     CrashLog_SetHomeCheckpoint(crashAxis, CRASH_HOME_CHECKPOINT_AFTER_MOVE);
@@ -1307,8 +1361,12 @@ bool Stepper::_backOffLimitUntilReleased(uint32_t chunkSteps,
         terminal.state == DirectMoveState::Completed &&
         terminal.terminalReason == DirectMoveTerminalReason::Completed &&
         terminal.endPosition == terminal.targetPosition &&
-        _pos == terminal.targetPosition;
+        _pos == terminal.targetPosition &&
+        ((_axis != P_AXIS && _axis != R_AXIS) ||
+         RegulatorMotion::allEdgesGenerated(terminal.requestedEdges, terminal.emittedEdges));
     if (!terminalCompleted) {
+      _homeDiagnosticSnapshot.failure = terminal.state == DirectMoveState::Completed
+          ? RegulatorMotion::Reason::Endpoint : RegulatorMotion::Reason::EarlyStop;
       Logger::instance()->log(
           "[Home %d] release terminal invalid phase=%s state=%u reason=%u pos=%ld target=%ld\r\n",
           (int)_axis,
@@ -1332,6 +1390,7 @@ bool Stepper::_backOffLimitUntilReleased(uint32_t chunkSteps,
     const bool released = _confirmReleasedForNextApproach(cancelToken);
     CrashLog_SetHomeCheckpoint(crashAxis, CRASH_HOME_CHECKPOINT_AFTER_LIMIT_SAMPLE);
     if (finalCheck && !released) {
+      _homeDiagnosticSnapshot.failure = RegulatorMotion::Reason::SwitchNotReleased;
       Logger::instance()->log("[Home %d] limit release not detected phase=%s after %lu steps\r\n",
                               (int)_axis,
                               (phaseLabel != nullptr) ? phaseLabel : "release",
@@ -1773,8 +1832,8 @@ void Stepper::_stepTick() {
     _directMoveSnapshot.state = DirectMoveState::Completed;
     _directMoveSnapshot.terminalReason = DirectMoveTerminalReason::Completed;
     _directMoveSnapshot.endPosition = _pos;
-    _directMoveSnapshot.emittedEdges =
-        _directMoveEmittedOffset + _totalToggles;
+    // Record observed STEP callbacks independently of the programmed length.
+    _directMoveSnapshot.emittedEdges = _directMoveEmittedOffset + done;
     _directMoveSnapshot.limitSeen = _limitSeenThisMove;
     if (_usesHardwareLimitDebounce()) {
       MotionLimitDebounceTimer::cancel(

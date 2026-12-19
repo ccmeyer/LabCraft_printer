@@ -133,12 +133,13 @@ public:
       bool restoreDispenseOnSuccess = true);
   bool cancelActiveHome();
   bool isHoming() const { return _homing; }
+  bool verifiedRecoveryReference() const;
   bool hasInterruptedAutonomousHome() const;
   HomeInterruptionPolicy::Outcome restartInterruptedAutonomousHome();
   void discardInterruptedHome();
   void requestSafetyHome();
 
-  void resetSyringe(CrashTaskId callerWatchdogTaskId = CRASH_TASK_NONE);
+  bool resetSyringe(CrashTaskId callerWatchdogTaskId = CRASH_TASK_NONE);
 
   void openValve();
   void closeValve();
@@ -211,6 +212,9 @@ public:
   static void handleInnerLimitFromIsr(uint16_t pin);
 
 private:
+  RegulatorMotion::Reason moveAndVerify(int32_t target, uint32_t rate, CrashTaskId caller);
+  void motionFailed(RegulatorMotion::Phase phase, RegulatorMotion::Reason reason);
+  RegulatorMotion::Progress _driveProgress{};
   using WatchdogHold = PressureRegulatorWatchdogPolicy::Hold;
 
   Stepper*           _stepper    = nullptr;

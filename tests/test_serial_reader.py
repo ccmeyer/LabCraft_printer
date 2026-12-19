@@ -134,6 +134,31 @@ class FakeSerial:
         self.is_open = False
 
 
+def test_regulator_motion_matches_firmware_golden_frame(qapp):
+    # Same bytes as RegulatorFaultGoldenStatusAndRetainedReset in the host suite.
+    raw = bytes.fromhex("01010105062201 01000000 9d010000 9c010000 78563412 00000000 00000000")
+    tlv = _tlv(mfr.TAG_REGULATOR_MOTION, raw)
+    statuses = []
+    reader = mfr.SerialReader(FakeSerial(_frame(bytes([mfr.CMD_STATUS]) + tlv)))
+    reader.status_received.connect(statuses.append)
+    reader.run()
+    report = statuses[0]["Regulator_motion"]
+    assert report["regulator"] == "refuel" and report["phase"] == "release before fine approach"
+    assert report["failure_reason"] == "the home switch did not release"
+    assert report["failed_command_number"] == 413 and report["last_completed"] == 412
+    assert report["opcode"] == 0x22 and report["session"] == 0x12345678
+    assert mfr.parse_tlv_payload(tlv + tlv)["Regulator_motion"] is None
+    for suffix in (b"\x51", b"\x53\x04\x01", b"\x51\x01\x00",
+                   _tlv(mfr.TAG_TRANSPORT_PAUSED, b"\x01") + _tlv(mfr.TAG_TRANSPORT_PAUSED, b"\x00")):
+        assert mfr.parse_tlv_payload(tlv + suffix)["Regulator_motion"] is None
+    assert mfr.decode_regulator_motion(raw[:-1]) is None
+    for index, invalid in ((0, 2), (1, 9), (2, 3), (3, 11), (4, 11), (6, 2)):
+        malformed = raw[:index] + bytes([invalid]) + raw[index + 1:]
+        assert mfr.decode_regulator_motion(malformed) is None
+    command = mfr.build_frame(mfr.RECOVER_REGULATORS, 0x80000003, p1=1, p2=0x12345678, p3=0x80000002)
+    assert command[2:-2] == bytes.fromhex("4503 100403000080 010401000000 020478563412 030402000080")
+
+
 def test_serial_reader_emits_status_and_ack(qapp):
     status_payload = bytes(
         [

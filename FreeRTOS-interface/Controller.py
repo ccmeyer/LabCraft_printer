@@ -927,6 +927,7 @@ class Controller(QObject):
     rack_calibration_state_changed = Signal(object)
     xy_motion_recovery_requested = Signal(object)
     xy_motion_recovery_state_changed = Signal(str)
+    regulator_recovery_changed = Signal(str)
     experimental_balance_connection_changed = Signal(object)
     experimental_balance_reading_received = Signal(object)
     experimental_balance_error_occurred = Signal(object)
@@ -1132,6 +1133,12 @@ class Controller(QObject):
         transport_fault_signal = getattr(self.machine, "transport_faulted", None)
         if transport_fault_signal is not None:
             transport_fault_signal.connect(self.handle_transport_fault)
+        regulator_fault_signal = getattr(self.machine, "regulator_motion_faulted", None)
+        if regulator_fault_signal is not None:
+            regulator_fault_signal.connect(self.handle_regulator_motion_fault)
+        regulator_state_signal = getattr(self.machine, "regulator_recovery_changed", None)
+        if regulator_state_signal is not None:
+            regulator_state_signal.connect(self.regulator_recovery_changed.emit)
         xy_motion_fault_signal = getattr(self.machine, "xy_motion_faulted", None)
         if xy_motion_fault_signal is not None:
             xy_motion_fault_signal.connect(self.handle_xy_motion_fault)
@@ -2584,6 +2591,37 @@ class Controller(QObject):
             sections.append(f"Technical detail: {technical_message}")
         sections.extend([guidance, log_status])
         self.error_occurred_signal.emit("Command Transport Paused", "\n\n".join(sections))
+
+    def handle_regulator_motion_fault(self, report: dict):
+        report = dict(report or {})
+        reason = "regulator_motion_failure"
+        self._invalidate_queue_clear_attempt(reason)
+        if getattr(self, "_seq_state", "idle") == "running":
+            self._abort_sequence("Regulator motion failed before the sequence completed.")
+        manager = self._stream_capture_manager()
+        invalidate = getattr(manager, "invalidate_stream_gravimetric_baseline", None)
+        if callable(invalidate):
+            invalidate("Regulator motion failed during operation.", transport_uncertain=True)
+        machine_model = self.model.machine_model
+        machine_model.reset_home_status()
+        machine_model.home_status_signal.emit()
+        self.expected_position = machine_model.get_current_position_dict()
+        self.expected_location = None
+        self._interrupt_array_after_transport_fault(report, reason=reason)
+        self._emit_machine_workflow_interrupted(reason)
+        regulator = str(report.get("regulator") or "pressure").capitalize()
+        phase = report.get("phase") or "motion"
+        failure = report.get("failure_reason") or "motion could not be verified"
+        command = report.get("failed_command_number")
+        detail = f"Command {command} was interrupted. " if command else ""
+        if report.get("progress_error"):
+            detail += "The last completed work could not be recorded. Verify the saved progress. "
+        self.error_occurred_signal.emit(
+            f"{regulator} regulator stopped",
+            f"During {phase}, {failure}. {detail}"
+            "Dispensing is blocked. Inspect the regulator, clear the queue and rehome the regulators. "
+            "Review any interrupted well. Its dispensed volume is uncertain.",
+        )
 
     def handle_xy_motion_fault(self, report: dict):
         report = dict(report or {})
@@ -4586,6 +4624,25 @@ class Controller(QObject):
         except Exception:
             pass
 
+    def regulator_recovery_snapshot(self):
+        snapshot = getattr(self.machine, "regulator_recovery_snapshot", None)
+        return snapshot() if callable(snapshot) else {}
+
+    def confirm_regulator_recovery(self, confirmation):
+        """The UI must confirm the same fault and clear it displayed."""
+        if not confirmation or confirmation != self.regulator_recovery_snapshot():
+            return False
+        if not self._queue_clear_machine_is_connected() or self.get_array_run_state() in {"running", "stop_requested"}:
+            return False
+        if confirmation["state"] == "clear_required":
+            return self.clear_command_queue(confirmed=True)
+        if confirmation["state"] != "home_required":
+            return False
+        self._ensure_queue_clear_tracking()
+        if self._queue_clear_attempt or self._queue_clear_uncertain:
+            return False
+        return self.machine.request_regulator_recovery()
+
     def clear_xy_motion_recovery(self):
         """Request the operator-confirmed Clear step for an XY motion fault."""
         if self.get_xy_motion_recovery_state() != "clear_required":
@@ -4712,6 +4769,9 @@ class Controller(QObject):
         self._ensure_queue_clear_tracking()
         if intent not in QUEUE_CLEAR_INTENTS:
             return False, "unknown_clear_intent"
+        if (isinstance(getattr(self.machine, "regulator_motion_fault", None), dict)
+                and intent != QUEUE_CLEAR_INTENT_USER_CONFIRMED):
+            return False, "regulator_recovery_requires_operator_clear"
         if not self._queue_clear_machine_is_connected():
             return False, "machine_disconnected"
         if isinstance(self._queue_clear_attempt, dict):
@@ -5132,6 +5192,15 @@ class Controller(QObject):
             if gantry_motion_failure
             else "Print array interrupted by command transport fault"
         )
+        if reason == "regulator_motion_failure":
+            event_suffix = reason
+            event_message = "Print array interrupted by regulator motion failure"
+            audit_details["regulator_fault"] = {
+                key: report.get(key) for key in (
+                    "regulator", "phase", "failure_reason", "failed_command_number",
+                    "opcode", "last_completed", "fault_id", "progress_error",
+                )
+            }
         self._record_print_array_audit_event(
             f"print_array_interrupted_by_{event_suffix}",
             event_message,
@@ -7324,6 +7393,9 @@ class Controller(QObject):
 
     def home_machine(self):
         """Home the machine."""
+        if isinstance(getattr(self.machine, "regulator_motion_fault", None), dict):
+            self.error_occurred_signal.emit("Home unavailable", "Complete regulator recovery first.")
+            return False
         recovery_state = self.get_xy_motion_recovery_state()
         if recovery_state not in {"idle", "home_required"}:
             return False
@@ -11698,6 +11770,11 @@ class Controller(QObject):
             self._complete_array_finalize("hard_abort")
             return
 
+        # Catch up previously proven wells without planning, parking or
+        # dispatching more work while the fault notification is in progress.
+        if isinstance(getattr(self.machine, "regulator_motion_fault", None), dict):
+            return
+
         if context.get("update_volume") and context.get("expected_volume") is not None and context.get("droplet_volume") is not None:
             context["expected_volume"] -= int(target_droplets or 0) * float(context["droplet_volume"]) / 1000.0
 
@@ -12381,6 +12458,11 @@ class Controller(QObject):
         Iterates through all wells with an assigned reaction and prints the 
         required number of droplets for the currently loaded printer head.
         '''
+        if isinstance(getattr(self.machine, "regulator_motion_fault", None), dict):
+            self.error_occurred_signal.emit(
+                "Print Array Unavailable", "Complete regulator recovery before printing."
+            )
+            return
         experiment_model = getattr(self.model, "experiment_model", None)
         audit_reconciler = getattr(
             experiment_model,

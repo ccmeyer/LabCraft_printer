@@ -185,6 +185,8 @@ void Comm::setStatusPaused(bool p) {
 
 void Comm::handlePacket(const uint8_t* buf, uint8_t len) {
   if (len < 2) return;
+  static_assert(Orchestrator::CMD_RECOVER_REGULATORS == RegulatorMotion::Recover, "Recovery opcode");
+  if (buf[0] == RegulatorMotion::Recover && !RegulatorMotion::recoveryFrame(buf, len)) return;
 
   Orchestrator::Command oc{};
   const auto decoded = CommCodec::decodeCommand(buf, len);
@@ -570,7 +572,7 @@ void Comm::statusTask() {
         switch (chunk) {
         	case CHUNK_0: {
 				// LED, pressure, flash
-				uint8_t payload[160] = {};
+				uint8_t payload[192] = {};
 				size_t idx = 0;
 
 				uint16_t printP  = 0;
@@ -605,6 +607,9 @@ void Comm::statusTask() {
 				uint32_t yAcc = (uint32_t)Stepper::stepperY()->accelStepsPerSec2();
 				uint32_t zAcc = (uint32_t)Stepper::stepperZ()->accelStepsPerSec2();
 
+				uint8_t regulator[RegulatorMotion::WireBytes];
+				taskENTER_CRITICAL();
+				const bool includeRegulator = Orchestrator::instance()->packRegulatorStatus(regulator);
 				UBaseType_t depth = Orchestrator::getCommandDepth();
 				uint32_t currentCmd = Orchestrator::getCurrentCmdNum();
 				uint32_t lastCmd = Orchestrator::getLastCmdNum();
@@ -613,6 +618,7 @@ void Comm::statusTask() {
 				uint32_t pauseAfterSeq32 = Orchestrator::getPauseAfterSeq32();
 				uint32_t pauseWatermarkReached = Orchestrator::getPauseWatermarkReached() ? 1u : 0u;
 				uint32_t transportPaused = Orchestrator::isTransportPaused() ? 1u : 0u;
+				taskEXIT_CRITICAL();
 				uint16_t orchStackHwm = Orchestrator::getOrchStackHwmWords();
 				uint8_t orchStackPhase = Orchestrator::getOrchStackPhase();
 				uint32_t orchStackCmd = Orchestrator::getOrchStackCmdNum();
@@ -649,6 +655,7 @@ void Comm::statusTask() {
 				APPEND_S32(payload, idx, TAG_PAUSE_AFTER_CMD, pauseAfterSeq32);
 				appendU8(payload, idx, TAG_PAUSE_WATERMARK_REACHED, static_cast<uint8_t>(pauseWatermarkReached));
 				appendU8(payload, idx, TAG_TRANSPORT_PAUSED, static_cast<uint8_t>(transportPaused));
+				if (includeRegulator) appendBytes(payload, idx, TAG_REGULATOR_MOTION, regulator, sizeof(regulator));
 				APPEND_U16(payload, idx, TAG_ORCH_STACK_HWM, orchStackHwm);
 				appendU8(payload, idx, TAG_ORCH_STACK_PHASE, orchStackPhase);
 				appendU32(payload, idx, TAG_ORCH_STACK_CMD, orchStackCmd);
@@ -660,7 +667,7 @@ void Comm::statusTask() {
 					break;
 			}
 			case CHUNK_1: {
-				uint8_t payload[176] = {};
+				uint8_t payload[192] = {};
 				size_t idx = 0;
 
 				auto pos = Gantry::instance()->getPosition();
@@ -704,6 +711,9 @@ void Comm::statusTask() {
 //				uint32_t flashDuration = Flash::instance()->getPulseDuration();
 //				uint32_t extCount = Orchestrator::getExtCount();
 
+				uint8_t regulator[RegulatorMotion::WireBytes];
+				taskENTER_CRITICAL();
+				const bool includeRegulator = Orchestrator::instance()->packRegulatorStatus(regulator);
 				uint32_t currentCmd = Orchestrator::getCurrentCmdNum();
 				uint32_t lastCmd = Orchestrator::getLastCmdNum();
 				uint32_t lastAccepted = Orchestrator::getLastAcceptedCmdNum();
@@ -711,6 +721,7 @@ void Comm::statusTask() {
 				uint32_t pauseAfterSeq32 = Orchestrator::getPauseAfterSeq32();
 				uint32_t pauseWatermarkReached = Orchestrator::getPauseWatermarkReached() ? 1u : 0u;
 				uint32_t transportPaused = Orchestrator::isTransportPaused() ? 1u : 0u;
+				taskEXIT_CRITICAL();
 				uint16_t orchStackHwm = Orchestrator::getOrchStackHwmWords();
 				uint8_t orchStackPhase = Orchestrator::getOrchStackPhase();
 				uint32_t orchStackCmd = Orchestrator::getOrchStackCmdNum();
@@ -747,6 +758,7 @@ void Comm::statusTask() {
 				APPEND_S32(payload, idx, TAG_PAUSE_AFTER_CMD, pauseAfterSeq32);
 				appendU8(payload, idx, TAG_PAUSE_WATERMARK_REACHED, static_cast<uint8_t>(pauseWatermarkReached));
 				appendU8(payload, idx, TAG_TRANSPORT_PAUSED, static_cast<uint8_t>(transportPaused));
+				if (includeRegulator) appendBytes(payload, idx, TAG_REGULATOR_MOTION, regulator, sizeof(regulator));
 				APPEND_U16(payload, idx, TAG_ORCH_STACK_HWM, orchStackHwm);
 				appendU8(payload, idx, TAG_ORCH_STACK_PHASE, orchStackPhase);
 				appendU32(payload, idx, TAG_ORCH_STACK_CMD, orchStackCmd);

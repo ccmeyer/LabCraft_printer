@@ -66,6 +66,23 @@ def test_ack_and_control_codes_match_firmware_header():
     assert mfr.RESET_REPORT == fw["CMD_RESET_REPORT"]
     assert mfr.CMD_QUEUE_ACK == fw["CMD_QUEUE_ACK"]
     assert mfr.PAUSE_AFTER_SEQ32 == fw["CMD_PAUSE_AFTER_SEQ32"]
+    assert mfr.RECOVER_REGULATORS == fw["CMD_RECOVER_REGULATORS"]
+
+
+def test_regulator_motion_status_matches_firmware_and_fits_both_chunks():
+    header = Path("firmware/Core/Inc/Comm.h").read_text(encoding="utf-8")
+    assert f"TAG_REGULATOR_MOTION = 0x{mfr.TAG_REGULATOR_MOTION:02X}" in header
+    assert "TRANSPORT_CAP_REGULATOR_MOTION = (1u << 4)" in header
+    assert mfr.TRANSPORT_CAP_REGULATOR_MOTION == 16
+    assert not (mfr.REQUIRED_TRANSPORT_CAPS & mfr.TRANSPORT_CAP_REGULATOR_MOTION)
+    code = Path("firmware/Core/Src/Comm.cpp").read_text(encoding="utf-8")
+    for chunk in ("CHUNK_0", "CHUNK_1"):
+        body = code.split(f"case {chunk}: {{", 1)[1].split("sendFrame(_huart, payload, idx)", 1)[0]
+        capacity = int(re.search(r"uint8_t payload\[(\d+)\]", body)[1])
+        actual = 1 + 4 * body.count("APPEND_U16(payload") + 6 * body.count("APPEND_S32(payload")
+        actual += 3 * body.count("appendU8(payload") + 6 * body.count("appendU32(payload")
+        assert body.count("TAG_REGULATOR_MOTION") == 1
+        assert actual + 2 + mfr.REGULATOR_STATUS_V1.size <= capacity <= 255
 
 
 def test_fault_context_reset_tag_matches_firmware_header():

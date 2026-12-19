@@ -15,6 +15,7 @@
 #include "FlashCyclePolicy.h"
 #include "PrinterCompletionBits.h"
 #include "RegulatorPausePolicy.h"
+#include "RegulatorMotionPolicy.h"
 #include "HomeInterruptionPolicy.h"
 #include "Gantry.h"
 #include "OrchestratorCompletionPolicy.h"
@@ -53,7 +54,7 @@ public:
   bool pressureSessionLive() const {
     taskENTER_CRITICAL();
     const bool live = _pressureSessionLease.live(HAL_GetTick()) && !_selfTestAbortRequested &&
-                      !_shutdownRequested && !_pauseRequested && !_clearRequested;
+                      !_shutdownRequested && !_pauseRequested && !_clearRequested && !_regulatorFault.blocked();
     taskEXIT_CRITICAL();
     return live;
   }
@@ -97,6 +98,7 @@ public:
 
 	CMD_HOME_XY = 0x43,
 	CMD_HOME_PR_BOTH = 0x44,
+	CMD_RECOVER_REGULATORS = 0x45,
 
 	CMD_WAIT = 0x50,	// p1=wait time (ms)
 
@@ -265,12 +267,23 @@ public:
   }
 
   static bool isTransportPaused() {
-      return instance()->_paused;
+      return instance()->_paused || regulatorBlocked();
   }
 
   static void notifyAutonomousHomeFailure() {
       if (instance() != nullptr) instance()->_autonomousHomeFailureRequested = true;
   }
+  static bool regulatorBlocked() {
+    return instance() && instance()->_regulatorFault.blocked();
+  }
+  static bool recoveringRegulators() {
+    return instance() && instance()->_regulatorFault.state == RegulatorMotion::Latch::State::Recovering;
+  }
+  bool packRegulatorStatus(uint8_t (&out)[RegulatorMotion::WireBytes]) const {
+    return _regulatorFault.pack(out);
+  }
+  static void reportRegulatorFault(uint8_t channel, RegulatorMotion::Phase phase,
+                                   RegulatorMotion::Reason reason);
 
   static uint32_t getCurrentCmdNum() {
 	  return instance()->_currentCmdNum;
@@ -332,10 +345,16 @@ public:
   volatile bool _paused = false;
   volatile bool _clearing = false;
   volatile bool _autonomousHomeFailureRequested = false;
-  bool _hasInFlightCommand = false;
+  RegulatorMotion::Latch _regulatorFault{};
+  volatile uint32_t _regulatorClearPending = 0;
+  void recoverRegulators();
+  uint8_t _activeOpcode = 0;
+  uint32_t _activeSequence = 0;
+  uint32_t _completedBeforeActive = 0;
+  volatile bool _hasInFlightCommand = false;
   bool _interruptedCommandHome = false;
   bool _restartingInterruptedHome = false;
-  bool _homeFailureLatched = false;
+  volatile bool _homeFailureLatched = false;
   volatile bool _gantryMotionFailureLatched = false;
   volatile bool _dispenseFailureLatched = false;
   bool _directMotionContextValid = false;
@@ -373,6 +392,7 @@ public:
   bool restartInterruptedAutonomousHomes();
   bool homeCommandSucceeded(CmdType cmd) const;
   void latchHomeFailure(const char* reason);
+  void retireIfRegulatorsHealthy();
   void discardInterruptedHomes();
 
 //  void performShutdown(uint8_t byeSeq);

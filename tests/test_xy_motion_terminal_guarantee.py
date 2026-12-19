@@ -61,6 +61,79 @@ def _connect_status_reconciliation(machine, events):
     machine.status_updated.connect(reconcile)
 
 
+@pytest.mark.parametrize("reconnecting, confirmed", [(False, 41), (True, 41), (False, 42)])
+def test_explicit_regulator_fault_blocks_dispatch_and_keeps_only_proven_work(
+    qapp, test_profile, tmp_path, reconnecting, confirmed
+):
+    machine, commands, callbacks = _machine_with_xy_window(test_profile, tmp_path)
+    machine._awaiting_first_status_after_hello = reconnecting
+    events = []
+    machine.regulator_motion_faulted.connect(lambda report: events.append(report["phase"]))
+    machine.command_queue.commands_completed.connect(lambda: events.append("drained"))
+    report = {
+        "regulator": "refuel", "phase": "release before fine approach",
+        "failure_reason": "the home switch did not release",
+        "failed_command_number": 42, "last_completed": 41,
+    }
+    machine._latch_regulator_motion_fault(report, completed_in_session=confirmed)
+    machine._latch_regulator_motion_fault(report)
+    machine.update_command_numbers(43, 43, 43, 43)
+    assert events == ["release before fine approach", "drained"]
+    credit = not reconnecting and confirmed == 41
+    assert callbacks == (["first"] if credit else [])
+    assert commands[0].status == ("Completed" if credit else "Canceled")
+    assert [c.status for c in commands[1:]] == ["Canceled", "Canceled"]
+    assert machine.regulator_motion_fault["failed_command_number"] == 42
+    assert machine._detect_xy_motion_fault(_terminal_fault_status()) is None
+    machine._reset_session_state_for_recovery()
+    machine._command_queue_blocked_reason = None
+    machine._tx_paused = False
+    machine._transport_ready = True
+    machine._awaiting_first_status_after_hello = False
+    assert not machine.add_command_to_queue("WAIT", 1, 0, 0)
+    assert not machine.resume_commands()
+    machine.pump_send_queue()
+    machine._write_frame.assert_not_called()
+
+
+def test_regulator_fault_cannot_credit_unsent_work_or_lose_stop_to_failed_handler(
+    qapp, test_profile, tmp_path
+):
+    machine, commands, callbacks = _machine_with_xy_window(test_profile, tmp_path)
+    machine._awaiting_first_status_after_hello = False
+    machine.command_queue.complete_confirmed_prefix_before_fault(43)
+    assert callbacks == ["first", "accepted_tail"]
+    assert commands[2].status == "Added"
+
+    machine, commands, callbacks = _machine_with_xy_window(test_profile, tmp_path)
+    machine._awaiting_first_status_after_hello = False
+    machine._write_black_box_snapshot = Mock(side_effect=OSError("snapshot unavailable"))
+    commands[0].handler = Mock(side_effect=OSError("progress unavailable"))
+    reports = []
+    machine.regulator_motion_faulted.connect(reports.append)
+    machine._latch_regulator_motion_fault({"failed_command_number": 42}, completed_in_session=41)
+    assert reports[0]["progress_error"] == "progress unavailable"
+    assert reports[0]["black_box_log_error"] == "snapshot unavailable"
+    assert callbacks == []
+    assert commands[1].status == commands[2].status == "Canceled"
+    assert not machine.command_queue.queue and not machine.resume_commands()
+
+
+def test_queue_clear_and_unpaused_status_do_not_release_regulator_fault(qapp, test_profile, tmp_path):
+    machine, commands, callbacks = _machine_with_xy_window(test_profile, tmp_path)
+    machine._start_ack_wait = Mock()
+    machine._latch_regulator_motion_fault({"failed_command_number": 41})
+    assert machine.clear_command_queue()
+    machine._on_clear_ack()
+    machine.update_status(_terminal_fault_status(paused=False))
+    assert machine._tx_paused
+    assert not machine.resume_commands()
+    assert not machine.add_command_to_queue("WAIT", 2, 0, 0)
+    assert not callbacks
+    assert all(c.status == "Canceled" for c in commands)
+    assert machine._write_frame.call_count == 1
+
+
 def test_xy_fault_terminalizes_accepted_and_unsent_work_before_one_drain(
     qapp, test_profile, tmp_path
 ):

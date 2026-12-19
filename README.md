@@ -99,7 +99,7 @@ loaded reagent still has partial progress. Create or load a new experiment
 before printing again. A completed terminal experiment is likewise
 non-resumable and remains represented by a disabled completion control.
 
-A queue clear is confirmed when one MCU status frame reports zero queued
+An ordinary queue clear is confirmed when one MCU status frame reports zero queued
 commands, an unpaused transport, and matching current and retired command
 numbers. The app uses the last completed command if the retired number is
 absent. A status frame without queue depth leaves the clear pending until a
@@ -115,6 +115,27 @@ MCU status frame with queue depth, command counters and pause flags. Position
 updates can arrive first. A retained gantry fault opens the recovery dialog
 and cancels queued work. Use Clear Queue and then complete the required full
 Home. A healthy, unpaused reconnect resumes queued work automatically.
+
+### When a regulator stops
+
+If the app reports a stopped print or refuel regulator, inspect the indicated
+regulator and its switches. The recovery bar shows the failed phase and reason.
+Keep the array stopped and review the interrupted well. Its volume may be
+uncertain even when the preceding wells were recorded successfully.
+
+1. Confirm **Clear Queue** to discard pending work. The controller must confirm
+   the matching clear, an empty queue and a **paused** transport. Dispensing
+   stays blocked.
+2. Once both syringes can move and vent safely and everyone is clear, confirm
+   **Rehome Regulators**. This moves both regulators. A failed or interrupted
+   attempt leaves the block in place. If the result is unconfirmed, reconnect
+   with compatible firmware and follow the current recovery bar.
+3. After verified homing, use **Home Machine** and review the interrupted
+   well before deciding whether to restart. Recovery does not restart pressure
+   control or printing. Reconnecting alone cannot clear a known fault.
+
+See the [regulator recovery protocol and verification plan](docs/tmc2208_production_reliability_plan.md#3b--verify-regulator-motion-and-report-latched-homing-failures)
+for version compatibility, reset behavior and bench checks.
 
 ## Run Python Tests
 

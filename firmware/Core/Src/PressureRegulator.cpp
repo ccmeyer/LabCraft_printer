@@ -481,7 +481,11 @@ void PressureRegulator::updateTargetTransitionMonitor(int32_t position,
 
 
 void PressureRegulator::start(bool clearSafetyFault) {
-  if (_active) return;
+  if (_active || Orchestrator::regulatorBlocked()) return;
+  if (!_taskHandle || !_stepper) {
+    motionFailed(RegulatorMotion::Phase::Regulation, RegulatorMotion::Reason::StartRejected);
+    return;
+  }
   auto* sensor = PressureSensor::instance();
   if (!sensor || (!clearSafetyFault && sensor->isSafetyFaultLatched(_sensorPort))) return;
   _active = true;
@@ -800,6 +804,16 @@ void PressureRegulator::closeValve() {
 	HAL_GPIO_WritePin(_valvePort, _valvePin, GPIO_PIN_RESET);
 }
 
+bool PressureRegulator::verifiedRecoveryReference() const {
+  if (!_stepper || !_taskHandle || !_stepper->regulatorDriveIdle() || isValveOpen() ||
+      _stepper->isLimitAssertedForDiagnostics() || (_innerPort && _innerPin && _isInnerLimitAsserted()))
+    return false;
+  const auto home = _stepper->getLastHomeDiagnosticSnapshot();
+  const int32_t expected = StepperLimitPolicy::finalHomeBackoffSteps(kHomeBackoffDefault);
+  return home.success && home.phase == Stepper::HomeDiagnosticSnapshot::Phase::FinalBackoff &&
+      home.finalBackoffPositionSteps == expected && _stepper->getPosition() == expected;
+}
+
 HomeInterruptionPolicy::Outcome PressureRegulator::homeWithValve(
     uint32_t fastHz,
     uint32_t slowHz,
@@ -808,6 +822,13 @@ HomeInterruptionPolicy::Outcome PressureRegulator::homeWithValve(
     HomeInterruptionPolicy::CancellationToken* cancelToken,
     bool restoreDispenseOnSuccess) {
     using HomeInterruptionPolicy::Outcome;
+    const bool recovery = !restoreDispenseOnSuccess && cancelToken &&
+        origin == HomeInterruptionPolicy::Origin::Commanded && Orchestrator::recoveringRegulators();
+    if (Orchestrator::regulatorBlocked() && !recovery) return Outcome::Canceled;
+    if (!_stepper || _homing || _resetting) {
+      motionFailed(RegulatorMotion::Phase::InitialCheck, RegulatorMotion::Reason::StartRejected);
+      return Outcome::Failed;
+    }
 #if LC_REDUCED_HOME
     taskENTER_CRITICAL();
     const bool measuredHome = reducedHome().phase == ReducedHomeTrial::Phase::Homing &&
@@ -888,12 +909,12 @@ HomeInterruptionPolicy::Outcome PressureRegulator::homeWithValve(
           ? REG_TEL_EVENT_HOME_END_OK
           : REG_TEL_EVENT_HOME_END_FAIL);
 
-      if (!calledFromOwnTask && _active && taskHandlePresent) {
+      if (!calledFromOwnTask && _active && taskHandlePresent && !Orchestrator::regulatorBlocked()) {
         vTaskResume(_taskHandle);
       }
 
       if (outcome == Outcome::Succeeded) {
-        if (restoreDispenseOnSuccess) {
+        if (restoreDispenseOnSuccess && !Orchestrator::regulatorBlocked()) {
           Printer::instance()->resumeDispense();
         }
         Logger::instance()->log("homing-complete\r\n");
@@ -945,8 +966,27 @@ HomeInterruptionPolicy::Outcome PressureRegulator::homeWithValve(
         vTaskDelay(pregMsToAtLeast1Tick(10u));
     }
 
+    if (recovery && !Orchestrator::recoveringRegulators()) {
+      outcome = Outcome::Canceled;
+      finishHome();
+      return outcome;
+    }
     outcome = _stepper->home(fastHz, slowHz, backoffSteps, cancelToken);
-    if (HomeInterruptionPolicy::cancellationRequested(cancelToken)) {
+    if (recovery && outcome == Outcome::Succeeded) {
+      _vacuumMode = false;
+      _pressureOk = false;
+      _pulseReadiness = {};
+      if (_target < _minTarget) updateRequestedTarget(_minTarget);
+    }
+    if (outcome == Outcome::Failed) {
+      const auto home = _stepper->getLastHomeDiagnosticSnapshot();
+      static_assert(uint8_t(Stepper::HomeDiagnosticSnapshot::Phase::FinalBackoff) ==
+                    uint8_t(RegulatorMotion::Phase::FinalBackoff), "Regulator phase mismatch");
+      const auto phase = home.phase == Stepper::HomeDiagnosticSnapshot::Phase::NotStarted
+          ? RegulatorMotion::Phase::InitialCheck : static_cast<RegulatorMotion::Phase>(home.phase);
+      motionFailed(phase,
+          home.failure == RegulatorMotion::Reason::None ? RegulatorMotion::Reason::InvalidReference : home.failure);
+    } else if (HomeInterruptionPolicy::cancellationRequested(cancelToken)) {
       outcome = Outcome::Canceled;
     }
     finishHome();
@@ -999,92 +1039,82 @@ void PressureRegulator::discardInterruptedHome() {
   _localHomeCancelToken.requested = false;
 }
 
-void PressureRegulator::resetSyringe(CrashTaskId callerWatchdogTaskId) {
-    // 1) mark and pause
+void PressureRegulator::motionFailed(RegulatorMotion::Phase phase, RegulatorMotion::Reason reason) {
+  Orchestrator::reportRegulatorFault(_sensorPort, phase, reason);
+  _pressureOk = false;
+  _pulseReadiness = {};
+  if (_stepper) _stepper->stop();
+  _stepping = false;
+  Printer::instance()->cancelDispense();
+}
+
+RegulatorMotion::Reason PressureRegulator::moveAndVerify(
+    int32_t target, uint32_t rate, CrashTaskId caller) {
+  using RegulatorMotion::Reason;
+  if (!_stepper || target < 0 || !rate || Orchestrator::regulatorBlocked())
+    return Reason::StartRejected;
+  const int64_t delta = int64_t(target) - _stepper->getPosition();
+  const uint32_t steps = static_cast<uint32_t>(delta < 0 ? -delta : delta);
+  if (steps == 0u) {
+    return RegulatorMotion::stationaryResult(!_stepper->regulatorDriveIdle(),
+                                              _stepper->isLimitAssertedForDiagnostics());
+  }
+  if (!_stepper->regulatorDriveIdle()) return Reason::StartRejected;
+  const auto started = _stepper->moveTo(true, uint32_t(target), rate, 2000u);
+  if (started != Stepper::DirectMoveStartStatus::Started) return Reason::StartRejected;
+  const uint32_t timeout = Stepper::recommendedWaitTimeoutMs(steps, rate);
+  const uint32_t start = HAL_GetTick();
+  RegulatorMotion::Progress progress;
+  progress.begin(start);
+  for (;;) {
+    if (caller != CRASH_TASK_NONE) Watchdog_CheckIn(caller);
+    const auto move = _stepper->getLastDirectMoveSnapshot();
+    if (move.state != Stepper::DirectMoveState::Running) {
+      const bool complete = move.state == Stepper::DirectMoveState::Completed &&
+          move.terminalReason == Stepper::DirectMoveTerminalReason::Completed;
+      const auto reason = RegulatorMotion::finiteResult(complete,
+          move.state == Stepper::DirectMoveState::LimitAborted, target, move.targetPosition,
+          move.endPosition, _stepper->getPosition(), move.requestedEdges, move.emittedEdges);
+      if (reason != Reason::None) return reason;
+      if (!_stepper->regulatorDriveIdle()) return Reason::EarlyStop;
+      return _stepper->isLimitAssertedForDiagnostics() ? Reason::UnexpectedLimit : Reason::None;
+    }
+    if (Orchestrator::regulatorBlocked()) return Reason::EarlyStop;
+    const auto reason = _stepper->checkRegulatorProgress(progress, rate, true);
+    if (reason != Reason::None) return reason;
+    if (HAL_GetTick() - start >= timeout) return Reason::Timeout;
+    vTaskDelay(pregMsToAtLeast1Tick(5u));
+  }
+}
+
+bool PressureRegulator::resetSyringe(CrashTaskId callerWatchdogTaskId) {
     _resetting = true;
     _holdWatchdog(WatchdogHold::Recovery);
     _recordTelemetryEvent(REG_TEL_EVENT_RESET_BEGIN);
-    Logger::instance()->log("[PReg] Starting syringe reset\r\n");
     Printer::instance()->pauseDispense();
-    bool resetOk = true;
-
-    auto checkInCaller = [&]() {
-      if (callerWatchdogTaskId != CRASH_TASK_NONE) {
-        Watchdog_CheckIn(callerWatchdogTaskId);
-      }
-    };
-
-    auto delayWithCallerCheckIn = [&](uint32_t delayMs) {
-      TickType_t remaining = pregMsToAtLeast1Tick(delayMs);
-      const TickType_t slice = pregMsToAtLeast1Tick(20u);
-      while (remaining > 0u) {
-        checkInCaller();
-        TickType_t step = (remaining > slice) ? slice : remaining;
-        vTaskDelay(step);
-        remaining -= step;
-      }
-    };
-
-    auto waitForResetMove = [&](uint32_t steps, uint32_t runHz) -> bool {
-      const TickType_t waitPeriod = pregMsToAtLeast1Tick(5u);
-      const uint32_t timeoutMs = Stepper::recommendedWaitTimeoutMs(steps, runHz);
-      const uint32_t startMs = HAL_GetTick();
-      while (_stepper->isBusy()) {
-        checkInCaller();
-        vTaskDelay(waitPeriod);
-        if ((HAL_GetTick() - startMs) >= timeoutMs) {
-          _stepper->stop();
-          Logger::instance()->log("[PReg] Syringe reset timed out steps=%lu hz=%lu\r\n",
-                                  (unsigned long)steps,
-                                  (unsigned long)runHz);
-          return false;
-        }
-      }
-      return true;
-    };
-
-    // 2) open the valve for free flow
-    HAL_GPIO_WritePin(_valvePort,_valvePin,GPIO_PIN_SET);
-
+    openValve();
     if (_stepping) {
-        _stepper->stop();         // kill the hardware timer
-        _stepping = false;        // clear our flag
-        delayWithCallerCheckIn(10u); // give it a moment to settle
+      _stepper->stop();
+      _stepping = false;
+      vTaskDelay(pregMsToAtLeast1Tick(10u));
     }
-
-    int32_t pos   = _stepper->getPosition();
-	int32_t delta = _resetPos - pos;
-
-	if (delta != 0) {
-	  // 4a) direction: true = forward (positive), false = reverse (negative)
-	  bool dir = (delta > 0);
-
-	  // 4b) number of steps = |delta|
-	  uint32_t steps = static_cast<uint32_t>(std::abs(delta));
-
-	  // 5) command the stepper
-	  uint32_t runHz = (_maxHz ? _maxHz : 500);
-	  _stepper->move(dir, steps, runHz, /*accel*/2000);
-
-	  // 6) block until it’s done
-	  resetOk = waitForResetMove(steps, runHz);
-	} else {
-	  Logger::instance()->log("[PReg] Already at RESET_POS, skipping motion\r\n");
-	}
-
-    // 6) close the valve and resume printing
-    HAL_GPIO_WritePin(_valvePort,_valvePin,GPIO_PIN_RESET);
-    if (resetOk) {
-      delayWithCallerCheckIn(1000u); // give it a moment to settle
-      Printer::instance()->resumeDispense();
-      Logger::instance()->log("[PReg] Syringe reset complete\r\n");
-    } else {
-      Printer::instance()->cancelDispense();
-      Logger::instance()->log("[PReg] Syringe reset failed; dispense canceled\r\n");
+    const auto reason = moveAndVerify(_resetPos, _maxHz ? _maxHz : 500u, callerWatchdogTaskId);
+    if (reason != RegulatorMotion::Reason::None) {
+      motionFailed(RegulatorMotion::Phase::SyringeReset, reason);
     }
+    closeValve();
+    if (reason == RegulatorMotion::Reason::None) {
+      for (unsigned i = 0; i < 50 && !Orchestrator::regulatorBlocked(); ++i) {
+        if (callerWatchdogTaskId != CRASH_TASK_NONE) Watchdog_CheckIn(callerWatchdogTaskId);
+        vTaskDelay(pregMsToAtLeast1Tick(20u));
+      }
+    }
+    const bool resetOk = reason == RegulatorMotion::Reason::None && !Orchestrator::regulatorBlocked();
+    if (resetOk) Printer::instance()->resumeDispense();
     _resetting = false;
     _releaseWatchdog(WatchdogHold::Recovery, true);
     _recordTelemetryEvent(resetOk ? REG_TEL_EVENT_RESET_END_OK : REG_TEL_EVENT_RESET_END_FAIL);
+    return resetOk;
 }
 
 bool PressureRegulator::enterVacuumMode(int32_t targetRaw,
@@ -1103,7 +1133,7 @@ bool PressureRegulator::enterVacuumMode(int32_t targetRaw,
     if (targetRaw > _minTarget) targetRaw = _minTarget;
 
     Printer::instance()->pauseDispense();
-    homeWithValveFast();
+    if (homeWithValveFast() != HomeInterruptionPolicy::Outcome::Succeeded) return false;
     return enterVacuumModeAfterHome(
         targetRaw,
         prepPositionSteps,
@@ -1131,7 +1161,7 @@ bool PressureRegulator::enterVacuumModeAfterHome(int32_t targetRaw,
       _vacuumMode = false;
       _resetting = false;
       closeValve();
-      Printer::instance()->cancelDispense();
+      motionFailed(RegulatorMotion::Phase::VacuumPrep, RegulatorMotion::Reason::InvalidReference);
       Logger::instance()->log("[PReg] Vacuum enter failed: refuel home failed\r\n");
       return false;
     }
@@ -1147,35 +1177,16 @@ bool PressureRegulator::enterVacuumModeAfterHome(int32_t targetRaw,
       vTaskDelay(pregMsToAtLeast1Tick(10u));
     }
 
-    auto checkInCaller = [&]() {
-      if (callerWatchdogTaskId != CRASH_TASK_NONE) {
-        Watchdog_CheckIn(callerWatchdogTaskId);
-      }
-    };
-
     _stepper->enableMotor();
-    _stepper->moveTo(true, prepPositionSteps, moveHz, 2000u);
-    const uint32_t timeoutMs = Stepper::recommendedWaitTimeoutMs(prepPositionSteps, moveHz);
-    const uint32_t startMs = HAL_GetTick();
-    const TickType_t waitPeriod = pregMsToAtLeast1Tick(5u);
-    bool moveOk = true;
-    while (_stepper->isBusy()) {
-      checkInCaller();
-      vTaskDelay(waitPeriod);
-      if ((HAL_GetTick() - startMs) >= timeoutMs) {
-        _stepper->stop();
-        moveOk = false;
-        break;
-      }
+    const auto reason = moveAndVerify(static_cast<int32_t>(prepPositionSteps), moveHz,
+                                      callerWatchdogTaskId);
+    if (reason != RegulatorMotion::Reason::None) {
+      motionFailed(RegulatorMotion::Phase::VacuumPrep, reason);
     }
-
     closeValve();
     _resetting = false;
-
-    if (!moveOk) {
+    if (reason != RegulatorMotion::Reason::None || Orchestrator::regulatorBlocked()) {
       _vacuumMode = false;
-      Printer::instance()->cancelDispense();
-      Logger::instance()->log("[PReg] Vacuum enter failed: prep move timed out\r\n");
       return false;
     }
 
@@ -1210,7 +1221,7 @@ bool PressureRegulator::exitVacuumMode(int32_t restoreTargetRaw,
     if (restoreTargetRaw > _maxTarget) restoreTargetRaw = _maxTarget;
 
     if (wasVacuumMode) {
-      resetSyringe(callerWatchdogTaskId);
+      if (!resetSyringe(callerWatchdogTaskId)) return false;
     } else {
       closeValve();
     }
@@ -1246,6 +1257,7 @@ void PressureRegulator::requestSafetyHome() {
 
 
 bool PressureRegulator::isPressureOk(PressureAdmission* observation) const {
+  if (Orchestrator::regulatorBlocked()) return false;
   const auto* sensor = PressureSensor::instance();
   if (sensor == nullptr) {
     if (observation) observation->now = HAL_GetTick();
@@ -1275,6 +1287,12 @@ void PressureRegulator::controlLoop() {
   Logger::instance()->log("CONTROL LOOP\r\n");
   for (;;) {
     _checkInWatchdogIfEligible();
+
+    if (Orchestrator::regulatorBlocked()) {
+      if (_stepping) { _stepper->stop(); _stepping = false; }
+      vTaskDelay(period);
+      continue;
+    }
 
     if (_motionHoldActive) {
       if (_stepping && _stepper != nullptr) {
@@ -1335,6 +1353,7 @@ void PressureRegulator::controlLoop() {
 	  const auto outcome = homeWithValveFast(HomeInterruptionPolicy::Origin::InnerLimit);
 	  if (outcome == HomeInterruptionPolicy::Outcome::Failed) {
 	    Orchestrator::notifyAutonomousHomeFailure();
+	    continue;
 	  }
 	  // After homing, continue loop; we will re-enter _active flow as usual.
 #if LC_STAGED_LIMIT
@@ -1356,6 +1375,7 @@ void PressureRegulator::controlLoop() {
       continue;
     }
     if (_homing || _resetting) { vTaskDelay(period); continue; }
+    if (Orchestrator::regulatorBlocked()) { vTaskDelay(period); continue; }
 
 #if LC_REDUCED_HOME
     taskENTER_CRITICAL();
@@ -1398,6 +1418,20 @@ void PressureRegulator::controlLoop() {
       continue;
     }
 
+    // A dispense quiet period or pause can stop the drive between iterations.
+    // Sample ownership and the timer together to avoid treating that as a stall.
+    taskENTER_CRITICAL();
+    const bool monitoring = _stepping && _active && !_quietActive && !_motionHoldActive &&
+                            !_homing && !_resetting;
+    const auto reason = monitoring
+        ? _stepper->checkRegulatorProgress(_driveProgress, _lastRateHz, false)
+        : RegulatorMotion::Reason::None;
+    taskEXIT_CRITICAL();
+    if (reason != RegulatorMotion::Reason::None) {
+      motionFailed(RegulatorMotion::Phase::Regulation, reason);
+      vTaskDelay(period);
+      continue;
+    }
     // 1) sample pressure from the latest validated control sample
     PressureSensor* sensor = PressureSensor::instance();
     if (sensor == nullptr) {
@@ -1556,10 +1590,22 @@ void PressureRegulator::controlLoop() {
       }
     }
 
-    // 3) command stepper
-    if (!_stepping) {
+    // Do not start a timer solely to stop it inside the deadband.
+    if (llabs((long long)error) <= _tol) {
+      if (_stepping) _stepper->stop();
+      _stepping = false;
+      _integral = 0;
+    } else if (!_stepping) {
       _stepper->enableMotor();
-      _stepper->move(dir, MAX_STEPS, requestedHz, /*accel*/1);
+      const auto started = _stepper->move(dir, MAX_STEPS, requestedHz, /*accel*/1);
+      if (started != Stepper::DirectMoveStartStatus::Started) {
+        motionFailed(RegulatorMotion::Phase::Regulation,
+            started == Stepper::DirectMoveStartStatus::LimitBlocked
+                ? RegulatorMotion::Reason::UnexpectedLimit : RegulatorMotion::Reason::StartRejected);
+        vTaskDelay(period);
+        continue;
+      }
+      _driveProgress.begin(HAL_GetTick());
       _stepping  = true;
       _lastRateHz= requestedHz;
       _lastDir   = dir;
@@ -1573,13 +1619,6 @@ void PressureRegulator::controlLoop() {
                           dir ? GPIO_PIN_SET : GPIO_PIN_RESET);
         _lastDir = dir;
       }
-    }
-
-    // 4) deadband: stop once inside tolerance
-    if ( llabs((long long)error) <= _tol && _stepping ) {
-      _stepper->stop();
-      _stepping = false;
-      _integral = 0;
     }
 
     recordTraceSample(controlSample, controlTarget, error, dErr, requestedHz, _lastRateHz, dir);

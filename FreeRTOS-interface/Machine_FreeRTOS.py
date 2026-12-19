@@ -1,6 +1,7 @@
 import threading
 import time
 import struct
+import secrets
 import uuid
 from functools import wraps
 from PySide6 import QtCore, QtWidgets, QtGui
@@ -2679,6 +2680,7 @@ BYE_DONE    = 0xF8
 RESET_REPORT = 0xF9
 CMD_QUEUE_ACK = 0xFE
 PAUSE_AFTER_SEQ32 = 0xFF
+RECOVER_REGULATORS = 0x45
 
 # TLV tag constants; must match firmware
 TAG_LED_TOTAL     = 0x10
@@ -2712,6 +2714,7 @@ TAG_LAST_RETIRED_CMD = 0x54
 TAG_PAUSE_AFTER_CMD = 0x55
 TAG_PAUSE_WATERMARK_REACHED = 0x56
 TAG_TRANSPORT_PAUSED = 0x57
+TAG_REGULATOR_MOTION = 0x58
 TAG_FLASH_NUM	   = 0x60
 TAG_FLASH_WIDTH   = 0x61
 TAG_FLASH_DELAY   = 0x62
@@ -2776,6 +2779,9 @@ TRANSPORT_CAP_QUEUE_ACK = 1 << 0
 TRANSPORT_CAP_STATUS_FRONTIERS = 1 << 1
 TRANSPORT_CAP_PAUSE_AFTER_SEQ32 = 1 << 2
 TRANSPORT_CAP_SESSION_SEQ_PERSIST = 1 << 3
+TRANSPORT_CAP_REGULATOR_MOTION = 1 << 4
+REGULATOR_HELLO_V1 = 0x52454701
+REGULATOR_STATUS_V1 = struct.Struct("<7B6I")
 REQUIRED_TRANSPORT_CAPS = (
     TRANSPORT_CAP_QUEUE_ACK
     | TRANSPORT_CAP_STATUS_FRONTIERS
@@ -3755,6 +3761,49 @@ def parse_tlvs(payload: bytes) -> dict[int, bytes]:
         idx += length
     return result
 
+_REGULATOR_PHASES = (
+    "unknown motion", "initial reference check", "initial switch release", "coarse approach",
+    "switch probe", "release before fine approach", "fine approach", "final backoff",
+    "syringe reset", "vacuum positioning", "pressure regulation",
+)
+_REGULATOR_FAILURES = (
+    "motion could not be verified", "the move could not start", "the move timed out",
+    "stepping ended early", "the endpoint did not match", "the home switch was not detected",
+    "the home switch did not release", "the step timer stopped", "step counts stopped advancing",
+    "an unexpected limit was detected", "the reference could not be verified",
+)
+
+
+def decode_regulator_motion(raw):
+    if len(raw) != REGULATOR_STATUS_V1.size:
+        return None
+    (version, state, channel, phase, reason, opcode, current, fault_id, interrupted,
+     completed, session, clear_seq, attempt) = REGULATOR_STATUS_V1.unpack(raw)
+    if version != 1 or state > 3 or current > 1 or not session:
+        return None
+    if not fault_id:
+        if any((state, channel, phase, reason, opcode, current, interrupted, completed, clear_seq, attempt)):
+            return None
+    elif (
+        channel > 2 or not 0 < phase < len(_REGULATOR_PHASES)
+        or not 0 < reason < len(_REGULATOR_FAILURES)
+        or bool(opcode) != bool(interrupted)
+        or (interrupted and completed >= interrupted)
+        or (state == 1 and clear_seq)
+        or (state != 1 and not clear_seq)
+        or (state in (0, 3) and (not attempt or attempt == clear_seq))
+    ):
+        return None
+    return {
+        "state": state, "session": session, "fault_id": fault_id,
+        "regulator": ("print", "refuel", "pressure")[channel],
+        "phase": _REGULATOR_PHASES[phase], "failure_reason": _REGULATOR_FAILURES[reason],
+        "opcode": opcode, "current_session": bool(current),
+        "failed_command_number": interrupted, "last_completed": completed,
+        "clear_seq": clear_seq, "attempt": attempt,
+    }
+
+
 def parse_tlv_payload(payload: bytes) -> dict:
     """
     Walk the payload as tag‐len‐value, return a dict name->value.
@@ -3762,20 +3811,29 @@ def parse_tlv_payload(payload: bytes) -> dict:
     """
     idx = 0
     result = {}
+    ambiguous = False
     while idx + 2 <= len(payload):
         tag    = payload[idx];    idx += 1
         length = payload[idx];    idx += 1
         if idx + length > len(payload):
             logger.warning("Malformed TLV payload: tag=0x%02X len=%d exceeds payload", tag, length)
+            ambiguous = True
             break  # malformed/truncated
         raw = payload[idx:idx+length]
         idx += length
 
+        if tag == TAG_REGULATOR_MOTION:
+            result["Regulator_motion"] = (
+                None if "Regulator_motion" in result else decode_regulator_motion(raw)
+            )
+            continue
         entry = TAG_MAP.get(tag)
         if not entry:
             logger.warning("Unknown TLV tag: 0x%02X", tag)
             continue  # unknown tag
         name, expected_len, signed = entry
+        if TAG_CMD_DEPTH <= tag <= TAG_TRANSPORT_PAUSED and (name in result or length != expected_len):
+            ambiguous = True
         if expected_len != length:
             # length mismatch; skip or handle as error
             logger.warning(
@@ -3789,6 +3847,9 @@ def parse_tlv_payload(payload: bytes) -> dict:
         value = int.from_bytes(raw, byteorder="little", signed=signed)
         result[name] = value
 
+    if "Regulator_motion" in result and (ambiguous or idx != len(payload)):
+        # A partial or contradictory frame cannot certify a cleared queue or a home.
+        result["Regulator_motion"] = None
     return result
 
 
@@ -4640,6 +4701,15 @@ class CommandQueue(QObject):
         self._empty_completion_emitted = True
         self.queue_updated.emit()
 
+    def complete_confirmed_prefix_before_fault(self, through):
+        """Reconcile only work actually sent, without announcing a successful drain."""
+        for command in list(self.queue):
+            if command.command_number > through or command.status == "Added":
+                break
+            if command.status in {"Sent", "Accepted", "Executing"}:
+                if command.mark_as_completed():
+                    self._emit_command_event(command, "completed")
+
     def cancel_nonterminal_commands(self):
         """Terminally cancel retained work without running success handlers."""
         canceled = 0
@@ -4677,6 +4747,8 @@ class Machine(QObject):
     reset_report_received = Signal(dict)
     serial_connection_lost = Signal(dict)
     transport_faulted = Signal(dict)
+    regulator_motion_faulted = Signal(dict)
+    regulator_recovery_changed = Signal(str)
     xy_motion_faulted = Signal(dict)
     xy_motion_recovery_state_changed = Signal(str)
     all_calibration_droplets_printed = Signal()  # Signal to emit when all calibration droplets are printed
@@ -4770,6 +4842,15 @@ class Machine(QObject):
         self._xy_motion_fault_report = None
         self._xy_motion_fault_key = None
         self._xy_motion_recovery_state = "idle"
+        self.regulator_motion_fault = None
+        self.regulator_recovery_state = "idle"
+        self._regulator_session = 0
+        self._regulator_receipt = None
+        self._regulator_clear_counters = None
+        self._regulator_request = None
+        self._regulator_timer = QTimer(self)
+        self._regulator_timer.setSingleShot(True)
+        self._regulator_timer.timeout.connect(self._regulator_recovery_timeout)
         self._xy_rehome_batch_queuing = False
         self._xy_rehome_batch_index = 0
         self._xy_rehome_command_numbers = set()
@@ -5242,6 +5323,7 @@ class Machine(QObject):
         }
 
     def _clear_transport_after_unclean_serial_loss(self):
+        self._invalidate_regulator_session()
         self._clear_transport_fault_latch("serial_connection_lost")
         self._reset_xy_motion_recovery("serial_connection_lost")
         self._clear_queue_gap_repair("serial_connection_lost")
@@ -5276,6 +5358,7 @@ class Machine(QObject):
         self._stop_mcu_response_watchdog()
 
     def _clear_transport_after_mcu_unresponsive(self):
+        self._invalidate_regulator_session()
         self._clear_transport_fault_latch("mcu_unresponsive")
         self._reset_xy_motion_recovery("mcu_unresponsive")
         self._clear_queue_gap_repair("mcu_unresponsive")
@@ -5489,7 +5572,12 @@ class Machine(QObject):
         self._awaiting_first_status_after_hello = False
         self._stop_mcu_response_watchdog()
         hello_seq = self._alloc_ctl_seq32()
-        self._write_frame(build_frame(HELLO, hello_seq))
+        self._invalidate_regulator_session()
+        self._regulator_session = secrets.randbits(32) or 1
+        remembered = (self.regulator_motion_fault or {}).get("fault_id", 0)
+        self._write_frame(build_frame(
+            HELLO, hello_seq, p1=REGULATOR_HELLO_V1, p2=self._regulator_session, p3=remembered,
+        ))
         self._start_ack_wait(
             HELLO_ACK, hello_seq, 1000,
             on_ok=self._on_hello_ack,
@@ -5521,6 +5609,9 @@ class Machine(QObject):
         self._session_recovery_in_progress = False
         self._transport_capabilities = capabilities
         self._transport_ready = True
+        if self.regulator_motion_fault and not capabilities & TRANSPORT_CAP_REGULATOR_MOTION:
+            self._set_regulator_recovery("unavailable")
+            self.error_occurred.emit("The connected firmware cannot verify the pending regulator recovery.")
         self._ever_transport_ready = True
         self._command_queue_blocked_reason = None
         # Firmware HELLO clears ordinary pause state but deliberately retains
@@ -5579,6 +5670,7 @@ class Machine(QObject):
 
     def reset_board(self):
         print('Resetting board')
+        self._invalidate_regulator_session()
         self._expect_serial_reader_stop("reset_board")
         self._stop_mcu_response_watchdog()
         self._clear_transport_fault_latch("reset_board")
@@ -5706,6 +5798,7 @@ class Machine(QObject):
             self._invoke_ack_callback(handler, payload)
 
     def _reset_session_state_for_recovery(self):
+        self._invalidate_regulator_session()
         self._clear_transport_fault_latch("session_recovery")
         self._reset_xy_motion_recovery("session_recovery")
         self._clear_queue_gap_repair("session_recovery")
@@ -5751,6 +5844,7 @@ class Machine(QObject):
         reset_board()
         
     def _block_dispatch_for_disconnect(self):
+        self._invalidate_regulator_session()
         # Timer shutdown alone does not block ACK/status-triggered dispatch.
         # Invalidate pending work before GOODBYE, including HELLO retries and
         # CLEAR completion callbacks that could otherwise reopen transport.
@@ -6742,6 +6836,8 @@ class Machine(QObject):
         return True
 
     def _detect_xy_motion_fault(self, data):
+        if getattr(self, "regulator_motion_fault", None):
+            return None
         if self.get_xy_motion_recovery_state() != "idle":
             return None
         if getattr(self, "_transport_fault_report", None):
@@ -6827,6 +6923,206 @@ class Machine(QObject):
                 "depth": depth,
             },
         }
+
+    def _set_regulator_recovery(self, state):
+        if self.regulator_recovery_state != state:
+            self.regulator_recovery_state = state
+            self.regulator_recovery_changed.emit(state)
+
+    def _invalidate_regulator_session(self):
+        self._regulator_session = 0
+        self._regulator_clear_counters = None
+        self._regulator_receipt = self._regulator_request = None
+        self._regulator_timer.stop()
+        if self.regulator_motion_fault:
+            self._set_regulator_recovery("unavailable")
+
+    def _regulator_recovery_timeout(self):
+        if self.regulator_recovery_state not in ("home_pending", "homing"):
+            return
+        self._regulator_request = self._regulator_receipt = None
+        self._set_regulator_recovery("unavailable")
+        self.error_occurred.emit("Regulator recovery was not confirmed. Keep clear and reconnect to check the machine.")
+
+    def regulator_recovery_snapshot(self):
+        report = self.regulator_motion_fault
+        if not report:
+            return {}
+        return {
+            "state": self.regulator_recovery_state,
+            "regulator": report["regulator"], "phase": report["phase"],
+            "failure_reason": report["failure_reason"],
+            "fault_id": report.get("fault_id"),
+            "session": self._regulator_session,
+            "receipt": self._regulator_receipt,
+        }
+
+    def request_regulator_recovery(self):
+        if (
+            self.regulator_recovery_state != "home_required" or not self.regulator_motion_fault
+            or not self._regulator_receipt or self._regulator_request or not self._regulator_session
+            or not self._transport_capabilities & TRANSPORT_CAP_REGULATOR_MOTION
+            or self._disconnect_in_progress or self._awaiting_first_status_after_hello
+            or not self._transport_ready or self._transport_fault_report or self._pending_clear_request
+            or self._waiting_for_post_clear_status or self.command_queue.queue
+            or not self._reader_dispatch_ready()
+        ):
+            return False
+        request = self._alloc_ctl_seq32()
+        frame = build_frame(
+            RECOVER_REGULATORS, request, p1=self.regulator_motion_fault["fault_id"],
+            p2=self._regulator_session, p3=self._regulator_receipt,
+        )
+        self._regulator_request = request
+        self._set_regulator_recovery("home_pending")
+        self._regulator_timer.start(35000)
+        try:
+            self._write_frame(frame)
+        except Exception:
+            self._regulator_timer.stop()
+            self._regulator_recovery_timeout()
+            return False
+        self._record_black_box_event("regulator_recovery_requested", {
+            "seq32": request, "fault_id": self.regulator_motion_fault["fault_id"],
+        })
+        return True
+
+    @staticmethod
+    def _regulator_queue_empty(data):
+        # Only the depth-bearing chunk can prove that all accepted work has
+        # been retired. Never combine fields across packets or connections.
+        retired = data.get("Last_retired")
+        completed = data.get("Last_completed")
+        return (
+            data.get("cmd_depth") == 0 and data.get("Pause_watermark_reached") == 0
+            and data.get("Pause_after_seq32") == 0
+            and type(retired) is int and type(completed) is int and 0 <= completed <= retired
+            and retired == data.get("Current_command") == data.get("Last_accepted")
+        )
+
+    def _observe_regulator_status(self, data):
+        """Return False for frames that must not reach normal queue reconciliation."""
+        if not self._transport_capabilities & TRANSPORT_CAP_REGULATOR_MOTION:
+            return "Regulator_motion" not in data
+        if not self._transport_ready or self._disconnect_in_progress or not self._regulator_session:
+            return False
+        motion = data.get("Regulator_motion")
+        if not motion or not isinstance(motion, dict):
+            self._handle_transport_fault(
+                "Missing or invalid regulator status. Reconnect before issuing commands.",
+                fault_code="invalid_regulator_status",
+            )
+            return False
+        if motion["session"] != self._regulator_session:
+            return False
+        state = motion["state"]
+        if state == 0:
+            if not self.regulator_motion_fault:
+                return True
+            if (
+                self.regulator_recovery_state not in ("home_pending", "homing")
+                or not self._regulator_request or self._regulator_request != motion["attempt"]
+                or self._regulator_receipt != motion["clear_seq"]
+                or self.regulator_motion_fault["fault_id"] != motion["fault_id"]
+                or self._transport_fault_report or self._pending_clear_request
+                or data.get("Transport_paused") != 0 or not self._regulator_queue_empty(data)
+                or self._regulator_clear_counters != (data["Last_retired"], data["Last_completed"])
+                or self.command_queue.queue
+            ):
+                return False
+            self._regulator_timer.stop()
+            self._record_black_box_event("regulator_recovery_verified", motion)
+            self._regulator_clear_counters = None
+            self._regulator_receipt = self._regulator_request = None
+            self.regulator_motion_fault = None
+            self._tx_paused = False
+            self.begin_execution_timer()
+            self._set_regulator_recovery("idle")
+            return True
+
+        self._tx_paused = True
+        if not self.regulator_motion_fault:
+            completed = None
+            if motion["current_session"] and motion["last_completed"] == data.get("Last_completed"):
+                completed = motion["last_completed"]
+            self._latch_regulator_motion_fault(motion, completed_in_session=completed)
+        if self.regulator_motion_fault.get("fault_id") != motion["fault_id"]:
+            self._set_regulator_recovery("unavailable")
+            return False
+        self._awaiting_first_status_after_hello = False
+        if state == 1:
+            if self.regulator_recovery_state != "clear_pending":
+                failed = self._regulator_request is not None
+                self._regulator_timer.stop()
+                self._regulator_request = self._regulator_receipt = None
+                self._set_regulator_recovery("clear_required")
+                if failed:
+                    self.error_occurred.emit(
+                        "Regulator homing was interrupted or failed verification. "
+                        "Inspect both regulators before clearing the queue again."
+                    )
+        elif state == 2:
+            pending = self._pending_clear_request or {}
+            if (
+                self.regulator_recovery_state == "clear_pending"
+                and self._waiting_for_post_clear_status
+                and pending.get("seq32") == motion["clear_seq"]
+                and data.get("Transport_paused") == 1 and self._regulator_queue_empty(data)
+            ):
+                self._waiting_for_post_clear_status = False
+                self._align_command_counter_after_clear(data["Last_retired"])
+                self._regulator_clear_counters = (data["Last_retired"], data["Last_completed"])
+                self._regulator_receipt = motion["clear_seq"]
+                self._complete_pending_clear_request(status_confirmed=True, status_timed_out=False)
+                self._set_regulator_recovery("home_required")
+        elif self._regulator_request == motion["attempt"] and self._regulator_receipt == motion["clear_seq"]:
+            self._set_regulator_recovery("homing")
+        return True
+
+    def _latch_regulator_motion_fault(self, report, *, completed_in_session=None):
+        """Stop the host queue on explicit regulator evidence, never on a pause alone.
+
+        The retained fault may be from an earlier session. Only a separately
+        confirmed frontier for this session may run completion handlers.
+        """
+        if self.regulator_motion_fault is not None:
+            return
+        report = dict(report)
+        report["fault_code"] = "regulator_motion_failure"
+        self.regulator_motion_fault = report
+        self.homed = False
+        self.location = "Unknown"
+        self._tx_paused = True
+        self._cancel_all_queue_ack_waits()
+        self._cancel_pending_pause_after_requests()
+        self._clear_queue_gap_repair("regulator_motion_failure")
+        self.stop_execution_timer()
+        self._record_black_box_event("regulator_motion_failure", report)
+        try:
+            snapshot = self._write_black_box_snapshot("regulator_motion_failure", report)
+            report["black_box_log_path"] = snapshot.get("path")
+            report["black_box_log_error"] = snapshot.get("error")
+        except Exception as exc:
+            report["black_box_log_error"] = str(exc)
+        interrupted = report.get("failed_command_number")
+        if (
+            completed_in_session is not None
+            and not self._awaiting_first_status_after_hello
+            and not self._waiting_for_post_clear_status
+            and not self._pending_clear_request
+            and 0 < completed_in_session <= self.command_queue.command_number
+            and (not interrupted or completed_in_session < interrupted)
+        ):
+            try:
+                self.command_queue.complete_confirmed_prefix_before_fault(completed_in_session)
+            except Exception as exc:
+                # A persistence failure must not suppress the stop notification.
+                report["progress_error"] = str(exc)
+        # Stop the workflow before the queue-drained signal can finish a sequence.
+        try:
+            self.regulator_motion_faulted.emit(dict(report))
+        finally:
+            self.command_queue.cancel_nonterminal_commands()
 
     def _latch_xy_motion_fault(self, candidate):
         candidate = dict(candidate or {})
@@ -7113,7 +7409,11 @@ class Machine(QObject):
         Update the status of the machine with the received data.
         """
         if isinstance(data, dict):
+            # Even a late result proves reader liveness. It cannot release a
+            # fault or reconcile the command queue without matching evidence.
             self._mark_mcu_rx("status", data.get("__host_rx_monotonic_ns"))
+            if not self._observe_regulator_status(data):
+                return
             observed_monotonic_ns = int(time.monotonic_ns())
             sample = self._status_sample_from_dict(data, observed_monotonic_ns)
             self._status_sample_count = int(getattr(self, "_status_sample_count", 0)) + 1
@@ -7136,7 +7436,7 @@ class Machine(QObject):
                     self._tx_paused = False
                     release_after_status = True
             if getattr(self, "_waiting_for_post_clear_status", False):
-                retired = self._confirmed_clear_frontier(data)
+                retired = None if self.regulator_motion_fault else self._confirmed_clear_frontier(data)
                 if retired is not None:
                     self._waiting_for_post_clear_status = False
                     self._align_command_counter_after_clear(retired)
@@ -7152,7 +7452,10 @@ class Machine(QObject):
                 elif time.time() > getattr(self, "_wait_for_clear_status_deadline", 0):
                     # fallback: don’t block forever
                     self._waiting_for_post_clear_status = False
-                    if self.get_xy_motion_recovery_state() == "clear_pending":
+                    if self.regulator_motion_fault:
+                        self._tx_paused = True
+                        self._set_regulator_recovery("clear_required")
+                    elif self.get_xy_motion_recovery_state() == "clear_pending":
                         self._tx_paused = True
                         self._set_xy_motion_recovery_state("clear_required")
                     else:
@@ -7163,6 +7466,10 @@ class Machine(QObject):
                         status_confirmed=False,
                         status_timed_out=True,
                     )
+            if getattr(self, "regulator_motion_fault", None):
+                # Transport synchronization cannot establish a regulator reference.
+                self._tx_paused = True
+                release_after_status = False
             self.status_updated.emit(data)
             if fault_report is not None:
                 self.command_queue.cancel_nonterminal_commands()
@@ -7182,6 +7489,8 @@ class Machine(QObject):
         # print(f"Log line received: {line}")
 
     def update_command_numbers(self,current_command,last_completed,last_accepted=None,last_retired=None):
+        if getattr(self, "regulator_motion_fault", None):
+            return
         self.command_queue.update_command_status(
             current_command,
             last_completed,
@@ -7218,6 +7527,9 @@ class Machine(QObject):
         #     if not completed:
         #         print('Cannot add manual command while commands are in queue')
         #         return False
+        if getattr(self, "regulator_motion_fault", None):
+            self.error_occurred.emit("Regulator recovery is required before sending new commands.")
+            return False
         blocked_reason = getattr(self, "_command_queue_blocked_reason", None)
         recovery_state = self.get_xy_motion_recovery_state()
         recovery_types = ("HOME_Z", "HOME_XY", "HOME_PR_BOTH")
@@ -7288,6 +7600,8 @@ class Machine(QObject):
     def send_command_to_board(self, command):
         """Send a command to the board."""
         if self._disconnect_in_progress:
+            return False
+        if getattr(self, "regulator_motion_fault", None) and command.command_type != "PAUSE":
             return False
         try:
             self._write_frame(command.frame)
@@ -7944,6 +8258,8 @@ class Machine(QObject):
         """
         Fill the transport window with locally queued commands.
         """
+        if getattr(self, "regulator_motion_fault", None):
+            return
         if self._disconnect_in_progress or not self._transport_ready or self._awaiting_first_status_after_hello:
             return
         recovery_state = self.get_xy_motion_recovery_state()
@@ -8018,6 +8334,8 @@ class Machine(QObject):
         return sent
     
     def resume_commands(self):
+        if getattr(self, "regulator_motion_fault", None):
+            return False
         print('Resuming commands')
         new_command = Command(0, 'RESUME', 0, 0, 0)
         if self.sent_command is not None:
@@ -8028,6 +8346,12 @@ class Machine(QObject):
     def clear_command_queue(self, handler=None):
         print('Clearing command queue')
 
+        if self.regulator_motion_fault and self._regulator_session and (
+            self.regulator_recovery_state not in ("clear_required", "home_required")
+            or self._pending_clear_request or not self._transport_ready
+            or self._transport_fault_report or self._disconnect_in_progress
+        ):
+            return False
         recovery_state = self.get_xy_motion_recovery_state()
         if recovery_state == "clear_pending":
             self.error_occurred.emit("Clear Queue is already waiting for MCU confirmation.")
@@ -8066,6 +8390,9 @@ class Machine(QObject):
             )
             raise
         self._record_black_box_event("control_command_tx_succeeded", event_payload)
+        if self.regulator_motion_fault and self._regulator_session:
+            self._regulator_receipt = None
+            self._set_regulator_recovery("clear_pending")
         if recovery_state != "idle":
             self._xy_rehome_batch_queuing = False
             self._xy_rehome_batch_index = 0

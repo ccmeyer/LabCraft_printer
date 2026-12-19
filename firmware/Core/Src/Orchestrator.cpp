@@ -170,6 +170,8 @@ void maybeSendResetReport(uint8_t seq8, uint32_t seq32, bool hostReady) {
 }
 }
 
+static volatile RegulatorMotion::Retained retainedRegulatorFault __attribute__((section(".noinit")));
+
 Orchestrator::Orchestrator()
   : _cmdQueue(nullptr),
     _ackQueue(nullptr),
@@ -177,6 +179,11 @@ Orchestrator::Orchestrator()
     _doneEvents(nullptr)
 {
 	_instance = this;
+	if (retainedRegulatorFault.load(_regulatorFault.fault)) {
+	  _regulatorFault.state = RegulatorMotion::Latch::State::Blocked;
+	  _paused = true;
+	  _homeFailureLatched = true;
+	}
 	_currentCmdNum = 0;
 	_lastExecutedCmdNum = 0;
 	_lastAcceptedCmdNum = 0;
@@ -265,7 +272,7 @@ void Orchestrator::retireAcceptedPendingCommands() {
 }
 
 void Orchestrator::applyPauseAfterWatermark() {
-    if (_pauseAfterSeq32 == 0u) {
+    if (_regulatorFault.blocked() || _pauseAfterSeq32 == 0u) {
         return;
     }
     if (_lastRetiredCmdNum < _pauseAfterSeq32) {
@@ -303,7 +310,17 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
 			  _gripperRefreshResetRequested = true;
 			  // Reset any stale state and request HELLO_ACK
 			  discardPressureRegulatorResume();
-			  _paused = _gantryMotionFailureLatched || _dispenseFailureLatched; _pauseRequested = false;
+			  const bool optIn = cmd.hasSeq32 && cmd.p1Len == 4 && cmd.p2Len == 4 &&
+			      cmd.p1 == RegulatorMotion::HelloV1 && cmd.p2 != 0;
+			  _regulatorClearPending = 0;
+			  _regulatorFault.hello(optIn ? cmd.p2 : 0, cmd.p3Len == 4 ? cmd.p3 : 0);
+			  if (_regulatorFault.blocked()) {
+			    _homeFailureLatched = true;
+			    _autonomousHomeFailureRequested = true;
+			    retainedRegulatorFault.save(_regulatorFault.fault);
+			  }
+			  _paused = _gantryMotionFailureLatched || _dispenseFailureLatched || _regulatorFault.blocked();
+			  _pauseRequested = false;
 		  _seqEpoch=0; _lastSeq8=0; _currentCmdNum=0; _lastExecutedCmdNum=0;
 		  _resumeRequested = false; _clearRequested = false;
 		  _shutdownRequested = false;
@@ -319,10 +336,12 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
 		  ack.seq32 = cmd.hasSeq32 ? cmd.seq32 : 0u;
 		  ack.includeSeq32 = cmd.hasSeq32;
 		  ack.includeCapabilities = true;
-		  ack.capabilities = TRANSPORT_CAPABILITIES;
+		  ack.capabilities = TRANSPORT_CAPABILITIES | (optIn ? TRANSPORT_CAP_REGULATOR_MOTION : 0u);
 		  return enqueueAckFromISR(ack, pxHigherPriorityTaskWoken);
 		}
 		case CMD_GOODBYE: {
+		  _regulatorClearPending = 0;
+		  _regulatorFault.invalidate();
 		  _inFlight = cmd;
 		  _paused = true;
 		  _pauseRequested = true;
@@ -335,6 +354,8 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
 		  return enqueueAckFromISR(ack, pxHigherPriorityTaskWoken);
 		}
         case CMD_PAUSE:
+		  _regulatorClearPending = 0;
+		  _regulatorFault.invalidate();
 		  _paused = true;
 		  _pauseRequested = true;
 		  return pdFALSE;
@@ -355,9 +376,19 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
               _motionSessionLease.acknowledge(cmd.seq32, HAL_GetTick());
             return pdFALSE;
           }
-		  _resumeRequested = true;
+		  if (!_regulatorFault.blocked()) _resumeRequested = true;
 		  return pdFALSE;
+	      case CMD_RECOVER_REGULATORS:
+	          if (cmd.hasSeq32 && cmd.p1Len == 4 && cmd.p2Len == 4 && cmd.p3Len == 4 &&
+	              !_shutdownRequested && !_clearRequested && !_pauseRequested && !_clearing &&
+	              !_autonomousHomeFailureRequested && !_gantryMotionFailureLatched && !_dispenseFailureLatched &&
+	              _paused && !_hasInFlightCommand && _cmdQueue && !uxQueueMessagesWaitingFromISR(_cmdQueue)) {
+	            _regulatorFault.beginRecovery(cmd.p1, cmd.p2, cmd.p3, cmd.seq32);
+	          }
+	          return pdFALSE;
 	      case CMD_CLEAR: {
+			  _regulatorClearPending = _regulatorFault.blocked() && cmd.hasSeq32 ? cmd.seq32 : 0;
+			  _regulatorFault.invalidate();
 			  _inFlight = cmd;
 	    	  _clearRequested = true;
 	    	  AckMessage ack{};
@@ -418,7 +449,7 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
 	// A terminal gantry or dispense failure requires CMD_CLEAR. Keep the
 	// expected frontier fixed so no normal command can become accepted while
 	// the failure latch is active. Control commands were handled above.
-	if (_gantryMotionFailureLatched || _dispenseFailureLatched) {
+	if (_gantryMotionFailureLatched || _dispenseFailureLatched || _regulatorFault.blocked()) {
 		ack.ackResult = ACK_RESULT_BUSY;
 		return enqueueAckFromISR(ack, pxHigherPriorityTaskWoken);
 	}
@@ -1219,12 +1250,31 @@ bool Orchestrator::homeCommandSucceeded(CmdType cmd) const {
   }
 }
 
+// Called by tasks only. Publish the interlock before waking or canceling
+// anyone. A HELLO/CLEAR/BYE may already have overwritten _inFlight.
+void Orchestrator::reportRegulatorFault(uint8_t channel, RegulatorMotion::Phase phase,
+                                        RegulatorMotion::Reason reason) {
+  auto* o = instance();
+  if (!o) return;
+  taskENTER_CRITICAL();
+  const bool active = o->_hasInFlightCommand;
+  o->_regulatorFault.trip(channel, phase, reason, active ? o->_activeSequence : 0u,
+      active ? o->_activeOpcode : 0u, active ? o->_completedBeforeActive : o->_lastExecutedCmdNum);
+  o->_regulatorClearPending = 0;
+  retainedRegulatorFault.save(o->_regulatorFault.fault);
+  o->_paused = true;
+  o->_resumeRequested = false;
+  o->_autonomousHomeFailureRequested = true;
+  taskEXIT_CRITICAL();
+}
+
 void Orchestrator::latchHomeFailure(const char* reason) {
   _homeFailureLatched = true;
   _paused = true;
   _restartingInterruptedHome = false;
   _interruptedCommandHome = false;
   _homeLifecycle.state = HomeInterruptionPolicy::State::FailureLatched;
+  if (_regulatorFault.blocked()) _disarmFlashSession("regulator_fault", false);
   cancelActiveHomesForPause();
   Gantry::instance()->cancelXYZMotors();
   Printer::instance()->cancelDispense();
@@ -1250,7 +1300,7 @@ void Orchestrator::discardInterruptedHomes() {
 #endif
   _interruptedCommandHome = false;
   _restartingInterruptedHome = false;
-  _homeFailureLatched = false;
+  _homeFailureLatched = _regulatorFault.blocked();
   HomeInterruptionPolicy::clear(_homeLifecycle);
 }
 
@@ -1273,7 +1323,7 @@ bool Orchestrator::pauseAwareDelayTicks(TickType_t& remainingTicks)
     Watchdog_CheckIn(CRASH_TASK_ORCH);
     drainAckQueue();
     // Interrupt conditions (match your waitForBit() intent)
-    if (_paused || _pauseRequested || _clearRequested || _shutdownRequested) {
+    if (_regulatorFault.blocked() || _paused || _pauseRequested || _clearRequested || _shutdownRequested) {
       return false;
     }
 
@@ -1317,7 +1367,7 @@ bool Orchestrator::waitForHostDispense() {
   if (!signalled) return false; // Pause, clear or shutdown owns the interruption.
   auto* printer = Printer::instance();
   if (printerCommandSucceeded(signalled, printer->hostResult(), printer->timerFaulted())) return true;
-  if (!_clearRequested && !_shutdownRequested) latchDispenseFailure();
+  if (!_clearRequested && !_shutdownRequested && !_regulatorFault.blocked()) latchDispenseFailure();
   return false;
 }
 
@@ -1335,7 +1385,7 @@ bool Orchestrator::waitForBit(EventBits_t bit, uint8_t orchStackPhase) {
 //    if (_paused) {
 //      return false;
 //    }
-	if (_paused || _pauseRequested || _clearRequested || _shutdownRequested) return false;
+	if (_regulatorFault.blocked() || _paused || _pauseRequested || _clearRequested || _shutdownRequested) return false;
     // Wait in small chunks
     EventBits_t result = xEventGroupWaitBits(
       _doneEvents,
@@ -1353,7 +1403,7 @@ bool Orchestrator::waitForBit(EventBits_t bit, uint8_t orchStackPhase) {
       }
     }
     if ( (result & bit) != 0 ) {
-      return true;  // we got the signal, normal completion
+      return !_regulatorFault.blocked();
     }
     // else: timed out, loop again (to check _paused)
   }
@@ -1366,7 +1416,7 @@ bool Orchestrator::waitForBits(EventBits_t bits)
     Watchdog_CheckIn(CRASH_TASK_ORCH);
     drainAckQueue();
 		// If a PAUSE came in, stop waiting immediately.
-		if (_paused || _pauseRequested || _clearRequested || _shutdownRequested) {
+		if (_regulatorFault.blocked() || _paused || _pauseRequested || _clearRequested || _shutdownRequested) {
 		  return false;
 	}
 	// Wait in small chunks
@@ -1379,7 +1429,7 @@ bool Orchestrator::waitForBits(EventBits_t bits)
 //	}
     // require ALL the bits, not any one of them ***
     if ( (result & bits) == bits ) {
-      return true;
+      return !_regulatorFault.blocked();
     }
 	// else: timed out, loop again (to check _paused)
   }
@@ -1443,7 +1493,13 @@ void Orchestrator::_run() {
     if (printer && printer->timerFaulted()) latchDispenseFailure();
 	  if (_autonomousHomeFailureRequested) {
 	    _autonomousHomeFailureRequested = false;
-	    latchHomeFailure("autonomous_home_failed");
+	    latchHomeFailure(_regulatorFault.blocked() ? "regulator_motion_failed" : "autonomous_home_failed");
+	    if (_regulatorFault.blocked()) {
+	      const auto& f = _regulatorFault.fault;
+	      Logger::instance()->log("[Regulator] fault port=%u phase=%u reason=%u interrupted=%lu completed=%lu\r\n",
+	          unsigned(f.channel), unsigned(f.phase), unsigned(f.reason),
+	          (unsigned long)f.interrupted, (unsigned long)f.lastCompleted);
+	    }
 	  }
 	  if (_pauseRequested) {
 		    Logger::instance()->log("Run\r\n");
@@ -1463,7 +1519,7 @@ void Orchestrator::_run() {
 	      }
 
 	  if (_resumeRequested) {
-		if (_dispenseFailureLatched) {
+		if (_dispenseFailureLatched || _regulatorFault.blocked()) {
 		    _resumeRequested = false;
 		    continue;
 		}
@@ -1584,9 +1640,7 @@ void Orchestrator::_run() {
 		if (_hasInFlightCommand && resumedCommandCompleted &&
 		    !_pauseRequested && !_clearRequested) {
 		  sampleOrchStack(ORCH_STACK_PHASE_CMD_DONE);
-		  OrchestratorCompletionPolicy::retireCurrentCommand(
-		      _currentCmdNum, _lastExecutedCmdNum, _lastRetiredCmdNum);
-		  _hasInFlightCommand = false;
+		  retireIfRegulatorsHealthy();
 		}
 	  }
 	  if (_clearRequested) {
@@ -1604,7 +1658,7 @@ void Orchestrator::_run() {
             ? "[Clear] printer cancelled\r\n"
             : "[Clear] printer cancellation timeout\r\n");
         discardPressureRegulatorResume();
-        discardInterruptedHomes();
+        if (homesSettled) discardInterruptedHomes();
         xQueueReset(_cmdQueue);
         Comm::instance()->resetReceiveState();
         Logger::instance()->log("[Clear] queues reset\r\n");
@@ -1620,15 +1674,26 @@ void Orchestrator::_run() {
             BIT_LED_DONE|BIT_STEPPER1_DONE|BIT_STEPPER2_DONE|BIT_STEPPER3_DONE|BIT_PRINTING_DONE|BIT_FLASH_PRINT_DONE|BIT_GRIPPER_DONE|
             BIT_HOME_X_DONE|BIT_HOME_Y_DONE|BIT_HOME_Z_DONE|BIT_HOME_P_DONE|BIT_HOME_R_DONE);
 
-        const bool clearSettled = homesSettled && printerSettled &&
+        const bool regulatorDrivesIdle = !_regulatorFault.blocked() ||
+            (Stepper::stepperP()->regulatorDriveIdle()
+#if (LC_PRESSURE_PORTS > 1)
+             && Stepper::stepperR()->regulatorDriveIdle()
+#endif
+            );
+        const bool clearSettled = homesSettled && printerSettled && regulatorDrivesIdle &&
             Printer::instance()->clearTimerFaultIfIdle();
 		if (clearSettled) {
 		  clearGantryMotionFailure();
           _dispenseFailureLatched = false;
 		}
-        _paused = !clearSettled;
-        _homeFailureLatched = !homesSettled;
+        taskENTER_CRITICAL();
+        if (_clearRequested && !_shutdownRequested)
+          _regulatorFault.cleared(clearSettled && !_autonomousHomeFailureRequested, _regulatorClearPending);
+        _regulatorClearPending = 0;
+        _paused = !clearSettled || _regulatorFault.blocked();
+        _homeFailureLatched = !homesSettled || _regulatorFault.blocked();
         _clearRequested = false;
+        taskEXIT_CRITICAL();
         Logger::instance()->log(clearSettled
             ? "--Cleared--\r\n"
             : "[Clear] cancellation timeout left transport paused\r\n");
@@ -1650,9 +1715,13 @@ void Orchestrator::_run() {
 	  _shutdownRequested = false;
 	}
 
+	if (recoveringRegulators()) {
+	  recoverRegulators();
+	  continue;
+	}
 	applyPauseAfterWatermark();
 
-	if (_paused) {
+	if (_paused || _regulatorFault.blocked()) {
 	  if (_pressurePauseDeferred && Printer::instance()->hasReachedPauseBoundary()) {
 	    pausePressureRegulators();
 	    _pressurePauseDeferred = false;
@@ -1677,6 +1746,7 @@ void Orchestrator::_run() {
           latchDispenseFailure();
           continue;
         }
+        if (_regulatorFault.blocked()) continue;
         // We got a real command—execute it
         _inFlight = cmd;
         CrashLog_SetActiveContext(CRASH_TASK_ORCH, static_cast<uint8_t>(cmd.cmd));
@@ -1686,9 +1756,75 @@ void Orchestrator::_run() {
   }
 }
 
+// Executed only on a fresh control request following a settled CLEAR. Keep
+// normal dispatch and both pressure loops inhibited throughout this attempt.
+void Orchestrator::recoverRegulators() {
+  using HomeInterruptionPolicy::Outcome;
+  auto idle = [&]() {
+    return !_hasInFlightCommand && getCommandDepth() == 0 && !_flashInProgress &&
+        !_gantryMotionFailureLatched && !_dispenseFailureLatched &&
+        !Printer::instance()->timerFaulted() && Printer::instance()->idleForSensorDiagnostic() &&
+        waitForHomesSettled(0) && PressureRegulator::regP().idleForSensorDiagnostic() &&
+        Stepper::stepperP()->regulatorDriveIdle()
+#if (LC_PRESSURE_PORTS > 1)
+        && PressureRegulator::regR().idleForSensorDiagnostic() && Stepper::stepperR()->regulatorDriveIdle()
+#endif
+        ;
+  };
+  const bool allowed = recoveringRegulators() && idle();
+  if (allowed) {
+    xEventGroupClearBits(_doneEvents, BIT_HOME_P_DONE | BIT_HOME_R_DONE);
+    auto start = [&](PressureRegulator& reg, EventBits_t bit) {
+      if (recoveringRegulators())
+        startRegHomeAsync(&reg, PressureRegulator::kHomeFastHzDefault,
+            PressureRegulator::kHomeSlowHzDefault, PressureRegulator::kHomeBackoffDefault, bit, false);
+    };
+    start(PressureRegulator::regP(), BIT_HOME_P_DONE);
+#if (LC_PRESSURE_PORTS > 1)
+    start(PressureRegulator::regR(), BIT_HOME_R_DONE);
+#endif
+    const uint32_t started = HAL_GetTick();
+    while (recoveringRegulators() && !waitForHomesSettled(0) && HAL_GetTick() - started < 30000u) {
+      Watchdog_CheckIn(CRASH_TASK_ORCH);
+      drainAckQueue();
+      vTaskDelay(msToAtLeast1Tick(5u));
+    }
+  }
+  const bool settled = allowed && recoveringRegulators() && idle();
+  const bool referenced = settled && _argsHomeP.outcome == Outcome::Succeeded &&
+      PressureRegulator::regP().verifiedRecoveryReference()
+#if (LC_PRESSURE_PORTS > 1)
+      && _argsHomeR.outcome == Outcome::Succeeded && PressureRegulator::regR().verifiedRecoveryReference()
+#endif
+      ;
+  taskENTER_CRITICAL();
+  const bool recovered = _regulatorFault.finishRecovery(referenced,
+      settled && !_shutdownRequested && !_clearRequested && !_pauseRequested && !_autonomousHomeFailureRequested);
+  if (recovered) {
+    retainedRegulatorFault.marker = 0;
+    _homeFailureLatched = false;
+    _paused = false;
+    _resumeRequested = false;
+    _pressurePauseDeferred = false;
+    _pauseAfterSeq32 = 0;
+    _pauseWatermarkReached = false;
+    HomeInterruptionPolicy::clear(_homeLifecycle);
+  }
+  taskEXIT_CRITICAL();
+  if (!recovered) {
+    latchHomeFailure("regulator_recovery_failed");
+    (void)waitForHomesSettled(100u);
+  }
+}
+
 /// factor out all your “case CMD_MOVE_X / CMD_LED / etc” into this:
 void Orchestrator::executeCommand(const Command &cmd) {
   bool commandCompleted = true;
+	taskENTER_CRITICAL();
+	if (_regulatorFault.blocked()) {
+	  taskEXIT_CRITICAL();
+	  return;
+	}
 	_hasInFlightCommand = true;
 	if (isHomeCommand(cmd.cmd) && !_restartingInterruptedHome) {
 	  (void)HomeInterruptionPolicy::begin(_homeLifecycle, false);
@@ -1701,6 +1837,10 @@ void Orchestrator::executeCommand(const Command &cmd) {
 	    _lastSeq8 = cmd.seq8;
 	    _currentCmdNum = (uint32_t(_seqEpoch) << 8) | uint32_t(cmd.seq8);
 	  }
+  _activeOpcode = static_cast<uint8_t>(cmd.cmd);
+  _activeSequence = _currentCmdNum;
+  _completedBeforeActive = _lastExecutedCmdNum;
+  taskEXIT_CRITICAL();
   sampleOrchStack(ORCH_STACK_PHASE_CMD_START);
 //  _currentCmdNum = cmd.seq;
 
@@ -2126,12 +2266,12 @@ void Orchestrator::executeCommand(const Command &cmd) {
 		  break;
 		}
 		case CMD_RESET_PRINT: {
-			PressureRegulator::regP().resetSyringe(CRASH_TASK_ORCH);
+			commandCompleted = PressureRegulator::regP().resetSyringe(CRASH_TASK_ORCH);
 			break;
 		}
 		case CMD_RESET_REFUEL: {
 		#if (LC_PRESSURE_PORTS > 1)
-		  PressureRegulator::regR().resetSyringe(CRASH_TASK_ORCH);
+		  commandCompleted = PressureRegulator::regR().resetSyringe(CRASH_TASK_ORCH);
 		#else
 		  Logger::instance()->log("Legacy has no refuel channel");
 		#endif
@@ -2421,7 +2561,7 @@ void Orchestrator::executeCommand(const Command &cmd) {
       latchHomeFailure("home_attempt_failed");
       commandCompleted = false;
   }
-  if (!commandCompleted) {
+  if (!commandCompleted || _regulatorFault.blocked()) {
       return;
   }
   if (isHomeCommand(cmd.cmd)) {
@@ -2431,9 +2571,17 @@ void Orchestrator::executeCommand(const Command &cmd) {
           _homeLifecycle.generation);
   }
   sampleOrchStack(ORCH_STACK_PHASE_CMD_DONE);
-  OrchestratorCompletionPolicy::retireCurrentCommand(_currentCmdNum, _lastExecutedCmdNum, _lastRetiredCmdNum);
-  _hasInFlightCommand = false;
+  retireIfRegulatorsHealthy();
+}
+
+void Orchestrator::retireIfRegulatorsHealthy() {
+  taskENTER_CRITICAL();
+  if (!_regulatorFault.blocked()) {
+    OrchestratorCompletionPolicy::retireCurrentCommand(_currentCmdNum, _lastExecutedCmdNum, _lastRetiredCmdNum);
+    _hasInFlightCommand = false;
   }
+  taskEXIT_CRITICAL();
+}
 
 void Orchestrator::performShutdown(uint8_t byeSeq8, uint32_t byeSeq32, bool have32)
 {
@@ -2710,6 +2858,8 @@ void Orchestrator::startRegHomeAsync(PressureRegulator* r,
 
   if (*handle == nullptr) {
     Logger::instance()->log("[HomePR] Worker unavailable for %s\r\n", name);
+    reportRegulatorFault(r == &PressureRegulator::regP() ? 0 : 1,
+        RegulatorMotion::Phase::InitialCheck, RegulatorMotion::Reason::StartRejected);
     args->outcome = HomeInterruptionPolicy::Outcome::Failed;
     xEventGroupSetBits(_doneEvents, doneBit);
     return;
@@ -2717,6 +2867,8 @@ void Orchestrator::startRegHomeAsync(PressureRegulator* r,
 
   if (args->active) {
     Logger::instance()->log("[HomePR] %s already running; ignoring duplicate request\r\n", name);
+    reportRegulatorFault(r == &PressureRegulator::regP() ? 0 : 1,
+        RegulatorMotion::Phase::InitialCheck, RegulatorMotion::Reason::StartRejected);
     args->outcome = HomeInterruptionPolicy::Outcome::Failed;
     xEventGroupSetBits(_doneEvents, doneBit);
     return;
@@ -3010,6 +3162,7 @@ bool Orchestrator::scheduleFlashIn(uint32_t flashCycleId) {
 }
 
 void Orchestrator::flashNotifyFromISR(uint16_t GPIO_Pin) {
+	if (regulatorBlocked()) return;
 	if (_instance && GPIO_Pin == _instance->_trigPin && _instance->_flashTaskHandle) {
 		g_exti8_count++;
 	    const bool lineHigh = _instance->_isFlashTriggerHigh();
@@ -3072,7 +3225,7 @@ void Orchestrator::_flashTaskLoop() {
 	xTaskNotifyWait(/*ulBitsToClearOnEntry*/0, /*ulBitsToClearOnExit*/0xFFFFFFFFu, &note, portMAX_DELAY);
     g_flash_task_wake_count++;
     _emitPendingFlashFaultLogs();
-    if (!FlashSafety::isSessionArmed(_flashSafety) || FlashSafety::isFaultLatched(_flashSafety)) {
+    if (regulatorBlocked() || !FlashSafety::isSessionArmed(_flashSafety) || FlashSafety::isFaultLatched(_flashSafety)) {
       continue;
     }
 

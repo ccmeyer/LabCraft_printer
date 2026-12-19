@@ -1556,6 +1556,7 @@ class MainWindow(QMainWindow):
         if not self.runtime_context.hardware_access_allowed:
             self._apply_simulation_ui_safety()
         self._init_xy_motion_recovery_ui()
+        self._init_regulator_recovery_ui()
         self.disconnected = False
         self._close_disconnect_pending = False
         self._close_after_disconnect = False
@@ -1590,6 +1591,81 @@ class MainWindow(QMainWindow):
         recovery_getter = getattr(self.controller, "get_xy_motion_recovery_state", None)
         if callable(recovery_getter):
             self._on_xy_motion_recovery_state_changed(recovery_getter())
+
+    def _init_regulator_recovery_ui(self):
+        signal = getattr(self.controller, "regulator_recovery_changed", None)
+        if signal is None:
+            return
+        bar = QtWidgets.QToolBar("Regulator recovery", self)
+        bar.setObjectName("regulatorRecoveryBanner")
+        bar.setMovable(False)
+        bar.setFloatable(False)
+        bar.setContextMenuPolicy(QtCore.Qt.NoContextMenu)
+        bar.toggleViewAction().setEnabled(False)
+        bar.setStyleSheet(
+            "QToolBar {background: #7a2018; padding: 5px;}"
+            "QLabel {color: white; font-weight: 600; padding: 4px 12px;}"
+        )
+        self.regulator_recovery_label = QtWidgets.QLabel(bar)
+        self.regulator_recovery_label.setWordWrap(True)
+        self.regulator_recovery_label.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred)
+        self.regulator_recovery_button = QtWidgets.QPushButton(bar)
+        self.regulator_recovery_button.clicked.connect(self._confirm_regulator_recovery)
+        bar.addWidget(self.regulator_recovery_label)
+        bar.addWidget(self.regulator_recovery_button)
+        self.addToolBar(QtCore.Qt.TopToolBarArea, bar)
+        self.regulator_recovery_bar = bar
+        bar.hide()
+        signal.connect(self._show_regulator_recovery)
+        current = self.controller.regulator_recovery_snapshot()
+        if current:
+            self._show_regulator_recovery(current["state"])
+
+    @Slot(str)
+    def _show_regulator_recovery(self, state):
+        if state == "idle":
+            self.regulator_recovery_bar.hide()
+            self.statusBar().showMessage(
+                "Regulators homed. Printing remains stopped. Home the machine and review the interrupted well.", 20000
+            )
+            return
+        report = self.controller.regulator_recovery_snapshot()
+        if not report:
+            return
+        instructions = {
+            "clear_required": "Inspect the regulator before clearing the stopped queue.",
+            "clear_pending": "Waiting for the printer to confirm an empty queue.",
+            "home_required": "Queue cleared. Check both syringes before homing.",
+            "home_pending": "Waiting for the printer to begin homing. Keep clear.",
+            "homing": "Homing the regulators. Keep clear.",
+            "unavailable": "Recovery unverified. Reconnect with compatible firmware.",
+        }
+        self.regulator_recovery_label.setText(
+            f"{report['regulator'].capitalize()} regulator stopped during {report['phase']}. "
+            f"{report['failure_reason'].capitalize()}. {instructions[state]}"
+        )
+        self.regulator_recovery_button.setText("Clear Queue" if state == "clear_required" else "Rehome Regulators")
+        self.regulator_recovery_button.setVisible(state in ("clear_required", "home_required"))
+        self.regulator_recovery_bar.show()
+
+    def _confirm_regulator_recovery(self):
+        snapshot = self.controller.regulator_recovery_snapshot()
+        state = snapshot.get("state")
+        if state not in ("clear_required", "home_required"):
+            return
+        prompt = (
+            "Discard all pending commands? This will keep the printer stopped. "
+            "Any interrupted well still needs review."
+            if state == "clear_required" else
+            "Home both regulator syringes now? Check that they are free to move, "
+            "venting is safe and everyone is clear. Printing will remain stopped."
+        )
+        answer = QtWidgets.QMessageBox.question(
+            self, "Regulator recovery", prompt,
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No,
+        )
+        if answer == QtWidgets.QMessageBox.Yes and not self.controller.confirm_regulator_recovery(snapshot):
+            self.popup_message("Recovery unconfirmed", "Check the connection and the current recovery instructions.")
 
     def _init_xy_motion_recovery_ui(self):
         toolbar = QtWidgets.QToolBar("Gantry Motion Recovery", self)
@@ -2037,6 +2113,11 @@ class MainWindow(QMainWindow):
         msg.setText(message)
         transparent_icon = self.make_transparent_icon()
         msg.setWindowIcon(transparent_icon)
+        if title in {"Print regulator stopped", "Refuel regulator stopped", "Pressure regulator stopped"}:
+            # Finish fault handling and queue cancellation before processing more status frames.
+            msg.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+            msg.open()
+            return
         msg.exec()
 
     def show_configuration_verification_required(self, payload):

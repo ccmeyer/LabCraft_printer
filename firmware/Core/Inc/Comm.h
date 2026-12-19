@@ -53,6 +53,7 @@ static constexpr uint8_t TAG_LAST_RETIRED  = 0x54;
 static constexpr uint8_t TAG_PAUSE_AFTER_CMD = 0x55;
 static constexpr uint8_t TAG_PAUSE_WATERMARK_REACHED = 0x56;
 static constexpr uint8_t TAG_TRANSPORT_PAUSED = 0x57;
+static constexpr uint8_t TAG_REGULATOR_MOTION = 0x58;
 
 static constexpr uint8_t TAG_FLASH_NUM	   = 0x60;
 static constexpr uint8_t TAG_FLASH_WIDTH   = 0x61;
@@ -108,6 +109,7 @@ static constexpr uint32_t TRANSPORT_CAP_QUEUE_ACK = (1u << 0);
 static constexpr uint32_t TRANSPORT_CAP_STATUS_FRONTIERS = (1u << 1);
 static constexpr uint32_t TRANSPORT_CAP_PAUSE_AFTER_SEQ32 = (1u << 2);
 static constexpr uint32_t TRANSPORT_CAP_SESSION_SEQ_PERSIST = (1u << 3);
+static constexpr uint32_t TRANSPORT_CAP_REGULATOR_MOTION = (1u << 4);
 static constexpr uint32_t TRANSPORT_CAPABILITIES =
     TRANSPORT_CAP_QUEUE_ACK |
     TRANSPORT_CAP_STATUS_FRONTIERS |

@@ -109,6 +109,54 @@ def test_regulator_pre_fine_replay_matches_production_guard_and_failure_path():
     assert "return finishOutcome(cancellationRequested() ? Outcome::Canceled : Outcome::Failed);" in pre_fine
 
 
+def test_regulator_checks_progress_and_stable_final_release_only_on_pressure_axes():
+    stepper = _read("firmware/Core/Src/Stepper.cpp")
+    home = _function_body(stepper, "HomeInterruptionPolicy::Outcome Stepper::home(", "bool Stepper::waitUntilDone(")
+    assert "const bool regulator = _axis == P_AXIS || _axis == R_AXIS;" in home
+    assert "regulator && !_sampleLimitLevelStable(false, cancelToken).stable" in home
+    assert home.index("Phase::FinalBackoff") < home.index("Reason::SwitchNotReleased")
+    assert "checkRegulatorProgress(progress, _lastFreqHz, true)" in stepper
+    assert "_directMoveSnapshot.emittedEdges = _directMoveEmittedOffset + done;" in stepper
+    assert "_directMoveEmittedOffset + _totalToggles" not in stepper
+    assert "TIM_CR1_CEN" in stepper and "TIM_DIER_UIE" in stepper
+    regulator = _read("firmware/Core/Src/PressureRegulator.cpp")
+    verify = _function_body(regulator, "PressureRegulator::moveAndVerify(", "bool PressureRegulator::resetSyringe(")
+    assert verify.index("stationaryResult(") < verify.index("_stepper->moveTo(")
+    assert "RegulatorMotion::finiteResult(" in verify
+    assert "checkRegulatorProgress(progress, rate, true)" in verify
+    assert "checkRegulatorProgress(_driveProgress, _lastRateHz, false)" in regulator
+    assert "if (started != Stepper::DirectMoveStartStatus::Started)" in regulator
+    assert "RegulatorMotion::Phase::SyringeReset" in regulator
+    assert "RegulatorMotion::Phase::VacuumPrep" in regulator
+
+
+def test_regulator_interlock_guards_queue_waits_and_final_valve_admission():
+    source = _read("firmware/Core/Src/Orchestrator.cpp")
+    receive = _function_body(source, "BaseType_t Orchestrator::enqueueFromISR(", "void Orchestrator::pauseCurrent(")
+    hello = _function_body(receive, "case CMD_HELLO:", "case CMD_GOODBYE:")
+    assert "_regulatorFault.hello(" in hello and "_regulatorFault.blocked()" in hello
+    assert "_regulatorFault.invalidate()" in _function_body(receive, "case CMD_GOODBYE:", "case CMD_PAUSE:")
+    assert "if (!_regulatorFault.blocked()) _resumeRequested = true;" in receive
+    assert receive.rindex("_regulatorFault.blocked()") < receive.index("ACK_RESULT_BUSY")
+    run = _function_body(source, "void Orchestrator::_run()", "void Orchestrator::executeCommand(")
+    assert "_regulatorFault.cleared(clearSettled && !_autonomousHomeFailureRequested, _regulatorClearPending)" in run
+    assert "_paused = !clearSettled || _regulatorFault.blocked()" in run
+    assert run.index("if (_regulatorFault.blocked()) continue;") < run.index("executeCommand(cmd)")
+    assert source.count("retireIfRegulatorsHealthy();") == 2
+    retire = _function_body(source, "void Orchestrator::retireIfRegulatorsHealthy(", "void Orchestrator::performShutdown(")
+    assert retire.index("if (!_regulatorFault.blocked())") < retire.index("retireCurrentCommand(")
+    for signature, end in (("waitForBit(", "waitForBits("), ("waitForBits(", "drainAckQueue(")):
+        wait = _function_body(source, "bool Orchestrator::" + signature, "Orchestrator::" + end)
+        assert "return !_regulatorFault.blocked();" in wait
+    printer = _read("firmware/Core/Src/Printer.cpp")
+    assert "bool allowStart = !Orchestrator::regulatorBlocked()" in printer
+    recovery = _function_body(source, "void Orchestrator::recoverRegulators()", "void Orchestrator::executeCommand(")
+    assert "waitForHomesSettled(0)" in recovery and "HAL_GetTick() - started < 30000u" in recovery
+    assert recovery.count(".verifiedRecoveryReference()") == 2
+    assert "getCommandDepth() == 0" in recovery
+    assert "resumeDispense" not in recovery and "resumePressureRegulators" not in recovery
+
+
 def test_homing_waits_for_a_terminal_move_not_only_zero_remaining_toggles():
     source = _read("firmware/Core/Src/Stepper.cpp")
     wait = _function_body(

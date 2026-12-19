@@ -2510,6 +2510,50 @@ def test_handle_array_well_complete_completion_catchup_finalizes_soft_stop_when_
     c._enqueue_array_finalize.assert_called_once_with("soft_stop")
 
 
+def test_regulator_fault_interrupts_pending_soft_stop_without_parking_or_reprinting():
+    well = FakeWell("A2", 5)
+    c = _make_controller(
+        well_plate=FakeWellPlate([well]), printer_head=_make_printer_head(),
+        initial_state="stop_requested",
+    )
+    report = {
+        "fault_code": "regulator_motion_failure", "regulator": "refuel",
+        "phase": "release before fine approach", "failure_reason": "the home switch did not release",
+        "failed_command_number": 42, "last_completed": 41,
+    }
+    c.machine.regulator_motion_fault = report
+    c._array_context = {
+        "stock_id": "stock-a", "soft_stop_pending": True, "soft_stop_phase": "waiting_watermark",
+        "queued_wells": [{"well_id": "A2", "execution_intent_id": "unresolved"}],
+    }
+    c._stream_capture_manager = Mock(return_value=None)
+    c.model.machine_model.reset_home_status = Mock()
+    c.model.machine_model.home_status_signal = Mock()
+    c.model.machine_model.get_current_position_dict = Mock(return_value={})
+    c._record_print_array_audit_event = Mock()
+    c._emit_machine_workflow_interrupted = Mock()
+    c._begin_soft_stop_clear_and_park = Mock()
+    c.handle_regulator_motion_fault(report)
+    assert c._array_context is None
+    assert c.get_array_run_state() == "resume_ready"
+    c.model.machine_model.reset_home_status.assert_called_once()
+    c._emit_machine_workflow_interrupted.assert_called_once_with("regulator_motion_failure")
+    details = c._record_print_array_audit_event.call_args.kwargs["details"]
+    assert details["regulator_fault"]["failed_command_number"] == 42
+    assert details["regulator_fault"]["last_completed"] == 41
+    title, message = c.error_occurred_signal.calls[-1]
+    assert "Refuel" in title and "release before fine approach" in message
+    assert "switch did not release" in message and "42" in message and "uncertain" in message
+    c.handle_status_update({"Pause_watermark_reached": 1, "Transport_paused": 1})
+    c.print_array()
+    assert c.error_occurred_signal.calls[-1][0] == "Print Array Unavailable"
+    c._begin_soft_stop_clear_and_park.assert_not_called()
+    c.machine.clear_command_queue.assert_not_called()
+    c.machine.resume_commands.assert_not_called()
+    c.print_droplets.assert_not_called()
+    assert well.record_calls == []
+
+
 def test_handle_status_update_completes_soft_stop_when_watermark_reached():
     c = _make_controller(
         well_plate=FakeWellPlate([FakeWell("A1", 5)]),
