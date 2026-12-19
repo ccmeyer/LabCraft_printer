@@ -43,6 +43,8 @@ Use the existing issues for their established scope. Review integration evidence
 
 Follow the sequence below. The prerequisites listed for each issue are technical dependencies. Bring forward measurements needed for diagnosis while keeping 8 responsible for integrated support reporting.
 
+**Baseline handoff.** Close baseline collection at 1B.3B with the failed print return recorded below. Proceed to 2A and retain the separate handoff for 2B. Use the existing traces for 3A and 4. Defer the outstanding print return and 1B.3C switch trials to the combined hardware qualification in 9. These remain release requirements. No further standalone baseline campaign is planned.
+
 ### 1A — Establish the TMC2208 application and firmware baseline
 
 [LAB-99](https://linear.app/labcraft-workspace/issue/LAB-99/1a-establish-the-tmc2208-application-and-firmware-baseline) · Follows milestone 0 and a separate instruction to begin
@@ -119,11 +121,13 @@ Report both origins independently and preserve ambiguity if order cannot be reso
 
 **Print pulse revision.** The previous print train completed 1,000 pulses at 1.0 psi and 1,300 µs without triggering either limit. Keep the 1.0 psi target, use 2,500 µs print pulses and allow 1,300 starts including three after recovery. Refuel retains 0.5 psi, 3,000 µs and 1,000 starts. The 80 s train deadline applies to both.
 
-**Qualification.** Refuel completed a natural software-triggered home at 100,000 controller steps. Its extent switch position remains unknown. The revised print image requires its own passive and powered sessions. Production remains 315,360 bytes with 77,856 bytes free. The revised refuel (325,072 bytes) and print (325,056 bytes) images have distinct channel markers. See LAB-119 for trial records and local validation.
+**Baseline results.** Both regulators reached 100,000 controller steps before any observed extent signal. Both switch positions remain unknown. Refuel on `d69e82e8` completed 624 pulses, homed, confirmed home-switch release after 800 accounted backoff steps, regained pressure and completed three more pulses.
+
+Print on `2ff02054` passed the hands-off passive checks. During the powered trial all 451 pulses completed before the step trigger. Dispensing paused and the vent output asserted. A diagnostic pressure check canceled the return after 40 accounted reverse steps. The report identifies neither the channel nor the failed check. A rejected reading during venting is possible. The trial ended before the home-switch release phase implicated in the customer incident. Print recovery and resumption remain unverified. Both sessions ended on verified released firmware and SAFE 30/30. See LAB-119 for the records.
 
 ##### 1B.3C — Qualify any remaining trigger per regulator
 
-[LAB-120](https://linear.app/labcraft-workspace/issue/LAB-120) · Requires review of 1B.3B results and separate attended authority
+[LAB-120](https://linear.app/labcraft-workspace/issue/LAB-120) · Deferred to 9 with separate attended authority
 
 Credit a fully witnessed natural home only for its actual origin and regulator. If a switch wins, consider a lower diagnostic threshold with a reviewed margin for that channel. If the software limit wins, review an early switch fixture. Never increase or bypass a limit to force contact. Compare pause, switch release, reversal, fresh recovery and next pulse for each remaining path. Production thresholds stay unchanged pending separate evidence and review. Exclude deliberate overpressure, jams and leaks.
 
@@ -155,7 +159,7 @@ Use empty, representative, growing and damaged synthetic histories with simultan
 
 [LAB-104](https://linear.app/labcraft-workspace/issue/LAB-104/3a-investigate-tmc2208-regulator-reversal-and-home-switch-release) · Requires 1B
 
-Trace [regulator homing](../firmware/Core/Src/PressureRegulator.cpp) and [switch release](../firmware/Core/Src/Stepper.cpp). Compare both channels, repeated homes and reversal near maximum travel. Separate requested movement, software-accounted edges, physical observation and switch input. Record coarse detection, stopping distance, direction change, stable release, final position and pressure recovery.
+Trace [regulator homing](../firmware/Core/Src/PressureRegulator.cpp) and [switch release](../firmware/Core/Src/Stepper.cpp). Start offline with the customer's refuel input still asserted after 6,400 accounted backoff steps. Compare the retained traces for both channels. Separate requested movement, software-accounted edges, physical observation and switch input. Record coarse detection, stopping distance, direction change, stable release, final position and pressure recovery where available. Carry missing physical comparisons to 9.
 
 Simulate switch bounce, delayed or absent release, rejected movement, timeouts and cancellation. Preserve the travel guard. Document a supported explanation or the limits of reproduction. A repeatable failure-handling test is required even if the original physical event does not recur.
 
@@ -172,6 +176,8 @@ Route a latched home fault through [Orchestrator.cpp](../firmware/Core/Src/Orche
 [LAB-106](https://linear.app/labcraft-workspace/issue/LAB-106/4-detect-ineffective-pressure-control-and-bound-regulator-recovery) · Requires 1B, 3B
 
 Separate invalid or stale readings, missing drive, ineffective or wrong-way response and slow convergence. When the valve is commanded closed and movement is expected, compare fresh pressure trends with direction and generated travel after measured response lag. Account for venting, settling, dispensing, pauses, reversals and small corrections. Enforce elapsed-time and travel bounds even with intermittent progress.
+
+Test the expected drop during intentional venting separately from closed-valve recovery. Preserve sensor communication, overpressure and travel protections throughout. Require fresh pressure before dispensing. Retain the first failed check, channel, sample age, incoming and previous readings and time relative to the vent command so a diagnostic stop can be distinguished from a failed home.
 
 Inhibit pulses and further commands, limit drive under existing protections, retain diagnostics and permit passive checks first. Require operator acknowledgement before bounded active recovery. Persistent faults stay latched. Require stable readiness, reconciled progress and explicit resume. No automatic board-reset loop.
 
@@ -229,6 +235,8 @@ Reconstruct a prior home failure followed by two connection losses. Prove old ev
 
 Execute the matrix below against the exact candidate. Record the authorized equipment, build identity, fixture, baseline, acceptance limits, trial counts, timing and exceptions. Compare physical observations with committed progress and exported history. Obtain owner disposition for deviations and repeat affected checks after changes.
 
+Include the deferred print return from 1B.3B and the independent extent paths from 1B.3C. Verify the vent transition and return diagnostics offline before the attended checks. Compare with the original measurements and keep qualification images separate from the release binary.
+
 ### 10 — Validate the combined v1.3.5 application and firmware release and rollback
 
 [LAB-114](https://linear.app/labcraft-workspace/issue/LAB-114/10-validate-the-combined-v135-application-and-firmware-release-and) · Requires 9
@@ -245,6 +253,8 @@ Use synthetic faults first. Physical runs cover authorized operating conditions.
 | --- | --- | --- |
 | Pressure recovery delays either half of a pair | No catch-up pulses. A start requires fresh pressure and idle timers. A failed or cancelled timer cannot advance the command as successful. | 1B.2A regression and 1B.2B timing measurements |
 | Healthy sustained array with repeated automatic homes | Both channels recover within reviewed bounds. No false stall, cumulative drift in recorded counts or unacceptable pulse timing change. | 1B.2B, 1B.3 and 9 attended traces |
+| Full print return after a software trigger and each regulator's extent-triggered return | Witness the trigger, pause, vent, reversal, home-switch release, fresh pressure recovery and three resumed pulses for each path. | 9 attended trials covering deferred 1B.3B and 1B.3C |
+| Editable copy and untouched reagent calibration | Apply single-stock, two-stock and fill measurements once. Reload the saved records. Reject stale context and preserve the selection on failure. | 2A model and imaging workflow regressions |
 | Switch stays asserted or motion never starts | A bounded fault identifies regulator and phase. No false success, advancing lookahead or endless soft stop. | 3A and 3B injected failure, normal bench reversal |
 | Fresh but flat, stale, wrong-way or slow pressure | Distinct reason, bounded containment, stable readiness before operator resume. | 4 synthetic traces and representative bench response |
 | Six of ten paired pulses complete, no seventh starts | Persist six once. With the same calibration, offer four only after verified recovery. | 5 and 6B command and reload tests |
