@@ -7690,7 +7690,10 @@ class WellPlateWidget(QtWidgets.QGroupBox):
                     f"Target droplets: {int(concentration or 0)}\n"
                     f"Final concentration: {conc_text}"
                 )
-                if prior:
+                if prior and prior.get("prefix"):
+                    tooltip += "\nBefore recalibration " + " + ".join(
+                        f"{count} × {volume:g} nL" for count, volume in prior["prefix"])
+                elif prior:
                     tooltip += f"\nEarlier estimate {prior['volume_nL']:g} nL per ejection"
                 if suspect:
                     tooltip += "\nDelivery uncertain. Concentration is an estimate."
@@ -16210,6 +16213,28 @@ class ExperimentDesignDialog(QDialog):
         return str(getattr(state, "value", state) or "").strip().casefold()
 
     @staticmethod
+    def _dispense_review_message(intent):
+        binding = intent.dispense
+        result = binding.result
+        count = result.print_completed
+        return (f"Well {intent.well_id} • {intent.stock_id} • head {binding.printer_head_id}\n"
+                f"{result.summary()} Stop reason — {result.reason}.\n\n"
+                f"Record {count} pairs at {binding.effective_volume_nL:g} nL each "
+                f"({count * binding.effective_volume_nL:g} nL estimated)? "
+                f"With this calibration {result.requested - count} pairs will remain for this stock in this well. "
+                "This may complete the experiment. Timer counts cannot prove liquid delivery. "
+                "Cancel if delivery is suspect. No printing will start.")
+
+    def _confirm_dispense_review(self, intent):
+        box = QMessageBox(self)
+        box.setWindowTitle("Review interrupted dispense")
+        box.setTextFormat(Qt.PlainText)
+        box.setText(self._dispense_review_message(intent))
+        box.setStandardButtons(QMessageBox.Yes | QMessageBox.Cancel)
+        box.setDefaultButton(QMessageBox.Cancel)
+        return box.exec() == QMessageBox.Yes
+
+    @staticmethod
     def _user_facing_eligibility_reason(
         eligibility: Mapping[str, Any] | None,
         *,
@@ -16235,6 +16260,11 @@ class ExperimentDesignDialog(QDialog):
                 "Printing is unavailable."
             )
         if status == "blocked_ambiguous_intent":
+            if eligibility.get("dispense_evidence"):
+                guidance = ("Complete machine recovery and homing before review."
+                            if eligibility.get("review_dispense")
+                            else "Delivery remains uncertain. Printing is blocked to prevent duplicate dispensing.")
+                return f"{eligibility['dispense_evidence']} {guidance}"
             return (
                 "The app cannot determine whether some droplets were printed. Printing "
                 "is unavailable to prevent duplicate dispensing."
@@ -16287,7 +16317,7 @@ class ExperimentDesignDialog(QDialog):
                 "eligibility": dict(eligibility),
             }
 
-        if runtime_active:
+        if runtime_active and not eligibility.get("dispense_evidence"):
             return {
                 "state": "runtime_loaded",
                 "action_text": self.ACTION_EXECUTION_LOADED,
@@ -16362,6 +16392,12 @@ class ExperimentDesignDialog(QDialog):
                 "eligibility": dict(eligibility),
             }
 
+        if eligibility.get("review_dispense"):
+            return {
+                "state": "saved_execution", "action_text": "Review interrupted dispense",
+                "action_enabled": True, "plan_state": plan_state, "eligibility": dict(eligibility),
+                "banner_text": self._user_facing_eligibility_reason(eligibility, plan_state=plan_state),
+            }
         can_activate = bool(eligibility.get("can_activate_runtime"))
         if can_activate:
             return {
@@ -19563,6 +19599,7 @@ class ExperimentDesignDialog(QDialog):
         if (
             self._model_execution_is_read_only(self.model)
             and self._model_authoritative_runtime_is_active(self.model)
+            and not (getattr(self.model, "get_execution_resume_eligibility", lambda: {})() or {}).get("review_dispense")
         ):
             self._set_status(
                 "This experiment has started. Its settings are locked and read-only. "
@@ -19628,7 +19665,17 @@ class ExperimentDesignDialog(QDialog):
                 and not eligibility.get("can_resume_hardware")
             )
             try:
-                if can_view_completed:
+                if eligibility.get("review_dispense"):
+                    controller = self.main_window.controller
+                    if not controller.review_interrupted_dispense(self.model, self._confirm_dispense_review):
+                        return
+                    eligibility = self.model.get_execution_resume_eligibility()
+                    can_view_completed = self.model.can_view_completed_execution()
+                if self._model_authoritative_runtime_is_active(self.model):
+                    # The live well was updated in place. Keep current rack assignments.
+                    self.main_window.controller._set_array_run_state(
+                        "resume_ready" if eligibility.get("can_resume_hardware") else "idle")
+                elif can_view_completed:
                     if self.main_window is None or not hasattr(
                         self.main_window, "view_completed_execution"
                     ):
@@ -19663,6 +19710,7 @@ class ExperimentDesignDialog(QDialog):
             except Exception as exc:
                 print(f"[ExperimentDesignDialog] experiment load error: {exc}")
                 message = (
+                    str(exc) if eligibility.get("review_dispense") else
                     "The completed experiment could not be displayed. See the application "
                     "logs for details."
                     if can_view_completed

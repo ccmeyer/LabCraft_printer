@@ -584,6 +584,16 @@ do not reopen completed work. A later revision cannot remove history or
 alter a completed count. Progress and the version 4 calibration document
 retain their existing formats.
 
+Version 3 supports a reviewed partial allocation. A boundary may also
+contain `partial_counts`, a list of unique well ID and positive cumulative
+count pairs for this stock. Those wells are separate from completed wells.
+Each prefix must match a reviewed receipt from an earlier plan revision.
+For every change, price only the additional counts since the previous
+boundary at its previous volume. Apply the current volume to the remainder.
+Preserve all printed counts, including after another interruption or head
+change. The key CSV reports separate counts by stock and volume. Budget
+and concentration calculations sum those contributions.
+
 The updater requires `execution_plan_boundaries_v2` in addition to the two
 capabilities above. Keep all revisions, progress, resume and measurement files
 together. See the [operator workflow and CSV exports](tmc2208_production_reliability_plan.md#2b--record-and-apply-mid-run-recalibration-at-confirmed-well-boundaries).
@@ -765,6 +775,25 @@ If the process stops between steps, reload classification is conservative.
 Progress that includes the whole intent can repair the checkpoint during the
 next explicit activation. Progress that does not include it cannot distinguish
 "not executed" from "executed but not recorded" and blocks resume.
+
+Version 2 binds an outgoing dispense to its controller session, command,
+head, calibration and volume. The terminal result records print and refuel
+starts and completions, phase and reason. Ordinary credit requires success.
+A receipt can survive a lost acknowledgement. New sessions cannot supply
+proof for the old command. Keep unresolved commands pending across reload.
+
+Version 3 adds a nonempty `reviews` list to the checkpoint only after
+explicit operator acceptance. Each entry preserves the original intent with
+the terminal receipt, the original plan revision and a UTC review time. A
+review is possible only for a single matching whole-pair boundary in an
+active plan. The application verifies the original progress fingerprint and
+writes the absolute baseline plus verified pairs to progress first. If this
+write succeeds and checkpoint replacement fails, review is required again.
+Repeating that decision cannot increment the count twice. A reviewed zero
+uses a new intent identity for the next explicit print. A subsequent head or
+volume change must preserve the original receipts. Readers of these plans and
+checkpoints must declare `execution_dispense_recovery_v3`. Do not downgrade by
+removing fields or converting the files.
 
 A confirmed **Stop After Well** is also a durable command boundary. After the
 pause watermark is reached and the firmware queue is confirmed empty, pending

@@ -400,12 +400,21 @@ def build_calibrated_revision(
                     raise ValueError("Calibration progress count is invalid.")
                 if count:
                     if boundary is not None and count != old[sid]:
-                        raise ValueError("A partial allocation prevents mid-run recalibration.")
+                        if (sid != stock_id or dict(boundary.partial_counts).get(well.well_id) != count
+                                or target_counts_by_well[well.well_id].get(sid, 0) < count):
+                            raise ValueError("A partial allocation prevents mid-run recalibration.")
+                        started.add(sid)
+                        continue
                     started.add(sid)
                     if target_counts_by_well[well.well_id].get(sid, 0) != old[sid]:
                         raise ValueError("Calibration changes an allocation already underway.")
         if boundary is not None:
             completed = {wid for wid, added in added_counts_by_well.items() if added.get(stock_id)}
+            partial = dict(boundary.partial_counts)
+            if any(wid not in completed or added_counts_by_well[wid][stock_id] != n
+                   for wid, n in partial.items()):
+                raise ValueError("Calibration requires verified partial counts.")
+            completed -= set(partial)
             if (boundary.stock_id != stock_id or completed != set(boundary.completed_wells)
                     or any(added_counts_by_well[wid][stock_id] != target_counts_by_well[wid][stock_id]
                            for wid in completed)):
@@ -428,10 +437,8 @@ def build_calibrated_revision(
             ExecutionDispense(stock_id=str(target_stock_id), target_dispenses=count)
             for target_stock_id, count in counts.items()
         )
-        local = plan.well_volumes(old_well.well_id, volumes)
-        if boundary and old_well.well_id in boundary.completed_wells:
-            local = plan.well_volumes(old_well.well_id, {**volumes, stock_id: boundary.previous_volume_nL})
-        expected = sum(d.target_dispenses * local[d.stock_id] for d in dispenses)
+        expected = sum(n * volume for d in dispenses for n, volume in plan.dispense_segments(
+            old_well.well_id, d.stock_id, d.target_dispenses, volumes[d.stock_id], boundary))
         wells.append(
             ExecutionWell(
                 well_id=old_well.well_id,

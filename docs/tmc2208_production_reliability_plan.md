@@ -748,6 +748,55 @@ Distinguish orderly shutdown, link loss, ordinary HELLO, hardware reset after re
 
 Apply a proven result once. For a changed calibration retain the earlier contribution at its recorded volume and calculate the remaining target under the new calibration. Recheck rounding and budgets. Uncertain delivery stays visible across disconnect, restart and reload. Never blindly replay a request.
 
+#### Operator procedure and local verification
+
+1. Keep the original experiment and its checkpoint together. An ordinary
+   reconnect starts a session. The app logs a reset request after repeated
+   handshake failures separately from the controller's reset report. Debug
+   text cannot establish a connection. A new session needs a fresh empty
+   queue with reset counters before dispatch. A retained fault still requires
+   its existing recovery sequence.
+2. Follow the indicated recovery steps, including Clear Queue and regulator
+   rehoming where required. Restore motion trust by homing, return the head
+   to the rack and wait for an idle machine. In **Experiment Design** select
+   the original active experiment. Check the reported well, stock, head,
+   separate timer completions and stop reason. A missing receipt, unmatched
+   refuel, unverified start, conflicting evidence or ambiguous legacy queue
+   keeps printing blocked. Preserve the files for review.
+3. **Review interrupted dispense** is available for one matched terminal
+   pair boundary. Cancel if liquid delivery is suspect. Acceptance records
+   only verified pairs and retains the original receipt. The app checks the
+   session, motion trust, files and plate again before writing. It preserves
+   an active rack and updates the affected well in place. After restart it
+   rebuilds the saved setup through normal activation. The last reviewed
+   allocation can complete the experiment. No step sends a print command.
+4. Recheck the loaded head and calibration before explicitly starting the
+   remaining work. Six of ten paired timer completions leave four at the same
+   calibration. At 10 nL each the estimated contribution is 60 nL. For a
+   100 nL target, recalibration to 20 nL leaves two pairs. Check the revised
+   counts, concentration and volume warnings. The key CSV separates the
+   counts for each volume. Counts cannot establish actual liquid transfer.
+
+The [reconciliation code](../FreeRTOS-interface/ExecutionRecovery.py) verifies
+the original plan revision and checkpoint. It writes absolute progress before
+retiring the intent. If a write stops between files, reinspection can offer the
+same decision without duplicating credit. A new HELLO cannot recover a lost
+receipt from a prior session. Hard-aborted runs stay immutable.
+
+**Local checks.** All 1,024 distinct Windows cases passed across communication
+and control (502), application and execution (458), rollback and persistence
+(51) and simulated workflows (13). Tests cover clean and lost links, reset and reconnect,
+late acknowledgments, repeated results, interruption during review, changed
+files or machine state, repeated recalibration and restart. See LAB-109 for
+the revision and evidence. Section 9 retains the attended disconnect, reconnect,
+rehome, tracked array and performance checks using the existing production
+interface. No new firmware sequence or protocol change is required.
+
+**Rollback.** Revert the application change as a unit before deployment.
+Once version 3 data exists, keep the complete experiment and a compatible
+reader with `execution_dispense_recovery_v3`. Never strip receipts or restore
+older progress over a printed plate.
+
 ### 7A — Isolate editable experiment copies from live plate and execution state
 
 [LAB-110](https://linear.app/labcraft-workspace/issue/LAB-110/7a-isolate-editable-experiment-copies-from-live-plate-and-execution) · Requires 2A

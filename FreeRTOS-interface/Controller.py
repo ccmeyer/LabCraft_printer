@@ -12485,6 +12485,39 @@ class Controller(QObject):
             "progress_status": progress_status,
         }
     
+    def _array_recovery_boundary(self):
+        machine = self.model.machine_model
+        if (not machine.is_connected() or not machine.motors_are_enabled()
+                or not machine.motors_are_homed() or machine.is_busy()
+                or self.get_array_run_state() not in {"idle", "resume_ready"}
+                or self.get_queue_clear_state()["state"] in {"pending", "uncertain"}
+                or getattr(self, "_soft_stop_clear_uncertain", False)):
+            return None
+        if (getattr(self, "configuration_safety_guard", None) is not None
+                and not self._configuration_capture_readiness()["ready"]):
+            return None
+        boundary = self.machine.array_recovery_boundary()
+        return (boundary, machine.get_motion_trust_epoch()) if boundary else None
+
+    def review_interrupted_dispense(self, experiment, confirm):
+        boundary = self._array_recovery_boundary()
+        if boundary is None or experiment is not self.model.experiment_model:
+            raise RuntimeError(
+                "Complete fault recovery, enable and home the motors, then wait for an idle queue before review."
+            )
+
+        self.model.validate_dispense_review_rack()
+
+        def verify(intent):
+            if not confirm(intent):
+                return False
+            if experiment is not self.model.experiment_model or boundary != self._array_recovery_boundary():
+                raise RuntimeError("Machine state changed during review. Check recovery and try again.")
+            self.model.validate_dispense_review_rack()
+            return True
+
+        return experiment.review_interrupted_dispense(verify)
+
     def print_array(
         self,
         *,
@@ -12514,6 +12547,12 @@ class Controller(QObject):
             self.error_occurred_signal.emit(
                 "Print Array Unavailable",
                 "This experiment has no durable execution checkpoint. Open a finalized plan before printing.",
+            )
+            return
+        if capability is True and not self._array_recovery_boundary():
+            self.error_occurred_signal.emit(
+                "Print Array Unavailable",
+                "Complete fault recovery and homing, then wait for an idle machine and a confirmed empty queue.",
             )
             return
         audit_reconciler = getattr(
@@ -12674,6 +12713,13 @@ class Controller(QObject):
                     "The loaded printer head or its saved calibration does not match this "
                     "experiment. Printing is unavailable."
                 )
+                eligibility = getattr(experiment_model, "get_execution_resume_eligibility", lambda: None)() or {}
+                if eligibility.get("dispense_evidence"):
+                    message = eligibility["dispense_evidence"] + (
+                        " Open Experiment Design to review the interrupted dispense."
+                        if eligibility.get("review_dispense") else
+                        " Delivery is uncertain. Printing is blocked to prevent duplicate dispensing."
+                    )
                 self.error_occurred_signal.emit("Error", message)
                 print(f"Cannot print: {technical_message}")
                 return

@@ -549,6 +549,10 @@ in its own rollback floor. The first version-4 calibration release requires
 `execution_calibrations_v4` and `execution_volume_budget_v1`. Releases with mid-run
 recalibration also require `execution_plan_boundaries_v2`. Releases recording
 paired valve outcomes additionally require `execution_dispense_results_v2`.
+Readers that support review of interrupted dispenses require
+`execution_dispense_recovery_v3`. Verify a reviewed v3 checkpoint across
+rollback, including a recalibrated partial allocation and its original
+receipt. Refuse rollback to a reader that lacks the capability.
 Verify a clean and an interrupted v2 execution checkpoint after rollback.
 The interrupted well must retain its binding, counts and phase without
 completion credit or automatic replay. Include a stopped

@@ -4985,6 +4985,8 @@ class Machine(QObject):
         self.regulator_motion_fault = None
         self.regulator_recovery_state = "idle"
         self._regulator_session = 0
+        self._idle_dispense_frontier = None
+        self._idle_dispense_at_ns = 0
         self._pending_dispense = None
         self._regulator_receipt = None
         self._regulator_clear_counters = None
@@ -5670,7 +5672,7 @@ class Machine(QObject):
             pass
 
     def connect_board(self, port):
-        if self._disconnect_in_progress:
+        if self._disconnect_in_progress or self._transport_ready:
             return False
         if getattr(self, "_transport_fault_report", None):
             message = (
@@ -5775,6 +5777,9 @@ class Machine(QObject):
             self._set_regulator_recovery("unavailable")
             self.error_occurred.emit("The connected firmware cannot verify the pending regulator recovery.")
         self._ever_transport_ready = True
+        self._record_black_box_event("hello_accepted", {
+            "session": self._regulator_session, "attempt": self._connection_attempts + 1,
+        })
         self._command_queue_blocked_reason = None
         # Firmware HELLO clears ordinary pause state but deliberately retains
         # the XY motion latch. Only the depth-bearing chunk can distinguish it.
@@ -5801,6 +5806,9 @@ class Machine(QObject):
         elif self._connection_attempts < 6:
             self._connection_attempts += 1
             self._teardown_transport_for_retry()
+            self._record_black_box_event("handshake_hardware_reset_requested", {
+                "attempt": self._connection_attempts,
+            })
             self.reset_mcu_board()
             print(f"Resetting board and retrying connection ({self._connection_attempts}/6)…")
             self.connect_board(self.port)
@@ -7095,6 +7103,10 @@ class Machine(QObject):
     def _invalidate_regulator_session(self):
         self._pending_dispense = None
         self._regulator_session = 0
+        self._idle_dispense_frontier = None
+        self._idle_dispense_at_ns = 0
+        self.homed = False
+        self.location = "Unknown"
         self._regulator_clear_counters = None
         self._regulator_receipt = self._regulator_request = None
         self._regulator_timer.stop()
@@ -7169,6 +7181,20 @@ class Machine(QObject):
         required = TRANSPORT_CAP_REGULATOR_MOTION | TRANSPORT_CAP_DISPENSE_RESULT
         return bool(self._transport_ready and self._regulator_session and
                     self._transport_capabilities & required == required)
+
+    def array_recovery_boundary(self):
+        """Return a session-bound idle frontier, never a proof of delivered pulses."""
+        if (not self.supports_dispense_results or self._disconnect_in_progress
+                or self._awaiting_first_status_after_hello or self._session_recovery_in_progress
+                or self.regulator_motion_fault or self.get_xy_motion_recovery_state() != "idle"
+                or self._transport_fault_report or self._pending_clear_request
+                or self._waiting_for_post_clear_status or self._pending_dispense
+                or self._command_queue_blocked_reason or self._tx_paused or self._sequence_pause
+                or self.command_queue.queue or self._idle_dispense_frontier != self.command_queue.command_number
+                or time.monotonic_ns() - self._idle_dispense_at_ns >= self._mcu_response_timeout_ms * 1_000_000
+                or not self._reader_dispatch_ready()):
+            return None
+        return self._regulator_session, self._idle_dispense_frontier
 
     def _observe_dispense_result(self, data, motion):
         """Process evidence before fault handling can retire the local queue.
@@ -7695,7 +7721,9 @@ class Machine(QObject):
             if fault_candidate is not None:
                 self._awaiting_first_status_after_hello = False
                 fault_report = self._latch_xy_motion_fault(fault_candidate)
-            elif reconnect_status and not data["Transport_paused"] and not data["Pause_watermark_reached"]:
+            elif (reconnect_status and not data["Transport_paused"] and not data["Pause_watermark_reached"]
+                  and data.get("Pause_after_seq32", 0) == 0 and all(data[k] == 0 for k in (
+                      "cmd_depth", "Last_accepted", "Current_command", "Last_retired", "Last_completed"))):
                 self._awaiting_first_status_after_hello = False
                 if self._pending_clear_request is None:
                     self._tx_paused = False
@@ -7735,6 +7763,16 @@ class Machine(QObject):
                 # Transport synchronization cannot establish a regulator reference.
                 self._tx_paused = True
                 release_after_status = False
+            if self.supports_dispense_results:
+                if "cmd_depth" in data:
+                    settled = (self._has_reconnect_gantry_status(data) and self._regulator_queue_empty(data)
+                               and not data["Transport_paused"] and not self._awaiting_first_status_after_hello)
+                    self._idle_dispense_frontier = data["Last_retired"] if settled else None
+                    self._idle_dispense_at_ns = data.get("__host_rx_monotonic_ns") or observed_monotonic_ns
+                elif (data.get("Transport_paused") or data.get("Pause_watermark_reached")
+                      or any(data.get(key) != self._idle_dispense_frontier for key in (
+                          "Current_command", "Last_accepted", "Last_retired"))):
+                    self._idle_dispense_frontier = None
             self.status_updated.emit(data)
             if fault_report is not None:
                 self.command_queue.cancel_nonterminal_commands()
@@ -7747,14 +7785,11 @@ class Machine(QObject):
         """
         Handle a line received from the log reader.
         """
-        # Here you can process the log line, e.g., print it or emit a signal
-        if "HELLO_ACK" in line:
-            print("HELLO_ACK received, machine is ready.")
-            self.machine_connected_signal.emit(True)
-        # print(f"Log line received: {line}")
+        # Debug text is never a correlated transport acknowledgement.
+        pass
 
     def update_command_numbers(self,current_command,last_completed,last_accepted=None,last_retired=None):
-        if getattr(self, "regulator_motion_fault", None):
+        if self._awaiting_first_status_after_hello or getattr(self, "regulator_motion_fault", None):
             return
         self.command_queue.update_command_status(
             current_command,

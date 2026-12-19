@@ -204,6 +204,9 @@ def _validate_canonical_progress_wells(
 
 def _validate_calibration_boundaries(plan, wells):
     for boundary in plan.calibration_boundaries:
+        for wid, count in boundary.partial_counts:
+            if wells[wid]["reagents"][boundary.stock_id]["added_droplets"] < count:
+                raise _error(f"progress.{wid}", "cannot remove reviewed pulses")
         for wid in boundary.completed_wells:
             row = wells[wid]["reagents"][boundary.stock_id]
             if row["added_droplets"] != row["target_droplets"]:
@@ -492,6 +495,9 @@ def copy_execution_progress_payload(
     target = targets[stock_id]
     if added > target:
         raise _error("added_droplets", "exceeds the frozen target")
+    if any(b.stock_id == stock_id and added < dict(b.partial_counts).get(well_id, 0)
+           for b in plan.calibration_boundaries):
+        raise _error("added_droplets", "cannot remove reviewed pulses")
     if added != target and any(
             b.stock_id == stock_id and well_id in b.completed_wells for b in plan.calibration_boundaries):
         raise _error("added_droplets", "cannot reopen a completed calibration boundary")

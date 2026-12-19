@@ -94,6 +94,7 @@ from AuthoritativeExecutionLoad import (
     inspect_authoritative_execution,
     reconcile_authoritative_execution_runtime,
 )
+from ExecutionRecovery import review_candidate, reconcile_review
 from ExecutionResumeStore import (
     ExecutionResumeDocument,
     progress_fingerprint,
@@ -10379,7 +10380,12 @@ class ExperimentModel(QObject):
             "affected_rows": affected_rows,
         }
 
-    def _execution_well_volumes(self, plan, overrides=None):
+    @staticmethod
+    def _partial_volume(plan, well_id, stock, added):
+        return sum(n * v for n, v in plan.dispense_segments(
+            well_id, stock.stock_id, added, stock.effective_volume_nL))
+
+    def _execution_well_volumes(self, plan, overrides=None, counts=None):
         """Apply proposed volumes only to unstarted allocations, then resolve earlier passes."""
         current = {s.stock_id: s.effective_volume_nL for s in plan.stocks}
         history = getattr(plan, "calibration_boundaries", ())
@@ -10393,7 +10399,18 @@ class ExperimentModel(QObject):
             proposed = {sid: v for sid, v in (overrides or {}).items()
                         if not reagents.get(sid, {}).get("added_droplets")}
             volumes = {**current, **proposed}
-            result[wid] = plan.well_volumes(wid, volumes) if history else volumes
+            allocation = counts[wid] if counts is not None else None
+            result[wid] = plan.well_volumes(wid, volumes, allocation) if history else volumes
+            for sid, proposed_volume in (overrides or {}).items():
+                row = reagents.get(sid, {})
+                added = row.get("added_droplets", 0)
+                if allocation and 0 < added < row["target_droplets"]:
+                    stock = next(s for s in plan.stocks if s.stock_id == sid)
+                    fixed = self._partial_volume(plan, wid, stock, added)
+                    target = allocation[sid]
+                    if target < added:
+                        raise RuntimeError("Recalibration would discard reviewed pulses.")
+                    result[wid][sid] = (fixed + (target - added) * proposed_volume) / target
         return result
 
     def _calibration_volume_warning_for_execution_counts(
@@ -10415,7 +10432,7 @@ class ExperimentModel(QObject):
                 )
             volumes[stock_id] = float(value)
 
-        by_well = self._execution_well_volumes(plan, effective_volume_overrides_nL)
+        by_well = self._execution_well_volumes(plan, effective_volume_overrides_nL, target_counts_by_well)
         rows = []
         for well in plan.wells:
             counts = target_counts_by_well.get(well.well_id)
@@ -10759,7 +10776,7 @@ class ExperimentModel(QObject):
         return {"plan": plan, "files": identities, "revisions": revisions, "live": copy.deepcopy(live)}
 
     def _calibration_volume_shortfall(self, plan, counts, overrides=None):
-        by_well = self._execution_well_volumes(plan, overrides)
+        by_well = self._execution_well_volumes(plan, overrides, counts)
         target = plan.volume_basis.target_printed_volume_nL
         rows = []
         for well in plan.wells:
@@ -10780,7 +10797,7 @@ class ExperimentModel(QObject):
         Starting concentrations describe amounts on the design final-volume basis.
         Preserve those amounts and the configured nonprinted liquid volume.
         """
-        by_well = self._execution_well_volumes(plan, overrides)
+        by_well = self._execution_well_volumes(plan, overrides, counts)
         stocks = {s.stock_id: s for s in plan.stocks}
         final = plan.volume_basis.final_reaction_volume_nL
         nonprinted = max(0.0, final - plan.volume_basis.target_printed_volume_nL)
@@ -14829,8 +14846,17 @@ class ExperimentModel(QObject):
         if bundle is None:
             return None
         eligibility = bundle.eligibility
+        candidate = review_candidate(bundle)
+        evidence = []
+        if eligibility.status == "blocked_ambiguous_intent":
+            for intent in bundle.resume.intents:
+                result = intent.dispense and intent.dispense.result
+                detail = result.summary() if result else "No verified terminal result. Delivery is uncertain."
+                evidence.append(f"{intent.well_id} / {intent.stock_id} — {detail}")
         return {
             "status": eligibility.status,
+            **({"dispense_evidence": " ".join(evidence)} if evidence else {}),
+            **({"review_dispense": True} if candidate else {}),
             "can_activate_runtime": eligibility.can_activate_runtime,
             "can_start_hardware": eligibility.can_start_hardware,
             "can_resume_hardware": eligibility.can_resume_hardware,
@@ -15643,6 +15669,76 @@ class ExperimentModel(QObject):
         self.set_execution_plan_sync_error(None)
         return bundle
 
+    def _review_live_well(self, bundle, intent):
+        """A live review must never replace unrelated work or change the rack."""
+        if not self.is_authoritative_execution_runtime_active():
+            return None
+        if self._guard_authoritative_runtime_session().bundle != bundle:
+            raise RuntimeError("The active execution changed. Reload the experiment.")
+        self._validate_runtime_matches_execution_plan(bundle.plan)
+        live = self._well_entries_from_progress_payload(self._build_progress_payload_from_runtime())
+        for wid, well in bundle.progress_wells.items():
+            for sid, row in well["reagents"].items():
+                current = live[wid]["reagents"][sid]
+                if (current["target_droplets"] != row["target_droplets"]
+                        or current["added_droplets"] != row["added_droplets"]):
+                    raise RuntimeError("Live well counts differ from saved progress. Reload before review.")
+        return self._runtime_well_plate.get_well(intent.well_id)
+
+    def review_interrupted_dispense(self, confirm):
+        """Reconcile one interrupted command after a fresh, explicit decision."""
+        files, revisions = self._capture_authoritative_runtime_files()
+        bundle = self.get_authoritative_execution_bundle()
+        intent = review_candidate(bundle) if bundle else None
+        with open(self.experiment_file_path, encoding="utf-8") as handle:
+            inspected = inspect_authoritative_execution(self.experiment_dir_path, json.load(handle))
+        if intent is None or bundle != inspected:
+            raise RuntimeError("Reload the experiment before reviewing an interrupted dispense.")
+        live_well = self._review_live_well(bundle, intent)
+        if confirm(intent) is not True:
+            return False
+        if (self.get_authoritative_execution_bundle() != bundle
+                or self._review_live_well(bundle, intent) is not live_well):
+            raise RuntimeError("The selected experiment changed during review.")
+        payload, document = reconcile_review(bundle, intent)
+        self._guard_authoritative_transition_files(
+            expected_identities=files, expected_revision_names=revisions, detail="dispense review")
+        self._invalidate_authoritative_runtime_session()
+        self._authoritative_runtime_active = False
+        self._execution_plan_reload_read_only = True
+        try:
+            # The pending intent remains authoritative through a crash between replacements.
+            if payload != bundle.progress_payload:
+                self._write_authoritative_transition_progress(payload)
+                files, revisions = self._accept_authoritative_transition_writes(
+                    expected_identities=files, expected_revision_names=revisions,
+                    changed_names={"progress.json"}, resulting_revision_names=revisions,
+                    detail="dispense review")
+                with open(self.progress_file_path, encoding="utf-8") as handle:
+                    if json.load(handle) != payload:
+                        raise RuntimeError("Could not verify recovered progress.")
+            self._guard_authoritative_transition_files(
+                expected_identities=files, expected_revision_names=revisions, detail="dispense checkpoint")
+            self._write_authoritative_transition_resume(document)
+            saved = self._refresh_authoritative_execution_bundle()
+            if saved.resume != document or saved.progress_payload != payload:
+                raise RuntimeError("Could not verify recovered checkpoint.")
+            if live_well is not None or saved.eligibility.status == "complete":
+                self._start_authoritative_runtime_session(saved)
+            if saved.eligibility.status == "complete":
+                self._complete_authoritative_execution_cached("reviewed_final_dispense")
+            if live_well is not None:
+                reagent = live_well.get_assigned_reaction().get_all_reagents()[intent.stock_id]
+                reagent.added_droplets = document.reviews[-1].added
+                reagent.is_complete()
+                self._authoritative_runtime_active = saved.eligibility.status != "complete"
+                live_well.state_changed.emit(intent.well_id)
+            return True
+        except Exception as exc:
+            self._invalidate_authoritative_runtime_session()
+            self.set_execution_plan_sync_error(exc)
+            raise
+
     def ensure_execution_resume_checkpoint(self):
         """Create or repair a checkpoint only during explicit runtime activation."""
         bundle = self._refresh_authoritative_execution_bundle()
@@ -15693,6 +15789,8 @@ class ExperimentModel(QObject):
             return None
         session = self._require_authoritative_runtime_session()
         document = session.resume
+        if any(i.dispense and i.status == "pending" for i in document.intents):
+            raise RuntimeError("Review the pending dispense before issuing another command.")
         progress_well = self.progress_data.get(well_id)
         if not isinstance(progress_well, dict):
             raise RuntimeError(f"Unknown authoritative well {well_id!r}.")
@@ -16063,6 +16161,19 @@ class ExperimentModel(QObject):
         plan = self.get_execution_plan_snapshot()
         return bool(plan is not None and plan.state is not ExecutionPlanState.PREPARED)
 
+    @staticmethod
+    def _reviewed_partial_counts(stock_id, context):
+        if not context or not context.get("resume"):
+            return {}
+        result = {}
+        for entry in ExecutionResumeDocument.from_dict(context["resume"]).reviews:
+            intent = entry.intent
+            if intent.stock_id == stock_id:
+                row = context["progress"][intent.well_id]["reagents"][stock_id]
+                if 0 < entry.added == row["added_droplets"] < row["target_droplets"]:
+                    result[intent.well_id] = entry.added
+        return result
+
     def _completed_calibration_wells(self, plan, stock_id, context):
         """Only a clean, durable checkpoint may separate two calibration passes."""
         if (plan.state is not ExecutionPlanState.ACTIVE or not context
@@ -16080,18 +16191,22 @@ class ExperimentModel(QObject):
         if not stock.printer_head_id:
             raise RuntimeError("The previous head identity is unavailable.")
         completed = []
+        partial = self._reviewed_partial_counts(stock_id, context)
         remaining = False
         for wid, well in progress.items():
             for sid, row in well["reagents"].items():
                 added, target = row["added_droplets"], row["target_droplets"]
                 if 0 < added < target:
+                    if sid == stock_id and partial.get(wid) == added:
+                        remaining = True
+                        continue
                     raise RuntimeError(f"Well {wid} has a partially printed stock. Reconcile it before recalibrating.")
                 if sid == stock_id and target:
                     if added:
                         completed.append(wid)
                     else:
                         remaining = True
-        if not completed or not remaining:
+        if not (completed or partial) or not remaining:
             raise RuntimeError("Recalibration requires completed and remaining wells for this stock.")
         return tuple(sorted(completed))
 
@@ -16770,14 +16885,20 @@ class ExperimentModel(QObject):
         return frame.reindex(sorted(frame.columns), axis=1)
 
     def _execution_key_dataframe(self, plan):
-        volumes = self._execution_well_volumes(plan)
+        volumes = {s.stock_id: s.effective_volume_nL for s in plan.stocks}
         # Mixed passes can differ by less than 0.1 nL. Keep their columns distinct.
         def volume_label(value):
             return str(float(value)) if plan.calibration_boundaries else f"{value:.1f}"
 
-        rows = {well.well_id: {
-            f"{d.stock_id}_{volume_label(volumes[well.well_id][d.stock_id])}nL": d.target_dispenses
-            for d in well.dispenses} for well in plan.wells}
+        rows = {}
+        for well in plan.wells:
+            row = rows[well.well_id] = {}
+            for d in well.dispenses:
+                sid = d.stock_id
+                segments = list(plan.dispense_segments(well.well_id, sid, d.target_dispenses, volumes[sid]))
+                for n, v in segments or [(0, volumes[sid])]:
+                    column = f"{sid}_{volume_label(v)}nL"
+                    row[column] = row.get(column, 0) + n
         key_df = pd.DataFrame.from_dict(rows, orient="index").fillna(0).astype(int)
         return key_df.reindex(sorted(key_df.columns), axis=1)
 
@@ -17649,8 +17770,14 @@ class ExperimentModel(QObject):
                     0.0,
                     plan.volume_basis.target_printed_volume_nL - nonfill_volume,
                 )
-                fill_count = max(0, int(round(remaining / new_volume_nL)))
-                fill_count = self._preserve_started_fill_count(well, stock.stock_id, fill_count, progress)
+                added = progress.get(well.well_id, {}).get("reagents", {}).get(
+                    stock.stock_id, {}).get("added_droplets", 0)
+                if 0 < added < counts.get(stock.stock_id, 0):
+                    fixed = self._partial_volume(plan, well.well_id, stock, added)
+                    fill_count = added + max(0, int(round((remaining - fixed) / new_volume_nL)))
+                else:
+                    fill_count = max(0, int(round(remaining / new_volume_nL)))
+                    fill_count = self._preserve_started_fill_count(well, stock.stock_id, fill_count, progress)
                 if fill_count > 0 or fill_stock.stock_id in counts:
                     counts[fill_stock.stock_id] = fill_count
                 else:
@@ -17678,7 +17805,10 @@ class ExperimentModel(QObject):
             stock_volumes = by_well[well.well_id]
             old_counts = {item.stock_id: item.target_dispenses for item in well.dispenses}
             counts = dict(old_counts)
-            if progress.get(well.well_id, {}).get("reagents", {}).get(stock.stock_id, {}).get("added_droplets"):
+            added = progress.get(well.well_id, {}).get("reagents", {}).get(
+                stock.stock_id, {}).get("added_droplets", 0)
+            fixed = self._partial_volume(plan, well.well_id, stock, added) if added else 0.0
+            if added and added == counts[stock.stock_id]:
                 results[well.well_id] = counts
                 continue
             if option is None:
@@ -17693,7 +17823,10 @@ class ExperimentModel(QObject):
                 starting = float(getattr(option, "starting_conc", 0.0) or 0.0)
                 target_add = max(0.0, float(target) - starting)
                 delta = stock.concentration * float(new_volume_nL) / plan.volume_basis.final_reaction_volume_nL
-                new_count = max(0, int(round(target_add / delta))) if delta > 0 else 0
+                prior = stock.concentration * fixed / plan.volume_basis.final_reaction_volume_nL
+                new_count = added + (max(0, int(round((target_add - prior) / delta))) if delta > 0 else 0)
+            if added and new_count:
+                stock_volumes[stock.stock_id] = (fixed + (new_count - added) * new_volume_nL) / new_count
             if new_count > 0 or stock.stock_id in counts:
                 counts[stock.stock_id] = new_count
             else:
@@ -17786,7 +17919,8 @@ class ExperimentModel(QObject):
                 )
             pair = mapping[target_key]
             started = progress.get(well.well_id, {}).get("reagents", {})
-            if started.get(selected, {}).get("added_droplets"):
+            added = started.get(selected, {}).get("added_droplets", 0)
+            if added and added == counts[selected]:
                 results[well.well_id] = counts
                 continue
             # Replicates can now differ. Price each fixed leg at its own historical volume.
@@ -17799,13 +17933,24 @@ class ExperimentModel(QObject):
                             if sid not in stock_ids and (not fill_stock or sid != fill_stock.stock_id))
                 start = next(row["starting"] for row in requantized["rows"]
                              if self._normalize_target_key(row["target_final"]) == target_key)
+                prefix = 0.0
+                if added:
+                    prefix = self._partial_volume(plan, well.well_id, stock_lookup[selected], added)
+                    start += stock_lookup[selected].concentration * prefix / plan.volume_basis.final_reaction_volume_nL
+                    volumes[selected] = selected_volume
+                    counts[selected] -= added
                 pair_volumes = tuple(volumes[sid] for sid in stock_ids)
                 deltas = tuple(stock_lookup[sid].concentration * volumes[sid]
                                / plan.volume_basis.final_reaction_volume_nL for sid in stock_ids)
                 pair, _ = self._nearest_execution_pair(
                     max(0.0, float(reaction[key]) - start), deltas, pair_volumes,
                     tuple(counts.get(sid, 0) for sid in stock_ids), fixed,
-                    volume_limit=warning_threshold - other - fixed_fill)
+                    volume_limit=warning_threshold - other - fixed_fill - prefix)
+                if added:
+                    pair = list(pair)
+                    i = stock_ids.index(selected)
+                    volumes[selected] = (prefix + pair[i] * selected_volume) / (added + pair[i])
+                    pair[i] += added
             for index, stock_id in enumerate(stock_ids):
                 count = int(pair[index])
                 if (requantized.get("requantization_mode") == "constrained"
@@ -17849,6 +17994,7 @@ class ExperimentModel(QObject):
         *,
         required_unprinted_stock_ids: Iterable[str] = (),
         preserve_started_allocations: bool = False,
+        boundary=None,
     ) -> None:
         progress_payload = self.return_progress_data()
         progress_wells = self._well_entries_from_progress_payload(progress_payload)
@@ -17881,7 +18027,9 @@ class ExperimentModel(QObject):
                         f"Calibration cannot change {stock_id!r} after it dispensed droplets."
                     )
                 original = next((d.target_dispenses for d in well.dispenses if d.stock_id == stock_id), 0)
-                if preserve_started_allocations and added > 0 and int(target_count) != original:
+                reviewed = (boundary and boundary.stock_id == stock_id
+                            and dict(boundary.partial_counts).get(well.well_id) == added)
+                if preserve_started_allocations and added > 0 and int(target_count) != original and not reviewed:
                     raise RuntimeError(
                         f"Calibration cannot change an allocation already underway: {well.well_id}/{stock_id}."
                     )
@@ -18241,13 +18389,14 @@ class ExperimentModel(QObject):
                 previous_head_id=stock.printer_head_id, previous_volume_nL=stock.effective_volume_nL,
                 record_id=record_id, printer_head_id=printer_head_id, volume_nL=new_effective_volume_nL,
                 completed_wells=self._completed_calibration_wells(plan, stock_id, calculation_context),
+                partial_counts=tuple(self._reviewed_partial_counts(stock_id, calculation_context).items()),
                 suspect_wells=approval.suspect_wells,
             )
         self._validate_calibrated_target_counts_against_progress(
             plan,
             target_counts,
             required_unprinted_stock_ids=required_unprinted_stock_ids,
-            preserve_started_allocations=True,
+            preserve_started_allocations=True, boundary=boundary,
         )
         candidate = build_calibrated_revision(
             plan,
@@ -18302,7 +18451,7 @@ class ExperimentModel(QObject):
                 self.validate_calibration_execution_context(calculation_context)
                 self._validate_calibrated_target_counts_against_progress(
                     plan, target_counts, required_unprinted_stock_ids=required_unprinted_stock_ids,
-                    preserve_started_allocations=True,
+                    preserve_started_allocations=True, boundary=boundary,
                 )
                 existing_record = document.records.get(record_id)
                 if existing_record is not None and existing_record != record:
@@ -19501,7 +19650,7 @@ class ExperimentModel(QObject):
                 },
             )
             prior = self._execution_well_volumes(plan)
-            proposed = self._execution_well_volumes(plan, {fill_stock.stock_id: new_fill_droplet_nL})
+            proposed = self._execution_well_volumes(plan, {fill_stock.stock_id: new_fill_droplet_nL}, new_counts)
             printed_nL_old = sum(c.get(fill_stock.stock_id, 0) * prior[wid][fill_stock.stock_id]
                                  for wid, c in old_counts.items())
             printed_nL_new = sum(c.get(fill_stock.stock_id, 0) * proposed[wid][fill_stock.stock_id]
@@ -23358,7 +23507,8 @@ class MachineModel(QObject):
 
     def connect_machine(self):
         print("Model connect")
-        self._advance_motion_trust_epoch()
+        # A fresh HELLO has no coordinate evidence, even without a reboot.
+        self.reset_home_status()
         self.machine_connected = True
         self.machine_state_updated.emit(self.machine_connected)
 
@@ -25280,6 +25430,9 @@ class Model(QObject):
                 continue
             for wid in event.completed_wells:
                 history.setdefault(wid, {"volume_nL": event.previous_volume_nL, "suspect": False})
+            for wid, count in event.partial_counts:
+                item = history.setdefault(wid, {"volume_nL": event.previous_volume_nL, "suspect": False})
+                item["prefix"] = tuple(plan.dispense_segments(wid, stock_id, count, event.previous_volume_nL))
             for wid in event.suspect_wells:
                 history[wid]["suspect"] = True
         return history
@@ -25742,6 +25895,18 @@ class Model(QObject):
             "restored_assigned_head_count": restored_assigned,
             "restored_unassigned_head_count": restored_unassigned,
         }
+
+    def validate_dispense_review_rack(self):
+        """Check the same rack invariants as activation before accepting a review."""
+        plan = self.experiment_model.get_execution_plan_snapshot()
+        if self.rack_model.get_gripper_printer_head() is not None:
+            raise RuntimeError("Return the printer head to the rack before reviewing the interrupted dispense.")
+        if self.experiment_model.is_authoritative_execution_runtime_active():
+            if getattr(self, "_rack_runtime_plan_id", None) != plan.plan_id:
+                raise RuntimeError("The rack does not belong to the interrupted experiment.")
+            return
+        self._capture_same_session_rack_snapshot(
+            plan_id=plan.plan_id, target_stock_ids=[s.stock_id for s in plan.stocks])
 
     def load_authoritative_execution_runtime(self):
         """Explicitly activate a validated execution bundle without regenerating it."""

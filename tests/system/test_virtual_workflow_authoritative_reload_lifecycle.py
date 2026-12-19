@@ -109,10 +109,10 @@ def test_authoritative_reload_resume_direct_oracle_report_passes(
     assert evidence["checks"]["eligibility_ready_to_resume"]
     assert evidence["checks"]["finish_enabled"]
     assert evidence["checks"]["read_only_guidance"]
-    assert evidence["checks"]["action_is_load_execution"]
+    assert evidence["checks"]["action_is_load_experiment"]
     assert evidence["checks"]["visible_lock_banner"]
     assert evidence["action_label"] == "Load Experiment"
-    assert "without starting or resuming printing" in evidence["banner_text"]
+    assert "will not start or resume automatically" in evidence["banner_text"]
     identity = evidence["design_identity"]
     assert identity["disk_design_sha256"] == identity["plan_design_sha256"]
     activation = next(
