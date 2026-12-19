@@ -3771,6 +3771,15 @@ _REGULATOR_FAILURES = (
     "stepping ended early", "the endpoint did not match", "the home switch was not detected",
     "the home switch did not release", "the step timer stopped", "step counts stopped advancing",
     "an unexpected limit was detected", "the reference could not be verified",
+    "the pressure readings were invalid", "the pressure readings stopped updating",
+    "pressure changed too little while the regulator was stepping",
+    "pressure moved in the wrong direction",
+    "pressure did not stabilize before the time limit",
+    "the regulator reached its recovery travel limit",
+    "the vent was still open when pressure was required",
+    "the overpressure protection tripped",
+    "another home was triggered before pressure recovered",
+    "pressure control was unavailable",
 )
 
 
@@ -3787,6 +3796,7 @@ def decode_regulator_motion(raw):
     elif (
         channel > 2 or not 0 < phase < len(_REGULATOR_PHASES)
         or not 0 < reason < len(_REGULATOR_FAILURES)
+        or (reason >= 11 and (phase != 10 or channel > 1))
         or bool(opcode) != bool(interrupted)
         or (interrupted and completed >= interrupted)
         or (state == 1 and clear_seq)

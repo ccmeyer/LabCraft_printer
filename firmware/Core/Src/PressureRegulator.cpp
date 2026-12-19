@@ -1087,10 +1087,7 @@ void PressureRegulator::logPressureFailure(const PressureResponse::Evidence& e, 
 }
 
 void PressureRegulator::pressureFailed(const PressureResponse::Evidence& evidence) {
-  using Failure = PressureResponse::Failure;
-  using Reason = RegulatorMotion::Reason;
-  const auto reason = evidence.failure == Failure::Slow || evidence.failure == Failure::Flat
-      ? Reason::Timeout : Reason::InvalidReference;
+  const auto reason = PressureResponse::wireReason(evidence.failure);
   Orchestrator::reportRegulatorFault(_sensorPort, RegulatorMotion::Phase::Regulation, reason, &evidence);
   _pressureOk = false;
   _pulseReadiness = {};

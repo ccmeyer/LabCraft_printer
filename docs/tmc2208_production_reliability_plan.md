@@ -225,7 +225,17 @@ The comparison delay exceeds twice the observed five-count lag on each channel. 
 
 An invalid sample or one older than 20 ms immediately inhibits pressure-driven stepping and dispensing on that channel. Three fresh conversions allow transient recovery. Persistent bad readings latch after 150 ms. Only a fresh, in-range downward step from above 1,725 to at least 1,550 during the first 100 ms of a commanded and asserted vent can exceed the normal slew check. Communication, status bits, rails, upward spikes, overpressure and diagnostic range checks remain active. After vent closure, activation or a target change, require at least two distinct fresh in-band conversions newer than that boundary. A second automatic limit home before recovery is a fault.
 
-**Operator and evidence.** Use the [3B recovery procedure](../README.md#when-a-regulator-stops). The existing status identifies the channel, phase and general failure. The controller log adds the exact check, source (control or diagnostic), channel (0 print, 1 refuel), age, incoming and previous raw values, rejection code, vent state and milliseconds since its last opening (`UINT32_MAX` if none). Control failures retain the first evidence in RAM until successful recovery or board reset. Save the log for post-reset diagnosis. The staged diagnostic records the pressure failure before teardown. The historical print stop still lacks this evidence.
+**Operator and evidence.** Use the [3B recovery procedure](../README.md#when-a-regulator-stops). The owner authorized ten additional reasons in byte 4 (zero-based) of the existing 31-byte v1 status. The app shows the first observation in the fault message, recovery bar and interrupted array audit. Commands and operator confirmations are unchanged.
+
+| Reason | Controller observation |
+| --- | --- |
+| 11 / 12 | Invalid conversion or acquisition / stale readings |
+| 13 / 14 | Insufficient change / wrong direction |
+| 15 / 16 | Time limit / cumulative travel limit |
+| 17 / 18 | Vent open when pressure was required / overpressure trip |
+| 19 / 20 | Repeated home before readiness / pressure control unavailable |
+
+These reasons require phase 10 (regulation) and port 0 or 1. Earlier reasons 1–10 retain their meaning. An intermediate 3B app rejects unfamiliar reasons and blocks transport. Pair the updated app and firmware. The controller log adds the exact check, source (control or diagnostic), channel (0 print, 1 refuel), age, incoming and previous raw values, rejection code, vent state and milliseconds since its last opening (`UINT32_MAX` if none). Control failures retain the first evidence in RAM until successful recovery or board reset. Save the log for post-reset diagnosis. The staged diagnostic records the pressure failure before teardown. The historical print stop still lacks this evidence.
 
 After separate operator confirmations, check both channels passively before moving. Require three new readings from each within 500 ms before homing, then three more within 500 ms after homing, each channel within 1,550–1,725 and a 12-count spread. These checks use the staging ambient envelope and reject a latched safety fault. A successful ambient check cannot establish response under load. The user must deliberately restart pressure control and printing. The interrupted well still requires review.
 

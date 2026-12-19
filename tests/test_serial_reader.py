@@ -134,6 +134,26 @@ class FakeSerial:
         self.is_open = False
 
 
+def test_pressure_reasons_decode_the_same_v1_records_as_firmware(qapp):
+    reasons = ("invalid", "stopped updating", "too little", "wrong direction", "time limit",
+               "travel limit", "vent", "overpressure", "another home", "unavailable")
+    # Matches V1ReasonsStayDistinctInTheLatchedRecordAcrossReconnect.
+    def record(channel, reason, phase=10):
+        return bytes([1, 1, channel, phase, reason, 0x22, 1]) + bytes.fromhex(
+            "01000000 9d010000 9c010000 78563412 00000000 00000000"
+        )
+    for channel, regulator in enumerate(("print", "refuel")):
+        for reason, explanation in enumerate(reasons, 11):
+            raw = record(channel, reason)
+            status = mfr.parse_tlv_payload(_tlv(mfr.TAG_REGULATOR_MOTION, raw))["Regulator_motion"]
+            assert status["regulator"] == regulator and status["phase"] == "pressure regulation"
+            assert explanation in status["failure_reason"]
+            assert status["failed_command_number"] == 413 and status["last_completed"] == 412
+            assert mfr.decode_regulator_motion(record(channel, reason, phase=5)) is None
+            assert mfr.decode_regulator_motion(record(2, reason)) is None
+    assert mfr.decode_regulator_motion(record(0, 21)) is None
+
+
 def test_regulator_motion_matches_firmware_golden_frame(qapp):
     # Same bytes as RegulatorFaultGoldenStatusAndRetainedReset in the host suite.
     raw = bytes.fromhex("01010105062201 01000000 9d010000 9c010000 78563412 00000000 00000000")

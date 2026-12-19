@@ -194,7 +194,7 @@ def test_missing_negotiated_status_blocks_transport_instead_of_guessing_xy(machi
     assert not machine.regulator_motion_fault
 
 
-@pytest.mark.parametrize("phase,reason", [(5, 6), (10, 10), (10, 2)])
+@pytest.mark.parametrize("phase,reason", [(5, 6), (10, 10), (10, 2)] + [(10, r) for r in range(11, 21)])
 def test_operator_banner_clear_and_rehome_need_distinct_current_confirmations(machine, monkeypatch, phase, reason):
     c = Controller.__new__(Controller)
     c.machine = machine
@@ -225,6 +225,10 @@ def test_operator_banner_clear_and_rehome_need_distinct_current_confirmations(ma
         assert "Refuel" in window.regulator_recovery_label.text()
         if phase == 10:
             assert "pressure regulation" in window.regulator_recovery_label.text()
+            explanation = mfr._REGULATOR_FAILURES[reason]
+            assert explanation.capitalize() in window.regulator_recovery_label.text()
+            assert explanation in c.error_occurred_signal.emit.call_args.args[1]
+            assert c._record_print_array_audit_event.call_args.kwargs["details"]["regulator_fault"]["failure_reason"] == explanation
             assert "air line" in c.error_occurred_signal.emit.call_args.args[1]
         assert c._array_context is None and c._array_state == "resume_ready"
         assert window.regulator_recovery_button.text() == "Clear Queue"

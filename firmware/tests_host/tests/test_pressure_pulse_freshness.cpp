@@ -11,6 +11,33 @@
 
 TEST_GROUP(PressureResponse) {};
 
+TEST(PressureResponse, V1ReasonsStayDistinctInTheLatchedRecordAcrossReconnect) {
+  using namespace RegulatorMotion;
+  using F = PressureResponse::Failure;
+  const F reasons[] = {F::Invalid, F::Stale, F::Flat, F::WrongWay, F::Slow, F::Travel,
+                       F::VentOpen, F::Safety, F::RepeatedHome, F::Unavailable};
+  for (uint8_t port : {0,1}) for (unsigned i=0; i<10; ++i) {
+    Latch l;
+    l.hello(0x12345678,0);
+    l.trip(port,Phase::Regulation,PressureResponse::wireReason(reasons[i]),413,0x22,412);
+    l.trip(1-port,Phase::Regulation,Reason::PressureUnavailable,0,0,0);
+    uint8_t wire[WireBytes]{};
+    CHECK(l.pack(wire));
+    const uint8_t expected[] = {1,1,port,10,uint8_t(11+i),0x22,1, 1,0,0,0, 0x9d,1,0,0, 0x9c,1,0,0,
+                                0x78,0x56,0x34,0x12, 0,0,0,0, 0,0,0,0};
+    LONGS_EQUAL(sizeof(expected),WireBytes);
+    MEMCMP_EQUAL(expected, wire, WireBytes);
+    Retained retained{};
+    retained.save(l.fault);
+    Latch reboot;
+    CHECK(retained.load(reboot.fault));
+    reboot.state = Latch::State::Blocked;
+    reboot.hello(17,0);
+    CHECK(reboot.pack(wire));
+    CHECK(wire[2] == port && wire[3] == 10 && wire[4] == 11+i && wire[6] == 0);
+  }
+}
+
 namespace {
 using PressureFault = PressureResponse::Failure;
 PressureControlSample measurement(uint32_t tick, uint16_t raw) {

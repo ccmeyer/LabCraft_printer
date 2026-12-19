@@ -123,9 +123,11 @@ regulator and its switches. The recovery bar shows the failed phase and reason.
 Keep the array stopped and review the interrupted well. Its volume may be
 uncertain even when the preceding wells were recorded successfully.
 
-During **pressure regulation**, check both readings, the indicated syringe
-and the air line. A pressure response failure alone cannot tell you whether
-the sensor, drive, valve or tubing is responsible. Save the controller log
+During **pressure regulation**, the app explains whether the readings went
+stale, pressure changed too little or moved the wrong way, or a recovery
+limit was reached. Check both readings, the indicated syringe and the air
+line. A response failure alone cannot tell you whether the sensor, drive,
+valve or tubing is responsible. Save the controller log
 before disconnecting. Its `[Pressure]` entry identifies the failed check,
 channel and readings. See the [pressure response checks](docs/tmc2208_production_reliability_plan.md#4--detect-ineffective-pressure-control-and-bound-regulator-recovery).
 

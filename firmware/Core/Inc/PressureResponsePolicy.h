@@ -1,6 +1,7 @@
 #pragma once
 
 #include "PressureChannel.h"
+#include "RegulatorMotionPolicy.h"
 
 // Keep the portable calculations small on STM32. Do not change the
 // optimization settings for any of the calling drivers or timer code.
@@ -15,6 +16,24 @@ enum class Failure : uint8_t {
   None, Invalid, Stale, Flat, WrongWay, Slow, Travel, VentOpen, Safety, RepeatedHome,
   TargetRange, PeerRange, Ambient, Unavailable
 };
+
+inline RegulatorMotion::Reason wireReason(Failure failure) {
+  using Reason = RegulatorMotion::Reason;
+  switch (failure) {
+    case Failure::Invalid: return Reason::PressureInvalid;
+    case Failure::Stale: return Reason::PressureStale;
+    case Failure::Flat: return Reason::PressureFlat;
+    case Failure::WrongWay: return Reason::PressureWrongWay;
+    case Failure::Slow: return Reason::PressureTimeout;
+    case Failure::Travel: return Reason::PressureTravel;
+    case Failure::VentOpen: return Reason::PressureVent;
+    case Failure::Safety: return Reason::PressureSafety;
+    case Failure::RepeatedHome: return Reason::PressureRepeatedHome;
+    case Failure::Unavailable: return Reason::PressureUnavailable;
+    // Diagnostic-only checks do not report a production control fault.
+    default: return Reason::InvalidReference;
+  }
+}
 
 inline const char* name(Failure f) {
   switch (f) {

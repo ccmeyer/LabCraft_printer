@@ -12,7 +12,11 @@ enum class Phase : uint8_t {
 
 enum class Reason : uint8_t {
   None, StartRejected, Timeout, EarlyStop, Endpoint, SwitchNotFound,
-  SwitchNotReleased, TimerStopped, NoProgress, UnexpectedLimit, InvalidReference
+  SwitchNotReleased, TimerStopped, NoProgress, UnexpectedLimit, InvalidReference,
+  // Append-only v1 reason byte. These values apply to Regulation on P/R.
+  PressureInvalid = 11, PressureStale = 12, PressureFlat = 13, PressureWrongWay = 14,
+  PressureTimeout = 15, PressureTravel = 16, PressureVent = 17, PressureSafety = 18,
+  PressureRepeatedHome = 19, PressureUnavailable = 20
 };
 
 struct Progress {
