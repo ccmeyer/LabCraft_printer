@@ -466,8 +466,16 @@ def test_array_driver_owns_soft_stop_and_resume_qtest_mechanics(qapp):
 
     stop = driver.request_soft_stop()
     assert stop["button_text_after"] == "Stop Pending"
-    button.setText("Resume Print")
-    button.setEnabled(True)
+    def finish_stop():
+        button.setText("Resume Print")
+        button.setEnabled(True)
+
+    QtCore.QTimer.singleShot(0, finish_stop)
+    pending = driver.inspect_control(
+        expected_text="Stop Pending", expected_enabled=False, pump_events=False,
+    )
+    assert pending["text"] == stop["button_text_after"]
+    driver.inspect_control(expected_text="Resume Print", expected_enabled=True)
     resumed = driver.resume()
     assert resumed["array_state"] == "running"
     assert [row["title"] for row in resumed["dialogs"]] == ["Resume Print Array"]

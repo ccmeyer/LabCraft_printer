@@ -36,6 +36,13 @@ inline void appendU8(uint8_t* payload, size_t& idx, uint8_t tag, uint8_t value) 
     payload[idx++] = value;
 }
 
+inline void appendU16(uint8_t* payload, size_t& idx, uint8_t tag, uint16_t value) {
+    payload[idx++] = tag;
+    payload[idx++] = 2u;
+    payload[idx++] = static_cast<uint8_t>(value);
+    payload[idx++] = static_cast<uint8_t>(value >> 8);
+}
+
 inline void appendU32(uint8_t* payload, size_t& idx, uint8_t tag, uint32_t value) {
     payload[idx++] = tag;
     payload[idx++] = 4u;
@@ -68,26 +75,6 @@ inline bool tryAppendBytes(uint8_t* payload,
 }
 }
 
-
-// Append an unsigned 16 bit value
-#define APPEND_U16(p, idx, tag, v)      \
-  do {                                  \
-    p[(idx)++] = tag;                   \
-    p[(idx)++] = 2;                     \
-    p[(idx)++] = uint8_t((v) & 0xFF);   \
-    p[(idx)++] = uint8_t((v)>>8 & 0xFF);\
-  } while(0)
-
-// Append a signed 32 bit value
-#define APPEND_S32(p, idx, tag, v)       \
-  do {                                   \
-    p[(idx)++] = tag;                    \
-    p[(idx)++] = 4;                      \
-    p[(idx)++] = uint8_t((v)      &0xFF);\
-    p[(idx)++] = uint8_t((v)>> 8 &0xFF);\
-    p[(idx)++] = uint8_t((v)>>16 &0xFF);\
-    p[(idx)++] = uint8_t((v)>>24 &0xFF);\
-  } while(0)
 
 //------------------------------------------------------------------------------
 // static singleton pointer
@@ -586,7 +573,7 @@ void Comm::statusTask() {
         switch (chunk) {
         	case CHUNK_0: {
 				// LED, pressure, flash
-				uint8_t payload[192] = {};
+				uint8_t payload[208] = {};
 				size_t idx = 0;
 
 				uint16_t printP  = 0;
@@ -622,12 +609,14 @@ void Comm::statusTask() {
 				uint32_t zAcc = (uint32_t)Stepper::stepperZ()->accelStepsPerSec2();
 
 				uint8_t regulator[RegulatorMotion::WireBytes];
+                DispenseReceipt receipt;
 				taskENTER_CRITICAL();
 				const bool includeRegulator = Orchestrator::instance()->packRegulatorStatus(regulator);
 				UBaseType_t depth = Orchestrator::getCommandDepth();
 				uint32_t currentCmd = Orchestrator::getCurrentCmdNum();
 				uint32_t lastCmd = Orchestrator::getLastCmdNum();
 				uint32_t lastAccepted = Orchestrator::getLastAcceptedCmdNum();
+                const bool includeReceipt = includeRegulator && Orchestrator::instance()->snapshotDispense(receipt);
 				uint32_t lastRetired = Orchestrator::getLastRetiredCmdNum();
 				uint32_t pauseAfterSeq32 = Orchestrator::getPauseAfterSeq32();
 				uint32_t pauseWatermarkReached = Orchestrator::getPauseWatermarkReached() ? 1u : 0u;
@@ -640,39 +629,41 @@ void Comm::statusTask() {
 				// Command byte first
 				payload[idx++] = CMD_STATUS;
 
-				APPEND_U16(payload, idx, TAG_PRINT_P,     printP);
-				APPEND_U16(payload, idx, TAG_REFUEL_P,    refuelP);
+				appendU16(payload, idx, TAG_PRINT_P,     printP);
+				appendU16(payload, idx, TAG_REFUEL_P,    refuelP);
 
-				APPEND_U16(payload, idx, TAG_TAR_PRINT_P,  targetPrint);
-				APPEND_U16(payload, idx, TAG_TAR_REFUEL_P, targetRefuel);
+				appendU16(payload, idx, TAG_TAR_PRINT_P,  targetPrint);
+				appendU16(payload, idx, TAG_TAR_REFUEL_P, targetRefuel);
 
-				APPEND_S32(payload, idx, TAG_DROP_TOTAL,  dropTot);
-				APPEND_S32(payload, idx, TAG_DROP_REMAIN, dropRem);
+				appendU32(payload, idx, TAG_DROP_TOTAL,  dropTot);
+				appendU32(payload, idx, TAG_DROP_REMAIN, dropRem);
 
-				APPEND_U16(payload, idx, TAG_PRINT_PW,    printW);
-				APPEND_U16(payload, idx, TAG_REFUEL_PW,   refuelW);
-				APPEND_U16(payload, idx, TAG_DISP_FREQ,   dispHz);
+				appendU16(payload, idx, TAG_PRINT_PW,    printW);
+				appendU16(payload, idx, TAG_REFUEL_PW,   refuelW);
+				appendU16(payload, idx, TAG_DISP_FREQ,   dispHz);
 
-				APPEND_S32(payload, idx, TAG_X_MAX_HZ, xMax);
-				APPEND_S32(payload, idx, TAG_Y_MAX_HZ, yMax);
-				APPEND_S32(payload, idx, TAG_Z_MAX_HZ, zMax);
+				appendU32(payload, idx, TAG_X_MAX_HZ, xMax);
+				appendU32(payload, idx, TAG_Y_MAX_HZ, yMax);
+				appendU32(payload, idx, TAG_Z_MAX_HZ, zMax);
 
-				APPEND_S32(payload, idx, TAG_X_ACCEL,  xAcc);
-				APPEND_S32(payload, idx, TAG_Y_ACCEL,  yAcc);
-				APPEND_S32(payload, idx, TAG_Z_ACCEL,  zAcc);
+				appendU32(payload, idx, TAG_X_ACCEL,  xAcc);
+				appendU32(payload, idx, TAG_Y_ACCEL,  yAcc);
+				appendU32(payload, idx, TAG_Z_ACCEL,  zAcc);
 
-				APPEND_S32(payload, idx, TAG_CMD_DEPTH,   depth);
-				APPEND_S32(payload, idx, TAG_CURR_CMD,    currentCmd);
-				APPEND_S32(payload, idx, TAG_LAST_CMD,    lastCmd);
-				APPEND_S32(payload, idx, TAG_LAST_ACCEPTED, lastAccepted);
-				APPEND_S32(payload, idx, TAG_LAST_RETIRED, lastRetired);
-				APPEND_S32(payload, idx, TAG_PAUSE_AFTER_CMD, pauseAfterSeq32);
+				appendU32(payload, idx, TAG_CMD_DEPTH,   depth);
+				appendU32(payload, idx, TAG_CURR_CMD,    currentCmd);
+				appendU32(payload, idx, TAG_LAST_CMD,    lastCmd);
+				appendU32(payload, idx, TAG_LAST_ACCEPTED, lastAccepted);
+				appendU32(payload, idx, TAG_LAST_RETIRED, lastRetired);
+				appendU32(payload, idx, TAG_PAUSE_AFTER_CMD, pauseAfterSeq32);
 				appendU8(payload, idx, TAG_PAUSE_WATERMARK_REACHED, static_cast<uint8_t>(pauseWatermarkReached));
 				appendU8(payload, idx, TAG_TRANSPORT_PAUSED, static_cast<uint8_t>(transportPaused));
 				if (includeRegulator) appendBytes(payload, idx, TAG_REGULATOR_MOTION, regulator, sizeof(regulator));
-				APPEND_U16(payload, idx, TAG_ORCH_STACK_HWM, orchStackHwm);
+				appendU16(payload, idx, TAG_ORCH_STACK_HWM, orchStackHwm);
 				appendU8(payload, idx, TAG_ORCH_STACK_PHASE, orchStackPhase);
 				appendU32(payload, idx, TAG_ORCH_STACK_CMD, orchStackCmd);
+                if (includeReceipt) tryAppendBytes(payload, sizeof(payload), idx, TAG_DISPENSE_RESULT,
+                    reinterpret_cast<const uint8_t*>(&receipt), sizeof(receipt));
 
 #if LC_PRESSURE_QUALIFICATION == 1
           const auto tx = PressureProbe::attempt(0);
@@ -687,7 +678,7 @@ void Comm::statusTask() {
 					break;
 			}
 			case CHUNK_1: {
-				uint8_t payload[192] = {};
+				uint8_t payload[208] = {};
 				size_t idx = 0;
 
 				auto pos = Gantry::instance()->getPosition();
@@ -732,11 +723,13 @@ void Comm::statusTask() {
 //				uint32_t extCount = Orchestrator::getExtCount();
 
 				uint8_t regulator[RegulatorMotion::WireBytes];
+                DispenseReceipt receipt;
 				taskENTER_CRITICAL();
 				const bool includeRegulator = Orchestrator::instance()->packRegulatorStatus(regulator);
 				uint32_t currentCmd = Orchestrator::getCurrentCmdNum();
 				uint32_t lastCmd = Orchestrator::getLastCmdNum();
 				uint32_t lastAccepted = Orchestrator::getLastAcceptedCmdNum();
+                const bool includeReceipt = includeRegulator && Orchestrator::instance()->snapshotDispense(receipt);
 				uint32_t lastRetired = Orchestrator::getLastRetiredCmdNum();
 				uint32_t pauseAfterSeq32 = Orchestrator::getPauseAfterSeq32();
 				uint32_t pauseWatermarkReached = Orchestrator::getPauseWatermarkReached() ? 1u : 0u;
@@ -749,39 +742,41 @@ void Comm::statusTask() {
 				// Command byte first
 				payload[idx++] = CMD_STATUS;
 
-				APPEND_S32(payload, idx, TAG_X_POS,       pos.x);
-				APPEND_S32(payload, idx, TAG_Y_POS,       pos.y);
-				APPEND_S32(payload, idx, TAG_Z_POS,       pos.z);
-				APPEND_S32(payload, idx, TAG_P_POS,       posP);
-				APPEND_S32(payload, idx, TAG_R_POS,       posR);
+				appendU32(payload, idx, TAG_X_POS,       pos.x);
+				appendU32(payload, idx, TAG_Y_POS,       pos.y);
+				appendU32(payload, idx, TAG_Z_POS,       pos.z);
+				appendU32(payload, idx, TAG_P_POS,       posP);
+				appendU32(payload, idx, TAG_R_POS,       posR);
 
-				APPEND_S32(payload, idx, TAG_TAR_X_POS,   tarX);
-				APPEND_S32(payload, idx, TAG_TAR_Y_POS,   tarY);
-				APPEND_S32(payload, idx, TAG_TAR_Z_POS,   tarZ);
+				appendU32(payload, idx, TAG_TAR_X_POS,   tarX);
+				appendU32(payload, idx, TAG_TAR_Y_POS,   tarY);
+				appendU32(payload, idx, TAG_TAR_Z_POS,   tarZ);
 
-				APPEND_S32(payload, idx, TAG_FLASH_NUM,	  numFlashes);
-				APPEND_S32(payload, idx, TAG_FLASH_WIDTH, flashDuration);
-				APPEND_S32(payload, idx, TAG_FLASH_DELAY, flashDelay);
-				APPEND_U16(payload, idx, TAG_FLASH_DROPS, imagingDroplets);
-				APPEND_S32(payload, idx, TAG_EXT_COUNT,   extCount);
+				appendU32(payload, idx, TAG_FLASH_NUM,	  numFlashes);
+				appendU32(payload, idx, TAG_FLASH_WIDTH, flashDuration);
+				appendU32(payload, idx, TAG_FLASH_DELAY, flashDelay);
+				appendU16(payload, idx, TAG_FLASH_DROPS, imagingDroplets);
+				appendU32(payload, idx, TAG_EXT_COUNT,   extCount);
 
-				APPEND_U16(payload, idx, TAG_ACTIVE_P,    activeP);
-				APPEND_U16(payload, idx, TAG_ACTIVE_R,    activeR);
+				appendU16(payload, idx, TAG_ACTIVE_P,    activeP);
+				appendU16(payload, idx, TAG_ACTIVE_R,    activeR);
 
-				APPEND_S32(payload, idx, TAG_GRIP_PULSE,   gripperPulseDuration);
-				APPEND_S32(payload, idx, TAG_GRIP_REFRESH,   gripperRefreshPeriod);
+				appendU32(payload, idx, TAG_GRIP_PULSE,   gripperPulseDuration);
+				appendU32(payload, idx, TAG_GRIP_REFRESH,   gripperRefreshPeriod);
 
-				APPEND_S32(payload, idx, TAG_CURR_CMD,    currentCmd);
-				APPEND_S32(payload, idx, TAG_LAST_CMD,    lastCmd);
-				APPEND_S32(payload, idx, TAG_LAST_ACCEPTED, lastAccepted);
-				APPEND_S32(payload, idx, TAG_LAST_RETIRED, lastRetired);
-				APPEND_S32(payload, idx, TAG_PAUSE_AFTER_CMD, pauseAfterSeq32);
+				appendU32(payload, idx, TAG_CURR_CMD,    currentCmd);
+				appendU32(payload, idx, TAG_LAST_CMD,    lastCmd);
+				appendU32(payload, idx, TAG_LAST_ACCEPTED, lastAccepted);
+				appendU32(payload, idx, TAG_LAST_RETIRED, lastRetired);
+				appendU32(payload, idx, TAG_PAUSE_AFTER_CMD, pauseAfterSeq32);
 				appendU8(payload, idx, TAG_PAUSE_WATERMARK_REACHED, static_cast<uint8_t>(pauseWatermarkReached));
 				appendU8(payload, idx, TAG_TRANSPORT_PAUSED, static_cast<uint8_t>(transportPaused));
 				if (includeRegulator) appendBytes(payload, idx, TAG_REGULATOR_MOTION, regulator, sizeof(regulator));
-				APPEND_U16(payload, idx, TAG_ORCH_STACK_HWM, orchStackHwm);
+				appendU16(payload, idx, TAG_ORCH_STACK_HWM, orchStackHwm);
 				appendU8(payload, idx, TAG_ORCH_STACK_PHASE, orchStackPhase);
 				appendU32(payload, idx, TAG_ORCH_STACK_CMD, orchStackCmd);
+                if (includeReceipt) tryAppendBytes(payload, sizeof(payload), idx, TAG_DISPENSE_RESULT,
+                    reinterpret_cast<const uint8_t*>(&receipt), sizeof(receipt));
 
 #if LC_PRESSURE_QUALIFICATION == 1
           const auto tx = PressureProbe::attempt(1);

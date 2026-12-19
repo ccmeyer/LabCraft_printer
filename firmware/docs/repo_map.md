@@ -385,7 +385,7 @@ Command payload is TLV-based after `[cmd, seq8]`:
   - Effective max payload accepted by current parser: **62 bytes** (`LEN <= 62`) because the parser stores payload+CRC in `_rxBuf`.
 - TX scratch buffer: `Comm::_txBuf[160]` declared in header (current send path uses local stack buffers in `sendFrame`/`sendAckWithSeq32`).
 - Length field is 1 byte (`uint8_t`), so on-wire payload max representable is 255 bytes, but current RX parser cap is smaller (62).
-- Status payload chunks are built with fixed local arrays (`payload[160]` for chunk 0 and `payload[176]` for chunk 1) and sent via `sendFrame`; both chunks remain below the 255-byte frame length limit.
+- Each status chunk uses a 208-byte local array. With both negotiated records, chunk 0 uses 187 bytes and chunk 1 uses 201 bytes. Each frame adds four bytes for framing and checksum.
 
 ### 6.3 Command opcodes (`Orchestrator::CmdType`) and handling
 
@@ -416,7 +416,7 @@ Common parse path for host->MCU commands:
 | `0x12` | `CMD_GRIPPER_OFF` | host->MCU | none | `executeCommand` (`MX_GRIPPER_ForceOff`) | n/a |
 | `0x20` | `CMD_PRINT` | host->MCU | none | `executeCommand` (`Printer::pulsePrint`) | n/a |
 | `0x21` | `CMD_REFUEL` | host->MCU | none | `executeCommand` (`Printer::pulseRefuel`) | n/a |
-| `0x22` | `CMD_DISPENSE` | host->MCU | `p1=count`, `p2=rateHz` | `executeCommand` (`Printer::enqueue(..., BOTH)`) | n/a |
+| `0x22` | `CMD_DISPENSE` | host->MCU | `p1=count`, `p2=rateHz`, `p3=0` or negotiated session | `executeCommand` calls `Printer::enqueue` or `enqueueTracked` | tracked outcome `0x59` |
 | `0x23` | `CMD_DISPENSE_PRINT` | host->MCU | `p1=count`, `p2=rateHz` | `executeCommand` (`Printer::enqueue(..., PRINT_ONLY)`) | n/a |
 | `0x24` | `CMD_DISPENSE_REFUEL` | host->MCU | `p1=count`, `p2=rateHz` | `executeCommand` (`Printer::enqueue(..., REFUEL_ONLY)`) | n/a |
 | `0x30` | `CMD_LEDSTRIP_ON` | host->MCU | none | `executeCommand` (`MX_LEDSTRIP_FadeTo`) | n/a |
@@ -531,6 +531,44 @@ arm-none-eabi-addr2line -e firmware/Debug/LabCraft_firmware.elf -f -C 0x08001235
 
 Reset-report tags share numeric values with status tags, for example `0x20` / `0x21`, but the tag namespaces are separated by frame opcode (`CMD_RESET_REPORT` vs `CMD_STATUS`).
 
+### Paired dispense result v1
+
+A dual-port board advertises capability bit `0x20` on the existing regulator
+v1 handshake (bit `0x10`). The host opts in for each array command by
+echoing the nonzero HELLO session in P3. Use SEQ32 and four-byte parameters
+for count (1–65,535), frequency (0–65,535, zero retains the setting) and
+session. The ISR refuses out-of-range or mismatched tracked requests without
+advancing acceptance. P3 zero keeps ordinary paired operation. Imaging,
+single-valve commands, SAFE and manual tests have no new completion contract.
+
+[DispenseReceipt.h](../Core/Inc/DispenseReceipt.h) defines the 20-byte
+little-endian status value `<II5HBB`. In order it carries session, sequence,
+requested pairs, print starts, verified print completions, refuel starts,
+verified refuel completions, versioned phase and terminal reason. The phase
+is the last electrical boundary after draining an armed timer. An unverified
+start might still have physically fired.
+
+| Phase | State at publication |
+| --- | --- |
+| 0x10 | Complete pair boundary, including zero pairs |
+| 0x11 | Print started, rollover unverified |
+| 0x12 | Print verified, refuel has not started |
+| 0x13 | Refuel started, rollover unverified |
+
+Reasons 1–6 mean complete, canceled, regulator fault, timer failure, gate
+timeout and rejected before start. Zero is internal. A failed start never
+increments a counter. A verified rollover requires idle timers and the
+update flag. A pause retains the active counters. Both execution and resume
+require the same successful receipt to retire a tracked command.
+
+The printer task publishes one terminal SRAM snapshot. A canceled command
+still waiting in the orchestrator can report zero starts using its pending
+count. Both status chunks repeat the result in the originating session while
+it is the last accepted command. The next accepted work implicitly acknowledges
+it. The app holds subsequent work until the result is saved and the frontier
+confirms completion. CLEAR and a regulator fault can still expose the result.
+A fresh session cannot claim the old snapshot. No per-pulse traffic or flash writes.
+
 ### 6.5 Status telemetry tags (`Comm.h` constants)
 
 `CMD_STATUS` frames are emitted in `Comm::statusTask()` (alternating chunk 0/chunk 1). TLV value width is encoded by `len` (mostly 2 or 4 bytes).
@@ -563,6 +601,8 @@ Reset-report tags share numeric values with status tags, for example `0x20` / `0
 | `0x50` | `TAG_CMD_DEPTH` | yes | `Orchestrator::getCommandDepth()` |
 | `0x51` | `TAG_LAST_CMD` | yes | `Orchestrator::getLastCmdNum()` |
 | `0x52` | `TAG_CURR_CMD` | yes | `Orchestrator::getCurrentCmdNum()` |
+| `0x58` | `TAG_REGULATOR_MOTION` | negotiated | `Orchestrator::packRegulatorStatus()` |
+| `0x59` | `TAG_DISPENSE_RESULT` | tracked paired result | `Orchestrator::snapshotDispense()` |
 | `0x60` | `TAG_FLASH_NUM` | yes | `Flash::getPulses()` |
 | `0x61` | `TAG_FLASH_WIDTH` | yes | `Flash::getPulseDuration()` |
 | `0x62` | `TAG_FLASH_DELAY` | yes | `Orchestrator::getFlashDelay()` |

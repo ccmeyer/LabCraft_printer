@@ -174,7 +174,8 @@ bool Printer::startPressurePulses(bool print, bool refuel, bool requireReady, Pr
   };
   taskENTER_CRITICAL();
   LC_PROBE_START();
-  bool allowStart = !Orchestrator::regulatorBlocked() && !_timerFailed && valveTimersIdle() && (!requireReady ||
+  bool allowStart = !Orchestrator::regulatorBlocked() &&
+      (!_trackedActive || !Orchestrator::instance()->dispenseInterrupted(_progress.session)) && !_timerFailed && valveTimersIdle() && (!requireReady ||
       (!PrinterControlPolicy::isCommandCancelled(_control, _activeGeneration) &&
        !(_pauseBeforePulse && _control.pauseRequested)));
   if (row) {
@@ -361,6 +362,7 @@ bool Printer::enqueueWithTimeout(
       count,
       rateHz,
       mode,
+      false,
       completionBit,
       flashOnLast,
       flashCycleId,
@@ -380,6 +382,26 @@ bool Printer::enqueueWithTimeout(
     }
   }
   return false;
+}
+
+bool Printer::enqueueTracked(uint16_t count, uint16_t rateHz, uint32_t session, uint32_t sequence) {
+  taskENTER_CRITICAL();
+  if (!_queue || _trackedQueued || _trackedActive ||
+      session != Orchestrator::instance()->dispenseSession()) {
+    taskEXIT_CRITICAL();
+    return false;
+  }
+  _progress = DispenseReceipt::begin(session, sequence, count);
+  DispenseCommand cmd{count, rateHz, PulseMode::BOTH, true, BIT_PRINTING_DONE,
+      false, 0, portMAX_DELAY, PrinterControlPolicy::captureCommandGeneration(_control)};
+  _trackedQueued = xQueueSend(_queue, &cmd, 0) == pdTRUE;
+  const bool queued = _trackedQueued;
+  if (!queued) {
+    _progress.finish(DispenseReceipt::Rejected);
+    _receipt = _progress;
+  }
+  taskEXIT_CRITICAL();
+  return queued;
 }
 
 void Printer::setDiagnosticReadyTimeout(bool enabled, uint32_t timeoutMs) {
@@ -403,6 +425,21 @@ uint32_t Printer::getRemaining() const {
 }
 
 void Printer::recordDispenseResult(PrinterDispenseResult result, const DispenseCommand& cmd) {
+  if (cmd.tracked) {
+    taskENTER_CRITICAL();
+    auto reason = DispenseReceipt::Cancelled;
+    if (result == PrinterDispenseResult::TimerFailed) reason = DispenseReceipt::Timer;
+    else if (Orchestrator::regulatorBlocked()) reason = DispenseReceipt::Regulator;
+    else if (result == PrinterDispenseResult::GateTimeout) reason = DispenseReceipt::Gate;
+    else if (result == PrinterDispenseResult::Completed &&
+             !Orchestrator::instance()->dispenseInterrupted(_progress.session) &&
+             !PrinterControlPolicy::isCommandCancelled(_control, cmd.controlGeneration))
+      reason = DispenseReceipt::Complete;
+    _progress.finish(reason);
+    _receipt = _progress;
+    _trackedActive = false;
+    taskEXIT_CRITICAL();
+  }
   // Camera work has its own event bit and must not overwrite a pending host verdict.
   if (cmd.completionBit == BIT_PRINTING_DONE) _hostResult = result;
   _lastDispenseResult = result;
@@ -419,13 +456,27 @@ void Printer::taskLoop() {
   for (;;) {
     if (xQueueReceive(_queue, &cmd, portMAX_DELAY) == pdTRUE) {
 
-      _commandActive = true;
+      if (cmd.tracked) {
+        taskENTER_CRITICAL();
+        // CLEAR can win between xQueueReceive and the task taking ownership.
+        if (PrinterControlPolicy::isCommandCancelled(_control, cmd.controlGeneration)) {
+          taskEXIT_CRITICAL();
+          continue;
+        }
+        _trackedQueued = false;
+        _trackedActive = true;
+        _commandActive = true;
+        taskEXIT_CRITICAL();
+      } else {
+        _commandActive = true;
+      }
       _activeGeneration = cmd.controlGeneration;
       _remaining = cmd.count;
       bool internalCancelRequested = false;
       PrinterDispenseResult commandResult = PrinterDispenseResult::Completed;
       auto commandCancelled = [&]() {
         return Orchestrator::regulatorBlocked() || _timerFailed || internalCancelRequested ||
+               (cmd.tracked && Orchestrator::instance()->dispenseInterrupted(_progress.session)) ||
                PrinterControlPolicy::isCommandCancelled(_control, cmd.controlGeneration);
       };
       auto waitAtDropletBoundary = [&]() {
@@ -648,6 +699,7 @@ void Printer::taskLoop() {
               event.pressureAtTrigger = PressureSensor::instance()->getLatestRaw(print ? 0u : 1u);
               event.tickMs = HAL_GetTick();
               if (print ? pulsePrint(true, row) : pulseRefuel(true, row)) {
+                if (cmd.tracked) _progress.started(print);
                 reg.notifyPulseStart(event);
                 return true;
               }
@@ -701,6 +753,7 @@ void Printer::taskLoop() {
             disturbance.pressureAtTrigger = PressureSensor::instance()->getLatestRaw(0u);
             PressureRegulator::regP().beginPulseRecovery(disturbance);
             if (!finishQueuedPulse(_htimPrint)) break;
+            if (cmd.tracked) _progress.verified(true);
             PressureRegulator::regP().recordCompletedPulse(disturbance);
             if (commandResult == PrinterDispenseResult::FlashScheduleFailed) {
               break;
@@ -720,6 +773,7 @@ void Printer::taskLoop() {
           disturbance.pressureAtTrigger = PressureSensor::instance()->getLatestRaw(1u);
           PressureRegulator::regR().beginPulseRecovery(disturbance);
           if (!finishQueuedPulse(_htimRefuel)) break;
+          if (cmd.tracked) _progress.verified(false);
           PressureRegulator::regR().recordCompletedPulse(disturbance);
 		#else
           // Legacy: no refuel channel exists. Treat as no-op so host never hangs.
@@ -745,7 +799,8 @@ void Printer::taskLoop() {
         if (_htimPrint) (void)HAL_TIM_PWM_Stop(_htimPrint, _printChannel);
         if (_htimRefuel) (void)HAL_TIM_PWM_Stop(_htimRefuel, _refuelChannel);
         commandResult = PrinterDispenseResult::TimerFailed;
-      } else if (commandResult == PrinterDispenseResult::Completed && commandCancelled()) {
+      } else if (commandResult == PrinterDispenseResult::Completed &&
+                 (commandCancelled() || _remaining || (cmd.tracked && !_progress.full()))) {
         commandResult = PrinterDispenseResult::Cancelled;
       }
       if (commandResult != PrinterDispenseResult::Completed) {
@@ -773,7 +828,9 @@ void Printer::taskLoop() {
 }
 
 void Printer::pauseDispense() {
-  PrinterControlPolicy::requestPause(_control, _commandActive);
+  taskENTER_CRITICAL();
+  PrinterControlPolicy::requestPause(_control, _commandActive || _trackedQueued);
+  taskEXIT_CRITICAL();
   if (_taskHandle) {
     xTaskNotifyGive(_taskHandle);
   }
@@ -788,7 +845,14 @@ void Printer::resumeDispense() {
 }
 
 void Printer::cancelDispense() {
+  taskENTER_CRITICAL();
   PrinterControlPolicy::requestCancel(_control);
+  if (_trackedQueued) {
+    _progress.finish(Orchestrator::regulatorBlocked() ? DispenseReceipt::Regulator : DispenseReceipt::Cancelled);
+    _receipt = _progress;
+    _trackedQueued = false;
+  }
+  taskEXIT_CRITICAL();
 
   if (_queue) xQueueReset(_queue);
 

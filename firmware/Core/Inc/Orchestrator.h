@@ -15,6 +15,7 @@
 #include "FlashSafety.h"
 #include "FlashCyclePolicy.h"
 #include "PrinterCompletionBits.h"
+#include "DispenseReceipt.h"
 #include "RegulatorPausePolicy.h"
 #include "RegulatorMotionPolicy.h"
 #include "DiagnosticProfile.h"
@@ -296,6 +297,11 @@ public:
   static bool recoveringRegulators() {
     return instance() && instance()->_regulatorFault.state == RegulatorMotion::Latch::State::Recovering;
   }
+  uint32_t dispenseSession() const { return _regulatorFault.session; }
+  bool dispenseInterrupted(uint32_t owner) const {
+    return owner != dispenseSession() || _clearRequested || _shutdownRequested;
+  }
+  bool snapshotDispense(DispenseReceipt& out) const;
   bool packRegulatorStatus(uint8_t (&out)[RegulatorMotion::WireBytes]) const {
     return _regulatorFault.pack(out);
   }
@@ -377,6 +383,10 @@ public:
   void runRetainedSafe();
 #endif
   uint32_t _activeSequence = 0;
+  uint32_t _trackedSession = 0;
+  uint16_t _trackedCount = 0;
+  bool _trackedWakeConsumed = false;
+  volatile uint16_t _undispatchedPairs = 0;
   uint32_t _completedBeforeActive = 0;
   volatile bool _hasInFlightCommand = false;
   bool _interruptedCommandHome = false;

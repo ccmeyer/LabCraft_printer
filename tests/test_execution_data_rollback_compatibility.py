@@ -166,6 +166,8 @@ def test_calibrate_save_rollback_reopen_and_resume(tmp_path, experiment_model_fa
 
 @pytest.mark.parametrize("policy", [
     PRE_BOUNDARY_POLICY,
+    {**POLICY, **{key: [v for v in POLICY[key] if v != "execution_dispense_results_v2"]
+                  for key in ("capabilities", "required_capabilities")}},
     {**POLICY, "required_capabilities": PRE_BOUNDARY_POLICY["required_capabilities"]},
     {**POLICY, "capabilities": ["execution_calibrations_v4"], "required_capabilities": ["execution_calibrations_v4"]},
     {**POLICY, "required_capabilities": ["execution_calibrations_v4"]},
@@ -182,12 +184,14 @@ def test_incomplete_or_invalid_target_contract_is_not_available(tmp_path, policy
 def test_shipped_contract_matches_calibration_reader_and_allocation_policy():
     from ExecutionCalibrationStore import SCHEMA_VERSION
     from ExecutionPlan import BOUNDARY_SCHEMA_VERSION
+    from ExecutionResumeStore import DISPENSE_SCHEMA_VERSION
     from Model import EXECUTION_CALIBRATION_ALLOCATION_POLICY
     payload = json.loads((Path(__file__).parents[1] / POLICY_PATH).read_text())
     supported, required = updater._parse_execution_data_compatibility(payload)
     assert f"execution_calibrations_v{SCHEMA_VERSION}" in required <= supported
     assert f"execution_plan_boundaries_v{BOUNDARY_SCHEMA_VERSION}" in required
     assert EXECUTION_CALIBRATION_ALLOCATION_POLICY in required
+    assert f"execution_dispense_results_v{DISPENSE_SCHEMA_VERSION}" in required
 
 
 @pytest.mark.parametrize("compatible", [False, True])

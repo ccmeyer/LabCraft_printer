@@ -159,7 +159,7 @@ def _eligibility(
     ambiguous = []
     for intent in pending:
         added = _progress_added(progress_wells, intent.well_id, intent.stock_id)
-        if added >= intent.baseline_added + intent.commanded_droplets:
+        if intent.can_credit and added >= intent.baseline_added + intent.commanded_droplets:
             repairable.append(intent.intent_id)
         else:
             ambiguous.append(intent.intent_id)
@@ -198,13 +198,21 @@ def _validate_resume_contents(
 ) -> None:
     well_lookup = {well.well_id: well for well in plan.wells}
     stock_ids = {stock.stock_id for stock in plan.stocks}
-    for intent in resume.intents:
+    for intent in (*resume.intents, resume.last_dispense):
+        if intent is None:
+            continue
         well = well_lookup.get(intent.well_id)
         if well is None or well.reaction_id != intent.reaction_id:
             raise ValueError("execution_resume.json references an unknown well/reaction")
         targets = {item.stock_id: item.target_dispenses for item in well.dispenses}
         if intent.stock_id not in stock_ids or intent.stock_id not in targets:
             raise ValueError("execution_resume.json references an unknown well stock")
+        if intent.dispense:
+            stock = next(s for s in plan.stocks if s.stock_id == intent.stock_id)
+            if (intent.dispense.calibration_record_key != stock.calibration_record_key
+                    or intent.dispense.effective_volume_nL != stock.effective_volume_nL
+                    or intent.dispense.printer_head_id != stock.printer_head_id):
+                raise ValueError("Dispense binding differs from the frozen stock")
         if intent.baseline_added + intent.commanded_droplets > targets[intent.stock_id]:
             raise ValueError("execution_resume.json intent exceeds the frozen target")
         added = _progress_added(progress_wells, intent.well_id, intent.stock_id)

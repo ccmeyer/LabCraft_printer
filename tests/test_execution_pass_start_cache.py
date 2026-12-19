@@ -8,6 +8,8 @@ import pytest
 import Model as model_module
 from AuthoritativeExecutionLoad import inspect_authoritative_execution
 from ExecutionPlan import ExecutionPlanState, load_execution_plan
+from DispenseResult import DispenseResult
+from ExecutionResumeStore import discard_pending_intents, load_execution_resume
 from ExecutionPlanRevision import (
     build_locked_revision,
     build_printer_head_binding_revision,
@@ -84,6 +86,61 @@ def _preflight_and_prepare(experiment, head):
     return experiment.prepare_authoritative_print_pass(
         stock_id=head.get_stock_id(),
         printer_head_id=head.printer_head_id,
+    )
+
+
+@pytest.mark.parametrize("complete", [False, True])
+def test_bound_dispense_persists_once_and_reloads_without_guessing(experiment_model_factory, complete):
+    model, experiment, _, stock, head = _prepared_execution(experiment_model_factory)
+    _preflight_and_prepare(experiment, head)
+    plan = experiment.get_execution_plan_snapshot()
+    well = next(w for w in plan.wells if any(
+        d.stock_id == stock.stock_id and d.target_dispenses == 10 for d in w.dispenses
+    ))
+    intent = experiment.begin_execution_print_intent(
+        well_id=well.well_id, stock_id=stock.stock_id, commanded_droplets=10,
+        printer_head_id=head.printer_head_id,
+    )
+    experiment.attach_execution_print_command(intent, 42, device_session=123)
+    path = Path(experiment.execution_resume_file_path)
+    bound = load_execution_resume(path)
+    assert bound.to_dict()["schema_version"] == 2
+    assert bound.intents[0].dispense.printer_head_id == head.printer_head_id
+    assert bound.intents[0].dispense.effective_volume_nL == stock.effective_volume_nL
+    assert not bound.intents[0].can_credit
+    with pytest.raises(ValueError, match="rebind"):
+        experiment.attach_execution_print_command(intent, 43, device_session=123)
+    for session, seq in [(124, 42), (123, 43)]:
+        with pytest.raises(ValueError):
+            experiment.record_execution_dispense_result(
+                intent, DispenseResult(session, seq, 10, 10, 10, 10, 10, "boundary", "complete")
+            )
+    success = DispenseResult(123, 42, 10, 10, 10, 10, 10, "boundary", "complete")
+    partial = DispenseResult(123, 42, 10, 6, 6, 5, 5, "between_valves", "regulator")
+    result = success if complete else partial
+    experiment.record_execution_dispense_result(intent, result)
+    with pytest.raises(ValueError, match="Conflicting"):
+        experiment.record_execution_dispense_result(intent, partial if complete else success)
+    if complete:
+        model.well_plate.get_well(well.well_id).record_stock_print(stock.stock_id, 10)
+        experiment.create_progress_file(execution_intent_id=intent)
+        experiment.complete_execution_print_intent(intent)
+    else:
+        with pytest.raises(RuntimeError, match="verified result"):
+            experiment._build_cached_progress_payload(intent)
+        with pytest.raises(ValueError, match="Cannot discard"):
+            discard_pending_intents(load_execution_resume(path), [intent], progress_wells=experiment.progress_data)
+    before = path.read_bytes()
+    experiment.record_execution_dispense_result(intent, result)
+    assert path.read_bytes() == before
+    design = json.loads(Path(experiment.experiment_file_path).read_text(encoding="utf-8"))
+    bundle = inspect_authoritative_execution(experiment.experiment_dir_path, design)
+    assert bundle.valid
+    saved = bundle.resume.last_dispense if complete else bundle.resume.intents[0]
+    assert saved.dispense.result == result and saved.can_credit == complete
+    assert saved.well_id == well.well_id and saved.stock_id == stock.stock_id
+    assert bundle.progress_wells[well.well_id]["reagents"][stock.stock_id]["added_droplets"] == (
+        10 if complete else 0
     )
 
 

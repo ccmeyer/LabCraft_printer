@@ -623,6 +623,71 @@ Build on 1B.2A timer completion and command checks and the 1B.2B timing referenc
 
 Correlate session, command, well, stock and calibration. Distinguish requested pulses, print starts, verified print completions, refuel completions, interrupted phase and termination reason. Design bounded result retention and idempotent receipt. Test missing, duplicate, reordered and incompatible results. Avoid per-pulse serial traffic or flash writes. Measure pulse spacing and resource cost against 1B. An electrical pulse does not prove liquid delivery.
 
+#### Local implementation and limits
+
+With owner approval, the [paired dispense protocol](../firmware/docs/repo_map.md#paired-dispense-result-v1)
+uses the regulator session and command number. Both normal execution and
+resume require all requested timer completions and a successful outcome.
+For example, six print completions and five refuel completions can mean
+refuel never started or its sixth start could not be verified. The phase
+and separate start counts distinguish those cases. Cancellation after the
+final timer still cannot certify a successful command.
+
+Physical Print Array requires a matching dual-port controller and finalized
+plan. The app keeps the existing 1,000-pair command limit. Before transmission,
+it saves the command identity against the well, stock, head, calibration
+and effective volume. It plans one physical well at a time. The controller
+repeats one terminal result until it accepts the next command or changes
+session. No write to flash or serial transmission occurs per pulse.
+
+The app saves the [result](../FreeRTOS-interface/DispenseResult.py) once,
+including an interruption reported after the first fault or Clear Queue
+acknowledgment. Only matching success and command counters can trigger
+progress. Three terminal reports without a matching result stop normal
+dispatch. A malformed result, contradictory counts or failed save also
+blocks credit. The [checkpoint](../FreeRTOS-interface/ExecutionResumeStore.py)
+reads version 1 and uses version 2 for bound commands. It retains pending
+evidence and the most recent completed dispense on that plan revision.
+If evidence is lost before a restart, the pending well remains uncertain.
+There is no automatic replay or credit for partial results. Preserve the
+original files for reconciliation in 6B.
+
+#### Local verification and remaining qualification
+
+- The Debug firmware gate passed 583 host tests. Production uses 329,456
+  bytes of flash (2,592 fewer than 4.5D) and 101,320 bytes of linked RAM
+  (56 more). All 18 modeled stack margins are positive, including 400 bytes
+  for the printer and 680 for status after context. Reusing integer encoders
+  for status preserved field layout and resolved a Developer flash overflow.
+  Developer has 3,056 bytes free and Pressure has 53,392.
+- The Windows regression and workflow runs passed 1,016 distinct tests.
+  Injected status frames exercise the physical command queue and saved
+  evidence without opening a serial port. The three simulated UI cases
+  cover ordinary completion, stop after well and immediate pause followed
+  by a safe stop. They use the simulator's existing command path. Capture
+  the transient Stop Pending control before the next event turn.
+- The 20-byte result adds 22 bytes including its tag and length to each
+  status carrying it. The largest payload is 201 of 208 bytes. At 115,200
+  baud, 8N1, the largest framed transmission takes a nominal 17.80 ms,
+  including 1.91 ms for the result. One Windows checkpoint sample grew
+  from 1,102 to 1,391 bytes. Across 50 isolated decode and save operations,
+  median time was 1.31 ms and p95 was 1.54 ms. This excludes model guards,
+  audit, progress and Pi storage latency.
+- Rechecked five 1B.2B traces and one 4.5C trace. Their historical adjacent
+  gaps were 25.113–64.042 ms. The shortest same-valve gap was 51.108 ms.
+  Separately, synthetic interruption checks covered all 41 boundaries in
+  a ten-pair command. Only ten complete pairs could encode success.
+- **Hardware acceptance remains open in section 9.** Apply the 4.5D criteria
+  to startup, 2104 and sustained dispensing. The existing open-air commands
+  use P3 zero. Also run tracked arrays with a matching app to check normal
+  and resumed completion, cancellation before and between valve starts,
+  timing under status load, runtime stack and well-to-well speed with one
+  outstanding well. Require independent attended authority and verified
+  restoration. No hardware operation is part of local validation.
+- **Rollback** the app, firmware and binary together to `10f5f601` for
+  development with untouched older fixtures. Keep version 2 checkpoints
+  with a compatible reader. Never strip results or downgrade live files.
+
 ### 6A — Recover serial frame alignment and distinguish receive failures
 
 [LAB-108](https://linear.app/labcraft-workspace/issue/LAB-108/6a-recover-serial-frame-alignment-and-distinguish-receive-failures) · Requires 1A

@@ -99,6 +99,8 @@ from ExecutionResumeStore import (
     progress_fingerprint,
     add_pending_intent,
     attach_command_sequence,
+    DispenseBinding,
+    record_dispense_result,
     compact_completed_intents,
     complete_intent,
     discard_pending_intents,
@@ -15711,12 +15713,28 @@ class ExperimentModel(QObject):
         self._save_active_execution_resume(updated)
         return intent.intent_id
 
-    def attach_execution_print_command(self, intent_id: str | None, command_seq32: int) -> None:
+    def attach_execution_print_command(self, intent_id: str | None, command_seq32: int, *,
+                                       device_session: int | None = None) -> None:
         if intent_id is None:
             return
-        document = self._require_authoritative_runtime_session().resume
-        updated = attach_command_sequence(document, intent_id, command_seq32)
+        runtime = self._require_authoritative_runtime_session()
+        document = runtime.resume
+        binding = None
+        if device_session is not None:
+            intent = next(i for i in document.intents if i.intent_id == intent_id)
+            stock = next(s for s in runtime.bundle.plan.stocks if s.stock_id == intent.stock_id)
+            if document.printer_head_id != stock.printer_head_id or document.active_stock_id != stock.stock_id:
+                raise ValueError("Dispense head or stock differs from the active plan")
+            binding = DispenseBinding(device_session, document.printer_head_id,
+                                      stock.calibration_record_key, stock.effective_volume_nL)
+        updated = attach_command_sequence(document, intent_id, command_seq32, dispense=binding)
         self._save_active_execution_resume(updated)
+
+    def record_execution_dispense_result(self, intent_id, result):
+        document = self._require_authoritative_runtime_session().resume
+        updated = record_dispense_result(document, intent_id, result)
+        if updated is not document:
+            self._save_active_execution_resume(updated)
 
     def complete_execution_print_intent(self, intent_id: str | None) -> None:
         if intent_id is None:
@@ -18583,6 +18601,8 @@ class ExperimentModel(QObject):
                 "The authoritative progress intent is missing or duplicated."
             )
         intent = matches[0]
+        if not intent.can_credit:
+            raise RuntimeError("No verified result for this dispense.")
         if intent.status != "pending":
             raise RuntimeError(
                 "The authoritative progress intent is no longer pending."

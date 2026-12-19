@@ -27,6 +27,7 @@ import subprocess
 import glob
 import select
 
+from DispenseResult import DispenseResult, MAX_ARRAY_PAIRS
 from hardware.profile import CURRENT_PROFILE, HardwareProfile
 from hardware.null_devices import NullCamera
 from hardware.serial_ports import (
@@ -2715,6 +2716,7 @@ TAG_PAUSE_AFTER_CMD = 0x55
 TAG_PAUSE_WATERMARK_REACHED = 0x56
 TAG_TRANSPORT_PAUSED = 0x57
 TAG_REGULATOR_MOTION = 0x58
+TAG_DISPENSE_RESULT = 0x59
 TAG_FLASH_NUM	   = 0x60
 TAG_FLASH_WIDTH   = 0x61
 TAG_FLASH_DELAY   = 0x62
@@ -2780,6 +2782,7 @@ TRANSPORT_CAP_STATUS_FRONTIERS = 1 << 1
 TRANSPORT_CAP_PAUSE_AFTER_SEQ32 = 1 << 2
 TRANSPORT_CAP_SESSION_SEQ_PERSIST = 1 << 3
 TRANSPORT_CAP_REGULATOR_MOTION = 1 << 4
+TRANSPORT_CAP_DISPENSE_RESULT = 1 << 5
 REGULATOR_HELLO_V1 = 0x52454701
 REGULATOR_STATUS_V1 = struct.Struct("<7B6I")
 REQUIRED_TRANSPORT_CAPS = (
@@ -3832,6 +3835,12 @@ def parse_tlv_payload(payload: bytes) -> dict:
         raw = payload[idx:idx+length]
         idx += length
 
+        if tag == TAG_DISPENSE_RESULT:
+            receipt = DispenseResult.decode(raw)
+            result["Dispense_result"] = (
+                receipt.to_dict() if receipt and "Dispense_result" not in result else None
+            )
+            continue
         if tag == TAG_REGULATOR_MOTION:
             result["Regulator_motion"] = (
                 None if "Regulator_motion" in result else decode_regulator_motion(raw)
@@ -3857,6 +3866,8 @@ def parse_tlv_payload(payload: bytes) -> dict:
         value = int.from_bytes(raw, byteorder="little", signed=signed)
         result[name] = value
 
+    if "Dispense_result" in result and (ambiguous or idx != len(payload)):
+        result["Dispense_result"] = None
     if "Regulator_motion" in result and (ambiguous or idx != len(payload)):
         # A partial or contradictory frame cannot certify a cleared queue or a home.
         result["Regulator_motion"] = None
@@ -4443,6 +4454,12 @@ class Command:
         self.param1 = int(param1)
         self.param2 = int(param2)
         self.param3 = int(param3)
+        self.tracked_dispense = command_type == "DISPENSE" and self.param3 != 0
+        self.dispense_writer = None
+        self.dispense_result = None
+        self.dispense_save_failed = False
+        self.dispense_verified = False
+        self.missing_receipts = 0
 
         # — build TLV payload —
         p = bytearray()
@@ -4515,6 +4532,8 @@ class Command:
         return False
 
     def mark_as_completed(self):
+        if self.status == "Canceled" or (self.tracked_dispense and not self.dispense_verified):
+            return False
         self.status = "Completed"
         if self.lifecycle_ns["completed"] is None:
             self.lifecycle_ns["completed"] = int(time.monotonic_ns())
@@ -4608,6 +4627,9 @@ class CommandQueue(QObject):
         """Return the next locally queued command if the sliding window has capacity."""
         if self.queue and self.get_inflight_command_count() < self.max_inflight_commands:
             for command in self.queue:
+                if command.tracked_dispense and command.status not in ("Completed", "Canceled"):
+                    if command.status != "Added" or not command.dispense_writer:
+                        return None
                 if command.status == "Added":
                     return command
         return None
@@ -4671,6 +4693,14 @@ class CommandQueue(QObject):
                 if cmd.mark_as_accepted():
                     self._emit_command_event(cmd, "accepted")
 
+        # A counter alone cannot cross an unverified dispense, even if a
+        # cached model update or cancellation arrives ahead of its receipt.
+        for cmd in self.queue:
+            if cmd.tracked_dispense and not cmd.dispense_verified:
+                last = min(last, cmd.command_number - 1)
+                retired = min(retired, cmd.command_number - 1)
+                break
+
         # 1) Complete everything <= last.
         for cmd in list(self.queue):
             if cmd.status in {"Sent", "Accepted", "Executing"} and cmd.command_number <= last:
@@ -4714,6 +4744,8 @@ class CommandQueue(QObject):
     def complete_confirmed_prefix_before_fault(self, through):
         """Reconcile only work actually sent, without announcing a successful drain."""
         for command in list(self.queue):
+            if command.tracked_dispense and not command.dispense_verified:
+                break
             if command.command_number > through or command.status == "Added":
                 break
             if command.status in {"Sent", "Accepted", "Executing"}:
@@ -4855,6 +4887,7 @@ class Machine(QObject):
         self.regulator_motion_fault = None
         self.regulator_recovery_state = "idle"
         self._regulator_session = 0
+        self._pending_dispense = None
         self._regulator_receipt = None
         self._regulator_clear_counters = None
         self._regulator_request = None
@@ -6780,6 +6813,7 @@ class Machine(QObject):
             return
         if len(getattr(self.command_queue, "queue", [])) != 0:
             return
+        self._pending_dispense = None
         self.command_queue.command_number = max(0, int(last_retired))
 
     def get_xy_motion_recovery_state(self):
@@ -6940,6 +6974,7 @@ class Machine(QObject):
             self.regulator_recovery_changed.emit(state)
 
     def _invalidate_regulator_session(self):
+        self._pending_dispense = None
         self._regulator_session = 0
         self._regulator_clear_counters = None
         self._regulator_receipt = self._regulator_request = None
@@ -7010,6 +7045,105 @@ class Machine(QObject):
             and retired == data.get("Current_command") == data.get("Last_accepted")
         )
 
+    @property
+    def supports_dispense_results(self):
+        required = TRANSPORT_CAP_REGULATOR_MOTION | TRANSPORT_CAP_DISPENSE_RESULT
+        return bool(self._transport_ready and self._regulator_session and
+                    self._transport_capabilities & required == required)
+
+    def _observe_dispense_result(self, data, motion):
+        """Process evidence before fault handling can retire the local queue.
+
+        Keep one independent reference through CLEAR_ACK and regulator faults.
+        The printer can still be draining an armed timer on the first fault frame.
+        """
+        cmd = self._pending_dispense
+        if cmd is None:
+            return True
+        seq = cmd.command_number
+        fault = motion["state"] != 0
+        clearing = bool(self._pending_clear_request or self._waiting_for_post_clear_status)
+        completed = data.get("Last_completed")
+        retired = data.get("Last_retired")
+        terminal = any(type(x) is int and x >= seq for x in (completed, retired))
+        raw = data.get("Dispense_result")
+        try:
+            if cmd.param3 != self._regulator_session or not self.supports_dispense_results:
+                raise ValueError("Dispense session or capability changed")
+            if raw is None and "Dispense_result" in data:
+                raise ValueError("Malformed or duplicated dispense result")
+            result = DispenseResult(**raw) if raw is not None else None
+            if result and (result.session != cmd.param3 or result.sequence < seq):
+                result = None  # Delayed status. Never use its counters as evidence.
+            if result is None:
+                if fault or clearing or not terminal:
+                    return True
+                cmd.missing_receipts += 1
+                if cmd.missing_receipts < 3:
+                    return False  # Both alternating status frames repeat the result.
+                raise ValueError("Missing terminal dispense result")
+            if result.sequence != seq or result.requested != cmd.param1:
+                raise ValueError("Wrong dispense command or requested count")
+            if cmd.dispense_save_failed:
+                return fault or clearing
+            if cmd.dispense_result is None:
+                self._record_black_box_event("dispense_result", {
+                    "well_id": cmd.kwargs.get("well_id"), "stock_id": cmd.kwargs.get("stock_id"),
+                    "intent_id": cmd.kwargs.get("execution_intent_id"), **result.to_dict(),
+                })
+                # Never retry a failed transaction from a repeated status frame.
+                cmd.dispense_save_failed = True
+                cmd.dispense_writer(result)
+                cmd.dispense_save_failed = False
+                cmd.dispense_result = result
+                cmd.dispense_writer = None
+            elif result != cmd.dispense_result:
+                raise ValueError("Conflicting terminal dispense result")
+            if fault:
+                motion["dispense_result"] = result.to_dict()
+                motion["dispense_summary"] = result.summary()
+                if self.regulator_motion_fault and self.regulator_motion_fault["fault_id"] == motion["fault_id"]:
+                    self.regulator_motion_fault["dispense_result"] = result.to_dict()
+                    self.regulator_motion_fault["dispense_summary"] = motion["dispense_summary"]
+            if clearing or self._transport_fault_report or cmd.status == "Canceled":
+                return True  # Evidence only. Never replay an old success handler.
+            if not result.success:
+                if fault:
+                    return True
+                # An earlier failed move may have canceled this unstarted
+                # dispense. Keep the existing gantry CLEAR and home path.
+                if (not result.print_starts and data.get("Transport_paused") == 1
+                        and retired == seq and type(completed) is int and completed < seq - 1):
+                    prior = self._first_local_nonterminal_after(completed)
+                    if prior and prior.command_type in GANTRY_TERMINAL_COMMAND_TYPES:
+                        return True
+                raise ValueError(
+                    f"Dispense stopped ({result.reason}). {result.summary()} "
+                    "Liquid volume is uncertain. Check the machine and clear the queue."
+                )
+            if not terminal:
+                return True  # Printer finished before orchestrator retirement.
+            if (completed, retired, data.get("Current_command"), data.get("Last_accepted")) != (seq,) * 4:
+                raise ValueError("Dispense result and command counters disagree")
+            if fault and (not motion.get("current_session") or motion.get("last_completed") != seq
+                          or motion.get("failed_command_number") == seq):
+                return True
+            cmd.dispense_verified = True
+            self._pending_dispense = None
+        except Exception as exc:
+            message = f"Could not verify dispense {seq}. {exc}"
+            if fault or clearing:
+                # The regulator interlock and settled CLEAR must still run.
+                if not cmd.missing_receipts:
+                    self.error_occurred.emit(message)
+                    cmd.missing_receipts = 1
+                motion["progress_error"] = message
+                return True
+            self._handle_transport_fault(message, fault_code="dispense_unverified",
+                                         details={"command_number": seq})
+            return False
+        return True
+
     def _observe_regulator_status(self, data):
         """Return False for frames that must not reach normal queue reconciliation."""
         if not self._transport_capabilities & TRANSPORT_CAP_REGULATOR_MOTION:
@@ -7024,6 +7158,8 @@ class Machine(QObject):
             )
             return False
         if motion["session"] != self._regulator_session:
+            return False
+        if not self._observe_dispense_result(data, motion):
             return False
         state = motion["state"]
         if state == 0:
@@ -7613,6 +7749,17 @@ class Machine(QObject):
             return False
         if getattr(self, "regulator_motion_fault", None) and command.command_type != "PAUSE":
             return False
+        # Also fence the gap-repair path. Retrying the same sequence is
+        # safe under the existing MCU duplicate suppression.
+        pending = self._pending_dispense
+        if pending and command.command_number > pending.command_number:
+            return False
+        if getattr(command, "tracked_dispense", False):
+            if (not self.supports_dispense_results or self._regulator_session != command.param3
+                    or not command.dispense_writer or command.dispense_save_failed
+                    or (pending and pending is not command)):
+                return False
+            self._pending_dispense = command
         try:
             self._write_frame(command.frame)
             self.command_sent.emit({"command": command.get_command()})
@@ -9091,9 +9238,17 @@ class Machine(QObject):
             return 0
     
     def print_droplets(self,droplet_count,handler=None,kwargs=None,manual=False):
-        self.check_param_limits(droplet_count,1,1000)
         rate_hz = self._get_dispense_rate_hz()
-        return self.add_command_to_queue('DISPENSE',int(droplet_count),rate_hz,0,handler=handler,kwargs=kwargs,manual=manual)
+        session = 0
+        if kwargs and "execution_intent_id" in kwargs:
+            if (not self.supports_dispense_results or not kwargs["execution_intent_id"]
+                    or type(droplet_count) is not int or not 1 <= droplet_count <= MAX_ARRAY_PAIRS
+                    or not 0 <= rate_hz <= 65535):
+                return False
+            session = self._regulator_session
+        else:
+            self.check_param_limits(droplet_count,1,1000)
+        return self.add_command_to_queue('DISPENSE',int(droplet_count),rate_hz,session,handler=handler,kwargs=kwargs,manual=manual)
 
     def LED_on(self,handler=None,kwargs=None,manual=False):
         return self.add_command_to_queue('LED_ON',0,0,0,handler=handler,kwargs=kwargs,manual=manual)

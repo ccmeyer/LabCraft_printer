@@ -952,9 +952,12 @@ def run_soft_stop_boundary(
     )
     request_evidence = dict(request.get("evidence") or {})
     request_evidence["maximum_completion_catchup"] = spec.maximum_completion_catchup
+    # The request just observed the disabled button and pause barrier.
+    # A second event turn can complete the stop before this screenshot.
     request_evidence["array_control"] = ArrayDriver(context).inspect_control(
         expected_text="Stop Pending",
         expected_enabled=False,
+        pump_events=False,
     )
     observed["soft_stop_request"] = request_evidence
     capture_milestone(

@@ -5,7 +5,17 @@ This repository contains the LabCraft Printer project.
 Mid-run recalibration preserves earlier per-well estimates in a version 2
 execution plan. Read the [review and recovery procedure](docs/tmc2208_production_reliability_plan.md#2b--record-and-apply-mid-run-recalibration-at-confirmed-well-boundaries)
 before changing calibration on a stopped pass. Updates and rollback from
-this build require a reader with `execution_plan_boundaries_v2` support.
+this build require readers that preserve `execution_plan_boundaries_v2` and
+`execution_dispense_results_v2`.
+
+Physical **Print Array** requires matching firmware and a finalized experiment
+with a durable execution checkpoint. The app waits for both valve timers to
+complete every requested pair before crediting a well and planning the next.
+If a run stops, the [dispense result](docs/tmc2208_production_reliability_plan.md#5--preserve-partial-pulse-counts-and-distinguish-cancellation-from-success)
+can show separate print and refuel counts and an unverified start. Those
+counts cannot establish liquid volume. Preserve the original experiment and
+its checkpoint. Do not repeat an uncertain well or edit the saved counts.
+Recover the machine separately from deciding what remains on the plate.
 
 ## Prerequisites
 

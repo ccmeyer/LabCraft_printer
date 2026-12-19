@@ -568,6 +568,85 @@ def _with_lowered_array_accels(context, restore_accels=None):
     return context
 
 
+@pytest.mark.parametrize("capable", [False, True])
+def test_physical_array_requires_receipt_support_and_durable_checkpoint(capable):
+    c = _make_controller(well_plate=FakeWellPlate([FakeWell("A1", 5)]),
+                         printer_head=_make_printer_head())
+    c.machine.supports_dispense_results = capable
+    c.model.experiment_model.uses_durable_execution_checkpoint = lambda: False
+    c.print_array()
+    assert c.error_occurred_signal.calls[-1][0] == "Print Array Unavailable"
+    assert not c.command_events and not c.print_droplets.called
+
+
+def test_oversized_tracked_well_stops_before_motion_or_intent():
+    c = _make_controller(well_plate=FakeWellPlate([FakeWell("A1", 1001)]),
+                         printer_head=_make_printer_head(), initial_state="running")
+    c.machine.supports_dispense_results = True
+    c.model.experiment_model.begin_execution_print_intent = Mock()
+    c._complete_array_finalize = Mock()
+    assert c._start_array_run_context()
+    assert not c._fill_array_lookahead()
+    c._complete_array_finalize.assert_called_once_with("hard_abort")
+    assert "1000" in c.error_occurred_signal.calls[-1][1]
+    assert not c.command_events and not c.print_droplets.called
+    c.model.experiment_model.begin_execution_print_intent.assert_not_called()
+
+
+@pytest.mark.parametrize("attach_fails", [False, True])
+def test_real_queue_fences_a_second_well_until_receipt_and_saved_progress(
+        qapp, test_profile, tmp_path, attach_fails):
+    import Machine_FreeRTOS as mfr
+    c = _make_controller(well_plate=FakeWellPlate([FakeWell("A1", 5), FakeWell("A2", 5)]),
+                         printer_head=_make_printer_head(), initial_state="running")
+    machine = c.machine = mfr.Machine(c.model, profile=test_profile, black_box_log_dir=tmp_path)
+    machine._transport_ready = True
+    machine._transport_capabilities = (mfr.REQUIRED_TRANSPORT_CAPS | mfr.TRANSPORT_CAP_REGULATOR_MOTION
+                                       | mfr.TRANSPORT_CAP_DISPENSE_RESULT)
+    machine._regulator_session = 123
+    events = []
+    machine._write_frame = lambda frame: events.append("wait" if frame[2] == mfr.CMD_MAP["WAIT"] else "send")
+    machine._start_ack_wait = Mock()
+    machine._awaiting_first_status_after_hello = False
+    machine.status_updated.connect(lambda s: machine.update_command_numbers(
+        s["Current_command"], s["Last_completed"], s["Last_accepted"], s["Last_retired"]))
+    c._complete_array_finalize = Mock()
+    c._record_refuel_ejection_event = Mock()
+    c.print_droplets = Controller.print_droplets.__get__(c)
+    em = c.model.experiment_model
+    em.uses_durable_execution_checkpoint = lambda: True
+    em.begin_execution_print_intent = lambda **kw: kw["well_id"]
+    def attach(intent_id, seq, *, device_session):
+        assert device_session == 123 and seq == int(intent_id[1:]) + 1
+        events.append("attach")
+        machine.pump_send_queue()
+        if attach_fails:
+            raise OSError("checkpoint unavailable")
+    em.attach_execution_print_command = attach
+    em.record_execution_dispense_result = lambda intent, result: events.append(("save", intent, result.sequence))
+    em.create_progress_file = lambda **kw: events.append("progress")
+    em.complete_execution_print_intent = lambda intent: events.append(("complete", intent))
+    assert c._start_array_run_context()
+    assert c._fill_array_lookahead() == (not attach_fails)
+    if attach_fails:
+        machine.pump_send_queue()
+        assert events == ["wait", "attach"]
+        c._complete_array_finalize.assert_called_once_with("hard_abort")
+        return
+    assert events == ["wait", "attach", "send"]
+    assert len(c._array_context["queued_wells"]) == 1
+    data = {"Regulator_motion": {"session": 123, "state": 0}, "Current_command": 2,
+            "Last_completed": 2, "Last_retired": 2, "Last_accepted": 2}
+    machine.update_status(data)
+    assert events == ["wait", "attach", "send"]
+    data["Dispense_result"] = mfr.DispenseResult(123, 2, 5, 5, 5, 5, 5, "boundary", "complete").to_dict()
+    machine.update_status(data)
+    machine.update_status(data)
+    assert events == ["wait", "attach", "send", ("save", "A1", 2), "progress", ("complete", "A1"), "attach", "send"]
+    assert c.model.well_plate.get_well("A1").record_calls == [("stock-a", 5)]
+    assert not c.model.well_plate.get_well("A2").record_calls
+
+
 def test_authoritative_array_queue_persists_intent_before_dispense_command():
     c = _make_controller(
         well_plate=FakeWellPlate([FakeWell("A1", 5)]),

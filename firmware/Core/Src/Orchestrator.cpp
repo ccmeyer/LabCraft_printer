@@ -340,6 +340,7 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
 		  _pauseWatermarkReached = false;
 		  _pauseAfterSeq32 = 0u;
 		  _lastAcceptedCmdNum = 0u;
+          _undispatchedPairs = 0;
 		  _lastRetiredCmdNum = 0u;
 		  _nextExpectedCmdNum = 1u;
 		  _inFlight = cmd;
@@ -350,6 +351,9 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
 		  ack.includeSeq32 = cmd.hasSeq32;
 		  ack.includeCapabilities = true;
 		  ack.capabilities = TRANSPORT_CAPABILITIES | (optIn ? TRANSPORT_CAP_REGULATOR_MOTION : 0u);
+#if LC_PRESSURE_PORTS > 1
+          if (optIn) ack.capabilities |= TRANSPORT_CAP_DISPENSE_RESULT;
+#endif
 #if LC_PRESSURE_QUALIFICATION == 1
           ack.adjacentIdentityHello = adjacentHello;
           const auto queued = enqueueAckFromISR(ack, pxHigherPriorityTaskWoken);
@@ -487,6 +491,16 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
 		return enqueueAckFromISR(ack, pxHigherPriorityTaskWoken);
 	}
 
+    // P3 zero is the legacy paired command. A tracked request must name
+    // this session, fit the printer counters and use the dual-port board.
+    if (cmd.cmd == CMD_DISPENSE && cmd.p3 &&
+        (LC_PRESSURE_PORTS < 2 || cmd.p3 != _regulatorFault.session ||
+         cmd.p3Len != 4 || cmd.p1Len != 4 || cmd.p2Len != 4 ||
+         !cmd.p1 || cmd.p1 > UINT16_MAX || cmd.p2 > UINT16_MAX)) {
+        ack.ackResult = ACK_RESULT_BUSY;
+        return enqueueAckFromISR(ack, pxHigherPriorityTaskWoken);
+    }
+
 	if (_cmdQueue == nullptr) {
 		ack.ackResult = ACK_RESULT_BUSY;
 		return enqueueAckFromISR(ack, pxHigherPriorityTaskWoken);
@@ -495,6 +509,7 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
 	const BaseType_t queued = xQueueSendFromISR(_cmdQueue, &cmd, pxHigherPriorityTaskWoken);
 	if (queued == pdPASS) {
 		_lastAcceptedCmdNum = cmd.seq32;
+        _undispatchedPairs = cmd.cmd == CMD_DISPENSE && cmd.p3 ? uint16_t(cmd.p1) : 0;
 		_nextExpectedCmdNum = cmd.seq32 + 1u;
 		ack.ackResult = ACK_RESULT_ACCEPTED;
 	} else {
@@ -1399,11 +1414,38 @@ void Orchestrator::latchDispenseFailure() {
       unsigned(Printer::instance()->hostResult()), unsigned(Printer::instance()->timerFaulted()));
 }
 
+// Called inside the status counter snapshot. Later work implicitly
+// acknowledges the previous receipt. The app holds later TX until proof.
+bool Orchestrator::snapshotDispense(DispenseReceipt& out) const {
+  if (!_regulatorFault.session || !_lastAcceptedCmdNum) return false;
+  if (_undispatchedPairs) {
+    // CLEAR or regulator failure while a prior move was still executing.
+    // Only this command's pre-dispatch reservation can certify zero starts.
+    if (!_regulatorFault.blocked() && _lastRetiredCmdNum != _lastAcceptedCmdNum) return false;
+    out = DispenseReceipt::begin(dispenseSession(), _lastAcceptedCmdNum, _undispatchedPairs);
+    // Pre-dispatch cancellation remains identical even after regulator recovery.
+    out.finish(DispenseReceipt::Cancelled);
+    return true;
+  }
+  out = Printer::instance()->receipt();
+  return out.matches(dispenseSession(), _lastAcceptedCmdNum);
+}
+
 bool Orchestrator::waitForHostDispense() {
-  const bool signalled = waitForBit(BIT_PRINTING_DONE);
-  if (!signalled) return false; // Pause, clear or shutdown owns the interruption.
   auto* printer = Printer::instance();
-  if (printerCommandSucceeded(signalled, printer->hostResult(), printer->timerFaulted())) return true;
+  // A second PAUSE can interrupt RESUME after it consumed the wake bit
+  // but before retirement. Recheck the same receipt without a second wait.
+  const bool signalled = _trackedWakeConsumed || waitForBit(BIT_PRINTING_DONE);
+  if (!signalled) return false; // Pause, clear or shutdown owns the interruption.
+  if (_trackedSession) {
+    taskENTER_CRITICAL();
+    const auto& result = printer->receipt();
+    const bool success = result.canRetire(_trackedSession, _activeSequence, _trackedCount) &&
+        !dispenseInterrupted(_trackedSession) && !printer->timerFaulted();
+    _trackedWakeConsumed = success;
+    taskEXIT_CRITICAL();
+    if (success) return true;
+  } else if (printerCommandSucceeded(signalled, printer->hostResult(), printer->timerFaulted())) return true;
   if (!_clearRequested && !_shutdownRequested && !_regulatorFault.blocked()) latchDispenseFailure();
   return false;
 }
@@ -1960,6 +2002,10 @@ void Orchestrator::executeCommand(const Command &cmd) {
 	  }
   _activeOpcode = static_cast<uint8_t>(cmd.cmd);
   _activeSequence = _currentCmdNum;
+  _trackedSession = cmd.cmd == CMD_DISPENSE ? cmd.p3 : 0;
+  _trackedWakeConsumed = false;
+  _trackedCount = _trackedSession ? uint16_t(cmd.p1) : 0;
+  if (_trackedSession && cmd.seq32 == _lastAcceptedCmdNum) _undispatchedPairs = 0;
   _completedBeforeActive = _lastExecutedCmdNum;
   taskEXIT_CRITICAL();
   sampleOrchStack(ORCH_STACK_PHASE_CMD_START);
@@ -2124,9 +2170,15 @@ void Orchestrator::executeCommand(const Command &cmd) {
           break;
         }
         case CMD_DISPENSE: {
-          // param p1 = pulse width in microseconds, p2 = rate in Hz
-			Printer::instance()->enqueue(cmd.p1, cmd.p2, PulseMode::BOTH, BIT_PRINTING_DONE);
-			commandCompleted = waitForHostDispense();
+          if (cmd.p3) {
+            if (!Printer::instance()->enqueueTracked(cmd.p1, cmd.p2, cmd.p3, cmd.seq32)) {
+              latchDispenseFailure();
+              return;
+            }
+          } else {
+            Printer::instance()->enqueue(cmd.p1, cmd.p2, PulseMode::BOTH, BIT_PRINTING_DONE);
+          }
+          commandCompleted = waitForHostDispense();
           break;
         }
         case CMD_DISPENSE_PRINT: {
@@ -2698,6 +2750,10 @@ void Orchestrator::executeCommand(const Command &cmd) {
 
 void Orchestrator::retireIfRegulatorsHealthy() {
   taskENTER_CRITICAL();
+  if (_trackedSession && (dispenseInterrupted(_trackedSession) || !_trackedWakeConsumed)) {
+    taskEXIT_CRITICAL();
+    return;
+  }
   if (!_regulatorFault.blocked()) {
     OrchestratorCompletionPolicy::retireCurrentCommand(_currentCmdNum, _lastExecutedCmdNum, _lastRetiredCmdNum);
     _hasInFlightCommand = false;

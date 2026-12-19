@@ -79,10 +79,15 @@ def test_regulator_motion_status_matches_firmware_and_fits_both_chunks():
     for chunk in ("CHUNK_0", "CHUNK_1"):
         body = code.split(f"case {chunk}: {{", 1)[1].split("sendFrame(_huart, payload, idx)", 1)[0]
         capacity = int(re.search(r"uint8_t payload\[(\d+)\]", body)[1])
-        actual = 1 + 4 * body.count("APPEND_U16(payload") + 6 * body.count("APPEND_S32(payload")
+        actual = 1 + 4 * body.count("appendU16(payload")
         actual += 3 * body.count("appendU8(payload") + 6 * body.count("appendU32(payload")
         assert body.count("TAG_REGULATOR_MOTION") == 1
-        assert actual + 2 + mfr.REGULATOR_STATUS_V1.size <= capacity <= 255
+        assert body.count("TAG_DISPENSE_RESULT") == 1
+        assert f"TAG_DISPENSE_RESULT = 0x{mfr.TAG_DISPENSE_RESULT:02X}" in header
+        assert "TRANSPORT_CAP_DISPENSE_RESULT = (1u << 5)" in header
+        assert mfr.TRANSPORT_CAP_DISPENSE_RESULT == 32
+        actual += 2 + mfr.REGULATOR_STATUS_V1.size + 2 + mfr.DispenseResult.WIRE.size
+        assert actual <= capacity <= 255
 
 
 def test_fault_context_reset_tag_matches_firmware_header():

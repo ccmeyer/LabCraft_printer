@@ -3437,10 +3437,12 @@ class ArrayDriver(_QTestSurfaceDriver):
         *,
         expected_text: str | None = None,
         expected_enabled: bool | None = None,
+        pump_events: bool = True,
     ) -> dict[str, Any]:
-        """Capture and optionally validate the real print-array control."""
+        """Capture the real control, optionally within the current event turn."""
 
-        self.context.pump_events()
+        if pump_events:
+            self.context.pump_events()
         button = self.control
         loaded_array_getter = getattr(
             self.context.controller,

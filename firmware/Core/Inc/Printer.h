@@ -17,6 +17,7 @@
 #include "task.h"
 #include "PrinterCompletionBits.h"
 #include "PrinterControlPolicy.h"
+#include "DispenseReceipt.h"
 #include "PressureCadence.h"
 
 // in Printer.h, above class Printer:
@@ -33,6 +34,7 @@ public:
     uint16_t count;
     uint16_t rateHz;
     PulseMode   mode;
+    bool tracked;
     uint32_t completionBit;
     bool flashOnLast = false;
     uint32_t flashCycleId = 0;
@@ -86,6 +88,10 @@ public:
     uint32_t flashCycleId = 0,
     TickType_t gateWaitTimeoutTicks = portMAX_DELAY
   );
+
+  bool enqueueTracked(uint16_t count, uint16_t rateHz, uint32_t session, uint32_t sequence);
+  // Call only inside the same critical section as the command counters.
+  const DispenseReceipt& receipt() const { return _receipt; }
 
   /// Diagnostic-only guard to bound pressure-ready waits inside taskLoop().
   void setDiagnosticReadyTimeout(bool enabled, uint32_t timeoutMs);
@@ -152,6 +158,10 @@ private:
   bool startPressurePulses(bool print, bool refuel, bool requireReady, PressureCadencePulse* row = nullptr);
   bool valveTimersIdle() const;
   bool pulseNormal(bool print, bool requireReady, PressureCadencePulse* row);
+  DispenseReceipt _progress{};
+  DispenseReceipt _receipt{};
+  bool _trackedQueued = false;
+  bool _trackedActive = false;
   PairedPulseClock _pairedClock{};
   volatile bool _preparingValve = false;
   volatile bool _timerFailed = false;

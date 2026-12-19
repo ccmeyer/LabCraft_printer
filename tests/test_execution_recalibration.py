@@ -9,6 +9,8 @@ import pytest
 
 from CalibrationClasses.RecalibrationReview import RecalibrationDialog
 from ExecutionPlan import ExecutionPlan, canonical_sha256
+from DispenseResult import DispenseResult
+from ExecutionResumeStore import load_execution_resume
 from ExecutionProgressStore import copy_execution_progress_payload, decode_execution_progress
 from ExecutionRecalibration import RecalibrationApproval, measurement_signature
 from test_calibration_application_recovery import _dialog
@@ -42,6 +44,26 @@ def _started(factory, fill=False):
         _apply(em, _stock(em, "Signal"), 10.0)
     stock = _stock(em, "Water" if fill else "Signal")
     return em, stock, _finish_next(em, stock)
+
+
+def test_interrupted_well_freezes_the_current_calibration_and_blocks_recalibration(experiment_model_factory):
+    em, stock, first = _started(experiment_model_factory)
+    assert stock.calibration_record_key
+    well_id = next(w.well_id for w in em.get_execution_plan_snapshot().wells
+                   if w.well_id != first and any(d.stock_id == stock.stock_id and d.target_dispenses
+                                                for d in w.dispenses))
+    intent = em.begin_execution_print_intent(
+        well_id=well_id, stock_id=stock.stock_id, commanded_droplets=1,
+        printer_head_id=stock.printer_head_id)
+    em.attach_execution_print_command(intent, 7, device_session=123)
+    em.record_execution_dispense_result(
+        intent, DispenseResult(123, 7, 1, 1, 1, 0, 0, "between_valves", "regulator"))
+    pending, = load_execution_resume(em.execution_resume_file_path).intents
+    assert pending.dispense.calibration_record_key == stock.calibration_record_key
+    assert pending.dispense.effective_volume_nL == stock.effective_volume_nL
+    assert not pending.can_credit
+    assert not em.get_calibration_application_eligibility(
+        stock_id=stock.stock_id, allow_recalibration=True)["ok"]
 
 
 def _review(em, stock, volume, *, replacement=False, suspect=()):

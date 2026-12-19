@@ -40,6 +40,186 @@ def machine(qapp, test_profile, tmp_path):
     machine._stop_mcu_response_watchdog()
 
 
+def _outcome(*, session=123, seq=42, requested=10, counts=(10, 10, 10, 10), phase=16, reason=1):
+    return struct.pack("<II5HBB", session, seq, requested, *counts, phase, reason)
+
+
+def _terminal(raw=None, *, session=123, seq=42, completed=42, fault=False, **extra):
+    data = _status(session=session, completed=completed, interrupted=seq, Last_completed=completed,
+                   Last_accepted=seq, Last_retired=completed, Current_command=seq,
+                   Transport_paused=int(fault))
+    if not fault:
+        data["Regulator_motion"] = mfr.decode_regulator_motion(
+            struct.pack("<7B6I", 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, session, 0, 0)
+        )
+    if raw is not None:
+        data.update(mfr.parse_tlv_payload(bytes((0x59, len(raw))) + raw))
+    return dict(data, **extra)
+
+
+def _queue_dispense(machine, events):
+    machine._transport_capabilities |= mfr.TRANSPORT_CAP_DISPENSE_RESULT
+    machine.command_queue.command_number = 41
+    machine.status_updated.connect(lambda frame: machine.update_command_numbers(
+        frame["Current_command"], frame["Last_completed"], frame["Last_accepted"], frame["Last_retired"]
+    ))
+    command = machine.print_droplets(10, kwargs={"execution_intent_id": "intent"},
+                                     handler=lambda **kw: events.append("credit"))
+    assert command.status == "Added" and command.param3 == 123
+    machine._write_frame.assert_not_called()
+    command.dispense_writer = lambda result: events.append(result)
+    machine.pump_send_queue()
+    assert command.status == "Sent"
+    assert machine._write_frame.call_args.args[0] == mfr.build_frame(0x22, 42, p1=10, p2=0, p3=123)
+    machine.add_command_to_queue("WAIT", 10, 0, 0)
+    machine._on_queue_ack(42, {"ack_result": "accepted"})
+    assert machine._write_frame.call_count == 1
+    assert not machine.send_command_to_board(machine.command_queue.queue[-1])
+    return command
+
+
+def test_dispense_wire_golden_and_invalid_results():
+    raw = bytes.fromhex("78563412 2a000000 0a00 0600 0600 0600 0600 10 02")
+    got = mfr.DispenseResult.decode(raw)
+    assert got.session == 0x12345678 and got.sequence == 42
+    assert got.print_completed == got.refuel_completed == 6 and got.reason == "cancelled"
+    started = mfr.DispenseResult.decode(_outcome(counts=(7, 6, 6, 6), phase=17, reason=4))
+    assert "Print pulse 7 started but completion is unverified" in started.summary()
+    tlv = bytes((0x59, 20)) + raw
+    assert mfr.parse_tlv_payload(tlv + tlv)["Dispense_result"] is None
+    for invalid in (raw[:-1], raw[:-1] + b"\x01", _outcome(seq=0), _outcome(session=0),
+                    _outcome(reason=7), _outcome(phase=32), _outcome(counts=(10, 9, 10, 10)),
+                    _outcome(counts=(11, 11, 11, 11)), _outcome(reason=6)):
+        assert mfr.DispenseResult.decode(invalid) is None
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_receipt_then_retirement_releases_lookahead_once(machine, resume):
+    events = []
+    command = _queue_dispense(machine, events)
+    machine.command_queue.update_command_status(42, 42, 42, 42)
+    machine.command_queue.complete_confirmed_prefix_before_fault(42)
+    assert not events
+    if resume:
+        machine.update_status(_terminal(completed=41, Transport_paused=1))
+        machine.update_status(_terminal(completed=41))
+    machine.update_status(_terminal(_outcome(), completed=41))
+    machine.pump_send_queue()
+    assert command.status == "Executing" and machine._write_frame.call_count == 1
+    machine.update_status(_terminal(_outcome()))
+    machine.update_status(_terminal(_outcome()))
+    machine.pump_send_queue()
+    assert command.status == "Completed" and events == [command.dispense_result, "credit"]
+    assert machine._write_frame.call_count == 2
+
+
+@pytest.mark.parametrize("counts,phase,reason", [
+    ((6, 6, 6, 6), 16, 2), ((6, 6, 5, 5), 18, 3), ((7, 6, 6, 6), 17, 4),
+    ((6, 6, 6, 5), 19, 4), ((0, 0, 0, 0), 16, 4), ((10, 10, 10, 10), 16, 2),
+])
+def test_partial_or_cancelled_never_credits_even_at_completed_frontier(machine, counts, phase, reason):
+    events = []
+    cmd = _queue_dispense(machine, events)
+    raw = _outcome(counts=counts, phase=phase, reason=reason)
+    machine.update_status(_terminal(raw))
+    machine.update_status(_terminal(raw))
+    machine.pump_send_queue()
+    assert machine._transport_fault_report and not cmd.dispense_verified
+    assert events == [mfr.DispenseResult.decode(raw)]
+    assert machine._write_frame.call_count == 1
+
+
+@pytest.mark.parametrize("before", [False, True])
+def test_regulator_trip_can_precede_timer_drain(machine, before):
+    events = []
+    cmd = _queue_dispense(machine, events)
+    if before:
+        machine.update_status(_terminal(completed=41, fault=True))
+    raw = _outcome(counts=(6, 6, 5, 5), phase=18, reason=3)
+    machine.update_status(_terminal(raw, completed=41, fault=True))
+    machine.update_status(_terminal(raw, completed=41, fault=True))
+    assert machine.regulator_motion_fault and not machine._transport_fault_report
+    assert machine.regulator_motion_fault["dispense_result"]["print_completed"] == 6
+    assert "no matching refuel" in machine.regulator_motion_fault["dispense_summary"]
+    assert events == [mfr.DispenseResult.decode(raw)]
+    assert cmd.status == "Canceled" and not cmd.mark_as_completed()
+
+
+def test_clear_ack_does_not_erase_outstanding_receipt(machine):
+    events = []
+    cmd = _queue_dispense(machine, events)
+    machine.clear_command_queue()
+    machine._on_clear_ack()
+    assert not machine.command_queue.queue
+    raw = _outcome(counts=(6, 6, 6, 6), reason=2)
+    machine.update_status(_terminal(raw, completed=41, Last_retired=42))
+    assert not cmd.dispense_verified and events == [mfr.DispenseResult.decode(raw)]
+    assert not machine._pending_dispense and not machine._transport_fault_report
+
+
+def test_missing_delayed_or_old_data_cannot_unlock_until_matching_replay(machine):
+    events = []
+    cmd = _queue_dispense(machine, events)
+    machine.update_status(_terminal(_outcome(session=456), session=456))
+    machine.update_status(_terminal(_outcome(seq=41)))
+    machine.update_status(_terminal())
+    assert not events and machine._write_frame.call_count == 1
+    machine.update_status(_terminal(_outcome()))
+    assert events == [cmd.dispense_result, "credit"]
+
+
+@pytest.mark.parametrize("raw", [None, _outcome(seq=43), _outcome(requested=11), b"bad"])
+def test_missing_or_mismatched_proof_holds_queue_and_stops(machine, raw):
+    events = []
+    _queue_dispense(machine, events)
+    for _ in range(3):
+        machine.update_status(_terminal(raw))
+    assert not events and machine._transport_fault_report and machine._tx_paused
+    machine.update_status(_terminal(_outcome()))
+    assert "credit" not in events and machine._write_frame.call_count == 1
+
+
+def test_checkpoint_failure_blocks_motion_and_success(machine):
+    events = []
+    cmd = _queue_dispense(machine, events)
+    cmd.dispense_writer = Mock(side_effect=OSError("disk full"))
+    machine.update_status(_terminal(_outcome()))
+    machine.update_status(_terminal(_outcome()))
+    cmd.dispense_writer.assert_called_once()
+    machine.pump_send_queue()
+    assert machine._transport_fault_report and not events
+    assert not cmd.dispense_verified and machine._write_frame.call_count == 1
+
+
+def test_canceled_unstarted_dispense_does_not_hide_earlier_motion_failure(machine):
+    events = []
+    prior = machine.command_queue.add_command("ABSOLUTE_XY", 1, 1, 0)
+    prior.mark_as_accepted()
+    _queue_dispense(machine, events)
+    raw = _outcome(counts=(0, 0, 0, 0), reason=2)
+    machine.update_status(_terminal(raw, completed=40, Last_retired=42, Transport_paused=1))
+    assert machine.get_xy_motion_recovery_state() == "clear_required"
+    assert not machine._transport_fault_report
+    assert events == [mfr.DispenseResult.decode(raw)]
+
+
+def test_array_uses_app_limit_even_with_wider_result_counters(machine):
+    machine._transport_capabilities |= mfr.TRANSPORT_CAP_DISPENSE_RESULT
+    options = {"execution_intent_id": "intent"}
+    for bad in (0, True, 1.1, 1001, 65536):
+        assert machine.print_droplets(bad, kwargs=options) is False
+    assert not machine.command_queue.queue
+    assert machine.print_droplets(1000, kwargs=options).tracked_dispense
+    machine._write_frame.assert_not_called()
+
+
+def test_unnegotiated_board_rejects_array_but_preserves_manual_command(machine):
+    assert not machine.supports_dispense_results
+    assert not machine.print_droplets(10, kwargs={"execution_intent_id": "test"})
+    machine._write_frame.assert_not_called()
+    assert machine.print_droplets(10).param3 == 0
+
+
 def _clear(machine):
     assert machine.clear_command_queue()
     seq = machine._pending_clear_request["seq32"]

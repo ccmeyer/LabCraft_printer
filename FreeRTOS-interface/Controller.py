@@ -3,6 +3,7 @@ from PySide6 import QtCore
 from serial.tools.list_ports import comports
 from Model import Model,PrinterHead,Slot
 from dfu_update_worker import DfuUpdateWorker
+from DispenseResult import MAX_ARRAY_PAIRS
 from ResetDebugBundle import export_reset_debug_bundle
 from AppVersion import get_app_commit, get_app_version as read_app_version
 from pathlib import Path
@@ -2614,6 +2615,8 @@ class Controller(QObject):
         failure = report.get("failure_reason") or "motion could not be verified"
         command = report.get("failed_command_number")
         detail = f"Command {command} was interrupted. " if command else ""
+        if report.get("dispense_summary"):
+            detail += report["dispense_summary"] + " "
         if report.get("progress_error"):
             detail += "The last completed work could not be recorded. Verify the saved progress. "
         if phase == "pressure regulation":
@@ -5203,7 +5206,7 @@ class Controller(QObject):
             audit_details["regulator_fault"] = {
                 key: report.get(key) for key in (
                     "regulator", "phase", "failure_reason", "failed_command_number",
-                    "opcode", "last_completed", "fault_id", "progress_error",
+                    "opcode", "last_completed", "fault_id", "progress_error", "dispense_result",
                 )
             }
         self._record_print_array_audit_event(
@@ -11214,7 +11217,8 @@ class Controller(QObject):
             "update_volume": update_volume,
             "droplet_volume": droplet_volume,
             "finalize_reason": None,
-            "lookahead_wells": 2,
+            # The next physical well waits for verified, saved progress.
+            "lookahead_wells": 1 if getattr(self.machine, "supports_dispense_results", None) is True else 2,
             "queued_wells": [],
             "planned_well_ids": set(),
             "current_barrier_seq32": None,
@@ -11597,6 +11601,15 @@ class Controller(QObject):
         target_droplets = int(well.get_remaining_droplets(stock_id) or 0)
         if target_droplets <= 0:
             return False
+        tracked = getattr(self.machine, "supports_dispense_results", None) is True
+        if tracked and target_droplets > MAX_ARRAY_PAIRS:
+            self.error_occurred_signal.emit(
+                "Print Array Error",
+                f"Well {well.well_id} requires {target_droplets} pairs. "
+                f"The maximum per array command is {MAX_ARRAY_PAIRS}.",
+            )
+            self._complete_array_finalize("hard_abort")
+            return False
 
         try:
             well_coords = self._get_normalized_array_well_coordinates(well)
@@ -11674,16 +11687,22 @@ class Controller(QObject):
                 'execution_intent_id': execution_intent_id,
             },
         )
-        if dispense_command is None:
+        if dispense_command is None or dispense_command is False:
             self.error_occurred_signal.emit('Print Array Error', f'Failed to queue dispense for well {well.well_id}')
             self._complete_array_finalize("hard_abort")
             return False
 
         if execution_intent_id is not None:
             try:
+                options = {}
+                if tracked:
+                    if not dispense_command.tracked_dispense or dispense_command.param1 != target_droplets:
+                        raise ValueError("Dispense command was not bound to this well")
+                    options["device_session"] = dispense_command.param3
                 experiment_model.attach_execution_print_command(
                     execution_intent_id,
                     int(getattr(dispense_command, "command_number", 0) or 0),
+                    **options,
                 )
             except Exception as exc:
                 setter = getattr(
@@ -11711,6 +11730,21 @@ class Controller(QObject):
         )
         self._record_last_planned_array_well(context, well)
         self._update_current_array_barrier()
+        if tracked:
+            # This is the only release of a new physical array command. The
+            # queue (including retransmit) holds it until attachment succeeds.
+            def save_result(result):
+                experiment_model.record_execution_dispense_result(execution_intent_id, result)
+                if not result.success:
+                    self._record_print_array_audit_event(
+                        "dispense_interrupted", f"Well {well.well_id}. {result.summary()}",
+                        details={"well_id": well.well_id, "stock_id": stock_id,
+                                 "intent_id": execution_intent_id, **result.to_dict()},
+                        level="warning",
+                    )
+
+            dispense_command.dispense_writer = save_result
+            self.machine.pump_send_queue()
         return True
 
     def _fill_array_lookahead(self):
@@ -12469,6 +12503,19 @@ class Controller(QObject):
             )
             return
         experiment_model = getattr(self.model, "experiment_model", None)
+        capability = getattr(self.machine, "supports_dispense_results", None)
+        if capability is False:
+            self.error_occurred_signal.emit(
+                "Print Array Unavailable",
+                "Connect to matching firmware that reports completed print and refuel timers.",
+            )
+            return
+        if capability is True and not experiment_model.uses_durable_execution_checkpoint():
+            self.error_occurred_signal.emit(
+                "Print Array Unavailable",
+                "This experiment has no durable execution checkpoint. Open a finalized plan before printing.",
+            )
+            return
         audit_reconciler = getattr(
             experiment_model,
             "reconcile_calibration_volume_warning_audits",

@@ -11,10 +11,12 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from ExecutionPlan import canonical_sha256
+from DispenseResult import DispenseResult
 
 
 SCHEMA_NAME = "labcraft.execution_resume"
 SCHEMA_VERSION = 1
+DISPENSE_SCHEMA_VERSION = 2
 INTENT_NAMESPACE = uuid.UUID("9cb85664-acde-4d4f-94bc-a06731340b11")
 RESUME_STATES = {"clean", "printing", "paused", "uncertain"}
 INTENT_STATES = {"pending", "completed"}
@@ -115,6 +117,45 @@ def deterministic_intent_id(
 
 
 @dataclass(frozen=True)
+class DispenseBinding:
+    """Frozen at dispatch, before the transport can send this command."""
+    session: int
+    printer_head_id: str
+    calibration_record_key: str | None
+    effective_volume_nL: float
+    result: DispenseResult | None = None
+
+    def __post_init__(self):
+        _text(self.printer_head_id, "dispense.printer_head_id")
+        _text(self.calibration_record_key, "dispense.calibration_record_key", optional=True)
+        if (type(self.session) is not int or not 0 < self.session <= 0xFFFFFFFF
+                or type(self.effective_volume_nL) not in (int, float)
+                or not math.isfinite(self.effective_volume_nL) or self.effective_volume_nL <= 0):
+            raise ValueError("Invalid dispense session or droplet volume")
+        if self.result is not None and (
+            not isinstance(self.result, DispenseResult) or self.result.session != self.session
+        ):
+            raise ValueError("Wrong dispense session")
+
+    def to_dict(self):
+        return {**vars(self), "result": self.result.to_dict() if self.result else None}
+
+    @classmethod
+    def from_dict(cls, payload):
+        if not isinstance(payload, Mapping):
+            raise ValueError("Invalid dispense binding")
+        _exact(payload, {"session", "printer_head_id", "calibration_record_key",
+                         "effective_volume_nL", "result"}, "dispense")
+        values = dict(payload)
+        if values["result"] is not None:
+            try:
+                values["result"] = DispenseResult(**values["result"])
+            except TypeError as exc:
+                raise ValueError("Invalid dispense result") from exc
+        return cls(**values)
+
+
+@dataclass(frozen=True)
 class ExecutionPrintIntent:
     intent_id: str
     well_id: str
@@ -126,6 +167,11 @@ class ExecutionPrintIntent:
     command_seq32: int | None
     queued_at_utc: str
     completed_at_utc: str | None
+    dispense: DispenseBinding | None = None
+
+    @property
+    def can_credit(self):
+        return self.dispense is None or bool(self.dispense.result and self.dispense.result.success)
 
     def __post_init__(self) -> None:
         _uuid(self.intent_id, "intent.intent_id")
@@ -140,6 +186,12 @@ class ExecutionPrintIntent:
             raise ValueError("intent.status: unsupported state")
         if self.command_seq32 is not None:
             object.__setattr__(self, "command_seq32", _count(self.command_seq32, "intent.command_seq32"))
+        if self.dispense is not None:
+            result = self.dispense.result
+            if (not self.command_seq32 or self.command_seq32 > 0xFFFFFFFF or commanded > 65535
+                    or (result and (result.sequence != self.command_seq32 or result.requested != commanded))
+                    or (self.status == "completed" and not self.can_credit)):
+                raise ValueError("Dispense evidence does not match the intent")
         _timestamp(self.queued_at_utc, "intent.queued_at_utc")
         _timestamp(self.completed_at_utc, "intent.completed_at_utc", optional=True)
         if self.status == "pending" and self.completed_at_utc is not None:
@@ -159,10 +211,11 @@ class ExecutionPrintIntent:
             "command_seq32": self.command_seq32,
             "queued_at_utc": self.queued_at_utc,
             "completed_at_utc": self.completed_at_utc,
+            **({"dispense": self.dispense.to_dict()} if self.dispense else {}),
         }
 
     @classmethod
-    def from_dict(cls, payload: Any) -> "ExecutionPrintIntent":
+    def from_dict(cls, payload: Any, *, allow_dispense=False) -> "ExecutionPrintIntent":
         if not isinstance(payload, Mapping):
             raise ValueError("intent must be an object")
         fields = {
@@ -170,6 +223,9 @@ class ExecutionPrintIntent:
             "commanded_droplets", "status", "command_seq32", "queued_at_utc",
             "completed_at_utc",
         }
+        if allow_dispense and "dispense" in payload:
+            fields.add("dispense")
+            payload = dict(payload, dispense=DispenseBinding.from_dict(payload["dispense"]))
         _exact(payload, fields, "intent")
         return cls(**dict(payload))
 
@@ -186,6 +242,7 @@ class ExecutionResumeDocument:
     intents: tuple[ExecutionPrintIntent, ...]
     created_at_utc: str
     updated_at_utc: str
+    last_dispense: ExecutionPrintIntent | None = None
 
     def __post_init__(self) -> None:
         _uuid(self.plan_id, "resume.plan_id")
@@ -207,6 +264,15 @@ class ExecutionResumeDocument:
         ids = [intent.intent_id for intent in intents]
         if len(ids) != len(set(ids)):
             raise ValueError("resume.intents contains duplicate intent IDs")
+        if self.last_dispense is not None and (
+            self.last_dispense.status != "completed" or not self.last_dispense.dispense
+            or self.last_dispense.intent_id in ids
+        ):
+            raise ValueError("Invalid last completed dispense")
+        keys = [(i.dispense.session, i.command_seq32) for i in (*intents, self.last_dispense)
+                if i and i.dispense]
+        if len(set(keys)) != len(keys):
+            raise ValueError("Duplicate dispense identity")
         object.__setattr__(self, "intents", intents)
         _timestamp(self.created_at_utc, "resume.created_at_utc")
         _timestamp(self.updated_at_utc, "resume.updated_at_utc")
@@ -222,7 +288,10 @@ class ExecutionResumeDocument:
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_name": SCHEMA_NAME,
-            "schema_version": SCHEMA_VERSION,
+            "schema_version": DISPENSE_SCHEMA_VERSION if self.last_dispense or any(
+                i.dispense for i in self.intents
+            ) else SCHEMA_VERSION,
+            **({"last_dispense": self.last_dispense.to_dict()} if self.last_dispense else {}),
             "plan_id": self.plan_id,
             "plan_revision": self.plan_revision,
             "session_id": self.session_id,
@@ -244,15 +313,24 @@ class ExecutionResumeDocument:
             "state", "active_stock_id", "printer_head_id", "progress_sha256", "intents",
             "created_at_utc", "updated_at_utc",
         }
+        v2 = payload.get("schema_version") == DISPENSE_SCHEMA_VERSION
+        if v2 and "last_dispense" in payload:
+            fields.add("last_dispense")
         _exact(payload, fields, "execution_resume")
-        if payload["schema_name"] != SCHEMA_NAME or payload["schema_version"] != SCHEMA_VERSION:
+        if (payload["schema_name"] != SCHEMA_NAME or type(payload["schema_version"]) is not int
+                or payload["schema_version"] not in (SCHEMA_VERSION, DISPENSE_SCHEMA_VERSION)):
             raise ValueError("Unsupported execution-resume schema name or version.")
         if not isinstance(payload["intents"], list):
             raise ValueError("execution_resume.intents must be an array")
         values = dict(payload)
         values.pop("schema_name")
         values.pop("schema_version")
-        values["intents"] = tuple(ExecutionPrintIntent.from_dict(item) for item in payload["intents"])
+        values["intents"] = tuple(ExecutionPrintIntent.from_dict(item, allow_dispense=v2)
+                                  for item in payload["intents"])
+        if "last_dispense" in values:
+            values["last_dispense"] = ExecutionPrintIntent.from_dict(values["last_dispense"], allow_dispense=True)
+        if v2 and not (values.get("last_dispense") or any(i.dispense for i in values["intents"])):
+            raise ValueError("Missing dispense binding in version 2")
         return cls(**values)
 
 
@@ -294,6 +372,8 @@ def _require_intent_progress_proof(
         raise ValueError(
             "Progress does not contain the execution print intent."
         ) from exc
+    if not intent.can_credit:
+        raise ValueError("Cannot credit a missing or interrupted dispense")
     if added < intent.baseline_added + intent.commanded_droplets:
         raise ValueError(
             "Progress does not prove the execution print intent completed."
@@ -390,6 +470,7 @@ def attach_command_sequence(
     intent_id: str,
     command_seq32: int,
     *,
+    dispense: DispenseBinding | None = None,
     timestamp_utc: str | None = None,
 ) -> ExecutionResumeDocument:
     found = False
@@ -397,7 +478,10 @@ def attach_command_sequence(
     for intent in document.intents:
         if intent.intent_id == intent_id:
             found = True
-            intents.append(replace(intent, command_seq32=_count(command_seq32, "command_seq32")))
+            if intent.dispense or (dispense and intent.command_seq32 is not None):
+                raise ValueError("Cannot rebind a queued dispense")
+            intents.append(replace(intent, command_seq32=_count(command_seq32, "command_seq32"),
+                                   dispense=dispense))
         else:
             intents.append(intent)
     if not found:
@@ -407,6 +491,21 @@ def attach_command_sequence(
         intents=tuple(intents),
         updated_at_utc=timestamp_utc or utc_now_text(),
     )
+
+
+def record_dispense_result(document: ExecutionResumeDocument, intent_id: str,
+                           result: DispenseResult) -> ExecutionResumeDocument:
+    for intent in (*document.intents, document.last_dispense):
+        if not intent or intent.intent_id != intent_id or not intent.dispense:
+            continue
+        if intent.dispense.result is not None:
+            if result == intent.dispense.result:
+                return document
+            raise ValueError("Conflicting terminal dispense result")
+        updated = replace(intent, dispense=replace(intent.dispense, result=result))
+        return replace(document, intents=tuple(updated if i is intent else i for i in document.intents),
+                       updated_at_utc=utc_now_text())
+    raise ValueError("No matching bound dispense intent")
 
 
 def complete_intent(
@@ -440,6 +539,8 @@ def complete_intent(
         progress_sha256=progress_fingerprint(progress_wells),
         intents=tuple(retained),
         updated_at_utc=timestamp,
+        last_dispense=(replace(target, status="completed", completed_at_utc=timestamp)
+                       if target.dispense else document.last_dispense),
     )
 
 
@@ -460,6 +561,8 @@ def discard_pending_intents(
     pending_ids = {
         intent.intent_id for intent in document.intents if intent.status == "pending"
     }
+    if any(i.intent_id in requested_set and i.dispense and i.dispense.result for i in document.intents):
+        raise ValueError("Cannot discard a recorded dispense")
     unavailable = requested_set - pending_ids
     if unavailable:
         raise ValueError("Only existing pending intents can be discarded.")
@@ -494,6 +597,7 @@ def synchronize_checkpoint(
     return replace(
         document,
         plan_revision=_count(plan_revision, "plan_revision"),
+        last_dispense=document.last_dispense if plan_revision == document.plan_revision else None,
         state=state,
         active_stock_id=None,
         printer_head_id=None,
