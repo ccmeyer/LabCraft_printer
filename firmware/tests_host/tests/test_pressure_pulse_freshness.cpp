@@ -10,27 +10,39 @@
 
 TEST_GROUP(SetupObservation) {};
 
-TEST(SetupObservation, InhibitedSwitchChecksRequireSeparateStablePressAndRelease) {
-  LimitSwitchCheck check{};
-  unsigned tick = 0;
-  for (unsigned mask : {0u,1u,0u,2u,0u}) {
-    CHECK_FALSE(check.update(mask, tick));
-    CHECK_EQUAL(tick == 800u, check.update(mask, tick + 100));
-    tick += 200;
+TEST(SetupObservation, StagedPrintCanContinuePastOneThousandButReservesThreeRecoveryStarts) {
+  using T = PressureLimitTrial;
+  UNSIGNED_LONGS_EQUAL(2512, T::Target);
+  UNSIGNED_LONGS_EQUAL(2500, T::WidthUs);
+  UNSIGNED_LONGS_EQUAL(1300, T::MaxPulses);
+  UNSIGNED_LONGS_EQUAL(80000, T::TrainMs);
+  T t{};
+  t.phase = T::Train;
+  for (unsigned i = 0; i < T::MaxPulses - T::Tail; ++i) {
+    CHECK(t.admit(T::Port, 80000));
+    t.pulse(80000, i * 50, i * 50000, 5);
+    t.finish(true);
+    CHECK_EQUAL(T::None, t.fault);
   }
-  CHECK_EQUAL(200u, check.held[0]);
-  CHECK_EQUAL(200u, check.held[1]);
-  for (unsigned mask : {1u,2u,3u,4u}) {
-    LimitSwitchCheck wrong{};
-    wrong.update(mask, 0);
-    CHECK_FALSE(wrong.update(mask, 100));
-    CHECK(wrong.failed);
+  T late = t;
+  late.pulse(99999, 64850, 64850000, 5);
+  late.finish(true);
+  CHECK(late.blockEdge(true, T::Limit, false, 64860));
+  CHECK_FALSE(late.trip(false, T::Limit, 64861));
+  CHECK_EQUAL(T::Sequence, late.fault);
+  CHECK(t.blockEdge(true, T::Limit, false, 64850));
+  CHECK(t.trip(false, T::Limit, 64851));
+  t.paused = t.vented = t.released = t.staged = true;
+  t.close(true, 69000);
+  t.ready(70500, 5, T::Target);
+  for (unsigned i = 0; i < T::Tail; ++i) {
+    CHECK(t.admit(T::Port, 12000));
+    t.pulse(12000, 70501+i*50, 70501000+i*50000, 5);
+    t.finish(true);
   }
-  LimitSwitchCheck wrong{};
-  wrong.update(0, 100);
-  wrong.update(2, 110);
-  wrong.update(2, 210);
-  CHECK(wrong.failed);
+  CHECK(t.passed());
+  UNSIGNED_LONGS_EQUAL(1300, t.completed);
+  CHECK_FALSE(t.admit(T::Port, 12000));
 }
 
 TEST(SetupObservation, StagedPrintSetupAllowsJitterButDoesNotQualifyAPulse) {

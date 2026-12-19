@@ -17,7 +17,12 @@ PRODUCTION_SERVICE_CONFIRMATION = "I authorize the attended passive Production c
 PRODUCTION_SERVICE_IMAGE = "6b934b22bf6bd60e366454e432694883a816a50e6eb916e64d501ea725fd9fca"
 M1B_PRESSURE_IMAGE = "1179ab8fb3149be0d6cea49b5d0ba80aebdaaf66463b1b40bb40868a60bdff3b"
 REDUCED_HOME_IMAGE = "d89c55cbfdaf12fcb274a35f018b00b3341c23b995671097ad1586677255276a"
-STAGED_IMAGES = {"refuel": "7bcb410c77b07e204413e44a459aac9f586a273bc87bc37eef7579226045c27a", "print": "a48cc1a89c44fd851344c3742b9fe11611179fcf810b4694308bd89871960798"}
+STAGED_IMAGES = {
+    "refuel": "4b5470528b0268065b7ac252dbb7d9e1591dc6645a8bd35cad4263c79161af4e",
+    "print": "535af26f47bce95851da024c0fb35988acf5e73b2bd3c41a820aab5ce03f5e4f",
+}
+# Pressure (psi), valve width (us), total starts including the three after recovery.
+STAGED_SETTINGS = {"print": (1.0, 2500, 1300), "refuel": (0.5, 3000, 1000)}
 RECOVER_2019 = "I confirm LC-001 is stationary with Z supported and motor power inhibited for release-only recovery"
 ATTENDED_2019 = "I authorize one attended Production 2019 on inhibited LC-001"
 ATTENDED_PRINT = "I authorize one attended printer head calibration and full array on LC-001"
@@ -42,6 +47,12 @@ ATTENDED_FIXTURES = {
 }
 
 
+def staged_description(channel):
+    psi, width, starts = STAGED_SETTINGS[channel]
+    return (f"stage {channel} vented at 70000, {psi} psi, {width} us at 20 Hz, "
+            f"first limit then 3 pulses after recovery, {starts} starts or 80 s maximum")
+
+
 def pressure_confirmation(count, reduced_home=False, staged_home=None):
     if type(count) is not int or not 1 <= count <= 10:
         raise ValueError("Choose 1 to 10 open-air trains")
@@ -50,7 +61,9 @@ def pressure_confirmation(count, reduced_home=False, staged_home=None):
     if staged_home is not None:
         if reduced_home or count != 1 or staged_home not in ("print", "refuel"):
             raise ValueError("Staged home permits exactly one selected regulator")
-        return f"I authorize one attended {staged_home} limit trial staged at 70000 on LC-001 after passive switch verification"
+        psi, width, starts = STAGED_SETTINGS[staged_home]
+        return (f"I authorize one attended {staged_home} limit trial staged at 70000 on LC-001 "
+                f"at {psi} psi and {width} us with at most {starts} starts in 80 seconds")
     if reduced_home:
         if count == 1:
             return "I authorize one attended reduced-threshold refuel home during 2104 on LC-001"
@@ -186,7 +199,7 @@ def pilot_images(commits, read_image, release, *, single_candidate=False, pressu
     return images
 
 
-def verify_switch_session(db, current, candidate, port, boot):
+def verify_staged_passive_session(db, current, candidate, port, boot):
     """Under exclusive custody, require the preceding closed service session on this Pi."""
     import json
 
@@ -198,16 +211,17 @@ def verify_switch_session(db, current, candidate, port, boot):
     service = report.get("production_service", {})
     observed = service.get("service_report", {})
     binding = observed.get("binding", {})
-    switches = [r["details"] for r in observed.get("host_checks", []) if r.get("name") == "ambient-pressure"
-                and r.get("pass") is True]
+    checks = observed.get("host_checks", [])
+    expected = ("sample-timing", "ambient-pressure", "driver-config", "reject-1049")
     if (report.get("status") != "passed" or report.get("final_evidence_verified") is not True
             or report.get("bench_exit", {}).get("result", {}).get("restored") is not True
             or service.get("status") != "passed" or observed.get("status") != "passed" or observed.get("session") != row[0]
             or binding.get("machine_uuid") != LC001_MACHINE_UUID or binding.get("commit") != candidate["commit"]
             or binding.get("image") != candidate["sha256"] or candidate["sha256"] != STAGED_IMAGES[port]
-            or len(switches) != 1 or switches[0].get("sw") != 5 or switches[0].get("lp") != int(port == "refuel")
-            or any(not 100 <= switches[0].get(k, 0) < 45000 for k in ("ph", "rh"))):
-        raise ValueError("Staged home requires the preceding verified switch check and restoration on this image")
+            or report.get("final_firmware_role") != "released"
+            or observed.get("suite") != "production_service_v1" or binding.get("suite") != observed["suite"]
+            or tuple(c.get("name") for c in checks) != expected or not all(c.get("pass") is True for c in checks)):
+        raise ValueError("Staged home requires the preceding verified passive service and restoration on this image")
     return row[0]
 
 

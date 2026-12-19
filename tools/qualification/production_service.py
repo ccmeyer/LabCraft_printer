@@ -65,34 +65,13 @@ def validate_case(case, raw, exit_code):
     return {"name": case, "pass": True, "details": {"selector": selector, "run_id": run_id, **metrics}}
 
 
-def analyze(cases, image=None):
+def analyze(cases):
     if [c["case"] for c in cases] != list(CASES) or len({c["raw"]["run_id"] for c in cases}) != len(CASES):
         raise ValueError("Incomplete, reordered or repeated Production service runs")
-    if __package__ == "qualification":
-        from hil_pilot_contract import STAGED_IMAGES
-    else:
-        from tools.hil_pilot_contract import STAGED_IMAGES
-
     rows = [validate_case(c["case"], c["raw"], c["exit_code"]) for c in cases]
-    metrics = rows[1]["details"]
-    if image in STAGED_IMAGES.values():
-        if (metrics.get("sw") != 5 or metrics.get("lp") != int(image == STAGED_IMAGES["refuel"])
-                or any(not 100 <= metrics.get(key, 0) < 45000 for key in ("ph", "rh"))):
-            raise ValueError("Missing independent print and refuel switch checks")
-    elif {"sw", "lp", "ph", "rh"} & metrics.keys():
-        raise ValueError("Unexpected staged switch checks")
+    if {"sw", "lp", "ph", "rh"} & rows[1]["details"].keys():
+        raise ValueError("Unexpected manual switch test in passive pressure results")
     return rows
-
-
-def switch_window(permit):
-    from tools import hil_pilot_contract as contract, pi_hil_session as hil
-
-    if permit.binding["suite"] != SUITE or permit.binding["image"] not in contract.STAGED_IMAGES.values():
-        raise ValueError("Unexpected manual switch window")
-    with permit.db:
-        permit.check()
-        permit.db.execute("CREATE TABLE IF NOT EXISTS switch_checks(session TEXT PRIMARY KEY, started REAL)")
-        permit.db.execute("INSERT INTO switch_checks VALUES(?,?)", (permit.session, hil.hil_clock()))
 
 
 def collect(permit, session, folder):
@@ -108,26 +87,18 @@ def collect(permit, session, folder):
             permit.check()
             path = folder / (case + ".json")
             selection = ["--pressure-freshness-suite"] if case == "reject-1049" else ["--service-check", case]
-            switches = case == "ambient-pressure" and bound["image"] in contract.STAGED_IMAGES.values()
-            if switches:
-                selection += ["--progress-timeout-ms", "60000", "--activity-timeout-ms", "75000"]
             args = uart.build_parser().parse_args(["--profile", "SAFE", "--port", contract.LC001_UART,
-                "--baud", "115200", "--timeout-ms", "75000" if switches else "30000", "--checkpoint-reset", "--fast-fail-on-missing-hello",
+                "--baud", "115200", "--timeout-ms", "30000", "--checkpoint-reset", "--fast-fail-on-missing-hello",
                 "--out", str(path), *selection])
             started = time.monotonic()
-            try:
-                code = uart.run(args, service_permit=permit)
-            finally:
-                if switches and permit.db.execute("SELECT 1 FROM sqlite_master WHERE name='switch_checks'").fetchone():
-                    with permit.db:
-                        permit.db.execute("UPDATE switch_checks SET started=NULL WHERE session=?", (session,))
+            code = uart.run(args, service_permit=permit)
             raw = json.loads(path.read_bytes())
             report["cases"].append(dict(case=case, raw=raw, exit_code=code, started_monotonic_s=started,
                                         finished_monotonic_s=time.monotonic()))
             if path.with_name(path.name + ".reset.json").exists():
                 raise ValueError(f"{case}: reset checkpoint present")
             validate_case(case, raw, code)
-        report["host_checks"] = analyze(report["cases"], bound["image"])
+        report["host_checks"] = analyze(report["cases"])
         permit.check()
         report["status"] = "passed"
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:

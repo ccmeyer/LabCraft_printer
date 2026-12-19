@@ -4860,7 +4860,9 @@ powershell -ExecutionPolicy Bypass -File firmware/scripts/run_fw_checks.ps1 -Con
 powershell -ExecutionPolicy Bypass -File firmware/scripts/run_fw_checks.ps1 -Config Debug -DiagnosticsProfile PressureLimitPrint
 ```
 
-These produce `LabCraft_firmware_limit_refuel.bin` and `LabCraft_firmware_limit_print.bin` under the ignored `firmware/artifacts/pressure/` directory. Each image requires an inhibited manual switch check before its own attended powered trial. Use `--staged-home refuel` or `--staged-home print` with its matching candidate. Never combine this with repeats or reduced home.
+These produce `LabCraft_firmware_limit_refuel.bin` and `LabCraft_firmware_limit_print.bin` under the ignored `firmware/artifacts/pressure/` directory. Run the standard passive service checks with motor power inhibited before each attended powered trial. Leave both extent switches released. No manual presses are required. The powered test checks for released inputs before homing and monitors the real switches and step limit throughout.
+
+Use `--staged-home print` for 1.0 psi, 2,500 µs and up to 1,300 starts, or `--staged-home refuel` for 0.5 psi, 3,000 µs and up to 1,000 starts. Both request 20 Hz with an 80 s limit including the three pulses after recovery. Use the matching candidate and a separate powered grant. Never combine this with repeats or reduced home.
 
 For the staged print trial only, initial setup accepts 100 ms within 2,512 ±44 sensor counts (about 1.0 ±0.05 psi). Each pulse and post-home readiness still require the normal ±4 counts. Refuel retains its ±8-count tolerance. The Pi and Windows check the setup and recovery readings separately.
 

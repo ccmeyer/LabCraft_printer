@@ -10,39 +10,13 @@
 #include "Stepper.h"
 #include "WatchdogSupervisor.h"
 #include <cstdio>
-#include <cstring>
 
 namespace PressureLimitDiagnostic {
 using Trial = PressureLimitTrial;
 constexpr uint8_t port = Trial::Port;
 constexpr uint16_t target = Trial::Target;
-constexpr uint16_t width = port ? 3000 : 1300;
+constexpr uint16_t width = Trial::WidthUs;
 constexpr uint32_t stepHz = 5000;
-
-// Keep the unattended production inventory unchanged. During this additional
-// inhibited 2210 observation, idle inner inputs cannot dispatch a home.
-inline bool switches(const volatile bool& abort, char* metrics, size_t size) {
-  LimitSwitchCheck check{};
-  const uint32_t start = HAL_GetTick();
-  const auto home = GPIOG->IDR & (GPIO_PIN_11 | GPIO_PIN_12);
-  bool pass = false;
-  while (!abort && !check.failed && HAL_GetTick() - start < 45000u) {
-    Watchdog_CheckIn(CRASH_TASK_ORCH);
-    if (!Printer::instance()->idleForSensorDiagnostic() ||
-        !PressureRegulator::regP().idleForSensorDiagnostic() ||
-        !PressureRegulator::regR().idleForSensorDiagnostic() ||
-        Stepper::stepperP()->isBusy() || Stepper::stepperR()->isBusy()) break;
-    const auto pins = GPIOG->IDR;
-    unsigned mask = (pins >> 13) & 3u;
-    if ((pins & (GPIO_PIN_11 | GPIO_PIN_12)) != home) mask |= 4;
-    if (check.update(mask, HAL_GetTick() - start)) { pass = true; break; }
-    vTaskDelay(1);
-  }
-  const auto used = strlen(metrics);
-  const int n = snprintf(metrics + used, size - used, "sw=%u;ph=%lu;rh=%lu;lp=%u",
-      check.state, (unsigned long)check.held[0], (unsigned long)check.held[1], unsigned(port));
-  return pass && n > 0 && size_t(n) < size - used;
-}
 
 // The owner of the existing attended 2149 lease calls this only after both
 // ordinary homes. No other regulator, queue entry or trigger is permitted.

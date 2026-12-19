@@ -4,6 +4,11 @@ import argparse
 import json
 from pathlib import Path
 
+if __package__:
+    from .hil_pilot_contract import STAGED_SETTINGS
+else:
+    from hil_pilot_contract import STAGED_SETTINGS
+
 
 TRACE_FILE = "pressure-trace-2104.json"
 TRACE_NAME = "pressure_recovery_trace_dual_interleaved"
@@ -212,8 +217,10 @@ def _staged_limit(report):
             or any(r["name"] != "queued_pulse" or r["metrics"]["ch"] != port for r in rows[4:])):
         raise ValueError("Invalid staged measurements")
     target, tolerance = HOME_BANDS[port]
+    channel = ("print", "refuel")[port]
+    _, _, max_starts = STAGED_SETTINGS[channel]
     if (m["idle"] != 1 or m["complete"] != 1 or m["fault"] or m["phase"] != 8 or m["stage"] != 70000
-            or not 0 < m["after"] <= 997 or m["after"] + 3 != m["count"] or m["count"] != m["done"]
+            or not 0 < m["after"] <= max_starts - 3 or m["after"] + 3 != m["count"] or m["count"] != m["done"]
             or not 50000 <= m["min_us"] <= 15000000 or m["age"] > 20 or not 0 < m["run"] <= 80000
             or not 0 < m["sc"] < 512 or not 0 < m["ec"] < 192 or not 1550 <= a["ambient"] <= 1725
             or not 0 < a["move"] <= 25021 or not 100 <= a["setup"] <= 15001
@@ -247,7 +254,7 @@ def _staged_limit(report):
                 raise ValueError("Invalid continuation timing")
     if (c["start"] - a["at"]) % (2**32) > m["run"]:
         raise ValueError("Continuation exceeds train time")
-    return dict(channel=("print", "refuel")[port], origin="switch" if m["origin"] == 2 else "step",
+    return dict(channel=channel, origin="switch" if m["origin"] == 2 else "step",
                 first_steps=a["first"], stop_steps=a["stop"], completed_before=m["after"],
                 home_ms=closed, recovery_ms=recovered, next_selected_ms=delay, continuation=[a, b, c])
 
@@ -480,7 +487,7 @@ def failure_evidence(report):
 def _verify_home_trace(trace, port):
     events = trace["events"]
     staged = "staged_limit" in trace
-    width = (1300, 3000)[port]
+    width = STAGED_SETTINGS[("print", "refuel")[port]][1] if staged else (1300, 3000)[port]
     valves = [e for e in events if e["event_type"] in (2, 3)]
     if (events[0]["event_type"] != 0 or events[-1]["event_type"] != 1
             or [e["event_type"] for e in valves] != [2, 3] * (3 if staged else 10)

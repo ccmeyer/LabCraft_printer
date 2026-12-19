@@ -4,25 +4,6 @@
 #include "PressureChannel.h"
 #include <cstdint>
 
-// PG13 print and PG14 refuel. Zero means released. Bit 2 flags a change
-// on either home input. Require a stable idle interval between presses.
-struct LimitSwitchCheck {
-  uint32_t since = 0, pressed = 0, held[2]{};
-  unsigned state = 0, candidate = 0;
-  bool failed = false;
-  bool update(unsigned mask, uint32_t now) {
-    if (failed || mask > 2) { failed = true; return false; }
-    if (mask != candidate) { candidate = mask; since = now; }
-    if (now - since < 100) return false;
-    const unsigned expected[] = {0,1,0,2,0};
-    if (state > 0 && mask == expected[state-1]) return state == 5;
-    if (state >= 5 || mask != expected[state]) { failed = true; return false; }
-    if (mask) pressed = since;
-    else if (state) held[state/2-1] = since - pressed;
-    return ++state == 5;
-  }
-};
-
 // A single selected outlet. All step positions use the same logical units
 // as Stepper::getPosition(). No position write or synthetic limit injection.
 struct PressureLimitTrial {
@@ -31,9 +12,11 @@ struct PressureLimitTrial {
                          Ambiguous, Home, Overrun, Idle, Stalled };
   static constexpr int32_t Stage = 70000, Limit = 100000;
   static constexpr int32_t SetupLimit = 95000;
-  static constexpr uint32_t MaxPulses = 1000, Tail = 3, TrainMs = 80000;
   static constexpr uint8_t Port = LC_PRESSURE_QUALIFICATION == 3 ? 1 : 0;
   static constexpr uint16_t Target = Port ? 2075 : 2512;
+  static constexpr uint16_t WidthUs = Port ? 3000 : 2500;
+  static constexpr uint32_t MaxPulses = Port ? 1000 : 1300;
+  static constexpr uint32_t Tail = 3, TrainMs = 80000;
 
   volatile Phase phase = Off;
   volatile Fault fault = None;

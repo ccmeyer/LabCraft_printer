@@ -239,7 +239,7 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                 analyzer = production_service if service else app_mcu_report
                 report_key = "service_report" if service else "app_report"
                 observed = probe[report_key]
-                rows = (analyzer.analyze(observed["cases"], stages[0]["artifact_sha256"]) if service else analyzer.analyze(observed["events"]))
+                rows = analyzer.analyze(observed["cases" if service else "events"])
                 required = load_manifest(analyzer.SUITE).required_host_checks
                 if service:
                     witness = probe["qualification_raw"]
@@ -451,8 +451,6 @@ def main(argv=None):
             if args.production_service_candidate:
                 print(json.dumps({"run_id": args.run_id, "suite": production_service.SUITE, "images": images,
                     "release": RELEASE_TAG, "sequence": ["candidate SAFE", *production_service.CASES,
-                    *(["2210 includes inhibited print then refuel switch presses"]
-                      if images[0]["sha256"] in contract.STAGED_IMAGES.values() else []),
                     "same-image SAFE witness", "release SAFE"], "recovery_reserve_s": 600}, indent=2))
                 return 0
             if args.envelope_candidate:
@@ -477,7 +475,7 @@ def main(argv=None):
                     "staged_home": args.staged_home,
                     "reduced_home_channels": (["refuel", "print"][:args.pressure_trains] if args.reduced_home else []),
                     "sequence": ["candidate SAFE", *(["SAFE selector probe",
-                    (f"home both, stage {args.staged_home} vented at 70000, run selected outlet to first limit and 3 more pulses"
+                    ("home both, " + contract.staged_description(args.staged_home)
                      if args.staged_home else "home both regulators and run open-air 2104"), "verify idle, export and check samples and events"] * args.pressure_trains),
                     "release SAFE"], "recovery_reserve_s": 600}, indent=2))
                 return 0

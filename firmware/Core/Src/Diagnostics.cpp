@@ -521,13 +521,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
       }
       if (selectedDiagnosticId == 1054u || selectedDiagnosticId == 2210u) {
         char metrics[192]{};
-        bool pass = runPassivePressureDiagnostic(selectedDiagnosticId, _selfTestAbortRequested, metrics, sizeof(metrics));
-#if LC_STAGED_LIMIT
-        if (pass && selectedDiagnosticId == 2210u) {
-          sendResult(0u, "selftest_progress", true, "kind=progress;stage=limit_switch_window");
-          pass = PressureLimitDiagnostic::switches(_selfTestAbortRequested, metrics, sizeof(metrics));
-        }
-#endif
+        const bool pass = runPassivePressureDiagnostic(selectedDiagnosticId, _selfTestAbortRequested, metrics, sizeof(metrics));
         runOne(selectedDiagnosticId, selectedDiagnosticId == 1054u ? "pressure_round_robin" : "pressure_sensor_idle_stability_factory", pass, metrics);
         return finishSelfTestNow(false);
       }

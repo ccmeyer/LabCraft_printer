@@ -109,7 +109,7 @@ After reviewing the exact bench image, qualify passive service with motor power 
 
 [LAB-119](https://linear.app/labcraft-workspace/issue/LAB-119) · Requires 1B.3A. The owner confirms stopping clearance. The switch positions are unknown and may differ. No separate mechanical survey is planned.
 
-Use the [staged qualification procedure](pi_development_workflow_plan.md#staged-automatic-home). With motor power inhibited, observe the operator pressing and releasing print PG13 then refuel PG14 separately. Verify idle polarity, stable assertion and release, exclusive routing and unchanged home inputs. Do not issue a home for a manual press. Review the exact passive result and restoration before powering the corresponding build.
+Use the [staged qualification procedure](pi_development_workflow_plan.md#staged-automatic-home). Earlier inhibited checks verified the independent print PG13 and refuel PG14 inputs on this fixture. The operator no longer needs to reach or press the switches. Retain the standard passive service checks with motor power inhibited and verify release restoration before the separate powered grant. Both inputs must be released before initial homing. Keep the real switch and software travel protections active.
 
 Qualify refuel first, then print under separate grants. Home both, open the selected vent, verify ambient pressure and advance the selected regulator to absolute position 70,000. Monitor the motion independently while regulation is paused. Verify completion before closing the vent and settling. Drive only the selected outlet at requested 20 Hz. Keep the real 100,000-step trigger and switch active. Record the first raw signal, confirmed switch, threshold observation, stopping position, actual home origin, recovery and next pulse. Abort on a trip during staging or setup, an unexpected input, unsafe pressure, stale data, stalled progress, lost authority or an exhausted bound. Require a single natural home under load, fresh recovery, timed continuation and idle teardown. Restore exact release, SAFE 30/30 and independent final status after each session.
 
@@ -117,7 +117,9 @@ Report both origins independently and preserve ambiguity if order cannot be reso
 
 **Print setup revision.** A 2,507-count reading at the end of the initial dwell stopped the first print trial before any pulse. Allow 100 ms at 2,512 ±44 counts for staged print setup only. Restart that interval on an ordinary miss within the original 15 s budget. Keep the 95,000-step cutoff through the first pulse start. Require the usual ±4 counts for every print pulse and post-home readiness. Refuel retains ±8 counts. Verify the setup and recovery bands separately in replay.
 
-**Qualification.** Refuel completed a natural software-triggered home at 100,000 controller steps. Its extent switch position remains unknown. The revised print image requires its own passive and powered sessions. Production remains 315,360 bytes with 77,856 bytes free. The pinned refuel (325,488 bytes) and revised print (325,600 bytes) images have distinct channel markers. See LAB-119 for trial records and local validation.
+**Print pulse revision.** The previous print train completed 1,000 pulses at 1.0 psi and 1,300 µs without triggering either limit. Keep the 1.0 psi target, use 2,500 µs print pulses and allow 1,300 starts including three after recovery. Refuel retains 0.5 psi, 3,000 µs and 1,000 starts. The 80 s train deadline applies to both.
+
+**Qualification.** Refuel completed a natural software-triggered home at 100,000 controller steps. Its extent switch position remains unknown. The revised print image requires its own passive and powered sessions. Production remains 315,360 bytes with 77,856 bytes free. The revised refuel (325,072 bytes) and print (325,056 bytes) images have distinct channel markers. See LAB-119 for trial records and local validation.
 
 ##### 1B.3C — Qualify any remaining trigger per regulator
 

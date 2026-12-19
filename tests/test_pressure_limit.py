@@ -34,7 +34,7 @@ def staged(raw, port, switch):
     build.update(attended_2104=1, limit_2104=1, l_port=port)
     trip = 86800 if switch else 100000
     at = 2**32 - 100
-    target, width = (2075, 3000) if port else (2512, 1300)
+    target, width = (2075, 3000) if port else (2512, 2500)
     rows[3]["metrics"] = dict(idle=1, complete=1, count=93, done=93, sc=2, ec=8, fault=0, phase=8,
                               after=90, min_us=50000, age=12, run=8800, stage=70000, origin=1+int(switch))
     for i, row in enumerate(rows[4:]):
@@ -71,6 +71,14 @@ def test_replay_either_natural_origin_including_tick_wrap(report, port, switch):
     assert trace["staged_limit"]["origin"] == ("switch" if switch else "step")
     assert trace["staged_limit"]["channel"] == ("print", "refuel")[port]
     assert trace["staged_limit"]["recovery_ms"] == 250
+    summary = raw["results"][3]["metrics"]
+    cap = 1000 if port else 1300
+    summary.update(count=cap, done=cap, after=cap-3, run=78000)
+    assert cadence.decode_export(raw)["completed_timers"] == cap
+    summary.update(count=cap+1, done=cap+1, after=cap-2)
+    with pytest.raises(ValueError, match="Incomplete staged travel"):
+        cadence.decode_export(raw)
+    summary.update(count=93, done=93, after=90, run=8800)
     setup = raw["results"][4]["metrics"]
     recovery = raw["results"][6]["metrics"]
     target, band = (2075, 8) if port else (2512, 44)
@@ -86,6 +94,12 @@ def test_replay_either_natural_origin_including_tick_wrap(report, port, switch):
     with pytest.raises(ValueError, match="fresh recovery"):
         cadence.decode_export(raw)
     recovery["sample"] = target
+    original = raw["trace_frames_hex"]
+    wrong_width = 2500 if port else 1300
+    raw["trace_frames_hex"] = [f[2:-2].hex() for f in staged_frames(raw["run_id"], target, wrong_width)]
+    with pytest.raises(ValueError, match="valve trace"):
+        cadence.decode_export(raw)
+    raw["trace_frames_hex"] = original
     raw["trace_frames_hex"].pop()
     with pytest.raises(ValueError):
         cadence.decode_export(raw)
@@ -131,66 +145,54 @@ def test_grant_image_and_live_channel_must_all_match(monkeypatch, report):
         session.witnesses(rows)
 
 
-def test_passive_window_receipt_and_restoration_are_required(monkeypatch, tmp_path):
-    monkeypatch.setattr("tools.pi_hil_session.hil_clock", lambda: 1000.0)
-    serial_fixture(monkeypatch, "switches")
+def test_staged_passive_service_needs_no_manual_input_but_still_requires_restoration(monkeypatch, tmp_path):
+    serial_fixture(monkeypatch)
     permit = simulated_permit()
-    permit.db = db = sqlite3.connect(":memory:")
-    permit.session = "passive"
-    candidate = dict(image=contract.STAGED_IMAGES["refuel"], commit="c"*40)
+    candidate = dict(image=contract.STAGED_IMAGES["print"], commit="c"*40)
     permit.binding.update(candidate)
     assert service.collect(permit, "passive", tmp_path) == 0
-    assert db.execute("SELECT started FROM switch_checks").fetchone() == (None,)
     observed = json.loads((tmp_path / "production-service.json").read_bytes())
-    with pytest.raises(ValueError):
-        service.analyze(observed["cases"], contract.STAGED_IMAGES["print"])
-    db.execute("CREATE TABLE sessions(id,state,close_requested,boot,report)")
-    previous = dict(status="passed", final_evidence_verified=True, bench_exit=dict(result=dict(restored=True)),
+    assert not ({"sw", "lp", "ph", "rh"} & observed["host_checks"][1]["details"].keys())
+    assert all(not case["raw"]["operator_interactions"] for case in observed["cases"])
+    previous = dict(status="passed", final_evidence_verified=True, final_firmware_role="released",
+                    bench_exit=dict(result=dict(restored=True)),
                     production_service=dict(status="passed", service_report=observed))
-    db.execute("INSERT INTO sessions VALUES('passive','closed',0,'boot',?)", (json.dumps(previous),))
-    args = [db, "powered", dict(commit=candidate["commit"], sha256=candidate["image"]), "refuel", "boot"]
-    assert contract.verify_switch_session(*args) == "passive"
-    for i, wrong in [(2, dict(args[2], commit="a"*40)), (3, "print"), (4, "new-boot")]:
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE sessions(id,state,close_requested,boot,report)")
+        args = [db, "powered", dict(commit=candidate["commit"], sha256=candidate["image"]), "print", "boot"]
         with pytest.raises(ValueError):
-            contract.verify_switch_session(*args[:i], wrong, *args[i+1:])
-    previous["bench_exit"]["result"]["restored"] = False
-    db.execute("UPDATE sessions SET report=?", (json.dumps(previous),))
-    with pytest.raises(ValueError):
-        contract.verify_switch_session(*args)
+            contract.verify_staged_passive_session(*args)
+        db.execute("INSERT INTO sessions VALUES('passive','closed',0,'boot',?)", (json.dumps(previous),))
+        assert contract.verify_staged_passive_session(*args) == "passive"
+        for i, wrong in [(2, dict(args[2], commit="a"*40)), (2, dict(args[2], sha256="f"*64)),
+                         (3, "refuel"), (4, "new-boot")]:
+            with pytest.raises(ValueError):
+                contract.verify_staged_passive_session(*args[:i], wrong, *args[i+1:])
+        for field, key, value in [(previous["bench_exit"]["result"], "restored", False),
+                                  (observed["host_checks"][1], "pass", False),
+                                  (observed, "host_checks", observed["host_checks"][:-1]),
+                                  (previous, "final_firmware_role", "development")]:
+            saved = field[key]
+            field[key] = value
+            db.execute("UPDATE sessions SET report=?", (json.dumps(previous),))
+            with pytest.raises(ValueError):
+                contract.verify_staged_passive_session(*args)
+            field[key] = saved
 
 
-def test_switch_cue_is_exclusive_to_live_passive_observation(tmp_path, monkeypatch):
-    key = str(uuid4())
-    with closing(sqlite3.connect(tmp_path / "sessions.sqlite")) as db:
-        db.executescript("""
-            CREATE TABLE sessions(id,state,report,binding,boot,expires,close_requested);
-            CREATE TABLE requests(id,kind,state,started,completed,session);
-            CREATE TABLE switch_checks(session,started);
-        """)
-        db.execute("INSERT INTO sessions VALUES(?,?,?,?,?,?,?)", (key, "open", None, "test", "boot", 9999, 0))
-        db.execute("INSERT INTO switch_checks VALUES(?,?)", (key, None))
-        def simulate_status(command, *, input, **kwargs):
-            assert command[-1] == key
-            overrides = (f"\nhil_control_root = lambda: Path({str(tmp_path)!r})\n"
-                         "hil_boot_id = lambda: 'boot'\nhil_clock = lambda: 100\n")
-            with redirect_stdout(io.StringIO()) as output:
-                exec(input.replace(fake.firmware.SESSION_SUPPORT, fake.firmware.SESSION_SUPPORT + overrides),
-                     {"__name__": "simulated_status", "__builtins__": __builtins__})
-            return subprocess.CompletedProcess(command, 0, output.getvalue(), "")
-        monkeypatch.setattr(subprocess, "run", simulate_status)
-        monkeypatch.setattr("sys.argv", ["test", key])
-        for observe, state, revoked, boot, started, expected in [
-                (False, "open", 0, "boot", 88, None), (True, "open", 0, "boot", None, None),
-                (True, "open", 0, "boot", 88, 33), (True, "open", 0, "boot", 65, None),
-                (True, "open", 1, "boot", 88, None), (True, "closed", 0, "boot", 88, None),
-                (True, "open", 0, "other", 88, None)]:
-            with db:
-                db.execute("UPDATE sessions SET state=?,close_requested=?,boot=?", (state, revoked, boot))
-                db.execute("UPDATE switch_checks SET started=?", (started,))
-            request = dict(action="session-status", windows_transaction_id=key, observe_switches=observe)
-            result = fake.firmware.run_remote_roundtrip(pi_host="offline.invalid", pi_user="test",
-                                                        identity_file=None, request=request)
-            assert result.get("switch_window_remaining_s") == expected
+def test_staged_grant_matches_new_pulse_budget_and_rejects_old_scope():
+    channel = "print"
+    assert contract.STAGED_SETTINGS[channel] == (1.0, 2500, 1300)
+    assert contract.STAGED_SETTINGS["refuel"] == (0.5, 3000, 1000)
+    phrase = contract.pressure_confirmation(1, False, channel)
+    assert "1.0 psi and 2500 us" in phrase and "1300 starts in 80 seconds" in phrase
+    request = dict(attended_2104_id=str(uuid4()), bench_mode=True, staged_home=channel,
+                   attended_confirmation=phrase)
+    assert contract.fixture_grant("attended-2104", request) == request["attended_2104_id"]
+    for wrong in (phrase.replace("2500 us", "1300 us"), phrase.replace("1300 starts", "1000 starts"),
+                  "I authorize one attended print limit trial staged at 70000 on LC-001 after passive switch verification"):
+        with pytest.raises(ValueError):
+            contract.fixture_grant("attended-2104", dict(request, attended_confirmation=wrong))
 
 
 @pytest.mark.parametrize("channel,port", [("print", 0), ("refuel", 1)])
@@ -237,7 +239,7 @@ def test_staged_dispatch_after_passive_and_release(pilot, bench, monkeypatch, re
         return ["--bench-mode", "--execute", "--candidate-commit", pilot.commit, "--pilot-machine-uuid", pilot.uuid,
                 "--pilot-expires-utc", (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()]
     with monkeypatch.context() as patch:
-        serial_fixture(patch, "switches", limit_port=port)
+        serial_fixture(patch)
         code, _, receipt = pilot.attempt("--action", "safe-pilot", *common(), "--production-service-id", passive,
                                          "--attended-confirmation", contract.PRODUCTION_SERVICE_CONFIRMATION)
         assert code == 0, receipt.get("error") or receipt["remote_roundtrip"].get("production_service")
@@ -249,7 +251,7 @@ def test_staged_dispatch_after_passive_and_release(pilot, bench, monkeypatch, re
     serial = fake.PressurePort(rows, None, None)
     monkeypatch.setattr(attended_pressure.uart.serial, "Serial", lambda *a, **k: serial)
     def frames(run, **kwargs):
-        return staged_frames(run, 2075, 3000) if port else staged_frames(run, 2512, 1300)
+        return staged_frames(run, 2075, 3000) if port else staged_frames(run, 2512, 2500)
     monkeypatch.setattr(fake, "trace_frames", frames)
     code, _, receipt = pilot.attempt("--action", "attended-2104", *common(), "--attended-2104-id", powered,
         "--staged-home", channel, "--attended-confirmation", contract.pressure_confirmation(1, False, channel))

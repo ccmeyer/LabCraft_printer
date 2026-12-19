@@ -1068,7 +1068,7 @@ def execute_firmware(request, owner):
                     result[report_key + "_sha256"] = sha_file(path)
                     if (proc.returncode or observed["status"] != "passed" or observed["binding"] != bound
                             or observed["session"] != owner.id or observed["suite"] != analyzer.SUITE
-                            or observed["host_checks"] != (analyzer.analyze(observed["cases"], binding[1]) if service else analyzer.analyze(observed["events"]))
+                            or observed["host_checks"] != analyzer.analyze(observed["cases" if service else "events"])
                             or not all(row["pass"] for row in observed["host_checks"])):
                         raise ValueError(observed.get("error") or "Idle qualification suite failed")
                     if continuity(305) != before:
@@ -1515,7 +1515,7 @@ def firmware_session(request, attendance_fd=None):
             owner.attendance = {}
             try:
                 if request.get("staged_home"):
-                    verify_switch_session(owner.conn, key, request["pilot_candidates"][0], request["staged_home"], pi_boot_id())
+                    verify_staged_passive_session(owner.conn, key, request["pilot_candidates"][0], request["staged_home"], pi_boot_id())
                 owner.attendance_phase = "bench-entry"
                 owner.attendance = watch_attendance(root, key, attendance_fd, lambda: owner.attendance_phase, owner.attendance)
             except Exception as exc:
@@ -1751,17 +1751,6 @@ def run_remote_roundtrip(
         command.extend(["python3", "-u", "-c", "'" + bootstrap + "'", encoded])
     elif request.get("action") == "session-status":
         source = SESSION_SUPPORT + "\nroot = hil_control_root()\nreceipt = hil_lookup(root, sys.argv[1])\n"
-        if request.get("observe_switches") is True:
-            source += r"""
-if receipt["state"] == "open" and not receipt["close_requested"]:
-    with closing(sqlite3.connect((root / "sessions.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
-        if db.execute("SELECT 1 FROM sqlite_master WHERE name='switch_checks'").fetchone():
-            row = db.execute("SELECT started FROM switch_checks WHERE session=?", (receipt["session_id"],)).fetchone()
-            if row and row[0] is not None and receipt["boot_id"] == hil_boot_id():
-                elapsed = hil_clock() - row[0]
-                if 0 <= elapsed < 35:
-                    receipt["switch_window_remaining_s"] = int(45 - elapsed)
-"""
         source += "print(json.dumps(receipt))\n"
         command.extend(["python3", "-", str(UUID(request["windows_transaction_id"]))])
     else:
@@ -2172,7 +2161,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if args.pressure_trains > 1:
                     sequence = [sequence[0], *(sequence[1:3] * args.pressure_trains), sequence[-1]]
                 if args.staged_home:
-                    sequence[2] += f" with vented staging at 70000 for {args.staged_home} only"
+                    sequence[2] += ", " + pilot_contract.staged_description(args.staged_home)
                 if args.reduced_home:
                     for i, port in enumerate(("refuel", "print")[:args.pressure_trains]):
                         sequence[2 + i * 2] += " with reduced-threshold automatic " + port + " home"
@@ -2244,8 +2233,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise ValueError("only a SAFE roundtrip or pilot can be closed through this interface")
             operation = "session-close" if args.close_of else "session-status"
             lookup = {"action": operation, "windows_transaction_id": session_id}
-            if args.status_of and original.get("production_service_id") == session_id:
-                lookup["observe_switches"] = True
             result = run_remote_roundtrip(pi_host=args.pi_host, pi_user=args.pi_user, identity_file=identity,
                                           request=lookup)
             if result.get("session_id") != session_id:

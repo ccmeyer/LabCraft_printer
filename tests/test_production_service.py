@@ -30,7 +30,7 @@ FIRMWARE_CASES = [
 ]
 
 
-def serial_fixture(monkeypatch, fault=None, *, limit_port=1):
+def serial_fixture(monkeypatch, fault=None):
     clock = FakeClock(step=0.001)
     ports = []
     monkeypatch.setattr(uart, "time", SimpleNamespace(monotonic=clock.monotonic, time=lambda: clock.time() + len(ports)))
@@ -54,10 +54,9 @@ def serial_fixture(monkeypatch, fault=None, *, limit_port=1):
         frames = [_hello_ack(uart, uart.SELFTEST_TRANSPORT_CAPS),
                   _queue_ack(uart, 2, 1, uart.ACK_RESULT_DUPLICATE if fault == "duplicate" else uart.ACK_RESULT_ACCEPTED)]
         if fault != "timeout" or ok:
-            if fault == "switches" and selector == 2210:
+            if fault == "legacy-switch-prompt" and selector == 2210:
                 frames.append(_selftest_result_metrics(uart, 0, "selftest_progress", True,
                                                        "kind=progress;stage=limit_switch_window", run_id))
-                metrics += f";sw=5;lp={limit_port};ph=200;rh=210"
             if fault == "prompt":
                 frames.append(_selftest_result_metrics(uart, 0, "selftest_progress", True, "stage=service_z_travel_clear", run_id))
             frames.append(_selftest_result_metrics(uart, selector, name[:32], ok, metrics, run_id))
@@ -104,6 +103,7 @@ def test_each_case_on_wire_and_bound_evidence(tmp_path, monkeypatch, image):
 
 
 @pytest.mark.parametrize("fault,count", [("stale-port", 1), ("duplicate", 1), ("bad-goodbye", 1),
+                                         ("legacy-switch-prompt", 2),
                                          ("prompt", 1), ("driver", 3), ("wrong-gate", 4), ("injection", 4), ("timeout", 4)])
 def test_stop_on_bad_evidence(tmp_path, monkeypatch, fault, count):
     ports = serial_fixture(monkeypatch, fault)
@@ -111,9 +111,9 @@ def test_stop_on_bad_evidence(tmp_path, monkeypatch, fault, count):
     assert len(ports) == count
     observed = json.loads((tmp_path / "production-service.json").read_bytes())
     assert observed["status"] == "failed" and not observed["host_checks"]
-    if fault == "prompt":
+    if fault in ("prompt", "legacy-switch-prompt"):
         reader = uart.FrameReader()
-        assert [f[0] for packet in ports[0].writes for byte in packet if (f := reader.feed(byte))] == [
+        assert [f[0] for packet in ports[-1].writes for byte in packet if (f := reader.feed(byte))] == [
             uart.CMD_HELLO, uart.CMD_SELFTEST_START, uart.CMD_SELFTEST_ABORT]
 
 

@@ -1780,11 +1780,8 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
                             },
                         )
                         if stage == "limit_switch_window" and service_permit is not None:
-                            if args.service_check != "ambient-pressure" or not passed:
-                                raise ValueError("Unexpected switch observation")
-                            from tools.qualification.production_service import switch_window
-                            switch_window(service_permit)
-                            continue
+                            ser.write(build_control(CMD_SELFTEST_ABORT, operator_control_seq8, selftest_seq32))
+                            raise ValueError("Unexpected manual switch window in passive service")
                         if stage == "service_z_travel_clear":
                             if not envelope:
                                 ser.write(build_control(CMD_SELFTEST_ABORT, operator_control_seq8, run_id))
