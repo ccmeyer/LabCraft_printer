@@ -18,6 +18,7 @@ PRODUCTION_SERVICE_IMAGE = "6b934b22bf6bd60e366454e432694883a816a50e6eb916e64d50
 M1B_PRESSURE_IMAGE = "1179ab8fb3149be0d6cea49b5d0ba80aebdaaf66463b1b40bb40868a60bdff3b"
 M45_PRESSURE_IMAGE = "4fe749c405a9f508bd01737e87966b4514f642fbe5b07cfac7a9edfafa3a11d3"
 M45_EXPORT_IMAGE = "c4cbfbf3a6cee1f5c8e58f3e25616e174ba5700f52aad071645aeb71fac31bf9"
+M45_STARTUP_IMAGE = "d7362bfee9ca79e177a4d88ada5c42c1c8c91eca2e2860a3ff3ddcb81de5eb49"
 # The Pressure logger exports for at most one second after BYE_DONE.
 PERF_DRAIN_S = 1.1
 REDUCED_HOME_IMAGE = "d89c55cbfdaf12fcb274a35f018b00b3341c23b995671097ad1586677255276a"
@@ -148,8 +149,12 @@ def pilot_build_stamp(image):
     return stamp
 
 
+def measures_trace_export(digest):
+    return digest in (M45_EXPORT_IMAGE, M45_STARTUP_IMAGE)
+
+
 def performance_image(digest):
-    return digest in (M45_PRESSURE_IMAGE, M45_EXPORT_IMAGE)
+    return digest == M45_PRESSURE_IMAGE or measures_trace_export(digest)
 
 
 def service_image_allowed(digest):

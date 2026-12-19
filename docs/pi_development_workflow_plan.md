@@ -918,7 +918,7 @@ to powered operations. Offline replay evidence and fixture sources are under
 
 Use a fresh UUID and the exact pushed HEAD carrying the pinned 311,632-byte
 Production, 319,376-byte M1B.2B Pressure, 323,808-byte revised M1B.3A PressureHome,
-reviewed M1B.3B limit image or either M4.5C Pressure image (340,816 or 341,264 bytes). All paths check the complete
+reviewed M1B.3B limit image or an M4.5C Pressure image (340,816, 341,264 or 342,136 bytes). All paths check the complete
 SHA-256 in `tools/hil_pilot_contract.py`. Rebuilding changes the stamp and requires
 review of the new digest. The attended fixture requires both pressure sensors connected,
 both outlets head-free, empty gripper, ambient pressure, motor power inhibited
@@ -953,7 +953,8 @@ $evidence = Join-Path $env:LOCALAPPDATA 'LabCraft\qualification\production-head-
 
 ### Pressure performance capture
 
-Only the M4.5C Pressure images pinned by `M45_PRESSURE_IMAGE` and `M45_EXPORT_IMAGE` add automatic
+Only the M4.5C Pressure images pinned by `M45_PRESSURE_IMAGE`, `M45_EXPORT_IMAGE`
+and `M45_STARTUP_IMAGE` add automatic
 USART1 observation to the timed passive and open-air 2104 procedures. Keep the
 single CP2102 (USB `10c4:ea60`) connected to the Pi and close all serial viewers.
 Before requesting attendance, use the normal status, sync, validate and bench
@@ -983,6 +984,11 @@ including when a failed session cannot be replayed. Review port, phase and
 reason together with any pressure evidence before considering another grant.
 Missing log lines cannot exclude a fault. Confirm released firmware,
 SAFE and normal access before any further work. Do not automatically retry.
+
+The startup image also requires the three export observations. On a setup
+stop check the `[PReg] setup` line in `debug-reader.stderr` against the
+[regulator fault fields](../firmware/docs/repo_map.md#pressure-sensing-and-regulation-including-valve-behavior).
+The wait channel alone cannot identify the faulting regulator.
 
 The export comparison uses the same pressure targets, timers, selector, UART
 frames and attendance requirements. Only the standard Pressure build sends

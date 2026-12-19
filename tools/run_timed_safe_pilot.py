@@ -318,7 +318,7 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                         runs.extend([train["probe_run_id"], train["pressure_report"]["run_id"]])
                 record["performance"] = performance.verify(
                     log, runs, open_air=bool(open_air),
-                    export_points=stages[0]["artifact_sha256"] == contract.M45_EXPORT_IMAGE)
+                    export_points=contract.measures_trace_export(stages[0]["artifact_sha256"]))
         else:
             record["comparison"] = verified_comparison(initial, final, pilot, args.run_id, int(durations[0]) / 1000)
         record["status"] = "passed"
