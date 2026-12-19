@@ -1635,7 +1635,7 @@ class MainWindow(QMainWindow):
         instructions = {
             "clear_required": "Inspect the regulator before clearing the stopped queue.",
             "clear_pending": "Waiting for the printer to confirm an empty queue.",
-            "home_required": "Queue cleared. Check both syringes before homing.",
+            "home_required": "Queue cleared. Check both pressure readings and syringes before homing.",
             "home_pending": "Waiting for the printer to begin homing. Keep clear.",
             "homing": "Homing the regulators. Keep clear.",
             "unavailable": "Recovery unverified. Reconnect with compatible firmware.",
@@ -1657,8 +1657,9 @@ class MainWindow(QMainWindow):
             "Discard all pending commands? This will keep the printer stopped. "
             "Any interrupted well still needs review."
             if state == "clear_required" else
-            "Home both regulator syringes now? Check that they are free to move, "
-            "venting is safe and everyone is clear. Printing will remain stopped."
+            "Check fresh pressure readings and home both regulator syringes now? "
+            "Check that they are free to move, venting is safe and everyone is clear. "
+            "Both readings must settle near ambient. Pressure control and printing will remain stopped."
         )
         answer = QtWidgets.QMessageBox.question(
             self, "Regulator recovery", prompt,

@@ -42,20 +42,34 @@ bool run(Poll poll, Settle settle, Emit emit) {
   t.phase = Trial::Vent;
   auto check = [&](PressureControlSample* observed = nullptr) {
     Watchdog_CheckIn(CRASH_TASK_ORCH);
-    if (t.fault || !poll() || printer.timerFaulted()) return t.fail(Trial::Scope);
+    if (t.fault) return false;
+    const bool live = poll();
+    taskENTER_CRITICAL();
     const auto a = sensor.getControlSample(port);
     const auto b = sensor.getControlSample(1-port);
+    const auto vent = reg.ventCommand();
     const auto now = HAL_GetTick();
-    if (!a.freshAt(now) || !b.freshAt(now) || a.lastReadRejected || b.lastReadRejected ||
-        a.raw > target + 220 || a.raw < 1500 || b.raw < 1550 || b.raw > 1725)
-      return t.fail(Trial::Pressure);
+    taskEXIT_CRITICAL();
+    const bool staging = t.phase == Trial::Vent || t.phase == Trial::Advance;
+    for (uint8_t ch : {port, uint8_t(1-port)}) {
+      const auto& sample = ch == port ? a : b;
+      const auto failure = PressureResponse::diagnose(sample, now, sensor.isSafetyFaultLatched(ch),
+                                                       ch == port, staging, target);
+      if (failure != PressureResponse::Failure::None) {
+        taskENTER_CRITICAL();
+        t.pressureStop.capture(failure, ch, sample, now, vent);
+        taskEXIT_CRITICAL();
+        return t.fail(failure == PressureResponse::Failure::Ambient ? Trial::Ambient : Trial::Pressure);
+      }
+    }
+    if (!live || printer.timerFaulted()) return t.fail(Trial::Scope);
     if (peer.isLimitAssertedForDiagnostics() ||
         (t.phase != Trial::Returning && drive.isLimitAssertedForDiagnostics()) ||
         !other.idleForSensorDiagnostic() || other.isValveOpen() || peer.isBusy() ||
         peer.getPosition() != 100 || (GPIOG->IDR & (port ? GPIO_PIN_13 : GPIO_PIN_14)))
       return t.fail(Trial::Switch);
-    if (t.phase == Trial::Vent || t.phase == Trial::Advance) {
-      if (!reg.isValveOpen() || a.raw < 1550 || a.raw > 1725) return t.fail(Trial::Ambient);
+    if (staging) {
+      if (!reg.isValveOpen()) return t.fail(Trial::Ambient);
       t.ambient = a.raw;
     } else if (t.phase != Trial::Returning && reg.isValveOpen()) return t.fail(Trial::Scope);
     const bool asserted = (GPIOG->IDR & (port ? GPIO_PIN_14 : GPIO_PIN_13)) != 0;
@@ -158,6 +172,8 @@ bool run(Poll poll, Settle settle, Emit emit) {
     printer.cancelDispense();
     reg.cancelActiveHome();
     drive.stop();
+    if (t.pressureStop.failure != PressureResponse::Failure::None)
+      PressureRegulator::logPressureFailure(t.pressureStop, true);
   }
   const bool settled = settle();
   if (!settled) { reg.cancelActiveHome(); drive.stop(); }

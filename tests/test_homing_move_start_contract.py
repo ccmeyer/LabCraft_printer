@@ -155,6 +155,25 @@ def test_regulator_interlock_guards_queue_waits_and_final_valve_admission():
     assert recovery.count(".verifiedRecoveryReference()") == 2
     assert "getCommandDepth() == 0" in recovery
     assert "resumeDispense" not in recovery and "resumePressureRegulators" not in recovery
+    assert recovery.index("validateSensors(false)") < recovery.index("startRegHomeAsync(")
+    assert recovery.index("validateSensors(true)") < recovery.index("finishRecovery(")
+    assert "sensor->isSafetyFaultLatched(port)" in recovery
+    assert "clearSafetyFault" not in recovery
+
+
+def test_pressure_response_checks_precede_drive_and_cover_both_waiters():
+    regulator = _read("firmware/Core/Src/PressureRegulator.cpp")
+    loop = regulator.split("void PressureRegulator::controlLoop()", 1)[1]
+    assert loop.index("_response.observe(") < loop.index("if (inhibit") < loop.index("_stepper->move(")
+    assert "_response.afterBoundary(controlSample" in loop
+    assert "if (_response.awaitingReturn" in regulator and "Failure::RepeatedHome" in regulator
+    assert "pressureFailed(evidence)" in loop
+    assert "regulator->continuePressureWait(pressureWait)" in _read("firmware/Core/Src/Orchestrator.cpp")
+    printer = _read("firmware/Core/Src/Printer.cpp")
+    assert "reg.continuePressureWait(pressureWait)" in printer
+    assert "regulator->pressurePathAvailable() && freshPressure(port)" in printer
+    sensor = _read("firmware/Core/Src/PressureSensor.cpp")
+    assert "regulator->ventCommand().opening(readTick)" in sensor and "regulator->isValveOpen()" in sensor
 
 
 def test_homing_waits_for_a_terminal_move_not_only_zero_remaining_toggles():

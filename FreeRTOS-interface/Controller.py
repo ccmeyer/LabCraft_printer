@@ -2616,6 +2616,11 @@ class Controller(QObject):
         detail = f"Command {command} was interrupted. " if command else ""
         if report.get("progress_error"):
             detail += "The last completed work could not be recorded. Verify the saved progress. "
+        if phase == "pressure regulation":
+            detail += (
+                "Check the pressure readings, syringe and air line. "
+                "The controller log records the failed check. "
+            )
         self.error_occurred_signal.emit(
             f"{regulator} regulator stopped",
             f"During {phase}, {failure}. {detail}"

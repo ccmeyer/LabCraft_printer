@@ -7058,8 +7058,8 @@ class Machine(QObject):
                 self._set_regulator_recovery("clear_required")
                 if failed:
                     self.error_occurred.emit(
-                        "Regulator homing was interrupted or failed verification. "
-                        "Inspect both regulators before clearing the queue again."
+                        "Regulator recovery stopped or could not be verified. Check both sensors, "
+                        "the pressure readings and the syringes before clearing the queue again."
                     )
         elif state == 2:
             pending = self._pending_clear_request or {}

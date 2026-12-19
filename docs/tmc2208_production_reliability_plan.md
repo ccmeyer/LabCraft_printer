@@ -210,6 +210,27 @@ Test the expected drop during intentional venting separately from closed-valve r
 
 Inhibit pulses and further commands, limit drive under existing protections, retain diagnostics and permit passive checks first. Require operator acknowledgement before bounded active recovery. Persistent faults stay latched. Require stable readiness, reconciled progress and explicit resume. No automatic board-reset loop.
 
+**Local implementation.** The [response monitor](../firmware/Core/Inc/PressureResponsePolicy.h) runs alongside the 3B STEP and timer checks. The limits below are provisional. They use LC-001 open-air observations from the five 1B.2B runs, the three passing 1B.3A runs and the staged refuel return. These trials do not cover loaded heads, the full pressure range or all vacuum settings.
+
+| Measurement or limit | Print | Refuel |
+| --- | ---: | ---: |
+| Setup target and span from nominal ambient | 1.0 psi, 874 raw counts | 0.5 psi, 437 raw counts |
+| Latest five-count rise during setup | 115 ms | 89 ms |
+| Slowest setup / post-home recovery | 1,914 / 1,685 ms | 1,359 / 1,364 ms |
+| Largest position at first pulse after setup from 100 steps | 12,122 | 6,670 |
+| Minimum sustained correction before comparison | 280 ms and 500 steps | 230 ms and 400 steps |
+| Base time and cumulative travel limit | 5 s and 25,000 steps | 4 s and 15,000 steps |
+
+The comparison delay exceeds twice the observed five-count lag on each channel. The travel gate corresponds to about 250 / 200 ms at the 2,000-step/s starting minimum. Require at least 16 counts of error in the direction of drive. Once both gates are met, three distinct conversions that fail to gain five counts trigger a stop. A net loss of eight or more counts is reported as wrong-way response. Small corrections, reversals and dispensing disturbances restart the comparison. Holds exclude intentional idle time. Progress alone cannot reset the absolute budgets. Larger starting errors add 3 ms and 20 steps per raw count beyond the measured span, capped at 90,000 steps. Existing independent travel and switch guards remain in force. A waiting consumer has a 20 s backstop, or 500 ms for an unavailable drive or open vent outside intentional holds, homing and reset.
+
+An invalid sample or one older than 20 ms immediately inhibits pressure-driven stepping and dispensing on that channel. Three fresh conversions allow transient recovery. Persistent bad readings latch after 150 ms. Only a fresh, in-range downward step from above 1,725 to at least 1,550 during the first 100 ms of a commanded and asserted vent can exceed the normal slew check. Communication, status bits, rails, upward spikes, overpressure and diagnostic range checks remain active. After vent closure, activation or a target change, require at least two distinct fresh in-band conversions newer than that boundary. A second automatic limit home before recovery is a fault.
+
+**Operator and evidence.** Use the [3B recovery procedure](../README.md#when-a-regulator-stops). The existing status identifies the channel, phase and general failure. The controller log adds the exact check, source (control or diagnostic), channel (0 print, 1 refuel), age, incoming and previous raw values, rejection code, vent state and milliseconds since its last opening (`UINT32_MAX` if none). Control failures retain the first evidence in RAM until successful recovery or board reset. Save the log for post-reset diagnosis. The staged diagnostic records the pressure failure before teardown. The historical print stop still lacks this evidence.
+
+After separate operator confirmations, check both channels passively before moving. Require three new readings from each within 500 ms before homing, then three more within 500 ms after homing, each channel within 1,550–1,725 and a 12-count spread. These checks use the staging ambient envelope and reject a latched safety fault. A successful ambient check cannot establish response under load. The user must deliberately restart pressure control and printing. The interrupted well still requires review.
+
+**Local replay and bench handoff.** Replayed 1,636 samples from nine successful runs, including all four recorded returns. Applied rates and direction supplied an estimate of travel. All four reached the two-reading threshold without a false stop. Tests also inject invalid, stale, flat, reversed and slow signals, missing STEP progress, late readiness, repeated interruptions and absolute travel exhaustion. In 9, verify loaded and open-air operation, vacuum, pulse spacing, final switch release, both vent transitions and fault recovery. Confirm the new limits on both channels. Revert the complete milestone including its binary to return to 3B.
+
 ### 5 — Preserve partial pulse counts and distinguish cancellation from success
 
 [LAB-107](https://linear.app/labcraft-workspace/issue/LAB-107/5-preserve-partial-pulse-counts-and-distinguish-cancellation-from) · Requires 3B

@@ -123,16 +123,26 @@ regulator and its switches. The recovery bar shows the failed phase and reason.
 Keep the array stopped and review the interrupted well. Its volume may be
 uncertain even when the preceding wells were recorded successfully.
 
+During **pressure regulation**, check both readings, the indicated syringe
+and the air line. A pressure response failure alone cannot tell you whether
+the sensor, drive, valve or tubing is responsible. Save the controller log
+before disconnecting. Its `[Pressure]` entry identifies the failed check,
+channel and readings. See the [pressure response checks](docs/tmc2208_production_reliability_plan.md#4--detect-ineffective-pressure-control-and-bound-regulator-recovery).
+
 1. Confirm **Clear Queue** to discard pending work. The controller must confirm
    the matching clear, an empty queue and a **paused** transport. Dispensing
    stays blocked.
 2. Once both syringes can move and vent safely and everyone is clear, confirm
-   **Rehome Regulators**. This moves both regulators. A failed or interrupted
-   attempt leaves the block in place. If the result is unconfirmed, reconnect
-   with compatible firmware and follow the current recovery bar.
+   **Rehome Regulators**. The controller checks both sensors before allowing
+   motion. After both regulators home, the readings must settle near ambient
+   pressure. A failed or interrupted attempt leaves the block in place.
+   If the result is unconfirmed, reconnect with compatible firmware and
+   follow the current recovery bar. Stop and arrange service if the check
+   keeps failing or an overpressure fault remains active.
 3. After verified homing, use **Home Machine** and review the interrupted
    well before deciding whether to restart. Recovery does not restart pressure
-   control or printing. Reconnecting alone cannot clear a known fault.
+   control or printing. Reconnecting alone cannot clear a known fault. When
+   you restart pressure control, verify the target readings before printing.
 
 See the [regulator recovery protocol and verification plan](docs/tmc2208_production_reliability_plan.md#3b--verify-regulator-motion-and-report-latched-homing-failures)
 for version compatibility, reset behavior and bench checks.

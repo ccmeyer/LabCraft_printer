@@ -10,6 +10,7 @@
 #include "CrashLog.h"
 #include "Stepper.h"
 #include "PressureSensor.h"
+#include "PressureResponsePolicy.h"
 #include "PressureCadence.h"
 #include "PressureTraceRecorder.h"
 #include "PressureRegulatorWatchdogPolicy.h"
@@ -143,6 +144,10 @@ public:
 
   void openValve();
   void closeValve();
+  PressureResponse::Vent ventCommand() const { return _vent; } // caller holds critical section
+  static void logPressureFailure(const PressureResponse::Evidence& evidence, bool diagnostic);
+  bool pressurePathAvailable() const;
+  bool continuePressureWait(PressureResponse::ReadyWait& wait);
   bool isValveOpen() const {
     return (_valvePort != nullptr) &&
            (_valvePin != 0u) &&
@@ -215,6 +220,9 @@ private:
   RegulatorMotion::Reason moveAndVerify(int32_t target, uint32_t rate, CrashTaskId caller);
   void motionFailed(RegulatorMotion::Phase phase, RegulatorMotion::Reason reason);
   RegulatorMotion::Progress _driveProgress{};
+  PressureResponse::Vent _vent{};
+  PressureResponse::Monitor _response{};
+  void pressureFailed(const PressureResponse::Evidence& evidence);
   using WatchdogHold = PressureRegulatorWatchdogPolicy::Hold;
 
   Stepper*           _stepper    = nullptr;

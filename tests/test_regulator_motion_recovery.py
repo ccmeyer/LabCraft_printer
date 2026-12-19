@@ -11,8 +11,8 @@ from Controller import Controller
 from View import MainWindow
 
 
-def _status(session=123, *, state=1, receipt=0, request=0, current_session=True, **extra):
-    wire = struct.pack("<7B6I", 1, state, 1, 5, 6, 0x22, current_session, 77, 42, 41,
+def _status(session=123, *, state=1, receipt=0, request=0, current_session=True, phase=5, reason=6, **extra):
+    wire = struct.pack("<7B6I", 1, state, 1, phase, reason, 0x22, current_session, 77, 42, 41,
                        session, receipt, request)
     fields = [(0x58, wire), (0x57, bytes([int(state != 0)])), (0x56, b"\x00")]
     for tag, number in ((0x50, 0), (0x51, 41), (0x52, 43), (0x53, 43), (0x54, 43), (0x55, 0)):
@@ -194,7 +194,8 @@ def test_missing_negotiated_status_blocks_transport_instead_of_guessing_xy(machi
     assert not machine.regulator_motion_fault
 
 
-def test_operator_banner_clear_and_rehome_need_distinct_current_confirmations(machine, monkeypatch):
+@pytest.mark.parametrize("phase,reason", [(5, 6), (10, 10), (10, 2)])
+def test_operator_banner_clear_and_rehome_need_distinct_current_confirmations(machine, monkeypatch, phase, reason):
     c = Controller.__new__(Controller)
     c.machine = machine
     c._array_state = "stop_requested"
@@ -219,9 +220,12 @@ def test_operator_banner_clear_and_rehome_need_distinct_current_confirmations(ma
     window.popup_message = Mock()
     MainWindow._init_regulator_recovery_ui(window)
     try:
-        machine.update_status(_status())
+        machine.update_status(_status(phase=phase, reason=reason))
         assert not window.regulator_recovery_bar.isHidden()
         assert "Refuel" in window.regulator_recovery_label.text()
+        if phase == 10:
+            assert "pressure regulation" in window.regulator_recovery_label.text()
+            assert "air line" in c.error_occurred_signal.emit.call_args.args[1]
         assert c._array_context is None and c._array_state == "resume_ready"
         assert window.regulator_recovery_button.text() == "Clear Queue"
         prompt = Mock(return_value=QtWidgets.QMessageBox.No)
@@ -233,12 +237,14 @@ def test_operator_banner_clear_and_rehome_need_distinct_current_confirmations(ma
         window.regulator_recovery_button.click()
         receipt = machine._pending_clear_request["seq32"]
         machine._on_clear_ack()
-        machine.update_status(_status(state=2, receipt=receipt))
+        machine.update_status(_status(state=2, receipt=receipt, phase=phase, reason=reason))
         assert not c.confirm_regulator_recovery(old)
         assert window.regulator_recovery_button.text() == "Rehome Regulators"
         window.regulator_recovery_button.click()
         assert machine._write_frame.call_count == 2
-        machine.update_status(_status(state=0, receipt=receipt, request=machine._regulator_request))
+        assert "near ambient" in prompt.call_args.args[2]
+        machine.update_status(_status(state=0, receipt=receipt, request=machine._regulator_request,
+                                      phase=phase, reason=reason))
         assert window.regulator_recovery_bar.isHidden()
         assert "Printing remains stopped" in window.statusBar().currentMessage()
     finally:

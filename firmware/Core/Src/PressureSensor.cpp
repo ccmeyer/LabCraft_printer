@@ -186,7 +186,11 @@ void PressureSensor::taskLoop() {
         const uint32_t readElapsedMs = readTick - readStartMs;
         const uint16_t word = (static_cast<uint16_t>(frame[0]) << 8) | frame[1];
         taskENTER_CRITICAL();
-        const bool observation = _channels[port].observe(readStatus == HAL_OK, word, readTick, _validationCfg[port]);
+        const auto* regulator = PressureRegulator::tryGet(port);
+        const bool ventOpening = regulator && regulator->ventCommand().opening(readTick) &&
+                                 regulator->isValveOpen();
+        const bool observation = _channels[port].observe(readStatus == HAL_OK, word, readTick,
+                                                          _validationCfg[port], ventOpening);
         if (_probe.measuring && _channels[port].sample.valid) _probe.measurement(port, readTick);
         taskEXIT_CRITICAL();
         if (readStatus != HAL_OK) {

@@ -1253,11 +1253,13 @@ bool Orchestrator::homeCommandSucceeded(CmdType cmd) const {
 // Called by tasks only. Publish the interlock before waking or canceling
 // anyone. A HELLO/CLEAR/BYE may already have overwritten _inFlight.
 void Orchestrator::reportRegulatorFault(uint8_t channel, RegulatorMotion::Phase phase,
-                                        RegulatorMotion::Reason reason) {
+                                        RegulatorMotion::Reason reason,
+                                        const PressureResponse::Evidence* evidence) {
   auto* o = instance();
   if (!o) return;
   taskENTER_CRITICAL();
   const bool active = o->_hasInFlightCommand;
+  if (!o->_regulatorFault.blocked() && evidence) o->_pressureFailure = *evidence;
   o->_regulatorFault.trip(channel, phase, reason, active ? o->_activeSequence : 0u,
       active ? o->_activeOpcode : 0u, active ? o->_completedBeforeActive : o->_lastExecutedCmdNum);
   o->_regulatorClearPending = 0;
@@ -1372,6 +1374,9 @@ bool Orchestrator::waitForHostDispense() {
 }
 
 bool Orchestrator::waitForBit(EventBits_t bit, uint8_t orchStackPhase) {
+  PressureResponse::ReadyWait pressureWait{};
+  auto* regulator = bit == BIT_PRESSURE_P_READY ? &PressureRegulator::regP() :
+                    bit == BIT_PRESSURE_R_READY ? &PressureRegulator::regR() : nullptr;
   const TickType_t ticks = pdMS_TO_TICKS(50);
   const TickType_t sampleEvery = msToAtLeast1Tick(200u);
   TickType_t lastSample = xTaskGetTickCount();
@@ -1402,7 +1407,8 @@ bool Orchestrator::waitForBit(EventBits_t bit, uint8_t orchStackPhase) {
         lastSample = now;
       }
     }
-    if ( (result & bit) != 0 ) {
+    if (regulator && !regulator->continuePressureWait(pressureWait)) return false;
+    if ( (result & bit) != 0 && (!regulator || regulator->isPressureOk())) {
       return !_regulatorFault.blocked();
     }
     // else: timed out, loop again (to check _paused)
@@ -1496,6 +1502,8 @@ void Orchestrator::_run() {
 	    latchHomeFailure(_regulatorFault.blocked() ? "regulator_motion_failed" : "autonomous_home_failed");
 	    if (_regulatorFault.blocked()) {
 	      const auto& f = _regulatorFault.fault;
+	      if (_pressureFailure.failure != PressureResponse::Failure::None)
+	        PressureRegulator::logPressureFailure(_pressureFailure, false);
 	      Logger::instance()->log("[Regulator] fault port=%u phase=%u reason=%u interrupted=%lu completed=%lu\r\n",
 	          unsigned(f.channel), unsigned(f.phase), unsigned(f.reason),
 	          (unsigned long)f.interrupted, (unsigned long)f.lastCompleted);
@@ -1771,7 +1779,30 @@ void Orchestrator::recoverRegulators() {
 #endif
         ;
   };
-  const bool allowed = recoveringRegulators() && idle();
+  // Passive observation cannot clear the latch or start a worker. Take
+  // new samples after the request and again after both vents close.
+  auto validateSensors = [&](bool ambient) {
+    auto* sensor = PressureSensor::instance();
+    if (!sensor || sensor->numPorts() != LC_PRESSURE_PORTS) return false;
+    PressureResponse::SensorCheck checks[LC_PRESSURE_PORTS]{};
+    const uint32_t start = HAL_GetTick();
+    while (recoveringRegulators() && HAL_GetTick() - start < 500u) {
+      Watchdog_CheckIn(CRASH_TASK_ORCH);
+      drainAckQueue();
+      bool valid = true;
+      taskENTER_CRITICAL();
+      for (unsigned port = 0; port < LC_PRESSURE_PORTS; ++port) {
+        const auto sample = sensor->getControlSample(port);
+        if (!checks[port].observe(sample, HAL_GetTick(), start, sensor->isSafetyFaultLatched(port), ambient))
+          valid = false;
+      }
+      taskEXIT_CRITICAL();
+      if (valid) return recoveringRegulators() && idle();
+      vTaskDelay(msToAtLeast1Tick(5u));
+    }
+    return false;
+  };
+  const bool allowed = recoveringRegulators() && idle() && validateSensors(false);
   if (allowed) {
     xEventGroupClearBits(_doneEvents, BIT_HOME_P_DONE | BIT_HOME_R_DONE);
     auto start = [&](PressureRegulator& reg, EventBits_t bit) {
@@ -1790,7 +1821,7 @@ void Orchestrator::recoverRegulators() {
       vTaskDelay(msToAtLeast1Tick(5u));
     }
   }
-  const bool settled = allowed && recoveringRegulators() && idle();
+  const bool settled = allowed && recoveringRegulators() && idle() && validateSensors(true);
   const bool referenced = settled && _argsHomeP.outcome == Outcome::Succeeded &&
       PressureRegulator::regP().verifiedRecoveryReference()
 #if (LC_PRESSURE_PORTS > 1)
@@ -1802,6 +1833,7 @@ void Orchestrator::recoverRegulators() {
       settled && !_shutdownRequested && !_clearRequested && !_pauseRequested && !_autonomousHomeFailureRequested);
   if (recovered) {
     retainedRegulatorFault.marker = 0;
+    _pressureFailure = {};
     _homeFailureLatched = false;
     _paused = false;
     _resumeRequested = false;

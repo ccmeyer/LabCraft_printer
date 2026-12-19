@@ -438,6 +438,7 @@ void PressureRegulator::updateRequestedTarget(int32_t requestedTarget) {
   (void)advanceControlTarget(nowMs);
 
   const bool changed = (requestedTarget != _target);
+  if (changed) _response.begin(nowMs, _response.awaitingReturn);
   _target = requestedTarget;
   _pressureOk = false;
   _pulseReadiness = {};
@@ -487,7 +488,13 @@ void PressureRegulator::start(bool clearSafetyFault) {
     return;
   }
   auto* sensor = PressureSensor::instance();
-  if (!sensor || (!clearSafetyFault && sensor->isSafetyFaultLatched(_sensorPort))) return;
+  if (!sensor) {
+    PressureResponse::Evidence evidence;
+    evidence.capture(PressureResponse::Failure::Unavailable, _sensorPort, {}, HAL_GetTick(), _vent);
+    pressureFailed(evidence);
+    return;
+  }
+  if (!clearSafetyFault && sensor->isSafetyFaultLatched(_sensorPort)) return;
   _active = true;
   if (clearSafetyFault) sensor->clearSafetyFault(_sensorPort);
 
@@ -533,6 +540,8 @@ void PressureRegulator::start(bool clearSafetyFault) {
   _lastRateHz = initHz;
   _lastDir    = dir;
   _stepping   = false;
+  _pressureOk = false;
+  _response.begin(HAL_GetTick());
 
   if (_taskHandle) vTaskResume(_taskHandle);
   _releaseWatchdog(WatchdogHold::Inactive, true);
@@ -544,6 +553,8 @@ void PressureRegulator::start(bool clearSafetyFault) {
 
 void PressureRegulator::pause() {
   _active = false;
+  _pressureOk = false;
+  _pulseReadiness = {};
   _holdWatchdog(WatchdogHold::Inactive);
   // An autonomous home runs on this task. Let cooperative cancellation unwind
   // it and close the valve before the task is suspended or left idle.
@@ -565,6 +576,7 @@ bool PressureRegulator::enterMotionHold() {
 
   taskENTER_CRITICAL();
   _motionHoldActive = true;
+  _response.hold();
   _pressureOk = false;
   _pulseReadiness = {};
   _quietActive = false;
@@ -682,6 +694,7 @@ void PressureRegulator::setPrintProfile(bool enabled) {
 }
 
 void PressureRegulator::beginDispenseQuiet(uint32_t /*pre_ms*/) {
+  _response.hold();
   _quietActive  = true;
   _quietPreHold = true;      // stay quiet until endDispenseQuiet() is called
   _freezeI      = true;
@@ -729,6 +742,7 @@ void PressureRegulator::recordCompletedPulse(const DisturbanceEvent& ev) {
 // Preserve the existing recovery trigger. A queued pulse records its end
 // separately, after the valve timer has stopped with an update event.
 void PressureRegulator::beginPulseRecovery(const DisturbanceEvent& ev) {
+  _response.disturbed();
   _recoveryPressureAtTrigger = ev.pressureAtTrigger;
   _recoveryPulseWidthUs = ev.pulseWidthUs;
   _recoveryTriggerTickMs = ev.tickMs;
@@ -798,10 +812,24 @@ void PressureRegulator::setRelativeTargetSafe(bool sign, int32_t delta) {
 }
 
 void PressureRegulator::openValve() {
+    taskENTER_CRITICAL();
+    _vent.command(true, HAL_GetTick());
+    _pressureOk = false;
+    _pulseReadiness = {};
 	HAL_GPIO_WritePin(_valvePort, _valvePin, GPIO_PIN_SET);
+    taskEXIT_CRITICAL();
 }
 void PressureRegulator::closeValve() {
+    taskENTER_CRITICAL();
 	HAL_GPIO_WritePin(_valvePort, _valvePin, GPIO_PIN_RESET);
+    if (_vent.open) {
+      const uint32_t now = HAL_GetTick();
+      _vent.command(false, now);
+      _response.begin(now, _active && _homing);
+      _pulseReadiness = {};
+      _pressureOk = false;
+    }
+    taskEXIT_CRITICAL();
 }
 
 bool PressureRegulator::verifiedRecoveryReference() const {
@@ -825,6 +853,16 @@ HomeInterruptionPolicy::Outcome PressureRegulator::homeWithValve(
     const bool recovery = !restoreDispenseOnSuccess && cancelToken &&
         origin == HomeInterruptionPolicy::Origin::Commanded && Orchestrator::recoveringRegulators();
     if (Orchestrator::regulatorBlocked() && !recovery) return Outcome::Canceled;
+    if (_response.awaitingReturn &&
+        (origin == HomeInterruptionPolicy::Origin::StepLimit || origin == HomeInterruptionPolicy::Origin::InnerLimit)) {
+      PressureResponse::Evidence evidence;
+      auto* sensor = PressureSensor::instance();
+      evidence.capture(PressureResponse::Failure::RepeatedHome, _sensorPort,
+                       sensor ? sensor->getControlSample(_sensorPort) : PressureControlSample{},
+                       HAL_GetTick(), _vent, _response.elapsed, _response.travel);
+      pressureFailed(evidence);
+      return Outcome::Failed;
+    }
     if (!_stepper || _homing || _resetting) {
       motionFailed(RegulatorMotion::Phase::InitialCheck, RegulatorMotion::Reason::StartRejected);
       return Outcome::Failed;
@@ -1037,6 +1075,28 @@ HomeInterruptionPolicy::Outcome PressureRegulator::restartInterruptedAutonomousH
 void PressureRegulator::discardInterruptedHome() {
   _interruptedHomeOrigin = HomeInterruptionPolicy::Origin::None;
   _localHomeCancelToken.requested = false;
+}
+
+void PressureRegulator::logPressureFailure(const PressureResponse::Evidence& e, bool diagnostic) {
+  Logger::instance()->log(
+      "[Pressure] source=%s check=%s port=%u age_ms=%lu incoming=%u previous=%u reject=%u "
+      "vent_open=%u since_vent_ms=%lu elapsed_ms=%lu travel=%lu\r\n",
+      diagnostic ? "diagnostic" : "control", PressureResponse::name(e.failure), unsigned(e.port),
+      (unsigned long)e.age, unsigned(e.incoming), unsigned(e.previous), unsigned(e.reject),
+      unsigned(e.ventOpen), (unsigned long)e.sinceVent, (unsigned long)e.elapsed, (unsigned long)e.travel);
+}
+
+void PressureRegulator::pressureFailed(const PressureResponse::Evidence& evidence) {
+  using Failure = PressureResponse::Failure;
+  using Reason = RegulatorMotion::Reason;
+  const auto reason = evidence.failure == Failure::Slow || evidence.failure == Failure::Flat
+      ? Reason::Timeout : Reason::InvalidReference;
+  Orchestrator::reportRegulatorFault(_sensorPort, RegulatorMotion::Phase::Regulation, reason, &evidence);
+  _pressureOk = false;
+  _pulseReadiness = {};
+  if (_stepping) _stepper->stop();
+  _stepping = false;
+  Printer::instance()->cancelDispense();
 }
 
 void PressureRegulator::motionFailed(RegulatorMotion::Phase phase, RegulatorMotion::Reason reason) {
@@ -1256,6 +1316,31 @@ void PressureRegulator::requestSafetyHome() {
 }
 
 
+bool PressureRegulator::pressurePathAvailable() const {
+  const auto* sensor = PressureSensor::instance();
+  return sensor && !sensor->isSafetyFaultLatched(_sensorPort) && !_homing && !_resetting &&
+         !_motionHoldActive && !_vent.open && !isValveOpen() && !_response.sensorBlocked() &&
+         (_active ? !_response.settling :
+             _response.afterBoundary(sensor->getControlSample(_sensorPort), HAL_GetTick()));
+}
+
+bool PressureRegulator::continuePressureWait(PressureResponse::ReadyWait& wait) {
+  taskENTER_CRITICAL();
+  const uint32_t now = HAL_GetTick();
+  const auto failure = wait.check(now, _homing || _resetting || _motionHoldActive ||
+      Orchestrator::isTransportPaused(), _active, _vent.open);
+  PressureResponse::Evidence evidence;
+  if (failure != PressureResponse::Failure::None) {
+    const auto* sensor = PressureSensor::instance();
+    evidence.capture(failure, _sensorPort, sensor ? sensor->getControlSample(_sensorPort) :
+        PressureControlSample{}, now, _vent, now - wait.since, _response.travel);
+  }
+  taskEXIT_CRITICAL();
+  if (failure == PressureResponse::Failure::None) return true;
+  pressureFailed(evidence);
+  return false;
+}
+
 bool PressureRegulator::isPressureOk(PressureAdmission* observation) const {
   if (Orchestrator::regulatorBlocked()) return false;
   const auto* sensor = PressureSensor::instance();
@@ -1266,7 +1351,8 @@ bool PressureRegulator::isPressureOk(PressureAdmission* observation) const {
   taskENTER_CRITICAL();
   const auto sample = sensor->getControlSample(_sensorPort);
   const uint32_t now = HAL_GetTick();
-  const bool ready = _pressureOk && _pulseReadiness.qualifiedFor(sample, now, _readyCfg.consecutiveSamples) &&
+  const bool ready = _active && pressurePathAvailable() && _pressureOk &&
+      _pulseReadiness.qualifiedFor(sample, now, _readyCfg.consecutiveSamples) &&
       PressureRegulatorMath::pressureReadyForRequestedTarget(sample.raw, _target, _printTol, isTargetRamping());
   if (observation) {
     observation->now = now;
@@ -1333,7 +1419,14 @@ void PressureRegulator::controlLoop() {
 #if LC_STAGED_LIMIT
     auto& limit = limitTrial();
     if (limit.active() && _sensorPort == limit.Port) {
-      if (notif & NOTIF_SAFETY_HOME) limit.fail(PressureLimitTrial::Pressure);
+      if (notif & NOTIF_SAFETY_HOME) {
+        taskENTER_CRITICAL();
+        const auto sample = PressureSensor::instance()->getControlSample(_sensorPort);
+        limit.pressureStop.capture(PressureResponse::Failure::Safety, _sensorPort,
+                                   sample, HAL_GetTick(), _vent);
+        limit.fail(PressureLimitTrial::Pressure);
+        taskEXIT_CRITICAL();
+      }
       // A timer already admitted must finish before venting. Keep the
       // debounced notification pending until the printer acknowledges it.
       if (limit.draining() && (notif & NOTIF_INNER_LIMIT))
@@ -1363,10 +1456,15 @@ void PressureRegulator::controlLoop() {
 	if (notif & NOTIF_SAFETY_HOME) {
 	  Logger::instance()->log("[PReg] Safety home requested\r\n");
 	  _recordTelemetryEvent(REG_TEL_EVENT_SAFETY_HOME);
+      PressureResponse::Evidence evidence;
+      evidence.capture(PressureResponse::Failure::Safety, _sensorPort,
+                       PressureSensor::instance()->getControlSample(_sensorPort), HAL_GetTick(), _vent);
 	  const auto outcome = homeWithValveFast(HomeInterruptionPolicy::Origin::Safety);
 	  if (outcome == HomeInterruptionPolicy::Outcome::Failed) {
 	    Orchestrator::notifyAutonomousHomeFailure();
 	  }
+      pressureFailed(evidence);
+      continue;
 	}
 
     if (!_active) {
@@ -1376,6 +1474,12 @@ void PressureRegulator::controlLoop() {
     }
     if (_homing || _resetting) { vTaskDelay(period); continue; }
     if (Orchestrator::regulatorBlocked()) { vTaskDelay(period); continue; }
+    if (_vent.open) {
+      // An explicitly vented regulator must never drive against the open vent.
+      if (_stepping) { _stepper->stop(); _stepping = false; }
+      vTaskDelay(period);
+      continue;
+    }
 
 #if LC_REDUCED_HOME
     taskENTER_CRITICAL();
@@ -1435,6 +1539,9 @@ void PressureRegulator::controlLoop() {
     // 1) sample pressure from the latest validated control sample
     PressureSensor* sensor = PressureSensor::instance();
     if (sensor == nullptr) {
+      PressureResponse::Evidence evidence;
+      evidence.capture(PressureResponse::Failure::Unavailable, _sensorPort, {}, HAL_GetTick(), _vent);
+      pressureFailed(evidence);
       vTaskDelay(period);
       continue;
     }
@@ -1465,7 +1572,27 @@ void PressureRegulator::controlLoop() {
         _target,
         _printTol,
         targetRamping);
-    _pressureOk = _pulseReadiness.update(controlSample, HAL_GetTick(), inReadyBand, _readyCfg.consecutiveSamples);
+    const uint32_t now = HAL_GetTick();
+    const bool safety = sensor->isSafetyFaultLatched(_sensorPort);
+    const uint8_t required = _response.settling && _readyCfg.consecutiveSamples < 2u
+        ? 2u : _readyCfg.consecutiveSamples;
+    const bool qualified = _pulseReadiness.update(controlSample, now,
+        !safety && inReadyBand && _response.afterBoundary(controlSample, now), required);
+    auto vent = _vent;
+    vent.open = vent.open || isValveOpen();
+    const auto failure = _response.observe(_sensorPort, controlSample, vent, now, pos,
+        _target, controlTarget, _stepping ? (_lastDir ? 1 : -1) : 0, qualified);
+    const bool inhibit = safety || _response.sensorBlocked() || !_response.afterBoundary(controlSample, now);
+    _pressureOk = qualified && !inhibit && failure == PressureResponse::Failure::None;
+    if (inhibit || failure != PressureResponse::Failure::None) {
+      const auto evidence = _response.first;
+      taskEXIT_CRITICAL();
+      if (_stepping) { _stepper->stop(); _stepping = false; }
+      // A pending overpressure notification owns the existing safety home.
+      if (!safety && failure != PressureResponse::Failure::None) pressureFailed(evidence);
+      vTaskDelay(period);
+      continue;
+    }
 #if LC_STAGED_LIMIT
     if (_sensorPort == limit.Port && _pressureOk && controlSample.freshAt(HAL_GetTick())) {
       const auto tick = HAL_GetTick();
@@ -1591,6 +1718,11 @@ void PressureRegulator::controlLoop() {
     }
 
     // Do not start a timer solely to stop it inside the deadband.
+    if (!_active || _homing || _resetting || _motionHoldActive || _quietActive ||
+        _vent.open || Orchestrator::regulatorBlocked()) {
+      vTaskDelay(period);
+      continue;
+    }
     if (llabs((long long)error) <= _tol) {
       if (_stepping) _stepper->stop();
       _stepping = false;

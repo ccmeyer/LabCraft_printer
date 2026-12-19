@@ -283,7 +283,8 @@ public:
     return _regulatorFault.pack(out);
   }
   static void reportRegulatorFault(uint8_t channel, RegulatorMotion::Phase phase,
-                                   RegulatorMotion::Reason reason);
+                                   RegulatorMotion::Reason reason,
+                                   const PressureResponse::Evidence* evidence = nullptr);
 
   static uint32_t getCurrentCmdNum() {
 	  return instance()->_currentCmdNum;
@@ -346,6 +347,7 @@ public:
   volatile bool _clearing = false;
   volatile bool _autonomousHomeFailureRequested = false;
   RegulatorMotion::Latch _regulatorFault{};
+  PressureResponse::Evidence _pressureFailure{};
   volatile uint32_t _regulatorClearPending = 0;
   void recoverRegulators();
   uint8_t _activeOpcode = 0;

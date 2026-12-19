@@ -1,7 +1,7 @@
 #pragma once
 
 #include "DiagnosticProfile.h"
-#include "PressureChannel.h"
+#include "PressureResponsePolicy.h"
 #include <cstdint>
 
 // A single selected outlet. All step positions use the same logical units
@@ -20,6 +20,7 @@ struct PressureLimitTrial {
 
   volatile Phase phase = Off;
   volatile Fault fault = None;
+  PressureResponse::Evidence pressureStop{};
   volatile bool raw = false, threshold = false, confirmed = false;
   volatile int32_t edgePos = 0, limitPos = 0;
   volatile uint32_t edgeTick = 0, limitTick = 0;

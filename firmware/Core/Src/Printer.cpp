@@ -160,8 +160,8 @@ bool Printer::clearTimerFaultIfIdle() {
 bool Printer::startPressurePulses(bool print, bool refuel, bool requireReady, PressureCadencePulse* row) {
   PressureAdmission sample{};
   auto eligible = [&](uint8_t port) {
-    if (!requireReady) return freshPressure(port);
     const auto* regulator = PressureRegulator::tryGet(port);
+    if (!requireReady) return regulator && regulator->pressurePathAvailable() && freshPressure(port);
     const bool ok = regulator && regulator->isPressureOk(row ? &sample : nullptr);
     if (row) row->observe(sample, ok);
     return ok;
@@ -593,6 +593,7 @@ void Printer::taskLoop() {
         _pauseBeforePulse = print || cmd.mode == PulseMode::REFUEL_ONLY;
         if (!waitForWindow(spacingUs, !print)) return false;
         TickType_t waitStart = xTaskGetTickCount();
+        PressureResponse::ReadyWait pressureWait{};
         PressureCadencePulse* row = nullptr;
 #if LC_STAGED_LIMIT
         PressureCadencePulse single{};
@@ -617,6 +618,7 @@ void Printer::taskLoop() {
           if (honorPause && _control.pauseRequested) {
             if (!waitAtDropletBoundary()) return false;
             waitStart = xTaskGetTickCount();
+            pressureWait = {};
           }
           PressureAdmission sample{};
           const bool ready = reg.isPressureOk(row ? &sample : nullptr);
@@ -645,6 +647,7 @@ void Printer::taskLoop() {
               return false;
             }
           }
+          if (!reg.continuePressureWait(pressureWait)) return false;
           if (_diagReadyTimeoutEnabled && (xTaskGetTickCount() - waitStart >= _diagReadyTimeoutTicks)) {
             if (row) row->timedOut = true;
             internalCancelRequested = true;

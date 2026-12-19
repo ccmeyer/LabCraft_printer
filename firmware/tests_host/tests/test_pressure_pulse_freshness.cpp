@@ -1,5 +1,6 @@
 #include "CppUTest/TestHarness.h"
 #include "PressureChannel.h"
+#include "PressureResponsePolicy.h"
 #include "PressureFreshnessProbe.h"
 #include "PressureCadence.h"
 #include "PressureQualification.h"
@@ -8,7 +9,227 @@
 
 #include "PressureLimitTrial.h"
 
+TEST_GROUP(PressureResponse) {};
+
+namespace {
+using PressureFault = PressureResponse::Failure;
+PressureControlSample measurement(uint32_t tick, uint16_t raw) {
+  PressureControlSample s{};
+  s.valid = true;
+  s.validRun = 3;
+  s.tickMs = tick;
+  s.raw = s.incomingRaw = raw;
+  return s;
+}
+}
+
+TEST(PressureResponse, OnlyPlausibleFreshVentingDropsAreAccepted) {
+  PressureResponse::Vent vent;
+  vent.command(true, UINT32_MAX - 80u);
+  vent.command(true, 3u);
+  CHECK(vent.opening(19u));
+  CHECK(!vent.opening(20u));
+  vent.command(false, 4u);
+  CHECK(!vent.opening(4u));
+  for (auto incoming : {1638, 1490, 2870, 0x4000 + 1640, 9000}) {
+    for (bool opening : {false, true}) {
+      PressureChannel c;
+      c.observe(true, 2512, 100, {});
+      c.observe(true, uint16_t(incoming), 110, {}, opening);
+      CHECK_EQUAL(opening && incoming == 1638, c.sample.freshAt(110));
+      UNSIGNED_LONGS_EQUAL(2512, c.sample.previousRaw);
+      UNSIGNED_LONGS_EQUAL(incoming, c.sample.incomingRaw);
+    }
+  }
+  PressureChannel c;
+  c.observe(true, 2500, 20, {});
+  c.observe(true, 1638, 41, {}, true);
+  CHECK_FALSE(c.sample.valid);
+  c.observe(false, 1638, 50, {}, true);
+  CHECK(c.sample.rejectReason == PressureChannel::Reason::Acquisition);
+  UNSIGNED_LONGS_EQUAL(0, c.sample.incomingRaw);
+}
+
+TEST(PressureResponse, StagedCheckPreservesFirstChannelAndRejectedReading) {
+  PressureChannel c;
+  c.observe(true, 2505, 100, {});
+  c.observe(true, 1800, 110, {});
+  PressureResponse::Vent vent;
+  vent.command(true, 105);
+  auto check = [](PressureControlSample s, uint32_t now, bool safety, bool selected, bool staging) {
+    return PressureResponse::diagnose(s, now, safety, selected, staging, 2512);
+  };
+  CHECK(check(measurement(110, 1640),110,false,true,false) == PressureFault::None);
+  CHECK(check(measurement(110, 1640),110,true,true,false) == PressureFault::Safety);
+  CHECK(check(measurement(110, 1640),131,false,true,false) == PressureFault::Stale);
+  CHECK(check(measurement(110, 2800),110,false,true,false) == PressureFault::TargetRange);
+  CHECK(check(measurement(110, 1820),110,false,false,false) == PressureFault::PeerRange);
+  CHECK(check(measurement(110, 1820),110,false,true,true) == PressureFault::Ambient);
+  PressureResponse::Evidence first;
+  first.capture(check(c.sample,110,false,true,false),0,c.sample,110,vent);
+  first.capture(PressureFault::Safety,1,{},120,{});
+  CHECK(first.failure == PressureFault::Invalid);
+  CHECK(first.reject == PressureChannel::Reason::Spike && first.ventOpen);
+  UNSIGNED_LONGS_EQUAL(0,first.port);
+  UNSIGNED_LONGS_EQUAL(10,first.age);
+  UNSIGNED_LONGS_EQUAL(5,first.sinceVent);
+  UNSIGNED_LONGS_EQUAL(2505,first.previous);
+  UNSIGNED_LONGS_EQUAL(1800,first.incoming);
+}
+
+TEST(PressureResponse, StaleAndInvalidInhibitImmediatelyAndNeedSustainedFreshData) {
+  for (bool invalid : {false, true}) {
+    PressureResponse::Monitor m;
+    auto s = measurement(90, 1800);
+    s.valid = !invalid;
+    s.incomingRaw = 2201;
+    for (uint32_t now : {111u, 260u, 261u}) {
+      auto f = m.observe(1, s, {}, now, 50, 2200, 2200, 0, false);
+      CHECK(m.sensorBlocked());
+      CHECK(f == (now < 261 ? PressureFault::None : invalid ? PressureFault::Invalid : PressureFault::Stale));
+      s.incomingRaw = 6000;
+    }
+    UNSIGNED_LONGS_EQUAL(2201, m.first.incoming);
+    UNSIGNED_LONGS_EQUAL(21, m.first.age);
+  }
+  PressureResponse::Monitor m;
+  m.observe(0, {}, {}, 0,0,2000,2000,0,false);
+  for (uint8_t run = 1; run <= 3; ++run) {
+    auto s = measurement(run*10, 2000);
+    s.validRun = run;
+    CHECK(m.observe(0,s,{},s.tickMs,0,2000,2000,0,true) == PressureFault::None);
+    CHECK_EQUAL(run < 3, m.sensorBlocked());
+  }
+  CHECK(!m.settling);
+}
+
+TEST(PressureResponse, BothDirectionsRequireTravelLagAndThreeDistinctConversions) {
+  for (uint8_t port : {0,1}) for (int8_t direction : {-1,1}) for (int delta : {0,-10,6}) {
+    PressureResponse::Monitor m;
+    const auto cfg = PressureResponse::limits(port,100);
+    auto observe = [&](uint32_t t, uint32_t travel, int gain) {
+      const auto s = measurement(t, uint16_t(2100 + gain * direction));
+      const int target = 2100 + 100 * direction;
+      return m.observe(port,s,{},t,direction * int(travel),target,target,direction,false);
+    };
+    CHECK(observe(0,0,0) == PressureFault::None);
+    CHECK(observe(cfg.lagMs - 1,cfg.minTravel,delta) == PressureFault::None);
+    CHECK(observe(cfg.lagMs,cfg.minTravel,delta) == PressureFault::None);
+    CHECK(observe(cfg.lagMs,cfg.minTravel,delta) == PressureFault::None);
+    CHECK(observe(cfg.lagMs + 10,cfg.minTravel + 20,delta) == PressureFault::None);
+    const auto expected = delta < 0 ? PressureFault::WrongWay : delta == 0 ? PressureFault::Flat : PressureFault::None;
+    CHECK(observe(cfg.lagMs + 20,cfg.minTravel + 40,delta) == expected);
+  }
+}
+
+TEST(PressureResponse, AbsoluteBudgetsSurviveProgressReversalsAndQuietPeriods) {
+  for (uint8_t port : {0,1}) {
+    const auto cfg = PressureResponse::limits(port,300);
+    PressureResponse::Monitor m;
+    for (uint32_t t = 0; t <= cfg.maxMs; t += 10) {
+      const auto now = UINT32_MAX - 1000u + t;
+      const auto s = measurement(now, uint16_t(1800 + t/40));
+      CHECK(m.observe(port,s,{},now,t*2,2100,2100,1,false) ==
+            (t == cfg.maxMs ? PressureFault::Slow : PressureFault::None));
+    }
+    m.begin(0,true);
+    CHECK(m.awaitingReturn);
+    for (unsigned i=0; i <= cfg.maxTravel/1000; ++i) {
+      const uint32_t t = 30*i;
+      const int position = i%2 ? 1000 : 0;
+      CHECK(m.observe(port,measurement(t,2094),{},t,position,2100,2100,i%2 ? 1 : -1,false)
+            == (i*1000 >= cfg.maxTravel ? PressureFault::Travel : PressureFault::None));
+      m.hold();
+      if (i*1000 < cfg.maxTravel)
+        CHECK(m.observe(port,measurement(t+20,2096),{},t+20,position,2100,2100,0,false) == PressureFault::None);
+    }
+    UNSIGNED_LONGS_EQUAL(cfg.maxTravel,m.travel);
+    CHECK(m.elapsed < cfg.maxMs);
+    CHECK(m.awaitingReturn);
+    m.begin(20,true);
+    CHECK(!m.afterBoundary(measurement(19,2100),30));
+    CHECK(!m.afterBoundary(measurement(20,2100),30));
+    CHECK(m.afterBoundary(measurement(21,2100),30));
+    m.observe(port,measurement(30,2100),{},30,100,2100,2100,0,true);
+    CHECK(!m.awaitingReturn);
+  }
+}
+
+TEST(PressureResponse, PassiveChecksNeedNewStableAmbientAfterBothHomes) {
+  PressureResponse::SensorCheck check;
+  auto see = [&](uint32_t tick, uint16_t raw, bool safety = false) {
+    return check.observe(measurement(tick,raw),tick,100,safety,true);
+  };
+  CHECK_FALSE(see(99,1640));
+  CHECK_FALSE(see(100,1640));
+  CHECK_FALSE(see(110,1640));
+  CHECK_FALSE(see(110,1640));
+  CHECK_FALSE(see(120,1640));
+  CHECK_FALSE(see(130,1660));
+  CHECK_FALSE(see(140,1660,true));
+  CHECK_FALSE(see(150,1640));
+  CHECK_FALSE(see(160,1644));
+  CHECK_TRUE(see(170,1641));
+  CHECK_FALSE(see(180,2000));
+  CHECK_FALSE(check.observe(measurement(190,1640),220,100,false,false));
+}
+
+TEST(PressureResponse, LateReadinessCannotEraseAnExpiredBudget) {
+  for (bool time : {false,true}) {
+    PressureResponse::Monitor m;
+    m.begin(0,true);
+    const auto limits = PressureResponse::limits(0,500);
+    m.observe(0,measurement(1,1600),{},1,0,2100,2100,1,false);
+    const uint32_t now = time ? limits.maxMs+1 : 2000;
+    const auto result = m.observe(0,measurement(now,2100),{},now,
+        time ? 1000 : limits.maxTravel,2100,2100,1,true);
+    CHECK(result == (time ? PressureFault::Slow : PressureFault::Travel));
+    CHECK(m.awaitingReturn);
+  }
+}
+
+
 TEST_GROUP(SetupObservation) {};
+
+TEST(PressureResponse, ReadinessWaitCannotRemainBlockedOnAnInactiveDriveOrOpenValve) {
+  PressureResponse::ReadyWait wait;
+  CHECK(wait.check(0,false,false,false) == PressureFault::None);
+  CHECK(wait.check(499,false,false,false) == PressureFault::None);
+  CHECK(wait.check(500,false,false,false) == PressureFault::Unavailable);
+  CHECK(wait.check(501,true,false,true) == PressureFault::None);
+  CHECK(wait.check(30000,false,true,true) == PressureFault::None);
+  CHECK(wait.check(30500,false,true,true) == PressureFault::VentOpen);
+  CHECK(wait.check(49999,false,true,false) == PressureFault::None);
+  CHECK(wait.check(50000,false,true,false) == PressureFault::Slow);
+}
+
+TEST(PressureResponse, RecordedHomeReturnsConvergeWithoutFalseFaults) {
+  // LC-001 every 100 ms from first post-close sample, then the first
+  // two consecutive in-band samples. Use simulated position increments
+  // above the travel gate. Pressure samples do not measure shaft travel.
+  auto replay = [](uint8_t port, uint32_t firstReady, std::initializer_list<uint16_t> pressure) {
+    PressureResponse::Monitor m;
+    PressurePulseReadiness ready{};
+    m.begin(0,true);
+    unsigned i=0;
+    const int target = port ? 2075 : 2512;
+    for (auto raw : pressure) {
+      const unsigned remaining = unsigned(pressure.size()) - i;
+      const uint32_t tick = 1 + (remaining > 2 ? i*100 : firstReady+(2-remaining)*10);
+      const auto s = measurement(tick, raw);
+      const bool band = PressureResponse::distance(raw,target) <= (port ? 8u : 4u);
+      const bool qualified = ready.update(s,tick,band,2);
+      CHECK(m.observe(port,s,{},tick,tick*5,target,target,1,qualified) == PressureFault::None);
+      CHECK_EQUAL(remaining != 1,m.awaitingReturn);
+      ++i;
+    }
+  };
+  // 3578557650, 2124391413, 1687912734 and staged refuel 166968960.
+  replay(1,1240,{1630,1672,1723,1796,1859,1909,1949,1977,2000,2007,2031,2048,2060,2068,2072});
+  replay(1,1220,{1630,1671,1725,1810,1868,1919,1954,1980,2002,2017,2033,2046,2058,2068,2073});
+  replay(0,1680,{1642,1703,1764,1859,2012,2132,2221,2288,2338,2377,2405,2429,2446,2458,2472,2487,2500,2511,2511});
+  replay(1,1360,{1631,1655,1723,1801,1861,1909,1943,1970,1988,2005,2017,2029,2039,2056,2067,2068});
+}
 
 TEST(SetupObservation, StagedPrintCanContinuePastOneThousandButReservesThreeRecoveryStarts) {
   using T = PressureLimitTrial;
