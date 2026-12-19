@@ -1,5 +1,6 @@
 #include "CppUTest/TestHarness.h"
 #include "StepperLimitPolicy.h"
+#include "MotionUnitScale.h"
 
 TEST_GROUP(StepperLimitPolicyHelpers)
 {
@@ -37,6 +38,162 @@ TEST(StepperLimitPolicyHelpers, ReleaseSearchGuardScalesFromBackoffSteps)
     LONGS_EQUAL(1024L, static_cast<long>(StepperLimitPolicy::releaseSearchGuardSteps(0u)));
     LONGS_EQUAL(1024L, static_cast<long>(StepperLimitPolicy::releaseSearchGuardSteps(32u)));
     LONGS_EQUAL(16000L, static_cast<long>(StepperLimitPolicy::releaseSearchGuardSteps(1000u)));
+}
+
+namespace {
+// Replay the real release loop at the task boundary. Inputs are the results
+// of the release check after each chunk, not raw pin transitions or travel.
+struct ReleaseReplay {
+    uint32_t chunk = 400u;
+    uint32_t guard = StepperLimitPolicy::releaseSearchGuardSteps(chunk);
+    uint32_t stableAt = 0u; // zero means never
+    uint32_t rejectStart = 0u;
+    uint32_t timeoutWait = 0u;
+    uint32_t cancelAfter = UINT32_MAX;
+    bool finalOnly = false;
+    bool reassertAtFinal = false;
+
+    uint32_t starts = 0u;
+    uint32_t waits = 0u;
+    uint32_t requested = 0u;
+    uint32_t completed = 0u;
+    uint32_t samples = 0u;
+    uint32_t finalChecks = 0u;
+    uint32_t lastRequest = 0u;
+
+    bool run(bool shouldMove = true) {
+        return StepperLimitPolicy::runReleaseSearch(
+            chunk, guard, shouldMove,
+            [&]() { return completed >= cancelAfter; },
+            [&](uint32_t steps) {
+                ++starts;
+                requested += steps;
+                lastRequest = steps;
+                const auto kind = starts == rejectStart
+                    ? StepperLimitPolicy::HomeMoveStartKind::LimitBlocked
+                    : StepperLimitPolicy::HomeMoveStartKind::Started;
+                return StepperLimitPolicy::classifyHomeMoveStart(kind, true, false, false)
+                    == StepperLimitPolicy::HomeMoveStartAction::WaitForMotion;
+            },
+            [&](uint32_t steps) {
+                ++waits;
+                if (waits == timeoutWait) return false;
+                completed += steps;
+                return true;
+            },
+            [&](uint32_t moved, bool finalCheck) {
+                LONGS_EQUAL(completed, moved);
+                if (finalCheck) ++finalChecks;
+                else ++samples;
+                if (finalCheck && reassertAtFinal) return false;
+                if (finalOnly) return finalCheck;
+                return stableAt != 0u && moved >= stableAt;
+            });
+    }
+};
+}
+
+TEST(StepperLimitPolicyHelpers, RefuelPreFineStillAssertedExhaustsExactlySixteenChunks)
+{
+    ReleaseReplay trace;
+    CHECK_FALSE(trace.run());
+    LONGS_EQUAL(16, trace.starts);
+    LONGS_EQUAL(16, trace.waits);
+    LONGS_EQUAL(16, trace.samples);
+    LONGS_EQUAL(1, trace.finalChecks);
+    LONGS_EQUAL(6400, trace.requested);
+    LONGS_EQUAL(6400, trace.completed);
+    // Expected pulse cycles for the configured direct move, not a sensor measurement.
+    LONGS_EQUAL(3200, MotionUnitScale::toNativeStepCycles(
+        trace.completed, MotionUnitScale::logicalUnitsPerNativeStep()));
+}
+
+TEST(StepperLimitPolicyHelpers, FirstSecondAndLastChunkCanQualifyWithFinalConfirmation)
+{
+    const uint32_t cases[] = {400u, 800u, 6400u};
+    for (uint32_t release : cases) {
+        ReleaseReplay trace;
+        trace.stableAt = release;
+        CHECK_TRUE(trace.run());
+        LONGS_EQUAL(release, trace.completed);
+        LONGS_EQUAL(release / 400u, trace.starts);
+        LONGS_EQUAL(1, trace.finalChecks);
+    }
+}
+
+TEST(StepperLimitPolicyHelpers, ReleaseDuringLastConfirmationNeedsNoExtraChunk)
+{
+    ReleaseReplay trace;
+    trace.finalOnly = true;
+    CHECK_TRUE(trace.run());
+    LONGS_EQUAL(6400, trace.completed);
+    LONGS_EQUAL(16, trace.starts);
+    LONGS_EQUAL(1, trace.finalChecks);
+}
+
+TEST(StepperLimitPolicyHelpers, SwitchBouncesBackBeforeFinalCheckInhibitsFineApproach)
+{
+    ReleaseReplay trace;
+    trace.stableAt = 800u;
+    trace.reassertAtFinal = true;
+    CHECK_FALSE(trace.run());
+    LONGS_EQUAL(800, trace.completed);
+    LONGS_EQUAL(2, trace.starts);
+    LONGS_EQUAL(1, trace.finalChecks);
+}
+
+TEST(StepperLimitPolicyHelpers, RejectedBackoffDoesNotWaitRetryOrCreditTheRejectedChunk)
+{
+    ReleaseReplay trace;
+    trace.rejectStart = 2u;
+    CHECK_FALSE(trace.run());
+    LONGS_EQUAL(2, trace.starts);
+    LONGS_EQUAL(1, trace.waits);
+    LONGS_EQUAL(400, trace.completed);
+    LONGS_EQUAL(1, trace.samples);
+    LONGS_EQUAL(0, trace.finalChecks);
+}
+
+TEST(StepperLimitPolicyHelpers, BackoffTimeoutStopsWithoutSamplingOrCreditingThatChunk)
+{
+    ReleaseReplay trace;
+    trace.timeoutWait = 2u;
+    CHECK_FALSE(trace.run());
+    LONGS_EQUAL(2, trace.starts);
+    LONGS_EQUAL(2, trace.waits);
+    LONGS_EQUAL(400, trace.completed);
+    LONGS_EQUAL(1, trace.samples);
+    LONGS_EQUAL(0, trace.finalChecks);
+}
+
+TEST(StepperLimitPolicyHelpers, CancellationBeforeOrBetweenChunksAndBeforeFinalConfirmationWins)
+{
+    const uint32_t cases[] = {0u, 400u, 800u};
+    for (uint32_t cancelAt : cases) {
+        ReleaseReplay trace;
+        trace.stableAt = 800u;
+        trace.cancelAfter = cancelAt;
+        CHECK_FALSE(trace.run());
+        LONGS_EQUAL(cancelAt, trace.requested);
+        LONGS_EQUAL(cancelAt, trace.completed);
+        LONGS_EQUAL(0, trace.finalChecks);
+    }
+}
+
+TEST(StepperLimitPolicyHelpers, SmallerTravelGuardTrimsLastChunkAndIdleReleaseStillChecksPin)
+{
+    ReleaseReplay limited;
+    limited.guard = 950u;
+    CHECK_FALSE(limited.run());
+    LONGS_EQUAL(3, limited.starts);
+    LONGS_EQUAL(150, limited.lastRequest);
+    LONGS_EQUAL(950, limited.completed);
+
+    ReleaseReplay idle;
+    idle.finalOnly = true;
+    CHECK_TRUE(idle.run(false));
+    LONGS_EQUAL(0, idle.starts);
+    LONGS_EQUAL(1, idle.finalChecks);
 }
 
 TEST(StepperLimitPolicyHelpers, FinalHomeBackoffPreservesConfiguredPhysicalScale)

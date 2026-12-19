@@ -70,6 +70,30 @@ constexpr uint32_t releaseSearchGuardSteps(uint32_t backoffSteps)
                           : ((scaled > 100000u) ? 100000u : static_cast<uint32_t>(scaled));
 }
 
+// Shared by the target and the host replay. The I/O callbacks own the switch
+// debounce, move acceptance, terminal checks and cancellation cleanup.
+template <typename Canceled, typename Start, typename Wait, typename Confirm>
+bool runReleaseSearch(uint32_t chunkSteps, uint32_t releaseGuardSteps,
+                      bool shouldMove, Canceled canceled, Start start,
+                      Wait wait, Confirm confirm)
+{
+  const uint32_t chunk = normalizeBackoffSteps(chunkSteps);
+  const uint32_t guard = releaseGuardSteps == 0u ? chunk : releaseGuardSteps;
+  uint32_t moved = 0u;
+  while (shouldMove && moved < guard) {
+    const uint32_t remaining = guard - moved;
+    const uint32_t steps = chunk < remaining ? chunk : remaining;
+    if (canceled() || !start(steps) || !wait(steps)) {
+      return false;
+    }
+    moved += steps;
+    shouldMove = !confirm(moved, false);
+  }
+  // Recheck even after a successful sample, or after the last permitted
+  // chunk. A late release can qualify here without requesting more travel.
+  return !canceled() && confirm(moved, true);
+}
+
 constexpr bool fineHomeLimitDetected(bool releasedBeforeFine,
                                      bool limitSeenLatched,
                                      bool limitCurrentlyAsserted)

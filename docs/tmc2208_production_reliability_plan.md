@@ -177,6 +177,8 @@ Trace [regulator homing](../firmware/Core/Src/PressureRegulator.cpp) and [switch
 
 Simulate switch bounce, delayed or absent release, rejected movement, timeouts and cancellation. Preserve the travel guard. Document a supported explanation or the limits of reproduction. A repeatable failure-handling test is required even if the original physical event does not recur.
 
+**Offline result.** [The 3A investigation](tmc2208_home_release_investigation.md) reproduced the refusal to start fine approach after 16 completed 400-step chunks without release. The customer log records one autonomous refuel failure. All 33 completed homes in the retained 1B reports released after 400 or 800 accounted steps. The staged print return ended before release. No recording proves physical reversal or isolates the cause of the customer's high input. The shared release loop retains the guard, debounce and final confirmation. Keep physical comparisons in 9 and fault reporting and recovery in 3B.
+
 ### 3B — Verify regulator motion and report latched homing failures
 
 [LAB-105](https://linear.app/labcraft-workspace/issue/LAB-105/3b-verify-regulator-motion-and-report-latched-homing-failures) · Requires 3A

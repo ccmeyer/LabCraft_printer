@@ -1241,32 +1241,22 @@ bool Stepper::_backOffLimitUntilReleased(uint32_t chunkSteps,
     case R_AXIS: crashAxis = CRASH_HOME_AXIS_R; break;
     default: break;
   }
-  const uint32_t chunk = StepperLimitPolicy::normalizeBackoffSteps(chunkSteps);
-  const uint32_t guard = (releaseGuardSteps == 0u) ? chunk : releaseGuardSteps;
-  uint32_t moved = 0u;
   CrashLog_SetHomeCheckpoint(crashAxis, CRASH_HOME_CHECKPOINT_BEFORE_LIMIT_SAMPLE);
   const LimitStableSample initiallyAsserted = _sampleLimitStable(cancelToken);
-  bool shouldMove = alwaysBackOffOnce || initiallyAsserted.stable;
+  const bool shouldMove = alwaysBackOffOnce || initiallyAsserted.stable;
   if (initiallyAsserted.stable) {
     _limitDebounceIgnoreUntilRelease = true;
     _limitReleasePending = false;
   }
   CrashLog_SetHomeCheckpoint(crashAxis, CRASH_HOME_CHECKPOINT_AFTER_LIMIT_SAMPLE);
 
-  while (shouldMove && moved < guard) {
-    if (HomeInterruptionPolicy::cancellationRequested(cancelToken)) {
-      stop();
-      return false;
-    }
-    uint32_t stepThisMove = chunk;
-    const uint32_t remainingGuard = guard - moved;
-    if (stepThisMove > remainingGuard) {
-      stepThisMove = remainingGuard;
-    }
-    if (stepThisMove == 0u) {
-      break;
-    }
+  auto canceled = [&]() {
+    if (!HomeInterruptionPolicy::cancellationRequested(cancelToken)) return false;
+    stop();
+    return true;
+  };
 
+  auto startMove = [&](uint32_t stepThisMove) {
     CrashLog_SetHomeCheckpoint(crashAxis, CRASH_HOME_CHECKPOINT_BEFORE_EVENT_CLEAR);
     xEventGroupClearBits(Orchestrator::getDoneEvents(), _doneBit);
     CrashLog_SetHomeCheckpoint(crashAxis, CRASH_HOME_CHECKPOINT_BEFORE_MOVE);
@@ -1291,6 +1281,9 @@ bool Stepper::_backOffLimitUntilReleased(uint32_t chunkSteps,
       _logLimitDebug("home release start failed");
       return false;
     }
+    return true;
+  };
+  auto waitForMove = [&](uint32_t stepThisMove) {
     const uint32_t timeoutMs = Stepper::recommendedWaitTimeoutMs(stepThisMove, freqHz);
     CrashLog_SetHomeCheckpoint(crashAxis, CRASH_HOME_CHECKPOINT_WAITING_FOR_MOVE);
     if (!waitUntilDone(timeoutMs, cancelToken)) {
@@ -1327,35 +1320,29 @@ bool Stepper::_backOffLimitUntilReleased(uint32_t chunkSteps,
       _logLimitDebug("home release terminal invalid");
       return false;
     }
+    return true;
+  };
 
-    moved += stepThisMove;
+  auto confirmRelease = [&](uint32_t moved, bool finalCheck) {
 #if LC_PRESSURE_QUALIFICATION
-    if (_homeDiagnosticSnapshot.phase == HomeDiagnosticSnapshot::Phase::PreFineRelease)
+    if (!finalCheck && _homeDiagnosticSnapshot.phase == HomeDiagnosticSnapshot::Phase::PreFineRelease)
       _homeDiagnosticSnapshot.preFineSteps = moved;
 #endif
     CrashLog_SetHomeCheckpoint(crashAxis, CRASH_HOME_CHECKPOINT_BEFORE_LIMIT_SAMPLE);
-    shouldMove = !_confirmReleasedForNextApproach(cancelToken);
+    const bool released = _confirmReleasedForNextApproach(cancelToken);
     CrashLog_SetHomeCheckpoint(crashAxis, CRASH_HOME_CHECKPOINT_AFTER_LIMIT_SAMPLE);
-  }
+    if (finalCheck && !released) {
+      Logger::instance()->log("[Home %d] limit release not detected phase=%s after %lu steps\r\n",
+                              (int)_axis,
+                              (phaseLabel != nullptr) ? phaseLabel : "release",
+                              (unsigned long)moved);
+      _logLimitDebug("limit release not detected");
+    }
+    return released;
+  };
 
-  if (HomeInterruptionPolicy::cancellationRequested(cancelToken)) {
-    stop();
-    return false;
-  }
-
-  CrashLog_SetHomeCheckpoint(crashAxis, CRASH_HOME_CHECKPOINT_BEFORE_LIMIT_SAMPLE);
-  if (!_confirmReleasedForNextApproach(cancelToken)) {
-    CrashLog_SetHomeCheckpoint(crashAxis, CRASH_HOME_CHECKPOINT_AFTER_LIMIT_SAMPLE);
-    Logger::instance()->log("[Home %d] limit release not detected phase=%s after %lu steps\r\n",
-                            (int)_axis,
-                            (phaseLabel != nullptr) ? phaseLabel : "release",
-                            (unsigned long)moved);
-    _logLimitDebug("limit release not detected");
-    return false;
-  }
-  CrashLog_SetHomeCheckpoint(crashAxis, CRASH_HOME_CHECKPOINT_AFTER_LIMIT_SAMPLE);
-
-  return true;
+  return StepperLimitPolicy::runReleaseSearch(
+      chunkSteps, releaseGuardSteps, shouldMove, canceled, startMove, waitForMove, confirmRelease);
 }
 
 void Stepper::_resetMoveLimitState()

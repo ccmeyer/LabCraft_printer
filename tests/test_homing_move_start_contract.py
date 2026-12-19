@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 
@@ -90,6 +91,22 @@ def test_release_moves_require_a_completed_exact_endpoint():
     assert "terminal.endPosition == terminal.targetPosition" in release
     assert "_pos == terminal.targetPosition" in release
     assert "HomeInterruptionPolicy::cancellationRequested(cancelToken)" in release
+    assert "move(!_homeTowardLimitDir, stepThisMove, freqHz, 0u)" in release
+    assert "StepperLimitPolicy::runReleaseSearch(" in release
+    assert "chunkSteps, releaseGuardSteps, shouldMove, canceled, startMove, waitForMove, confirmRelease" in " ".join(release.split())
+    assert "_confirmReleasedForNextApproach(cancelToken)" in release
+
+
+def test_regulator_pre_fine_replay_matches_production_guard_and_failure_path():
+    regulator = _read("firmware/Core/Inc/PressureRegulator.h")
+    assert re.search(r"\bkHomeBackoffDefault\s*=\s*400[uU]?\s*;", regulator)
+    source = _read("firmware/Core/Src/Stepper.cpp")
+    home = _function_body(source, "HomeInterruptionPolicy::Outcome Stepper::home(", "bool Stepper::waitUntilDone(")
+    assert "StepperLimitPolicy::releaseSearchGuardSteps(releaseChunkSteps)" in home
+    assert "releaseGuardSteps = _homeGuardSteps;" in home
+    pre_fine = _function_body(home, "Phase::PreFineRelease", "Phase::FineSeek")
+    assert 'if (!_backOffLimitUntilReleased(releaseChunkSteps, slowHz, releaseGuardSteps, true, "pre-fine release"' in pre_fine
+    assert "return finishOutcome(cancellationRequested() ? Outcome::Canceled : Outcome::Failed);" in pre_fine
 
 
 def test_homing_waits_for_a_terminal_move_not_only_zero_remaining_toggles():
