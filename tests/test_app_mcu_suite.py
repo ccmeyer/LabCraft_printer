@@ -1,7 +1,8 @@
 import copy
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 from datetime import datetime, timedelta, timezone
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,7 @@ from test_serial_reader import _frame, _tlv
 from test_hil_safe_pilot import bench, pilot, contract
 from test_timed_safe_pilot import campaign
 from tools.qualification import app_mcu_report as report, app_mcu_session as session, app_mcu_suite as suite
+from tools.qualification import regulator_recovery as recovery, regulator_recovery_report as recovery_report
 
 
 def status(seq=0, depth=True, paused=False):
@@ -57,6 +59,116 @@ class Board(LiveSerial):
             pytest.fail(f"Unexpected wire command {opcode}")
         self.append_inbound(reply)
         return length
+
+
+class RetainedBoard(LiveSerial):
+    def __init__(self, fault):
+        super().__init__()
+        self.fault = fault
+        self.repeat = b""
+        self.receipt = 0
+
+    def status(self, state, attempt=0):
+        data = b"".join(_tlv(k, bytes(4)) for k in (
+            mcu.TAG_CURR_CMD, mcu.TAG_LAST_CMD, mcu.TAG_LAST_ACCEPTED_CMD,
+            mcu.TAG_LAST_RETIRED_CMD, mcu.TAG_PAUSE_AFTER_CMD, mcu.TAG_CMD_DEPTH))
+        data += _tlv(mcu.TAG_TRANSPORT_PAUSED, bytes([state != 0])) + _tlv(mcu.TAG_PAUSE_WATERMARK_REACHED, bytes(1))
+        motion = mcu.REGULATOR_STATUS_V1.pack(
+            1, state, int(self.fault == "refuel"), 10, 9, 0xFA, int(self.fault == "new"),
+            77, 1, 0, self.session, self.receipt, attempt)
+        return _frame(bytes([mcu.CMD_STATUS]) + data + _tlv(mcu.TAG_REGULATOR_MOTION, motion))
+
+    def write(self, data):
+        length = super().write(data)
+        opcode, seq = data[2], int.from_bytes(data[6:10], "little")
+        def ack(code, extra=b""):
+            return _frame(bytes([code, seq & 255]) + _tlv(mcu.ACK_TLV_SEQ32, data[6:10]) + extra)
+        if opcode == mcu.HELLO:
+            self.session = int.from_bytes(data[18:22], "little")
+            caps = mcu.REQUIRED_TRANSPORT_CAPS | mcu.TRANSPORT_CAP_REGULATOR_MOTION
+            reply = ack(mcu.HELLO_ACK, _tlv(mcu.ACK_TLV_CAPABILITIES, caps.to_bytes(4, "little")))
+            self.repeat = self.status(1)
+        elif opcode == mcu.CLEAR_QUEUE:
+            reply = ack(mcu.CLEAR_ACK)
+            self.receipt = seq
+            self.repeat = self.status(2)
+        elif opcode == mcu.RECOVER_REGULATORS:
+            assert data == mcu.build_frame(opcode, seq, p1=77, p2=self.session, p3=self.receipt)
+            reply = self.status(3, seq)
+            self.repeat = self.status(0, seq)
+        elif opcode == mcu.GOODBYE:
+            reply = ack(mcu.BYE_ACK) + ack(mcu.BYE_DONE)
+            self.repeat = b""
+        else:
+            pytest.fail("Unexpected recovery command")
+        self.append_inbound(reply + self.repeat)
+        return length
+
+
+def answer_prompts(monkeypatch, deny=None):
+    gates = recovery.gates
+    original = gates.open_gate
+    def answer(db, session_id, run, stage, seconds):
+        original(db, session_id, run, stage, seconds)
+        nonce, = db.execute("SELECT nonce FROM motion_2019_gates WHERE stage=?", (stage,)).fetchone()
+        gates.answer_gate(db, session_id, run, stage, nonce, stage != deny)
+    monkeypatch.setattr(gates, "open_gate", answer)
+
+
+def exercise_recovery(tmp_path, monkeypatch, permit, board, deny=None):
+    from PySide6.QtCore import QTimer
+    answer_prompts(monkeypatch, deny)
+    profile = suite.UART_PROFILE
+    model = Model(profile=profile, config_root=tmp_path / "config", experiments_root=tmp_path / "experiments",
+                  calibration_memory_root=tmp_path / "memory")
+    trace = suite.Trace()
+    machine = recovery.RecoveryMachine(model, trace, permit.write, serial_factory=lambda *a, **k: board,
+                                       black_box_log_dir=tmp_path)
+    controller = Controller(machine, model, profile=profile)
+    timer = QTimer()
+    timer.timeout.connect(lambda: board.append_inbound(board.repeat))
+    timer.start(35)
+    try:
+        recovery.run_recovery(machine, controller, trace, permit, timeout=2)
+    finally:
+        timer.stop()
+    return trace.events
+
+
+@pytest.mark.parametrize("fault,allowed", [
+    (None, 4), ("refuel", 1), ("new", 1), ("regulator-clear", 1), ("regulator-home", 2), ("expired", 2),
+])
+def test_retained_limit_recovery_uses_live_operator_decisions_and_only_four_frames(
+        qapp, tmp_path, monkeypatch, fault, allowed):
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE sessions(id,state,close_requested,boot,expires)")
+        db.execute("INSERT INTO sessions VALUES('s','open',0,'b',1000)")
+        db.commit()
+        monkeypatch.setattr(recovery.gates.hil, "hil_boot_id", lambda: "b")
+        monkeypatch.setattr(recovery.gates.hil, "hil_clock", lambda: 1)
+        permit = SimpleNamespace(db=db, session="s", binding={"safe_run": 88},
+                                 check=lambda: None, write=lambda op: op())
+        board = RetainedBoard(fault)
+        if fault == "expired":
+            def expire_on_home(op):
+                if len(board.writes) == 2:
+                    monkeypatch.setattr(recovery.gates.hil, "hil_clock", lambda: 122)
+                op()
+            permit.write = expire_on_home
+        if fault:
+            with pytest.raises(ValueError, match="retained print limit|confirmation|App rejected REHOME"):
+                exercise_recovery(tmp_path, monkeypatch, permit, board, fault)
+        else:
+            events = exercise_recovery(tmp_path, monkeypatch, permit, board)
+            recovery_report.verify_gates(db, "s", 88, events)
+            assert recovery_report.analyze(events)[0]["pass"]
+            with pytest.raises(ValueError):
+                recovery_report.analyze([e for e in events if e["kind"] != "CLEAR_ACK"])
+            with pytest.raises(ValueError):
+                recovery_report.verify_gates(db, "s", 89, events)
+        assert [frame[2] for frame in board.writes] == [
+            mcu.HELLO, mcu.CLEAR_QUEUE, mcu.RECOVER_REGULATORS, mcu.GOODBYE][:allowed]
+        assert not board.is_open
 
 
 def exercise(tmp_path, partial_first=True, fault=None):
@@ -146,10 +258,18 @@ def test_session_one_use_close_expiry_owner_and_no_write_after_revoke(monkeypatc
     assert writes == [1]
 
 
+@pytest.mark.parametrize("regulators", [False, True])
 @pytest.mark.parametrize("fault", [None, "revoke", "bad_trace", "retest-reboot"])
-def test_bench_case_failure_or_success_always_restores(pilot, bench, qapp, tmp_path, monkeypatch, fault):
+def test_bench_case_failure_or_success_always_restores(pilot, bench, qapp, tmp_path, monkeypatch, fault, regulators):
     key = str(uuid4())
-    trace = exercise(tmp_path)
+    if regulators:
+        digest = hashlib.sha256(pilot.corrected).hexdigest()
+        monkeypatch.setitem(pilot.worker, "M45_RECOVERY_IMAGE", digest)
+        monkeypatch.setattr(contract, "M45_RECOVERY_IMAGE", digest)
+        import time
+        monkeypatch.setitem(pilot.worker, "time", SimpleNamespace(**{**vars(time), "sleep": lambda _: None}))
+    else:
+        trace = exercise(tmp_path)
     monkeypatch.setattr(session.os, "getppid", os.getpid)
     monkeypatch.setitem(pilot.worker, "LC001_UART", str(pilot.port))
     monkeypatch.setitem(pilot.worker, "watch_attendance", lambda *_: None)
@@ -168,23 +288,36 @@ def test_bench_case_failure_or_success_always_restores(pilot, bench, qapp, tmp_p
                 with pytest.raises(ValueError):
                     permit.write(lambda: pytest.fail("dispatched after revocation"))
                 return subprocess.CompletedProcess(command, 2, "", "revoked")
-            observed = {"status": "passed", "suite": report.SUITE, "session": key, "binding": permit.binding,
-                        "events": trace, "host_checks": report.analyze(trace)}
+            analyzer = recovery_report if regulators else report
+            # The real child has a captured stdout separate from the Pi owner.
+            with redirect_stdout(io.StringIO()):
+                events = exercise_recovery(tmp_path, monkeypatch, permit, RetainedBoard(None)) if regulators else trace
+            observed = {"status": "passed", "suite": analyzer.SUITE, "session": key, "binding": permit.binding,
+                        "events": events, "host_checks": analyzer.analyze(events)}
             if fault == "bad_trace":
                 observed["events"] = []
-            (Path(permit.binding["folder"]) / "app-mcu.json").write_bytes(report.evidence_bytes(observed))
+            filename = "attended-regulators.json" if regulators else "app-mcu.json"
+            (Path(permit.binding["folder"]) / filename).write_bytes(report.evidence_bytes(observed))
             return subprocess.CompletedProcess(command, 0, "", "")
     monkeypatch.setitem(pilot.worker, "run", dispatch)
     expiry = (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()
-    code, _, receipt = pilot.attempt("--action", "safe-pilot", "--bench-mode", "--execute",
+    action, selector, phrase, probe = (
+        ("attended-regulators", "--attended-regulators-id", contract.ATTENDED_REGULATORS, "attended_regulators")
+        if regulators else ("safe-pilot", "--app-mcu-id", contract.APP_MCU_CONFIRMATION, "app_mcu"))
+    code, _, receipt = pilot.attempt("--action", action, "--bench-mode", "--execute",
         "--candidate-commit", pilot.commit, "--pilot-machine-uuid", pilot.uuid, "--pilot-expires-utc", expiry,
-        "--app-mcu-id", key, "--attended-confirmation", contract.APP_MCU_CONFIRMATION)
+        selector, key, "--attended-confirmation", phrase)
+    assert "remote_roundtrip" in receipt, receipt.get("failure")
     remote = receipt["remote_roundtrip"]
-    assert (code == 0) == (fault is None), remote.get("app_mcu", remote)
-    assert remote["app_mcu"]["status"] == ("passed" if fault is None else "failed")
+    assert (code == 0) == (fault is None), remote.get(probe, remote).get("error", remote.get("failure"))
+    assert remote[probe]["status"] == ("passed" if fault is None else "failed")
     assert pilot.dispatched == [pilot.corrected, pilot.release]
     assert remote["final_evidence_verified"] and bench[0][-1] == "leave"
     assert [stage["safe_validation"]["result_count"] for stage in remote["stages"]] == [30, 30]
+    if regulators:
+        assert contract.requires_windows_heartbeat(pilot.last_request)
+        with pytest.raises(ValueError, match="reviewed Pressure image"):
+            pilot.worker["session_grant"](dict(pilot.last_request, development_artifact_sha256="0" * 64))
     for changes in ({"app_mcu_id": str(uuid4())}, {"pressure_freshness_id": key},
                     {"attended_confirmation": contract.ATTENDED_2104}, {"port": "wrong"}, {"bench_mode": False}):
         with pytest.raises(ValueError):
@@ -283,8 +416,11 @@ def test_windows_qualification_replays_trace_and_emits_standard_report(campaign,
     assert Path(campaign.result()["app_trace"]).read_bytes() == report.evidence_bytes(probe["app_report"])
 
 
-def test_collector_bootstraps_bound_development_store_before_uart(qapp, tmp_path, monkeypatch):
+@pytest.mark.parametrize("regulators", [False, True])
+def test_collector_bootstraps_bound_development_store_before_uart(qapp, tmp_path, monkeypatch, regulators):
     import serial
+    from PySide6.QtCore import QTimer
+    from tools import hil_pilot_contract as pinned
     from test_machine_data_transactions import _active_context
     from test_firmware_state import state_payload
     from MachineDataDevelopment import prepare_development_store
@@ -315,19 +451,46 @@ def test_collector_bootstraps_bound_development_store_before_uart(qapp, tmp_path
         return original(command, **kwargs)
     monkeypatch.setattr(subprocess, "check_output", git)
     opened = []
-    class LocalPort(Board):
+    class LocalPort(RetainedBoard if regulators else Board):
         def __init__(self, port, baud, **kwargs):
             assert port == suite.PORT and baud == 115200 and kwargs["exclusive"]
-            opened.append(port)
-            super().__init__(True, None)
+            opened.append(self)
+            if regulators:
+                super().__init__(None)
+            else:
+                super().__init__(True, None)
     monkeypatch.setattr(serial, "Serial", LocalPort)
-    code = session.collect(permit, key, folder)
-    observed = json.loads((folder / "app-mcu.json").read_bytes())
+    with closing(sqlite3.connect(":memory:")) as db:
+        timer = QTimer()
+        if regulators:
+            bound.update(suite=recovery_report.SUITE, safe_run=88)
+            with pytest.raises(ValueError, match="Wrong regulator recovery"):
+                session.collect(permit, key, folder)
+            assert not opened
+            monkeypatch.setattr(pinned, "LC001_MACHINE_UUID", machine_uuid)
+            monkeypatch.setattr(pinned, "M45_RECOVERY_IMAGE", bound["image"])
+            monkeypatch.setattr(recovery.gates.hil, "hil_boot_id", lambda: "b")
+            monkeypatch.setattr(recovery.gates.hil, "hil_clock", lambda: 1)
+            db.execute("CREATE TABLE sessions(id,state,close_requested,boot,expires)")
+            db.execute("INSERT INTO sessions VALUES(?,'open',0,'b',1000)", (key,))
+            db.commit()
+            permit.db, permit.session = db, key
+            answer_prompts(monkeypatch)
+            timer.timeout.connect(lambda: opened and opened[-1].append_inbound(opened[-1].repeat))
+            timer.start(35)
+        try:
+            code = session.collect(permit, key, folder)
+        finally:
+            timer.stop()
+    filename = "attended-regulators.json" if regulators else "app-mcu.json"
+    observed = json.loads((folder / filename).read_bytes())
     assert code == 0, observed.get("error")
-    assert len(opened) == 2 and observed["host_checks"] == report.analyze(observed["events"])
+    analyzer = recovery_report if regulators else report
+    assert len(opened) == (1 if regulators else 2)
+    assert observed["host_checks"] == analyzer.analyze(observed["events"])
     assert [json.loads(line) for line in (folder / "events.jsonl").read_text().splitlines()] == observed["events"]
     folder = tmp_path / "stale"
     folder.mkdir()
     bound.update(folder=str(folder), state_sha256="0" * 64)
     assert session.collect(permit, key, folder) == 2
-    assert len(opened) == 2
+    assert len(opened) == (1 if regulators else 2)

@@ -51,7 +51,14 @@ class Permit:
 
 
 def collect(permit, session, folder):
-    if permit.binding.get("suite", report.SUITE) != report.SUITE:
+    from tools import hil_pilot_contract as contract
+    from . import regulator_recovery_report as recovery
+    bound = permit.binding
+    regulators = bound.get("suite") == recovery.SUITE
+    if regulators and (bound["image"] != contract.M45_RECOVERY_IMAGE or
+                       bound["machine_uuid"] != contract.LC001_MACHINE_UUID or not bound.get("safe_run")):
+        raise ValueError("Wrong regulator recovery image, machine or SAFE witness")
+    if not regulators and bound.get("suite", report.SUITE) != report.SUITE:
         raise ValueError("Permit belongs to a different suite")
     from tools import firmware_state
     from AppVersion import get_app_version
@@ -67,9 +74,9 @@ def collect(permit, session, folder):
 
     stream = (folder / "events.jsonl").open("x", encoding="utf-8")
     trace = Trace(stream)
-    bound = permit.binding
+    analyzer = recovery if regulators else report
     repo = Path(__file__).resolve().parents[2]
-    evidence = {"suite": report.SUITE, "session": session, "binding": bound,
+    evidence = {"suite": analyzer.SUITE, "session": session, "binding": bound,
                 "status": "failed", "events": trace.events}
     try:
         permit.check()
@@ -111,11 +118,17 @@ def collect(permit, session, folder):
                 if port != PORT or baud != 115200 or kwargs.get("exclusive") is not True:
                     raise ValueError("Suite requires the exclusive LC-001 command UART")
                 return SuiteSerial(port, baud, **dict(kwargs, write_timeout=0.25))
-            machine = ObservedMachine(model, trace, permit.write, serial_factory=serial_factory, black_box_log_dir=folder)
+            if regulators:
+                from .regulator_recovery import RecoveryMachine, run_recovery
+            machine_type = RecoveryMachine if regulators else ObservedMachine
+            machine = machine_type(model, trace, permit.write, serial_factory=serial_factory, black_box_log_dir=folder)
             controller = Controller(machine, model, profile=UART_PROFILE, runtime_context=DEVELOPMENT_HARDWARE_RUNTIME_CONTEXT,
                                     machine_data_paths=context.paths, authorized_machine_context=context)
-            run_cases(machine, controller, trace, permit.check)
-            evidence["host_checks"] = report.analyze(trace.events)
+            if regulators:
+                run_recovery(machine, controller, trace, permit)
+            else:
+                run_cases(machine, controller, trace, permit.check)
+            evidence["host_checks"] = analyzer.analyze(trace.events)
             if not all(row["pass"] for row in evidence["host_checks"]):
                 raise ValueError("App transport assertions failed")
             evidence["status"] = "passed"
@@ -123,8 +136,10 @@ def collect(permit, session, folder):
         evidence["error"] = str(exc)
     finally:
         stream.close()
-        evidence.setdefault("host_checks", report.analyze(trace.events))
-        with (folder / "app-mcu.json").open("xb") as stream:
+        if not regulators:
+            evidence.setdefault("host_checks", report.analyze(trace.events))
+        filename = "attended-regulators.json" if regulators else "app-mcu.json"
+        with (folder / filename).open("xb") as stream:
             stream.write(report.evidence_bytes(evidence))
     return 0 if evidence["status"] == "passed" else 2
 

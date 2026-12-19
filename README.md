@@ -155,6 +155,13 @@ establish that the line is at ambient pressure.
 See the [regulator recovery protocol and verification plan](docs/tmc2208_production_reliability_plan.md#3b--verify-regulator-motion-and-report-latched-homing-failures)
 for version compatibility, reset behavior and bench checks.
 
+On the LC-001 qualification fixture, a fault from an earlier boot can
+survive flashing. Plain SAFE verifies firmware identity and its 30 checks
+while the machine remains blocked. It grants no permission to move. For
+the specific M4.5C retained print limit, use the separately authorized
+[attended regulator recovery](docs/pi_development_workflow_plan.md#retained-print-limit-recovery-on-lc-001).
+No other fault or customer machine is covered by this fixture procedure.
+
 ## Run Python Tests
 
 On this Windows checkout, use the repo virtual environment directly:

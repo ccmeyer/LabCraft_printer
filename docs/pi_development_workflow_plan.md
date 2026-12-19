@@ -951,10 +951,87 @@ $evidence = Join-Path $env:LOCALAPPDATA 'LabCraft\qualification\production-head-
 .\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host 192.168.0.51 --run-id $run --production-service-candidate $candidate --output-root $evidence --operator $operator --expires-utc $expiry --attended-confirmation "I authorize the attended passive Production checks on idle LC-001" --execute
 ```
 
+### Retained print limit recovery on LC-001
+
+This attended procedure applies only to the M4.5C print limit during
+regulation on the earlier diagnostic command 1, with zero completed commands.
+It is independent of passive service and open-air 2104. Never treat a
+successful SAFE check, a flash or a missing SRAM record as regulator recovery.
+Do not power-cycle the controller to remove a fault.
+
+1. Use the reviewed Pressure image pinned by `M45_RECOVERY_IMAGE`. Compare its
+   linker map with the faulting image before publishing. Both must place the
+   24-byte regulator record at `0x20018b74`. After publication authority,
+   require clean matching HEAD and binary, Status, Sync, Validate and the
+   LC-001 `Pilot-Lock-Status -BenchMode` trial on the exact pushed revision.
+   Use the verified release v1.3.1, external store and external evidence.
+2. Prepare the session locally with a new run ID. The dry run cannot flash
+   or open a serial device. Supply the existing SSH key and a new external
+   evidence directory for the live campaign.
+
+   ```powershell
+   $run = [guid]::NewGuid().ToString()
+   $recovery = @{
+     Action = 'Attended-Regulators'
+     AttendedRegulatorsId = $run
+     PiHost = '192.168.0.78'
+     ReleasedTag = 'v1.3.1'
+     CandidateCommit = (git rev-parse HEAD)
+     BenchMode = $true
+     PilotMachineUuid = '29e9ecec-9fed-48e4-be7d-69d8e40bdea7'
+   }
+   .\tools\run_pi_development_firmware.ps1 @recovery -DryRun
+   ```
+
+3. Require separate attended authority for one recovery, up to 45 minutes
+   including the 10-minute restoration reserve. Start with motor power
+   inhibited. Keep both sensors connected, outlets head-free and vented to
+   ambient, switches released, gripper empty, both syringes and workspace
+   clear, app and serial viewers closed and E-stop within reach. Require the
+   same sole STM32 on USB 3-1, fixed wiring, safe shutdown, reset and
+   venting even with drives powered. Remain present through final status.
+4. The operator opens the following confirmation console on the Pi using
+   the new run ID. It reads only the current session's prompts. It cannot
+   grant a firmware session.
+
+   ```bash
+   /home/labcraft/LabCraft_printer/env/bin/python -B /home/labcraft/LabCraft_printer-dev/tools/service_motion.py <session-uuid>
+   ```
+
+   On Windows use the operator name, actual authorized UTC expiry and
+   fresh `ATTENDED_REGULATORS` confirmation for this session only.
+
+   ```powershell
+   .\tools\run_pi_development_firmware.ps1 @recovery -SshIdentityFile $key -OutputRoot $evidence -Operator $operator -PilotExpiresUtc $expiry -AttendedConfirmation $confirmation -Execute
+   ```
+
+5. The owner verifies the candidate, strict SAFE and live build before
+   opening the app's restricted UART session. With motor power still
+   inhibited confirm **Clear Queue** only at the first prompt. The app
+   requires the specified old fault, empty work counters and paused status.
+   It checks the clear acknowledgment and matching status receipt. Only
+   at the second prompt, if safe, enable the regulator drives, keep clear
+   and confirm **Rehome Regulators**. Each prompt expires after 120 seconds
+   or sooner at the reserve. No manual switch presses. Decline if unsure.
+6. Require both references, stable ambient pressure and the matching
+   recovery result. Check the two operator receipts and the four UART writes
+   (HELLO, CLEAR, RECOVER_REGULATORS, GOODBYE), matching shutdown and
+   a second 30/30 SAFE on the same MCU boot. There is no target, dispensing,
+   XYZ motion, retry or resume. Revocation stops further bench commands.
+   An already accepted home has its own controller timeout. The owner
+   allows 33 seconds on failure before attempting release restoration.
+7. Inspect the external `roundtrip.json`, `attended_regulators` result,
+   app events, firmware evidence and final read-only Status. Require
+   verified release plus SAFE, unchanged protected state, restored bench
+   access and no related processes. If the fault is absent, different,
+   or recovery is unverified, stop and investigate. If restoration is
+   unverified, leave both applications closed and preserve all evidence.
+   A successful recovery still requires new passive and powered grants.
+
 ### Pressure performance capture
 
-Only the M4.5C Pressure images pinned by `M45_PRESSURE_IMAGE`, `M45_EXPORT_IMAGE`
-and `M45_STARTUP_IMAGE` add automatic
+Only the M4.5C Pressure images pinned by `M45_PRESSURE_IMAGE`, `M45_EXPORT_IMAGE`,
+`M45_STARTUP_IMAGE` and `M45_RECOVERY_IMAGE` add automatic
 USART1 observation to the timed passive and open-air 2104 procedures. Keep the
 single CP2102 (USB `10c4:ea60`) connected to the Pi and close all serial viewers.
 Before requesting attendance, use the normal status, sync, validate and bench

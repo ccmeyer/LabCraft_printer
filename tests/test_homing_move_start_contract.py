@@ -15,6 +15,31 @@ def _function_body(source, signature, next_signature):
     return source[start:end]
 
 
+def test_retained_safe_is_a_boot_only_identity_check_outside_work_dispatch():
+    source = _read("firmware/Core/Src/Orchestrator.cpp")
+    assert source.count("_retainedSafe.restored();") == 1
+    assert "retainedRegulatorFault.load(" in source.split("_retainedSafe.restored();")[0]
+    receive = _function_body(source, "BaseType_t Orchestrator::enqueueFromISR(", "void Orchestrator::pauseCurrent(")
+    assert receive.index("_retainedSafe.observe(") < receive.index("case CMD_HELLO:")
+    admission = _function_body(receive, "if (cmd.cmd == CMD_SELFTEST_START && cmd.identityFrame", "ACK_RESULT_BUSY")
+    assert "retainedSafeIdle() && !uxQueueMessagesWaitingFromISR(_cmdQueue)" in admission
+    assert "if (result != pdPASS) _retainedSafe.close();" in admission
+    for forbidden in ("xQueueSend", "_lastAcceptedCmdNum", "_nextExpectedCmdNum", "beginRecovery"):
+        assert forbidden not in admission
+    service = _function_body(source, "bool Orchestrator::retainedSafeIdle()", "void Orchestrator::_run()")
+    for guard in ("Latch::State::Blocked", "!_regulatorFault.session", "!_hasInFlightCommand",
+                  "!_flashTaskHandle", "getCommandDepth() == 0", "waitForHomesSettled(0)",
+                  "!_gantryMotionFailureLatched", "!_dispenseFailureLatched", "!_clearRequested"):
+        assert guard in service
+    assert service.index("drainAckQueue()") < service.index("_retainedSafe.take(")
+    assert service.index("if (!admitted) return;") < service.index("DiagnosticsRunner::runSelfTest")
+    for forbidden in ("executeCommand(", "_paused =", "retire", "recoverRegulators(", "xQueueReset(",
+                      "finishRecovery(", "retainedRegulatorFault.", "fullProfile", "selectedDiagnosticId"):
+        assert forbidden not in service
+    diagnostics = _read("firmware/Core/Src/Diagnostics.cpp")
+    assert "if (!Orchestrator::regulatorBlocked()) xQueueReset(_cmdQueue);" in diagnostics
+
+
 def test_homing_start_policy_is_bounded_and_direction_aware():
     policy = _read("firmware/Core/Inc/StepperLimitPolicy.h")
     host_tests = _read("firmware/tests_host/tests/test_stepper_limit_policy.cpp")

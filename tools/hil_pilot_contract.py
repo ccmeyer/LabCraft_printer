@@ -19,6 +19,8 @@ M1B_PRESSURE_IMAGE = "1179ab8fb3149be0d6cea49b5d0ba80aebdaaf66463b1b40bb40868a60
 M45_PRESSURE_IMAGE = "4fe749c405a9f508bd01737e87966b4514f642fbe5b07cfac7a9edfafa3a11d3"
 M45_EXPORT_IMAGE = "c4cbfbf3a6cee1f5c8e58f3e25616e174ba5700f52aad071645aeb71fac31bf9"
 M45_STARTUP_IMAGE = "d7362bfee9ca79e177a4d88ada5c42c1c8c91eca2e2860a3ff3ddcb81de5eb49"
+M45_RECOVERY_IMAGE = "3dc1377d58ce77f0aa8f47f59c90f8a3b13ec81cf91cdfd8f73482b81b84511f"
+ATTENDED_REGULATORS = "I authorize one attended Clear Queue and Rehome Regulators recovery for the retained print limit on LC-001"
 # The Pressure logger exports for at most one second after BYE_DONE.
 PERF_DRAIN_S = 1.1
 REDUCED_HOME_IMAGE = "d89c55cbfdaf12fcb274a35f018b00b3341c23b995671097ad1586677255276a"
@@ -45,6 +47,7 @@ LC001_OPTIMIZED_REPORT_SHA = "340cdf3b86145faf5aa53ce3469a51fe5bbf18c5c9bef1eda3
 
 
 ATTENDED_FIXTURES = {
+    "attended-regulators": ("attended_regulators_id", ATTENDED_REGULATORS),
     "attended-print": ("attended_print_id", ATTENDED_PRINT),
     "attended-2002": ("attended_2002_id", ATTENDED_2002),
     "attended-2019": ("attended_2019_id", ATTENDED_2019),
@@ -106,7 +109,7 @@ def idle_session_id(request):
 
 
 def requires_windows_heartbeat(request):
-    return request.get("action") in ("attended-2002", "attended-2104") or bool(idle_session_id(request))
+    return request.get("action") in ("attended-2002", "attended-2104", "attended-regulators") or bool(idle_session_id(request))
 
 
 def candidate_grant(request, max_attempts):
@@ -150,7 +153,7 @@ def pilot_build_stamp(image):
 
 
 def measures_trace_export(digest):
-    return digest in (M45_EXPORT_IMAGE, M45_STARTUP_IMAGE)
+    return digest in (M45_EXPORT_IMAGE, M45_STARTUP_IMAGE, M45_RECOVERY_IMAGE)
 
 
 def performance_image(digest):

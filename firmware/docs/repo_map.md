@@ -2,6 +2,27 @@
 
 This document maps the `firmware/` directory, startup/runtime entry points, major subsystems, and build/test boundaries.
 
+## SAFE after a retained regulator fault
+
+Production and its Pressure variants can answer one plain SAFE request on
+a boot that loaded a valid retained fault. `Comm.cpp` marks only the
+collector's exact HELLO and selector-free START shapes. The normal decoder
+and wire protocol are unchanged. `SelfTestCommandPolicy::RetainedSafe`
+matches the run ID, rejects interleaved work and constructs a fresh
+`DiagnosticsRequest` with no FULL, trace, custom or selector options.
+Developer keeps its original refusal.
+
+`Orchestrator::runRetainedSafe` runs on the paused task after the ACK and
+fault handling. Admission requires idle regulators, printer and home workers,
+no imaging task, no competing fault or recovery and an empty command queue.
+The SAFE queue check observes its depth while blocked. No work item is
+queued, retired or resumed. No fault, clear receipt or homing permission
+is modified by SAFE. The normal GOODBYE shutdown remains separate.
+Another command cancels a pending check or requests abort while it runs.
+Only the negotiated app recovery can release the latch after a settled
+CLEAR and verified homing of both regulators. See the
+[fixture procedure](../../docs/pi_development_workflow_plan.md#retained-print-limit-recovery-on-lc-001).
+
 ## 1) Firmware Directory Structure
 
 - `firmware/Core/Inc/`

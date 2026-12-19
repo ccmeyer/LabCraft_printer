@@ -201,6 +201,10 @@ void Comm::handlePacket(const uint8_t* buf, uint8_t len) {
 #endif
   const auto decoded = CommCodec::decodeCommand(buf, len);
   oc.cmd = static_cast<Orchestrator::CmdType>(decoded.cmd);
+#if LC_PRODUCTION_DIAGNOSTICS
+    if (oc.cmd == Orchestrator::CMD_HELLO || oc.cmd == Orchestrator::CMD_SELFTEST_START)
+        oc.identityFrame = SelfTestCommandPolicy::identityFrame(buf, len);
+#endif
   oc.seq8 = decoded.seq8;
   oc.p1 = decoded.p1;
   oc.p2 = decoded.p2;

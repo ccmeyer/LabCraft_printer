@@ -180,6 +180,9 @@ Orchestrator::Orchestrator()
 {
 	_instance = this;
 	if (retainedRegulatorFault.load(_regulatorFault.fault)) {
+#if LC_PRODUCTION_DIAGNOSTICS
+	  _retainedSafe.restored();
+#endif
 	  _regulatorFault.state = RegulatorMotion::Latch::State::Blocked;
 	  _paused = true;
 	  _homeFailureLatched = true;
@@ -292,6 +295,12 @@ void Orchestrator::applyPauseAfterWatermark() {
 }
 
 BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigherPriorityTaskWoken) {
+#if LC_PRODUCTION_DIAGNOSTICS
+    if (_regulatorFault.blocked() &&
+        _retainedSafe.observe(cmd.identityFrame && cmd.cmd == CMD_HELLO && cmd.seq32 != 0,
+                              cmd.identityFrame && cmd.cmd == CMD_SELFTEST_START))
+        _selfTestAbortRequested = true;
+#endif
 	// special commands — handle immediately
 
 	    switch (cmd.cmd) {
@@ -450,6 +459,19 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
 	// expected frontier fixed so no normal command can become accepted while
 	// the failure latch is active. Control commands were handled above.
 	if (_gantryMotionFailureLatched || _dispenseFailureLatched || _regulatorFault.blocked()) {
+#if LC_PRODUCTION_DIAGNOSTICS
+        // ACK this one fixed identity check out of band. No queue insertion,
+        // work sequence credit, regulator receipt or ordinary command dispatch.
+        if (cmd.cmd == CMD_SELFTEST_START && cmd.identityFrame && cmd.hasRunId &&
+            cmd.hasTimeoutMs && cmd.timeoutMs && _regulatorFault.blocked() &&
+            _retainedSafe.request(_inFlight.seq32, cmd.runId,
+                retainedSafeIdle() && !uxQueueMessagesWaitingFromISR(_cmdQueue))) {
+            ack.ackResult = ACK_RESULT_ACCEPTED;
+            const auto result = enqueueAckFromISR(ack, pxHigherPriorityTaskWoken);
+            if (result != pdPASS) _retainedSafe.close();
+            return result;
+        }
+#endif
 		ack.ackResult = ACK_RESULT_BUSY;
 		return enqueueAckFromISR(ack, pxHigherPriorityTaskWoken);
 	}
@@ -1493,6 +1515,40 @@ void Orchestrator::drainAckQueue() {
   }
 }
 
+#if LC_PRODUCTION_DIAGNOSTICS
+bool Orchestrator::retainedSafeIdle() const {
+  return _regulatorFault.state == RegulatorMotion::Latch::State::Blocked &&
+      !_regulatorFault.session && !_regulatorFault.currentSession && !_regulatorClearPending &&
+      _paused && _homeFailureLatched && !_gantryMotionFailureLatched && !_dispenseFailureLatched &&
+      !_shutdownRequested && !_clearRequested && !_clearing && !_pauseRequested &&
+      !_resumeRequested && !_selfTestAbortRequested && !_flashTaskHandle && !_flashInProgress &&
+      !_hasInFlightCommand && _cmdQueue && _inFlight.cmd == CMD_HELLO && _inFlight.identityFrame &&
+      !_lastAcceptedCmdNum && _nextExpectedCmdNum == 1;
+}
+
+void Orchestrator::runRetainedSafe() {
+  drainAckQueue();
+  const bool idle = waitForHomesSettled(0) && !Printer::instance()->timerFaulted() &&
+      Printer::instance()->idleForSensorDiagnostic() &&
+      PressureRegulator::regP().idleForSensorDiagnostic() && Stepper::stepperP()->regulatorDriveIdle()
+#if (LC_PRESSURE_PORTS > 1)
+      && PressureRegulator::regR().idleForSensorDiagnostic() && Stepper::stepperR()->regulatorDriveIdle()
+#endif
+      ;
+  DiagnosticsRequest request{};
+  taskENTER_CRITICAL();
+  // The session HELLO holds the matching run ID. No START options are
+  // forwarded. CLEAR, BYE or a new session can revoke this before take().
+  const bool admitted = _retainedSafe.take(_inFlight.seq32, idle && retainedSafeIdle() &&
+      !_sessionResetRequested && !_autonomousHomeFailureRequested && getCommandDepth() == 0, request);
+  taskEXIT_CRITICAL();
+  if (!admitted) return;
+  Comm::instance()->setStatusPaused(true);
+  (void)DiagnosticsRunner::runSelfTest(*this, request);
+  _retainedSafe.close();
+}
+#endif
+
 void Orchestrator::_run() {
   Watchdog_EnableTask(CRASH_TASK_ORCH);
   for (;;) {
@@ -1743,6 +1799,12 @@ void Orchestrator::_run() {
 	applyPauseAfterWatermark();
 
 	if (_paused || _regulatorFault.blocked()) {
+#if LC_PRODUCTION_DIAGNOSTICS
+      if (_retainedSafe.pending() && !_sessionResetRequested && !_autonomousHomeFailureRequested) {
+        runRetainedSafe();
+        continue;
+      }
+#endif
 	  if (_pressurePauseDeferred && Printer::instance()->hasReachedPauseBoundary()) {
 	    pausePressureRegulators();
 	    _pressurePauseDeferred = false;

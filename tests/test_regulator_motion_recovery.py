@@ -11,8 +11,9 @@ from Controller import Controller
 from View import MainWindow
 
 
-def _status(session=123, *, state=1, receipt=0, request=0, current_session=True, phase=5, reason=6, **extra):
-    wire = struct.pack("<7B6I", 1, state, 1, phase, reason, 0x22, current_session, 77, 42, 41,
+def _status(session=123, *, state=1, receipt=0, request=0, current_session=True, phase=5, reason=6,
+            channel=1, opcode=0x22, interrupted=42, completed=41, **extra):
+    wire = struct.pack("<7B6I", 1, state, channel, phase, reason, opcode, current_session, 77, interrupted, completed,
                        session, receipt, request)
     fields = [(0x58, wire), (0x57, bytes([int(state != 0)])), (0x56, b"\x00")]
     for tag, number in ((0x50, 0), (0x51, 41), (0x52, 43), (0x53, 43), (0x54, 43), (0x55, 0)):
@@ -98,6 +99,44 @@ def test_first_fault_preserves_earlier_work_and_only_matched_rehome_unblocks(mac
     assert not machine._tx_paused and not machine.homed
     assert machine._write_frame.call_count == 2
     assert events == ["completion", "refuel", "drain"]
+
+
+def test_first_connection_after_retained_print_limit_requires_two_deliberate_actions(machine):
+    # HELLO starts a new session. The interrupted diagnostic was from the
+    # previous boot. Its identity check consumed no work sequence numbers.
+    def status(state=1, receipt=0, request=0):
+        return _status(state=state, receipt=receipt, request=request, current_session=False,
+                       phase=10, reason=9, channel=0, opcode=0xFA, interrupted=1, completed=0,
+                       Last_completed=0, Last_accepted=0, Current_command=0, Last_retired=0)
+
+    machine.command_queue.command_number = 0
+    machine._awaiting_first_status_after_hello = True
+    machine.update_status(status())
+    report = machine.regulator_motion_fault
+    assert report["regulator"] == "print" and "unexpected limit" in report["failure_reason"]
+    assert not report["current_session"] and report["failed_command_number"] == 1
+    assert machine.regulator_recovery_state == "clear_required"
+    assert not machine.request_regulator_recovery() and not machine.resume_commands()
+    machine._write_frame.assert_not_called()
+
+    assert machine.clear_command_queue()
+    receipt = machine._pending_clear_request["seq32"]
+    machine._on_clear_ack()
+    assert not machine.request_regulator_recovery()
+    machine.update_status(status(2, receipt))
+    assert machine.regulator_recovery_state == "home_required" and machine._tx_paused
+    assert machine._write_frame.call_count == 1
+    assert machine.request_regulator_recovery()
+    request = machine._regulator_request
+    assert machine._write_frame.call_args.args[0] == mfr.build_frame(
+        0x45, request, p1=77, p2=123, p3=receipt
+    )
+    machine.update_status(status(3, receipt, request))
+    assert machine.regulator_recovery_state == "homing" and not machine.resume_commands()
+    machine.update_status(status(0, receipt, request))
+    assert machine.regulator_recovery_state == "idle" and not machine.regulator_motion_fault
+    assert not machine.command_queue.queue and machine.command_queue.command_number == 0
+    assert not machine.homed and machine._write_frame.call_count == 2
 
 
 def test_late_clear_result_cannot_authorize_motion(machine):

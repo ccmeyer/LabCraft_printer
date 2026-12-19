@@ -336,7 +336,39 @@ at 816 and 288 bytes. The orchestrator estimate dropped from 14,072 to
 Pressure has 51,080 bytes free. Developer has only 480 bytes free. Keep
 the setup failure record in the focused Pressure image.
 
-Keep 4.5C open. Use the [fault capture procedure](pi_development_workflow_plan.md#pressure-performance-capture)
+**Retained fault on the startup image.** Passive session
+`43bffa2f-2617-4214-94e5-b141448ea1bf` on `04779dcc` received HELLO_ACK but
+could not start candidate SAFE. Before that refusal the debug channel
+reported print (0), regulation (10), unexpected limit (9), interrupted
+command 1, completed command 0. These are command numbers, not pulse counts.
+No powered startup ran. The operator confirmed continuous controller logic
+power between sessions. The two Pressure images place the same checked
+24-byte fault record at `0x20018b74`. This strongly links the fault to
+the previous powered comparison. It cannot identify a physical switch
+edge, prove the cause of the input or establish the time of the event.
+The v1.3.1 restoration passed 30/30 SAFE, released status and protected
+invariance with no related processes. It does not verify regulator recovery.
+
+**Local recovery change.** A retained fault previously refused every
+ordinary request, including the identity test required to reach the app.
+Production and Pressure now allow one exact, non-actuating identity test
+per retained-fault boot. The fault and pause remain. The Developer build
+keeps the refusal. No wire format changed. The fixture uses the app's
+existing, separately confirmed clear and regulator recovery controls with
+no general work, pressure targets or retries. Stop if the retained record
+is missing or does not match. A successful home never replays a command.
+
+All six builds passed 578 host tests. Production uses 332,048 bytes of
+flash (+1,768), with 61,168 free. Linked RAM remains 101,264 bytes. Static
+stack estimates for the orchestrator, regulator and sensor remain 13,752,
+816 and 288 bytes spare after context. Pressure has 49,312 bytes free
+and retains the same record address. Developer has 464 bytes free. Validate
+actual memory and scheduling on hardware. Roll back the recovery change,
+tooling and matching Production binary together to `cd2d2fad` and rerun
+the firmware gate. That revision will again refuse SAFE on a retained fault.
+
+Keep 4.5C open. First require the [attended retained-limit recovery](pi_development_workflow_plan.md#retained-print-limit-recovery-on-lc-001).
+After verified release restoration use the [fault capture procedure](pi_development_workflow_plan.md#pressure-performance-capture)
 with fresh separate passive and powered grants. Check both homes, refuel
 before print, ten completed pairs and sampling before and after export.
 Stop on any unexplained fault. Verify the production enable-before-target

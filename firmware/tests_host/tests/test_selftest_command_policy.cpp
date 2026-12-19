@@ -1,10 +1,111 @@
 #include "CppUTest/TestHarness.h"
 #include "SelfTestCommandPolicy.h"
 #include "DiagnosticProfile.h"
+#include "RegulatorMotionPolicy.h"
 
 TEST_GROUP(SelfTestCommandPolicy)
 {
 };
+
+TEST(SelfTestCommandPolicy, RetainedFaultRecognizesOnlyThePlainCollectorFrames) {
+    using SelfTestCommandPolicy::identityFrame;
+    uint8_t hello[] = {0xf3, 1, 0x10, 4, 42, 0, 0, 0};
+    uint8_t start[] = {0xfa, 2, 0x10, 4, 1, 0, 0, 0,
+                       1, 1, 0, 2, 1, 0, 0x20, 1, 0, 0x21, 4, 42, 0, 0, 0,
+                       0x22, 4, 0x30, 0x75, 0, 0, 3, 2, 0x38, 8};
+    CHECK_TRUE(identityFrame(hello, sizeof hello));
+    CHECK_TRUE(identityFrame(start, 29));
+    const auto decoded = CommCodec::decodeCommand(start, 29);
+    CHECK_TRUE(decoded.hasSeq32 && decoded.hasRunId && decoded.hasTimeoutMs);
+    UNSIGNED_LONGS_EQUAL(1, decoded.seq32);
+    UNSIGNED_LONGS_EQUAL(42, decoded.runId);
+    UNSIGNED_LONGS_EQUAL(30000, decoded.timeoutMs);
+    for (unsigned i = 0; i < 4; ++i) {
+        hello[i] ^= 1;
+        CHECK_FALSE(identityFrame(hello, sizeof hello));
+        hello[i] ^= 1;
+    }
+    for (unsigned n = 0; n <= sizeof start; ++n)
+        if (n != 29) CHECK_FALSE(identityFrame(start, n)); // includes 2104 extension
+    for (unsigned i = 0; i < 25; ++i) {
+        if (i >= 19 && i < 23) continue; // run ID is bound to HELLO separately
+        for (unsigned value = 1; value <= 255; ++value) {
+            start[i] ^= value;
+            if (identityFrame(start, 29)) FAIL("accepted mutated identity field");
+            start[i] ^= value;
+        }
+    }
+}
+
+TEST(SelfTestCommandPolicy, RetainedPrintLimitSurvivesIdentityUntilMatchedClearAndVerifiedHome) {
+    using namespace RegulatorMotion;
+    Retained record{};
+    record.save(Fault{7, 1, 0, 0xfa, 0, Phase::Regulation, Reason::UnexpectedLimit});
+    Latch latch{};
+    SelfTestCommandPolicy::RetainedSafe check;
+    CHECK_TRUE(record.load(latch.fault));
+    latch.state = Latch::State::Blocked;
+    check.restored();
+    latch.hello(0, 0);
+    CHECK_FALSE(check.observe(true, false));
+    CHECK_FALSE(check.observe(false, true));
+    CHECK_TRUE(check.request(42, 42, true));
+    DiagnosticsRequest request{};
+    request.fullProfile = request.exportPressureTrace = request.runPressureDiagnostics = true;
+    request.selectedDiagnosticId = 2104;
+    request.customPressureTrace.enabled = true;
+    CHECK_TRUE(check.take(42, true, request));
+    UNSIGNED_LONGS_EQUAL(2, request.seq8);
+    UNSIGNED_LONGS_EQUAL(42, request.runId);
+    CHECK_FALSE(request.fullProfile || request.exportPressureTrace || request.runPressureDiagnostics ||
+                request.selectedDiagnosticId || request.selectedPressureTraceTest ||
+                request.customPressureTrace.enabled);
+    check.close();
+    CHECK_FALSE(check.request(42, 42, true));
+    CHECK_TRUE(latch.blocked());
+    CHECK_FALSE(latch.session || latch.clearSeq || latch.attempt || latch.currentSession);
+    CHECK_FALSE(latch.beginRecovery(7, 0, 1, 2));
+    latch.hello(123, 0);
+    CHECK_TRUE(latch.fault.reason == Reason::UnexpectedLimit && !latch.currentSession);
+    CHECK_FALSE(latch.beginRecovery(7, 123, 1, 2));
+    latch.cleared(true, 55);
+    CHECK_FALSE(latch.beginRecovery(7, 123, 54, 56));
+    CHECK_TRUE(latch.beginRecovery(7, 123, 55, 56));
+    CHECK_TRUE(latch.blocked());
+    CHECK_TRUE(latch.finishRecovery(true, true));
+}
+
+TEST(SelfTestCommandPolicy, RetainedIdentityIsOneShotAndRevocable) {
+    using SelfTestCommandPolicy::RetainedSafe;
+    DiagnosticsRequest out{};
+    RetainedSafe off;
+    off.observe(true, false);
+    CHECK_FALSE(off.request(1, 1, true));
+    for (int i = 0; i < 10; ++i) {
+        RetainedSafe check;
+        check.restored();
+        if (i != 0) check.observe(true, false);
+        if (i == 1) check.observe(false, false); // control before START
+        if (i <= 4) {
+            CHECK_FALSE(check.request(1, i == 2 ? 0 : i == 3 ? 2 : 1, i != 4));
+        } else {
+            CHECK_TRUE(check.request(1, 1, true));
+            if (i == 5) check.close();                // failed ACK enqueue
+            if (i == 6) check.observe(true, false);   // new HELLO
+            if (i == 7) check.observe(false, true);   // duplicate START
+            if (i == 8) check.observe(false, false);  // CLEAR, PAUSE, BYE or ABORT
+        }
+        CHECK_FALSE(check.take(1, i != 9, out));      // also recheck idle at dispatch
+    }
+    RetainedSafe running;
+    running.restored();
+    running.observe(true, false);
+    CHECK_TRUE(running.request(1, 1, true));
+    CHECK_TRUE(running.take(1, true, out));
+    CHECK_TRUE(running.observe(false, false));       // signal abort
+    running.observe(true, false);
+    CHECK_FALSE(running.request(1, 1, true));
+}
 
 TEST(SelfTestCommandPolicy, ProductionAcceptsPlainRecoveryAndAllFiveAppTraceRequests) {
     CHECK_TRUE(DiagnosticProfile::acceptsProduction(0, false, false));

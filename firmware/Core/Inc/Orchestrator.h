@@ -17,6 +17,10 @@
 #include "PrinterCompletionBits.h"
 #include "RegulatorPausePolicy.h"
 #include "RegulatorMotionPolicy.h"
+#include "DiagnosticProfile.h"
+#if LC_PRODUCTION_DIAGNOSTICS
+#include "SelfTestCommandPolicy.h"
+#endif
 #include "HomeInterruptionPolicy.h"
 #include "Gantry.h"
 #include "OrchestratorCompletionPolicy.h"
@@ -168,6 +172,9 @@ public:
   struct Command {
     CmdType  cmd;
     uint8_t  seq8;
+#if LC_PRODUCTION_DIAGNOSTICS
+    bool identityFrame = false;
+#endif
     uint32_t  seq32;     // full sequence
     bool      hasSeq32;  // parsed TLV present
     uint32_t  runId = 0;
@@ -319,7 +326,7 @@ public:
   void executeCommand(const Command &cmd);
 
   // Capture last command to reset the blocking condition
-  Command _inFlight;
+  Command _inFlight{};
   Command _lastPausedCmd;
   uint32_t _currentCmdNum;
   uint32_t _lastExecutedCmdNum;
@@ -361,6 +368,11 @@ public:
   volatile uint32_t _regulatorClearPending = 0;
   void recoverRegulators();
   uint8_t _activeOpcode = 0;
+#if LC_PRODUCTION_DIAGNOSTICS
+  SelfTestCommandPolicy::RetainedSafe _retainedSafe;
+  bool retainedSafeIdle() const;
+  void runRetainedSafe();
+#endif
   uint32_t _activeSequence = 0;
   uint32_t _completedBeforeActive = 0;
   volatile bool _hasInFlightCommand = false;

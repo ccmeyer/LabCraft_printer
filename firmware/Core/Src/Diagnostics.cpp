@@ -10157,7 +10157,9 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 				  }
 
 				  {
-				    xQueueReset(_cmdQueue);
+                    // A retained-fault SAFE run may only inspect the empty
+                    // queue. Actual CLEAR and its receipt belong to recovery.
+                    if (!Orchestrator::regulatorBlocked()) xQueueReset(_cmdQueue);
 				    const UBaseType_t queueDepthAfterClear = uxQueueMessagesWaiting(_cmdQueue);
 				    char extra[48];
 				    snprintf(extra, sizeof(extra), "queue_depth_after_clear=%u", static_cast<unsigned>(queueDepthAfterClear));

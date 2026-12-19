@@ -64,6 +64,8 @@ class ObservedMachine(mcu.Machine):
                        report.RECONNECT: {"HELLO", "WAIT"}, report.CLEAR: {"CLEAR"},
                        "close": {"GOODBYE"}}
             args = dict(p1=10, p2=0, p3=0) if name == "WAIT" else {}
+            if name == "HELLO":
+                args = dict(p1=mcu.REGULATOR_HELLO_V1, p2=self._regulator_session, p3=0)
             kind = f"tx_{name}"
             if (self.trace.error or name not in allowed.get(self.trace.case, set())
                     or frame != mcu.build_frame(opcode, seq, **args)
@@ -81,7 +83,7 @@ class ObservedMachine(mcu.Machine):
             return super().update_status(frame)
         self.trace.rx = frame["__host_rx_sequence"]
         self.trace.record("status", rx=self.trace.rx, generation=self.reader.generation,
-                          **{k: frame[k] for k in report.STATUS_FIELDS if k in frame})
+                          **{k: frame[k] for k in self.status_fields if k in frame})
         if (self.trace.case == "initial" and self._transport_ready and "cmd_depth" in frame
                 and not (report.healthy(frame) and report.empty(frame))):
             self.trace.fail("Initial MCU status does not confirm the idle fixture")
@@ -89,6 +91,8 @@ class ObservedMachine(mcu.Machine):
             return super().update_status(frame)
         finally:
             self.trace.rx = None
+
+    status_fields = report.STATUS_FIELDS
 
     @Slot(dict)
     def _on_any_ack(self, ack):
