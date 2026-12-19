@@ -1,6 +1,19 @@
 #pragma once
 
 #include "PressureRegulatorMath.h"
+#include "PressureQualificationMath.h"
+
+// Derive limits for this conversion only. Never leave a diagnostic override
+// installed after interruption. Keep normal slew, high rail and status checks.
+inline PressureRegulatorMath::ValidationConfig pressureValidation(
+    uint8_t port, bool vacuumMode, bool active, bool blocked) {
+  PressureRegulatorMath::ValidationConfig cfg{};
+  if (port == 1 && vacuumMode && active && !blocked) {
+    // Existing vacuum fixture envelope. Commanded targets still stop at -1 psi.
+    cfg.minRaw = PressureQualificationMath::pressureRawFromSignedPsiMilli(-1600);
+  }
+  return cfg;
+}
 
 // Per physical sensor. All times use the same unsigned HAL millisecond clock.
 struct PressureControlSample {

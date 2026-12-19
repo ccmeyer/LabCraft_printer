@@ -12,6 +12,25 @@
 
 namespace PressureResponse {
 
+// Task owners publish each transition in one critical section. A release
+// from an interrupted pulse cannot reactivate a canceled quiet period.
+struct QuietWindow {
+  enum class Phase : uint8_t { Idle, Preparing, Settling };
+  Phase phase = Phase::Idle;
+  uint32_t deadline = 0;
+
+  bool active() const { return phase != Phase::Idle; }
+  void begin() { phase = Phase::Preparing; }
+  void finish(uint32_t now, uint32_t duration) {
+    if (phase != Phase::Preparing) return;
+    deadline = now + duration;
+    phase = Phase::Settling;
+  }
+  void poll(uint32_t now) {
+    if (phase == Phase::Settling && int32_t(now - deadline) >= 0) phase = Phase::Idle;
+  }
+};
+
 enum class Failure : uint8_t {
   None, Invalid, Stale, Flat, WrongWay, Slow, Travel, VentOpen, Safety, RepeatedHome,
   TargetRange, PeerRange, Ambient, Unavailable

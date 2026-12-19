@@ -109,6 +109,7 @@ public:
   bool exitVacuumMode(int32_t restoreTargetRaw,
                       CrashTaskId callerWatchdogTaskId = CRASH_TASK_NONE);
   bool isVacuumModeActive() const { return _vacuumMode; }
+  void cancelVacuumMode();
   uint32_t getCurrentArr() const { return _currentArr; }
   uint32_t getTarget() const { return _target; }
   uint32_t getControlTarget() const;
@@ -140,7 +141,7 @@ public:
   void discardInterruptedHome();
   void requestSafetyHome();
 
-  bool resetSyringe(CrashTaskId callerWatchdogTaskId = CRASH_TASK_NONE);
+  bool resetSyringe(CrashTaskId callerWatchdogTaskId = CRASH_TASK_NONE, bool vacuumExit = false);
 
   void openValve();
   void closeValve();
@@ -199,7 +200,7 @@ public:
   void applyRuntimeReadyConfig(const ReadyConfig& cfg);
 
   // Call ~1–2 ms before opening the droplet valve
-  void beginDispenseQuiet(uint32_t pre_ms = 2);
+  bool beginDispenseQuiet(uint32_t pre_ms = 2);
   // Call immediately after closing the droplet valve
   void endDispenseQuiet(uint32_t post_ms = 3);
 
@@ -217,7 +218,8 @@ public:
   static void handleInnerLimitFromIsr(uint16_t pin);
 
 private:
-  RegulatorMotion::Reason moveAndVerify(int32_t target, uint32_t rate, CrashTaskId caller);
+  RegulatorMotion::Reason moveAndVerify(int32_t target, uint32_t rate, CrashTaskId caller,
+                                       bool vacuumMove = false);
   void motionFailed(RegulatorMotion::Phase phase, RegulatorMotion::Reason reason);
   RegulatorMotion::Progress _driveProgress{};
   PressureResponse::Vent _vent{};
@@ -247,11 +249,7 @@ private:
   uint32_t			 _printTol	 = 0;
   bool 				 _pressureOk = false;
 
-  bool        _quietActive = false;
-//  bool        _pausedByQuiet = false;
-  TickType_t  _quietReleaseTick = 0;
-  bool        _freezeI = false;
-  bool       _quietPreHold    = false;   // true after begin(), false after end()
+  PressureResponse::QuietWindow _quiet{};
 
   // valve control
   GPIO_TypeDef*      _valvePort  = nullptr;

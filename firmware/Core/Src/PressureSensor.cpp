@@ -9,6 +9,7 @@
 #include "DiagnosticProfile.h"
 #include "PressureSensorFocusPolicy.h"
 #include "PressureRegulator.h"
+#include "Orchestrator.h"
 #include "PressureRegulatorMath.h"
 #include "Logger.h"
 #include "FreeRTOS.h"
@@ -189,8 +190,11 @@ void PressureSensor::taskLoop() {
         const auto* regulator = PressureRegulator::tryGet(port);
         const bool ventOpening = regulator && regulator->ventCommand().opening(readTick) &&
                                  regulator->isValveOpen();
+        const bool vacuum = regulator && regulator->isVacuumModeActive();
+        const auto limits = pressureValidation(port, vacuum, regulator && regulator->isActive(),
+            vacuum && (_faultLatched[port] || Orchestrator::vacuumInterrupted()));
         const bool observation = _channels[port].observe(readStatus == HAL_OK, word, readTick,
-                                                          _validationCfg[port], ventOpening);
+                                                          limits, ventOpening);
         if (_probe.measuring && _channels[port].sample.valid) _probe.measurement(port, readTick);
         taskEXIT_CRITICAL();
         if (readStatus != HAL_OK) {
@@ -215,8 +219,8 @@ void PressureSensor::taskLoop() {
               _overCtr[port] = 0;
               _faultLatched[port] = true;
 
-              Logger::instance()->log("[PS] Over-pressure trip on port %u: avg=%ld, limit=%u\r\n",
-                                      (unsigned)port, (long)_channels[port].sample.avg, (unsigned)_safetyRawMax[port]);
+              const uint16_t average = _channels[port].sample.avg;
+              const uint16_t limit = _safetyRawMax[port];
 
               // Route the safety home onto the regulator task so the pressure task
               // does not block long enough to starve the watchdog.
@@ -225,6 +229,8 @@ void PressureSensor::taskLoop() {
               } else {
                 PressureRegulator::regR().requestSafetyHome();
               }
+              Logger::instance()->fault(FaultLine("[PS] Over-pressure trip on port ").number(port)
+                  .append(": avg=").number(average).append(", limit=").number(limit).append("\r\n"));
             }
           } else {
             _overCtr[port] = 0;
@@ -283,18 +289,6 @@ void PressureSensor::clearSafetyFault(uint8_t port) {
   _faultLatched[port] = false;
   _overCtr[port] = 0;
   taskEXIT_CRITICAL();
-}
-
-void PressureSensor::setValidationConfig(uint8_t port, const ValidationConfig& cfg) {
-  if (port >= MAX_PORTS) return;
-  taskENTER_CRITICAL();
-  _validationCfg[port] = cfg;
-  taskEXIT_CRITICAL();
-}
-
-PressureSensor::ValidationConfig PressureSensor::getValidationConfig(uint8_t port) const {
-  if (port >= MAX_PORTS) port = MAX_PORTS - 1;
-  return _validationCfg[port];
 }
 
 bool PressureSensor::beginDiagnosticFocus(uint8_t port) {

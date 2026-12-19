@@ -275,7 +275,8 @@ void Stepper::addDriver(
 Stepper::DirectMoveStartStatus Stepper::moveTo(bool sign,
                                                uint32_t newPos,
                                                uint32_t freqHz,
-                                               uint32_t accelSteps) {
+                                               uint32_t accelSteps,
+                                               bool vacuumMove) {
   // Interpret (sign,newPos) as a signed absolute position
   const int64_t targetWide = sign ? static_cast<int64_t>(newPos)
                                   : -static_cast<int64_t>(newPos);
@@ -305,7 +306,7 @@ Stepper::DirectMoveStartStatus Stepper::moveTo(bool sign,
   const bool direction = (deltaWide > 0);
   const uint32_t steps = static_cast<uint32_t>(
       direction ? deltaWide : -deltaWide);
-  return move(direction, steps, freqHz, accelSteps);
+  return _moveWithInitialRate(direction, steps, freqHz, accelSteps, 0u, vacuumMove);
 }
 
 Stepper::DirectMoveStartStatus Stepper::move(bool direction,
@@ -320,7 +321,8 @@ Stepper::DirectMoveStartStatus Stepper::_moveWithInitialRate(
     uint32_t steps,
     uint32_t freqHz,
     uint32_t /*accelSteps ignored*/,
-    uint32_t initialRateHz) {
+    uint32_t initialRateHz,
+    bool vacuumMove) {
   if (!_htim) {
     taskENTER_CRITICAL();
     _directMoveSnapshot = DirectMoveSnapshot{};
@@ -342,6 +344,7 @@ Stepper::DirectMoveStartStatus Stepper::_moveWithInitialRate(
     return DirectMoveStartStatus::Busy;
   }
   const bool resuming = _directMoveResumePending;
+  const uint32_t stopGeneration = _regulatorStopGeneration;
   const DirectMoveSnapshot resumedFrom = _directMoveResumeSnapshot;
   _directMoveResumePending = false;
   _legacyMoveStartPending = true;
@@ -566,10 +569,23 @@ Stepper::DirectMoveStartStatus Stepper::_moveWithInitialRate(
     StepperIsrInstrumentation::reset(_isrInstrumentation, stepperCycleNow());
   }
   #endif
+  // P/R may have been canceled during direction setup or switch debounce.
+  // Keep waits, profile preparation and event dispatch outside this section.
+  const bool regulator = _axis == P_AXIS || _axis == R_AXIS;
   taskENTER_CRITICAL();
   _directMoveSnapshot.state = DirectMoveState::Running;
+  bool armed = false;
+  if (regulator) {
+    const bool canceled = HomeInterruptionPolicy::cancellationRequested(_homeCancelToken) ||
+        (vacuumMove && Orchestrator::vacuumInterrupted());
+    const bool admitted = RegulatorMotion::mayArmTimer(
+        stopGeneration != _regulatorStopGeneration, canceled, Orchestrator::regulatorBlocked(),
+        _homeSequenceActive && Orchestrator::recoveringRegulators());
+    armed = admitted && HAL_TIM_Base_Start_IT(_htim) == HAL_OK;
+  }
   taskEXIT_CRITICAL();
-  if (HAL_TIM_Base_Start_IT(_htim) != HAL_OK) {
+  if (!regulator) armed = HAL_TIM_Base_Start_IT(_htim) == HAL_OK;
+  if (!armed) {
     _togglesRemaining = 0u;
     _togglesDone = 0u;
     DirectStepperProfile::abort(_directProfileState);
@@ -692,6 +708,7 @@ HomeInterruptionPolicy::Outcome Stepper::home(
     return Outcome::Failed;
   }
   _homeSequenceActive = true;
+  _homeCancelToken = cancelToken;
   taskEXIT_CRITICAL();
 
   CrashHomeAxis crashAxis = CRASH_HOME_AXIS_X;
@@ -709,6 +726,7 @@ HomeInterruptionPolicy::Outcome Stepper::home(
   auto finishOutcome = [&](Outcome outcome) {
 	taskENTER_CRITICAL();
 	_homeSequenceActive = false;
+    _homeCancelToken = nullptr;
 	taskEXIT_CRITICAL();
     _homeDiagnosticSnapshot.endPositionSteps = _pos;
     _homeDiagnosticSnapshot.outcome = outcome;
@@ -1233,6 +1251,7 @@ bool Stepper::_confirmReleasedForNextApproach(
 void Stepper::stop() {
 
   if (!_htim || _coordinatedReserved) return;
+  if (_axis == P_AXIS || _axis == R_AXIS) ++_regulatorStopGeneration;
 
   HAL_TIM_Base_Stop_IT(_htim);
   DirectStepperProfile::abort(_directProfileState);
@@ -2080,7 +2099,8 @@ void Stepper::attachLimitSwitch(GPIO_TypeDef* port,
       Stepper::_debounceTimerCb
     );
     if (_debounceTimer == nullptr) {
-      Logger::instance()->log("[Stepper %d] debounce timer create failed\r\n", (int)_axis);
+      Logger::instance()->fault(FaultLine("[Stepper ").number(uint16_t(_axis))
+          .append("] debounce timer create failed\r\n"));
     }
   }
   HAL_NVIC_EnableIRQ(_extiIRQn);

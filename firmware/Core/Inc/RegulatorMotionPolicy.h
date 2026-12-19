@@ -2,8 +2,20 @@
 
 #include <cstdint>
 
+// Limit size optimization to portable decisions and record packing. Leave
+// the timer driver and interrupt handlers at the normal Debug settings.
+#if defined(__GNUC__) && defined(__arm__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC optimize ("Os")
+#endif
+
 // Evidence is controller-generated STEP transitions, never shaft feedback.
 namespace RegulatorMotion {
+
+// Sample under the timer-start lock, after any blocking release checks.
+inline bool mayArmTimer(bool stopped, bool canceled, bool blocked, bool recoveryHome) {
+  return !stopped && !canceled && (!blocked || recoveryHome);
+}
 
 enum class Phase : uint8_t {
   None, InitialCheck, InitialRelease, CoarseSeek, Probe, PreFineRelease,
@@ -185,3 +197,7 @@ struct Latch {
 };
 
 } // namespace RegulatorMotion
+
+#if defined(__GNUC__) && defined(__arm__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif

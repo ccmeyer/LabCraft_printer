@@ -14,6 +14,10 @@ try {
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   powershell -ExecutionPolicy Bypass -File firmware/scripts/build_firmware_headless.ps1 -Config $Config -DiagnosticsProfile $DiagnosticsProfile
+  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  if ($DiagnosticsProfile -eq "Production") {
+    & .\env\Scripts\python.exe firmware/scripts/check_firmware_resources.py
+  }
   exit $LASTEXITCODE
 } finally {
   Pop-Location

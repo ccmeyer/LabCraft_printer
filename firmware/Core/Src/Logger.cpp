@@ -48,12 +48,14 @@ void Logger::log(const char* fmt, ...) {
   int len = vsnprintf(tmp, sizeof(tmp), fmt, ap);
   va_end(ap);
   if (len <= 0) return;
-  size_t n = (len > (int)BUF_SIZE ? BUF_SIZE : static_cast<size_t>(len));
+  enqueue(tmp, len >= int(sizeof(tmp)) ? sizeof(tmp) - 1 : size_t(len));
+}
 
+void Logger::enqueue(const char* text, size_t n) {
   // 2) copy into the ring buffer
   const uint32_t primask = loggerSaveAndDisableInterrupts();
   for (size_t i = 0; i < n; ++i) {
-    this->_buf[_head] = static_cast<uint8_t>(tmp[i]);
+    this->_buf[_head] = static_cast<uint8_t>(text[i]);
     _head = (_head + 1) % BUF_SIZE;
   }
   loggerRestoreInterrupts(primask);

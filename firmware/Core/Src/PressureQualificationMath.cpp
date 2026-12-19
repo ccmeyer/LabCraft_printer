@@ -1,5 +1,10 @@
 #include "PressureQualificationMath.h"
 
+// Match Diagnostics.cpp for these offline/fixture calculations only.
+#if defined(__GNUC__) && defined(__arm__) && !defined(__clang__)
+#pragma GCC optimize ("Os")
+#endif
+
 namespace PressureQualificationMath {
 
 uint32_t absDiff(int32_t a, int32_t b)

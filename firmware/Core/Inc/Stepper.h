@@ -134,7 +134,8 @@ public:
   DirectMoveStartStatus moveTo(bool sign,
                                uint32_t newPos,
                                uint32_t freqHz,
-                               uint32_t accelSteps);
+                               uint32_t accelSteps,
+                               bool vacuumMove = false);
 
   void setSpeedHz(uint32_t freqHz);		/// Change speed on the fly (constant‐rate mode only)
 
@@ -298,7 +299,8 @@ private:
                                              uint32_t steps,
                                              uint32_t targetHz,
                                              uint32_t accelSteps,
-                                             uint32_t initialRateHz);
+                                             uint32_t initialRateHz,
+                                             bool vacuumMove = false);
   bool _rearmDriverForResume();
 
   // hardware bindings
@@ -332,6 +334,8 @@ private:
   bool     _direction  = true;
   volatile bool _coordinatedReserved = false;
   volatile bool _homeSequenceActive = false;
+  const HomeInterruptionPolicy::CancellationToken* _homeCancelToken = nullptr;
+  volatile uint32_t _regulatorStopGeneration = 0;
   volatile bool _legacyMoveStartPending = false;
   DirectMoveSnapshot _directMoveSnapshot{};
   DirectMoveSnapshot _directMoveResumeSnapshot{};

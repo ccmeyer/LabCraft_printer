@@ -120,7 +120,7 @@ bool Gripper::beginPumpPulse(bool backgroundRefresh, bool explicitCommand) {
     if (_pumpPort != nullptr) {
       HAL_GPIO_WritePin(_pumpPort, _pumpPin, GPIO_PIN_RESET);
     }
-    Logger::instance()->log("[Gripper] pump-off timer arm failed\r\n");
+    Logger::instance()->fault("[Gripper] pump-off timer arm failed\r\n");
     return false;
   }
 
@@ -172,8 +172,8 @@ void Gripper::disablePolicyAfterTimerFailure(const char* operation) {
   taskENTER_CRITICAL();
   (void)GripperRefreshPolicy::disable(_refreshPolicy);
   taskEXIT_CRITICAL();
-  Logger::instance()->log("[Gripper] refresh timer %s failed; deferred mode disabled\r\n",
-                          operation != nullptr ? operation : "command");
+  Logger::instance()->fault(FaultLine("[Gripper] refresh timer ")
+      .append(operation ? operation : "command").append(" failed; deferred mode disabled\r\n"));
 }
 
 bool Gripper::enableDeferredRefresh() {

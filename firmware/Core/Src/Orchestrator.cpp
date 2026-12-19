@@ -306,8 +306,8 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
               }
 			  CrashLog_SetBootStage(CRASH_BOOT_STAGE_HELLO_RX);
 			  // Timer APIs are not ISR-safe. The orchestrator task applies the
-			  // gripper session reset on its next pass.
-			  _gripperRefreshResetRequested = true;
+			  // gripper and vacuum session reset on its next pass.
+			  _sessionResetRequested = true;
 			  // Reset any stale state and request HELLO_ACK
 			  discardPressureRegulatorResume();
 			  const bool optIn = cmd.hasSeq32 && cmd.p1Len == 4 && cmd.p2Len == 4 &&
@@ -1283,6 +1283,7 @@ void Orchestrator::latchHomeFailure(const char* reason) {
   PressureRegulator::regP().pause();
 #if (LC_PRESSURE_PORTS > 1)
   PressureRegulator::regR().pause();
+  PressureRegulator::regR().cancelVacuumMode();
 #endif
   discardPressureRegulatorResume();
   Logger::instance()->log("[Home] failure latched reason=%s\r\n", reason != nullptr ? reason : "unknown");
@@ -1358,6 +1359,7 @@ void Orchestrator::latchDispenseFailure() {
   PressureRegulator::regP().pause();
 #if (LC_PRESSURE_PORTS > 1)
   PressureRegulator::regR().pause();
+  PressureRegulator::regR().cancelVacuumMode();
 #endif
   discardPressureRegulatorResume();
   Logger::instance()->log("[Dispense] stopped, result=%u timer_fault=%u\r\n",
@@ -1490,8 +1492,11 @@ void Orchestrator::_run() {
   Watchdog_EnableTask(CRASH_TASK_ORCH);
   for (;;) {
 	  Watchdog_CheckIn(CRASH_TASK_ORCH);
-	  if (_gripperRefreshResetRequested) {
-	    _gripperRefreshResetRequested = false;
+	  if (_sessionResetRequested) {
+	    _sessionResetRequested = false;
+#if (LC_PRESSURE_PORTS > 1)
+        PressureRegulator::regR().cancelVacuumMode();
+#endif
 	    MX_GRIPPER_DisableDeferredRefresh();
 	  }
 	  drainAckQueue();
@@ -1660,6 +1665,9 @@ void Orchestrator::_run() {
 
         cancelActiveHomesForPause();
         cancelCurrent();
+#if (LC_PRESSURE_PORTS > 1)
+        PressureRegulator::regR().cancelVacuumMode();
+#endif
         const bool homesSettled = waitForHomesSettled(100u);
         const bool printerSettled = Printer::instance()->waitUntilIdle(pdMS_TO_TICKS(250u));
         Logger::instance()->log(printerSettled
@@ -2363,16 +2371,12 @@ void Orchestrator::executeCommand(const Command &cmd) {
 				  const int32_t targetRaw = static_cast<int32_t>(cmd.p1u());
 				  const uint32_t prepPositionSteps = cmd.p2u();
 				  const uint32_t moveHz = cmd.p3u();
-				  bool homeWaitInterrupted = false;
 				  if (!enterRefuelVacuumModeWithAsyncHome(
 				          targetRaw,
 				          prepPositionSteps,
-				          moveHz,
-				          &homeWaitInterrupted)) {
+				          moveHz)) {
 				    Logger::instance()->log("[PReg] Refuel vacuum enter failed\r\n");
-				    if (homeWaitInterrupted) {
-				      commandCompleted = false;
-				    }
+				    commandCompleted = false;
 				  }
 			#else
 				  Logger::instance()->log("Legacy has no refuel channel");
@@ -2383,6 +2387,7 @@ void Orchestrator::executeCommand(const Command &cmd) {
 				  const int32_t targetRaw = static_cast<int32_t>(cmd.p1u());
 				  if (!PressureRegulator::regR().setVacuumTargetSafe(targetRaw)) {
 				    Logger::instance()->log("[PReg] Refuel vacuum target rejected\r\n");
+				    commandCompleted = false;
 				  }
 			#else
 				  Logger::instance()->log("Legacy has no refuel channel");
@@ -2395,6 +2400,7 @@ void Orchestrator::executeCommand(const Command &cmd) {
 				          restoreRaw,
 				          CRASH_TASK_ORCH)) {
 				    Logger::instance()->log("[PReg] Refuel vacuum exit failed\r\n");
+				    commandCompleted = false;
 				  }
 			#else
 				  Logger::instance()->log("Legacy has no refuel channel");
@@ -2639,6 +2645,7 @@ void Orchestrator::performShutdown(uint8_t byeSeq8, uint32_t byeSeq32, bool have
 
 #if (LC_PRESSURE_PORTS > 1)
   PressureRegulator::regR().pause();
+  PressureRegulator::regR().cancelVacuumMode();
   PressureRegulator::regR().openValve();
 #endif
   discardPressureRegulatorResume();
@@ -2921,14 +2928,10 @@ void Orchestrator::startRegHomeAsync(PressureRegulator* r,
 
 bool Orchestrator::enterRefuelVacuumModeWithAsyncHome(int32_t targetRaw,
                                                       uint32_t prepPositionSteps,
-                                                      uint32_t moveHz,
-                                                      bool* homeWaitInterrupted)
+                                                      uint32_t moveHz)
 {
-  if (homeWaitInterrupted != nullptr) {
-    *homeWaitInterrupted = false;
-  }
-
 #if (LC_PRESSURE_PORTS > 1)
+  if (vacuumInterrupted()) return false;
   if (_argsHomeR.active) {
     Logger::instance()->log("[PReg] Refuel vacuum enter refused: async home already running\r\n");
     return false;
@@ -2944,9 +2947,6 @@ bool Orchestrator::enterRefuelVacuumModeWithAsyncHome(int32_t targetRaw,
 
   const bool homeDone = waitForBit(BIT_HOME_R_DONE);
   if (!homeDone) {
-    if (homeWaitInterrupted != nullptr) {
-      *homeWaitInterrupted = true;
-    }
     Logger::instance()->log("[PReg] Refuel vacuum enter interrupted during async home\r\n");
     return false;
   }

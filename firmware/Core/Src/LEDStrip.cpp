@@ -31,7 +31,7 @@ void LEDStrip::begin(TIM_HandleTypeDef* htim3) {
   xTaskCreate(
     fadeTaskEntry,
     "LEDFade",
-    128,              // stack
+    192,              // stack
     this,
     tskIDLE_PRIORITY,
     &_fadeT

@@ -262,8 +262,12 @@ void Printer::begin(
 
   // Create queue and task
   _queue = xQueueCreate(8, sizeof(DispenseCommand));
-  xTaskCreate(taskEntry, "PRNT", 256, this,
-              tskIDLE_PRIORITY + 1, &_taskHandle);
+  // The nested valve-admission path alone can reserve 800 bytes. Budget
+  // context saves and future call depth without drawing on the RTOS heap.
+  static StackType_t printerStack[384];
+  static StaticTask_t printerTask;
+  _taskHandle = xTaskCreateStatic(taskEntry, "PRNT", 384, this,
+                                  tskIDLE_PRIORITY + 1, printerStack, &printerTask);
 }
 
 bool Printer::configureTimerPrint() {
@@ -623,8 +627,7 @@ void Printer::taskLoop() {
           PressureAdmission sample{};
           const bool ready = reg.isPressureOk(row ? &sample : nullptr);
           if (row) row->observe(sample, ready);
-          if (ready) {
-            reg.beginDispenseQuiet(0);
+          if (ready && reg.beginDispenseQuiet(0)) {
             if (!print) vTaskDelay(pdMS_TO_TICKS(PairedPulseClock::RefuelPrepUs / 1000u));
             // Recheck the actual microsecond deadline after the RTOS quiet delay.
             if (!waitForWindow(spacingUs, false)) {

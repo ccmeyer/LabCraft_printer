@@ -21,6 +21,6 @@ static void HeartbeatTask(void const * argument)
 
 void MX_HEARTBEAT_Start(void)
 {
-  osThreadDef(Heartbeat, HeartbeatTask, osPriorityLow, 0, 128);
+  osThreadDef(Heartbeat, HeartbeatTask, osPriorityLow, 0, 192);
   osThreadCreate(osThread(Heartbeat), NULL);
 }

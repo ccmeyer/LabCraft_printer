@@ -20,7 +20,6 @@
 class PressureSensor {
 public:
     using RejectReason = PressureRegulatorMath::PressureRejectReason;
-    using ValidationConfig = PressureRegulatorMath::ValidationConfig;
     using ControlSample = PressureControlSample;
 
     /// Singleton accessor
@@ -68,9 +67,6 @@ public:
       if (port >= _numPorts) port = _numPorts - 1;
       return static_cast<uint16_t>(_channels[port].sample.avg);
     }
-
-    void setValidationConfig(uint8_t port, const ValidationConfig& cfg);
-    ValidationConfig getValidationConfig(uint8_t port) const;
 
     uint8_t numPorts() const { return _numPorts; }
 
@@ -122,7 +118,6 @@ private:
     uint16_t _safetyRawMax[MAX_PORTS];      // 0 => disabled for that port
     uint8_t  _overCtr[MAX_PORTS];
     bool     _faultLatched[MAX_PORTS];
-    ValidationConfig _validationCfg[MAX_PORTS];
     bool _diagnosticFocusEnabled = false;
     uint8_t _diagnosticFocusPort = 0;
 };

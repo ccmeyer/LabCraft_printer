@@ -9,6 +9,7 @@
 #define INC_LOGGER_H_
 
 #include "stm32f4xx_hal.h"
+#include "FaultLine.h"
 #include <cstddef>
 #include <cstdarg>
 #include <cstdint>
@@ -31,11 +32,13 @@ public:
 
   /// Enqueue a formatted log line
   void log(const char* fmt, ...);
+  void fault(const FaultLine& line) { enqueue(line.data(), line.size()); }
 
   void _flush();
   void _dmaComplete();
 
 private:
+  void enqueue(const char* text, size_t length);
   static Logger* _instance;
 
   static constexpr size_t BUF_SIZE = 512;

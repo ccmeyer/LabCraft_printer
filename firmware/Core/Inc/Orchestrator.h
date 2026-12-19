@@ -276,6 +276,12 @@ public:
   static bool regulatorBlocked() {
     return instance() && instance()->_regulatorFault.blocked();
   }
+  static bool vacuumInterrupted() {
+    const auto* o = instance();
+    return !o || o->_clearRequested || o->_shutdownRequested || o->_sessionResetRequested ||
+           (o->_activeOpcode == CMD_SELFTEST_START && o->_hasInFlightCommand && o->_selfTestAbortRequested) ||
+           o->_regulatorFault.blocked();
+  }
   static bool recoveringRegulators() {
     return instance() && instance()->_regulatorFault.state == RegulatorMotion::Latch::State::Recovering;
   }
@@ -339,7 +345,7 @@ public:
     taskEXIT_CRITICAL();
     return live;
   }
-	  volatile bool _gripperRefreshResetRequested = false;
+	  volatile bool _sessionResetRequested = false;
 
 
 
@@ -484,8 +490,7 @@ public:
 
   bool enterRefuelVacuumModeWithAsyncHome(int32_t targetRaw,
                                           uint32_t prepPositionSteps,
-                                          uint32_t moveHz,
-                                          bool* homeWaitInterrupted = nullptr);
+                                          uint32_t moveHz);
 
 private:
   static Orchestrator* 	_instance;
@@ -637,7 +642,7 @@ private:
   };
 
   // ---- Static stacks/TCBs for homing tasks (no heap allocation) ----
-  static constexpr uint16_t HOME_STACK_WORDS      = 640;  // ~2560 bytes
+  static constexpr uint16_t HOME_STACK_WORDS      = 768;  // 3072 bytes
   static constexpr uint16_t REG_HOME_STACK_WORDS  = 768;  // ~3072 bytes
   static constexpr uint16_t HOME_STACK_WARN_WORDS = 128;  // minimum acceptable free headroom
 

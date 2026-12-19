@@ -140,10 +140,7 @@ void PressureRegulator::begin(
   _watchdogHoldMask = PressureRegulatorWatchdogPolicy::holdBit(WatchdogHold::Inactive);
   _lastTelemetryEvent = REG_TEL_EVENT_NONE;
   _lastTelemetryEventTickMs = 0u;
-  _quietActive = false;
-  _quietPreHold = false;
-//  _pausedByQuiet = false;
-  _freezeI = false;
+  _quiet = {};
   _I_contrib     = 0;
   _integral      = 0;
   _recoveryActive = false;
@@ -259,7 +256,7 @@ uint16_t PressureRegulator::_buildTelemetryFlags() const {
       _homing ? 1u : 0u,
       _resetting ? 1u : 0u,
       _motionHoldActive ? 1u : 0u,
-      _quietActive ? 1u : 0u,
+      _quiet.active() ? 1u : 0u,
       _stepping ? 1u : 0u,
       PressureRegulatorWatchdogPolicy::hasHold(watchdogMask, WatchdogHold::Inactive) ? 1u : 0u,
       PressureRegulatorWatchdogPolicy::hasHold(watchdogMask, WatchdogHold::MotionHold) ? 1u : 0u,
@@ -434,6 +431,9 @@ int32_t PressureRegulator::advanceControlTarget(uint32_t tickMs) {
 }
 
 void PressureRegulator::updateRequestedTarget(int32_t requestedTarget) {
+  // The higher-priority control task must see one consistent ramp, target,
+  // readiness and response budget. No waits or logging while publishing.
+  taskENTER_CRITICAL();
   const uint32_t nowMs = HAL_GetTick();
   (void)advanceControlTarget(nowMs);
 
@@ -450,6 +450,7 @@ void PressureRegulator::updateRequestedTarget(int32_t requestedTarget) {
     _targetTransitionMonitorActive = false;
     _targetTransitionTravelLogged = false;
   }
+  taskEXIT_CRITICAL();
 }
 
 void PressureRegulator::updateTargetTransitionMonitor(int32_t position,
@@ -498,10 +499,7 @@ void PressureRegulator::start(bool clearSafetyFault) {
   _active = true;
   if (clearSafetyFault) sensor->clearSafetyFault(_sensorPort);
 
-  _quietActive   = false;
-  _quietPreHold  = false;
-//  _pausedByQuiet = false;
-  _freezeI       = false;
+  _quiet = {};
   _I_contrib     = 0;
   _recoveryActive = false;
   _recoveryTicksRemaining = 0;
@@ -552,9 +550,13 @@ void PressureRegulator::start(bool clearSafetyFault) {
 }
 
 void PressureRegulator::pause() {
+  taskENTER_CRITICAL();
   _active = false;
   _pressureOk = false;
   _pulseReadiness = {};
+  _quiet = {};
+  _response.hold();
+  taskEXIT_CRITICAL();
   _holdWatchdog(WatchdogHold::Inactive);
   // An autonomous home runs on this task. Let cooperative cancellation unwind
   // it and close the valve before the task is suspended or left idle.
@@ -579,9 +581,7 @@ bool PressureRegulator::enterMotionHold() {
   _response.hold();
   _pressureOk = false;
   _pulseReadiness = {};
-  _quietActive = false;
-  _quietPreHold = false;
-  _freezeI = false;
+  _quiet = {};
   _recoveryActive = false;
   _recoveryTicksRemaining = 0;
   _recoveryCurrentBoostHz = 0;
@@ -629,9 +629,7 @@ void PressureRegulator::exitMotionHold() {
   _I_contrib = 0;
   _pressureOk = false;
   _pulseReadiness = {};
-  _quietActive = false;
-  _quietPreHold = false;
-  _freezeI = false;
+  _quiet = {};
   _recoveryActive = false;
   _recoveryTicksRemaining = 0;
   _recoveryCurrentBoostHz = 0;
@@ -693,14 +691,14 @@ void PressureRegulator::setPrintProfile(bool enabled) {
   taskEXIT_CRITICAL();
 }
 
-void PressureRegulator::beginDispenseQuiet(uint32_t /*pre_ms*/) {
+bool PressureRegulator::beginDispenseQuiet(uint32_t /*pre_ms*/) {
+  taskENTER_CRITICAL();
+  if (!_active || _homing || _resetting || _motionHoldActive || Orchestrator::regulatorBlocked()) {
+    taskEXIT_CRITICAL();
+    return false;
+  }
   _response.hold();
-  _quietActive  = true;
-  _quietPreHold = true;      // stay quiet until endDispenseQuiet() is called
-  _freezeI      = true;
-  _recordTelemetryEvent(REG_TEL_EVENT_QUIET_BEGIN);
-  recordTraceEvent(PressureTraceEventType::QuietStart);
-//  if (_stepping) { _stepper->pauseMove(); _pausedByQuiet = true; }
+  _quiet.begin();
   // Stop any in-flight “infinite” move so we won’t resume with stale sign/speed.
   if (_stepping) {
     _stepper->stop();
@@ -713,11 +711,16 @@ void PressureRegulator::beginDispenseQuiet(uint32_t /*pre_ms*/) {
     p = static_cast<int32_t>(PressureSensor::instance()->getLatestRaw(_sensorPort));
   }
   _lastError = p - controlTargetRaw();
+  taskEXIT_CRITICAL();
+  _recordTelemetryEvent(REG_TEL_EVENT_QUIET_BEGIN);
+  recordTraceEvent(PressureTraceEventType::QuietStart);
+  return true;
 }
 
 void PressureRegulator::endDispenseQuiet(uint32_t post_ms) {
-  _quietPreHold     = false;                                   // allow release by time
-  _quietReleaseTick = xTaskGetTickCount() + pdMS_TO_TICKS(post_ms);
+  taskENTER_CRITICAL();
+  _quiet.finish(xTaskGetTickCount(), pdMS_TO_TICKS(post_ms));
+  taskEXIT_CRITICAL();
   _recordTelemetryEvent(REG_TEL_EVENT_QUIET_END);
   recordTraceEvent(PressureTraceEventType::QuietEnd, static_cast<uint16_t>(post_ms));
 }
@@ -742,6 +745,11 @@ void PressureRegulator::recordCompletedPulse(const DisturbanceEvent& ev) {
 // Preserve the existing recovery trigger. A queued pulse records its end
 // separately, after the valve timer has stopped with an update event.
 void PressureRegulator::beginPulseRecovery(const DisturbanceEvent& ev) {
+  taskENTER_CRITICAL();
+  if (!_active || _homing || _resetting || _motionHoldActive || Orchestrator::regulatorBlocked()) {
+    taskEXIT_CRITICAL();
+    return;
+  }
   _response.disturbed();
   _recoveryPressureAtTrigger = ev.pressureAtTrigger;
   _recoveryPulseWidthUs = ev.pulseWidthUs;
@@ -768,7 +776,9 @@ void PressureRegulator::beginPulseRecovery(const DisturbanceEvent& ev) {
   _recoveryBypassRemaining = _slewCfg.recoveryBypassSlewTicks;
   _recoveryCurrentBoostHz = _recoveryInitialBoostHz;
   _recoveryActive = (_recoveryCurrentBoostHz > 0u) && (_recoveryTicksRemaining > 0u);
-  if (_recoveryActive) {
+  const bool recovering = _recoveryActive;
+  taskEXIT_CRITICAL();
+  if (recovering) {
     recordTraceEvent(
         PressureTraceEventType::RecoveryStart,
         static_cast<uint16_t>((_recoveryCurrentBoostHz > 0xFFFFu) ? 0xFFFFu : _recoveryCurrentBoostHz),
@@ -897,6 +907,13 @@ HomeInterruptionPolicy::Outcome PressureRegulator::homeWithValve(
       recorder.start(trial.tripMs);
     }
 #endif
+    // An autonomous home may have claimed the regulator since the first
+    // checks. Publish the owner and cancellation token together.
+    taskENTER_CRITICAL();
+    if (_homing || _resetting || (Orchestrator::regulatorBlocked() && !recovery)) {
+      taskEXIT_CRITICAL();
+      return Outcome::Canceled;
+    }
     _homing = true;
     _homeOrigin = origin;
     if (cancelToken == nullptr) {
@@ -905,6 +922,7 @@ HomeInterruptionPolicy::Outcome PressureRegulator::homeWithValve(
       cancelToken = &_localHomeCancelToken;
     }
     _activeHomeCancelToken = cancelToken;
+    taskEXIT_CRITICAL();
     Printer::instance()->pauseDispense();
     _holdWatchdog(WatchdogHold::Recovery);
     _recordTelemetryEvent(REG_TEL_EVENT_HOME_BEGIN);
@@ -939,9 +957,11 @@ HomeInterruptionPolicy::Outcome PressureRegulator::homeWithValve(
         taskEXIT_CRITICAL();
       }
 #endif
+      taskENTER_CRITICAL();
       _homing = false;
       _homeOrigin = HomeInterruptionPolicy::Origin::None;
       _activeHomeCancelToken = nullptr;
+      taskEXIT_CRITICAL();
       _releaseWatchdog(WatchdogHold::Recovery, true);
       _recordTelemetryEvent(outcome == Outcome::Succeeded
           ? REG_TEL_EVENT_HOME_END_OK
@@ -1032,7 +1052,9 @@ HomeInterruptionPolicy::Outcome PressureRegulator::homeWithValve(
 }
 
 bool PressureRegulator::cancelActiveHome() {
+  taskENTER_CRITICAL();
   if (!_homing || _activeHomeCancelToken == nullptr) {
+    taskEXIT_CRITICAL();
     return false;
   }
   if (_homeOrigin != HomeInterruptionPolicy::Origin::None &&
@@ -1044,6 +1066,7 @@ bool PressureRegulator::cancelActiveHome() {
     _stepper->stop();
   }
   closeValve();
+  taskEXIT_CRITICAL();
   return true;
 }
 
@@ -1106,9 +1129,10 @@ void PressureRegulator::motionFailed(RegulatorMotion::Phase phase, RegulatorMoti
 }
 
 RegulatorMotion::Reason PressureRegulator::moveAndVerify(
-    int32_t target, uint32_t rate, CrashTaskId caller) {
+    int32_t target, uint32_t rate, CrashTaskId caller, bool vacuumMove) {
   using RegulatorMotion::Reason;
-  if (!_stepper || target < 0 || !rate || Orchestrator::regulatorBlocked())
+  if (!_stepper || target < 0 || !rate || Orchestrator::regulatorBlocked() ||
+      (vacuumMove && Orchestrator::vacuumInterrupted()))
     return Reason::StartRejected;
   const int64_t delta = int64_t(target) - _stepper->getPosition();
   const uint32_t steps = static_cast<uint32_t>(delta < 0 ? -delta : delta);
@@ -1117,7 +1141,7 @@ RegulatorMotion::Reason PressureRegulator::moveAndVerify(
                                               _stepper->isLimitAssertedForDiagnostics());
   }
   if (!_stepper->regulatorDriveIdle()) return Reason::StartRejected;
-  const auto started = _stepper->moveTo(true, uint32_t(target), rate, 2000u);
+  const auto started = _stepper->moveTo(true, uint32_t(target), rate, 2000u, vacuumMove);
   if (started != Stepper::DirectMoveStartStatus::Started) return Reason::StartRejected;
   const uint32_t timeout = Stepper::recommendedWaitTimeoutMs(steps, rate);
   const uint32_t start = HAL_GetTick();
@@ -1136,7 +1160,8 @@ RegulatorMotion::Reason PressureRegulator::moveAndVerify(
       if (!_stepper->regulatorDriveIdle()) return Reason::EarlyStop;
       return _stepper->isLimitAssertedForDiagnostics() ? Reason::UnexpectedLimit : Reason::None;
     }
-    if (Orchestrator::regulatorBlocked()) return Reason::EarlyStop;
+    if (Orchestrator::regulatorBlocked() || (vacuumMove && Orchestrator::vacuumInterrupted()))
+      return Reason::EarlyStop;
     const auto reason = _stepper->checkRegulatorProgress(progress, rate, true);
     if (reason != Reason::None) return reason;
     if (HAL_GetTick() - start >= timeout) return Reason::Timeout;
@@ -1144,7 +1169,7 @@ RegulatorMotion::Reason PressureRegulator::moveAndVerify(
   }
 }
 
-bool PressureRegulator::resetSyringe(CrashTaskId callerWatchdogTaskId) {
+bool PressureRegulator::resetSyringe(CrashTaskId callerWatchdogTaskId, bool vacuumExit) {
     _resetting = true;
     _holdWatchdog(WatchdogHold::Recovery);
     _recordTelemetryEvent(REG_TEL_EVENT_RESET_BEGIN);
@@ -1155,19 +1180,21 @@ bool PressureRegulator::resetSyringe(CrashTaskId callerWatchdogTaskId) {
       _stepping = false;
       vTaskDelay(pregMsToAtLeast1Tick(10u));
     }
-    const auto reason = moveAndVerify(_resetPos, _maxHz ? _maxHz : 500u, callerWatchdogTaskId);
+    const auto reason = moveAndVerify(_resetPos, _maxHz ? _maxHz : 500u, callerWatchdogTaskId, vacuumExit);
     if (reason != RegulatorMotion::Reason::None) {
       motionFailed(RegulatorMotion::Phase::SyringeReset, reason);
     }
     closeValve();
     if (reason == RegulatorMotion::Reason::None) {
       for (unsigned i = 0; i < 50 && !Orchestrator::regulatorBlocked(); ++i) {
+        if (vacuumExit && Orchestrator::vacuumInterrupted()) break;
         if (callerWatchdogTaskId != CRASH_TASK_NONE) Watchdog_CheckIn(callerWatchdogTaskId);
         vTaskDelay(pregMsToAtLeast1Tick(20u));
       }
     }
-    const bool resetOk = reason == RegulatorMotion::Reason::None && !Orchestrator::regulatorBlocked();
-    if (resetOk) Printer::instance()->resumeDispense();
+    const bool resetOk = reason == RegulatorMotion::Reason::None && !Orchestrator::regulatorBlocked() &&
+                         !(vacuumExit && Orchestrator::vacuumInterrupted());
+    if (resetOk && !vacuumExit) Printer::instance()->resumeDispense();
     _resetting = false;
     _releaseWatchdog(WatchdogHold::Recovery, true);
     _recordTelemetryEvent(resetOk ? REG_TEL_EVENT_RESET_END_OK : REG_TEL_EVENT_RESET_END_FAIL);
@@ -1178,6 +1205,7 @@ bool PressureRegulator::enterVacuumMode(int32_t targetRaw,
                                         uint32_t prepPositionSteps,
                                         uint32_t moveHz,
                                         CrashTaskId callerWatchdogTaskId) {
+    if (_sensorPort != 1 || Orchestrator::vacuumInterrupted()) return false;
     if (_stepper == nullptr) {
       Logger::instance()->log("[PReg] Vacuum enter failed: no stepper\r\n");
       return false;
@@ -1202,6 +1230,7 @@ bool PressureRegulator::enterVacuumModeAfterHome(int32_t targetRaw,
                                                  uint32_t prepPositionSteps,
                                                  uint32_t moveHz,
                                                  CrashTaskId callerWatchdogTaskId) {
+    if (_sensorPort != 1 || Orchestrator::vacuumInterrupted()) return false;
     if (_stepper == nullptr) {
       Logger::instance()->log("[PReg] Vacuum enter failed: no stepper\r\n");
       return false;
@@ -1236,20 +1265,24 @@ bool PressureRegulator::enterVacuumModeAfterHome(int32_t targetRaw,
 
     _stepper->enableMotor();
     const auto reason = moveAndVerify(static_cast<int32_t>(prepPositionSteps), moveHz,
-                                      callerWatchdogTaskId);
+                                      callerWatchdogTaskId, true);
     if (reason != RegulatorMotion::Reason::None) {
       motionFailed(RegulatorMotion::Phase::VacuumPrep, reason);
     }
     closeValve();
     _resetting = false;
-    if (reason != RegulatorMotion::Reason::None || Orchestrator::regulatorBlocked()) {
+    if (reason != RegulatorMotion::Reason::None || Orchestrator::vacuumInterrupted()) {
       _vacuumMode = false;
       return false;
     }
 
     _vacuumMode = true;
     updateRequestedTarget(targetRaw);
-    start();
+    start(false);
+    if (!_active || Orchestrator::vacuumInterrupted()) {
+      cancelVacuumMode();
+      return false;
+    }
     Printer::instance()->resumeDispense();
     Logger::instance()->log("[PReg] Vacuum mode active target=%ld prep=%lu\r\n",
                             (long)targetRaw,
@@ -1257,8 +1290,15 @@ bool PressureRegulator::enterVacuumModeAfterHome(int32_t targetRaw,
     return true;
 }
 
+void PressureRegulator::cancelVacuumMode() {
+    if (!_vacuumMode) return;
+    if (_active) pause();
+    _vacuumMode = false;
+    updateRequestedTarget(_minTarget);
+}
+
 bool PressureRegulator::setVacuumTargetSafe(int32_t requested) {
-    if (!_vacuumMode) {
+    if (!_vacuumMode || Orchestrator::vacuumInterrupted()) {
       Logger::instance()->log("[PReg] Vacuum target ignored: mode inactive\r\n");
       return false;
     }
@@ -1270,21 +1310,31 @@ bool PressureRegulator::setVacuumTargetSafe(int32_t requested) {
 
 bool PressureRegulator::exitVacuumMode(int32_t restoreTargetRaw,
                                        CrashTaskId callerWatchdogTaskId) {
+    if (Orchestrator::vacuumInterrupted()) {
+      cancelVacuumMode();
+      return false;
+    }
     const bool wasVacuumMode = _vacuumMode;
     pause();
     _vacuumMode = false;
+    updateRequestedTarget(_minTarget);
 
     if (restoreTargetRaw < _minTarget) restoreTargetRaw = _minTarget;
     if (restoreTargetRaw > _maxTarget) restoreTargetRaw = _maxTarget;
 
     if (wasVacuumMode) {
-      if (!resetSyringe(callerWatchdogTaskId)) return false;
+      if (!resetSyringe(callerWatchdogTaskId, true)) return false;
     } else {
       closeValve();
     }
 
+    if (Orchestrator::vacuumInterrupted()) return false;
     updateRequestedTarget(restoreTargetRaw);
-    start();
+    start(false);
+    if (!_active || Orchestrator::vacuumInterrupted()) {
+      if (_active) pause();
+      return false;
+    }
     Printer::instance()->resumeDispense();
     Logger::instance()->log("[PReg] Vacuum mode exited restore=%ld\r\n",
                             (long)restoreTargetRaw);
@@ -1306,7 +1356,7 @@ HomeInterruptionPolicy::Outcome PressureRegulator::homeWithValveFast(
 
 void PressureRegulator::requestSafetyHome() {
   if (_taskHandle == nullptr) {
-    Logger::instance()->log("[PReg] Safety home requested with no task handle\r\n");
+    Logger::instance()->fault("[PReg] Safety home requested with no task handle\r\n");
     return;
   }
   xTaskNotify(_taskHandle, NOTIF_SAFETY_HOME, eSetBits);
@@ -1387,25 +1437,16 @@ void PressureRegulator::controlLoop() {
     }
 
 	  // ---- Quiet window handling ----
-	  if (_quietActive) {
+	  if (_quiet.active()) {
         if (PressureSensor::instance() != nullptr) {
           const auto quietSample = PressureSensor::instance()->getControlSample(_sensorPort);
           const int32_t quietTarget = controlTargetRaw();
           const int32_t quietError = static_cast<int32_t>(quietSample.raw) - quietTarget;
           recordTraceSample(quietSample, quietTarget, quietError, 0, 0, 0, _lastDir);
         }
-	    if (_quietPreHold) {
-	      // Still in the pre-hold phase: remain quiet indefinitely until endDispenseQuiet()
-	      vTaskDelay(period);
-	      continue;
-	    }
-	    // Post-hold phase: release once the time has elapsed
-	    if ((int32_t)(xTaskGetTickCount() - _quietReleaseTick) >= 0) {
-	      _quietActive = false;
-	      _freezeI     = false;
-	      // Intentionally do NOT resume any previous move; we stopped it at beginQuiet.
-	      // The next iteration will compute error and start a fresh move with the correct sign/speed.
-	    }
+        taskENTER_CRITICAL();
+        _quiet.poll(xTaskGetTickCount());
+        taskEXIT_CRITICAL();
 	    vTaskDelay(period);
 	    continue;
 	  }
@@ -1522,7 +1563,7 @@ void PressureRegulator::controlLoop() {
     // A dispense quiet period or pause can stop the drive between iterations.
     // Sample ownership and the timer together to avoid treating that as a stall.
     taskENTER_CRITICAL();
-    const bool monitoring = _stepping && _active && !_quietActive && !_motionHoldActive &&
+    const bool monitoring = _stepping && _active && !_quiet.active() && !_motionHoldActive &&
                             !_homing && !_resetting;
     const auto reason = monitoring
         ? _stepper->checkRegulatorProgress(_driveProgress, _lastRateHz, false)
@@ -1612,7 +1653,7 @@ void PressureRegulator::controlLoop() {
     updateTargetTransitionMonitor(pos, targetRamping, _pressureOk);
 
     // 2) Integer PID with runtime gains
-    if (!_freezeI && _KIc != 0) {
+    if (!_quiet.active() && _KIc != 0) {
       _integral += (int64_t)error;
       if (_integral >  I_CAP) _integral =  I_CAP;
       if (_integral < -I_CAP) _integral = -I_CAP;
@@ -1715,7 +1756,7 @@ void PressureRegulator::controlLoop() {
     }
 
     // Do not start a timer solely to stop it inside the deadband.
-    if (!_active || _homing || _resetting || _motionHoldActive || _quietActive ||
+    if (!_active || _homing || _resetting || _motionHoldActive || _quiet.active() ||
         _vent.open || Orchestrator::regulatorBlocked()) {
       vTaskDelay(period);
       continue;
@@ -1790,7 +1831,7 @@ void PressureRegulator::recordTraceSample(const PressureSensor::ControlSample& s
   if (_pressureOk) trace.flags |= 0x01u;
   if (_stepping) trace.flags |= 0x02u;
   if (dir) trace.flags |= 0x04u;
-  if (_quietActive) trace.flags |= 0x08u;
+  if (_quiet.active()) trace.flags |= 0x08u;
   if (_recoveryActive) trace.flags |= 0x10u;
   if (sample.lastReadRejected) trace.flags |= 0x20u;
   trace.ffBoostHzDiv16 = static_cast<uint8_t>((_recoveryCurrentBoostHz / 16u) > 0xFFu ? 0xFFu : (_recoveryCurrentBoostHz / 16u));
@@ -1869,8 +1910,8 @@ void PressureRegulator::attachInnerLimitSwitch(GPIO_TypeDef* port,
     PressureRegulator::_innerDebounceTimerCb
   );
   if (_innerDebounceTmr == nullptr) {
-    Logger::instance()->log("[PReg] debounce timer create failed port=%u\r\n",
-                            (unsigned)_sensorPort);
+    Logger::instance()->fault(FaultLine("[PReg] debounce timer create failed port=")
+        .number(_sensorPort).append("\r\n"));
   }
   HAL_NVIC_EnableIRQ(_innerIRQn);
 
@@ -2053,7 +2094,7 @@ void MX_PRESSURE_REGP_Init(int32_t target, uint32_t minHz, uint32_t maxHz, int32
   // StepperP motor  initialized with MX_STEPPERP_Init()
   auto *sp = Stepper::stepperP();
   if (!sp) {
-    Logger::instance()->log("[PReg] stepperP() is null\r\n");
+    Logger::instance()->fault("[PReg] stepperP() is null\r\n");
     return;
   }
   regP.begin(*sp,
@@ -2100,7 +2141,7 @@ void MX_PRESSURE_REGR_Init(int32_t target, uint32_t minHz, uint32_t maxHz, int32
   extern TIM_HandleTypeDef htim14;
   auto *sp = Stepper::stepperR();
   if (!sp) {
-    Logger::instance()->log("[PReg] stepperR() is null\r\n");
+    Logger::instance()->fault("[PReg] stepperR() is null\r\n");
     return;
   }
   regR.begin(*sp,

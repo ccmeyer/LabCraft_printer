@@ -7253,9 +7253,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             PressureQualificationMath::pressureRawFromSignedPsiMilli(-1000);
                         static constexpr int32_t kAtmosphereRaw =
                             PressureQualificationMath::pressureRawFromSignedPsiMilli(0);
-                        static constexpr uint16_t kVacuumValidationMinRaw =
-                            static_cast<uint16_t>(PressureQualificationMath::pressureRawFromSignedPsiMilli(-1600));
-                        static constexpr uint16_t kVacuumValidationMaxStepRaw = 1400u;
                         static constexpr uint32_t kVacuumPrepPositionSteps = 20000u;
                         static constexpr uint32_t kVacuumPrepMoveHz = 5000u;
                         static constexpr uint32_t kAtmosphereSettleMs = 500u;
@@ -7353,11 +7350,8 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             (static_cast<int32_t>(reg.getTarget()) < kAtmosphereRaw)
                                 ? kAtmosphereRaw
                                 : static_cast<int32_t>(reg.getTarget());
-                        const PressureSensor::ValidationConfig savedValidation =
-                            sensor->getValidationConfig(kRefuelChannel);
-                        bool validationChanged = false;
                         bool focusActive = false;
-                        bool vacuumEntered = false;
+                        bool enterOk = false;
                         bool traceStarted = false;
                         bool traceExportOk = true;
                         uint32_t traceStartTick = 0u;
@@ -7371,16 +7365,13 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             sensor->endDiagnosticFocus();
                             focusActive = false;
                           }
-                          if (vacuumEntered) {
-                            (void)reg.exitVacuumMode(savedTargetRaw, CRASH_TASK_ORCH);
-                            vacuumEntered = false;
+                          if (enterOk) {
+                            if (!reg.exitVacuumMode(savedTargetRaw, CRASH_TASK_ORCH))
+                              enterOk = false;
                           } else {
                             reg.pause();
+                            reg.cancelVacuumMode();
                             reg.closeValve();
-                          }
-                          if (validationChanged) {
-                            sensor->setValidationConfig(kRefuelChannel, savedValidation);
-                            validationChanged = false;
                           }
                         };
 
@@ -7415,7 +7406,8 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                               return false;
                             }
                             const auto sample = sensor->getControlSample(kRefuelChannel);
-                            updateVacuumStats(stats, static_cast<int32_t>(sample.raw));
+                            if (sample.freshAt(HAL_GetTick()))
+                              updateVacuumStats(stats, static_cast<int32_t>(sample.raw));
                             vTaskDelay(msToAtLeast1Tick(kAtmosphereSamplePeriodMs));
                           }
                           reg.closeValve();
@@ -7467,8 +7459,12 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             const auto sample = sensor->getControlSample(kRefuelChannel);
                             const uint32_t err =
                                 PressureQualificationMath::absDiff(static_cast<int32_t>(sample.raw), targetRaw);
+                            if (Orchestrator::vacuumInterrupted()) {
+                              result.aborted = true;
+                              break;
+                            }
                             if (reg.isPressureOk() ||
-                                (!reg.isTargetRamping() && (err <= kVacuumAcceptTolRaw))) {
+                                (sample.freshAt(HAL_GetTick()) && !reg.isTargetRamping() && (err <= kVacuumAcceptTolRaw))) {
                               result.readySeen = true;
                               break;
                             }
@@ -7494,18 +7490,13 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                                 ? static_cast<uint32_t>(targetRaw - troughPressure)
                                 : 0u;
                           }
-                          result.accepted = !result.aborted &&
+                          result.accepted = !result.aborted && !Orchestrator::vacuumInterrupted() &&
+                              finalSample.freshAt(HAL_GetTick()) &&
                               !result.motorGuarded &&
                               (result.readySeen || result.readyFinal ||
                                (!reg.isTargetRamping() && (result.controlError <= kVacuumAcceptTolRaw)));
                           return result;
                         };
-
-                        PressureSensor::ValidationConfig vacuumValidation = savedValidation;
-                        vacuumValidation.minRaw = kVacuumValidationMinRaw;
-                        vacuumValidation.maxStepPerSample = kVacuumValidationMaxStepRaw;
-                        sensor->setValidationConfig(kRefuelChannel, vacuumValidation);
-                        validationChanged = true;
 
                         focusActive = sensor->beginDiagnosticFocus(kRefuelChannel);
                         const auto startCounters = sensor->getControlSample(kRefuelChannel);
@@ -7521,7 +7512,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         uint32_t settleMaxMs = 0u;
                         uint32_t errMax = 0u;
                         uint32_t timeoutCount = 0u;
-                        bool enterOk = false;
                         bool preAtmosphereOk = false;
                         bool postAtmosphereOk = false;
 
@@ -7543,7 +7533,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                               kVacuumRaw,
                               kVacuumPrepPositionSteps,
                               kVacuumPrepMoveHz);
-                          vacuumEntered = enterOk;
                         }
 
                         if (enterOk && exportPressureTrace) {

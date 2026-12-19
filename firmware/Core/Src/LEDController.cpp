@@ -44,7 +44,7 @@ void LEDController::begin() {
   xTaskCreate(
     taskEntry,
     "LED",
-    128,
+    192,
     this,
     tskIDLE_PRIORITY + 1,
     &_task

@@ -131,6 +131,12 @@ valve or tubing is responsible. Save the controller log
 before disconnecting. Its `[Pressure]` entry identifies the failed check,
 channel and readings. See the [pressure response checks](docs/tmc2208_production_reliability_plan.md#4--detect-ineffective-pressure-control-and-bound-regulator-recovery).
 
+Refuel vacuum uses a lower sensor floor only during active vacuum control.
+The print sensor keeps its normal limits. Clearing the queue, reconnecting,
+shutdown or a regulator fault ends vacuum control. Check both readings and
+the state of the syringe before restarting. Canceling a command does not
+establish that the line is at ambient pressure.
+
 1. Confirm **Clear Queue** to discard pending work. The controller must confirm
    the matching clear, an empty queue and a **paused** transport. Dispensing
    stays blocked.
@@ -4876,6 +4882,22 @@ The integration gate runs the host firmware tests and builds the Production diag
 ```powershell
 powershell -ExecutionPolicy Bypass -File firmware/scripts/run_fw_checks.ps1 -Config Debug
 ```
+
+The Production gate uses the [worktree Python environment](docs/windows_worktrees.md)
+to check the linked ARM listing against the binary and estimate flash, RAM and
+task stack margins. It fails on an image mismatch or an exhausted modeled
+budget. To inspect the largest estimated call chain for each task after a build,
+run
+
+```powershell
+.\env\Scripts\python.exe firmware/scripts/check_firmware_resources.py --paths
+```
+
+Use these estimates to catch regressions between builds. The check counts
+fixed stack frames and known FreeRTOS timer callbacks, with a 208-byte
+allowance for a context save. It cannot certify runtime stack use, interrupt
+stack headroom, available heap or scheduling latency. See the
+[qualification plan](docs/tmc2208_production_reliability_plan.md#45a--correct-stack-risks-vacuum-validation-and-regulator-synchronization).
 
 For regulator qualification, the Pressure profile adds only the existing attended 2149 probe and 2104 workload with trace and home measurements to Production. The [2104 timing checks](docs/pi_development_workflow_plan.md#lab-18-attended-open-air-2104) require verified one-shot completion and microsecond spacing. Historical images without the timing marker cannot start this pilot. Build it in isolation with
 

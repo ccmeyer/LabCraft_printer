@@ -1,6 +1,7 @@
 #include "CppUTest/TestHarness.h"
 #include "PressureChannel.h"
 #include "PressureResponsePolicy.h"
+#include "FaultLine.h"
 #include "PressureFreshnessProbe.h"
 #include "PressureCadence.h"
 #include "PressureQualification.h"
@@ -10,6 +11,100 @@
 #include "PressureLimitTrial.h"
 
 TEST_GROUP(PressureResponse) {};
+
+TEST(PressureResponse, StopOrPeerTripDuringPreparationPreventsALateTimerStart) {
+  using RegulatorMotion::mayArmTimer;
+  CHECK(mayArmTimer(false,false,false,false));
+  CHECK_FALSE(mayArmTimer(true,false,false,false));
+  CHECK_FALSE(mayArmTimer(false,true,false,false));
+  CHECK_FALSE(mayArmTimer(false,false,true,false));
+  CHECK(mayArmTimer(false,false,true,true));
+  CHECK_FALSE(mayArmTimer(true,false,true,true));
+  CHECK_FALSE(mayArmTimer(false,true,true,true));
+}
+
+TEST(PressureResponse, FaultLinesKeepNumericEvidenceWithoutPrintfOrOverflow) {
+  FaultLine line("[PS] Over-pressure trip on port ");
+  line.number(0).append(": avg=").number(16383).append(", limit=").number(8000).append("\r\n");
+  const char expected[] = "[PS] Over-pressure trip on port 0: avg=16383, limit=8000\r\n";
+  LONGS_EQUAL(sizeof(expected)-1, line.size());
+  MEMCMP_EQUAL(expected, line.data(), line.size());
+  FaultLine other("");
+  for (unsigned i = 0; i < 17; ++i) other.number(UINT16_MAX);
+  other.append("ignored");
+  LONGS_EQUAL(80, other.size());
+  MEMCMP_EQUAL("65535", other.data()+75, 5);
+  MEMCMP_EQUAL(expected, line.data(), line.size());
+}
+
+TEST(PressureResponse, VacuumFloorAppliesOnlyToActiveHealthyRefuelAndRestoresOnNextRead) {
+  PressureChannel channel;
+  const auto vacuum = pressureValidation(1, true, true, false);
+  LONGS_EQUAL(240, vacuum.minRaw);
+  LONGS_EQUAL(250, vacuum.maxStepPerSample);
+  LONGS_EQUAL(7000, vacuum.maxRaw);
+  unsigned tick = 0;
+  for (uint16_t raw : {1638, 1400, 1201, 1114, 900, 764, 764, 764}) {
+    CHECK(channel.observe(true, raw, tick += 10, vacuum));
+    CHECK(channel.sample.freshAt(tick));
+    LONGS_EQUAL(raw, channel.sample.raw);
+  }
+  for (auto cfg : {pressureValidation(0,true,true,false), pressureValidation(1,false,true,false),
+                   pressureValidation(1,true,false,false), pressureValidation(1,true,true,true)}) {
+    LONGS_EQUAL(1200, cfg.minRaw);
+    channel.observe(true, 764, tick += 10, cfg);
+    CHECK_FALSE(channel.sample.valid);
+    CHECK(channel.sample.rejectReason == PressureChannel::Reason::RailLow);
+  }
+  for (auto raw : {239, 7001, 1638, 0x4000 | 764}) {
+    PressureChannel guard;
+    guard.observe(true, 764, 10, vacuum);
+    guard.observe(true, uint16_t(raw), 20, vacuum);
+    CHECK_FALSE(guard.sample.valid);
+  }
+  channel.observe(false, 764, tick += 10, vacuum);
+  CHECK_FALSE(channel.sample.valid);
+  for (int i = 0; i < 7; ++i)
+    channel.observe(true, 1638, tick += 10, pressureValidation(1,false,true,false));
+  CHECK(channel.sample.freshAt(tick));
+  LONGS_EQUAL(1638, channel.sample.raw);
+}
+
+TEST(PressureResponse, QuietPreparationCannotExpireOnPreviousDeadlineOrRearmAfterCancel) {
+  PressureResponse::QuietWindow quiet;
+  quiet.begin();
+  quiet.finish(20, 2);
+  quiet.begin();
+  quiet.poll(22);
+  CHECK(quiet.active());
+  quiet.finish(UINT32_MAX, 2);
+  quiet.poll(0);
+  CHECK(quiet.active());
+  quiet.poll(1);
+  CHECK_FALSE(quiet.active());
+  quiet.begin();
+  quiet = {};
+  quiet.finish(40, 2);
+  CHECK_FALSE(quiet.active());
+}
+
+TEST(PressureResponse, SecondChannelFailureDuringRecoveryCannotReleaseOrReplaceFirstFault) {
+  using namespace RegulatorMotion;
+  Latch latch;
+  latch.hello(9,0);
+  latch.trip(1, Phase::Regulation, Reason::PressureFlat, 40, 0x22, 39);
+  const auto id = latch.fault.id;
+  latch.cleared(true, 41);
+  CHECK(latch.beginRecovery(id,9,41,42));
+  latch.trip(0, Phase::Regulation, Reason::PressureStale, 0, 0, 0);
+  CHECK_FALSE(latch.finishRecovery(true,true));
+  CHECK(latch.blocked());
+  LONGS_EQUAL(0,latch.clearSeq);
+  LONGS_EQUAL(id,latch.fault.id);
+  LONGS_EQUAL(1,latch.fault.channel);
+  CHECK(latch.fault.reason == Reason::PressureFlat);
+  CHECK_FALSE(latch.beginRecovery(id,9,41,43));
+}
 
 TEST(PressureResponse, V1ReasonsStayDistinctInTheLatchedRecordAcrossReconnect) {
   using namespace RegulatorMotion;

@@ -241,9 +241,48 @@ After separate operator confirmations, check both channels passively before movi
 
 **Local replay and bench handoff.** Replayed 1,636 samples from nine successful runs, including all four recorded returns. Applied rates and direction supplied an estimate of travel. All four reached the two-reading threshold without a false stop. Tests also inject invalid, stale, flat, reversed and slow signals, missing STEP progress, late readiness, repeated interruptions and absolute travel exhaustion. In 9, verify loaded and open-air operation, vacuum, pulse spacing, final switch release, both vent transitions and fault recovery. Confirm the new limits on both channels. Revert the complete milestone including its binary to return to 3B.
 
+### 4.5A — Correct stack risks, vacuum validation and regulator synchronization
+
+[LAB-121](https://linear.app/labcraft-workspace/issue/LAB-121/45a-correct-firmware-stack-risks-vacuum-validation-and-regulator) · Requires 4
+
+Use M4 at `9bac7fdb` as the local comparison. Audit tasks, timer callbacks and failure paths in the compiled image. Remove stack exhaustion risks in pressure-trip and deferred gripper reporting. Record build-time flash, RAM and stack estimates with their limitations. Use the same bounded refuel vacuum validation for ordinary commands and diagnostics. Verify exit, failure and cancellation. Review pressure, target and quiet transitions across task priorities. Exercise interrupted operations and concurrent faults offline. Keep protocol and hardware unchanged.
+
+**Local changes.** Pressure trips, gripper timer failures and startup error paths use [bounded messages](../firmware/Core/Inc/FaultLine.h). The printer has a dedicated 1,536-byte static stack. Idle, heartbeat, LED and XYZ homing tasks have more stack space. The Production [resource check](../firmware/scripts/check_firmware_resources.py) follows fixed ARM stack frames, direct calls and known timer callbacks. It compares the listing with the built image and requires the tracked binary to match. Each estimate includes a 208-byte context allowance.
+
+| Production check | Result |
+| --- | --- |
+| Application flash | 329,640 of 393,216 bytes used, 352 more than M4 |
+| Linked RAM including reservations | 101,264 of 131,072 bytes used |
+| Modeled stack margin after context save | Positive for all 18 entries. Printer 400 bytes, pressure sensor 288, timer service 296, regulator 816. Startup has the smallest margin at 160 bytes. |
+| Developer flash | 1,008 bytes free. Use a focused diagnostic profile for further measurements. |
+
+The stack check cannot cover all indirect calls, variable frames, recursion, library assertion termination or interrupt nesting. Some maximum paths combine mutually exclusive branches. Measure stack and heap under load before accepting the margins. Keep the compiler settings for drivers and timer code unchanged. Only bounded formatting and portable calculations use local size optimization.
+
+**Vacuum.** At −1 psi the expected reading is 764 counts. The normal lower limit of 1,200 would reject it. Only active, uninterrupted refuel vacuum selects the previous fixture floor of 240 counts (−1.6 psi) per conversion. The commanded minimum remains −1 psi. The 7,000 upper limit, 250-count slew limit, status, freshness and overpressure checks remain in effect. The diagnostics share these limits. On pause or exit the next conversion uses the normal range. A fault, clear, shutdown or new session cancels vacuum. Confirm the behavior during real vacuum transitions, including a rapid return to ambient, in 4.5C.
+
+**Interruptions.** Publish target and response changes together. Keep pre-pulse quiet distinct from timed settling. Canceling a quiet interval prevents a later completion from restarting it. Check regulator stop, cancellation and fault state again before arming the timer. Retain the first fault if the other channel fails during recovery. Host tests exercise these decisions and timer wraparound. Verify task interleaving and latency on the fixture. See LAB-121 for the exact build and local test record. To roll back, revert the whole 4.5A commit with its Production image to M4 and rerun the gate.
+
+### 4.5B — Add lightweight diagnostic measurements
+
+[LAB-122](https://linear.app/labcraft-workspace/issue/LAB-122/45b-measure-scheduling-stack-margins-and-communication-in-an-existing) · Requires 4.5A and a separate handoff
+
+Extend an existing diagnostic configuration. Record minimum remaining task stacks and heap, regulator periods, longest critical sections, sensor gaps, command latency, attempted and successful status transmissions, pulse timing and pressure inhibition reasons. Bound collection overhead and check overflow. Avoid per-pulse logging. Compare diagnostic and Production builds. Obtain scope before any wire changes.
+
+### 4.5C — Compare the accumulated changes on the attended TMC2208 fixture
+
+[LAB-123](https://linear.app/labcraft-workspace/issue/LAB-123/45c-qualify-the-accumulated-firmware-on-an-attended-tmc2208-fixture) · Requires 4.5B and separate attended authority
+
+Reuse the corrected 1B measurements. Measure passive communication and memory, ordinary pressure transitions and vacuum, sustained alternating dispensing, automatic return, representative loaded-head and array operation, pause, clear, deliberate resume and calibration history lookup under traffic. Record build, fixture, load, latency distributions, pulse intervals and any faults. Restore verified released firmware and SAFE after each campaign. Leave full print recovery and independent extent paths for 9. Avoid repeating manual switch exercises.
+
+### 4.5D — Establish the regression criteria for later milestones
+
+[LAB-124](https://linear.app/labcraft-workspace/issue/LAB-124/45d-set-regression-criteria-and-record-the-pre-m5-performance-baseline) · Requires 4.5C
+
+Review comparable workloads and resolve deviations. Consider a minimum 25% measured task stack margin with additional analysis of unexercised fault paths. Investigate throughput loss above 5% at equivalent settings. Require no unexplained reset, fault, link loss, missed pulse or overlap. Agree on latency limits and a repeatable subset for subsequent changes. These are proposed engineering criteria only. Keep runtime thresholds independent.
+
 ### 5 — Preserve partial pulse counts and distinguish cancellation from success
 
-[LAB-107](https://linear.app/labcraft-workspace/issue/LAB-107/5-preserve-partial-pulse-counts-and-distinguish-cancellation-from) · Requires 3B
+[LAB-107](https://linear.app/labcraft-workspace/issue/LAB-107/5-preserve-partial-pulse-counts-and-distinguish-cancellation-from) · Requires 3B and 4.5D
 
 Build on 1B.2A timer completion and command checks and the 1B.2B timing reference. Follow [Printer.cpp](../firmware/Core/Src/Printer.cpp) through the orchestrator and [well completion](../FreeRTOS-interface/Controller.py). Require a correlated outcome for normal and resumed dispatch before crediting progress or extending lookahead.
 
@@ -317,6 +356,7 @@ Use synthetic faults first. Physical runs cover authorized operating conditions.
 | Editable copy and untouched reagent calibration | Apply single-stock, two-stock and fill measurements once. Reload the saved records. Reject stale context and preserve the selection on failure. | 2A model and imaging workflow regressions |
 | Switch stays asserted or motion never starts | A bounded fault identifies regulator and phase. No false success, advancing lookahead or endless soft stop. | 3A and 3B injected failure, normal bench reversal |
 | Fresh but flat, stale, wrong-way or slow pressure | Distinct reason, bounded containment, stable readiness before operator resume. | 4 synthetic traces and representative bench response |
+| Stack-intensive errors, vacuum and concurrent control | Fault paths fit their tasks. Normal readings recover after vacuum. Interruptions preserve containment. Establish task margins, timing and throughput before adding more work. | 4.5A offline review, 4.5B measurements, 4.5C trials and 4.5D acceptance |
 | Six of ten paired pulses complete, no seventh starts | Persist six once. With the same calibration, offer four only after verified recovery. | 5 and 6B command and reload tests |
 | Six print pulses, five refuel pulses | Preserve six electrical completions and mark refuel incomplete. Resolve the interrupted phase before continuing. | 5 timer and cancellation tests |
 | Seventh pulse in flight, lost result or uncertain pre-reset state | Show the known prefix and uncertainty. Neither grant full credit nor presume four remain. | 5 and 6B restart and transport fault tests |
