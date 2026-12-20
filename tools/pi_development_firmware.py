@@ -728,6 +728,16 @@ def execute_firmware(request, owner):
         if workflow_canonical_sha256 != request["workflow_config_canonical_sha256"]:
             raise RuntimeError("Persisted development workflow configuration changed.")
         verify_session_target(workflow_payload, request)
+        if app_pressure:
+            # Only import from the just-verified detached checkout. Compare the
+            # Windows plan before flashing, never execute request-supplied steps.
+            sys.dont_write_bytecode = True
+            sys.path.insert(0, str(development))
+            from tools.qualification.hil import attended as pressure_trials
+            pressure_trial = pressure_trials.select(request["action"])
+            expected_plan = json.dumps(pressure_trial.identity(), sort_keys=True)
+            if json.dumps(request.get("hil_pressure"), sort_keys=True) != expected_plan:
+                raise ValueError("Windows and Pi pressure plans differ")
         if operator_print:
             sys.dont_write_bytecode = True
             sys.path.insert(0, str(development))
@@ -1061,7 +1071,9 @@ def execute_firmware(request, owner):
                         from tools.qualification import app_pressure_report as analyzer
                         app_pressure_preview(role, binding[1])
                         pilot_live_stamp(prior_raw, pilot_build_stamp(artifact.read_bytes()))
-                        bound.update(suite=analyzer.SUITE, action=role, safe_run=prior_raw["run_id"])
+                        bound.update(suite=analyzer.SUITE, action=role, safe_run=prior_raw["run_id"],
+                                     hil=pressure_trial.identity())
+                        pressure_trial.require_binding(bound)
                     token = app_mcu_session.issue(owner, bound)
                     env = dict(os.environ, QT_QPA_PLATFORM="offscreen",
                                XDG_CACHE_HOME=str(folder / "cache"), XDG_CONFIG_HOME=str(folder / "config"),
@@ -1084,7 +1096,7 @@ def execute_firmware(request, owner):
                     result[report_key + "_sha256"] = sha_file(path)
                     if (proc.returncode or observed["status"] != "passed" or observed["binding"] != bound
                             or observed["session"] != owner.id or observed["suite"] != analyzer.SUITE
-                            or observed["host_checks"] != (analyzer.analyze(observed["events"], role) if app_pressure
+                            or observed["host_checks"] != (pressure_trial.confirm(observed["events"]) if app_pressure
                                 else analyzer.analyze(observed["cases" if service else "events"]))
                             or not all(row["pass"] for row in observed["host_checks"])):
                         raise ValueError(observed.get("error") or "App qualification suite failed")
@@ -2216,11 +2228,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sequence = ["candidate SAFE", "print fixture confirmation", "operator calibrates head and prints array in app",
                             "close app and confirm unloaded, vented and inhibited", "release SAFE"]
             if args.action in pilot_contract.APP_PRESSURE:
+                from qualification.hil import attended as pressure_trials
                 sequence = pilot_contract.app_pressure_preview(args.action, plan[0]["sha256"])
+                pressure_preview = pressure_trials.select(args.action).preview()
             if regulators:
                 sequence = ["candidate SAFE", "verify retained print limit", "confirm Clear Queue",
                             "confirm Rehome Regulators", "same-image SAFE witness", "release SAFE"]
             print(json.dumps({"action": args.action, "sequence": sequence,
+                              **({"hil_pressure": pressure_preview} if args.action in pilot_contract.APP_PRESSURE else {}),
                               **({"optimized_session": pilot_contract.LC001_OPTIMIZED_SESSION,
                                   "leg_transaction": comparison_key} if comparison_key else {}),
                               "target_policy": pilot_contract.LC001_WIRED_POLICY if args.bench_mode else "rom-serial-and-port",
@@ -2372,7 +2387,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     pressure_trains=args.pressure_trains if args.attended_2104_id else None, reduced_home=args.reduced_home, staged_home=args.staged_home)
                 report["pilot_expires_utc"] = args.pilot_expires_utc
                 if args.action in pilot_contract.APP_PRESSURE:
+                    from qualification.hil import attended as pressure_trials
                     pilot_contract.app_pressure_preview(args.action, report["pilot_candidates"][0]["sha256"])
+                    report["hil_pressure"] = pressure_trials.select(args.action).identity()
                 if regulators and report["pilot_candidates"][0]["sha256"] != pilot_contract.M45_RECOVERY_IMAGE:
                     raise FirmwareWorkflowError("Regulator recovery requires the exact reviewed Pressure image")
         if args.retest_of is not None:
@@ -2419,6 +2436,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         }
         if pilot:
             request.update(pilot_candidates=report["pilot_candidates"], pilot_expires_utc=args.pilot_expires_utc)
+            if args.action in pilot_contract.APP_PRESSURE:
+                request["hil_pressure"] = report["hil_pressure"]
             if attended:
                 request[pilot_contract.ATTENDED_FIXTURES[args.action][0]] = attended_id
                 request["attended_confirmation"] = args.attended_confirmation

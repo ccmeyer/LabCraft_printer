@@ -57,7 +57,10 @@ def collect(permit, session, folder):
     bound = permit.binding
     app_pressure = bound.get("suite") == pressure.SUITE
     if app_pressure:
+        from .hil import attended
         contract.app_pressure_preview(bound["action"], bound["image"])
+        trial = attended.select(bound["action"])
+        trial.require_binding(bound)
         if bound["machine_uuid"] != contract.LC001_MACHINE_UUID or not bound.get("safe_run"):
             raise ValueError("Missing pressure fixture or SAFE witness")
     regulators = bound.get("suite") == recovery.SUITE
@@ -136,7 +139,7 @@ def collect(permit, session, folder):
                                     machine_data_paths=context.paths, authorized_machine_context=context)
             if app_pressure:
                 run_pressure(machine, controller, trace, permit)
-                evidence["host_checks"] = pressure.analyze(trace.events, bound["action"])
+                evidence["host_checks"] = trial.confirm(trace.events)
             else:
                 if regulators:
                     run_recovery(machine, controller, trace, permit)

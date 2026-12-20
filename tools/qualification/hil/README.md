@@ -1,0 +1,92 @@
+# Python HIL pressure cases
+
+Start in [cases.py](cases.py). Each case pairs a sequence with an independent check.
+`sustained(p)` builds a six-stage plan that includes one command for 200 pairs.
+`test_sustained(run)` checks saved progress and timing. Neither function has a port
+or an operator permit.
+
+This local bench variant keeps the application and recorder firmware from 4a5c3c1f. Only the two pressure cases are in scope.
+
+## Try it locally
+
+Use the [Windows worktree environment](../../../docs/windows_worktrees.md) from
+the checkout root. These commands run locally. They need no Pi, firmware build,
+flash, device path or connected printer.
+
+```powershell
+.\env\Scripts\python.exe -m tools.qualification.hil preview sustained
+$trial = .\env\Scripts\python.exe -m tools.qualification.hil simulate sustained | ConvertFrom-Json
+$trial.observed.windows | Format-Table ordinal,name,command_sequences,elapsed_ms
+$trial.observed.perf
+.\env\Scripts\python.exe -m tools.qualification.hil replay sustained $trial.folder
+```
+
+| Case | Stages | Commands | Coverage |
+| --- | ---: | ---: | --- |
+| `startup` | 11 | 15 | Home, enable, individual targets, pause, preset, restart, dry vacuum and stop |
+| `sustained` | 6 | 10 | Home, preset, enable, widths, 200 pairs and stop |
+| `cycle` | 9 | 11 | Three print pressure cycles with the refuel position held at 250 steps. Simulation only. |
+
+- **Preview** expands the entire recipe, including parameters, fixture and stage deadlines. The displayed time budget sums those deadlines and excludes connection and shutdown. The two reference plans must match the existing [attended command lists](../app_pressure_report.py) exactly.
+- **Simulate** uses the real application controller, model, frame builder and Qt reader with an in-memory serial peer. The source checkout provides [the board](../../../tests/fakes/pressure_board.py) and [generated recorder data](../../../tests/fakes/pressure_log.py). A new OS temporary folder holds the app log, raw synthetic inputs and report. A failed collection can leave an incomplete trace. Simulation measures neither physical pressure nor valve timing.
+- **Replay** reads a saved simulation folder or the root of one completed attended pressure campaign. The latter must contain `timing.json`, `pressure-performance.log` and exactly one `attended-<case>/*/roundtrip.json`. Replay checks the original transaction, suite, image, host checks, SAFE witnesses, restoration records and all three recorder sessions. It never opens serial or changes the inputs. Save stdout to a new external file to retain another analysis. A replay cannot establish the current state of a printer.
+
+Reports identify source, case and check revisions, plan digest, analyzer version,
+input digests, original outcome when available, independent app replay and new
+findings. Stage event indices are zero-based and inclusive. Elapsed milliseconds
+are from first command to last event in the stage. Recorder gaps are in
+microseconds. Empty intervals have a count of zero and null statistics.
+
+| Exit | Outcome |
+| --- | --- |
+| 0 | The offline checks passed. |
+| 1 | Collection, evidence validation or a check failed. |
+| 2 | Review a screening threshold. Invalid CLI arguments also use 2. |
+
+## Change a test
+
+To repeat the simulated cycle, change the loop in `cycle_print_pressure`, the
+expected number of changes in its check, the case revision and the plan test.
+The [builder](plans.py) accepts a bounded subset of application operations.
+Changing either reference plan breaks its comparison with the existing command
+list. Keep new experiments separate from the approved workloads.
+
+For a new analysis of the same data, change just the check and increment
+`check_revision`. Replay the old folder. The check receives frozen observations
+and should use assertions and return nothing. Optimized Python is rejected.
+Missing or inconsistent evidence prevents a pass even if the case check would
+accept it. For example, a report of 75 completed and 0 remaining during a
+200-pair command passes the old monotonicity check and fails the new sum check.
+The positive fixture reports 75 and 125.
+
+The recorder verifier enforces counts and minimum gaps. The separate
+[review thresholds](../../../docs/tmc2208_production_reliability_plan.md#L558)
+screen peak gaps, rate and selected latency measurements. Host ACK and status
+peaks appear in both modes. Only archived bench runs use Pi host timing thresholds.
+Stalls and stage deadlines apply in both modes.
+
+## Attended pressure cases
+
+Only `startup` and `sustained` are connected to the existing
+[attended pressure workflow](../../../docs/pi_development_workflow_plan.md#attended-app-pressure-checks).
+Use its timed wrapper and exact recorder bench revision for dry runs and
+authorized collection. The offline CLI has no hardware switch.
+
+1. Windows expands the recipe. [Admission](attended.py) checks it against the
+   independently maintained command list. The Pi checks the plan identity
+   from its own checkout before flashing. The single-use permit binds it to
+   the existing action, image, machine and SAFE run.
+2. The collector checks the binding before opening the UART. The app executes
+   the frozen stages through its existing frame guard and shutdown path.
+   A contradictory count such as 75/0 stops the workload immediately.
+3. After close, the collector and Pi owner check the app events. The timed
+   wrapper verifies the witness, released restoration, final status and
+   recorder capture before calling the same check used for offline replay.
+   A passing app report alone cannot pass the campaign.
+4. Inspect `timing.json` and its `hil` assessment. Exit 2 can indicate review
+   or failure. A review blocks sign-off. No automatic retry or second case
+   follows. Replay the original folder with the offline command above.
+
+To roll back the integration, revert the HIL-4 change on the development
+branch and retire its bench candidate. Any interrupted hardware session must
+complete the documented released recovery independently of source changes.

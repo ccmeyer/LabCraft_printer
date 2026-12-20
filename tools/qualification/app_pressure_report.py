@@ -108,7 +108,10 @@ def check_window(step, frames):
 
 def analyze(events, action):
     """Independently replay the authorized command order, acceptance and retirement."""
-    plan = steps(action)
+    return _analyze_steps(events, action, steps(action))
+
+
+def _analyze_steps(events, action, plan):
     cases = ["initial", *(s.name for s in plan), "close"]
     if not events or any(a["at_ns"] > b["at_ns"] for a, b in zip(events, events[1:])):
         raise ValueError("Invalid pressure timeline")

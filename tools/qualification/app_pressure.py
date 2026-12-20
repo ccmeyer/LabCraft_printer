@@ -8,15 +8,17 @@ from PySide6.QtWidgets import QApplication
 import Machine_FreeRTOS as mcu
 from . import app_pressure_report as report
 from .app_mcu_suite import ObservedMachine, PORT
+from .hil import attended
+from .hil.replay import progress_sample
 
 
-class PressureMachine(ObservedMachine):
+class _StageMachine(ObservedMachine):
     status_fields = report.FIELDS
 
-    def __init__(self, *args, action, **kwargs):
+    def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.regulator_motion_faulted.connect(lambda fault: self.trace.fail(f"Regulator fault: {fault}"))
-        self.plan = iter(report.steps(action))
+        self.plan = iter(())  # No stage is armed until a concrete machine selects its plan.
         self.expected = []
         self.sent = 0
         self.closing = False
@@ -30,7 +32,9 @@ class PressureMachine(ObservedMachine):
         if (not self._transport_ready or self.closing or self.trace.error or self.expected
                 or self.command_queue.queue or next(self.plan, None) != step):
             raise ValueError("Out-of-order pressure stage or pending command")
-        self.trace.case = step.name
+        # Arming starts the deadline. Until the first TX, a queued status
+        # still belongs to the previous stage and cannot confirm this one.
+        self.armed_name = step.name
         self.deadline = time.monotonic() + step.timeout
         self.expected = list(step.commands)
 
@@ -53,6 +57,7 @@ class PressureMachine(ObservedMachine):
                 name, details = "tx_HELLO", {"session": self._regulator_session}
             elif (self._transport_ready and self.expected and not self.trace.error
                   and time.monotonic() < self.deadline):
+                self.trace.case = self.armed_name
                 command = self.expected.pop(0)
                 code, x, y, z = command
                 self.sent += 1
@@ -77,6 +82,12 @@ class PressureMachine(ObservedMachine):
                 self.trace.fail("Pressure command refused or duplicated")
             self.trace.record("accepted", seq=ack.get("seq32"))
         super()._on_any_ack(ack)
+
+
+class PressureMachine(_StageMachine):
+    def __init__(self, *args, action, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.plan = iter(report.steps(action))
 
 
 def issue(controller, name):
@@ -108,11 +119,17 @@ def issue(controller, name):
 
 def run_pressure(machine, controller, trace, permit):
     action = permit.binding["action"]
-    plan = report.steps(action)
+    trial = attended.select(action)
+    trial.require_binding(permit.binding)
+    return _run_steps(machine, controller, trace, permit, action, trial.steps, issue)
 
+
+def _run_steps(machine, controller, trace, permit, action, plan, dispatch):
+    """The machine independently admits each step and checks every outbound frame."""
     def wait(step, start, deadline):
         cursor = start
         frames, acks = [], []
+        progress_started = False
         last_rx = time.monotonic()
         while time.monotonic() < deadline:
             permit.check()
@@ -127,7 +144,12 @@ def run_pressure(machine, controller, trace, permit):
                 if e["kind"] == "status":
                     report.check_status(e, machine._regulator_session)
                     last_rx = time.monotonic()
+                    if e["case"] != step.name:
+                        continue
                     frames.append(e)
+                    if step.name == "dispense" and "drop_total" in e:
+                        sample = progress_sample(e, machine.sent, report.PAIRS, started=progress_started, index=cursor - 1)
+                        progress_started = progress_started or sample is not None
                     if step.name in ("enable", "print"):
                         report.check_window(step, [e])
                 elif e["kind"] == "accepted":
@@ -140,7 +162,9 @@ def run_pressure(machine, controller, trace, permit):
                     and len(acks) == len(step.commands) and report.settled(step, frames, machine.sent, action)):
                 report.check_window(step, frames)
                 return
-            if machine._transport_ready and time.monotonic() - last_rx > 2.5:
+            # Once armed, losing transport readiness must never disable the
+            # status timeout and leave a powered step waiting for its deadline.
+            if (step.commands or machine._transport_ready) and time.monotonic() - last_rx > 2.5:
                 raise TimeoutError("Pressure status stream stalled")
             time.sleep(0.005)
         raise TimeoutError("Pressure stage deadline exceeded: " + step.name)
@@ -153,7 +177,7 @@ def run_pressure(machine, controller, trace, permit):
             permit.check()
             start = len(trace.events)
             machine.arm(step)
-            if issue(controller, step.name) is False:
+            if dispatch(controller, step.name) is False:
                 raise ValueError("Controller refused " + step.name)
             wait(step, start, machine.deadline)
     finally:
