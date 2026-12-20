@@ -1,4 +1,6 @@
 """M9B. Mock UART through real Qt callbacks, two-well dispatch and durable reload."""
+import errno
+import os
 import struct
 from pathlib import Path
 
@@ -7,6 +9,7 @@ import pytest
 import Machine_FreeRTOS as mfr
 from Controller import Controller
 from DispenseResult import DispenseResult
+from ExecutionResumeStore import conflict_stage
 from test_dispense_receipt_conflict import FULL, SIX, trial
 from test_execution_dispense_recovery import _fake_controller, _open
 from test_regulator_motion_recovery import _outcome, machine
@@ -129,33 +132,14 @@ def _review_once(trial, model, em, count):
     assert not after.get_execution_resume_eligibility().get("review_dispense")
 
 
-# M9B acceptance always runs with --runxfail. Keep the ordinary suite strict
-# about each exact reproduction, including unexpected passes or other errors.
-class MissedPostClearConflict(AssertionError):
-    pass
-
-
-class LostBindingAtFragment(AssertionError):
-    pass
-
-
-class EarlyDispatch(AssertionError):
-    pass
-
-
 @pytest.mark.parametrize("second", [SEVEN, FULL], ids=["seven", "ten"])
-@pytest.mark.xfail(strict=True, raises=MissedPostClearConflict, reason="M9B R3, late conflict after Clear")
 def test_later_status_can_still_dispute_a_cancelled_result(trial, feed, second):
     _clear(trial, feed)
     assert feed(_status(SIX, 0)) == 0
     assert not trial.board._waiting_for_post_clear_status
     assert feed(_status(second, 1)) == 0
     assert not trial.credits and len(trial.sends) == 1
-    model, em = _open(trial.factory, trial.em)
-    if em.get_execution_resume_eligibility().get("review_dispense"):
-        assert not trial.board._transport_fault_report
-        _review_once(trial, model, em, 6)
-        raise MissedPostClearConflict("Approved six and left four despite a contradictory receipt")
+    _, em = _open(trial.factory, trial.em)
     _assert_disputed(trial, em, SIX, second)
 
 
@@ -163,6 +147,8 @@ def _assert_disputed(trial, em, first, last):
     assert trial.board._transport_fault_report and trial.board._tx_paused
     assert not em.get_execution_resume_eligibility().get("review_dispense")
     assert not em.get_execution_resume_eligibility()["can_activate_runtime"]
+    with pytest.raises(RuntimeError):
+        em.review_interrupted_dispense(lambda _: pytest.fail("offered a disputed count"))
     intent, = em.get_authoritative_execution_bundle().resume.intents
     assert intent.dispense.observations == tuple(map(DispenseResult.decode, (first, last)))
     row = _delivery(trial, em)
@@ -178,20 +164,17 @@ def _burst(feed, first, second):
 
 
 @pytest.mark.parametrize("second", [SIX, SEVEN], ids=["repeat", "conflict"])
-@pytest.mark.xfail(strict=True, raises=LostBindingAtFragment, reason="M9B R4, Clear loses pending binding")
 def test_clear_waits_for_fragment_then_resolves_or_disputes(trial, feed, second):
     _clear(trial, feed)
     _burst(feed, SIX, second)
+    trial.board.pump_send_queue()
+    assert trial.board._pending_dispense
+    _, held = _open(trial.factory, trial.em)
+    assert not held.get_execution_resume_eligibility().get("review_dispense")
     assert feed() == 0
     assert not trial.credits and len(trial.sends) == 1
     model, em = _open(trial.factory, trial.em)
     offered = em.get_execution_resume_eligibility().get("review_dispense")
-    if not offered and not trial.board._transport_fault_report:
-        doc = em.get_authoritative_execution_bundle().resume
-        assert not trial.board._pending_dispense and doc.state == "uncertain"
-        intent, = doc.intents
-        assert intent.dispense.result == DispenseResult.decode(SIX)
-        raise LostBindingAtFragment("Only the initial six remain on hold after the reader drains")
     if second == SIX:
         assert offered
         _review_once(trial, model, em, 6)
@@ -199,24 +182,222 @@ def test_clear_waits_for_fragment_then_resolves_or_disputes(trial, feed, second)
         _assert_disputed(trial, em, SIX, second)
 
 
-@pytest.mark.parametrize("second", [
-    FULL,
-    pytest.param(SIX, marks=pytest.mark.xfail(
-        strict=True, raises=EarlyDispatch, reason="M9B R5, next well sent with a buffered fragment")),
-], ids=["repeat", "conflict"])
+@pytest.mark.parametrize("second", [FULL, SIX], ids=["repeat", "conflict"])
 def test_two_queued_status_chunks_preserve_dispatch_order(trial, feed, second):
     _burst(feed, FULL, second)
-    prefix = len(trial.sends), len(trial.credits)
+    trial.board.pump_send_queue()
+    assert len(trial.sends) == 1 and not trial.credits
     assert feed() == 0
     if second == FULL:
         assert len(trial.sends) == 2 and trial.credits == [(trial.wid, trial.sid, 10)]
         return
     _, em = _open(trial.factory, trial.em)
-    if prefix == (2, 1):
-        assert trial.board._transport_fault_report and trial.board._tx_paused
-        assert len(trial.sends) == 2 and len(trial.credits) == 1
-        assert _delivery(trial, em)["credited"] == 0
-        raise EarlyDispatch("The following dispense left before both queued statuses were processed")
-    assert prefix == (1, 0)
     assert len(trial.sends) == 1 and not trial.credits
     _assert_disputed(trial, em, FULL, SIX)
+
+
+def test_late_conflict_after_clear_cannot_reopen_review_on_failed_stage(trial, feed, monkeypatch):
+    _clear(trial, feed)
+    feed(_status(SIX, 0))
+    assert trial.em.get_execution_resume_eligibility()["review_dispense"]
+    stage = conflict_stage(trial.em.execution_resume_file_path)
+    create = os.open
+    attempts = []
+
+    def deny_stage(path, flags, *args, **kwargs):
+        if Path(path) == stage and flags & os.O_CREAT:
+            attempts.append(path)
+            raise OSError(errno.ENOSPC, "stage unavailable")
+        return create(path, flags, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", deny_stage)
+        feed(_status(SEVEN, 1))
+        feed(_status(SIX, 0))
+        trial.board._block_dispatch_for_disconnect()
+    assert len(attempts) == 1 and not stage.exists()
+    assert trial.board._transport_fault_report and not trial.credits and len(trial.sends) == 1
+    _, em = _open(trial.factory, trial.em)
+    assert not em.get_execution_resume_eligibility().get("review_dispense")
+    assert em.get_authoritative_execution_bundle().resume.state == "uncertain"
+    assert _delivery(trial, em)["outstanding"] is None
+
+
+def test_same_session_review_requires_later_verified_idle_status(trial, feed):
+    _clear(trial, feed)
+    feed(_status(SIX, 0))
+    feed(_status(SIX, 1))
+    model, em = _open(trial.factory, trial.em)
+    ctrl = _fake_controller(model)
+    ctrl.machine.array_recovery_boundary = trial.board.array_recovery_boundary
+    assert trial.board.array_recovery_boundary() == (123, trial.seq)
+    with pytest.raises(RuntimeError, match="still report"):
+        Controller.review_interrupted_dispense(ctrl, em, lambda _: pytest.fail("still reporting"))
+    assert not trial.credits and len(trial.sends) == 1
+    # Simulate later, separately completed recovery work in the same session.
+    ctrl.machine.array_recovery_boundary = lambda: (123, trial.seq + 1)
+    assert Controller.review_interrupted_dispense(ctrl, em, lambda _: True)
+    _, reopened = _open(trial.factory, em)
+    assert _delivery(trial, reopened)["outstanding"] == 4
+
+
+@pytest.mark.parametrize("first", [SIX, FULL], ids=["clear", "normal"])
+def test_final_ack_byte_releases_the_correct_action_once(trial, feed, first):
+    if first == SIX:
+        _clear(trial, feed)
+    ack = _frame(bytes([mfr.CMD_QUEUE_ACK, trial.seq])
+                 + _tlv(mfr.ACK_TLV_SEQ32, struct.pack("<I", trial.seq)))
+    assert feed(_status(first, 0) + ack[:-1]) == len(ack) - 1
+    trial.board.execution_timer.timeout.emit()
+    assert not trial.credits and len(trial.sends) == 1
+    assert feed(ack[-1:]) == 0
+    trial.board.execution_timer.timeout.emit()
+    if first == FULL:
+        assert trial.credits == [(trial.wid, trial.sid, 10)] and len(trial.sends) == 2
+    else:
+        model, em = _open(trial.factory, trial.em)
+        _review_once(trial, model, em, 6)
+        assert not trial.credits and len(trial.sends) == 1
+
+
+@pytest.mark.parametrize("first", [SIX, FULL], ids=["clear", "normal"])
+@pytest.mark.parametrize("loss", ["closed", "crc", "deadline", "generation", "delivery"])
+def test_missing_or_untrusted_suffix_never_releases(trial, feed, first, loss, monkeypatch):
+    board = trial.board
+    if first == SIX:
+        _clear(trial, feed)
+    suffix = _frame(bytes([mfr.CMD_QUEUE_ACK, trial.seq]))
+    assert feed(_status(first, 0) + suffix[:2]) == 2
+    reader = board.reader
+    if loss == "closed":
+        assert not reader._read_batch()
+        assert reader.receive_snapshot()["expired_fragments"]
+    elif loss == "crc":
+        board.ser.append_inbound(suffix[2:-1] + bytes([suffix[-1] ^ 1]))
+        assert not reader._read_batch()
+        assert reader.receive_snapshot()["crc_errors"]
+    elif loss == "generation":
+        board.reader = mfr.SerialReader(board.ser)
+        board.reader._record_valid_frame("status")
+        board.reader.complete_frame(1)
+    elif loss == "delivery":
+        reader.fail_delivery()
+        board.ser.append_inbound(suffix[2:])
+        for signal, frame in reader._read_batch():
+            signal.emit(frame)
+    else:
+        start = board._pending_dispense.dispense_drain_started_ns
+        now = start + board._mcu_response_timeout_ms * 1_000_000
+        with monkeypatch.context() as patch:
+            patch.setattr(mfr.time, "monotonic_ns", lambda: now)
+            feed(suffix[2:])
+    board.pump_send_queue()
+    if loss in ("closed", "crc", "deadline"):
+        assert board._transport_fault_report["fault_code"] == "dispense_unverified"
+    board._block_dispatch_for_disconnect()
+    assert not trial.credits and len(trial.sends) == 1
+    _, em = _open(trial.factory, trial.em)
+    assert not em.get_execution_resume_eligibility().get("review_dispense")
+    assert not em.get_execution_resume_eligibility()["can_activate_runtime"]
+    assert _delivery(trial, em)["outstanding"] is None
+
+
+def test_short_read_at_exact_frame_boundary_does_not_hide_a_queued_conflict(trial, feed, monkeypatch):
+    port = trial.board.ser
+    read = port.read
+    with monkeypatch.context() as patch:
+        patch.setattr(port, "read", lambda n: read(min(n, 191)))
+        assert feed(_status(FULL, 0) + _status(SIX, 1)) == 0
+    assert trial.board.reader.receive_snapshot()["read_backlog"]
+    assert not trial.credits and len(trial.sends) == 1
+    feed()
+    _, em = _open(trial.factory, trial.em)
+    _assert_disputed(trial, em, FULL, SIX)
+    assert not trial.credits and len(trial.sends) == 1
+
+
+@pytest.mark.parametrize("first, second", [(SIX, SIX), (SIX, SEVEN), (FULL, FULL), (FULL, SIX)],
+                         ids=["cancel-repeat", "cancel-conflict", "success-repeat", "success-conflict"])
+def test_new_fragment_during_checkpoint_write_defers_release(trial, feed, first, second):
+    board = trial.board
+    if first == SIX:
+        _clear(trial, feed)
+    cmd = board._pending_dispense
+    save = cmd.dispense_writer
+    suffix = _status(second, 1)
+    calls = []
+
+    def save_during_rx(result):
+        calls.append(result)
+        save(result)
+        board.ser.append_inbound(suffix[:1])
+        assert not board.reader._read_batch()
+
+    cmd.dispense_writer = save_during_rx
+    assert feed(_status(first, 0)) == 1
+    assert board._pending_dispense is cmd and not trial.credits and len(trial.sends) == 1
+    assert not trial.em.get_execution_resume_eligibility().get("review_dispense")
+    _, held = _open(trial.factory, trial.em)
+    assert not held.get_execution_resume_eligibility().get("review_dispense")
+    assert not held.get_execution_resume_eligibility()["can_activate_runtime"]
+    feed(suffix[1:])
+    assert calls == [DispenseResult.decode(first)]
+    if first == second == FULL:
+        assert trial.credits == [(trial.wid, trial.sid, 10)] and len(trial.sends) == 2
+        return
+    assert not trial.credits and len(trial.sends) == 1
+    model, em = _open(trial.factory, trial.em)
+    if first == second == SIX:
+        _review_once(trial, model, em, 6)
+    else:
+        _assert_disputed(trial, em, first, second)
+
+
+@pytest.mark.parametrize("first, second", [(FULL, SIX), (SIX, SEVEN)], ids=["full-first", "partial-first"])
+def test_clear_confirmation_itself_can_dispute_an_earlier_chunk(trial, feed, first, second):
+    _clear(trial, feed)
+    feed(_status(first, 1))
+    assert trial.board._waiting_for_post_clear_status
+    feed(_status(second, 0))
+    assert not trial.board._waiting_for_post_clear_status
+    trial.board.pump_send_queue()
+    assert not trial.credits and len(trial.sends) == 1
+    _, em = _open(trial.factory, trial.em)
+    _assert_disputed(trial, em, first, second)
+
+
+def test_late_conflict_total_write_failure_stops_live_review(trial, feed, monkeypatch):
+    _clear(trial, feed)
+    feed(_status(SIX, 0))
+    path = Path(trial.em.execution_resume_file_path)
+    before = path.read_bytes()
+
+    def unavailable(document):
+        raise OSError(errno.EIO, "volume unavailable")
+
+    monkeypatch.setattr(trial.em, "_save_active_execution_resume", unavailable)
+    feed(_status(SEVEN, 1))
+    assert trial.board._transport_fault_report and trial.board._tx_paused
+    assert not trial.credits and len(trial.sends) == 1
+    assert not trial.em.get_execution_resume_eligibility().get("review_dispense")
+    assert trial.board.array_recovery_boundary() is None
+    # No writer can revoke bytes already committed on inaccessible storage.
+    assert path.read_bytes() == before
+
+
+def test_lost_fragment_does_not_hide_a_later_dispute(trial, feed):
+    _clear(trial, feed)
+    ack = _frame(bytes([mfr.CMD_QUEUE_ACK, trial.seq]))
+    assert feed(_status(SIX, 0) + ack[:2]) == 2
+    trial.board.ser.append_inbound(ack[2:-1] + bytes([ack[-1] ^ 1]))
+    assert not trial.board.reader._read_batch()
+    trial.board.pump_send_queue()
+    assert trial.board._transport_fault_report
+    trial.board.ser.append_inbound(_status(SEVEN, 1))
+    batch = trial.board.reader._read_batch()
+    assert len(batch) == 1
+    for signal, frame in batch:
+        signal.emit(frame)
+    _, em = _open(trial.factory, trial.em)
+    _assert_disputed(trial, em, SIX, SEVEN)
+    assert not trial.credits and len(trial.sends) == 1

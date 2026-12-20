@@ -12571,6 +12571,14 @@ class Controller(QObject):
         self.model.validate_dispense_review_rack()
 
         def verify(intent):
+            # CLEAR alone leaves this receipt on both alternating status
+            # chunks. Only a later idle status or a new session ends it.
+            (session, frontier), _ = boundary
+            if session == intent.dispense.session and frontier <= intent.command_seq32:
+                raise RuntimeError(
+                    "The controller can still report this dispense. Reconnect and verify "
+                    "machine recovery before reviewing the interrupted well."
+                )
             if not confirm(intent):
                 return False
             if experiment is not self.model.experiment_model or boundary != self._array_recovery_boundary():

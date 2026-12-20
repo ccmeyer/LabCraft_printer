@@ -15937,9 +15937,10 @@ class ExperimentModel(QObject):
         if updated is document:
             return
         conflict = any(i.dispense and i.dispense.conflicting for i in updated.intents)
-        # A second reader turn can dispute even a retired partial. If storage
-        # then fails completely, the first durable copy must already deny review.
-        hold = (not provisional and not conflict and not result.success and result.phase == "boundary"
+        # A second reader turn can arrive during the checkpoint write. Hold
+        # even a successful receipt until the verified completion handler
+        # retires its intent. A crash in this gap must never offer review.
+        hold = (not provisional and not conflict and result.phase == "boundary"
                 and any(i.intent_id == intent_id and i.dispense and i.dispense.observations
                         for i in document.intents))
         if hold:
@@ -15951,13 +15952,23 @@ class ExperimentModel(QObject):
             # partial receipt is still cached. Revoke that offer immediately.
             active = self._active_authoritative_execution_session
             if conflict and active is not None and active.resume is document:
+                # A later status can dispute a partial released at Clear.
+                # Preserve any existing stage. If creation itself failed,
+                # try to revoke review via the guarded checkpoint path.
+                if (review_candidate(active.bundle)
+                        and not conflict_stage(self.execution_resume_file_path).exists()):
+                    try:
+                        self._save_active_execution_resume(
+                            replace(document, state="uncertain", updated_at_utc=utc_now_text()))
+                    except OSError:
+                        pass  # The original evidence failure still propagates below.
                 active.resume = updated
                 self._reconcile_authoritative_runtime_session()
                 self.set_execution_plan_sync_error(exc)
             raise
         if conflict:
             raise ValueError("Conflicting terminal dispense results. Hold the plate for investigation.")
-        if hold and document.state == "printing" and len(document.intents) == 1:
+        if hold and not result.success and document.state == "printing" and len(document.intents) == 1:
             def close_observation():
                 # Only the live owner of this exact write can release it. A
                 # reload, hard abort or another write voids the callback.
