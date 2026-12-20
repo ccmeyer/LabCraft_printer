@@ -7,6 +7,7 @@
 #if LC_PRESSURE_QUALIFICATION == 1
 #include "PressurePerformance.h"
 struct PressureAdmission;
+struct PressureControlSample;
 
 namespace PressureProbe {
 using PressurePerformance::Stamp;
@@ -29,7 +30,9 @@ void statusPaused(bool paused);
 Tx attempt(uint8_t chunk);
 void result(uint8_t chunk, Tx tx, bool success);
 void loop(uint8_t port, bool restart = false);
-void sensor(uint8_t port, bool accepted);
+void acceptedSample(uint8_t port);
+void rejectedSample(uint8_t port, const PressureControlSample& sample,
+                    bool selectFailed, uint8_t halStatus, uint32_t halError);
 void denied(uint8_t port, Hold reason);
 void newTrain(unsigned peakPairs);
 void missedFreshness(uint8_t port);

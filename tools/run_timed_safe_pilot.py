@@ -397,6 +397,8 @@ def execute(args, parent, *, started, started_utc, run=invoke):
         return 0
     except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, KeyboardInterrupt) as exc:
         record.update(status="failed", error=str(exc) or type(exc).__name__)
+        if isinstance(exc, performance.RejectedSamples):
+            record["pressure_rejection"] = exc.evidence
         if open_air and getattr(args, "reduced_home", False):
             try:
                 original = receipt(root / pilot_step, "*/roundtrip.json")

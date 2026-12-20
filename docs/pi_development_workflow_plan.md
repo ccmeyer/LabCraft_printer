@@ -1389,6 +1389,16 @@ fails the campaign. A screening excursion returns exit code 2 with status
 grant. Earlier captures without HIL identities remain readable offline only.
 Reanalysis reads saved files and never reissues commands.
 
+If the recorder rejects a sample before assessment, the campaign fails
+even when the app completed all commands. The timed report can then lack
+both `performance` and `hil`. For a complete capture with rejected samples,
+`pressure_rejection` records the log digest, affected generations, counts
+and maximum accepted sample gaps in port order. Replay validates the raw
+log and reports the failure. An older failed report without a saved digest
+cannot bind the recorder bytes and cannot become a pass. See the
+[offline v3 diagnostics](hil_6e3d1_rejections.md). The new build has no
+attended authorization or image pin.
+
 ### LAB-18 attended open-air 2104
 
 The ordinary timed pilot requires the `timer_2104=1` image marker and live probe before an open-air run. [PressureHome](#reduced-threshold-automatic-home) uses a mutually exclusive marker and grant. Earlier reports without timer evidence remain historical. Keep their original verdicts. A new candidate needs a separate review of its passive image pin before use.

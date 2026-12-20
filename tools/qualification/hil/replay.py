@@ -175,7 +175,7 @@ def observations(plan, events, checks, session, *, synthetic):
     limits = dict(phase=75000, pulseP=110000, pulseR=110000, freshP=15000, freshR=15000,
                   loopP=6000, loopR=6000, dispatch=2000, ackwait=50000, statusTx=25000,
                   statusGap=85000)
-    if session.get("recorder_version") == 2:
+    if session.get("recorder_version") in (2, 3):
         peaks.update(update=session["update_max_us"], critical=max(session["critical_max_us"].values()),
                      stack_scan=session["scan_us"])
         limits.update(update=5, critical=25, stack_scan=5000)
@@ -197,7 +197,7 @@ def assess(case, plan, events, checks, session, *, synthetic, campaign=None):
     run, peaks, review = observations(plan, events, checks, session, synthetic=synthetic)
     report = dict(analyzer=ANALYZER, status="failed", observed=asdict(run), peaks_us=peaks,
                   review=review, check=case.check.__name__)
-    if session.get("recorder_version") == 2:
+    if session.get("recorder_version") in (2, 3):
         if not synthetic:
             from .peaks import screen_campaign
             if not campaign or len(campaign) != 3 or campaign[1] != session:

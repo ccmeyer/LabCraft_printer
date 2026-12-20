@@ -155,14 +155,15 @@ STACK_WORDS = {
 
 
 def screen_campaign(sessions, trains=(), *, app=False):
-    """Screen a verified v2 capture after restoration. Keep excursions distinct from invalid evidence."""
+    """Screen a verified peak capture. Keep excursions distinct from invalid evidence."""
     from statistics import median
 
     if len(sessions) != (3 if app else 1 + 2 * len(trains) if trains else 6):
-        raise ValueError("Incomplete v2 campaign")
+        raise ValueError("Incomplete peak campaign")
     review, spans = [], []
+    version = sessions[0]["recorder_version"]
     for gen, session in enumerate(sessions, 1):
-        if session["generation"] != gen or session["recorder_version"] != 2:
+        if version not in (2, 3) or session["generation"] != gen or session["recorder_version"] != version:
             raise ValueError("Mixed recorder generations")
         prefix = f"Generation {gen}"
         for name, free in session["stack_words"].items():

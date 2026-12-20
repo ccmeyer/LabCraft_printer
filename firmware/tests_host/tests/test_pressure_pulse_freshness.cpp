@@ -6,12 +6,71 @@
 #include "PressureCadence.h"
 #include "PressureQualification.h"
 #include "PressurePerformance.h"
+#include "PressureRejection.h"
 #include "DiagnosticResultEmitter.h"
 #include <initializer_list>
 
 #include "PressureLimitTrial.h"
 
 TEST_GROUP(PressureResponse) {};
+
+TEST(PressureResponse, FirstRejectedConversionSurvivesLaterFailuresAndTimerWrap) {
+  using namespace PressurePerformance;
+  Measurements m{};
+  PressureChannel channel{};
+  FirstRejection first{};
+  const auto cfg = pressureValidation(0, false, true, false);
+  CHECK(channel.observe(true, 1700, 2, cfg));
+  first.observe(m, 0, {8, 2}, 0, channel.sample, false, 0, 0, true);
+  CHECK_EQUAL(0, first.reason);
+  m.starts[0] = 7;
+  m.starts[1] = 6;
+  CHECK(channel.observe(true, 2250, 12, cfg));
+  CHECK(!channel.sample.valid);
+  first.observe(m, UINT32_MAX - 3u, {11, 12}, 0, channel.sample, false, 0, 0, true);
+  channel.reject(PressureChannel::Reason::Acquisition);
+  m.starts[1] = 7;
+  first.observe(m, 0, {99, 32}, 1, channel.sample, true, 3, 4, false);
+  CHECK_EQUAL(3, first.reason);
+  CHECK_EQUAL(2250, first.incoming);
+  CHECK_EQUAL(1700, first.previous);
+  CHECK_EQUAL(16u, first.elapsedMs);
+  CHECK_EQUAL(11u, first.timerUs);
+  CHECK_EQUAL(0, first.port);
+  CHECK(first.active && !first.selectFailed);
+  CHECK_EQUAL(7u, first.starts[0]);
+  CHECK_EQUAL(6u, first.starts[1]);
+  CHECK_EQUAL(0, first.halStatus);
+  CHECK_EQUAL(0u, first.halError);
+}
+
+TEST(PressureResponse, PreserveSelectionReadAndSensorStatusEvidenceAcrossSessions) {
+  using namespace PressurePerformance;
+  Measurements m{};
+  FirstRejection first{};
+  PressureChannel channel{};
+  const auto cfg = pressureValidation(1, false, false, false);
+  CHECK(channel.observe(true, 1650, 0, cfg));
+  for (bool select : {true, false}) {
+    first = {};
+    if (select) channel.reject(PressureChannel::Reason::Acquisition);
+    else CHECK(!channel.observe(false, 0xffff, 5, cfg));
+    first.observe(m, 0, {80, 5}, 1, channel.sample, select, 3, 32, false);
+    CHECK_EQUAL(4, first.reason);
+    CHECK_EQUAL(1, first.port);
+    CHECK_EQUAL(0, first.incoming);
+    CHECK_EQUAL(1650, first.previous);
+    CHECK(first.selectFailed == select && !first.active);
+    CHECK_EQUAL(3, first.halStatus);
+    CHECK_EQUAL(32u, first.halError);
+  }
+  first = {};
+  CHECK(!channel.observe(true, 0x8678, 10, cfg));
+  first.observe(m, 0, {85, 10}, 1, channel.sample, false, 0, 0, false);
+  CHECK_EQUAL(5, first.reason);
+  CHECK_EQUAL(0x8678, first.incoming);
+  CHECK_EQUAL(1650, first.previous);
+}
 
 TEST(PressureResponse, ProbeKeepsOneRecordingForCollectorHelloRetries) {
   using namespace PressurePerformance;

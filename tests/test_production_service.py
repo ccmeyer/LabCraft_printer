@@ -130,6 +130,9 @@ def test_only_reviewed_trace_export_images_require_snapshots():
             contract.recorder_version(invalid)
     with pytest.raises(ValueError, match="Unreviewed v2"):
         contract.check_pressure_profile(b"pressure_session_probe trace_2104=1 begin v=2 id=0", 1)
+    for marker in (b"begin v=3 id=", b"[Perf] %u reject id="):
+        with pytest.raises(ValueError, match="Unreviewed v3"):
+            contract.check_pressure_profile(b"pressure_session_probe trace_2104=1 " + marker, 1)
 
 
 def test_pressure_capture_never_starts_with_wrong_image_or_revoked_permit(tmp_path, monkeypatch):

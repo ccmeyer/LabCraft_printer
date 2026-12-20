@@ -132,6 +132,7 @@ def test_refuse_bad_performance(tmp_path, key, change):
     (report.STARTUP, None), (report.SUSTAINED, None), (report.STARTUP, "binding"), (report.STARTUP, "no_log"),
     (report.SUSTAINED, "review"), (report.SUSTAINED, "minimum"), (report.SUSTAINED, "checks"),
     (report.STARTUP, "v2"), (report.SUSTAINED, "v2"), (report.STARTUP, "v2_old_log"),
+    (report.SUSTAINED, "v2_rejection"),
     (report.SUSTAINED, "v2_status"), (report.SUSTAINED, "v2_stamp"), (report.SUSTAINED, "v2_preflight"), (report.SUSTAINED, "legacy_new_log"),
 ])
 def test_replay_on_windows(campaign, tmp_path, qapp, monkeypatch, action, fault):
@@ -185,6 +186,8 @@ def test_replay_on_windows(campaign, tmp_path, qapp, monkeypatch, action, fault)
         if fault == "v2_status":
             sent[0] += 1
         log_data = peak_fixture(ids, startup=not pairs, sent=sent)[0]
+        if fault == "v2_rejection":
+            log_data = log_data.replace("port=0 rejects=0 starts=200", "port=0 rejects=1 starts=200")
     else:
         log_data = perf_data(ids, pairs)
     if fault == "minimum":
@@ -200,6 +203,42 @@ def test_replay_on_windows(campaign, tmp_path, qapp, monkeypatch, action, fault)
         assert campaign.calls[-1] == "final-status" and action not in campaign.calls
         return
     assert campaign.calls[-1] == "final-status" and campaign.calls.count(action) == 1
+    if fault == "v2_rejection":
+        assert code == 2 and timing["status"] == "failed"
+        assert "hil" not in timing and "performance" not in timing
+        assert timing["error"] == "Rejected or missing pressure samples"
+        folder = tmp_path / args.run_id
+        recorder = folder / "pressure-performance.log"
+        recorder.write_bytes(path.read_bytes())
+        case = cases.CASES["sustained"]
+        result = evidence.replay(case, folder)
+        assert result["status"] == "failed" and result["reference"] == "passed"
+        assert result["original_assessment"]["status"] == "failed"
+        assert result["original_assessment"]["error"] == timing["error"]
+        assert result["pressure_rejection"] == timing["pressure_rejection"]
+        assert result["recorder_digest_bound"] is True and "Rejected" in result["error"]
+        session, = result["pressure_rejection"]["sessions"]
+        assert session["generation"] == 2 and session["rejects"] == [1, 0]
+        assert session["first_rejection"] is None
+        recorder.write_bytes(path.read_bytes().replace(b"rejects=1", b"rejects=2"))
+        assert "differs from archived rejection" in evidence.replay(case, folder)["error"]
+        # Original .3d had a failed timed report and no saved recorder digest.
+        timing.pop("pressure_rejection")
+        (folder / "timing.json").write_text(json.dumps(timing))
+        recorder.write_bytes(path.read_bytes())
+        result = evidence.replay(case, folder)
+        assert result["status"] == "failed" and result["recorder_digest_bound"] is False
+        assert result["error"].endswith(timing["error"]) and result["checks"] == checks
+        recorder.write_bytes(path.read_bytes().replace(b"rejects=1", b"rejects=0"))
+        assert "cannot be cleared" in evidence.replay(case, folder)["error"]
+        recorder.write_bytes(path.read_bytes())
+        tampered = dict(timing, status="passed")
+        (folder / "timing.json").write_text(json.dumps(tampered))
+        assert "Incomplete archived" in evidence.replay(case, folder)["error"]
+        timing["passive_startup"]["wait_us"] += 1
+        (folder / "timing.json").write_text(json.dumps(timing))
+        assert "startup evidence" in evidence.replay(case, folder)["error"]
+        return
     if fault in ("v2_old_log", "legacy_new_log", "v2_stamp", "v2_preflight", "v2_status"):
         assert code == 2 and timing["status"] == "failed"
         reason = {"v2_stamp": "live v2", "v2_preflight": "preflight", "v2_status": "status totals"}

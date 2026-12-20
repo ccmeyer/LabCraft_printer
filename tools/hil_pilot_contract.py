@@ -316,6 +316,8 @@ def service_image_allowed(digest):
 
 def check_pressure_profile(data, count, reduced_home=False, staged_home=None):
     pressure_confirmation(count, reduced_home, staged_home)
+    if b"begin v=3 id=" in data or b"[Perf] %u reject id=" in data:
+        raise ValueError("Unreviewed v3 pressure image")
     if ((b"begin v=2 id=" in data or b"peaks pairs=" in data)
             and hashlib.sha256(data).hexdigest() != HIL6E_RECORDER_IMAGE):
         raise ValueError("Unreviewed v2 pressure image")
