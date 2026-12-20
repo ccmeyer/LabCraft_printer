@@ -14,8 +14,8 @@ change or hardware grant is part of this handoff.
    the accepted .3a repeat and the successful .3b active train. The .3b
    first SAFE again exceeded two thresholds. Keep both original verdicts
    and logs. The handshake versus status-send interaction remains a
-   hypothesis. HIL owns central startup synchronization before .3c/.3d,
-   including retries, repeated HELLO and ordinary connection behavior. Record
+   hypothesis. The shared wait was present in [the .3c startup archive](m9b3_review.md#c03-offline-evidence).
+   Keep .3d separate, including retries and ordinary connection behavior. Record
    old/new collector revisions, exact plan and image, first SAFE timeline,
    dispatch and ACK wait, status intervals, sample gaps, flags, workload
    and restoration. Separate setup cost from steady-state cost. Never drop
@@ -23,9 +23,12 @@ change or hardware grant is part of this handoff.
 2. **Reliability first for tracked work.** Recheck the
    [mock UART suite](../tests/test_recovery_reader_boundaries.py) and
    original 75 independent cases unmasked on any future combined tree.
-   On `85f21fa3`, 72 passed and three assertions expect premature release.
-   Review the [proposed replacements](m9b2_review.md#independent-checks)
-   before editing any shared tests. Require a durable hold through Clear
+   At [5d169d25](m9b3_review.md#verification), the 20 standalone cases pass. The 75 frozen tests still
+   have three assertions expecting premature release. The owner approved
+   the stricter policy. Review the [proposed replacements](m9b2_review.md#independent-checks)
+   independently. Include both result orders, invalid reason, duplicate
+   fields, an unusable first receipt, actual controller teardown, storage
+   failures and reopening. Require a durable hold through Clear
    and shutdown, including total storage loss and termination. Capture the
    later non-dispense ACK and completed status, or both shutdown ACKs and
    synchronized fresh session, before testing explicit review on reopen.

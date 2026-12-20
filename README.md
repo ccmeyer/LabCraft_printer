@@ -20,7 +20,8 @@ Recover the machine separately from deciding what remains on the plate.
 
 ## Review an interrupted plate
 
-In **Experiment Design**, open the **original experiment** and select
+Keep the original experiment open while verification is pending.
+In **Experiment Design**, select the original experiment and open
 **Recovery and History…**. You can inspect the saved plate even while
 disconnected. Check the plan ID and revision. Filter the table by status
 or select **Flagged suspect**. Counts refer to a specific well and stock.
@@ -43,16 +44,25 @@ queue cannot settle a conflict. Keep the plate on hold, export the recovery
 report and retain the complete original experiment folder for investigation.
 Do not edit the checkpoint or repeat the well.
 
-**Interrupted dispense with a saved count.** The reader can receive a second
-result after the controller retires the command. The app keeps the first
-interrupted pair count on hold while it checks for conflicting results.
-An ordinary disconnect or confirmed Clear can make an undisputed result
-eligible for review once received frames have been processed. Neither action
-credits the well. If the app exits too soon, the connection fails, or the
-app cannot save evidence, the plate may remain on hold even after restart.
-Preserve the folder and investigate any reported write failure, including
-one from an earlier app version. A single saved count cannot rule out a
-dispute that failed to save.
+**Interrupted dispense with a saved count.** A second report can still
+arrive after Clear. Follow the message on the main window or in Experiment
+Design. Keep emergency controls available at all times.
+
+| Message | What to do |
+| --- | --- |
+| Waiting for delivery verification | Keep the app and experiment open. Select **Cancel** if warned before exiting, starting a new experiment or replacing the loaded plate. Complete the usual machine recovery. If needed, use **Disconnect** and reconnect to the same controller on the same port without exiting. |
+| Delivery review available | Open **Recovery and History…**. Complete machine and rack checks before deciding whether to approve the count. Approval never starts printing. |
+| Delivery unresolved | Hold the plate. Preserve the entire original folder and incident records for investigation. Do not repeat the well, edit the checkpoint or guess the remaining count. |
+
+The app needs a later acknowledged and completed non-dispensing command
+during recovery or a verified shutdown and fresh synchronized session.
+Clear or idle alone cannot release a count. Do not command extra work to
+force verification. Disconnect and emergency procedures remain available.
+If the app loses the live evidence before verification, a restart cannot
+recover it. An invalid receipt or multiple result fields in one status
+also prevent review. Investigate any failed evidence write, including
+one from an earlier version. A single saved count cannot rule out an
+unsaved dispute.
 
 **Missing checkpoint.** An active plate with zero saved progress may already
 have received liquid. If its checkpoint is missing, keep the plate on hold

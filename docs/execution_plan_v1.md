@@ -839,9 +839,15 @@ offer the interrupted count for review.
    a new reader, a different negotiated session and its synchronized
    zero-counter idle status. A timeout or broken connection cannot suffice.
 
-Both paths require the reader to drain and the original held checkpoint
-to remain unchanged. Combined, print-only and refuel-only dispense commands
-are blocked while the app is waiting. Complete machine recovery, homing,
+Both paths require the reader to drain and the original experiment and
+held checkpoint to remain unchanged. The app distinguishes a missing
+field from an invalid result or multiple receipt fields in one status.
+Unusable evidence revokes the live release even during shutdown and
+reconnection. A valid matching receipt in a separate frame is harmless.
+The loaded plate blocks combined, print-only and refuel-only dispenses
+while delivery is unresolved or awaiting approval. The only exception
+before any observation is transmission of the originally bound command.
+Complete machine recovery, homing,
 rack and file checks before approval. Approving six of ten leaves four.
 Declining credits nothing. Resuming printing is a separate decision.
 
@@ -853,6 +859,12 @@ unreviewable. Reconnecting after an application restart cannot reconstruct
 the missing proof. Keep that plate on hold and preserve the entire folder
 and incident records. Never edit the checkpoint or replay the allocation.
 The new rule cannot establish the history of files released by older apps.
+
+See the [operator states](../README.md#review-an-interrupted-plate) and
+[M9B.3 evidence](m9b3_review.md). Exit and plate replacement default to
+Cancel while verification is pending. A normal disconnect keeps the
+original experiment open. Browsing a detached editor draft does not
+replace it. Explicit abort remains terminal.
 
 Synchronous simulated completions supplied directly with all four counters
 at the command can be final immediately. Physical status delivery always

@@ -12,12 +12,13 @@ the production application and independent observations. Retain the two
 existing single-port staging profiles. Finish on the exact Production bytes
 with a loaded plate. No new MCU sequence is proposed for implementation now.
 
-**M9B.2 review hold.** See the [recovery tests and M9C evidence review](m9b2_review.md)
-and [B14 handoff](m9b_hil_handoff.md). Review the new durable hold and the
-three independent expectations it changes before integration. HIL-6E.3a
-and the active portion of .3b have owner acceptance. The initial SAFE
-timing alerts remain open. The HIL owner is centralizing startup before
-.3c/.3d. C05 is deferred and independent electrical evidence remains open.
+**M9B.3 review hold.** The owner approved the [M9B.2 release conditions](m9b2_review.md#release-conditions).
+See the [application regressions and C03 evidence](m9b3_review.md) and
+[B14 handoff](m9b_hil_handoff.md). Keep B08 open pending independent
+verification. HIL-6E.3a and the active portion of .3b have owner acceptance.
+The .3c startup archive passed offline review for the measured bench pair.
+Retain the earlier first-SAFE timing flags. C04 and independent electrical
+measurements remain open.
 
 ## Scope and evidence credit
 
@@ -40,7 +41,8 @@ timing alerts remain open. The HIL owner is centralizing startup before
   The separate `codex/hil-6e-pressure-bench` Pressure v2 image is identified by
   `147be650f9ad5ed2511495b4069f6f548db5942a52b36e1b573d407af5080e79`
   and stamp Dec 19 2026 20:17:16. Both .3a and .3b reference bench
-  `f2e06f8d`. These are three distinct images. No release pairing is selected.
+  `f2e06f8d`. Startup .3c used the same Pressure image on `20cd872e`
+  with shared SAFE synchronization. No release pairing is selected.
 - HIL-6E reports 75 independent recovery passes, including the original
   10-then-6 dispute, late 6-then-10 storage failure and seven new boundary
   cases. Its 663-test reliability run and other suites overlap. Older HIL-5D
