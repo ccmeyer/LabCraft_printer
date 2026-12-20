@@ -1,4 +1,4 @@
-"""The first SAFE in each Pressure v2 campaign must see an idle post-HELLO queue."""
+"""The first SAFE in each Pressure v2 or v3 campaign must see an idle post-HELLO queue."""
 import json
 from pathlib import Path
 import re
@@ -180,37 +180,40 @@ def test_replay_rejects_incomplete_or_misbound_check(change):
     ("attended-2019", False, False), ("attended-2002", False, False), ("roundtrip", False, False),
 ])
 def test_startup_depends_on_scope_and_pinned_image(action, service, eligible):
-    for image in (contract.HIL6E_RECORDER_IMAGE, contract.M45_RECORDER_IMAGE, contract.PRODUCTION_SERVICE_IMAGE,
+    for image in (contract.HIL6E_RECORDER_IMAGE, contract.HIL6E_V3_IMAGE, contract.M45_RECORDER_IMAGE,
+                  contract.PRODUCTION_SERVICE_IMAGE,
                   contract.REDUCED_HOME_IMAGE, *contract.STAGED_IMAGES.values(), "unknown"):
         profile = contract.pressure_profile(action, image, production_service=service)
-        assert profile["candidate_waits_for_idle_status"] is (eligible and image == contract.HIL6E_RECORDER_IMAGE)
+        pinned = image in (contract.HIL6E_RECORDER_IMAGE, contract.HIL6E_V3_IMAGE)
+        assert profile["candidate_waits_for_idle_status"] is (eligible and pinned)
         assert profile["cp2102_capture"] is (eligible and contract.performance_image(image))
 
 
 @pytest.mark.parametrize("option", ["production-service", "open-air", "startup", "sustained"])
-@pytest.mark.parametrize("v2", [True, False])
-def test_timed_preview_uses_shared_profile(monkeypatch, tmp_path, capsys, option, v2):
+@pytest.mark.parametrize("version,digest", [
+    (1, contract.M45_RECORDER_IMAGE), (2, contract.HIL6E_RECORDER_IMAGE), (3, contract.HIL6E_V3_IMAGE),
+])
+def test_timed_preview_uses_shared_profile(monkeypatch, tmp_path, capsys, option, version, digest):
     from uuid import uuid4
     from test_timed_safe_pilot import runner
 
-    digest = contract.HIL6E_RECORDER_IMAGE if v2 else contract.M45_RECORDER_IMAGE
     monkeypatch.setattr(runner.firmware, "local_pilot_images", lambda *a, **kw: [{"sha256": digest}])
     monkeypatch.setattr(runner, "invoke", lambda *a, **kw: pytest.fail("dispatched during preview"))
     assert runner.main(["--dry-run", "--pi-host", "offline.invalid", "--run-id", str(uuid4()),
                         "--output-root", str(tmp_path), "--" + option + "-candidate", "a"*40]) == 0
     preview = json.loads(capsys.readouterr().out)
-    assert preview["candidate_waits_for_idle_status"] is v2
+    assert preview["candidate_waits_for_idle_status"] is (version >= 2)
     assert preview["recovery_reserve_s"] == 600
     assert preview["cp2102_capture"] is True
-    assert preview["recorder_version"] == (2 if v2 else 1)
+    assert preview["recorder_version"] == version
     assert preview["sequence"][0] == "candidate SAFE"
     assert preview["sequence"][-1] == "release SAFE"
 
 
 @pytest.mark.parametrize("action", ["safe-pilot", "attended-2104", *contract.APP_PRESSURE])
-@pytest.mark.parametrize("damage", ["missing", "late", "changed-run", "different-image", "wrong-role", "corrupt"])
-def test_expected_startup_cannot_be_downgraded(action, damage):
-    image = contract.HIL6E_RECORDER_IMAGE
+@pytest.mark.parametrize("image", [contract.HIL6E_RECORDER_IMAGE, contract.HIL6E_V3_IMAGE])
+@pytest.mark.parametrize("damage", ["missing", "late", "changed-run", "different-image", "swap", "wrong-role", "corrupt"])
+def test_expected_startup_cannot_be_downgraded(action, damage, image):
     service = action == "safe-pilot"
     key = "production_service" if service else action.replace("-", "_")
     stage = dict(role="candidate-1", artifact_sha256=image, collector_evidence={"sha256": "abc"},
@@ -227,6 +230,9 @@ def test_expected_startup_cannot_be_downgraded(action, damage):
         remote[key]["prior_run_id"] += 1
     elif damage == "different-image":
         stage["artifact_sha256"] = contract.M45_RECORDER_IMAGE
+    elif damage == "swap":
+        stage["artifact_sha256"] = (contract.HIL6E_V3_IMAGE if image == contract.HIL6E_RECORDER_IMAGE
+                                    else contract.HIL6E_RECORDER_IMAGE)
     elif damage == "wrong-role":
         stage["role"] = "released-restore"
     else:

@@ -149,20 +149,60 @@ INTERVALS = "loopP loopR freshP freshR dispatch ackwait statusTx statusGap pulse
 SECTIONS = "sample target response quiet recovery admission arm".split()
 
 
+class RejectedSamples(ValueError):
+    """A complete recorder stream with a disqualifying sensor rejection."""
+
+    def __init__(self, digest, sessions):
+        super().__init__("Rejected or missing pressure samples")
+        self.evidence = dict(sha256=digest, sessions=[
+            dict(generation=s["generation"], run_id=s["run_id"], rejects=s["rejects"],
+                 max_sample_gap_us=[s["intervals"][k]["max_us"] for k in ("freshP", "freshR")],
+                 first_rejection=s.get("first_rejection"))
+            for s in sessions if any(s["rejects"])
+        ])
+
+
+def _first_rejection(take, identity, elapsed, rejects, starts):
+    # One shared slot per generation. A valid conversion can never supply a
+    # select/read failure. A failed transaction cannot supply a raw word.
+    values = take("reject " + identity + r" port=([01]) reason=([1-5]) ms=(\d+) timer_us=(\d+)"
+                  r" raw=(\d+),(\d+) select=([01]) hal=([0-3]),(\d+) active=([01]) starts=(\d+),(\d+)")
+    port, reason, ms, timer, word, previous, select, status, error, active, p, r = map(int, values)
+    # PressureChannel uses a 250-count step limit and a 7000-count ceiling.
+    # Without a vacuum flag only the outer refuel envelope can be checked.
+    low = 240 if port == 1 and active else 1200
+    # At 20 Hz the first start can be immediate. Allow the recorder's 2 ms
+    # coarse-clock tolerance on subsequent 25 ms minimum start intervals.
+    if (not rejects[port] or ms > elapsed or max(ms, timer, error) > 0xffffffff
+            or (p + r - 1) * 25 > ms + 2
+            or word > 0xffff or previous > 0x3fff or p > starts[0] or r > starts[1]
+            or not r <= p <= r + 1 or (reason == 4) != bool(status)
+            or (not status and (select or error)) or (status and word)
+            or (reason == 5) != bool(word >> 14)
+            or (reason == 1 and word >= 1200) or (reason == 2 and word <= 7000)
+            or (reason == 3 and (not previous or abs(word - previous) <= 250 or not low <= word <= 7000))):
+        raise ValueError("Inconsistent first pressure rejection")
+    names = {1: "rail_low", 2: "rail_high", 3: "spike", 4: "acquisition", 5: "sensor_status"}
+    return dict(port=port, reason=names[reason], elapsed_ms=ms, timer_us=timer,
+                incoming_raw=None if status else word, previous_raw=previous,
+                operation="select" if select else "read", hal_status=status, hal_error=error,
+                regulating=bool(active), starts=[p, r])
+
+
 def verify(path, runs, *, open_air=False, export_points=False, app_pairs=None, recorder_version=1):
     """Replay only after restoration. Missing, interrupted or mixed sessions never qualify."""
     # Select the format from the reviewed image, never the log.
-    if type(recorder_version) is not int or recorder_version not in (1, 2):
+    if type(recorder_version) is not int or recorder_version not in (1, 2, 3):
         raise ValueError("Unsupported pressure recorder")
-    v2 = recorder_version == 2
-    if v2:
+    has_peaks = recorder_version >= 2
+    if has_peaks:
         if __package__:
             from .qualification.hil.peaks import read_windows
         else:
             from qualification.hil.peaks import read_windows
         if (any(type(r) is not int or not 0 < r < 2**32 for r in runs)
                 or (open_air and (len(runs) < 3 or len(runs) % 2 == 0 or not export_points))):
-            raise ValueError("Invalid v2 recorder identities or workload")
+            raise ValueError("Invalid recorder identities or workload")
     if app_pairs is not None and (type(app_pairs) is not int or app_pairs not in (0, 200)
                                   or open_air or export_points or len(runs) != 3):
         raise ValueError("Invalid pressure app workload")
@@ -201,22 +241,25 @@ def verify(path, runs, *, open_air=False, export_points=False, app_pairs=None, r
             raise ValueError("Unexpected live task inventory")
         attempts_a, attempts_b, sent_a, sent_b = map(int, take(
             r"status attempts=(\d+),(\d+) sent=(\d+),(\d+) pending=0"))
-        if v2 and ((sent_a, sent_b) != (attempts_a, attempts_b) or (app_work and not (sent_a and sent_b))):
+        if has_peaks and ((sent_a, sent_b) != (attempts_a, attempts_b) or (app_work and not (sent_a and sent_b))):
             raise ValueError("Inconsistent status traffic")
         rejects, starts, gaps = [], [], {}
         for port in (0, 1):
             value, fired = take(fr"port={port} rejects=(\d+) starts=(\d+) holds=\d+(?:,\d+){{6}}")
             rejects.append(int(value))
             starts.append(int(fired))
+        first = None
+        if recorder_version == 3 and any(rejects):
+            first = _first_rejection(take, identity, int(elapsed), rejects, starts)
         totals, tails = [], {}
         for name in INTERVALS:
             count, low, mean, high, bins = take(name + r" n=(\d+) us=(\d+),(\d+),(\d+) bins=(\d+(?:,\d+){5})")
             if sum(map(int, bins.split(","))) != int(count):
                 raise ValueError("Inconsistent interval histogram")
-            if app_pairs is not None or v2:
+            if app_pairs is not None or has_peaks:
                 frequencies = list(map(int, bins.split(",")))
                 tails[name] = frequencies[-1]
-                if v2 and name in ("phase", "pulseP", "pulseR") and (
+                if has_peaks and name in ("phase", "pulseP", "pulseR") and (
                         any(frequencies[:4]) or bool(tails[name]) != (int(high) > 50000)
                         or (int(count) and bool(frequencies[4]) != (int(low) <= 50000))
                         or (not int(count) and int(high))):
@@ -229,7 +272,7 @@ def verify(path, runs, *, open_air=False, export_points=False, app_pairs=None, r
         critical = {}
         for name in SECTIONS:
             n, low, mean, high = map(int, take("critical " + name + r" n=(\d+) us=(\d+),(\d+),(\d+)"))
-            if v2 and (not low <= mean <= high or (not n and high)):
+            if has_peaks and (not low <= mean <= high or (not n and high)):
                 raise ValueError("Invalid critical section timing")
             critical[name] = (n, high)
         points = []
@@ -247,13 +290,13 @@ def verify(path, runs, *, open_air=False, export_points=False, app_pairs=None, r
                     raise ValueError("Inconsistent pressure export snapshot")
                 points.append(point)
         updates, low, mean, fraction, high = map(int, take(r"updates n=(\d+) us=(\d+),(\d+)\.(\d{3}),(\d+)"))
-        if v2:
+        if has_peaks:
             train = open_air and generation >= 3 and generation % 2 == 1
             pairs = 10 if train else app_pairs if app_work else 0
             if app_work and (gaps["statusTx"]["n"] != sent_a + sent_b
                              or gaps["statusGap"]["n"] != sent_a + sent_b - 1):
                 raise ValueError("Missing app status timing")
-            if any(rejects) or any(not n for n, _ in totals) or (train and any(
+            if any(not n for n, _ in totals) or (train and any(
                     not gaps[name]["n"] for name in ("loopP", "loopR"))):
                 raise ValueError("Rejected or missing pressure samples")
             if train and any(points[-1][key] <= points[1][key] for key in ("n0", "n1")):
@@ -265,14 +308,16 @@ def verify(path, runs, *, open_air=False, export_points=False, app_pairs=None, r
         take("end " + identity + " flags=0")
         summaries.append(dict(run_id=run, generation=generation, elapsed_ms=int(elapsed),
                               minimum_heap_bytes=minimum, scan_us=scan, stack_words=stack))
-        if v2:
-            summaries[-1].update(recorder_version=2, peak_windows=windows, starts=starts,
+        if has_peaks:
+            if recorder_version == 3:
+                summaries[-1]["first_rejection"] = first
+            summaries[-1].update(recorder_version=recorder_version, peak_windows=windows, starts=starts,
                                  intervals=gaps, rejects=rejects, update_max_us=high,
                                  attempts=[attempts_a, attempts_b], sent=[sent_a, sent_b],
                                  critical_max_us={key: timing[1] for key, timing in critical.items()})
         if app_pairs is not None:
             count = app_pairs if app_work else 0
-            if starts != [count, count] or any(rejects):
+            if starts != [count, count] or (not has_peaks and any(rejects)):
                 raise ValueError("Unexpected valve start count or pressure rejection")
             for metric, n in (("phase", 2 * count), ("pulseP", count), ("pulseR", count)):
                 minimum_us = 25000 if metric == "phase" else 50000
@@ -289,4 +334,9 @@ def verify(path, runs, *, open_air=False, export_points=False, app_pairs=None, r
             summaries[-1]["export"] = dict(zip(("idle", "before", "after"), points, strict=True))
     if list(lines) != ["CLOSED"]:
         raise ValueError("Unexpected extra sessions or incomplete debug capture")
-    return dict(path=str(path), sha256=hashlib.sha256(data).hexdigest(), sessions=summaries)
+    digest = hashlib.sha256(data).hexdigest()
+    # Never promote a rejected sample. Consume through CLOSED before exposing
+    # diagnostics so a truncated or mixed capture cannot masquerade as complete.
+    if has_peaks and any(any(s["rejects"]) for s in summaries):
+        raise RejectedSamples(digest, summaries)
+    return dict(path=str(path), sha256=digest, sessions=summaries)

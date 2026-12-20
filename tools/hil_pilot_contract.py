@@ -56,6 +56,8 @@ APP_PRESSURE = {
 # Exact Pressure build from the integrated HIL-6E source. A rebuild requires review.
 HIL6E_RECORDER_IMAGE = "147be650f9ad5ed2511495b4069f6f548db5942a52b36e1b573d407af5080e79"
 HIL6E_RECORDER_STAMP = "Dec 19 2026 20:17:16"
+HIL6E_V3_IMAGE = "243197a4cbf303c88d5d31838c65ea4828a4053cac856cde8686acc5780ad71e"
+HIL6E_V3_STAMP = "Dec 20 2026 01:08:49"
 
 
 # "passive_startup" names the non-actuating first SAFE exchange in receipts,
@@ -115,17 +117,26 @@ def verify_passive_startup(check, run_id):
     return details
 
 
+def peak_recorder(image):
+    """Only these exact builds have the reviewed startup, cost and peak records."""
+    if image == HIL6E_RECORDER_IMAGE:
+        return 2, HIL6E_RECORDER_STAMP
+    if image == HIL6E_V3_IMAGE:
+        return 3, HIL6E_V3_STAMP
+    return None
+
+
 def pressure_profile(action, image, *, production_service=False):
     """Derive the first SAFE and recorder policy after independent fixture admission.
 
-    The pinned image has the plain two-chunk status layout above. Neither a
+    The pinned images have the plain two-chunk status layout above. Neither a
     recorder version alone nor an unrelated pilot carrying it opts into this.
     """
     pressure = (action in APP_PRESSURE or action == "attended-2104"
                 or (action == "safe-pilot" and production_service))
     capture = pressure and performance_image(image)
     return dict(cp2102_capture=capture, recorder_version=recorder_version(image) if capture else None,
-                candidate_waits_for_idle_status=pressure and image == HIL6E_RECORDER_IMAGE)
+                candidate_waits_for_idle_status=pressure and peak_recorder(image) is not None)
 
 
 def verify_candidate_startup(stage, prior_run_id):
@@ -133,7 +144,7 @@ def verify_candidate_startup(stage, prior_run_id):
     safe = stage.get("safe_validation") or {}
     captured = stage.get("collector_evidence") or {}
     if (not isinstance(safe, dict) or not isinstance(captured, dict)
-            or stage.get("role") != "candidate-1" or stage.get("artifact_sha256") != HIL6E_RECORDER_IMAGE
+            or stage.get("role") != "candidate-1" or peak_recorder(stage.get("artifact_sha256")) is None
             or safe.get("profile") != "SAFE" or safe.get("status") != "passed"
             or safe.get("result_count") != 30 or not captured.get("sha256")
             or safe.get("report_sha256") != captured["sha256"]
@@ -154,11 +165,13 @@ def campaign_startup(remote, action, image, *, production_service=False):
     if (not isinstance(stages, list) or not stages or not isinstance(stages[0], dict)
             or not isinstance(probe, dict)):
         raise ValueError("Missing candidate SAFE or pressure workload")
+    if stages[0].get("artifact_sha256") != image:
+        raise ValueError("First SAFE image differs from the pressure campaign")
     return {"passive_startup": verify_candidate_startup(stages[0], probe.get("prior_run_id"))}
 
 
-def verify_v2_restoration(remote, release, final_state):
-    """Same v2 restoration evidence for live assessment and archived app replay."""
+def verify_peak_restoration(remote, release, final_state):
+    """Same restoration evidence for live assessment and archived app replay."""
     stages = remote["stages"]
     if ([s["role"] for s in stages] != ["candidate-1", "released-restore"]
             or stages[-1]["artifact_sha256"] != release or any(s["status"] != "passed" for s in stages)
@@ -166,11 +179,11 @@ def verify_v2_restoration(remote, release, final_state):
             or remote["bench_exit"]["result"]["restored"] is not True
             or not final_state or remote["firmware_state_after"]["sha256"] != final_state
             or remote["bench_exit"]["result"]["released_state_sha256"] != final_state):
-        raise ValueError("Unverified v2 release restoration")
+        raise ValueError("Unverified pressure release restoration")
 
 
 def app_pressure_preview(action, image):
-    if action not in APP_PRESSURE or image not in (M45_RECORDER_IMAGE, HIL6E_RECORDER_IMAGE):
+    if action not in APP_PRESSURE or (image != M45_RECORDER_IMAGE and peak_recorder(image) is None):
         raise ValueError("App pressure checks require the reviewed recorder image")
     work = (["enable before targets, independent 1.0/0.5 psi, stop, preset 0.75 psi print, restart",
              "dry refuel home, vented positioning at 20000, -1 psi, ambient, reset and restore 0.5 psi"]
@@ -288,7 +301,8 @@ def pilot_build_stamp(image):
 
 
 def measures_trace_export(digest):
-    return digest in (M45_EXPORT_IMAGE, M45_STARTUP_IMAGE, M45_RECOVERY_IMAGE, M45_RECORDER_IMAGE, HIL6E_RECORDER_IMAGE)
+    return (digest in (M45_EXPORT_IMAGE, M45_STARTUP_IMAGE, M45_RECOVERY_IMAGE, M45_RECORDER_IMAGE)
+            or peak_recorder(digest) is not None)
 
 
 def performance_image(digest):
@@ -298,13 +312,15 @@ def performance_image(digest):
 def recorder_version(digest):
     if not performance_image(digest):
         raise ValueError("Unapproved recorder digest")
-    return 2 if digest == HIL6E_RECORDER_IMAGE else 1
+    pin = peak_recorder(digest)
+    return pin[0] if pin else 1
 
 
 def stage_recorder_version(stage):
     version = recorder_version(stage["artifact_sha256"])
-    if version == 2 and stage.get("live_build_stamp") != HIL6E_RECORDER_STAMP:
-        raise ValueError("Unexpected live v2 recorder build")
+    pin = peak_recorder(stage["artifact_sha256"])
+    if pin and stage.get("live_build_stamp") != pin[1]:
+        raise ValueError(f"Unexpected live v{version} recorder build")
     return version
 
 
@@ -316,8 +332,11 @@ def service_image_allowed(digest):
 
 def check_pressure_profile(data, count, reduced_home=False, staged_home=None):
     pressure_confirmation(count, reduced_home, staged_home)
-    if ((b"begin v=2 id=" in data or b"peaks pairs=" in data)
-            and hashlib.sha256(data).hexdigest() != HIL6E_RECORDER_IMAGE):
+    digest = hashlib.sha256(data).hexdigest()
+    if b"begin v=3 id=" in data or b"[Perf] %u reject id=" in data:
+        if digest != HIL6E_V3_IMAGE:
+            raise ValueError("Unreviewed v3 pressure image")
+    elif (b"begin v=2 id=" in data or b"peaks pairs=" in data) and digest != HIL6E_RECORDER_IMAGE:
         raise ValueError("Unreviewed v2 pressure image")
     if b"pressure_session_probe" not in data or b"trace_2104=1" not in data:
         raise ValueError("Open-air 2104 requires the reviewed pressure trace build")

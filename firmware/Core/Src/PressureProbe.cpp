@@ -2,6 +2,7 @@
 #if LC_PRESSURE_QUALIFICATION == 1
 #include "Orchestrator.h"
 #include "PressurePeaks.h"
+#include "PressureRejection.h"
 #include "Logger.h"
 #include "WatchdogSupervisor.h"
 #include "PressureSensorWatchdogTelemetry.h"
@@ -16,6 +17,7 @@ using namespace PressurePerformance;
 
 namespace {
 Measurements data;
+FirstRejection first;
 PressurePeaks::Recorder peaks;
 uint32_t session, generation;
 bool collecting;
@@ -85,6 +87,7 @@ void begin(uint32_t id, bool adjacentIdentityHello) {
   // Only the orchestrator starts and exports sessions. Other writers now skip.
   std::memset(&data, 0, sizeof(data));
   peaks = {};
+  first = {};
   std::memset(snapshots, 0, sizeof(snapshots));
   if (action == HelloSequence::Action::Interrupt) data.errors |= Interrupted;
   if (!clockRunning()) data.errors |= Clock;
@@ -146,8 +149,20 @@ void loop(uint8_t port, bool restart) {
   });
 }
 
-void sensor(uint8_t port, bool accepted) {
-  record([&] { data.sensor(port, accepted, now()); });
+void acceptedSample(uint8_t port) {
+  record([&] { data.sensor(port, true, now()); });
+}
+
+void rejectedSample(uint8_t port, const PressureControlSample& sample,
+                    bool selectFailed, uint8_t halStatus, uint32_t halError) {
+  record([&] {
+    const Stamp at = now();
+    data.sensor(port, false, at);
+    if (first.reason) return;
+    const auto* regulator = PressureRegulator::tryGet(port);
+    first.observe(data, opened.ms, at, port, sample, selectFailed, halStatus, halError,
+                  regulator && regulator->isActive());
+  });
 }
 
 void denied(uint8_t port, Hold why) {
@@ -233,7 +248,7 @@ void shutdown() {
     if (!logReady(reportStartMs)) return; \
     log->log("[Perf] %u " format "\r\n", line++, __VA_ARGS__); \
   } while (0)
-  REPORT("begin v=2 id=%lu generation=%lu ms=%lu flags=%lu", session, generation,
+  REPORT("begin v=3 id=%lu generation=%lu ms=%lu flags=%lu", session, generation,
          closed.ms - opened.ms, data.errors);
   REPORT("memory heap=%u minimum=%u scan_us=%lu tasks=%u flash_n=%lu flash_words=%lu",
          heap, minimum, scanUs, live, flashTasks, flashTasks ? flashWords : 0u);
@@ -254,6 +269,12 @@ void shutdown() {
     REPORT("port=%u rejects=%lu starts=%lu holds=%lu,%lu,%lu,%lu,%lu,%lu,%lu",
            port, data.rejected[port], data.starts[port], h[Invalid], h[Stale], h[Safety],
            h[Inactive], h[Vent], h[Settling], h[Pressure]);
+  }
+  if (first.reason) {
+    REPORT("reject id=%lu generation=%lu port=%u reason=%u ms=%lu timer_us=%lu raw=%u,%u select=%u hal=%u,%lu active=%u starts=%lu,%lu",
+           session, generation, unsigned(first.port), unsigned(first.reason), first.elapsedMs,
+           first.timerUs, unsigned(first.incoming), unsigned(first.previous), unsigned(first.selectFailed),
+           unsigned(first.halStatus), first.halError, unsigned(first.active), first.starts[0], first.starts[1]);
   }
   for (unsigned i = 0; i < IntervalCount; ++i) {
     const auto& s = data.times[i].stats;

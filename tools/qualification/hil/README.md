@@ -80,11 +80,28 @@ The example checks the numbered log against all 400 starts in `pulses.json`.
 Its per-pulse waits are invented. Earlier captures retain their original
 aggregate checks. The [HIL-6E bench child](../../../docs/hil_6e_verification.md)
 selects version 2 by its exact image digest. There is no live `--peaks` option.
-For archived v2 app runs, replay reads the real shutdown rows, checks the
+For archived v2 and v3 app runs, replay reads the real shutdown rows, checks the
 two status counts and re-evaluates resource headroom across all three
 sessions. Only a synthetic replay uses `pulses.json`. The train comparison
 reports the measured number of adjacent gaps over 75 ms for v2. A v1
 comparison leaves that count unknown. Neither establishes a cause.
+
+## Investigate rejected readings
+
+Use `python -m tools.qualification.hil replay sustained <archive>` in the
+worktree environment. A failed run stays failed. Compare `original` (the
+application), `original_assessment` (the timed campaign) and `status`
+(the current replay). A verified rejection returns exit code 1. Examine
+`pressure_rejection.sessions` for the print and refuel counters and the
+maximum time between accepted readings. A null `first_rejection` means
+the old recorder cannot identify the cause. A false `recorder_digest_bound`
+means the old timed report had no saved digest to check against the log.
+
+The [v3 recorder](../../../docs/hil_6e3d1_rejections.md) requires the
+[reviewed bench image](../../../docs/pi_development_workflow_plan.md#pressure-performance-capture).
+A failed v3 rejection replay also requires the original rejection record.
+Run `python -m pytest -q tests/test_pressure_rejection_log.py` to check
+its fault examples. The existing v2 bench pin and thresholds still apply.
 
 ## Attended pressure cases
 
@@ -93,7 +110,7 @@ Only `startup` and `sustained` are connected to the existing
 Use its timed wrapper and exact recorder bench revision for dry runs and
 authorized collection. The offline CLI has no hardware switch.
 
-The first candidate SAFE uses the [shared Pressure v2 startup](../../../docs/pi_development_workflow_plan.md#shared-pressure-v2-startup)
+The first candidate SAFE uses the [shared Pressure v2 and v3 startup](../../../docs/pi_development_workflow_plan.md#shared-pressure-v2-startup)
 on the reviewed image. Recipes own only the workload and its assertions.
 Do not add a HELLO, startup delay, permit handling or recovery command to a
 case. App connection and regulator startup still exercise the real controller.

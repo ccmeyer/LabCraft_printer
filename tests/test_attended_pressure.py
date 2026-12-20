@@ -699,7 +699,7 @@ def test_uncertain_uart_start_is_consumed_before_write(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("damage", [None, "changed-digest", "wrong-boot", "truncated", "reduced", "reduced-missing",
-                                     "v2", "v2-mismatch", "v2-review", "v2-incomplete", "v2-export", "v2-run"])
+                                     "v2", "v3", "v2-mismatch", "v2-review", "v2-incomplete", "v2-export", "v2-run"])
 def test_single_windows_command_collects_and_checks_open_air_timing(campaign, cadence_report, damage,
                                                                   tmp_path, monkeypatch):
     remote = campaign.pilot["remote_roundtrip"]
@@ -708,10 +708,12 @@ def test_single_windows_command_collects_and_checks_open_air_timing(campaign, ca
     campaign.args.attended_confirmation = contract.pressure_confirmation(1, campaign.args.reduced_home)
     remote["stages"] = [remote["stages"][0], remote["stages"][-1]]
     cadence_report["results"][2]["metrics"]["home_ms"] = 1570
-    v2 = (damage or "").startswith("v2")
-    if v2:
+    peaks = (damage or "").startswith(("v2", "v3"))
+    if peaks:
         remote["stages"][0].update(artifact_sha256=contract.HIL6E_RECORDER_IMAGE,
                                    live_build_stamp=contract.HIL6E_RECORDER_STAMP)
+    if damage == "v3":
+        remote["stages"][0].update(artifact_sha256=contract.HIL6E_V3_IMAGE, live_build_stamp=contract.HIL6E_V3_STAMP)
     stamp = remote["stages"][0]["live_build_stamp"]
     cadence_report["results"][0]["metrics"].update(trace_2104=1, build_epoch=stamp, version_len=len(stamp))
     cadence_report["results"][3]["metrics"].update(sc=9, ec=11)
@@ -726,7 +728,7 @@ def test_single_windows_command_collects_and_checks_open_air_timing(campaign, ca
         "pressure_trace": {"sha256": "bad" if damage == "changed-digest" else digest}}
     if damage == "truncated":
         cadence_report["trace_frames_hex"].pop()
-    if v2:
+    if peaks:
         from contextlib import nullcontext
         from tests.fakes.pressure_log import diagnostic_log
         campaign.args.capture_performance = True
@@ -735,6 +737,8 @@ def test_single_windows_command_collects_and_checks_open_air_timing(campaign, ca
             remote["stages"][0]["collector_evidence"]["run_id"] = 12
         remote["attended_2104"].update(prior_run_id=11, probe_run_id=12)
         raw = diagnostic_log([11, 12, cadence_report["run_id"]])
+        if damage == "v3":
+            raw = raw.replace("begin v=2", "begin v=3")
         if damage == "v2-mismatch":
             raw = raw.replace("ms=12,0,0,2", "ms=11,0,0,2")
         if damage == "v2-incomplete":
@@ -746,10 +750,10 @@ def test_single_windows_command_collects_and_checks_open_air_timing(campaign, ca
         path = tmp_path / "short.log"
         path.write_bytes(raw.encode())
         monkeypatch.setattr(runner.performance, "capture", lambda *a: nullcontext(path))
-    assert (campaign.run() == 0) == (damage in (None, "reduced", "v2")), campaign.result().get("error")
+    assert (campaign.run() == 0) == (damage in (None, "reduced", "v2", "v3")), campaign.result().get("error")
     if damage == "v2-run":
         assert "first candidate SAFE" in campaign.result()["error"]
-    if damage == "v2":
+    if damage in ("v2", "v3"):
         assert campaign.result()["passive_startup"] == remote["stages"][0]["passive_startup"]["details"]
         assert campaign.result()["screening"] == dict(matched_trains=1, spans_us=[475000], median_us=475000, review=[])
     if damage == "v2-mismatch":

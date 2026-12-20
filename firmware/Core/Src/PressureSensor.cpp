@@ -164,11 +164,17 @@ void PressureSensor::taskLoop() {
         port = PressureSensorFocusPolicy::portForRead(port, _numPorts, focusEnabled, focusPort);
         // 1) switch the I²C multiplexer
         setTelemetryPhase(PRESSURE_SENSOR_WDG_PHASE_SELECT_PORT);
+#if LC_PRESSURE_QUALIFICATION == 1
+        const auto selectStatus = selectPort(port);
+        if (selectStatus != HAL_OK) {
+#else
         if (selectPort(port) != HAL_OK) {
+#endif
             taskENTER_CRITICAL();
             _channels[port].reject(RejectReason::Acquisition);
 #if LC_PRESSURE_QUALIFICATION == 1
-            PressureProbe::sensor(port, false);
+            PressureProbe::rejectedSample(port, _channels[port].sample, true,
+                                          selectStatus, HAL_I2C_GetError(_hi2c));
 #endif
             taskEXIT_CRITICAL();
             PressureSensorWatchdogTelemetry_NoteSelectFailure(&g_pressureWatchdogTelemetry);
@@ -202,7 +208,12 @@ void PressureSensor::taskLoop() {
         if (_probe.measuring && _channels[port].sample.valid) _probe.measurement(port, readTick);
         LC_PROBE_END(Sample);
 #if LC_PRESSURE_QUALIFICATION == 1
-        PressureProbe::sensor(port, _channels[port].sample.valid);
+        if (_channels[port].sample.valid) {
+          PressureProbe::acceptedSample(port);
+        } else {
+          PressureProbe::rejectedSample(port, _channels[port].sample, false,
+                                        readStatus, readStatus == HAL_OK ? 0u : HAL_I2C_GetError(_hi2c));
+        }
 #endif
         taskEXIT_CRITICAL();
         if (readStatus != HAL_OK) {

@@ -151,6 +151,10 @@ CLEAR and verified homing of both regulators. See the
 ### Pressure sensing and regulation (including valve behavior)
 
 `PressurePerformance.h` holds the fixed-size timing and counter calculations. `PressureProbe.h` and `PressureProbe.cpp` connect them to the standard Pressure build only. Comm, Orchestrator, PressureSensor, PressureRegulator, Printer and Stepper supply observations. The orchestrator collects the task inventory after shutdown and sends the [performance summary](../../docs/tmc2208_production_reliability_plan.md#45b--add-lightweight-diagnostic-measurements) to the debug logger. The summary has no control authority.
+[PressureRejection.h](../Core/Inc/PressureRejection.h) stores the first
+invalid conversion per Pressure v3 session alongside the existing counters.
+The sensor task records it before recovery. Only the shutdown export formats
+it. See [HIL-6E.3d.1](../../docs/hil_6e3d1_rejections.md).
 
 In the standard Pressure build, [PressurePeaks.h](../Core/Inc/PressurePeaks.h)
 records the ending pulses of the largest adjacent and same-valve gaps.

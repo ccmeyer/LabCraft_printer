@@ -925,7 +925,8 @@ to powered operations. Offline replay evidence and fixture sources are under
 Use a fresh UUID and the exact pushed HEAD carrying the pinned 311,632-byte
 Production, 319,376-byte M1B.2B Pressure, 323,808-byte revised M1B.3A PressureHome,
 reviewed M1B.3B limit image, an M4.5C Pressure image (340,816, 341,264, 342,136,
-343,904 or 344,080 bytes) or the 342,888-byte HIL-6E Pressure image. All paths check the complete
+343,904 or 344,080 bytes), the 342,888-byte HIL-6E Pressure v2 image or
+the 343,616-byte HIL-6E.3d.2 Pressure v3 image. All paths check the complete
 SHA-256 in `tools/hil_pilot_contract.py`. Rebuilding changes the stamp and requires
 review of the new digest. The attended fixture requires both pressure sensors connected,
 both outlets head-free, empty gripper, ambient pressure, motor power inhibited
@@ -947,9 +948,10 @@ build stamp and SAFE 30/30. The Pi then admits four fixed SAFE requests.
 HIL-6E.3b.1 uses the same initial plain SAFE for inhibited passive service,
 standard open-air 2104, app regulator startup and sustained app dispensing.
 [The profile](../tools/hil_pilot_contract.py) uses the action and pinned
-Pressure v2 digest. Both preview paths show `candidate_waits_for_idle_status`.
+Pressure v2 or v3 digest. Both preview paths show `candidate_waits_for_idle_status`.
 Confirm it is true for these four actions. The timed preview also requires
-`recorder_version: 2` and `cp2102_capture: true`. No operator option,
+`recorder_version: 2` for v2 or `recorder_version: 3` for v3, with
+`cp2102_capture: true` in either case. No operator option,
 recipe field or request flag overrides the selection. All four grants,
 fixture conditions and command allowlists stay separate.
 
@@ -968,8 +970,8 @@ receipt field refer to the non-actuating initial SAFE in every eligible
 campaign. The supervisor requires one matching check and binds the run ID,
 ordered status payloads and wait duration to the SAFE validation and collector
 report. Windows verifies this binding against the workload's prior SAFE run.
-The timed runner saves the details in `timing.json`. V2 app replay also
-requires those details to agree. Preserve old receipts with their original
+The timed runner saves the details in `timing.json`. App replay requires those details
+to agree for both v2 and v3. Preserve old receipts with their original
 verdicts. Never substitute the subsequent probe, witness or release SAFE.
 
 Other builds, generic pilots, individual selectors, FULL, app connections,
@@ -1080,7 +1082,22 @@ Do not power-cycle the controller to remove a fault.
 
 ### Pressure performance capture
 
-The [HIL-6E bench child](hil_6e_verification.md) uses the [HIL-6D recorder](hil_6d_timing.md).
+HIL-6E.3d.2 pins the [first-rejection recorder](hil_6e3d1_rejections.md)
+as `HIL6E_V3_IMAGE` with SHA-256
+`243197a4cbf303c88d5d31838c65ea4828a4053cac856cde8686acc5780ad71e`
+and live build stamp `Dec 20 2026 01:08:49`. Keep the exact image on the
+bench child. Any rebuild requires separate review. The integration branch
+retains Production. A pin confers no authority to run a campaign.
+
+For this investigation first qualify v3 under motor inhibition. Verify
+all six sessions, both ports, zero starts and zero rejections. Check the
+5 µs update, 25 µs critical body and 5 ms scan screens, free stack and
+heap. This only measures exercised paths. Review the prior startup and
+restoration and the v3 passive results before any separately granted
+sustained repeat. Preserve the failed v2 archive even if a repeat passes.
+No powered diagnostic or automatic retry is implied by a passive grant.
+
+The [earlier HIL-6E bench child](hil_6e_verification.md) uses the [HIL-6D recorder](hil_6d_timing.md).
 Check the dry run for `cp2102_capture` and `recorder_version`. The exact
 `HIL6E_RECORDER_IMAGE` selects version 2. The five older Pressure images
 (`M45_PRESSURE_IMAGE`, `M45_EXPORT_IMAGE`, `M45_STARTUP_IMAGE`,
@@ -1302,7 +1319,8 @@ The selected test homes Z for clearance, then X and Y individually. Each coarse 
 ### Attended app pressure checks
 
 Use one of the following offline previews at a time. They require a clean
-bench child carrying exactly the [HIL-6E version 2 image](hil_6e_verification.md#candidate)
+bench child carrying the [exact v3 image](#pressure-performance-capture),
+the [HIL-6E version 2 image](hil_6e_verification.md#candidate)
 or the historical `M45_RECORDER_IMAGE` from `5db695e5`
 (SHA-256 `e54b60458ae62bbdff3816c35f026f1ac8fb9113b7f25ab9d8e4ae0d87d91de9`).
 Keep Production on the integration branch. Both cases run the app Controller,
@@ -1388,6 +1406,16 @@ fails the campaign. A screening excursion returns exit code 2 with status
 `review`. Keep the original record and resolve the finding before another
 grant. Earlier captures without HIL identities remain readable offline only.
 Reanalysis reads saved files and never reissues commands.
+
+If the recorder rejects a sample before assessment, the campaign fails
+even when the app completed all commands. The timed report can then lack
+both `performance` and `hil`. For a complete capture with rejected samples,
+`pressure_rejection` records the log digest, affected generations, counts
+and maximum accepted sample gaps in port order. Replay validates the raw
+log and reports the failure. An older failed report without a saved digest
+cannot bind the recorder bytes and cannot become a pass. See the
+[v3 diagnostics](hil_6e3d1_rejections.md). An archived v3 rejection requires
+the saved digest and matching first-rejection record for replay.
 
 ### LAB-18 attended open-air 2104
 

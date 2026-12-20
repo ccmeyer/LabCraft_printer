@@ -101,11 +101,20 @@ def test_short_series_checks_later_trains_and_exact_free_stack(tmp_path, report)
         screen_campaign(sessions, trials)
 
 
-def test_synthetic_replay_costs_and_trace_binding(tmp_path, qapp):
+@pytest.mark.parametrize("version", [2, 3])
+def test_synthetic_replay_costs_and_trace_binding(tmp_path, qapp, version):
     case = cases.CASES["sustained"]
     with pytest.raises(ValueError):
         simulate(cases.CASES["startup"], tmp_path, peaks=True)
     simulate(case, tmp_path, peaks=True)
+    if version == 3:
+        path = tmp_path / "simulation.json"
+        data = tmp_path / "pressure-performance.log"
+        raw = data.read_bytes().replace(b"begin v=2 ", b"begin v=3 ")
+        data.write_bytes(raw)
+        saved = json.loads(path.read_bytes())
+        saved.update(recorder_version=3, log_sha256=hashlib.sha256(raw).hexdigest())
+        path.write_text(json.dumps(saved))
     result = replay(case, tmp_path)
     assert result["status"] == "review" and len(result["review"]) == 3
     assert result["trace_comparison"] == "matched synthetic pulses"

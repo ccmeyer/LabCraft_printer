@@ -801,7 +801,7 @@ on the same inhibited fixture, use a pinned Production or Pressure candidate and
 .\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host 192.168.0.51 --run-id $run --production-service-candidate $candidate --output-root $evidence --dry-run
 ```
 
-For HIL-6E Pressure v2 passive service, standard 2104, app startup and
+For HIL-6E Pressure v2 and v3 passive service, standard 2104, app startup and
 app sustained, the timed preview must show `candidate_waits_for_idle_status: true`.
 Only the first candidate SAFE waits for idle queue status after HELLO.
 See the [shared startup contract](docs/pi_development_workflow_plan.md#shared-pressure-v2-startup)
@@ -817,9 +817,9 @@ its initial HELLO for the same run. Continue to reject missing generations
 or nonzero flags. The passive and powered grants remain separate.
 
 The [HIL-6D timing example](tools/qualification/hil/README.md#replay-a-delayed-pulse)
-uses synthetic data. The [HIL-6E bench child](docs/hil_6e_verification.md)
-selects recorder version 2 by image digest. In its dry runs, check that
-`recorder_version` is 2 and `cp2102_capture` is true. The older recorder
+uses synthetic data. The [HIL-6E.3d.2 bench candidate](docs/pi_development_workflow_plan.md#pressure-performance-capture)
+requires `recorder_version` 3 and `cp2102_capture` true in its dry run.
+Version 2 remains pinned for the earlier HIL-6E image. The M4.5C recorder
 uses version 1. Keep Production on the integration branch. An offline
 preview grants no permission to flash or operate the printer.
 
@@ -5096,8 +5096,10 @@ Only the standard Pressure profile includes the [M4.5B performance summary](docs
 It collects bounded counters during a session and emits numbered `[Perf]` lines
 on the separate USART1 debug log after an orderly shutdown. Preserve that
 log through the matching end line. The self-test report alone does not
-contain these measurements. The build checks both summary markers before
-publishing the image and rejects either marker in the other profiles.
+contain these measurements. The current [Pressure v3 build](docs/hil_6e3d1_rejections.md)
+also retains the first rejected conversion in each session. The build checks
+its header, rejection, peak and end markers and excludes them from other
+profiles. The bench child carries the reviewed v3 image separately from Production.
 The app protocol, SAFE inventory and attended permissions are unchanged.
 
 The ignored output is `firmware/artifacts/pressure/LabCraft_firmware_pressure.bin`. For the M1B.3A variant use

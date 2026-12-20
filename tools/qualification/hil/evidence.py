@@ -43,33 +43,48 @@ def _archive(folder, plan, report):
                   candidate=bound["commit"], image=bound["image"])
     contract.app_pressure_preview(plan.action, bound["image"])
     version = contract.stage_recorder_version(stages[0])
-    if version == 2 or "hil" in bound or "hil" in timing or "hil_pressure" in outer:
+    if version in (2, 3) or "hil" in bound or "hil" in timing or "hil_pressure" in outer:
         # Historical campaigns have neither field. New ones must agree on the
         # original case and check identity even when replaying a revised check.
         identity = bound["hil"]
-        result = timing["hil"]
-        if (evidence_bytes(identity) != evidence_bytes(result["identity"])
-                or evidence_bytes(identity) != evidence_bytes(outer["hil_pressure"])
+        if (evidence_bytes(identity) != evidence_bytes(outer["hil_pressure"])
                 or type(identity["schema"]) is not int or identity["schema"] != 1 or identity["case"] != plan.name
-                or identity["check"] != result["check"] or type(identity["check_revision"]) is not int
-                or type(identity["revision"]) is not int or bool(result["review"]) != (result["status"] == "review")
-                or identity["revision"] != report["revision"] or identity["plan_sha256"] != report["plan_sha256"]
-                or result["app_sha256"] != probe["app_report_sha256"]
-                or result["recorder_sha256"] != timing["performance"]["sha256"]
-                or result["status"] != timing["status"] or result["status"] not in ("passed", "review")):
+                or type(identity["check_revision"]) is not int or type(identity["revision"]) is not int
+                or identity["revision"] != report["revision"] or identity["plan_sha256"] != report["plan_sha256"]):
             raise ValueError("Archived pressure plan or assessment binding differs")
-        if version == 2:
+        if version in (2, 3):
             from ...lc001_restore_dfu import RELEASE
-            contract.verify_v2_restoration(remote, RELEASE, timing["final_released_state_sha256"])
+            contract.verify_peak_restoration(remote, RELEASE, timing["final_released_state_sha256"])
             startup = contract.campaign_startup(remote, plan.action, bound["image"])["passive_startup"]
             if evidence_bytes(startup) != evidence_bytes(timing.get("passive_startup")):
                 raise ValueError("Archived candidate startup evidence differs")
-            session = timing["performance"]["sessions"][1]
-            if (result["peak_windows"] != session["peak_windows"]
-                    or result["critical_max_us"] != session["critical_max_us"]):
-                raise ValueError("Inconsistent archived peak or cost evidence")
-        report["original_assessment"] = dict(identity=identity, analyzer=result["analyzer"],
-                                             status=result["status"], review=result["review"])
+        if timing["status"] == "failed" and "hil" not in timing:
+            # A recorder refusal happens before the runner can publish either
+            # summary. Still bind the receipts and recheck the raw inputs.
+            if ("performance" in timing or not isinstance(timing.get("error"), str)
+                    or not timing["error"].strip() or identity["check"] != report["check"]
+                    or identity["check_revision"] != report["check_revision"]):
+                raise ValueError("Incomplete failed pressure assessment")
+            report["original_assessment"] = dict(identity=identity, status="failed", error=timing["error"])
+            if "pressure_rejection" in timing:
+                report["original_assessment"]["pressure_rejection"] = timing["pressure_rejection"]
+        else:
+            if "hil" not in timing or "performance" not in timing or "pressure_rejection" in timing:
+                raise ValueError("Incomplete archived pressure assessment")
+            result = timing["hil"]
+            if (evidence_bytes(identity) != evidence_bytes(result["identity"])
+                    or identity["check"] != result["check"] or bool(result["review"]) != (result["status"] == "review")
+                    or result["app_sha256"] != probe["app_report_sha256"]
+                    or result["recorder_sha256"] != timing["performance"]["sha256"]
+                    or result["status"] != timing["status"] or result["status"] not in ("passed", "review")):
+                raise ValueError("Archived pressure plan or assessment binding differs")
+            if version in (2, 3):
+                session = timing["performance"]["sessions"][1]
+                if (result["peak_windows"] != session["peak_windows"]
+                        or result["critical_max_us"] != session["critical_max_us"]):
+                    raise ValueError("Inconsistent archived peak or cost evidence")
+            report["original_assessment"] = dict(identity=identity, analyzer=result["analyzer"],
+                                                 status=result["status"], review=result["review"])
     elif timing["status"] != "passed":
         raise ValueError("Incomplete archived pressure campaign")
     if (any(d["status"] != "passed" for d in (outer, remote, probe, app))
@@ -95,7 +110,7 @@ def _archive(folder, plan, report):
     if checks != timing[key] or witness["host_checks"][-len(checks):] != checks:
         raise ValueError("Conflicting archived host checks")
     ids = [probe["prior_run_id"], app["events"][0]["seq"], witness["run_id"]]
-    return app["events"], ids, checks, timing["performance"], version
+    return app["events"], ids, checks, timing.get("performance"), version
 
 
 def replay(case, folder):
@@ -105,6 +120,9 @@ def replay(case, folder):
     try:
         if not __debug__:
             raise ValueError("Python assertions disabled, remove -O or PYTHONOPTIMIZE")
+        if not callable(case.check):
+            raise ValueError("Missing independent pressure check")
+        report["check"] = case.check.__name__
         plan = case.plan()
         report["plan_sha256"] = _sha(evidence_bytes(plan.preview()))
         if (folder / "simulation.json").exists():
@@ -134,8 +152,25 @@ def replay(case, folder):
         if original is not None and original != checks:
             raise ValueError("Recalculated stages disagree with archived checks")
         pairs = reference.PAIRS if plan.action == reference.SUSTAINED else 0
-        log_data = pressure_performance_log.verify(log, ids, app_pairs=pairs, recorder_version=version)
-        if version == 2 and report["source"] == "synthetic":
+        original_result = report.get("original_assessment", {})
+        try:
+            log_data = pressure_performance_log.verify(log, ids, app_pairs=pairs, recorder_version=version)
+        except pressure_performance_log.RejectedSamples as exc:
+            if exc.evidence["sha256"] != report["inputs"][log.name]:
+                raise ValueError("Recorder changed during replay") from exc
+            if expected is not None and expected["sha256"] != exc.evidence["sha256"]:
+                raise ValueError("Recorder differs from saved evidence") from exc
+            if version == 3 and report["source"] == "archived" and "pressure_rejection" not in original_result:
+                raise ValueError("Missing archived v3 rejection evidence") from exc
+            if "pressure_rejection" in original_result:
+                if evidence_bytes(original_result["pressure_rejection"]) != evidence_bytes(exc.evidence):
+                    raise ValueError("Recorder differs from archived rejection") from exc
+            report["pressure_rejection"] = exc.evidence
+            report["recorder_digest_bound"] = expected is not None or "pressure_rejection" in original_result
+            raise
+        if original_result.get("status") == "failed":
+            raise ValueError("Original pressure failure cannot be cleared by replay: " + original_result["error"])
+        if version in (2, 3) and report["source"] == "synthetic":
             from .peaks import compare_trace
             trace = _load(folder / "pulses.json", report)
             if not pairs or report["inputs"]["pulses.json"] != saved["pulses_sha256"]:
