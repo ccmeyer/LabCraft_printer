@@ -805,6 +805,59 @@ Reproduce creating a copy from an aborted experiment, closing the editor without
 
 Test failed publication and cancellation. Verify source files remain intact and that no inherited live progress can be saved in a draft or used to bypass execution checkpoints.
 
+**Local findings and implementation.** In a synthetic Qt reproduction an
+operator copied a calibrated run aborted after one dispense and closed the
+editor without applying. The copy publisher had changed the main window's
+experiment paths and cleared its plan while retaining the old well objects.
+A subsequent progress save wrote those targets and the recorded count as
+legacy progress under the new name. The same path exported targets from an
+unprinted plate. This reproduces a mechanism consistent with the reported
+files. It cannot establish the operator's exact sequence.
+
+- Creating a copy or choosing a folder now populates a separate editor model.
+  The draft owns no runtime wells, heads or live calibration manager. Closing
+  after publication keeps a saved draft with empty progress. Canceling before
+  publication leaves no new experiment. No source receipts, measured volumes
+  or calibrations become new execution evidence.
+- Explicit finalization, load and read-only view use the existing projection
+  paths after checking queue, gripper and calibration state. Rejection before
+  plate replacement preserves the live experiment. A failed rebuild after
+  teardown clears the partial plate, separates the still-open draft again
+  and requires a reload. A fresh run uses only stocks referenced by wells,
+  preventing a zero-volume fill head from invalidating a same-session reload.
+- Progress writes check their folder and plan. Print Array requires a matching
+  projection before motion. A late completion from a previous plate cannot
+  credit a new well with the same stock and location. The existing controller,
+  transport and firmware dispense checks still apply. An editable copy is
+  never a continuation or an automatic repair for older mixed files.
+- Simulations inspect previews separately from live state, wait for pending
+  editor work, drive the discard prompt and shut down the owned optimizer
+  thread. The capacity scenario generates with enough wells and loses one
+  before finalization to exercise the late guard. The Start dialog cases use
+  simulated loaded-head status and literal warnings. Older keys naming a
+  single-option choice by its group can be previewed when the column and
+  units match unambiguously.
+
+**Application path.** The experiment design dialog opens the saved selection
+in a separate `ExperimentModel`. On explicit apply, `Controller` checks the
+runner and queue. `Model` checks the gripper and calibration manager before
+rebuilding the plate on the existing application object. `Controller.print_array`
+then checks the loaded plate and plan before the first machine command.
+The machine interface, on-disk formats and firmware are unchanged.
+
+**Windows verification.** All 1,122 distinct checks passed with no skips.
+The 589 application checks include 19 focused copy and handoff cases. The
+476 supporting checks cover analysis, assignment and simulation tooling.
+The 57 simulated workflows include aborted and unprinted copies, reload,
+legacy read-only inspection, two-stock import, editor rejection and print
+preflight. LAB-110 records the local revision and external reports. These
+results cover Windows software only. Hardware and combined release
+qualification remain separate. M7B has not started.
+
+**Rollback.** Revert the M7A commit before deployment. Keep each complete
+experiment folder and all recovery records. Never copy progress between
+folders or use a fresh draft to finish a partially printed plate.
+
 ### 7B — Offer a traceable recovery workflow for interrupted experiments
 
 [LAB-111](https://linear.app/labcraft-workspace/issue/LAB-111/7b-offer-a-traceable-recovery-workflow-for-interrupted-experiments) · Requires 6B, 7A

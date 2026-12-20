@@ -250,8 +250,22 @@ allocations in the cancellable editor worker. Loading uses the saved model's
 precise inputs without rebuilding them from rounded UI controls. Editable copies
 validate allocations, generate reactions, serialize and verify staged files in
 the worker. Publication checks the source bytes and destination again, renames
-the staged folder and adopts the prepared model state. Cancel or rejected
-publication cleans up the owned staging folder and preserves the source.
+the staged folder and opens the copy in the editor. Canceling the copy or a
+publication failure leaves the source in place and cleans up staging.
+
+**Create Editable Copy** creates a fresh design for a new plate. Closing the
+editor after publication leaves the saved draft on disk. The main window keeps
+its current plate, printer heads, calibrations and progress. Browsing another
+folder in the editor works the same way. Choose **Finalize Experiment** to
+load a fresh plate with zero printed wells. To work with recorded progress,
+open the original folder and use **Load Experiment** when available. A copy
+cannot resume a partially printed plate. Keep the original folder, including
+any recovery records, even if the original run was aborted.
+
+If the app reports that a draft already contains execution data, reopen the
+saved folder for inspection. Keep all files together. If rebuilding the plate
+fails after the previous wells were cleared, reload the desired saved
+experiment before printing. A successful load never starts dispensing.
 
 ### MCU receive diagnostics
 
@@ -1976,9 +1990,10 @@ remains byte-identical, while the copy accepts a tolerance-only edit and
 finalizes as a distinct revision-1 `PREPARED` execution that is
 `ready_to_start`. `Create Editable Copy...` always uses the currently loaded
 `experiment_design.json`, asks only for a new name in a widened dialog, and
-publishes the fresh copy beside the source directory; it does not open a
-source-folder selector or inherit execution, progress, calibration, or
-printing history. The scenario is active in the lifecycle suite.
+publishes the fresh copy beside the source directory. The simulation checks
+that only the editor changes until finalization. It also verifies that the
+copy starts without execution, progress, calibration or printing history.
+The scenario is active in the lifecycle suite.
 
 Milestone 7 Slice 6 routes this scenario through the shared composed journey
 runner. The normal editor controls still own source creation, locked-state

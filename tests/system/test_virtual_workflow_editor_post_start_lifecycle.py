@@ -93,7 +93,7 @@ def test_editor_post_start_lock_lifecycle_report(qapp, tmp_path):
     locked_editor = boundary["locked_editor"]
     assert locked_editor["banner_visible"] is True
     assert locked_editor["action_label"] == "Experiment Loaded"
-    assert "Calibration may still update" in locked_editor["banner_text"]
+    assert "Printer-head calibration can still update" in locked_editor["banner_text"]
     copy_evidence = boundary["editable_copy_before_finalize"]
     assert copy_evidence["action_label"] == "Finalize Experiment"
     assert (

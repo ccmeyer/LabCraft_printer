@@ -124,6 +124,7 @@ from LegacyExecutionPlan import (
     reconstruct_legacy_execution,
 )
 from ExecutionArtifactPolicy import (
+    NEW_FORMAT_ARTIFACTS,
     ExecutionArtifactClassification,
     inspect_execution_artifacts,
 )
@@ -713,6 +714,7 @@ class ExperimentModel(QObject):
         self._runtime_well_plate = None
         self._runtime_reaction_collection = None
         self._runtime_stock_solution_manager = None
+        self._runtime_progress_binding = None
         self._mutable_calibration_stage_active = False
         self._mutable_calibration_runtime_strict = False
 
@@ -14294,6 +14296,44 @@ class ExperimentModel(QObject):
         self._runtime_well_plate = well_plate
         self._runtime_reaction_collection = reaction_collection
         self._runtime_stock_solution_manager = stock_solution_manager
+        self._bind_runtime_progress()
+
+    def _bind_runtime_progress(self):
+        """Only a plate projection or a committed rename may move this binding."""
+        plan = self.get_execution_plan_snapshot()
+        self._runtime_progress_binding = (
+            (os.path.abspath(self.progress_file_path), plan.plan_id if plan else None)
+            if self._runtime_well_plate is not None and self.progress_file_path else None
+        )
+
+    def require_matching_runtime(self, progress_path=None):
+        binding = getattr(self, "_runtime_progress_binding", None)
+        if binding is None:
+            return
+        path, plan_id = binding
+        plan = self.get_execution_plan_snapshot()
+        if (not self.experiment_dir_path or not self.progress_file_path
+                or os.path.abspath(os.path.join(self.experiment_dir_path, "progress.json")) != path
+                or os.path.abspath(self.progress_file_path) != path
+                or (progress_path is not None and os.path.abspath(progress_path) != path)
+                or (plan.plan_id if plan else None) != plan_id):
+            raise RuntimeError("The live plate belongs to a different experiment. Reload its saved plan.")
+
+    def require_unrun_design(self):
+        """Reject orphaned checkpoints and legacy progress before saving over a draft."""
+        if not self.experiment_dir_path:
+            return
+        directory = Path(self.experiment_dir_path)
+        progress = directory / "progress.json"
+        try:
+            empty = not progress.exists() or json.loads(progress.read_bytes()) == {}
+        except (ValueError, OSError):
+            empty = False
+        if not empty or any((directory / name).exists() for name in NEW_FORMAT_ARTIFACTS):
+            raise RuntimeError(
+                "This folder contains execution data. Reload the saved experiment or "
+                "create a separate editable copy before finalizing."
+            )
 
     def set_calibration_manager(self, mgr):
         """Optional; if your app has a calibration manager, wire it here."""
@@ -14677,6 +14717,7 @@ class ExperimentModel(QObject):
     ):
         """Load an unrun design or reconstruct a recorded legacy execution in memory."""
         import json, os
+        self.set_runtime_context(None, None)
         self.experiment_file_path = filename
         self.experiment_dir_path = experiment_dir
         self.update_all_paths()
@@ -16588,6 +16629,7 @@ class ExperimentModel(QObject):
         )
         self._execution_plan_snapshot = plan
         self._execution_plan_source = "new_finalization"
+        self._bind_runtime_progress()
         self._reconstructed_execution_plan = None
         self._progress_execution_reference = ProgressExecutionReference(
             plan_id=plan.plan_id,
@@ -18850,6 +18892,15 @@ class ExperimentModel(QObject):
         execution_intent_id: str | None = None,
     ):
         """Write a `progress.json` snapshot from current well assignments."""
+        self.require_matching_runtime(file_name)
+        if (file_name is not None and self.experiment_dir_path
+                and Path(file_name).resolve() != (Path(self.experiment_dir_path) / "progress.json").resolve()):
+            raise RuntimeError("Progress cannot be written to a different experiment.")
+        plan = self.get_execution_plan_snapshot()
+        if plan is not None and plan.state in {ExecutionPlanState.ABORTED, ExecutionPlanState.COMPLETED}:
+            raise RuntimeError("Recorded terminal progress is read-only.")
+        if self._runtime_well_plate is None and self.experiment_dir_path:
+            self.require_unrun_design()
         if execution_intent_id is not None and file_name is not None:
             raise RuntimeError(
                 "An authoritative progress intent cannot target an alternate file."
@@ -20474,6 +20525,39 @@ class ExperimentModel(QObject):
         )
     ))
 
+    # Only ordinary experiment data moves between the editor and the long-lived
+    # QObject. Its signal connections, profile and calibration manager stay put.
+    _EDITOR_STATE_ATTRIBUTES = _COPY_STATE_ATTRIBUTES + (
+        "experiment_dir_path", "experiment_file_path", "progress_file_path",
+        "calibration_file_path", "calibration_recordings_dir_path", "calibration_index_file_path",
+        "experiment_audit_file_path", "stock_prep_file_path", "execution_plan_file_path",
+        "execution_plan_revisions_dir_path", "execution_calibrations_file_path",
+        "execution_resume_file_path", "legacy_migration_file_path", "key_file_path",
+        "concentration_key_file_path", "progress_data", "unsaved_changes",
+        "_stock_prep_worksheet_state", "_stock_prep_worksheet_warning",
+        "_stock_prep_worksheet_source", "_stock_prep_worksheet_loaded_path",
+        "_last_progress_load_warnings", "_last_progress_stock_override_warnings",
+        "_legacy_execution_reconstruction", "_reconstructed_execution_plan",
+        "_legacy_execution_read_only", "_execution_plan_snapshot", "_execution_plan_source",
+        "_execution_plan_finalization_error", "_execution_plan_sync_error",
+        "_execution_plan_reload_read_only", "_authoritative_execution_bundle",
+        "_authoritative_runtime_active", "_active_authoritative_execution_session",
+        "_pending_authoritative_print_preflight", "_last_authoritative_pass_preparation",
+        "_last_authoritative_calibration_transition", "_last_authoritative_terminal_transition",
+        "_progress_execution_reference", "_prepared_execution_replacement_context",
+        "_runtime_well_plate", "_runtime_reaction_collection", "_runtime_stock_solution_manager",
+        "_runtime_progress_binding",
+    )
+
+    def _editor_state(self):
+        return {name: getattr(self, name) for name in self._EDITOR_STATE_ATTRIBUTES}
+
+    def _install_editor_state(self, state):
+        # Do not switch the calibration manager until validation and any
+        # operator review have finished. A canceled review is read-only.
+        for name, value in state.items():
+            setattr(self, name, value)
+
     def prepare_editable_copy_publication(
         self, source_path, destination, source_fingerprint, source_document,
     ):
@@ -20540,6 +20624,8 @@ class ExperimentModel(QObject):
 
     def publish_editable_copy(self, prepared):
         """GUI commit: recheck source/destination, rename, then adopt prepared state."""
+        if self._runtime_well_plate is not None:
+            raise RuntimeError("Publish an editable copy on a separate editor model.")
         destination, staging = prepared["destination"], prepared["staging"]
         if destination.exists():
             raise FileExistsError(f"Experiment folder already exists: {destination}")
@@ -20647,6 +20733,9 @@ class ExperimentModel(QObject):
                 "new_name": payload["metadata"]["name"],
             },
         )
+        # A direct copy request on a projected plate publishes files only.
+        if self._runtime_well_plate is not None:
+            return True
         self.load_experiment(
             str(destination / "experiment_design.json"),
             str(destination),
@@ -20892,6 +20981,7 @@ class ExperimentModel(QObject):
             published = True
             self.experiment_dir_path = str(destination)
             self.update_all_paths()
+            self._bind_runtime_progress()
             self.unsaved_changes = False
             self.set_execution_plan_finalization_error(None)
             self.set_execution_plan_sync_error(None)
@@ -21071,6 +21161,7 @@ class ExperimentModel(QObject):
         self._runtime_well_plate = None
         self._runtime_reaction_collection = None
         self._runtime_stock_solution_manager = None
+        self._runtime_progress_binding = None
         self._execution_plan_snapshot = None
         self._execution_plan_source = None
         self._reconstructed_execution_plan = None
@@ -24103,6 +24194,7 @@ class Model(QObject):
         self.reaction_collection = ReactionCollection()
         self.printer_head_manager = PrinterHeadManager(self.printer_head_colors,self.rack_model)
         self._rack_runtime_plan_id = None
+        self._plate_generation = 0
         self._well_plate_reassignment_suppression_depth = 0
 
         # self.calibration_model = MassCalibrationModel(self.machine_model,self.printer_head_manager,self.rack_model,self.predictive_model_dir)
@@ -25076,6 +25168,61 @@ class Model(QObject):
 
         return ssm, rc
 
+    @contextmanager
+    def apply_editor_selection(self, selection):
+        """Install an explicitly chosen editor draft only for a real projection."""
+        live = self.experiment_model
+        if selection._runtime_well_plate is not None or selection._calibration_manager is not None:
+            raise RuntimeError("The selected editor model is already in use.")
+        if not selection.experiment_dir_path or not selection.experiment_file_path:
+            raise RuntimeError("Save the selected design before loading it.")
+        if (self.rack_model.get_gripper_printer_head() is not None
+                or self.rack_model.expected_gripper_printer_head is not None
+                or self.rack_model.expected_gripper_slot_number is not None):
+            raise RuntimeError("Return the printer head and finish any transfer before loading.")
+        require_idle = getattr(live._calibration_manager, "_require_idle_for_experiment_transition", None)
+        if callable(require_idle):
+            require_idle()
+        previous = live._editor_state()
+        generation = getattr(self, "_plate_generation", 0)
+        applied = False
+        try:
+            live._install_editor_state(selection._editor_state())
+            yield live
+            applied = live._runtime_well_plate is self.well_plate
+            if not applied and not selection.is_execution_design_locked():
+                raise RuntimeError("The selected design did not produce a plate.")
+        finally:
+            if not applied:
+                # Before teardown, cancellation or rejection leaves the old plate
+                # intact. After teardown never reconnect it to partial new wells.
+                if generation != getattr(self, "_plate_generation", 0):
+                    self._clear_runtime_experiment_without_signal()
+                    live.set_runtime_context(None, None)
+                    live._authoritative_runtime_active = False
+                    live._invalidate_authoritative_runtime_session()
+                    live.set_execution_plan_finalization_error(
+                        "The plate could not be loaded. Reload the experiment before printing.")
+                    # The editor stays open on failure. Separate the draft's
+                    # mutable data again without copying a live Qt object.
+                    selection._install_editor_state(copy.deepcopy(selection._editor_state()))
+                    self.experiment_loaded.emit()
+                else:
+                    live._install_editor_state(previous)
+
+    def require_array_projection(self):
+        """Reject a draft, detached folder or mismatched rack before motion."""
+        em = self.experiment_model
+        em.require_matching_runtime()
+        plan = em.get_execution_plan_snapshot()
+        if (plan is None or not em.uses_durable_execution_checkpoint()
+                or em._runtime_progress_binding is None
+                or getattr(self, "_rack_runtime_plan_id", None) != plan.plan_id
+                or em._runtime_well_plate is not self.well_plate
+                or em._runtime_reaction_collection is not self.reaction_collection
+                or em._runtime_stock_solution_manager is not self.stock_solutions):
+            raise RuntimeError("Finalize or load a saved plan for the current plate before printing.")
+
     def commit_prepared_experiment_design_from_editor(
         self,
         *,
@@ -25179,6 +25326,7 @@ class Model(QObject):
             experiment_model._execution_plan_snapshot = published_bundle.plan
             experiment_model._reconstructed_execution_plan = published_bundle.plan
             experiment_model._execution_plan_source = "new_finalization"
+            experiment_model._bind_runtime_progress()
             experiment_model._execution_plan_reload_read_only = False
             experiment_model._authoritative_runtime_active = False
             experiment_model._prepared_execution_replacement_context = None
@@ -25234,6 +25382,12 @@ class Model(QObject):
             raise ValueError(
                 "Initial execution-plan finalization cannot be combined with loading progress."
             )
+        if finalize_execution_plan:
+            em = self.experiment_model
+            if em.is_execution_design_locked():
+                raise RuntimeError("A recorded execution cannot be finalized as a new experiment.")
+            if not os.path.exists(em.execution_plan_file_path or ""):
+                em.require_unrun_design()
         # Bail if nothing was generated
         if self.experiment_model.get_number_of_reactions() == 0:
             print("No reactions in the experiment model.")
@@ -25282,6 +25436,8 @@ class Model(QObject):
             )
 
         self._clear_runtime_experiment_without_signal()
+        if self.experiment_model.experiment_dir_path:
+            self.experiment_model.update_all_paths()
         self.well_plate.excluded_wells = preserved_exclusions
         if plate_name is not None:
             self._set_plate_format_for_runtime_rebuild(plate_name)
@@ -25327,7 +25483,15 @@ class Model(QObject):
                 included_wells=included_wells,
             )
 
-        # Apply calibration & printer head assignment as before
+        if finalize_execution_plan:
+            # The stock table can include unused options and zero-volume fill.
+            # Mirror the plan builder's exact set of referenced stock IDs.
+            referenced = {sid for reaction in all_reactions for sid in reaction.get_all_reagents()}
+            self.stock_solutions.stock_solutions = {
+                sid: stock for sid, stock in self.stock_solutions.stock_solutions.items()
+                if sid in referenced
+            }
+
         self.well_plate.apply_calibration_data()
         self.assign_printer_heads()
 
@@ -25344,8 +25508,6 @@ class Model(QObject):
                     "reaction_count": len(all_reactions),
                 },
             )
-        else:
-            self.experiment_model.update_all_paths()
 
         # Give ExperimentModel a runtime view so it can build progress/key files
         self.experiment_model.set_runtime_context(
@@ -25601,6 +25763,7 @@ class Model(QObject):
 
     def _clear_runtime_experiment_without_signal(self):
         """Clear runtime execution state without announcing a successful load."""
+        self._plate_generation = getattr(self, "_plate_generation", 0) + 1
         self._rack_runtime_plan_id = None
         self._read_only_experiment_view_active = False
         self._read_only_experiment_display_heads = ()
@@ -25926,6 +26089,7 @@ class Model(QObject):
         self.experiment_model.ensure_execution_resume_checkpoint()
 
         self._clear_runtime_experiment_without_signal()
+        self.experiment_model.update_all_paths()
         self._set_plate_format_for_runtime_rebuild(projection.spec.plate_name)
         self.stock_solutions = projection.stock_manager
         self.reaction_collection = projection.reaction_collection
@@ -26112,7 +26276,9 @@ class Model(QObject):
     def _apply_read_only_experiment_projection(self, projection):
         display_heads = self._build_read_only_experiment_display_heads(projection)
 
+        self._plate_generation = getattr(self, "_plate_generation", 0) + 1
         self._rack_runtime_plan_id = None
+        self.experiment_model.update_all_paths()
         self.well_plate.clear_all_wells()
         self._set_plate_format_for_runtime_rebuild(projection.spec.plate_name)
         self.stock_solutions = projection.stock_manager

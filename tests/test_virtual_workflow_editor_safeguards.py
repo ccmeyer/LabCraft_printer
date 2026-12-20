@@ -13,7 +13,7 @@ from tools.virtual_workflows.matrices import get_matrix_definition
 
 
 EXPECTED_SOURCE_CATALOG_SHA256 = (
-    "ec6732b7422beb66817535c9ae54406b9c2166f5e071bc15218c0f73109627a9"
+    "3238db10bd10c9b2e0709a01eb424ddfe070f3223965bda894f81564ee9300ea"
 )
 
 

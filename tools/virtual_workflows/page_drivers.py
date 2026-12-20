@@ -1472,6 +1472,7 @@ def _drive_editor_post_start_lock_and_copy(
                                 state["error"] is not None
                                 or (
                                     bool(state["copy_name_dialog"])
+                                    and getattr(dialog, "_optimization_ui", None) is None
                                     and Path(
                                         dialog.model.experiment_dir_path
                                     ).resolve()
@@ -1479,6 +1480,8 @@ def _drive_editor_post_start_lock_and_copy(
                                 )
                             ),
                             description="editable-copy button",
+                            activated_postcondition_timeout_seconds=min(
+                                10.0, context.deadline.remaining_seconds()),
                         )
                 finally:
                     copy_modal_timer.stop()
@@ -1523,6 +1526,11 @@ def _drive_editor_post_start_lock_and_copy(
                 )
                 if not editable:
                     raise RuntimeError("editable copy controls remained locked")
+                if (dialog.model is context.experiment_model
+                        or Path(context.experiment_model.experiment_dir_path).resolve() != source_dir.resolve()
+                        or dialog.model._runtime_well_plate is not None
+                        or dialog.model._calibration_manager is not None):
+                    raise RuntimeError("Editable copy took ownership of the live experiment before finalize.")
                 state["copy_before_finalize"] = {
                     "experiment_dir": str(current_dir),
                     "experiment_name": dialog.exp_name_edit.text(),
@@ -1775,6 +1783,10 @@ class ExperimentLoaderDriver(_QTestSurfaceDriver):
                 self.click(modal.load_btn)
                 if state["error"] is not None:
                     raise state["error"]
+                if getattr(modal, "_optimization_ui", None) is not None:
+                    from tools.virtual_workflows.actions import _wait_for_editor_progress_dialogs
+                    _wait_for_editor_progress_dialogs(
+                        self.context, QtTest, "experiment.load_authoritative_via_ui")
                 state["loaded"] = dict(on_loaded(modal))
                 if on_activated is not None:
                     state["activated"] = dict(on_activated(modal))
@@ -1839,10 +1851,10 @@ class ExperimentLoaderDriver(_QTestSurfaceDriver):
 
         def loaded_evidence(dialog) -> Mapping[str, Any]:
             eligibility = (
-                self.context.experiment_model.get_execution_resume_eligibility() or {}
+                dialog.model.get_execution_resume_eligibility() or {}
             )
             runtime_active = bool(
-                self.context.experiment_model
+                dialog.model
                 .is_authoritative_execution_runtime_active()
             )
             status_text = str(dialog.status_lbl.text() or "")
@@ -1863,18 +1875,18 @@ class ExperimentLoaderDriver(_QTestSurfaceDriver):
                 and "will not start or resume automatically"
                 in banner_text.casefold(),
             }
-            loaded_path = Path(self.context.experiment_model.experiment_file_path)
+            loaded_path = Path(dialog.model.experiment_file_path)
             disk_payload = json.loads(loaded_path.read_text(encoding="utf-8"))
             design_identity = {
                 "experiment_dir_path": str(
-                    self.context.experiment_model.experiment_dir_path
+                    dialog.model.experiment_dir_path
                 ),
                 "experiment_file_path": str(loaded_path),
                 "disk_design_sha256": canonical_sha256(disk_payload),
                 "model_design_sha256": canonical_sha256(
-                    self.context.experiment_model.to_dict()
+                    dialog.model.to_dict()
                 ),
-                "plan_design_sha256": self.context.experiment_model
+                "plan_design_sha256": dialog.model
                 .get_execution_plan_snapshot()
                 .design_sha256,
             }
@@ -1894,9 +1906,18 @@ class ExperimentLoaderDriver(_QTestSurfaceDriver):
                     stage="operation",
                     evidence=evidence,
                 )
-            evidence["reload_boundary"] = (
-                dict(before_activation()) if before_activation is not None else {}
-            )
+            # Existing read-only evidence callbacks inspect the selected model.
+            # The application and its live plate keep the original throughout.
+            live = self.context.model.experiment_model
+            if dialog.model is live or live is not self.context.experiment_model:
+                raise RuntimeError("Folder preview changed the live experiment.")
+            try:
+                self.context.experiment_model = dialog.model
+                evidence["reload_boundary"] = (
+                    dict(before_activation()) if before_activation is not None else {}
+                )
+            finally:
+                self.context.experiment_model = live
             return evidence
 
         def activate_evidence(dialog) -> Mapping[str, Any]:
@@ -1976,7 +1997,7 @@ class ExperimentLoaderDriver(_QTestSurfaceDriver):
         directory = Path(experiment_dir).resolve()
 
         def loaded(dialog) -> Mapping[str, Any]:
-            model = self.context.experiment_model
+            model = dialog.model
             bundle = model.get_authoritative_execution_bundle()
             if bundle is None:
                 raise RuntimeError("authoritative inspection produced no bundle")
@@ -2113,19 +2134,20 @@ class ExperimentLoaderDriver(_QTestSurfaceDriver):
         expected_plan_id: str,
         expected_plan_revision: int,
         capture_milestone_name: str | None = None,
+        inspect_selection: Callable[[Any], None] | None = None,
     ) -> dict[str, Any]:
-        from tools.virtual_workflows.actions import capture_milestone, execute_action
+        from tools.virtual_workflows.actions import capture_milestone
 
         from pathlib import Path
         directory = Path(experiment_dir).resolve()
         def inspect_loaded(dialog) -> Mapping[str, Any]:
-                plan = self.context.experiment_model.get_execution_plan_snapshot()
+                plan = dialog.model.get_execution_plan_snapshot()
                 eligibility = (
-                    self.context.experiment_model.get_execution_resume_eligibility()
+                    dialog.model.get_execution_resume_eligibility()
                     or {}
                 )
                 runtime_active = bool(
-                    self.context.experiment_model
+                    dialog.model
                     .is_authoritative_execution_runtime_active()
                 )
                 checks = {
@@ -2138,7 +2160,7 @@ class ExperimentLoaderDriver(_QTestSurfaceDriver):
                     == "ready_to_start",
                     "runtime_inactive": not runtime_active,
                     "path_matches": Path(
-                        self.context.experiment_model.experiment_dir_path
+                        dialog.model.experiment_dir_path
                     ).resolve()
                     == directory,
                 }
@@ -2165,20 +2187,15 @@ class ExperimentLoaderDriver(_QTestSurfaceDriver):
                         evidence=result,
                         widget=dialog,
                     )
+                if inspect_selection is not None:
+                    inspect_selection(dialog.model)
                 QtTest.QTest.keyClick(dialog, QtCore.Qt.Key.Key_Escape)
                 if dialog.isVisible():
                     raise RuntimeError("prepared inspection editor did not close")
                 return result
 
-        def record_loaded(dialog) -> Mapping[str, Any]:
-            return execute_action(
-                self.context,
-                "experiment.load_authoritative_via_ui",
-                lambda: inspect_loaded(dialog),
-            )["evidence"]
-
         return self._drive_directory_load(
-            directory, purpose="prepared", on_loaded=record_loaded
+            directory, purpose="prepared", on_loaded=inspect_loaded
         )["loaded"]
 
     def inspect_same_session_completed_execution(
@@ -2561,18 +2578,18 @@ class ExperimentLoaderDriver(_QTestSurfaceDriver):
             }
 
         def inspect_loaded(dialog) -> Mapping[str, Any]:
-            plan = self.context.experiment_model.get_execution_plan_snapshot()
+            plan = dialog.model.get_execution_plan_snapshot()
             eligibility = (
-                self.context.experiment_model.get_execution_resume_eligibility()
+                dialog.model.get_execution_resume_eligibility()
                 or {}
             )
             runtime_active = bool(
-                self.context.experiment_model
+                dialog.model
                 .is_authoritative_execution_runtime_active()
             )
             status_text = str(dialog.status_lbl.text() or "")
             banner_text = str(dialog.lifecycle_banner.text() or "")
-            progress_rows = self.context.experiment_model.progress_data.values()
+            progress_rows = dialog.model.progress_data.values()
             progress_complete = all(
                 int(details.get("added_droplets", 0) or 0)
                 == int(details.get("target_droplets", 0) or 0)
@@ -2582,7 +2599,7 @@ class ExperimentLoaderDriver(_QTestSurfaceDriver):
             initial_checks = {
                 "name_matches": dialog.exp_name_edit.text() == expected_name,
                 "path_matches": Path(
-                    self.context.experiment_model.experiment_dir_path
+                    dialog.model.experiment_dir_path
                 ).resolve() == directory,
                 "plan_completed": str(plan.state.value) == "completed",
                 "progress_complete": progress_complete,
@@ -2840,7 +2857,7 @@ class ExperimentLoaderDriver(_QTestSurfaceDriver):
             }
 
         def inspect_loaded(dialog) -> Mapping[str, Any]:
-            experiment_model = self.context.experiment_model
+            experiment_model = dialog.model
             plan = experiment_model.get_execution_plan_snapshot()
             status_text = str(dialog.status_lbl.text() or "")
             banner_text = str(dialog.lifecycle_banner.text() or "")
@@ -2880,6 +2897,7 @@ class ExperimentLoaderDriver(_QTestSurfaceDriver):
             self.context.pump_events()
 
             model = self.context.model
+            experiment_model = model.experiment_model
             displayed_targets = {}
             displayed_added = {}
             completed_wells = []
@@ -3006,8 +3024,11 @@ class ExperimentLoaderDriver(_QTestSurfaceDriver):
         }
 
         def inspect_editable_copy(dialog) -> None:
-            if Path(self.context.experiment_model.experiment_dir_path).resolve() != destination:
-                raise RuntimeError("editable copy did not become the active design")
+            if Path(dialog.model.experiment_dir_path).resolve() != destination:
+                raise RuntimeError("The editor did not open the editable copy.")
+            if (dialog.model is self.context.experiment_model
+                    or Path(self.context.experiment_model.experiment_dir_path).resolve() != directory):
+                raise RuntimeError("Previewing the editable copy changed the live read-only view.")
             progress = json.loads(
                 (destination / "progress.json").read_text(encoding="utf-8")
             )
@@ -3048,7 +3069,10 @@ class ExperimentLoaderDriver(_QTestSurfaceDriver):
 
         def click_copy_and_inspect(dialog) -> None:
             try:
+                from tools.virtual_workflows.actions import _wait_for_editor_progress_dialogs
                 self.click(dialog.duplicate_btn)
+                _wait_for_editor_progress_dialogs(
+                    self.context, QtTest, "editor.create_editable_copy_via_ui")
                 state["copy_action_active"] = False
                 if not state["name_handled"]:
                     raise RuntimeError(
