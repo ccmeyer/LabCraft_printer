@@ -5027,6 +5027,7 @@ class Machine(QObject):
         self._waiting_for_post_clear_status = False
         self._clear_unconfirmed = False
         self._session_accepted = 0
+        self._session_sent = 0
 
         # --- Gripper confirmation gate ---
         # Start with confirmation required so the very first open/close pops the dialog.
@@ -5694,7 +5695,7 @@ class Machine(QObject):
 
         t = QTimer(self)
         t.setSingleShot(True)
-        t.timeout.connect(lambda: self._ack_timeout_by_key(key))
+        t.timeout.connect(lambda: self._ack_timeout_by_key(key, t))
         self._pending_acks[key] = {"timer": t, "ok": on_ok, "to": on_timeout}
         t.start(timeout_ms)
 
@@ -5706,7 +5707,9 @@ class Machine(QObject):
         except TypeError:
             callback()
 
-    def _ack_timeout_by_key(self, key):
+    def _ack_timeout_by_key(self, key, timer=None):
+        if timer is not None and self._pending_acks.get(key, {}).get("timer") is not timer:
+            return  # A retry or a new connection has reused this key.
         entry = self._pending_acks.pop(key, None)
         if not entry:
             return
@@ -5757,6 +5760,10 @@ class Machine(QObject):
             finally:
                 entry["timer"].deleteLater()
         else:
+            if ack_code == CMD_QUEUE_ACK:
+                # CLEAR and gap repair can discard the wait before the reader
+                # delivers an ACK. Keep its evidence without reviving the work.
+                self._remember_queue_acceptance(seq32, ack)
             if ack_code == CMD_QUEUE_ACK and seq32 is not None and int(seq32) >= int(self._control_seq_base):
                 self._record_black_box_event(
                     "ack",
@@ -5873,7 +5880,9 @@ class Machine(QObject):
             self._fail_connection_for_log_channel()
             return
         self._clear_transport_fault_latch("clean_hello")
+        self._cancel_all_queue_ack_waits()
         self._session_accepted = 0
+        self._session_sent = 0
         self._reset_xy_motion_recovery("clean_hello")
         self._session_recovery_in_progress = False
         self._transport_capabilities = capabilities
@@ -7070,6 +7079,7 @@ class Machine(QObject):
         else:
             self._pending_dispense = None
         self.command_queue.command_number = max(0, int(last_retired))
+        self._session_sent = self.command_queue.command_number
 
     def get_xy_motion_recovery_state(self):
         return str(getattr(self, "_xy_motion_recovery_state", "idle") or "idle")
@@ -7564,6 +7574,7 @@ class Machine(QObject):
                 and self._waiting_for_post_clear_status
                 and pending.get("seq32") == motion["clear_seq"]
                 and data.get("Transport_paused") == 1 and self._regulator_queue_empty(data)
+                and self._covers_queue_acceptance(data, data["Last_retired"])
             ):
                 self._waiting_for_post_clear_status = False
                 self._align_command_counter_after_clear(data["Last_retired"])
@@ -7950,7 +7961,7 @@ class Machine(QObject):
                 received = data.get("__host_rx_monotonic_ns")
                 if received is not None and received <= request.get("sent_ns", 0):
                     retired = None
-                if retired is not None and retired < self._session_accepted:
+                if retired is not None and not self._covers_queue_acceptance(data, retired):
                     retired = None
                 if retired is not None:
                     self._waiting_for_post_clear_status = False
@@ -8318,6 +8329,7 @@ class Machine(QObject):
         cursor_seq32 = int(state["cursor_seq32"])
         if accepted_through_seq32 < cursor_seq32:
             return
+        self._session_accepted = max(self._session_accepted, accepted_through_seq32)
 
         progressed_seq32s = [
             seq32
@@ -8422,6 +8434,7 @@ class Machine(QObject):
         print(f"Sent gap-repair command: {command.command_type} {command.param1} {command.param2} {command.param3}")
 
     def _mark_command_sent(self, command):
+        self._session_sent = max(self._session_sent, command.command_number)
         command.send_attempts += 1
         if command.mark_as_sent():
             self._record_command_event(command, "sent")
@@ -8487,9 +8500,35 @@ class Machine(QObject):
             CMD_QUEUE_ACK,
             seq32,
             self._queue_ack_timeout_ms,
-            on_ok=lambda ack, seq=seq32: self._on_queue_ack(seq, ack),
-            on_timeout=lambda _ack=None, seq=seq32: self._on_queue_ack_timeout(seq),
+            on_ok=lambda ack: self._on_queue_ack(seq32, ack)
+                if self._find_command_by_number(seq32) is command else None,
+            on_timeout=lambda _ack=None: self._on_queue_ack_timeout(seq32)
+                if self._find_command_by_number(seq32) is command else None,
         )
+
+    def _remember_queue_acceptance(self, seq32, ack):
+        # A send only bounds the possible ACKs. GAP proves the contiguous
+        # prefix through expected-1, never acceptance of the rejected command.
+        if type(seq32) is not int or not 0 < seq32 <= self._session_sent or seq32 >= self._control_seq_base:
+            return
+        result = ack.get("ack_result")
+        expected = ack.get("expected_seq32")
+        if result in ("accepted", "duplicate"):
+            self._session_accepted = max(self._session_accepted, seq32)
+        elif result == "gap" and type(expected) is int and 0 < expected < seq32:
+            self._session_accepted = max(self._session_accepted, expected - 1)
+
+    def _covers_queue_acceptance(self, data, retired):
+        if retired < self._session_accepted:
+            return False
+        if retired < self._session_sent and "__host_rx_sequence" in data:
+            # Before dropping an unconfirmed send, allow already received
+            # ACKs to reach their callbacks. Wait for another idle report.
+            rx = self.reader.receive_snapshot()
+            return (not rx["delivery_failed"] and not rx["stopped"] and not rx["decoding"]
+                    and not rx["buffered_bytes"]
+                    and rx["processed_count"] + 1 == data["__host_rx_sequence"] == rx["frame_count"])
+        return True
 
     def _on_queue_ack(self, seq32, ack):
         command = self._find_command_by_number(seq32)
@@ -8497,6 +8536,7 @@ class Machine(QObject):
             return
 
         ack_result = str((ack or {}).get("ack_result") or "")
+        self._remember_queue_acceptance(seq32, ack or {})
         expected_seq32 = self._coerce_optional_int((ack or {}).get("expected_seq32"))
         repair_state = getattr(self, "_queue_gap_repair", None)
 
@@ -8998,6 +9038,7 @@ class Machine(QObject):
             )
 
         # Clear Python side queue & notify UI
+        self._cancel_all_queue_ack_waits()
         self.command_queue.clear_queue(reset_counter=False)
 
         self._wait_for_clear_status_deadline = time.time() + 0.5  # 500 ms fallback
