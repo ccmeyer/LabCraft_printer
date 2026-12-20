@@ -822,26 +822,37 @@ A provisional paired observation becomes a result in the existing
 success between the result write and the verified completion handler.
 If the app stops in this interval, keep the well on hold. For an interrupted
 command only the live owner of that exact checkpoint can release a single
-undisputed result to `printing` with the intent intact. Confirmed Clear or
-orderly disconnect can do this after the reader drains. Clear retains the
-cancelled command for comparison in the current controller session.
+undisputed result to `printing` with the intent intact. Clear retains the
+cancelled command for comparison. Neither repeated idle reports at that
+sequence nor a local disconnect request permits review.
 
-**Operator recovery.** A result can appear in the report while the controller
-is still reporting the same sequence. Approval requires a verified idle
-status beyond the interrupted command or a new synchronized session,
-along with the existing machine, rack and file checks. If the controller
-is still reporting the command, reconnect and verify machine recovery
-before reviewing it. No command is sent to advance the sequence for review.
-Approving six of ten leaves four. Declining credits nothing.
+**Operator recovery.** Keep the app and original experiment open during
+machine recovery. One of these transitions must finish before the app can
+offer the interrupted count for review.
+
+1. During ordinary recovery the controller acknowledges a later command
+   that does not dispense. A subsequent status confirms completion and an
+   empty queue at that exact sequence. The app sends no extra command
+   for this purpose. Do not move the machine solely to release a hold.
+2. Use the normal Disconnect and reconnect procedure in the same app on
+   the same controller and port. The app needs both shutdown confirmations,
+   a new reader, a different negotiated session and its synchronized
+   zero-counter idle status. A timeout or broken connection cannot suffice.
+
+Both paths require the reader to drain and the original held checkpoint
+to remain unchanged. Combined, print-only and refuel-only dispense commands
+are blocked while the app is waiting. Complete machine recovery, homing,
+rack and file checks before approval. Approving six of ten leaves four.
+Declining credits nothing. Resuming printing is a separate decision.
 
 A contradiction stops dispatch. The conflict stage protects against a
-crash during replacement. If creation fails before release, the earlier
-hold survives. For a later dispute after Clear, the app also tries to
-restore the hold through the guarded checkpoint writer if no stage exists.
-If **all writes fail after release**, the earlier file cannot record the
-new dispute. Even if reopening offers review, keep the plate on hold,
-preserve the entire folder and incident records, and do not approve or
-reissue the allocation. Never edit the checkpoint to force recovery.
+crash during replacement. If all evidence writes fail before release, the
+held file still refuses approval. Exiting the app, losing the live owner
+or changing the checkpoint before verification can leave a genuine partial
+unreviewable. Reconnecting after an application restart cannot reconstruct
+the missing proof. Keep that plate on hold and preserve the entire folder
+and incident records. Never edit the checkpoint or replay the allocation.
+The new rule cannot establish the history of files released by older apps.
 
 Synchronous simulated completions supplied directly with all four counters
 at the command can be final immediately. Physical status delivery always

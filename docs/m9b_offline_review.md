@@ -1,5 +1,9 @@
 # M9B · Offline qualification checkpoint
 
+For the subsequent durable hold, unmasked results, operator impact and
+limited M9C evidence review, see [M9B.2](m9b2_review.md). The earlier
+results and storage limitation below describe their respective revisions.
+
 **M9B.1 review checkpoint.** Application commit `82b07e03` corrects all
 five original failures offline. The scope is receipt tracking, explicit
 review and checkpoint handling. Device protocol, file formats, firmware

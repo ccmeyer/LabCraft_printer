@@ -10,23 +10,26 @@ change or hardware grant is part of this handoff.
 
 ## Order of work and ownership
 
-1. **HIL first.** Preserve the initial HIL-6E.3 passive run as a review.
-   All four service checks and restoration passed according to the operator
-   handoff. The first SAFE exceeded two timing thresholds. Keep the original
-   verdict and logs. The handshake versus status-send interaction remains a
-   hypothesis. Let the HIL owner isolate the proposed Python startup change,
+1. **HIL first.** Preserve the initial HIL-6E.3 passive timing review,
+   the accepted .3a repeat and the successful .3b active train. The .3b
+   first SAFE again exceeded two thresholds. Keep both original verdicts
+   and logs. The handshake versus status-send interaction remains a
+   hypothesis. HIL owns central startup synchronization before .3c/.3d,
    including retries, repeated HELLO and ordinary connection behavior. Record
    old/new collector revisions, exact plan and image, first SAFE timeline,
    dispatch and ACK wait, status intervals, sample gaps, flags, workload
    and restoration. Separate setup cost from steady-state cost. Never drop
-   the first SAFE from analysis. Powered testing stays on hold.
+   the first SAFE from analysis. See the [evidence review](m9b2_review.md#m9c-evidence-review).
 2. **Reliability first for tracked work.** Recheck the
    [mock UART suite](../tests/test_recovery_reader_boundaries.py) and
    original 75 independent cases unmasked on any future combined tree.
-   Reliability `82b07e03` waits for the observed burst, retains the last
-   cleared result and rejects approval on its still-current sequence.
-   Record the verified later idle frontier or new session used for review.
-   Preserve the [storage limitation](execution_plan_v1.md) after release.
+   On `85f21fa3`, 72 passed and three assertions expect premature release.
+   Review the [proposed replacements](m9b2_review.md#independent-checks)
+   before editing any shared tests. Require a durable hold through Clear
+   and shutdown, including total storage loss and termination. Capture the
+   later non-dispense ACK and completed status, or both shutdown ACKs and
+   synchronized fresh session, before testing explicit review on reopen.
+   Retain the release-write failure case at the actual third replacement.
    No adapter integration or hardware acceptance is implied.
 3. **Joint interface review.** HIL owns action registration, independent
    command lists, transport guards, custody and failure export. Reliability
@@ -126,7 +129,7 @@ shutdown separately.
 | N05 | Wrong port or predecessor, intervening session, changed boot, other channel moves, early contact, ambiguous origin, bad release, expired train, stale pressure, incomplete tail, log gap or missing first-failure fields. | Refuse wrong setup. Stop on live failure. Keep actual origin and uncertainty. No new pulses, limit changes or credit for missing evidence. |
 | N06 | Pause before acceptance, timeout with accepted or duplicate ACK, GAP repair, stale idle frontier, late callback, reader restart, incomplete frame, queued contradiction, status after Clear, second chunk without depth. | No sequence reuse, stale resume, premature closure or following dispense. A matching continuation drains once. Exercise R3–R5 as release blockers. |
 | N07 | Split status at header, body and CRC. Split combined valid frames at the 259-byte cap. Stall, corrupt or drop the suffix. Duplicate, reorder, fail a callback or issue a new HELLO. | Preserve byte/arrival ordering and the silence timeout. No credit from unknown data. Bound any hold, report failures and prevent late callbacks from releasing old work. |
-| N08 | Unknown or mismatched session, command, counts, phase, plan, calibration or head. Missing intent, partial publication, failed hold, failed dispute, expired review or crash between saves. | Refuse activation, credit and replay where uncertain. Preserve incident and original bytes. An intact paired partial has one explicit decision, never a second increment. |
+| N08 | Unknown or mismatched session, command, counts, phase, plan, calibration or head. Missing intent, failed hold or release, complete storage loss then contradiction and process exit, stale transition, expired review or crash between saves. | Refuse activation, approval, credit and replay while held. Preserve incident and original bytes. After verified release a clean paired partial has one explicit decision, never a second increment. |
 | N09 | Lost link before and after approval, retained versus reasserted fault, stale ambient sample, unstable peer, rejected home, second interruption, automatic restart request or incomplete operator confirmation. | Preserve first fault and pending work. No fabricated success or automatic retry. Separate Clear and Rehome, then require full motion trust and deliberate restart. |
 | N10 | Slow or stale history, callback backlog, wrong rack, changed source, inherited progress in a draft, suspect head, active plate missing checkpoint, interrupted revision or export. | UI remains observable. Block stale decisions, silent defaults, cross-plate credit and automatic reprint. Original and new records reconcile independently. |
 | N11 | Missing active task, low stack, falling heap, wrong generation, v2 overflow, dropped logger bytes, inconsistent clock mapping or observer overrun. | No invented samples or zero-fill. Use the original hard and review thresholds. Hold unexplained delays and leave missing workload claims open. |

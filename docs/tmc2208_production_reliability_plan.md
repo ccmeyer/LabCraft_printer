@@ -1132,6 +1132,13 @@ and open measurements. Independent HIL-6E verification passed all 75
 offline recovery cases on the app from `38d94231`. The HIL task owns
 HIL-6E.3. The bench results, final pairing and M9 acceptance remain open.
 
+**M9B.2 review checkpoint.** The [offline follow-up](m9b2_review.md)
+keeps a paired interruption on durable hold until the live app verifies
+a controller transition. Review the recovery trade-off and three changed
+independent test expectations. Credit HIL-6E.3a and the active .3b train
+only for their observed scope. Keep the initial SAFE timing flags, C03–C05,
+integration and qualification open. No M9D work is authorized by this entry.
+
 **M9B.1 offline checkpoint.** The [review and proposed defaults](m9b_offline_review.md)
 record the original five failures and the corrections in `82b07e03`.
 All 75 independent recovery cases passed unmasked on that tree. Review the

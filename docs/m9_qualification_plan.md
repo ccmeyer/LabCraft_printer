@@ -12,14 +12,12 @@ the production application and independent observations. Retain the two
 existing single-port staging profiles. Finish on the exact Production bytes
 with a loaded plate. No new MCU sequence is proposed for implementation now.
 
-**M9B.1 review hold.** See the [offline corrections](m9b_offline_review.md)
-and [B14 handoff](m9b_hil_handoff.md). The five original failures now pass
-offline. Review the approval boundary, complete storage loss after release
-and bench latency before acceptance. The HIL owner reported that the four
-passive service checks and restoration passed. Two first-SAFE timing
-thresholds need review. Powered tests remain on hold. C05 and the logic
-analyzer investigation are deferred. Retain independent electrical
-measurements as an open requirement.
+**M9B.2 review hold.** See the [recovery tests and M9C evidence review](m9b2_review.md)
+and [B14 handoff](m9b_hil_handoff.md). Review the new durable hold and the
+three independent expectations it changes before integration. HIL-6E.3a
+and the active portion of .3b have owner acceptance. The initial SAFE
+timing alerts remain open. The HIL owner is centralizing startup before
+.3c/.3d. C05 is deferred and independent electrical evidence remains open.
 
 ## Scope and evidence credit
 
@@ -41,15 +39,14 @@ measurements as an open requirement.
   `58d7509910136aa9020c9a3379b85061eaf868fc4cae4ca01d56ea2d9234af41`.
   The separate `codex/hil-6e-pressure-bench` Pressure v2 image is identified by
   `147be650f9ad5ed2511495b4069f6f548db5942a52b36e1b573d407af5080e79`
-  and expected stamp Dec 19 2026 20:17:16. Verify that stamp live.
-  Obtain the actual child commit from its
-  receipts. These are three distinct images. No release pairing is selected.
+  and stamp Dec 19 2026 20:17:16. Both .3a and .3b reference bench
+  `f2e06f8d`. These are three distinct images. No release pairing is selected.
 - HIL-6E reports 75 independent recovery passes, including the original
   10-then-6 dispute, late 6-then-10 storage failure and seven new boundary
   cases. Its 663-test reliability run and other suites overlap. Older HIL-5D
-  and 6C.1 descriptions of those defects are historical. HIL-6E.3 physical
-  results are **under review or pending**. No fault cause, delivery or timing disposition
-  follows from the offline passes.
+  and 6C.1 descriptions of those defects are historical. These counts
+  predate the M9B.2 transition requirement. No physical delivery or timing
+  disposition follows from the offline passes.
 - Accept an external result for its measured scope only after matching
   source and build options, exact image and live stamp, application and
   adapter revisions, frozen recipe and check, setup, traffic, workload,
@@ -359,7 +356,7 @@ Use the [checkpoint policy](execution_plan_v1.md) and retain each raw receipt.
 | Print starts / ends, refuel starts / ends | Required disposition for ten requested |
 | --- | --- |
 | 10/10, 10/10 | Only matching success with all four retirement counters at the command can credit once. Cancellation after the last timer still requires reconciliation. |
-| 6/6, 6/6 at cancelled boundary | No seventh start. Hold until confirmed Clear or orderly disconnect with the same drained reader. On trusted idle, machine homed and head returned to the verified rack, decline preserves bytes. One explicit approval saves six. Reopen again to verify four outstanding at unchanged calibration. |
+| 6/6, 6/6 at cancelled boundary | No seventh start. Hold until the live app verifies the [controller transition](m9b2_review.md#release-conditions). An earlier restart must remain blocked. On trusted idle, machine homed and head returned to the verified rack, decline preserves bytes. One explicit approval saves six. Reopen again to verify four outstanding at unchanged calibration. |
 | 6/6, 5/5 | Between valves. Keep six electrical print completions and five refuel completions. No suggested remainder. |
 | 7/6, 6/6 or 6/6, 6/5 | Print or refuel start unverified. Preserve the known prefix. No review, credit or new dispatch. |
 | Missing, conflicting, malformed, stale session, lost pre-reset result, missing ACTIVE checkpoint or failed evidence write | Block the affected allocation. An old session cannot verify current work. A repeat of either disputed result cannot settle it. A previously unwritten dispute cannot be reconstructed. Preserve the original folder. |
