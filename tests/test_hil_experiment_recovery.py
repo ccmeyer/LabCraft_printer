@@ -3,7 +3,6 @@
 import json
 from pathlib import Path
 import shutil
-from types import SimpleNamespace
 
 import pytest
 
@@ -13,17 +12,12 @@ from Model import Model
 from test_authoritative_execution_load import _attach_test_rack
 from test_editable_copy_isolation import _copy, open_editor
 from test_execution_dispense_recovery import _interrupted, _open
-from test_execution_pass_start_cache import _configure_design, _preflight_and_prepare, _prepared_execution
+from test_execution_pass_start_cache import _configure_design, _prepared_execution
 from test_execution_recalibration import _commit, _review, _started
 from test_execution_two_stock_workflow import _files, _reload
 from test_stream_history_responsiveness import _history, _make_model, _manager, _read
 
 
-class LostCheckpoint(AssertionError):
-    """An incomplete restore of a started plate was accepted as a fresh run."""
-
-
-@pytest.mark.xfail(strict=True, raises=LostCheckpoint, reason="HIL-6C C1 lost first checkpoint")
 def test_first_interrupted_well_without_checkpoint(experiment_model_factory, tmp_path):
     _, em, stock, wid = _interrupted(experiment_model_factory)
     source = _files(em)
@@ -39,41 +33,19 @@ def test_first_interrupted_well_without_checkpoint(experiment_model_factory, tmp
     saved = model.experiment_model
     bundle = saved.load_experiment(str(dest / "experiment_design.json"), str(dest))
     assert source == _files(em)
-    if not bundle.valid or not bundle.eligibility.can_activate_runtime:
-        with pytest.raises(RuntimeError):
-            model.load_authoritative_execution_runtime()
-        assert not (dest / "execution_resume.json").exists()
-        return
+    assert bundle.valid and bundle.eligibility.status == "blocked_missing_checkpoint"
+    assert not bundle.eligibility.can_activate_runtime and not bundle.eligibility.can_start_hardware
     report = saved.execution_recovery_report()
     row, = [r for r in report["deliveries"] if (r["well"], r["stock"]) == (wid, stock.stock_id)]
-    assert report["state"] == "active" and report["status"] == "ready_to_start"
-    assert bundle.eligibility.can_start_hardware and row["saved"] == 0
-    model.load_authoritative_execution_runtime()
-    model.require_array_projection()
-    head = SimpleNamespace(printer_head_id=stock.printer_head_id, get_stock_id=lambda: stock.stock_id,
-                           get_printing_mode=lambda: stock.printing_mode)
-    _preflight_and_prepare(saved, head)
-    left = model.well_plate.get_well(wid).get_remaining_droplets(stock.stock_id)
-    intent = saved.begin_execution_print_intent(
-        well_id=wid, stock_id=stock.stock_id, commanded_droplets=left, printer_head_id=stock.printer_head_id)
+    assert row["saved"] == 0 and row["state"] == "uncertain"
+    assert row["outstanding"] is row["credited"] is None
+    with pytest.raises(RuntimeError):
+        model.load_authoritative_execution_runtime()
+    assert not (dest / "execution_resume.json").exists()
     assert source == _files(em)
-    current = saved.get_authoritative_execution_bundle().resume
-    assert current.session_id != original.resume.session_id
-    assert current.intents[0].commanded_droplets == 10
-    if left == row["outstanding"] == 10 and intent:
-        raise LostCheckpoint("Six recorded pairs, but ten requested again on an incomplete restore")
-    pytest.fail("Expected the incomplete restore to remain blocked")
 
 
-class StaleRevision(AssertionError):
-    """A different immutable revision was silently adopted during rollback."""
-
-
-@pytest.mark.parametrize("damage", [
-    False,
-    pytest.param(True, marks=pytest.mark.xfail(
-        strict=True, raises=StaleRevision, reason="HIL-6C C2 rollback adopts damaged history")),
-])
+@pytest.mark.parametrize("damage", [False, True])
 def test_prior_revision_changed_during_calibration_rollback(experiment_model_factory, monkeypatch, damage):
     em, stock, _ = _started(experiment_model_factory)
     _, payload = _review(em, stock, 20.0)
@@ -100,29 +72,13 @@ def test_prior_revision_changed_during_calibration_rollback(experiment_model_fac
         return
     assert revision.read_bytes() == damaged
     restored = _files(em)
-    try:
+    assert em.get_execution_plan_sync_error() and not em.is_authoritative_execution_runtime_active()
+    with pytest.raises(RuntimeError):
         _commit(em, stock, payload)
-    except RuntimeError:
-        assert _files(em) == restored
-        assert em.get_execution_plan_sync_error() or not em.is_authoritative_execution_runtime_active()
-        return
-    assert len(em.get_execution_plan_snapshot().calibration_boundaries) == 1
-    assert _files(em)["execution_plan.json"] != before["execution_plan.json"]
-    reopened = experiment_model_factory().experiment_model
-    bundle = reopened.load_experiment(em.experiment_file_path, em.experiment_dir_path)
-    assert not bundle.valid, bundle
-    raise StaleRevision("Retry committed with truncated history that a fresh model rejects")
+    assert _files(em) == restored
 
 
-class StalePrior(AssertionError):
-    """Stale history was accepted after the last background check."""
-
-
-@pytest.mark.parametrize("damage", [
-    False,
-    pytest.param(True, marks=pytest.mark.xfail(
-        strict=True, raises=StalePrior, reason="HIL-6C C3 stale prior reaches Qt")),
-])
+@pytest.mark.parametrize("damage", [False, True])
 def test_history_edit_between_worker_and_qt(qapp, tmp_path, monkeypatch, damage):
     model = _make_model(tmp_path)
     stream = _history(model, 0, 2)
@@ -145,28 +101,17 @@ def test_history_edit_between_worker_and_qt(qapp, tmp_path, monkeypatch, damage)
             assert _read(model, stream)[0] != expected
         job._poll()
         assert not settings
-        if damage and starts:
-            assert starts[0][0] is proc
-            assert proc._prior_resolution["source_run_ids"] == expected["source_run_ids"]
-            raise StalePrior("Stream started from a prior containing a damaged recording")
         if damage:
-            assert not starts
+            assert not starts and errors
         else:
             assert len(starts) == 1 and not errors
+            assert proc._prior_resolution["source_run_ids"] == expected["source_run_ids"]
     finally:
         cm.interrupt_machine_workflow("fixture_teardown")
         cm.shutdown()
 
 
-class OrphanConflict(AssertionError):
-    """A partial conflict stage escaped the guard on unrun designs."""
-
-
-@pytest.mark.parametrize("orphan", [
-    "execution_resume.json",
-    pytest.param("execution_resume.conflict.json", marks=pytest.mark.xfail(
-        strict=True, raises=OrphanConflict, reason="HIL-6C C4 orphan conflict treated as a draft")),
-])
+@pytest.mark.parametrize("orphan", ["execution_resume.json", "execution_resume.conflict.json"])
 def test_orphan_checkpoint_prevents_finalization(experiment_model_factory, orphan):
     model = experiment_model_factory()
     em = model.experiment_model
@@ -175,18 +120,10 @@ def test_orphan_checkpoint_prevents_finalization(experiment_model_factory, orpha
     (directory / orphan).write_bytes(b"{")
     before = _files(em)
     policy = inspect_execution_artifacts(directory)
-    try:
+    assert not policy.can_reset_array_progress and not policy.can_clear_progress
+    with pytest.raises(RuntimeError):
         Model.load_experiment_from_model(model, load_progress=False, finalize_execution_plan=True)
-    except RuntimeError:
-        assert not policy.can_reset_array_progress and not policy.can_clear_progress
-        assert _files(em) == before
-        return
-    assert policy.can_reset_array_progress and policy.can_clear_progress
-    assert (directory / orphan).read_bytes() == b"{"
-    assert (directory / "execution_plan.json").is_file()
-    fresh = experiment_model_factory().experiment_model
-    assert not fresh.load_experiment(em.experiment_file_path, em.experiment_dir_path).valid
-    raise OrphanConflict("Orphan conflict stage classified as an unrun design and a plan published")
+    assert _files(em) == before
 
 
 def test_first_activation_of_untouched_prepared_plate(experiment_model_factory):

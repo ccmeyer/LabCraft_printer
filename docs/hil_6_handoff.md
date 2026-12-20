@@ -1,5 +1,9 @@
 # Prompt for the reliability task
 
+> **Historical record.** The eleven original findings now pass their offline
+> checks. See [HIL-6C.1](hil_6c1_verification.md) for current results and the
+> [updated reliability handoff](hil_6c1_verification.md#reliability-handoff).
+
 Continue on `codex/tmc2208-production-reliability` with your completed
 `8f91307c` recovery fix and `e9e26778` calibration checks. The original
 pre-retirement 10-then-6 case now passes. Keep that fix. Hold M9 acceptance.

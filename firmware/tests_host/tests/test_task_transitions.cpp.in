@@ -403,3 +403,97 @@ TEST(TaskTransitions, Port1StepLimitAfter) { homeAcrossPause(1,Origin::StepLimit
 TEST(TaskTransitions, Port1InnerLimitBefore) { homeAcrossPause(1,Origin::InnerLimit,0); }
 TEST(TaskTransitions, Port1InnerLimitDuring) { homeAcrossPause(1,Origin::InnerLimit,1); }
 TEST(TaskTransitions, Port1InnerLimitAfter) { homeAcrossPause(1,Origin::InnerLimit,2); }
+
+// Integrated recovery checks. Exercise real task transitions with deterministic
+// interleavings. There is no timer or device I/O in this host harness.
+TEST(TaskTransitions, HelloStormWaitsForSuccessfulSettlementAndAnotherHandshake) {
+    orch._paused = true;
+    orch._hasInFlightCommand = true;
+    orch._lastAcceptedCmdNum = 3;
+    orch._currentCmdNum = 1;
+    orch.commands.depth = 2;
+    Printer::instance()->idle = false;
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        for (unsigned retry = 0; retry < 4; ++retry) {
+            CHECK_FALSE(orch.hello());
+            orch.drainAckQueue();
+            LONGS_EQUAL(0, Comm::instance()->acks);
+            CHECK(orch._paused);
+        }
+        orch.settle();
+        orch.dispatch();
+        LONGS_EQUAL(0, orch.commands.depth);
+        LONGS_EQUAL(0, orch.executions);
+        LONGS_EQUAL(3, orch._lastRetiredCmdNum);
+        CHECK(orch._sessionDrain == Orchestrator::SessionDrain::Unsettled);
+    }
+    Printer::instance()->idle = true;
+    CHECK_FALSE(orch.hello());
+    orch.settle();
+    orch.drainAckQueue();
+    CHECK(orch._paused && orch._sessionDrain == Orchestrator::SessionDrain::Settled);
+    LONGS_EQUAL(0, Comm::instance()->acks);
+    CHECK(orch.hello());
+    orch.drainAckQueue();
+    orch.dispatch();
+    CHECK(!orch._paused && orch._sessionDrain == Orchestrator::SessionDrain::None);
+    LONGS_EQUAL(1, Comm::instance()->acks);
+    LONGS_EQUAL(0, orch.executions);
+    LONGS_EQUAL(0, orch._lastAcceptedCmdNum);
+    LONGS_EQUAL(0, orch._lastRetiredCmdNum);
+}
+
+TEST(TaskTransitions, BothPortsRetainIndependentReturnTravelAcrossTickWrap) {
+    for (auto& r : ports) {
+        r.start();
+        CHECK(r.homeWithValve(1, 1, 1, Origin::StepLimit, nullptr, true) == Outcome::Succeeded);
+    }
+    now = UINT32_MAX - 50u;
+    for (auto& r : ports) CHECK(sample(r, 0) == PressureResponse::Failure::None);
+    ++now;
+    for (auto& r : ports) {
+        const int limit = PressureResponse::limits(r._sensorPort, 100).maxTravel;
+        CHECK(sample(r, limit - 3) == PressureResponse::Failure::None);
+    }
+    for (int remaining = 3; remaining > 0; --remaining) {
+        orch.pausePressureRegulators();
+        now += 30000;
+        orch.resumePressureRegulators();
+        PressureControlSample old{};
+        old.tickMs = now - 1;
+        ++now;
+        for (auto& r : ports) {
+            const int limit = PressureResponse::limits(r._sensorPort, 100).maxTravel;
+            CHECK(r._active && !r._pressureOk && r._response.awaitingReturn);
+            CHECK(!r._response.afterBoundary(old, now));
+            LONGS_EQUAL(limit - remaining, r._response.travel);
+            CHECK(sample(r, limit - remaining) == PressureResponse::Failure::None);
+        }
+        ++now;
+        for (auto& r : ports) {
+            const int limit = PressureResponse::limits(r._sensorPort, 100).maxTravel;
+            const auto result = sample(r, limit - remaining + 1);
+            CHECK(result == (remaining == 1 ? PressureResponse::Failure::Travel
+                                            : PressureResponse::Failure::None));
+            LONGS_EQUAL(5 - remaining, r._response.elapsed);
+        }
+    }
+}
+
+TEST(TaskTransitions, RetryCanBeInterruptedAgainBeforeARealSecondLimit) {
+    for (port = 0; port < 2; ++port) {
+        auto& r = ports[port];
+        r.start();
+        duringHome = interruptHome;
+        CHECK(r.homeWithValve(1, 1, 1, Origin::InnerLimit, nullptr, true) == Outcome::Canceled);
+        CHECK(!r._vent.open && !r._pressureOk && r.hasInterruptedAutonomousHome());
+        CHECK(r.restartInterruptedAutonomousHome() == Outcome::Canceled);
+        CHECK(!r._vent.open && !r._pressureOk && r.hasInterruptedAutonomousHome());
+        duringHome = nullptr;
+        CHECK(orch.restartInterruptedAutonomousHomes());
+        orch.resumePressureRegulators();
+        CHECK(r._active && !r._vent.open && !r._pressureOk && r._response.awaitingReturn);
+        CHECK(r.homeWithValve(1, 1, 1, Origin::StepLimit, nullptr, true) == Outcome::Failed);
+        CHECK(r.failure == PressureResponse::Failure::RepeatedHome);
+    }
+}

@@ -1,5 +1,9 @@
 # HIL-6C experiment management and recovery
 
+> **Historical record.** The eleven original findings now pass their offline
+> checks. See [HIL-6C.1](hil_6c1_verification.md) for current results and the
+> [updated reliability handoff](hil_6c1_verification.md#reliability-handoff).
+
 **Keep M9 recovery acceptance on hold.** The [original HIL-5B case](hil_5_recovery.md)
 passed on the integrated application. Four new cases reproduced offline.
 C1 can authorize a repeat allocation. C2 can persist a revision that cannot

@@ -151,10 +151,9 @@ Changing the third count to six requires the unverified refuel phase. A lost
 receipt is different from either case. Use `capture.check_unresolved()`
 to verify containment without making any delivery claim.
 
-**Open blocker.** The queue stops on conflicting receipts, but explicit review
-after restart can credit the first result. See the [reproduction and acceptance
-checks](../../../docs/hil_5_recovery.md). Run the regression with `--runxfail`
-before signing off recovery.
+The [original HIL-5B conflict](../../../docs/hil_5_recovery.md) is covered
+by a passing regression. A later contradiction can still be lost if storage
+fails after a partial was retired. See [the restart case](../../../docs/hil_6c1_verification.md#r2-a-later-dispute-can-be-lost-across-restart).
 
 ### Checking M7B and M8 together
 
@@ -185,19 +184,17 @@ for outstanding hardware measurements and the recovery blocker.
 
 ### Checking interruption and recovery faults
 
-See the [HIL-6A and HIL-6B review](../../../docs/hil_6_review.md) for the
-pressure policy controls, eight strict expected failures and owner handoff.
-Use `--runxfail` as shown there to see which defects remain after a fix.
-The [interruptions suite](../../../tests/test_hil_reliability.py) uses
-temporary experiments and a mock serial port.
-
-The [HIL-6C experiment review](../../../docs/hil_6c_review.md) covers the
-integrated recovery fix, restart during calibration writes, missing execution
-evidence and editable-copy isolation. See the [reliability handoff](../../../docs/hil_6_handoff.md)
-for corrections and checks that remain open.
+The [HIL-6C.1 verification](../../../docs/hil_6c1_verification.md) supersedes
+the [interruption review](../../../docs/hil_6_review.md) and
+[experiment review](../../../docs/hil_6c_review.md). The eleven original
+findings pass their offline regressions. The [new tests](../../../tests/test_hil_recovery_boundaries.py)
+use disposable experiments and simulated serial frames. Three strict expected
+failures cover two remaining issues, acknowledged sequence reuse after Clear
+and loss of a later dispute on storage failure. Use the [unmasked run](../../../docs/hil_6c1_verification.md#reproduction)
+to verify a correction.
 
 For focused checks run
-`.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests/test_hil_experiment_recovery.py','tests/test_hil_reliability.py','tests/test_hil_offline.py','tests/test_hil_assessment.py','tests/test_hil_comparisons.py','tests/test_hil_tracked_array.py','tests/test_hil_integration.py','tests/test_app_pressure.py','tests/test_pressure_performance_log.py')`.
+`.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests/test_hil_recovery_boundaries.py','tests/test_hil_experiment_recovery.py','tests/test_hil_reliability.py','tests/test_hil_offline.py','tests/test_hil_assessment.py','tests/test_hil_comparisons.py','tests/test_hil_tracked_array.py','tests/test_hil_integration.py','tests/test_app_pressure.py','tests/test_pressure_performance_log.py')`.
 The [combined firmware gate](../../../firmware/AGENTS.md) still applies to HIL tooling changes.
 The existing attended wrapper remains the only supported live pressure entrypoint.
 No firmware test has been removed. Rollback consists of reverting this isolated tooling

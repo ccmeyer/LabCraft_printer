@@ -12,7 +12,6 @@ from Controller import Controller
 import Machine_FreeRTOS as mfr
 from test_controller_queue_clear_guards import _controller as clear_controller
 from test_execution_dispense_recovery import _fake_controller, _open
-from test_execution_two_stock_workflow import _reload
 from test_hil_tracked_array import snapshot, trial
 from test_regulator_motion_recovery import _outcome, _terminal, machine
 
@@ -27,12 +26,7 @@ def hello(machine):
     machine._on_hello_ack({"capabilities": machine._transport_capabilities | mfr.TRANSPORT_CAP_DISPENSE_RESULT})
 
 
-class UnsafeResume(AssertionError):
-    """A live RESUME frame escaped the host interlock."""
-
-
 @pytest.mark.parametrize("state", ["hello", "backlog", "failed_delivery", "transport_fault", "clear"])
-@pytest.mark.xfail(strict=True, raises=UnsafeResume, reason="HIL-6B direct Resume bypasses synchronization")
 def test_resume_needs_synchronized_transport(machine, state):
     ctrl = controller(machine)
     hello(machine)
@@ -53,12 +47,7 @@ def test_resume_needs_synchronized_transport(machine, state):
         assert not machine._reader_dispatch_ready()
     assert machine.array_recovery_boundary() is None
     machine._write_frame.reset_mock()
-    resumed = Controller.resume_commands(ctrl)
-    if resumed:
-        expected = mfr.Command(0, "RESUME", 0, 0, 0).frame
-        machine._write_frame.assert_called_once_with(expected)
-        ctrl.model.machine_model.resume_commands.assert_called_once_with()
-        raise UnsafeResume(f"RESUME sent during {state}")
+    assert not Controller.resume_commands(ctrl)
     machine._write_frame.assert_not_called()
     ctrl.model.machine_model.resume_commands.assert_not_called()
 
@@ -74,11 +63,6 @@ def test_ordinary_pause_and_deliberate_resume(machine):
         mfr.CMD_MAP["PAUSE"], mfr.CMD_MAP["RESUME"]]
 
 
-class UnconfirmedSend(AssertionError):
-    """An ordinary queued command was sent while a clear remained unconfirmed."""
-
-
-@pytest.mark.xfail(strict=True, raises=UnconfirmedSend, reason="HIL-6B CLEAR timeout releases TX")
 def test_clear_timeout_while_busy_must_not_release_new_work(machine):
     hello(machine)
     machine.update_status(_terminal(seq=0, completed=0))
@@ -98,23 +82,12 @@ def test_clear_timeout_while_busy_must_not_release_new_work(machine):
     machine.update_status(busy)
     assert ctrl.get_queue_clear_state()["state"] == "uncertain"
     ctrl.model.machine_model.clear_command_queue.assert_not_called()
-    command = machine.wait_ms(10)
-    if not command:
-        machine._write_frame.assert_not_called()
-        return
-    assert command.command_number == 3
+    assert not machine.wait_ms(10)
+    assert not machine.resume_commands()
     machine.pump_send_queue()
-    if command.status == "Sent":
-        machine._write_frame.assert_called_once_with(command.frame)
-        raise UnconfirmedSend("Sent queued WAIT after both CLEAR deadlines with depth 1")
     machine._write_frame.assert_not_called()
 
 
-class ReopenedConflict(AssertionError):
-    """Review granted credit after the first write of a contradiction failed."""
-
-
-@pytest.mark.xfail(strict=True, raises=ReopenedConflict, reason="HIL-6B partial survives failed conflict creation")
 def test_partial_first_no_space_for_conflict(trial, monkeypatch):
     trial.status(_outcome(seq=trial.seq, counts=(6,) * 4, reason=2), retired=False)
     before = snapshot(trial.em)
@@ -137,22 +110,13 @@ def test_partial_first_no_space_for_conflict(trial, monkeypatch):
     assert not stage.exists()
     assert len(trial.receipts) == 2
     pending = trial.board._pending_dispense
-    if opened:
-        assert len(opened) == 1 and pending.dispense_save_failed
+    assert len(opened) == 1 and pending.dispense_save_failed
     trial.board._block_dispatch_for_disconnect()
     model, em = _open(trial.factory, trial.em)
     with pytest.raises(ValueError, match="conflicting"):
         trial.capture(em).replay()
-    if em.get_execution_resume_eligibility().get("review_dispense"):
-        assert snapshot(em) == before
-        assert Controller.review_interrupted_dispense(_fake_controller(model), em, lambda _: True)
-        model, em = _reload(trial.factory, em)
-        _, saved, wells = snapshot(em).decode()
-        added = wells[trial.wid]["reagents"][trial.sid]["added_droplets"]
-        left = model.well_plate.get_well(trial.wid).get_remaining_droplets(trial.sid)
-        if (added, left, len(saved.reviews)) == (6, 4, 1):
-            raise ReopenedConflict(f"6 then 10. Stage attempts {len(opened)}. Review credited 6 with 4 left")
-        pytest.fail("Contradictory evidence reached approval")
+    assert snapshot(em) == before
+    assert not em.get_execution_resume_eligibility().get("review_dispense")
     assert not em.execution_recovery_report()["review_intent"]
     with pytest.raises(RuntimeError):
         Controller.review_interrupted_dispense(_fake_controller(model), em,
@@ -160,15 +124,7 @@ def test_partial_first_no_space_for_conflict(trial, monkeypatch):
     assert em.progress_data[trial.wid]["reagents"][trial.sid]["added_droplets"] == 0
 
 
-class SentAfterConflict(AssertionError):
-    """The next dispense left after both contradicting callbacks were handled."""
-
-
-@pytest.mark.parametrize("second", [
-    "same", "other_session",
-    pytest.param("different", marks=pytest.mark.xfail(
-        strict=True, raises=SentAfterConflict, reason="HIL-6B buffered conflict after retirement")),
-])
+@pytest.mark.parametrize("second", ["same", "other_session", "different"])
 def test_retired_result_followed_by_buffered_status(trial, second):
     # Both frames are already stamped by the reader when Qt delivers the first.
     board = trial.board
@@ -189,12 +145,11 @@ def test_retired_result_followed_by_buffered_status(trial, second):
     if second != "different":
         assert trial.credits == [(trial.wid, trial.sid, 10)] and len(trial.sends) == 2
         return
-    if len(trial.sends) == 2:
-        _, doc, wells = snapshot(trial.em).decode()
-        following, = doc.intents
-        assert following.well_id != trial.wid
-        assert trial.sends[1][0] == mfr.build_frame(
-            0x22, following.command_seq32, p1=10, p2=0, p3=123)
-        assert wells[trial.wid]["reagents"][trial.sid]["added_droplets"] == 10
-        raise SentAfterConflict("Second DISPENSE sent after buffered 10/6 reports for A1")
-    assert len(trial.sends) == 1 and (board._tx_paused or board._transport_fault_report)
+    assert not trial.credits and len(trial.sends) == 1
+    assert board._tx_paused and board._transport_fault_report
+    _, reopened = _open(trial.factory, trial.em)
+    _, doc, wells = snapshot(reopened).decode()
+    disputed, = doc.intents
+    assert disputed.dispense.conflicting and not doc.reviews
+    assert wells[trial.wid]["reagents"][trial.sid]["added_droplets"] == 0
+    assert not reopened.get_execution_resume_eligibility()["can_activate_runtime"]

@@ -1,5 +1,9 @@
 # HIL-6A and HIL-6B independent review
 
+> **Historical record.** The eleven original findings now pass their offline
+> checks. See [HIL-6C.1](hil_6c1_verification.md) for current results and the
+> [updated reliability handoff](hil_6c1_verification.md#reliability-handoff).
+
 **Hold M9 recovery and interruption acceptance.** The original recovery fix
 passes its reproducer. Two other ways of crediting contradictory dispense
 evidence remain. Give B1 and B2 to the recovery owner first, then B3–B5 to

@@ -1,0 +1,222 @@
+"""Boundary probes for the integrated HIL-6 fixes. Only synthetic traffic and files."""
+
+import errno
+import json
+import os
+from pathlib import Path
+from time import perf_counter_ns
+
+import pytest
+
+import Machine_FreeRTOS as mfr
+import Model as app
+import test_execution_pass_start_cache as setup
+from Controller import Controller
+from test_execution_dispense_recovery import _fake_controller, _open
+from test_execution_two_stock_workflow import _reload
+from test_hil_reliability import hello
+from test_hil_tracked_array import ArrayTrial, snapshot, trial
+from test_regulator_motion_recovery import machine, _outcome, _terminal
+
+
+class ReusedSequence(AssertionError):
+    """An old idle report allowed a command number to be reused."""
+
+
+class LostDispute(AssertionError):
+    """Restart permitted approval of the first result after storage failure."""
+
+
+@pytest.mark.parametrize("ack", ["accepted", "duplicate"])
+@pytest.mark.parametrize("status_first", [
+    pytest.param(False, marks=pytest.mark.xfail(
+        strict=True, raises=ReusedSequence, reason="HIL-6C.1 Clear ignores acceptance known only by ACK")),
+    True,
+])
+def test_clear_cannot_rewind_an_acknowledged_command(machine, ack, status_first, request):
+    hello(machine)
+    machine._start_ack_wait = mfr.Machine._start_ack_wait.__get__(machine)
+    request.addfinalizer(machine._cancel_pending_acks)
+    machine.reader = reader = mfr.SerialReader(machine.ser)
+
+    def deliver(status):
+        reader.stamp_frame(status, "status")
+        machine.update_status(status)
+
+    deliver(_terminal(seq=0, completed=0))
+    old = machine.wait_ms(5000)
+    assert old.command_number == 1 and old.status == "Sent"
+    reply = {"ack_cmd": mfr.CMD_QUEUE_ACK, "seq32": 1, "seq8": 1, "ack_result": ack}
+    reader.stamp_frame(reply, "ack")
+    machine._on_any_ack(reply)
+    assert old.status == "Accepted"
+    if status_first:
+        deliver(_terminal(seq=1, completed=0))
+    assert machine.clear_command_queue()
+    key = machine._ack_key(mfr.CLEAR_ACK, machine._pending_clear_request["seq32"], None)
+    machine._ack_timeout_by_key(key)
+    machine._write_frame.reset_mock()
+    # This old MCU state arrives after Clear. The reader timestamp is fresh.
+    deliver(_terminal(seq=0, completed=0))
+    if not machine._tx_paused:
+        fresh = machine.wait_ms(10)
+        assert fresh.status == "Sent" and fresh.command_number == 1
+        machine._write_frame.assert_called_once_with(fresh.frame)
+        raise ReusedSequence("Reused acknowledged sequence 1 before seeing it retired")
+    assert machine._waiting_for_post_clear_status
+    machine._write_frame.assert_not_called()
+    deliver(_terminal(seq=1, completed=0, Last_retired=1))
+    fresh = machine.wait_ms(10)
+    assert fresh.status == "Sent" and fresh.command_number == 2
+
+
+@pytest.mark.parametrize("counter", ["Last_retired", "Last_completed", "Current_command", "Last_accepted"])
+def test_success_with_inconsistent_retirement_cannot_yield_review(trial, counter):
+    seq = trial.seq
+    report = _terminal(_outcome(seq=seq), seq=seq, completed=seq, **{counter: seq - 1})
+    trial.board.reader = reader = mfr.SerialReader(trial.board.ser)
+    reader.stamp_frame(report, "status")
+    trial.board.update_status(report)
+    assert trial.board._transport_fault_report and not trial.credits and len(trial.sends) == 1
+    assert "counters disagree" in trial.board._transport_fault_report["message"]
+    trial.board._block_dispatch_for_disconnect()
+    model, em = _open(trial.factory, trial.em)
+    assert not em.get_execution_resume_eligibility().get("review_dispense")
+    assert not em.execution_recovery_report()["review_intent"]
+    with pytest.raises(RuntimeError):
+        model.load_authoritative_execution_runtime()
+
+
+@pytest.mark.parametrize("age", [1, 2, 3])
+def test_delayed_contradiction_after_additional_dispatches(
+        experiment_model_factory, machine, monkeypatch, tmp_path, age):
+    configure = setup._configure_design
+
+    def four_wells(em):
+        configure(em)
+        em.set_metadata(replicates=4)
+        assert em.optimize_stock_solutions()["best"]
+        em.generate_experiment()
+        em.save_experiment()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(setup, "_configure_design", four_wells)
+        run = ArrayTrial(experiment_model_factory, machine)
+    machine.reader = reader = mfr.SerialReader(machine.ser)
+
+    def deliver(status):
+        reader.stamp_frame(status, "status")
+        machine.update_status(status)
+
+    for i in range(age):
+        seq = machine._pending_dispense.command_number
+        if i:
+            machine._on_queue_ack(seq, {"ack_result": "accepted"})
+        deliver(_terminal(_outcome(seq=seq), seq=seq, completed=seq))
+        assert len(run.credits) == i + 1 and len(run.sends) == i + 2
+    before = snapshot(run.em)
+    deliver(_terminal(_outcome(seq=run.seq, counts=(6,) * 4, reason=2),
+                      seq=run.seq, completed=run.seq))
+    assert len(run.credits) == age and len(run.sends) == age + 1
+    _, reopened = _open(run.factory, run.em)
+    report = reopened.execution_recovery_report()
+    first, = [r for r in report["deliveries"] if (r["well"], r["stock"]) == (run.wid, run.sid)]
+    assert first["saved"] == 10
+    assert not reopened.get_execution_resume_eligibility()["can_activate_runtime"]
+    # The documented comparison window covers only the most recent verified
+    # dispense. Record the limit without requiring future versions to ignore it.
+    disputed = first["credited"] == 0 and first["state"] == "uncertain"
+    if age == 1 or disputed:
+        assert disputed and machine._transport_fault_report and machine._tx_paused
+        assert first["outstanding"] is None
+    else:
+        assert snapshot(reopened) == before and first["credited"] == 10
+    (tmp_path / "late_receipt.json").write_text(json.dumps({
+        "verified_commands": age, "disputed": disputed, "saved": first["saved"],
+        "credited": first["credited"], "fault": bool(machine._transport_fault_report),
+    }), encoding="utf-8")
+
+
+@pytest.mark.parametrize("no_space", [
+    False,
+    pytest.param(True, marks=pytest.mark.xfail(
+        strict=True, raises=LostDispute, reason="HIL-6C.1 late dispute lost on failed create")),
+])
+def test_later_contradiction_after_retired_partial(trial, monkeypatch, no_space):
+    # Unlike B2, the very first status has retired the command. There is no
+    # backlog and the contradictory report arrives in a separate reader turn.
+    board = trial.board
+    board.reader = reader = mfr.SerialReader(board.ser)
+    seq = trial.seq
+    partial = _terminal(_outcome(seq=seq, counts=(6,) * 4, reason=2), seq=seq,
+                        completed=seq - 1, Last_retired=seq)
+    reader.stamp_frame(partial, "status")
+    board.update_status(partial)
+    before = snapshot(trial.em)
+    _, doc, _ = before.decode()
+    assert doc.intents[0].dispense.result.print_completed == 6
+    stage = Path(trial.em.execution_resume_file_path).with_suffix(".conflict.json")
+    attempts = []
+    create = os.open
+
+    def fail_creation(path, flags, *args, **kwargs):
+        if Path(path) == stage and flags & os.O_CREAT:
+            attempts.append(path)
+            if no_space:
+                raise OSError(errno.ENOSPC, "synthetic late storage failure")
+        return create(path, flags, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", fail_creation)
+        late = _terminal(_outcome(seq=seq), seq=seq, completed=seq)
+        reader.stamp_frame(late, "status")
+        board.update_status(late)
+    assert len(attempts) == 1 and board._tx_paused
+    assert not trial.em.get_execution_resume_eligibility().get("review_dispense")
+    assert len(trial.sends) == 1 and not trial.credits
+    board._block_dispatch_for_disconnect()
+    model, em = _open(trial.factory, trial.em)
+    if em.get_execution_resume_eligibility().get("review_dispense"):
+        assert no_space and snapshot(em) == before
+        assert Controller.review_interrupted_dispense(_fake_controller(model), em, lambda _: True)
+        model, em = _reload(trial.factory, em)
+        _, saved, wells = snapshot(em).decode()
+        assert len(saved.reviews) == 1 and wells[trial.wid]["reagents"][trial.sid]["added_droplets"] == 6
+        assert model.well_plate.get_well(trial.wid).get_remaining_droplets(trial.sid) == 4
+        raise LostDispute("Late conflict creation failed and approval saved six after restart")
+    assert not em.execution_recovery_report()["review_intent"]
+    assert not em.get_execution_resume_eligibility()["can_activate_runtime"]
+    with pytest.raises(RuntimeError):
+        Controller.review_interrupted_dispense(_fake_controller(model), em,
+                                               lambda _: pytest.fail("Dispute offered for approval"))
+
+
+@pytest.mark.parametrize("buffered", [False, True])
+def test_checkpoint_work_through_following_dispatch(trial, monkeypatch, tmp_path, buffered):
+    writes = []
+    save = app.save_execution_resume
+
+    def measure(path, doc):
+        start = perf_counter_ns()
+        save(path, doc)
+        writes.append({"elapsed_us": (perf_counter_ns() - start) // 1000, "state": doc.state})
+
+    monkeypatch.setattr(app, "save_execution_resume", measure)
+    board = trial.board
+    board.reader = reader = mfr.SerialReader(board.ser)
+    frames = [_terminal(_outcome(seq=trial.seq), seq=trial.seq, completed=trial.seq)
+              for _ in range(2 if buffered else 1)]
+    for frame in frames:
+        reader.stamp_frame(frame, "status")
+    start = perf_counter_ns()
+    for frame in frames:
+        board.update_status(frame)
+    elapsed = (perf_counter_ns() - start) // 1000
+    assert writes and len(trial.sends) == 2
+    assert trial.credits == [(trial.wid, trial.sid, 10)]
+    _, doc, wells = trial.sends[1][1].decode()
+    assert wells[trial.wid]["reagents"][trial.sid]["added_droplets"] == 10
+    assert doc.last_dispense.command_seq32 == trial.seq
+    (tmp_path / "checkpoint_work.json").write_text(json.dumps({
+        "buffered": buffered, "writes": writes, "callback_us": elapsed,
+    }), encoding="utf-8")
