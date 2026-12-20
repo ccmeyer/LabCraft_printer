@@ -156,8 +156,35 @@ after restart can credit the first result. See the [reproduction and acceptance
 checks](../../../docs/hil_5_recovery.md). Run the regression with `--runxfail`
 before signing off recovery.
 
+### Checking M7B and M8 together
+
+The [offline export tests](../../../tests/test_hil_integration.py) use a
+real recovery JSON file and a redacted connection-loss ZIP from the same
+simulated command. Run them alongside the tracked array suite.
+
+```powershell
+.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','-rx','tests/test_hil_integration.py','tests/test_hil_tracked_array.py')
+```
+
+For the first interrupted allocation, compare each export separately with
+the original dispatch and saved evidence. Supply the recorder session,
+reader generation and snapshot ID observed at the loss.
+
+```python
+dispatch = trial.capture(reopened_experiment)
+check_recovery(dispatch, report)
+check_incident(dispatch, manifest, bodies,
+               session=session, generation=generation, snapshot_id=snapshot_id)
+```
+
+[Both checks](integration.py) reject conflicting wire results. The incident
+check covers the pending command before review. The recovery check uses the
+original plan revision. A separate test verifies the later head change and
+preserved volume estimate. See the [M9 matrix](../../../docs/hil_5d_qualification.md)
+for outstanding hardware measurements and the recovery blocker.
+
 For focused checks run
-`.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests/test_hil_offline.py','tests/test_hil_assessment.py','tests/test_hil_comparisons.py','tests/test_hil_tracked_array.py','tests/test_app_pressure.py','tests/test_pressure_performance_log.py')`.
+`.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests/test_hil_offline.py','tests/test_hil_assessment.py','tests/test_hil_comparisons.py','tests/test_hil_tracked_array.py','tests/test_hil_integration.py','tests/test_app_pressure.py','tests/test_pressure_performance_log.py')`.
 The [combined firmware gate](../../../firmware/AGENTS.md) still applies to HIL tooling changes.
 The existing attended wrapper remains the only supported live pressure entrypoint.
 No firmware test has been removed. Rollback consists of reverting this isolated tooling

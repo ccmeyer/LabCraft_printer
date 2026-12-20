@@ -7,11 +7,20 @@ Please preserve the conflict through recovery and block review, automatic credit
 and further dispensing against that unresolved intent. Keep the original
 observations for investigation. Do not infer which count is correct.
 
-Reproduced offline on `codex/python-hil-framework` after HIL-5A (`891f436f`,
+Originally reproduced offline on `codex/python-hil-framework` after HIL-5A (`891f436f`,
 application through M7A `d54e72e0`). Verify on the current reliability branch
 before changing it. The HIL worktree contains the regression and no application
 fix. This is a synthetic fault. It does not show that this sequence has ever
 occurred on hardware.
+
+**Confirmed through M8.** The same reproducer failed on HIL merge
+`5d7a85f0` with M7B `08801379` and M8 `fc8c9b5c`. Before approval the
+export says `blocked_ambiguous_intent`, yet sets `review_intent` and shows
+`state=review`, `credited=0` and `after_review=0` for A1. Explicit approval
+then saves ten. Include the exported JSON in the fix verification. For a
+conflict require no review offer and no suggested remaining count. The
+[HIL-5D check](../tests/test_hil_integration.py) compares both raw results
+and rejects this evidence even when the app only retained the first result.
 
 ### Reproduce
 
