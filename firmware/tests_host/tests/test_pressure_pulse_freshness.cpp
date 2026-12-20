@@ -297,6 +297,80 @@ PressureControlSample measurement(uint32_t tick, uint16_t raw) {
 }
 }
 
+// HIL-6A controls for the portable policies. The regulator task owns the
+// decision to hold or reinitialize this state, see docs/hil_6_review.md.
+TEST(PressureResponse, HoldKeepsTheUnfinishedReturnAndOnlyExcludesIdleTime) {
+  for (uint8_t port : {0, 1}) {
+    PressureResponse::Monitor monitor;
+    const auto limits = PressureResponse::limits(port, 100);
+    monitor.begin(10, true);
+    auto read = [&](uint32_t now, int position) {
+      return monitor.observe(port, measurement(now, 1900), {}, now, position, 2000, 2000, 0, false);
+    };
+    CHECK(read(20, 0) == PressureFault::None);
+    CHECK(read(20 + limits.maxMs - 5, 1000) == PressureFault::None);
+    monitor.hold();
+    CHECK(read(6010, 1000) == PressureFault::None);
+    CHECK(monitor.awaitingReturn);
+    UNSIGNED_LONGS_EQUAL(1000, monitor.travel);
+    UNSIGNED_LONGS_EQUAL(limits.maxMs - 5, monitor.elapsed);
+    CHECK(read(6015, 1000) == PressureFault::Slow);
+    CHECK(monitor.awaitingReturn);
+  }
+}
+
+TEST(PressureResponse, RejectedConversionAtVentClosureCannotQualifyTheReturnAcrossTickWrap) {
+  PressureChannel ch;
+  PressurePulseReadiness ready;
+  PressureResponse::Monitor monitor;
+  const uint32_t closed = UINT32_MAX - 5u;
+  monitor.begin(closed, true);
+  CHECK(ch.observe(true, 1640, closed - 3, {}));
+  CHECK_FALSE(monitor.afterBoundary(ch.sample, closed));
+  CHECK_FALSE(ch.observe(false, 1640, closed, {}));
+  CHECK(monitor.observe(0, ch.sample, {}, closed, 0, 1640, 1640, 0, false) == PressureFault::None);
+  for (uint32_t n = 1; n <= 3; ++n) {
+    const uint32_t now = closed + 10u * n;
+    CHECK(ch.observe(true, 1640, now, {}));
+    CHECK(monitor.afterBoundary(ch.sample, now));
+    const bool qualified = ready.update(ch.sample, now, true, 2);
+    CHECK_EQUAL(n > 1, qualified);
+    CHECK(monitor.observe(0, ch.sample, {}, now, 0, 1640, 1640, 0, qualified) == PressureFault::None);
+    CHECK_EQUAL(n < 3, monitor.sensorBlocked());
+    CHECK_EQUAL(n < 3, monitor.awaitingReturn);
+  }
+}
+
+TEST(PressureResponse, OneLongIntervalCanSetAllThreePeakFlagsWithoutCatchUp) {
+  using namespace PressurePerformance;
+  // Synthetic counterexample. HIL-4 summaries cannot identify the actual pulse.
+  Measurements data{};
+  PairedPulseClock clock{};
+  const uint32_t spacing = PairedPulseClock::intervalUs(20);
+  const uint32_t first = UINT32_MAX - 5000000u;
+  uint32_t elapsedUs = 0;
+  for (unsigned i = 0; i < 400; ++i) {
+    if (i) {
+      elapsedUs += i == 199 ? 26019u : i == 200 ? 94981u : i == 201 ? 30019u : spacing;
+      UNSIGNED_LONGS_EQUAL(1, clock.remaining(clock.lastUs + spacing - 1, spacing, false));
+    }
+    const uint32_t now = first + elapsedUs;
+    UNSIGNED_LONGS_EQUAL(0, clock.remaining(now, spacing, false));
+    clock.started(now);
+    data.pulse(i % 2, {now, elapsedUs / 1000u});
+  }
+  UNSIGNED_LONGS_EQUAL(0, data.errors);
+  UNSIGNED_LONGS_EQUAL(399, data.times[PhaseGap].stats.count);
+  UNSIGNED_LONGS_EQUAL(1, data.times[PhaseGap].bins[5]);
+  UNSIGNED_LONGS_EQUAL(94981, data.times[PhaseGap].stats.high);
+  UNSIGNED_LONGS_EQUAL(121000, data.times[PulseP].stats.high);
+  UNSIGNED_LONGS_EQUAL(125000, data.times[PulseR].stats.high);
+  for (auto metric : {PulseP, PulseR}) {
+    UNSIGNED_LONGS_EQUAL(199, data.times[metric].stats.count);
+    UNSIGNED_LONGS_EQUAL(50000, data.times[metric].stats.low);
+  }
+}
+
 TEST(PressureResponse, IdleAmbientOffsetCannotEarnReadinessOrSpendResponseBudget) {
   PressureResponse::Monitor monitor;
   monitor.begin(0);

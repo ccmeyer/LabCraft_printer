@@ -22,6 +22,10 @@ conflict require no review offer and no suggested remaining count. The
 [HIL-5D check](../tests/test_hil_integration.py) compares both raw results
 and rejects this evidence even when the app only retained the first result.
 
+**HIL-6B follow-up.** The original case passed on separate app snapshots
+`8f91307c` and `e9e26778`. [Two related cases](hil_6_review.md#hil-6b--recovery-handoff)
+still fail. Keep the original strict marker until the fix is integrated.
+
 ### Reproduce
 
 Run in the HIL worktree with its own environment. No Pi or printer is involved.

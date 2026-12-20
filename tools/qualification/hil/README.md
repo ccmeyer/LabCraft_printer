@@ -183,8 +183,16 @@ original plan revision. A separate test verifies the later head change and
 preserved volume estimate. See the [M9 matrix](../../../docs/hil_5d_qualification.md)
 for outstanding hardware measurements and the recovery blocker.
 
+### Checking interruption and recovery faults
+
+See the [HIL-6A and HIL-6B review](../../../docs/hil_6_review.md) for the
+pressure policy controls, eight strict expected failures and owner handoff.
+Use `--runxfail` as shown there to see which defects remain after a fix.
+The [interruptions suite](../../../tests/test_hil_reliability.py) uses
+temporary experiments and a mock serial port.
+
 For focused checks run
-`.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests/test_hil_offline.py','tests/test_hil_assessment.py','tests/test_hil_comparisons.py','tests/test_hil_tracked_array.py','tests/test_hil_integration.py','tests/test_app_pressure.py','tests/test_pressure_performance_log.py')`.
+`.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests/test_hil_reliability.py','tests/test_hil_offline.py','tests/test_hil_assessment.py','tests/test_hil_comparisons.py','tests/test_hil_tracked_array.py','tests/test_hil_integration.py','tests/test_app_pressure.py','tests/test_pressure_performance_log.py')`.
 The [combined firmware gate](../../../firmware/AGENTS.md) still applies to HIL tooling changes.
 The existing attended wrapper remains the only supported live pressure entrypoint.
 No firmware test has been removed. Rollback consists of reverting this isolated tooling
