@@ -58,6 +58,10 @@ incompatible existing environments, and retain external test evidence.
   `released`.
 - Never add a manual state-bypass, checkout inference, arbitrary artifact, or
   JSON repair path.
+- The [offline pressure session](../docs/hil_8c_session_review.md) uses a
+  temporary database and simulated peers. Keep its tokens and actions out
+  of live wrappers. Preserve single-action tests and independently replay
+  each boot and the parent when changing session checks.
 
 ## Process and hardware boundaries
 

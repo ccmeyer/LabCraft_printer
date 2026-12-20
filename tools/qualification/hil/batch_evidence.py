@@ -8,7 +8,7 @@ from tools import firmware_safe_hil as safe, hil_pilot_contract as contract, pre
 from tools.pi_hil_session import hil_lookup
 from .. import app_pressure_report as pressure, production_service as service
 from . import attended, peaks, replay
-from .batch import ORDER, RELEASE, SOURCE, binding, digest, require, validate
+from .batch import ORDER, RELEASE, SOURCE, binding, digest, receipt, require, validate
 
 MAX_CAPTURE = 1024 * 1024
 RELEASE_STAMP = "Oct 16 2026 13:41:34"
@@ -28,7 +28,10 @@ def check_start(bound, start, index, previous=None):
     validate(bound)
     plan = bound["plan"]
     raw = start["safe"]
-    require(start["status"] == "passed" and start["approval"] == digest(bound)
+    # Fixture SAFE identifiers are generated per session and boot, even if HELLO repeats.
+    expected_run = int(digest([bound["session"], index])[:7], 16) + 1
+    require(raw["run_id"] == expected_run and start["status"] == "passed"
+            and start["approval"] == digest(bound)
             and start["image"] == plan["image"] and start["observer"] == f"reader-{index}"
             and start["downloads"] == 1 and start["ready"] is True, "Wrong image or observer")
     check_safe(raw, start["boot"], plan["stamp"], CAUSES[index-1])
@@ -58,7 +61,8 @@ def check_item(folder, bound, start, claim, witness):
     require(claim == binding(bound, ORDER[2*(index-1)], boot, start), "Mismatched child binding")
     check_safe(witness["safe"], boot, bound["plan"]["stamp"], CAUSES[index-1])
     check_boundary(witness["boundary"])
-    require(witness["observer"] == start["observer"]
+    require(witness["safe"]["run_id"] == start["safe"]["run_id"] + 9
+            and witness["observer"] == start["observer"]
             and witness["capture_ms"] >= witness["drain_ms"] >= 1100
             and witness["request"] == claim["request"], "Incomplete observer handoff")
     log = folder / "pressure-performance.log"
@@ -121,6 +125,9 @@ def verify(folder, report):
         check_start(bound, start, i, prior)
         recheck_item(folder / f"item-{i}", bound, start, saved)
         prior = saved
+    require(report["recovery"]["boot"] == prior["boot"] + 1, "Release boot did not advance once")
+    captured = sum(item["witness"]["capture_ms"] for item in report["items"])
+    require(1000 * report["elapsed_s"] >= captured, "Elapsed time shorter than both captures")
     check_restore(bound, report["recovery"])
 
 
@@ -134,23 +141,32 @@ def replay_session(folder):
         require(original["state"] == "closed" and not original["close_requested"]
                 and original["boot_id"] == bound["boot"] and original["request_digest"] == digest(bound)
                 and digest(original["report"]) == digest(report), "Missing or changed session receipt")
-        require([(r["id"], r["state"]) for r in original["requests"]] ==
-                [("candidate-1", "complete"), ("close", "complete")], "Wrong transfer history")
+        require([(r["id"], r["stage"], r["state"]) for r in original["requests"]] ==
+                [("candidate-1", "candidate", "complete"), ("close", "restore", "complete")],
+                "Wrong transfer history")
+        first, last = original["requests"]
+        require(bound["started"] <= first["started_boottime_s"] <= first["completed_boottime_s"]
+                <= last["started_boottime_s"] <= last["completed_boottime_s"] <= original["expires_at_boottime_s"],
+                "Invalid transfer chronology")
         with closing(sqlite3.connect((folder / "sessions.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
             transfers = db.execute("SELECT binding,receipt FROM requests WHERE session=? ORDER BY rowid",
                                    (bound["session"],)).fetchall()
-            rows = db.execute("""SELECT step,binding,receipt,state FROM simulated_work_v1
+            rows = db.execute("""SELECT step,heartbeat,deadline FROM simulated_work_v1
                 WHERE session=? ORDER BY rowid""", (bound["session"],)).fetchall()
-        for (key, receipt), expected, saved in zip(
+            require([r[0] for r in rows] == list(ORDER), "Incomplete work journal")
+            sequence = (report["items"][0], report["reset"], report["items"][1])
+            previous = first["completed_boottime_s"]
+            for (_, heartbeat, deadline), member in zip(rows, sequence):
+                require(previous <= heartbeat <= last["started_boottime_s"] and heartbeat < deadline
+                        <= original["expires_at_boottime_s"] - bound["plan"]["reserve_s"],
+                        "Invalid work chronology or deadline")
+                require(digest(receipt(db, member["claim"])) == digest(member), "Changed work receipt")
+                previous = heartbeat
+        for (key, record), expected, saved in zip(
                 transfers, [bound["candidates"][0], RELEASE], [report["installation"], report["recovery"]],
                 strict=True):
-            require(key == digest(expected) and digest(json.loads(receipt)) == digest(saved),
+            require(key == digest(expected) and digest(json.loads(record)) == digest(saved),
                     "Changed transfer receipt")
-        require([(r[0], r[3]) for r in rows] == [(s, "complete") for s in ORDER], "Incomplete work journal")
-        sequence = (report["items"][0], report["reset"], report["items"][1])
-        for (_, key, receipt, _), member in zip(rows, sequence):
-            require(key == digest(member["claim"]) and digest(json.loads(receipt)) == digest(member),
-                    "Changed work receipt")
         verify(folder, report)
         require(report["status"] == "passed", "Original session did not pass")
         result.update(status="passed", session=bound["session"], approval=digest(bound))

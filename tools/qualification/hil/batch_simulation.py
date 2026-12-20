@@ -40,6 +40,14 @@ def _worker(channel, folder, bound, claim):
 
 
 def _child(owner, bound, bench, folder, claim, start):
+    def supervise():
+        bench.contact()
+        bench.identity(bound, bound["plan"]["image"])
+        bench.require_reader(folder)
+        batch.require(bench.boot == start["boot"], "Unexpected boot during workload")
+        batch.check_owner(owner.conn, bound, owner.clock())
+
+    supervise()
     ctx = multiprocessing.get_context("spawn")
     receive, send = ctx.Pipe(duplex=False)
     child = ctx.Process(target=_worker, args=(receive, folder, bound, claim))
@@ -47,12 +55,16 @@ def _child(owner, bound, bench, folder, claim, start):
         child.start()
         bench.children += 1
         try:
-            send.send(batch.issue(owner, bound, claim, child.pid, start))
+            supervise()
+            token = batch.issue(owner, bound, claim, child.pid, start)
+            supervise()
+            send.send(token)
             while child.is_alive():
-                batch.check_owner(owner.conn, bound, owner.clock())
+                supervise()
                 batch.heartbeat(owner, claim)
                 child.join(0.2)
             batch.require(child.exitcode == 0, "Simulation child failed")
+            supervise()
         finally:
             if child.is_alive():
                 child.terminate()
@@ -71,8 +83,14 @@ def _reset(owner, bound, previous, bench, report):
     permit = batch.Permit(owner.conn, bound, claim, token, owner.clock, reset=True)
     report["reset"] = dict(status="uncertain", claim=claim)
     permit.spend_reset()
-    result = report["reset"] = bench.start(bound, 2, claim=claim)
+    # Serialize the final stop check with a concurrent close. Spending the
+    # claim never grants a later retry, including after an interrupted pulse.
+    with batch.locked(owner.conn):
+        bench.contact()
+        permit.check(spent=True)
+        result = report["reset"] = bench.start(bound, 2, claim=claim)
     try:
+        bench.contact()
         proof.check_start(bound, result, 2, previous)
         batch.seal(owner, bound, claim, result)
     except Exception:
@@ -88,14 +106,20 @@ def _exercise(owner, bound, folder, bench, result):
     for index in (1, 2):
         step = f"item-{index}"
         target = folder / step
+        bench.contact()
         bench.preflight(bound, image if previous else batch.RELEASE[1])
         needed = batch.reserve(bound, "reset-only" if previous else "install")
         batch.check_owner(owner.conn, bound, owner.clock(), needed)
         bench.observe(target, index)
+        bench.contact()
+        bench.require_reader(target)
+        # Observer setup can outlive preflight. Recheck before journaling an attempt.
+        bench.preflight(bound, image if previous else batch.RELEASE[1])
         if index == 1:
             def install():
-                batch.check_owner(owner.conn, bound, owner.clock(), batch.reserve(bound, "install"))
-                return bench.start(bound, 1)
+                with batch.locked(owner.conn):
+                    batch.check_owner(owner.conn, bound, owner.clock(), batch.reserve(bound, "install"))
+                    return bench.start(bound, 1)
 
             start = owner.execute("candidate-1", "candidate", bound["candidates"][0], install,
                                   timeout_s=batch.INSTALL)
@@ -108,6 +132,7 @@ def _exercise(owner, bound, folder, bench, result):
         else:
             # Recheck the first sealed member under custody before spending the reset.
             proof.recheck_item(folder / "item-1", bound, result["installation"], previous)
+            bench.require_reader(target)
             start = _reset(owner, bound, previous, bench, result)
         bench.preflight(bound, image)
         batch.require(bench.boot == start["boot"], "Boot changed before child")
@@ -118,10 +143,12 @@ def _exercise(owner, bound, folder, bench, result):
         events = [json.loads(row) for row in (target / "events.jsonl").read_bytes().splitlines()[1:]]
         witness = bench.drain(index, claim, events)
         result["items"][index-1]["witness"] = witness
+        bench.contact()
         bench.preflight(bound, image)
         checked = proof.check_item(target, bound, start, claim, witness)
         result["items"][index-1] = checked
         batch.seal(owner, bound, claim, checked)
+        bench.contact()
         batch.require(checked["status"] == "passed", f"{step} requires review or failed")
         previous = checked
 
@@ -144,18 +171,27 @@ def simulate_session(profile):
             result["stop"] = f"{type(exc).__name__} {exc}"
         finally:
             bench.observer = None
-            verified = not bench.downloads
-            if bench.downloads:
+            attempted = owner.conn.execute("SELECT 1 FROM requests WHERE session=? AND kind='candidate'",
+                                           (owner.id,)).fetchone()
+            verified = not attempted
+            if attempted:
                 try:
                     bench.preflight(bound, bound["plan"]["image"])
+                    expected_boot = bench.boot + 1
                     recovery = owner.execute("close", "restore", owner.release,
                                              lambda: bench.restore(bound), timeout_s=batch.RESTORE)
                     result["recovery"] = recovery
                     proof.check_restore(bound, recovery)
+                    batch.require(recovery["boot"] == bench.boot == expected_boot, "Wrong recovery boot")
                     bench.preflight(bound, batch.RELEASE[1])
                     verified = True
                 except (Exception, KeyboardInterrupt) as exc:
                     result["recovery"].update(status="unverified", error=str(exc))
+            if not result["stop"]:
+                try:
+                    bench.contact()
+                except ValueError as exc:
+                    result["stop"] = str(exc)
             if not result["stop"] and owner.conn.execute(
                     "SELECT close_requested FROM sessions WHERE id=?", (owner.id,)).fetchone()[0]:
                 result["stop"] = "Session closed early"

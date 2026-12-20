@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import json
 import math
 import os
+from pathlib import Path
 import secrets
 from uuid import UUID, uuid5
 
@@ -97,6 +98,24 @@ def initialize(owner):
             heartbeat REAL, state TEXT, receipt TEXT, PRIMARY KEY(session,step))""")
 
 
+def receipt(db, claim):
+    """Reconcile only the exact completed request. Never turn a lookup into a retry."""
+    row = db.execute("""SELECT receipt FROM simulated_work_v1
+        WHERE session=? AND step=? AND request=? AND binding=? AND state='complete'""",
+        (claim["session"], claim["step"], claim["request"], digest(claim))).fetchone()
+    require(row, "Missing, changed or uncertain request")
+    result = json.loads(row[0])
+    require(digest(result["claim"]) == digest(claim), "Wrong work receipt")
+    return result
+
+
+def _token_binding(db, token):
+    # Copying a journal must permit offline replay only, even before a child claims it.
+    path = next(path for _, name, path in db.execute("PRAGMA database_list") if name == "main")
+    require(path, "Missing owner journal path")
+    return digest([str(Path(path).resolve()), token])
+
+
 def issue(owner, bound, claim, worker, predecessor):
     """Reserve the entire slot before giving the child its one-use secret."""
     db, step = owner.conn, claim["step"]
@@ -122,7 +141,7 @@ def issue(owner, bound, claim, worker, predecessor):
                 and previous["boot"] == claim["boot"], "Predecessor has no bound pass")
         duration = RESET if i == 1 else bound["plan"]["items"][i // 2]["seconds"]
         db.execute("INSERT INTO simulated_work_v1 VALUES(?,?,?,?,?,?,?,?,?,'issued',NULL)",
-                   (owner.id, step, claim["request"], digest(claim), digest(token),
+                   (owner.id, step, claim["request"], digest(claim), _token_binding(db, token),
                     os.getpid(), worker, now + duration, now))
     return token
 
@@ -137,7 +156,7 @@ class Permit:
                 and claim["approval"] == digest(bound) and claim["session"] == bound["session"],
                 "Wrong permit purpose")
         self.db, self.bound, self.clock = db, bound, clock
-        self.key = (bound["session"], step, digest(claim), digest(token),
+        self.key = (bound["session"], step, digest(claim), _token_binding(db, token),
                     os.getpid() if reset else os.getppid(), os.getpid())
         item = bound["plan"]["items"][int(step == ORDER[2])]
         if not reset and "action" in item:
@@ -150,12 +169,12 @@ class Permit:
             require(cur.rowcount == 1, "Missing, foreign or spent claim")
             self.check()
 
-    def check(self):
+    def check(self, *, spent=False):
         parent = os.getpid() if self.key[1] == ORDER[1] else os.getppid()
         require((parent, os.getpid()) == self.key[-2:], "Changed worker or parent")
         row = self.db.execute("""SELECT heartbeat,deadline FROM simulated_work_v1
             WHERE session=? AND step=? AND binding=? AND token=? AND parent=? AND worker=?
-            AND state='claimed'""", self.key).fetchone()
+            AND state=?""", (*self.key, "spent" if spent else "claimed")).fetchone()
         now = self.clock()
         check_owner(self.db, self.bound, now)
         require(row and 0 <= now - row[0] < 3 and now < row[1], "Stale or revoked worker")

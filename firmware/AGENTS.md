@@ -127,6 +127,11 @@ images and performs released restoration once at close. Require deployed lock
 coverage, one ROM serial and USB port across downloads, and the image-specific
 UART build stamp on every passing SAFE run.
 
+The [HIL-8C simulator](../docs/hil_8c_session_review.md) models a restart
+between two tests. Neither its synthetic reset label nor a download permit
+proves a physical restart. Keep the existing reset guard and requirements
+for a separate review and fresh authority before any inhibited pilot.
+
 Take current host, identity, operator, and known-good release arguments from
 `README.md` and `docs/pi_development_workflow_plan.md`; do not encode transient
 deployment values here.

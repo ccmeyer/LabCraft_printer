@@ -109,9 +109,14 @@ No timing claim or live admission follows. Keep the existing one-action
 workflow until the failure tests, procedure and inhibited pilot are reviewed.
 
 Run `.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests/test_hil_batch.py')`
-for the offline session tests. Revert the HIL-8B commit with its associated
-build artifact to remove the simulator. Existing machine data, Pi permissions
-and live receipt formats are unchanged.
+for the original offline session tests. Include
+`tests/test_hil_batch_safeguards.py` for the [HIL-8C interruption checks](../../../docs/hil_8c_session_review.md).
+A completed session can be copied and replayed. A copied journal cannot
+redeem an outstanding permission. An uncertain installation or restoration
+keeps the simulated owner in recovery. Inspect its original receipt without
+restarting the same session. To remove the simulator revert HIL-8C and
+then HIL-8B with their associated build artifacts. Existing machine data,
+Pi permissions and live receipt formats are unchanged.
 
 ## Change a test
 

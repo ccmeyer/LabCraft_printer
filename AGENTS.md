@@ -144,6 +144,9 @@ Stable Pi roles:
 | Hardware-capable launch | Real hardware factories available | Fresh attended confirmation for that campaign | Exact released firmware plus SAFE |
 
 - No-hardware is the default Pi application lane.
+- The HIL two-test profiles run only in Windows simulation. Their sample
+  approval, permits and receipts never authorize Pi access, a physical reset
+  or a combined attended run. See [HIL-8C](docs/hil_8c_session_review.md).
 - Use `tools/run_pi_development_firmware.ps1` only within the authority granted
   for the current task. Use the fixed SAFE roundtrip or an explicitly granted
   multi-candidate SAFE pilot. Follow the README for its exact machine, images,

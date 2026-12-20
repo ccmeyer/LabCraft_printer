@@ -846,6 +846,8 @@ before proceeding. The offline simulator and replay CLI have no live mode.
 The [two-test session simulator](tools/qualification/hil/README.md#two-test-sessions-in-simulation)
 exercises a verified restart with one simulated installation and restoration.
 The attended printer procedure still covers one pressure action per grant.
+See [HIL-8C](docs/hil_8c_session_review.md) for interruption results and
+the remaining steps before an inhibited demonstration.
 
 Both heartbeat receipts list gaps over 1.5 seconds. Each valid Pi read must
 finish within three seconds of the last accepted heartbeat. A late batch closes

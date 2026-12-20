@@ -1,4 +1,5 @@
 """Synthetic fixtures for HIL-8B. No device, reset helper or external data access."""
+from pathlib import Path
 import time
 
 from tools import firmware_safe_hil as safe, hil_pilot_contract as contract
@@ -60,6 +61,8 @@ class Bench:
         self.observer = None
         self.target = "synthetic LC-001 USB 3-1"
         self.protected = "unchanged"
+        self.checkout = Path(__file__).resolve().parents[2]
+        self.last_contact = time.monotonic()
         self.pi_boot = "simulated-pi-boot"
         self.store = "synthetic-store"
         self.stationary = True
@@ -71,19 +74,36 @@ class Bench:
                     fixture="unchanged", pending="none", fault="none",
                     children="none" if not self.children else "active", custody="exclusive")
 
-    def preflight(self, bound, image):
-        batch.validate(bound)
+    def contact(self):
+        # Model an arriving attendance heartbeat independently of the observer.
+        # A gap is terminal. Recovery checks do not depend on attendance renewal.
+        now = time.monotonic()
+        batch.require(0 <= now - self.last_contact < 3, "Lost simulated attendance contact")
+        self.last_contact = now
+
+    def identity(self, bound, image):
         batch.require(self.target == bound["plan"]["target"] and self.image == image
+                      and self.checkout == Path(__file__).resolve().parents[2]
                       and self.pi_boot == bound["boot"] and self.store == bound["store"]
                       and self.protected == bound["protected"], "Simulated identity drift")
+
+    def preflight(self, bound, image):
+        batch.validate(bound)
+        self.identity(bound, image)
         proof.check_boundary(self.boundary())
+
+    def require_reader(self, folder):
+        batch.require(self.observer == folder / "pressure-performance.log"
+                      and self.observer.stat().st_size == len(self.header)
+                      and self.observer.read_bytes() == self.header, "Observer lost or changed")
 
     def observe(self, folder, index):
         batch.require(self.observer is None, "Reader already active")
         folder.mkdir()
         self.observer = folder / "pressure-performance.log"
+        self.header = b"CP2102 /dev/ttyUSB0 55\nREADY\n"
         with self.observer.open("xb") as stream:
-            stream.write(b"CP2102 /dev/ttyUSB0 55\nREADY\n")
+            stream.write(self.header)
         self.reader = f"reader-{index}"
         self.ready_at = time.monotonic()
 

@@ -1352,6 +1352,14 @@ qualification record. Keep the Pi, timed wrapper, reset guard and attended
 confirmation rules below unchanged. A live reset needs a separately reviewed
 capability, verified physical clearance and a measured reset signature.
 
+The [HIL-8C offline review](hil_8c_session_review.md) checked cancellation
+between the recorded claim and the simulated reset. It leaves the current
+live workflow in place. Never combine separate pressure grants, manually
+reset inside the lease or skip release restoration to mimic the simulator.
+On lost contact stop further admissions, preserve the original transaction
+and reconcile its status. Continue only the approved recovery path.
+Unverified restoration blocks both applications.
+
 Before requesting **each** grant, check status, sync and validate the
 published revision, run the bench lock trial and the
 [debug adapter inventory](#pressure-performance-capture). Verify passive
