@@ -6,7 +6,8 @@ Mid-run recalibration preserves earlier per-well estimates in a version 2
 execution plan. Read the [review and recovery procedure](docs/tmc2208_production_reliability_plan.md#2b--record-and-apply-mid-run-recalibration-at-confirmed-well-boundaries)
 before changing calibration on a stopped pass. Updates and rollback from
 this build require readers that preserve `execution_plan_boundaries_v2`,
-`execution_dispense_results_v2` and `execution_dispense_recovery_v3`.
+`execution_dispense_results_v2`, `execution_dispense_recovery_v3` and
+`execution_dispense_observations_v4`.
 
 Physical **Print Array** requires matching firmware and a finalized experiment
 with a durable execution checkpoint. The app waits for both valve timers to
@@ -31,6 +32,16 @@ or select **Flagged suspect**. Counts refer to a specific well and stock.
 | Awaiting review | Inspect **Commands and calibrations**. **If approved, left** shows the remainder at the current calibration. The **Saved** count can include an interrupted write that is still awaiting approval. |
 | Uncertain | Keep the plate on hold. A missing result, an incomplete valve pair or inconsistent records can make the remaining count unknown. Preserve the original folder for investigation. |
 | Flagged suspect | The recorded count is retained. Check whether the plate is usable. The app never schedules a replacement for suspect delivery. |
+
+**Conflicting dispense results.** If the controller reports two different
+outcomes for the same pending command, the app preserves both observations.
+For example, 10 pairs followed by six leaves the delivered count unknown.
+Neither count is credited. The app blocks approval and further printing on
+that run. A success reported before command retirement also stays on hold
+until the controller confirms it. Restarting, reconnecting and clearing the
+queue cannot settle a conflict. Keep the plate on hold, export the recovery
+report and retain the complete original experiment folder for investigation.
+Do not edit the checkpoint or repeat the well.
 
 For an active run, resolve any retained machine fault, reconnect as needed,
 home the machine and wait for a verified idle queue. Return the head to the

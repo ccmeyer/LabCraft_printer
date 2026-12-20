@@ -3,6 +3,7 @@
 from PySide6 import QtCore, QtWidgets
 
 from DispenseResult import DispenseResult
+from ExecutionResumeStore import DispenseBinding
 
 
 def _label(text):
@@ -64,7 +65,9 @@ def _history(report):
     for item in report["pending"]:
         receipt = item.get("dispense", {}).get("result")
         lines.append(f"Pending • {item['well_id']} / {item['stock_id']}")
-        if receipt:
+        if item.get("dispense", {}).get("observations"):
+            lines.append(DispenseBinding.from_dict(item["dispense"]).observation_summary())
+        elif receipt:
             result = DispenseResult(**receipt)
             lines.append(f"{result.summary()} Stop reason — {result.reason}.")
         else:

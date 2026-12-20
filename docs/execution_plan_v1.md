@@ -795,6 +795,27 @@ volume change must preserve the original receipts. Readers of these plans and
 checkpoints must declare `execution_dispense_recovery_v3`. Do not downgrade by
 removing fields or converting the files.
 
+Version 4 records unresolved observations on a pending intent. It requires
+`execution_dispense_observations_v4` and retains earlier reviews, if any.
+The binding's `result` is null. Its `observations` array contains either a
+single early result or two different results for the same MCU session and
+sequence. The first must match the commanded count. A differing count in
+the second observation is itself a contradiction. A matching status that
+verifies retirement can promote the early result once. A conflicting pair
+cannot be promoted, approved, discarded, repaired from saved progress or
+used to dispatch another well. The recovery export preserves both outcomes
+and leaves outstanding counts unknown. Ordinary checkpoints keep their
+existing versions when no observation is on hold.
+
+A conflict write exclusively creates `execution_resume.conflict.json` in the
+experiment folder, flushes the new checkpoint and atomically replaces
+`execution_resume.json`. If interrupted, a complete stage is readable only
+when it adds the contradiction to exactly the original intent. An incomplete
+or mismatched stage blocks recovery. Keep both files. The loader never
+deletes, repairs or selects a receipt on its own. Earlier software may have
+saved just one result even after a contradiction. That missing history cannot
+be reconstructed from the checkpoint alone.
+
 A confirmed **Stop After Well** is also a durable command boundary. After the
 pause watermark is reached and the firmware queue is confirmed empty, pending
 look-ahead intents with command sequences beyond that watermark are discarded

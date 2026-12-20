@@ -18,6 +18,7 @@ SCHEMA_NAME = "labcraft.execution_resume"
 SCHEMA_VERSION = 1
 DISPENSE_SCHEMA_VERSION = 2
 RECOVERY_SCHEMA_VERSION = 3
+OBSERVATION_SCHEMA_VERSION = 4
 INTENT_NAMESPACE = uuid.UUID("9cb85664-acde-4d4f-94bc-a06731340b11")
 RESUME_STATES = {"clean", "printing", "paused", "uncertain"}
 INTENT_STATES = {"pending", "completed"}
@@ -125,6 +126,13 @@ class DispenseBinding:
     calibration_record_key: str | None
     effective_volume_nL: float
     result: DispenseResult | None = None
+    # A pre-retirement observation, or the first contradictory pair. Neither
+    # is a receipt eligible for credit, repair, discard or operator review.
+    observations: tuple[DispenseResult, ...] = ()
+
+    @property
+    def conflicting(self):
+        return len(self.observations) == 2
 
     def __post_init__(self):
         _text(self.printer_head_id, "dispense.printer_head_id")
@@ -137,22 +145,50 @@ class DispenseBinding:
             not isinstance(self.result, DispenseResult) or self.result.session != self.session
         ):
             raise ValueError("Wrong dispense session")
+        if self.observations:
+            if (self.result is not None or len(self.observations) > 2
+                    or any(not isinstance(r, DispenseResult) or r.session != self.session
+                           for r in self.observations)
+                    or (self.conflicting and self.observations[0] == self.observations[1])):
+                raise ValueError("Invalid unresolved dispense observations")
+
+    def observation_summary(self):
+        if not self.observations:
+            return ""
+        label = ("Conflicting dispense results" if self.conflicting else
+                 "Dispense result awaiting command retirement")
+        observed = " vs ".join(
+            f"{r.print_completed} print and {r.refuel_completed} refuel completions of {r.requested} requested "
+            f"({r.reason}, {r.phase})" for r in self.observations
+        )
+        return (f"{label} for command {self.observations[0].sequence}. "
+                f"{observed}. No count can be approved. Hold the plate for investigation.")
 
     def to_dict(self):
-        return {**vars(self), "result": self.result.to_dict() if self.result else None}
+        data = {k: v for k, v in vars(self).items() if k != "observations"}
+        data["result"] = self.result.to_dict() if self.result else None
+        if self.observations:
+            data["observations"] = [r.to_dict() for r in self.observations]
+        return data
 
     @classmethod
     def from_dict(cls, payload):
         if not isinstance(payload, Mapping):
             raise ValueError("Invalid dispense binding")
-        _exact(payload, {"session", "printer_head_id", "calibration_record_key",
-                         "effective_volume_nL", "result"}, "dispense")
+        fields = {"session", "printer_head_id", "calibration_record_key", "effective_volume_nL", "result"}
         values = dict(payload)
-        if values["result"] is not None:
-            try:
+        try:
+            if "observations" in values:
+                fields.add("observations")
+                rows = values["observations"]
+                if not isinstance(rows, list) or len(rows) not in (1, 2):
+                    raise ValueError("Invalid dispense observations")
+                values["observations"] = tuple(DispenseResult(**row) for row in rows)
+            _exact(payload, fields, "dispense")
+            if values["result"] is not None:
                 values["result"] = DispenseResult(**values["result"])
-            except TypeError as exc:
-                raise ValueError("Invalid dispense result") from exc
+        except TypeError as exc:
+            raise ValueError("Invalid dispense result") from exc
         return cls(**values)
 
 
@@ -191,6 +227,9 @@ class ExecutionPrintIntent:
             result = self.dispense.result
             if (not self.command_seq32 or self.command_seq32 > 0xFFFFFFFF or commanded > 65535
                     or (result and (result.sequence != self.command_seq32 or result.requested != commanded))
+                    or any(r.sequence != self.command_seq32 for r in self.dispense.observations)
+                    # A second observation can itself contradict the requested count.
+                    or (self.dispense.observations and self.dispense.observations[0].requested != commanded)
                     or (self.status == "completed" and not self.can_credit)):
                 raise ValueError("Dispense evidence does not match the intent")
         _timestamp(self.queued_at_utc, "intent.queued_at_utc")
@@ -321,7 +360,9 @@ class ExecutionResumeDocument:
 
     def to_dict(self) -> dict[str, Any]:
         version = SCHEMA_VERSION
-        if self.reviews:
+        if any(i.dispense and i.dispense.observations for i in self.intents):
+            version = OBSERVATION_SCHEMA_VERSION
+        elif self.reviews:
             version = RECOVERY_SCHEMA_VERSION
         elif self.last_dispense or any(i.dispense for i in self.intents):
             version = DISPENSE_SCHEMA_VERSION
@@ -351,30 +392,35 @@ class ExecutionResumeDocument:
             "state", "active_stock_id", "printer_head_id", "progress_sha256", "intents",
             "created_at_utc", "updated_at_utc",
         }
-        v3 = payload.get("schema_version") == RECOVERY_SCHEMA_VERSION
-        v2 = v3 or payload.get("schema_version") == DISPENSE_SCHEMA_VERSION
-        if v3:
+        version = payload.get("schema_version")
+        if (payload.get("schema_name") != SCHEMA_NAME or type(version) is not int
+                or version not in (SCHEMA_VERSION, DISPENSE_SCHEMA_VERSION,
+                                   RECOVERY_SCHEMA_VERSION, OBSERVATION_SCHEMA_VERSION)):
+            raise ValueError("Unsupported execution-resume schema name or version.")
+        v4 = version == OBSERVATION_SCHEMA_VERSION
+        has_reviews = version == RECOVERY_SCHEMA_VERSION or (v4 and "reviews" in payload)
+        allow_dispense = version >= DISPENSE_SCHEMA_VERSION
+        if has_reviews:
             fields.add("reviews")
-        if v2 and "last_dispense" in payload:
+        if allow_dispense and "last_dispense" in payload:
             fields.add("last_dispense")
         _exact(payload, fields, "execution_resume")
-        if (payload["schema_name"] != SCHEMA_NAME or type(payload["schema_version"]) is not int
-                or payload["schema_version"] not in (SCHEMA_VERSION, DISPENSE_SCHEMA_VERSION, RECOVERY_SCHEMA_VERSION)):
-            raise ValueError("Unsupported execution-resume schema name or version.")
         if not isinstance(payload["intents"], list):
             raise ValueError("execution_resume.intents must be an array")
         values = dict(payload)
         values.pop("schema_name")
         values.pop("schema_version")
-        values["intents"] = tuple(ExecutionPrintIntent.from_dict(item, allow_dispense=v2)
+        values["intents"] = tuple(ExecutionPrintIntent.from_dict(item, allow_dispense=allow_dispense)
                                   for item in payload["intents"])
+        if v4 != any(i.dispense and i.dispense.observations for i in values["intents"]):
+            raise ValueError("Dispense observations require execution-resume version 4")
         if "last_dispense" in values:
             values["last_dispense"] = ExecutionPrintIntent.from_dict(values["last_dispense"], allow_dispense=True)
-        if v3:
+        if has_reviews:
             if not isinstance(values["reviews"], list) or not values["reviews"]:
                 raise ValueError("Missing reviewed receipts in version 3")
             values["reviews"] = tuple(ReviewedDispense.from_dict(item) for item in values["reviews"])
-        elif v2 and not (values.get("last_dispense") or any(i.dispense for i in values["intents"])):
+        elif allow_dispense and not (values.get("last_dispense") or any(i.dispense for i in values["intents"])):
             raise ValueError("Missing dispense binding in version 2")
         return cls(**values)
 
@@ -540,15 +586,28 @@ def attach_command_sequence(
 
 
 def record_dispense_result(document: ExecutionResumeDocument, intent_id: str,
-                           result: DispenseResult) -> ExecutionResumeDocument:
+                           result: DispenseResult, *, provisional=False) -> ExecutionResumeDocument:
     for intent in (*document.intents, document.last_dispense, *(e.intent for e in document.reviews)):
         if not intent or intent.intent_id != intent_id or not intent.dispense:
             continue
-        if intent.dispense.result is not None:
-            if result == intent.dispense.result:
-                return document
-            raise ValueError("Conflicting terminal dispense result")
-        updated = replace(intent, dispense=replace(intent.dispense, result=result))
+        binding = intent.dispense
+        if (not isinstance(result, DispenseResult) or result.session != binding.session
+                or result.sequence != intent.command_seq32):
+            raise ValueError("Dispense evidence does not match the intent")
+        if binding.conflicting:
+            raise ValueError("Conflicting terminal dispense results remain unresolved")
+        if binding.result == result or (provisional and binding.observations == (result,)):
+            return document
+        if intent not in document.intents:
+            raise ValueError("Conflicting result for an already closed dispense")
+        first = binding.result or next(iter(binding.observations), None)
+        if first and first != result:
+            binding = replace(binding, result=None, observations=(first, result))
+        elif provisional:
+            binding = replace(binding, observations=(result,))
+        else:
+            binding = replace(binding, result=result, observations=())
+        updated = replace(intent, dispense=binding)
         return replace(document, intents=tuple(updated if i is intent else i for i in document.intents),
                        updated_at_utc=utc_now_text())
     raise ValueError("No matching bound dispense intent")
@@ -607,7 +666,8 @@ def discard_pending_intents(
     pending_ids = {
         intent.intent_id for intent in document.intents if intent.status == "pending"
     }
-    if any(i.intent_id in requested_set and i.dispense and i.dispense.result for i in document.intents):
+    if any(i.intent_id in requested_set and i.dispense and (i.dispense.result or i.dispense.observations)
+           for i in document.intents):
         raise ValueError("Cannot discard a recorded dispense")
     unavailable = requested_set - pending_ids
     if unavailable:
@@ -669,11 +729,31 @@ def mark_checkpoint_uncertain(
     )
 
 
-def load_execution_resume(path: str | Path) -> ExecutionResumeDocument:
-    with Path(path).open("r", encoding="utf-8") as handle:
+def conflict_stage(path: str | Path) -> Path:
+    return Path(path).with_suffix(".conflict.json")
+
+
+def _read_resume(path: Path) -> ExecutionResumeDocument:
+    with path.open("r", encoding="utf-8") as handle:
         return ExecutionResumeDocument.from_dict(
             json.load(handle, object_pairs_hook=_reject_duplicates)
         )
+
+
+def load_execution_resume(path: str | Path) -> ExecutionResumeDocument:
+    current = _read_resume(Path(path))
+    # A crash during replacement must not expose a previously reviewable
+    # receipt. Only a matching, strictly more restrictive stage is usable.
+    try:
+        staged = _read_resume(conflict_stage(path))
+    except FileNotFoundError:
+        return current
+    for intent in staged.intents:
+        if intent.dispense and intent.dispense.conflicting:
+            updated = record_dispense_result(current, intent.intent_id, intent.dispense.observations[1])
+            if replace(updated, updated_at_utc=staged.updated_at_utc) == staged:
+                return staged
+    raise ValueError("Unmatched dispense conflict. Preserve the experiment folder for investigation.")
 
 
 def save_execution_resume(path: str | Path, document: ExecutionResumeDocument) -> None:
@@ -682,7 +762,17 @@ def save_execution_resume(path: str | Path, document: ExecutionResumeDocument) -
     output = Path(path)
     if not output.parent.is_dir():
         raise OSError(f"Execution-resume parent directory does not exist: {output.parent}")
-    fd, temporary = tempfile.mkstemp(prefix="._tmp_", suffix=".json", dir=output.parent)
+    stage = conflict_stage(output)
+    conflict = any(i.dispense and i.dispense.conflicting for i in document.intents)
+    if stage.exists():
+        raise RuntimeError("Interrupted dispense conflict write. Preserve the experiment folder.")
+    if conflict:
+        # Exclusive creation itself places the experiment on hold. A partial
+        # file blocks inspection. Never discard this evidence on failure.
+        temporary = stage
+        fd = os.open(stage, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    else:
+        fd, temporary = tempfile.mkstemp(prefix="._tmp_", suffix=".json", dir=output.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, ensure_ascii=False, allow_nan=False, indent=2, sort_keys=True)
@@ -691,6 +781,8 @@ def save_execution_resume(path: str | Path, document: ExecutionResumeDocument) -
             os.fsync(handle.fileno())
         os.replace(temporary, output)
     except Exception:
+        if conflict:
+            raise
         try:
             os.unlink(temporary)
         except OSError:

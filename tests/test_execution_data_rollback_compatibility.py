@@ -167,6 +167,8 @@ def test_calibrate_save_rollback_reopen_and_resume(tmp_path, experiment_model_fa
 
 @pytest.mark.parametrize("policy", [
     PRE_BOUNDARY_POLICY,
+    {**POLICY, **{key: [v for v in POLICY[key] if v != "execution_dispense_observations_v4"]
+                  for key in ("capabilities", "required_capabilities")}},
     {**POLICY, **{key: [v for v in POLICY[key] if v != "execution_dispense_recovery_v3"]
                   for key in ("capabilities", "required_capabilities")}},
     {**POLICY, **{key: [v for v in POLICY[key] if v != "execution_dispense_results_v2"]
@@ -187,7 +189,7 @@ def test_incomplete_or_invalid_target_contract_is_not_available(tmp_path, policy
 def test_shipped_contract_matches_calibration_reader_and_allocation_policy():
     from ExecutionCalibrationStore import SCHEMA_VERSION
     from ExecutionPlan import BOUNDARY_SCHEMA_VERSION
-    from ExecutionResumeStore import DISPENSE_SCHEMA_VERSION, RECOVERY_SCHEMA_VERSION
+    from ExecutionResumeStore import DISPENSE_SCHEMA_VERSION, RECOVERY_SCHEMA_VERSION, OBSERVATION_SCHEMA_VERSION
     from ExecutionPlan import SEGMENT_SCHEMA_VERSION
     from Model import EXECUTION_CALIBRATION_ALLOCATION_POLICY
     payload = json.loads((Path(__file__).parents[1] / POLICY_PATH).read_text())
@@ -198,6 +200,7 @@ def test_shipped_contract_matches_calibration_reader_and_allocation_policy():
     assert f"execution_dispense_results_v{DISPENSE_SCHEMA_VERSION}" in required
     assert RECOVERY_SCHEMA_VERSION == SEGMENT_SCHEMA_VERSION
     assert f"execution_dispense_recovery_v{RECOVERY_SCHEMA_VERSION}" in required
+    assert f"execution_dispense_observations_v{OBSERVATION_SCHEMA_VERSION}" in required
 
 
 @pytest.mark.parametrize("compatible", [False, True])
@@ -427,3 +430,35 @@ def test_reviewed_partial_well_survives_rollback_or_refusal(tmp_path, experiment
     assert reader.returncode == 0, reader.stderr
     model, restored = _reload(experiment_model_factory, em)
     assert model.well_plate.get_well(wid).get_remaining_droplets(stock.stock_id) == 2
+
+
+@pytest.mark.parametrize("compatible", [False, True])
+def test_dispense_conflict_survives_rollback_or_refusal(tmp_path, experiment_model_factory, compatible):
+    from DispenseResult import DispenseResult
+    from test_execution_dispense_recovery import _interrupted
+
+    policy = dict(POLICY)
+    if not compatible:
+        for key in ("required_capabilities", "capabilities"):
+            policy[key] = [v for v in POLICY[key] if v != "execution_dispense_observations_v4"]
+    _, repo, target, current, config = _repositories(tmp_path, target_policy=policy)
+    config, _ = _protected_config(tmp_path, config, current)
+    _, em, _, _ = _interrupted(experiment_model_factory)
+    intent, = em.get_authoritative_execution_bundle().resume.intents
+    with pytest.raises(ValueError, match="Conflicting"):
+        em.record_execution_dispense_result(
+            intent.intent_id, DispenseResult(123, 42, 10, 10, 10, 10, 10, "boundary", "complete"))
+    path = Path(em.execution_resume_file_path)
+    original = path.read_bytes()
+    result = updater.run_rollback(config)
+    assert result.status == (updater.STATUS_ROLLED_BACK if compatible else updater.STATUS_ROLLBACK_TARGET_INVALID)
+    if not compatible:
+        assert "version-4 unresolved dispense observations" in result.message
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == (target if compatible else current)
+    assert path.read_bytes() == original
+    reader = subprocess.run([sys.executable, "-B", "-c",
+        "import sys; sys.path.insert(0, sys.argv[1]); from ExecutionResumeStore import load_execution_resume; "
+        "i,=load_execution_resume(sys.argv[2]).intents; assert not i.can_credit and i.dispense.conflicting; "
+        "assert [r.print_completed for r in i.dispense.observations] == [6,10]",
+        str(repo / "FreeRTOS-interface"), str(path)], capture_output=True, text=True)
+    assert reader.returncode == 0, reader.stderr

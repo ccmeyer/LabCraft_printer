@@ -918,6 +918,31 @@ complete experiment folders, checkpoints, revisions and all evidence intact.
 A code rollback does not undo counts that an operator has already accepted.
 Defer physical operator validation to milestone 9.
 
+#### HIL-5B follow-up — Conflicting dispense receipts
+
+Reproduced on `fc8c9b5c` with the synthetic array from `1647ddcd`. The first
+10-pair success arrived before retirement. Six cancelled pairs for the same
+session and sequence stopped dispatch, but after restart a reviewer could
+accept 10 and see zero outstanding. The first write had consumed the only
+callback that could persist the contradiction.
+
+Keep early success provisional until matching retirement. A contradiction
+locks the command before storage, retains both observations on the bound
+intent, and excludes credit, repair, discard, approval and further array
+dispensing. A complete interrupted conflict write is usable only against
+its original checkpoint. A malformed stage blocks recovery. Retain the
+entire experiment and require a reader supporting
+`execution_dispense_observations_v4` for updates and rollback. Older
+single-receipt files cannot establish whether an earlier app saw a conflict.
+
+Local regression covers restart and export, the approval API, both receipt
+orders, CLEAR and regulator handling, replayed duplicates, write failures,
+and valid partial recovery with and without recalibration. The original
+18 HIL-5B tests ran offline with the expected-failure marker removed from
+the temporary test copy. No protocol or firmware changes. The production
+timing cost of persisting an early observation and its subsequent
+confirmation remains for attended qualification.
+
 ### 8 — Separate current and historical fault evidence in support bundles
 
 [LAB-112](https://linear.app/labcraft-workspace/issue/LAB-112/8-separate-current-and-historical-fault-evidence-in-support-bundles) · Requires 1A

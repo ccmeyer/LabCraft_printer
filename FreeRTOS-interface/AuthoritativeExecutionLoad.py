@@ -25,6 +25,7 @@ from ExecutionProgressStore import copy_progress_wells_update, decode_execution_
 from ExecutionRecovery import validate_reviews
 from ExecutionResumeStore import (
     ExecutionResumeDocument,
+    conflict_stage,
     load_execution_resume,
     progress_fingerprint,
 )
@@ -170,9 +171,11 @@ def _eligibility(
         else:
             ambiguous.append(intent.intent_id)
     if ambiguous:
+        evidence = next((i.dispense.observation_summary() for i in pending
+                         if i.dispense and i.dispense.observations), None)
         return ExecutionResumeEligibility(
             "blocked_ambiguous_intent", False, False, False,
-            "One or more queued print intents cannot be proven complete.",
+            evidence or "One or more queued print intents cannot be proven complete.",
             tuple(repairable), tuple(ambiguous),
         )
     if repairable:
@@ -315,7 +318,7 @@ def inspect_authoritative_execution(
             if set(calibrations.records) - referenced - manual_references:
                 raise ValueError("execution_calibrations.json contains an unreferenced calibration record")
         resume_path = directory / "execution_resume.json"
-        if resume_path.exists():
+        if resume_path.exists() or conflict_stage(resume_path).exists():
             resume = load_execution_resume(resume_path)
             _validate_resume_contents(plan, progress_wells, resume)
             validate_reviews(plan, history, progress_wells, resume)

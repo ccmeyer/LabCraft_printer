@@ -4556,6 +4556,8 @@ class Command:
         self.param3 = int(param3)
         self.tracked_dispense = command_type == "DISPENSE" and self.param3 != 0
         self.dispense_writer = None
+        self.dispense_observer = None
+        self.dispense_conflict = None
         self.dispense_result = None
         self.dispense_save_failed = False
         self.dispense_verified = False
@@ -7338,9 +7340,9 @@ class Machine(QObject):
                 if cmd.missing_receipts < 3:
                     return False  # Both alternating status frames repeat the result.
                 raise ValueError("Missing terminal dispense result")
-            if result.sequence != seq or result.requested != cmd.param1:
+            if result.sequence != seq or (cmd.dispense_result is None and result.requested != cmd.param1):
                 raise ValueError("Wrong dispense command or requested count")
-            if cmd.dispense_save_failed:
+            if cmd.dispense_save_failed or cmd.dispense_conflict:
                 return fault or clearing
             if cmd.dispense_result is None:
                 self._record_black_box_event("dispense_result", {
@@ -7349,12 +7351,32 @@ class Machine(QObject):
                 })
                 # Never retry a failed transaction from a repeated status frame.
                 cmd.dispense_save_failed = True
-                cmd.dispense_writer(result)
+                if result.success and not terminal and cmd.dispense_observer:
+                    # An early success cannot be recovered as a final receipt if
+                    # the next write fails or the application exits mid-command.
+                    cmd.dispense_observer(result)
+                else:
+                    cmd.dispense_writer(result)
+                    cmd.dispense_writer = None
                 cmd.dispense_save_failed = False
                 cmd.dispense_result = result
-                cmd.dispense_writer = None
             elif result != cmd.dispense_result:
-                raise ValueError("Conflicting terminal dispense result")
+                # Latch before any I/O. A later repeat of either observation
+                # must never release this command, including during CLEAR.
+                cmd.dispense_conflict = result
+                cmd.dispense_writer = None
+                self._tx_paused = True
+                self._record_black_box_event("dispense_conflict", {
+                    "first": cmd.dispense_result.to_dict(), "second": result.to_dict(),
+                })
+                if cmd.dispense_observer:
+                    try:
+                        cmd.dispense_observer(result)
+                    except OSError as exc:
+                        cmd.dispense_save_failed = True
+                        raise RuntimeError("Conflicting dispense results. Could not save the conflict. "
+                                           "Hold the plate and preserve the original folder.") from exc
+                raise ValueError("Conflicting terminal dispense results. Hold the plate for investigation.")
             if fault:
                 motion["dispense_result"] = result.to_dict()
                 motion["dispense_summary"] = result.summary()
@@ -7384,6 +7406,13 @@ class Machine(QObject):
             if fault and (not motion.get("current_session") or motion.get("last_completed") != seq
                           or motion.get("failed_command_number") == seq):
                 return True
+            if cmd.dispense_writer:
+                # Matching retirement promotes the early observation exactly once.
+                cmd.dispense_save_failed = True
+                cmd.dispense_writer(result)
+                cmd.dispense_save_failed = False
+                cmd.dispense_writer = None
+            cmd.dispense_observer = None
             cmd.dispense_verified = True
             self._pending_dispense = None
         except Exception as exc:
@@ -8024,7 +8053,7 @@ class Machine(QObject):
             return False
         if getattr(command, "tracked_dispense", False):
             if (not self.supports_dispense_results or self._regulator_session != command.param3
-                    or not command.dispense_writer or command.dispense_save_failed
+                    or not command.dispense_writer or command.dispense_save_failed or command.dispense_result
                     or (pending and pending is not command)):
                 return False
             self._pending_dispense = command

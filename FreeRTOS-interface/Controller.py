@@ -11777,6 +11777,10 @@ class Controller(QObject):
                         level="warning",
                     )
 
+            def save_observation(result):
+                experiment_model.record_execution_dispense_result(execution_intent_id, result, provisional=True)
+
+            dispense_command.dispense_observer = save_observation
             dispense_command.dispense_writer = save_result
             self.machine.pump_send_queue()
         return True

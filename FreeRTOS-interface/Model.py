@@ -102,6 +102,7 @@ from ExecutionResumeStore import (
     attach_command_sequence,
     DispenseBinding,
     record_dispense_result,
+    conflict_stage,
     compact_completed_intents,
     complete_intent,
     discard_pending_intents,
@@ -14892,7 +14893,10 @@ class ExperimentModel(QObject):
         if eligibility.status == "blocked_ambiguous_intent":
             for intent in bundle.resume.intents:
                 result = intent.dispense and intent.dispense.result
-                detail = result.summary() if result else "No verified terminal result. Delivery is uncertain."
+                if intent.dispense and intent.dispense.observations:
+                    detail = intent.dispense.observation_summary()
+                else:
+                    detail = result.summary() if result else "No verified terminal result. Delivery is uncertain."
                 evidence.append(f"{intent.well_id} / {intent.stock_id} — {detail}")
         return {
             "status": eligibility.status,
@@ -14991,6 +14995,7 @@ class ExperimentModel(QObject):
         }
         if any(path is None for path in fixed_paths.values()):
             raise RuntimeError("The authoritative execution paths are unavailable.")
+        fixed_paths["execution_resume.conflict.json"] = conflict_stage(self.execution_resume_file_path)
         identities = {
             name: self._authoritative_file_identity(path)
             for name, path in fixed_paths.items()
@@ -15911,11 +15916,25 @@ class ExperimentModel(QObject):
         updated = attach_command_sequence(document, intent_id, command_seq32, dispense=binding)
         self._save_active_execution_resume(updated)
 
-    def record_execution_dispense_result(self, intent_id, result):
+    def record_execution_dispense_result(self, intent_id, result, *, provisional=False):
         document = self._require_authoritative_runtime_session().resume
-        updated = record_dispense_result(document, intent_id, result)
-        if updated is not document:
+        updated = record_dispense_result(document, intent_id, result, provisional=provisional)
+        if updated is document:
+            return
+        conflict = any(i.dispense and i.dispense.conflicting for i in updated.intents)
+        try:
             self._save_active_execution_resume(updated)
+        except OSError as exc:
+            # Saving the restriction can fail while a previously reviewable
+            # partial receipt is still cached. Revoke that offer immediately.
+            active = self._active_authoritative_execution_session
+            if conflict and active is not None and active.resume is document:
+                active.resume = updated
+                self._reconcile_authoritative_runtime_session()
+                self.set_execution_plan_sync_error(exc)
+            raise
+        if conflict:
+            raise ValueError("Conflicting terminal dispense results. Hold the plate for investigation.")
 
     def complete_execution_print_intent(self, intent_id: str | None) -> None:
         if intent_id is None:

@@ -119,8 +119,10 @@ def test_bound_dispense_persists_once_and_reloads_without_guessing(experiment_mo
     partial = DispenseResult(123, 42, 10, 6, 6, 5, 5, "between_valves", "regulator")
     result = success if complete else partial
     experiment.record_execution_dispense_result(intent, result)
-    with pytest.raises(ValueError, match="Conflicting"):
-        experiment.record_execution_dispense_result(intent, partial if complete else success)
+    # Only a matching duplicate may preserve the normal credit path.
+    repeated = path.read_bytes()
+    experiment.record_execution_dispense_result(intent, result)
+    assert path.read_bytes() == repeated
     if complete:
         model.well_plate.get_well(well.well_id).record_stock_print(stock.stock_id, 10)
         experiment.create_progress_file(execution_intent_id=intent)
