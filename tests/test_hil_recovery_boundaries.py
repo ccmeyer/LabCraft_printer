@@ -172,6 +172,45 @@ def test_later_contradiction_after_retired_partial(trial, monkeypatch, no_space)
                                                lambda _: pytest.fail("Dispute offered for approval"))
 
 
+def _later_idle(trial):
+    """A real later non-dispense send, matching ACK, then synchronized idle."""
+    board, seq = trial.board, trial.seq + 1
+    board._start_ack_wait = mfr.Machine._start_ack_wait.__get__(board)
+    try:
+        wait = board.wait_ms(10)
+        assert wait.command_number == seq and wait.status == "Sent"
+        ack = {"ack_cmd": mfr.CMD_QUEUE_ACK, "seq32": seq, "seq8": seq & 255,
+               "ack_result": "accepted"}
+        board.reader.stamp_frame(ack, "ack")
+        board._on_any_ack(ack)
+        assert wait.status == "Accepted"
+        assert not trial.em.get_execution_resume_eligibility().get("review_dispense")
+        for _ in range(2):  # a repeated idle must not retry a failed release
+            idle = _terminal(seq=seq, completed=seq)
+            board.reader.stamp_frame(idle, "status")
+            board.update_status(idle)
+        assert wait.status == "Completed"
+    finally:
+        board._cancel_pending_acks()
+
+
+def test_local_disconnect_cannot_release_a_retired_partial(trial):
+    board, seq = trial.board, trial.seq
+    board.reader = reader = mfr.SerialReader(board.ser)
+    status = _terminal(_outcome(seq=seq, counts=(6,) * 4, reason=2), seq=seq,
+                       Last_retired=seq, completed=seq - 1)
+    reader.stamp_frame(status, "status")
+    board.update_status(status)
+    before = snapshot(trial.em)
+    board._block_dispatch_for_disconnect()
+    board._block_dispatch_for_disconnect()
+    _, em = _open(trial.factory, trial.em)
+    assert snapshot(em) == before
+    assert not em.get_execution_resume_eligibility().get("review_dispense")
+    assert not em.get_execution_resume_eligibility()["can_activate_runtime"]
+    assert not trial.credits and len(trial.sends) == 1
+
+
 @pytest.mark.parametrize("fail_at", [1, 2, 3, None], ids=["observation", "hold", "release", "clean"])
 def test_restart_across_partial_checkpoint_replacements(trial, monkeypatch, fail_at):
     """Stop an actual filesystem replacement, then reopen without the live owner."""
@@ -193,6 +232,8 @@ def test_restart_across_partial_checkpoint_replacements(trial, monkeypatch, fail
 
     with monkeypatch.context() as patch:
         patch.setattr(os, "replace", replace)
+        assert board.clear_command_queue()
+        board._on_clear_ack()
         reader.stamp_frame(status, "status")
         board.update_status(status)
         if fail_at not in (1, 2):
@@ -202,6 +243,9 @@ def test_restart_across_partial_checkpoint_replacements(trial, monkeypatch, fail
             assert held.state == "uncertain"
             assert held.intents[0].dispense.result.print_completed == 6
             assert not reopened.get_execution_resume_eligibility().get("review_dispense")
+            assert len(attempts) == 2
+            _later_idle(trial)
+            assert len(attempts) == 3
         board._block_dispatch_for_disconnect()
         board._block_dispatch_for_disconnect()  # Shutdown completion must not retry a lost write.
     assert len(attempts) == (fail_at or 3)
@@ -252,7 +296,14 @@ def test_clear_must_drain_reader_before_releasing_a_partial(trial, last):
     else:
         board.update_status(trailing)
     _, em = _open(trial.factory, trial.em)
-    assert bool(em.get_execution_resume_eligibility().get("review_dispense")) == (last == "matching")
+    # The old sequence is still capable of producing a contrary receipt.
+    # This pre-Clear interruption has also raised a transport fault.
+    assert not em.get_execution_resume_eligibility().get("review_dispense")
+    if last == "matching":
+        _, saved, _ = snapshot(em).decode()
+        assert saved.state == "uncertain"
+        assert saved.intents[0].dispense.result.print_completed == 6
+        assert not saved.intents[0].dispense.conflicting
     assert not em.get_execution_resume_eligibility()["can_activate_runtime"]
     assert not trial.credits and len(trial.sends) == 1
     if last == "conflict":

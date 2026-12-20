@@ -1508,6 +1508,45 @@ class ClearQueueConfirmationDialog(QMessageBox):
         return self.confirmed_for_button(self.clickedButton())
 
 
+def _verification_pending(controller):
+    check = getattr(controller, "dispense_verification_pending", None)
+    return callable(check) and check() is True
+
+
+def _delivery_guidance(controller, experiment, eligibility):
+    """Describe the selected plate. A separate editor draft owns no live proof."""
+    if (experiment is getattr(getattr(controller, "model", None), "experiment_model", None)
+            and _verification_pending(controller)):
+        return ("Waiting for delivery verification. Keep this app and experiment open. "
+                "Complete normal recovery or disconnect and reconnect to the same controller. "
+                "Clear alone cannot verify the count.")
+    if eligibility.get("review_dispense"):
+        return ("Delivery review available. Check the plate and head, then open Recovery and History "
+                "in Experiment Design. No count is credited until you approve.")
+    if eligibility.get("status") in ("blocked_uncertain_checkpoint", "blocked_ambiguous_intent"):
+        return ("Delivery unresolved. Printing is blocked. Hold the plate and preserve the original "
+                "experiment folder. Do not repeat the dispense or guess a count.")
+    return ""
+
+
+def _confirm_losing_verification(parent, *, exiting=False):
+    prompt = QMessageBox(parent)
+    prompt.setWindowTitle("Delivery verification pending")
+    prompt.setIcon(QMessageBox.Warning)
+    prompt.setText("Leaving this experiment now can permanently prevent review of the interrupted dispense.")
+    prompt.setInformativeText(
+        "Cancel to keep this app and experiment open. You can still disconnect and reconnect "
+        "to the same controller. If you continue, keep the plate on hold and preserve the "
+        "original folder. No droplets will be credited.")
+    leave = prompt.addButton("Disconnect and exit" if exiting else "Leave experiment",
+                             QMessageBox.DestructiveRole)
+    cancel = prompt.addButton(QMessageBox.Cancel)
+    prompt.setDefaultButton(cancel)
+    prompt.setEscapeButton(cancel)
+    prompt.exec()
+    return prompt.clickedButton() is leave
+
+
 class MainWindow(QMainWindow):
     CLOSE_DISCONNECT_TIMEOUT_MS = 5000
 
@@ -1559,6 +1598,7 @@ class MainWindow(QMainWindow):
             self._apply_simulation_ui_safety()
         self._init_xy_motion_recovery_ui()
         self._init_regulator_recovery_ui()
+        self._init_delivery_recovery_ui()
         self.disconnected = False
         self._close_disconnect_pending = False
         self._close_after_disconnect = False
@@ -1593,6 +1633,37 @@ class MainWindow(QMainWindow):
         recovery_getter = getattr(self.controller, "get_xy_motion_recovery_state", None)
         if callable(recovery_getter):
             self._on_xy_motion_recovery_state_changed(recovery_getter())
+
+    def _init_delivery_recovery_ui(self):
+        signal = getattr(self.controller, "dispense_recovery_changed", None)
+        if signal is None:
+            return
+        bar = QtWidgets.QToolBar("Interrupted dispense", self)
+        bar.setObjectName("deliveryRecoveryBanner")
+        bar.setMovable(False)
+        bar.setFloatable(False)
+        bar.setContextMenuPolicy(Qt.NoContextMenu)
+        bar.toggleViewAction().setEnabled(False)
+        label = QLabel(bar)
+        label.setTextFormat(Qt.PlainText)
+        label.setWordWrap(True)
+        label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        label.setStyleSheet("background: #583812; color: white; padding: 6px 12px; font-weight: bold;")
+        bar.addWidget(label)
+        self.addToolBar(Qt.BottomToolBarArea, bar)
+        self.delivery_recovery_bar, self.delivery_recovery_label = bar, label
+        # Finish reader bookkeeping and any synchronous disconnect cleanup
+        # before inspecting the current owner. Never open a modal on RX.
+        signal.connect(self._refresh_delivery_recovery, Qt.QueuedConnection)
+        self._refresh_delivery_recovery()
+
+    @Slot()
+    def _refresh_delivery_recovery(self):
+        experiment = self.model.experiment_model
+        info = experiment.get_execution_resume_eligibility() or {}
+        text = _delivery_guidance(self.controller, experiment, info)
+        self.delivery_recovery_label.setText(text)
+        self.delivery_recovery_bar.setVisible(bool(text))
 
     def _init_regulator_recovery_ui(self):
         signal = getattr(self.controller, "regulator_recovery_changed", None)
@@ -3254,8 +3325,14 @@ class MainWindow(QMainWindow):
             return
 
         update_close_requested = getattr(self, "_app_update_close_requested", False)
-        if self.model.machine_model.is_connected():
+        pending = _verification_pending(self.controller)
+        if pending and not _confirm_losing_verification(self, exiting=True):
             if update_close_requested:
+                self._cancel_app_update_request()
+            event.ignore()
+            return
+        if self.model.machine_model.is_connected():
+            if update_close_requested or pending:
                 self._begin_close_disconnect()
                 event.ignore()
                 return
@@ -15018,6 +15095,9 @@ class ExperimentDesignDialog(QDialog):
         self._gripper_lock_connection = self.main_window.model.rack_model.gripper_updated.connect(
             self._refresh_all_lock_states
         )
+        delivery = getattr(getattr(self.main_window, "controller", None), "dispense_recovery_changed", None)
+        if delivery is not None:
+            delivery.connect(self._refresh_all_lock_states, Qt.QueuedConnection)
         self._auto_edit_guard = _DesignEditGuard(self)
         self._optimization_progress = _OptimizationProgress(self)
 
@@ -16240,11 +16320,14 @@ class ExperimentDesignDialog(QDialog):
             return f"{guidance} Counts are historical. No further printing is available.", None
         if report["review_intent"]:
             blocker = self.main_window.controller.dispense_review_blocker()
-            guidance = eligibility["dispense_evidence"]
+            guidance = "Delivery review available. " + eligibility["dispense_evidence"]
             if blocker:
                 return f"{guidance} {blocker} Reopen this review when ready.", None
             guidance += " Verify the plate and head before accepting counts. Cancel if delivery is suspect."
         elif not eligibility.get("can_activate_runtime"):
+            delivery = _delivery_guidance(self.main_window.controller, self.model, eligibility)
+            if delivery:
+                return f"{delivery} {eligibility.get('dispense_evidence', '')}".strip(), None
             return f"{guidance} Keep the original files together for inspection.", None
         elif self._model_authoritative_runtime_is_active(self.model):
             return ("This plate is loaded. Verify the stock, head and calibration before continuing "
@@ -16382,6 +16465,13 @@ class ExperimentDesignDialog(QDialog):
                 "eligibility": dict(eligibility),
             }
 
+        delivery = _delivery_guidance(getattr(self.main_window, "controller", None), self.model, eligibility)
+        if delivery and not eligibility.get("review_dispense"):
+            return {
+                "state": "locked_execution", "action_text": self.ACTION_EXECUTION_LOCKED,
+                "action_enabled": False, "plan_state": plan_state, "eligibility": dict(eligibility),
+                "banner_text": delivery,
+            }
         if runtime_active and not eligibility.get("dispense_evidence"):
             return {
                 "state": "runtime_loaded",
@@ -16461,7 +16551,7 @@ class ExperimentDesignDialog(QDialog):
             return {
                 "state": "saved_execution", "action_text": "Review interrupted dispense",
                 "action_enabled": True, "plan_state": plan_state, "eligibility": dict(eligibility),
-                "banner_text": self._user_facing_eligibility_reason(eligibility, plan_state=plan_state),
+                "banner_text": f"{delivery} {eligibility.get('dispense_evidence', '')}",
             }
         can_activate = bool(eligibility.get("can_activate_runtime"))
         if can_activate:
@@ -19080,6 +19170,8 @@ class ExperimentDesignDialog(QDialog):
     def _confirm_resume_ready_new_experiment(self) -> bool:
         """Confirm detaching a safely paused execution before starting fresh."""
         controller = getattr(getattr(self, "main_window", None), "controller", None)
+        if _verification_pending(controller):
+            return _confirm_losing_verification(self)
         state_getter = getattr(controller, "get_array_run_state", None)
         if not callable(state_getter):
             return True
@@ -19277,7 +19369,9 @@ class ExperimentDesignDialog(QDialog):
                     raise RuntimeError(
                         "The experiment could not be saved in its finalized state."
                     )
-                with self._editor_handoff():
+                with self._editor_handoff() as live:
+                    if live is None:
+                        return False
                     self.main_window.complete_experiment_design(
                         load_progress=False,
                         requested_name=self.exp_name_edit.text().strip() or "Untitled",
@@ -19451,6 +19545,9 @@ class ExperimentDesignDialog(QDialog):
             yield self.model
             return
         controller = self.main_window.controller
+        if _verification_pending(controller) and not _confirm_losing_verification(self):
+            yield None
+            return
         controller.require_editor_handoff()
         with runtime.apply_editor_selection(self.model) as live:
             yield live
@@ -19746,7 +19843,9 @@ class ExperimentDesignDialog(QDialog):
                     raise RuntimeError(
                         "The older experiment cannot currently be displayed."
                     )
-                with self._editor_handoff():
+                with self._editor_handoff() as live:
+                    if live is None:
+                        return
                     self.main_window.view_read_only_experiment()
                 self._apply_requested = True
                 self._set_status(
@@ -19792,6 +19891,8 @@ class ExperimentDesignDialog(QDialog):
             )
             try:
                 with self._editor_handoff() as live:
+                    if live is None:
+                        return
                     if eligibility.get("review_dispense"):
                         controller = self.main_window.controller
                         if not controller.review_interrupted_dispense(live, self._confirm_dispense_review):
@@ -19924,7 +20025,9 @@ class ExperimentDesignDialog(QDialog):
                     handoff["requested_name"] = (
                         self.exp_name_edit.text().strip() or "Untitled"
                     )
-                with self._editor_handoff():
+                with self._editor_handoff() as live:
+                    if live is None:
+                        return
                     self.main_window.complete_experiment_design(**handoff)
                 self._apply_requested = True
         except Exception as e:

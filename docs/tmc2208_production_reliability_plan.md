@@ -1125,6 +1125,41 @@ sequence or approve an unrecorded dispute.
 
 [LAB-113](https://linear.app/labcraft-workspace/issue/LAB-113/9-qualify-the-combined-release-on-production-equivalent-tmc2208) · Requires 1B, 2C, 4, 5, 6B, 7B, 8
 
+**M9A strategy approved.** See the [qualification plan](m9_qualification_plan.md)
+and [filterable case matrix](m9_qualification_matrix.csv). They map the
+requirements below to existing evidence, proposed tests, fixtures, limits
+and open measurements. Independent HIL-6E verification passed all 75
+offline recovery cases on the app from `38d94231`. The HIL task owns
+HIL-6E.3. The bench results, final pairing and M9 acceptance remain open.
+
+**M9B.4 review checkpoint.** The [HIL-6F replay](m9b4_review.md) reproduced
+18 failures on `dee47a29`. All 160 cases passed locally on `f8f66ddd`.
+A truncated dispense field keeps the plate unresolved across reconnect.
+Retain the approved verification policy. Keep B08 open and stop before
+integration or further M9C work pending independent verification.
+
+**M9B.3 historical checkpoint.** The [offline recovery and operator review](m9b3_review.md)
+records the approved hold policy, unusable receipt cases, Qt disconnect
+and reconnect, and the limited C03 evidence from HIL-6E.3c. Keep B08 open
+for independent verification. Retain the earlier SAFE timing findings,
+C04, independent electrical checks, final candidate and M9 acceptance.
+Stop here before integration or M9D.
+
+**M9B.2 historical checkpoint.** The [offline follow-up](m9b2_review.md)
+keeps a paired interruption on durable hold until the live app verifies
+a controller transition. Review the recovery trade-off and three changed
+independent test expectations. Credit HIL-6E.3a and the active .3b train
+only for their observed scope. Keep the initial SAFE timing flags, C03–C05,
+integration and qualification open. No M9D work is authorized by this entry.
+
+**M9B.1 offline checkpoint.** The [review and proposed defaults](m9b_offline_review.md)
+record the original five failures and the corrections in `82b07e03`.
+All 75 independent recovery cases passed unmasked on that tree. Review the
+remaining storage and timing limits before integration. M9C and hardware
+acceptance stay open. See the [B14 coordination draft](m9b_hil_handoff.md)
+for adapter boundaries, negative tests and the separate HIL-6E.3 timing
+review. Independent electrical measurements remain deferred.
+
 Execute the matrix below against the exact candidate. Record the authorized equipment, build identity, fixture, baseline, acceptance limits, trial counts, timing and exceptions. Compare physical observations with committed progress and exported history. Obtain owner disposition for deviations and repeat affected checks after changes.
 
 Include automatic regulator returns during extended dispensing, representative loaded-head arrays, pause, clear, deliberate resume and calibration history lookup under traffic deferred from 4.5C. Require recovery, pulse accounting, communication and timing evidence on the combined release.

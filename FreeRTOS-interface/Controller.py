@@ -930,6 +930,7 @@ class Controller(QObject):
     xy_motion_recovery_requested = Signal(object)
     xy_motion_recovery_state_changed = Signal(str)
     regulator_recovery_changed = Signal(str)
+    dispense_recovery_changed = Signal()
     experimental_balance_connection_changed = Signal(object)
     experimental_balance_reading_received = Signal(object)
     experimental_balance_error_occurred = Signal(object)
@@ -1141,6 +1142,9 @@ class Controller(QObject):
         regulator_state_signal = getattr(self.machine, "regulator_recovery_changed", None)
         if regulator_state_signal is not None:
             regulator_state_signal.connect(self.regulator_recovery_changed.emit)
+        delivery_signal = getattr(self.machine, "dispense_recovery_changed", None)
+        if delivery_signal is not None:
+            delivery_signal.connect(self.dispense_recovery_changed.emit)
         xy_motion_fault_signal = getattr(self.machine, "xy_motion_faulted", None)
         if xy_motion_fault_signal is not None:
             xy_motion_fault_signal.connect(self.handle_xy_motion_fault)
@@ -4631,6 +4635,7 @@ class Controller(QObject):
             raise RuntimeError("Wait for an idle array runner and an empty command queue before loading.")
 
     def finish_editor_handoff(self):
+        Controller._detach_previous_dispense(self)
         self._array_context = None
         if not self.model.experiment_model.is_authoritative_execution_runtime_active():
             self._set_array_run_state("idle")
@@ -4648,9 +4653,16 @@ class Controller(QObject):
             command_queue_empty=bool(self.check_if_all_completed()),
             base_dir=base_dir,
         )
+        self._detach_previous_dispense()
         self._array_context = None
         self._set_array_run_state("idle")
         return experiment_path
+
+    def _detach_previous_dispense(self):
+        detach = getattr(getattr(self, "machine", None), "detach_dispense_review", None)
+        if callable(detach):
+            detach()
+        Controller._emit_optional(self, "dispense_recovery_changed")
 
     def _emit_optional(self, signal_name, *args):
         signal = getattr(self, signal_name, None)
@@ -11768,8 +11780,23 @@ class Controller(QObject):
             # This is the only release of a new physical array command. The
             # queue (including retransmit) holds it until attachment succeeds.
             def save_result(result):
-                dispense_command.close_dispense_observation = experiment_model.record_execution_dispense_result(
+                release = experiment_model.record_execution_dispense_result(
                     execution_intent_id, result)
+                if release:
+                    held = experiment_model.get_authoritative_execution_bundle().resume
+
+                    def owns_hold():
+                        bundle = experiment_model.get_authoritative_execution_bundle()
+                        return (self.model.experiment_model is experiment_model
+                                and bundle is not None and bundle.resume is held)
+
+                    def close_observation():
+                        if not owns_hold():
+                            raise RuntimeError("The original experiment or checkpoint changed.")
+                        release()
+
+                    dispense_command.dispense_owner = owns_hold
+                    dispense_command.close_dispense_observation = close_observation
                 if not result.success:
                     self._record_print_array_audit_event(
                         "dispense_interrupted", f"Well {well.well_id}. {result.summary()}",
@@ -12543,6 +12570,10 @@ class Controller(QObject):
         boundary = read_boundary() if callable(read_boundary) else None
         return (boundary, machine.get_motion_trust_epoch()) if boundary else None
 
+    def dispense_verification_pending(self):
+        pending = getattr(self.machine, "can_verify_interrupted_dispense", None)
+        return callable(pending) and pending() is True
+
     def dispense_review_blocker(self):
         """Explain why a review cannot proceed. Never clear, home or reconnect here."""
         machine = self.model.machine_model
@@ -12571,6 +12602,14 @@ class Controller(QObject):
         self.model.validate_dispense_review_rack()
 
         def verify(intent):
+            # CLEAR alone leaves this receipt on both alternating status
+            # chunks. Only a later idle status or a new session ends it.
+            (session, frontier), _ = boundary
+            if session == intent.dispense.session and frontier <= intent.command_seq32:
+                raise RuntimeError(
+                    "The controller can still report this dispense. Reconnect and verify "
+                    "machine recovery before reviewing the interrupted well."
+                )
             if not confirm(intent):
                 return False
             if experiment is not self.model.experiment_model or boundary != self._array_recovery_boundary():
@@ -12578,7 +12617,10 @@ class Controller(QObject):
             self.model.validate_dispense_review_rack()
             return True
 
-        return experiment.review_interrupted_dispense(verify)
+        approved = experiment.review_interrupted_dispense(verify)
+        if approved:
+            Controller._emit_optional(self, "dispense_recovery_changed")
+        return approved
 
     def print_array(
         self,

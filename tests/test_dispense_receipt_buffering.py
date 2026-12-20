@@ -106,6 +106,7 @@ def test_buffered_clear_keeps_the_binding_until_both_callbacks_return(trial, sec
     if second == SIX:
         assert not board._pending_dispense
         _, em = _open(trial.factory, trial.em)
-        assert em.get_execution_resume_eligibility()["review_dispense"]
+        assert not em.get_execution_resume_eligibility().get("review_dispense")
+        assert em.get_authoritative_execution_bundle().resume.state == "uncertain"
     else:
         reopen_held(trial, expected=(6, 10))

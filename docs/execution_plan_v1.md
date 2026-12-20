@@ -810,25 +810,62 @@ used to dispatch another well. The recovery export preserves both outcomes
 and leaves outstanding counts unknown. Ordinary checkpoints keep their
 existing versions when no observation is on hold.
 
-Retirement and delivery of already buffered frames must both complete
-before confirmation. An early partial stays unresolved if the app exits or
-cannot create the conflict stage. A matching retired partial still requires
-explicit review. For a reader-delivered interruption at a paired boundary,
-the app first records a provisional observation. After matching retirement it
-stores the result with the existing `uncertain` checkpoint state. The result
-alone cannot authorize review, repair, activation or reissue after a crash.
-Only the live owner of that exact checkpoint can change it back to `printing`
-with its pending intent intact. This happens on a confirmed Clear or orderly
-disconnect after detaching the command, with the same reader, timely delivery,
-no backlog or partial frame and no conflict or failed save. The operator
-must still approve the count after machine and file revalidation. For example,
-approval of six of ten leaves four. Declining credits nothing.
+For a tracked dispense the reader must deliver the observed burst before
+credit. This includes bytes left in the decoder, unread bytes known at the
+last port read and stamped callbacks. The same reader must still be current,
+healthy and timely. The queue checks again after writing the result and
+before sending another tracked dispense. A lost fragment, rejected suffix
+or unresolved drain reaching 2.5 seconds cannot authorize progress.
 
-The app revokes that opportunity before attempting a conflict write. If even
-creating the stage fails, a restart sees the earlier hold. A crash, lost
-reader or failed final save can therefore strand a genuine partial. There is
-no timeout or automatic approval. A clean close covers received evidence
-through detachment, not future frames or bytes still outside the reader.
+A provisional paired observation becomes a result in the existing
+`uncertain` checkpoint state at matching retirement. This includes a full
+success between the result write and the verified completion handler.
+If the app stops in this interval, keep the well on hold. For an interrupted
+command only the live owner of that exact checkpoint can release a single
+undisputed result to `printing` with the intent intact. Clear retains the
+cancelled command for comparison. Neither repeated idle reports at that
+sequence nor a local disconnect request permits review.
+
+**Operator recovery.** Keep the app and original experiment open during
+machine recovery. One of these transitions must finish before the app can
+offer the interrupted count for review.
+
+1. During ordinary recovery the controller acknowledges a later command
+   that does not dispense. A subsequent status confirms completion and an
+   empty queue at that exact sequence. The app sends no extra command
+   for this purpose. Do not move the machine solely to release a hold.
+2. Use the normal Disconnect and reconnect procedure in the same app on
+   the same controller and port. The app needs both shutdown confirmations,
+   a new reader, a different negotiated session and its synchronized
+   zero-counter idle status. A timeout or broken connection cannot suffice.
+
+Both paths require the reader to drain and the original experiment and
+held checkpoint to remain unchanged. The app distinguishes a missing
+field from an invalid result or multiple receipt fields in one status.
+Unusable evidence revokes the live release even during shutdown and
+reconnection. A valid matching receipt in a separate frame is harmless.
+The loaded plate blocks combined, print-only and refuel-only dispenses
+while delivery is unresolved or awaiting approval. The only exception
+before any observation is transmission of the originally bound command.
+Complete machine recovery, homing,
+rack and file checks before approval. Approving six of ten leaves four.
+Declining credits nothing. Resuming printing is a separate decision.
+
+A contradiction stops dispatch. The conflict stage protects against a
+crash during replacement. If all evidence writes fail before release, the
+held file still refuses approval. Exiting the app, losing the live owner
+or changing the checkpoint before verification can leave a genuine partial
+unreviewable. Reconnecting after an application restart cannot reconstruct
+the missing proof. Keep that plate on hold and preserve the entire folder
+and incident records. Never edit the checkpoint or replay the allocation.
+The new rule cannot establish the history of files released by older apps.
+
+See the [operator states](../README.md#review-an-interrupted-plate) and
+[M9B.3 evidence](m9b3_review.md). Exit and plate replacement default to
+Cancel while verification is pending. A normal disconnect keeps the
+original experiment open. Browsing a detached editor draft does not
+replace it. Explicit abort remains terminal.
+
 Synchronous simulated completions supplied directly with all four counters
 at the command can be final immediately. Physical status delivery always
 uses the stamped reader. A cancellation retired short of completion is
@@ -839,8 +876,9 @@ transit. Those results remain evidence only and cannot run a completion
 handler. A contradiction for the last completed command after the next
 dispatch puts the prior credit back in dispute, preserving the saved bytes
 and the later intent. The report distinguishes saved from credited counts.
-This comparison covers the last verified command within its MCU session,
-not an unlimited history of prior commands.
+The comparison window covers the pending command, last verified dispense
+and last cleared result within the current MCU session. It relies on ordered
+status delivery and does not provide an unlimited replay history.
 
 A conflict write exclusively creates `execution_resume.conflict.json` in the
 experiment folder, flushes the new checkpoint and atomically replaces
