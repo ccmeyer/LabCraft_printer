@@ -261,7 +261,7 @@ INHIBITED_SOURCE = "d2f8adf910041d8def17786c3fe6bf50fd721aff"
 INHIBITED_IMAGE = "fe1853709d5446168c7cc971f924eb096fccabffb8320e418ab81f6a2f3bf450"
 INHIBITED_STAMP = "Dec 20 2026 14:09:52"
 # A separately approved policy-only commit can name its exact staged parent.
-INHIBITED_PARENT = None
+INHIBITED_PARENT = "fb0c10be8ba7c5fe5b69f43b36791415c64edd5f"
 INHIBITED_CONFIRMATION = ("I authorize two passive Production suites and one application reset "
                           "with motor power inhibited on LC-001")
 INHIBITED_TAG_COMMIT = "7349a5492f096c2537ecc07a632016c1b625fbb9"
