@@ -43,7 +43,7 @@ def _archive(folder, plan, report):
                   candidate=bound["commit"], image=bound["image"])
     contract.app_pressure_preview(plan.action, bound["image"])
     version = contract.stage_recorder_version(stages[0])
-    if version == 2 or "hil" in bound or "hil" in timing or "hil_pressure" in outer:
+    if version in (2, 3) or "hil" in bound or "hil" in timing or "hil_pressure" in outer:
         # Historical campaigns have neither field. New ones must agree on the
         # original case and check identity even when replaying a revised check.
         identity = bound["hil"]
@@ -52,9 +52,9 @@ def _archive(folder, plan, report):
                 or type(identity["check_revision"]) is not int or type(identity["revision"]) is not int
                 or identity["revision"] != report["revision"] or identity["plan_sha256"] != report["plan_sha256"]):
             raise ValueError("Archived pressure plan or assessment binding differs")
-        if version == 2:
+        if version in (2, 3):
             from ...lc001_restore_dfu import RELEASE
-            contract.verify_v2_restoration(remote, RELEASE, timing["final_released_state_sha256"])
+            contract.verify_peak_restoration(remote, RELEASE, timing["final_released_state_sha256"])
             startup = contract.campaign_startup(remote, plan.action, bound["image"])["passive_startup"]
             if evidence_bytes(startup) != evidence_bytes(timing.get("passive_startup")):
                 raise ValueError("Archived candidate startup evidence differs")
@@ -78,7 +78,7 @@ def _archive(folder, plan, report):
                     or result["recorder_sha256"] != timing["performance"]["sha256"]
                     or result["status"] != timing["status"] or result["status"] not in ("passed", "review")):
                 raise ValueError("Archived pressure plan or assessment binding differs")
-            if version == 2:
+            if version in (2, 3):
                 session = timing["performance"]["sessions"][1]
                 if (result["peak_windows"] != session["peak_windows"]
                         or result["critical_max_us"] != session["critical_max_us"]):
@@ -160,6 +160,8 @@ def replay(case, folder):
                 raise ValueError("Recorder changed during replay") from exc
             if expected is not None and expected["sha256"] != exc.evidence["sha256"]:
                 raise ValueError("Recorder differs from saved evidence") from exc
+            if version == 3 and report["source"] == "archived" and "pressure_rejection" not in original_result:
+                raise ValueError("Missing archived v3 rejection evidence") from exc
             if "pressure_rejection" in original_result:
                 if evidence_bytes(original_result["pressure_rejection"]) != evidence_bytes(exc.evidence):
                     raise ValueError("Recorder differs from archived rejection") from exc

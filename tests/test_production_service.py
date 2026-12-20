@@ -117,7 +117,8 @@ def test_only_reviewed_trace_export_images_require_snapshots():
     contract = hil_pilot_contract
     assert not contract.measures_trace_export(contract.M45_PRESSURE_IMAGE)
     images = (contract.M45_EXPORT_IMAGE, contract.M45_STARTUP_IMAGE,
-              contract.M45_RECOVERY_IMAGE, contract.M45_RECORDER_IMAGE, contract.HIL6E_RECORDER_IMAGE)
+              contract.M45_RECOVERY_IMAGE, contract.M45_RECORDER_IMAGE, contract.HIL6E_RECORDER_IMAGE,
+              contract.HIL6E_V3_IMAGE)
     assert len(set(images)) == len(images)
     for image in images:
         assert contract.measures_trace_export(image)
@@ -125,7 +126,8 @@ def test_only_reviewed_trace_export_images_require_snapshots():
         assert not contract.measures_trace_export(invalid)
         assert not contract.performance_image(invalid)
         assert not contract.service_image_allowed(invalid)
-        assert contract.recorder_version(image) == (2 if image == contract.HIL6E_RECORDER_IMAGE else 1)
+        assert contract.recorder_version(image) == {
+            contract.HIL6E_RECORDER_IMAGE: 2, contract.HIL6E_V3_IMAGE: 3}.get(image, 1)
         with pytest.raises(ValueError):
             contract.recorder_version(invalid)
     with pytest.raises(ValueError, match="Unreviewed v2"):
@@ -242,10 +244,11 @@ def test_complete_session_restores_even_on_failure(pilot, bench, monkeypatch, fa
         pilot.dispatch(request=pilot.last_request)
 
 
-@pytest.mark.parametrize("v2,tamper", [
-    (False, None), (False, "gate"), (True, None), (True, "gate"), (True, "missing"), (True, "run"),
+@pytest.mark.parametrize("version,tamper", [
+    (1, None), (1, "gate"), (2, None), (2, "gate"), (2, "missing"), (2, "run"),
+    (3, None), (3, "missing"), (3, "old-log"), (3, "stamp"), (3, "slow"),
 ])
-def test_windows_replays_service_evidence(campaign, tmp_path, monkeypatch, tamper, v2):
+def test_windows_replays_service_evidence(campaign, tmp_path, monkeypatch, tamper, version):
     serial_fixture(monkeypatch)
     remote = campaign.pilot["remote_roundtrip"]
     candidate, release = remote["stages"][0], remote["stages"][-1]
@@ -255,10 +258,12 @@ def test_windows_replays_service_evidence(campaign, tmp_path, monkeypatch, tampe
     campaign.args.attended_confirmation = contract.PRODUCTION_SERVICE_CONFIRMATION
     permit = simulated_permit()
     permit.binding["commit"] = candidate["source_commit"]
-    if v2:
-        candidate.update(artifact_sha256=contract.HIL6E_RECORDER_IMAGE, live_build_stamp=contract.HIL6E_RECORDER_STAMP)
+    if version >= 2:
+        image, stamp = ((contract.HIL6E_V3_IMAGE, contract.HIL6E_V3_STAMP) if version == 3 else
+                        (contract.HIL6E_RECORDER_IMAGE, contract.HIL6E_RECORDER_STAMP))
+        candidate.update(artifact_sha256=image, live_build_stamp=stamp)
         bind_startup(candidate, 4)
-        permit.binding["image"] = contract.HIL6E_RECORDER_IMAGE
+        permit.binding["image"] = image
     assert service.collect(permit, campaign.args.run_id, tmp_path) == 0
     observed = json.loads((tmp_path / "production-service.json").read_bytes())
     rows = [dict(test_id=n, name=str(n), metrics={}, **{"pass": True}) for n in load_manifest(service.SUITE).expected_test_ids]
@@ -267,24 +272,36 @@ def test_windows_replays_service_evidence(campaign, tmp_path, monkeypatch, tampe
         service_report=observed, service_report_sha256=hashlib.sha256(service.evidence_bytes(observed)).hexdigest(),
         qualification_raw=dict(profile="SAFE", run_id=5, aborted=False, results=rows,
                                host_checks=observed["host_checks"], summary=dict(total=30, passed=30, failed=0)))
-    if v2:
+    if version >= 2:
         from contextlib import nullcontext
         from test_timed_safe_pilot import runner
         from tests.fakes.pressure_log import diagnostic_log
         ids = [4, *(r["details"]["run_id"] for r in observed["host_checks"]), 5]
         path = tmp_path / "passive.log"
-        path.write_bytes(diagnostic_log(ids, passive=True).encode())
+        raw = diagnostic_log(ids, passive=True)
+        if version == 3 and tamper != "old-log":
+            raw = raw.replace("begin v=2", "begin v=3")
+        if tamper == "slow":
+            raw = raw.replace("scan_us=210", "scan_us=5001", 1)
+        path.write_bytes(raw.encode())
         campaign.args.capture_performance = True
         monkeypatch.setattr(runner.performance, "capture", lambda *a: nullcontext(path))
     if tamper:
-        if tamper == "missing":
+        if tamper == "stamp":
+            candidate["live_build_stamp"] = contract.HIL6E_RECORDER_STAMP
+        elif tamper == "missing":
             del candidate["passive_startup"]
         elif tamper == "run":
             candidate["safe_validation"]["run_id"] = 77
-        else:
+        elif tamper == "gate":
             observed["cases"][-1]["raw"]["results"][0]["metrics"]["gate"] = "different"
     assert (campaign.run() == 0) == (not tamper), campaign.result().get("error")
-    if v2 and not tamper:
+    if tamper == "slow":
+        assert campaign.result()["status"] == "review" and "5001" in campaign.result()["screening"]["review"][0]
+    if tamper == "stamp":
+        assert "live v3" in campaign.result()["error"]
+    if version >= 2 and not tamper:
+        assert [s["recorder_version"] for s in campaign.result()["performance"]["sessions"]] == [version] * 6
         assert campaign.result()["screening"] == {"review": []}
         assert campaign.result()["passive_startup"] == candidate["passive_startup"]["details"]
     if not tamper:

@@ -124,7 +124,9 @@ headroom.
 
 ## Next decision and rollback
 
-The v3 build is local and excluded from attended use. Before any new
+At the end of HIL-6E.3d.1 the v3 build was local and excluded from
+attended use. [HIL-6E.3d.2](pi_development_workflow_plan.md#pressure-performance-capture)
+subsequently pinned this exact image for separate qualification. Before any new
 bench campaign, review the exact build, bind version and stamp, retain
 shared startup checks and require the normal separate grants. Begin
 with inhibited passive qualification. Measure update cost, critical

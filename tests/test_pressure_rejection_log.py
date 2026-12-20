@@ -13,8 +13,9 @@ RECORD = ("reject id=23 generation=2 port=0 reason=3 ms=1510 timer_us=4294967295
           "raw=2240,1700 select=0 hal=0,0 active=1 starts=28,27")
 
 
-def capture(*rows, rejected=True):
-    raw, _ = peak_fixture(IDS)
+def capture(*rows, rejected=True, raw=None):
+    if raw is None:
+        raw, _ = peak_fixture(IDS)
     output = []
     for line in raw.replace("begin v=2", "begin v=3").splitlines():
         if not line.startswith("[Perf] "):

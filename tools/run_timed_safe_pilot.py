@@ -256,8 +256,8 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                     or probe["status"] != "passed" or probe["flash_count"] != 0
                     or (not idle and not app_action and probe["motion_validation" if motion else "pressure_validation"]["report_sha256"] != probe["collector_evidence"]["sha256"])):
                 raise ValueError("Missing candidate qualification or verified release/host restoration")
-            if stages[0]["artifact_sha256"] == contract.HIL6E_RECORDER_IMAGE:
-                contract.verify_v2_restoration(remote, wired.RELEASE, record["final_released_state_sha256"])
+            if contract.peak_recorder(stages[0]["artifact_sha256"]) is not None:
+                contract.verify_peak_restoration(remote, wired.RELEASE, record["final_released_state_sha256"])
             if getattr(args, "candidate_image", None) and stages[0]["artifact_sha256"] != args.candidate_image:
                 raise ValueError("Returned image differs from local preflight")
             record.update(contract.campaign_startup(remote, pilot_step, stages[0]["artifact_sha256"],
@@ -381,7 +381,7 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                 record["performance"] = performance.verify(
                     log, runs, open_air=bool(open_air), recorder_version=version,
                     export_points=contract.measures_trace_export(stages[0]["artifact_sha256"]))
-                if version == 2:
+                if version in (2, 3):
                     sessions = record["performance"]["sessions"]
                     from qualification.hil.peaks import screen_campaign
                     trials = [probe, *probe.get("additional_trains", [])] if open_air else []
@@ -486,7 +486,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, epilog=(
         "Pressure recorder format is fixed by the candidate SHA-256. Review cp2102_capture, "
         "candidate_waits_for_idle_status and "
-        "recorder_version in the dry run. For v2, preserve the complete numbered shutdown log."))
+        "recorder_version in the dry run. For v2 and v3, preserve the complete numbered shutdown log."))
     parser.add_argument("--pi-host", required=True)
     parser.add_argument("--ssh-identity-file", type=Path)
     parser.add_argument("--run-id", required=True)
