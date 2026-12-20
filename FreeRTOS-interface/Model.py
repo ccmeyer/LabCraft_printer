@@ -111,6 +111,7 @@ from ExecutionResumeStore import (
     new_resume_document,
     save_execution_resume,
     synchronize_checkpoint,
+    utc_now_text,
 )
 from ExecutionCalibrationStore import (
     ExecutionCalibrationDocument,
@@ -15936,6 +15937,13 @@ class ExperimentModel(QObject):
         if updated is document:
             return
         conflict = any(i.dispense and i.dispense.conflicting for i in updated.intents)
+        # A second reader turn can dispute even a retired partial. If storage
+        # then fails completely, the first durable copy must already deny review.
+        hold = (not provisional and not conflict and not result.success and result.phase == "boundary"
+                and any(i.intent_id == intent_id and i.dispense and i.dispense.observations
+                        for i in document.intents))
+        if hold:
+            updated = replace(updated, state="uncertain")
         try:
             self._save_active_execution_resume(updated)
         except OSError as exc:
@@ -15949,6 +15957,16 @@ class ExperimentModel(QObject):
             raise
         if conflict:
             raise ValueError("Conflicting terminal dispense results. Hold the plate for investigation.")
+        if hold and document.state == "printing" and len(document.intents) == 1:
+            def close_observation():
+                # Only the live owner of this exact write can release it. A
+                # reload, hard abort or another write voids the callback.
+                if self._require_authoritative_runtime_session().resume is not updated:
+                    raise RuntimeError("The interrupted dispense checkpoint changed.")
+                self._save_active_execution_resume(
+                    replace(updated, state="printing", updated_at_utc=utc_now_text()))
+
+            return close_observation
 
     def complete_execution_print_intent(self, intent_id: str | None) -> None:
         if intent_id is None:

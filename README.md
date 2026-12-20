@@ -43,6 +43,17 @@ queue cannot settle a conflict. Keep the plate on hold, export the recovery
 report and retain the complete original experiment folder for investigation.
 Do not edit the checkpoint or repeat the well.
 
+**Interrupted dispense with a saved count.** The reader can receive a second
+result after the controller retires the command. The app keeps the first
+interrupted pair count on hold while it checks for conflicting results.
+An ordinary disconnect or confirmed Clear can make an undisputed result
+eligible for review once received frames have been processed. Neither action
+credits the well. If the app exits too soon, the connection fails, or the
+app cannot save evidence, the plate may remain on hold even after restart.
+Preserve the folder and investigate any reported write failure, including
+one from an earlier app version. A single saved count cannot rule out a
+dispute that failed to save.
+
 **Missing checkpoint.** An active plate with zero saved progress may already
 have received liquid. If its checkpoint is missing, keep the plate on hold
 and recover the complete original experiment folder. The app cannot suggest
@@ -54,6 +65,9 @@ or reconnect and wait for confirmed idle status. Follow any required homing
 or regulator recovery prompts. A reconnect during queued or active work can
 require another handshake while the controller cancels the old work.
 Restoring communication does not approve a well or repeat a dispense.
+An idle report behind a command the controller has already acknowledged
+cannot confirm Clear. Wait for confirmed retirement or follow the recovery
+prompt if confirmation times out.
 
 For an active run, resolve any retained machine fault, reconnect as needed,
 home the machine and wait for a verified idle queue. Return the head to the

@@ -11768,7 +11768,8 @@ class Controller(QObject):
             # This is the only release of a new physical array command. The
             # queue (including retransmit) holds it until attachment succeeds.
             def save_result(result):
-                experiment_model.record_execution_dispense_result(execution_intent_id, result)
+                dispense_command.close_dispense_observation = experiment_model.record_execution_dispense_result(
+                    execution_intent_id, result)
                 if not result.success:
                     self._record_print_array_audit_event(
                         "dispense_interrupted", f"Well {well.well_id}. {result.summary()}",

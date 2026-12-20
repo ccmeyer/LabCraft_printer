@@ -4557,6 +4557,8 @@ class Command:
         self.tracked_dispense = command_type == "DISPENSE" and self.param3 != 0
         self.dispense_writer = None
         self.dispense_observer = None
+        self.close_dispense_observation = None
+        self.dispense_reader_generation = None
         self.dispense_conflict = None
         self.dispense_retired = False
         self.dispense_cleared = False
@@ -5027,6 +5029,7 @@ class Machine(QObject):
         self._waiting_for_post_clear_status = False
         self._clear_unconfirmed = False
         self._session_accepted = 0
+        self._session_sent = 0
 
         # --- Gripper confirmation gate ---
         # Start with confirmation required so the very first open/close pops the dialog.
@@ -5694,7 +5697,7 @@ class Machine(QObject):
 
         t = QTimer(self)
         t.setSingleShot(True)
-        t.timeout.connect(lambda: self._ack_timeout_by_key(key))
+        t.timeout.connect(lambda: self._ack_timeout_by_key(key, t))
         self._pending_acks[key] = {"timer": t, "ok": on_ok, "to": on_timeout}
         t.start(timeout_ms)
 
@@ -5706,7 +5709,9 @@ class Machine(QObject):
         except TypeError:
             callback()
 
-    def _ack_timeout_by_key(self, key):
+    def _ack_timeout_by_key(self, key, timer=None):
+        if timer is not None and self._pending_acks.get(key, {}).get("timer") is not timer:
+            return  # A retry or a new connection has reused this key.
         entry = self._pending_acks.pop(key, None)
         if not entry:
             return
@@ -5757,6 +5762,10 @@ class Machine(QObject):
             finally:
                 entry["timer"].deleteLater()
         else:
+            if ack_code == CMD_QUEUE_ACK:
+                # CLEAR and gap repair can discard the wait before the reader
+                # delivers an ACK. Keep its evidence without reviving the work.
+                self._remember_queue_acceptance(seq32, ack)
             if ack_code == CMD_QUEUE_ACK and seq32 is not None and int(seq32) >= int(self._control_seq_base):
                 self._record_black_box_event(
                     "ack",
@@ -5873,7 +5882,9 @@ class Machine(QObject):
             self._fail_connection_for_log_channel()
             return
         self._clear_transport_fault_latch("clean_hello")
+        self._cancel_all_queue_ack_waits()
         self._session_accepted = 0
+        self._session_sent = 0
         self._reset_xy_motion_recovery("clean_hello")
         self._session_recovery_in_progress = False
         self._transport_capabilities = capabilities
@@ -6122,7 +6133,8 @@ class Machine(QObject):
         self.evidence.requested(reason)
         reset_board()
         
-    def _block_dispatch_for_disconnect(self):
+    def _block_dispatch_for_disconnect(self, *, error=False):
+        pending = self._pending_dispense
         self._invalidate_regulator_session()
         # Timer shutdown alone does not block ACK/status-triggered dispatch.
         # Invalidate pending work before GOODBYE, including HELLO retries and
@@ -6139,6 +6151,8 @@ class Machine(QObject):
         self._clear_queue_gap_repair("disconnect_requested")
         self.stop_execution_timer()
         self._stop_mcu_response_watchdog()
+        if not error:
+            self._close_dispense_observation(pending)
 
     def disconnect_handler(self):
         self._block_dispatch_for_disconnect()
@@ -6266,7 +6280,7 @@ class Machine(QObject):
     def disconnect_board(self, error=False):
         if self._disconnect_in_progress:
             return
-        self._block_dispatch_for_disconnect()
+        self._block_dispatch_for_disconnect(error=error)
         self.evidence.end("disconnect_requested")
         self._record_black_box_event(
             "disconnect_requested",
@@ -7069,7 +7083,9 @@ class Machine(QObject):
             cmd.dispense_cleared = True
         else:
             self._pending_dispense = None
+            self._close_dispense_observation(cmd)
         self.command_queue.command_number = max(0, int(last_retired))
+        self._session_sent = self.command_queue.command_number
 
     def get_xy_motion_recovery_state(self):
         return str(getattr(self, "_xy_motion_recovery_state", "idle") or "idle")
@@ -7325,11 +7341,28 @@ class Machine(QObject):
             return None
         return self._regulator_session, self._idle_dispense_frontier
 
+    def _close_dispense_observation(self, cmd):
+        """Allow review only after detaching a single, undisputed receipt."""
+        if not cmd or not cmd.close_dispense_observation:
+            return
+        close, cmd.close_dispense_observation = cmd.close_dispense_observation, None
+        if (not cmd.dispense_retired or cmd.dispense_conflict or cmd.dispense_save_failed
+                or cmd.dispense_reader_generation != getattr(self.reader, "generation", None)
+                or not self._reader_dispatch_ready(require_empty_buffer=True)):
+            return
+        try:
+            close()
+        except Exception as exc:
+            # Never interrupt shutdown or retry the decision against a reload.
+            self.error_occurred.emit("Could not finalize interrupted dispense evidence. "
+                                     f"Keep the plate on hold and preserve its folder. {exc}")
+
     def _latch_dispense_conflict(self, cmd, result):
         # Latch before any I/O. A later repeat of either observation
         # must never release this command, including during CLEAR.
         cmd.dispense_conflict = result
         cmd.dispense_writer = None
+        cmd.close_dispense_observation = None
         self._tx_paused = True
         self._record_black_box_event("dispense_conflict", {
             "first": cmd.dispense_result.to_dict(), "second": result.to_dict(),
@@ -7361,6 +7394,8 @@ class Machine(QObject):
             return
         if cmd.dispense_cleared:
             self._pending_dispense = None
+            if not cmd.dispense_writer:
+                self._close_dispense_observation(cmd)
         if (not cmd.dispense_retired or cmd.dispense_save_failed
                 or cmd.dispense_conflict or not cmd.dispense_writer):
             return
@@ -7371,6 +7406,8 @@ class Machine(QObject):
             return
         try:
             self._finish_dispense_receipt(cmd)
+            if cmd.dispense_cleared:
+                self._close_dispense_observation(cmd)
         except Exception as exc:
             self._handle_transport_fault(f"Could not save dispense evidence. {exc}",
                                          fault_code="dispense_unverified")
@@ -7427,6 +7464,11 @@ class Machine(QObject):
                 raise ValueError("Wrong dispense command or requested count")
             if cmd.dispense_save_failed or cmd.dispense_conflict:
                 return fault or clearing
+            matching_retirement = (
+                (retired, data.get("Current_command"), data.get("Last_accepted")) == (seq,) * 3
+                and type(completed) is int and 0 <= completed <= seq
+                and (not result.success or completed == seq)
+            )
             if cmd.dispense_result is None:
                 self._record_black_box_event("dispense_result", {
                     "well_id": cmd.kwargs.get("well_id"), "stock_id": cmd.kwargs.get("stock_id"),
@@ -7434,8 +7476,13 @@ class Machine(QObject):
                 })
                 # Never retry a failed transaction from a repeated status frame.
                 cmd.dispense_save_failed = True
-                if cmd.dispense_observer and (not terminal or not self._reader_dispatch_ready()):
-                    # No review until retirement and delivery of buffered evidence.
+                # Always stage a reader-delivered interruption. Its retirement
+                # can precede a contradiction in another batch. Synchronous
+                # simulations can provide a final, completed result directly.
+                interrupted = not result.success and ("__host_rx_generation" in data or completed != seq)
+                if cmd.dispense_observer and (
+                        interrupted or not matching_retirement or not self._reader_dispatch_ready()):
+                    cmd.dispense_reader_generation = data.get("__host_rx_generation")
                     cmd.dispense_observer(result)
                 else:
                     cmd.dispense_writer(result)
@@ -7444,9 +7491,9 @@ class Machine(QObject):
                 cmd.dispense_result = result
             elif result != cmd.dispense_result:
                 self._latch_dispense_conflict(cmd, result)
-            if not result.success and terminal and cmd.dispense_writer:
+            if not result.success and matching_retirement:
                 cmd.dispense_retired = True
-                if self._reader_dispatch_ready():
+                if cmd.dispense_writer and self._reader_dispatch_ready():
                     self._finish_dispense_receipt(cmd)
             if fault:
                 motion["dispense_result"] = result.to_dict()
@@ -7472,7 +7519,7 @@ class Machine(QObject):
                 )
             if not terminal:
                 return True  # Printer finished before orchestrator retirement.
-            if (completed, retired, data.get("Current_command"), data.get("Last_accepted")) != (seq,) * 4:
+            if not matching_retirement:
                 raise ValueError("Dispense result and command counters disagree")
             if fault and (not motion.get("current_session") or motion.get("last_completed") != seq
                           or motion.get("failed_command_number") == seq):
@@ -7564,6 +7611,7 @@ class Machine(QObject):
                 and self._waiting_for_post_clear_status
                 and pending.get("seq32") == motion["clear_seq"]
                 and data.get("Transport_paused") == 1 and self._regulator_queue_empty(data)
+                and self._covers_queue_acceptance(data, data["Last_retired"])
             ):
                 self._waiting_for_post_clear_status = False
                 self._align_command_counter_after_clear(data["Last_retired"])
@@ -7950,7 +7998,7 @@ class Machine(QObject):
                 received = data.get("__host_rx_monotonic_ns")
                 if received is not None and received <= request.get("sent_ns", 0):
                     retired = None
-                if retired is not None and retired < self._session_accepted:
+                if retired is not None and not self._covers_queue_acceptance(data, retired):
                     retired = None
                 if retired is not None:
                     self._waiting_for_post_clear_status = False
@@ -8318,6 +8366,7 @@ class Machine(QObject):
         cursor_seq32 = int(state["cursor_seq32"])
         if accepted_through_seq32 < cursor_seq32:
             return
+        self._session_accepted = max(self._session_accepted, accepted_through_seq32)
 
         progressed_seq32s = [
             seq32
@@ -8422,6 +8471,7 @@ class Machine(QObject):
         print(f"Sent gap-repair command: {command.command_type} {command.param1} {command.param2} {command.param3}")
 
     def _mark_command_sent(self, command):
+        self._session_sent = max(self._session_sent, command.command_number)
         command.send_attempts += 1
         if command.mark_as_sent():
             self._record_command_event(command, "sent")
@@ -8487,9 +8537,35 @@ class Machine(QObject):
             CMD_QUEUE_ACK,
             seq32,
             self._queue_ack_timeout_ms,
-            on_ok=lambda ack, seq=seq32: self._on_queue_ack(seq, ack),
-            on_timeout=lambda _ack=None, seq=seq32: self._on_queue_ack_timeout(seq),
+            on_ok=lambda ack: self._on_queue_ack(seq32, ack)
+                if self._find_command_by_number(seq32) is command else None,
+            on_timeout=lambda _ack=None: self._on_queue_ack_timeout(seq32)
+                if self._find_command_by_number(seq32) is command else None,
         )
+
+    def _remember_queue_acceptance(self, seq32, ack):
+        # A send only bounds the possible ACKs. GAP proves the contiguous
+        # prefix through expected-1, never acceptance of the rejected command.
+        if type(seq32) is not int or not 0 < seq32 <= self._session_sent or seq32 >= self._control_seq_base:
+            return
+        result = ack.get("ack_result")
+        expected = ack.get("expected_seq32")
+        if result in ("accepted", "duplicate"):
+            self._session_accepted = max(self._session_accepted, seq32)
+        elif result == "gap" and type(expected) is int and 0 < expected < seq32:
+            self._session_accepted = max(self._session_accepted, expected - 1)
+
+    def _covers_queue_acceptance(self, data, retired):
+        if retired < self._session_accepted:
+            return False
+        if retired < self._session_sent and "__host_rx_sequence" in data:
+            # Before dropping an unconfirmed send, allow already received
+            # ACKs to reach their callbacks. Wait for another idle report.
+            rx = self.reader.receive_snapshot()
+            return (not rx["delivery_failed"] and not rx["stopped"] and not rx["decoding"]
+                    and not rx["buffered_bytes"]
+                    and rx["processed_count"] + 1 == data["__host_rx_sequence"] == rx["frame_count"])
+        return True
 
     def _on_queue_ack(self, seq32, ack):
         command = self._find_command_by_number(seq32)
@@ -8497,6 +8573,7 @@ class Machine(QObject):
             return
 
         ack_result = str((ack or {}).get("ack_result") or "")
+        self._remember_queue_acceptance(seq32, ack or {})
         expected_seq32 = self._coerce_optional_int((ack or {}).get("expected_seq32"))
         repair_state = getattr(self, "_queue_gap_repair", None)
 
@@ -8788,7 +8865,7 @@ class Machine(QObject):
         confirm_timer.start(self._pause_after_confirm_timeout_ms)
         return True
 
-    def _reader_dispatch_ready(self):
+    def _reader_dispatch_ready(self, *, require_empty_buffer=False):
         reader = getattr(self, "reader", None)
         if not isinstance(reader, SerialReader):
             return True
@@ -8800,6 +8877,7 @@ class Machine(QObject):
         age = observation["last_frame_age_ms"]
         return (state is not None and not state["decoding"]
                 and not state["stopped"] and not state["delivery_failed"]
+                and (not require_empty_buffer or not state["buffered_bytes"])
                 and state["processed_count"] == state["frame_count"]
                 and age is not None and age < self._mcu_response_timeout_ms)
 
@@ -8998,6 +9076,7 @@ class Machine(QObject):
             )
 
         # Clear Python side queue & notify UI
+        self._cancel_all_queue_ack_waits()
         self.command_queue.clear_queue(reset_counter=False)
 
         self._wait_for_clear_status_deadline = time.time() + 0.5  # 500 ms fallback
