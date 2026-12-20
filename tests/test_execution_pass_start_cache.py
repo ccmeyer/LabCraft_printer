@@ -337,6 +337,8 @@ def test_partial_cached_revision_commit_requires_explicit_repair(
     )
     assert durable_successor.state is ExecutionPlanState.ACTIVE
     assert "current-plan unavailable" in experiment.get_execution_plan_sync_error()
+    checkpoint = load_execution_resume(experiment.execution_resume_file_path)
+    assert checkpoint.plan_revision == prepared.plan_revision
 
     monkeypatch.setattr(
         experiment,
@@ -351,7 +353,8 @@ def test_partial_cached_revision_commit_requires_explicit_repair(
     assert [item["kind"] for item in result["created_revisions"]] == [
         "printer_head_binding"
     ]
-    assert result["checkpoint_action"] == "created"
+    assert result["checkpoint_action"] == "already_current"
+    assert load_execution_resume(experiment.execution_resume_file_path).session_id == checkpoint.session_id
 
 
 def test_successor_and_progress_retarget_share_full_validation_rules(

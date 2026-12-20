@@ -140,6 +140,12 @@ def _eligibility(
             f"Execution plan state is {plan.state.value}.",
         )
     if resume is None:
+        if plan.state is ExecutionPlanState.ACTIVE:
+            return ExecutionResumeEligibility(
+                "blocked_missing_checkpoint", False, False, False,
+                "This active plate is missing its execution checkpoint. Delivery is unknown. "
+                "Keep the plate on hold and recover the complete original experiment.",
+            )
         if remaining == 0:
             return ExecutionResumeEligibility("complete", False, False, False, "No droplets remain.")
         if total_added == 0:

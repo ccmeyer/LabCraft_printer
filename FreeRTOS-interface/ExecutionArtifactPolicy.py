@@ -37,6 +37,7 @@ NEW_FORMAT_ARTIFACTS = (
     "execution_plan_revisions",
     "execution_calibrations.json",
     "execution_resume.json",
+    "execution_resume.conflict.json",
     "legacy_migration.json",
 )
 
