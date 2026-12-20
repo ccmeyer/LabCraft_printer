@@ -1269,12 +1269,67 @@ def _write_sweep_artifacts(base_out: str, run_id: int, results: list[dict]) -> t
     return json_path, csv_path
 
 
-def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None) -> int:
+def _frame_remainder(reader):
+    # Avoid blocking on bytes of the next frame once the current one ends.
+    if reader.state == reader.WAIT_DATA:
+        return reader.length + 2 - len(reader.buf)
+    return 1
+
+
+def _passive_startup(ser, reader, inbox, hello, run_id, capture_reset, details, contract):
+    # Plain HELLO on the pinned image echoes seq32 and advertises caps 0x0f.
+    expected = build_control(CMD_HELLO_ACK, 1, run_id, bytes((TAG_CAPABILITIES, 4, 15, 0, 0, 0)))
+    if hello != expected[2:-2] or reader.state != reader.WAIT_START:
+        raise ValueError("Missing or mismatched passive HELLO_ACK")
+    began = time.monotonic()
+    deadline = began + contract.PASSIVE_STARTUP_TIMEOUT_US / 1_000_000
+    reset_seen = False
+    while time.monotonic() < deadline:
+        data = ser.read(_frame_remainder(reader))
+        if not data:
+            continue
+        for value in data:
+            payload = reader.feed(value)
+        if reader.state != reader.WAIT_START:
+            continue
+        if not payload or len(payload) < 2:
+            raise ValueError("Invalid framing or CRC after HELLO_ACK")
+        if payload[0] == CMD_RESET_REPORT:
+            if (reset_seen or details["status_payloads"] or not capture_reset(payload)
+                    or len(payload) != 86 or _tlv_u32(parse_tlvs(payload[2:]), TAG_RESET_BOOT_COUNT) is None):
+                raise ValueError("Unexpected reset before passive START")
+            reset_seen = True
+            continue
+        kind = contract.passive_status_chunk(payload)
+        if kind == "position" and details["status_payloads"]:
+            raise ValueError("Repeated position status without queue status")
+        details["status_payloads"].append(payload.hex())
+        inbox.append(payload)  # Preserve the ordinary watchdog's frame counts.
+        if kind == "queue":
+            if ser.in_waiting:
+                raise ValueError("Backlog after passive idle status")
+            details["wait_us"] = int((time.monotonic() - began) * 1_000_000)
+            if 0 <= details["wait_us"] < contract.PASSIVE_STARTUP_TIMEOUT_US:
+                return
+            break
+    raise ValueError("Timed out waiting for passive idle status")
+
+
+def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None, passive_startup=False) -> int:
     if serial is None:
         print("Missing dependency: pyserial (import serial failed).")
         return 3
 
     profile = args.profile.upper()
+    if passive_startup:
+        if (profile != "SAFE" or attended_pressure is not None or service_permit is not None
+                or getattr(args, "service_check", None) or getattr(args, "pressure_freshness_suite", False)
+                or getattr(args, "camera_benchmark", False)):
+            raise ValueError("Passive startup requires the plain candidate SAFE collector")
+        if __package__:
+            from . import hil_pilot_contract as startup_contract
+        else:
+            import hil_pilot_contract as startup_contract
     envelope = attended_pressure is not None and attended_pressure.selector == 2019
     cadence_export = attended_pressure is not None and attended_pressure.selector == 2149 and profile == "FULL"
     cadence_frames = []
@@ -1379,6 +1434,7 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
         hello_retries_sent = 0
         observed_uart_bytes = 0
         hello_ack_capabilities = None
+        passive_hello = None
         hello_deferred_frames = deque()
         while time.monotonic() < hello_deadline:
             now = time.monotonic()
@@ -1391,7 +1447,7 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
                 hello_retries_sent += 1
                 next_hello_send = now + (hello_retry_ms / 1000.0)
             observed_uart_bytes += _read_completed_frames(
-                ser, reader, frame_inbox, 128
+                ser, reader, frame_inbox, _frame_remainder(reader) if passive_startup else 128
             )
             while frame_inbox:
                 frame = frame_inbox.popleft()
@@ -1399,6 +1455,8 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
                     hello_tlv = parse_tlvs(frame[2:])
                     hello_ack_capabilities = _tlv_u32(hello_tlv, TAG_CAPABILITIES)
                     got_hello_ack = True
+                    if passive_startup:
+                        passive_hello = frame
                 elif not capture_startup_reset_report(frame):
                     hello_deferred_frames.append(frame)
             if got_hello_ack:
@@ -1423,6 +1481,21 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
                 "timestamp": now_iso(),
             }
         )
+        if passive_startup:
+            details = {"run_id": run_id, "status_payloads": []}
+            try:
+                if startup_reset_report or any(frame[0] != 0x02 for frame in frame_inbox):
+                    raise ValueError("Unexpected frame before passive HELLO_ACK")
+                _passive_startup(ser, reader, frame_inbox, passive_hello, run_id,
+                                 capture_startup_reset_report, details, startup_contract)
+            except (ValueError, OSError) as exc:
+                details["error"] = str(exc)
+                aborted = True
+            host_checks.append({"name": "passive_startup_status", "pass": not aborted,
+                                "details": details, "timestamp": now_iso()})
+            if aborted:
+                print("Passive startup refused:", details["error"])
+                return write_report_and_return(3)
         if not got_hello_ack:
             print("No HELLO_ACK before self-test start.")
             if args.fast_fail_on_missing_hello:
@@ -2327,7 +2400,7 @@ def build_parser():
 def main() -> int:
     args = build_parser().parse_args()
     try:
-        return run(args)
+        return run(args, passive_startup=os.environ.get("LABCRAFT_PASSIVE_STARTUP") == "1")
     except KeyboardInterrupt:
         print("Interrupted.")
         return 3

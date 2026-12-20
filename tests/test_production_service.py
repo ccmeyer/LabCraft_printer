@@ -15,6 +15,7 @@ import pytest
 
 from test_hil_safe_pilot import bench, pilot, contract
 from test_timed_safe_pilot import campaign
+from test_passive_startup import startup_check
 from test_run_selftest_trace import (FakeClock, ChunkedFakeSerial, _hello_ack, _queue_ack, _bye_ack, _bye_done,
                                      _selftest_done, _selftest_result_metrics)
 from tools import run_selftest as uart, hil_pilot_contract
@@ -160,8 +161,11 @@ def test_stop_on_bad_evidence(tmp_path, monkeypatch, fault, count):
             uart.CMD_HELLO, uart.CMD_SELFTEST_START, uart.CMD_SELFTEST_ABORT]
 
 
-@pytest.mark.parametrize("fault", [None, "revoke", "wrong-gate", "retest-reboot"])
-def test_complete_session_restores_even_on_failure(pilot, bench, monkeypatch, fault):
+@pytest.mark.parametrize("fault,v2", [
+    (None, False), ("revoke", False), ("wrong-gate", False), ("retest-reboot", False),
+    (None, True), ("missing-startup", True), ("wrong-startup-run", True),
+])
+def test_complete_session_restores_even_on_failure(pilot, bench, monkeypatch, fault, v2):
     key = str(uuid4())
     serial_fixture(monkeypatch, fault)
     digest = hashlib.sha256(pilot.corrected).hexdigest()
@@ -169,6 +173,9 @@ def test_complete_session_restores_even_on_failure(pilot, bench, monkeypatch, fa
     monkeypatch.setattr(contract, "PRODUCTION_SERVICE_IMAGE", digest)
     monkeypatch.setattr(hil_pilot_contract, "LC001_MACHINE_UUID", pilot.uuid)
     monkeypatch.setitem(pilot.worker, "PRODUCTION_SERVICE_IMAGE", digest)
+    if v2:
+        monkeypatch.setitem(pilot.worker, "HIL6E_RECORDER_IMAGE", digest)
+    monkeypatch.setenv("LABCRAFT_PASSIVE_STARTUP", "1")  # Cannot leak into witness or recovery.
     monkeypatch.setattr(app_mcu_session.os, "getppid", os.getpid)
     monkeypatch.setitem(pilot.worker, "LC001_UART", str(pilot.port))
     monkeypatch.setitem(pilot.worker, "watch_attendance", lambda *_: None)
@@ -178,7 +185,19 @@ def test_complete_session_restores_even_on_failure(pilot, bench, monkeypatch, fa
 
     def dispatch(command, **kw):
         if "tools.qualification.production_service" not in command:
-            return run(command, **kw)
+            result = run(command, **kw)
+            if "bash" in command:
+                path = Path(command[command.index("--report") + 1])
+                gated = v2 and path.parent.name == "candidate-1"
+                assert kw["env"].get("LABCRAFT_PASSIVE_STARTUP") == ("1" if gated else None)
+                if gated and fault != "missing-startup":
+                    raw = json.loads(path.read_bytes())
+                    assert (Path(kw["cwd"]) / "tools/hil_pilot_contract.py").is_file()
+                    raw["host_checks"].append(startup_check(raw["run_id"] + (fault == "wrong-startup-run")))
+                    path.write_text(json.dumps(raw))
+            elif "-u" in command:
+                assert "LABCRAFT_PASSIVE_STARTUP" not in kw["env"]
+            return result
         assert kw["owned_group"] and "LABCRAFT_DFU_PERMIT" not in kw["env"]
         with closing(sqlite3.connect(root / "sessions.sqlite")) as db:
             token = kw["env"]["LABCRAFT_SERVICE_PERMIT"]
@@ -200,6 +219,12 @@ def test_complete_session_restores_even_on_failure(pilot, bench, monkeypatch, fa
         "--candidate-commit", pilot.commit, "--pilot-machine-uuid", pilot.uuid, "--pilot-expires-utc", expiry,
         "--production-service-id", key, "--attended-confirmation", contract.PRODUCTION_SERVICE_CONFIRMATION)
     remote = receipt["remote_roundtrip"]
+    if v2 and fault:
+        assert code != 0 and remote["stages"][0]["status"] == "failed"
+        assert "production_service" not in remote and not pilot.uart_retests
+        assert pilot.dispatched == [pilot.corrected, pilot.release]
+        assert remote["final_evidence_verified"] and bench[0][-1] == "leave"
+        return
     check = remote["production_service"]
     assert (code == 0) == (fault is None), check
     assert (check["status"] == "passed") == (fault is None)
@@ -222,8 +247,9 @@ def test_complete_session_restores_even_on_failure(pilot, bench, monkeypatch, fa
         pilot.dispatch(request=pilot.last_request)
 
 
-@pytest.mark.parametrize("v2", [False, True])
-@pytest.mark.parametrize("tamper", [False, True])
+@pytest.mark.parametrize("v2,tamper", [
+    (False, None), (False, "gate"), (True, None), (True, "gate"), (True, "missing"), (True, "run"),
+])
 def test_windows_replays_service_evidence(campaign, tmp_path, monkeypatch, tamper, v2):
     serial_fixture(monkeypatch)
     remote = campaign.pilot["remote_roundtrip"]
@@ -235,7 +261,9 @@ def test_windows_replays_service_evidence(campaign, tmp_path, monkeypatch, tampe
     permit = simulated_permit()
     permit.binding["commit"] = candidate["source_commit"]
     if v2:
-        candidate.update(artifact_sha256=contract.HIL6E_RECORDER_IMAGE, live_build_stamp=contract.HIL6E_RECORDER_STAMP)
+        candidate.update(artifact_sha256=contract.HIL6E_RECORDER_IMAGE, live_build_stamp=contract.HIL6E_RECORDER_STAMP,
+                         passive_startup=startup_check(4))
+        candidate["safe_validation"]["run_id"] = 4
         permit.binding["image"] = contract.HIL6E_RECORDER_IMAGE
     assert service.collect(permit, campaign.args.run_id, tmp_path) == 0
     observed = json.loads((tmp_path / "production-service.json").read_bytes())
@@ -255,10 +283,16 @@ def test_windows_replays_service_evidence(campaign, tmp_path, monkeypatch, tampe
         campaign.args.capture_performance = True
         monkeypatch.setattr(runner.performance, "capture", lambda *a: nullcontext(path))
     if tamper:
-        observed["cases"][-1]["raw"]["results"][0]["metrics"]["gate"] = "different"
+        if tamper == "missing":
+            del candidate["passive_startup"]
+        elif tamper == "run":
+            candidate["safe_validation"]["run_id"] = 77
+        else:
+            observed["cases"][-1]["raw"]["results"][0]["metrics"]["gate"] = "different"
     assert (campaign.run() == 0) == (not tamper), campaign.result().get("error")
     if v2 and not tamper:
         assert campaign.result()["screening"] == {"review": []}
+        assert campaign.result()["passive_startup"] == candidate["passive_startup"]["details"]
     if not tamper:
         assert Path(campaign.result()["service_trace"]).read_bytes() == service.evidence_bytes(observed)
         assert Path(campaign.result()["qualification_report"]).is_file()

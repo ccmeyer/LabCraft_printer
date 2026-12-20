@@ -443,14 +443,15 @@ def prepare_pilot(request, production, development, session, released_bytes):
     for row in candidates:
         pin_image(session / "images", read_candidate(row["commit"]), row["sha256"])
     return pin_runner(development, commit, session, bench=request.get("bench_mode"), wired=request.get("bench_mode"),
-                      attended=request["action"] in ATTENDED_FIXTURES)
+                      attended=request["action"] in ATTENDED_FIXTURES, service=bool(request.get("production_service_id")))
 
 
-def pin_runner(development, commit, session, *, bench, wired=False, attended=False):
+def pin_runner(development, commit, session, *, bench, wired=False, attended=False, service=False):
     trusted = session / "runner"
     for relative in ("firmware/hil/flash_and_test.sh", "FreeRTOS-interface/dfu_update.py", "tools/run_selftest.py",
                      "tools/firmware_state.py", "tools/firmware_safe_hil.py", "tools/__init__.py", "tools/pi_hil_session.py",
-                     *(("tools/service_motion.py", "tools/qualification/manifests/motion_envelope_service_v1.json", "tools/attended_pressure.py", "tools/pressure_cadence_report.py", "tools/motion_completion_report.py", "tools/hil_pilot_contract.py") if attended else ()),
+                     *(("tools/service_motion.py", "tools/qualification/manifests/motion_envelope_service_v1.json", "tools/attended_pressure.py", "tools/pressure_cadence_report.py", "tools/motion_completion_report.py") if attended else ()),
+                     *(("tools/hil_pilot_contract.py",) if attended or service else ()),
                      *(("tools/lc001_bench.py",) if bench else ()),
                      *(("tools/lc001_restore_dfu.py",) if wired else ())):
         dest = trusted / relative.removeprefix("firmware/")
@@ -567,6 +568,11 @@ def run_stage(request, *, role, artifact, session, permit=None, device_witness=N
     env["PATH"] = str(Path(request["shared_python"]).parent) + os.pathsep + env.get("PATH", "")
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env.pop("LABCRAFT_DFU_PERMIT", None)
+    env.pop("LABCRAFT_PASSIVE_STARTUP", None)
+    passive_startup = (role == "candidate-1" and request.get("production_service_id")
+                       and sha_file(artifact) == HIL6E_RECORDER_IMAGE)
+    if passive_startup:
+        env["LABCRAFT_PASSIVE_STARTUP"] = "1"
     if permit:
         env["LABCRAFT_DFU_PERMIT"] = permit
     if request.get("bench_mode"):
@@ -643,6 +649,10 @@ def run_stage(request, *, role, artifact, session, permit=None, device_witness=N
             if payload.get("aborted") is True and not any(row.get("test_id") == 1006 for row in payload["results"]):
                 stage["build_witness_interrupted"] = True
             stage["live_build_stamp"] = pilot_live_stamp(payload, expected_stamp)
+            if passive_startup:
+                check, = [c for c in payload["host_checks"] if c["name"] == "passive_startup_status"]
+                verify_passive_startup(check, payload["run_id"])
+                stage["passive_startup"] = check
         except (ValueError, TypeError, KeyError, OSError) as exc:
             stage.update(status="failed", identity_error=str(exc))
     try:
