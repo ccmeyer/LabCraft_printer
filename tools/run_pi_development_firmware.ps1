@@ -26,6 +26,7 @@ param(
   [string]$TimedPilotId = "",
   [string]$AppMcuId = "",
   [string]$ProductionServiceId = "",
+  [string]$InhibitedPairState = "",
   [string]$PressureFreshnessId = "",
   [string]$Attended2019Id = "",
   [string]$AttendedPrintId = "",
@@ -90,6 +91,15 @@ if ($DryRun.IsPresent) {
 }
 if ($AppMcuId) {
   $arguments += @("--app-mcu-id", $AppMcuId)
+}
+if ($PSBoundParameters.ContainsKey("InhibitedPairState")) {
+  if (-not $PSBoundParameters.ContainsKey("Operator") -or [string]::IsNullOrWhiteSpace($Operator)) {
+    throw "An inhibited pair requires a fresh operator."
+  }
+  if (-not $ProductionServiceId -or $InhibitedPairState -cnotmatch '^[0-9a-f]{64}$') {
+    throw "An inhibited pair requires its own passive session and initial released state."
+  }
+  $arguments += @("--inhibited-pair-state", $InhibitedPairState)
 }
 if ($ProductionServiceId) {
   $arguments += @("--production-service-id", $ProductionServiceId)

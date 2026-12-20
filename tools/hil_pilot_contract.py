@@ -1,6 +1,7 @@
 """Shared, offline-readable contract for the first SAFE multi-candidate pilot."""
 
 import hashlib
+import json
 import re
 from datetime import datetime, timezone
 from uuid import UUID, uuid5
@@ -249,6 +250,63 @@ def fixture_grant(action, request, *, preview=False):
             or (not preview and request.get("attended_confirmation") != phrase)):
         raise ValueError("Invalid attended fixture session grant")
     return session
+
+
+# HIL-8D.1 has no admitted build. A later reviewed change must pin the
+# corrected Pressure image and stamp here as well as in the recorder policy.
+INHIBITED_BUILD = None
+INHIBITED_CONFIRMATION = ("I authorize two passive Production suites and one application reset "
+                          "with motor power inhibited on LC-001")
+INHIBITED_RELEASE = "ff40b46ff1a3273d6996bfafda04fea0f5971feac3563eef0468a900fc08fb45"
+
+
+def inhibited_plan(candidate):
+    """Only this fixed order. No remote recipe, GPIO, wait or repetition inputs."""
+    digest, stamp = candidate["sha256"], candidate["build_stamp"]
+    return dict(profile="inhibited-pair-v1", candidate=dict(candidate),
+                admitted=INHIBITED_BUILD == (digest, stamp) and peak_recorder(digest) == (3, stamp),
+                machine=LC001_MACHINE_UUID, usb="3-1", port=LC001_UART, bench=LC001_WIRED_POLICY,
+                fixture=("motor power inhibited throughout, unchanged wiring, both sensors and CP2102, "
+                         "stationary, ambient, switches released, clear, empty gripper, head-free, no reagent, "
+                         "safe reset and vent, no viewers, attended with E-stop"),
+                release=["v1.3.1", INHIBITED_RELEASE], downloads=2, max_attempts=1,
+                maximum_s=2700, reserve_s=PILOT_RECOVERY_RESERVE_S, install_s=390, reset_s=390,
+                items=[dict(case="production_service_v1", checks=["sample-timing", "ambient-pressure",
+                            "driver-config", "reject-1049"], seconds=570) for _ in range(2)],
+                reset=dict(count=1, chip="gpiochip0", boot=24, reset=23, boot_high=True,
+                           reset_low=False, pulse_ms=200, mode="application", expected="pin"),
+                recorder=3, observers=2, generations_per_boot=6, pairs=0,
+                sequence=["install + idle SAFE", "passive suite + SAFE witness + drain",
+                          "one reset without download + idle SAFE", "passive suite + SAFE witness + drain",
+                          "restore release + SAFE + independent status"])
+
+
+def check_inhibited_request(request):
+    required = set("""action windows_transaction_id retest_of_transaction_id machine_uuid production_repo
+        development_repo shared_python workflow_config workflow_config_canonical_sha256 remote_session_root
+        operator port expected_commit expected_production_head expected_production_branch artifact_relative_path
+        development_artifact_sha256 released_tag released_tag_commit released_artifact_sha256 firmware_state_path
+        pilot_candidates pilot_expires_utc production_service_id attended_confirmation bench_mode
+        pilot_target_policy bench_sha256 inhibited_pair""".split())
+    if set(request) != required or len(request["pilot_candidates"]) != 1:
+        raise ValueError("Unexpected inhibited session scope")
+    candidate, = request["pilot_candidates"]
+    pair = request["inhibited_pair"]
+    plan = inhibited_plan(candidate)
+    if (not plan["admitted"] or set(candidate) != {"commit", "sha256", "build_stamp"}
+            or not isinstance(pair, dict) or set(pair) != {"plan", "released_state"}
+            or not isinstance(pair["released_state"], str) or not re.fullmatch("[0-9a-f]{64}", pair["released_state"])
+            or json.dumps(pair["plan"], sort_keys=True) != json.dumps(plan, sort_keys=True)
+            or request["retest_of_transaction_id"] is not None or request["action"] != "safe-pilot"
+            or request["production_service_id"] != request["windows_transaction_id"]
+            or request["bench_mode"] is not True or request["machine_uuid"] != LC001_MACHINE_UUID
+            or request["port"] != LC001_UART or request["released_tag"] != "v1.3.1"
+            or request["pilot_target_policy"] != LC001_WIRED_POLICY or not request["operator"].strip()
+            or request["attended_confirmation"] != INHIBITED_CONFIRMATION
+            or request["released_artifact_sha256"] != INHIBITED_RELEASE
+            or request["development_artifact_sha256"] != candidate["sha256"]
+            or request["expected_commit"] != candidate["commit"]):
+        raise ValueError("Unapproved inhibited build, plan or fixture")
 
 
 def idle_session_id(request):

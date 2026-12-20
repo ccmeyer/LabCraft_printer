@@ -146,7 +146,12 @@ def execute(args, parent, *, started, started_utc, run=invoke):
     motion = envelope or getattr(args, "motion_candidate", None)
     open_air = getattr(args, "open_air_candidate", None)
     app_mcu = getattr(args, "app_mcu_candidate", None)
-    service = getattr(args, "production_service_candidate", None)
+    pair = getattr(args, "inhibited_pair_candidate", None)
+    service = pair or getattr(args, "production_service_candidate", None)
+    if pair and (not args.inhibited_plan["admitted"] or args.attended_confirmation != contract.INHIBITED_CONFIRMATION
+                 or args.inhibited_plan != contract.inhibited_plan(args.inhibited_plan["candidate"])
+                 or pair != args.inhibited_plan["candidate"]["commit"]):
+        raise ValueError("Missing approved inhibited pair and fresh grant")
     idle = app_mcu or service
     app_action = getattr(args, "app_action", None)
     candidate = getattr(args, "app_candidate", None) or motion or idle or open_air or getattr(args, "pressure_candidate", None)
@@ -198,6 +203,8 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                 scope = dict(AppMcuId=args.run_id, CandidateCommit=[candidate], AttendedConfirmation=args.attended_confirmation)
             if service:
                 scope = dict(ProductionServiceId=args.run_id, CandidateCommit=[candidate], AttendedConfirmation=args.attended_confirmation)
+            if pair:
+                scope["InhibitedPairState"] = initial_state
             if open_air:
                 scope = dict(Attended2104Id=args.run_id, CandidateCommit=[candidate],
                              AttendedConfirmation=args.attended_confirmation)
@@ -262,6 +269,18 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                 raise ValueError("Returned image differs from local preflight")
             record.update(contract.campaign_startup(remote, pilot_step, stages[0]["artifact_sha256"],
                                                     production_service=bool(service)))
+            if pair:
+                # Import the same offline validators from the local worktree.
+                sys.path.insert(0, str(firmware.REPO_ROOT))
+                from tools.qualification.hil.inhibited_evidence import replay
+                if (pilot["inhibited_grant_sha256"] != probe["parent"]["grant"]
+                        or pilot["pre_invariant_sha256"] != pilot["post_invariant_sha256"]):
+                    raise ValueError("Inhibited grant or protected preflight changed")
+                record[measurement] = replay(remote, args.inhibited_plan, args.run_id,
+                                             args.operator.strip(), record["final_released_state_sha256"])
+                record["status"] = "passed"
+                print(json.dumps(record[measurement], indent=2))
+                return 0
             if app_action:
                 report = probe["app_report"]
                 bound = report["binding"]
@@ -493,6 +512,7 @@ def main(argv=None):
     candidates = parser.add_mutually_exclusive_group()
     candidates.add_argument("--startup-candidate", help="One app startup and dry vacuum transition")
     candidates.add_argument("--sustained-candidate", help="One app dispense of 200 open-air pairs")
+    candidates.add_argument("--inhibited-pair-candidate", help="Preview the two-boot inhibited plan at exact HEAD. No image admitted in HIL-8D.1.")
     candidates.add_argument("--production-service-candidate", help="Exact HEAD carrying a pinned Production or Pressure image for passive service checks")
     candidates.add_argument("--app-mcu-candidate", help="Exact reviewed HEAD for the attended app transport suite")
     candidates.add_argument("--pressure-candidate", help="Exact reviewed HEAD for the count-only sensor diagnostic")
@@ -534,6 +554,17 @@ def main(argv=None):
             raise ValueError("A fresh attended app-to-MCU fixture confirmation is required")
         if args.production_service_candidate and args.execute and args.attended_confirmation != contract.PRODUCTION_SERVICE_CONFIRMATION:
             raise ValueError("A fresh attended passive Production fixture confirmation is required")
+        if args.inhibited_pair_candidate is not None:
+            if args.inhibited_pair_candidate != head:
+                raise ValueError("Inhibited pair requires exact HEAD")
+            image = firmware.local_pilot_images([head], RELEASE_TAG, head, single_candidate=True)[0]
+            args.inhibited_plan = contract.inhibited_plan(image)
+            if args.dry_run:
+                print(json.dumps(dict(run_id=args.run_id, **args.inhibited_plan), indent=2))
+                return 0
+            if not args.inhibited_plan["admitted"] or args.attended_confirmation != contract.INHIBITED_CONFIRMATION:
+                raise ValueError("No approved inhibited image and fresh pair grant")
+            args.production_service_candidate = head
         args.app_candidate = args.startup_candidate or args.sustained_candidate
         args.app_action = (app_pressure_report.STARTUP if args.startup_candidate else
                            app_pressure_report.SUSTAINED if args.sustained_candidate else None)
@@ -555,7 +586,8 @@ def main(argv=None):
         action = args.app_action or ("attended-2104" if args.open_air_candidate else "safe-pilot")
         profile = contract.pressure_profile(action, args.candidate_image,
                                             production_service=bool(args.production_service_candidate))
-        args.capture_performance = profile["cp2102_capture"]
+        # The pair owns one separate Pi reader per boot. No competing Windows reader.
+        args.capture_performance = profile["cp2102_capture"] and not args.inhibited_pair_candidate
         if args.app_action:
             sequence = contract.app_pressure_preview(args.app_action, images[0]["sha256"])
             if args.dry_run:

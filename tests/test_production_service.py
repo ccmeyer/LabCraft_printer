@@ -31,10 +31,10 @@ FIRMWARE_CASES = [
 ]
 
 
-def serial_fixture(monkeypatch, fault=None):
+def serial_fixture(monkeypatch, fault=None, *, raw=2800, offset=0):
     clock = FakeClock(step=0.001)
     ports = []
-    monkeypatch.setattr(uart, "time", SimpleNamespace(monotonic=clock.monotonic, time=lambda: clock.time() + len(ports)))
+    monkeypatch.setattr(uart, "time", SimpleNamespace(monotonic=clock.monotonic, time=lambda: clock.time() + offset + len(ports)))
 
     def open_port(port, baud, *, timeout, write_timeout):
         assert port == hil_pilot_contract.LC001_UART and baud == 115200 and write_timeout == 0.25
@@ -44,7 +44,7 @@ def serial_fixture(monkeypatch, fault=None):
         ok = selector != 1049
         if index < 2:
             count = 100 if selector == 1054 else 1000
-            metrics = ";".join(f"{k}_ok=1;n{i}={count};age{i}=3;gap{i}=10;raw{i}=2800;span{i}=22;rej{i}=0;flt{i}=0"
+            metrics = ";".join(f"{k}_ok=1;n{i}={count};age{i}=3;gap{i}=10;raw{i}={raw};span{i}=22;rej{i}=0;flt{i}=0"
                                for i, k in enumerate(("p", "r")))
             if fault == "stale-port":
                 metrics = metrics.replace("age1=3", "age1=21")

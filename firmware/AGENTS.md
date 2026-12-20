@@ -131,6 +131,9 @@ The [HIL-8C simulator](../docs/hil_8c_session_review.md) models a restart
 between two tests. Neither its synthetic reset label nor a download permit
 proves a physical restart. Keep the existing reset guard and requirements
 for a separate review and fresh authority before any inhibited pilot.
+[HIL-8D.1](../docs/hil_8d1_inhibited_pair.md) exercises a guarded reset
+offline. The expected pin cause and single increment remain unmeasured.
+Do not admit a candidate or accept a second software reset as equivalent.
 
 Take current host, identity, operator, and known-good release arguments from
 `README.md` and `docs/pi_development_workflow_plan.md`; do not encode transient

@@ -67,21 +67,32 @@ try:
         termios.tcsetattr(fd, termios.TCSANOW, raw)
         end = time.monotonic() + int(sys.argv[1])
         tail = b''
+        limited = globals().get("bound_input", False)
         remaining = 1024 * 1024
         print('READY', flush=True)
         while time.monotonic() < end:
             ready, _, _ = select.select([0, fd], [], [], 0.5)
             if 0 in ready:
+                if limited and (tail or fd in ready or adapter() != (node, device)):
+                    raise RuntimeError('Debug adapter changed or drain incomplete')
                 break
             if fd not in ready:
                 continue
             data = os.read(fd, 4096)
             if not data:
                 raise RuntimeError('Debug adapter disconnected')
+            if limited:
+                remaining -= len(data)
+                if remaining < 0:
+                    raise RuntimeError('Debug input exceeded limit')
             *lines, tail = (tail + data).split(b'\n')
+            if limited and (len(tail) > 1024 or any(len(line) > 1024 for line in lines)):
+                raise RuntimeError('Oversize debug line')
             tail = tail[-1024:]
             for line in lines:
-                remaining -= route(line, sys.stdout.buffer, sys.stderr.buffer)
+                routed = route(line, sys.stdout.buffer, sys.stderr.buffer)
+                if not limited:
+                    remaining -= routed
                 if remaining < 0:
                     raise RuntimeError('Debug export exceeded limit')
         else:
@@ -206,7 +217,7 @@ def verify(path, runs, *, open_air=False, export_points=False, app_pairs=None, r
     if app_pairs is not None and (type(app_pairs) is not int or app_pairs not in (0, 200)
                                   or open_air or export_points or len(runs) != 3):
         raise ValueError("Invalid pressure app workload")
-    data = path.read_bytes()
+    data = path if isinstance(path, bytes) else path.read_bytes()
     lines = iter(data.decode("ascii").splitlines())
     if (not re.fullmatch(r"CP2102 /dev/ttyUSB\d+ \d+", next(lines, "")) or next(lines, "") != "READY"
             or not runs or len(set(runs)) != len(runs)):
@@ -339,4 +350,4 @@ def verify(path, runs, *, open_air=False, export_points=False, app_pairs=None, r
     # diagnostics so a truncated or mixed capture cannot masquerade as complete.
     if has_peaks and any(any(s["rejects"]) for s in summaries):
         raise RejectedSamples(digest, summaries)
-    return dict(path=str(path), sha256=digest, sessions=summaries)
+    return dict(path=None if isinstance(path, bytes) else str(path), sha256=digest, sessions=summaries)

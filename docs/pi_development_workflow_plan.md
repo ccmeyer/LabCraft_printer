@@ -1360,6 +1360,15 @@ On lost contact stop further admissions, preserve the original transaction
 and reconcile its status. Continue only the approved recovery path.
 Unverified restoration blocks both applications.
 
+The [HIL-8D.1 inhibited adapter](hil_8d1_inhibited_pair.md) is implemented
+for offline verification only. No candidate is admitted. The timed
+`--inhibited-pair-candidate` preview uses the local HEAD. The pending
+wrapper path binds `InhibitedPairState` to a distinct passive session,
+fresh named operator and matching released-state digest. The owner
+would journal two service slots and one reset, capture each boot locally
+and restore once. Never supply this option to a standalone campaign.
+Keep the single-action procedure below until separate admission review.
+
 Before requesting **each** grant, check status, sync and validate the
 published revision, run the bench lock trial and the
 [debug adapter inventory](#pressure-performance-capture). Verify passive

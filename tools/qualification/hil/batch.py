@@ -57,10 +57,11 @@ def validate(bound):
 
 
 def reserve(bound, step):
-    a, b = bound["plan"]["items"]
-    return {"install": INSTALL + a["seconds"] + RESET + b["seconds"],
-            ORDER[0]: a["seconds"] + RESET + b["seconds"],
-            ORDER[1]: RESET + b["seconds"], ORDER[2]: b["seconds"]}[step]
+    plan = bound["plan"]
+    a, b = plan["items"]
+    transition = plan["reset_s"] + b["seconds"]
+    return {"install": plan["install_s"] + a["seconds"] + transition,
+            ORDER[0]: a["seconds"] + transition, ORDER[1]: transition, ORDER[2]: b["seconds"]}[step]
 
 
 def binding(bound, step, boot, predecessor):
@@ -109,7 +110,7 @@ def receipt(db, claim):
     return result
 
 
-def _token_binding(db, token):
+def token_binding(db, token):
     # Copying a journal must permit offline replay only, even before a child claims it.
     path = next(path for _, name, path in db.execute("PRAGMA database_list") if name == "main")
     require(path, "Missing owner journal path")
@@ -141,7 +142,7 @@ def issue(owner, bound, claim, worker, predecessor):
                 and previous["boot"] == claim["boot"], "Predecessor has no bound pass")
         duration = RESET if i == 1 else bound["plan"]["items"][i // 2]["seconds"]
         db.execute("INSERT INTO simulated_work_v1 VALUES(?,?,?,?,?,?,?,?,?,'issued',NULL)",
-                   (owner.id, step, claim["request"], digest(claim), _token_binding(db, token),
+                   (owner.id, step, claim["request"], digest(claim), token_binding(db, token),
                     os.getpid(), worker, now + duration, now))
     return token
 
@@ -156,7 +157,7 @@ class Permit:
                 and claim["approval"] == digest(bound) and claim["session"] == bound["session"],
                 "Wrong permit purpose")
         self.db, self.bound, self.clock = db, bound, clock
-        self.key = (bound["session"], step, digest(claim), _token_binding(db, token),
+        self.key = (bound["session"], step, digest(claim), token_binding(db, token),
                     os.getpid() if reset else os.getppid(), os.getpid())
         item = bound["plan"]["items"][int(step == ORDER[2])]
         if not reset and "action" in item:

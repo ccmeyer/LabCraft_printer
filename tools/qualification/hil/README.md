@@ -42,6 +42,15 @@ microseconds. Empty intervals have a count of zero and null statistics.
 | 1 | Collection, evidence validation or a check failed. |
 | 2 | Review a screening threshold. Invalid CLI arguments also use 2. |
 
+## Inhibited pair integration
+
+[HIL-8D.1](../../../docs/hil_8d1_inhibited_pair.md) connects the timed
+runner and Pi owner for offline tests with simulated devices. Use the
+[local preview](../../../README.md#multi-candidate-safe-pilot) and
+`tests/test_inhibited_pair.py`. No image is admitted. The live-facing
+adapter can never redeem a simulation claim. The operator workflow for
+individual tests remains in force.
+
 ## Two-test sessions in simulation
 
 HIL-8B uses the [HIL-8A design](../../../docs/hil_8a_sessions.md) to exercise

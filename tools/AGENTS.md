@@ -62,6 +62,10 @@ incompatible existing environments, and retain external test evidence.
   temporary database and simulated peers. Keep its tokens and actions out
   of live wrappers. Preserve single-action tests and independently replay
   each boot and the parent when changing session checks.
+- The [inhibited pair](../docs/hil_8d1_inhibited_pair.md) has a separate
+  empty admission pin. Keep a single owner, two independently checked
+  CP2102 recordings, one spent reset permission and one released close.
+  Test with simulated devices until separately reviewed and authorized.
 
 ## Process and hardware boundaries
 

@@ -849,6 +849,16 @@ The attended printer procedure still covers one pressure action per grant.
 See [HIL-8C](docs/hil_8c_session_review.md) for interruption results and
 the remaining steps before an inhibited demonstration.
 
+[HIL-8D.1](docs/hil_8d1_inhibited_pair.md) adds an offline preview of two
+motor-inhibited passive suites with one intervening reset. No firmware
+is admitted. The preview reads local Git objects only.
+
+```powershell
+.\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host offline.invalid --run-id ([guid]::NewGuid().ToString()) --inhibited-pair-candidate (git rev-parse HEAD) --dry-run
+```
+
+Expect `admitted: false`. This preview grants no hardware access.
+
 Both heartbeat receipts list gaps over 1.5 seconds. Each valid Pi read must
 finish within three seconds of the last accepted heartbeat. A late batch closes
 the session and starts recovery. For slow reads, the [heartbeat margin investigation](docs/pi_development_workflow_plan.md#heartbeat-margin-on-lc-001)
