@@ -1125,6 +1125,13 @@ sequence or approve an unrecorded dispute.
 
 [LAB-113](https://linear.app/labcraft-workspace/issue/LAB-113/9-qualify-the-combined-release-on-production-equivalent-tmc2208) · Requires 1B, 2C, 4, 5, 6B, 7B, 8
 
+**M9A proposal for review.** See the [qualification plan](m9_qualification_plan.md)
+and [filterable case matrix](m9_qualification_matrix.csv). They map the
+requirements below to existing evidence, proposed tests, fixtures, limits
+and open measurements. Independent HIL-6E verification passed all 75
+offline recovery cases on the app from `38d94231`. The HIL task owns
+HIL-6E.3. The bench results, final pairing and M9 acceptance remain open.
+
 Execute the matrix below against the exact candidate. Record the authorized equipment, build identity, fixture, baseline, acceptance limits, trial counts, timing and exceptions. Compare physical observations with committed progress and exported history. Obtain owner disposition for deviations and repeat affected checks after changes.
 
 Include automatic regulator returns during extended dispensing, representative loaded-head arrays, pause, clear, deliberate resume and calibration history lookup under traffic deferred from 4.5C. Require recovery, pulse accounting, communication and timing evidence on the combined release.
