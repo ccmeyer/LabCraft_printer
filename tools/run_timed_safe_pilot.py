@@ -512,7 +512,7 @@ def main(argv=None):
     candidates = parser.add_mutually_exclusive_group()
     candidates.add_argument("--startup-candidate", help="One app startup and dry vacuum transition")
     candidates.add_argument("--sustained-candidate", help="One app dispense of 200 open-air pairs")
-    candidates.add_argument("--inhibited-pair-candidate", help="Preview the two-boot inhibited plan at exact HEAD. No image admitted in HIL-8D.1.")
+    candidates.add_argument("--inhibited-pair-candidate", help="Two motor-inhibited suites on the reviewed Pressure v3 bench HEAD only.")
     candidates.add_argument("--production-service-candidate", help="Exact HEAD carrying a pinned Production or Pressure image for passive service checks")
     candidates.add_argument("--app-mcu-candidate", help="Exact reviewed HEAD for the attended app transport suite")
     candidates.add_argument("--pressure-candidate", help="Exact reviewed HEAD for the count-only sensor diagnostic")
@@ -557,8 +557,19 @@ def main(argv=None):
         if args.inhibited_pair_candidate is not None:
             if args.inhibited_pair_candidate != head:
                 raise ValueError("Inhibited pair requires exact HEAD")
-            image = firmware.local_pilot_images([head], RELEASE_TAG, head, single_candidate=True)[0]
+            data = firmware._git_bytes(firmware.REPO_ROOT, f"{head}:{firmware.ARTIFACT_RELATIVE_PATH}")
+            image = dict(commit=head, sha256=hashlib.sha256(data).hexdigest(),
+                         build_stamp=contract.pilot_build_stamp(data))
             args.inhibited_plan = contract.inhibited_plan(image)
+            if args.inhibited_plan["reviewed_image"]:
+                release = firmware._git_bytes(firmware.REPO_ROOT, f"{RELEASE_TAG}:{firmware.ARTIFACT_RELATIVE_PATH}")
+                if (firmware._git_text(firmware.REPO_ROOT, "rev-parse", RELEASE_TAG + "^{commit}") != contract.INHIBITED_TAG_COMMIT
+                        or hashlib.sha256(release).hexdigest() != contract.INHIBITED_RELEASE):
+                    raise ValueError("Unexpected inhibited release")
+                if args.inhibited_plan["admitted"]:
+                    contract.check_inhibited_source(firmware.REPO_ROOT, head, firmware._git_text, firmware._git_bytes)
+                else:
+                    contract.check_inhibited_stage(firmware.REPO_ROOT, head, firmware._git_text)
             if args.dry_run:
                 print(json.dumps(dict(run_id=args.run_id, **args.inhibited_plan), indent=2))
                 return 0
@@ -573,6 +584,7 @@ def main(argv=None):
         candidate = args.app_candidate or args.envelope_candidate or args.production_service_candidate or args.motion_candidate or args.app_mcu_candidate or args.open_air_candidate or args.pressure_candidate
         images = (firmware.local_pilot_images([candidate], RELEASE_TAG, head, single_candidate=True,
                                               production_service=bool(args.production_service_candidate),
+                                              inhibited_pair=bool(args.inhibited_pair_candidate),
                                               pressure_trains=args.pressure_trains if args.open_air_candidate else None,
                                               reduced_home=args.reduced_home, staged_home=args.staged_home)
                   if candidate else firmware.local_pilot_images(list(CANDIDATES), RELEASE_TAG, head))

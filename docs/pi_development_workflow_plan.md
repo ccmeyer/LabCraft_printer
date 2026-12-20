@@ -1360,14 +1360,9 @@ On lost contact stop further admissions, preserve the original transaction
 and reconcile its status. Continue only the approved recovery path.
 Unverified restoration blocks both applications.
 
-The [HIL-8D.1 inhibited adapter](hil_8d1_inhibited_pair.md) is implemented
-for offline verification only. No candidate is admitted. The timed
-`--inhibited-pair-candidate` preview uses the local HEAD. The pending
-wrapper path binds `InhibitedPairState` to a distinct passive session,
-fresh named operator and matching released-state digest. The owner
-would journal two service slots and one reset, capture each boot locally
-and restore once. Never supply this option to a standalone campaign.
-Keep the single-action procedure below until separate admission review.
+The [inhibited pair](#inhibited-pair-on-lc-001) has a separate image,
+procedure and grant. Never supply `InhibitedPairState` to a standalone
+campaign. The following powered grants remain separate.
 
 Before requesting **each** grant, check status, sync and validate the
 published revision, run the bench lock trial and the
@@ -1440,6 +1435,49 @@ log and reports the failure. An older failed report without a saved digest
 cannot bind the recorder bytes and cannot become a pass. See the
 [v3 diagnostics](hil_6e3d1_rejections.md). An archived v3 rejection requires
 the saved digest and matching first-rejection record for replay.
+
+### Inhibited pair on LC-001
+
+The [HIL-8D.2 bench review](hil_8d1_inhibited_pair.md#hil-8d2-bench-review)
+covers one installation, two passive service suites, one intervening
+application reset and one verified v1.3.1 restoration. This engineering
+demonstration earns no C01 or M9D credit. Keep the powered workflows
+separate. Never use a manual reset or a second launch to continue.
+
+1. Use the [local preview](../README.md#multi-candidate-safe-pilot) on
+   the clean reviewed bench commit. Require `admitted: true`, the exact
+   Pressure v3 digest and stamp in the review, its reviewed parent and
+   the fixed order. A blank parent means admission remains closed.
+2. Only with publication and Pi preflight authorization, publish that
+   exact bench branch, obtain exclusive use of the development checkout,
+   run Status, Sync, Validate, [the lock trial](#lc-001-bench-mode) and
+   [the CP2102 inventory](#pressure-performance-capture). Verify the
+   approved machine, release and external data binding. Resolve conflicts
+   before requesting the fresh attended grant.
+3. Require the operator's name and this exact confirmation for one run.
+   `I authorize two passive Production suites and one application reset with motor power inhibited on LC-001`.
+   Confirm both motors stay inhibited through restoration, the sole Octopus
+   remains on USB 3-1 with unchanged BOOT, RESET and UART, both sensors and
+   CP2102 connected, outlets head-free, no reagent, gripper empty, switches
+   released, pressure ambient and venting and reset safe. Keep apps, updaters
+   and serial viewers closed, the area clear and the E-stop in reach.
+   Stay at the printer and use the E-stop for unexpected operation.
+4. Use the timed runner with `--inhibited-pair-candidate` and the full
+   bench HEAD, a new UUID and external evidence root. Supply the confirmed
+   Pi host, SSH identity, fresh operator and confirmation, UTC expiry and
+   `--execute`. The 45-minute maximum includes ten minutes for recovery.
+   The runner repeats preflight and passes the released-state digest as
+   `InhibitedPairState`. The owner manages both readers and the single
+   reset. Never start a parallel reader or supply a standalone service ID.
+5. A watchdog skip, missing or extra boot, wrong cause, pressure excursion,
+   lost contact or conflicting evidence stops further work. Follow the
+   [session recovery procedure](#pi-session-ownership-expiry-and-reconnect)
+   with the **original** transaction. Require verified release restoration,
+   SAFE 30/30, normal permissions, unchanged protected state, no remaining
+   processes and final independent status. Unresolved recovery blocks both
+   applications. Retain both raw logs and reset reports, the journal,
+   `roundtrip.json` and `timing.json` for review. Assess actual elapsed time
+   and setup overhead separately. A restored failure still fails.
 
 ### LAB-18 attended open-air 2104
 

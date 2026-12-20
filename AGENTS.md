@@ -147,9 +147,11 @@ Stable Pi roles:
 - The HIL two-test profiles run only in Windows simulation. Their sample
   approval, permits and receipts never authorize Pi access, a physical reset
   or a combined attended run. See [HIL-8C](docs/hil_8c_session_review.md).
-  The [inhibited owner adapter](docs/hil_8d1_inhibited_pair.md) has no
-  admitted image. Keep its preview and integration tests offline pending
-  separate firmware review, publication, preflight and fresh authority.
+  The [inhibited pair](docs/hil_8d1_inhibited_pair.md#hil-8d2-bench-review)
+  requires separate review and explicit bench admission. Keep the parent
+  pin empty on the integration branch. A staged image grants no authority.
+  Keep tests offline pending approved publication, Pi preflight and a fresh
+  attended grant. Never extend this image to powered or standalone tests.
 - Use `tools/run_pi_development_firmware.ps1` only within the authority granted
   for the current task. Use the fixed SAFE roundtrip or an explicitly granted
   multi-candidate SAFE pilot. Follow the README for its exact machine, images,

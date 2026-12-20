@@ -119,7 +119,9 @@ def _sha256_bytes(data: bytes) -> str:
 
 
 def local_pilot_images(commits, tag, head, *, single_candidate=False, pressure_freshness=False, production_service=False,
-                       pressure_trains=None, reduced_home=False, staged_home=None):
+                       pressure_trains=None, reduced_home=False, staged_home=None, inhibited_pair=False):
+    if inhibited_pair:
+        pilot_contract.check_inhibited_source(REPO_ROOT, head, _git_text, _git_bytes)
     if (single_candidate or pressure_freshness or production_service) and list(commits) != [head]:
         raise FirmwareWorkflowError("A single-candidate session requires exactly the synced HEAD")
     def read(revision):
@@ -129,7 +131,8 @@ def local_pilot_images(commits, tag, head, *, single_candidate=False, pressure_f
         return _git_bytes(REPO_ROOT, f"{revision}:{ARTIFACT_RELATIVE_PATH}")
     return pilot_contract.pilot_images(commits, read, _git_bytes(REPO_ROOT, f"{tag}:{ARTIFACT_RELATIVE_PATH}"),
                                        single_candidate=single_candidate or pressure_freshness, production_service=production_service,
-                                       pressure_trains=pressure_trains, reduced_home=reduced_home, staged_home=staged_home)
+                                       pressure_trains=pressure_trains, reduced_home=reduced_home, staged_home=staged_home,
+                                       inhibited_pair=inhibited_pair)
 
 
 def collect_local_artifact_provenance(
@@ -424,6 +427,8 @@ def prepare_pilot(request, production, development, session, released_bytes):
             expected = git_bytes(development, f"{commit}:{relative}")
             if installed != sha_bytes(expected):
                 raise RuntimeError(f"Deployed lock coverage is unqualified: {relative}")
+    if "inhibited_pair" in request:
+        check_inhibited_source(development, commit, git_text, git_bytes)
     candidates = request["pilot_candidates"]
     commits = [row["commit"] for row in candidates]
     def read_candidate(revision):
@@ -437,6 +442,7 @@ def prepare_pilot(request, production, development, session, released_bytes):
                                           request.get("attended_2002_id") or request.get("attended_2019_id") or request.get("attended_print_id") or
                                           request.get("attended_regulators_id") or request["action"] in APP_PRESSURE or idle_session_id(request)),
                     production_service=bool(request.get("production_service_id")),
+                    inhibited_pair="inhibited_pair" in request,
                     pressure_trains=request.get("pressure_trains", 1) if request.get("attended_2104_id") else None,
                     reduced_home=request.get("reduced_home", False), staged_home=request.get("staged_home")) != candidates:
         raise ValueError("Pi candidate provenance differs from Windows")
@@ -1449,6 +1455,10 @@ def execute_firmware(request, owner):
 def session_grant(request):
     if "inhibited_pair" in request:
         check_inhibited_request(request)
+    elif (request["action"] != "restore-released"
+          and (request.get("development_artifact_sha256") == INHIBITED_IMAGE
+               or any(row["sha256"] == INHIBITED_IMAGE for row in request.get("pilot_candidates", [])))):
+        raise ValueError("Image reserved for the inhibited pair")
     comparison = request.get("comparison_id")
     leg = request.get("comparison_leg")
     timed = request.get("timed_pilot_id")
@@ -1467,7 +1477,7 @@ def session_grant(request):
         raise ValueError("The print grant requires the qualified Production image, app and fixture binding")
     service = request.get("production_service_id")
     if service is not None and (request.get("app_mcu_id") is not None or
-            not service_image_allowed(request.get("development_artifact_sha256"))):
+            not service_image_allowed(request.get("development_artifact_sha256"), inhibited_pair="inhibited_pair" in request)):
         raise ValueError("Production service requires its exclusive grant and measured image")
     idle_id = idle_session_id(request)
     if idle_id is not None and (
@@ -2215,7 +2225,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         idle_confirmation = pilot_contract.PRODUCTION_SERVICE_CONFIRMATION if args.production_service_id else pilot_contract.APP_MCU_CONFIRMATION
         if args.inhibited_pair_state is not None:
             if (not args.production_service_id or not re.fullmatch("[0-9a-f]{64}", args.inhibited_pair_state)
-                    or pilot_contract.INHIBITED_BUILD is None):
+                    or pilot_contract.INHIBITED_PARENT is None):
                 raise FirmwareWorkflowError("Inhibited pair has no approved firmware or initial state")
             if not (args.operator or "").strip():
                 raise FirmwareWorkflowError("Inhibited pair requires a fresh operator")
@@ -2329,6 +2339,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 plan = local_pilot_images(args.candidate_commit, args.released_tag, _git_text(REPO_ROOT, "rev-parse", "HEAD"),
                                           single_candidate=bool(args.pressure_freshness_id or attended or idle_id),
                                           production_service=bool(args.production_service_id),
+                                          inhibited_pair=args.inhibited_pair_state is not None,
                                           pressure_trains=args.pressure_trains if args.attended_2104_id else None,
                                           reduced_home=args.reduced_home, staged_home=args.staged_home)
                 if regulators and plan[0]["sha256"] != pilot_contract.M45_RECOVERY_IMAGE:
@@ -2515,12 +2526,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 REPO_ROOT, head=str(local["head"]), released_tag=args.released_tag
             )
             report["artifact_provenance"] = provenance
+            if (args.action != "restore-released" and args.inhibited_pair_state is None
+                    and provenance["development"]["sha256"] == pilot_contract.INHIBITED_IMAGE):
+                raise FirmwareWorkflowError("Image reserved for the inhibited pair")
             if pilot:
                 if pre_remote["development_machine_data"]["selected"]["machine_uuid"] != args.pilot_machine_uuid:
                     raise FirmwareWorkflowError("Pi machine UUID differs from the operator grant")
                 report["pilot_candidates"] = local_pilot_images(args.candidate_commit, args.released_tag, str(local["head"]),
                     single_candidate=bool(args.pressure_freshness_id or attended or idle_id),
                     production_service=bool(args.production_service_id),
+                    inhibited_pair=args.inhibited_pair_state is not None,
                     pressure_trains=args.pressure_trains if args.attended_2104_id else None, reduced_home=args.reduced_home, staged_home=args.staged_home)
                 report["pilot_expires_utc"] = args.pilot_expires_utc
                 if args.action in pilot_contract.APP_PRESSURE:

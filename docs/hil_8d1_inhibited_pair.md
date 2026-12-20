@@ -1,6 +1,7 @@
 # HIL-8D.1 | Two inhibited service checks under one owner
 
-**Offline implementation. Hardware admission is closed.** This change connects
+**HIL-8D.1 was verified offline.** See the [HIL-8D.2 bench review](#hil-8d2-bench-review)
+for the candidate and remaining hardware checks. This change connects
 the [HIL-8A design](hil_8a_sessions.md) to the existing timed Windows supervisor
 and detached Pi owner. The operator would approve one fixed plan after
 preflight and stay at the machine through recovery. There is no prompt or
@@ -98,13 +99,41 @@ Only Production is tracked here. The original HIL-8D.1 results below
 describe the pre-merge build. Reverting the integration with the HIL
 parent would restore the undersized stack. Keep that image off the bench.
 
-## What remains before hardware
+## HIL-8D.2 bench review
 
-- Review and pin the exact Pressure v3 bench image, source, service and
-  permitted actions. The pair admission pin is empty. Enabling the
-  inhibited pilot requires separate review, publication, preflight and
-  fresh authority. No powered test or qualification is authorized.
-- Review the proposed reset signature. Require one new boot and matching
+Use the Pressure v3 bytes in the table above from `d2f8adf9`. Keep the
+default Production build on `codex/python-hil-framework`. The local bench
+branch is `codex/hil-8d-inhibited-bench`. Its first commit changes only the
+tracked binary. The preview shows `reviewed_image: true` and `admitted: false`
+there. A separately approved second commit can change only the single
+parent ID in [the contract](../tools/hil_pilot_contract.py) to the full
+staging commit. That ID stays empty on the integration branch.
+Windows and the Pi check parentage, the exact policy
+delta and firmware sources. The image hash, embedded stamp, live build and
+known v1.3.1 restoration identity must also match. Any later edit requires
+a new review. Never merge the bench branch back into HIL.
+
+The two services each run SAFE selectors 1054, 2210 and 2090, followed
+by the expected rejection of 1049. Each starts after an idle SAFE and ends
+with a same-boot SAFE. Keep the new digest out of the shared pressure
+recorder list because that list also enables powered app tests. The pair
+has its own permit and drain checks. The existing passive, 2104 and app
+grants do not cover the new image.
+
+### Reset review
+
+- [CrashLog](../firmware/Core/Src/CrashLog.c) increments the retained
+  counter once per early boot. The [classifier](../firmware/Core/Src/CrashLogCodec.c)
+  prioritizes watchdog and software causes over pin. The startup report
+  uses cause 3 for software and 2 for pin. Its `reset_flags` field is
+  crash-log metadata. Do not interpret it as raw reset register bits.
+- The prior HIL-6E.3d.2 passive installation at `fd395a83` reported
+  software recovery on boot 160 with the watchdog armed. Allow software
+  startup only on installation. On each entry and witness require 1042
+  armed, all required tasks live and no late task. The
+  [generic SAFE policy](../firmware/Core/Src/CrashWatchdogSelfTestPolicy.cpp)
+  also permits a skipped watchdog. The paired service rejects that outcome.
+- Require one new boot, no recovery boot and matching
   pin cause in the startup report and result 1041. The
   [boot code](../firmware/Core/Src/main.c) can request another software
   reset if [watchdog initialization](../firmware/Core/Src/WatchdogSupervisor.c)
@@ -113,11 +142,27 @@ parent would restore the undersized stack. Keep that image off the bench.
   A double increment, software cause at the boundary, missing report or
   fault stops item 2. Preserve both reports for review. Never retry or
   silently accept an alternative signature.
-- Confirm real GPIO, observer permissions and costs, heartbeat delivery,
+- Follow the [attended procedure](pi_development_workflow_plan.md#inhibited-pair-on-lc-001).
+  Confirm real GPIO, observer permissions and costs, heartbeat delivery,
   pressure and reset identity during a separately authorized inhibited
   demonstration. Keep powered batches, C02 and M9D outside this scope.
 
-## Verification and rollback
+The HIL-8D.2 Production rebuild passed 615 host tests. Its 330,352 bytes
+differ from the M9C.5 integration only in four timestamp digits. The new
+SHA-256 is `e023b8c756cbceb6d07cb2eab4ab08912d296297e0a244bf226ce684ccdd4267`.
+The integrated Pressure image remains byte-for-byte unchanged.
+Evidence is external under `C:\Users\conar\LabCraft-verification\HIL-8D2-d2f8adf9`.
+
+HIL-8D.2 tests cover source and policy changes, release substitution,
+wrong image and stamp, grant mixing, a skipped watchdog and contradictory
+reset evidence. The original tests still cover cancellation, observer
+loss and failed recovery. Local builds and simulated handoffs establish
+neither real reset behavior nor elapsed time savings. To withdraw the
+candidate keep the bench branch unpublished and use the integration
+branch with the parent pin empty. Reverting the HIL-8D.2 integration commit
+also removes these checks and restores the M9C.5 Production build.
+
+## HIL-8D.1 verification and rollback
 
 The [offline integration tests](../tests/test_inhibited_pair.py) exercise
 the embedded worker, temporary SQLite store, simulated DFU/GPIO and serial

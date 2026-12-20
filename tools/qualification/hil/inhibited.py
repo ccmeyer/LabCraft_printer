@@ -158,7 +158,7 @@ def service_child(session, token):
     with closing(sqlite3.connect(uri, uri=True, timeout=.25)) as db:
         permit = ServicePermit(db, session, token)
         require(Path.cwd() == Path(permit.binding["folder"]), "Unexpected service directory")
-        return service.collect(permit, session, Path.cwd())
+        return service.collect(permit, session, Path.cwd(), inhibited_pair=True)
 
 
 def spend_reset(owner, binding, token, check, reader):

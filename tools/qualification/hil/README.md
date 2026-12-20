@@ -44,12 +44,13 @@ microseconds. Empty intervals have a count of zero and null statistics.
 
 ## Inhibited pair integration
 
-[HIL-8D.1](../../../docs/hil_8d1_inhibited_pair.md) connects the timed
-runner and Pi owner for offline tests with simulated devices. Use the
-[local preview](../../../README.md#multi-candidate-safe-pilot) and
-`tests/test_inhibited_pair.py`. No image is admitted. The live-facing
-adapter can never redeem a simulation claim. The operator workflow for
-individual tests remains in force.
+[HIL-8D.2](../../../docs/hil_8d1_inhibited_pair.md#hil-8d2-bench-review)
+binds the timed runner and Pi owner to one reviewed Pressure v3 image.
+Use the [local preview](../../../README.md#multi-candidate-safe-pilot)
+and `tests/test_inhibited_pair.py`. The integration branch stays closed.
+The [pair procedure](../../../docs/pi_development_workflow_plan.md#inhibited-pair-on-lc-001)
+requires separate bench approval, preflight and fresh attendance. Its
+permit cannot run a powered case or redeem a simulation claim.
 
 ## Two-test sessions in simulation
 

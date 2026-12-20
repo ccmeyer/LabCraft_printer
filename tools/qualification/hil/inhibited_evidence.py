@@ -37,8 +37,22 @@ def verify_safe(data, plan, cause, *, entry):
     contract.pilot_live_stamp(raw, plan["candidate"]["build_stamp"])
     boot = contract.safe_boot_count(raw)
     startup = raw.get("startup_reset_report")
+    # Generic SAFE also accepts an explicitly skipped watchdog. That cannot
+    # witness a healthy handoff between two service suites.
+    watchdog, = (r for r in raw["results"] if r["test_id"] == 1042)
+    wd = watchdog["metrics"]
+    require(watchdog["name"] == "watchdog_supervisor_safe" and watchdog["pass"] is True
+            and wd["arm_result"] == "armed" and wd["late_task"] == "none"
+            and all(type(wd[k]) is int for k in ("enabled", "live_n", "req_n", "recovery_boot"))
+            and wd["enabled"] == 1 and wd["live_n"] == wd["req_n"] > 0
+            and wd["recovery_boot"] in (0, 1) and (cause != "pin" or wd["recovery_boot"] == 0),
+            "Watchdog unavailable or recovery boot at reset boundary")
     if entry:
-        require(startup and startup["boot_count"] == boot and startup["reset_seq32"] == run
+        require(startup and all(type(startup[k]) is int for k in (
+                    "boot_count", "reset_seq32", "reset_cause", "recovery_boot", "fault_count",
+                    "watchdog_count", "last_fault", "active_command", "watchdog_late_task"))
+                and startup["recovery_boot"] == wd["recovery_boot"]
+                and startup["boot_count"] == boot and startup["reset_seq32"] == run
                 and startup["reset_cause"] == {"soft": 3, "pin": 2}[cause]
                 and all(startup[k] == 0 for k in ("fault_count", "watchdog_count", "last_fault",
                                                   "active_command", "watchdog_late_task")),
@@ -49,7 +63,7 @@ def verify_safe(data, plan, cause, *, entry):
     require(crash["reset"] == cause and crash["pending"] == 0 and crash["fault"] == "none"
             and crash["wdg_late"] == "none" and crash["wdg_ct"] == crash["fault_ct"] == 0,
             "Unexpected reset, crash or watchdog evidence")
-    return dict(boot=boot, run=run, cause=cause, sha256=data["sha256"])
+    return dict(boot=boot, run=run, cause=cause, recovery_boot=wd["recovery_boot"], sha256=data["sha256"])
 
 
 def claim(parent, step, prior, boot):
@@ -72,7 +86,8 @@ def verify_item(parent, item, index, start):
     ambient = checks[1]["details"]
     require(all(abs(ambient["raw" + i] - 1638) <= 44 for i in "01"), "Pressure outside ambient tolerance")
     finish = verify_safe(item["witness"], plan, start["cause"], entry=False)
-    require(finish["boot"] == start["boot"] and item["drain_s"] >= contract.PERF_DRAIN_S,
+    require(finish["boot"] == start["boot"] and finish["recovery_boot"] == start["recovery_boot"]
+            and item["drain_s"] >= contract.PERF_DRAIN_S,
             "Incomplete drain or changed boot")
     runs = [start["run"], *(c["details"]["run_id"] for c in checks), finish["run"]]
     observer = item["observer"]
@@ -96,7 +111,8 @@ def replay(remote, plan, session, operator, released_state):
     parent = pair["parent"]
     first, second = pair["items"]
     candidate, release = remote["stages"]
-    require(plan["admitted"] is True and digest(parent["plan"]) == digest(plan)
+    require(plan["admitted"] is True and digest(plan) == digest(contract.inhibited_plan(plan["candidate"]))
+            and digest(parent["plan"]) == digest(plan)
             and parent["session"] == remote["transaction_id"] == session and parent["operator"] == remote["operator"] == operator
             and parent["workflow"] == remote["preflight"]["workflow_config_canonical_sha256"]
             and parent["state"] == remote["firmware_state_transitions"][1]["sha256"]

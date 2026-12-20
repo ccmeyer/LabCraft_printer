@@ -62,8 +62,10 @@ incompatible existing environments, and retain external test evidence.
   temporary database and simulated peers. Keep its tokens and actions out
   of live wrappers. Preserve single-action tests and independently replay
   each boot and the parent when changing session checks.
-- The [inhibited pair](../docs/hil_8d1_inhibited_pair.md) has a separate
-  empty admission pin. Keep a single owner, two independently checked
+- The [inhibited pair](../docs/hil_8d1_inhibited_pair.md#hil-8d2-bench-review)
+  has a separate parent pin, empty on the integration branch. Never add
+  the staged image to general recorder or service eligibility. Check the
+  staging and policy revisions on both hosts. Keep one owner, two independent
   CP2102 recordings, one spent reset permission and one released close.
   Test with simulated devices until separately reviewed and authorized.
 

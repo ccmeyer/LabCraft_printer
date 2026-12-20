@@ -133,6 +133,8 @@ def pressure_profile(action, image, *, production_service=False):
     The pinned images have the plain two-chunk status layout above. Neither a
     recorder version alone nor an unrelated pilot carrying it opts into this.
     """
+    if action == "safe-pilot" and production_service and image == INHIBITED_IMAGE:
+        return dict(cp2102_capture=True, recorder_version=3, candidate_waits_for_idle_status=True)
     pressure = (action in APP_PRESSURE or action == "attended-2104"
                 or (action == "safe-pilot" and production_service))
     capture = pressure and performance_image(image)
@@ -145,7 +147,8 @@ def verify_candidate_startup(stage, prior_run_id):
     safe = stage.get("safe_validation") or {}
     captured = stage.get("collector_evidence") or {}
     if (not isinstance(safe, dict) or not isinstance(captured, dict)
-            or stage.get("role") != "candidate-1" or peak_recorder(stage.get("artifact_sha256")) is None
+            or stage.get("role") != "candidate-1"
+            or (stage.get("artifact_sha256") != INHIBITED_IMAGE and peak_recorder(stage.get("artifact_sha256")) is None)
             or safe.get("profile") != "SAFE" or safe.get("status") != "passed"
             or safe.get("result_count") != 30 or not captured.get("sha256")
             or safe.get("report_sha256") != captured["sha256"]
@@ -252,19 +255,53 @@ def fixture_grant(action, request, *, preview=False):
     return session
 
 
-# HIL-8D.1 has no admitted build. A later reviewed change must pin the
-# corrected Pressure image and stamp here as well as in the recorder policy.
-INHIBITED_BUILD = None
+# This recorder is exclusive to the inhibited pair. Never add it to the
+# historical recorder list, which also grants eligibility for powered tests.
+INHIBITED_SOURCE = "d2f8adf910041d8def17786c3fe6bf50fd721aff"
+INHIBITED_IMAGE = "fe1853709d5446168c7cc971f924eb096fccabffb8320e418ab81f6a2f3bf450"
+INHIBITED_STAMP = "Dec 20 2026 14:09:52"
+# A separately approved policy-only commit can name its exact staged parent.
+INHIBITED_PARENT = None
 INHIBITED_CONFIRMATION = ("I authorize two passive Production suites and one application reset "
                           "with motor power inhibited on LC-001")
+INHIBITED_TAG_COMMIT = "7349a5492f096c2537ecc07a632016c1b625fbb9"
 INHIBITED_RELEASE = "ff40b46ff1a3273d6996bfafda04fea0f5971feac3563eef0468a900fc08fb45"
+
+
+def check_inhibited_stage(repo, stage, git_text):
+    """Stage exactly one Pressure image over the reviewed HIL implementation."""
+    artifact = "firmware/artifacts/LabCraft_firmware.bin"
+    parents = git_text(repo, "rev-list", "--parents", "-1", stage).split()
+    if (len(parents) != 2 or parents[0] != stage
+            or git_text(repo, "diff", "--no-renames", "--name-only", parents[1], stage) != artifact
+            or git_text(repo, "diff", "--name-only", INHIBITED_SOURCE, stage, "--", "firmware",
+                        ":(exclude)" + artifact)):
+        raise ValueError("Different inhibited source or bench files")
+
+
+def check_inhibited_source(repo, commit, git_text, git_bytes):
+    """Both ends verify the staged revision plus one reviewed parent pin."""
+    parent = INHIBITED_PARENT
+    policy = "tools/hil_pilot_contract.py"
+    if (not parent or not re.fullmatch("[a-f0-9]{40}", parent)
+            or git_text(repo, "rev-list", "--parents", "-1", commit).split() != [commit, parent]
+            or git_text(repo, "diff", "--no-renames", "--name-only", parent, commit) != policy):
+        raise ValueError("Different inhibited source, parent or bench files")
+    check_inhibited_stage(repo, parent, git_text)
+    base = git_bytes(repo, f"{parent}:{policy}")
+    marker = b"\nINHIBITED_PARENT = None\n"
+    pin = f'\nINHIBITED_PARENT = "{parent}"\n'.encode()
+    if base.count(marker) != 1 or git_bytes(repo, f"{commit}:{policy}") != base.replace(marker, pin):
+        raise ValueError("Unexpected inhibited bench policy change")
 
 
 def inhibited_plan(candidate):
     """Only this fixed order. No remote recipe, GPIO, wait or repetition inputs."""
     digest, stamp = candidate["sha256"], candidate["build_stamp"]
+    reviewed = (digest, stamp) == (INHIBITED_IMAGE, INHIBITED_STAMP)
     return dict(profile="inhibited-pair-v1", candidate=dict(candidate),
-                admitted=INHIBITED_BUILD == (digest, stamp) and peak_recorder(digest) == (3, stamp),
+                source=INHIBITED_SOURCE, parent=INHIBITED_PARENT, reviewed_image=reviewed,
+                admitted=bool(INHIBITED_PARENT and reviewed),
                 machine=LC001_MACHINE_UUID, usb="3-1", port=LC001_UART, bench=LC001_WIRED_POLICY,
                 fixture=("motor power inhibited throughout, unchanged wiring, both sensors and CP2102, "
                          "stationary, ambient, switches released, clear, empty gripper, head-free, no reagent, "
@@ -303,6 +340,8 @@ def check_inhibited_request(request):
             or request["port"] != LC001_UART or request["released_tag"] != "v1.3.1"
             or request["pilot_target_policy"] != LC001_WIRED_POLICY or not request["operator"].strip()
             or request["attended_confirmation"] != INHIBITED_CONFIRMATION
+            or request["released_tag_commit"] != INHIBITED_TAG_COMMIT
+            or request["artifact_relative_path"] != "firmware/artifacts/LabCraft_firmware.bin"
             or request["released_artifact_sha256"] != INHIBITED_RELEASE
             or request["development_artifact_sha256"] != candidate["sha256"]
             or request["expected_commit"] != candidate["commit"]):
@@ -382,7 +421,9 @@ def stage_recorder_version(stage):
     return version
 
 
-def service_image_allowed(digest):
+def service_image_allowed(digest, *, inhibited_pair=False):
+    if inhibited_pair:
+        return INHIBITED_PARENT is not None and digest == INHIBITED_IMAGE
     # The passive suite may also qualify this exact Production-based bench build.
     return performance_image(digest) or digest in (
         PRODUCTION_SERVICE_IMAGE, M1B_PRESSURE_IMAGE, REDUCED_HOME_IMAGE, *STAGED_IMAGES.values())
@@ -391,6 +432,8 @@ def service_image_allowed(digest):
 def check_pressure_profile(data, count, reduced_home=False, staged_home=None):
     pressure_confirmation(count, reduced_home, staged_home)
     digest = hashlib.sha256(data).hexdigest()
+    if digest == INHIBITED_IMAGE:
+        raise ValueError("Inhibited pair image cannot run open-air tests")
     if b"begin v=3 id=" in data or b"[Perf] %u reject id=" in data:
         if digest != HIL6E_V3_IMAGE:
             raise ValueError("Unreviewed v3 pressure image")
@@ -419,7 +462,10 @@ def check_pressure_profile(data, count, reduced_home=False, staged_home=None):
 
 
 def pilot_images(commits, read_image, release, *, single_candidate=False, pressure_freshness=False, production_service=False,
-                 pressure_trains=None, reduced_home=False, staged_home=None):
+                 pressure_trains=None, reduced_home=False, staged_home=None, inhibited_pair=False):
+    if inhibited_pair and (not production_service or not single_candidate or pressure_freshness
+                           or pressure_trains is not None or reduced_home or staged_home):
+        raise ValueError("Inhibited pair requires its exclusive passive service")
     if staged_home is not None and (pressure_trains is None or not single_candidate or production_service or pressure_freshness):
         raise ValueError("Staged home requires a dedicated 2104 grant")
     if reduced_home and pressure_trains is None:
@@ -439,7 +485,12 @@ def pilot_images(commits, read_image, release, *, single_candidate=False, pressu
             raise ValueError("The two candidates and release require distinguishable build stamps")
         stamps.add(stamp)
         images.append({"commit": commit, "sha256": hashlib.sha256(data).hexdigest(), "build_stamp": stamp})
-    if production_service and not service_image_allowed(images[0]["sha256"]):
+    if inhibited_pair:
+        if not inhibited_plan(images[0])["admitted"] or hashlib.sha256(release).hexdigest() != INHIBITED_RELEASE:
+            raise ValueError("Unexpected inhibited candidate or release")
+    elif any(row["sha256"] == INHIBITED_IMAGE for row in images):
+        raise ValueError("Image reserved for the inhibited pair")
+    if production_service and not service_image_allowed(images[0]["sha256"], inhibited_pair=inhibited_pair):
         raise ValueError("The candidate differs from the pinned service images")
     return images
 

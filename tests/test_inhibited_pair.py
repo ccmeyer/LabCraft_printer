@@ -1,4 +1,4 @@
-"""HIL-8D.1. Execute the actual Windows/Pi owner source with no physical devices."""
+"""HIL-8D. Execute the actual Windows/Pi owner source with no physical devices."""
 from contextlib import closing, redirect_stdout
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
@@ -39,11 +39,30 @@ def rig(pilot, bench, monkeypatch):
     namespace = pilot.worker
     state = SimpleNamespace(fault=None, key=key, calls=[], workers=[], baseline=baseline,
                             events=[], pulses=[], starts=[], logs=[], boot=20, ids=[], root=root)
-    for name, value in dict(HIL6E_V3_IMAGE=digest, HIL6E_V3_STAMP=stamp, INHIBITED_BUILD=(digest, stamp),
-                            INHIBITED_RELEASE=release, LC001_MACHINE_UUID=pilot.uuid).items():
+    parent = "c"*40
+    for name, value in dict(INHIBITED_IMAGE=digest, INHIBITED_STAMP=stamp, INHIBITED_PARENT=parent,
+                            INHIBITED_TAG_COMMIT="e"*40, INHIBITED_RELEASE=release,
+                            LC001_MACHINE_UUID=pilot.uuid).items():
         monkeypatch.setattr(contract, name, value)
         monkeypatch.setattr(local, name, value)
         monkeypatch.setitem(namespace, name, value)
+    original_text, original_bytes = namespace["git_text"], namespace["git_bytes"]
+    def text(repo, cmd, *args):
+        if cmd == "rev-list":
+            return f"{parent} {'a'*40}" if args[-1] == parent else f"{pilot.commit} {parent}"
+        if cmd == "diff" and "--no-renames" in args:
+            paths = [pilot.artifact if args[-1] == parent else "tools/hil_pilot_contract.py"]
+            if state.fault == "extra-change":
+                paths.append("tools/run_selftest.py")
+            return "\n".join(paths)
+        return original_text(repo, cmd, *args)
+    def blob(repo, spec):
+        if spec.endswith(":tools/hil_pilot_contract.py"):
+            pin = f'"{parent}"' if spec.startswith(pilot.commit) else "None"
+            return f"\nINHIBITED_PARENT = {pin}\n".encode()
+        return original_bytes(repo, spec)
+    monkeypatch.setitem(namespace, "git_text", text)
+    monkeypatch.setitem(namespace, "git_bytes", blob)
     monkeypatch.setattr(hil, "hil_clock", lambda: clock[0])
     monkeypatch.setitem(namespace, "hil_clock", hil.hil_clock)
     monkeypatch.setattr(pair, "time", SimpleNamespace(sleep=lambda delay: clock.__setitem__(0, clock[0]+delay+.001)))
@@ -167,11 +186,21 @@ def rig(pilot, bench, monkeypatch):
             row = next(r for r in raw["results"] if r["test_id"] == 1041)
             row["metrics"] = dict(boot=state.boot, reset=cause, fault="none", wdg_ct=0,
                                   pending=0, fault_ct=0, wdg_late="none")
+            recovery = int(not state.pulses or state.fault == "recovery-pin")
+            wd = next(r for r in raw["results"] if r["test_id"] == 1042)
+            wd.update(name="watchdog_supervisor_safe", metrics=dict(enabled=1, arm_result="armed",
+                      live_n=4, req_n=4, recovery_boot=recovery, late_task="none"))
+            if role == "inhibited-item-1-witness" and state.fault == "watchdog-skip":
+                wd["metrics"].update(arm_result="sticky_status_skip", enabled=0, live_n=0, req_n=0)
             raw["startup_reset_report"] = None
             if startup:
                 raw["startup_reset_report"] = dict(boot_count=state.boot, reset_seq32=run_id,
                     reset_cause=2 if state.pulses else 3, fault_count=0, watchdog_count=0, last_fault=0,
-                    active_command=0, watchdog_late_task=0)
+                    active_command=0, watchdog_late_task=0, recovery_boot=recovery)
+                if state.pulses and state.fault == "wrong-cause":
+                    raw["startup_reset_report"]["reset_cause"] = 3
+                if state.pulses and state.fault == "missing-reset":
+                    raw["startup_reset_report"] = None
                 if not state.pulses or state.fault != "missing-idle":
                     raw["host_checks"].append(startup_check(run_id))
             path.write_text(json.dumps(raw))
@@ -228,7 +257,8 @@ def test_one_install_one_application_reset_and_one_verified_release(rig, pilot, 
     ("lost-pulse", 1, 1), ("unchanged", 1, 1), ("skipped", 1, 1), ("watchdog", 1, 1),
     ("missing-idle", 1, 1), ("stale-clock", 0, 0), ("extra-soft-reset", 1, 1),
     ("reset-in-witness", 1, 0), ("changed-target", 1, 0), ("no-budget", 0, 0),
-    ("worker-cleanup", 0, 0), ("release-failure", 2, 1),
+    ("worker-cleanup", 0, 0), ("release-failure", 2, 1), ("wrong-cause", 1, 1),
+    ("missing-reset", 1, 1), ("watchdog-skip", 1, 0), ("recovery-pin", 1, 1),
 ])
 def test_interruptions_stop_before_next_slot(rig, pilot, bench, monkeypatch, fault, items, pulses):
     rig.fault = fault
@@ -272,19 +302,111 @@ def test_pair_scope_is_not_a_simulation_or_standalone_grant(rig, pilot):
                   {"attended_confirmation": ""}, {"inhibited_pair": {}}, {"bench_mode": False},
                   {"production_service_id": None}, {"app_mcu_id": rig.key}, {"pressure_trains": 2},
                   {"action": "attended-startup"}, {"action": "roundtrip"}, {"reset": "simulation"},
-                  {"released_artifact_sha256": "0"*64}, {"machine_uuid": str(uuid4())}):
+                  {"released_artifact_sha256": "0"*64}, {"machine_uuid": str(uuid4())},
+                  {"released_tag_commit": "5"*40}, {"artifact_relative_path": "unreviewed.bin"},
+                  {"operator": " "}, {"production_service_id": str(uuid4())}):
         with pytest.raises(ValueError):
             grant(dict(original, **extra))
     for name, value in (("reset", {"count": 2}), ("items", []), ("reserve_s", 599),
-                        ("profile", "passive-v1"), ("pairs", 200), ("recorder", 2)):
+                        ("profile", "passive-v1"), ("pairs", 200), ("recorder", 2),
+                        ("parent", "1"*40), ("source", "2"*40), ("max_attempts", 2)):
         changed = deepcopy(original)
         changed["inhibited_pair"]["plan"][name] = value
         with pytest.raises(ValueError):
             grant(changed)
     standalone = dict(original)
     del standalone["inhibited_pair"]
-    with pytest.raises(ValueError):
-        grant(standalone)
+    for action, phrase in (("safe-pilot", contract.PRODUCTION_SERVICE_CONFIRMATION),
+                           ("attended-sustained", contract.APP_PRESSURE["attended-sustained"]),
+                           ("attended-2104", contract.ATTENDED_2104), ("roundtrip", None)):
+        with pytest.raises(ValueError, match="reserved"):
+            grant(dict(standalone, action=action, attended_confirmation=phrase))
+    for field, wrong in (("build_stamp", contract.HIL6E_V3_STAMP), ("sha256", contract.HIL6E_V3_IMAGE)):
+        changed = deepcopy(original)
+        candidate, = changed["pilot_candidates"]
+        candidate[field] = wrong
+        changed["development_artifact_sha256"] = candidate["sha256"]
+        changed["inhibited_pair"]["plan"]["candidate"] = candidate
+        with pytest.raises(ValueError):
+            grant(changed)
+
+
+def test_worker_rechecks_bench_source_before_install(rig, pilot):
+    rig.fault = "extra-change"
+    code, remote = rig.execute()
+    assert code != 0 and "Different inhibited source" in remote["failure"]
+    assert not pilot.downloads and not rig.pulses and not rig.workers
+
+
+def test_pair_image_does_not_extend_standalone_permissions(monkeypatch):
+    image = contract.INHIBITED_IMAGE
+    stamp = contract.INHIBITED_STAMP
+    candidate = dict(commit="f"*40, build_stamp=stamp, sha256=image)
+    monkeypatch.setattr(contract, "INHIBITED_PARENT", "c"*40)
+    assert contract.inhibited_plan(candidate)["admitted"]
+    assert contract.service_image_allowed(image, inhibited_pair=True)
+    assert not contract.service_image_allowed(image)
+    assert contract.peak_recorder(image) is None
+    for action in contract.APP_PRESSURE:
+        with pytest.raises(ValueError):
+            contract.app_pressure_preview(action, image)
+    for digest in (contract.HIL6E_V3_IMAGE, contract.HIL6E_RECORDER_IMAGE, contract.PRODUCTION_SERVICE_IMAGE,
+                   *contract.STAGED_IMAGES.values(), "0"*64):
+        assert not contract.service_image_allowed(digest, inhibited_pair=True)
+        assert not contract.inhibited_plan(dict(candidate, sha256=digest))["admitted"]
+    assert not contract.inhibited_plan(dict(candidate, build_stamp=contract.HIL6E_V3_STAMP))["admitted"]
+
+
+@pytest.mark.parametrize("change", ["parent", "extra", "firmware", "policy", "stamp", "hash", "release", None])
+def test_source_and_image_pins_checked_locally(monkeypatch, change):
+    parent, head = "a"*40, "b"*40
+    policy = "tools/hil_pilot_contract.py"
+    artifact = firmware.ARTIFACT_RELATIVE_PATH
+    release = b"Jan  1 2026 00:00:00\0"
+    image = b"Dec 20 2026 14:09:52\0"
+    monkeypatch.setattr(contract, "INHIBITED_PARENT", parent)
+    monkeypatch.setattr(contract, "INHIBITED_IMAGE", hashlib.sha256(image).hexdigest())
+    monkeypatch.setattr(contract, "INHIBITED_RELEASE", hashlib.sha256(release).hexdigest())
+    if change == "stamp":
+        monkeypatch.setattr(contract, "INHIBITED_STAMP", contract.HIL6E_V3_STAMP)
+
+    def read(repo, spec):
+        if spec.endswith(artifact):
+            if spec.startswith("v1.3.1:"):
+                return release + (b"x" if change == "release" else b"")
+            return image + (b"x" if change == "hash" else b"")
+        assert spec.endswith(policy)
+        if spec.startswith(parent):
+            return b"\nINHIBITED_PARENT = None\n"
+        return f'\nINHIBITED_PARENT = "{parent}"\n'.encode() + (b"x" if change == "policy" else b"")
+
+    def git(repo, cmd, *args):
+        if cmd == "merge-base":
+            return head
+        if cmd == "rev-list":
+            if args[-1] == parent:
+                return f"{parent} {'c'*40}"
+            return f"{head} {parent}" + (" " + parent if change == "parent" else "")
+        assert cmd == "diff"
+        if "--no-renames" in args:
+            if args[-1] == parent:
+                return artifact + ("\ntools/run_selftest.py" if change == "extra" else "")
+            return policy
+        return "firmware/Core/Src/main.c" if change == "firmware" and contract.INHIBITED_SOURCE in args else ""
+
+    monkeypatch.setattr(firmware, "_git_text", git)
+    monkeypatch.setattr(firmware, "_git_bytes", read)
+    def check():
+        return firmware.local_pilot_images([head], "v1.3.1", head, single_candidate=True,
+                                           production_service=True, inhibited_pair=True)
+    if change:
+        with pytest.raises(ValueError, match="inhibited"):
+            check()
+    else:
+        assert contract.inhibited_plan(check()[0])["admitted"]
+        for options in ({}, {"production_service": True}, {"pressure_trains": 1}):
+            with pytest.raises(ValueError, match="[Ii]nhibited"):
+                firmware.local_pilot_images([head], "v1.3.1", head, single_candidate=True, **options)
 
 
 def test_replay_rejects_mixed_or_incomplete_evidence(rig, pilot):
@@ -315,19 +437,22 @@ def test_replay_rejects_mixed_or_incomplete_evidence(rig, pilot):
             evidence.replay(changed, rig.plan, rig.key, remote["operator"], firmware.file_sha256(pilot.state))
 
 
-def test_preview_and_no_approved_build(monkeypatch, tmp_path, capsys):
-    assert contract.INHIBITED_BUILD is None
+def test_current_head_preview_and_no_standalone_grant(monkeypatch, tmp_path, capsys):
     head = firmware._git_text(firmware.REPO_ROOT, "rev-parse", "HEAD")
+    data = firmware._git_bytes(firmware.REPO_ROOT, f"{head}:{firmware.ARTIFACT_RELATIVE_PATH}")
     args = ["--pi-host", "offline.invalid", "--run-id", str(uuid4()), "--output-root", str(tmp_path),
             "--inhibited-pair-candidate", head]
     monkeypatch.setattr(runner, "execute", lambda *a, **kw: pytest.fail("must never dispatch"))
     assert runner.main([*args, "--dry-run"]) == 0
     plan = json.loads(capsys.readouterr().out)
-    assert plan["admitted"] is False and plan["reset"]["count"] == 1 and plan["pairs"] == 0
-    assert len(plan["items"]) == 2
+    reviewed = hashlib.sha256(data).hexdigest() == contract.INHIBITED_IMAGE
+    assert plan["reviewed_image"] is reviewed
+    assert plan["admitted"] is (reviewed and contract.INHIBITED_PARENT is not None)
+    assert len(plan["items"]) == 2 and plan["reset"]["count"] == 1 and plan["pairs"] == 0
     expiry = (datetime.now(timezone.utc) + timedelta(minutes=44)).isoformat()
+    grant = contract.PRODUCTION_SERVICE_CONFIRMATION if plan["admitted"] else contract.INHIBITED_CONFIRMATION
     assert runner.main([*args, "--execute", "--operator", "test", "--expires-utc", expiry,
-                        "--attended-confirmation", contract.INHIBITED_CONFIRMATION]) == 1
+                        "--attended-confirmation", grant]) == 1
     assert "No approved" in capsys.readouterr().err
     assert not list(tmp_path.iterdir())
 
@@ -402,6 +527,7 @@ def test_spent_reset_cannot_run_again_or_be_used_as_service(rig, pilot, monkeypa
 
 
 def test_no_live_admission_in_lower_wrapper(monkeypatch, capsys):
+    monkeypatch.setattr(contract, "INHIBITED_PARENT", None)
     monkeypatch.setattr(firmware, "run_remote_roundtrip", lambda **kw: pytest.fail("unexpected SSH"))
     assert firmware.main(["--action", "safe-pilot", "--bench-mode", "--execute",
         "--pi-host", "offline.invalid", "--candidate-commit", "b"*40, "--released-tag", "v1.3.1",

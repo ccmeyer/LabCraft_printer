@@ -74,18 +74,18 @@ def analyze(cases):
     return rows
 
 
-def collect(permit, session, folder):
+def collect(permit, session, folder, *, inhibited_pair=False):
     from tools import hil_pilot_contract as contract, run_selftest as uart
 
     bound = permit.binding
-    if (bound["suite"] != SUITE or not contract.service_image_allowed(bound["image"])
+    if (bound["suite"] != SUITE or not contract.service_image_allowed(bound["image"], inhibited_pair=inhibited_pair)
             or bound["machine_uuid"] != contract.LC001_MACHINE_UUID):
         raise ValueError("Wrong Production service permit or image")
     report = dict(session=session, suite=SUITE, binding=bound, cases=[], status="failed", host_checks=[])
     try:
         for case in CASES:
             permit.check()
-            if contract.performance_image(bound["image"]):
+            if inhibited_pair or contract.performance_image(bound["image"]):
                 # Includes the preceding SAFE witness. Never interrupt a report with a new HELLO.
                 time.sleep(contract.PERF_DRAIN_S)
                 permit.check()
@@ -103,7 +103,7 @@ def collect(permit, session, folder):
                 raise ValueError(f"{case}: reset checkpoint present")
             validate_case(case, raw, code)
         report["host_checks"] = analyze(report["cases"])
-        if contract.performance_image(bound["image"]):
+        if inhibited_pair or contract.performance_image(bound["image"]):
             time.sleep(contract.PERF_DRAIN_S)
         permit.check()
         report["status"] = "passed"
