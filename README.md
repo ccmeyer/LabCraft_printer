@@ -312,14 +312,52 @@ black-box snapshot. Compare these fields for the same reader generation.
 | Observation | How to interpret it |
 | --- | --- |
 | `reader_last_return_age_ms`, `reader_in_read_ms` | An ongoing read and the last return from the serial driver. A long gap can include thread scheduling delays. |
-| `raw_input_age_ms`, `decoder_rejection_age_ms`, `last_frame_age_ms` | Recent bytes with old validated traffic point to incomplete or rejected frames. Recent empty reads with old raw input indicate silence at the reader. |
+| `raw_input_age_ms`, `decoder_rejection_age_ms`, `validated_frame_age_ms` | Recent bytes with old validated traffic point to incomplete or rejected frames. Recent empty reads with old raw input indicate silence at the reader. `last_frame_age_ms` also accounts for connection grace. |
 | `reader_receive` | Cumulative reads, raw bytes, short and empty reads, buffered and discarded bytes, zero lengths, checksum errors, expired fragments, payload rejections, valid frames and completed handlers. Peak read time and time between reads are in nanoseconds. Raw serial contents are omitted. |
 | `pending_callbacks`, `last_callback_lag_ms` | Frames awaiting completion and the receive-to-callback delay for the last delivered frame. |
 | `qt_heartbeat_age_ms`, `watchdog_check_gap_ms` | Compare UI and watchdog delays with the reader timestamps. |
 
-Passive UI stack capture starts at one second. The most recent timestamped
-stack dump in `last_ui_stall` is limited to 64 KiB and can predate the fault.
-Compare timestamps before attributing a connection loss to a stall.
+Passive UI stack capture starts at one second. The local stack dump in
+`last_ui_stall` is limited to 64 KiB. Support ZIPs retain the stall's timing
+and omit the stack. Compare timestamps before attributing a loss to a stall.
+
+#### Reading a reset or connection loss bundle
+
+Open `manifest.json` in the exported ZIP (`reset_debug_bundle_v2`). Start
+with the one `primary_trigger` entry. Its snapshot ID, app session and reader
+generation must match the incident. A reader generation starts with a new
+serial reader. Repeating HELLO on the same reader keeps that generation.
+`same_generation_context` and `historical_context` are supporting evidence.
+Older unscoped bundles lack that guarantee. If `capture.primary_missing` is
+true, check `missing_files`. A pending write may finish before a second export.
+Keep the original ZIP and never substitute an earlier file for the trigger.
+
+In `host_black_box_v3`, read `incident.connection`, `incident.gaps` and
+`transport.response_observation` together. Use monotonic times within one
+app session and UTC for correlation. `mcu_log_history` contains only the
+current reader interval. `retained_mcu_log_history` is stale. Startup and
+repeated reset reports are historical evidence. A reset request records
+intent. Only an observed increase in the MCU boot count confirms a later
+boot between observations. It cannot place a reboot at the moment of a loss.
+A falling or absent counter leaves the timing unresolved.
+
+`incident.execution.receipt` reports valve timer starts, completions and
+the last verified phase when available. A missing receipt leaves progress
+unknown. Counts do not measure liquid delivery. The app version comes from
+startup. Firmware identity is available only from a validated launch binding.
+An unknown identity requires independent verification.
+
+Fault handling queues local evidence without waiting for disk. Four writes
+can wait behind one active job. Abrupt shutdown may lose pending writes.
+Snapshots are capped at 2 MiB each and recording stops at 256 JSON files or
+64 MiB in the existing black-box directory. The reset JSONL stops at 2 MiB.
+Archive existing logs securely before freeing space. The app never rotates
+them automatically. The ZIP includes up to eight snapshots and the last 32
+eligible reset history rows from a 128 KiB tail for reset exports. Look for
+truncation flags. Share the ZIP instead of raw local logs. It uses hashed
+experiment references and omits free text, source paths and hostnames.
+MCU text is reduced to technical keywords. No hardware is required for
+`tests/test_incident_evidence.py`.
 
 Focused no-hardware regression checks for this behavior:
 

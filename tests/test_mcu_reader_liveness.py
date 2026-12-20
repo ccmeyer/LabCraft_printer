@@ -523,7 +523,7 @@ def test_stale_queued_status_cannot_mask_real_silence(qapp, test_profile, tmp_pa
     assert machine._tx_paused and not machine._transport_ready
     assert not machine.command_queue.queue
     assert machine.ser.is_open and not machine.ser.writes
-    observation = _read_single_snapshot(tmp_path)["trigger"]
+    observation = _read_single_snapshot(machine, tmp_path)["trigger"]
     assert observation["last_frame_age_ms"] == 3000
     assert observation["main_thread_frame_age_ms"] < 2500
 
@@ -636,7 +636,7 @@ def test_timeout_distinguishes_receive_stages_with_responsive_ui(
     assert not lost and machine._transport_ready
     machine._check_mcu_response_health(now_ns=now)
     assert len(lost) == 1 and not machine._transport_ready and not machine.ser.writes
-    obs = _read_single_snapshot(tmp_path)["trigger"]
+    obs = _read_single_snapshot(machine, tmp_path)["trigger"]
     state = obs["reader_receive"]
     assert obs["qt_heartbeat_age_ms"] < 1 and obs["last_frame_age_ms"] == 2500
     assert state["raw_bytes"] == len(stream) and state["frame_count"] == 0

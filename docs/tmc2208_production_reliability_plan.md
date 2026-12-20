@@ -926,6 +926,38 @@ Keep current and retained MCU logs separate by connection generation. Timestamp 
 
 Reconstruct a prior home failure followed by two connection losses. Prove old evidence cannot masquerade as a new fault. Label gaps and truncation, bound storage, redact sensitive details and ensure capture failure cannot delay containment.
 
+**M8 local implementation complete.** The two earlier communication-loss
+snapshots could select the same cached teardown log and reset record. The
+host now starts an interval for each serial reader, timestamps log entries
+and reports, and captures the current queue, pressure and command state
+before teardown. Startup reports, reset requests and retained faults have
+their own provenance. Only a rising MCU boot count establishes a later boot
+between observations. A reconnect alone gives no such evidence.
+
+The machine and controller hand bounded snapshots and reset history to a
+background writer. The existing export actions create a redacted ZIP with
+the incident ID, matching reader interval and app session. A missing or
+mismatched capture leaves an explicit gap. The export carries the app
+version, verified launch identity when available, UI and reader timing,
+calibration references and reported valve starts and completions. Missing
+receipts remain unknown. See the [support bundle guide](../README.md#reading-a-reset-or-connection-loss-bundle)
+for interpretation, privacy limits, storage caps and pending writes.
+
+**Windows verification.** All 452 distinct selected cases passed with no
+failures or skips. The 226 capture, controller, recovery and UI cases include
+10 new incident tests. Another 99 cover serial reception and retries, 124
+cover application construction, authorization, interruption and dispense
+recovery, and three exercise the simulated disconnect workflow. The startup
+report and home failure remained historical through two later losses, each
+with its own primary snapshot. Tests also covered stale callbacks, partial
+receipts, damaged files, a blocked disk and a full writer queue. LAB-112
+records the exact revision and archived reports. Physical comparison with
+the candidate remains pending. No printer or firmware changes were needed.
+
+**Rollback.** Revert the M8 application commit before deployment and retain
+all existing evidence. The earlier exporter lacks the new attribution and
+redaction safeguards. Review older bundles before sharing.
+
 ### 9 — Qualify the combined release on production-equivalent TMC2208 hardware
 
 [LAB-113](https://linear.app/labcraft-workspace/issue/LAB-113/9-qualify-the-combined-release-on-production-equivalent-tmc2208) · Requires 1B, 2C, 4, 5, 6B, 7B, 8

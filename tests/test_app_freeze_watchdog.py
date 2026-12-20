@@ -123,4 +123,5 @@ def test_stall_retains_bounded_utf8_evidence_for_fault_snapshot(monkeypatch):
     assert len(stall["thread_dump"].encode("utf-8")) == 65536
     assert stall["truncated"]
     assert stall["monotonic_ns"] == 102_000_000_000
+    assert stall["duration_ms"] == 2000
     assert written == [dump]
