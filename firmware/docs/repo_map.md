@@ -327,7 +327,8 @@ Script notes:
 
 - `run_fw_checks.ps1` currently chains:
   1. `firmware/scripts/run_fw_unit_tests.ps1`
-  2. `firmware/scripts/build_firmware_headless.ps1`
+  2. `firmware/scripts/build_firmware_headless.ps1` with a [linked main stack check](../../docs/m9c5_main_stack.md) before copying Debug Production, Pressure, PressureLimitRefuel and PressureLimitPrint images.
+  3. The existing task and resource check for Production.
 - `run_fw_unit_tests.ps1` uses CMake in `firmware/tests_host` and runs `fw_tests*.exe` from `firmware/tests_host/build`.
 - `build_firmware_headless.ps1` clean-builds the CubeIDE project. Default Debug updates the tracked Production image. Pressure and PressureHome use isolated projects and distinct files in `artifacts/pressure/`. Developer uses `artifacts/developer/`. [Build commands and output paths](../../README.md#firmware-local-checks)
 - PressureLimitRefuel (3) and PressureLimitPrint (4) use distinct, ignored pressure artifacts and the standard passive service suite. `PressureLimitDiagnostic.h` drives the selected vented move and watches the real switch inputs. `PressureLimitTrial.h` sets the fixed per-channel pulse width and budget and tracks origin, timer counts and continuation across Stepper, PressureRegulator and Printer. [Staged qualification](../../docs/pi_development_workflow_plan.md#staged-automatic-home)

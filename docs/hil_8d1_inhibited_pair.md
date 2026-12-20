@@ -76,13 +76,34 @@ work allowance leaves 180 s for setup and overhead. The owner checks
 the remaining suffix before each slot. These are conservative admission
 limits. No physical duration or time saving has been measured.
 
+## M9C.5 integration review
+
+The HIL branch integrated [M9C.5](m9c5_main_stack.md) at `d54e4bd3`
+with HIL-8D.1 at `0ddd2018`. All four fresh Debug images match the
+M9C.5 binaries after accounting for their build timestamps. The linked
+main stack is 2,048 bytes and the C heap ceiling is `0x2001f800`.
+The smallest modeled margin is 192 bytes. Actual main stack and C heap
+peaks remain unmeasured. FreeRTOS task watermarks cannot fill that gap.
+
+| Integrated build | Embedded stamp | SHA-256 |
+| --- | --- | --- |
+| Production | Dec 20 2026 14:09:41 | `75d2cef78ec53b61c348582fa4d11ab3c8ae9c890ce37d17b4545e627971f828` |
+| Pressure v3 | Dec 20 2026 14:09:52 | `fe1853709d5446168c7cc971f924eb096fccabffb8320e418ab81f6a2f3bf450` |
+| PressureLimitRefuel | Dec 20 2026 14:10:03 | `0b8e3c5743f5310dc962fa72ce60473064b4dc85620496bba4e97592990baf99` |
+| PressureLimitPrint | Dec 20 2026 14:10:14 | `da9b77d77d24234349703a855a352f424db190226748aa465c3db3ca287ce097` |
+
+Each gate passed 615 host tests. The integrated ELFs, maps, binaries
+and logs are under `C:\Users\conar\LabCraft-verification\HIL-M9C5-0ddd2018-d54e4bd3`.
+Only Production is tracked here. The original HIL-8D.1 results below
+describe the pre-merge build. Reverting the integration with the HIL
+parent would restore the undersized stack. Keep that image off the bench.
+
 ## What remains before hardware
 
-- Resolve and independently review the main stack reservation change on
-  the integrated source. Rebuild and validate the exact candidate. The
-  pair admission pin is empty. The old recorder and this milestone's
-  Production binary cannot opt in. Enabling a reviewed image requires
-  a separate code review, publication, preflight and fresh grant.
+- Review and pin the exact Pressure v3 bench image, source, service and
+  permitted actions. The pair admission pin is empty. Enabling the
+  inhibited pilot requires separate review, publication, preflight and
+  fresh authority. No powered test or qualification is authorized.
 - Review the proposed reset signature. Require one new boot and matching
   pin cause in the startup report and result 1041. The
   [boot code](../firmware/Core/Src/main.c) can request another software
