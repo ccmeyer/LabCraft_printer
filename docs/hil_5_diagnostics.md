@@ -108,6 +108,10 @@ observation cannot explain the longer app run.
 
 ## Smallest useful instrumentation experiment
 
+> [HIL-6D](hil_6d_timing.md) implements this proposal in a local Pressure
+> build and compares it offline with full synthetic traces. The hardware
+> experiment and the original timing review remain open.
+
 Use the [offline prototype](../tools/qualification/hil/peaks.py) as a design
 test. It reproduced the short-run adjacent, print and refuel maxima of
 63.246, 74.725 and 91.981 ms. A synthetic 400-start test compares all three

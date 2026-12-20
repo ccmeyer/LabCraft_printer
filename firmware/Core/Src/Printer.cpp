@@ -126,14 +126,34 @@ bool pulseClockRunning() {
   return (TIM5->CR1 & TIM_CR1_CEN) && TIM5->PSC == 89u && TIM5->ARR == UINT32_MAX;
 }
 
+#if LC_PRESSURE_QUALIFICATION == 1
+// Keep the control sample off the cadence path's stack. A plain freshness
+// rejection provides no independent readiness information, so log Mixed.
+bool appPressureFresh(uint8_t port) {
+  const auto* sensor = PressureSensor::instance();
+  const bool fresh = sensor && sensor->getControlSample(port).freshAt(HAL_GetTick());
+  if (!fresh) PressureProbe::missedFreshness(port);
+  return fresh;
+}
+#endif
+
 bool freshPressure(uint8_t port, PressureCadencePulse* row = nullptr) {
+#if LC_PRESSURE_QUALIFICATION == 1
+  if (!row) return appPressureFresh(port);
+#else
   const auto* sensor = PressureSensor::instance();
   if (!row) return sensor && sensor->getControlSample(port).freshAt(HAL_GetTick());
+#endif
   PressureAdmission sample{};
   const auto* reg = PressureRegulator::tryGet(port);
   if (!reg) return false;
   reg->isPressureOk(&sample);
-  if (!sample.fresh) row->observe(sample, false);
+  if (!sample.fresh) {
+    row->observe(sample, false);
+#if LC_PRESSURE_QUALIFICATION == 1
+    PressureProbe::poll(port, sample, false);
+#endif
+  }
   return sample.fresh;
 }
 
@@ -159,10 +179,19 @@ bool Printer::clearTimerFaultIfIdle() {
 
 bool Printer::startPressurePulses(bool print, bool refuel, bool requireReady, PressureCadencePulse* row) {
   PressureAdmission sample{};
+#if LC_PRESSURE_QUALIFICATION == 1
+  uint32_t startTick = 0;
+#endif
   auto eligible = [&](uint8_t port) {
     const auto* regulator = PressureRegulator::tryGet(port);
     if (!requireReady) return regulator && regulator->pressurePathAvailable() && freshPressure(port);
+#if LC_PRESSURE_QUALIFICATION == 1
+    // Observe the same decision. A synthetic cadence row here would also
+    // change the lease checks and the valve admission path for app commands.
+    const bool ok = regulator && regulator->isPressureOk(&sample);
+#else
     const bool ok = regulator && regulator->isPressureOk(row ? &sample : nullptr);
+#endif
     if (row) row->observe(sample, ok);
     return ok;
   };
@@ -200,7 +229,12 @@ bool Printer::startPressurePulses(bool print, bool refuel, bool requireReady, Pr
   const bool started = allowStart && startEligiblePressurePulses(print, refuel, eligible, start);
   if (started && requireReady) {
     _pairedClock.started(TIM5->CNT);
+#if LC_PRESSURE_QUALIFICATION == 1
+    startTick = HAL_GetTick();
+    if (row) row->timerStarted(sample, startTick, _pairedClock.lastUs);
+#else
     if (row) row->timerStarted(sample, HAL_GetTick(), _pairedClock.lastUs);
+#endif
   }
 #if LC_PRESSURE_QUALIFICATION
   if (row && started) {
@@ -221,6 +255,13 @@ bool Printer::startPressurePulses(bool print, bool refuel, bool requireReady, Pr
   if (started && requireReady) PressureProbe::pulse(print ? 0 : 1, _pairedClock.lastUs);
 #endif
   taskEXIT_CRITICAL();
+#if LC_PRESSURE_QUALIFICATION == 1
+  // Account for the final check after leaving the timer critical section.
+  if (started && requireReady)
+    PressureProbe::started(print ? 0 : 1, sample, startTick, _pairedClock.lastUs);
+  else if (requireReady && allowStart)
+    PressureProbe::poll(print ? 0 : 1, sample, false);
+#endif
   return started;
 }
 
@@ -578,7 +619,8 @@ void Printer::taskLoop() {
       if (periodTicks == 0) periodTicks = 1;
       const bool paired = cmd.mode == PulseMode::BOTH && LC_PRESSURE_PORTS > 1;
 #if LC_PRESSURE_QUALIFICATION == 1
-      PressureProbe::newTrain();
+      PressureProbe::newTrain(paired && rateHz == 20u && cmd.count == (_cadence.active ? 10u : 200u)
+                              ? cmd.count : 0u);
 #endif
       const uint32_t spacingUs = paired ? PairedPulseClock::intervalUs(rateHz) :
 #if LC_STAGED_LIMIT
@@ -633,6 +675,9 @@ void Printer::taskLoop() {
         if (!waitForWindow(0u, false, true)) return false;
         const bool done = (timer->Instance->SR & TIM_SR_UIF) != 0u;
         if (_cadence.active && _cadence.size) _cadence.rows[_cadence.size - 1].completed = done;
+#if LC_PRESSURE_QUALIFICATION == 1
+        PressureProbe::finished(timer == _htimPrint ? 0u : 1u, done);
+#endif
 #if LC_STAGED_LIMIT
         taskENTER_CRITICAL();
         if (limitTrial().active()) limitTrial().finish(done);
@@ -684,7 +729,12 @@ void Printer::taskLoop() {
             pressureWait = {};
           }
           PressureAdmission sample{};
+#if LC_PRESSURE_QUALIFICATION == 1
+          const bool ready = reg.isPressureOk(&sample);
+          PressureProbe::poll(print ? 0 : 1, sample, ready);
+#else
           const bool ready = reg.isPressureOk(row ? &sample : nullptr);
+#endif
           if (row) row->observe(sample, ready);
           if (ready && reg.beginDispenseQuiet(0)) {
             if (!print) vTaskDelay(pdMS_TO_TICKS(PairedPulseClock::RefuelPrepUs / 1000u));

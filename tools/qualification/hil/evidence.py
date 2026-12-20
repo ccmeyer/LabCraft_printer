@@ -95,6 +95,7 @@ def replay(case, folder):
             raise ValueError("Python assertions disabled, remove -O or PYTHONOPTIMIZE")
         plan = case.plan()
         report["plan_sha256"] = _sha(evidence_bytes(plan.preview()))
+        version = 1  # All approved historical images use the original logger.
         if (folder / "simulation.json").exists():
             report["source"] = "synthetic"
             if (folder / "timing.json").exists():
@@ -105,6 +106,7 @@ def replay(case, folder):
                 raise ValueError("Wrong simulation case or revision")
             events, ids, original = saved["events"], saved["ids"], None
             expected = {"sha256": saved["log_sha256"]}
+            version = saved.get("recorder_version", 1)
         else:
             events, ids, original, expected = _archive(folder, plan, report)
 
@@ -121,7 +123,14 @@ def replay(case, folder):
         if original is not None and original != checks:
             raise ValueError("Recalculated stages disagree with archived checks")
         pairs = reference.PAIRS if plan.action == reference.SUSTAINED else 0
-        log_data = pressure_performance_log.verify(log, ids, app_pairs=pairs)
+        log_data = pressure_performance_log.verify(log, ids, app_pairs=pairs, recorder_version=version)
+        if version == 2:
+            from .peaks import compare_trace
+            trace = _load(folder / "pulses.json", report)
+            if not pairs or report["inputs"]["pulses.json"] != saved["pulses_sha256"]:
+                raise ValueError("Unbound synthetic peak reference")
+            compare_trace(log_data["sessions"][1], trace)
+            report["trace_comparison"] = "matched synthetic pulses"
         if (log_data["sha256"] != expected["sha256"] or log_data["sha256"] != report["inputs"][log.name]
                 or (original is not None and log_data["sessions"] != expected["sessions"])):
             raise ValueError("Recorder differs from saved evidence")

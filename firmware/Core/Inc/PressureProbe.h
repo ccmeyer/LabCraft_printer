@@ -6,6 +6,7 @@
 // compile out the calls, data, extra queue timestamps and log export.
 #if LC_PRESSURE_QUALIFICATION == 1
 #include "PressurePerformance.h"
+struct PressureAdmission;
 
 namespace PressureProbe {
 using PressurePerformance::Stamp;
@@ -30,7 +31,11 @@ void result(uint8_t chunk, Tx tx, bool success);
 void loop(uint8_t port, bool restart = false);
 void sensor(uint8_t port, bool accepted);
 void denied(uint8_t port, Hold reason);
-void newTrain();
+void newTrain(unsigned peakPairs);
+void missedFreshness(uint8_t port);
+void poll(uint8_t port, const PressureAdmission& sample, bool ready);
+void started(uint8_t port, const PressureAdmission& sample, uint32_t tick, uint32_t us);
+void finished(uint8_t port, bool done);
 void pulse(uint8_t port, uint32_t startUs);
 void section(Section site, uint32_t startUs);
 }

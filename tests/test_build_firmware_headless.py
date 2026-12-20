@@ -16,7 +16,8 @@ ORIGINAL = b'<project env-hash="old"><language id="original"/></project>\n'
 COMMON = b"fw_build_info\0pressure_recovery_trace_custom\0"
 SWEEP = b"pressure_sweep_summary_s2301"
 PROBE = b"pressure_session_probe"
-PERF = b"[Perf] %u begin v=1 \0[Perf] %u end id="
+PERF = (b"[Perf] %u begin v=2 \0[Perf] %u end id="
+        b"\0[Perf] %u peaks pairs=\0[Perf] %u peak %u id=")
 
 
 @pytest.fixture
@@ -57,6 +58,8 @@ out.parent.mkdir(exist_ok=True)
 """ + f"""summary = {PERF!r} if perf else b''
 if mode == 'partial-perf':
     summary = summary.split(bytes(1))[0]
+if mode == 'missing-windows':
+    summary = summary.split(b'[Perf] %u peak %u')[0]
 image = {COMMON!r} + marker + ({SWEEP!r} if dev else b'')
 image += {PROBE!r} if dev or pressure and mode != 'ignored' else b''
 image += b'home_2104=1' if home != (mode == 'swap-home') else b''
@@ -128,7 +131,7 @@ def test_pressure_profile_is_isolated_and_checked_before_publication(builder):
     args = ("-DiagnosticsProfile", "Pressure")
     result = run(*args)
     assert result.returncode == 0, result.stdout + result.stderr
-    for mode in ("ignored", "wrong-profile", "oversize", "failure", "swap-perf", "partial-perf"):
+    for mode in ("ignored", "wrong-profile", "oversize", "failure", "swap-perf", "partial-perf", "missing-windows"):
         assert run(*args, mode=mode).returncode != 0
     for profile in ("Production", "Developer", "PressureHome", "PressureLimitPrint", "PressureLimitRefuel"):
         assert run("-DiagnosticsProfile", profile, mode="swap-perf").returncode != 0

@@ -796,6 +796,10 @@ The M4.5C recorder build keeps one timing summary when the collector repeats
 its initial HELLO for the same run. Continue to reject missing generations
 or nonzero flags. The passive and powered grants remain separate.
 
+The [HIL-6D timing example](tools/qualification/hil/README.md#replay-a-delayed-pulse)
+uses synthetic data and the version 2 Pressure debug log offline. The new
+Pressure build has no bench approval. Existing attended images use version 1.
+
 The [attended app pressure checks](docs/pi_development_workflow_plan.md#attended-app-pressure-checks)
 reuse the recorder image and isolated app runner. Use `--startup-candidate`
 for one dry vacuum transition and `--sustained-candidate` for one 200-pair

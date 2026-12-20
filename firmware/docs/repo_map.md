@@ -152,6 +152,12 @@ CLEAR and verified homing of both regulators. See the
 
 `PressurePerformance.h` holds the fixed-size timing and counter calculations. `PressureProbe.h` and `PressureProbe.cpp` connect them to the standard Pressure build only. Comm, Orchestrator, PressureSensor, PressureRegulator, Printer and Stepper supply observations. The orchestrator collects the task inventory after shutdown and sends the [performance summary](../../docs/tmc2208_production_reliability_plan.md#45b--add-lightweight-diagnostic-measurements) to the debug logger. The summary has no control authority.
 
+In the standard Pressure build, [PressurePeaks.h](../Core/Inc/PressurePeaks.h)
+records the ending pulses of the largest adjacent and same-valve gaps.
+Printer supplies readiness, timer-start and completion observations. The
+probe exports [numbered v2 lines](../../docs/hil_6d_timing.md) after BYE_DONE.
+The app workload still has no diagnostic cadence row.
+
 For the standard Pressure build, Diagnostics also snapshots the pressure watchdog and probe counters at 2104 idle and on both sides of trace export. Trace chunks use the existing cooperative result priority and timeout. A failed chunk ends export. See [capture and interpretation](../../docs/pi_development_workflow_plan.md#pressure-performance-capture).
 
 Only in that build, the receive interrupt marks consecutive collector identity HELLOs in the internal acknowledgment queue. Any other command or failure to queue a HELLO acknowledgment breaks the sequence. When the orchestrator handles a repeat for the same nonzero run within eight seconds of opening the recording, the probe preserves the original generation, clock, counters and error flags. It still measures and sends each acknowledgment. A new HELLO during an active recording outside those conditions marks an interruption. After shutdown, the next greeting starts a new recording. This affects no command, recovery or self-test admission decision.

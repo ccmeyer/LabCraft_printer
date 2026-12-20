@@ -10,7 +10,8 @@
 // Offline-testable accumulator. No hardware, allocation, formatting or blocking.
 namespace PressurePerformance {
 enum Error : uint32_t {
-  Saturated = 1, Clock = 2, StackInventory = 4, InFlight = 8, Interrupted = 16
+  Saturated = 1, Clock = 2, StackInventory = 4, InFlight = 8, Interrupted = 16,
+  InvalidPeaks = 32
 };
 enum Interval : uint8_t {
   LoopP, LoopR, FreshP, FreshR, Dispatch, AckWait, StatusTx, StatusGap,

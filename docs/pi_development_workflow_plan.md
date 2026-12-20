@@ -1037,6 +1037,12 @@ Do not power-cycle the controller to remove a fault.
 
 ### Pressure performance capture
 
+The [HIL-6D offline experiment](hil_6d_timing.md) adds a version 2 shutdown
+log to new standard Pressure builds. The attended workflow still expects
+version 1 from the pinned images below. A version 2 build needs separate
+candidate review and admission. No grant, wrapper argument, command frame,
+SAFE inventory or restoration step changes.
+
 Only the M4.5C Pressure images pinned by `M45_PRESSURE_IMAGE`, `M45_EXPORT_IMAGE`,
 `M45_STARTUP_IMAGE`, `M45_RECOVERY_IMAGE` and `M45_RECORDER_IMAGE` add automatic
 USART1 observation to the timed passive and open-air 2104 procedures. Keep the

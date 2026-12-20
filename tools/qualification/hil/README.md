@@ -64,6 +64,23 @@ screen peak gaps, rate and selected latency measurements. Host ACK and status
 peaks appear in both modes. Only archived bench runs use Pi host timing thresholds.
 Stalls and stage deadlines apply in both modes.
 
+## Replay a delayed pulse
+
+Use the version 2 [HIL-6D experiment](../../../docs/hil_6d_timing.md) to see
+how one delayed start can affect both same-valve intervals. The synthetic
+workload deliberately returns exit code 2 for review. Both commands run offline.
+
+```powershell
+$trial = .\env\Scripts\python.exe -m tools.qualification.hil simulate sustained --peaks | ConvertFrom-Json
+$trial.peak_windows.print.ending_pulses | Format-Table ordinal,gap_us,reg_ms,stale_ms,mixed_ms,other_ms,start_age
+.\env\Scripts\python.exe -m tools.qualification.hil replay sustained $trial.folder
+```
+
+The example checks the numbered log against all 400 starts in `pulses.json`.
+Its per-pulse waits are invented. Earlier captures retain their original
+aggregate checks. The attended wrapper still requires the approved version 1
+image. There is no live `--peaks` option.
+
 ## Attended pressure cases
 
 Only `startup` and `sustained` are connected to the existing
@@ -112,7 +129,7 @@ cannot prove endpoint or transition parity.
 
 [Factory checks](factory.py) compare independent observations against
 the 2002 and 2214/2215 summaries. The [pulse analysis](peaks.py) accepts
-verified short-run observations or synthetic time series for sizing only.
+verified short-run observations, synthetic time series and version 2 peak records.
 See [the examples and failure cases](../../../tests/test_hil_assessment.py).
 No additional live cases or permissions are introduced.
 
@@ -194,7 +211,7 @@ and loss of a later dispute on storage failure. Use the [unmasked run](../../../
 to verify a correction.
 
 For focused checks run
-`.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests/test_hil_recovery_boundaries.py','tests/test_hil_experiment_recovery.py','tests/test_hil_reliability.py','tests/test_hil_offline.py','tests/test_hil_assessment.py','tests/test_hil_comparisons.py','tests/test_hil_tracked_array.py','tests/test_hil_integration.py','tests/test_app_pressure.py','tests/test_pressure_performance_log.py')`.
+`.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests/test_hil_peak_log.py','tests/test_hil_recovery_boundaries.py','tests/test_hil_experiment_recovery.py','tests/test_hil_reliability.py','tests/test_hil_offline.py','tests/test_hil_assessment.py','tests/test_hil_comparisons.py','tests/test_hil_tracked_array.py','tests/test_hil_integration.py','tests/test_app_pressure.py','tests/test_pressure_performance_log.py')`.
 The [combined firmware gate](../../../firmware/AGENTS.md) still applies to HIL tooling changes.
 The existing attended wrapper remains the only supported live pressure entrypoint.
 No firmware test has been removed. Rollback consists of reverting this isolated tooling

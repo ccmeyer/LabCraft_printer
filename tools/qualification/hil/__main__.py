@@ -16,6 +16,8 @@ def main():
     for mode in ("preview", "simulate", "replay"):
         sub = modes.add_parser(mode)
         sub.add_argument("case", choices=sorted(CASES))
+        if mode == "simulate":
+            sub.add_argument("--peaks", action="store_true", help="synthetic sustained timing review")
         if mode == "replay":
             sub.add_argument("folder", type=Path)
     args = parser.parse_args()
@@ -30,7 +32,7 @@ def main():
         folder = Path(tempfile.mkdtemp(prefix="labcraft-hil-sim-"))
         try:
             with (folder / "application.txt").open("x", encoding="utf-8") as stream, redirect_stdout(stream):
-                simulate(case, folder)
+                simulate(case, folder, peaks=args.peaks)
         except Exception as exc:
             report = dict(case=case.name, revision=case.revision, source="synthetic", authority="offline only",
                           status="failed", error=f"{type(exc).__name__} {exc}")

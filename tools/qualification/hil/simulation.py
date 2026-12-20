@@ -10,8 +10,10 @@ from ..app_mcu_report import evidence_bytes
 from .. import app_pressure_report as reference
 
 
-def simulate(case, folder):
+def simulate(case, folder, *, peaks=False):
     plan = case.plan()
+    if peaks and plan.action != reference.SUSTAINED:
+        raise ValueError("The peak fixture requires the sustained case")
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     interface = str(Path(__file__).resolve().parents[3] / "FreeRTOS-interface")
     if interface not in sys.path:
@@ -59,10 +61,21 @@ def simulate(case, folder):
     # No instrument is attached. Generate a separately identified parser fixture.
     ids = [11, trace.events[0]["seq"], 12]
     pairs = reference.PAIRS if plan.action == reference.SUSTAINED else 0
-    log = perf_data(ids, pairs).encode("ascii")
+    metadata = {}
+    if peaks:
+        from tests.fakes.pressure_log import peak_fixture
+        raw, pulses = peak_fixture(ids)
+        log = raw.encode("ascii")
+        reference_bytes = evidence_bytes(pulses)
+        with (folder / "pulses.json").open("xb") as stream:
+            stream.write(reference_bytes)
+        metadata.update(recorder_version=2, pulses_sha256=hashlib.sha256(reference_bytes).hexdigest())
+    else:
+        log = perf_data(ids, pairs).encode("ascii")
     with (folder / "pressure-performance.log").open("xb") as stream:
         stream.write(log)
     with (folder / "simulation.json").open("xb") as stream:
         stream.write(evidence_bytes(dict(source="synthetic", case=case.name, revision=case.revision,
                                          plan_sha256=hashlib.sha256(evidence_bytes(plan.preview())).hexdigest(),
-                                         events=trace.events, ids=ids, log_sha256=hashlib.sha256(log).hexdigest())))
+                                         events=trace.events, ids=ids, **metadata,
+                                         log_sha256=hashlib.sha256(log).hexdigest())))

@@ -149,8 +149,20 @@ INTERVALS = "loopP loopR freshP freshR dispatch ackwait statusTx statusGap pulse
 SECTIONS = "sample target response quiet recovery admission arm".split()
 
 
-def verify(path, runs, *, open_air=False, export_points=False, app_pairs=None):
+def verify(path, runs, *, open_air=False, export_points=False, app_pairs=None, recorder_version=1):
     """Replay only after restoration. Missing, interrupted or mixed sessions never qualify."""
+    # Existing approved images emit v1. Only an explicit offline caller requests v2.
+    if type(recorder_version) is not int or recorder_version not in (1, 2):
+        raise ValueError("Unsupported pressure recorder")
+    v2 = recorder_version == 2
+    if v2:
+        if __package__:
+            from .qualification.hil.peaks import read_windows
+        else:
+            from qualification.hil.peaks import read_windows
+        if (any(type(r) is not int or not 0 < r < 2**32 for r in runs)
+                or (open_air and (len(runs) < 3 or len(runs) % 2 == 0 or not export_points))):
+            raise ValueError("Invalid v2 recorder identities or workload")
     if app_pairs is not None and (type(app_pairs) is not int or app_pairs not in (0, 200)
                                   or open_air or export_points or len(runs) != 3):
         raise ValueError("Invalid pressure app workload")
@@ -173,7 +185,7 @@ def verify(path, runs, *, open_air=False, export_points=False, app_pairs=None):
             return match.groups()
 
         identity = f"id={run} generation={generation}"
-        elapsed, = take(r"begin v=1 " + identity + r" ms=(\d+) flags=0")
+        elapsed, = take(f"begin v={recorder_version} " + identity + r" ms=(\d+) flags=0")
         heap, minimum, scan, tasks, retired, words = map(int, take(
             r"memory heap=(\d+) minimum=(\d+) scan_us=(\d+) tasks=(\d+) flash_n=(\d+) flash_words=(\d+)"))
         app_work = app_pairs is not None and generation == 2
@@ -193,19 +205,30 @@ def verify(path, runs, *, open_air=False, export_points=False, app_pairs=None):
             value, fired = take(fr"port={port} rejects=(\d+) starts=(\d+) holds=\d+(?:,\d+){{6}}")
             rejects.append(int(value))
             starts.append(int(fired))
-        totals = []
+        totals, tails = [], {}
         for name in INTERVALS:
             count, low, mean, high, bins = take(name + r" n=(\d+) us=(\d+),(\d+),(\d+) bins=(\d+(?:,\d+){5})")
             if sum(map(int, bins.split(","))) != int(count):
                 raise ValueError("Inconsistent interval histogram")
-            if app_pairs is not None:
+            if app_pairs is not None or v2:
+                frequencies = list(map(int, bins.split(",")))
+                tails[name] = frequencies[-1]
+                if v2 and name in ("phase", "pulseP", "pulseR") and (
+                        any(frequencies[:4]) or bool(tails[name]) != (int(high) > 50000)
+                        or (int(count) and bool(frequencies[4]) != (int(low) <= 50000))
+                        or (not int(count) and int(high))):
+                    raise ValueError("Invalid pulse histogram")
                 if not int(low) <= int(mean) <= int(high):
                     raise ValueError("Invalid app pressure interval")
                 gaps[name] = dict(n=int(count), min_us=int(low), mean_us=int(mean), max_us=int(high))
             if name in ("freshP", "freshR"):
                 totals.append((int(count), int(high)))
+        critical = {}
         for name in SECTIONS:
-            take("critical " + name + r" n=\d+ us=\d+,\d+,\d+")
+            n, low, mean, high = map(int, take("critical " + name + r" n=(\d+) us=(\d+),(\d+),(\d+)"))
+            if v2 and (not low <= mean <= high or (not n and high)):
+                raise ValueError("Invalid critical section timing")
+            critical[name] = (n, high)
         points = []
         if export_points and open_air and generation >= 3 and generation % 2 == 1:
             # Initial SAFE, then one SAFE probe and one FULL workload per train.
@@ -220,10 +243,21 @@ def verify(path, runs, *, open_air=False, export_points=False, app_pairs=None):
                                for p, (n, high) in enumerate(totals))):
                     raise ValueError("Inconsistent pressure export snapshot")
                 points.append(point)
-        take(r"updates n=\d+ us=\d+,\d+\.\d{3},\d+")
+        updates, low, mean, fraction, high = map(int, take(r"updates n=(\d+) us=(\d+),(\d+)\.(\d{3}),(\d+)"))
+        if v2:
+            train = open_air and generation >= 3 and generation % 2 == 1
+            pairs = 10 if train else app_pairs if app_work else 0
+            windows = read_windows(take, identity, pairs, starts, gaps, tails)
+            if (not updates or not low * 1000 <= mean * 1000 + fraction <= high * 1000
+                    or (pairs and critical["admission"][0] < 2 * pairs)):
+                raise ValueError("Incomplete recorder cost evidence")
         take("end " + identity + " flags=0")
         summaries.append(dict(run_id=run, generation=generation, elapsed_ms=int(elapsed),
                               minimum_heap_bytes=minimum, scan_us=scan, stack_words=stack))
+        if v2:
+            summaries[-1].update(recorder_version=2, peak_windows=windows, starts=starts,
+                                 intervals=gaps, update_max_us=high,
+                                 critical_max_us={key: timing[1] for key, timing in critical.items()})
         if app_pairs is not None:
             count = app_pairs if app_work else 0
             if starts != [count, count] or any(rejects):

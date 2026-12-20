@@ -1,6 +1,7 @@
 #include "PressureProbe.h"
 #if LC_PRESSURE_QUALIFICATION == 1
 #include "Orchestrator.h"
+#include "PressurePeaks.h"
 #include "Logger.h"
 #include "WatchdogSupervisor.h"
 #include "PressureSensorWatchdogTelemetry.h"
@@ -15,6 +16,7 @@ using namespace PressurePerformance;
 
 namespace {
 Measurements data;
+PressurePeaks::Recorder peaks;
 uint32_t session, generation;
 bool collecting;
 Stamp opened;
@@ -82,6 +84,7 @@ void begin(uint32_t id, bool adjacentIdentityHello) {
   taskEXIT_CRITICAL();
   // Only the orchestrator starts and exports sessions. Other writers now skip.
   std::memset(&data, 0, sizeof(data));
+  peaks = {};
   std::memset(snapshots, 0, sizeof(snapshots));
   if (action == HelloSequence::Action::Interrupt) data.errors |= Interrupted;
   if (!clockRunning()) data.errors |= Clock;
@@ -151,7 +154,25 @@ void denied(uint8_t port, Hold why) {
   record([&] { data.increment(data.denied[port][why]); });
 }
 
-void newTrain() { record([] { data.newTrain(); }); }
+void newTrain(unsigned peakPairs) {
+  record([&] { data.newTrain(); peaks.begin(peakPairs); });
+}
+
+void missedFreshness(uint8_t port) {
+  poll(port, {HAL_GetTick()}, false);
+}
+
+void poll(uint8_t port, const PressureAdmission& sample, bool ready) {
+  record([&] { peaks.poll(port, sample, ready); });
+}
+
+void started(uint8_t port, const PressureAdmission& sample, uint32_t tick, uint32_t us) {
+  record([&] { peaks.started(port, sample, tick, us); });
+}
+
+void finished(uint8_t port, bool done) {
+  record([&] { peaks.finish(port, done); });
+}
 
 void pulse(uint8_t port, uint32_t startUs) {
   record([&] { data.pulse(port, {startUs, HAL_GetTick()}); });
@@ -183,6 +204,7 @@ void shutdown() {
   const auto closed = now();
   taskEXIT_CRITICAL();
   data.finish();
+  if (!peaks.complete(data.starts[0], data.starts[1])) data.errors |= InvalidPeaks;
   if (!clockRunning()) data.errors |= Clock;
 
   // No stack walk in a control loop. The shutdown path has disabled the
@@ -211,7 +233,7 @@ void shutdown() {
     if (!logReady(reportStartMs)) return; \
     log->log("[Perf] %u " format "\r\n", line++, __VA_ARGS__); \
   } while (0)
-  REPORT("begin v=1 id=%lu generation=%lu ms=%lu flags=%lu", session, generation,
+  REPORT("begin v=2 id=%lu generation=%lu ms=%lu flags=%lu", session, generation,
          closed.ms - opened.ms, data.errors);
   REPORT("memory heap=%u minimum=%u scan_us=%lu tasks=%u flash_n=%lu flash_words=%lu",
          heap, minimum, scanUs, live, flashTasks, flashTasks ? flashWords : 0u);
@@ -255,6 +277,17 @@ void shutdown() {
   }
   REPORT("updates n=%lu us=%lu,%lu.%03lu,%lu",
          cost.count, cost.low, cost.mean(), cost.fraction(), cost.high);
+  REPORT("peaks pairs=%u done=%u over=%lu,%lu,%lu", unsigned(peaks.pairs),
+         unsigned(peaks.completed), peaks.over[0], peaks.over[1], peaks.over[2]);
+  if (peaks.pairs && !data.errors) {
+    for (unsigned i = 0; i < 5; ++i) {
+      const auto& p = peaks.window[i];
+      REPORT("peak %u id=%lu generation=%lu pulse=%u start_us=%lu gap_us=%lu ms=%u,%u,%u,%u age=%u mask=%u",
+             i, session, generation, unsigned(p.ordinal), p.startUs, p.gapUs,
+             unsigned(p.waitMs[1]), unsigned(p.waitMs[2]), unsigned(p.waitMs[3]),
+             unsigned(p.waitMs[0]), unsigned(p.ageMs), unsigned(p.reasons));
+    }
+  }
   REPORT("end id=%lu generation=%lu flags=%lu", session, generation, data.errors);
 #undef REPORT
 }
