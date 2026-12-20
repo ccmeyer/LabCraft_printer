@@ -10,10 +10,8 @@ from ..app_mcu_report import evidence_bytes
 from .. import app_pressure_report as reference
 
 
-def simulate(case, folder, *, peaks=False):
-    plan = case.plan()
-    if peaks and plan.action != reference.SUSTAINED:
-        raise ValueError("The peak fixture requires the sustained case")
+def run_peer(plan, folder, *, permit=None, stream=None):
+    """Run one fresh in-memory peer. A session supplies its own write fence."""
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     interface = str(Path(__file__).resolve().parents[3] / "FreeRTOS-interface")
     if interface not in sys.path:
@@ -22,16 +20,22 @@ def simulate(case, folder, *, peaks=False):
     from Controller import Controller
     from Model import Model
     from tests.fakes.pressure_board import PressureBoard
-    from tests.fakes.pressure_log import perf_data
     from .. import app_mcu_suite as suite, app_pressure as pressure
 
     app = QApplication.instance() or QApplication([])
     board = PressureBoard()
-    trace = suite.Trace()
+    trace = suite.Trace(stream)
     model = Model(profile=suite.UART_PROFILE, config_root=folder / "config",
                   experiments_root=folder / "experiments", calibration_memory_root=folder / "memory")
-    peer = dict(serial_factory=lambda *a, **kw: board, black_box_log_dir=folder)
-    permit = SimpleNamespace(check=lambda: None, write=lambda send: send())
+
+    def open_peer(*args, **kwargs):
+        permit.check()
+        return board
+
+    peer = dict(serial_factory=open_peer, black_box_log_dir=folder)
+    standalone = permit is None
+    if standalone:
+        permit = SimpleNamespace(check=lambda: None, write=lambda send: send())
     steps = tuple(stage.expected for stage in plan.stages)
     if plan.action:
         machine = pressure.PressureMachine(model, trace, permit.write, action=plan.action, **peer)
@@ -49,17 +53,31 @@ def simulate(case, folder, *, peaks=False):
         return pressure.issue(controller, name)
 
     try:
-        pressure._run_steps(machine, controller, trace, permit, plan.action, steps, dispatch)
+        if standalone:
+            pressure._run_steps(machine, controller, trace, permit, plan.action, steps, dispatch)
+        else:
+            pressure.run_pressure(machine, controller, trace, permit)
         app.processEvents()
         if trace.error or board.is_open:
             raise ValueError(trace.error or "Simulated serial peer was not closed")
     except Exception:
         with (folder / "incomplete.json").open("xb") as stream:
-            stream.write(evidence_bytes(dict(source="synthetic", case=case.name, events=trace.events)))
+            stream.write(evidence_bytes(dict(source="synthetic", case=plan.name, events=trace.events)))
         raise
 
+    return trace.events
+
+
+def simulate(case, folder, *, peaks=False):
+    from tests.fakes.pressure_log import perf_data
+
+    plan = case.plan()
+    if peaks and plan.action != reference.SUSTAINED:
+        raise ValueError("The peak fixture requires the sustained case")
+    events = run_peer(plan, folder)
+
     # No instrument is attached. Generate a separately identified parser fixture.
-    ids = [11, trace.events[0]["seq"], 12]
+    ids = [11, events[0]["seq"], 12]
     pairs = reference.PAIRS if plan.action == reference.SUSTAINED else 0
     metadata = {}
     if peaks:
@@ -77,5 +95,5 @@ def simulate(case, folder, *, peaks=False):
     with (folder / "simulation.json").open("xb") as stream:
         stream.write(evidence_bytes(dict(source="synthetic", case=case.name, revision=case.revision,
                                          plan_sha256=hashlib.sha256(evidence_bytes(plan.preview())).hexdigest(),
-                                         events=trace.events, ids=ids, **metadata,
+                                         events=events, ids=ids, **metadata,
                                          log_sha256=hashlib.sha256(log).hexdigest())))

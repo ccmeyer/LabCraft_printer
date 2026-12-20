@@ -40,12 +40,12 @@ def headroom(raw):
     return raw
 
 
-def peak_fixture(ids, *, startup=False, sent=(1, 1)):
+def peak_fixture(ids, *, startup=False, sent=(1, 1), nominal=False):
     """One possible overlap of the three HIL-4 maxima. All per-pulse data is invented."""
     from itertools import accumulate
 
     gaps = [0] + [25000] * 399
-    gaps[199:202] = [26019, 94981, 30019]
+    gaps[199:202] = [26019, 64000 if nominal else 94981, 30019]
     starts = [(2**32 - 5000001 + t) % 2**32 for t in accumulate(gaps)]
     pulses = [dict(start_us=start, ch=i % 2, done=1, fresh=1, start_age=3,
                    mask=3 if i == 200 else 1, reg_ms=60 if i == 200 else 0,
@@ -77,7 +77,7 @@ def peak_fixture(ids, *, startup=False, sent=(1, 1)):
         rows = raw.splitlines()
         ending = rows.pop().split(" ", 2)[2]
         rows.append(f"[Perf] {len(rows)} peaks pairs={count} done={count*2} over=" +
-                    ("1,1,1" if count else "0,0,0"))
+                    ("1,1,1" if count and not nominal else "0,0,0"))
         if count:
             for slot, j in enumerate((200, 199, 200, 200, 201)):
                 p = pulses[j]

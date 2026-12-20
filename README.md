@@ -843,6 +843,9 @@ Both actions use the [reviewed Python pressure cases](tools/qualification/hil/RE
 Check the expanded `hil_pressure` plan in the timed wrapper's dry run. Review
 `timing.json` after restoration. A `review` outcome requires investigation
 before proceeding. The offline simulator and replay CLI have no live mode.
+The [two-test session simulator](tools/qualification/hil/README.md#two-test-sessions-in-simulation)
+exercises a verified restart with one simulated installation and restoration.
+The attended printer procedure still covers one pressure action per grant.
 
 Both heartbeat receipts list gaps over 1.5 seconds. Each valid Pi read must
 finish within three seconds of the last accepted heartbeat. A late batch closes

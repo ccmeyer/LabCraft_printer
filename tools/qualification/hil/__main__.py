@@ -20,7 +20,26 @@ def main():
             sub.add_argument("--peaks", action="store_true", help="synthetic sustained timing review")
         if mode == "replay":
             sub.add_argument("folder", type=Path)
+    from .batch import PROFILES
+    for mode in ("preview-session", "simulate-session"):
+        modes.add_parser(mode).add_argument("profile", choices=PROFILES)
+    modes.add_parser("replay-session").add_argument("folder", type=Path)
     args = parser.parse_args()
+    if args.mode.endswith("-session"):
+        if not __debug__:
+            parser.error("Python assertions disabled")
+        if args.mode == "preview-session":
+            from .batch import preview
+            print(json.dumps(preview(args.profile), indent=2))
+            return 0
+        if args.mode == "simulate-session":
+            from .batch_simulation import simulate_session
+            result = simulate_session(args.profile)
+        else:
+            from .batch_evidence import replay_session
+            result = replay_session(args.folder)
+        print(json.dumps(result, indent=2, allow_nan=False))
+        return 0 if result["status"] == "passed" else 1
     case = CASES[args.case]
     if args.mode == "preview":
         print(json.dumps(dict(revision=case.revision, **case.plan().preview()), indent=2))

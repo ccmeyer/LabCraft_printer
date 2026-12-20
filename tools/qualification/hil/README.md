@@ -42,6 +42,77 @@ microseconds. Empty intervals have a count of zero and null statistics.
 | 1 | Collection, evidence validation or a check failed. |
 | 2 | Review a screening threshold. Invalid CLI arguments also use 2. |
 
+## Two-test sessions in simulation
+
+HIL-8B uses the [HIL-8A design](../../../docs/hil_8a_sessions.md) to exercise
+a single synthetic approval, an installation, two independent tests, one
+reset between them and one release restoration. Every operation is local.
+The real printer still requires the existing attended workflow.
+
+```powershell
+.\env\Scripts\python.exe -m tools.qualification.hil preview-session pressure-v1
+$run = .\env\Scripts\python.exe -m tools.qualification.hil simulate-session pressure-v1 | ConvertFrom-Json
+$run | Select-Object status,items,downloads,resets,recovery,folder
+.\env\Scripts\python.exe -m tools.qualification.hil replay-session $run.folder
+```
+
+The other fixed profile is `passive-v1`. Both commands that accept a profile
+require its explicit name. There is no arbitrary sequence, repeat count,
+extra action or hardware switch. Exit 0 means a successful preview or a
+fully verified simulation. A skipped item, review, failure or unverified
+recovery prevents session success. Each simulation creates a fresh temporary
+directory. Preserve the whole directory to replay the result.
+
+| Profile | First item | Second item | Evidence per boot |
+| --- | --- | --- | --- |
+| `pressure-v1` | Startup and dry vacuum | 200 pairs at requested 20 Hz | Initial SAFE, Qt app with in-memory board, final SAFE |
+| `passive-v1` | Four inhibited service cases | Same four cases on a fresh boot | Initial SAFE, four synthetic collector reports, final SAFE |
+
+### What a pass covers
+
+- [Plan and claims](batch.py) reuse the existing pressure recipes and independent
+  command list. One simulation plan binds both items, the image reference,
+  fixture, store, limits and recovery. The existing Pi owner runs against a
+  temporary SQLite database. Only installation and restoration consume
+  transfer requests. The separate `simulated_work_v1` journal reserves each
+  next operation and commits reset consumption before changing the fake boot.
+- [Owner](batch_simulation.py) starts a fresh child for each test. It sends
+  the one-use token through a pipe and checks the clock, parent, child, claim
+  and close signal at writes. The owner renews the worker heartbeat while
+  supervising the process. A three-second lapse ends that claim. The test
+  parent rechecks the first result after the second observer is ready.
+  Loss of evidence stops progress. An uncertain reset cannot be repeated.
+- [Replay](batch_evidence.py) checks `session.json` against `sessions.sqlite`
+  and the two `item-N` directories. Each has an `events.jsonl` claim header
+  followed by observations and a separate `pressure-performance.log`.
+  The initial idle wait, SAFE inventory, boot count, stamp, recorder,
+  application or service checks and final standstill must agree. Repeated
+  application HELLO numbers are allowed across boots. A new flash receipt
+  cannot substitute for the reset. The observer uses a 1 MiB cap and a
+  1.1 second drain. The two items keep independent outcomes even if recovery
+  fails. Read `stop` and `recovery` in the parent for failure details.
+
+### What remains simulated
+
+The [bench fixture](../../../tests/fakes/hil_batch.py) supplies machine
+identity, protected state, transfer and reset evidence, physical conditions,
+SAFE reports, service observations and Pressure v3 recorder data. The
+app path uses real controller methods and a simulated serial peer.
+The fixture derives status totals from the simulated stream. Independent
+instrument coverage, cable behavior, real heartbeat transport, fixture safety,
+physical reset provenance and measured savings still need separate proof.
+
+The 2,700 s ceiling includes 600 s reserved for recovery. The simulation
+uses a **provisional** 340 s transition allowance, including the next SAFE.
+Together with installation and both app budgets that leaves 60 s of slack.
+No timing claim or live admission follows. Keep the existing one-action
+workflow until the failure tests, procedure and inhibited pilot are reviewed.
+
+Run `.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests/test_hil_batch.py')`
+for the offline session tests. Revert the HIL-8B commit with its associated
+build artifact to remove the simulator. Existing machine data, Pi permissions
+and live receipt formats are unchanged.
+
 ## Change a test
 
 To repeat the simulated cycle, change the loop in `cycle_print_pressure`, the

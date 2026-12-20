@@ -1345,6 +1345,13 @@ The Pi re-expands the plan on the exact detached checkout before a flash
 and the collector compares it again before opening the command UART.
 An optimized Python interpreter cannot run these checks.
 
+[HIL-8B session simulation](../tools/qualification/hil/README.md#two-test-sessions-in-simulation)
+uses an isolated synthetic owner, fresh application processes and a simulated
+reset. Its plan and journal cannot authorize the printer or serve as a
+qualification record. Keep the Pi, timed wrapper, reset guard and attended
+confirmation rules below unchanged. A live reset needs a separately reviewed
+capability, verified physical clearance and a measured reset signature.
+
 Before requesting **each** grant, check status, sync and validate the
 published revision, run the bench lock trial and the
 [debug adapter inventory](#pressure-performance-capture). Verify passive

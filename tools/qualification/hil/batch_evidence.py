@@ -1,0 +1,160 @@
+"""Read-only checks for synthetic HIL-8B receipts. Never establishes hardware state."""
+from contextlib import closing
+from hashlib import sha256
+import json
+import sqlite3
+
+from tools import firmware_safe_hil as safe, hil_pilot_contract as contract, pressure_performance_log
+from tools.pi_hil_session import hil_lookup
+from .. import app_pressure_report as pressure, production_service as service
+from . import attended, peaks, replay
+from .batch import ORDER, RELEASE, SOURCE, binding, digest, require, validate
+
+MAX_CAPTURE = 1024 * 1024
+RELEASE_STAMP = "Oct 16 2026 13:41:34"
+# Fixture labels only. No physical reset signature has been qualified.
+CAUSES = ("simulated-install", "simulated-reset-only", "simulated-restore")
+
+
+def check_safe(raw, boot, stamp, cause):
+    safe.validate_safe_report(raw)
+    contract.pilot_live_stamp(raw, stamp)
+    require(contract.safe_boot_count(raw) == boot and type(boot) is int
+            and raw["cause"] == cause and raw["crash_pending"] is False
+            and raw["watchdog"] is False, "Wrong boot, reset cause or crash state")
+
+
+def check_start(bound, start, index, previous=None):
+    validate(bound)
+    plan = bound["plan"]
+    raw = start["safe"]
+    require(start["status"] == "passed" and start["approval"] == digest(bound)
+            and start["image"] == plan["image"] and start["observer"] == f"reader-{index}"
+            and start["downloads"] == 1 and start["ready"] is True, "Wrong image or observer")
+    check_safe(raw, start["boot"], plan["stamp"], CAUSES[index-1])
+    contract.verify_passive_startup(start["idle"], raw["run_id"])
+    if index == 1:
+        require(start["readback"] == plan["image"] and start["prior"] == RELEASE[1]
+                and start["request"] == "candidate-1", "Unverified candidate installation")
+    else:
+        require(previous["status"] == "passed" and start["boot"] == previous["boot"] + 1
+                and start["claim"] == binding(bound, ORDER[1], previous["boot"], previous)
+                and start["mode"] == plan["reset"] and "readback" not in start,
+                "Missing or invalid single reset")
+
+
+def check_boundary(proof):
+    # A fixture witness is separate from SAFE, shutdown and elapsed time.
+    require(proof == dict(pressure="ambient", motion="stationary", valves="closed",
+                          drives="idle", switches="released", clearance="clear",
+                          fixture="unchanged", pending="none", fault="none",
+                          children="none", custody="exclusive"), "Unverified stop or fixture")
+
+
+def check_item(folder, bound, start, claim, witness):
+    index = int(claim["step"][-1])
+    item = bound["plan"]["items"][index-1]
+    boot = start["boot"]
+    require(claim == binding(bound, ORDER[2*(index-1)], boot, start), "Mismatched child binding")
+    check_safe(witness["safe"], boot, bound["plan"]["stamp"], CAUSES[index-1])
+    check_boundary(witness["boundary"])
+    require(witness["observer"] == start["observer"]
+            and witness["capture_ms"] >= witness["drain_ms"] >= 1100
+            and witness["request"] == claim["request"], "Incomplete observer handoff")
+    log = folder / "pressure-performance.log"
+    require(0 < log.stat().st_size <= MAX_CAPTURE, "Invalid recorder size")
+    data = (folder / "events.jsonl").read_bytes()
+    identity, *events = [json.loads(line) for line in data.splitlines()]
+    require(identity == claim, "Wrong events owner")
+    app = "action" in item
+    if app:
+        trial = attended.select(item["action"])
+        checks = trial.confirm(events)
+        pairs = pressure.PAIRS if trial.case.action == pressure.SUSTAINED else 0
+        runs = [events[0]["seq"]]
+    else:
+        checks = service.analyze(events)
+        pairs = None
+        runs = [row["details"]["run_id"] for row in checks]
+    ids = [start["safe"]["run_id"], *runs, witness["safe"]["run_id"]]
+    measured = pressure_performance_log.verify(log, ids, app_pairs=pairs, recorder_version=3)
+    sessions = measured["sessions"]
+    screening = peaks.screen_campaign(sessions, app=app)
+    verdict = dict(status="passed", review=list(screening["review"]))
+    if app:
+        # Synthetic host latency is not a Pi measurement. Still compare both status streams.
+        observed = [sum(e["kind"] == "status" and k in e for e in events) for k in ("cmd_depth", "P")]
+        require(observed == sessions[1]["sent"], "App and recorder status totals differ")
+        verdict = replay.assess(trial.case, trial.plan, events, checks, sessions[1], synthetic=True)
+        verdict["review"].extend(screening["review"])
+    if verdict["status"] == "passed" and verdict["review"]:
+        verdict["status"] = "review"
+    return dict(claim=claim, boot=boot, status=verdict["status"], assessment=verdict,
+                witness=witness, runs=ids, checks=checks, events_sha256=sha256(data).hexdigest(),
+                recorder_sha256=measured["sha256"])
+
+
+def check_restore(bound, recovery):
+    require(recovery["status"] == "passed" and recovery["approval"] == digest(bound)
+            and recovery["release"] == RELEASE and recovery["readback"] == RELEASE[1]
+            and recovery["request"] == "close" and recovery["final_status"] == "released"
+            and recovery["protected"] == bound["protected"], "Release verification failed")
+    check_safe(recovery["safe"], recovery["boot"], RELEASE_STAMP, CAUSES[2])
+    check_boundary(recovery["boundary"])
+
+
+def recheck_item(folder, bound, start, saved):
+    require(saved["status"] == "passed", "Item failed, skipped or needs review")
+    actual = check_item(folder, bound, start, saved["claim"], saved["witness"])
+    require(digest(actual) == digest(saved), "Independent item replay disagrees")
+
+
+def verify(folder, report):
+    bound = report["grant"]
+    validate(bound)
+    require(report["source"] == SOURCE and report["approval"] == digest(bound)
+            and not report["stop"] and len(report["items"]) == 2, "Incomplete or mixed session")
+    require(report["downloads"] == 2 and report["resets"] == 1
+            and 0 < report["elapsed_s"] <= bound["plan"]["maximum_s"], "Session budget exceeded")
+    prior = None
+    for i, (start, saved) in enumerate(zip((report["installation"], report["reset"]), report["items"]), 1):
+        check_start(bound, start, i, prior)
+        recheck_item(folder / f"item-{i}", bound, start, saved)
+        prior = saved
+    check_restore(bound, report["recovery"])
+
+
+def replay_session(folder):
+    """A complete parent and the original owner journal must agree. No restart or repair."""
+    result = dict(source=SOURCE, authority="offline only", status="failed")
+    try:
+        report = json.loads((folder / "session.json").read_bytes())
+        bound = report["grant"]
+        original = hil_lookup(folder, bound["session"])
+        require(original["state"] == "closed" and not original["close_requested"]
+                and original["boot_id"] == bound["boot"] and original["request_digest"] == digest(bound)
+                and digest(original["report"]) == digest(report), "Missing or changed session receipt")
+        require([(r["id"], r["state"]) for r in original["requests"]] ==
+                [("candidate-1", "complete"), ("close", "complete")], "Wrong transfer history")
+        with closing(sqlite3.connect((folder / "sessions.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+            transfers = db.execute("SELECT binding,receipt FROM requests WHERE session=? ORDER BY rowid",
+                                   (bound["session"],)).fetchall()
+            rows = db.execute("""SELECT step,binding,receipt,state FROM simulated_work_v1
+                WHERE session=? ORDER BY rowid""", (bound["session"],)).fetchall()
+        for (key, receipt), expected, saved in zip(
+                transfers, [bound["candidates"][0], RELEASE], [report["installation"], report["recovery"]],
+                strict=True):
+            require(key == digest(expected) and digest(json.loads(receipt)) == digest(saved),
+                    "Changed transfer receipt")
+        require([(r[0], r[3]) for r in rows] == [(s, "complete") for s in ORDER], "Incomplete work journal")
+        sequence = (report["items"][0], report["reset"], report["items"][1])
+        for (_, key, receipt, _), member in zip(rows, sequence):
+            require(key == digest(member["claim"]) and digest(json.loads(receipt)) == digest(member),
+                    "Changed work receipt")
+        verify(folder, report)
+        require(report["status"] == "passed", "Original session did not pass")
+        result.update(status="passed", session=bound["session"], approval=digest(bound))
+    except (OSError, sqlite3.Error, ValueError, RuntimeError, KeyError, IndexError,
+            TypeError, AttributeError, AssertionError) as exc:
+        result["error"] = str(exc)
+    return result
