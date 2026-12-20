@@ -6,24 +6,9 @@ from types import SimpleNamespace
 import pytest
 
 from test_timed_safe_pilot import campaign, runner
+from tests.fakes.pressure_log import session
 
 log = runner.performance
-
-
-def session(run, generation, tasks=log.TASKS, extra=()):
-    identity = f"id={run} generation={generation}"
-    lines = [
-        f"begin v=1 {identity} ms=100 flags=0",
-        f"memory heap=2200 minimum=2048 scan_us=210 tasks={len(tasks)} flash_n=0 flash_words=0",
-        *[f"stack {task} words=150" for task in sorted(tasks)],
-        "status attempts=1,1 sent=1,1 pending=0",
-        *[f"port={port} rejects=0 starts=0 holds=0,0,0,0,0,0,0" for port in (0, 1)],
-        *[f"{name} n=1 us=3,3,3 bins=1,0,0,0,0,0" for name in log.INTERVALS],
-        *[f"critical {name} n=0 us=0,0,0" for name in log.SECTIONS],
-        *extra,
-        "updates n=200 us=0,0.125,1", f"end {identity} flags=0",
-    ]
-    return "".join(f"[Perf] {i} {line}\n" for i, line in enumerate(lines))
 
 
 @pytest.mark.parametrize("change", [None, ("flags=0", "flags=16"), ("id=1 ", "id=2 "),

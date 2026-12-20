@@ -10,13 +10,13 @@ from . import app_pressure_report as report
 from .app_mcu_suite import ObservedMachine, PORT
 
 
-class PressureMachine(ObservedMachine):
+class _StageMachine(ObservedMachine):
     status_fields = report.FIELDS
 
-    def __init__(self, *args, action, **kwargs):
+    def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.regulator_motion_faulted.connect(lambda fault: self.trace.fail(f"Regulator fault: {fault}"))
-        self.plan = iter(report.steps(action))
+        self.plan = iter(())  # No stage is armed until a concrete machine selects its plan.
         self.expected = []
         self.sent = 0
         self.closing = False
@@ -79,6 +79,12 @@ class PressureMachine(ObservedMachine):
         super()._on_any_ack(ack)
 
 
+class PressureMachine(_StageMachine):
+    def __init__(self, *args, action, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.plan = iter(report.steps(action))
+
+
 def issue(controller, name):
     if name == "home":
         return controller.home_regulators()
@@ -108,8 +114,11 @@ def issue(controller, name):
 
 def run_pressure(machine, controller, trace, permit):
     action = permit.binding["action"]
-    plan = report.steps(action)
+    return _run_steps(machine, controller, trace, permit, action, report.steps(action), issue)
 
+
+def _run_steps(machine, controller, trace, permit, action, plan, dispatch):
+    """The machine independently admits each step and checks every outbound frame."""
     def wait(step, start, deadline):
         cursor = start
         frames, acks = [], []
@@ -153,7 +162,7 @@ def run_pressure(machine, controller, trace, permit):
             permit.check()
             start = len(trace.events)
             machine.arm(step)
-            if issue(controller, step.name) is False:
+            if dispatch(controller, step.name) is False:
                 raise ValueError("Controller refused " + step.name)
             wait(step, start, machine.deadline)
     finally:

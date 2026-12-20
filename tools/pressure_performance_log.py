@@ -231,7 +231,11 @@ def verify(path, runs, *, open_air=False, export_points=False, app_pairs=None):
             for metric, n in (("phase", 2 * count), ("pulseP", count), ("pulseR", count)):
                 minimum_us = 25000 if metric == "phase" else 50000
                 if gaps[metric]["n"] != max(0, n - 1) or (n and gaps[metric]["min_us"] < minimum_us):
-                    raise ValueError("Missing or compressed app pulse intervals")
+                    raise ValueError(
+                        f"Missing or compressed app pulse intervals for {metric} in run {run}. "
+                        f"Observed {gaps[metric]['n']} intervals with minimum {gaps[metric]['min_us']} us. "
+                        f"Expected {max(0, n - 1)} intervals with minimum {minimum_us if n else 0} us."
+                    )
             if app_work and any(not gaps[name]["n"] for name in ("freshP", "freshR", "loopP", "loopR", "statusGap")):
                 raise ValueError("Missing pressure sampling or status traffic")
             summaries[-1].update(starts=starts, intervals=gaps, rejects=rejects)
