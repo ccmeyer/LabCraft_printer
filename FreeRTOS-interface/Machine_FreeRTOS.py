@@ -5024,6 +5024,7 @@ class Machine(QObject):
         self._mcu_response_timer.timeout.connect(self._check_mcu_response_health)
         self._session_recovery_in_progress = False
         self._waiting_for_post_clear_status = False
+        self._clear_unconfirmed = False
 
         # --- Gripper confirmation gate ---
         # Start with confirmation required so the very first open/close pops the dialog.
@@ -6054,6 +6055,7 @@ class Machine(QObject):
         self._pending_clear_request = None
         if request is None:
             return
+        self._clear_unconfirmed = not status_confirmed
 
         payload = {
             "ack_received": bool(request.get("ack_received", False)),
@@ -7047,6 +7049,8 @@ class Machine(QObject):
             return None
         if current != retired or not 0 <= retired <= 0xFFFFFFFF:
             return None
+        if status.get("Last_accepted", retired) != retired:
+            return None
         return retired
 
     def _align_command_counter_after_clear(self, last_retired_command):
@@ -7918,10 +7922,17 @@ class Machine(QObject):
                       "cmd_depth", "Last_accepted", "Current_command", "Last_retired", "Last_completed"))):
                 self._awaiting_first_status_after_hello = False
                 if self._pending_clear_request is None:
+                    if self._clear_unconfirmed:
+                        self._clear_unconfirmed = False
+                        self.begin_execution_timer()
                     self._tx_paused = False
                     release_after_status = True
             if getattr(self, "_waiting_for_post_clear_status", False):
                 retired = None if self.regulator_motion_fault else self._confirmed_clear_frontier(data)
+                request = self._pending_clear_request or {}
+                received = data.get("__host_rx_monotonic_ns")
+                if received is not None and received <= request.get("sent_ns", 0):
+                    retired = None
                 if retired is not None:
                     self._waiting_for_post_clear_status = False
                     self._align_command_counter_after_clear(retired)
@@ -7935,7 +7946,8 @@ class Machine(QObject):
                         status_timed_out=False,
                     )
                 elif time.time() > getattr(self, "_wait_for_clear_status_deadline", 0):
-                    # fallback: don’t block forever
+                    # Expiry reports uncertainty. Only a new confirmed CLEAR or
+                    # a synchronized idle reconnect may release ordinary work.
                     self._waiting_for_post_clear_status = False
                     if self.regulator_motion_fault:
                         self._tx_paused = True
@@ -7944,9 +7956,7 @@ class Machine(QObject):
                         self._tx_paused = True
                         self._set_xy_motion_recovery_state("clear_required")
                     else:
-                        self._tx_paused = self._awaiting_first_status_after_hello
-                        self.begin_execution_timer()
-                        release_after_status = not self._tx_paused
+                        self._tx_paused = True
                     self._complete_pending_clear_request(
                         status_confirmed=False,
                         status_timed_out=True,
@@ -8019,6 +8029,9 @@ class Machine(QObject):
         #     if not completed:
         #         print('Cannot add manual command while commands are in queue')
         #         return False
+        if self._clear_unconfirmed and not self._awaiting_first_status_after_hello:
+            self.error_occurred.emit("Clear Queue was not confirmed. Retry Clear Queue or reconnect.")
+            return False
         if getattr(self, "regulator_motion_fault", None):
             self.error_occurred.emit("Regulator recovery is required before sending new commands.")
             return False
@@ -8092,6 +8105,15 @@ class Machine(QObject):
     def send_command_to_board(self, command):
         """Send a command to the board."""
         if self._disconnect_in_progress:
+            return False
+        if command.command_type != "PAUSE" and (
+                self._clear_unconfirmed or self._pending_clear_request or self._waiting_for_post_clear_status):
+            return False
+        if command.command_type == "RESUME" and (
+                not self._transport_ready or self._awaiting_first_status_after_hello
+                or self._session_recovery_in_progress or self._transport_fault_report
+                or self._command_queue_blocked_reason or self._tx_paused or self._queue_gap_repair
+                or self.get_xy_motion_recovery_state() != "idle" or not self._reader_dispatch_ready()):
             return False
         if getattr(self, "regulator_motion_fault", None) and command.command_type != "PAUSE":
             return False
@@ -8854,6 +8876,8 @@ class Machine(QObject):
 
     def clear_command_queue(self, handler=None):
         print('Clearing command queue')
+        if self._pending_clear_request:
+            return False
 
         if self.regulator_motion_fault and self._regulator_session and (
             self.regulator_recovery_state not in ("clear_required", "home_required")
@@ -8879,6 +8903,7 @@ class Machine(QObject):
         # not flush here: CLEAR_ACK may arrive while its read is in progress.
         seq = self._alloc_ctl_seq32()
         frame = build_frame(CLEAR_QUEUE, seq)
+        sent_ns = time.monotonic_ns()
         event_payload = {
             "command": "CLEAR_QUEUE",
             "command_code": CLEAR_QUEUE,
@@ -8909,6 +8934,7 @@ class Machine(QObject):
             self._set_xy_motion_recovery_state("clear_pending")
         self._pending_clear_request = {
             "handler": handler,
+            "sent_ns": sent_ns,
             "ack_received": False,
             "ack_timed_out": False,
             "seq32": seq,
@@ -8916,22 +8942,18 @@ class Machine(QObject):
 
         self._start_ack_wait(
             CLEAR_ACK, seq, 2000,
-            on_ok=lambda: self._on_clear_ack(timed_out=False),
-            on_timeout=lambda: self._on_clear_ack(timed_out=True)
+            on_ok=lambda: self._on_clear_ack(timed_out=False, seq=seq),
+            on_timeout=lambda: self._on_clear_ack(timed_out=True, seq=seq)
         )
         return True
 
     def set_sequence_pause(self, paused: bool):
         self._sequence_pause = bool(paused)
 
-    def _on_clear_ack(self, timed_out=False):
-        if self._pending_clear_request is None:
-            self._pending_clear_request = {
-                "handler": None,
-                "ack_received": False,
-                "ack_timed_out": False,
-                "seq32": None,
-            }
+    def _on_clear_ack(self, timed_out=False, *, seq=None):
+        request = self._pending_clear_request
+        if not request or (seq is not None and request["seq32"] != seq) or self._waiting_for_post_clear_status:
+            return
 
         if timed_out:
             print("CLEAR_ACK timed out. Waiting for queue status.")
