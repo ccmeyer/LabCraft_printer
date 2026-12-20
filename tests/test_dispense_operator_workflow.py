@@ -15,6 +15,7 @@ from test_authoritative_execution_load import _attach_test_rack
 from test_dispense_receipt_conflict import ArrayTrial, SIX
 from test_mcu_reader_liveness import LiveSerial
 from test_recovery_reader_boundaries import (
+    TRUNCATED_RECEIPTS,
     _ack, _ambiguous, _assert_unresolved, _delivery, _frame, _open, _status, _tlv, machine,
 )
 
@@ -225,9 +226,10 @@ def test_cancel_exit_and_experiment_changes_then_review_in_editor(qtbot, app_pla
         editor.deleteLater()
 
 
-def test_unresolved_after_ambiguous_evidence_allows_disconnect_and_reconnect(qtbot, app_plate):
+@pytest.mark.parametrize("kind", ["invalid_reason", *TRUNCATED_RECEIPTS])
+def test_unresolved_after_ambiguous_evidence_allows_disconnect_and_reconnect(qtbot, app_plate, kind):
     trial, ctrl, window, button, ports = app_plate
-    ports[0].append_inbound(_ambiguous("invalid_reason"))
+    ports[0].append_inbound(_ambiguous(kind))
     qtbot.waitUntil(lambda: "unresolved" in window.delivery_recovery_label.text())
     assert not ctrl.dispense_verification_pending()
     button.click()

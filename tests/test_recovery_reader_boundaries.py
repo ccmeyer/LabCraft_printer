@@ -22,9 +22,26 @@ from tests.fakes.fake_serial import FakeSerialMain
 
 
 SEVEN = _outcome(counts=(7,) * 4, reason=2)
+TRUNCATED_RECEIPTS = {
+    "tag_only": b"\x59",
+    "short_value": _tlv(0x59, SEVEN)[:-1],
+    "overdeclared": b"\x59\x15" + SEVEN,
+}
 
 
-def _status(result, chunk):
+def test_receipt_presence_requires_a_field_boundary():
+    receipt = _tlv(0x59, SIX)
+    opaque = _tlv(0xFE, receipt + b"\x59")
+    # A tag inside another field's value is data, even if that field overruns.
+    for payload in (b"", opaque, opaque[:-1], b"\xFE\x59", _tlv(0x50, b"\x00\x00\x00\x59")):
+        assert "Dispense_result" not in mfr.parse_tlv_payload(payload)
+    assert mfr.parse_tlv_payload(receipt + opaque)["Dispense_result"] == DispenseResult.decode(SIX).to_dict()
+    for size in range(1, len(receipt)):
+        for prefix in (b"", opaque, receipt):
+            assert mfr.parse_tlv_payload(prefix + receipt[:size])["Dispense_result"] is None
+
+
+def _status(result, chunk, *, receipt_field=None):
     """Comm.cpp status fields. Only chunk 0 carries queue depth."""
     session, seq = struct.unpack_from("<II", result)
     completed = seq if result == FULL else seq - 1
@@ -46,8 +63,10 @@ def _status(result, chunk):
                         for tag, value in ((0x52, seq), (0x51, completed),
                                            (0x53, seq), (0x54, seq), (0x55, 0)))
     stack = zeros((0x90,), 2) + zeros((0x91,), 1) + zeros((0x92,), 4)
+    if receipt_field is None:
+        receipt_field = _tlv(0x59, result)
     return _frame(bytes([mfr.CMD_STATUS]) + extra + counters + zeros((0x56, 0x57), 1)
-                  + _tlv(0x58, motion) + stack + _tlv(0x59, result))
+                  + _tlv(0x58, motion) + stack + receipt_field)
 
 
 class _Port(FakeSerialMain):
@@ -478,7 +497,7 @@ def test_repeated_idle_after_clear_is_not_a_new_receipt_frontier(trial, feed):
     assert not trial.credits and len(trial.sends) == 1
 
 
-@pytest.mark.parametrize("late", ["conflict", "duplicate_fields", "invalid_reason"])
+@pytest.mark.parametrize("late", ["conflict", "duplicate_fields", "invalid_reason", *TRUNCATED_RECEIPTS])
 def test_process_exit_during_total_storage_loss(tmp_path, experiment_model_factory, late):
     """A disposable child loses its volume and exits without any Qt teardown."""
     run = tmp_path / "child"
@@ -530,6 +549,8 @@ os._exit(51)
 
 
 def _ambiguous(kind):
+    if kind in TRUNCATED_RECEIPTS:
+        return _status(SEVEN, 1, receipt_field=TRUNCATED_RECEIPTS[kind])
     if kind == "invalid_reason":
         return _status(SEVEN[:-1] + b"\x00", 1)
     a, b = {"duplicate_fields": (SIX, SEVEN), "reverse": (SEVEN, SIX),
@@ -537,7 +558,8 @@ def _ambiguous(kind):
     return _frame(_status(a, 1)[2:-2] + _tlv(0x59, b))
 
 
-@pytest.mark.parametrize("kind", ["duplicate_fields", "reverse", "identical_fields", "invalid_reason"])
+@pytest.mark.parametrize("kind", ["duplicate_fields", "reverse", "identical_fields", "invalid_reason",
+                                  *TRUNCATED_RECEIPTS])
 @pytest.mark.parametrize("when", ["before_wait", "after_ack", "before_disconnect", "shutdown", "new_session"])
 def test_unusable_evidence_cannot_be_repaired_by_transition(trial, feed, monkeypatch, kind, when):
     board = trial.board
@@ -596,14 +618,20 @@ def test_unusable_evidence_cannot_be_repaired_by_transition(trial, feed, monkeyp
     assert len(trial.sends) == 1
 
 
-def test_other_session_cannot_dispute_clean_hold(trial, feed):
+@pytest.mark.parametrize("status", [
+    _status(_outcome(session=987, counts=(7,) * 4, reason=2), 1),
+    _status(SIX, 1, receipt_field=b""),
+    _status(SIX, 1, receipt_field=_tlv(0xFE, _tlv(0x59, SEVEN) + b"\x59")),
+], ids=["other_session", "absent", "opaque"])
+def test_unrelated_status_preserves_clean_hold(trial, feed, status):
     _clear(trial, feed)
     feed(_status(SIX, 0))
-    feed(_status(_outcome(session=987, counts=(7,) * 4, reason=2), 1))
+    feed(status)
     assert not trial.board._transport_fault_report
     _assert_unresolved(trial)
     _advance(trial, feed)
     _review_once(trial, *_open(trial.factory, trial.em), 6)
+    assert len(trial.sends) == 1 and not trial.credits
 
 
 def test_unusable_receipt_in_clear_batch_cannot_be_ignored(trial, feed):
@@ -616,9 +644,10 @@ def test_unusable_receipt_in_clear_batch_cannot_be_ignored(trial, feed):
     _assert_unresolved(trial)
 
 
-def test_first_unusable_receipt_leaves_attached_intent_blocked(trial, feed):
+@pytest.mark.parametrize("kind", ["invalid_reason", *TRUNCATED_RECEIPTS])
+def test_first_unusable_receipt_leaves_attached_intent_blocked(trial, feed, kind):
     _clear(trial, feed)
-    feed(_ambiguous("invalid_reason"))
+    feed(_ambiguous(kind))
     feed(_status(SIX, 0))
     assert trial.board._transport_fault_report and not trial.board._dispense_review
     em = _assert_unresolved(trial)

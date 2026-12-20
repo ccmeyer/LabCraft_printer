@@ -3837,12 +3837,13 @@ def parse_tlv_payload(payload: bytes) -> dict:
     result = {}
     ambiguous = False
     while idx + 2 <= len(payload):
-        tag    = payload[idx];    idx += 1
-        length = payload[idx];    idx += 1
-        if idx + length > len(payload):
+        tag = payload[idx]
+        length = payload[idx + 1]
+        if idx + 2 + length > len(payload):
             logger.warning("Malformed TLV payload: tag=0x%02X len=%d exceeds payload", tag, length)
             ambiguous = True
             break  # malformed/truncated
+        idx += 2
         raw = payload[idx:idx+length]
         idx += length
 
@@ -3877,7 +3878,10 @@ def parse_tlv_payload(payload: bytes) -> dict:
         value = int.from_bytes(raw, byteorder="little", signed=signed)
         result[name] = value
 
-    if "Dispense_result" in result and (ambiguous or idx != len(payload)):
+    # The cursor stays at the first incomplete field, even for a lone tag.
+    # A truncated receipt must revoke review just like any other unusable result.
+    truncated_receipt = idx < len(payload) and payload[idx] == TAG_DISPENSE_RESULT
+    if truncated_receipt or ("Dispense_result" in result and (ambiguous or idx != len(payload))):
         result["Dispense_result"] = None
     if "Regulator_motion" in result and (ambiguous or idx != len(payload)):
         # A partial or contradictory frame cannot certify a cleared queue or a home.
