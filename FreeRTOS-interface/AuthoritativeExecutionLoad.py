@@ -21,7 +21,7 @@ from ExecutionPlanRevision import (
     validate_revision_history,
     validate_revision_successor,
 )
-from ExecutionProgressStore import decode_execution_progress
+from ExecutionProgressStore import copy_progress_wells_update, decode_execution_progress
 from ExecutionRecovery import validate_reviews
 from ExecutionResumeStore import (
     ExecutionResumeDocument,
@@ -155,6 +155,11 @@ def _eligibility(
             "blocked_checkpoint_reference", False, False, False,
             "Resume checkpoint references a different plan revision.",
         )
+    if resume.state == "uncertain":
+        return ExecutionResumeEligibility(
+            "blocked_uncertain_checkpoint", False, False, False,
+            "The saved command boundary is uncertain. Keep this plate on hold.",
+        )
     pending = [intent for intent in resume.intents if intent.status == "pending"]
     repairable = []
     ambiguous = []
@@ -221,6 +226,22 @@ def _validate_resume_contents(
             intent.baseline_added + intent.commanded_droplets
         ):
             raise ValueError("completed execution intent is not reflected in progress.json")
+
+
+def _repair_matches_checkpoint(progress_wells, resume):
+    """Undo only the pending credits and require the entire prior snapshot."""
+    baseline = progress_wells
+    for intent in reversed(resume.intents):
+        if intent.status != "pending":
+            continue
+        if _progress_added(baseline, intent.well_id, intent.stock_id) != (
+                intent.baseline_added + intent.commanded_droplets):
+            return False
+        baseline = copy_progress_wells_update(
+            baseline, well_id=intent.well_id, stock_id=intent.stock_id,
+            added_droplets=intent.baseline_added,
+        )
+    return progress_fingerprint(baseline) == resume.progress_sha256
 
 
 def inspect_authoritative_execution(
@@ -321,6 +342,12 @@ def inspect_authoritative_execution(
             issues[0].message if issues else "Execution bundle is unavailable.",
         )
     )
+    # This extra check is only needed when reopening a crash between writes.
+    if eligibility.status == "repairable_checkpoint" and not _repair_matches_checkpoint(progress_wells, resume):
+        eligibility = ExecutionResumeEligibility(
+            "blocked_checkpoint_progress", False, False, False,
+            "Pending commands cannot explain all changes in saved progress.",
+        )
     return AuthoritativeExecutionBundle(
         plan=plan,
         history=history,

@@ -12511,14 +12511,33 @@ class Controller(QObject):
         if (not machine.is_connected() or not machine.motors_are_enabled()
                 or not machine.motors_are_homed() or machine.is_busy()
                 or self.get_array_run_state() not in {"idle", "resume_ready"}
-                or self.get_queue_clear_state()["state"] in {"pending", "uncertain"}
+                or self.get_queue_clear_state()["state"] != "idle"
                 or getattr(self, "_soft_stop_clear_uncertain", False)):
             return None
         if (getattr(self, "configuration_safety_guard", None) is not None
                 and not self._configuration_capture_readiness()["ready"]):
             return None
-        boundary = self.machine.array_recovery_boundary()
+        read_boundary = getattr(self.machine, "array_recovery_boundary", None)
+        boundary = read_boundary() if callable(read_boundary) else None
         return (boundary, machine.get_motion_trust_epoch()) if boundary else None
+
+    def dispense_review_blocker(self):
+        """Explain why a review cannot proceed. Never clear, home or reconnect here."""
+        machine = self.model.machine_model
+        if not machine.is_connected():
+            return "Reconnect and verify machine recovery before reviewing this command."
+        if self.get_queue_clear_state()["state"] != "idle" or getattr(self, "_soft_stop_clear_uncertain", False):
+            return "The queue clear is pending or uncertain. Resolve it before reviewing this command."
+        if (not callable(getattr(self.machine, "array_recovery_boundary", None))
+                or getattr(self.machine, "supports_dispense_results", None) is False):
+            return "This connection cannot verify recovery. Use a compatible controller to continue."
+        if getattr(self.machine, "regulator_motion_fault", None):
+            return "Resolve the regulator fault using Clear Queue and Rehome Regulators before review."
+        if not machine.motors_are_enabled() or not machine.motors_are_homed():
+            return "Enable and home the motors after recovery before reviewing this command."
+        if self._array_recovery_boundary() is None:
+            return "Wait for a verified idle queue, current machine status and trusted motion before review."
+        return ""
 
     def review_interrupted_dispense(self, experiment, confirm):
         boundary = self._array_recovery_boundary()

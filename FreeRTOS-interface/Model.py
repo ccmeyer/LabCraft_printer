@@ -94,7 +94,7 @@ from AuthoritativeExecutionLoad import (
     inspect_authoritative_execution,
     reconcile_authoritative_execution_runtime,
 )
-from ExecutionRecovery import review_candidate, reconcile_review
+from ExecutionRecovery import recovery_report, review_candidate, reconcile_review
 from ExecutionResumeStore import (
     ExecutionResumeDocument,
     progress_fingerprint,
@@ -15710,6 +15710,43 @@ class ExperimentModel(QObject):
         self.set_execution_plan_sync_error(None)
         return bundle
 
+    def execution_recovery_report(self):
+        """Validate the displayed experiment without refreshing or activating it."""
+        bundle = self.get_authoritative_execution_bundle()
+        if not bundle or not bundle.valid or bundle.plan != self.get_execution_plan_snapshot():
+            raise RuntimeError("Open a validated saved experiment to review its history.")
+        self.require_matching_runtime()
+        before = self._capture_authoritative_runtime_files()
+        directory = Path(self.experiment_dir_path)
+        design = json.loads((directory / "experiment_design.json").read_bytes())
+        inspected = inspect_authoritative_execution(directory, design)
+        if before != self._capture_authoritative_runtime_files() or inspected != bundle:
+            raise RuntimeError("The saved experiment changed. Reload it before reviewing recovery.")
+        return recovery_report(inspected)
+
+    def export_execution_recovery(self, destination, expected):
+        """Publish a separate report without overwriting any existing file."""
+        path = Path(destination).absolute()
+        directory = path.parent.resolve(strict=True)
+        if (path.suffix.lower() != ".json" or path.is_symlink()
+                or directory.is_relative_to(Path(self.experiment_dir_path).resolve())
+                or any((p / "experiment_design.json").exists() for p in (directory, *directory.parents))):
+            raise ValueError("Choose a new JSON file outside the experiment folders.")
+        report = self.execution_recovery_report()
+        if report != expected:
+            raise RuntimeError("The review changed. Reopen it before exporting.")
+        payload = json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        with tempfile.TemporaryDirectory(dir=directory, prefix=".recovery-") as temp:
+            staged = Path(temp) / "report.json"
+            staged.write_bytes(payload)
+            if staged.read_bytes() != payload:
+                raise OSError("Recovery export verification failed.")
+            # Link the complete bytes only if the destination is still absent.
+            try:
+                os.link(staged, directory / path.name)
+            except FileExistsError as exc:
+                raise FileExistsError("Choose a new name. An existing file cannot be replaced.") from exc
+
     def _review_live_well(self, bundle, intent):
         """A live review must never replace unrelated work or change the rack."""
         if not self.is_authoritative_execution_runtime_active():
@@ -15839,6 +15876,11 @@ class ExperimentModel(QObject):
         if not isinstance(details, dict):
             raise RuntimeError(f"Stock {stock_id!r} is not assigned to well {well_id!r}.")
         baseline = int(details.get("added_droplets", 0) or 0)
+        saved = session.bundle.progress_wells[well_id]["reagents"][stock_id]
+        if (document.state == "uncertain" or type(commanded_droplets) is not int
+                or baseline != saved["added_droplets"]
+                or not 0 < commanded_droplets <= saved["target_droplets"] - baseline):
+            raise RuntimeError("Request exceeds or differs from the verified outstanding work.")
         reaction_id = str(progress_well.get("reaction_id"))
         updated, intent = add_pending_intent(
             document,
@@ -26064,12 +26106,24 @@ class Model(QObject):
         plan = self.experiment_model.get_execution_plan_snapshot()
         if self.rack_model.get_gripper_printer_head() is not None:
             raise RuntimeError("Return the printer head to the rack before reviewing the interrupted dispense.")
-        if self.experiment_model.is_authoritative_execution_runtime_active():
-            if getattr(self, "_rack_runtime_plan_id", None) != plan.plan_id:
-                raise RuntimeError("The rack does not belong to the interrupted experiment.")
-            return
-        self._capture_same_session_rack_snapshot(
+        if (self.rack_model.expected_gripper_printer_head is not None
+                or self.rack_model.expected_gripper_slot_number is not None):
+            raise RuntimeError("Finish the head transfer before reviewing the interrupted dispense.")
+        rack = self._capture_same_session_rack_snapshot(
             plan_id=plan.plan_id, target_stock_ids=[s.stock_id for s in plan.stocks])
+        if rack is None:
+            if self.experiment_model.is_authoritative_execution_runtime_active():
+                raise RuntimeError("The rack does not belong to the interrupted experiment.")
+            # A cold load has no assigned heads. The normal activation and
+            # print checks must still verify the saved binding before motion.
+            return
+        intent = review_candidate(self.experiment_model.get_authoritative_execution_bundle())
+        if intent is None:
+            raise RuntimeError("Reload the interrupted experiment before review.")
+        head = next((h for h in rack.printer_heads if not h.is_calibration_chip()
+                     and h.get_stock_id() == intent.stock_id), None)
+        if head is None or head.printer_head_id != intent.dispense.printer_head_id:
+            raise RuntimeError("The interrupted stock or printer head differs from its saved assignment.")
 
     def load_authoritative_execution_runtime(self):
         """Explicitly activate a validated execution bundle without regenerating it."""

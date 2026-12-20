@@ -3,7 +3,7 @@
 from dataclasses import replace
 
 from DispenseResult import MAX_ARRAY_PAIRS
-from ExecutionPlan import ExecutionPlanState
+from ExecutionPlan import ExecutionPlanState, canonical_sha256
 from ExecutionProgressStore import copy_execution_progress_payload, decode_execution_progress
 from ExecutionResumeStore import (
     ReviewedDispense, deterministic_intent_id, progress_fingerprint, utc_now_text,
@@ -106,3 +106,85 @@ def reconcile_review(bundle, approved):
                       updated_at_utc=timestamp)
     validate_reviews(bundle.plan, bundle.history, wells, updated)
     return payload, updated
+
+
+def recovery_report(bundle):
+    """Describe saved evidence only. Never turn an uncertain count into a print request."""
+    if not bundle.valid:
+        raise RuntimeError("Saved execution data did not validate. Keep the folder intact for review.")
+    plan, doc = bundle.plan, bundle.resume
+    status = bundle.eligibility.status
+    candidate = review_candidate(bundle)
+    pending = [i for i in doc.intents if i.status == "pending"] if doc else []
+    unresolved = {}
+    for intent in pending:
+        if intent.intent_id not in bundle.eligibility.repairable_intent_ids:
+            unresolved.setdefault((intent.well_id, intent.stock_id), []).append(intent)
+    suspect = {(wid, event.stock_id) for event in plan.calibration_boundaries
+               for wid in event.suspect_wells}
+    stocks = {s.stock_id: s for s in plan.stocks}
+    rows = []
+    complete_wells = 0
+    untrusted = status.startswith("blocked") and status != "blocked_ambiguous_intent"
+    for well in plan.wells:
+        complete = True
+        for dispense in well.dispenses:
+            wid, sid = well.well_id, dispense.stock_id
+            stock = stocks[sid]
+            saved = bundle.progress_wells[wid]["reagents"][sid]["added_droplets"]
+            target = dispense.target_dispenses
+            waiting = unresolved.get((wid, sid), [])
+            # Progress may have been replaced just before a crash, while the
+            # receipt still awaits an explicit decision. Do not count it twice.
+            credited = min([saved, *(i.baseline_added for i in waiting)])
+            state = "complete" if credited == target else "remaining"
+            after_review = None
+            if candidate and candidate in waiting:
+                state = "review"
+                after_review = target - candidate.baseline_added - candidate.dispense.result.print_completed
+            elif waiting or untrusted:
+                state = "uncertain"
+            if state != "complete":
+                complete = False
+            rows.append({
+                "well": wid, "reaction": well.reaction_id, "stock": sid,
+                "head": stock.printer_head_id, "calibration": stock.calibration_record_key,
+                "volume_nL": stock.effective_volume_nL, "target": target, "saved": saved,
+                "credited": None if untrusted else credited,
+                "outstanding": target - credited if state in ("complete", "remaining") else None,
+                "after_review": after_review, "state": state, "suspect": (wid, sid) in suspect,
+                "credited_segments": [] if untrusted else [
+                    {"count": n, "volume_nL": volume}
+                    for n, volume in plan.dispense_segments(wid, sid, credited, stock.effective_volume_nL)
+                ],
+            })
+        complete_wells += int(complete)
+    printed = {r["stock"] for r in rows if r["credited"]}
+    outstanding = {r["stock"] for r in rows if r["outstanding"]}
+    if candidate:
+        if candidate.dispense.result.print_completed:
+            printed.add(candidate.stock_id)
+        if candidate.dispense.result.print_completed < candidate.commanded_droplets:
+            outstanding.add(candidate.stock_id)
+    return {
+        "format": "labcraft.recovery-report.v1",
+        "notice": "Saved counts and timer completions cannot establish liquid delivery. "
+                  "This report cannot authorize dispensing.",
+        "plan_id": plan.plan_id, "revision": plan.plan_revision, "state": plan.state.value,
+        "design_sha256": plan.design_sha256, "plate": plan.plate.name,
+        "history": [{"revision": p.plan_revision, "state": p.state.value,
+                     "updated_at_utc": p.updated_at_utc, "plan_sha256": canonical_sha256(p.to_dict())}
+                    for p in bundle.history],
+        "checkpoint": doc.state if doc else None, "session": doc.session_id if doc else None,
+        "progress_sha256": progress_fingerprint(bundle.progress_wells),
+        "status": status, "reason": bundle.eligibility.reason,
+        "review_intent": candidate.intent_id if candidate else None,
+        "completed_wells": complete_wells, "total_wells": len(plan.wells), "deliveries": rows,
+        "pending": [i.to_dict() for i in pending],
+        "last_completed_command": doc.last_dispense.to_dict() if doc and doc.last_dispense else None,
+        "missing_calibration": sorted(sid for sid in printed & outstanding
+                                      if not stocks[sid].calibration_record_key),
+        "decisions": [{"decision": "accept_verified_pairs", **entry.to_dict(),
+                       "credited_total": entry.added} for entry in doc.reviews] if doc else [],
+        "calibration_boundaries": [event.to_dict() for event in plan.calibration_boundaries],
+    }

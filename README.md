@@ -17,14 +17,39 @@ counts cannot establish liquid volume. Preserve the original experiment and
 its checkpoint. Do not repeat an uncertain well or edit the saved counts.
 Recover the machine separately from deciding what remains on the plate.
 
-For an interrupted active experiment, recover any retained fault, home the
-machine and wait for an idle queue. In **Experiment Design**, open the
-original experiment and select **Review interrupted dispense** if offered.
-Check the stock, head and valve counts. Accept only if the estimate is
-appropriate. Cancel if delivery is suspect. Six verified pairs out of ten
-leave four at the same calibration. Applying a new calibration preserves
-the first six at their original volume and recalculates the remainder.
-Printing requires a separate action. See the [reconnect procedure](docs/tmc2208_production_reliability_plan.md#6b--reconcile-experiment-progress-after-communication-loss-and-reconnect).
+## Review an interrupted plate
+
+In **Experiment Design**, open the **original experiment** and select
+**Recovery and History…**. You can inspect the saved plate even while
+disconnected. Check the plan ID and revision. Filter the table by status
+or select **Flagged suspect**. Counts refer to a specific well and stock.
+
+| What you see | What to do |
+| --- | --- |
+| Complete | Leave that target alone. Earlier pulses retain the volume estimate from their original calibration. |
+| Remaining | Check **Outstanding** and the head and calibration. Loading a saved run does not start printing. |
+| Awaiting review | Inspect **Commands and calibrations**. **If approved, left** shows the remainder at the current calibration. The **Saved** count can include an interrupted write that is still awaiting approval. |
+| Uncertain | Keep the plate on hold. A missing result, an incomplete valve pair or inconsistent records can make the remaining count unknown. Preserve the original folder for investigation. |
+| Flagged suspect | The recorded count is retained. Check whether the plate is usable. The app never schedules a replacement for suspect delivery. |
+
+For an active run, resolve any retained machine fault, reconnect as needed,
+home the machine and wait for a verified idle queue. Return the head to the
+rack and reopen the review. Select **Review interrupted dispense** if offered.
+Match the physical plate, stock and head to the saved run. Accept only if
+the timer counts are appropriate. Cancel if delivery is suspect. Six verified
+pairs out of ten leave four at the same calibration. A new calibration can
+change the remaining count while preserving the estimate for the first six.
+
+For a clean saved run use **Load Experiment**. Check the head and apply any
+required calibration before choosing to print from the main window. A
+completed or aborted run is history only. **Create Editable Copy** always
+starts a new design for a fresh plate and cannot resume the old one.
+
+**Export report…** writes a separate JSON snapshot with revision history,
+counts, pending commands, accepted reviews and calibration changes. Choose
+a new file outside experiment folders on a disk that supports hard links.
+Keep the original experiment for recovery. The report cannot be loaded as
+a checkpoint. See the [reconnect procedure](docs/tmc2208_production_reliability_plan.md#6b--reconcile-experiment-progress-after-communication-loss-and-reconnect).
 
 ## Prerequisites
 
