@@ -2,6 +2,7 @@
 
 from argparse import Namespace
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -198,13 +199,28 @@ def test_invalid_hardware_evidence_never_counts_as_benchmark(campaign, change):
 def test_powershell_argument_transport_offline(tmp_path):
     key = str(uuid4())
     head = runner.firmware._git_text(runner.firmware.REPO_ROOT, "rev-parse", "HEAD")
-    result = runner.invoke(runner.FIRMWARE, dict(Action="Safe-Pilot", PiHost="offline.invalid", BenchMode=True, DryRun=True,
-                           Operator="literal 'name' $(throw) &", OutputRoot=str(tmp_path / "spaces & quotes"),
-                           CandidateCommit=[head], PilotMachineUuid=runner.contract.LC001_MACHINE_UUID,
-                           ReleasedTag=runner.RELEASE_TAG, PressureFreshnessId=key))
+    params = dict(Action="Safe-Pilot", PiHost="offline.invalid", BenchMode=True, DryRun=True,
+                  Operator="literal 'name' $(throw) &", OutputRoot=str(tmp_path / "spaces & quotes"),
+                  CandidateCommit=[head], PilotMachineUuid=runner.contract.LC001_MACHINE_UUID,
+                  ReleasedTag=runner.RELEASE_TAG)
+    image = runner.firmware._git_bytes(runner.firmware.REPO_ROOT, f"{head}:{runner.firmware.ARTIFACT_RELATIVE_PATH}")
+    result = runner.invoke(runner.FIRMWARE, dict(params, PressureFreshnessId=key))
+    if hashlib.sha256(image).hexdigest() == runner.contract.INHIBITED_IMAGE:
+        # Even a valid standalone request must not select the staged pair image.
+        assert result.returncode == 1 and "Image reserved for the inhibited pair" in result.stderr
+        assert "Firmware wrapper elapsed_ms=" in result.stdout
+        result = runner.invoke(runner.FIRMWARE, dict(params, ProductionServiceId=key, InhibitedPairState="a"*64))
+        if runner.contract.INHIBITED_PARENT is None:
+            assert result.returncode == 1 and "no approved firmware" in result.stderr
+            assert not list(tmp_path.iterdir())
+            return
+        expected = runner.contract.inhibited_plan(dict(commit=head, sha256=runner.contract.INHIBITED_IMAGE,
+                                                       build_stamp=runner.contract.INHIBITED_STAMP))["sequence"]
+    else:
+        expected = ["candidate SAFE", "pressure freshness (UART only)", "release SAFE"]
     assert result.returncode == 0, result.stderr
     plan, end = json.JSONDecoder().raw_decode(result.stdout)
-    assert plan["sequence"] == ["candidate SAFE", "pressure freshness (UART only)", "release SAFE"]
+    assert plan["sequence"] == expected
     assert plan["machine_uuid"] == runner.contract.LC001_MACHINE_UUID and [r["commit"] for r in plan["candidates"]] == [head]
     assert "Firmware wrapper elapsed_ms=" in result.stdout[end:]
 
