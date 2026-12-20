@@ -90,6 +90,32 @@ To roll back the integration, revert the HIL-4 change on the development
 branch and retire its bench candidate. Any interrupted hardware session must
 complete the documented released recovery independently of source changes.
 
+## Diagnostic coverage
+
+[HIL-5C](../../../docs/hil_5_diagnostics.md) checks the 100-entry registry,
+SAFE membership, build guards and active manifest consumers. It can also
+compare two archived 200-pair runs or screen ordinary historical FULL summaries.
+All commands read local files only. Supply the original external evidence paths.
+
+```powershell
+.\env\Scripts\python.exe -m tools.qualification.hil.assessment
+.\env\Scripts\python.exe -m tools.qualification.hil.assessment --trains $referenceFolder $candidateFolder
+.\env\Scripts\python.exe -m tools.qualification.hil.assessment --full $motionJson --full $pressureJson
+```
+
+Exit 0 reports a completed comparison, 1 indicates invalid evidence or a
+failed source result, and 2 retains review flags. Inspect the JSON for the
+original verdicts, input digests and missing observations. The inventory
+alone makes no hardware claim. The FULL reader expects the 28-row ordinary
+factory inventory or the 10-row pressure regulator suite. A single summary
+cannot prove endpoint or transition parity.
+
+[Factory checks](factory.py) compare independent observations against
+the 2002 and 2214/2215 summaries. The [pulse analysis](peaks.py) accepts
+verified short-run observations or synthetic time series for sizing only.
+See [the examples and failure cases](../../../tests/test_hil_assessment.py).
+No additional live cases or permissions are introduced.
+
 ## Other comparisons
 
 [Replay-only helpers](comparisons.py) have [synthetic examples](../../../tests/test_hil_comparisons.py).
@@ -131,7 +157,7 @@ checks](../../../docs/hil_5_recovery.md). Run the regression with `--runxfail`
 before signing off recovery.
 
 For focused checks run
-`.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests/test_hil_offline.py','tests/test_hil_comparisons.py','tests/test_hil_tracked_array.py','tests/test_app_pressure.py','tests/test_pressure_performance_log.py')`.
+`.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests/test_hil_offline.py','tests/test_hil_assessment.py','tests/test_hil_comparisons.py','tests/test_hil_tracked_array.py','tests/test_app_pressure.py','tests/test_pressure_performance_log.py')`.
 The [combined firmware gate](../../../firmware/AGENTS.md) still applies to HIL tooling changes.
 The existing attended wrapper remains the only supported live pressure entrypoint.
 No firmware test has been removed. Rollback consists of reverting this isolated tooling

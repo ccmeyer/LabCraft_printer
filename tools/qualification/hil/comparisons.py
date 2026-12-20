@@ -47,7 +47,9 @@ def compare_valves(report, *, selector, run_id, image_sha256):
     observed = []
     for row, channel in zip(selected, ("p", "r", None), strict=True):
         metrics = row["metrics"]
-        if (row["name"] != names[row["test_id"]] or "gate" in metrics or metrics["home_to"] != 0
+        # DiagnosticResultEmitter caps a result name at 32 ASCII bytes.
+        name = names[row["test_id"]]
+        if (row["name"] not in (name, name[:32]) or "gate" in metrics or metrics["home_to"] != 0
                 or metrics["psi"] != 2000 or metrics["rep"] != 10 or metrics.get("ch") != channel):
             raise ValueError("Ineligible valve row, preserve original home or prerequisite failure")
         for key in ("pulses", "timeout", "ready", "fresh_to", "sc", "ec"):
@@ -68,16 +70,19 @@ class MotionResult:
 
 def compare_motion(reference, outbound, returned, *, feed_hz, route):
     """Synthetic, consecutive retired XY positions for ordinary FULL case 2002."""
-    if route != "coordinated_xy" or feed_hz != 4000:
+    if route != "coordinated_xy" or type(feed_hz) is not int or feed_hz != 4000:
         raise ValueError("Unmatched motion routing or speed")
+    if (type(reference["Last_retired"]) is not int or not 0 <= reference["Last_retired"] <= 0xfffffffd
+            or not isinstance(reference["generation"], str) or not reference["generation"]):
+        raise ValueError("Invalid reference or sequence rollover")
     positions = []
     previous_rx = 0
     for offset, row in enumerate((reference, outbound, returned)):
         seq = reference["Last_retired"] + offset
-        if (not 0 <= seq <= 0xffffffff or not reference["generation"] or row["generation"] != reference["generation"]
+        if (row["generation"] != reference["generation"]
                 or type(row["rx"]) is not int or row["rx"] <= previous_rx
                 or any(type(row[k]) is not int or row[k] != seq for k in STATUS_FIELDS[1:5])
-                or any(type(row[k]) is not int for k in ("X", "Y"))):
+                or any(type(row[k]) is not int or not -(2**31) <= row[k] < 2**31 for k in ("X", "Y"))):
             raise ValueError("Stale, incomplete or unconfirmed XY endpoint")
         positions.append((row["X"], row["Y"]))
         previous_rx = row["rx"]
