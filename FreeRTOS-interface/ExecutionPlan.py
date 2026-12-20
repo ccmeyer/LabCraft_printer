@@ -17,6 +17,7 @@ from typing import Any, Mapping
 SCHEMA_NAME = "labcraft.execution_plan"
 SCHEMA_VERSION = 1
 BOUNDARY_SCHEMA_VERSION = 2
+SEGMENT_SCHEMA_VERSION = 3
 PROGRESS_REFERENCE_SCHEMA_VERSION = 1
 PRINTING_MODES = frozenset({"droplet", "stream"})
 
@@ -359,6 +360,7 @@ class CalibrationBoundary:
     volume_nL: float
     completed_wells: tuple[str, ...]
     suspect_wells: tuple[str, ...]
+    partial_counts: tuple[tuple[str, int], ...] = ()
 
     def __post_init__(self):
         _require_int(self.revision, "boundary.revision", minimum=3)
@@ -376,11 +378,24 @@ class CalibrationBoundary:
             if len(set(wells)) != len(wells):
                 raise _error("boundary", "duplicate well")
             object.__setattr__(self, name, tuple(wells))
-        if not self.completed_wells or not set(self.suspect_wells) <= set(self.completed_wells):
+        partial = {}
+        for wid, count in self.partial_counts:
+            _require_string(wid, "boundary.partial_counts")
+            _require_int(count, "boundary.partial_counts", minimum=1)
+            if wid in partial or wid in self.completed_wells:
+                raise _error("boundary", "duplicate partial allocation")
+            partial[wid] = count
+        object.__setattr__(self, "partial_counts", tuple(sorted(partial.items())))
+        covered = set(self.completed_wells) | set(partial)
+        if not covered or not set(self.suspect_wells) <= covered:
             raise _error("boundary", "invalid completed or suspect wells")
 
     def to_dict(self):
-        return {**asdict(self), "completed_wells": list(self.completed_wells),
+        data = asdict(self)
+        data.pop("partial_counts")
+        if self.partial_counts:
+            data["partial_counts"] = [list(pair) for pair in self.partial_counts]
+        return {**data, "completed_wells": list(self.completed_wells),
                 "suspect_wells": list(self.suspect_wells)}
 
 
@@ -400,7 +415,25 @@ class ExecutionPlan:
     wells: tuple[ExecutionWell, ...]
     calibration_boundaries: tuple[CalibrationBoundary, ...] = ()
 
-    def well_volumes(self, well_id, volumes):
+    def dispense_segments(self, well_id, stock_id, count, volume, boundary=None):
+        """Price consecutive ranges once, including repeated changes at the same count."""
+        start = 0
+        for event in self.calibration_boundaries + ((boundary,) if boundary else ()):
+            if event.stock_id != stock_id:
+                continue
+            end = count if well_id in event.completed_wells else dict(event.partial_counts).get(well_id)
+            if end is not None:
+                if end < start or end > count:
+                    raise _error("calibration_boundaries", "invalid cumulative count")
+                if end > start:
+                    yield end - start, event.previous_volume_nL
+                start = end
+                if start == count:
+                    return
+        if count > start:
+            yield count - start, volume
+
+    def well_volumes(self, well_id, volumes, counts=None):
         """Resolve historic estimates before using the current or proposed volumes."""
         if not self.calibration_boundaries:
             return volumes
@@ -408,6 +441,14 @@ class ExecutionPlan:
         for boundary in reversed(self.calibration_boundaries):
             if well_id in boundary.completed_wells:
                 result[boundary.stock_id] = boundary.previous_volume_nL
+            if well_id in dict(boundary.partial_counts):
+                sid = boundary.stock_id
+                if counts is None:
+                    well = next(w for w in self.wells if w.well_id == well_id)
+                    counts = {d.stock_id: d.target_dispenses for d in well.dispenses}
+                count = counts[sid]
+                result[sid] = sum(n * v for n, v in self.dispense_segments(
+                    well_id, sid, count, volumes[sid])) / count
         return result
 
     def __post_init__(self) -> None:
@@ -486,6 +527,14 @@ class ExecutionPlan:
                 if (prior.record_id, prior.printer_head_id, prior.volume_nL) != (
                         boundary.previous_record_id, boundary.previous_head_id, boundary.previous_volume_nL):
                     raise _error("calibration_boundaries", "discontinuous calibration history")
+            partial = dict(boundary.partial_counts)
+            if prior and any(partial.get(wid, 0) < n and wid not in boundary.completed_wells
+                             for wid, n in prior.partial_counts):
+                raise _error("calibration_boundaries", "cannot remove prior counts")
+            for wid, count in boundary.partial_counts:
+                if wid not in by_well or not any(d.stock_id == sid and d.target_dispenses >= count
+                                                  for d in by_well[wid].dispenses):
+                    raise _error("calibration_boundaries", "missing partial allocation")
             for wid in boundary.completed_wells:
                 if wid not in by_well or not any(d.stock_id == sid and d.target_dispenses
                                                   for d in by_well[wid].dispenses):
@@ -528,7 +577,8 @@ class ExecutionPlan:
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_name": SCHEMA_NAME,
-            "schema_version": BOUNDARY_SCHEMA_VERSION if self.calibration_boundaries else SCHEMA_VERSION,
+            "schema_version": (SEGMENT_SCHEMA_VERSION if any(b.partial_counts for b in self.calibration_boundaries)
+                               else BOUNDARY_SCHEMA_VERSION if self.calibration_boundaries else SCHEMA_VERSION),
             **({"calibration_boundaries": [b.to_dict() for b in self.calibration_boundaries]}
                if self.calibration_boundaries else {}),
             "plan_id": self.plan_id,
@@ -608,14 +658,19 @@ class ExecutionPlan:
             raise _error("execution_plan", "missing required field(s): schema_version")
         version = _require_int(raw_obj["schema_version"], "schema_version", minimum=1)
         boundaries = ()
-        if version == BOUNDARY_SCHEMA_VERSION and "calibration_boundaries" in raw_obj:
+        if version in (BOUNDARY_SCHEMA_VERSION, SEGMENT_SCHEMA_VERSION) and "calibration_boundaries" in raw_obj:
             top_fields.add("calibration_boundaries")
             entries = raw_obj["calibration_boundaries"]
             if not isinstance(entries, list) or not entries:
                 raise _error("calibration_boundaries", "expected nonempty history")
+            fields = set(CalibrationBoundary.__annotations__) - {"partial_counts"}
             boundaries = tuple(CalibrationBoundary(**_require_fields(
-                item, fields=set(CalibrationBoundary.__annotations__), path="calibration_boundaries"
+                item, fields=fields | ({"partial_counts"} if version == SEGMENT_SCHEMA_VERSION
+                                       and isinstance(item, Mapping) and item.get("partial_counts") else set()),
+                path="calibration_boundaries"
             )) for item in entries)
+            if version == SEGMENT_SCHEMA_VERSION and not any(b.partial_counts for b in boundaries):
+                raise _error("calibration_boundaries", "missing partial counts")
         elif version != SCHEMA_VERSION:
             raise _error("schema_version", f"unsupported version {version}")
         obj = _require_fields(raw_obj, fields=top_fields, path="execution_plan")

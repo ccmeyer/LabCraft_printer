@@ -831,6 +831,7 @@ def test_authoritative_loader_rejects_wrong_load_execution_label(
         to_dict=lambda: {},
         get_execution_plan_snapshot=lambda: SimpleNamespace(design_sha256="sha"),
     )
+    dialog.model = context.experiment_model
     driver = ExperimentLoaderDriver(context)
 
     def invoke_loaded(_directory, **values):
@@ -933,6 +934,7 @@ def test_completed_loader_inspects_terminal_bundle_without_activation(
             }}
         },
     )
+    dialog.model = context.experiment_model
     context.model = SimpleNamespace(
         well_plate=SimpleNamespace(
             get_all_wells=lambda: [runtime_well],

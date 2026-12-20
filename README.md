@@ -5,8 +5,8 @@ This repository contains the LabCraft Printer project.
 Mid-run recalibration preserves earlier per-well estimates in a version 2
 execution plan. Read the [review and recovery procedure](docs/tmc2208_production_reliability_plan.md#2b--record-and-apply-mid-run-recalibration-at-confirmed-well-boundaries)
 before changing calibration on a stopped pass. Updates and rollback from
-this build require readers that preserve `execution_plan_boundaries_v2` and
-`execution_dispense_results_v2`.
+this build require readers that preserve `execution_plan_boundaries_v2`,
+`execution_dispense_results_v2` and `execution_dispense_recovery_v3`.
 
 Physical **Print Array** requires matching firmware and a finalized experiment
 with a durable execution checkpoint. The app waits for both valve timers to
@@ -16,6 +16,15 @@ can show separate print and refuel counts and an unverified start. Those
 counts cannot establish liquid volume. Preserve the original experiment and
 its checkpoint. Do not repeat an uncertain well or edit the saved counts.
 Recover the machine separately from deciding what remains on the plate.
+
+For an interrupted active experiment, recover any retained fault, home the
+machine and wait for an idle queue. In **Experiment Design**, open the
+original experiment and select **Review interrupted dispense** if offered.
+Check the stock, head and valve counts. Accept only if the estimate is
+appropriate. Cancel if delivery is suspect. Six verified pairs out of ten
+leave four at the same calibration. Applying a new calibration preserves
+the first six at their original volume and recalculates the remainder.
+Printing requires a separate action. See the [reconnect procedure](docs/tmc2208_production_reliability_plan.md#6b--reconcile-experiment-progress-after-communication-loss-and-reconnect).
 
 ## Prerequisites
 
@@ -241,8 +250,22 @@ allocations in the cancellable editor worker. Loading uses the saved model's
 precise inputs without rebuilding them from rounded UI controls. Editable copies
 validate allocations, generate reactions, serialize and verify staged files in
 the worker. Publication checks the source bytes and destination again, renames
-the staged folder and adopts the prepared model state. Cancel or rejected
-publication cleans up the owned staging folder and preserves the source.
+the staged folder and opens the copy in the editor. Canceling the copy or a
+publication failure leaves the source in place and cleans up staging.
+
+**Create Editable Copy** creates a fresh design for a new plate. Closing the
+editor after publication leaves the saved draft on disk. The main window keeps
+its current plate, printer heads, calibrations and progress. Browsing another
+folder in the editor works the same way. Choose **Finalize Experiment** to
+load a fresh plate with zero printed wells. To work with recorded progress,
+open the original folder and use **Load Experiment** when available. A copy
+cannot resume a partially printed plate. Keep the original folder, including
+any recovery records, even if the original run was aborted.
+
+If the app reports that a draft already contains execution data, reopen the
+saved folder for inspection. Keep all files together. If rebuilding the plate
+fails after the previous wells were cleared, reload the desired saved
+experiment before printing. A successful load never starts dispensing.
 
 ### MCU receive diagnostics
 
@@ -1972,9 +1995,10 @@ remains byte-identical, while the copy accepts a tolerance-only edit and
 finalizes as a distinct revision-1 `PREPARED` execution that is
 `ready_to_start`. `Create Editable Copy...` always uses the currently loaded
 `experiment_design.json`, asks only for a new name in a widened dialog, and
-publishes the fresh copy beside the source directory; it does not open a
-source-folder selector or inherit execution, progress, calibration, or
-printing history. The scenario is active in the lifecycle suite.
+publishes the fresh copy beside the source directory. The simulation checks
+that only the editor changes until finalization. It also verifies that the
+copy starts without execution, progress, calibration or printing history.
+The scenario is active in the lifecycle suite.
 
 Milestone 7 Slice 6 routes this scenario through the shared composed journey
 runner. The normal editor controls still own source creation, locked-state

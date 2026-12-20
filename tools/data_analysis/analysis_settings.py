@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 import math
@@ -115,7 +116,17 @@ def settings_from_design(path: str | Path) -> dict:
     design = json.loads(raw.decode("utf-8-sig"))
     if not isinstance(design, dict) or not isinstance(design.get("factors"), list):
         raise ValueError("Experiment design must contain a factors list.")
+    # Some older keys label a single-option choice by the group. Accept only
+    # an exact, unique column in the same recorded experiment and same units.
+    legacy_columns = []
+    key = source.parent / "concentration_key.csv"
+    if (source.name == "experiment_design.json" and key.is_file()
+            and (source.parent / "progress.json").is_file()
+            and not (source.parent / "execution_plan.json").exists()):
+        with key.open(encoding="utf-8-sig", newline="") as handle:
+            legacy_columns = next(csv.reader(handle), [])
     targets = {}
+    aliases = set()
     for factor in design["factors"]:
         options = factor["options"]
         for option in options:
@@ -123,6 +134,12 @@ def settings_from_design(path: str | Path) -> dict:
             if units == "--":
                 continue
             column = f"{option['name']}_{units}".strip("_")
+            if (factor.get("kind") == "choice" and len(options) == 1 and factor.get("name")
+                    and column not in legacy_columns and legacy_columns.count(f"{factor['name']}_{units}") == 1):
+                column = f"{factor['name']}_{units}"
+                aliases.add(column)
+            if column in aliases and column in targets:
+                raise ValueError(f"Ambiguous legacy concentration-key column {column}.")
             levels = list(option["targets"])
             if factor.get("kind") == "choice" and len(options) > 1 and 0 not in levels:
                 levels.append(0)

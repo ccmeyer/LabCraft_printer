@@ -756,6 +756,7 @@ def capture_authoritative_bundle(
     context: Any,
     *,
     experiments_root: str | Path | None = None,
+    selection: Any = None,
 ) -> AuthoritativeBundleSnapshot:
     """Capture authoritative facts without activating or repairing execution."""
 
@@ -765,7 +766,7 @@ def capture_authoritative_bundle(
     from ExecutionProgressStore import decode_execution_progress
     from ExecutionResumeStore import load_execution_resume
 
-    experiment_model = context.experiment_model
+    experiment_model = context.experiment_model if selection is None else selection
     experiment_dir = Path(experiment_model.experiment_dir_path).resolve()
     design_path = Path(experiment_model.experiment_file_path).resolve()
     design = json.loads(design_path.read_text(encoding="utf-8"))

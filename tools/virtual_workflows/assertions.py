@@ -5678,7 +5678,10 @@ def two_stock_import_preview_reuse_assertion(
         for tooltip in row.get("tooltips") or []
         if tooltip
     )
-    plan = context.experiment_model.get_execution_plan_snapshot()
+    # Inspect the captured preview. The reopened session has no live plate.
+    from ExecutionPlan import ExecutionPlan
+
+    plan = ExecutionPlan.from_dict(after_reload.plan)
     stock_ids = [row.stock_id for row in plan.stocks]
     optimizer = dict(import_evidence.get("optimizer") or {})
     checks = {

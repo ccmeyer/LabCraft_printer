@@ -13,6 +13,7 @@ import random
 import shutil
 import sys
 import tempfile
+import time
 from typing import Any
 import uuid
 
@@ -829,6 +830,24 @@ class SimulationSession:
         except OSError:
             pass
 
+    def _stop_owned_editor_worker(self) -> None:
+        # A headless simulation pumps events without app.exec(). Calling
+        # quit() alone can leave a running QThread at interpreter shutdown.
+        manager = getattr(self.app, "_optimization_job_manager", None)
+        if manager is None:
+            return
+        stopped = []
+        manager.shutdown(lambda: stopped.append(True))
+        deadline = time.monotonic() + 5.0
+        while not stopped:
+            self.app.processEvents()
+            if time.monotonic() >= deadline:
+                raise RuntimeError("The simulated editor worker did not stop.")
+            time.sleep(0.002)
+        self.app.removeEventFilter(manager)
+        self.app._optimization_job_manager = None
+        manager.deleteLater()
+
     def close(self, failure: Exception | str | None = None) -> bool:
         if self._closed:
             return bool(self._close_succeeded)
@@ -949,6 +968,10 @@ class SimulationSession:
             errors.extend(self._active_timer_errors())
 
         if self.config.qt_ownership is QtOwnership.OWNED and self.app is not None:
+            try:
+                self._stop_owned_editor_worker()
+            except Exception as exc:
+                errors.append(f"editor cleanup failed: {exc}")
             try:
                 self.app.quit()
             except RuntimeError:

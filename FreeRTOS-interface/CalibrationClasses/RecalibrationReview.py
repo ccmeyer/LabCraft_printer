@@ -41,12 +41,13 @@ def _live_setup(dialog, experiment, head, measurement):
 
 
 class RecalibrationDialog(QtWidgets.QDialog):
-    def __init__(self, parent, stock, head_id, measurement, completed, rows, budget):
+    def __init__(self, parent, stock, head_id, measurement, completed, rows, budget, partial=()):
         super().__init__(parent)
         self.setWindowTitle("Review remaining wells")
         self.resize(860, 580)
         layout = QtWidgets.QVBoxLayout(self)
         self.completed = completed
+        self.printed = (*completed, *partial)
         self.replacement = head_id != stock.printer_head_id
         summary = QtWidgets.QLabel(
             f"{stock.stock_id}   •   {stock.effective_volume_nL:g} → {measurement['measured_volume_nL']:g} nL "
@@ -75,7 +76,7 @@ class RecalibrationDialog(QtWidgets.QDialog):
         layout.addWidget(self.reason)
         self.dry = QtWidgets.QCheckBox("Delivery may be incomplete, for example because the head ran dry")
         self.suspect = QtWidgets.QLineEdit()
-        self.suspect.setPlaceholderText("Suspect completed well IDs, comma separated. Leave blank to flag all completed wells.")
+        self.suspect.setPlaceholderText("Suspect printed well IDs, comma separated. Leave blank to flag all printed wells.")
         self.suspect.setEnabled(False)
         self.dry.toggled.connect(self.suspect.setEnabled)
         layout.addWidget(self.dry)
@@ -100,10 +101,10 @@ class RecalibrationDialog(QtWidgets.QDialog):
         self.flagged = ()
         if self.dry.isChecked():
             requested = {v.strip().upper() for v in self.suspect.text().split(",") if v.strip()}
-            if requested - set(self.completed):
-                self.error.setText("Only completed wells for this stock may be flagged.")
+            if requested - set(self.printed):
+                self.error.setText("Only completed wells or reviewed partial wells for this stock may be flagged.")
                 return
-            self.flagged = tuple(sorted(requested or self.completed))
+            self.flagged = tuple(sorted(requested or self.printed))
         super().accept()
 
 
@@ -115,6 +116,7 @@ def review_recalibration(dialog, experiment, preview, measurement, stock_id):
     plan = experiment.get_execution_plan_snapshot()
     stock = next(s for s in plan.stocks if s.stock_id == stock_id)
     completed = experiment._completed_calibration_wells(plan, stock_id, context)
+    partial = experiment._reviewed_partial_counts(stock_id, context)
     head = measurement["printer_head"]
     live = _live_setup(dialog, experiment, head, measurement)
     head_id = live[0]
@@ -145,12 +147,15 @@ def review_recalibration(dialog, experiment, preview, measurement, stock_id):
                           if abs(before.get(key, 0) - now.get(key, 0)) > 1e-10]
         total = new[wid]["total_volume_nL"]
         status = "Kept" if wid in completed else "Remaining" if prior.get(stock_id) or after.get(stock_id) else "—"
+        if wid in partial:
+            fixed = experiment._partial_volume(plan, wid, stock, partial[wid])
+            status = f"Keep {partial[wid]} ({fixed:g} nL), add {after[stock_id] - partial[wid]}"
         if wid in suspect:
-            status = "Kept • delivery uncertain"
+            status += " • delivery uncertain"
         rows.append((wid, status, "\n".join(changes),
                      f"{old[wid]['total_volume_nL']:.4g} → {total:.4g}" + (" OVER" if total > budget + 1e-9 else ""),
                      "\n".join(concentrations) or "Unchanged"))
-    review = RecalibrationDialog(dialog, stock, head_id, measurement, completed, rows, budget)
+    review = RecalibrationDialog(dialog, stock, head_id, measurement, completed, rows, budget, partial)
     try:
         if review.exec() != QtWidgets.QDialog.Accepted:
             return False

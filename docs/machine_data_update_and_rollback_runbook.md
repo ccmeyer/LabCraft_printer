@@ -208,7 +208,9 @@ The rc.2, rc.3, and rc.4 releases declare `transition: none`.
 Releases carrying `FreeRTOS-interface/execution_data_compatibility.json` require
 `execution_calibrations_v4` and `execution_volume_budget_v1`. Builds supporting
 mid-run recalibration additionally require `execution_plan_boundaries_v2` even
-before the first change. Keep a compatible reader for removable experiments.
+before the first change. Paired results require `execution_dispense_results_v2`.
+Reviewed receipts and changes within a well require `execution_dispense_recovery_v3`.
+Keep a compatible reader for removable experiments.
 The declaration
 describes supported capabilities and a minimum set that subsequent installations
 must preserve. Targets must preserve both the reader/allocation capabilities and

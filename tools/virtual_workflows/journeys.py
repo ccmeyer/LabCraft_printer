@@ -3212,14 +3212,20 @@ def run_two_stock_csv_import_prepare_reload(runtime: JourneyRuntime) -> None:
     first_close = runtime.harness.close_application_session()["evidence"]
     second_launch = runtime.harness.reopen_application_session()["evidence"]
     loader = ExperimentLoaderDriver(context)
-    reload_evidence = loader.load_prepared_design(
-        before_reload.experiment_dir,
-        expected_name=fixture["experiment_name"],
-        expected_plan_id=before_reload.plan_id,
-        expected_plan_revision=before_reload.plan_revision,
-        capture_milestone_name="prepared_reloaded",
-    )
-    after_reload = capture_authoritative_bundle(context)
+    previews = []
+    reload_evidence = runtime.harness.run_action(
+        "experiment.load_authoritative_via_ui",
+        lambda: loader.load_prepared_design(
+            before_reload.experiment_dir,
+            expected_name=fixture["experiment_name"],
+            expected_plan_id=before_reload.plan_id,
+            expected_plan_revision=before_reload.plan_revision,
+            capture_milestone_name="prepared_reloaded",
+            inspect_selection=lambda editor: previews.append(
+                capture_authoritative_bundle(context, selection=editor)),
+        ),
+    )["evidence"]
+    after_reload, = previews
     result = two_stock_import_preview_reuse_assertion(
         context,
         fixture=fixture,

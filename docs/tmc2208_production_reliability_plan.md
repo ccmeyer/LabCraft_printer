@@ -748,6 +748,55 @@ Distinguish orderly shutdown, link loss, ordinary HELLO, hardware reset after re
 
 Apply a proven result once. For a changed calibration retain the earlier contribution at its recorded volume and calculate the remaining target under the new calibration. Recheck rounding and budgets. Uncertain delivery stays visible across disconnect, restart and reload. Never blindly replay a request.
 
+#### Operator procedure and local verification
+
+1. Keep the original experiment and its checkpoint together. An ordinary
+   reconnect starts a session. The app logs a reset request after repeated
+   handshake failures separately from the controller's reset report. Debug
+   text cannot establish a connection. A new session needs a fresh empty
+   queue with reset counters before dispatch. A retained fault still requires
+   its existing recovery sequence.
+2. Follow the indicated recovery steps, including Clear Queue and regulator
+   rehoming where required. Restore motion trust by homing, return the head
+   to the rack and wait for an idle machine. In **Experiment Design** select
+   the original active experiment. Check the reported well, stock, head,
+   separate timer completions and stop reason. A missing receipt, unmatched
+   refuel, unverified start, conflicting evidence or ambiguous legacy queue
+   keeps printing blocked. Preserve the files for review.
+3. **Review interrupted dispense** is available for one matched terminal
+   pair boundary. Cancel if liquid delivery is suspect. Acceptance records
+   only verified pairs and retains the original receipt. The app checks the
+   session, motion trust, files and plate again before writing. It preserves
+   an active rack and updates the affected well in place. After restart it
+   rebuilds the saved setup through normal activation. The last reviewed
+   allocation can complete the experiment. No step sends a print command.
+4. Recheck the loaded head and calibration before explicitly starting the
+   remaining work. Six of ten paired timer completions leave four at the same
+   calibration. At 10 nL each the estimated contribution is 60 nL. For a
+   100 nL target, recalibration to 20 nL leaves two pairs. Check the revised
+   counts, concentration and volume warnings. The key CSV separates the
+   counts for each volume. Counts cannot establish actual liquid transfer.
+
+The [reconciliation code](../FreeRTOS-interface/ExecutionRecovery.py) verifies
+the original plan revision and checkpoint. It writes absolute progress before
+retiring the intent. If a write stops between files, reinspection can offer the
+same decision without duplicating credit. A new HELLO cannot recover a lost
+receipt from a prior session. Hard-aborted runs stay immutable.
+
+**Local checks.** All 1,024 distinct Windows cases passed across communication
+and control (502), application and execution (458), rollback and persistence
+(51) and simulated workflows (13). Tests cover clean and lost links, reset and reconnect,
+late acknowledgments, repeated results, interruption during review, changed
+files or machine state, repeated recalibration and restart. See LAB-109 for
+the revision and evidence. Section 9 retains the attended disconnect, reconnect,
+rehome, tracked array and performance checks using the existing production
+interface. No new firmware sequence or protocol change is required.
+
+**Rollback.** Revert the application change as a unit before deployment.
+Once version 3 data exists, keep the complete experiment and a compatible
+reader with `execution_dispense_recovery_v3`. Never strip receipts or restore
+older progress over a printed plate.
+
 ### 7A — Isolate editable experiment copies from live plate and execution state
 
 [LAB-110](https://linear.app/labcraft-workspace/issue/LAB-110/7a-isolate-editable-experiment-copies-from-live-plate-and-execution) · Requires 2A
@@ -755,6 +804,59 @@ Apply a proven result once. For a changed calibration retain the earlier contrib
 Reproduce creating a copy from an aborted experiment, closing the editor without applying, switching experiments and reloading. Isolate draft publication from live wells, calibration references, heads and progress. A fresh copy starts without execution history. Require a matching finalized and loaded plan before printing.
 
 Test failed publication and cancellation. Verify source files remain intact and that no inherited live progress can be saved in a draft or used to bypass execution checkpoints.
+
+**Local findings and implementation.** In a synthetic Qt reproduction an
+operator copied a calibrated run aborted after one dispense and closed the
+editor without applying. The copy publisher had changed the main window's
+experiment paths and cleared its plan while retaining the old well objects.
+A subsequent progress save wrote those targets and the recorded count as
+legacy progress under the new name. The same path exported targets from an
+unprinted plate. This reproduces a mechanism consistent with the reported
+files. It cannot establish the operator's exact sequence.
+
+- Creating a copy or choosing a folder now populates a separate editor model.
+  The draft owns no runtime wells, heads or live calibration manager. Closing
+  after publication keeps a saved draft with empty progress. Canceling before
+  publication leaves no new experiment. No source receipts, measured volumes
+  or calibrations become new execution evidence.
+- Explicit finalization, load and read-only view use the existing projection
+  paths after checking queue, gripper and calibration state. Rejection before
+  plate replacement preserves the live experiment. A failed rebuild after
+  teardown clears the partial plate, separates the still-open draft again
+  and requires a reload. A fresh run uses only stocks referenced by wells,
+  preventing a zero-volume fill head from invalidating a same-session reload.
+- Progress writes check their folder and plan. Print Array requires a matching
+  projection before motion. A late completion from a previous plate cannot
+  credit a new well with the same stock and location. The existing controller,
+  transport and firmware dispense checks still apply. An editable copy is
+  never a continuation or an automatic repair for older mixed files.
+- Simulations inspect previews separately from live state, wait for pending
+  editor work, drive the discard prompt and shut down the owned optimizer
+  thread. The capacity scenario generates with enough wells and loses one
+  before finalization to exercise the late guard. The Start dialog cases use
+  simulated loaded-head status and literal warnings. Older keys naming a
+  single-option choice by its group can be previewed when the column and
+  units match unambiguously.
+
+**Application path.** The experiment design dialog opens the saved selection
+in a separate `ExperimentModel`. On explicit apply, `Controller` checks the
+runner and queue. `Model` checks the gripper and calibration manager before
+rebuilding the plate on the existing application object. `Controller.print_array`
+then checks the loaded plate and plan before the first machine command.
+The machine interface, on-disk formats and firmware are unchanged.
+
+**Windows verification.** All 1,122 distinct checks passed with no skips.
+The 589 application checks include 19 focused copy and handoff cases. The
+476 supporting checks cover analysis, assignment and simulation tooling.
+The 57 simulated workflows include aborted and unprinted copies, reload,
+legacy read-only inspection, two-stock import, editor rejection and print
+preflight. LAB-110 records the local revision and external reports. These
+results cover Windows software only. Hardware and combined release
+qualification remain separate. M7B has not started.
+
+**Rollback.** Revert the M7A commit before deployment. Keep each complete
+experiment folder and all recovery records. Never copy progress between
+folders or use a fresh draft to finish a partially printed plate.
 
 ### 7B — Offer a traceable recovery workflow for interrupted experiments
 

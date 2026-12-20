@@ -22,6 +22,7 @@ from ExecutionPlanRevision import (
     validate_revision_successor,
 )
 from ExecutionProgressStore import decode_execution_progress
+from ExecutionRecovery import validate_reviews
 from ExecutionResumeStore import (
     ExecutionResumeDocument,
     load_execution_resume,
@@ -296,6 +297,9 @@ def inspect_authoritative_execution(
         if resume_path.exists():
             resume = load_execution_resume(resume_path)
             _validate_resume_contents(plan, progress_wells, resume)
+            validate_reviews(plan, history, progress_wells, resume)
+        elif any(b.partial_counts for b in plan.calibration_boundaries):
+            raise ValueError("Missing reviewed dispense history")
         if plate_catalog is not None:
             dimensions = plate_catalog.get(plan.plate.name)
             if dimensions != (plan.plate.rows, plan.plate.columns):
@@ -348,6 +352,8 @@ def reconcile_authoritative_execution_runtime(
         else _validate_progress(bundle.plan, progress_payload)
     )
     _validate_resume_contents(bundle.plan, reconciled_wells, resume)
+    if resume.reviews != (bundle.resume.reviews if bundle.resume else ()):
+        validate_reviews(bundle.plan, bundle.history, reconciled_wells, resume)
     eligibility = _eligibility(bundle.plan, reconciled_wells, resume)
     return replace(
         bundle,
@@ -388,6 +394,7 @@ def advance_authoritative_execution_revision(
             decoded.progress_wells,
             resume,
         )
+        validate_reviews(candidate_plan, history, decoded.progress_wells, resume)
     eligibility = _eligibility(
         candidate_plan,
         decoded.progress_wells,

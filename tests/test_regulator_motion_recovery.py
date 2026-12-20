@@ -57,7 +57,7 @@ def _terminal(raw=None, *, session=123, seq=42, completed=42, fault=False, **ext
     return dict(data, **extra)
 
 
-def _queue_dispense(machine, events):
+def _queue_dispense(machine, events, *, acknowledge=True):
     machine._transport_capabilities |= mfr.TRANSPORT_CAP_DISPENSE_RESULT
     machine.command_queue.command_number = 41
     machine.status_updated.connect(lambda frame: machine.update_command_numbers(
@@ -72,7 +72,8 @@ def _queue_dispense(machine, events):
     assert command.status == "Sent"
     assert machine._write_frame.call_args.args[0] == mfr.build_frame(0x22, 42, p1=10, p2=0, p3=123)
     machine.add_command_to_queue("WAIT", 10, 0, 0)
-    machine._on_queue_ack(42, {"ack_result": "accepted"})
+    if acknowledge:
+        machine._on_queue_ack(42, {"ack_result": "accepted"})
     assert machine._write_frame.call_count == 1
     assert not machine.send_command_to_board(machine.command_queue.queue[-1])
     return command
@@ -395,6 +396,10 @@ def test_capability_required_only_for_new_feature_and_never_downgrades_an_active
     normal = _status(Transport_paused=0)
     normal.pop("Regulator_motion")
     machine.update_status(normal)
+    # Stale nonzero counters cannot establish the new HELLO boundary.
+    assert machine._tx_paused
+    normal.update(Last_completed=0, Current_command=0, Last_accepted=0, Last_retired=0)
+    machine.update_status(normal)
     assert not machine._tx_paused
     assert not machine.request_regulator_recovery()
     machine._transport_capabilities |= 16
@@ -472,3 +477,101 @@ def test_operator_banner_clear_and_rehome_need_distinct_current_confirmations(ma
         assert "Printing remains stopped" in window.statusBar().currentMessage()
     finally:
         window.close()
+
+
+@pytest.mark.parametrize("change", [
+    {"cmd_depth": 1}, {"Current_command": 1}, {"Last_accepted": 1},
+    {"Last_retired": 1}, {"Last_completed": 1}, {"Pause_after_seq32": 1},
+    {"Last_completed": 4, "Last_accepted": 4, "Last_retired": 4, "Current_command": 4},
+])
+def test_hello_needs_empty_new_session_before_dispatch_or_review(machine, change):
+    machine.command_queue.clear_queue(reset_counter=True)
+    machine.begin_log_thread = Mock(return_value=True)
+    machine._on_hello_ack({"capabilities": machine._transport_capabilities | mfr.TRANSPORT_CAP_DISPENSE_RESULT})
+    fresh = _terminal(seq=0, completed=0)
+    machine.update_status(dict(fresh, **change))
+    assert machine._awaiting_first_status_after_hello
+    assert machine.array_recovery_boundary() is None
+    machine.update_status(fresh)
+    assert machine.array_recovery_boundary() == (123, 0)
+    machine.update_status(dict(fresh, cmd_depth=1))
+    assert machine.array_recovery_boundary() is None
+    machine.update_status(fresh)
+    machine._block_dispatch_for_disconnect()
+    assert machine.array_recovery_boundary() is None
+
+
+@pytest.mark.parametrize("cause", ["manual", "silent", "serial", "reset"])
+def test_old_dispense_cannot_cross_session_boundary(machine, cause):
+    events = []
+    cmd = _queue_dispense(machine, events)
+    old = _terminal(_outcome())
+    if cause == "manual":
+        machine._block_dispatch_for_disconnect()
+        machine.disconnect_handler()
+    elif cause == "silent":
+        machine._clear_transport_after_mcu_unresponsive()
+    elif cause == "serial":
+        machine._clear_transport_after_unclean_serial_loss()
+    else:
+        machine._reset_session_state_for_recovery()
+    assert machine._pending_dispense is None and not machine.command_queue.queue
+    machine.ser = SimpleNamespace(name="test", is_open=True)
+    machine.begin_log_thread = Mock(return_value=True)
+    machine._regulator_session = 124
+    machine._on_hello_ack({"capabilities": mfr.REQUIRED_TRANSPORT_CAPS |
+                            mfr.TRANSPORT_CAP_REGULATOR_MOTION | mfr.TRANSPORT_CAP_DISPENSE_RESULT})
+    machine.update_status(old)
+    assert machine.array_recovery_boundary() is None
+    machine.update_status(_terminal(session=124, seq=0, completed=0))
+    assert machine.array_recovery_boundary() == (124, 0)
+    assert not events and not cmd.dispense_verified
+    assert machine._write_frame.call_count == 1
+
+
+def test_failed_hello_reset_request_is_not_a_reboot_or_connection(machine):
+    machine._record_black_box_event = Mock()
+    machine._teardown_transport_for_retry = Mock()
+    machine.reset_mcu_board = Mock()
+    machine.connect_board = Mock()
+    connected, reports = [], []
+    machine.machine_connected_signal.connect(connected.append)
+    machine.reset_report_received.connect(reports.append)
+    machine.on_log_line_received("old HELLO_ACK")
+    assert not connected
+    machine._connection_attempts = 0
+    for _ in range(3):
+        machine._hello_timeout()
+    machine.reset_mcu_board.assert_not_called()
+    machine._hello_timeout()
+    machine.reset_mcu_board.assert_called_once()
+    machine._record_black_box_event.assert_any_call("handshake_hardware_reset_requested", {"attempt": 4})
+    assert connected == [False] * 4 and not reports
+
+
+def test_verified_result_without_ack_is_credited_once_and_old_timeout_is_inert(machine):
+    events = []
+    command = _queue_dispense(machine, events, acknowledge=False)
+    machine.update_status(_terminal(_outcome()))
+    machine._on_queue_ack_timeout(42)
+    machine.update_status(_terminal(_outcome()))
+    machine._on_queue_ack(42, {"ack_result": "accepted"})
+    assert command.dispense_verified
+    assert events == [command.dispense_result, "credit"]
+    assert sum(call.args[0][2] == 0x22 for call in machine._write_frame.call_args_list) == 1
+
+
+def test_review_requires_fresh_idle_status_and_rejects_later_busy_position_chunk(machine):
+    machine._transport_capabilities |= mfr.TRANSPORT_CAP_DISPENSE_RESULT
+    normal = _terminal(seq=40, completed=40)
+    machine.update_status(normal)
+    assert machine.array_recovery_boundary() == (123, 40)
+    machine._idle_dispense_at_ns -= machine._mcu_response_timeout_ms * 1_000_000
+    assert machine.array_recovery_boundary() is None
+    machine.update_status(normal)
+    chunk = dict(normal)
+    chunk.pop("cmd_depth")
+    machine.update_status(chunk)
+    assert machine.array_recovery_boundary() == (123, 40)
+    machine.update_status(dict(chunk, Last_accepted=41))
+    assert machine.array_recovery_boundary() is None

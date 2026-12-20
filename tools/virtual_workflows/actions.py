@@ -1885,6 +1885,10 @@ def drive_execution_preflight_safeguard(
             button = context.view.well_plate_widget.start_print_array_button
             button.setText("Start Array")
             button.setEnabled(True)
+            # This dialog-only fixture supplies the loaded-head status together
+            # with its literal calibration warning. It never dispatches a run.
+            original_loaded = context.controller.get_loaded_array_control_state
+            context.controller.get_loaded_array_control_state = lambda: {"state": "not_started"}
             base_message = expected.message.split("\n\n", 1)[0]
             original_preflight = (
                 context.controller.get_print_array_imaging_calibration_preflight
@@ -1948,6 +1952,7 @@ def drive_execution_preflight_safeguard(
             try:
                 QtTest.QTest.mouseClick(button, QtCore.Qt.MouseButton.LeftButton)
             finally:
+                context.controller.get_loaded_array_control_state = original_loaded
                 context.controller.get_print_array_imaging_calibration_preflight = (
                     original_preflight
                 )
@@ -2338,6 +2343,32 @@ def drive_editor_create_finalize(
         QtTest.QTest.keyClick(widget, QtCore.Qt.Key.Key_Space)
         context.app.processEvents()
 
+    def close_rejected_draft(dialog: Any) -> None:
+        # Exercise the normal close prompt after recording the rejection.
+        def discard():
+            prompt = context.app.activeModalWidget()
+            if isinstance(prompt, QtWidgets.QMessageBox):
+                if prompt.windowTitle() == "Unsaved Experiment Design":
+                    for button in prompt.buttons():
+                        if button.text() == "Discard Changes":
+                            QtTest.QTest.mouseClick(button, QtCore.Qt.MouseButton.LeftButton)
+                            return
+                prompt.reject()
+
+        timer = QtCore.QTimer(dialog)
+        timer.setSingleShot(True)
+        timer.timeout.connect(discard)
+        with _expected_editor_message_dialog(context, title="Unsaved Experiment Design"):
+            timer.start(5)
+            try:
+                dialog.reject()
+            finally:
+                timer.stop()
+                timer.deleteLater()
+        context.app.processEvents()
+        if dialog.isVisible() or dialog.result() != QtWidgets.QDialog.Rejected:
+            raise RuntimeError("The rejected draft did not close without applying.")
+
     def select_printable_wells(
         dialog: Any,
         well_ids: list[str],
@@ -2681,6 +2712,14 @@ def drive_editor_create_finalize(
                     for well_id in declared_wells
                     if well_id not in excluded_set
                 ]
+                # Exercise the finalization guard with a previously valid
+                # generated design. At generation the early size guard also
+                # requires the extra well to be available.
+                if expected_terminal == "capacity_rejected":
+                    extra = next(w.well_id for w in well_plate.get_all_wells()
+                                 if w.well_id not in selected_wells and w.well_id not in excluded_set)
+                    state["temporary_generation_well"] = extra
+                    selected_wells = [*selected_wells, extra]
                 picker_evidence = select_printable_wells(
                     dialog,
                     selected_wells,
@@ -3123,12 +3162,14 @@ def drive_editor_create_finalize(
                                     "-design.csv"
                                 ),
                             )
+                            modal_state["wizard_seeded"] = True
                             active_modal._recompute_report()
+                            _wait_for_editor_progress_dialogs(
+                                context, QtTest, "editor.upload_design_apply_via_ui")
                             if not active_modal.apply_btn.isEnabled():
                                 raise RuntimeError(
                                     "literal upload fixture did not reach Apply readiness"
                                 )
-                            modal_state["wizard_seeded"] = True
                             modal_state["before"] = rejected_finalization_guard_state()
                             modal_state["apply_clicked"] = True
                             QtTest.QTest.mouseClick(
@@ -3265,8 +3306,7 @@ def drive_editor_create_finalize(
                     upload_result.get("evidence") or upload_result
                 )
                 state["optimization_attempts"] = []
-                dialog.reject()
-                context.app.processEvents()
+                close_rejected_draft(dialog)
                 state["finished"] = True
                 return
 
@@ -3353,7 +3393,10 @@ def drive_editor_create_finalize(
                                     active_modal.printed_volume_tolerance_spin,
                                     upload_spec.get("printed_volume_tolerance_nL", 0),
                                 )
+                                modal_state["phase"] = "calculating"
                                 click(active_modal.calculate_btn)
+                                _wait_for_editor_progress_dialogs(
+                                    context, QtTest, "editor.upload_design_apply_via_ui")
                                 if not active_modal.apply_btn.isEnabled():
                                     raise RuntimeError(
                                         "positive import did not reach Apply readiness: "
@@ -3392,6 +3435,8 @@ def drive_editor_create_finalize(
                                 QtTest,
                                 "editor.upload_design_apply_via_ui",
                             )
+                        if modal_state["error"] is not None:
+                            raise modal_state["error"]
                         deadline = time.monotonic() + context.deadline.remaining_seconds(20.0)
                         while dialog._design_optimization_dirty:
                             if time.monotonic() >= deadline:
@@ -3562,14 +3607,10 @@ def drive_editor_create_finalize(
                     warning_timer.timeout.connect(dismiss_warning)
                     warning_timer.start()
                     optimizer_evidence: dict[str, Any] = {}
-                    original_optimize = dialog.model.optimize_stock_solutions
-
-                    def observe_optimize(*args: Any, **kwargs: Any):
-                        result = original_optimize(*args, **kwargs)
+                    def observe_optimize(_ok, result):
                         optimizer_evidence["result"] = result
-                        return result
 
-                    dialog.model.optimize_stock_solutions = observe_optimize
+                    dialog.optimization_finished.connect(observe_optimize)
                     try:
                         with _expected_editor_message_dialog(
                             context, title=expected_title
@@ -3581,7 +3622,7 @@ def drive_editor_create_finalize(
                                 action_id,
                             )
                     finally:
-                        dialog.model.optimize_stock_solutions = original_optimize
+                        dialog.optimization_finished.disconnect(observe_optimize)
                         warning_timer.stop()
                         warning_timer.deleteLater()
                     if warning["error"] is not None:
@@ -3708,8 +3749,7 @@ def drive_editor_create_finalize(
                         "optimization-rejection scenario did not stop rejected"
                     )
                 state["finalization_rejection"] = dict(observed_attempts[-1])
-                dialog.reject()
-                context.app.processEvents()
+                close_rejected_draft(dialog)
                 state["finished"] = True
                 return
             if not positive_upload and expected_terminal != "formulation_rejected" and (
@@ -3795,6 +3835,10 @@ def drive_editor_create_finalize(
                 if not dialog.finish_btn.isEnabled():
                     raise RuntimeError("Finalize Experiment was not visibly actionable")
 
+                if expected_terminal == "capacity_rejected":
+                    extra = state["temporary_generation_well"]
+                    context.model.well_plate.excluded_wells.add(extra)
+                    context.record_event("generation_well_excluded_before_finalize", well_id=extra)
                 before = rejected_finalization_guard_state()
                 dialog_before = {
                     "visible": bool(dialog.isVisible()),
@@ -4048,8 +4092,7 @@ def drive_editor_create_finalize(
                 state["finalization_rejection"] = dict(
                     finish_result.get("evidence") or finish_result
                 )
-                dialog.reject()
-                context.app.processEvents()
+                close_rejected_draft(dialog)
             state["finished"] = True
         except BaseException as exc:
             state["error"] = exc

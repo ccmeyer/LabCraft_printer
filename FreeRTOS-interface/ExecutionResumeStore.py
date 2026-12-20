@@ -17,6 +17,7 @@ from DispenseResult import DispenseResult
 SCHEMA_NAME = "labcraft.execution_resume"
 SCHEMA_VERSION = 1
 DISPENSE_SCHEMA_VERSION = 2
+RECOVERY_SCHEMA_VERSION = 3
 INTENT_NAMESPACE = uuid.UUID("9cb85664-acde-4d4f-94bc-a06731340b11")
 RESUME_STATES = {"clean", "printing", "paused", "uncertain"}
 INTENT_STATES = {"pending", "completed"}
@@ -231,6 +232,37 @@ class ExecutionPrintIntent:
 
 
 @dataclass(frozen=True)
+class ReviewedDispense:
+    """Keep the original intent and receipt, including an unsuccessful outcome."""
+    plan_revision: int
+    reviewed_at_utc: str
+    intent: ExecutionPrintIntent
+
+    def __post_init__(self):
+        _timestamp(self.reviewed_at_utc, "reviewed_at_utc")
+        result = self.intent.dispense and self.intent.dispense.result
+        if (not _count(self.plan_revision, "review.plan_revision")
+                or self.intent.status != "pending" or not result or result.phase != "boundary"):
+            raise ValueError("Review requires a terminal paired dispense boundary")
+
+    @property
+    def added(self):
+        return self.intent.baseline_added + self.intent.dispense.result.print_completed
+
+    def to_dict(self):
+        return {"plan_revision": self.plan_revision, "reviewed_at_utc": self.reviewed_at_utc,
+                "intent": self.intent.to_dict()}
+
+    @classmethod
+    def from_dict(cls, item):
+        if not isinstance(item, Mapping) or type(item.get("plan_revision")) is not int:
+            raise ValueError("Invalid review revision")
+        _exact(item, {"plan_revision", "reviewed_at_utc", "intent"}, "review")
+        return cls(item["plan_revision"], item["reviewed_at_utc"],
+                   ExecutionPrintIntent.from_dict(item["intent"], allow_dispense=True))
+
+
+@dataclass(frozen=True)
 class ExecutionResumeDocument:
     plan_id: str
     plan_revision: int
@@ -243,6 +275,7 @@ class ExecutionResumeDocument:
     created_at_utc: str
     updated_at_utc: str
     last_dispense: ExecutionPrintIntent | None = None
+    reviews: tuple[ReviewedDispense, ...] = ()
 
     def __post_init__(self) -> None:
         _uuid(self.plan_id, "resume.plan_id")
@@ -261,7 +294,8 @@ class ExecutionResumeDocument:
         intents = tuple(self.intents)
         if any(not isinstance(intent, ExecutionPrintIntent) for intent in intents):
             raise ValueError("resume.intents must contain intent objects")
-        ids = [intent.intent_id for intent in intents]
+        reviewed = tuple(entry.intent for entry in self.reviews)
+        ids = [intent.intent_id for intent in (*intents, *reviewed)]
         if len(ids) != len(set(ids)):
             raise ValueError("resume.intents contains duplicate intent IDs")
         if self.last_dispense is not None and (
@@ -269,7 +303,7 @@ class ExecutionResumeDocument:
             or self.last_dispense.intent_id in ids
         ):
             raise ValueError("Invalid last completed dispense")
-        keys = [(i.dispense.session, i.command_seq32) for i in (*intents, self.last_dispense)
+        keys = [(i.dispense.session, i.command_seq32) for i in (*intents, *reviewed, self.last_dispense)
                 if i and i.dispense]
         if len(set(keys)) != len(keys):
             raise ValueError("Duplicate dispense identity")
@@ -286,11 +320,15 @@ class ExecutionResumeDocument:
             raise ValueError("Clean or paused checkpoints cannot contain pending intents.")
 
     def to_dict(self) -> dict[str, Any]:
+        version = SCHEMA_VERSION
+        if self.reviews:
+            version = RECOVERY_SCHEMA_VERSION
+        elif self.last_dispense or any(i.dispense for i in self.intents):
+            version = DISPENSE_SCHEMA_VERSION
         return {
             "schema_name": SCHEMA_NAME,
-            "schema_version": DISPENSE_SCHEMA_VERSION if self.last_dispense or any(
-                i.dispense for i in self.intents
-            ) else SCHEMA_VERSION,
+            "schema_version": version,
+            **({"reviews": [entry.to_dict() for entry in self.reviews]} if self.reviews else {}),
             **({"last_dispense": self.last_dispense.to_dict()} if self.last_dispense else {}),
             "plan_id": self.plan_id,
             "plan_revision": self.plan_revision,
@@ -313,12 +351,15 @@ class ExecutionResumeDocument:
             "state", "active_stock_id", "printer_head_id", "progress_sha256", "intents",
             "created_at_utc", "updated_at_utc",
         }
-        v2 = payload.get("schema_version") == DISPENSE_SCHEMA_VERSION
+        v3 = payload.get("schema_version") == RECOVERY_SCHEMA_VERSION
+        v2 = v3 or payload.get("schema_version") == DISPENSE_SCHEMA_VERSION
+        if v3:
+            fields.add("reviews")
         if v2 and "last_dispense" in payload:
             fields.add("last_dispense")
         _exact(payload, fields, "execution_resume")
         if (payload["schema_name"] != SCHEMA_NAME or type(payload["schema_version"]) is not int
-                or payload["schema_version"] not in (SCHEMA_VERSION, DISPENSE_SCHEMA_VERSION)):
+                or payload["schema_version"] not in (SCHEMA_VERSION, DISPENSE_SCHEMA_VERSION, RECOVERY_SCHEMA_VERSION)):
             raise ValueError("Unsupported execution-resume schema name or version.")
         if not isinstance(payload["intents"], list):
             raise ValueError("execution_resume.intents must be an array")
@@ -329,7 +370,11 @@ class ExecutionResumeDocument:
                                   for item in payload["intents"])
         if "last_dispense" in values:
             values["last_dispense"] = ExecutionPrintIntent.from_dict(values["last_dispense"], allow_dispense=True)
-        if v2 and not (values.get("last_dispense") or any(i.dispense for i in values["intents"])):
+        if v3:
+            if not isinstance(values["reviews"], list) or not values["reviews"]:
+                raise ValueError("Missing reviewed receipts in version 3")
+            values["reviews"] = tuple(ReviewedDispense.from_dict(item) for item in values["reviews"])
+        elif v2 and not (values.get("last_dispense") or any(i.dispense for i in values["intents"])):
             raise ValueError("Missing dispense binding in version 2")
         return cls(**values)
 
@@ -432,7 +477,8 @@ def add_pending_intent(
 ) -> tuple[ExecutionResumeDocument, ExecutionPrintIntent]:
     timestamp = timestamp_utc or utc_now_text()
     intent_id = deterministic_intent_id(
-        document.session_id,
+        # A reviewed zero-start command can leave the same count outstanding.
+        f"{document.session_id}/{len(document.reviews)}" if document.reviews else document.session_id,
         plan_revision=document.plan_revision,
         well_id=well_id,
         reaction_id=reaction_id,
@@ -495,7 +541,7 @@ def attach_command_sequence(
 
 def record_dispense_result(document: ExecutionResumeDocument, intent_id: str,
                            result: DispenseResult) -> ExecutionResumeDocument:
-    for intent in (*document.intents, document.last_dispense):
+    for intent in (*document.intents, document.last_dispense, *(e.intent for e in document.reviews)):
         if not intent or intent.intent_id != intent_id or not intent.dispense:
             continue
         if intent.dispense.result is not None:

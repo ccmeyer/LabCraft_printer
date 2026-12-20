@@ -1291,7 +1291,7 @@
         "id": "editor_safeguards_v1",
         "case_count": 8,
         "case_ids": ["impossible_fixed_target_finalize_rejected", "printed_exceeds_final_finalize_rejected", "one_stock_infeasible_finalize_rejected", "two_stock_infeasible_finalize_rejected", "capacity_plus_one_finalize_rejected", "invalid_uploaded_well_rejected", "excluded_uploaded_well_rejected", "dirty_invalid_finalize_rejected"],
-        "catalog_sha256": "18b02f4fbdec0f01ca950ad3b572a7bd99962a6dffcaeca9a9c8c4ddbf37e670",
+        "catalog_sha256": "9a69a51764590e2a43d42c9ec7c0b29907e4741da16776fc3487f1c66925e947",
         "required_assertion_ids": ["safeguard_rejection_no_mutation_no_dispatch"],
         "test_node_ids": ["tests/system/test_virtual_workflow_editor_safeguards.py::test_editor_safeguard_real_operator_action_is_exact_and_quiescent"]
       },

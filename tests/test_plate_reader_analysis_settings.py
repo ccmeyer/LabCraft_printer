@@ -127,6 +127,28 @@ def test_non_object_saved_settings_are_not_treated_as_defaults(tmp_path, text):
     assert path.read_text() == text
 
 
+def test_legacy_single_choice_group_requires_an_unambiguous_key(tmp_path):
+    path = tmp_path / "experiment_design.json"
+    option = {"name": "Signal (dil)", "units": "nM", "targets": [2]}
+    choice = {"name": "Signal", "kind": "choice", "options": [option]}
+    path.write_text(json.dumps({"factors": [choice]}))
+    (tmp_path / "progress.json").write_text("{}")
+    key = tmp_path / "concentration_key.csv"
+    key.write_text("Well ID,Signal_nM\nA1,2\n")
+    assert settings_from_design(path)["nominal_targets"] == {"Signal_nM": [2]}
+    path.write_text(json.dumps({"factors": [choice, choice]}))
+    with pytest.raises(ValueError, match="Ambiguous"):
+        settings_from_design(path)
+    path.write_text(json.dumps({"factors": [choice]}))
+    key.write_text("Well ID,Signal_nM,Signal (dil)_nM\n")
+    assert settings_from_design(path)["nominal_targets"] == {"Signal (dil)_nM": [2]}
+    key.write_text("Well ID,Signal_uM\n")
+    assert settings_from_design(path)["nominal_targets"] == {"Signal (dil)_nM": [2]}
+    key.write_text("Well ID,Signal_nM\n")
+    (tmp_path / "execution_plan.json").write_text("{}")
+    assert settings_from_design(path)["nominal_targets"] == {"Signal (dil)_nM": [2]}
+
+
 def test_load_design_records_declared_levels_and_source_hash(tmp_path):
     path = tmp_path / "experiment_design.json"
     path.write_text(json.dumps({"factors": [

@@ -43,7 +43,8 @@ def _release(repo, version, rollback, policy, *, schema="labcraft_release_v1", c
         path = repo / POLICY_PATH
         path.parent.mkdir(exist_ok=True)
         path.write_text(json.dumps(policy))
-        for name in ["ExecutionCalibrationStore.py", "ExecutionPlan.py", "ExperimentAuditLog.py"]:
+        for name in ["ExecutionCalibrationStore.py", "ExecutionPlan.py", "ExperimentAuditLog.py",
+                     "ExecutionResumeStore.py", "DispenseResult.py"]:
             (path.parent / name).write_bytes((Path(__file__).parents[1] / "FreeRTOS-interface" / name).read_bytes())
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", version)
@@ -166,6 +167,8 @@ def test_calibrate_save_rollback_reopen_and_resume(tmp_path, experiment_model_fa
 
 @pytest.mark.parametrize("policy", [
     PRE_BOUNDARY_POLICY,
+    {**POLICY, **{key: [v for v in POLICY[key] if v != "execution_dispense_recovery_v3"]
+                  for key in ("capabilities", "required_capabilities")}},
     {**POLICY, **{key: [v for v in POLICY[key] if v != "execution_dispense_results_v2"]
                   for key in ("capabilities", "required_capabilities")}},
     {**POLICY, "required_capabilities": PRE_BOUNDARY_POLICY["required_capabilities"]},
@@ -184,7 +187,8 @@ def test_incomplete_or_invalid_target_contract_is_not_available(tmp_path, policy
 def test_shipped_contract_matches_calibration_reader_and_allocation_policy():
     from ExecutionCalibrationStore import SCHEMA_VERSION
     from ExecutionPlan import BOUNDARY_SCHEMA_VERSION
-    from ExecutionResumeStore import DISPENSE_SCHEMA_VERSION
+    from ExecutionResumeStore import DISPENSE_SCHEMA_VERSION, RECOVERY_SCHEMA_VERSION
+    from ExecutionPlan import SEGMENT_SCHEMA_VERSION
     from Model import EXECUTION_CALIBRATION_ALLOCATION_POLICY
     payload = json.loads((Path(__file__).parents[1] / POLICY_PATH).read_text())
     supported, required = updater._parse_execution_data_compatibility(payload)
@@ -192,6 +196,8 @@ def test_shipped_contract_matches_calibration_reader_and_allocation_policy():
     assert f"execution_plan_boundaries_v{BOUNDARY_SCHEMA_VERSION}" in required
     assert EXECUTION_CALIBRATION_ALLOCATION_POLICY in required
     assert f"execution_dispense_results_v{DISPENSE_SCHEMA_VERSION}" in required
+    assert RECOVERY_SCHEMA_VERSION == SEGMENT_SCHEMA_VERSION
+    assert f"execution_dispense_recovery_v{RECOVERY_SCHEMA_VERSION}" in required
 
 
 @pytest.mark.parametrize("compatible", [False, True])
@@ -385,3 +391,39 @@ def test_packaging_ref_change_cannot_publish_mismatched_manifest(tmp_path):
         create_update_bundle.create_update_bundle(create_update_bundle.BundleConfig(
             repo_root=source, output_dir=output, release="v9.0.1"), command_runner=runner)
     assert not list(output.glob("*.json"))
+
+
+@pytest.mark.parametrize("compatible", [False, True])
+def test_reviewed_partial_well_survives_rollback_or_refusal(tmp_path, experiment_model_factory, compatible):
+    from test_execution_dispense_recovery import _interrupted
+    from test_execution_recalibration import _review, _commit, _files, _reload
+
+    target_policy = dict(POLICY)
+    if not compatible:
+        for key in ("required_capabilities", "capabilities"):
+            target_policy[key] = [v for v in POLICY[key] if v != "execution_dispense_recovery_v3"]
+    _, repo, target, current, config = _repositories(tmp_path, target_policy=target_policy)
+    config, _ = _protected_config(tmp_path, config, current)
+    _, em, stock, wid = _interrupted(experiment_model_factory)
+    assert em.review_interrupted_dispense(lambda _: True)
+    _, em = _reload(experiment_model_factory, em)
+    _, payload = _review(em, stock, 20.0)
+    _commit(em, stock, payload)
+    files = _files(em)
+    result = updater.run_rollback(config)
+    if not compatible:
+        assert "version-3" in result.message
+    assert result.status == (updater.STATUS_ROLLED_BACK if compatible else updater.STATUS_ROLLBACK_TARGET_INVALID)
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == (target if compatible else current)
+    assert _files(em) == files
+    reader = subprocess.run([sys.executable, "-B", "-c",
+        "import sys; sys.path.insert(0, sys.argv[1]); from ExecutionPlan import load_execution_plan; "
+        "from ExecutionResumeStore import load_execution_resume; "
+        "p=load_execution_plan(sys.argv[2]); r=load_execution_resume(sys.argv[3]); "
+        "assert p.calibration_boundaries[0].partial_counts == ((sys.argv[4],6),); "
+        "assert len(r.reviews)==1 and r.reviews[0].added==6",
+        str(repo / "FreeRTOS-interface"), em.execution_plan_file_path, em.execution_resume_file_path, wid],
+        capture_output=True, text=True)
+    assert reader.returncode == 0, reader.stderr
+    model, restored = _reload(experiment_model_factory, em)
+    assert model.well_plate.get_well(wid).get_remaining_droplets(stock.stock_id) == 2

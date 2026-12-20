@@ -1,4 +1,5 @@
 from __future__ import annotations
+from contextlib import contextmanager
 from OptimizationJobs import (
     OptimizationRequest, OptimizationOutcome, optimization_job_manager, input_fingerprint,
 )
@@ -54,7 +55,7 @@ from ExperimentAuditReader import ExperimentAuditReader, build_audit_markdown
 from ConfigurationHistoryReader import ConfigurationHistoryReader
 import CalibrationClasses
 from typing import Mapping, Sequence, Optional, Any, List, Dict, Tuple, Set
-from hardware.profile import CURRENT_PROFILE, HardwareProfile
+from hardware.profile import CURRENT_PROFILE, LEGACY_PROFILE, HardwareProfile
 from ApplicationComposition import PRODUCTION_RUNTIME_CONTEXT, SIMULATION_RUNTIME_CONTEXT
 
 MassCalibrationDialog = None
@@ -7690,7 +7691,10 @@ class WellPlateWidget(QtWidgets.QGroupBox):
                     f"Target droplets: {int(concentration or 0)}\n"
                     f"Final concentration: {conc_text}"
                 )
-                if prior:
+                if prior and prior.get("prefix"):
+                    tooltip += "\nBefore recalibration " + " + ".join(
+                        f"{count} × {volume:g} nL" for count, volume in prior["prefix"])
+                elif prior:
                     tooltip += f"\nEarlier estimate {prior['volume_nL']:g} nL per ejection"
                 if suspect:
                     tooltip += "\nDelivery uncertain. Concentration is an estimate."
@@ -16210,6 +16214,28 @@ class ExperimentDesignDialog(QDialog):
         return str(getattr(state, "value", state) or "").strip().casefold()
 
     @staticmethod
+    def _dispense_review_message(intent):
+        binding = intent.dispense
+        result = binding.result
+        count = result.print_completed
+        return (f"Well {intent.well_id} • {intent.stock_id} • head {binding.printer_head_id}\n"
+                f"{result.summary()} Stop reason — {result.reason}.\n\n"
+                f"Record {count} pairs at {binding.effective_volume_nL:g} nL each "
+                f"({count * binding.effective_volume_nL:g} nL estimated)? "
+                f"With this calibration {result.requested - count} pairs will remain for this stock in this well. "
+                "This may complete the experiment. Timer counts cannot prove liquid delivery. "
+                "Cancel if delivery is suspect. No printing will start.")
+
+    def _confirm_dispense_review(self, intent):
+        box = QMessageBox(self)
+        box.setWindowTitle("Review interrupted dispense")
+        box.setTextFormat(Qt.PlainText)
+        box.setText(self._dispense_review_message(intent))
+        box.setStandardButtons(QMessageBox.Yes | QMessageBox.Cancel)
+        box.setDefaultButton(QMessageBox.Cancel)
+        return box.exec() == QMessageBox.Yes
+
+    @staticmethod
     def _user_facing_eligibility_reason(
         eligibility: Mapping[str, Any] | None,
         *,
@@ -16235,6 +16261,11 @@ class ExperimentDesignDialog(QDialog):
                 "Printing is unavailable."
             )
         if status == "blocked_ambiguous_intent":
+            if eligibility.get("dispense_evidence"):
+                guidance = ("Complete machine recovery and homing before review."
+                            if eligibility.get("review_dispense")
+                            else "Delivery remains uncertain. Printing is blocked to prevent duplicate dispensing.")
+                return f"{eligibility['dispense_evidence']} {guidance}"
             return (
                 "The app cannot determine whether some droplets were printed. Printing "
                 "is unavailable to prevent duplicate dispensing."
@@ -16287,7 +16318,7 @@ class ExperimentDesignDialog(QDialog):
                 "eligibility": dict(eligibility),
             }
 
-        if runtime_active:
+        if runtime_active and not eligibility.get("dispense_evidence"):
             return {
                 "state": "runtime_loaded",
                 "action_text": self.ACTION_EXECUTION_LOADED,
@@ -16362,6 +16393,12 @@ class ExperimentDesignDialog(QDialog):
                 "eligibility": dict(eligibility),
             }
 
+        if eligibility.get("review_dispense"):
+            return {
+                "state": "saved_execution", "action_text": "Review interrupted dispense",
+                "action_enabled": True, "plan_state": plan_state, "eligibility": dict(eligibility),
+                "banner_text": self._user_facing_eligibility_reason(eligibility, plan_state=plan_state),
+            }
         can_activate = bool(eligibility.get("can_activate_runtime"))
         if can_activate:
             return {
@@ -19023,6 +19060,9 @@ class ExperimentDesignDialog(QDialog):
         ):
             try:
                 main_window.start_new_experiment_session()
+                live = getattr(getattr(main_window, "model", None), "experiment_model", None)
+                if live is not None:
+                    self._set_editor_model(live)
             except Exception as e:
                 self._set_status(f"New experiment failed: {e}", severity="error")
                 QMessageBox.warning(self, "Cannot start new experiment", str(e))
@@ -19161,16 +19201,19 @@ class ExperimentDesignDialog(QDialog):
         )
         if has_prepared_plan:
             try:
+                if isinstance(self.model, ExperimentModel) and self.model.get_execution_plan_snapshot() is None:
+                    raise RuntimeError("A saved plan appeared in this folder. Reload it before saving.")
                 if self.main_window is None or not hasattr(
                     self.main_window, "complete_experiment_design"
                 ):
                     raise RuntimeError(
                         "The experiment could not be saved in its finalized state."
                     )
-                result = self.main_window.complete_experiment_design(
-                    load_progress=False,
-                    requested_name=self.exp_name_edit.text().strip() or "Untitled",
-                )
+                with self._editor_handoff():
+                    self.main_window.complete_experiment_design(
+                        load_progress=False,
+                        requested_name=self.exp_name_edit.text().strip() or "Untitled",
+                    )
                 self._apply_requested = True
                 self._set_status(
                     f"Experiment saved: {self.model.experiment_file_path}",
@@ -19193,6 +19236,8 @@ class ExperimentDesignDialog(QDialog):
 
         # Ensure folder exists / name is current, then save
         try:
+            if isinstance(self.model, ExperimentModel):
+                self.model.require_unrun_design()
             self._ensure_experiment_dir()
             self.model.save_experiment()
         except Exception as exc:
@@ -19310,6 +19355,41 @@ class ExperimentDesignDialog(QDialog):
             source_file, source_dir, new_name, new_experiment_path, payload,
         )
 
+    def _editor_target(self):
+        """A folder selection must never redirect the main window's plate."""
+        live = getattr(getattr(self, "runtime_model", None), "experiment_model", None)
+        if live is None:
+            return self.model  # Standalone editor with no machine-facing model.
+        return ExperimentModel(
+            prof=LEGACY_PROFILE if live.legacy_mode else CURRENT_PROFILE,
+            experiments_root=live.experiments_root,
+        )
+
+    def _set_editor_model(self, experiment):
+        if self.model is experiment:
+            return
+        self._auto_timer.stop()
+        self.model.stock_updated.disconnect(self._on_model_stock_updated)
+        self.model.experiment_generated.disconnect(self._on_experiment_generated)
+        self.model = experiment
+        self.model.stock_updated.connect(self._on_model_stock_updated)
+        self.model.experiment_generated.connect(self._on_experiment_generated)
+
+    @contextmanager
+    def _editor_handoff(self):
+        runtime = getattr(self, "runtime_model", None)
+        live = getattr(runtime, "experiment_model", None)
+        if live is None or live is self.model:
+            yield self.model
+            return
+        controller = self.main_window.controller
+        controller.require_editor_handoff()
+        with runtime.apply_editor_selection(self.model) as live:
+            yield live
+            if live._runtime_well_plate is not None:
+                controller.finish_editor_handoff()
+                self._set_editor_model(live)
+
     def _start_duplicate_design_job(self, source_file, source_dir, new_name, new_experiment_path, payload):
         # Immutable serialization avoids repeatedly copying a large uploaded
         # reaction list at the UI/job-manager boundary.
@@ -19324,7 +19404,14 @@ class ExperimentDesignDialog(QDialog):
             try:
                 self._installing_job_result = True
                 try:
-                    self.model.publish_editable_copy(outcome.computed)
+                    target = self._editor_target()
+                    if target is not self.model:
+                        manager = self.runtime_model.experiment_model._calibration_manager
+                        require_idle = getattr(manager, "_require_idle_for_experiment_transition", None)
+                        if callable(require_idle):
+                            require_idle()
+                    target.publish_editable_copy(outcome.computed)
+                    self._set_editor_model(target)
                 finally:
                     self._installing_job_result = False
             except Exception as exc:
@@ -19364,8 +19451,8 @@ class ExperimentDesignDialog(QDialog):
         self._reset_draft_dirty_from_model()
 
         self._set_status(
-            f"Editable copy created from: {source_dir}. "
-            f"New experiment: {new_experiment_path}",
+            f"Editable copy saved in {new_experiment_path}. "
+            "Finalize to load a new plate with no printed wells or applied calibrations.",
             severity="success",
         )
         return True
@@ -19411,12 +19498,18 @@ class ExperimentDesignDialog(QDialog):
         progress_policy = None
 
         # Load an unrun design or reconstruct a recorded execution snapshot.
-        self.model.load_experiment(
-            path,
-            exp_dir,
-            progress_reset_confirmed=progress_policy == self.PROGRESS_POLICY_RESET,
-            defer_optimization=True,
-        )
+        target = self._editor_target()
+        try:
+            target.load_experiment(
+                path,
+                exp_dir,
+                progress_reset_confirmed=progress_policy == self.PROGRESS_POLICY_RESET,
+                defer_optimization=True,
+            )
+        except Exception as exc:
+            self._set_status(f"Could not load the selected experiment. {exc}", severity="error")
+            return False
+        self._set_editor_model(target)
         self._reset_auto_update_session()
         read_only_getter = getattr(self.model, "is_read_only_legacy_execution", None)
         legacy_read_only = bool(callable(read_only_getter) and read_only_getter())
@@ -19563,6 +19656,7 @@ class ExperimentDesignDialog(QDialog):
         if (
             self._model_execution_is_read_only(self.model)
             and self._model_authoritative_runtime_is_active(self.model)
+            and not (getattr(self.model, "get_execution_resume_eligibility", lambda: {})() or {}).get("review_dispense")
         ):
             self._set_status(
                 "This experiment has started. Its settings are locked and read-only. "
@@ -19584,7 +19678,8 @@ class ExperimentDesignDialog(QDialog):
                     raise RuntimeError(
                         "The older experiment cannot currently be displayed."
                     )
-                self.main_window.view_read_only_experiment()
+                with self._editor_handoff():
+                    self.main_window.view_read_only_experiment()
                 self._apply_requested = True
                 self._set_status(
                     "Completed experiment displayed read-only."
@@ -19628,28 +19723,39 @@ class ExperimentDesignDialog(QDialog):
                 and not eligibility.get("can_resume_hardware")
             )
             try:
-                if can_view_completed:
-                    if self.main_window is None or not hasattr(
-                        self.main_window, "view_completed_execution"
-                    ):
-                        raise RuntimeError(
-                            "The completed experiment cannot currently be displayed."
+                with self._editor_handoff() as live:
+                    if eligibility.get("review_dispense"):
+                        controller = self.main_window.controller
+                        if not controller.review_interrupted_dispense(live, self._confirm_dispense_review):
+                            return
+                        eligibility = live.get_execution_resume_eligibility()
+                        can_view_completed = live.can_view_completed_execution()
+                    if self._model_authoritative_runtime_is_active(live):
+                        # The live well was updated in place. Keep current rack assignments.
+                        self.main_window.controller._set_array_run_state(
+                            "resume_ready" if eligibility.get("can_resume_hardware") else "idle")
+                    elif can_view_completed:
+                        if self.main_window is None or not hasattr(
+                            self.main_window, "view_completed_execution"
+                        ):
+                            raise RuntimeError(
+                                "The completed experiment cannot currently be displayed."
+                            )
+                        eligibility = self.main_window.view_completed_execution()
+                    elif eligibility.get("can_activate_runtime"):
+                        if self.main_window is None or not hasattr(
+                            self.main_window, "activate_authoritative_execution"
+                        ):
+                            raise RuntimeError("The experiment cannot currently be loaded.")
+                        eligibility = self.main_window.activate_authoritative_execution()
+                    else:
+                        self._set_status(
+                            self._user_facing_eligibility_reason(
+                                eligibility,
+                                plan_state=self._execution_plan_state_text(live),
+                            )
                         )
-                    eligibility = self.main_window.view_completed_execution()
-                elif eligibility.get("can_activate_runtime"):
-                    if self.main_window is None or not hasattr(
-                        self.main_window, "activate_authoritative_execution"
-                    ):
-                        raise RuntimeError("The experiment cannot currently be loaded.")
-                    eligibility = self.main_window.activate_authoritative_execution()
-                else:
-                    self._set_status(
-                        self._user_facing_eligibility_reason(
-                            eligibility,
-                            plan_state=self._execution_plan_state_text(self.model),
-                        )
-                    )
-                    return
+                        return
                 self._apply_requested = True
                 self._set_status(
                     (
@@ -19663,6 +19769,7 @@ class ExperimentDesignDialog(QDialog):
             except Exception as exc:
                 print(f"[ExperimentDesignDialog] experiment load error: {exc}")
                 message = (
+                    str(exc) if eligibility.get("review_dispense") else
                     "The completed experiment could not be displayed. See the application "
                     "logs for details."
                     if can_view_completed
@@ -19730,13 +19837,15 @@ class ExperimentDesignDialog(QDialog):
             getattr(self.model, "execution_plan_file_path", None)
             and os.path.isfile(self.model.execution_plan_file_path)
         )
-        if not has_prepared_plan:
-            # Fresh finalization retains the existing create/save path.
-            self._ensure_experiment_dir()
-            self.model.save_experiment()
-
-        # Propagate the experiment to the main window
         try:
+            if has_prepared_plan and isinstance(self.model, ExperimentModel) and self.model.get_execution_plan_snapshot() is None:
+                raise RuntimeError("A saved plan appeared in this folder. Reload it before finalizing.")
+            if not has_prepared_plan:
+                if isinstance(self.model, ExperimentModel):
+                    self.model.require_unrun_design()
+                self._ensure_experiment_dir()
+                self.model.save_experiment()
+
             if self.main_window is not None and hasattr(self.main_window, "complete_experiment_design"):
                 handoff = {
                     "load_progress": getattr(
@@ -19747,7 +19856,8 @@ class ExperimentDesignDialog(QDialog):
                     handoff["requested_name"] = (
                         self.exp_name_edit.text().strip() or "Untitled"
                     )
-                self.main_window.complete_experiment_design(**handoff)
+                with self._editor_handoff():
+                    self.main_window.complete_experiment_design(**handoff)
                 self._apply_requested = True
         except Exception as e:
             message = str(e) or "Unknown error applying the experiment design."

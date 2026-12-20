@@ -4606,6 +4606,18 @@ class Controller(QObject):
             result["error"] = str(exc) or exc.__class__.__name__
             return result
 
+    def require_editor_handoff(self):
+        if (self.get_array_run_state() not in {"idle", "resume_ready"}
+                or self.get_queue_clear_state()["state"] != "idle"
+                or getattr(self, "_soft_stop_clear_uncertain", False)
+                or not self.check_if_all_completed()):
+            raise RuntimeError("Wait for an idle array runner and an empty command queue before loading.")
+
+    def finish_editor_handoff(self):
+        self._array_context = None
+        if not self.model.experiment_model.is_authoritative_execution_runtime_active():
+            self._set_array_run_state("idle")
+
     def start_new_experiment_session(self, *, base_dir=None):
         array_state = self.get_array_run_state()
         queue_clear_state = self.get_queue_clear_state()
@@ -11213,6 +11225,7 @@ class Controller(QObject):
 
         self._array_context = {
             "stock_id": current_stock_id,
+            "plate_generation": getattr(self.model, "_plate_generation", None),
             "expected_volume": expected_volume,
             "update_volume": update_volume,
             "droplet_volume": droplet_volume,
@@ -11593,6 +11606,9 @@ class Controller(QObject):
 
     def _queue_next_array_well(self):
         context = getattr(self, "_array_context", None) or {}
+        generation = context.get("plate_generation")
+        if generation is not None and generation != getattr(self.model, "_plate_generation", None):
+            return False
         stock_id = context.get("stock_id")
         well = self._get_next_unplanned_array_well(context)
         if well is None:
@@ -11685,6 +11701,7 @@ class Controller(QObject):
                 'target_droplets': target_droplets,
                 'update_volume': context.get("update_volume", False),
                 'execution_intent_id': execution_intent_id,
+                'plate_generation': generation,
             },
         )
         if dispense_command is None or dispense_command is False:
@@ -11795,7 +11812,11 @@ class Controller(QObject):
         target_droplets=None,
         update_volume=False,
         execution_intent_id=None,
+        plate_generation=None,
     ):
+        if plate_generation is not None and plate_generation != getattr(self.model, "_plate_generation", None):
+            # A late result belongs to the previous plate, even for identical stock and well IDs.
+            return
         context = getattr(self, "_array_context", None) or {}
         self._pop_completed_array_well(well_id)
         progress_saved = self._record_array_progress(
@@ -12485,6 +12506,39 @@ class Controller(QObject):
             "progress_status": progress_status,
         }
     
+    def _array_recovery_boundary(self):
+        machine = self.model.machine_model
+        if (not machine.is_connected() or not machine.motors_are_enabled()
+                or not machine.motors_are_homed() or machine.is_busy()
+                or self.get_array_run_state() not in {"idle", "resume_ready"}
+                or self.get_queue_clear_state()["state"] in {"pending", "uncertain"}
+                or getattr(self, "_soft_stop_clear_uncertain", False)):
+            return None
+        if (getattr(self, "configuration_safety_guard", None) is not None
+                and not self._configuration_capture_readiness()["ready"]):
+            return None
+        boundary = self.machine.array_recovery_boundary()
+        return (boundary, machine.get_motion_trust_epoch()) if boundary else None
+
+    def review_interrupted_dispense(self, experiment, confirm):
+        boundary = self._array_recovery_boundary()
+        if boundary is None or experiment is not self.model.experiment_model:
+            raise RuntimeError(
+                "Complete fault recovery, enable and home the motors, then wait for an idle queue before review."
+            )
+
+        self.model.validate_dispense_review_rack()
+
+        def verify(intent):
+            if not confirm(intent):
+                return False
+            if experiment is not self.model.experiment_model or boundary != self._array_recovery_boundary():
+                raise RuntimeError("Machine state changed during review. Check recovery and try again.")
+            self.model.validate_dispense_review_rack()
+            return True
+
+        return experiment.review_interrupted_dispense(verify)
+
     def print_array(
         self,
         *,
@@ -12514,6 +12568,19 @@ class Controller(QObject):
             self.error_occurred_signal.emit(
                 "Print Array Unavailable",
                 "This experiment has no durable execution checkpoint. Open a finalized plan before printing.",
+            )
+            return
+        validate_projection = getattr(self.model, "require_array_projection", None)
+        if callable(validate_projection):
+            try:
+                validate_projection()
+            except RuntimeError as exc:
+                self.error_occurred_signal.emit("Print Array Unavailable", str(exc))
+                return
+        if capability is True and not self._array_recovery_boundary():
+            self.error_occurred_signal.emit(
+                "Print Array Unavailable",
+                "Complete fault recovery and homing, then wait for an idle machine and a confirmed empty queue.",
             )
             return
         audit_reconciler = getattr(
@@ -12674,6 +12741,13 @@ class Controller(QObject):
                     "The loaded printer head or its saved calibration does not match this "
                     "experiment. Printing is unavailable."
                 )
+                eligibility = getattr(experiment_model, "get_execution_resume_eligibility", lambda: None)() or {}
+                if eligibility.get("dispense_evidence"):
+                    message = eligibility["dispense_evidence"] + (
+                        " Open Experiment Design to review the interrupted dispense."
+                        if eligibility.get("review_dispense") else
+                        " Delivery is uncertain. Printing is blocked to prevent duplicate dispensing."
+                    )
                 self.error_occurred_signal.emit("Error", message)
                 print(f"Cannot print: {technical_message}")
                 return
