@@ -79,6 +79,10 @@ def execution_evidence(machine):
     sid = kw.get("stock_id")
     if command is not None:
         receipt = getattr(command, "dispense_result", None)
+        conflict = getattr(command, "dispense_conflict", None)
+        if conflict and receipt:
+            details["conflicting_receipts"] = [receipt.to_dict(), conflict.to_dict()]
+            receipt = None
         details.update(
             command_number=command.command_number, requested=command.param1,
             intent_ref=reference(kw.get("execution_intent_id")), well_ref=reference(kw.get("well_id")),

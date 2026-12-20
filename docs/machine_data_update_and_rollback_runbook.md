@@ -210,7 +210,10 @@ Releases carrying `FreeRTOS-interface/execution_data_compatibility.json` require
 mid-run recalibration additionally require `execution_plan_boundaries_v2` even
 before the first change. Paired results require `execution_dispense_results_v2`.
 Reviewed receipts and changes within a well require `execution_dispense_recovery_v3`.
-Keep a compatible reader for removable experiments.
+Unresolved controller observations require `execution_dispense_observations_v4`.
+Preserve the entire experiment folder, including any interrupted
+`execution_resume.conflict.json` write. Never delete the stage to regain
+access to an earlier receipt. Keep a compatible reader for removable experiments.
 The declaration
 describes supported capabilities and a minimum set that subsequent installations
 must preserve. Targets must preserve both the reader/allocation capabilities and

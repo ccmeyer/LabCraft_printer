@@ -16,6 +16,12 @@ worktree, the shared read-only Python environment, explicit development
 machine-data binding, later firmware HIL integration, and safe restoration to
 a released firmware state.
 
+For offline recovery checks, preserve the original experiment directory,
+including any staged dispense conflict. Follow the
+[checkpoint compatibility rules](execution_plan_v1.md) before reopening it
+on a different revision. Restoring firmware or resetting the connection
+cannot resolve uncertain well counts.
+
 The opt-in realistic stock-optimizer qualification uses this same no-hardware
 workflow. After exact-revision Status -> Sync -> Validate, run
 `tools/benchmark_optimizer_async.py --suite all` with an explicit external

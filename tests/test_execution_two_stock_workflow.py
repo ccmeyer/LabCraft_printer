@@ -415,3 +415,30 @@ def test_constrained_publication_rolls_back(experiment_model_factory, monkeypatc
     monkeypatch.setattr(em, boundary, original)
     _apply(em, second, 11.0)
     _reload(experiment_model_factory, em)
+
+
+@pytest.mark.parametrize("change", ["target", "added", "stock", "completed"])
+def test_calibration_compares_live_counts_without_rebuilding_progress(experiment_model_factory, monkeypatch, change):
+    em = _configure_calibratable_two_stock_execution(experiment_model_factory())
+    em.ensure_execution_resume_checkpoint()
+    before = _files(em)
+    monkeypatch.setattr(em, "_build_progress_payload_from_runtime",
+                        lambda: pytest.fail("Calibration built a full progress file"))
+    preview = em._calibration_execution_context()
+    assert preview["progress"] == preview["live_progress"]
+    assert not em.calibration_preview_needs_refresh(preview)
+    reaction = next(w.get_assigned_reaction() for w in em._runtime_well_plate.get_all_wells()
+                    if w.get_assigned_reaction() and not w.get_assigned_reaction().check_all_complete())
+    reagents = reaction.get_all_reagents()
+    reagent = next(r for r in reagents.values() if r.get_target_droplets())
+    if change == "target":
+        reagent.target_droplets += 1
+    elif change == "added":
+        reagent.added_droplets += 1
+    elif change == "stock":
+        monkeypatch.setattr(reaction, "get_all_reagents", lambda: {})
+    else:
+        monkeypatch.setattr(reaction, "check_all_complete", lambda: True)
+    with pytest.raises(RuntimeError):
+        em.validate_calibration_execution_context(preview)
+    assert _files(em) == before

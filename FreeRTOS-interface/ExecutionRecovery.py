@@ -64,7 +64,7 @@ def review_candidate(bundle):
         return None
     intent, = doc.intents
     binding = intent.dispense
-    if (not binding or not binding.result or binding.result.phase != "boundary"
+    if (not binding or binding.observations or not binding.result or binding.result.phase != "boundary"
             or doc.printer_head_id != binding.printer_head_id or doc.active_stock_id != intent.stock_id):
         return None
     row = bundle.progress_wells[intent.well_id]["reagents"][intent.stock_id]

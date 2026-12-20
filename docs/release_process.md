@@ -553,6 +553,10 @@ Readers that support review of interrupted dispenses require
 `execution_dispense_recovery_v3`. Verify a reviewed v3 checkpoint across
 rollback, including a recalibrated partial allocation and its original
 receipt. Refuse rollback to a reader that lacks the capability.
+Require `execution_dispense_observations_v4` for unresolved dispense evidence.
+Verify that conflicting results survive a compatible rollback, remain
+ineligible for approval and leave the plate blocked. Refuse a target without
+this capability even if it reads reviewed v3 receipts.
 Verify a clean and an interrupted v2 execution checkpoint after rollback.
 The interrupted well must retain its binding, counts and phase without
 completion credit or automatic replay. Include a stopped

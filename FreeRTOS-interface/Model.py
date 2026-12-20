@@ -102,6 +102,7 @@ from ExecutionResumeStore import (
     attach_command_sequence,
     DispenseBinding,
     record_dispense_result,
+    conflict_stage,
     compact_completed_intents,
     complete_intent,
     discard_pending_intents,
@@ -10726,21 +10727,33 @@ class ExperimentModel(QObject):
             raise RuntimeError("The durable execution plan changed before calibration.")
         with open(self.progress_file_path, encoding="utf-8") as handle:
             persisted = decode_execution_progress(plan, json.load(handle)).progress_wells
-        live = self._well_entries_from_progress_payload(self._build_progress_payload_from_runtime())
-        for well in plan.wells:
-            for dispense in well.dispenses:
-                sid = dispense.stock_id
-                actual = live.get(well.well_id, {}).get("reagents", {}).get(sid, {})
-                saved = persisted[well.well_id]["reagents"].get(sid, {})
-                if (int(actual.get("target_droplets", 0)) != dispense.target_dispenses
-                        or int(actual.get("added_droplets", 0)) != int(saved.get("added_droplets", 0))):
-                    raise RuntimeError("Live execution progress differs from the durable checkpoint.")
+        # The decoder already validated saved targets and calibration boundaries
+        # against the plan. Check live objects directly, without constructing and
+        # then decoding a second full progress file for each calibration preview.
+        mismatch = "Live execution progress differs from the durable checkpoint."
+        for well in self._runtime_well_plate.get_all_wells():
+            reaction = well.get_assigned_reaction()
+            if reaction is None:
+                continue
+            saved = persisted[well.well_id]
+            reagents = reaction.get_all_reagents()
+            if reaction.unique_id != saved["reaction_id"] or reagents.keys() != saved["reagents"].keys():
+                raise RuntimeError(mismatch)
+            for sid, reagent in reagents.items():
+                expected = saved["reagents"][sid]
+                target, added = reagent.get_target_droplets(), reagent.added_droplets
+                if (type(target) is not int or type(added) is not int
+                        or target != expected["target_droplets"] or added != expected["added_droplets"]):
+                    raise RuntimeError(mismatch)
+            if reaction.check_all_complete() != saved["completed"]:
+                raise RuntimeError(mismatch)
         if session is not None and any(intent.status == "pending" for intent in session.resume.intents):
             raise RuntimeError("Calibration cannot change an execution with pending print commands.")
         return {
             "plan": plan.to_dict(),
             "progress": copy.deepcopy(persisted),
-            "live_progress": copy.deepcopy(live),
+            # The comparison above proved equality. Preserve independent copies.
+            "live_progress": copy.deepcopy(persisted),
             "resume": session.resume.to_dict() if session is not None else None,
         }
 
@@ -14892,7 +14905,10 @@ class ExperimentModel(QObject):
         if eligibility.status == "blocked_ambiguous_intent":
             for intent in bundle.resume.intents:
                 result = intent.dispense and intent.dispense.result
-                detail = result.summary() if result else "No verified terminal result. Delivery is uncertain."
+                if intent.dispense and intent.dispense.observations:
+                    detail = intent.dispense.observation_summary()
+                else:
+                    detail = result.summary() if result else "No verified terminal result. Delivery is uncertain."
                 evidence.append(f"{intent.well_id} / {intent.stock_id} — {detail}")
         return {
             "status": eligibility.status,
@@ -14991,6 +15007,7 @@ class ExperimentModel(QObject):
         }
         if any(path is None for path in fixed_paths.values()):
             raise RuntimeError("The authoritative execution paths are unavailable.")
+        fixed_paths["execution_resume.conflict.json"] = conflict_stage(self.execution_resume_file_path)
         identities = {
             name: self._authoritative_file_identity(path)
             for name, path in fixed_paths.items()
@@ -15911,11 +15928,25 @@ class ExperimentModel(QObject):
         updated = attach_command_sequence(document, intent_id, command_seq32, dispense=binding)
         self._save_active_execution_resume(updated)
 
-    def record_execution_dispense_result(self, intent_id, result):
+    def record_execution_dispense_result(self, intent_id, result, *, provisional=False):
         document = self._require_authoritative_runtime_session().resume
-        updated = record_dispense_result(document, intent_id, result)
-        if updated is not document:
+        updated = record_dispense_result(document, intent_id, result, provisional=provisional)
+        if updated is document:
+            return
+        conflict = any(i.dispense and i.dispense.conflicting for i in updated.intents)
+        try:
             self._save_active_execution_resume(updated)
+        except OSError as exc:
+            # Saving the restriction can fail while a previously reviewable
+            # partial receipt is still cached. Revoke that offer immediately.
+            active = self._active_authoritative_execution_session
+            if conflict and active is not None and active.resume is document:
+                active.resume = updated
+                self._reconcile_authoritative_runtime_session()
+                self.set_execution_plan_sync_error(exc)
+            raise
+        if conflict:
+            raise ValueError("Conflicting terminal dispense results. Hold the plate for investigation.")
 
     def complete_execution_print_intent(self, intent_id: str | None) -> None:
         if intent_id is None:
