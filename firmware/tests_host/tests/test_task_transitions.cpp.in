@@ -1,0 +1,405 @@
+// Task methods are extracted by task_transitions.cmake. Only the scheduler,
+// hardware and unrelated services below are stand-ins. No target test code.
+#include <cstdlib>
+#include "RegulatorPausePolicy.h"
+#include "HomeInterruptionPolicy.h"
+#include "PressureResponsePolicy.h"
+#include "CppUTest/TestHarness.h"
+
+namespace {
+using namespace HomeInterruptionPolicy;
+using TaskHandle_t = void*;
+using TickType_t = uint32_t;
+static uint32_t now;
+static void (*duringDelay)();
+static void (*duringHome)();
+static void (*beforeVent)();
+static uint32_t HAL_GetTick() { return now; }
+static void vTaskDelay(uint32_t ticks) {
+    now += ticks;
+    auto fn = duringDelay;
+    duringDelay = nullptr;
+    if (fn) fn();
+}
+#define LC_PRESSURE_PORTS 2
+#define taskENTER_CRITICAL()
+#define taskEXIT_CRITICAL()
+#define vTaskResume(x)
+#define vTaskSuspend(x)
+#define xTaskGetCurrentTaskHandle() nullptr
+#define __HAL_GPIO_EXTI_CLEAR_FLAG(x)
+#define HAL_GPIO_WritePin(...)
+#define _holdWatchdog(...)
+#define _releaseWatchdog(...)
+#define _recordTelemetryEvent(...)
+#define Watchdog_CheckIn(...)
+#define Watchdog_Arm()
+#define CrashLog_SetBootStage(...)
+#define CrashLog_LogBootSummary()
+#define CrashLog_SetActiveContext(...)
+#define CrashLog_ClearActiveContext()
+#define MX_GRIPPER_DisableDeferredRefresh()
+#define xEventGroupClearBits(...)
+#define pdMS_TO_TICKS(x) (x)
+#define msToAtLeast1Tick(x) (x)
+#define pregMsToAtLeast1Tick(x) (x)
+struct Logger {
+    static Logger* instance() { static Logger l; return &l; }
+    void log(const char*, ...) {}
+};
+struct Printer {
+    bool idle=true;
+    bool waitUntilIdle(int) { return idle; }
+    bool clearTimerFaultIfIdle() { return idle; }
+    bool idleForSensorDiagnostic() { return idle; }
+    static Printer* instance() { static Printer p; return &p; }
+    bool timerFaulted() { return false; }
+    void resumeDispense() {}
+    void pauseDispense() { if (beforeVent) beforeVent(); }
+    void cancelDispense() {}
+    bool hasReachedPauseBoundary() { return true; }
+};
+struct PressureSensor {
+    static PressureSensor* instance() { static PressureSensor s; return &s; }
+    bool isSafetyFaultLatched(int) { return false; }
+    void clearSafetyFault(int) {}
+    PressureControlSample getControlSample(int) { return {}; }
+};
+struct Stepper {
+    static Stepper* stepperP() { static Stepper p; return &p; }
+    static Stepper* stepperR() { static Stepper r; return &r; }
+    bool regulatorDriveIdle() { return true; }
+    void enableMotor() {}
+    void stop() {}
+    int getPosition() { return 0; }
+    struct HomeDiagnosticSnapshot {
+        enum class Phase { NotStarted, FinalBackoff = int(RegulatorMotion::Phase::FinalBackoff) };
+        Phase phase{};
+        RegulatorMotion::Reason failure{};
+    };
+    HomeDiagnosticSnapshot getLastHomeDiagnosticSnapshot() { return {}; }
+    Outcome home(int,int,int,CancellationToken* token) {
+        if (duringHome) duringHome();
+        return token->requested ? Outcome::Canceled : Outcome::Succeeded;
+    }
+};
+static Stepper motor;
+struct PressureRegulator {
+    static PressureRegulator& regP();
+    static PressureRegulator& regR();
+    bool _active=false, _pressureOk=false, _homing=false, _resetting=false, _stepping=false;
+    bool _vacuumMode=false, _recoveryActive=false, _targetTransitionMonitorActive=false;
+    bool _targetTransitionTravelLogged=false, _lastDir=false;
+    int _sensorPort=0, _target=1800, _minTarget=0, _integral=0, _I_contrib=0, _lastError=0;
+    int _quiet=0, _pulseReadiness=0, _lastRateHz=0, _innerPin=0, _targetTransitionStartPosition=0;
+    int _recoveryTicksRemaining=0, _recoveryCurrentBoostHz=0, _recoveryTicksExtended=0, _recoveryBypassRemaining=0;
+    enum { _KPc=1, GAIN=1, _minHz=1, _maxHz=1000, kHomeFastHzDefault=1, kHomeSlowHzDefault=1, kHomeBackoffDefault=1 };
+    void* _innerPort=nullptr;
+    TaskHandle_t _taskHandle=&motor;
+    Stepper* _stepper=&motor;
+    struct { bool waiting=false; } _startup;
+    CancellationToken _localHomeCancelToken{}, *_activeHomeCancelToken=nullptr;
+    Origin _homeOrigin=Origin::None, _interruptedHomeOrigin=Origin::None;
+    PressureResponse::Vent _vent{};
+    PressureResponse::Monitor _response{};
+    PressureResponse::Failure failure{};
+    void motionFailed(RegulatorMotion::Phase, RegulatorMotion::Reason) { FAIL("Unexpected motion fault"); }
+    void pressureFailed(const PressureResponse::Evidence& e) { failure=e.failure; }
+    int seedFromMeasurement(uint32_t) { return 1700; }
+    int controlTargetRaw() { return _target; }
+    void updateRequestedTarget(int t) { _target=t; }
+    void cancelVacuumMode() {}
+    bool isActive() { return _active; }
+    void start(bool clear=true, bool transportResume=false);
+    void resumeAfterPause();
+    void pause();
+    void openValve();
+    void closeValve();
+    bool cancelActiveHome();
+    bool hasInterruptedAutonomousHome() const;
+    void discardInterruptedHome();
+    Outcome restartInterruptedAutonomousHome();
+    Outcome homeWithValve(uint32_t,uint32_t,uint32_t,Origin,CancellationToken*,bool);
+};
+static PressureRegulator ports[2];
+PressureRegulator& PressureRegulator::regP() { return ports[0]; }
+PressureRegulator& PressureRegulator::regR() { return ports[1]; }
+struct Command {
+    int cmd=0, seq8=1;
+    uint32_t seq32=1, p1Len=4,p2Len=4,p3Len=4,p1=RegulatorMotion::HelloV1,p2=123,p3=0;
+    bool hasSeq32=true;
+};
+struct AckMessage {
+    int ackCmd=0,seq8=0;
+    uint32_t seq32=0,capabilities=0,expectedSeq32=0,ackResult=0;
+    bool includeSeq32=false,includeCapabilities=false,includeAckResult=false,includeExpectedSeq32=false;
+};
+template<class T> struct Queue { T item{}; int depth=0; };
+template<class T> static int xQueueReceive(Queue<T>* q,T* item,int) {
+    if (!q->depth) return 0;
+    *item=q->item;
+    --q->depth;
+    return 1;
+}
+template<class T> static int uxQueueMessagesWaitingFromISR(Queue<T>* q) { return q->depth; }
+template<class T> static void xQueueReset(Queue<T>* q) { q->depth=0; }
+struct Comm {
+    static Comm* instance() { static Comm c; return &c; }
+    int acks=0;
+    void setStatusPaused(bool) {}
+    void resetReceiveState() {}
+    void sendAckWithSeq32(...) { ++acks; }
+};
+
+struct Orchestrator {
+    enum class SessionDrain { None, Requested, Unsettled, Settled };
+    SessionDrain _sessionDrain=SessionDrain::None;
+    enum { CMD_SELFTEST_START=80 };
+    enum { CMD_HELLO=1, CMD_HELLO_ACK=2, CMD_BYE_ACK=3, CMD_CLEAR_ACK=4,
+           TRANSPORT_CAPABILITIES=1, TRANSPORT_CAP_REGULATOR_MOTION=2, TRANSPORT_CAP_DISPENSE_RESULT=4,
+           pdPASS=1,pdTRUE=1,pdFALSE=0,WAIT_QUANTUM_MS=5,BIT_FLASH_DONE=1 };
+    struct Lease { bool active() { return false; } void end() {} } _motionSessionLease, _pressureSessionLease;
+    struct { void save(RegulatorMotion::Fault) {} } retainedRegulatorFault;
+    RegulatorMotion::Latch _regulatorFault{};
+    RegulatorPausePolicy::Snapshot _regulatorPauseSnapshot{};
+    bool _paused=false, _pauseRequested=false, _resumeRequested=false, _clearRequested=false;
+    bool _shutdownRequested=false, _homeFailureLatched=false, _sessionResetRequested=false;
+    bool _gantryMotionFailureLatched=false, _dispenseFailureLatched=false, _pauseWatermarkReached=false;
+    bool _autonomousHomeFailureRequested=false, _selfTestAbortRequested=false, _hasInFlightCommand=false;
+    bool _pressurePauseDeferred=false,_flashInProgress=false,_clearing=false;
+    uint32_t _regulatorClearPending=0,_seqEpoch=0,_lastSeq8=0,_pauseAfterSeq32=0,_nextExpectedCmdNum=1;
+    uint32_t _currentCmdNum=0,_lastExecutedCmdNum=0,_lastAcceptedCmdNum=0,_lastRetiredCmdNum=0,_undispatchedPairs=0;
+    Command _inFlight{};
+    Queue<AckMessage> acks;
+    Queue<Command> commands;
+    Queue<AckMessage>* _ackQueue=&acks;
+    Queue<Command>* _cmdQueue=&commands;
+    int executions=0;
+    static bool regulatorBlocked() { return false; }
+    static bool recoveringRegulators() { return false; }
+    void pausePressureRegulators();
+    void resumePressureRegulators();
+    void discardPressureRegulatorResume();
+    void cancelActiveHomesForPause() {}
+    void cancelCurrent() {}
+    void discardInterruptedHomes() { _homeFailureLatched=_regulatorFault.blocked(); }
+    void clearGantryMotionFailure() { _gantryMotionFailureLatched=false; }
+    bool waitForHomesSettled(int) { return true; }
+    void retireAcceptedPendingCommands();
+    void settle() {
+        @DRAIN@
+        }
+    }
+    bool restartInterruptedAutonomousHomes();
+    void maybeSendResetReport(...) {}
+    void drainAckQueue();
+    bool pauseAwareDelayTicks(TickType_t&);
+    int enqueueAckFromISR(AckMessage a, int*) { acks.item=a; ++acks.depth; return pdPASS; }
+    void executeCommand(Command) { ++executions; }
+    void latchDispenseFailure() { FAIL("Unexpected timer failure"); }
+    void waitForBit(int) {}
+    int hello() {
+        Command cmd;
+        cmd.cmd=CMD_HELLO;
+        int* pxHigherPriorityTaskWoken=nullptr;
+        switch(cmd.cmd) {
+            @HELLO@
+        }
+        return pdFALSE;
+    }
+    void dispatch() {
+        for (int turn=0;turn<1;++turn) {
+            auto* printer=Printer::instance();
+            @DISPATCH@
+};
+@ACK@
+@RETIRE@
+@WAIT@
+@PAUSE@
+@RESTART@
+@START@
+@VALVES@
+@HOME@
+static Orchestrator* owner;
+static int port;
+static void interruptHome() {
+    CHECK(ports[port].cancelActiveHome());
+    owner->pausePressureRegulators();
+    CHECK_FALSE(ports[port]._vent.open);
+}
+static void interruptWait() { owner->hello(); }
+} // namespace
+TEST_GROUP(TaskTransitions) {
+    Orchestrator orch;
+    void setup() {
+        owner=&orch;
+        now=50;
+        Comm::instance()->acks=0;
+        Printer::instance()->idle=true;
+        beforeVent=duringDelay=duringHome=nullptr;
+        for (int i=0;i<2;++i) { ports[i]=PressureRegulator{}; ports[i]._sensorPort=i; }
+    }
+};
+
+TEST(TaskTransitions, PausedQueueCannotCrossHello) {
+    orch._paused=true;
+    orch._lastAcceptedCmdNum=1;
+    orch.commands.depth=1;
+    orch.hello();
+    orch.drainAckQueue();
+    orch.dispatch();
+    LONGS_EQUAL(0, orch.executions);
+    LONGS_EQUAL(0, Comm::instance()->acks);
+    CHECK(orch._paused);
+    orch.settle();
+    CHECK(orch._paused);
+    LONGS_EQUAL(0,orch.commands.depth);
+    CHECK(orch.hello());
+    orch.drainAckQueue();
+    orch.dispatch();
+    LONGS_EQUAL(1,Comm::instance()->acks);
+    LONGS_EQUAL(0,orch.executions);
+    CHECK(!orch._paused);
+}
+
+TEST(TaskTransitions, DrainFailureAndRetryRetainInterlock) {
+    orch._regulatorFault.trip(0,RegulatorMotion::Phase::Regulation,RegulatorMotion::Reason::NoProgress,1,42,0);
+    orch._lastAcceptedCmdNum=1;
+    orch._hasInFlightCommand=true;
+    Printer::instance()->idle=false;
+    CHECK(!orch.hello());
+    orch.settle();
+    CHECK(!orch.hello());
+    orch.drainAckQueue();
+    LONGS_EQUAL(0,Comm::instance()->acks);
+    Printer::instance()->idle=true;
+    orch.settle();
+    CHECK(orch.hello());
+    orch.drainAckQueue();
+    CHECK(orch._regulatorFault.blocked() && orch._paused);
+    LONGS_EQUAL(1,Comm::instance()->acks);
+}
+
+TEST(TaskTransitions, HandshakeCannotAdvertiseIdleInsideWait) {
+    orch._lastAcceptedCmdNum=orch._currentCmdNum=1;
+    orch._inFlight.cmd=42;
+    orch._hasInFlightCommand=true;
+    duringDelay=interruptWait;
+    TickType_t wait=50;
+    orch.pauseAwareDelayTicks(wait);
+    LONGS_EQUAL(0,Comm::instance()->acks);
+    LONGS_EQUAL(1,orch._currentCmdNum);
+    LONGS_EQUAL(42,orch._inFlight.cmd);
+    orch.hello();
+    orch.drainAckQueue();
+    LONGS_EQUAL(0,Comm::instance()->acks);
+}
+
+TEST(TaskTransitions, CommandPoppedBeforeOwnershipIsStillBusy) {
+    CHECK(orch.hello()); // A previous retry ACK still awaits the task.
+    orch._lastAcceptedCmdNum=2;
+    orch._lastRetiredCmdNum=1;
+    orch.hello();
+    orch.drainAckQueue();
+    LONGS_EQUAL(0,Comm::instance()->acks);
+}
+
+TEST(TaskTransitions, SessionDrainCannotClearMotionFailures) {
+    orch._homeFailureLatched=orch._gantryMotionFailureLatched=orch._dispenseFailureLatched=true;
+    orch.commands.depth=1;
+    CHECK(!orch.hello());
+    orch.settle();
+    CHECK(orch.hello());
+    orch.drainAckQueue();
+    CHECK(orch._paused && orch._homeFailureLatched && orch._gantryMotionFailureLatched &&
+          orch._dispenseFailureLatched);
+}
+
+TEST(TaskTransitions, IdleRetriesAndLatchedFault) {
+    for (int i=1;i<=2;++i) {
+        CHECK(orch.hello());
+        LONGS_EQUAL(i-1,Comm::instance()->acks);
+        orch.drainAckQueue();
+        LONGS_EQUAL(i,Comm::instance()->acks);
+    }
+    orch._regulatorFault.trip(0,RegulatorMotion::Phase::Regulation,RegulatorMotion::Reason::NoProgress,0,0,0);
+    CHECK(orch.hello());
+    orch.drainAckQueue();
+    CHECK(orch._paused && orch._regulatorFault.blocked());
+    LONGS_EQUAL(3,Comm::instance()->acks);
+}
+
+static PressureResponse::Failure sample(PressureRegulator& r,int pos) {
+    PressureControlSample s{};
+    s.tickMs=now;
+    s.valid=true;
+    s.validRun=3;
+    s.raw=1700;
+    return r._response.observe(r._sensorPort,s,r._vent,now,pos,1800,1800,0,false);
+}
+
+static void returnAcrossPause(int channel) {
+    auto& r=ports[channel];
+    r.start();
+    CHECK(r.homeWithValve(1,1,1,Origin::StepLimit,nullptr,true)==Outcome::Succeeded);
+    CHECK(r._response.awaitingReturn);
+    ++now;
+    sample(r,0);
+    uint32_t active=PressureResponse::limits(channel,100).maxMs-5;
+    now+=active;
+    sample(r,1000);
+    for (int i=0;i<2;++i) {
+        owner->pausePressureRegulators();
+        now+=30000;
+        owner->resumePressureRegulators();
+        CHECK(r._response.awaitingReturn);
+        LONGS_EQUAL(active,r._response.elapsed);
+        LONGS_EQUAL(1000,r._response.travel);
+        CHECK(!r._pressureOk && r._response.settling);
+        PressureControlSample stale{};
+        stale.tickMs=now-1;
+        CHECK(!r._response.afterBoundary(stale,now));
+        CHECK(sample(r,1000)==PressureResponse::Failure::None);
+    }
+    now+=5;
+    CHECK(sample(r,1000)==PressureResponse::Failure::Slow);
+}
+TEST(TaskTransitions, PrintReturn) { returnAcrossPause(0); }
+TEST(TaskTransitions, RefuelReturn) { returnAcrossPause(1); }
+
+static void homeAcrossPause(int channel, Origin origin, int point) {
+    port=channel;
+    auto& r=ports[channel];
+    r.start();
+    if (point==1) {
+        duringHome=interruptHome;
+        CHECK(r.homeWithValve(1,1,1,origin,nullptr,true)==Outcome::Canceled);
+        duringHome=nullptr;
+    } else if (point==0) {
+        beforeVent=interruptHome;
+        CHECK(r.homeWithValve(1,1,1,origin,nullptr,true)==Outcome::Canceled);
+        beforeVent=nullptr;
+    } else {
+        CHECK(r.homeWithValve(1,1,1,origin,nullptr,true)==Outcome::Succeeded);
+        CHECK(!r.cancelActiveHome());
+        owner->pausePressureRegulators();
+    }
+    CHECK(!r._vent.open && !r._pressureOk);
+    CHECK(owner->restartInterruptedAutonomousHomes());
+    owner->resumePressureRegulators();
+    CHECK(!r._vent.open && !r._pressureOk && r._active);
+    CHECK(r.homeWithValve(1,1,1,origin,nullptr,true)==Outcome::Failed);
+    CHECK(r.failure==PressureResponse::Failure::RepeatedHome);
+}
+TEST(TaskTransitions, Port0StepLimitBefore) { homeAcrossPause(0,Origin::StepLimit,0); }
+TEST(TaskTransitions, Port0StepLimitDuring) { homeAcrossPause(0,Origin::StepLimit,1); }
+TEST(TaskTransitions, Port0StepLimitAfter) { homeAcrossPause(0,Origin::StepLimit,2); }
+TEST(TaskTransitions, Port0InnerLimitBefore) { homeAcrossPause(0,Origin::InnerLimit,0); }
+TEST(TaskTransitions, Port0InnerLimitDuring) { homeAcrossPause(0,Origin::InnerLimit,1); }
+TEST(TaskTransitions, Port0InnerLimitAfter) { homeAcrossPause(0,Origin::InnerLimit,2); }
+TEST(TaskTransitions, Port1StepLimitBefore) { homeAcrossPause(1,Origin::StepLimit,0); }
+TEST(TaskTransitions, Port1StepLimitDuring) { homeAcrossPause(1,Origin::StepLimit,1); }
+TEST(TaskTransitions, Port1StepLimitAfter) { homeAcrossPause(1,Origin::StepLimit,2); }
+TEST(TaskTransitions, Port1InnerLimitBefore) { homeAcrossPause(1,Origin::InnerLimit,0); }
+TEST(TaskTransitions, Port1InnerLimitDuring) { homeAcrossPause(1,Origin::InnerLimit,1); }
+TEST(TaskTransitions, Port1InnerLimitAfter) { homeAcrossPause(1,Origin::InnerLimit,2); }

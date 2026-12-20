@@ -165,8 +165,8 @@ def test_regulator_interlock_guards_queue_waits_and_final_valve_admission():
     assert receive.rindex("_regulatorFault.blocked()") < receive.index("ACK_RESULT_BUSY")
     run = _function_body(source, "void Orchestrator::_run()", "void Orchestrator::executeCommand(")
     assert "_regulatorFault.cleared(clearSettled && !_autonomousHomeFailureRequested, _regulatorClearPending)" in run
-    assert "_paused = !clearSettled || _regulatorFault.blocked()" in run
-    assert run.index("if (_regulatorFault.blocked()) continue;") < run.index("executeCommand(cmd)")
+    assert "_paused = sessionDrain || !clearSettled || _regulatorFault.blocked()" in run
+    assert run.index("if (_regulatorFault.blocked() || _sessionDrain != SessionDrain::None) continue;") < run.index("executeCommand(cmd)")
     assert source.count("retireIfRegulatorsHealthy();") == 2
     retire = _function_body(source, "void Orchestrator::retireIfRegulatorsHealthy(", "void Orchestrator::performShutdown(")
     assert retire.index("if (!_regulatorFault.blocked())") < retire.index("retireCurrentCommand(")

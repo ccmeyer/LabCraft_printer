@@ -350,6 +350,10 @@ public:
   bool _pressurePauseDeferred = false;
   volatile bool _resumeRequested = false;
   volatile bool _clearRequested  = false;
+  // Only the task may drain a previous owner. A retry may establish the
+  // new session after the drain, without clearing any failure latches.
+  enum class SessionDrain : uint8_t { None, Requested, Unsettled, Settled };
+  volatile SessionDrain _sessionDrain = SessionDrain::None;
 	  volatile bool _acknowledgeRequested = false;
 	  volatile bool _shutdownRequested = false;
 	  volatile bool _selfTestAbortRequested = false;

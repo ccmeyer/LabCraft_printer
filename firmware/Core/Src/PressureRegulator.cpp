@@ -501,7 +501,7 @@ void PressureRegulator::updateTargetTransitionMonitor(int32_t position,
 }
 
 
-void PressureRegulator::start(bool clearSafetyFault) {
+void PressureRegulator::start(bool clearSafetyFault, bool transportResume) {
   if (_active || Orchestrator::regulatorBlocked()) return;
   if (!_taskHandle || !_stepper) {
     motionFailed(RegulatorMotion::Phase::Regulation, RegulatorMotion::Reason::StartRejected);
@@ -551,7 +551,8 @@ void PressureRegulator::start(bool clearSafetyFault) {
   _lastDir    = dir;
   _stepping   = false;
   _pressureOk = false;
-  _response.begin(HAL_GetTick());
+  if (transportResume) _response.resume(HAL_GetTick());
+  else _response.begin(HAL_GetTick());
 
 #if LC_PRESSURE_QUALIFICATION == 1
   PressureProbe::loop(_sensorPort, true);
@@ -562,6 +563,10 @@ void PressureRegulator::start(bool clearSafetyFault) {
   Logger::instance()->log("[PReg] START port=%u handle=%p\r\n",
                           (unsigned)_sensorPort, _taskHandle);
   //  if (_taskHandle) xTaskNotifyGive(_taskHandle);
+}
+
+void PressureRegulator::resumeAfterPause() {
+  start(true, true);
 }
 
 void PressureRegulator::pause() {
@@ -856,7 +861,8 @@ void PressureRegulator::closeValve() {
     if (_vent.open) {
       const uint32_t now = HAL_GetTick();
       _vent.command(false, now);
-      _response.begin(now, _active && _homing);
+      // Closing a vent during cancellation does not prove the home finished.
+      _response.begin(now);
       _pulseReadiness = {};
       _pressureOk = false;
     }
@@ -979,6 +985,16 @@ HomeInterruptionPolicy::Outcome PressureRegulator::homeWithValve(
       }
 #endif
       taskENTER_CRITICAL();
+      // Publish successful completion and relinquish cancellation ownership
+      // together. A restarted autonomous home finishes while still paused.
+      if (outcome == Outcome::Succeeded) {
+        if (HomeInterruptionPolicy::cancellationRequested(cancelToken)) {
+          outcome = Outcome::Canceled;
+        } else if (_active || origin == HomeInterruptionPolicy::Origin::StepLimit ||
+                   origin == HomeInterruptionPolicy::Origin::InnerLimit) {
+          _response.begin(HAL_GetTick(), true);
+        }
+      }
       _homing = false;
       _homeOrigin = HomeInterruptionPolicy::Origin::None;
       _activeHomeCancelToken = nullptr;
@@ -1009,13 +1025,17 @@ HomeInterruptionPolicy::Outcome PressureRegulator::homeWithValve(
       }
     };
 
+    // Do not reopen a vent if pause won the race after publishing the token.
+    taskENTER_CRITICAL();
     if (HomeInterruptionPolicy::cancellationRequested(cancelToken)) {
+      taskEXIT_CRITICAL();
       outcome = Outcome::Canceled;
       finishHome();
       return outcome;
     }
 
     openValve();
+    taskEXIT_CRITICAL();
 #if LC_STAGED_LIMIT
     if (measured) {
       trial.vented = isValveOpen();
