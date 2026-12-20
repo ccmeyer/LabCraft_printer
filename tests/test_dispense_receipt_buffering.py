@@ -88,3 +88,24 @@ def test_late_contradiction_keeps_next_intent_and_quarantines_prior_credit(trial
     assert row["state"] == "uncertain" and row["saved"] == 10
     assert row["credited"] == 0 and row["outstanding"] is None
     assert not em.get_execution_resume_eligibility()["can_activate_runtime"]
+
+
+@pytest.mark.parametrize("second", [SIX, FULL], ids=["matching", "conflicting"])
+def test_buffered_clear_keeps_the_binding_until_both_callbacks_return(trial, second):
+    board = trial.board
+    board.reader = reader = mfr.SerialReader(board.ser)
+    assert board.clear_command_queue()
+    board._on_clear_ack()
+    first, last = _terminal(SIX), _terminal(second)
+    for frame in (first, last):
+        reader.stamp_frame(frame, "status")
+    board.update_status(first)
+    assert_held(trial, trial.em, expected=(6,))
+    board.update_status(last)
+    assert not trial.credits and len(trial.sends) == 1
+    if second == SIX:
+        assert not board._pending_dispense
+        _, em = _open(trial.factory, trial.em)
+        assert em.get_execution_resume_eligibility()["review_dispense"]
+    else:
+        reopen_held(trial, expected=(6, 10))

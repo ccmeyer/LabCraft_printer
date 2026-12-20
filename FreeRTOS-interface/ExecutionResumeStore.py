@@ -156,7 +156,7 @@ class DispenseBinding:
         if not self.observations:
             return ""
         label = ("Conflicting dispense results" if self.conflicting else
-                 "Dispense result awaiting command retirement")
+                 "Dispense result awaiting confirmation")
         observed = " vs ".join(
             f"{r.print_completed} print and {r.refuel_completed} refuel completions of {r.requested} requested "
             f"({r.reason}, {r.phase})" for r in self.observations

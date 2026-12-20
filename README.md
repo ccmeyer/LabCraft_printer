@@ -43,6 +43,18 @@ queue cannot settle a conflict. Keep the plate on hold, export the recovery
 report and retain the complete original experiment folder for investigation.
 Do not edit the checkpoint or repeat the well.
 
+**Missing checkpoint.** An active plate with zero saved progress may already
+have received liquid. If its checkpoint is missing, keep the plate on hold
+and recover the complete original experiment folder. The app cannot suggest
+a remaining count. An untouched prepared plate can still start normally.
+
+**Interrupted connection.** Resume requires a synchronized connection with
+no unconfirmed Clear or blocking fault. If Clear times out, retry Clear Queue
+or reconnect and wait for confirmed idle status. Follow any required homing
+or regulator recovery prompts. A reconnect during queued or active work can
+require another handshake while the controller cancels the old work.
+Restoring communication does not approve a well or repeat a dispense.
+
 For an active run, resolve any retained machine fault, reconnect as needed,
 home the machine and wait for a verified idle queue. Return the head to the
 rack and reopen the review. Select **Review interrupted dispense** if offered.

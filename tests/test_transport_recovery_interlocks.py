@@ -78,7 +78,9 @@ def test_lost_clear_does_not_release_wait(machine, recover):
         machine._on_clear_ack()
         machine.update_status(dict(idle, __host_rx_monotonic_ns=1))
         machine.update_status(dict(idle, Last_accepted=2))
+        machine.update_status(idle)
         assert machine._tx_paused and not machine.resume_commands()
+        idle = _terminal(seq=2, completed=0, Last_retired=2)
     else:
         hello(machine)
         assert not machine.resume_commands()
