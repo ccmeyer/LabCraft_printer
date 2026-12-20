@@ -2,7 +2,6 @@
 
 from copy import deepcopy
 from dataclasses import replace
-from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -148,15 +147,10 @@ def test_m6b_reviewed_history_preserves_original_outcome():
     before, doc, _ = checkpoint(PAIRED)
     wells = progress(8)
     digest = store.progress_fingerprint(wells)
-    # M6A has no schema 3 parser. Run this same test with M6B's real parser when present.
-    if hasattr(store, "ReviewedDispense"):
-        entry = store.ReviewedDispense(1, store.utc_now_text(), doc.intents[0])
-        saved = replace(doc, state="clean", intents=(), reviews=(entry,), progress_sha256=digest)
-        saved = store.ExecutionResumeDocument.from_dict(saved.to_dict())
-    else:
-        saved = SimpleNamespace(plan_id=doc.plan_id, plan_revision=doc.plan_revision, session_id=doc.session_id,
-                                intents=(), last_dispense=None, progress_sha256=digest,
-                                reviews=(SimpleNamespace(intent=doc.intents[0], plan_revision=1),))
+    entry = store.ReviewedDispense(1, store.utc_now_text(), doc.intents[0])
+    saved = replace(doc, state="clean", intents=(), reviews=(entry,), progress_sha256=digest)
+    assert saved.to_dict()["schema_version"] == 3
+    saved = store.ExecutionResumeDocument.from_dict(saved.to_dict())
     run = compare_well(before, [PAIRED], saved, wells, completion_credits=0, following_well_dispatches=0)
     assert run.observed.reviewed and run.observed.added == 8 and not run.observed.receipt.success
 

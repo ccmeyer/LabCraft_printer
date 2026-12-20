@@ -127,9 +127,8 @@ def compare_well(before, receipts, checkpoint, progress_wells, *, completion_cre
     if (result.session, result.sequence, result.requested) != (
             dispatched.dispense.session, dispatched.command_seq32, dispatched.commanded_droplets):
         raise ValueError("Wrong dispense session, sequence or count")
-    history = getattr(checkpoint, "reviews", ())
     candidates = [(intent, False) for intent in (*checkpoint.intents, checkpoint.last_dispense) if intent]
-    candidates.extend((entry.intent, True) for entry in history if entry.plan_revision == before.plan_revision)
+    candidates.extend((entry.intent, True) for entry in checkpoint.reviews if entry.plan_revision == before.plan_revision)
     ((saved, reviewed),) = [(i, reviewed) for i, reviewed in candidates if i.intent_id == dispatched.intent_id]
     if (not saved.dispense or saved.dispense.result != result
             or replace(saved, status="pending", completed_at_utc=None,

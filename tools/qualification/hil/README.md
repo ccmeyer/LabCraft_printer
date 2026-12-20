@@ -97,10 +97,41 @@ They are outside the pressure CLI.
 
 - **Valve 2475** checks one matched set of 2473, 2474 and 2475 from a FULL 2499 report. The caller supplies the campaign's build, selector and run binding. A matching failed aggregate stays failed. Failed home and missing prerequisites are ineligible for the ordinary calculation.
 - **Motion 2002** checks both retired XY endpoints against the recorded reference, 0–450 bounds and four-step maximum error. The 4,000 Hz comparison excludes the 30,000 Hz app path. SAFE and Developer rejection coverage stay in place.
-- **Tracked arrays** compare decoded receipts to the original dispatch, resume checkpoint, durable progress and independent app event counts. A reviewed paired interruption can preserve partial progress without a completion credit. Schema 3 needs the M6B parser. This branch tests its record shape separately from M5. No reconnect or recovery action runs here.
+- **Tracked arrays** use the real M6B schema 3 reader. [Dispatch replay](tracked.py)
+  checks immutable copies of the plan, checkpoint and progress before and
+  after one command against raw result bytes, well credits and subsequent sends.
+  Missing receipts allow only a check that progress stayed blocked.
+
+### Tracked dispense and restart tests
+
+Run the [offline array suite](../../../tests/test_hil_tracked_array.py) with
+`.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','-rx','tests/test_hil_tracked_array.py')`.
+The fixture starts a two-well array with a tracked ten-pair request for A1.
+It supplies synthetic status through the application's queue and writes only
+temporary experiments. A fresh model reopens those files for recovery tests.
+Neither the pressure CLI nor the attended catalog exposes this fixture.
+
+For example, a test can supply a cancelled dispense between valves, then
+check the recorded evidence independently.
+
+```python
+def test_between_valves(trial):
+    trial.status(_outcome(seq=trial.seq, counts=(6, 6, 5, 5), phase=18, reason=2))
+    cases.test_interrupted_well(trial.capture().replay())
+```
+
+Counts are print starts, print completions, refuel starts and refuel completions.
+Changing the third count to six requires the unverified refuel phase. A lost
+receipt is different from either case. Use `capture.check_unresolved()`
+to verify containment without making any delivery claim.
+
+**Open blocker.** The queue stops on conflicting receipts, but explicit review
+after restart can credit the first result. See the [reproduction and acceptance
+checks](../../../docs/hil_5_recovery.md). Run the regression with `--runxfail`
+before signing off recovery.
 
 For focused checks run
-`.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests/test_hil_offline.py','tests/test_hil_comparisons.py','tests/test_app_pressure.py','tests/test_pressure_performance_log.py')`.
+`.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests/test_hil_offline.py','tests/test_hil_comparisons.py','tests/test_hil_tracked_array.py','tests/test_app_pressure.py','tests/test_pressure_performance_log.py')`.
 The [combined firmware gate](../../../firmware/AGENTS.md) still applies to HIL tooling changes.
 The existing attended wrapper remains the only supported live pressure entrypoint.
 No firmware test has been removed. Rollback consists of reverting this isolated tooling
