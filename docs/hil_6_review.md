@@ -17,6 +17,10 @@ No changes to deployed hardware, protocols, production sources or the other
 worktree. This review used no live MCU. It cannot establish physical movement,
 delivered volume, stack margins under load or the frequency of these faults.
 
+**HIL-6C update.** The [integrated review](hil_6c_review.md) confirms the
+original HIL-5B fix and retires its strict marker. See the [reliability
+handoff](hil_6_handoff.md) for the remaining work.
+
 ## HIL-6B · Recovery handoff
 
 The [new regressions](../tests/test_hil_reliability.py) exercise application

@@ -191,8 +191,13 @@ Use `--runxfail` as shown there to see which defects remain after a fix.
 The [interruptions suite](../../../tests/test_hil_reliability.py) uses
 temporary experiments and a mock serial port.
 
+The [HIL-6C experiment review](../../../docs/hil_6c_review.md) covers the
+integrated recovery fix, restart during calibration writes, missing execution
+evidence and editable-copy isolation. See the [reliability handoff](../../../docs/hil_6_handoff.md)
+for corrections and checks that remain open.
+
 For focused checks run
-`.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests/test_hil_reliability.py','tests/test_hil_offline.py','tests/test_hil_assessment.py','tests/test_hil_comparisons.py','tests/test_hil_tracked_array.py','tests/test_hil_integration.py','tests/test_app_pressure.py','tests/test_pressure_performance_log.py')`.
+`.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests/test_hil_experiment_recovery.py','tests/test_hil_reliability.py','tests/test_hil_offline.py','tests/test_hil_assessment.py','tests/test_hil_comparisons.py','tests/test_hil_tracked_array.py','tests/test_hil_integration.py','tests/test_app_pressure.py','tests/test_pressure_performance_log.py')`.
 The [combined firmware gate](../../../firmware/AGENTS.md) still applies to HIL tooling changes.
 The existing attended wrapper remains the only supported live pressure entrypoint.
 No firmware test has been removed. Rollback consists of reverting this isolated tooling

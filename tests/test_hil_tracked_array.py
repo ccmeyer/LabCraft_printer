@@ -232,26 +232,14 @@ def test_replay_rejects_conflicting_receipts(trial):
     assert em.progress_data[trial.wid]["reagents"][trial.sid]["added_droplets"] == 0
 
 
-class ConflictingCredit(AssertionError):
-    """Known application defect. Unrelated failures must still fail the test."""
-
-
-@pytest.mark.xfail(strict=True, raises=ConflictingCredit,
-                   reason="Conflicting receipts can be credited after restart. See docs/hil_5_recovery.md")
 def test_conflicting_results_block_recovery(trial):
     model, em = conflicting_restart(trial)
     info = em.get_execution_resume_eligibility()
     assert not info["can_activate_runtime"] and not info["can_resume_hardware"]
-    if info.get("review_dispense"):
-        # Demonstrate the actual effect in disposable test files only.
-        assert Controller.review_interrupted_dispense(_fake_controller(model), em, lambda _: True)
-        model, em = _reload(trial.factory, em)
-        _, saved, wells = snapshot(em).decode()
-        added = wells[trial.wid]["reagents"][trial.sid]["added_droplets"]
-        remaining = model.well_plate.get_well(trial.wid).get_remaining_droplets(trial.sid)
-        if (added, remaining) == (10, 0) and len(saved.reviews) == 1:
-            raise ConflictingCredit("Conflicting 10/6 receipts. Review saved 10 pairs with 0 remaining.")
-        pytest.fail("Conflicting evidence must not be offered for review")
+    assert not info.get("review_dispense")
+    _, saved, _ = snapshot(em).decode()
+    intent, = saved.intents
+    assert intent.dispense.conflicting and not saved.reviews
     with pytest.raises(RuntimeError):
         Controller.review_interrupted_dispense(_fake_controller(model), em,
                                                lambda _: pytest.fail("Conflicting result reached confirmation"))

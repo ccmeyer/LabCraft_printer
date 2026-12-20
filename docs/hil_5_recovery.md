@@ -1,6 +1,13 @@
 # HIL-5B recovery handoff
 
-## Open release blocker for the reliability task
+## Original case resolved in HIL-6C
+
+Merge `3ecda419` includes the fix through `e9e26778`. The original
+regression passes with both observations saved and approval refused.
+See the [remaining related cases](hil_6_review.md#hil-6b--recovery-handoff)
+and the [experiment review](hil_6c_review.md) before accepting recovery.
+
+### Historical handoff through M8
 
 **Contradictory results can leave the first count eligible for credit after restart.**
 Please preserve the conflict through recovery and block review, automatic credit
@@ -8,9 +15,8 @@ and further dispensing against that unresolved intent. Keep the original
 observations for investigation. Do not infer which count is correct.
 
 Originally reproduced offline on `codex/python-hil-framework` after HIL-5A (`891f436f`,
-application through M7A `d54e72e0`). Verify on the current reliability branch
-before changing it. The HIL worktree contains the regression and no application
-fix. This is a synthetic fault. It does not show that this sequence has ever
+application through M7A `d54e72e0`). This is a synthetic fault.
+It does not show that this sequence has ever
 occurred on hardware.
 
 **Confirmed through M8.** The same reproducer failed on HIL merge
@@ -24,7 +30,7 @@ and rejects this evidence even when the app only retained the first result.
 
 **HIL-6B follow-up.** The original case passed on separate app snapshots
 `8f91307c` and `e9e26778`. [Two related cases](hil_6_review.md#hil-6b--recovery-handoff)
-still fail. Keep the original strict marker until the fix is integrated.
+still fail on those revisions.
 
 ### Reproduce
 
@@ -47,16 +53,14 @@ are simulated. All experiment files are disposable.
    valve for the same command and session. The app reports a transport fault.
    It credits nothing and sends no second dispense. Independent replay
    rejects the two different receipts.
-4. Disconnect and reload the experiment into a fresh model. The first result
+4. Disconnect and reload the experiment into a fresh model. Before the fix, the first result
    survives in the checkpoint. Review is offered. With a simulated recovered
    machine and explicit confirmation, the app saves **10 added and 0 remaining**.
    Both numbers are unproven. No automatic credit occurred at the fault.
 
-In the normal test run, a strict expected failure is limited to the specific
-`ConflictingCredit` exception for this outcome. Other failures still fail the
-suite. The command above exposes the failure directly. After a correction,
-run it on the integrated code, remove the marker and require a normal pass.
-A passing queue check alone cannot close this issue.
+The regression now runs as a normal test. It checks the saved conflict,
+the absence of a completed review, rejection of the approval call and
+zero added pairs after restart.
 
 ### Where to look
 
