@@ -92,7 +92,7 @@ def test_export_reset_debug_bundle_writes_zip_with_manifest_and_snapshots(tmp_pa
             zf.read(f"{top}/reset_report/current_reset_report.json").decode("utf-8")
         )
 
-    assert manifest["schema_version"] == "reset_debug_bundle_v1"
+    assert manifest["schema_version"] == "reset_debug_bundle_v2"
     assert manifest["bundle_kind"] == "reset_report"
     assert manifest["session_id"] == "session-abc"
     assert manifest["machine"] == {"port": "COM9", "profile": "labcraft_v2"}

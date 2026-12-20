@@ -25,6 +25,10 @@ def _stop(em, wid, stock, count, *, sequence=42, counts=None, phase="boundary", 
 
 def _interrupted(factory, counts=(6, 6, 6, 6), phase="boundary", reason="regulator"):
     model, em, _, stock, head = _prepared_execution(factory)
+    if hasattr(model, "rack_model"):
+        # A same-session review must use the head that actually owns this stock.
+        head = next(h for h in model.printer_head_manager.get_all_printer_heads()
+                    if not h.is_calibration_chip() and h.get_stock_id() == stock.stock_id)
     _preflight_and_prepare(em, head)
     plan = em.get_execution_plan_snapshot()
     stock = next(s for s in plan.stocks if s.stock_id == stock.stock_id)

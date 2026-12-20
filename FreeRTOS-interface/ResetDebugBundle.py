@@ -4,15 +4,14 @@ import json
 import os
 import platform
 import re
-import subprocess
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from HostBlackBoxLog import MAX_SNAPSHOT_BYTES
 
-SCHEMA_VERSION = "reset_debug_bundle_v1"
-REPO_ROOT = Path(__file__).resolve().parents[1]
+SCHEMA_VERSION = "reset_debug_bundle_v2"
 
 
 class ResetDebugBundleError(Exception):
@@ -20,10 +19,8 @@ class ResetDebugBundleError(Exception):
 
 
 def _sanitize_filename_part(value: Any, *, default: str = "unknown") -> str:
-    raw_text = "" if value is None else str(value)
-    text = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_text.strip())
-    text = text.strip("._-")
-    return text or default
+    text = "" if value is None else str(value)
+    return text if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", text) else default
 
 
 def _first_present(*values: Any, default: Any = None) -> Any:
@@ -53,33 +50,95 @@ def _unique_archive_path(output_dir: Path, stem: str) -> Path:
         idx += 1
 
 
-def _json_safe(value: Any) -> Any:
-    try:
-        json.dumps(value)
-        return value
-    except TypeError:
-        if isinstance(value, dict):
-            return {str(k): _json_safe(v) for k, v in value.items()}
-        if isinstance(value, (list, tuple, set)):
-            return [_json_safe(v) for v in value]
-        return str(value)
+# The export accepts host-generated telemetry, never arbitrary files or free text.
+# In particular do not copy paths, exception messages, source lines, operator
+# names, command kwargs or experiment labels into support archives.
+_TOKEN_FIELDS = frozenset("""
+schema_version kind session_id snapshot_id generation fault_generation source
+capture_reason reason trigger_reason end_reason reset_cause_name reset_flag_names
+reset_flag_summary fault_task_name4 classification observation role phase reason_name
+phase_name names last_event_name fault_code regulator channel state status
+receive_source last_frame_kind last_mcu_rx_kind command_type command_name opcode
+exception_type utc host_time_utc app_version app_commit commit artifact_sha256
+level event axis command connection_phase black_box_reason boot_stage_name fault_stage_name
+last_fault_name last_task_name watchdog_late_task_name active_command_name
+Orch_stack_phase_name Orch_phase_name
+state_sha256 calibration_ref intent_ref well_ref stock_ref head_ref plan
+""".split())
+_LOG_WORDS = frozenset("""
+reg preg repr regr pr rf xy print refuel regulator pressure syringe valve extent limit step
+vacuum enter exit auto safety requested reference switch release approach fine probe
+home homing reset failed failure fail fault timeout start stop done success
+ok complete completed target position pos steps motor active hold recovery
+watchdog error warn stale invalid sensor reason phase seq cmd count boot
+""".split())
 
 
-def _best_effort_git_sha(repo_root: Path) -> str:
-    try:
-        result = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
-            cwd=str(repo_root),
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=3,
-        )
-    except Exception:
-        return ""
-    if result.returncode != 0:
-        return ""
-    return str(result.stdout or "").strip()
+def _shareable(value, key=""):
+    if isinstance(value, dict):
+        return {name: _shareable(v, name) for name, v in value.items()
+                if re.fullmatch(r"[A-Za-z0-9_]{1,80}", name)
+                and name not in {"kwargs", "thread_dump", "traceback", "paths", "environment",
+                                 "stock_id", "well_id", "intent_id", "operator", "hostname"}}
+    if isinstance(value, (list, tuple)):
+        return [_shareable(item, key) for item in value]
+    if isinstance(value, str):
+        if key == "text":
+            words = re.findall(r"[A-Za-z_]+", value[:512])
+            return " ".join(w for w in words if w.lower() in _LOG_WORDS) or "[redacted]"
+        if key in _TOKEN_FIELDS and re.fullmatch(r"[a-zA-Z0-9_.:+-]{1,128}", value):
+            return value
+        if key in {"phase", "failure_reason"} and re.fullmatch(r"[a-z ]{1,96}", value):
+            # Human-readable regulator enums from the status decoder.
+            return value
+        if key == "reset_flag_summary" and re.fullmatch(r"[a-z_]+(?:, [a-z_]+)*", value):
+            return value
+        return "[redacted]"
+    return value if isinstance(value, (int, float, bool)) else None
+
+
+def _read_snapshot(entry, session_id, modern):
+    path = entry.get("path")
+    if not path:
+        raise ValueError("no_capture")
+    with Path(path).open("rb") as handle:
+        raw = handle.read(MAX_SNAPSHOT_BYTES + 1)
+    if len(raw) > MAX_SNAPSHOT_BYTES:
+        raise ValueError("oversize")
+    body = json.loads(raw)
+    if not isinstance(body, dict) or body.get("reason") != entry.get("reason"):
+        raise ValueError("reason_mismatch")
+    if modern:
+        generation = body.get("incident", {}).get("connection", {}).get("generation")
+        if (not entry.get("snapshot_id") or body.get("snapshot_id") != entry["snapshot_id"]
+                or not generation or generation != entry.get("generation")
+                or not session_id or body.get("session_id") != session_id):
+            raise ValueError("identity_mismatch")
+    return _shareable(body)
+
+
+def _reset_history(path, cutoff):
+    """Only the bounded tail, never later reports appended before a delayed export."""
+    with Path(path).open("rb") as handle:
+        offset = max(0, handle.seek(0, os.SEEK_END) - 128 * 1024)
+        handle.seek(offset)
+        lines = handle.read(128 * 1024).splitlines()
+    if offset:
+        lines = lines[1:]  # May begin in a partial line.
+    omitted = bool(offset or len(lines) > 32)
+    rows = []
+    for line in lines[-32:]:
+        try:
+            row = json.loads(line)
+            if not isinstance(row, dict):
+                raise ValueError
+            if cutoff and (not row.get("host_time_utc") or row["host_time_utc"] > cutoff):
+                omitted = True
+                continue
+            rows.append(json.dumps(_shareable(row)) + "\n")
+        except (TypeError, ValueError, RecursionError):
+            omitted = True
+    return "".join(rows), omitted
 
 
 def _resolve_output_dir(output_dir: str | os.PathLike[str] | None) -> Path:
@@ -90,44 +149,6 @@ def _resolve_output_dir(output_dir: str | os.PathLike[str] | None) -> Path:
 
 def _archive_path(top_dir: str, *parts: str) -> str:
     return Path(top_dir, *parts).as_posix()
-
-
-def _add_file(
-    zf: zipfile.ZipFile,
-    src: Path,
-    arcname: str,
-    *,
-    included_files: list[dict[str, Any]],
-    kind: str,
-    reason: str | None = None,
-) -> None:
-    arc_path = Path(arcname)
-    if arc_path.is_absolute() or ".." in arc_path.parts:
-        raise ResetDebugBundleError(f"Unsafe archive path: {arcname}")
-    zf.write(src, arcname=arcname)
-    item = {
-        "kind": kind,
-        "source_path": str(src),
-        "archive_path": arcname,
-    }
-    if reason:
-        item["reason"] = reason
-    included_files.append(item)
-
-
-def _add_json(
-    zf: zipfile.ZipFile,
-    arcname: str,
-    payload: Any,
-    *,
-    included_files: list[dict[str, Any]],
-    kind: str,
-) -> None:
-    arc_path = Path(arcname)
-    if arc_path.is_absolute() or ".." in arc_path.parts:
-        raise ResetDebugBundleError(f"Unsafe archive path: {arcname}")
-    zf.writestr(arcname, json.dumps(_json_safe(payload), indent=2, sort_keys=True) + "\n")
-    included_files.append({"kind": kind, "source_path": None, "archive_path": arcname})
 
 
 def _snapshot_entries(context: dict[str, Any]) -> list[dict[str, Any]]:
@@ -169,7 +190,6 @@ def export_reset_debug_bundle(
     out_dir = _resolve_output_dir(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    repo_root = Path(context.get("repo_root") or REPO_ROOT).expanduser().resolve()
     timestamp_for_name, exported_at_utc = _timestamp(created_at)
     machine = dict(context.get("machine") or {})
     session_id = (
@@ -177,6 +197,8 @@ def export_reset_debug_bundle(
         or machine.get("black_box_session_id")
         or connection_loss_report.get("session_id")
     )
+    if not re.fullmatch(r"\d{8}T\d{6}Z-[a-f0-9]{8}|session-[a-f0-9]{1,32}", str(session_id)):
+        session_id = None
     reset_seq32 = _first_present(reset_report.get("seq32"), reset_report.get("reset_seq32"))
     if bundle_kind == "reset_report":
         reset_cause = reset_report.get("reset_cause_name") or reset_report.get("reset_cause") or "reset"
@@ -196,164 +218,105 @@ def export_reset_debug_bundle(
     archive_path = _unique_archive_path(out_dir, archive_stem)
     top_dir = archive_path.stem
 
-    included_files: list[dict[str, Any]] = []
-    missing_files: list[dict[str, Any]] = []
-    black_box_manifest: list[dict[str, Any]] = []
-
-    reset_log_path_raw = context.get("reset_report_log_path")
-    reset_log_error = context.get("reset_report_log_error")
-    reset_log_path = Path(reset_log_path_raw).expanduser() if reset_log_path_raw else None
-
     snapshots = _snapshot_entries(context)
-    if not snapshots:
-        missing_files.append({"kind": "black_box_snapshot", "reason": "none_available", "path": None})
-    primary_snapshot_path = ""
-    if bundle_kind == "reset_report":
-        for entry in reversed(snapshots):
-            if str(entry.get("reason") or "") == "reset_report" and entry.get("path"):
-                primary_snapshot_path = str(entry.get("path") or "")
-                break
-    else:
-        primary_snapshot_path = str(connection_loss_report.get("black_box_log_path") or "")
+    connection = machine.get("connection") or {}
+    generation = connection.get("generation")
+    modern = ("connection" in machine or "black_box_last_write_result" in machine
+              or any(s.get("snapshot_id") or s.get("generation") for s in snapshots))
+    reset = bundle_kind == "reset_report"
+    observation = (machine.get("reset_observation") or {}) if reset else {}
+    selected_id = observation.get("snapshot_id") if reset else connection_loss_report.get("snapshot_id")
+    selected_path = connection_loss_report.get("black_box_log_path") if not reset else None
+    if reset and not modern:
+        legacy = [s.get("path") for s in snapshots if s.get("reason") == "reset_report"]
+        selected_path = legacy[0] if len(legacy) == 1 else None
 
-    manifest_base = {
-        "schema_version": SCHEMA_VERSION,
-        "bundle_kind": bundle_kind,
-        "exported_at_utc": exported_at_utc,
-        "archive_name": archive_path.name,
-        "bundle_root": top_dir,
-        "reset": {
-            "summary": reset_report.get("summary"),
-            "reset_cause": reset_report.get("reset_cause"),
-            "reset_cause_name": reset_report.get("reset_cause_name"),
-            "seq32": reset_seq32,
-            "reset_flags_raw": reset_report.get("reset_flags_raw"),
-            "reset_flag_names": list(reset_report.get("reset_flag_names") or []),
-            "reset_flag_summary": reset_report.get("reset_flag_summary"),
-            "fault_task_name4": reset_report.get("fault_task_name4"),
-            "pending": reset_report.get("pending"),
-            "sticky": reset_report.get("sticky"),
-            "regulator_context": reset_report.get("regulator_context"),
-            "xy_motion_context": reset_report.get("xy_motion_context"),
-        },
-        "connection_loss": {
-            "summary": connection_loss_report.get("summary"),
-            "reason": connection_loss_report.get("reason"),
-            "requested_stop": connection_loss_report.get("requested_stop"),
-            "exception_type": connection_loss_report.get("exception_type"),
-            "message": connection_loss_report.get("message"),
-            "black_box_log_path": connection_loss_report.get("black_box_log_path"),
-            "black_box_log_error": connection_loss_report.get("black_box_log_error"),
-        },
-        "session_id": session_id,
+    identity = machine.get("identity") or {}
+    port = context.get("port") or machine.get("port") or connection_loss_report.get("port")
+    profile = context.get("profile") or machine.get("profile")
+    manifest = {
+        "schema_version": SCHEMA_VERSION, "bundle_kind": bundle_kind,
+        "exported_at_utc": exported_at_utc, "archive_name": archive_path.name,
+        "bundle_root": top_dir, "session_id": session_id,
+        "reset": _shareable(dict(reset_report, seq32=reset_seq32)) if reset else None,
+        "reset_observation": _shareable(observation) or None,
+        "connection_loss": _shareable(connection_loss_report) if not reset else None,
+        "connection": _shareable(connection) or None,
         "machine": {
-            "port": context.get("port") or machine.get("port") or connection_loss_report.get("port"),
-            "profile": context.get("profile") or machine.get("profile"),
+            "port": port if re.fullmatch(r"COM\d+|/dev/tty(?:USB|ACM|AMA|S)\d+", str(port)) else None,
+            "profile": profile if re.fullmatch(r"labcraft_v\d+", str(profile)) else None,
         },
-        "app": {
-            "repo_root": str(repo_root),
+        "app": _shareable({k: identity.get(k) for k in ("app_version", "app_commit")}),
+        "firmware": _shareable(identity.get("firmware")),
+        "platform": {"system": platform.system(), "python_version": platform.python_version()},
+        "privacy": "Free text, paths, hostname and customer labels omitted. MCU text reduced to technical keywords.",
+        "capture": {
+            "connection_unknown": not generation,
+            "snapshot_list_possibly_truncated": len(snapshots) >= 64,
+            "firmware_identity_unknown": not identity.get("firmware"),
+            "primary_missing": True,
+            "older_snapshots_excluded": max(0, len(snapshots) - 8),
         },
-        "platform": {
-            "system": platform.system(),
-            "release": platform.release(),
-            "machine": platform.machine(),
-            "python_version": platform.python_version(),
-            "hostname": platform.node(),
-        },
-        "git_sha": _best_effort_git_sha(repo_root),
-        "reset_report_log_error": reset_log_error,
+        "included_files": [], "missing_files": [], "black_box_snapshots": [],
     }
+    missing = manifest["missing_files"]
+    if not snapshots:
+        missing.append({"kind": "black_box_snapshot", "reason": "none_available"})
 
-    with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        if bundle_kind == "reset_report":
-            _add_json(
-                zf,
-                _archive_path(top_dir, "reset_report", "current_reset_report.json"),
-                reset_report,
-                included_files=included_files,
-                kind="current_reset_report",
-            )
+    with zipfile.ZipFile(archive_path, "x", compression=zipfile.ZIP_DEFLATED) as zf:
+        def include(kind, relative, data):
+            arcname = _archive_path(top_dir, relative)
+            manifest["included_files"].append({"kind": kind, "archive_path": arcname})
+            zf.writestr(arcname, data if isinstance(data, str) else json.dumps(data, indent=2) + "\n")
+            return arcname
 
-            if reset_log_path is not None and reset_log_path.is_file():
-                _add_file(
-                    zf,
-                    reset_log_path,
-                    _archive_path(top_dir, "reset_report", "board_reset_reports.jsonl"),
-                    included_files=included_files,
-                    kind="board_reset_reports_jsonl",
-                )
-            else:
-                missing_files.append(
-                    {
-                        "kind": "board_reset_reports_jsonl",
-                        "path": str(reset_log_path) if reset_log_path is not None else None,
-                        "error": reset_log_error or "not_available",
-                    }
-                )
+        if reset:
+            include("current_reset_report", "reset_report/current_reset_report.json", manifest["reset"])
+            path = context.get("reset_report_log_path")
+            state = (context.get("reset_write") or {}).get("state")
+            manifest["capture"]["reset_history_write"] = state
+            try:
+                if not path:
+                    raise FileNotFoundError
+                history, omitted = _reset_history(path, observation.get("utc"))
+                manifest["capture"]["reset_history_incomplete"] = omitted or state in ("pending", "failed")
+                include("board_reset_reports_jsonl", "reset_report/board_reset_reports.jsonl", history)
+            except OSError as exc:
+                missing.append({"kind": "board_reset_reports_jsonl", "error": type(exc).__name__})
         else:
-            _add_json(
-                zf,
-                _archive_path(top_dir, "connection_loss", "current_connection_loss_report.json"),
-                connection_loss_report,
-                included_files=included_files,
-                kind="current_connection_loss_report",
-            )
+            include("current_connection_loss_report", "connection_loss/current_connection_loss_report.json",
+                    manifest["connection_loss"])
 
-        used_arcnames: set[str] = set()
-        for idx, entry in enumerate(snapshots, start=1):
-            reason = _sanitize_filename_part(entry.get("reason") or "unknown", default="unknown")
-            src_raw = entry.get("path")
-            src = Path(src_raw).expanduser() if src_raw else None
-            base_name = _sanitize_filename_part(src.name if src else f"snapshot_{idx}.json", default=f"snapshot_{idx}.json")
-            arcname = _archive_path(top_dir, "black_box", reason, base_name)
-            while arcname in used_arcnames:
-                arcname = _archive_path(top_dir, "black_box", reason, f"{idx}_{base_name}")
-            used_arcnames.add(arcname)
-            manifest_entry = dict(entry)
-            manifest_entry["reason"] = reason
-            manifest_entry["archive_path"] = arcname
-            manifest_entry["role"] = (
-                "primary_trigger"
-                if primary_snapshot_path and str(src_raw or "") == primary_snapshot_path
-                else "same_session_context"
-            )
-            if src is not None and src.is_file():
-                _add_file(
-                    zf,
-                    src,
-                    arcname,
-                    included_files=included_files,
-                    kind="black_box_snapshot",
-                    reason=reason,
-                )
-                manifest_entry["included"] = True
-            else:
-                manifest_entry["included"] = False
-                missing_files.append(
-                    {
-                        "kind": "black_box_snapshot",
-                        "reason": reason,
-                        "path": str(src) if src is not None else None,
-                        "error": "not_available",
-                    }
-                )
-            black_box_manifest.append(manifest_entry)
+        for idx, entry in enumerate(snapshots[-8:], 1):
+            reason = _sanitize_filename_part(entry.get("reason"))
+            same = bool(generation and generation == entry.get("generation"))
+            role = ("same_generation_context" if same else "historical_context") if modern else "same_session_context"
+            item = _shareable({k: entry.get(k) for k in ("snapshot_id", "generation", "host_time_utc")})
+            item.update(reason=reason, role=role, included=False)
+            manifest["black_box_snapshots"].append(item)
+            try:
+                body = _read_snapshot(entry, session_id, modern)
+            except (OSError, ValueError, TypeError, AttributeError, RecursionError) as exc:
+                state = entry.get("write_ticket", entry).get("state")
+                error = (state if isinstance(exc, FileNotFoundError) and state in ("failed", "pending")
+                         else type(exc).__name__)
+                missing.append({"kind": "black_box_snapshot", "reason": reason, "error": error})
+                continue
 
-        manifest = dict(manifest_base)
-        manifest_arcname = _archive_path(top_dir, "manifest.json")
-        manifest["included_files"] = included_files + [
-            {"kind": "manifest", "source_path": None, "archive_path": manifest_arcname}
-        ]
-        manifest["missing_files"] = missing_files
-        manifest["black_box_snapshots"] = black_box_manifest
-        zf.writestr(
-            manifest_arcname,
-            json.dumps(_json_safe(manifest), indent=2, sort_keys=True) + "\n",
-        )
+            matches = (entry.get("snapshot_id") == selected_id if selected_id else
+                       not modern and selected_path and str(entry.get("path")) == str(selected_path))
+            if (matches and (not modern or same) and (reason == "reset_report") == reset
+                    and manifest["capture"]["primary_missing"]):
+                item["role"] = "primary_trigger"
+                manifest["capture"]["primary_missing"] = False
+            relative = f"black_box/{reason}/{reason}.json"
+            if _archive_path(top_dir, relative) in zf.namelist():
+                relative = f"black_box/{reason}/{idx}_{reason}.json"
+            item.update(archive_path=include("black_box_snapshot", relative, body), included=True)
+
+        include("manifest", "manifest.json", manifest)
 
     return {
-        "archive_path": str(archive_path),
-        "archive_name": archive_path.name,
-        "archive_size_bytes": int(archive_path.stat().st_size),
-        "manifest": _json_safe(manifest),
+        "archive_path": str(archive_path), "archive_name": archive_path.name,
+        "archive_size_bytes": int(archive_path.stat().st_size), "manifest": manifest,
     }

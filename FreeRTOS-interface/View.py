@@ -4,6 +4,7 @@ from OptimizationJobs import (
     OptimizationRequest, OptimizationOutcome, optimization_job_manager, input_fingerprint,
 )
 from FixedStock import format_fixed_stock_text, parse_fixed_stock_text
+from ExecutionRecoveryDialog import ExecutionRecoveryDialog
 
 # Import your model & dataclasses
 from Model import (
@@ -14836,6 +14837,11 @@ class ExperimentDesignDialog(QDialog):
         self.duplicate_btn.clicked.connect(self._on_duplicate_design)
         experiment_actions_layout.addWidget(self.duplicate_btn, 1, 1)
 
+        self.recovery_btn = QPushButton("Recovery and History…")
+        self.recovery_btn.setToolTip("Inspect or export this plate’s progress without starting the printer.")
+        self.recovery_btn.clicked.connect(self._on_recovery)
+        experiment_actions_layout.addWidget(self.recovery_btn, 3, 0, 1, 2)
+
         self.save_btn = QPushButton("Save Draft")
         self.save_btn.clicked.connect(self._on_save_design)
         experiment_actions_layout.addWidget(self.save_btn, 1, 0)
@@ -16226,6 +16232,62 @@ class ExperimentDesignDialog(QDialog):
                 "This may complete the experiment. Timer counts cannot prove liquid delivery. "
                 "Cancel if delivery is suspect. No printing will start.")
 
+    def _recovery_options(self, report):
+        lifecycle = self._classify_editor_lifecycle()
+        eligibility = lifecycle.get("eligibility", {})
+        guidance = self._user_facing_eligibility_reason(eligibility, plan_state=report["state"])
+        if report["state"] in {"aborted", "completed"} or report["status"] == "analysis_only":
+            return f"{guidance} Counts are historical. No further printing is available.", None
+        if report["review_intent"]:
+            blocker = self.main_window.controller.dispense_review_blocker()
+            guidance = eligibility["dispense_evidence"]
+            if blocker:
+                return f"{guidance} {blocker} Reopen this review when ready.", None
+            guidance += " Verify the plate and head before accepting counts. Cancel if delivery is suspect."
+        elif not eligibility.get("can_activate_runtime"):
+            return f"{guidance} Keep the original files together for inspection.", None
+        elif self._model_authoritative_runtime_is_active(self.model):
+            return ("This plate is loaded. Verify the stock, head and calibration before continuing "
+                    "from the main window. Completed targets will be skipped."), None
+        if not self.finish_btn.isEnabled():
+            return f"{guidance} Return the head and resolve any editor locks before continuing.", None
+        return f"{guidance} Loading or reviewing will not start printing.", lifecycle["action_text"]
+
+    def _on_recovery(self):
+        experiment = self.model
+        try:
+            report = experiment.execution_recovery_report()
+            guidance, action = self._recovery_options(report)
+
+            def export():
+                name = f"recovery-{report['plan_id']}-r{report['revision']}.json"
+                path, _ = QFileDialog.getSaveFileName(
+                    dialog, "Export recovery report", str(Path.home() / name), "JSON (*.json)",
+                    options=QFileDialog.DontConfirmOverwrite)
+                if not path:
+                    return
+                try:
+                    experiment.export_execution_recovery(path, report)
+                    self._set_status("Recovery report exported.", severity="success")
+                except Exception as exc:
+                    QMessageBox.warning(dialog, "Could not export recovery report", str(exc))
+
+            dialog = ExecutionRecoveryDialog(self, report, guidance, action, export)
+            try:
+                requested = dialog.exec() == QDialog.Accepted
+            finally:
+                dialog.deleteLater()
+            if not requested or not action:
+                return
+            if (experiment is not self.model or experiment.execution_recovery_report() != report
+                    or self._recovery_options(report)[1] != action):
+                raise RuntimeError("The experiment or machine state changed. Reopen Recovery and History.")
+            # Reuse the ordinary gated handoff and the separate, default-cancel
+            # confirmation for the exact receipt. This never initiates printing.
+            self._on_finish()
+        except Exception as exc:
+            QMessageBox.warning(self, "Recovery unavailable", str(exc))
+
     def _confirm_dispense_review(self, intent):
         box = QMessageBox(self)
         box.setWindowTitle("Review interrupted dispense")
@@ -16250,6 +16312,8 @@ class ExperimentDesignDialog(QDialog):
             return "This experiment is ready to continue printing from its saved progress."
         if status == "repairable_checkpoint":
             return "The saved progress can be recovered when this experiment is loaded."
+        if status == "blocked_uncertain_checkpoint":
+            return "The saved command boundary is uncertain. Keep the plate on hold. Printing is blocked."
         if status == "blocked_missing_checkpoint":
             return (
                 "Saved progress is incomplete, so this experiment cannot be resumed "
@@ -16278,7 +16342,7 @@ class ExperimentDesignDialog(QDialog):
         if status == "complete" or state == "completed":
             return "This experiment is complete and can be viewed."
         if state == "aborted":
-            return "This experiment was stopped and cannot be resumed."
+            return "This experiment was stopped and cannot be resumed. Keep the original for inspection."
         if status == "analysis_only":
             reason = str(eligibility.get("reason") or "").casefold()
             if "migrated" in reason or "legacy" in reason:
@@ -16434,6 +16498,9 @@ class ExperimentDesignDialog(QDialog):
 
     def _refresh_editor_lifecycle_state(self) -> dict[str, Any]:
         lifecycle = self._classify_editor_lifecycle()
+        recovery = getattr(self, "recovery_btn", None)
+        if recovery is not None:
+            recovery.setVisible(bool(lifecycle.get("eligibility")) and lifecycle["state"] != "editable")
         finish_btn = getattr(self, "finish_btn", None)
         if finish_btn is not None:
             finish_btn.setText(lifecycle["action_text"])
@@ -16575,6 +16642,7 @@ class ExperimentDesignDialog(QDialog):
         return [
             getattr(self, "run_btn", None),
             getattr(self, "finish_btn", None),
+            getattr(self, "recovery_btn", None),
             getattr(self, "save_btn", None),
             getattr(self, "upload_design_btn", None),
             getattr(self, "reset_upload_btn", None),

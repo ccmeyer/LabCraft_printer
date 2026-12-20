@@ -36,6 +36,8 @@ from hardware.serial_ports import (
     SerialPortValidationReason,
     resolve_preferred_usb_serial_port,
 )
+from itertools import islice
+from IncidentEvidence import ConnectionEvidence, bounded_tail, execution_evidence, stamp
 from HostBlackBoxLog import HostBlackBoxRecorder, SCHEMA_VERSION as HOST_BLACK_BOX_SCHEMA_VERSION
 from GravimetricLedger import (
     EJECTION_COMMAND_TYPES,
@@ -4516,7 +4518,7 @@ class LogReader(QThread):
         if m:
             level = m.group(1).upper()
             text  = m.group(2)
-        entry = {"ts": time.time(), "text": text, "level": level}
+        entry = {"ts": time.time(), "monotonic_ns": time.monotonic_ns(), "text": text, "level": level}
         self.message_history.append(entry)
         self.messageReceived.emit(entry["text"])
         flash_event = parse_flash_safety_log_event(entry["text"])
@@ -4939,6 +4941,7 @@ class Machine(QObject):
         self.black_box_recorder = HostBlackBoxRecorder(log_dir=black_box_log_dir)
         self._last_black_box_log_result = None
         self._pre_reset_mcu_log_history = None
+        self.evidence = ConnectionEvidence()
         self._expected_serial_reader_stop_reason = None
         self._handling_unclean_serial_loss = False
         
@@ -5092,6 +5095,23 @@ class Machine(QObject):
             return (ack_code, -1, int(seq8))
         return (ack_code, -1, -1)  # last-ditch fallback
 
+    def _begin_evidence_generation(self, generation):
+        if self.evidence.current["generation"] and self.log_reader is not None:
+            old = self._capture_mcu_log_history(self.log_reader, "reader_replaced")
+            if old["entries"]:
+                self._pre_reset_mcu_log_history = old
+        self.evidence.begin(generation)
+        self.black_box_recorder.generation = generation
+        # No callback, watchdog check or connection grace has occurred yet
+        # for this reader. HELLO establishes the usual grace period.
+        self._last_mcu_rx_monotonic_ns = None
+        self._last_mcu_rx_kind = None
+        self._last_mcu_processed_rx_ns = None
+        self._transport_ready_monotonic_ns = None
+        self._last_mcu_watchdog_check_ns = None
+        self._last_black_box_log_result = None
+        self._last_reset_report = None
+
     def _record_black_box_event(self, kind, payload=None):
         recorder = getattr(self, "black_box_recorder", None)
         if recorder is None:
@@ -5145,6 +5165,7 @@ class Machine(QObject):
             "reader_last_return_age_ms": age(returned),
             "reader_in_read_ms": age(started) if reading else None,
             "raw_input_age_ms": age(receive.get("last_raw_ns")),
+            "validated_frame_age_ms": age(receive.get("monotonic_ns")),
             "decoder_rejection_age_ms": age(receive.get("last_rejection_ns")),
             "pending_callbacks": (snapshot["frame_count"] - snapshot["processed_count"]
                                   if snapshot is not None else None),
@@ -5319,37 +5340,97 @@ class Machine(QObject):
         recorder = getattr(self, "black_box_recorder", None)
         queue = getattr(getattr(self, "command_queue", None), "queue", [])
         completed = getattr(getattr(self, "command_queue", None), "completed", [])
+        incident = self.evidence.describe(reason)
+        start = incident["connection"].get("start", {}).get("monotonic_ns", 0)
+
+        def current(item, field="monotonic_ns"):
+            return (item.get(field) or 0) >= start
+
+        stall = dict(getattr(QApplication.instance(), "_labcraft_ui_heartbeat", {}).get("last_stall") or {})
+        logs = self._mcu_log_history_for_snapshot(reason)
+        retained = dict(self._pre_reset_mcu_log_history or {})
+        if retained:
+            retained.update(source="pre_reset_log_reader", stale=True)
+        transport = self._black_box_transport_state()
+        if not current(transport["latest_status"]):
+            transport["latest_status"] = None
+        try:
+            execution = execution_evidence(self)
+        except Exception as exc:
+            execution = {"error": type(exc).__name__}
+        status = getattr(self, "status_history", ())
+        commands = getattr(self, "command_event_history", ())
+        events = recorder.recent_events() if recorder is not None else []
+        fault = dict(getattr(self, "regulator_motion_fault", None) or {})
+        incident.update(
+            execution=execution, regulator={
+                "state": self.regulator_recovery_state, "session": self._regulator_session,
+                "fault": fault or None,
+                "fault_generation": getattr(self, "_fault_generation", None) if fault else None,
+                "retained": bool(fault and (getattr(self, "_fault_generation", None)
+                                           != self.evidence.current["generation"]
+                                           or fault.get("current_session") is False)),
+            },
+            gaps={
+                "current_log_missing": not bool(logs.get("entries")),
+                "current_log_truncated": logs.get("possibly_truncated"),
+                "retained_log_missing": not bool(retained.get("entries")),
+                "reader_counters_missing": transport["response_observation"].get("reader_receive") is None,
+                "validated_traffic_missing": transport["response_observation"].get("validated_frame_age_ms") is None,
+                "ui_heartbeat_missing": transport["response_observation"].get("qt_heartbeat_age_ms") is None,
+                "reset_report_missing": self._last_reset_report is None,
+                "receipt_missing": bool(execution.get("pending") and not execution.get("receipt")),
+                "calibration_reference_missing": bool(execution.get("pending") and not execution.get("calibration_ref")),
+                "connection_unknown": not incident["connection"]["generation"],
+                "status_missing": not bool(transport["latest_status"]),
+                "previous_ui_stall_excluded": bool(stall and not current(stall)),
+                "command_list_truncated": len(queue) > 64 or len(completed) > 32,
+                "history_possibly_truncated": len(status) >= 128 or len(commands) >= 128 or len(events) >= 128,
+                "app_version_missing": not self.evidence.identity.get("app_version"),
+                "firmware_identity_missing": not self.evidence.identity.get("firmware"),
+                "execution_missing": not execution.get("plan"),
+            },
+        )
         return {
             "schema_version": HOST_BLACK_BOX_SCHEMA_VERSION,
+            "incident": incident,
             "reason": str(reason or "snapshot"),
             "session_id": getattr(recorder, "session_id", None),
             "trigger": dict(trigger or {}),
-            "transport": self._black_box_transport_state(),
+            "transport": transport,
             "flash_state": dict(getattr(self, "_flash_state", default_flash_safety_state()) or default_flash_safety_state()),
-            "last_reset_report": dict(getattr(self, "_last_reset_report", {}) or {}),
+            "last_reset_report": dict(self._last_reset_report or {}) if reason == "reset_report" else None,
             "status_history": [
                 self._status_sample_for_black_box(sample)
-                for sample in list(getattr(self, "status_history", []))
+                for sample in bounded_tail(status, 128) if current(sample)
             ],
             "command_events": [
                 dict(event)
-                for event in list(getattr(self, "command_event_history", []))
+                for event in bounded_tail(commands, 128) if current(event, "observed_monotonic_ns")
             ],
-            "black_box_events": recorder.recent_events() if recorder is not None else [],
-            "last_ui_stall": dict(getattr(QApplication.instance(), "_labcraft_ui_heartbeat", {}).get("last_stall") or {}),
-            "mcu_log_history": self._mcu_log_history_for_snapshot(reason),
+            "black_box_events": [event for event in events[-128:] if current(event)],
+            "last_ui_stall": stall if current(stall) else None,
+            "mcu_log_history": logs,
+            "retained_mcu_log_history": retained or None,
             "commands": {
-                "queued": [self._compact_command_for_black_box(cmd) for cmd in list(queue)],
-                "completed": [self._compact_command_for_black_box(cmd) for cmd in list(completed)],
+                "queued": [self._compact_command_for_black_box(cmd) for cmd in islice(queue, 64)],
+                "completed": [self._compact_command_for_black_box(cmd) for cmd in bounded_tail(completed, 32)],
             },
         }
+
+    def _safe_snapshot(self, reason, trigger):
+        try:
+            return self._write_black_box_snapshot(reason, trigger)
+        except Exception as exc:
+            self._last_black_box_log_result = {"path": None, "error": type(exc).__name__}
+            return self._last_black_box_log_result
 
     def _write_black_box_snapshot(self, reason, trigger=None):
         recorder = getattr(self, "black_box_recorder", None)
         if recorder is None:
             return {"path": None, "error": "black_box_recorder_missing"}
-        snapshot = self._build_black_box_snapshot(reason, trigger)
         try:
+            snapshot = self._build_black_box_snapshot(reason, trigger)
             result = recorder.write_snapshot(snapshot)
         except Exception as exc:
             result = {"path": None, "error": str(exc) or exc.__class__.__name__}
@@ -5363,7 +5444,7 @@ class Machine(QObject):
             print(f"Black-box log write failed: {result.get('error')}")
         else:
             self._record_black_box_event(
-                "black_box_log_written",
+                "black_box_log_queued",
                 {"reason": str(reason or "snapshot"), "path": result.get("path")},
             )
         return result
@@ -5380,6 +5461,10 @@ class Machine(QObject):
             "black_box_session_id": getattr(recorder, "session_id", None),
             "black_box_snapshots": recent_snapshots,
             "black_box_last_write_result": dict(getattr(self, "_last_black_box_log_result", {}) or {}),
+            "connection": dict(self.evidence.current),
+            "reset_observation": (dict(self.evidence.resets[-1]) if self._last_reset_report
+                                  and self.evidence.resets else None),
+            "identity": dict(self.evidence.identity),
         }
 
     def get_reset_debug_bundle_context(self):
@@ -5440,6 +5525,8 @@ class Machine(QObject):
             "summary": summary,
             "black_box_reason": "serial_reader_stopped",
             "black_box_log_path": snapshot_result.get("path"),
+            "black_box_log_queued": bool(snapshot_result.get("queued")),
+            "snapshot_id": snapshot_result.get("snapshot_id"),
             "black_box_log_error": snapshot_result.get("error"),
         }
 
@@ -5448,7 +5535,10 @@ class Machine(QObject):
         snapshot_result = dict(snapshot_result or {})
         age_ms = self._coerce_optional_int(trigger.get("last_frame_age_ms"))
         if age_ms is None:
-            age_ms = self._last_mcu_rx_age_ms()
+            try:
+                age_ms = self._last_mcu_rx_age_ms()
+            except Exception:
+                pass
         timeout_ms = self._coerce_optional_int(trigger.get("timeout_ms"))
         if timeout_ms is None:
             timeout_ms = self._coerce_optional_int(getattr(self, "_mcu_response_timeout_ms", None))
@@ -5483,6 +5573,8 @@ class Machine(QObject):
             ],
             "black_box_reason": "mcu_unresponsive",
             "black_box_log_path": snapshot_result.get("path"),
+            "black_box_log_queued": bool(snapshot_result.get("queued")),
+            "snapshot_id": snapshot_result.get("snapshot_id"),
             "black_box_log_error": snapshot_result.get("error"),
         }
 
@@ -5557,7 +5649,10 @@ class Machine(QObject):
         trigger["trigger_reason"] = str(trigger_reason or trigger.get("trigger_reason") or "unknown")
         trigger.setdefault("port", getattr(self, "port", None))
         trigger.setdefault("last_frame_kind", getattr(self, "_last_mcu_rx_kind", None))
-        age_ms = self._last_mcu_rx_age_ms()
+        try:
+            age_ms = self._last_mcu_rx_age_ms()
+        except Exception:
+            age_ms = None
         if age_ms is not None:
             trigger.setdefault("last_frame_age_ms", round(age_ms, 3))
         trigger.setdefault("timeout_ms", getattr(self, "_mcu_response_timeout_ms", None))
@@ -5570,8 +5665,10 @@ class Machine(QObject):
         self._mcu_unresponsive_reported = True
         self._stop_mcu_response_watchdog()
         try:
+            self._tx_paused = True
+            self.evidence.end("mcu_unresponsive")
             self._record_black_box_event("mcu_unresponsive", trigger)
-            snapshot_result = self._write_black_box_snapshot("mcu_unresponsive", trigger)
+            snapshot_result = self._safe_snapshot("mcu_unresponsive", trigger)
             report = self._mcu_unresponsive_report(trigger, snapshot_result)
             self._record_black_box_event("serial_connection_lost", report)
             self._clear_transport_after_mcu_unresponsive()
@@ -5777,6 +5874,7 @@ class Machine(QObject):
             self._set_regulator_recovery("unavailable")
             self.error_occurred.emit("The connected firmware cannot verify the pending regulator recovery.")
         self._ever_transport_ready = True
+        self.evidence.current.setdefault("ready", stamp())
         self._record_black_box_event("hello_accepted", {
             "session": self._regulator_session, "attempt": self._connection_attempts + 1,
         })
@@ -5809,7 +5907,7 @@ class Machine(QObject):
             self._record_black_box_event("handshake_hardware_reset_requested", {
                 "attempt": self._connection_attempts,
             })
-            self.reset_mcu_board()
+            self.reset_mcu_board(reason="handshake_retry")
             print(f"Resetting board and retrying connection ({self._connection_attempts}/6)…")
             self.connect_board(self.port)
         else:
@@ -5824,6 +5922,7 @@ class Machine(QObject):
 
     def _teardown_transport_for_retry(self):
         """Close current transport before recursive reconnect attempts."""
+        self.evidence.end("connection_retry")
         self._expect_serial_reader_stop("connection_retry")
         self._stop_mcu_response_watchdog()
         self._clear_queue_gap_repair("connection_retry")
@@ -5841,6 +5940,7 @@ class Machine(QObject):
     def reset_board(self):
         print('Resetting board')
         self._invalidate_regulator_session()
+        self.evidence.end("reset_board")
         self._expect_serial_reader_stop("reset_board")
         self._stop_mcu_response_watchdog()
         self._clear_transport_fault_latch("reset_board")
@@ -5899,10 +5999,9 @@ class Machine(QObject):
                 "Reader shutdown finished in "
                 f"{total_shutdown_ms} ms (serial={serial_shutdown_ms} ms, log={log_shutdown_ms} ms)"
             )
-        self._pre_reset_mcu_log_history = self._capture_mcu_log_history(
-            log_reader,
-            "reset_board_teardown",
-        )
+        history = self._capture_mcu_log_history(log_reader, "reset_board_teardown")
+        if history["entries"] or not self._pre_reset_mcu_log_history:
+            self._pre_reset_mcu_log_history = history
         self._flash_state = default_flash_safety_state()
         self.flash_state_updated.emit(dict(self._flash_state))
 
@@ -6010,7 +6109,8 @@ class Machine(QObject):
         self._session_recovery_in_progress = True
         self._send_hello()
 
-    def reset_mcu_board(self):
+    def reset_mcu_board(self, *, reason="operator_reset"):
+        self.evidence.requested(reason)
         reset_board()
         
     def _block_dispatch_for_disconnect(self):
@@ -6158,6 +6258,7 @@ class Machine(QObject):
         if self._disconnect_in_progress:
             return
         self._block_dispatch_for_disconnect()
+        self.evidence.end("disconnect_requested")
         self._record_black_box_event(
             "disconnect_requested",
             {"error": bool(error), "port": getattr(self, "port", None)},
@@ -6222,6 +6323,7 @@ class Machine(QObject):
         if self.reader is None:
             self._expected_serial_reader_stop_reason = None
             self.reader = SerialReader(self.ser)
+            self._begin_evidence_generation(getattr(self.reader, "generation", None) or uuid.uuid4().hex)
             self.reader.status_received.connect(self.update_status)
             self.reader.ackReceived.connect(self._on_any_ack)
             self.reader.resetReportReceived.connect(self._on_reset_report)
@@ -6256,16 +6358,14 @@ class Machine(QObject):
         }
         self._mark_mcu_rx("reset_report", report.get("__host_rx_monotonic_ns"))
         self._last_reset_report = dict(report)
+        self.evidence.observe(report)
         if classification == HOST_RESET_CLASSIFICATION_BENIGN_STARTUP:
             self._record_black_box_event("benign_startup_reset", dict(report))
-            self._pre_reset_mcu_log_history = None
         else:
+            self._tx_paused = True
             self._record_black_box_event("reset_report", dict(report))
-            snapshot_result = self._write_black_box_snapshot(
-                "reset_report", {"report": dict(report)}
-            )
-            if snapshot_result.get("path"):
-                self._pre_reset_mcu_log_history = None
+            capture = self._safe_snapshot("reset_report", {"report": dict(report)})
+            self.evidence.resets[-1]["snapshot_id"] = capture.get("snapshot_id")
         if self._disconnect_in_progress:
             # Preserve shutdown ACK waits; a delayed reset must not send HELLO
             # while firmware is still completing GOODBYE.
@@ -6287,8 +6387,12 @@ class Machine(QObject):
         if info.get("reason") == "requested_stop":
             return
 
-        snapshot_result = self._write_black_box_snapshot("serial_reader_stopped", info)
-        if not self._is_unclean_serial_reader_stop(info, expected_reason):
+        unclean = self._is_unclean_serial_reader_stop(info, expected_reason)
+        if unclean:
+            self._tx_paused = True
+        self.evidence.end("serial_reader_stopped")
+        snapshot_result = self._safe_snapshot("serial_reader_stopped", info)
+        if not unclean:
             return
         if self._handling_unclean_serial_loss:
             return
@@ -6819,6 +6923,8 @@ class Machine(QObject):
 
     def _capture_mcu_log_history(self, reader, capture_reason):
         captured_at_monotonic_ns = int(time.monotonic_ns())
+        connection = self.evidence.current
+        start = connection.get("start", {}).get("monotonic_ns")
         if reader is None:
             return {
                 "source": "unavailable",
@@ -6831,16 +6937,27 @@ class Machine(QObject):
             }
 
         try:
-            entries = [dict(entry) for entry in reader.get_recent_messages()]
+            entries = reader.get_recent_messages()
             history = getattr(reader, "message_history", None)
-            entry_limit = int(getattr(history, "maxlen", None) or len(entries))
+            entry_limit = min(int(getattr(history, "maxlen", None) or len(entries)), 256)
+            truncated = bool(entry_limit and len(entries) >= entry_limit)
+            tail = bounded_tail(entries, entry_limit)
+            entries = []
+            for entry in tail:
+                if start and (entry.get("monotonic_ns") or 0) < start:
+                    continue  # A debug reader can outlive multiple serial connections.
+                text = str(entry.get("text") or "")
+                truncated |= len(text) > 512
+                entries.append({**entry, "text": text[:512]})
             return {
                 "source": "log_reader",
+                "generation": connection.get("generation"),
+                "excluded_older_or_undated": len(tail) - len(entries),
                 "capture_reason": str(capture_reason or "snapshot"),
                 "captured_at_monotonic_ns": captured_at_monotonic_ns,
                 "entry_limit": entry_limit,
                 "retained_count": len(entries),
-                "possibly_truncated": bool(entry_limit and len(entries) >= entry_limit),
+                "possibly_truncated": truncated,
                 "entries": entries,
             }
         except Exception as exc:
@@ -6856,12 +6973,6 @@ class Machine(QObject):
             }
 
     def _mcu_log_history_for_snapshot(self, reason):
-        cached = getattr(self, "_pre_reset_mcu_log_history", None)
-        if cached is not None:
-            result = dict(cached)
-            result["source"] = "pre_reset_log_reader"
-            result["entries"] = [dict(entry) for entry in cached.get("entries", [])]
-            return result
         return self._capture_mcu_log_history(
             getattr(self, "log_reader", None),
             f"fault_snapshot:{reason}",
@@ -7381,6 +7492,7 @@ class Machine(QObject):
         report = dict(report)
         report["fault_code"] = "regulator_motion_failure"
         self.regulator_motion_fault = report
+        self._fault_generation = self.evidence.current["generation"]
         self.homed = False
         self.location = "Unknown"
         self._tx_paused = True
@@ -7435,7 +7547,7 @@ class Machine(QObject):
             **candidate,
         }
         self._record_black_box_event("gantry_motion_failure", payload)
-        snapshot_result = self._write_black_box_snapshot("gantry_motion_failure", payload)
+        snapshot_result = self._safe_snapshot("gantry_motion_failure", payload)
         failed_axis = candidate.get("failed_axis")
         summary = (
             f"{failed_axis} motion stopped before reaching its commanded endpoint."
@@ -7454,6 +7566,8 @@ class Machine(QObject):
             "requires_reset": False,
             "black_box_reason": "gantry_motion_failure",
             "black_box_log_path": snapshot_result.get("path"),
+            "black_box_log_queued": bool(snapshot_result.get("queued")),
+            "snapshot_id": snapshot_result.get("snapshot_id"),
             "black_box_log_error": snapshot_result.get("error"),
         }
         self._xy_motion_fault_report = dict(report)
@@ -8214,9 +8328,9 @@ class Machine(QObject):
             "queue_gap_repair": repair_state,
         }
         self._record_black_box_event("transport_fault", payload)
-        snapshot_result = self._write_black_box_snapshot("transport_fault", payload)
         self._tx_paused = True
         self._command_queue_blocked_reason = "transport_fault"
+        snapshot_result = self._safe_snapshot("transport_fault", payload)
         self._cancel_all_queue_ack_waits()
         self._cancel_pending_pause_after_requests()
         self._clear_queue_gap_repair("transport_fault")
@@ -8238,6 +8352,8 @@ class Machine(QObject):
             "requires_homing": True,
             "black_box_reason": "transport_fault",
             "black_box_log_path": snapshot_result.get("path"),
+            "black_box_log_queued": bool(snapshot_result.get("queued")),
+            "snapshot_id": snapshot_result.get("snapshot_id"),
             "black_box_log_error": snapshot_result.get("error"),
         }
         self._transport_fault_report = dict(report)

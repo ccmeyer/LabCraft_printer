@@ -42,7 +42,8 @@ def _make_machine(qapp, test_profile, tmp_path):
     return machine
 
 
-def _read_single_snapshot(tmp_path):
+def _read_single_snapshot(machine, tmp_path):
+    assert machine.black_box_recorder.writer.wait()
     files = list(tmp_path.glob("*.json"))
     assert len(files) == 1
     return json.loads(files[0].read_text(encoding="utf-8"))
@@ -185,7 +186,7 @@ def test_fault_snapshot_copies_existing_bounded_mcu_log_history(qapp, test_profi
 
     snapshot = machine._build_black_box_snapshot("mcu_unresponsive")
 
-    assert snapshot["schema_version"] == "host_black_box_v2"
+    assert snapshot["schema_version"] == "host_black_box_v3"
     assert snapshot["mcu_log_history"]["source"] == "log_reader"
     assert snapshot["mcu_log_history"]["entry_limit"] == 2
     assert snapshot["mcu_log_history"]["retained_count"] == 2
@@ -289,12 +290,12 @@ def test_reset_report_writes_snapshot_before_recovery_clears_session_state(qapp,
     machine._on_reset_report(report)
 
     expected_report = _with_actionable_host_context(report)
-    snapshot = _read_single_snapshot(tmp_path)
+    snapshot = _read_single_snapshot(machine, tmp_path)
     snapshot_history = machine.black_box_recorder.recent_snapshots()
     assert len(snapshot_history) == 1
     assert snapshot_history[0]["reason"] == "reset_report"
     assert snapshot_history[0]["session_id"] == machine.black_box_recorder.session_id
-    assert snapshot["schema_version"] == "host_black_box_v2"
+    assert snapshot["schema_version"] == "host_black_box_v3"
     assert snapshot["reason"] == "reset_report"
     assert snapshot["last_reset_report"] == expected_report
     assert snapshot["flash_state"] == {
@@ -326,9 +327,10 @@ def test_reset_report_writes_snapshot_before_recovery_clears_session_state(qapp,
     assert any(event["event"] == "queued" and event["request_id"] is None for event in snapshot["command_events"])
     assert any(event["kind"] == "ack" and event["payload"]["matched_pending"] for event in snapshot["black_box_events"])
     assert any(event["kind"] == "reset_report" for event in snapshot["black_box_events"])
-    assert snapshot["mcu_log_history"]["source"] == "pre_reset_log_reader"
-    assert snapshot["mcu_log_history"]["entries"][0]["text"] == "[XY] x_limit"
-    assert machine._pre_reset_mcu_log_history is None
+    assert snapshot["mcu_log_history"]["source"] == "unavailable"
+    assert snapshot["retained_mcu_log_history"]["source"] == "pre_reset_log_reader"
+    assert snapshot["retained_mcu_log_history"]["entries"][0]["text"] == "[XY] x_limit"
+    assert snapshot["retained_mcu_log_history"]["stale"]
     assert emitted == [expected_report]
     assert len(machine.command_queue.queue) == 0
 
@@ -378,7 +380,7 @@ def test_abnormal_serial_reader_stop_writes_snapshot(qapp, test_profile, tmp_pat
         }
     )
 
-    snapshot = _read_single_snapshot(tmp_path)
+    snapshot = _read_single_snapshot(machine, tmp_path)
     assert snapshot["reason"] == "serial_reader_stopped"
     assert snapshot["trigger"]["reason"] == "exception"
     assert any(event["kind"] == "serial_reader_stopped" for event in snapshot["black_box_events"])
@@ -416,7 +418,7 @@ def test_queue_gap_repair_failure_snapshot_preserves_incident_evidence(
         if attempt < 2:
             machine.pump_send_queue()
 
-    snapshot = _read_single_snapshot(tmp_path)
+    snapshot = _read_single_snapshot(machine, tmp_path)
     assert snapshot["reason"] == "transport_fault"
     assert snapshot["trigger"]["message"] == (
         "Unable to recover queue gap: command 2859 failed after 3 repair attempts."
@@ -495,7 +497,7 @@ def test_unclean_serial_loss_after_established_session_emits_and_clears_state(qa
     assert ack_timer.stop_calls == 1
     assert ack_timer.delete_calls == 1
 
-    snapshot = _read_single_snapshot(tmp_path)
+    snapshot = _read_single_snapshot(machine, tmp_path)
     assert snapshot["transport"]["command_queue_depth"] == 1
     assert snapshot["commands"]["queued"][0]["command_number"] == command.command_number
 
@@ -510,7 +512,7 @@ def test_serial_closed_before_hello_snapshots_without_connection_loss(qapp, test
 
     machine._on_serial_reader_stopped({"reason": "serial_closed", "requested_stop": False})
 
-    snapshot = _read_single_snapshot(tmp_path)
+    snapshot = _read_single_snapshot(machine, tmp_path)
     assert snapshot["reason"] == "serial_reader_stopped"
     assert lost_reports == []
     assert connected_states == []
@@ -635,7 +637,7 @@ def test_mcu_unresponsive_after_established_session_emits_and_preserves_serial(q
     assert ack_timer.stop_calls == 1
     assert ack_timer.delete_calls == 1
 
-    snapshot = _read_single_snapshot(tmp_path)
+    snapshot = _read_single_snapshot(machine, tmp_path)
     assert snapshot["reason"] == "mcu_unresponsive"
     assert snapshot["transport"]["serial_open"] is True
     assert snapshot["transport"]["command_queue_depth"] == 1
@@ -675,6 +677,7 @@ def test_reset_report_after_mcu_unresponsive_still_writes_reset_snapshot(qapp, t
     report = {"summary": "Board restarted after external reset pin event.", "reset_cause_name": "pin_reset"}
     machine._on_reset_report(report)
 
+    assert machine.black_box_recorder.writer.wait()
     snapshots = [
         json.loads(path.read_text(encoding="utf-8"))
         for path in sorted(tmp_path.glob("*.json"))

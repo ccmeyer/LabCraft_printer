@@ -191,6 +191,7 @@ class DevelopmentLaunch:
     operator: str
     hardware_enabled: bool
     hardware_authorization_id: str | None = None
+    firmware_evidence: dict | None = None
 
 
 def prepare_development_store(
@@ -371,6 +372,7 @@ def development_launch_from_environment(
         )
     hardware_enabled = hardware_text == "1"
     authorization_id = None
+    firmware_evidence = None
     if hardware_enabled:
         if environment.get(
             DEVELOPMENT_HARDWARE_CONFIRMATION_ENV
@@ -407,7 +409,18 @@ def development_launch_from_environment(
                 f"Development hardware authorization is invalid: {exc}"
             ) from exc
         authorization_id = str(authorization["authorization_id"])
-    return DevelopmentLaunch(store, operator, hardware_enabled, authorization_id)
+        # Only project the validated startup binding, never operator data or paths.
+        fields = ("firmware_role", "firmware_source_commit", "firmware_artifact_sha256",
+                  "firmware_state_sha256")
+        if all(authorization.get(key) for key in fields):
+            firmware_evidence = {
+                "source": "verified_launch_authorization",
+                "role": authorization["firmware_role"],
+                "commit": authorization["firmware_source_commit"],
+                "artifact_sha256": authorization["firmware_artifact_sha256"],
+                "state_sha256": authorization["firmware_state_sha256"],
+            }
+    return DevelopmentLaunch(store, operator, hardware_enabled, authorization_id, firmware_evidence)
 
 
 def record_development_session(

@@ -162,6 +162,19 @@ def test_development_environment_defaults_to_no_hardware_and_requires_exact_ack(
     )
     assert attended.hardware_enabled is True
     assert attended.hardware_authorization_id == SESSION_ID
+    assert attended.firmware_evidence is None
+
+    verified = {
+        "authorization_id": SESSION_ID, "operator": "private",
+        "firmware_role": "development", "firmware_source_commit": "a" * 40,
+        "firmware_artifact_sha256": "b" * 64, "firmware_state_sha256": "c" * 64,
+    }
+    monkeypatch.setattr(MachineDataDevelopment, "validate_authorization", lambda *a, **kw: verified)
+    launch = MachineDataDevelopment.development_launch_from_environment(target, environment)
+    assert launch.firmware_evidence == {
+        "source": "verified_launch_authorization", "role": "development",
+        "commit": "a" * 40, "artifact_sha256": "b" * 64, "state_sha256": "c" * 64,
+    }
 
 
 def test_development_session_binds_exact_commit_pointer_marker_and_operator(tmp_path):

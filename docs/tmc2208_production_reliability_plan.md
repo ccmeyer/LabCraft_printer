@@ -852,7 +852,7 @@ The 57 simulated workflows include aborted and unprinted copies, reload,
 legacy read-only inspection, two-stock import, editor rejection and print
 preflight. LAB-110 records the local revision and external reports. These
 results cover Windows software only. Hardware and combined release
-qualification remain separate. M7B has not started.
+qualification remain separate.
 
 **Rollback.** Revert the M7A commit before deployment. Keep each complete
 experiment folder and all recovery records. Never copy progress between
@@ -866,6 +866,58 @@ Offer separate actions for a fresh design and recovery of an interrupted run. Sh
 
 Demonstrate fault handling, explicit reconciliation, rejection of mismatched heads or stock, restart during recovery and export. Prevent accidental reprinting of completed wells and explain why unresolved work cannot proceed.
 
+**Operator workflow.** Open the original in Experiment Design and select
+**Recovery and History…**. Inspecting or exporting reads the saved plate
+without activating it. Active runs use the existing Load Experiment or
+Review interrupted dispense controls. Approval retains the source plan ID,
+immutable revision, command and head binding, timestamp and accepted count
+in the existing checkpoint. Cancel leaves the original evidence untouched.
+The operator still has to initiate printing separately. An aborted or
+completed original stays read-only. There is no continuation by cloning,
+manual count entry or conversion of an old mixed folder.
+
+**Evidence.** The table separates progress on disk, credited pairs, counts
+that still require approval and known outstanding work per well and stock.
+An unresolved command has no recommended reprint count. A suspect flag
+preserves the count and warns the operator. The report includes individual
+calibration changes, reasons, partial allocations and historical volume
+estimates. The explicit `labcraft.recovery-report.v1` JSON export includes
+plan and progress hashes, the original command evidence, accepted decisions
+and current head and calibration references. Publication uses a verified
+temporary file and an exclusive hard link outside experiment folders.
+The report is for inspection only. No execution schema changed.
+
+**Application path and safeguards.** The editor asks `ExperimentModel` to
+reinspect the saved bundle and `ExecutionRecovery` to build the report.
+`Controller` checks machine readiness and the model checks rack ownership
+before and after the existing confirmation. A missing recovery capability,
+failed home, uncertain queue, changed connection or mismatched head blocks
+approval. When a restart has no live rack for this plan, the saved assignment
+is restored during load. Physical identity still requires operator verification.
+Normal printing retains the existing preflight and command path through
+`Machine_FreeRTOS`, `CMD_DISPENSE` and the paired timer result.
+
+Local failures reproduced and corrected include accepting a changed head
+during confirmation, treating an uncertain checkpoint with no commands as
+ready, saving an excessive intent before rejecting it and repairing one
+completed intent despite an unrelated progress change. Disk repair now
+reconstructs the pre-command counts and checks the entire saved fingerprint.
+A crash after a partial progress write still requires an explicit decision
+and never adds the same pairs twice.
+
+**Windows verification.** All 1,239 distinct selected cases passed with no
+failures or skips. The 233 execution and recovery cases include 22 new
+M7B checks. Another 940 cover the app, queue, regulator, editor and
+persistence paths. The 66 simulation checks include saved experiment
+reload, editor safeguards and a simulated print array. After final display
+and readiness changes, 284 overlapping cases passed again. LAB-111 records
+the exact revision and the archived results. No hardware was used.
+
+**Rollback.** Revert the M7B application commit before deployment. Keep
+complete experiment folders, checkpoints, revisions and all evidence intact.
+A code rollback does not undo counts that an operator has already accepted.
+Defer physical operator validation to milestone 9.
+
 ### 8 — Separate current and historical fault evidence in support bundles
 
 [LAB-112](https://linear.app/labcraft-workspace/issue/LAB-112/8-separate-current-and-historical-fault-evidence-in-support-bundles) · Requires 1A
@@ -873,6 +925,38 @@ Demonstrate fault handling, explicit reconciliation, rejection of mismatched hea
 Keep current and retained MCU logs separate by connection generation. Timestamp reset reports and distinguish startup history, requested resets, communication loss and confirmed reboot. Include receive counters, UI heartbeat, fault phase, queue and command state, pulse progress, calibration references, software version and verified firmware identity when available.
 
 Reconstruct a prior home failure followed by two connection losses. Prove old evidence cannot masquerade as a new fault. Label gaps and truncation, bound storage, redact sensitive details and ensure capture failure cannot delay containment.
+
+**M8 local implementation complete.** The two earlier communication-loss
+snapshots could select the same cached teardown log and reset record. The
+host now starts an interval for each serial reader, timestamps log entries
+and reports, and captures the current queue, pressure and command state
+before teardown. Startup reports, reset requests and retained faults have
+their own provenance. Only a rising MCU boot count establishes a later boot
+between observations. A reconnect alone gives no such evidence.
+
+The machine and controller hand bounded snapshots and reset history to a
+background writer. The existing export actions create a redacted ZIP with
+the incident ID, matching reader interval and app session. A missing or
+mismatched capture leaves an explicit gap. The export carries the app
+version, verified launch identity when available, UI and reader timing,
+calibration references and reported valve starts and completions. Missing
+receipts remain unknown. See the [support bundle guide](../README.md#reading-a-reset-or-connection-loss-bundle)
+for interpretation, privacy limits, storage caps and pending writes.
+
+**Windows verification.** All 452 distinct selected cases passed with no
+failures or skips. The 226 capture, controller, recovery and UI cases include
+10 new incident tests. Another 99 cover serial reception and retries, 124
+cover application construction, authorization, interruption and dispense
+recovery, and three exercise the simulated disconnect workflow. The startup
+report and home failure remained historical through two later losses, each
+with its own primary snapshot. Tests also covered stale callbacks, partial
+receipts, damaged files, a blocked disk and a full writer queue. LAB-112
+records the exact revision and archived reports. Physical comparison with
+the candidate remains pending. No printer or firmware changes were needed.
+
+**Rollback.** Revert the M8 application commit before deployment and retain
+all existing evidence. The earlier exporter lacks the new attribution and
+redaction safeguards. Review older bundles before sharing.
 
 ### 9 — Qualify the combined release on production-equivalent TMC2208 hardware
 

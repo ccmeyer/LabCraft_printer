@@ -4,6 +4,7 @@ from serial.tools.list_ports import comports
 from Model import Model,PrinterHead,Slot
 from dfu_update_worker import DfuUpdateWorker
 from DispenseResult import MAX_ARRAY_PAIRS
+from HostBlackBoxLog import EvidenceWriter, append_reset_entry
 from ResetDebugBundle import export_reset_debug_bundle
 from AppVersion import get_app_commit, get_app_version as read_app_version
 from pathlib import Path
@@ -2408,6 +2409,10 @@ class Controller(QObject):
         if callable(update_report):
             update_report(report)
         summary = report.get("summary", "Board reset detected.")
+        observation = (self._get_machine_debug_bundle_context().get("reset_observation") or {})
+        if observation.get("observation") in {"startup_history", "repeated_report",
+                                               "older_or_discontinuous_counter", "counter_unavailable"}:
+            summary = "The board supplied a reset record. Its timing is unconfirmed. " + summary
         guidance = (
             "Homing state was cleared. Home the motors before resuming motion. "
             "Before the next print array starts or resumes, confirm the evaporation "
@@ -2416,7 +2421,8 @@ class Controller(QObject):
         try:
             log_path = self._append_reset_report_log(report)
             log_error = None
-            log_status = f"Saved to: {log_path}"
+            log_status = (f"Recording requested at {log_path}" if getattr(self, "_reset_write", None)
+                          else f"Saved to: {log_path}")
         except Exception as exc:
             detail = str(exc) or exc.__class__.__name__
             log_path = None
@@ -2447,10 +2453,10 @@ class Controller(QObject):
         machine_context = self._get_machine_debug_bundle_context()
         return {
             "bundle_kind": "reset_report",
-            "repo_root": str(getattr(self, "_repo_root", Path(__file__).resolve().parents[1])),
             "reset_report": dict(report or {}),
             "reset_report_log_path": str(reset_report_log_path) if reset_report_log_path else None,
             "reset_report_log_error": reset_report_log_error,
+            "reset_write": getattr(self, "_reset_write", None),
             "machine": machine_context,
             "port": machine_context.get("port"),
             "profile": machine_context.get("profile"),
@@ -2477,7 +2483,6 @@ class Controller(QObject):
                 )
         return {
             "bundle_kind": "connection_loss",
-            "repo_root": str(getattr(self, "_repo_root", Path(__file__).resolve().parents[1])),
             "connection_loss_report": report,
             "machine": machine_context,
             "port": report.get("port") or machine_context.get("port"),
@@ -2539,7 +2544,8 @@ class Controller(QObject):
         log_path = report.get("black_box_log_path")
         log_error = report.get("black_box_log_error")
         if log_path:
-            log_status = f"Black-box log: {log_path}"
+            log_status = (f"Black-box recording requested at {log_path}"
+                          if report.get("black_box_log_queued") else f"Black-box log: {log_path}")
         elif log_error:
             log_status = f"Black-box log save failed: {log_error}"
         else:
@@ -2581,7 +2587,8 @@ class Controller(QObject):
         log_path = report.get("black_box_log_path")
         log_error = report.get("black_box_log_error")
         if log_path:
-            log_status = f"Black-box log: {log_path}"
+            log_status = (f"Black-box recording requested at {log_path}"
+                          if report.get("black_box_log_queued") else f"Black-box log: {log_path}")
         elif log_error:
             log_status = f"Black-box log save failed: {log_error}"
         else:
@@ -2658,13 +2665,23 @@ class Controller(QObject):
 
     def _append_reset_report_log(self, report: dict) -> str:
         path = Path(getattr(self, "_reset_report_log_path", Path("logs") / "board_reset_reports.jsonl"))
-        path.parent.mkdir(parents=True, exist_ok=True)
+        context = self._get_machine_debug_bundle_context()
+        observation = context.get("reset_observation") or {}
         entry = {
-            "host_time_utc": datetime.now(timezone.utc).isoformat(),
+            "host_time_utc": observation.get("utc") or datetime.now(timezone.utc).isoformat(),
+            "generation": observation.get("generation"),
+            "observation": observation.get("observation", "unknown"),
             "report": dict(report),
         }
-        with path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry, sort_keys=True) + "\n")
+        recorder = getattr(getattr(self, "machine", None), "black_box_recorder", None)
+        writer = getattr(recorder, "writer", None)
+        self._reset_write = None
+        if isinstance(writer, EvidenceWriter):
+            ticket = {"state": "pending"}
+            writer.submit(lambda: append_reset_entry(path, entry), ticket)
+            self._reset_write = ticket
+        else:
+            append_reset_entry(path, entry)
         return str(path)
 
     def get_machine_port(self):
@@ -12511,14 +12528,33 @@ class Controller(QObject):
         if (not machine.is_connected() or not machine.motors_are_enabled()
                 or not machine.motors_are_homed() or machine.is_busy()
                 or self.get_array_run_state() not in {"idle", "resume_ready"}
-                or self.get_queue_clear_state()["state"] in {"pending", "uncertain"}
+                or self.get_queue_clear_state()["state"] != "idle"
                 or getattr(self, "_soft_stop_clear_uncertain", False)):
             return None
         if (getattr(self, "configuration_safety_guard", None) is not None
                 and not self._configuration_capture_readiness()["ready"]):
             return None
-        boundary = self.machine.array_recovery_boundary()
+        read_boundary = getattr(self.machine, "array_recovery_boundary", None)
+        boundary = read_boundary() if callable(read_boundary) else None
         return (boundary, machine.get_motion_trust_epoch()) if boundary else None
+
+    def dispense_review_blocker(self):
+        """Explain why a review cannot proceed. Never clear, home or reconnect here."""
+        machine = self.model.machine_model
+        if not machine.is_connected():
+            return "Reconnect and verify machine recovery before reviewing this command."
+        if self.get_queue_clear_state()["state"] != "idle" or getattr(self, "_soft_stop_clear_uncertain", False):
+            return "The queue clear is pending or uncertain. Resolve it before reviewing this command."
+        if (not callable(getattr(self.machine, "array_recovery_boundary", None))
+                or getattr(self.machine, "supports_dispense_results", None) is False):
+            return "This connection cannot verify recovery. Use a compatible controller to continue."
+        if getattr(self.machine, "regulator_motion_fault", None):
+            return "Resolve the regulator fault using Clear Queue and Rehome Regulators before review."
+        if not machine.motors_are_enabled() or not machine.motors_are_homed():
+            return "Enable and home the motors after recovery before reviewing this command."
+        if self._array_recovery_boundary() is None:
+            return "Wait for a verified idle queue, current machine status and trusted motion before review."
+        return ""
 
     def review_interrupted_dispense(self, experiment, confirm):
         boundary = self._array_recovery_boundary()

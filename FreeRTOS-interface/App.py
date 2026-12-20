@@ -190,6 +190,7 @@ def install_ui_freeze_watchdog(
             heartbeat["last_stall"] = {
                 "monotonic_ns": int(now_s * 1e9),
                 "reason": reason,
+                "duration_ms": round(stalled_for * 1000),
                 "thread_dump": encoded_dump[:65536].decode("utf-8", errors="ignore"),
                 "truncated": len(encoded_dump) > 65536,
             }
@@ -459,6 +460,12 @@ def run_application(*, operator_session_stop=None):
                 os.environ
             ),
         )
+        evidence = getattr(components.machine, "evidence", None)
+        if evidence is not None:
+            evidence.identity = {
+                "app_version": app_version, "app_commit": app_commit,
+                "firmware": getattr(development_launch, "firmware_evidence", None),
+            }
         if development_launch is not None and not development_launch.hardware_enabled:
             runtime_context = dependencies.runtime_context
             peripheral_factories = {
