@@ -1043,6 +1043,84 @@ deployment. Revert the firmware commit with its matching binary and host
 fixture. Preserve existing checkpoint files and conflict stages. The
 previous version can incorrectly approve disputed evidence.
 
+### HIL-6C.1 offline recovery follow-up
+
+M9 recovery and interruption acceptance remains open. On `ff5e059b`,
+the five suites copied from HIL `108d0c7c` reproduced all three failures
+with expected failures unmasked. Both positive ACK paths reused sequence 1.
+After a failed conflict create, explicit review credited six and left four.
+
+**Clear and sequence numbers (`ca87dd39`).** The controller can clear its
+model only on status confirmation. The app retains the highest proven
+acceptance across queue removal and Clear retries. An accepted or duplicate
+ACK counts even if its timer is gone. GAP proves acceptance only through
+the command before the requested resend. A send alone is an upper bound.
+Before dropping unacknowledged sends, a reader-stamped idle report must
+have no outstanding deliveries or partial input. Stale callbacks cannot
+settle a replacement command. An expired status wait leaves work blocked
+until a confirmed Clear or a fresh synchronized session. Acknowledged 1
+requires retirement through 1 and the next command is 2.
+
+**Late disputes (`7032ba41`).** The [checkpoint policy](execution_plan_v1.md)
+establishes a hold before a second reader turn can dispute a retired partial.
+An interrupted write cannot resurrect approval of six. A clean close of
+the observation window can enable explicit review of an undisputed six,
+with four remaining only after approval. A crash before closure can leave
+a genuine partial unreviewable. This conservatism is deliberate. There is
+no migration, new checkpoint format or protocol change. Older single-result
+files cannot establish that a dispute never occurred. Preserve the entire
+folder and hold the plate after evidence-write failure.
+
+**Ordering bound.** In [Orchestrator.cpp](../firmware/Core/Src/Orchestrator.cpp),
+acceptance advances the expected sequence within the session.
+`snapshotDispense` can report only the last accepted sequence in that
+session. In [Comm.cpp](../firmware/Core/Src/Comm.cpp), one status task
+samples receipt and counters together inside each chunk's critical section,
+then serializes and transmits that frame synchronously before taking its
+next snapshot. ACKs have a separate path. A pre-acceptance snapshot can
+therefore arrive after a newer ACK. The
+[reader](../FreeRTOS-interface/Machine_FreeRTOS.py) stamps frames in stream
+order, and verification waits for all previously stamped callbacks to finish.
+With one session, one ordered stream and no replay, an older receipt cannot
+overtake the status verifying a later dispense. Dropping a frame cannot
+reverse that order.
+
+The [four-well simulation](../tests/test_dispense_receipt_window.py)
+deliberately violates that ordering. A dispute about the last verified
+dispense quarantines the ten saved pairs. After two or three verified
+dispenses, an injected contradiction about the first is outside the
+comparison window. It leaves the historical ten credited. The pending
+next command still blocks restart and the replay causes no additional send.
+A later storage failure also cannot retroactively erase a previously
+committed success. The partial hold protects the open interrupted command.
+It does not provide a history of every successful dispense.
+
+**Local evidence.** [Clear tests](../tests/test_clear_acceptance.py) and
+[interrupted review tests](../tests/test_retired_dispense_review.py) use
+mock serial traffic and disposable plates. On `7032ba41`, 607 focused app
+tests passed including the receipt window probes. Nine composed simulations
+passed, including the 96-well run and injected stall. Only Qt deprecation
+warnings appeared. All 68 independent cases passed unmasked, then passed
+again after removing the strict markers from a second disposable copy.
+The unchanged reliability firmware host suite passed 603 tests with none
+ignored. No firmware, build or HIL tool changed, so the target was not
+rebuilt. The binary retains the HIL-6 digest above.
+
+**Open checks.** Verify the single ordered stream and callback behavior
+under delayed ACKs, Clear, reconnect, cancellation and reader load with
+correlated MCU and host records. Confirm the real review boundary, disk
+latency and the preceding HIL-6 bench checks. If older replay is observed,
+retain a bounded window of verified intents and results covering the
+measured overlap, compare exact repeats, and durably quarantine mismatches
+before further dispatch. Hold on evidence older than the supported window
+until reconciled. Review storage compatibility before widening retention.
+Pressure timing instrumentation and independent integration remain separate.
+
+**Rollback.** Revert this review, then the partial hold and Clear commits
+in reverse order for offline comparison only. Preserve all checkpoint,
+progress and conflict evidence. Earlier code can reuse an acknowledged
+sequence or approve an unrecorded dispute.
+
 ### 9 — Qualify the combined release on production-equivalent TMC2208 hardware
 
 [LAB-113](https://linear.app/labcraft-workspace/issue/LAB-113/9-qualify-the-combined-release-on-production-equivalent-tmc2208) · Requires 1B, 2C, 4, 5, 6B, 7B, 8
