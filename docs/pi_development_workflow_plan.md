@@ -942,6 +942,30 @@ build stamp and SAFE 30/30. The Pi then admits four fixed SAFE requests.
 | 2090 | TMC2208 initialization snapshot with the expected register settings, four successful writes at initialization and zero failures. This check reads the snapshot with motor power inhibited. |
 | 1049 | Exactly one failed result named `unsupported_diagnostic` with `gate=production_selector`, the matching DONE counts and clean transport teardown. The raw collector exits 2. The qualification counts this explicit refusal as a pass. |
 
+**HIL-6E.3a controlled repeat.** The original Pressure v2 candidate SAFE
+on `21bc18a8` had a 22.858 ms print sample interval and 13.245 ms dispatch.
+Retain that review against the 20 ms and 12 ms thresholds. Keep powered tests
+on hold. A new passive campaign needs its own preflight and attended grant.
+
+Only the first SAFE of a passive service pilot on the exact v2 image uses
+the new host wait. The supervisor pins the contract and selects it internally.
+The collector reads through each frame boundary, checks the matching HELLO
+acknowledgment, then allows one second for a complete idle queue status.
+A matching normal boot report may precede status. A position chunk alone
+cannot release START. Corruption, unexpected traffic, a busy or paused
+controller, a backlog at the queue status or expiry stops the attempt before
+START. The supervisor still restores the released image. The four selectors,
+same-boot witness, release SAFE and other campaigns keep their original timing.
+
+The candidate report adds a `passive_startup_status` host check. The Pi
+verifies the run ID, elapsed microseconds and ordered status payloads and
+retains the check in the stage receipt. Windows checks these against the SAFE
+run and service binding and saves `passive_startup` in `timing.json`.
+Keep both original and repeat results. A clean repeat would support a timing
+hypothesis without proving the cause of either peak. Roll back the host
+experiment by selecting the original bench revision for a separately
+authorized session. Do not change the Pressure image or review thresholds.
+
 Each check uses its own run ID. The Pi journals the single-use permit and checks
 it before each HELLO and START. The suite stops at the first failed check.
 A second, collector-only SAFE proves continuity of the candidate build and MCU

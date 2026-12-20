@@ -58,6 +58,61 @@ HIL6E_RECORDER_IMAGE = "147be650f9ad5ed2511495b4069f6f548db5942a52b36e1b573d407a
 HIL6E_RECORDER_STAMP = "Dec 19 2026 20:17:16"
 
 
+# Only the initial, plain SAFE of the inhibited Pressure v2 service campaign.
+# This status has no optional app extensions. Require a complete chunk from the
+# pinned Comm.cpp layout, including an idle queue and cleared pause state.
+PASSIVE_STARTUP_TIMEOUT_US = 1_000_000
+_STATUS_TAIL = (
+    (0x52, 4), (0x51, 4), (0x53, 4), (0x54, 4), (0x55, 4), (0x56, 1), (0x57, 1),
+    (0x90, 2), (0x91, 1), (0x92, 4),
+)
+_PASSIVE_STATUS = {
+    "queue": (
+        (0x12, 2), (0x13, 2), (0x14, 2), (0x15, 2), (0x30, 4), (0x31, 4),
+        (0x32, 2), (0x33, 2), (0x34, 2), *((tag, 4) for tag in range(0x70, 0x76)),
+        (0x50, 4), *_STATUS_TAIL,
+    ),
+    "position": (
+        *((tag, 4) for tag in range(0x20, 0x28)), (0x60, 4), (0x61, 4), (0x62, 4),
+        (0x63, 2), (0x64, 4), (0x40, 2), (0x41, 2), (0x80, 4), (0x81, 4), *_STATUS_TAIL,
+    ),
+}
+
+
+def passive_status_chunk(payload):
+    if len(payload) < 2 or payload[0] != 0x02:
+        raise ValueError("Expected status after HELLO_ACK")
+    kind = "queue" if payload[1] == 0x12 else "position"
+    offset = 1
+    for tag, width in _PASSIVE_STATUS[kind]:
+        if payload[offset:offset + 2] != bytes((tag, width)):
+            raise ValueError("Unexpected status field or width")
+        offset += 2
+        if 0x50 <= tag <= 0x57 and any(payload[offset:offset + width]):
+            raise ValueError("Controller is busy or paused")
+        offset += width
+    if offset != len(payload):
+        raise ValueError("Incomplete or extended status")
+    return kind
+
+
+def verify_passive_startup(check, run_id):
+    if not isinstance(check, dict) or check.get("name") != "passive_startup_status" or check.get("pass") is not True:
+        raise ValueError("Missing passive startup check")
+    details = check.get("details")
+    if (type(run_id) is not int or not isinstance(details, dict) or type(details.get("run_id")) is not int
+            or details["run_id"] != run_id or type(details.get("wait_us")) is not int
+            or not 0 <= details["wait_us"] < PASSIVE_STARTUP_TIMEOUT_US
+            or not isinstance(details.get("status_payloads"), list)
+            or len(details["status_payloads"]) not in (1, 2)
+            or any(not isinstance(p, str) or len(p) not in (264, 292) for p in details["status_payloads"])):
+        raise ValueError("Invalid passive startup binding or deadline")
+    chunks = [passive_status_chunk(bytes.fromhex(p)) for p in details["status_payloads"]]
+    if chunks not in (["queue"], ["position", "queue"]):
+        raise ValueError("Missing ordered idle queue status")
+    return details
+
+
 def app_pressure_preview(action, image):
     if action not in APP_PRESSURE or image not in (M45_RECORDER_IMAGE, HIL6E_RECORDER_IMAGE):
         raise ValueError("App pressure checks require the reviewed recorder image")

@@ -294,6 +294,11 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                 required = load_manifest(analyzer.SUITE).required_host_checks
                 if service:
                     witness = probe["qualification_raw"]
+                    if stages[0]["artifact_sha256"] == contract.HIL6E_RECORDER_IMAGE:
+                        if stages[0]["safe_validation"]["run_id"] != probe["prior_run_id"]:
+                            raise ValueError("Passive startup run differs from the first SAFE validation")
+                        record["passive_startup"] = contract.verify_passive_startup(
+                            stages[0].get("passive_startup"), probe["prior_run_id"])
                     ids = [r["details"]["run_id"] for r in rows] + [probe["prior_run_id"], witness["run_id"]]
                     if (len(set(ids)) != len(ids) or not contract.service_image_allowed(stages[0]["artifact_sha256"])
                             or observed["binding"]["suite"] != analyzer.SUITE
@@ -563,6 +568,7 @@ def main(argv=None):
             if args.production_service_candidate:
                 print(json.dumps({"run_id": args.run_id, "suite": production_service.SUITE, "images": images,
                     "cp2102_capture": args.capture_performance, "recorder_version": version,
+                    "candidate_waits_for_idle_status": version == 2,
                     "release": RELEASE_TAG, "sequence": ["candidate SAFE", *production_service.CASES,
                     "same-image SAFE witness", "release SAFE"], "recovery_reserve_s": 600}, indent=2))
                 return 0
