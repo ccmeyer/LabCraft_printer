@@ -20,14 +20,15 @@ change or hardware grant is part of this handoff.
    dispatch and ACK wait, status intervals, sample gaps, flags, workload
    and restoration. Separate setup cost from steady-state cost. Never drop
    the first SAFE from analysis. See the [evidence review](m9b2_review.md#m9c-evidence-review).
-2. **Reliability first for tracked work.** Recheck the
-   [mock UART suite](../tests/test_recovery_reader_boundaries.py) and
-   original 75 independent cases unmasked on any future combined tree.
-   At [5d169d25](m9b3_review.md#verification), the 20 standalone cases pass. The 75 frozen tests still
-   have three assertions expecting premature release. The owner approved
-   the stricter policy. Review the [proposed replacements](m9b2_review.md#independent-checks)
-   independently. Include both result orders, invalid reason, duplicate
-   fields, an unusable first receipt, actual controller teardown, storage
+2. **Reliability first for tracked work.** Independently replay the
+   [M9B.4 candidate](m9b4_review.md) at `f8f66ddd` before integration.
+   Use the seven unchanged HIL-6F packet files including the revised
+   release tests. Require all 160 passes unmasked. Keep the
+   [original 75-case result](m9b3_review.md#verification) separate.
+   Recheck the [mock UART suite](../tests/test_recovery_reader_boundaries.py)
+   and packet on any future combined tree. Include both result orders,
+   invalid reason, duplicate fields, missing and truncated receipts,
+   opaque values, an unusable first receipt, actual controller teardown, storage
    failures and reopening. Require a durable hold through Clear
    and shutdown, including total storage loss and termination. Capture the
    later non-dispense ACK and completed status, or both shutdown ACKs and

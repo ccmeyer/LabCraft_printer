@@ -12,10 +12,13 @@ the production application and independent observations. Retain the two
 existing single-port staging profiles. Finish on the exact Production bytes
 with a loaded plate. No new MCU sequence is proposed for implementation now.
 
-**M9B.3 review hold.** The owner approved the [M9B.2 release conditions](m9b2_review.md#release-conditions).
-See the [application regressions and C03 evidence](m9b3_review.md) and
-[B14 handoff](m9b_hil_handoff.md). Keep B08 open pending independent
-verification. HIL-6E.3a and the active portion of .3b have owner acceptance.
+**M9B.4 review hold.** Keep B08 open pending independent verification
+of [truncated receipt handling](m9b4_review.md) at `f8f66ddd`. The local
+HIL-6F replay passed all 160 cases under the approved
+[M9B.2 release conditions](m9b2_review.md#release-conditions). Stop before
+further M9C work or integration. See the [operator workflow and C03 evidence](m9b3_review.md)
+and [B14 handoff](m9b_hil_handoff.md).
+HIL-6E.3a and the active portion of .3b have owner acceptance.
 The .3c startup archive passed offline review for the measured bench pair.
 Retain the earlier first-SAFE timing flags. C04 and independent electrical
 measurements remain open.
