@@ -1,8 +1,12 @@
 """M9B. Mock UART through real Qt callbacks, two-well dispatch and durable reload."""
 import errno
+import json
 import os
 import struct
+import subprocess
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,7 +16,7 @@ from DispenseResult import DispenseResult
 from ExecutionResumeStore import conflict_stage
 from test_dispense_receipt_conflict import FULL, SIX, trial
 from test_execution_dispense_recovery import _fake_controller, _open
-from test_regulator_motion_recovery import _outcome, machine
+from test_regulator_motion_recovery import _outcome, _terminal, machine
 from test_serial_reader import _frame, _tlv
 from tests.fakes.fake_serial import FakeSerialMain
 
@@ -52,9 +56,8 @@ class _Port(FakeSerialMain):
         return len(self._buf)
 
 
-@pytest.fixture
-def feed(trial):
-    board = trial.board
+def _connect_fake_reader(board):
+    board.port = "FAKE_MAIN"
     board.ser = port = _Port()
     board.reader = reader = mfr.SerialReader(port)
     reader.status_received.connect(board.update_status)
@@ -68,12 +71,40 @@ def feed(trial):
         for signal, frame in batch:
             signal.emit(frame)
         stats = reader.receive_snapshot()
-        assert stats["processed_count"] == stats["frame_count"]
+        if board.ser is port:
+            assert stats["processed_count"] == stats["frame_count"]
         assert not stats["crc_errors"] and not stats["payload_rejections"]
         return stats["buffered_bytes"]
 
-    yield deliver
-    board._cancel_pending_acks()
+    return deliver
+
+
+@pytest.fixture
+def feed(trial):
+    yield _connect_fake_reader(trial.board)
+    trial.board._cancel_pending_acks()
+
+
+def _ack(code, seq, extra=b""):
+    return _frame(bytes([code, seq & 255]) + _tlv(mfr.ACK_TLV_SEQ32, struct.pack("<I", seq)) + extra)
+
+
+def _idle(board, seq, **extra):
+    status = _terminal(seq=seq, completed=seq, session=board._regulator_session, **extra)
+    board.reader.stamp_frame(status, "status")
+    board.update_status(status)
+
+
+def _advance(trial, feed):
+    # A separately requested non-dispense command, never injected by recovery.
+    board = trial.board
+    wait = board.wait_ms(10)
+    assert wait.status == "Sent" and wait.command_number == trial.seq + 1
+    feed(_ack(mfr.CMD_QUEUE_ACK, wait.command_number,
+              _tlv(mfr.ACK_TLV_RESULT, bytes([mfr.ACK_RESULT_ACCEPTED]))))
+    assert not trial.em.get_execution_resume_eligibility().get("review_dispense")
+    _idle(board, wait.command_number)
+    assert wait.status == "Completed"
 
 
 def _clear(trial, feed):
@@ -101,6 +132,8 @@ def test_cancel_at_each_timer_edge(trial, feed, edge):
     _clear(trial, feed)
     assert feed(_status(result, 0)) == 0
     assert not trial.board._waiting_for_post_clear_status
+    _assert_unresolved(trial)
+    _advance(trial, feed)
     model, em = _open(trial.factory, trial.em)
     row = _delivery(trial, em)
     assert row["saved"] == 0 and not row["credited"] and row["outstanding"] is None
@@ -173,6 +206,9 @@ def test_clear_waits_for_fragment_then_resolves_or_disputes(trial, feed, second)
     assert not held.get_execution_resume_eligibility().get("review_dispense")
     assert feed() == 0
     assert not trial.credits and len(trial.sends) == 1
+    if second == SIX:
+        _assert_unresolved(trial)
+        _advance(trial, feed)
     model, em = _open(trial.factory, trial.em)
     offered = em.get_execution_resume_eligibility().get("review_dispense")
     if second == SIX:
@@ -199,7 +235,7 @@ def test_two_queued_status_chunks_preserve_dispatch_order(trial, feed, second):
 def test_late_conflict_after_clear_cannot_reopen_review_on_failed_stage(trial, feed, monkeypatch):
     _clear(trial, feed)
     feed(_status(SIX, 0))
-    assert trial.em.get_execution_resume_eligibility()["review_dispense"]
+    assert not trial.em.get_execution_resume_eligibility().get("review_dispense")
     stage = conflict_stage(trial.em.execution_resume_file_path)
     create = os.open
     attempts = []
@@ -227,18 +263,43 @@ def test_same_session_review_requires_later_verified_idle_status(trial, feed):
     _clear(trial, feed)
     feed(_status(SIX, 0))
     feed(_status(SIX, 1))
+    assert trial.board.array_recovery_boundary() == (123, trial.seq)
+    _assert_unresolved(trial)
+    assert not trial.credits and len(trial.sends) == 1
+    _advance(trial, feed)
     model, em = _open(trial.factory, trial.em)
     ctrl = _fake_controller(model)
     ctrl.machine.array_recovery_boundary = trial.board.array_recovery_boundary
-    assert trial.board.array_recovery_boundary() == (123, trial.seq)
-    with pytest.raises(RuntimeError, match="still report"):
-        Controller.review_interrupted_dispense(ctrl, em, lambda _: pytest.fail("still reporting"))
-    assert not trial.credits and len(trial.sends) == 1
-    # Simulate later, separately completed recovery work in the same session.
-    ctrl.machine.array_recovery_boundary = lambda: (123, trial.seq + 1)
     assert Controller.review_interrupted_dispense(ctrl, em, lambda _: True)
     _, reopened = _open(trial.factory, em)
     assert _delivery(trial, reopened)["outstanding"] == 4
+
+
+def test_release_replacement_failure_at_verified_transition_is_never_retried(trial, feed, monkeypatch):
+    path = Path(trial.em.execution_resume_file_path)
+    replace = os.replace
+    attempts = []
+
+    def interrupt(src, dst):
+        if Path(dst) == path:
+            attempts.append(path.read_bytes())
+            if len(attempts) == 3:
+                raise OSError(errno.EIO, "lost volume at release")
+        return replace(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", interrupt)
+        _clear(trial, feed)
+        feed(_status(SIX, 0))
+        assert len(attempts) == 2
+        _assert_unresolved(trial)
+        _advance(trial, feed)
+        _idle(trial.board, trial.seq + 1)
+        trial.board._block_dispatch_for_disconnect()
+        trial.board._block_dispatch_for_disconnect()
+    assert len(attempts) == 3 and path.read_bytes() == attempts[-1]
+    assert not trial.credits and len(trial.sends) == 1
+    _assert_unresolved(trial)
 
 
 @pytest.mark.parametrize("first", [SIX, FULL], ids=["clear", "normal"])
@@ -255,6 +316,8 @@ def test_final_ack_byte_releases_the_correct_action_once(trial, feed, first):
     if first == FULL:
         assert trial.credits == [(trial.wid, trial.sid, 10)] and len(trial.sends) == 2
     else:
+        _assert_unresolved(trial)
+        _advance(trial, feed)
         model, em = _open(trial.factory, trial.em)
         _review_once(trial, model, em, 6)
         assert not trial.credits and len(trial.sends) == 1
@@ -346,10 +409,13 @@ def test_new_fragment_during_checkpoint_write_defers_release(trial, feed, first,
         assert trial.credits == [(trial.wid, trial.sid, 10)] and len(trial.sends) == 2
         return
     assert not trial.credits and len(trial.sends) == 1
-    model, em = _open(trial.factory, trial.em)
     if first == second == SIX:
+        _assert_unresolved(trial)
+        _advance(trial, feed)
+        model, em = _open(trial.factory, trial.em)
         _review_once(trial, model, em, 6)
     else:
+        _, em = _open(trial.factory, trial.em)
         _assert_disputed(trial, em, first, second)
 
 
@@ -366,7 +432,8 @@ def test_clear_confirmation_itself_can_dispute_an_earlier_chunk(trial, feed, fir
     _assert_disputed(trial, em, first, second)
 
 
-def test_late_conflict_total_write_failure_stops_live_review(trial, feed, monkeypatch):
+@pytest.mark.parametrize("late", [SEVEN, FULL], ids=["seven", "ten"])
+def test_late_conflict_total_write_failure_stops_live_and_reopened_review(trial, feed, monkeypatch, late):
     _clear(trial, feed)
     feed(_status(SIX, 0))
     path = Path(trial.em.execution_resume_file_path)
@@ -376,13 +443,88 @@ def test_late_conflict_total_write_failure_stops_live_review(trial, feed, monkey
         raise OSError(errno.EIO, "volume unavailable")
 
     monkeypatch.setattr(trial.em, "_save_active_execution_resume", unavailable)
-    feed(_status(SEVEN, 1))
+    feed(_status(late, 1))
     assert trial.board._transport_fault_report and trial.board._tx_paused
     assert not trial.credits and len(trial.sends) == 1
     assert not trial.em.get_execution_resume_eligibility().get("review_dispense")
     assert trial.board.array_recovery_boundary() is None
-    # No writer can revoke bytes already committed on inaccessible storage.
+    # Terminate the session without a successful final write. Even a fresh
+    # controller connection cannot retrospectively prove this count.
+    trial.board._block_dispatch_for_disconnect()
     assert path.read_bytes() == before
+    _assert_unresolved(trial)
+
+
+def _assert_unresolved(trial):
+    model, em = _open(trial.factory, trial.em)
+    with pytest.raises(RuntimeError):
+        Controller.review_interrupted_dispense(_fake_controller(model), em,
+                                               lambda _: pytest.fail("approval offered"))
+    with pytest.raises(RuntimeError):
+        model.load_authoritative_execution_runtime()
+    row = _delivery(trial, em)
+    assert row["saved"] == 0 and not row["credited"] and row["outstanding"] is None
+    assert em.progress_data[trial.wid]["reagents"][trial.sid]["added_droplets"] == 0
+    assert not em.get_execution_resume_eligibility().get("review_dispense")
+    return em
+
+
+def test_repeated_idle_after_clear_is_not_a_new_receipt_frontier(trial, feed):
+    _clear(trial, feed)
+    feed(_status(SIX, 0))
+    for chunk in (1, 0, 1, 0):
+        feed(_status(SIX, chunk))
+    _assert_unresolved(trial)
+    assert not trial.credits and len(trial.sends) == 1
+
+
+def test_process_exit_during_total_storage_loss(tmp_path, experiment_model_factory):
+    """A disposable child loses its volume and exits without any Qt teardown."""
+    run = tmp_path / "child"
+    run.mkdir()
+    script = """
+import errno, json, os, sys
+from pathlib import Path
+from tests import conftest
+sys.path.insert(0, str(conftest.REPO_ROOT / 'tests'))
+from PySide6.QtWidgets import QApplication
+from test_dispense_receipt_conflict import ArrayTrial, FULL, SIX
+from test_recovery_reader_boundaries import _clear, _connect_fake_reader, _status
+from test_regulator_motion_recovery import machine
+app = QApplication.instance() or QApplication([])
+folder = Path(sys.argv[1])
+factory = conftest.experiment_model_factory.__wrapped__(folder)
+fixture = machine.__wrapped__(app, conftest.test_profile.__wrapped__(), folder)
+trial = ArrayTrial(factory, next(fixture))
+board = trial.board
+feed = _connect_fake_reader(board)
+_clear(trial, feed)
+feed(_status(SIX, 0))
+em = trial.em
+path = Path(em.execution_resume_file_path)
+before = path.read_bytes()
+(folder / 'plate.json').write_text(json.dumps(dict(
+    experiment_file_path=em.experiment_file_path, experiment_dir_path=em.experiment_dir_path,
+    sid=trial.sid, wid=trial.wid)))
+def offline(doc):
+    raise OSError(errno.EIO, "lost volume")
+em._save_active_execution_resume = offline
+feed(_status(FULL, 1))
+board.pump_send_queue()
+assert path.read_bytes() == before and board._transport_fault_report
+assert not trial.credits and len(trial.sends) == 1 and board._tx_paused
+os._exit(51)
+"""
+    result = subprocess.run([sys.executable, "-B", "-c", script, str(run)],
+                            cwd=Path(__file__).resolve().parents[1], timeout=60, capture_output=True)
+    assert result.returncode == 51, result.stderr[-1500:]
+    plate = SimpleNamespace(**json.loads((run / "plate.json").read_text()))
+    source = SimpleNamespace(em=plate, factory=experiment_model_factory, wid=plate.wid, sid=plate.sid)
+    for _ in range(2):
+        em = _assert_unresolved(source)
+        resume = em.get_authoritative_execution_bundle().resume
+        assert resume.state == "uncertain" and not resume.reviews
+        assert resume.intents[0].dispense.result == DispenseResult.decode(SIX)
 
 
 def test_lost_fragment_does_not_hide_a_later_dispute(trial, feed):
@@ -400,4 +542,120 @@ def test_lost_fragment_does_not_hide_a_later_dispute(trial, feed):
         signal.emit(frame)
     _, em = _open(trial.factory, trial.em)
     _assert_disputed(trial, em, SIX, SEVEN)
+    assert not trial.credits and len(trial.sends) == 1
+
+
+@pytest.mark.parametrize("mode", ["clean", "before_clear", "timeout", "no_bye_ack", "reused",
+                                  "other_port", "backlog", "late", "wrong_session",
+                                  "failed_delivery", "no_hello_ack", "late_after_hello"])
+def test_clean_same_app_reconnect_needs_both_handshakes_and_fresh_status(trial, feed, mode, monkeypatch):
+    board = trial.board
+    caps = board._transport_capabilities
+    if mode != "before_clear":
+        _clear(trial, feed)
+    feed(_status(SIX, 0))
+    if mode == "backlog":
+        board.reader.stamp_frame(_terminal(FULL), "status")
+    board.disconnect_board()
+    seq = board._goodbye_seq32
+    if mode == "backlog":
+        _assert_unresolved(trial)
+        return
+    if mode == "no_bye_ack":
+        board._ack_timeout_by_key(board._ack_key(mfr.BYE_ACK, seq, None))
+    else:
+        feed(_ack(mfr.BYE_ACK, seq))
+    _assert_unresolved(trial)
+    if mode == "late":
+        feed(_status(SEVEN, 1))
+        _, em = _open(trial.factory, trial.em)
+        _assert_disputed(trial, em, SIX, SEVEN)
+        return
+    if mode == "timeout":
+        board._ack_timeout_by_key(board._ack_key(mfr.BYE_DONE, seq, None))
+    else:
+        feed(_ack(mfr.BYE_DONE, seq))
+    assert board.ser is None
+    _assert_unresolved(trial)
+    send = _connect_fake_reader(board)
+    if mode == "other_port":
+        board.port = "ANOTHER"
+    monkeypatch.setattr(mfr.secrets, "randbits", lambda n: 123 if mode == "reused" else 456)
+    board.begin_log_thread = lambda: True
+    board._send_hello()
+    hello = board._next_ctl_seq32 - 1
+    if mode != "no_hello_ack":
+        send(_ack(mfr.HELLO_ACK, hello, _tlv(mfr.ACK_TLV_CAPABILITIES, struct.pack("<I", caps))))
+    _assert_unresolved(trial)
+    if mode == "failed_delivery":
+        board.reader.fail_delivery()
+    if mode == "late_after_hello":
+        send(_status(SEVEN, 1))
+        _, em = _open(trial.factory, trial.em)
+        _assert_disputed(trial, em, SIX, SEVEN)
+        return
+    if mode == "wrong_session":
+        feed_old = _terminal(seq=0, completed=0, session=123)
+        board.reader.stamp_frame(feed_old, "status")
+        board.update_status(feed_old)
+    else:
+        _idle(board, 0)
+    assert not trial.credits and len(trial.sends) == 1
+    if mode in ("clean", "before_clear"):
+        assert board.array_recovery_boundary() == (456, 0)
+        model, em = _open(trial.factory, trial.em)
+        _review_once(trial, model, em, 6)
+    else:
+        _assert_unresolved(trial)
+
+
+@pytest.mark.parametrize("mode", ["no_send", "no_ack", "ack_only", "busy", "not_completed",
+                                  "wrong_ack", "stale_ack", "backlog", "conflict", "write_failure"])
+def test_incomplete_transition_cannot_release_hold(trial, feed, mode, monkeypatch):
+    board = trial.board
+    _clear(trial, feed)
+    feed(_status(SIX, 0))
+    seq = trial.seq + 1
+    for opcode in ("DISPENSE", "DISPENSE_PRINT", "DISPENSE_REFUEL"):
+        assert not board.add_command_to_queue(opcode, 10, 0, 0)
+        assert not board.send_command_to_board(mfr.Command(seq, opcode, 10, 0, 0))
+    if mode != "no_send":
+        wait = board.wait_ms(10)
+        assert wait.status == "Sent"
+    if mode == "stale_ack":
+        ack = dict(ack_cmd=mfr.CMD_QUEUE_ACK, seq32=seq, seq8=seq, ack_result="accepted")
+        board.reader.stamp_frame(ack, "ack", wait.lifecycle_ns["sent"] - 1)
+        board._on_any_ack(ack)
+    elif mode != "no_ack":
+        feed(_ack(mfr.CMD_QUEUE_ACK, seq + int(mode == "wrong_ack"),
+                  _tlv(mfr.ACK_TLV_RESULT, bytes([mfr.ACK_RESULT_ACCEPTED]))))
+    attempts = []
+
+    def unavailable(document):
+        attempts.append(document)
+        raise OSError(errno.ENOSPC, "no space")
+
+    if mode == "write_failure":
+        monkeypatch.setattr(trial.em, "_save_active_execution_resume", unavailable)
+    if mode == "backlog":
+        board.reader.stamp_frame(_terminal(FULL), "status")
+    if mode != "ack_only":
+        frame = _terminal(seq=seq, completed=seq - int(mode == "not_completed"),
+                          Last_retired=seq, cmd_depth=int(mode == "busy"))
+        board.reader.stamp_frame(frame, "status")
+        if mode == "conflict":
+            late = _terminal(SEVEN, completed=trial.seq - 1, Last_retired=trial.seq)
+            board.reader.stamp_frame(late, "status")
+        board.update_status(frame)
+        if mode == "conflict":
+            board.update_status(late)
+            _, em = _open(trial.factory, trial.em)
+            _assert_disputed(trial, em, SIX, SEVEN)
+    board.pump_send_queue()
+    if mode == "write_failure":
+        _idle(board, seq)
+        assert len(attempts) == 1
+        assert board._transport_fault_report and board._tx_paused
+        assert not board.add_command_to_queue("DISPENSE", 10, 0, 123)
+    _assert_unresolved(trial)
     assert not trial.credits and len(trial.sends) == 1

@@ -117,19 +117,10 @@ def test_retired_six_requires_closed_observation_and_one_decision(trial, send, m
         send(SIX)
     if mode != "clear":
         board._block_dispatch_for_disconnect(error=mode == "error")
-    if mode not in ("clean", "duplicate", "clear"):
-        assert_blocked(trial)
-        return
-    model, em = _open(trial.factory, trial.em)
-    assert em.get_execution_resume_eligibility()["review_dispense"]
-    ctrl = _fake_controller(model)
-    assert not Controller.review_interrupted_dispense(ctrl, em, lambda _: False)
-    assert Controller.review_interrupted_dispense(ctrl, em, lambda _: True)
-    _, em = _open(trial.factory, em)
-    report = em.execution_recovery_report()
-    row, = [r for r in report["deliveries"] if (r["well"], r["stock"]) == (trial.wid, trial.sid)]
-    assert (row["credited"], row["outstanding"]) == (6, 4)
-    assert not report["review_intent"] and not trial.credits and len(trial.sends) == 1
+    # A local disconnect request (even a clean one) and matching idle
+    # repeats do not witness a change in the MCU's last accepted command.
+    assert_blocked(trial)
+    assert not trial.credits and len(trial.sends) == 1
 
 
 @pytest.mark.parametrize("mode", ["reader_completed", "direct_cancelled", "reader_cancelled"])

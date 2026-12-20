@@ -4,6 +4,7 @@ import struct
 import secrets
 import uuid
 from functools import wraps
+from dataclasses import dataclass
 from PySide6 import QtCore, QtWidgets, QtGui
 from PySide6.QtCore import QObject, Signal, Slot, QTimer, QThread, QMutex, QMutexLocker
 from PySide6.QtWidgets import QApplication
@@ -3305,6 +3306,8 @@ DIRECT_GANTRY_COMMAND_NAMES = {
     0x0C: ("ABSOLUTE_Z", "Z"),
 }
 
+DISPENSE_COMMAND_TYPES = frozenset({"DISPENSE", "DISPENSE_PRINT", "DISPENSE_REFUEL"})
+
 GANTRY_TERMINAL_COMMAND_TYPES = {
     "RELATIVE_X",
     "RELATIVE_Y",
@@ -4886,6 +4889,19 @@ class CommandQueue(QObject):
             self.queue_updated.emit()
         return canceled
 
+@dataclass
+class _DispenseReview:
+    """Live proof for one already-held checkpoint. Never reconstructed from disk."""
+    command: Command
+    generation: str
+    since_ns: int
+    port: str | None
+    phase: str = "active"
+    ack_sequence: int | None = None
+    ack_frame: int = 0
+    idle_confirmed: bool = False
+
+
 class Machine(QObject):
     """
     Class for the machine object. This class is responsible for 
@@ -5009,6 +5025,7 @@ class Machine(QObject):
         self._pending_dispense = None
         self._last_verified_dispense = None
         self._last_cleared_dispense = None
+        self._dispense_review = None
         self._regulator_receipt = None
         self._regulator_clear_counters = None
         self._regulator_request = None
@@ -5764,6 +5781,8 @@ class Machine(QObject):
 
         if entry:
             entry["timer"].stop()
+            if self._dispense_review:
+                self._observe_review_ack(ack)
             self._record_black_box_event(
                 "ack",
                 self._ack_event_payload(ack, matched_pending=True, handler="pending_ack"),
@@ -5860,8 +5879,18 @@ class Machine(QObject):
         self._awaiting_first_status_after_hello = False
         self._stop_mcu_response_watchdog()
         hello_seq = self._alloc_ctl_seq32()
+        review = self._dispense_review
         self._invalidate_regulator_session()
         self._regulator_session = secrets.randbits(32) or 1
+        if (review and review.phase == "reconnect" and review.port == self.port
+                and isinstance(self.reader, SerialReader) and self.reader.ser is self.ser
+                and self.reader.generation != review.generation
+                and self._regulator_session != review.command.param3):
+            review.phase = "hello"
+            review.generation = self.reader.generation
+            review.since_ns = time.monotonic_ns()
+            review.ack_frame = 0
+            self._dispense_review = review
         remembered = (self.regulator_motion_fault or {}).get("fault_id", 0)
         self._write_frame(build_frame(
             HELLO, hello_seq, p1=REGULATOR_HELLO_V1, p2=self._regulator_session, p3=remembered,
@@ -6145,7 +6174,6 @@ class Machine(QObject):
         reset_board()
         
     def _block_dispatch_for_disconnect(self, *, error=False):
-        pending = self._pending_dispense
         self._invalidate_regulator_session()
         # Timer shutdown alone does not block ACK/status-triggered dispatch.
         # Invalidate pending work before GOODBYE, including HELLO retries and
@@ -6162,11 +6190,12 @@ class Machine(QObject):
         self._clear_queue_gap_repair("disconnect_requested")
         self.stop_execution_timer()
         self._stop_mcu_response_watchdog()
-        if not error:
-            self._close_dispense_observation(pending)
 
     def disconnect_handler(self):
+        review = self._dispense_review
         self._block_dispatch_for_disconnect()
+        if review and review.phase == "reconnect":
+            self._dispense_review = review
         # self.reset_board()
         self._expect_serial_reader_stop("disconnect_handler")
         self._stop_mcu_response_watchdog()
@@ -6291,6 +6320,7 @@ class Machine(QObject):
     def disconnect_board(self, error=False):
         if self._disconnect_in_progress:
             return
+        review = self._dispense_review
         self._block_dispatch_for_disconnect(error=error)
         self.evidence.end("disconnect_requested")
         self._record_black_box_event(
@@ -6304,6 +6334,13 @@ class Machine(QObject):
         # Allocate a unique 32-bit control seq for GOODBYE
         seq = self._alloc_ctl_seq32()
         self._goodbye_seq32 = seq    # keep for BYE_DONE correlation
+        if (not error and review and review.phase == "active" and review.port
+                and review.port == self.port and self._review_reader_clean(review)):
+            review.phase = "bye_ack"
+            review.ack_sequence = None
+            review.idle_confirmed = False
+            review.ack_frame = self.reader.receive_snapshot()["frame_count"]
+            self._dispense_review = review
 
         frame = build_frame(GOODBYE, seq)  # MUST include SEQ32 TLV inside
         try:
@@ -6403,6 +6440,7 @@ class Machine(QObject):
         if self._disconnect_in_progress:
             # Preserve shutdown ACK waits; a delayed reset must not send HELLO
             # while firmware is still completing GOODBYE.
+            self._dispense_review = None
             return
         self._reset_session_state_for_recovery()
         self._begin_recovery_handshake()
@@ -7095,7 +7133,6 @@ class Machine(QObject):
             self._settle_buffered_dispense()
         else:
             self._pending_dispense = None
-            self._close_dispense_observation(cmd)
         self.command_queue.command_number = max(0, int(last_retired))
         self._session_sent = self.command_queue.command_number
 
@@ -7257,6 +7294,7 @@ class Machine(QObject):
             self.regulator_recovery_changed.emit(state)
 
     def _invalidate_regulator_session(self):
+        self._dispense_review = None
         self._pending_dispense = None
         self._last_verified_dispense = None
         self._last_cleared_dispense = None
@@ -7383,21 +7421,109 @@ class Machine(QObject):
         cmd.dispense_drain_started_ns = None
         return True
 
-    def _close_dispense_observation(self, cmd):
-        """Release a single undisputed observation only after the reader drains."""
-        if not cmd or not cmd.close_dispense_observation:
+    def _review_reader_clean(self, review, *, finishing=None):
+        cmd = review.command
+        reader = self.reader
+        if (cmd.dispense_conflict or cmd.dispense_save_failed or cmd.dispense_drain_failed
+                or not isinstance(reader, SerialReader) or reader.ser is not self.ser
+                or review.generation != reader.generation):
+            return False
+        state = reader.receive_snapshot()
+        rejected = state["last_rejection_ns"]
+        if rejected is not None and rejected >= review.since_ns:
+            return False
+        if finishing is not None:
+            # BYE_DONE closes the port inside its callback. It has to be
+            # the only remaining frame, with no fragment behind it.
+            return (state["processed_count"] + 1 == finishing == state["frame_count"]
+                    and not state["decoding"] and not state["delivery_failed"] and not state["stopped"]
+                    and not state["buffered_bytes"] and not state["read_backlog"]
+                    and state["monotonic_ns"] is not None
+                    and time.monotonic_ns() - state["monotonic_ns"] < self._mcu_response_timeout_ms * 1_000_000)
+        return self._reader_dispatch_ready(require_empty_buffer=True, snapshot=state)
+
+    def _observe_review_ack(self, ack):
+        """Only matched ACK waits on the live reader can witness a transition."""
+        review = self._dispense_review
+        frame = ack.get("__host_rx_sequence")
+        seq = ack.get("seq32")
+        code = ack.get("ack_cmd")
+        if (type(frame) is not int or frame <= review.ack_frame or type(seq) is not int
+                or ack.get("__host_rx_generation") != review.generation
+                or ack.get("__host_rx_monotonic_ns", 0) < review.since_ns):
             return
-        if (not cmd.dispense_retired or cmd.dispense_conflict or cmd.dispense_save_failed
-                or cmd.dispense_reader_generation != getattr(self.reader, "generation", None)
-                or not self._dispense_drain_ready(cmd)):
+        if review.phase == "bye_ack" and code == BYE_ACK and seq == self._goodbye_seq32:
+            review.phase = "bye_done"
+        elif review.phase == "bye_done" and code == BYE_DONE and seq == self._goodbye_seq32:
+            if not self._review_reader_clean(review, finishing=frame):
+                return
+            review.phase = "reconnect"
+        elif review.phase == "hello" and code == HELLO_ACK:
+            review.phase = "active"
+            review.ack_sequence = 0
+        elif review.phase == "active" and code == CMD_QUEUE_ACK:
+            command = self._find_command_by_number(seq)
+            if (not command or command.command_type in DISPENSE_COMMAND_TYPES or not command.send_attempts
+                    or command.lifecycle_ns["sent"] is None
+                    or ack.get("ack_result") not in ("accepted", "duplicate")
+                    or not review.command.command_number < seq <= self._session_sent
+                    or self._regulator_session != review.command.param3
+                    or ack["__host_rx_monotonic_ns"] < command.lifecycle_ns["sent"]):
+                return
+            review.ack_sequence = seq
+        else:
             return
+        review.ack_frame = frame
+        review.idle_confirmed = False
+
+    def _observe_review_status(self, data):
+        review = self._dispense_review
+        cmd = review.command
+        raw = data.get("Dispense_result")
+        # Ordinary session handling is disabled during shutdown. A late
+        # contradiction is still evidence until the new session is proven.
+        if (cmd.param3 != self._regulator_session and isinstance(raw, dict)
+                and (raw.get("session"), raw.get("sequence")) == (cmd.param3, cmd.command_number)
+                and not cmd.dispense_conflict):
+            try:
+                observed = DispenseResult(**raw)
+                if observed != cmd.dispense_result:
+                    self._latch_dispense_conflict(cmd, observed)
+            except Exception as exc:
+                self._dispense_review = None
+                self._handle_transport_fault(f"Late dispense conflict. {exc}", fault_code="dispense_unverified")
+                return
+        seq = review.ack_sequence
+        if seq is None:
+            return
+        if ("Dispense_result" in data or data.get("__host_rx_generation") != review.generation
+                or data.get("__host_rx_sequence", 0) <= review.ack_frame
+                or (data.get("Regulator_motion") or {}).get("session") != self._regulator_session
+                or any(data.get(k) != seq for k in (
+                    "Last_accepted", "Current_command", "Last_completed", "Last_retired"))
+                or data.get("Transport_paused") != 0 or data.get("Pause_watermark_reached") != 0):
+            review.idle_confirmed = False
+        elif "cmd_depth" in data:
+            review.idle_confirmed = self._regulator_queue_empty(data)
+
+    def _release_dispense_review(self):
+        review = self._dispense_review
+        if (not review.idle_confirmed or self._queue_gap_repair
+                or self.array_recovery_boundary() != (self._regulator_session, review.ack_sequence)
+                or not self._review_reader_clean(review)):
+            return
+        cmd = review.command
         close, cmd.close_dispense_observation = cmd.close_dispense_observation, None
         try:
             close()
         except Exception as exc:
-            # Never interrupt shutdown or retry the decision against a reload.
-            self.error_occurred.emit("Could not finalize interrupted dispense evidence. "
-                                     f"Keep the plate on hold and preserve its folder. {exc}")
+            cmd.dispense_save_failed = True
+            self._handle_transport_fault(
+                "Could not finalize interrupted dispense evidence. "
+                f"Keep the plate on hold and preserve its folder. {exc}",
+                fault_code="dispense_unverified")
+            return
+        self._dispense_review = None
 
     def _latch_dispense_conflict(self, cmd, result):
         # Latch before any I/O. A later repeat of either observation
@@ -7424,6 +7550,9 @@ class Machine(QObject):
             cmd.dispense_writer(cmd.dispense_result)
             cmd.dispense_save_failed = False
             cmd.dispense_writer = None
+            if cmd.close_dispense_observation and cmd.dispense_reader_generation is not None:
+                self._dispense_review = _DispenseReview(
+                    cmd, cmd.dispense_reader_generation, cmd.dispense_received_ns, self.port)
         # File I/O can release the GIL. A new status or partial frame may
         # have arrived while the checkpoint was being committed.
         if cmd.dispense_result.success and self._dispense_drain_ready(cmd):
@@ -7456,9 +7585,8 @@ class Machine(QObject):
                                              fault_code="dispense_unverified")
                 return
         if cmd.dispense_cleared:
-            self._close_dispense_observation(cmd)
-            if cmd.close_dispense_observation:
-                return  # More input arrived during the write. Keep the live owner.
+            if not self._dispense_drain_ready(cmd):
+                return
             # CLEAR retires queue work. It does not stop the MCU reporting
             # the last accepted command. Keep an evidence-only reference.
             if cmd.dispense_result:
@@ -8018,6 +8146,8 @@ class Machine(QObject):
             # Even a late result proves reader liveness. It cannot release a
             # fault or reconcile the command queue without matching evidence.
             self._mark_mcu_rx("status", data.get("__host_rx_monotonic_ns"))
+            if self._dispense_review:
+                self._observe_review_status(data)
             if not self._observe_regulator_status(data):
                 return
             # CLEAR retires accepted work without rewinding the session.
@@ -8147,6 +8277,9 @@ class Machine(QObject):
         _xy_rehome_authorized=False,
     ):
         """Add a command to the queue."""
+        if self._dispense_review and command_type in DISPENSE_COMMAND_TYPES:
+            self.error_occurred.emit("Interrupted dispense on hold. Verify machine recovery before dispensing.")
+            return False
         # if self.board is None:
         #     print('No board connected')
         #     return False
@@ -8246,6 +8379,8 @@ class Machine(QObject):
         # Also fence the gap-repair path. Retrying the same sequence is
         # safe under the existing MCU duplicate suppression.
         pending = self._pending_dispense
+        if self._dispense_review and command.command_type in DISPENSE_COMMAND_TYPES:
+            return False
         if pending and command.command_number > pending.command_number:
             return False
         if getattr(command, "tracked_dispense", False):
@@ -8951,6 +9086,8 @@ class Machine(QObject):
         Fill the transport window with locally queued commands.
         """
         self._settle_buffered_dispense()
+        if self._dispense_review:
+            self._release_dispense_review()
         if self._clear_unconfirmed or self._pending_clear_request or self._waiting_for_post_clear_status:
             return
         if getattr(self, "regulator_motion_fault", None):
