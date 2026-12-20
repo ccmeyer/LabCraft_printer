@@ -93,6 +93,13 @@ Only `startup` and `sustained` are connected to the existing
 Use its timed wrapper and exact recorder bench revision for dry runs and
 authorized collection. The offline CLI has no hardware switch.
 
+The first candidate SAFE uses the [shared Pressure v2 startup](../../../docs/pi_development_workflow_plan.md#shared-pressure-v2-startup)
+on the reviewed image. Recipes own only the workload and its assertions.
+Do not add a HELLO, startup delay, permit handling or recovery command to a
+case. App connection and regulator startup still exercise the real controller.
+See the [framework audit](../../../docs/hil_6e3b1_audit.md) before adding a
+new adapter.
+
 1. Windows expands the recipe. [Admission](attended.py) checks it against the
    independently maintained command list. The Pi checks the plan identity
    from its own checkout before flashing. The single-use permit binds it to

@@ -540,6 +540,15 @@ def pi_boot_id():
         return None
 
 
+def collector_env():
+    """Only the supervisor can add a startup flag or a permit for this child."""
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    for key in ("LABCRAFT_PASSIVE_STARTUP", "LABCRAFT_DFU_PERMIT", "LABCRAFT_SERVICE_PERMIT",
+                "LABCRAFT_APP_MCU_PERMIT", "LABCRAFT_MOTION_PERMIT", "LABCRAFT_PRESSURE_PERMIT"):
+        env.pop(key, None)
+    return env
+
+
 def run_stage(request, *, role, artifact, session, permit=None, device_witness=None, expected_stamp=None,
               collector_only=False):
     stage_dir = session / role
@@ -564,13 +573,14 @@ def run_stage(request, *, role, artifact, session, permit=None, device_witness=N
         command = stage_command(request, artifact=artifact, stage_dir=stage_dir)
     if "FULL" in command or any("selector" in item or "camera" in item for item in command):
         raise RuntimeError("Internal refusal: generated command is not plain SAFE.")
-    env = dict(os.environ)
+    env = collector_env()
     env["PATH"] = str(Path(request["shared_python"]).parent) + os.pathsep + env.get("PATH", "")
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env.pop("LABCRAFT_DFU_PERMIT", None)
-    env.pop("LABCRAFT_PASSIVE_STARTUP", None)
-    passive_startup = (role == "candidate-1" and request.get("production_service_id")
-                       and sha_file(artifact) == HIL6E_RECORDER_IMAGE)
+    digest = sha_file(artifact)
+    passive_startup = (role == "candidate-1" and not collector_only and pressure_profile(
+        request["action"], digest, production_service=bool(request.get("production_service_id"))
+    )["candidate_waits_for_idle_status"])
+    if passive_startup and expected_stamp is None:
+        raise ValueError("Missing candidate SAFE build identity")
     if passive_startup:
         env["LABCRAFT_PASSIVE_STARTUP"] = "1"
     if permit:
@@ -587,7 +597,7 @@ def run_stage(request, *, role, artifact, session, permit=None, device_witness=N
         "status": "failed",
         "started_at_utc": started,
         "artifact_path": str(artifact),
-        "artifact_sha256": sha_file(artifact),
+        "artifact_sha256": digest,
         "command": command,
         "exit_code": None,
         "log_path": str(log_path),
@@ -651,8 +661,8 @@ def run_stage(request, *, role, artifact, session, permit=None, device_witness=N
             stage["live_build_stamp"] = pilot_live_stamp(payload, expected_stamp)
             if passive_startup:
                 check, = [c for c in payload["host_checks"] if c["name"] == "passive_startup_status"]
-                verify_passive_startup(check, payload["run_id"])
                 stage["passive_startup"] = check
+                verify_candidate_startup(stage, payload["run_id"])
         except (ValueError, TypeError, KeyError, OSError) as exc:
             stage.update(status="failed", identity_error=str(exc))
     try:
@@ -1085,11 +1095,10 @@ def execute_firmware(request, owner):
                                      hil=pressure_trial.identity())
                         pressure_trial.require_binding(bound)
                     token = app_mcu_session.issue(owner, bound)
-                    env = dict(os.environ, QT_QPA_PLATFORM="offscreen",
-                               XDG_CACHE_HOME=str(folder / "cache"), XDG_CONFIG_HOME=str(folder / "config"),
-                               XDG_DATA_HOME=str(folder / "data"), PYTHONDONTWRITEBYTECODE="1")
+                    env = collector_env()
+                    env.update(QT_QPA_PLATFORM="offscreen", XDG_CACHE_HOME=str(folder / "cache"),
+                               XDG_CONFIG_HOME=str(folder / "config"), XDG_DATA_HOME=str(folder / "data"))
                     env["LABCRAFT_SERVICE_PERMIT" if service else "LABCRAFT_APP_MCU_PERMIT"] = token
-                    env.pop("LABCRAFT_DFU_PERMIT", None)
                     try:
                         entry = ("import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); "
                                  "runpy.run_module(sys.argv.pop(1),run_name='__main__')")
@@ -1144,9 +1153,8 @@ def execute_firmware(request, owner):
                                                     performance=not motion and performance_image(binding[1]),
                                                     ordinal=ordinal, qualification=request.get("pressure_trains", 1) > 1,
                                                     reduced_home=request.get("reduced_home", False), staged_home=request.get("staged_home"))
-                    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+                    env = collector_env()
                     env["LABCRAFT_MOTION_PERMIT" if motion else "LABCRAFT_PRESSURE_PERMIT"] = token
-                    env.pop("LABCRAFT_DFU_PERMIT", None)
                     try:
                         proc = run(["/usr/bin/setpriv", "--no-new-privs", "--", request["shared_python"],
                                     "-B", str(runner / "tools/attended_pressure.py"), owner.id, str(folder), *(["motion-2019" if envelope else "motion-2002"] if motion else [])],
@@ -1560,7 +1568,7 @@ def firmware_session(request, attendance_fd=None):
         previous_state = previous_report["firmware_state_after"]["sha256"]
         duration = min(duration, prior["expires_at_boottime_s"] - hil_clock())
     with PiHilSession.open(root, key, grant, boot=pi_boot_id(), clock=hil_clock,
-                           duration=duration, reserve=600 if pilot else 400,
+                           duration=duration, reserve=PILOT_RECOVERY_RESERVE_S if pilot else 400,
                            recovery_binding=recovery, recovery_only=request["action"] == "restore-released") as owner:
         owner.previous_comparison_state = previous_state
         if owner.previous_sessions:
@@ -2244,13 +2252,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             if regulators:
                 sequence = ["candidate SAFE", "verify retained print limit", "confirm Clear Queue",
                             "confirm Rehome Regulators", "same-image SAFE witness", "release SAFE"]
+            profile = pilot_contract.pressure_profile(
+                args.action, plan[0]["sha256"], production_service=bool(args.production_service_id))
             print(json.dumps({"action": args.action, "sequence": sequence,
+                              "candidate_waits_for_idle_status": profile["candidate_waits_for_idle_status"],
                               **({"hil_pressure": pressure_preview} if args.action in pilot_contract.APP_PRESSURE else {}),
                               **({"optimized_session": pilot_contract.LC001_OPTIMIZED_SESSION,
                                   "leg_transaction": comparison_key} if comparison_key else {}),
                               "target_policy": pilot_contract.LC001_WIRED_POLICY if args.bench_mode else "rom-serial-and-port",
                               "machine_uuid": args.pilot_machine_uuid, "candidates": plan,
-                              "release": args.released_tag, "recovery_reserve_s": 600}, indent=2))
+                              "release": args.released_tag, "recovery_reserve_s": pilot_contract.PILOT_RECOVERY_RESERVE_S}, indent=2))
             return 0
         if args.status_of or args.close_of:
             print("DRY RUN Pi session close signal" if args.close_of else "DRY RUN read-only Pi session receipt lookup")
@@ -2547,6 +2558,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             and pre_invariant == post_invariant
             else "failed"
         )
+        if pilot and report["status"] == "passed":
+            pilot_contract.campaign_startup(remote_result, args.action, report["pilot_candidates"][0]["sha256"],
+                                            production_service=bool(args.production_service_id))
         report["timing"] = timing.snapshot()
         workflow._atomic_json(report_path, report)
         print(f"Firmware {args.action}: {report['status'].upper()}")

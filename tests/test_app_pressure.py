@@ -23,6 +23,7 @@ from test_pressure_performance_log import log
 from tools.qualification import app_pressure as pressure, app_pressure_report as report
 from test_hil_safe_pilot import bench, pilot, contract, firmware
 from test_timed_safe_pilot import campaign
+from test_passive_startup import bind_startup, simulate_startup
 from tools.qualification import app_mcu_report, app_mcu_session
 from tools.qualification.hil import attended, cases, evidence
 
@@ -141,6 +142,8 @@ def test_replay_on_windows(campaign, tmp_path, qapp, monkeypatch, action, fault)
     v2 = (fault or "").startswith("v2")
     image = contract.HIL6E_RECORDER_IMAGE if v2 else contract.M45_RECORDER_IMAGE
     candidate["artifact_sha256"] = image
+    if v2:
+        bind_startup(candidate, 11)
     if v2 and fault != "v2_stamp":
         candidate["live_build_stamp"] = contract.HIL6E_RECORDER_STAMP
     campaign.args.candidate_image = contract.M45_RECORDER_IMAGE if fault == "v2_preflight" else image
@@ -221,6 +224,12 @@ def test_replay_on_windows(campaign, tmp_path, qapp, monkeypatch, action, fault)
     result = evidence.replay(case, folder)
     assert result["source"] == "archived" and result["status"] in ("passed", "review"), result.get("error")
     if v2:
+        assert timing["passive_startup"] == candidate["passive_startup"]["details"]
+        tampered = copy.deepcopy(timing)
+        tampered["passive_startup"]["wait_us"] += 1
+        (folder / "timing.json").write_text(json.dumps(tampered))
+        assert "startup evidence" in evidence.replay(case, folder)["error"]
+        (folder / "timing.json").write_text(json.dumps(timing))
         assert result["peak_windows"] == timing["hil"]["peak_windows"]
         if pairs:
             assert result["status"] == "review" and result["peak_windows"]["adjacent"]["over"] == 1
@@ -254,13 +263,15 @@ def test_replay_on_windows(campaign, tmp_path, qapp, monkeypatch, action, fault)
 
 
 @pytest.mark.parametrize("action", [report.STARTUP, report.SUSTAINED])
-@pytest.mark.parametrize("fault", [None, "revoke", "retest-reboot", "bad_trace", "plan_mismatch", "v2"])
+@pytest.mark.parametrize("fault", [None, "revoke", "retest-reboot", "bad_trace", "plan_mismatch", "v2", "missing-startup"])
 def test_app_bench_restoration(pilot, bench, qapp, tmp_path, monkeypatch, action, fault):
     key = str(uuid4())
     digest = hashlib.sha256(pilot.corrected).hexdigest()
-    pin = "HIL6E_RECORDER_IMAGE" if fault == "v2" else "M45_RECORDER_IMAGE"
+    v2 = fault in ("v2", "missing-startup")
+    pin = "HIL6E_RECORDER_IMAGE" if v2 else "M45_RECORDER_IMAGE"
     monkeypatch.setitem(pilot.worker, pin, digest)
     monkeypatch.setattr(contract, pin, digest)
+    monkeypatch.setenv("LABCRAFT_PASSIVE_STARTUP", "1")
     if fault == "v2":
         fault = None
     monkeypatch.setitem(pilot.worker, "time", SimpleNamespace(**{**vars(time), "sleep": lambda _: None}))
@@ -273,7 +284,11 @@ def test_app_bench_restoration(pilot, bench, qapp, tmp_path, monkeypatch, action
 
     def dispatch(command, **kw):
         if "tools.qualification.app_mcu_session" not in command:
-            return run(command, **kw)
+            result = run(command, **kw)
+            simulate_startup(command, kw, v2, fault)
+            return result
+        assert "LABCRAFT_PASSIVE_STARTUP" not in kw["env"]
+        assert fault != "missing-startup", "app launch after missing first SAFE evidence"
         assert kw["owned_group"] and "LABCRAFT_DFU_PERMIT" not in kw["env"]
         with closing(sqlite3.connect(root / "sessions.sqlite")) as db:
             permit = app_mcu_session.Permit(db, key, kw["env"]["LABCRAFT_APP_MCU_PERMIT"])
@@ -309,6 +324,12 @@ def test_app_bench_restoration(pilot, bench, qapp, tmp_path, monkeypatch, action
     if fault == "plan_mismatch":
         assert code != 0 and not pilot.dispatched
         assert "Windows and Pi pressure plans differ" in json.dumps(remote)
+        return
+    if fault == "missing-startup":
+        assert code != 0 and action.replace("-", "_") not in remote
+        assert pilot.dispatched == [pilot.corrected, pilot.release]
+        assert remote["final_evidence_verified"] and remote["final_firmware_role"] == "released"
+        assert remote["stages"][0]["status"] == "failed"
         return
     probe = remote[action.replace("-", "_")]
     assert (code == 0) == (fault is None), probe.get("error")

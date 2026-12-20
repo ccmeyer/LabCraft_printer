@@ -58,9 +58,11 @@ HIL6E_RECORDER_IMAGE = "147be650f9ad5ed2511495b4069f6f548db5942a52b36e1b573d407a
 HIL6E_RECORDER_STAMP = "Dec 19 2026 20:17:16"
 
 
-# Only the initial, plain SAFE of the inhibited Pressure v2 service campaign.
+# "passive_startup" names the non-actuating first SAFE exchange in receipts,
+# including the one before a powered workload. Keep the original 3a schema.
 # This status has no optional app extensions. Require a complete chunk from the
 # pinned Comm.cpp layout, including an idle queue and cleared pause state.
+PILOT_RECOVERY_RESERVE_S = 600
 PASSIVE_STARTUP_TIMEOUT_US = 1_000_000
 _STATUS_TAIL = (
     (0x52, 4), (0x51, 4), (0x53, 4), (0x54, 4), (0x55, 4), (0x56, 1), (0x57, 1),
@@ -111,6 +113,60 @@ def verify_passive_startup(check, run_id):
     if chunks not in (["queue"], ["position", "queue"]):
         raise ValueError("Missing ordered idle queue status")
     return details
+
+
+def pressure_profile(action, image, *, production_service=False):
+    """Derive the first SAFE and recorder policy after independent fixture admission.
+
+    The pinned image has the plain two-chunk status layout above. Neither a
+    recorder version alone nor an unrelated pilot carrying it opts into this.
+    """
+    pressure = (action in APP_PRESSURE or action == "attended-2104"
+                or (action == "safe-pilot" and production_service))
+    capture = pressure and performance_image(image)
+    return dict(cp2102_capture=capture, recorder_version=recorder_version(image) if capture else None,
+                candidate_waits_for_idle_status=pressure and image == HIL6E_RECORDER_IMAGE)
+
+
+def verify_candidate_startup(stage, prior_run_id):
+    """Bind the idle status to the first SAFE, never a probe, retest or release."""
+    safe = stage.get("safe_validation") or {}
+    captured = stage.get("collector_evidence") or {}
+    if (not isinstance(safe, dict) or not isinstance(captured, dict)
+            or stage.get("role") != "candidate-1" or stage.get("artifact_sha256") != HIL6E_RECORDER_IMAGE
+            or safe.get("profile") != "SAFE" or safe.get("status") != "passed"
+            or safe.get("result_count") != 30 or not captured.get("sha256")
+            or safe.get("report_sha256") != captured["sha256"]
+            or any(type(row.get("run_id")) is not int or row["run_id"] != prior_run_id
+                   for row in (safe, captured))):
+        raise ValueError("Startup evidence differs from the first candidate SAFE")
+    return verify_passive_startup(stage.get("passive_startup"), prior_run_id)
+
+
+def campaign_startup(remote, action, image, *, production_service=False):
+    """Recompute the policy locally. A missing remote field must never opt out."""
+    profile = pressure_profile(action, image, production_service=production_service)
+    if not profile["candidate_waits_for_idle_status"]:
+        return {}
+    key = "production_service" if production_service else action.replace("-", "_")
+    stages = remote.get("stages")
+    probe = remote.get(key)
+    if (not isinstance(stages, list) or not stages or not isinstance(stages[0], dict)
+            or not isinstance(probe, dict)):
+        raise ValueError("Missing candidate SAFE or pressure workload")
+    return {"passive_startup": verify_candidate_startup(stages[0], probe.get("prior_run_id"))}
+
+
+def verify_v2_restoration(remote, release, final_state):
+    """Same v2 restoration evidence for live assessment and archived app replay."""
+    stages = remote["stages"]
+    if ([s["role"] for s in stages] != ["candidate-1", "released-restore"]
+            or stages[-1]["artifact_sha256"] != release or any(s["status"] != "passed" for s in stages)
+            or remote["final_evidence_verified"] is not True or remote["final_firmware_role"] != "released"
+            or remote["bench_exit"]["result"]["restored"] is not True
+            or not final_state or remote["firmware_state_after"]["sha256"] != final_state
+            or remote["bench_exit"]["result"]["released_state_sha256"] != final_state):
+        raise ValueError("Unverified v2 release restoration")
 
 
 def app_pressure_preview(action, image):
@@ -383,6 +439,6 @@ def pilot_seconds_left(expires):
     if deadline.utcoffset() != timezone.utc.utcoffset(None):
         raise ValueError("Pilot expiry must be absolute UTC")
     remaining = (deadline - datetime.now(timezone.utc)).total_seconds()
-    if not 600 < remaining <= 2700:
+    if not PILOT_RECOVERY_RESERVE_S < remaining <= 2700:
         raise ValueError("Pilot expiry must allow the 600 s recovery reserve and be within 45 minutes")
     return remaining

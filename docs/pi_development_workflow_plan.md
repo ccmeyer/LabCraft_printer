@@ -942,29 +942,48 @@ build stamp and SAFE 30/30. The Pi then admits four fixed SAFE requests.
 | 2090 | TMC2208 initialization snapshot with the expected register settings, four successful writes at initialization and zero failures. This check reads the snapshot with motor power inhibited. |
 | 1049 | Exactly one failed result named `unsupported_diagnostic` with `gate=production_selector`, the matching DONE counts and clean transport teardown. The raw collector exits 2. The qualification counts this explicit refusal as a pass. |
 
-**HIL-6E.3a controlled repeat.** The original Pressure v2 candidate SAFE
-on `21bc18a8` had a 22.858 ms print sample interval and 13.245 ms dispatch.
-Retain that review against the 20 ms and 12 ms thresholds. Keep powered tests
-on hold. A new passive campaign needs its own preflight and attended grant.
+#### Shared Pressure v2 startup
 
-Only the first SAFE of a passive service pilot on the exact v2 image uses
-the new host wait. The supervisor pins the contract and selects it internally.
-The collector reads through each frame boundary, checks the matching HELLO
-acknowledgment, then allows one second for a complete idle queue status.
-A matching normal boot report may precede status. A position chunk alone
-cannot release START. Corruption, unexpected traffic, a busy or paused
-controller, a backlog at the queue status or expiry stops the attempt before
-START. The supervisor still restores the released image. The four selectors,
-same-boot witness, release SAFE and other campaigns keep their original timing.
+HIL-6E.3b.1 uses the same initial plain SAFE for inhibited passive service,
+standard open-air 2104, app regulator startup and sustained app dispensing.
+[The profile](../tools/hil_pilot_contract.py) uses the action and pinned
+Pressure v2 digest. Both preview paths show `candidate_waits_for_idle_status`.
+Confirm it is true for these four actions. The timed preview also requires
+`recorder_version: 2` and `cp2102_capture: true`. No operator option,
+recipe field or request flag overrides the selection. All four grants,
+fixture conditions and command allowlists stay separate.
 
-The candidate report adds a `passive_startup_status` host check. The Pi
-verifies the run ID, elapsed microseconds and ordered status payloads and
-retains the check in the stage receipt. Windows checks these against the SAFE
-run and service binding and saves `passive_startup` in `timing.json`.
-Keep both original and repeat results. A clean repeat would support a timing
-hypothesis without proving the cause of either peak. Roll back the host
-experiment by selecting the original bench revision for a separately
-authorized session. Do not change the Pressure image or review thresholds.
+Only candidate-1 uses the wait. The supervisor clears inherited permits
+and startup settings before preparing each collector. The collector reads
+to frame boundaries, checks the matching HELLO acknowledgment and allows
+one second for complete idle queue status. A matching normal boot report
+may precede status. A position chunk alone cannot release START. Invalid
+framing, unexpected traffic, busy or paused state, backlog after queue
+status or expiry refuses START. Missing or inconsistent startup evidence
+blocks the subsequent workload. Preserve the recovery reserve and require
+verified restoration after flashing even on failure.
+
+The original `passive_startup_status` host check and `passive_startup`
+receipt field refer to the non-actuating initial SAFE in every eligible
+campaign. The supervisor requires one matching check and binds the run ID,
+ordered status payloads and wait duration to the SAFE validation and collector
+report. Windows verifies this binding against the workload's prior SAFE run.
+The timed runner saves the details in `timing.json`. V2 app replay also
+requires those details to agree. Preserve old receipts with their original
+verdicts. Never substitute the subsequent probe, witness or release SAFE.
+
+Other builds, generic pilots, individual selectors, FULL, app connections,
+same-image witnesses and release SAFE keep their previous behavior.
+See the [audit and rollback](hil_6e3b1_audit.md) for the boundaries.
+
+**History.** The original passive candidate on `21bc18a8` recorded a
+22.858 ms print gap and 13.245 ms dispatch against 20 ms and 12 ms limits.
+The accepted passive repeat on `f2e06f8d` used the host wait and measured
+11.000 ms and 1.384 ms. On that revision 2104 still used the original
+startup and measured 22.852 ms and 13.240 ms. Its active results were
+accepted separately. Both startup flags remain open. No threshold changed.
+
+#### Passive service sequence
 
 Each check uses its own run ID. The Pi journals the single-use permit and checks
 it before each HELLO and START. The suite stops at the first failed check.

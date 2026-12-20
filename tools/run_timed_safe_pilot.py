@@ -257,11 +257,11 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                     or (not idle and not app_action and probe["motion_validation" if motion else "pressure_validation"]["report_sha256"] != probe["collector_evidence"]["sha256"])):
                 raise ValueError("Missing candidate qualification or verified release/host restoration")
             if stages[0]["artifact_sha256"] == contract.HIL6E_RECORDER_IMAGE:
-                if (any(s["status"] != "passed" for s in stages)
-                        or remote["bench_exit"]["result"]["released_state_sha256"] != record["final_released_state_sha256"]):
-                    raise ValueError("Unverified v2 release restoration")
+                contract.verify_v2_restoration(remote, wired.RELEASE, record["final_released_state_sha256"])
             if getattr(args, "candidate_image", None) and stages[0]["artifact_sha256"] != args.candidate_image:
                 raise ValueError("Returned image differs from local preflight")
+            record.update(contract.campaign_startup(remote, pilot_step, stages[0]["artifact_sha256"],
+                                                    production_service=bool(service)))
             if app_action:
                 report = probe["app_report"]
                 bound = report["binding"]
@@ -294,11 +294,6 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                 required = load_manifest(analyzer.SUITE).required_host_checks
                 if service:
                     witness = probe["qualification_raw"]
-                    if stages[0]["artifact_sha256"] == contract.HIL6E_RECORDER_IMAGE:
-                        if stages[0]["safe_validation"]["run_id"] != probe["prior_run_id"]:
-                            raise ValueError("Passive startup run differs from the first SAFE validation")
-                        record["passive_startup"] = contract.verify_passive_startup(
-                            stages[0].get("passive_startup"), probe["prior_run_id"])
                     ids = [r["details"]["run_id"] for r in rows] + [probe["prior_run_id"], witness["run_id"]]
                     if (len(set(ids)) != len(ids) or not contract.service_image_allowed(stages[0]["artifact_sha256"])
                             or observed["binding"]["suite"] != analyzer.SUITE
@@ -487,7 +482,8 @@ def main(argv=None):
     started = time.monotonic()
     started_utc = datetime.now(timezone.utc).isoformat()
     parser = argparse.ArgumentParser(description=__doc__, epilog=(
-        "Pressure recorder format is fixed by the candidate SHA-256. Review cp2102_capture and "
+        "Pressure recorder format is fixed by the candidate SHA-256. Review cp2102_capture, "
+        "candidate_waits_for_idle_status and "
         "recorder_version in the dry run. For v2, preserve the complete numbered shutdown log."))
     parser.add_argument("--pi-host", required=True)
     parser.add_argument("--ssh-identity-file", type=Path)
@@ -553,51 +549,50 @@ def main(argv=None):
             raise ValueError("The local release differs from the matched legacy fixture")
         if not candidate and {i["commit"]: i["sha256"] for i in images} != CANDIDATES:
             raise ValueError("Candidate images differ from the recorded comparison")
-        args.capture_performance = bool((args.app_action or args.production_service_candidate or args.open_air_candidate)
-                                        and contract.performance_image(images[0]["sha256"]))
         args.candidate_image = images[0]["sha256"] if candidate else None
-        version = contract.recorder_version(args.candidate_image) if args.capture_performance else None
+        action = args.app_action or ("attended-2104" if args.open_air_candidate else "safe-pilot")
+        profile = contract.pressure_profile(action, args.candidate_image,
+                                            production_service=bool(args.production_service_candidate))
+        args.capture_performance = profile["cp2102_capture"]
         if args.app_action:
             sequence = contract.app_pressure_preview(args.app_action, images[0]["sha256"])
             if args.dry_run:
                 print(json.dumps(dict(run_id=args.run_id, action=args.app_action, images=images, release=RELEASE_TAG,
-                                      cp2102_capture=True, recorder_version=version, sequence=sequence, recovery_reserve_s=600,
+                                      **profile, sequence=sequence, recovery_reserve_s=contract.PILOT_RECOVERY_RESERVE_S,
                                       hil_pressure=pressure_trials.select(args.app_action).preview()), indent=2))
                 return 0
         if args.dry_run:
             if args.production_service_candidate:
                 print(json.dumps({"run_id": args.run_id, "suite": production_service.SUITE, "images": images,
-                    "cp2102_capture": args.capture_performance, "recorder_version": version,
-                    "candidate_waits_for_idle_status": version == 2,
+                    **profile,
                     "release": RELEASE_TAG, "sequence": ["candidate SAFE", *production_service.CASES,
-                    "same-image SAFE witness", "release SAFE"], "recovery_reserve_s": 600}, indent=2))
+                    "same-image SAFE witness", "release SAFE"], "recovery_reserve_s": contract.PILOT_RECOVERY_RESERVE_S}, indent=2))
                 return 0
             if args.envelope_candidate:
                 print(json.dumps(dict(run_id=args.run_id, action="attended-2019", images=images, selector=2019,
                     sequence=["candidate SAFE", "confirm fixture", "SAFE probe", "2012 + 2013", "confirm long Z",
                               "2015 + 2016", "confirm standstill and inhibited power", "release SAFE"],
-                    recovery_reserve_s=600), indent=2))
+                    recovery_reserve_s=contract.PILOT_RECOVERY_RESERVE_S), indent=2))
                 return 0
             if args.motion_candidate:
                 print(json.dumps({"run_id": args.run_id, "action": "attended-2002", "images": images, "release": RELEASE_TAG,
                     "selector": 2002, "sequence": ["candidate SAFE", "SAFE motion probe", "home Z/X/Y",
-                    "XY 400/100/200 with one rejected return post", "release SAFE"], "recovery_reserve_s": 600}, indent=2))
+                    "XY 400/100/200 with one rejected return post", "release SAFE"], "recovery_reserve_s": contract.PILOT_RECOVERY_RESERVE_S}, indent=2))
                 return 0
             if args.app_mcu_candidate:
                 print(json.dumps({"run_id": args.run_id, "suite": app_mcu_report.SUITE, "images": images,
                     "sequence": ["candidate SAFE", app_mcu_report.RECONNECT, app_mcu_report.CLEAR,
-                                 "same-image SAFE witness", "release SAFE"], "recovery_reserve_s": 600}, indent=2))
+                                 "same-image SAFE witness", "release SAFE"], "recovery_reserve_s": contract.PILOT_RECOVERY_RESERVE_S}, indent=2))
                 return 0
             if args.open_air_candidate:
                 print(json.dumps({"run_id": args.run_id, "action": "attended-2104", "images": images, "release": RELEASE_TAG,
-                    "selector": 2149, "train_count": args.pressure_trains, "cp2102_capture": args.capture_performance,
-                    "recorder_version": version,
+                    "selector": 2149, "train_count": args.pressure_trains, **profile,
                     "staged_home": args.staged_home,
                     "reduced_home_channels": (["refuel", "print"][:args.pressure_trains] if args.reduced_home else []),
                     "sequence": ["candidate SAFE", *(["SAFE selector probe",
                     ("home both, " + contract.staged_description(args.staged_home)
                      if args.staged_home else "home both regulators and run open-air 2104"), "verify idle, export and check samples and events"] * args.pressure_trains),
-                    "release SAFE"], "recovery_reserve_s": 600}, indent=2))
+                    "release SAFE"], "recovery_reserve_s": contract.PILOT_RECOVERY_RESERVE_S}, indent=2))
                 return 0
             print(json.dumps({"run_id": args.run_id, "phases": STEPS, "images": images, "release": RELEASE_TAG,
                               **({"selector": 1049, "sequence": ["candidate SAFE", "count-only pressure diagnostic", "release SAFE"]}

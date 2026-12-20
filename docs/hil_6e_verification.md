@@ -112,12 +112,16 @@ Run focused checks in a prepared Windows worktree with disposable test data.
 From the clean bench child only, preview the four **separate** campaigns.
 These previews read local Git objects. Each must select the pinned Pressure
 digest, version 2, CP2102 observation and a 600-second recovery reserve.
+From HIL-6E.3b.1 onward, all four previews must also show
+`candidate_waits_for_idle_status: true`. See the [framework audit](hil_6e3b1_audit.md).
+Use a confirmed Pi address for any subsequent authorized work. The example
+below is offline.
 
 ```powershell
 $candidate = git rev-parse HEAD
 foreach ($action in 'production-service','open-air','startup','sustained') {
     $option = "--$action-candidate"
-    .\env\Scripts\python.exe -B tools\run_timed_safe_pilot.py $option $candidate --pi-host 192.168.0.78 --run-id ([guid]::NewGuid().ToString()) --dry-run
+    .\env\Scripts\python.exe -B tools\run_timed_safe_pilot.py $option $candidate --pi-host offline.invalid --run-id ([guid]::NewGuid().ToString()) --dry-run
 }
 ```
 

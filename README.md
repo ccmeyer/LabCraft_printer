@@ -801,9 +801,11 @@ on the same inhibited fixture, use a pinned Production or Pressure candidate and
 .\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host 192.168.0.51 --run-id $run --production-service-candidate $candidate --output-root $evidence --dry-run
 ```
 
-For the HIL-6E Pressure v2 passive repeat, the preview shows
-`candidate_waits_for_idle_status: true`. Only the first candidate SAFE waits for
-an idle queue status after HELLO. See the [startup check and evidence](docs/pi_development_workflow_plan.md#passive-production-checks).
+For HIL-6E Pressure v2 passive service, standard 2104, app startup and
+app sustained, the timed preview must show `candidate_waits_for_idle_status: true`.
+Only the first candidate SAFE waits for idle queue status after HELLO.
+See the [shared startup contract](docs/pi_development_workflow_plan.md#shared-pressure-v2-startup)
+and [framework audit](docs/hil_6e3b1_audit.md).
 
 For the M4.5C and HIL-6E Pressure images, `cp2102_capture: true` means the attended run
 also needs the separate USART1 debug cable connected to the Pi. Confirm the

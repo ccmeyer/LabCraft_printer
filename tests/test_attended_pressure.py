@@ -19,6 +19,7 @@ import pytest
 
 from test_hil_safe_pilot import bench, pilot, contract, control, firmware
 from test_pressure_cadence_report import report as cadence_report
+from test_passive_startup import bind_startup, simulate_startup
 from test_timed_safe_pilot import campaign, runner
 from test_run_selftest_trace import (_bye_ack, _bye_done, _hello_ack, _queue_ack,
                                     _selftest_done, _selftest_result_metrics, _selftest_result_trace)
@@ -356,11 +357,19 @@ def test_reduced_home_grant_is_exclusive():
 @pytest.mark.parametrize(("motion", "fault"), [
     (motion, fault) for motion in (False, True)
     for fault in (None, "probe", "boot", "revoke-home", "revoke-pressure", "expire-home", "expire-pressure", "uart-loss")
-] + [(False, fault) for fault in ("perf", "perf-bad-bye", "old-build", "old-timers", "changed-capability", "missing", "conflict",
+] + [(False, fault) for fault in ("v2", "duplicate-startup", "perf", "perf-bad-bye", "old-build", "old-timers", "changed-capability", "missing", "conflict",
                                   "series", "series-loss", "series-wrong-channel", "series-missing-capability",
                                   "series-short-gap", "series-unfinished", "reduced", "reduced-pair",
                                   "reduced-wrong-port", "reduced-early", "reduced-guard")])
 def test_attended_dispatch_to_release(pilot, bench, cadence_report, monkeypatch, fault, motion):
+    v2 = fault in ("v2", "duplicate-startup")
+    if v2:
+        digest = hashlib.sha256(pilot.corrected).hexdigest()
+        monkeypatch.setitem(pilot.worker, "HIL6E_RECORDER_IMAGE", digest)
+        monkeypatch.setattr(contract, "HIL6E_RECORDER_IMAGE", digest)
+        monkeypatch.setenv("LABCRAFT_PASSIVE_STARTUP", "1")
+        if fault == "v2":
+            fault = "perf"
     scope = attended.MotionSession if motion else attended.PressureSession
     action = "attended-2002" if motion else "attended-2104"
     confirmation = contract.ATTENDED_2002 if motion else contract.ATTENDED_2104
@@ -413,6 +422,7 @@ def test_attended_dispatch_to_release(pilot, bench, cadence_report, monkeypatch,
         if any(str(part).endswith("attended_pressure.py") for part in command):
             assert command[:3] == ["/usr/bin/setpriv", "--no-new-privs", "--"]
             assert "LABCRAFT_DFU_PERMIT" not in kwargs["env"]
+            assert "LABCRAFT_PASSIVE_STARTUP" not in kwargs["env"]
             monkeypatch.setenv(scope.permit_env, kwargs["env"][scope.permit_env])
             if reduced:
                 port.resumes = 0
@@ -450,6 +460,7 @@ def test_attended_dispatch_to_release(pilot, bench, cadence_report, monkeypatch,
                 return subprocess.CompletedProcess(command, 1, "", str(exc))
             return subprocess.CompletedProcess(command, code, "", "")
         result = previous(command, **kwargs)
+        simulate_startup(command, kwargs, v2, fault)
         if "bash" in command:
             out = Path(command[command.index("--report") + 1])
             if out.parent.name == "candidate-1":
@@ -465,6 +476,12 @@ def test_attended_dispatch_to_release(pilot, bench, cadence_report, monkeypatch,
         f"--{action}-id", key, "--attended-confirmation", confirmation, "--pressure-trains", str(count),
         "--pilot-machine-uuid", pilot.uuid, "--execute", "--bench-mode", "--pilot-expires-utc", expiry)
     remote = report["remote_roundtrip"]
+    if fault == "duplicate-startup":
+        assert code != 0 and not port.starts and "attended_2104" not in remote
+        assert pilot.dispatched == [pilot.corrected, pilot.release]
+        assert remote["final_evidence_verified"] and remote["final_firmware_role"] == "released"
+        assert remote["stages"][0]["status"] == "failed"
+        return
     assert (code == 0) == (fault in (None, "perf", "series", "reduced", "reduced-pair")), remote.get(action.replace("-", "_"), remote)
     if fault == "perf":
         assert remote["attended_2104"]["probe_run_id"] not in (0, port.run)
@@ -682,7 +699,7 @@ def test_uncertain_uart_start_is_consumed_before_write(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("damage", [None, "changed-digest", "wrong-boot", "truncated", "reduced", "reduced-missing",
-                                     "v2", "v2-mismatch", "v2-review", "v2-incomplete", "v2-export"])
+                                     "v2", "v2-mismatch", "v2-review", "v2-incomplete", "v2-export", "v2-run"])
 def test_single_windows_command_collects_and_checks_open_air_timing(campaign, cadence_report, damage,
                                                                   tmp_path, monkeypatch):
     remote = campaign.pilot["remote_roundtrip"]
@@ -713,6 +730,9 @@ def test_single_windows_command_collects_and_checks_open_air_timing(campaign, ca
         from contextlib import nullcontext
         from tests.fakes.pressure_log import diagnostic_log
         campaign.args.capture_performance = True
+        bind_startup(remote["stages"][0], 11)
+        if damage == "v2-run":
+            remote["stages"][0]["collector_evidence"]["run_id"] = 12
         remote["attended_2104"].update(prior_run_id=11, probe_run_id=12)
         raw = diagnostic_log([11, 12, cadence_report["run_id"]])
         if damage == "v2-mismatch":
@@ -727,7 +747,10 @@ def test_single_windows_command_collects_and_checks_open_air_timing(campaign, ca
         path.write_bytes(raw.encode())
         monkeypatch.setattr(runner.performance, "capture", lambda *a: nullcontext(path))
     assert (campaign.run() == 0) == (damage in (None, "reduced", "v2")), campaign.result().get("error")
+    if damage == "v2-run":
+        assert "first candidate SAFE" in campaign.result()["error"]
     if damage == "v2":
+        assert campaign.result()["passive_startup"] == remote["stages"][0]["passive_startup"]["details"]
         assert campaign.result()["screening"] == dict(matched_trains=1, spans_us=[475000], median_us=475000, review=[])
     if damage == "v2-mismatch":
         assert "differ from the full trace" in campaign.result()["error"]
