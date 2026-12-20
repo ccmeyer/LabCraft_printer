@@ -1,4 +1,4 @@
-"""The first inhibited Pressure v2 SAFE must see an idle post-HELLO queue."""
+"""The first SAFE in each Pressure v2 campaign must see an idle post-HELLO queue."""
 import json
 from pathlib import Path
 import re
@@ -44,6 +44,31 @@ def status(chunk=0, busy=None):
 def startup_check(run):
     return {"name": "passive_startup_status", "pass": True,
             "details": {"run_id": run, "status_payloads": [status()[2:-2].hex()], "wait_us": 64000}}
+
+
+def bind_startup(stage, run_id):
+    stage["passive_startup"] = startup_check(run_id)
+    for key in ("safe_validation", "collector_evidence"):
+        stage[key]["run_id"] = run_id
+
+
+def simulate_startup(command, kw, enabled, fault=None):
+    """Fake only the collector output. The real worker must select and verify it."""
+    if "bash" not in command:
+        if "-u" in command:
+            assert "LABCRAFT_PASSIVE_STARTUP" not in kw["env"]
+        return
+    path = Path(command[command.index("--report") + 1])
+    gated = enabled and path.parent.name == "candidate-1"
+    assert kw["env"].get("LABCRAFT_PASSIVE_STARTUP") == ("1" if gated else None)
+    if gated and fault != "missing-startup":
+        raw = json.loads(path.read_bytes())
+        assert (Path(kw["cwd"]) / "tools/hil_pilot_contract.py").is_file()
+        check = startup_check(raw["run_id"] + (fault == "wrong-startup-run"))
+        raw["host_checks"].append(check)
+        if fault == "duplicate-startup":
+            raw["host_checks"].append(check)
+        path.write_text(json.dumps(raw))
 
 
 def collect(tmp_path, monkeypatch, incoming, *, delay=0, fragment=0, success=False):
@@ -147,3 +172,64 @@ def test_replay_rejects_incomplete_or_misbound_check(change):
     check["details"].update(change)
     with pytest.raises(ValueError):
         contract.verify_passive_startup(check, RUN)
+
+
+@pytest.mark.parametrize("action,service,eligible", [
+    ("safe-pilot", True, True), ("safe-pilot", False, False), ("attended-2104", False, True),
+    *((action, False, True) for action in contract.APP_PRESSURE),
+    ("attended-2019", False, False), ("attended-2002", False, False), ("roundtrip", False, False),
+])
+def test_startup_depends_on_scope_and_pinned_image(action, service, eligible):
+    for image in (contract.HIL6E_RECORDER_IMAGE, contract.M45_RECORDER_IMAGE, contract.PRODUCTION_SERVICE_IMAGE,
+                  contract.REDUCED_HOME_IMAGE, *contract.STAGED_IMAGES.values(), "unknown"):
+        profile = contract.pressure_profile(action, image, production_service=service)
+        assert profile["candidate_waits_for_idle_status"] is (eligible and image == contract.HIL6E_RECORDER_IMAGE)
+        assert profile["cp2102_capture"] is (eligible and contract.performance_image(image))
+
+
+@pytest.mark.parametrize("option", ["production-service", "open-air", "startup", "sustained"])
+@pytest.mark.parametrize("v2", [True, False])
+def test_timed_preview_uses_shared_profile(monkeypatch, tmp_path, capsys, option, v2):
+    from uuid import uuid4
+    from test_timed_safe_pilot import runner
+
+    digest = contract.HIL6E_RECORDER_IMAGE if v2 else contract.M45_RECORDER_IMAGE
+    monkeypatch.setattr(runner.firmware, "local_pilot_images", lambda *a, **kw: [{"sha256": digest}])
+    monkeypatch.setattr(runner, "invoke", lambda *a, **kw: pytest.fail("dispatched during preview"))
+    assert runner.main(["--dry-run", "--pi-host", "offline.invalid", "--run-id", str(uuid4()),
+                        "--output-root", str(tmp_path), "--" + option + "-candidate", "a"*40]) == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert preview["candidate_waits_for_idle_status"] is v2
+    assert preview["recovery_reserve_s"] == 600
+    assert preview["cp2102_capture"] is True
+    assert preview["recorder_version"] == (2 if v2 else 1)
+    assert preview["sequence"][0] == "candidate SAFE"
+    assert preview["sequence"][-1] == "release SAFE"
+
+
+@pytest.mark.parametrize("action", ["safe-pilot", "attended-2104", *contract.APP_PRESSURE])
+@pytest.mark.parametrize("damage", ["missing", "late", "changed-run", "different-image", "wrong-role", "corrupt"])
+def test_expected_startup_cannot_be_downgraded(action, damage):
+    image = contract.HIL6E_RECORDER_IMAGE
+    service = action == "safe-pilot"
+    key = "production_service" if service else action.replace("-", "_")
+    stage = dict(role="candidate-1", artifact_sha256=image, collector_evidence={"sha256": "abc"},
+                 safe_validation=dict(profile="SAFE", status="passed", result_count=30, report_sha256="abc"))
+    bind_startup(stage, RUN)
+    remote = {"stages": [stage], key: {"prior_run_id": RUN}}
+    assert contract.campaign_startup(remote, action, image, production_service=service) == {
+        "passive_startup": stage["passive_startup"]["details"]}
+    if damage == "missing":
+        del stage["passive_startup"]
+    elif damage == "late":
+        stage["passive_startup"]["details"]["wait_us"] = 1_000_000
+    elif damage == "changed-run":
+        remote[key]["prior_run_id"] += 1
+    elif damage == "different-image":
+        stage["artifact_sha256"] = contract.M45_RECORDER_IMAGE
+    elif damage == "wrong-role":
+        stage["role"] = "released-restore"
+    else:
+        stage["collector_evidence"]["sha256"] = "other"
+    with pytest.raises(ValueError):
+        contract.campaign_startup(remote, action, image, production_service=service)

@@ -1276,7 +1276,8 @@ def _frame_remainder(reader):
     return 1
 
 
-def _passive_startup(ser, reader, inbox, hello, run_id, capture_reset, details, contract):
+def _wait_for_idle_status(ser, reader, inbox, hello, run_id, capture_reset, details, contract):
+    """First plain SAFE only. The supervisor selects the profile before any workload."""
     # Plain HELLO on the pinned image echoes seq32 and advertises caps 0x0f.
     expected = build_control(CMD_HELLO_ACK, 1, run_id, bytes((TAG_CAPABILITIES, 4, 15, 0, 0, 0)))
     if hello != expected[2:-2] or reader.state != reader.WAIT_START:
@@ -1486,15 +1487,15 @@ def run(args: argparse.Namespace, *, attended_pressure=None, service_permit=None
             try:
                 if startup_reset_report or any(frame[0] != 0x02 for frame in frame_inbox):
                     raise ValueError("Unexpected frame before passive HELLO_ACK")
-                _passive_startup(ser, reader, frame_inbox, passive_hello, run_id,
-                                 capture_startup_reset_report, details, startup_contract)
+                _wait_for_idle_status(ser, reader, frame_inbox, passive_hello, run_id,
+                                      capture_startup_reset_report, details, startup_contract)
             except (ValueError, OSError) as exc:
                 details["error"] = str(exc)
                 aborted = True
             host_checks.append({"name": "passive_startup_status", "pass": not aborted,
                                 "details": details, "timestamp": now_iso()})
             if aborted:
-                print("Passive startup refused:", details["error"])
+                print("Initial SAFE startup refused:", details["error"])
                 return write_report_and_return(3)
         if not got_hello_ack:
             print("No HELLO_ACK before self-test start.")

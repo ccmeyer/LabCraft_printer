@@ -15,7 +15,7 @@ import pytest
 
 from test_hil_safe_pilot import bench, pilot, contract
 from test_timed_safe_pilot import campaign
-from test_passive_startup import startup_check
+from test_passive_startup import bind_startup, simulate_startup
 from test_run_selftest_trace import (FakeClock, ChunkedFakeSerial, _hello_ack, _queue_ack, _bye_ack, _bye_done,
                                      _selftest_done, _selftest_result_metrics)
 from tools import run_selftest as uart, hil_pilot_contract
@@ -175,6 +175,7 @@ def test_complete_session_restores_even_on_failure(pilot, bench, monkeypatch, fa
     monkeypatch.setitem(pilot.worker, "PRODUCTION_SERVICE_IMAGE", digest)
     if v2:
         monkeypatch.setitem(pilot.worker, "HIL6E_RECORDER_IMAGE", digest)
+        monkeypatch.setattr(contract, "HIL6E_RECORDER_IMAGE", digest)
     monkeypatch.setenv("LABCRAFT_PASSIVE_STARTUP", "1")  # Cannot leak into witness or recovery.
     monkeypatch.setattr(app_mcu_session.os, "getppid", os.getpid)
     monkeypatch.setitem(pilot.worker, "LC001_UART", str(pilot.port))
@@ -186,19 +187,10 @@ def test_complete_session_restores_even_on_failure(pilot, bench, monkeypatch, fa
     def dispatch(command, **kw):
         if "tools.qualification.production_service" not in command:
             result = run(command, **kw)
-            if "bash" in command:
-                path = Path(command[command.index("--report") + 1])
-                gated = v2 and path.parent.name == "candidate-1"
-                assert kw["env"].get("LABCRAFT_PASSIVE_STARTUP") == ("1" if gated else None)
-                if gated and fault != "missing-startup":
-                    raw = json.loads(path.read_bytes())
-                    assert (Path(kw["cwd"]) / "tools/hil_pilot_contract.py").is_file()
-                    raw["host_checks"].append(startup_check(raw["run_id"] + (fault == "wrong-startup-run")))
-                    path.write_text(json.dumps(raw))
-            elif "-u" in command:
-                assert "LABCRAFT_PASSIVE_STARTUP" not in kw["env"]
+            simulate_startup(command, kw, v2, fault)
             return result
         assert kw["owned_group"] and "LABCRAFT_DFU_PERMIT" not in kw["env"]
+        assert "LABCRAFT_PASSIVE_STARTUP" not in kw["env"]
         with closing(sqlite3.connect(root / "sessions.sqlite")) as db:
             token = kw["env"]["LABCRAFT_SERVICE_PERMIT"]
             permit = app_mcu_session.Permit(db, key, token)
@@ -261,9 +253,8 @@ def test_windows_replays_service_evidence(campaign, tmp_path, monkeypatch, tampe
     permit = simulated_permit()
     permit.binding["commit"] = candidate["source_commit"]
     if v2:
-        candidate.update(artifact_sha256=contract.HIL6E_RECORDER_IMAGE, live_build_stamp=contract.HIL6E_RECORDER_STAMP,
-                         passive_startup=startup_check(4))
-        candidate["safe_validation"]["run_id"] = 4
+        candidate.update(artifact_sha256=contract.HIL6E_RECORDER_IMAGE, live_build_stamp=contract.HIL6E_RECORDER_STAMP)
+        bind_startup(candidate, 4)
         permit.binding["image"] = contract.HIL6E_RECORDER_IMAGE
     assert service.collect(permit, campaign.args.run_id, tmp_path) == 0
     observed = json.loads((tmp_path / "production-service.json").read_bytes())

@@ -60,10 +60,10 @@ def _archive(folder, plan, report):
             raise ValueError("Archived pressure plan or assessment binding differs")
         if version == 2:
             from ...lc001_restore_dfu import RELEASE
-            if (stages[-1]["artifact_sha256"] != RELEASE or any(s["status"] != "passed" for s in stages)
-                    or timing["final_released_state_sha256"] != remote["firmware_state_after"]["sha256"]
-                    or remote["bench_exit"]["result"]["released_state_sha256"] != timing["final_released_state_sha256"]):
-                raise ValueError("Unverified v2 release restoration")
+            contract.verify_v2_restoration(remote, RELEASE, timing["final_released_state_sha256"])
+            startup = contract.campaign_startup(remote, plan.action, bound["image"])["passive_startup"]
+            if evidence_bytes(startup) != evidence_bytes(timing.get("passive_startup")):
+                raise ValueError("Archived candidate startup evidence differs")
             session = timing["performance"]["sessions"][1]
             if (result["peak_windows"] != session["peak_windows"]
                     or result["critical_max_us"] != session["critical_max_us"]):
