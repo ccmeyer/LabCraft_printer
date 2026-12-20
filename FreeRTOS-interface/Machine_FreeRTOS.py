@@ -4558,6 +4558,7 @@ class Command:
         self.dispense_writer = None
         self.dispense_observer = None
         self.dispense_conflict = None
+        self.dispense_retired = False
         self.dispense_result = None
         self.dispense_save_failed = False
         self.dispense_verified = False
@@ -4993,6 +4994,7 @@ class Machine(QObject):
         self._idle_dispense_frontier = None
         self._idle_dispense_at_ns = 0
         self._pending_dispense = None
+        self._last_verified_dispense = None
         self._regulator_receipt = None
         self._regulator_clear_counters = None
         self._regulator_request = None
@@ -7215,6 +7217,7 @@ class Machine(QObject):
 
     def _invalidate_regulator_session(self):
         self._pending_dispense = None
+        self._last_verified_dispense = None
         self._regulator_session = 0
         self._idle_dispense_frontier = None
         self._idle_dispense_at_ns = 0
@@ -7309,6 +7312,58 @@ class Machine(QObject):
             return None
         return self._regulator_session, self._idle_dispense_frontier
 
+    def _latch_dispense_conflict(self, cmd, result):
+        # Latch before any I/O. A later repeat of either observation
+        # must never release this command, including during CLEAR.
+        cmd.dispense_conflict = result
+        cmd.dispense_writer = None
+        self._tx_paused = True
+        self._record_black_box_event("dispense_conflict", {
+            "first": cmd.dispense_result.to_dict(), "second": result.to_dict(),
+        })
+        if cmd.dispense_observer:
+            try:
+                cmd.dispense_observer(result)
+            except OSError as exc:
+                cmd.dispense_save_failed = True
+                raise RuntimeError("Conflicting dispense results. Could not save the conflict. "
+                                   "Hold the plate and preserve the original folder.") from exc
+        raise ValueError("Conflicting terminal dispense results. Hold the plate for investigation.")
+
+    def _finish_dispense_receipt(self, cmd):
+        if cmd.dispense_writer:
+            cmd.dispense_save_failed = True
+            cmd.dispense_writer(cmd.dispense_result)
+            cmd.dispense_save_failed = False
+            cmd.dispense_writer = None
+        if cmd.dispense_result.success:
+            cmd.dispense_verified = True
+            self._last_verified_dispense = cmd
+            self._pending_dispense = None
+
+    def _settle_buffered_dispense(self):
+        """Finish after the reader drains, even if the last callback was an ACK."""
+        cmd = self._pending_dispense
+        if (not cmd or not cmd.dispense_retired or cmd.dispense_save_failed
+                or cmd.dispense_conflict or not cmd.dispense_writer
+                or cmd.param3 != self._regulator_session or not self._reader_dispatch_ready()):
+            return
+        success = cmd.dispense_result.success
+        if success and (self._pending_clear_request or self._waiting_for_post_clear_status
+                        or self._transport_fault_report or self.regulator_motion_fault
+                        or cmd.status == "Canceled"):
+            return
+        try:
+            self._finish_dispense_receipt(cmd)
+        except Exception as exc:
+            self._handle_transport_fault(f"Could not save dispense evidence. {exc}",
+                                         fault_code="dispense_unverified")
+            return
+        if success:
+            # Replay only the four matching counters verified before deferral.
+            seq = cmd.command_number
+            self.update_command_numbers(seq, seq, seq, seq)
+
     def _observe_dispense_result(self, data, motion):
         """Process evidence before fault handling can retire the local queue.
 
@@ -7316,6 +7371,18 @@ class Machine(QObject):
         The printer can still be draining an armed timer on the first fault frame.
         """
         cmd = self._pending_dispense
+        prior = self._last_verified_dispense
+        late = data.get("Dispense_result")
+        if (prior and isinstance(late, dict) and not prior.dispense_conflict
+                and (late.get("session"), late.get("sequence")) == (prior.param3, prior.command_number)
+                and prior.param3 == self._regulator_session):
+            try:
+                observed = DispenseResult(**late)
+                if observed != prior.dispense_result:
+                    self._latch_dispense_conflict(prior, observed)
+            except Exception as exc:
+                self._handle_transport_fault(f"Late dispense conflict. {exc}", fault_code="dispense_unverified")
+                return bool(motion["state"] or self._pending_clear_request)
         if cmd is None:
             return True
         seq = cmd.command_number
@@ -7351,9 +7418,8 @@ class Machine(QObject):
                 })
                 # Never retry a failed transaction from a repeated status frame.
                 cmd.dispense_save_failed = True
-                if result.success and not terminal and cmd.dispense_observer:
-                    # An early success cannot be recovered as a final receipt if
-                    # the next write fails or the application exits mid-command.
+                if cmd.dispense_observer and (not terminal or not self._reader_dispatch_ready()):
+                    # No review until retirement and delivery of buffered evidence.
                     cmd.dispense_observer(result)
                 else:
                     cmd.dispense_writer(result)
@@ -7361,22 +7427,11 @@ class Machine(QObject):
                 cmd.dispense_save_failed = False
                 cmd.dispense_result = result
             elif result != cmd.dispense_result:
-                # Latch before any I/O. A later repeat of either observation
-                # must never release this command, including during CLEAR.
-                cmd.dispense_conflict = result
-                cmd.dispense_writer = None
-                self._tx_paused = True
-                self._record_black_box_event("dispense_conflict", {
-                    "first": cmd.dispense_result.to_dict(), "second": result.to_dict(),
-                })
-                if cmd.dispense_observer:
-                    try:
-                        cmd.dispense_observer(result)
-                    except OSError as exc:
-                        cmd.dispense_save_failed = True
-                        raise RuntimeError("Conflicting dispense results. Could not save the conflict. "
-                                           "Hold the plate and preserve the original folder.") from exc
-                raise ValueError("Conflicting terminal dispense results. Hold the plate for investigation.")
+                self._latch_dispense_conflict(cmd, result)
+            if not result.success and terminal and cmd.dispense_writer:
+                cmd.dispense_retired = True
+                if self._reader_dispatch_ready():
+                    self._finish_dispense_receipt(cmd)
             if fault:
                 motion["dispense_result"] = result.to_dict()
                 motion["dispense_summary"] = result.summary()
@@ -7406,15 +7461,9 @@ class Machine(QObject):
             if fault and (not motion.get("current_session") or motion.get("last_completed") != seq
                           or motion.get("failed_command_number") == seq):
                 return True
-            if cmd.dispense_writer:
-                # Matching retirement promotes the early observation exactly once.
-                cmd.dispense_save_failed = True
-                cmd.dispense_writer(result)
-                cmd.dispense_save_failed = False
-                cmd.dispense_writer = None
-            cmd.dispense_observer = None
-            cmd.dispense_verified = True
-            self._pending_dispense = None
+            cmd.dispense_retired = True
+            if self._reader_dispatch_ready():
+                self._finish_dispense_receipt(cmd)
         except Exception as exc:
             message = f"Could not verify dispense {seq}. {exc}"
             if fault or clearing:
@@ -8717,6 +8766,7 @@ class Machine(QObject):
         """
         Fill the transport window with locally queued commands.
         """
+        self._settle_buffered_dispense()
         if getattr(self, "regulator_motion_fault", None):
             return
         if self._disconnect_in_progress or not self._transport_ready or self._awaiting_first_status_after_hello:
