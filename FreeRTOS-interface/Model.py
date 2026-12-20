@@ -14896,6 +14896,25 @@ class ExperimentModel(QObject):
     def get_authoritative_execution_bundle(self):
         return getattr(self, "_authoritative_execution_bundle", None)
 
+    def has_interrupted_dispense(self, *, sending=None) -> bool:
+        """Check the loaded plate, including after disconnect or reopening.
+
+        Only the original attached command can send before its first
+        observation. A restart cannot distinguish an unobserved dispense
+        from one whose first receipt was malformed or lost.
+        """
+        bundle = self.get_authoritative_execution_bundle()
+        doc = bundle and bundle.resume
+        if not doc:
+            return False
+        for item in doc.intents:
+            binding = item.dispense
+            if binding and item.status == "pending":
+                if (doc.state == "uncertain" or binding.observations or binding.result
+                        or sending != (item.intent_id, binding.session, item.command_seq32)):
+                    return True
+        return False
+
     def get_execution_resume_eligibility(self) -> dict[str, Any] | None:
         bundle = self.get_authoritative_execution_bundle()
         if bundle is None:
@@ -15952,7 +15971,7 @@ class ExperimentModel(QObject):
             # partial receipt is still cached. Revoke that offer immediately.
             active = self._active_authoritative_execution_session
             if conflict and active is not None and active.resume is document:
-                # A later status can dispute a partial released at Clear.
+                # A later status can dispute a previously released partial.
                 # Preserve any existing stage. If creation itself failed,
                 # try to revoke review via the guarded checkpoint path.
                 if (review_candidate(active.bundle)

@@ -478,7 +478,8 @@ def test_repeated_idle_after_clear_is_not_a_new_receipt_frontier(trial, feed):
     assert not trial.credits and len(trial.sends) == 1
 
 
-def test_process_exit_during_total_storage_loss(tmp_path, experiment_model_factory):
+@pytest.mark.parametrize("late", ["conflict", "duplicate_fields", "invalid_reason"])
+def test_process_exit_during_total_storage_loss(tmp_path, experiment_model_factory, late):
     """A disposable child loses its volume and exits without any Qt teardown."""
     run = tmp_path / "child"
     run.mkdir()
@@ -489,7 +490,7 @@ from tests import conftest
 sys.path.insert(0, str(conftest.REPO_ROOT / 'tests'))
 from PySide6.QtWidgets import QApplication
 from test_dispense_receipt_conflict import ArrayTrial, FULL, SIX
-from test_recovery_reader_boundaries import _clear, _connect_fake_reader, _status
+from test_recovery_reader_boundaries import _clear, _connect_fake_reader, _status, _ambiguous
 from test_regulator_motion_recovery import machine
 app = QApplication.instance() or QApplication([])
 folder = Path(sys.argv[1])
@@ -509,13 +510,13 @@ before = path.read_bytes()
 def offline(doc):
     raise OSError(errno.EIO, "lost volume")
 em._save_active_execution_resume = offline
-feed(_status(FULL, 1))
+feed(_status(FULL, 1) if sys.argv[2] == "conflict" else _ambiguous(sys.argv[2]))
 board.pump_send_queue()
 assert path.read_bytes() == before and board._transport_fault_report
 assert not trial.credits and len(trial.sends) == 1 and board._tx_paused
 os._exit(51)
 """
-    result = subprocess.run([sys.executable, "-B", "-c", script, str(run)],
+    result = subprocess.run([sys.executable, "-B", "-c", script, str(run), late],
                             cwd=Path(__file__).resolve().parents[1], timeout=60, capture_output=True)
     assert result.returncode == 51, result.stderr[-1500:]
     plate = SimpleNamespace(**json.loads((run / "plate.json").read_text()))
@@ -525,6 +526,105 @@ os._exit(51)
         resume = em.get_authoritative_execution_bundle().resume
         assert resume.state == "uncertain" and not resume.reviews
         assert resume.intents[0].dispense.result == DispenseResult.decode(SIX)
+        assert em.has_interrupted_dispense()
+
+
+def _ambiguous(kind):
+    if kind == "invalid_reason":
+        return _status(SEVEN[:-1] + b"\x00", 1)
+    a, b = {"duplicate_fields": (SIX, SEVEN), "reverse": (SEVEN, SIX),
+            "identical_fields": (SIX, SIX)}[kind]
+    return _frame(_status(a, 1)[2:-2] + _tlv(0x59, b))
+
+
+@pytest.mark.parametrize("kind", ["duplicate_fields", "reverse", "identical_fields", "invalid_reason"])
+@pytest.mark.parametrize("when", ["before_wait", "after_ack", "before_disconnect", "shutdown", "new_session"])
+def test_unusable_evidence_cannot_be_repaired_by_transition(trial, feed, monkeypatch, kind, when):
+    board = trial.board
+    caps = board._transport_capabilities
+    _clear(trial, feed)
+    feed(_status(SIX, 0))
+    path = Path(trial.em.execution_resume_file_path)
+    held = path.read_bytes()
+    assert trial.em.has_interrupted_dispense()
+    if when == "after_ack":
+        wait = board.wait_ms(10)
+        feed(_ack(mfr.CMD_QUEUE_ACK, wait.command_number,
+                  _tlv(mfr.ACK_TLV_RESULT, bytes([mfr.ACK_RESULT_ACCEPTED]))))
+    if when in ("shutdown", "new_session"):
+        board.disconnect_board()
+        goodbye = board._goodbye_seq32
+        feed(_ack(mfr.BYE_ACK, goodbye))
+    if when == "new_session":
+        feed(_ack(mfr.BYE_DONE, goodbye))
+        feed = _connect_fake_reader(board)
+        monkeypatch.setattr(mfr.secrets, "randbits", lambda _: 456)
+        board.begin_log_thread = lambda: True
+        board._send_hello()
+        feed(_ack(mfr.HELLO_ACK, board._next_ctl_seq32 - 1,
+                  _tlv(mfr.ACK_TLV_CAPABILITIES, struct.pack("<I", caps))))
+
+    def offline(_):
+        raise OSError(errno.ENOSPC, "no checkpoint storage")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(trial.em, "_save_active_execution_resume", offline)
+        feed(_ambiguous(kind))
+    assert board._transport_fault_report["fault_code"] == "dispense_unverified"
+    assert board._tx_paused and not board._dispense_review
+    feed(_status(SIX, 1))
+    if when == "shutdown":
+        feed(_ack(mfr.BYE_DONE, goodbye))
+        assert board.ser is None
+    elif when == "before_disconnect":
+        board.disconnect_board()
+        goodbye = board._goodbye_seq32
+        feed(_ack(mfr.BYE_ACK, goodbye))
+        feed(_ack(mfr.BYE_DONE, goodbye))
+        assert board.ser is None
+    else:
+        _idle(board, 0 if when == "new_session" else trial.seq + 1)
+    board.pump_send_queue()
+    assert path.read_bytes() == held
+    assert not trial.credits and len(trial.sends) == 1
+    for _ in range(2):
+        reopened = _assert_unresolved(trial)
+        board.model.experiment_model = reopened
+        for kind in mfr.DISPENSE_COMMAND_TYPES:
+            assert not board.add_command_to_queue(kind, 10, 0, 0)
+            assert not board.send_command_to_board(mfr.Command(1, kind, 10, 0, 0))
+    assert len(trial.sends) == 1
+
+
+def test_other_session_cannot_dispute_clean_hold(trial, feed):
+    _clear(trial, feed)
+    feed(_status(SIX, 0))
+    feed(_status(_outcome(session=987, counts=(7,) * 4, reason=2), 1))
+    assert not trial.board._transport_fault_report
+    _assert_unresolved(trial)
+    _advance(trial, feed)
+    _review_once(trial, *_open(trial.factory, trial.em), 6)
+
+
+def test_unusable_receipt_in_clear_batch_cannot_be_ignored(trial, feed):
+    _clear(trial, feed)
+    assert feed(_status(SIX, 0) + _ambiguous("invalid_reason")) == 68
+    feed()
+    assert trial.board._transport_fault_report and not trial.board._dispense_review
+    feed(_status(SIX, 0))
+    assert not trial.credits and len(trial.sends) == 1
+    _assert_unresolved(trial)
+
+
+def test_first_unusable_receipt_leaves_attached_intent_blocked(trial, feed):
+    _clear(trial, feed)
+    feed(_ambiguous("invalid_reason"))
+    feed(_status(SIX, 0))
+    assert trial.board._transport_fault_report and not trial.board._dispense_review
+    em = _assert_unresolved(trial)
+    assert em.has_interrupted_dispense()
+    assert not trial.board.send_command_to_board(mfr.Command(1, "DISPENSE_PRINT", 1, 0, 0))
+    assert len(trial.sends) == 1 and not trial.credits
 
 
 def test_lost_fragment_does_not_hide_a_later_dispute(trial, feed):

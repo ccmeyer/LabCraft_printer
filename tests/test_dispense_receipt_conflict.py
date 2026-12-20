@@ -25,6 +25,10 @@ class ArrayTrial:
     def __init__(self, factory, board):
         self.factory, self.board = factory, board
         model, self.em, _, stock, head = _prepared_execution(factory)
+        self.runtime = model
+        if hasattr(model, "rack_model"):
+            head = next(h for h in model.printer_head_manager.get_all_printer_heads()
+                        if not h.is_calibration_chip() and h.get_stock_id() == stock.stock_id)
         self.em.ensure_execution_resume_checkpoint()
         _apply(self.em, stock, 10.0)
         plan = self.em.get_execution_plan_snapshot()
