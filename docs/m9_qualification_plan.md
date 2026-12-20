@@ -1,6 +1,6 @@
 # M9A · Qualifying the combined TMC2208 app and firmware
 
-**Proposal for owner review. M9 acceptance is open.** Start with the
+**Strategy approved. M9 acceptance is open.** Start with the
 [49-case matrix](m9_qualification_matrix.csv). Filter by stage, campaign or
 requirement. Each row gives the prior evidence, remaining work, fixture,
 proposed minimum sample, test route, acceptance criteria and records to keep.
@@ -12,13 +12,13 @@ the production application and independent observations. Retain the two
 existing single-port staging profiles. Finish on the exact Production bytes
 with a loaded plate. No new MCU sequence is proposed for implementation now.
 
-**Immediate coordination with HIL-6E.3.** Request the four original run
-packages, exact bench child, fixture description, timing logs, assessment
-versions, interventions and restoration records. Flag C05 before the
-sustained run so the HIL owner can assess independent edge capture within
-the existing scope. If unavailable, preserve C04 and leave electrical
-validation open. Keep the frozen workload, permissions and controller
-unchanged. M9B preparation can proceed separately after owner review.
+**M9B review hold.** See the [offline findings](m9b_offline_review.md)
+and [B14 handoff](m9b_hil_handoff.md). Five unmasked regression failures
+require review before integration. The HIL owner reported that the four
+passive service checks and restoration passed. Two first-SAFE timing
+thresholds need review. Powered tests remain on hold. C05 and the logic
+analyzer investigation are deferred. Retain independent electrical
+measurements as an open requirement.
 
 ## Scope and evidence credit
 
@@ -47,7 +47,7 @@ unchanged. M9B preparation can proceed separately after owner review.
   10-then-6 dispute, late 6-then-10 storage failure and seven new boundary
   cases. Its 663-test reliability run and other suites overlap. Older HIL-5D
   and 6C.1 descriptions of those defects are historical. HIL-6E.3 physical
-  results are **pending**. No fault cause, delivery or timing disposition
+  results are **under review or pending**. No fault cause, delivery or timing disposition
   follows from the offline passes.
 - Accept an external result for its measured scope only after matching
   source and build options, exact image and live stamp, application and
@@ -106,7 +106,7 @@ list, time, starts, travel, stop conditions and recovery reserve before use.
 
 | Order and matrix rows | Campaign design | What can be shared |
 | --- | --- | --- |
-| C1–C4 · C01–C05 | HIL owner runs passive, short 2104, app startup and one sustained command separately on Pressure v2. | Four existing campaigns. Review archived evidence first. Request synchronized edges during C4 only if already feasible and authorized. No parallel bench use. |
+| C1–C4 · C01–C05 | HIL owner runs passive, short 2104, app startup and one sustained command separately on Pressure v2. | Four existing campaigns. Review archived evidence first. C05 deferred. Preserve C04 independently. No parallel bench use. |
 | D1 · D01–D03 | Dry head-free rig. Compare commanded homes, repeated homes and manual reset per channel, then declared positive targets. A steady vacuum dwell is conditional on intended scope and a separately bounded recipe. | Reuse the dry vacuum setup and reference sensors. Keep the manual comparison under separate attended authority. Never alter C3. |
 | D2 · D04–D05 | Measure task margins under a matched short tracked array and representative traffic. Use the approved safe motion fixture. | One instrumented configuration if supported. Collect pressure, direction, queue, storage and UI observations together. If loaded or fault paths remain unmeasured, reserve a matched observer run before Production acceptance. |
 | E1, E2, E3, E4 · E01–E04 | Refuel natural step, refuel early extent, print natural step, print early extent. One port at a time. Install or remove a reviewed fixture only while isolated and inhibited. | Two channel-specific builds. **Four passive → powered pairs**, eight separately restored sessions at current admission rules. Keep the passive predecessor immediately before its powered grant on the same Pi boot, machine, commit and image. Review each result before the next. |
@@ -433,7 +433,7 @@ and matching passive/restore checks. Preserve failed runs and prior files.
 For rollback, return to the last approved pair and validate it independently.
 Do not overwrite a plate with old progress or strip newer schema evidence.
 
-**Owner decisions before M9B.** Select the Production pairing and envelopes,
+**Owner decisions before bench use.** Select the Production pairing and envelopes,
 approve the proposed sample counts and stop budgets, identify the early
 extent fixtures and independent measurement equipment, and decide how to
 obtain the F5 fault witness. Agree the array throughput, UI and liquid
