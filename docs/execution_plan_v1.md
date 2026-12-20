@@ -813,7 +813,28 @@ existing versions when no observation is on hold.
 Retirement and delivery of already buffered frames must both complete
 before confirmation. An early partial stays unresolved if the app exits or
 cannot create the conflict stage. A matching retired partial still requires
-explicit review. CLEAR can retire the queue while buffered results are in
+explicit review. For a reader-delivered interruption at a paired boundary,
+the app first records a provisional observation. After matching retirement it
+stores the result with the existing `uncertain` checkpoint state. The result
+alone cannot authorize review, repair, activation or reissue after a crash.
+Only the live owner of that exact checkpoint can change it back to `printing`
+with its pending intent intact. This happens on a confirmed Clear or orderly
+disconnect after detaching the command, with the same reader, timely delivery,
+no backlog or partial frame and no conflict or failed save. The operator
+must still approve the count after machine and file revalidation. For example,
+approval of six of ten leaves four. Declining credits nothing.
+
+The app revokes that opportunity before attempting a conflict write. If even
+creating the stage fails, a restart sees the earlier hold. A crash, lost
+reader or failed final save can therefore strand a genuine partial. There is
+no timeout or automatic approval. A clean close covers received evidence
+through detachment, not future frames or bytes still outside the reader.
+Synchronous simulated completions supplied directly with all four counters
+at the command can be final immediately. Physical status delivery always
+uses the stamped reader. A cancellation retired short of completion is
+staged even when supplied directly. No file version or capability changed.
+
+CLEAR can retire the queue while buffered results are in
 transit. Those results remain evidence only and cannot run a completion
 handler. A contradiction for the last completed command after the next
 dispatch puts the prior credit back in dispute, preserving the saved bytes

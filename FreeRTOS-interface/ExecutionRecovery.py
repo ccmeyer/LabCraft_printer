@@ -146,11 +146,15 @@ def recovery_report(bundle):
                 state = "uncertain"
             if state != "complete":
                 complete = False
+            # A disputed first allocation has zero credit even when the
+            # checkpoint as a whole is on hold. Delivery remains unknown.
+            no_credit = any(i.baseline_added == 0 and i.dispense and i.dispense.conflicting
+                            for i in waiting)
             rows.append({
                 "well": wid, "reaction": well.reaction_id, "stock": sid,
                 "head": stock.printer_head_id, "calibration": stock.calibration_record_key,
                 "volume_nL": stock.effective_volume_nL, "target": target, "saved": saved,
-                "credited": None if untrusted else credited,
+                "credited": None if untrusted and not no_credit else credited,
                 "outstanding": target - credited if state in ("complete", "remaining") else None,
                 "after_review": after_review, "state": state, "suspect": (wid, sid) in suspect,
                 "credited_segments": [] if untrusted else [
