@@ -995,6 +995,54 @@ the candidate remains pending. No printer or firmware changes were needed.
 all existing evidence. The earlier exporter lacks the new attribution and
 redaction safeguards. Review older bundles before sharing.
 
+### HIL-6 offline interruption review
+
+The independent review through `codex/python-hil-framework` at `04a8878c`
+reproduced 12 application failures on `e9e26778`. The tests used disposable
+experiments and simulated ports. The original early 10-then-6 case already
+passed. M9 remains open.
+
+| Finding | Local correction | Verification |
+| --- | --- | --- |
+| B1, B2 | `d5be8d67` keeps a pending observation until retirement and reader delivery. A contradictory receipt disputes the last credited command even when another intent exists. | Both orders, duplicate and older-session controls, restart, create/write/replace failures, exports and valid one-time partial approval. |
+| B3, B4 | `99fb0f59` checks direct Resume at the sender. Unconfirmed Clear holds new work through timeout. `2663f9a5` protects buffered results across Clear and rejects an idle count behind accepted work. | Protective Pause, synchronized Resume, callback failure, late ACK, stale status, confirmed retry and reconnect. |
+| C1, C4 | `2e13e5f9` creates a first checkpoint while still PREPARED. An ACTIVE plate missing that file stays blocked even if every saved count is zero. An orphan conflict stage protects a draft. | Six interrupted pairs never authorize ten new pairs. First activation, calibration, interrupted lock repair, copies and review remain available with valid evidence. |
+| C2, C3 | `2e13e5f9` validates rollback against the predecessor before reusing cached state. The UI rechecks recording identities before using a prior or publishing an index. | Truncated, replaced and missing revisions, clean retry, edits after worker completion, cancellation and unchanged history. |
+| B5 | `869a395f` refuses a busy HELLO, cancels the old work on the task and waits for a fresh handshake after settlement. Faults still require operator recovery. | Queued work during pause, a single WAIT, the dequeue gap, delayed ACK, repeated handshakes, failed settlement and retained faults. |
+| A1, A2 | `869a395f` resumes the original pressure budget with a new sample boundary. A successful home arms repeat-limit protection. A cancelled home can retry. | Both ports, repeated pauses five active milliseconds short of the deadline, both limit origins, interruption before and during venting, pause after closure and genuine second limits. |
+
+**Evidence.** 783 distinct focused Python tests passed without skips.
+All 53 cases across the four independent suites ran with expected failures
+unmasked. Nine simulations included normal and stalled 96-well runs.
+With 96 recordings and a 3.12 s simulated slow lookup, all 288 serial
+frames reached the handler. The largest heartbeat gap in the 96-recording
+index rebuild was 10.26 ms on this workstation.
+
+Before changing target sources, the host task harness reproduced 17
+failures. The final Debug gate passed 603 tests. It compiled selected
+production task sections against deterministic host services, without an
+on-device test sequence. Production used 330,352 of 393,216 flash bytes
+(+896) and 101,320 of 131,072 linked RAM bytes including reservations.
+The embedded build date remained Dec 19 2026 and the time changed from
+14:56:42 to 18:25:52. The tracked binary matches the Debug build output.
+SHA-256 `bc5b9b2aff13a7f9cabba27c3bfdb93fb844ab7dc0dbc02e4125d89d00816627`.
+
+**Open verification.** Check actual task scheduling, UART retry and ACK
+order during busy reconnect, actuator cancellation, valve closure, fresh
+pressure recovery, repeated-limit protection, stack and watchdog margins,
+and the latency of checkpoint writes and history metadata checks on the Pi.
+The earlier peak-gap timing investigation remains independent. No offline
+test establishes physical delivery. A storage failure can prevent new
+evidence from being written. Hold the plate and preserve the full folder
+if a write fails. Do not infer a count or replay a well. Late receipt
+comparison is bounded to the pending and last verified dispense in the
+current MCU session.
+
+**Rollback.** Revert the local changes in reverse order as needed before
+deployment. Revert the firmware commit with its matching binary and host
+fixture. Preserve existing checkpoint files and conflict stages. The
+previous version can incorrectly approve disputed evidence.
+
 ### 9 — Qualify the combined release on production-equivalent TMC2208 hardware
 
 [LAB-113](https://linear.app/labcraft-workspace/issue/LAB-113/9-qualify-the-combined-release-on-production-equivalent-tmc2208) · Requires 1B, 2C, 4, 5, 6B, 7B, 8

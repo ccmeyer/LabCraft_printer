@@ -41,6 +41,10 @@ CLEAR and verified homing of both regulators. See the
   - `Middlewares/Third_Party/FreeRTOS/`
   - `Middlewares/ST/STM32_USB_Device_Library/`
 - `firmware/tests_host/`
+  - `task_transitions.cmake` selects production control flow for the host-only
+    `tests/test_task_transitions.cpp.in` fixture. CMake stops if a section
+    boundary disappears. Queue delivery, task timing and physical outputs
+    are simulated. No new self-test selector or target sequence is installed.
   - Host unit test harness (CMake + CppUTest).
   - Files: `tests_host/CMakeLists.txt`, `tests_host/main.cpp`, `tests_host/tests/test_smoke.cpp`.
 - `firmware/third_party/cpputest/`
@@ -202,6 +206,12 @@ Only in that build, the receive interrupt marks consecutive collector identity H
   - HAL hooks in same file: `HAL_UART_RxCpltCallback`, `HAL_UART_ErrorCallback`
 - High-level command execution/state machine:
   - `firmware/Core/Inc/Orchestrator.h`, `firmware/Core/Src/Orchestrator.cpp`
+  - A busy HELLO holds the old session and requests cancellation in the
+    orchestrator task. The next HELLO can establish a session only after
+    settlement. Session cleanup cannot acknowledge a regulator fault or
+    clear a home, gantry or dispense failure. A transport resume calls
+    `PressureRegulator::resumeAfterPause` to preserve the return budget.
+    A completed home arms repeat-limit protection when it releases ownership.
   - `firmware/Core/Inc/Diagnostics.h`, `firmware/Core/Src/Diagnostics.cpp`
   - `firmware/Core/Inc/DiagnosticProfile.h` defines production selector admission. The headless build selects production or developer diagnostic coverage.
   - `firmware/Core/Inc/DiagnosticResultEmitter.h`, `firmware/Core/Src/DiagnosticResultEmitter.cpp`

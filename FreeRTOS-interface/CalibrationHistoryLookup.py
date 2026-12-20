@@ -184,7 +184,12 @@ class HistoryJob:
                 _stamp(store.derived_dirty_path), _stamp(store.runtime_config_path))
 
     def current(self, store):
-        return store is not None and not self.cancelled.is_set() and self.version == self._version(store)
+        if store is None or self.cancelled.is_set() or self.version != self._version(store):
+            return False
+        # The event loop may have been busy after the worker finished. Check
+        # file identities at consumption, without re-reading or parsing history.
+        self.scan.verify()
+        return True
 
     def cancel(self):
         if self.cancelled.is_set():

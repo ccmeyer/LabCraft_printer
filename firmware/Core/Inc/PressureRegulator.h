@@ -88,7 +88,8 @@ public:
 	uint32_t            doneBit
   );
   /// Start the regulation loop (timer + task)
-  void start(bool clearSafetyFault = true);
+  void start(bool clearSafetyFault = true, bool transportResume = false);
+  void resumeAfterPause();
 
   /// Pause regulation (timer + task)
   void pause();

@@ -4558,6 +4558,8 @@ class Command:
         self.dispense_writer = None
         self.dispense_observer = None
         self.dispense_conflict = None
+        self.dispense_retired = False
+        self.dispense_cleared = False
         self.dispense_result = None
         self.dispense_save_failed = False
         self.dispense_verified = False
@@ -4993,6 +4995,7 @@ class Machine(QObject):
         self._idle_dispense_frontier = None
         self._idle_dispense_at_ns = 0
         self._pending_dispense = None
+        self._last_verified_dispense = None
         self._regulator_receipt = None
         self._regulator_clear_counters = None
         self._regulator_request = None
@@ -5022,6 +5025,8 @@ class Machine(QObject):
         self._mcu_response_timer.timeout.connect(self._check_mcu_response_health)
         self._session_recovery_in_progress = False
         self._waiting_for_post_clear_status = False
+        self._clear_unconfirmed = False
+        self._session_accepted = 0
 
         # --- Gripper confirmation gate ---
         # Start with confirmation required so the very first open/close pops the dialog.
@@ -5868,6 +5873,7 @@ class Machine(QObject):
             self._fail_connection_for_log_channel()
             return
         self._clear_transport_fault_latch("clean_hello")
+        self._session_accepted = 0
         self._reset_xy_motion_recovery("clean_hello")
         self._session_recovery_in_progress = False
         self._transport_capabilities = capabilities
@@ -6052,6 +6058,7 @@ class Machine(QObject):
         self._pending_clear_request = None
         if request is None:
             return
+        self._clear_unconfirmed = not status_confirmed
 
         payload = {
             "ack_received": bool(request.get("ack_received", False)),
@@ -7045,6 +7052,8 @@ class Machine(QObject):
             return None
         if current != retired or not 0 <= retired <= 0xFFFFFFFF:
             return None
+        if status.get("Last_accepted", retired) != retired:
+            return None
         return retired
 
     def _align_command_counter_after_clear(self, last_retired_command):
@@ -7053,7 +7062,13 @@ class Machine(QObject):
             return
         if len(getattr(self.command_queue, "queue", [])) != 0:
             return
-        self._pending_dispense = None
+        # The next queued callback can still dispute the receipt carried
+        # by the very status that settles CLEAR. Keep it for evidence only.
+        cmd = self._pending_dispense
+        if cmd and cmd.dispense_observer and not self._reader_dispatch_ready():
+            cmd.dispense_cleared = True
+        else:
+            self._pending_dispense = None
         self.command_queue.command_number = max(0, int(last_retired))
 
     def get_xy_motion_recovery_state(self):
@@ -7215,6 +7230,7 @@ class Machine(QObject):
 
     def _invalidate_regulator_session(self):
         self._pending_dispense = None
+        self._last_verified_dispense = None
         self._regulator_session = 0
         self._idle_dispense_frontier = None
         self._idle_dispense_at_ns = 0
@@ -7309,6 +7325,61 @@ class Machine(QObject):
             return None
         return self._regulator_session, self._idle_dispense_frontier
 
+    def _latch_dispense_conflict(self, cmd, result):
+        # Latch before any I/O. A later repeat of either observation
+        # must never release this command, including during CLEAR.
+        cmd.dispense_conflict = result
+        cmd.dispense_writer = None
+        self._tx_paused = True
+        self._record_black_box_event("dispense_conflict", {
+            "first": cmd.dispense_result.to_dict(), "second": result.to_dict(),
+        })
+        if cmd.dispense_observer:
+            try:
+                cmd.dispense_observer(result)
+            except OSError as exc:
+                cmd.dispense_save_failed = True
+                raise RuntimeError("Conflicting dispense results. Could not save the conflict. "
+                                   "Hold the plate and preserve the original folder.") from exc
+        raise ValueError("Conflicting terminal dispense results. Hold the plate for investigation.")
+
+    def _finish_dispense_receipt(self, cmd):
+        if cmd.dispense_writer:
+            cmd.dispense_save_failed = True
+            cmd.dispense_writer(cmd.dispense_result)
+            cmd.dispense_save_failed = False
+            cmd.dispense_writer = None
+        if cmd.dispense_result.success:
+            cmd.dispense_verified = True
+            self._last_verified_dispense = cmd
+            self._pending_dispense = None
+
+    def _settle_buffered_dispense(self):
+        """Finish after the reader drains, even if the last callback was an ACK."""
+        cmd = self._pending_dispense
+        if not cmd or cmd.param3 != self._regulator_session or not self._reader_dispatch_ready():
+            return
+        if cmd.dispense_cleared:
+            self._pending_dispense = None
+        if (not cmd.dispense_retired or cmd.dispense_save_failed
+                or cmd.dispense_conflict or not cmd.dispense_writer):
+            return
+        success = cmd.dispense_result.success
+        if success and (cmd.dispense_cleared or self._pending_clear_request or self._waiting_for_post_clear_status
+                        or self._transport_fault_report or self.regulator_motion_fault
+                        or cmd.status == "Canceled"):
+            return
+        try:
+            self._finish_dispense_receipt(cmd)
+        except Exception as exc:
+            self._handle_transport_fault(f"Could not save dispense evidence. {exc}",
+                                         fault_code="dispense_unverified")
+            return
+        if success:
+            # Replay only the four matching counters verified before deferral.
+            seq = cmd.command_number
+            self.update_command_numbers(seq, seq, seq, seq)
+
     def _observe_dispense_result(self, data, motion):
         """Process evidence before fault handling can retire the local queue.
 
@@ -7316,6 +7387,18 @@ class Machine(QObject):
         The printer can still be draining an armed timer on the first fault frame.
         """
         cmd = self._pending_dispense
+        prior = self._last_verified_dispense
+        late = data.get("Dispense_result")
+        if (prior and isinstance(late, dict) and not prior.dispense_conflict
+                and (late.get("session"), late.get("sequence")) == (prior.param3, prior.command_number)
+                and prior.param3 == self._regulator_session):
+            try:
+                observed = DispenseResult(**late)
+                if observed != prior.dispense_result:
+                    self._latch_dispense_conflict(prior, observed)
+            except Exception as exc:
+                self._handle_transport_fault(f"Late dispense conflict. {exc}", fault_code="dispense_unverified")
+                return bool(motion["state"] or self._pending_clear_request)
         if cmd is None:
             return True
         seq = cmd.command_number
@@ -7351,9 +7434,8 @@ class Machine(QObject):
                 })
                 # Never retry a failed transaction from a repeated status frame.
                 cmd.dispense_save_failed = True
-                if result.success and not terminal and cmd.dispense_observer:
-                    # An early success cannot be recovered as a final receipt if
-                    # the next write fails or the application exits mid-command.
+                if cmd.dispense_observer and (not terminal or not self._reader_dispatch_ready()):
+                    # No review until retirement and delivery of buffered evidence.
                     cmd.dispense_observer(result)
                 else:
                     cmd.dispense_writer(result)
@@ -7361,29 +7443,18 @@ class Machine(QObject):
                 cmd.dispense_save_failed = False
                 cmd.dispense_result = result
             elif result != cmd.dispense_result:
-                # Latch before any I/O. A later repeat of either observation
-                # must never release this command, including during CLEAR.
-                cmd.dispense_conflict = result
-                cmd.dispense_writer = None
-                self._tx_paused = True
-                self._record_black_box_event("dispense_conflict", {
-                    "first": cmd.dispense_result.to_dict(), "second": result.to_dict(),
-                })
-                if cmd.dispense_observer:
-                    try:
-                        cmd.dispense_observer(result)
-                    except OSError as exc:
-                        cmd.dispense_save_failed = True
-                        raise RuntimeError("Conflicting dispense results. Could not save the conflict. "
-                                           "Hold the plate and preserve the original folder.") from exc
-                raise ValueError("Conflicting terminal dispense results. Hold the plate for investigation.")
+                self._latch_dispense_conflict(cmd, result)
+            if not result.success and terminal and cmd.dispense_writer:
+                cmd.dispense_retired = True
+                if self._reader_dispatch_ready():
+                    self._finish_dispense_receipt(cmd)
             if fault:
                 motion["dispense_result"] = result.to_dict()
                 motion["dispense_summary"] = result.summary()
                 if self.regulator_motion_fault and self.regulator_motion_fault["fault_id"] == motion["fault_id"]:
                     self.regulator_motion_fault["dispense_result"] = result.to_dict()
                     self.regulator_motion_fault["dispense_summary"] = motion["dispense_summary"]
-            if clearing or self._transport_fault_report or cmd.status == "Canceled":
+            if clearing or cmd.dispense_cleared or self._transport_fault_report or cmd.status == "Canceled":
                 return True  # Evidence only. Never replay an old success handler.
             if not result.success:
                 if fault:
@@ -7406,15 +7477,9 @@ class Machine(QObject):
             if fault and (not motion.get("current_session") or motion.get("last_completed") != seq
                           or motion.get("failed_command_number") == seq):
                 return True
-            if cmd.dispense_writer:
-                # Matching retirement promotes the early observation exactly once.
-                cmd.dispense_save_failed = True
-                cmd.dispense_writer(result)
-                cmd.dispense_save_failed = False
-                cmd.dispense_writer = None
-            cmd.dispense_observer = None
-            cmd.dispense_verified = True
-            self._pending_dispense = None
+            cmd.dispense_retired = True
+            if self._reader_dispatch_ready():
+                self._finish_dispense_receipt(cmd)
         except Exception as exc:
             message = f"Could not verify dispense {seq}. {exc}"
             if fault or clearing:
@@ -7848,6 +7913,11 @@ class Machine(QObject):
             self._mark_mcu_rx("status", data.get("__host_rx_monotonic_ns"))
             if not self._observe_regulator_status(data):
                 return
+            # CLEAR retires accepted work without rewinding the session.
+            # An old idle frame cannot settle a newer accepted command.
+            accepted = data.get("Last_accepted")
+            if type(accepted) is int and 0 <= accepted <= 0xFFFFFFFF:
+                self._session_accepted = max(self._session_accepted, accepted)
             observed_monotonic_ns = int(time.monotonic_ns())
             sample = self._status_sample_from_dict(data, observed_monotonic_ns)
             self._status_sample_count = int(getattr(self, "_status_sample_count", 0)) + 1
@@ -7869,10 +7939,19 @@ class Machine(QObject):
                       "cmd_depth", "Last_accepted", "Current_command", "Last_retired", "Last_completed"))):
                 self._awaiting_first_status_after_hello = False
                 if self._pending_clear_request is None:
+                    if self._clear_unconfirmed:
+                        self._clear_unconfirmed = False
+                        self.begin_execution_timer()
                     self._tx_paused = False
                     release_after_status = True
             if getattr(self, "_waiting_for_post_clear_status", False):
                 retired = None if self.regulator_motion_fault else self._confirmed_clear_frontier(data)
+                request = self._pending_clear_request or {}
+                received = data.get("__host_rx_monotonic_ns")
+                if received is not None and received <= request.get("sent_ns", 0):
+                    retired = None
+                if retired is not None and retired < self._session_accepted:
+                    retired = None
                 if retired is not None:
                     self._waiting_for_post_clear_status = False
                     self._align_command_counter_after_clear(retired)
@@ -7886,7 +7965,8 @@ class Machine(QObject):
                         status_timed_out=False,
                     )
                 elif time.time() > getattr(self, "_wait_for_clear_status_deadline", 0):
-                    # fallback: don’t block forever
+                    # Expiry reports uncertainty. Only a new confirmed CLEAR or
+                    # a synchronized idle reconnect may release ordinary work.
                     self._waiting_for_post_clear_status = False
                     if self.regulator_motion_fault:
                         self._tx_paused = True
@@ -7895,9 +7975,7 @@ class Machine(QObject):
                         self._tx_paused = True
                         self._set_xy_motion_recovery_state("clear_required")
                     else:
-                        self._tx_paused = self._awaiting_first_status_after_hello
-                        self.begin_execution_timer()
-                        release_after_status = not self._tx_paused
+                        self._tx_paused = True
                     self._complete_pending_clear_request(
                         status_confirmed=False,
                         status_timed_out=True,
@@ -7970,6 +8048,9 @@ class Machine(QObject):
         #     if not completed:
         #         print('Cannot add manual command while commands are in queue')
         #         return False
+        if self._clear_unconfirmed and not self._awaiting_first_status_after_hello:
+            self.error_occurred.emit("Clear Queue was not confirmed. Retry Clear Queue or reconnect.")
+            return False
         if getattr(self, "regulator_motion_fault", None):
             self.error_occurred.emit("Regulator recovery is required before sending new commands.")
             return False
@@ -8043,6 +8124,15 @@ class Machine(QObject):
     def send_command_to_board(self, command):
         """Send a command to the board."""
         if self._disconnect_in_progress:
+            return False
+        if command.command_type != "PAUSE" and (
+                self._clear_unconfirmed or self._pending_clear_request or self._waiting_for_post_clear_status):
+            return False
+        if command.command_type == "RESUME" and (
+                not self._transport_ready or self._awaiting_first_status_after_hello
+                or self._session_recovery_in_progress or self._transport_fault_report
+                or self._command_queue_blocked_reason or self._tx_paused or self._queue_gap_repair
+                or self.get_xy_motion_recovery_state() != "idle" or not self._reader_dispatch_ready()):
             return False
         if getattr(self, "regulator_motion_fault", None) and command.command_type != "PAUSE":
             return False
@@ -8717,6 +8807,9 @@ class Machine(QObject):
         """
         Fill the transport window with locally queued commands.
         """
+        self._settle_buffered_dispense()
+        if self._clear_unconfirmed or self._pending_clear_request or self._waiting_for_post_clear_status:
+            return
         if getattr(self, "regulator_motion_fault", None):
             return
         if self._disconnect_in_progress or not self._transport_ready or self._awaiting_first_status_after_hello:
@@ -8804,6 +8897,8 @@ class Machine(QObject):
 
     def clear_command_queue(self, handler=None):
         print('Clearing command queue')
+        if self._pending_clear_request:
+            return False
 
         if self.regulator_motion_fault and self._regulator_session and (
             self.regulator_recovery_state not in ("clear_required", "home_required")
@@ -8829,6 +8924,7 @@ class Machine(QObject):
         # not flush here: CLEAR_ACK may arrive while its read is in progress.
         seq = self._alloc_ctl_seq32()
         frame = build_frame(CLEAR_QUEUE, seq)
+        sent_ns = time.monotonic_ns()
         event_payload = {
             "command": "CLEAR_QUEUE",
             "command_code": CLEAR_QUEUE,
@@ -8859,6 +8955,7 @@ class Machine(QObject):
             self._set_xy_motion_recovery_state("clear_pending")
         self._pending_clear_request = {
             "handler": handler,
+            "sent_ns": sent_ns,
             "ack_received": False,
             "ack_timed_out": False,
             "seq32": seq,
@@ -8866,22 +8963,18 @@ class Machine(QObject):
 
         self._start_ack_wait(
             CLEAR_ACK, seq, 2000,
-            on_ok=lambda: self._on_clear_ack(timed_out=False),
-            on_timeout=lambda: self._on_clear_ack(timed_out=True)
+            on_ok=lambda: self._on_clear_ack(timed_out=False, seq=seq),
+            on_timeout=lambda: self._on_clear_ack(timed_out=True, seq=seq)
         )
         return True
 
     def set_sequence_pause(self, paused: bool):
         self._sequence_pause = bool(paused)
 
-    def _on_clear_ack(self, timed_out=False):
-        if self._pending_clear_request is None:
-            self._pending_clear_request = {
-                "handler": None,
-                "ack_received": False,
-                "ack_timed_out": False,
-                "seq32": None,
-            }
+    def _on_clear_ack(self, timed_out=False, *, seq=None):
+        request = self._pending_clear_request
+        if not request or (seq is not None and request["seq32"] != seq) or self._waiting_for_post_clear_status:
+            return
 
         if timed_out:
             print("CLEAR_ACK timed out. Waiting for queue status.")

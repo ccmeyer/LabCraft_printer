@@ -309,6 +309,23 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
 
 	    switch (cmd.cmd) {
 			case CMD_HELLO: {
+              // Never overwrite the old command or publish a new session in
+              // the receive ISR while the task still owns work. The accepted
+              // frontier also covers the dequeue -> executeCommand gap.
+              if (_clearRequested || _shutdownRequested || _clearing) return pdFALSE;
+              if (_hasInFlightCommand || _lastAcceptedCmdNum != _lastRetiredCmdNum ||
+                  (_cmdQueue && uxQueueMessagesWaitingFromISR(_cmdQueue)) ||
+                  _sessionDrain == SessionDrain::Unsettled || _pauseRequested ||
+                  _resumeRequested || _flashInProgress) {
+                _sessionDrain = SessionDrain::Requested;
+                _paused = true;
+                _resumeRequested = false;
+                _clearRequested = true;
+                if (_hasInFlightCommand && _inFlight.cmd == CMD_SELFTEST_START)
+                  _selfTestAbortRequested = true;
+                return pdFALSE; // no HELLO_ACK until a retry after settlement
+              }
+              _sessionDrain = SessionDrain::None;
               if (_motionSessionLease.active()) {
                 _motionSessionLease.end();
                 _selfTestAbortRequested = true;
@@ -332,7 +349,8 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
 			    _autonomousHomeFailureRequested = true;
 			    retainedRegulatorFault.save(_regulatorFault.fault);
 			  }
-			  _paused = _gantryMotionFailureLatched || _dispenseFailureLatched || _regulatorFault.blocked();
+			  _paused = _homeFailureLatched || _gantryMotionFailureLatched ||
+                        _dispenseFailureLatched || _regulatorFault.blocked();
 			  _pauseRequested = false;
 		  _seqEpoch=0; _lastSeq8=0; _currentCmdNum=0; _lastExecutedCmdNum=0;
 		  _resumeRequested = false; _clearRequested = false;
@@ -384,6 +402,7 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
 		  _pauseRequested = true;
 		  return pdFALSE;
 		case CMD_RESUME:
+          if (_sessionDrain != SessionDrain::None) return pdFALSE;
           if (cmd.seq8 == 0x7Cu && (_motionSessionLease.active() ||
               (cmd.hasSeq32 && _motionSessionLease.handles(cmd.seq32)))) {
             if (cmd.hasSeq32 && _motionSessionLease.handles(cmd.seq32)) _motionSessionLease.confirm(HAL_GetTick());
@@ -403,6 +422,7 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
 		  if (!_regulatorFault.blocked()) _resumeRequested = true;
 		  return pdFALSE;
 	      case CMD_RECOVER_REGULATORS:
+              if (_sessionDrain != SessionDrain::None) return pdFALSE;
 	          if (cmd.hasSeq32 && cmd.p1Len == 4 && cmd.p2Len == 4 && cmd.p3Len == 4 &&
 	              !_shutdownRequested && !_clearRequested && !_pauseRequested && !_clearing &&
 	              !_autonomousHomeFailureRequested && !_gantryMotionFailureLatched && !_dispenseFailureLatched &&
@@ -411,6 +431,7 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
 	          }
 	          return pdFALSE;
 	      case CMD_CLEAR: {
+              if (_sessionDrain != SessionDrain::None) return pdFALSE;
 			  _regulatorClearPending = _regulatorFault.blocked() && cmd.hasSeq32 ? cmd.seq32 : 0;
 			  _regulatorFault.invalidate();
 			  _inFlight = cmd;
@@ -423,6 +444,7 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
 	          return enqueueAckFromISR(ack, pxHigherPriorityTaskWoken);
 	      }
 	      case CMD_PAUSE_AFTER_SEQ32: {
+              if (_sessionDrain != SessionDrain::None) return pdFALSE;
 	    	  AckMessage ack{};
 	    	  ack.ackCmd = CMD_QUEUE_ACK;
 	    	  ack.seq8 = cmd.seq8;
@@ -447,7 +469,7 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
 	      }
 	    }
 
-	if (!cmd.hasSeq32) {
+	if (_sessionDrain != SessionDrain::None || !cmd.hasSeq32) {
 		return pdFALSE;
 	}
 
@@ -1176,11 +1198,11 @@ void Orchestrator::resumePressureRegulators() {
   }
 
   if (snapshot.printWasActive) {
-    PressureRegulator::regP().start();
+    PressureRegulator::regP().resumeAfterPause();
   }
 #if (LC_PRESSURE_PORTS > 1)
   if (snapshot.refuelWasActive) {
-    PressureRegulator::regR().start();
+    PressureRegulator::regR().resumeAfterPause();
   }
 #endif
 }
@@ -1524,6 +1546,7 @@ void Orchestrator::drainAckQueue() {
   }
   AckMessage ack{};
   while (xQueueReceive(_ackQueue, &ack, 0) == pdTRUE) {
+    if (ack.ackCmd == CMD_HELLO_ACK && _sessionDrain != SessionDrain::None) continue;
 #if LC_PRESSURE_QUALIFICATION == 1
     if (ack.ackCmd == CMD_HELLO_ACK)
       PressureProbe::begin(ack.includeSeq32 ? ack.seq32 : ack.seq8, ack.adjacentIdentityHello);
@@ -1771,6 +1794,8 @@ void Orchestrator::_run() {
 		}
 	  }
 	  if (_clearRequested) {
+        const bool sessionDrain = _sessionDrain == SessionDrain::Requested;
+        const bool retainedHomeFailure = sessionDrain && _homeFailureLatched;
         // Silence status briefly to reduce traffic during reset (optional)
         Comm::instance()->setStatusPaused(true);
         Logger::instance()->log("[Clear] finalization begin\r\n");
@@ -1811,17 +1836,20 @@ void Orchestrator::_run() {
 #endif
             );
         const bool clearSettled = homesSettled && printerSettled && regulatorDrivesIdle &&
-            Printer::instance()->clearTimerFaultIfIdle();
-		if (clearSettled) {
+            (sessionDrain ? Printer::instance()->idleForSensorDiagnostic() :
+                            Printer::instance()->clearTimerFaultIfIdle());
+		if (clearSettled && !sessionDrain) {
 		  clearGantryMotionFailure();
           _dispenseFailureLatched = false;
 		}
         taskENTER_CRITICAL();
-        if (_clearRequested && !_shutdownRequested)
+        if (!sessionDrain && _clearRequested && !_shutdownRequested)
           _regulatorFault.cleared(clearSettled && !_autonomousHomeFailureRequested, _regulatorClearPending);
         _regulatorClearPending = 0;
-        _paused = !clearSettled || _regulatorFault.blocked();
-        _homeFailureLatched = !homesSettled || _regulatorFault.blocked();
+        _paused = sessionDrain || !clearSettled || _regulatorFault.blocked();
+        _homeFailureLatched = retainedHomeFailure || !homesSettled || _regulatorFault.blocked();
+        if (sessionDrain)
+          _sessionDrain = clearSettled && !_flashInProgress ? SessionDrain::Settled : SessionDrain::Unsettled;
         _clearRequested = false;
         taskEXIT_CRITICAL();
         Logger::instance()->log(clearSettled
@@ -1882,7 +1910,7 @@ void Orchestrator::_run() {
           latchDispenseFailure();
           continue;
         }
-        if (_regulatorFault.blocked()) continue;
+        if (_regulatorFault.blocked() || _sessionDrain != SessionDrain::None) continue;
         // We got a real command—execute it
         _inFlight = cmd;
         CrashLog_SetActiveContext(CRASH_TASK_ORCH, static_cast<uint8_t>(cmd.cmd));
@@ -1984,7 +2012,7 @@ void Orchestrator::recoverRegulators() {
 void Orchestrator::executeCommand(const Command &cmd) {
   bool commandCompleted = true;
 	taskENTER_CRITICAL();
-	if (_regulatorFault.blocked()) {
+	if (_regulatorFault.blocked() || _sessionDrain != SessionDrain::None) {
 	  taskEXIT_CRITICAL();
 	  return;
 	}

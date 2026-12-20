@@ -156,7 +156,7 @@ class DispenseBinding:
         if not self.observations:
             return ""
         label = ("Conflicting dispense results" if self.conflicting else
-                 "Dispense result awaiting command retirement")
+                 "Dispense result awaiting confirmation")
         observed = " vs ".join(
             f"{r.print_completed} print and {r.refuel_completed} refuel completions of {r.requested} requested "
             f"({r.reason}, {r.phase})" for r in self.observations
@@ -598,6 +598,13 @@ def record_dispense_result(document: ExecutionResumeDocument, intent_id: str,
             raise ValueError("Conflicting terminal dispense results remain unresolved")
         if binding.result == result or (provisional and binding.observations == (result,)):
             return document
+        if intent is document.last_dispense:
+            # A later well may already have been sent. Preserve its intent and
+            # the historical progress bytes, but quarantine the previous credit.
+            disputed = replace(intent, status="pending", completed_at_utc=None,
+                               dispense=replace(binding, result=None, observations=(binding.result, result)))
+            return replace(document, state="printing", last_dispense=None,
+                           intents=(disputed, *document.intents), updated_at_utc=utc_now_text())
         if intent not in document.intents:
             raise ValueError("Conflicting result for an already closed dispense")
         first = binding.result or next(iter(binding.observations), None)

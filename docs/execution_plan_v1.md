@@ -734,12 +734,15 @@ IDs, well assignments, targets, and progress, without optimization,
 randomization, or design writes. Derived key CSVs may be regenerated only as an
 explicit activation side effect after the frozen design hash is verified.
 
-Positive progress without `execution_resume.json` is analysis-only because the
-application cannot prove whether a hardware command was in flight when the
-previous process ended. Zero-progress executions may create a clean checkpoint
-during explicit activation. A pending intent is repairable only when persisted
-progress proves the entire commanded count was recorded; otherwise the intent
-is ambiguous and hardware resume fails closed.
+An ACTIVE plan without `execution_resume.json` is analysis-only, even with
+zero saved progress. An interrupted first dispense can precede the first
+progress write. The recovery report leaves the count and remainder unknown.
+Only an untouched PREPARED plan can create a first checkpoint during explicit
+activation, pass preparation or calibration. The checkpoint precedes the
+ACTIVE lock so an interrupted lock can retain its session. A pending intent
+requires both proof of the entire recorded count and valid command evidence
+before repair. An orphan conflict stage also protects the folder from draft
+edits, resets and finalization.
 
 ### Resume checkpoint schema
 
@@ -806,6 +809,17 @@ cannot be promoted, approved, discarded, repaired from saved progress or
 used to dispatch another well. The recovery export preserves both outcomes
 and leaves outstanding counts unknown. Ordinary checkpoints keep their
 existing versions when no observation is on hold.
+
+Retirement and delivery of already buffered frames must both complete
+before confirmation. An early partial stays unresolved if the app exits or
+cannot create the conflict stage. A matching retired partial still requires
+explicit review. CLEAR can retire the queue while buffered results are in
+transit. Those results remain evidence only and cannot run a completion
+handler. A contradiction for the last completed command after the next
+dispatch puts the prior credit back in dispute, preserving the saved bytes
+and the later intent. The report distinguishes saved from credited counts.
+This comparison covers the last verified command within its MCU session,
+not an unlimited history of prior commands.
 
 A conflict write exclusively creates `execution_resume.conflict.json` in the
 experiment folder, flushes the new checkpoint and atomically replaces

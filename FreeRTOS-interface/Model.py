@@ -15465,6 +15465,8 @@ class ExperimentModel(QObject):
     ):
         if bundle.resume is not None:
             return bundle, identities, revision_names, False
+        if bundle.plan.state is not ExecutionPlanState.PREPARED or not bundle.eligibility.can_start_hardware:
+            raise RuntimeError("Cannot reconstruct a missing checkpoint after activation.")
         identities, revision_names = self._guard_authoritative_pass_files(
             expected_identities=identities,
             expected_revision_names=revision_names,
@@ -16119,6 +16121,18 @@ class ExperimentModel(QObject):
             plan = bundle.plan
             if plan is None:
                 raise RuntimeError("The authoritative execution plan is unavailable.")
+            # A fresh checkpoint must predate the first ACTIVE revision.
+            # An interrupted lock can then repair its original session.
+            (
+                bundle,
+                identities,
+                revision_names,
+                checkpoint_created,
+            ) = self._create_authoritative_pass_checkpoint(
+                bundle=bundle,
+                identities=identities,
+                revision_names=revision_names,
+            )
             if plan.state is ExecutionPlanState.PREPARED:
                 candidate = build_locked_revision(
                     plan,
@@ -16195,16 +16209,6 @@ class ExperimentModel(QObject):
                     else "bootstrap_revision"
                 )
 
-            (
-                bundle,
-                identities,
-                revision_names,
-                checkpoint_created,
-            ) = self._create_authoritative_pass_checkpoint(
-                bundle=bundle,
-                identities=identities,
-                revision_names=revision_names,
-            )
             if bundle.resume is None:
                 raise RuntimeError(
                     "Pass preparation did not produce a durable checkpoint."
@@ -17324,6 +17328,13 @@ class ExperimentModel(QObject):
                 reason=reason,
                 timestamp_utc=timestamp_utc,
             )
+            if (plan.state is ExecutionPlanState.PREPARED and self.execution_resume_file_path
+                    and not Path(self.execution_resume_file_path).exists()):
+                # Calibration can also be the first action on a fresh plate.
+                save_execution_resume(self.execution_resume_file_path, new_resume_document(
+                    plan_id=plan.plan_id, plan_revision=plan.plan_revision,
+                    progress_wells=self.progress_data,
+                ))
             self._commit_plan_revision(plan, candidate)
             self._write_progress_for_execution_plan(candidate)
             self.synchronize_execution_resume_revision(candidate)
@@ -18237,13 +18248,27 @@ class ExperimentModel(QObject):
                 session = self._active_authoritative_execution_session
                 if session is not None:
                     identities, revisions = self._capture_authoritative_runtime_files()
+                    restored = {str(Path(item["path"]).resolve()) for item in snapshots}
+                    if (revisions != session.revision_names or any(
+                            identity.path not in restored and identities.get(name) != identity
+                            for name, identity in session.file_identities.items())):
+                        raise RuntimeError("Files outside the calibration transaction changed.")
+                    with open(self.experiment_file_path, encoding="utf-8") as handle:
+                        verified = inspect_authoritative_execution(self.experiment_dir_path, json.load(handle))
+                    if (not verified.valid or verified.plan != session.bundle.plan
+                            or verified.history != session.bundle.history or verified.resume != session.resume
+                            or verified.progress_payload != session.progress_payload
+                            or verified.calibrations != session.bundle.calibrations
+                            or self._capture_authoritative_runtime_files() != (identities, revisions)):
+                        raise RuntimeError("Restored files do not match the previous execution.")
                     session.file_identities = identities
-                    session.revision_names = revisions
             except Exception as rollback:
                 self._invalidate_authoritative_runtime_session()
+                self._authoritative_runtime_active = False
+                self._authoritative_execution_bundle = None
                 self.set_execution_plan_sync_error(f"Calibration rollback incomplete: {rollback}")
                 raise RuntimeError(
-                    f"Execution calibration failed and rollback was incomplete: {rollback}"
+                    f"Execution calibration failed ({original}) and rollback was incomplete: {rollback}"
                 ) from original
             raise
         finally:

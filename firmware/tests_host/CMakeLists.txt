@@ -174,3 +174,5 @@ set(CMAKE_REQUIRED_DEFINITIONS "${_watchdog_saved_required_definitions}")
 set(CMAKE_REQUIRED_INCLUDES "${_watchdog_saved_required_includes}")
 unset(_watchdog_saved_required_definitions)
 unset(_watchdog_saved_required_includes)
+
+include(task_transitions.cmake)

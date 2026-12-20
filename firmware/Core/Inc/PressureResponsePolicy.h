@@ -185,6 +185,13 @@ struct Monitor {
   }
   // Keep absolute budgets across reversals, holds and missed observations.
   void hold() { tracking = false; direction = 0; }
+  void resume(uint32_t now) {
+    // The motor was held. Do not charge the idle interval or accept a
+    // pre-resume sample. Keep the original budget and return obligation.
+    hold();
+    settling = true;
+    boundary = now;
+  }
   void disturbed() { direction = 0; }
   bool afterBoundary(const PressureControlSample& s, uint32_t now) const {
     return !settling || (s.tickMs != boundary && s.tickMs - boundary <= now - boundary);
