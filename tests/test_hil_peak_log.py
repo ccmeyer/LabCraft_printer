@@ -6,11 +6,11 @@ import json
 import pytest
 
 from test_pressure_cadence_report import report
-from tests.fakes.pressure_log import peak_fixture, perf_data, session
+from tests.fakes.pressure_log import diagnostic_log, peak_fixture, perf_data
 from tools import pressure_performance_log as log
 from tools.qualification.hil import cases
 from tools.qualification.hil.evidence import replay
-from tools.qualification.hil.peaks import compare_trace, short_reference
+from tools.qualification.hil.peaks import compare_trace, screen_campaign, short_reference
 from tools.qualification.hil.simulation import simulate
 
 
@@ -56,6 +56,9 @@ def test_overlapping_maxima_across_rollover(tmp_path):
     ("age=3 mask=3", "age=21 mask=3"), ("age=3 mask=3", "age=3 mask=2"),
     ("age=3 mask=3", "age=3 mask=17"), ("50382,121000", "50382,121001"),
     ("admission n=400", "admission n=399"), ("updates n=200", "updates n=0"),
+    ("port=1 rejects=0", "port=1 rejects=1"), ("sent=1,1", "sent=2,1"),
+    ("freshR n=1 us=3,3,3 bins=1,", "freshR n=0 us=0,0,0 bins=0,"),
+    ("statusTx n=2 us=3,3,3 bins=2,", "statusTx n=1 us=3,3,3 bins=1,"),
     ("end id=23", "end id=12"), ("CLOSED", ""),
 ])
 def test_unusable_evidence(tmp_path, old, new):
@@ -66,34 +69,36 @@ def test_unusable_evidence(tmp_path, old, new):
 
 
 def test_complete_short_train_matches_original_cadence_trace(tmp_path, report):
-    def part(run, gen, extra=()):
-        train = gen == 3
-        tasks = log.TASKS | log.HOME_TASKS if train else log.TASKS
-        split = 3 if train else 0
-        raw = session(run, gen, tasks, extra[:split], peaks=extra[split:]).replace("begin v=1", "begin v=2")
-        if not train:
-            for metric in ("phase", "pulseP", "pulseR"):
-                raw = raw.replace(f"{metric} n=1 us=3,3,3 bins=1,0,0,0,0,0",
-                                  f"{metric} n=0 us=0,0,0 bins=0,0,0,0,0,0")
-        if train:
-            raw = raw.replace("starts=0", "starts=10").replace("admission n=0", "admission n=20")
-            for metric, count, span in (("phase", 19, 25000), ("pulseP", 9, 50000), ("pulseR", 9, 50000)):
-                raw = raw.replace(f"{metric} n=1 us=3,3,3 bins=1,0,0,0,0,0",
-                                  f"{metric} n={count} us={span},{span},{span} bins=0,0,0,0,{count},0")
-        return raw
-
-    idle = ["peaks pairs=0 done=0 over=0,0,0"]
-    extra = [f"export {i} ms=30 n=1,1 gap_us=3,3 rejects=0,0 valid=1 loop_ms=6 select=0 read=0 recover=0 hal=0"
-             for i in range(3)]
-    extra += ["peaks pairs=10 done=20 over=0,0,0"]
-    for i, n in enumerate((2, 2, 3, 3, 4)):
-        extra.append(f"peak {i} id=23 generation=3 pulse={n} start_us={25000*(n-1)-12000} "
-                     "gap_us=25000 ms=12,0,0,2 age=5 mask=3")
     path = tmp_path / "cadence.log"
-    raw = "CP2102 /dev/ttyUSB0 55\nREADY\n" + part(11, 1, idle) + part(12, 2, idle) + part(23, 3, extra)
-    path.write_bytes((raw + "CLOSED\n").encode())
+    path.write_bytes(diagnostic_log([11, 12, 23]).encode())
     result = log.verify(path, [11, 12, 23], open_air=True, export_points=True, recorder_version=2)
     assert result["sessions"][2]["peak_windows"] == short_reference(report)
+
+
+def test_short_series_checks_later_trains_and_exact_free_stack(tmp_path, report):
+    ids = [11, 12, 23, 24, 25]
+    path = tmp_path / "series.log"
+    path.write_bytes(diagnostic_log(ids).encode())
+    sessions = log.verify(path, ids, open_air=True, export_points=True, recorder_version=2)["sessions"]
+    trials = [report, dict(report, run_id=25)]
+    assert screen_campaign(sessions, trials)["matched_trains"] == 2
+    with pytest.raises(ValueError, match="reference session"):
+        screen_campaign(sessions, trials[::-1])
+    with pytest.raises(ValueError, match="Incomplete"):
+        screen_campaign(sessions, trials[:1])
+    sessions[4]["peak_windows"]["print"]["over"] = 1
+    with pytest.raises(ValueError, match="full trace"):
+        screen_campaign(sessions, trials)
+    sessions[4]["peak_windows"]["print"]["over"] = 0
+    sessions[0].update(minimum_heap_bytes=12000, scan_us=5000, update_max_us=5, critical_max_us={"sample": 25})
+    sessions[0]["stack_words"]["PRNT"] = 96
+    assert not screen_campaign(sessions, trials)["review"]
+    sessions[0]["stack_words"]["PRNT"] = 95
+    sessions[4].update(minimum_heap_bytes=11999, scan_us=5001, update_max_us=6, critical_max_us={"sample": 26})
+    assert len(screen_campaign(sessions, trials)["review"]) == 5
+    sessions[0]["stack_words"]["PRNT"] = 385
+    with pytest.raises(ValueError, match="impossible free stack"):
+        screen_campaign(sessions, trials)
 
 
 def test_synthetic_replay_costs_and_trace_binding(tmp_path, qapp):

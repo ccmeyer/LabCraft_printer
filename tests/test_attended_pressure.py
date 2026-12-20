@@ -681,14 +681,20 @@ def test_uncertain_uart_start_is_consumed_before_write(tmp_path, monkeypatch):
             scope.start(lambda frame: pytest.fail("repeated FULL"), b"full", 53, "FULL")
 
 
-@pytest.mark.parametrize("damage", [None, "changed-digest", "wrong-boot", "truncated", "reduced", "reduced-missing"])
-def test_single_windows_command_collects_and_checks_open_air_timing(campaign, cadence_report, damage):
+@pytest.mark.parametrize("damage", [None, "changed-digest", "wrong-boot", "truncated", "reduced", "reduced-missing",
+                                     "v2", "v2-mismatch", "v2-review", "v2-incomplete", "v2-export"])
+def test_single_windows_command_collects_and_checks_open_air_timing(campaign, cadence_report, damage,
+                                                                  tmp_path, monkeypatch):
     remote = campaign.pilot["remote_roundtrip"]
     campaign.args.open_air_candidate = remote["stages"][0]["source_commit"]
     campaign.args.reduced_home = (damage or "").startswith("reduced")
     campaign.args.attended_confirmation = contract.pressure_confirmation(1, campaign.args.reduced_home)
     remote["stages"] = [remote["stages"][0], remote["stages"][-1]]
     cadence_report["results"][2]["metrics"]["home_ms"] = 1570
+    v2 = (damage or "").startswith("v2")
+    if v2:
+        remote["stages"][0].update(artifact_sha256=contract.HIL6E_RECORDER_IMAGE,
+                                   live_build_stamp=contract.HIL6E_RECORDER_STAMP)
     stamp = remote["stages"][0]["live_build_stamp"]
     cadence_report["results"][0]["metrics"].update(trace_2104=1, build_epoch=stamp, version_len=len(stamp))
     cadence_report["results"][3]["metrics"].update(sc=9, ec=11)
@@ -703,7 +709,32 @@ def test_single_windows_command_collects_and_checks_open_air_timing(campaign, ca
         "pressure_trace": {"sha256": "bad" if damage == "changed-digest" else digest}}
     if damage == "truncated":
         cadence_report["trace_frames_hex"].pop()
-    assert (campaign.run() == 0) == (damage in (None, "reduced"))
+    if v2:
+        from contextlib import nullcontext
+        from tests.fakes.pressure_log import diagnostic_log
+        campaign.args.capture_performance = True
+        remote["attended_2104"].update(prior_run_id=11, probe_run_id=12)
+        raw = diagnostic_log([11, 12, cadence_report["run_id"]])
+        if damage == "v2-mismatch":
+            raw = raw.replace("ms=12,0,0,2", "ms=11,0,0,2")
+        if damage == "v2-incomplete":
+            raw = raw.replace("peak 4 ", "peak 5 ")
+        if damage == "v2-export":
+            raw = raw.replace("ms=32 n=3,3", "ms=32 n=3,2")
+        if damage == "v2-review":
+            raw = raw.replace("scan_us=210", "scan_us=5001")
+        path = tmp_path / "short.log"
+        path.write_bytes(raw.encode())
+        monkeypatch.setattr(runner.performance, "capture", lambda *a: nullcontext(path))
+    assert (campaign.run() == 0) == (damage in (None, "reduced", "v2")), campaign.result().get("error")
+    if damage == "v2":
+        assert campaign.result()["screening"] == dict(matched_trains=1, spans_us=[475000], median_us=475000, review=[])
+    if damage == "v2-mismatch":
+        assert "differ from the full trace" in campaign.result()["error"]
+    if damage == "v2-export":
+        assert "sampling progress" in campaign.result()["error"]
+    if damage == "v2-review":
+        assert campaign.result()["status"] == "review" and "5001" in campaign.result()["screening"]["review"][0]
     assert campaign.calls == ["initial-status", "sync", "validate", "lock-check", "attended-2104", "final-status"]
     if damage == "reduced":
         assert campaign.result()["pressure_trace"]["timing"]["automatic_home"]["channel"] == "refuel"

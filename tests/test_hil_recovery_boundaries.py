@@ -19,20 +19,8 @@ from test_hil_tracked_array import ArrayTrial, snapshot, trial
 from test_regulator_motion_recovery import machine, _outcome, _terminal
 
 
-class ReusedSequence(AssertionError):
-    """An old idle report allowed a command number to be reused."""
-
-
-class LostDispute(AssertionError):
-    """Restart permitted approval of the first result after storage failure."""
-
-
 @pytest.mark.parametrize("ack", ["accepted", "duplicate"])
-@pytest.mark.parametrize("status_first", [
-    pytest.param(False, marks=pytest.mark.xfail(
-        strict=True, raises=ReusedSequence, reason="HIL-6C.1 Clear ignores acceptance known only by ACK")),
-    True,
-])
+@pytest.mark.parametrize("status_first", [False, True])
 def test_clear_cannot_rewind_an_acknowledged_command(machine, ack, status_first, request):
     hello(machine)
     machine._start_ack_wait = mfr.Machine._start_ack_wait.__get__(machine)
@@ -58,16 +46,15 @@ def test_clear_cannot_rewind_an_acknowledged_command(machine, ack, status_first,
     machine._write_frame.reset_mock()
     # This old MCU state arrives after Clear. The reader timestamp is fresh.
     deliver(_terminal(seq=0, completed=0))
-    if not machine._tx_paused:
-        fresh = machine.wait_ms(10)
-        assert fresh.status == "Sent" and fresh.command_number == 1
-        machine._write_frame.assert_called_once_with(fresh.frame)
-        raise ReusedSequence("Reused acknowledged sequence 1 before seeing it retired")
-    assert machine._waiting_for_post_clear_status
+    assert machine._tx_paused and machine._waiting_for_post_clear_status
+    # Exercise both a locally queued request and one made after confirmation.
+    fresh = machine.wait_ms(10) if status_first else None
+    machine.pump_send_queue()
     machine._write_frame.assert_not_called()
     deliver(_terminal(seq=1, completed=0, Last_retired=1))
-    fresh = machine.wait_ms(10)
+    fresh = fresh or machine.wait_ms(10)
     assert fresh.status == "Sent" and fresh.command_number == 2
+    machine._write_frame.assert_called_once_with(fresh.frame)
 
 
 @pytest.mark.parametrize("counter", ["Last_retired", "Last_completed", "Current_command", "Last_accepted"])
@@ -137,11 +124,7 @@ def test_delayed_contradiction_after_additional_dispatches(
     }), encoding="utf-8")
 
 
-@pytest.mark.parametrize("no_space", [
-    False,
-    pytest.param(True, marks=pytest.mark.xfail(
-        strict=True, raises=LostDispute, reason="HIL-6C.1 late dispute lost on failed create")),
-])
+@pytest.mark.parametrize("no_space", [False, True])
 def test_later_contradiction_after_retired_partial(trial, monkeypatch, no_space):
     # Unlike B2, the very first status has retired the command. There is no
     # backlog and the contradictory report arrives in a separate reader turn.
@@ -154,7 +137,7 @@ def test_later_contradiction_after_retired_partial(trial, monkeypatch, no_space)
     board.update_status(partial)
     before = snapshot(trial.em)
     _, doc, _ = before.decode()
-    assert doc.intents[0].dispense.result.print_completed == 6
+    assert doc.state == "uncertain" and doc.intents[0].dispense.result.print_completed == 6
     stage = Path(trial.em.execution_resume_file_path).with_suffix(".conflict.json")
     attempts = []
     create = os.open
@@ -176,19 +159,105 @@ def test_later_contradiction_after_retired_partial(trial, monkeypatch, no_space)
     assert len(trial.sends) == 1 and not trial.credits
     board._block_dispatch_for_disconnect()
     model, em = _open(trial.factory, trial.em)
-    if em.get_execution_resume_eligibility().get("review_dispense"):
-        assert no_space and snapshot(em) == before
-        assert Controller.review_interrupted_dispense(_fake_controller(model), em, lambda _: True)
-        model, em = _reload(trial.factory, em)
-        _, saved, wells = snapshot(em).decode()
-        assert len(saved.reviews) == 1 and wells[trial.wid]["reagents"][trial.sid]["added_droplets"] == 6
-        assert model.well_plate.get_well(trial.wid).get_remaining_droplets(trial.sid) == 4
-        raise LostDispute("Late conflict creation failed and approval saved six after restart")
+    if no_space:
+        assert snapshot(em) == before and not stage.exists()
+    else:
+        _, saved, _ = snapshot(em).decode()
+        assert saved.intents[0].dispense.conflicting
+    assert not em.get_execution_resume_eligibility().get("review_dispense")
     assert not em.execution_recovery_report()["review_intent"]
     assert not em.get_execution_resume_eligibility()["can_activate_runtime"]
     with pytest.raises(RuntimeError):
         Controller.review_interrupted_dispense(_fake_controller(model), em,
                                                lambda _: pytest.fail("Dispute offered for approval"))
+
+
+@pytest.mark.parametrize("fail_at", [1, 2, 3, None], ids=["observation", "hold", "release", "clean"])
+def test_restart_across_partial_checkpoint_replacements(trial, monkeypatch, fail_at):
+    """Stop an actual filesystem replacement, then reopen without the live owner."""
+    board = trial.board
+    board.reader = reader = mfr.SerialReader(board.ser)
+    seq = trial.seq
+    status = _terminal(_outcome(seq=seq, counts=(6,) * 4, reason=2), seq=seq,
+                       Last_retired=seq, completed=seq - 1)
+    path = Path(trial.em.execution_resume_file_path)
+    original = os.replace
+    attempts = []
+
+    def replace(src, dst):
+        if Path(dst) == path:
+            attempts.append(path.read_bytes())
+            if len(attempts) == fail_at:
+                raise OSError(errno.EIO, "synthetic checkpoint replacement failure")
+        return original(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", replace)
+        reader.stamp_frame(status, "status")
+        board.update_status(status)
+        if fail_at not in (1, 2):
+            # A crash here must leave the observed six on hold, even after retirement.
+            _, reopened = _open(trial.factory, trial.em)
+            _, held, _ = snapshot(reopened).decode()
+            assert held.state == "uncertain"
+            assert held.intents[0].dispense.result.print_completed == 6
+            assert not reopened.get_execution_resume_eligibility().get("review_dispense")
+        board._block_dispatch_for_disconnect()
+        board._block_dispatch_for_disconnect()  # Shutdown completion must not retry a lost write.
+    assert len(attempts) == (fail_at or 3)
+    assert board._tx_paused and not trial.credits and len(trial.sends) == 1
+    model, em = _open(trial.factory, trial.em)
+    assert not em.get_execution_resume_eligibility()["can_activate_runtime"]
+    ctrl = _fake_controller(model)
+    if fail_at:
+        assert path.read_bytes() == attempts[-1]
+        assert not em.get_execution_resume_eligibility().get("review_dispense")
+        with pytest.raises(RuntimeError):
+            Controller.review_interrupted_dispense(ctrl, em, lambda _: pytest.fail("Unexpected review"))
+        return
+    before = snapshot(em)
+    assert not Controller.review_interrupted_dispense(ctrl, em, lambda _: False)
+    assert snapshot(em) == before
+    assert Controller.review_interrupted_dispense(ctrl, em, lambda _: True)
+    model, em = _reload(trial.factory, em)
+    _, approved, wells = snapshot(em).decode()
+    assert len(approved.reviews) == 1
+    assert wells[trial.wid]["reagents"][trial.sid]["added_droplets"] == 6
+    assert model.well_plate.get_well(trial.wid).get_remaining_droplets(trial.sid) == 4
+    assert not em.get_execution_resume_eligibility().get("review_dispense")
+
+
+@pytest.mark.parametrize("last", ["matching", "conflict", "incomplete"])
+def test_clear_must_drain_reader_before_releasing_a_partial(trial, last):
+    board = trial.board
+    board.reader = reader = mfr.SerialReader(board.ser)
+    seq = trial.seq
+
+    def status(full=False):
+        receipt = _outcome(seq=seq) if full else _outcome(seq=seq, counts=(6,) * 4, reason=2)
+        frame = _terminal(receipt, seq=seq, Last_retired=seq, completed=seq if full else seq-1)
+        reader.stamp_frame(frame, "status")
+        return frame
+
+    board.update_status(status())
+    assert board.clear_command_queue()
+    board._on_clear_ack()
+    confirmation = status()
+    trailing = status(last == "conflict")
+    board.update_status(confirmation)
+    _, held = _open(trial.factory, trial.em)
+    assert not held.get_execution_resume_eligibility().get("review_dispense")
+    if last == "incomplete":
+        board._block_dispatch_for_disconnect(error=True)
+    else:
+        board.update_status(trailing)
+    _, em = _open(trial.factory, trial.em)
+    assert bool(em.get_execution_resume_eligibility().get("review_dispense")) == (last == "matching")
+    assert not em.get_execution_resume_eligibility()["can_activate_runtime"]
+    assert not trial.credits and len(trial.sends) == 1
+    if last == "conflict":
+        _, doc, _ = snapshot(em).decode()
+        assert doc.intents[0].dispense.conflicting
 
 
 @pytest.mark.parametrize("buffered", [False, True])

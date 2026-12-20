@@ -53,8 +53,13 @@ APP_PRESSURE = {
 }
 
 
+# Exact Pressure build from the integrated HIL-6E source. A rebuild requires review.
+HIL6E_RECORDER_IMAGE = "147be650f9ad5ed2511495b4069f6f548db5942a52b36e1b573d407af5080e79"
+HIL6E_RECORDER_STAMP = "Dec 19 2026 20:17:16"
+
+
 def app_pressure_preview(action, image):
-    if action not in APP_PRESSURE or image != M45_RECORDER_IMAGE:
+    if action not in APP_PRESSURE or image not in (M45_RECORDER_IMAGE, HIL6E_RECORDER_IMAGE):
         raise ValueError("App pressure checks require the reviewed recorder image")
     work = (["enable before targets, independent 1.0/0.5 psi, stop, preset 0.75 psi print, restart",
              "dry refuel home, vented positioning at 20000, -1 psi, ambient, reset and restore 0.5 psi"]
@@ -172,11 +177,24 @@ def pilot_build_stamp(image):
 
 
 def measures_trace_export(digest):
-    return digest in (M45_EXPORT_IMAGE, M45_STARTUP_IMAGE, M45_RECOVERY_IMAGE, M45_RECORDER_IMAGE)
+    return digest in (M45_EXPORT_IMAGE, M45_STARTUP_IMAGE, M45_RECOVERY_IMAGE, M45_RECORDER_IMAGE, HIL6E_RECORDER_IMAGE)
 
 
 def performance_image(digest):
     return digest == M45_PRESSURE_IMAGE or measures_trace_export(digest)
+
+
+def recorder_version(digest):
+    if not performance_image(digest):
+        raise ValueError("Unapproved recorder digest")
+    return 2 if digest == HIL6E_RECORDER_IMAGE else 1
+
+
+def stage_recorder_version(stage):
+    version = recorder_version(stage["artifact_sha256"])
+    if version == 2 and stage.get("live_build_stamp") != HIL6E_RECORDER_STAMP:
+        raise ValueError("Unexpected live v2 recorder build")
+    return version
 
 
 def service_image_allowed(digest):
@@ -187,6 +205,9 @@ def service_image_allowed(digest):
 
 def check_pressure_profile(data, count, reduced_home=False, staged_home=None):
     pressure_confirmation(count, reduced_home, staged_home)
+    if ((b"begin v=2 id=" in data or b"peaks pairs=" in data)
+            and hashlib.sha256(data).hexdigest() != HIL6E_RECORDER_IMAGE):
+        raise ValueError("Unreviewed v2 pressure image")
     if b"pressure_session_probe" not in data or b"trace_2104=1" not in data:
         raise ValueError("Open-air 2104 requires the reviewed pressure trace build")
     if staged_home:

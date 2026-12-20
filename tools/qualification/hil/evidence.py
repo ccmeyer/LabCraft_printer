@@ -41,7 +41,9 @@ def _archive(folder, plan, report):
     stages = remote["stages"]
     report.update(source="archived", original=app["status"], transaction=app["session"],
                   candidate=bound["commit"], image=bound["image"])
-    if "hil" in bound or "hil" in timing or "hil_pressure" in outer:
+    contract.app_pressure_preview(plan.action, bound["image"])
+    version = contract.stage_recorder_version(stages[0])
+    if version == 2 or "hil" in bound or "hil" in timing or "hil_pressure" in outer:
         # Historical campaigns have neither field. New ones must agree on the
         # original case and check identity even when replaying a revised check.
         identity = bound["hil"]
@@ -56,6 +58,16 @@ def _archive(folder, plan, report):
                 or result["recorder_sha256"] != timing["performance"]["sha256"]
                 or result["status"] != timing["status"] or result["status"] not in ("passed", "review")):
             raise ValueError("Archived pressure plan or assessment binding differs")
+        if version == 2:
+            from ...lc001_restore_dfu import RELEASE
+            if (stages[-1]["artifact_sha256"] != RELEASE or any(s["status"] != "passed" for s in stages)
+                    or timing["final_released_state_sha256"] != remote["firmware_state_after"]["sha256"]
+                    or remote["bench_exit"]["result"]["released_state_sha256"] != timing["final_released_state_sha256"]):
+                raise ValueError("Unverified v2 release restoration")
+            session = timing["performance"]["sessions"][1]
+            if (result["peak_windows"] != session["peak_windows"]
+                    or result["critical_max_us"] != session["critical_max_us"]):
+                raise ValueError("Inconsistent archived peak or cost evidence")
         report["original_assessment"] = dict(identity=identity, analyzer=result["analyzer"],
                                              status=result["status"], review=result["review"])
     elif timing["status"] != "passed":
@@ -64,7 +76,7 @@ def _archive(folder, plan, report):
             or any(d["action"] != plan.action for d in (outer, remote, bound))
             or not (timing["run_id"] == outer["transaction_id"] == remote["transaction_id"] == app["session"])
             or not (timing[key + "_candidate"] == stages[0]["source_commit"] == bound["commit"])
-            or not (contract.M45_RECORDER_IMAGE == stages[0]["artifact_sha256"] == bound["image"])
+            or stages[0]["artifact_sha256"] != bound["image"]
             or bound["machine_uuid"] != contract.LC001_MACHINE_UUID
             or bound["safe_run"] != probe["prior_run_id"]
             or not (bound["suite"] == app["suite"] == reference.SUITE)
@@ -83,7 +95,7 @@ def _archive(folder, plan, report):
     if checks != timing[key] or witness["host_checks"][-len(checks):] != checks:
         raise ValueError("Conflicting archived host checks")
     ids = [probe["prior_run_id"], app["events"][0]["seq"], witness["run_id"]]
-    return app["events"], ids, checks, timing["performance"]
+    return app["events"], ids, checks, timing["performance"], version
 
 
 def replay(case, folder):
@@ -95,7 +107,6 @@ def replay(case, folder):
             raise ValueError("Python assertions disabled, remove -O or PYTHONOPTIMIZE")
         plan = case.plan()
         report["plan_sha256"] = _sha(evidence_bytes(plan.preview()))
-        version = 1  # All approved historical images use the original logger.
         if (folder / "simulation.json").exists():
             report["source"] = "synthetic"
             if (folder / "timing.json").exists():
@@ -108,7 +119,7 @@ def replay(case, folder):
             expected = {"sha256": saved["log_sha256"]}
             version = saved.get("recorder_version", 1)
         else:
-            events, ids, original, expected = _archive(folder, plan, report)
+            events, ids, original, expected, version = _archive(folder, plan, report)
 
         log = folder / "pressure-performance.log"
         report["inputs"][log.name] = _sha(log.read_bytes())
@@ -124,7 +135,7 @@ def replay(case, folder):
             raise ValueError("Recalculated stages disagree with archived checks")
         pairs = reference.PAIRS if plan.action == reference.SUSTAINED else 0
         log_data = pressure_performance_log.verify(log, ids, app_pairs=pairs, recorder_version=version)
-        if version == 2:
+        if version == 2 and report["source"] == "synthetic":
             from .peaks import compare_trace
             trace = _load(folder / "pulses.json", report)
             if not pairs or report["inputs"]["pulses.json"] != saved["pulses_sha256"]:
@@ -135,7 +146,7 @@ def replay(case, folder):
                 or (original is not None and log_data["sessions"] != expected["sessions"])):
             raise ValueError("Recorder differs from saved evidence")
         report.update(assess(case, plan, events, checks, log_data["sessions"][1],
-                             synthetic=report["source"] == "synthetic"))
+                             synthetic=report["source"] == "synthetic", campaign=log_data["sessions"]))
     except (OSError, ValueError, TypeError, IndexError, KeyError, AttributeError, AssertionError) as exc:
         report["error"] = f"{type(exc).__name__} {exc}".strip()
     return report

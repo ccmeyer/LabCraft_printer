@@ -1,5 +1,8 @@
 # HIL-6C.1 independent verification
 
+> Historical findings. [HIL-6E](hil_6e_verification.md) verified both corrections
+> offline and documents the remaining hardware checks.
+
 **Keep M9 recovery and interruption acceptance open.** The eleven HIL-6 findings
 pass their original offline checks. Two additional cases remain reproducible.
 [Send the follow-up to the reliability task](#reliability-handoff) before

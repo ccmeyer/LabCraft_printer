@@ -142,3 +142,61 @@ def compare_trace(session, trace):
         if session["intervals"][metric] != dict(n=len(intervals), min_us=min(intervals),
                                                 mean_us=sum(intervals) // len(intervals), max_us=max(intervals)):
             raise ValueError(f"{metric} distribution differs from the full trace")
+
+
+# StackType_t words for the pinned HIL-6E build. The offline resource check
+# uses bytes. Home workers appear only after the first home in this boot.
+STACK_WORDS = {
+    "MotorInit": 256, "Heartbeat": 192, "Pressure": 256, "PRNT": 384,
+    "PRegP": 1024, "PRegR": 1024, "Status": 512, "Wdog": 384, "LED": 192,
+    "LEDFade": 192, "Orch": 5120, "IDLE": 192, "Tmr Svc": 256,
+    "HomeX": 768, "HomeY": 768, "HomeZ": 768, "HomePR_P": 768, "HomePR_R": 768,
+}
+
+
+def screen_campaign(sessions, trains=(), *, app=False):
+    """Screen a verified v2 capture after restoration. Keep excursions distinct from invalid evidence."""
+    from statistics import median
+
+    if len(sessions) != (3 if app else 1 + 2 * len(trains) if trains else 6):
+        raise ValueError("Incomplete v2 campaign")
+    review, spans = [], []
+    for gen, session in enumerate(sessions, 1):
+        if session["generation"] != gen or session["recorder_version"] != 2:
+            raise ValueError("Mixed recorder generations")
+        prefix = f"Generation {gen}"
+        for name, free in session["stack_words"].items():
+            allocated = STACK_WORDS[name]
+            if free > allocated:
+                raise ValueError(f"{prefix} impossible free stack for {name}")
+            if 4 * free < allocated:
+                review.append(f"{prefix} {name} only {free}/{allocated} words free")
+        if session["minimum_heap_bytes"] < 12000:
+            review.append(f"{prefix} minimum heap {session['minimum_heap_bytes']} bytes")
+        if app and gen == 2:
+            # replay.observations applies the app budgets, including status and ACK.
+            continue
+        active = bool(trains) and gen >= 3 and gen % 2 == 1
+        gaps = session["intervals"]
+        sensor = 15000 if active else 20000
+        limits = dict(freshP=sensor, freshR=sensor, dispatch=12000, ackwait=60000,
+                      update=5, critical=25, stack_scan=5000)
+        maxima = {key: row["max_us"] for key, row in gaps.items() if row["n"]}
+        maxima.update(update=session["update_max_us"], critical=max(session["critical_max_us"].values()),
+                      stack_scan=session["scan_us"])
+        if active:
+            raw = trains[(gen - 3) // 2]
+            pulses = [r["metrics"] for r in raw["results"][4:]]
+            compare_trace(session, dict(run_id=raw["run_id"], generation=gen, pulses=pulses))
+            spans.append((pulses[-1]["start_us"] - pulses[0]["start_us"]) % 2**32)
+            limits.update(loopP=6000, loopR=6000, phase=LIMITS["adjacent"],
+                          pulseP=LIMITS["print"], pulseR=LIMITS["refuel"])
+        for key, limit in limits.items():
+            if maxima.get(key, 0) > limit:
+                review.append(f"{prefix} {key} peak {maxima[key]} us exceeds {limit} us")
+    result = dict(review=review)
+    if spans:
+        result.update(matched_trains=len(spans), spans_us=spans, median_us=median(spans))
+        if any(span * 95 > 619914 * 100 for span in spans):
+            review.append(f"Short train outside 5% rate budget. Median {median(spans)} us, spans {spans} us")
+    return result

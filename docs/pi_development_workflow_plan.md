@@ -924,8 +924,8 @@ to powered operations. Offline replay evidence and fixture sources are under
 
 Use a fresh UUID and the exact pushed HEAD carrying the pinned 311,632-byte
 Production, 319,376-byte M1B.2B Pressure, 323,808-byte revised M1B.3A PressureHome,
-reviewed M1B.3B limit image or an M4.5C Pressure image (340,816, 341,264, 342,136,
-343,904 or 344,080 bytes). All paths check the complete
+reviewed M1B.3B limit image, an M4.5C Pressure image (340,816, 341,264, 342,136,
+343,904 or 344,080 bytes) or the 342,888-byte HIL-6E Pressure image. All paths check the complete
 SHA-256 in `tools/hil_pilot_contract.py`. Rebuilding changes the stamp and requires
 review of the new digest. The attended fixture requires both pressure sensors connected,
 both outlets head-free, empty gripper, ambient pressure, motor power inhibited
@@ -1037,16 +1037,18 @@ Do not power-cycle the controller to remove a fault.
 
 ### Pressure performance capture
 
-The [HIL-6D offline experiment](hil_6d_timing.md) adds a version 2 shutdown
-log to new standard Pressure builds. The attended workflow still expects
-version 1 from the pinned images below. A version 2 build needs separate
-candidate review and admission. No grant, wrapper argument, command frame,
-SAFE inventory or restoration step changes.
+The [HIL-6E bench child](hil_6e_verification.md) uses the [HIL-6D recorder](hil_6d_timing.md).
+Check the dry run for `cp2102_capture` and `recorder_version`. The exact
+`HIL6E_RECORDER_IMAGE` selects version 2. The five older Pressure images
+(`M45_PRESSURE_IMAGE`, `M45_EXPORT_IMAGE`, `M45_STARTUP_IMAGE`,
+`M45_RECOVERY_IMAGE` and `M45_RECORDER_IMAGE`) select version 1.
+These pins enable automatic USART1 observation for the timed passive
+and standard open-air 2104 procedures. A different v2 build requires
+separate review. No grant, command frame, SAFE inventory or restoration
+step changes.
 
-Only the M4.5C Pressure images pinned by `M45_PRESSURE_IMAGE`, `M45_EXPORT_IMAGE`,
-`M45_STARTUP_IMAGE`, `M45_RECOVERY_IMAGE` and `M45_RECORDER_IMAGE` add automatic
-USART1 observation to the timed passive and open-air 2104 procedures. Keep the
-single CP2102 (USB `10c4:ea60`) connected to the Pi and close all serial viewers.
+Keep the single CP2102 (USB `10c4:ea60`) connected to the Pi and close
+all serial viewers.
 Before requesting attendance, use the normal status, sync, validate and bench
 lock trial. With the same host and key, `pressure_performance_log.command(host, key)`
 builds the read-only SSH inventory command. It checks the USB identity, device
@@ -1075,7 +1077,7 @@ reason together with any pressure evidence before considering another grant.
 Missing log lines cannot exclude a fault. Confirm released firmware,
 SAFE and normal access before any further work. Do not automatically retry.
 
-With `M45_RECORDER_IMAGE`, the first timing summary must still be generation
+With either recorder image, the first timing summary must still be generation
 1 with zero flags even if the collector repeats its initial HELLO. In the
 original SAFE report, `hello_ack.details.retries_sent` counts **all** HELLO
 sends, including the first. Record that count if the handshake repeats.
@@ -1087,6 +1089,17 @@ The startup image also requires the three export observations. On a setup
 stop check the `[PReg] setup` line in `debug-reader.stderr` against the
 [regulator fault fields](../firmware/docs/repo_map.md#pressure-sensing-and-regulation-including-valve-behavior).
 The wait channel alone cannot identify the faulting regulator.
+
+For v2, preserve all numbered summary rows, including the empty peak
+summary on each non-dispensing session. After restoration, the timed
+runner checks the live build stamp, both channels, export progress and
+every train against its 20 pulse records. Inspect `screening` in
+`timing.json` for the short spans and resource review. The app cases use
+`hil` instead and cross-check status counts against the two received
+chunks. Missing or inconsistent evidence fails the run. A review holds
+sign-off and requires investigation. Neither outcome authorizes a retry.
+Follow the [comparison procedure](hil_6e_verification.md#bench-sequence)
+before interpreting any long-train maxima.
 
 The export comparison uses the same pressure targets, timers, selector, UART
 frames and attendance requirements. Only the standard Pressure build sends
@@ -1246,8 +1259,9 @@ The selected test homes Z for clearance, then X and Y individually. Each coarse 
 ### Attended app pressure checks
 
 Use one of the following offline previews at a time. They require a clean
-bench child with the **same** reviewed `M45_RECORDER_IMAGE` bytes as
-`5db695e5` (SHA-256 `e54b60458ae62bbdff3816c35f026f1ac8fb9113b7f25ab9d8e4ae0d87d91de9`).
+bench child carrying exactly the [HIL-6E version 2 image](hil_6e_verification.md#candidate)
+or the historical `M45_RECORDER_IMAGE` from `5db695e5`
+(SHA-256 `e54b60458ae62bbdff3816c35f026f1ac8fb9113b7f25ab9d8e4ae0d87d91de9`).
 Keep Production on the integration branch. Both cases run the app Controller,
 model, queue, serial reader and Qt loop through the isolated app-to-MCU
 session. The host supplies the button actions. No camera, balance, gantry,

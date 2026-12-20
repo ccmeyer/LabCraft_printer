@@ -190,7 +190,7 @@ def observations(plan, events, checks, session, *, synthetic):
     return run, peaks, review
 
 
-def assess(case, plan, events, checks, session, *, synthetic):
+def assess(case, plan, events, checks, session, *, synthetic, campaign=None):
     """Apply the same independent check during offline replay and after restoration."""
     if not __debug__:
         raise ValueError("Python assertions disabled")
@@ -198,7 +198,16 @@ def assess(case, plan, events, checks, session, *, synthetic):
     report = dict(analyzer=ANALYZER, status="failed", observed=asdict(run), peaks_us=peaks,
                   review=review, check=case.check.__name__)
     if session.get("recorder_version") == 2:
-        report.update(analyzer="hil-6d.1", peak_windows=session["peak_windows"],
+        if not synthetic:
+            from .peaks import screen_campaign
+            if not campaign or len(campaign) != 3 or campaign[1] != session:
+                raise ValueError("Missing associated v2 sessions")
+            # Comm sends pressure/queue in chunk 0 and positions in chunk 1.
+            received = [sum(e["kind"] == "status" and field in e for e in events) for field in ("cmd_depth", "P")]
+            if received != session["sent"]:
+                raise ValueError("App and recorder status totals differ")
+            review.extend(screen_campaign(campaign, app=True)["review"])
+        report.update(analyzer="hil-6d.1" if synthetic else "hil-6e.1", peak_windows=session["peak_windows"],
                       critical_max_us=session["critical_max_us"])
     try:
         outcome = case.check(run)

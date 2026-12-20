@@ -78,8 +78,13 @@ $trial.peak_windows.print.ending_pulses | Format-Table ordinal,gap_us,reg_ms,sta
 
 The example checks the numbered log against all 400 starts in `pulses.json`.
 Its per-pulse waits are invented. Earlier captures retain their original
-aggregate checks. The attended wrapper still requires the approved version 1
-image. There is no live `--peaks` option.
+aggregate checks. The [HIL-6E bench child](../../../docs/hil_6e_verification.md)
+selects version 2 by its exact image digest. There is no live `--peaks` option.
+For archived v2 app runs, replay reads the real shutdown rows, checks the
+two status counts and re-evaluates resource headroom across all three
+sessions. Only a synthetic replay uses `pulses.json`. The train comparison
+reports the measured number of adjacent gaps over 75 ms for v2. A v1
+comparison leaves that count unknown. Neither establishes a cause.
 
 ## Attended pressure cases
 
@@ -201,14 +206,12 @@ for outstanding hardware measurements and the recovery blocker.
 
 ### Checking interruption and recovery faults
 
-The [HIL-6C.1 verification](../../../docs/hil_6c1_verification.md) supersedes
-the [interruption review](../../../docs/hil_6_review.md) and
-[experiment review](../../../docs/hil_6c_review.md). The eleven original
-findings pass their offline regressions. The [new tests](../../../tests/test_hil_recovery_boundaries.py)
-use disposable experiments and simulated serial frames. Three strict expected
-failures cover two remaining issues, acknowledged sequence reuse after Clear
-and loss of a later dispute on storage failure. Use the [unmasked run](../../../docs/hil_6c1_verification.md#reproduction)
-to verify a correction.
+[HIL-6E independent verification](../../../docs/hil_6e_verification.md)
+covers the original eleven findings and the [HIL-6C.1 follow-up](../../../docs/hil_6c1_verification.md).
+The [boundary tests](../../../tests/test_hil_recovery_boundaries.py) exercise
+acknowledged sequence reuse, buffered receipts, failed checkpoint replacements
+and restart in disposable experiments. All three old expected failures are
+now required passes. The result assumes one ordered status stream per session.
 
 For focused checks run
 `.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests/test_hil_peak_log.py','tests/test_hil_recovery_boundaries.py','tests/test_hil_experiment_recovery.py','tests/test_hil_reliability.py','tests/test_hil_offline.py','tests/test_hil_assessment.py','tests/test_hil_comparisons.py','tests/test_hil_tracked_array.py','tests/test_hil_integration.py','tests/test_app_pressure.py','tests/test_pressure_performance_log.py')`.

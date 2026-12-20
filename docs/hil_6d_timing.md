@@ -1,5 +1,8 @@
 # HIL-6D pressure timing investigation
 
+> [HIL-6E](hil_6e_verification.md) pins a later build for offline bench preparation.
+> The untracked HIL-6D build below remains excluded.
+
 **The offline recorder is ready for review. The three HIL-4 peaks remain
 unexplained.** The old summary cannot identify the affected pulses. The new
 standard Pressure build keeps five records and three counts so Python can

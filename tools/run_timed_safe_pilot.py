@@ -218,8 +218,8 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                 observer = performance.capture(root, args.pi_host, args.ssh_identity_file,
                                                int(contract.pilot_seconds_left(args.expires_utc)))
             with observer as log:
-                if app_action and not log:
-                    raise ValueError("Recorder did not start for the app pressure campaign")
+                if (app_action or getattr(args, "capture_performance", False)) and not log:
+                    raise ValueError("Recorder did not start for the pressure campaign")
                 contract.pilot_seconds_left(args.expires_utc)
                 output = step(pilot_step, FIRMWARE, pilot_step.title(), BenchMode=True, Execute=True,
                               PilotExpiresUtc=args.expires_utc, ReleasedTag=RELEASE_TAG,
@@ -256,6 +256,12 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                     or probe["status"] != "passed" or probe["flash_count"] != 0
                     or (not idle and not app_action and probe["motion_validation" if motion else "pressure_validation"]["report_sha256"] != probe["collector_evidence"]["sha256"])):
                 raise ValueError("Missing candidate qualification or verified release/host restoration")
+            if stages[0]["artifact_sha256"] == contract.HIL6E_RECORDER_IMAGE:
+                if (any(s["status"] != "passed" for s in stages)
+                        or remote["bench_exit"]["result"]["released_state_sha256"] != record["final_released_state_sha256"]):
+                    raise ValueError("Unverified v2 release restoration")
+            if getattr(args, "candidate_image", None) and stages[0]["artifact_sha256"] != args.candidate_image:
+                raise ValueError("Returned image differs from local preflight")
             if app_action:
                 report = probe["app_report"]
                 bound = report["binding"]
@@ -264,8 +270,8 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                     raise ValueError("Windows pressure plan differs from the original grant")
                 checks = trial.confirm(report["events"])
                 witness = probe["qualification_raw"]
-                if (stages[0]["artifact_sha256"] != contract.M45_RECORDER_IMAGE
-                        or bound["action"] != app_action or bound["commit"] != candidate
+                contract.app_pressure_preview(app_action, stages[0]["artifact_sha256"])
+                if (bound["action"] != app_action or bound["commit"] != candidate
                         or bound["image"] != stages[0]["artifact_sha256"]
                         or bound["machine_uuid"] != contract.LC001_MACHINE_UUID
                         or bound["safe_run"] != probe["prior_run_id"]
@@ -309,11 +315,13 @@ def execute(args, parent, *, started, started_utc, run=invoke):
             if app_action:
                 ids = [probe["prior_run_id"], report["events"][0]["seq"], witness["run_id"]]
                 pairs = app_pressure_report.PAIRS if app_action == app_pressure_report.SUSTAINED else 0
-                record["performance"] = performance.verify(log, ids, app_pairs=pairs)
+                version = contract.stage_recorder_version(stages[0])
+                record["performance"] = performance.verify(log, ids, app_pairs=pairs, recorder_version=version)
                 # The observer has closed and final released status has been
                 # verified. A second hardware run is never part of assessment.
                 result = pressure_replay.assess(trial.case, trial.plan, report["events"], checks,
-                                                record["performance"]["sessions"][1], synthetic=False)
+                                                record["performance"]["sessions"][1], synthetic=False,
+                                                campaign=record["performance"]["sessions"])
                 record["hil"] = dict(result, identity=trial.identity(), app_sha256=probe["app_report_sha256"],
                                      recorder_sha256=record["performance"]["sha256"])
                 if result["status"] == "failed":
@@ -369,9 +377,19 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                 else:
                     for train in [probe, *probe.get("additional_trains", [])]:
                         runs.extend([train["probe_run_id"], train["pressure_report"]["run_id"]])
+                version = contract.stage_recorder_version(stages[0])
                 record["performance"] = performance.verify(
-                    log, runs, open_air=bool(open_air),
+                    log, runs, open_air=bool(open_air), recorder_version=version,
                     export_points=contract.measures_trace_export(stages[0]["artifact_sha256"]))
+                if version == 2:
+                    sessions = record["performance"]["sessions"]
+                    from qualification.hil.peaks import screen_campaign
+                    trials = [probe, *probe.get("additional_trains", [])] if open_air else []
+                    record["screening"] = screen_campaign(sessions, [t["pressure_report"] for t in trials])
+                    if record["screening"]["review"]:
+                        record["status"] = "review"
+                        print(json.dumps(record["screening"], indent=2))
+                        return 2
         else:
             record["comparison"] = verified_comparison(initial, final, pilot, args.run_id, int(durations[0]) / 1000)
         record["status"] = "passed"
@@ -463,7 +481,9 @@ def replay_pressure_trains(first, count, stamp, root, *, reduced_home=False, sta
 def main(argv=None):
     started = time.monotonic()
     started_utc = datetime.now(timezone.utc).isoformat()
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, epilog=(
+        "Pressure recorder format is fixed by the candidate SHA-256. Review cp2102_capture and "
+        "recorder_version in the dry run. For v2, preserve the complete numbered shutdown log."))
     parser.add_argument("--pi-host", required=True)
     parser.add_argument("--ssh-identity-file", type=Path)
     parser.add_argument("--run-id", required=True)
@@ -530,17 +550,19 @@ def main(argv=None):
             raise ValueError("Candidate images differ from the recorded comparison")
         args.capture_performance = bool((args.app_action or args.production_service_candidate or args.open_air_candidate)
                                         and contract.performance_image(images[0]["sha256"]))
+        args.candidate_image = images[0]["sha256"] if candidate else None
+        version = contract.recorder_version(args.candidate_image) if args.capture_performance else None
         if args.app_action:
             sequence = contract.app_pressure_preview(args.app_action, images[0]["sha256"])
             if args.dry_run:
                 print(json.dumps(dict(run_id=args.run_id, action=args.app_action, images=images, release=RELEASE_TAG,
-                                      cp2102_capture=True, sequence=sequence, recovery_reserve_s=600,
+                                      cp2102_capture=True, recorder_version=version, sequence=sequence, recovery_reserve_s=600,
                                       hil_pressure=pressure_trials.select(args.app_action).preview()), indent=2))
                 return 0
         if args.dry_run:
             if args.production_service_candidate:
                 print(json.dumps({"run_id": args.run_id, "suite": production_service.SUITE, "images": images,
-                    "cp2102_capture": args.capture_performance,
+                    "cp2102_capture": args.capture_performance, "recorder_version": version,
                     "release": RELEASE_TAG, "sequence": ["candidate SAFE", *production_service.CASES,
                     "same-image SAFE witness", "release SAFE"], "recovery_reserve_s": 600}, indent=2))
                 return 0
@@ -563,6 +585,7 @@ def main(argv=None):
             if args.open_air_candidate:
                 print(json.dumps({"run_id": args.run_id, "action": "attended-2104", "images": images, "release": RELEASE_TAG,
                     "selector": 2149, "train_count": args.pressure_trains, "cp2102_capture": args.capture_performance,
+                    "recorder_version": version,
                     "staged_home": args.staged_home,
                     "reduced_home_channels": (["refuel", "print"][:args.pressure_trains] if args.reduced_home else []),
                     "sequence": ["candidate SAFE", *(["SAFE selector probe",

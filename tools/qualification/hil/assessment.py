@@ -96,7 +96,8 @@ def _train(folder):
                 recorder_sha256=digest, original=original.get("status", result["original"]),
                 original_review=original.get("review", []),
                 status=result["status"], review=result["review"], intervals=perf, peaks_us=result["peaks_us"],
-                over_50_ms=histogram[-1], print_polls=polls[0], refuel_polls=polls[1],
+                over_50_ms=histogram[-1], gaps_over_75_ms=result.get("peak_windows", {}).get("adjacent", {}).get("over"),
+                print_polls=polls[0], refuel_polls=polls[1],
                 estimated_pairs_per_s=500000 / perf["adjacent"]["mean_us"])
 
 
@@ -107,7 +108,7 @@ def compare_trains(reference, candidate):
         raise ValueError("Expected distinct, matched recorder runs")
     return dict(reference=old, candidate=new,
                 rate_change_percent=100 * (new["estimated_pairs_per_s"] / old["estimated_pairs_per_s"] - 1),
-                longest_gap_cause=None, gaps_over_75_ms=None)
+                longest_gap_cause=None, gaps_over_75_ms=new["gaps_over_75_ms"])
 
 
 def main():

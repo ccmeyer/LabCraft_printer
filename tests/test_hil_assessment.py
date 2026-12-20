@@ -211,6 +211,11 @@ def test_matched_train_comparison_retains_review(tmp_path, monkeypatch):
     assert result["candidate"]["over_50_ms"] == 23 and result["reference"]["over_50_ms"] == 18
     assert result["gaps_over_75_ms"] is None and result["longest_gap_cause"] is None
     assert result["rate_change_percent"] == pytest.approx(100 / 30)
+    for source, count in zip((sources[old], sources[new]), (2, 4)):
+        source["peak_windows"] = {"adjacent": {"over": count}}
+    measured = assessment.compare_trains(old, new)
+    assert measured["reference"]["gaps_over_75_ms"] == 2 and measured["gaps_over_75_ms"] == 4
+    assert measured["longest_gap_cause"] is None
     monkeypatch.setattr(sys, "argv", ["assessment", "--trains", str(old), str(new)])
     assert assessment.main() == 2
     with pytest.raises(ValueError):

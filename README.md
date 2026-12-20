@@ -801,7 +801,7 @@ on the same inhibited fixture, use a pinned Production or Pressure candidate and
 .\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host 192.168.0.51 --run-id $run --production-service-candidate $candidate --output-root $evidence --dry-run
 ```
 
-For each M4.5C Pressure image, `cp2102_capture: true` means the attended run
+For the M4.5C and HIL-6E Pressure images, `cp2102_capture: true` means the attended run
 also needs the separate USART1 debug cable connected to the Pi. Confirm the
 [debug adapter and evidence requirements](docs/pi_development_workflow_plan.md#pressure-performance-capture)
 before granting a passive session or a separate open-air 2104 session.
@@ -811,8 +811,11 @@ its initial HELLO for the same run. Continue to reject missing generations
 or nonzero flags. The passive and powered grants remain separate.
 
 The [HIL-6D timing example](tools/qualification/hil/README.md#replay-a-delayed-pulse)
-uses synthetic data and the version 2 Pressure debug log offline. The new
-Pressure build has no bench approval. Existing attended images use version 1.
+uses synthetic data. The [HIL-6E bench child](docs/hil_6e_verification.md)
+selects recorder version 2 by image digest. In its dry runs, check that
+`recorder_version` is 2 and `cp2102_capture` is true. The older recorder
+uses version 1. Keep Production on the integration branch. An offline
+preview grants no permission to flash or operate the printer.
 
 The [attended app pressure checks](docs/pi_development_workflow_plan.md#attended-app-pressure-checks)
 reuse the recorder image and isolated app runner. Use `--startup-candidate`

@@ -18,7 +18,7 @@ import pytest
 
 from test_app_mcu_suite import Controller, Model, mcu, suite
 from tests.fakes.pressure_board import PressureBoard
-from tests.fakes.pressure_log import perf_data
+from tests.fakes.pressure_log import peak_fixture, perf_data
 from test_pressure_performance_log import log
 from tools.qualification import app_pressure as pressure, app_pressure_report as report
 from test_hil_safe_pilot import bench, pilot, contract, firmware
@@ -130,13 +130,20 @@ def test_refuse_bad_performance(tmp_path, key, change):
 @pytest.mark.parametrize("action,fault", [
     (report.STARTUP, None), (report.SUSTAINED, None), (report.STARTUP, "binding"), (report.STARTUP, "no_log"),
     (report.SUSTAINED, "review"), (report.SUSTAINED, "minimum"), (report.SUSTAINED, "checks"),
+    (report.STARTUP, "v2"), (report.SUSTAINED, "v2"), (report.STARTUP, "v2_old_log"),
+    (report.SUSTAINED, "v2_status"), (report.SUSTAINED, "v2_stamp"), (report.SUSTAINED, "v2_preflight"), (report.SUSTAINED, "legacy_new_log"),
 ])
 def test_replay_on_windows(campaign, tmp_path, qapp, monkeypatch, action, fault):
     events = exercise(tmp_path, action)
     checks = report.analyze(events, action)
     remote = campaign.pilot["remote_roundtrip"]
     candidate = remote["stages"][0]
-    candidate["artifact_sha256"] = contract.M45_RECORDER_IMAGE
+    v2 = (fault or "").startswith("v2")
+    image = contract.HIL6E_RECORDER_IMAGE if v2 else contract.M45_RECORDER_IMAGE
+    candidate["artifact_sha256"] = image
+    if v2 and fault != "v2_stamp":
+        candidate["live_build_stamp"] = contract.HIL6E_RECORDER_STAMP
+    campaign.args.candidate_image = contract.M45_RECORDER_IMAGE if fault == "v2_preflight" else image
     remote["stages"] = [candidate, remote["stages"][-1]]
     campaign.pilot["action"] = remote["action"] = action
     campaign.pilot["hil_pressure"] = attended.select(action).identity()
@@ -145,7 +152,7 @@ def test_replay_on_windows(campaign, tmp_path, qapp, monkeypatch, action, fault)
     args.attended_confirmation = contract.APP_PRESSURE[action]
     args.capture_performance = True
     observed = dict(status="passed", suite=report.SUITE, session=args.run_id, events=events, host_checks=checks,
-                    binding=dict(action=action, commit=args.app_candidate, image=contract.M45_RECORDER_IMAGE,
+                    binding=dict(action=action, commit=args.app_candidate, image=image,
                                  machine_uuid=contract.LC001_MACHINE_UUID, safe_run=11, suite=report.SUITE,
                                  hil=attended.select(action).identity()))
     if fault == "binding":
@@ -169,7 +176,14 @@ def test_replay_on_windows(campaign, tmp_path, qapp, monkeypatch, action, fault)
         app_report_sha256=hashlib.sha256(app_mcu_report.evidence_bytes(observed)).hexdigest())
     pairs = 0 if action == report.STARTUP else 200
     path = tmp_path / "perf"
-    log_data = perf_data([11, events[0]["seq"], 12], pairs)
+    ids = [11, events[0]["seq"], 12]
+    if (v2 and fault != "v2_old_log") or fault == "legacy_new_log":
+        sent = [sum(e["kind"] == "status" and key in e for e in events) for key in ("cmd_depth", "P")]
+        if fault == "v2_status":
+            sent[0] += 1
+        log_data = peak_fixture(ids, startup=not pairs, sent=sent)[0]
+    else:
+        log_data = perf_data(ids, pairs)
     if fault == "minimum":
         log_data = log_data.replace("25000,25000,25000", "24999,25000,25000")
     if fault == "review":
@@ -183,6 +197,11 @@ def test_replay_on_windows(campaign, tmp_path, qapp, monkeypatch, action, fault)
         assert campaign.calls[-1] == "final-status" and action not in campaign.calls
         return
     assert campaign.calls[-1] == "final-status" and campaign.calls.count(action) == 1
+    if fault in ("v2_old_log", "legacy_new_log", "v2_stamp", "v2_preflight", "v2_status"):
+        assert code == 2 and timing["status"] == "failed"
+        reason = {"v2_stamp": "live v2", "v2_preflight": "preflight", "v2_status": "status totals"}
+        assert reason.get(fault, "invalid pressure") in timing["error"]
+        return
     if fault in ("minimum", "binding", "checks"):
         assert code == 2 and timing["status"] == "failed"
         reason = {"minimum": "24999 us", "binding": "grant", "checks": "stricter analysis"}[fault]
@@ -201,7 +220,19 @@ def test_replay_on_windows(campaign, tmp_path, qapp, monkeypatch, action, fault)
     case = cases.CASES[action.removeprefix("attended-")]
     result = evidence.replay(case, folder)
     assert result["source"] == "archived" and result["status"] in ("passed", "review"), result.get("error")
-    assert all(reason.startswith("host_") or "75001" in reason for reason in result["review"])
+    if v2:
+        assert result["peak_windows"] == timing["hil"]["peak_windows"]
+        if pairs:
+            assert result["status"] == "review" and result["peak_windows"]["adjacent"]["over"] == 1
+        else:
+            assert result["peak_windows"] == {}
+        tampered = copy.deepcopy(timing)
+        tampered["hil"]["peak_windows"] = {"invalid": True}
+        (folder / "timing.json").write_text(json.dumps(tampered))
+        assert evidence.replay(case, folder)["status"] == "failed"
+        (folder / "timing.json").write_text(json.dumps(timing))
+    else:
+        assert all(reason.startswith("host_") or "75001" in reason for reason in result["review"])
     assert result["checks"] == checks and result["original"] == "passed"
     assert result["original_assessment"]["status"] == result["status"] == timing["status"]
     assert json.loads(json.dumps(result["observed"])) == timing["hil"]["observed"]
@@ -212,18 +243,26 @@ def test_replay_on_windows(campaign, tmp_path, qapp, monkeypatch, action, fault)
     assert evidence.replay(case, folder)["status"] == "failed"
     (folder / "timing.json").write_text(json.dumps(timing))
     raw = json.loads(record.read_bytes())
+    if v2:
+        substituted = copy.deepcopy(raw)
+        substituted["remote_roundtrip"]["stages"][-1]["artifact_sha256"] = image
+        record.write_text(json.dumps(substituted))
+        assert "restoration" in evidence.replay(case, folder)["error"]
     raw["remote_roundtrip"]["stages"][0]["artifact_sha256"] = "other"
     record.write_text(json.dumps(raw))
     assert evidence.replay(case, folder)["status"] == "failed"
 
 
 @pytest.mark.parametrize("action", [report.STARTUP, report.SUSTAINED])
-@pytest.mark.parametrize("fault", [None, "revoke", "retest-reboot", "bad_trace", "plan_mismatch"])
+@pytest.mark.parametrize("fault", [None, "revoke", "retest-reboot", "bad_trace", "plan_mismatch", "v2"])
 def test_app_bench_restoration(pilot, bench, qapp, tmp_path, monkeypatch, action, fault):
     key = str(uuid4())
     digest = hashlib.sha256(pilot.corrected).hexdigest()
-    monkeypatch.setitem(pilot.worker, "M45_RECORDER_IMAGE", digest)
-    monkeypatch.setattr(contract, "M45_RECORDER_IMAGE", digest)
+    pin = "HIL6E_RECORDER_IMAGE" if fault == "v2" else "M45_RECORDER_IMAGE"
+    monkeypatch.setitem(pilot.worker, pin, digest)
+    monkeypatch.setattr(contract, pin, digest)
+    if fault == "v2":
+        fault = None
     monkeypatch.setitem(pilot.worker, "time", SimpleNamespace(**{**vars(time), "sleep": lambda _: None}))
     monkeypatch.setattr(app_mcu_session.os, "getppid", os.getpid)
     monkeypatch.setitem(pilot.worker, "LC001_UART", str(pilot.port))

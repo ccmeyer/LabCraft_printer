@@ -151,7 +151,7 @@ SECTIONS = "sample target response quiet recovery admission arm".split()
 
 def verify(path, runs, *, open_air=False, export_points=False, app_pairs=None, recorder_version=1):
     """Replay only after restoration. Missing, interrupted or mixed sessions never qualify."""
-    # Existing approved images emit v1. Only an explicit offline caller requests v2.
+    # Select the format from the reviewed image, never the log.
     if type(recorder_version) is not int or recorder_version not in (1, 2):
         raise ValueError("Unsupported pressure recorder")
     v2 = recorder_version == 2
@@ -199,7 +199,10 @@ def verify(path, runs, *, open_air=False, export_points=False, app_pairs=None, r
             stack[name] = int(spare)
         if set(stack) != expected:
             raise ValueError("Unexpected live task inventory")
-        take(r"status attempts=\d+,\d+ sent=\d+,\d+ pending=0")
+        attempts_a, attempts_b, sent_a, sent_b = map(int, take(
+            r"status attempts=(\d+),(\d+) sent=(\d+),(\d+) pending=0"))
+        if v2 and ((sent_a, sent_b) != (attempts_a, attempts_b) or (app_work and not (sent_a and sent_b))):
+            raise ValueError("Inconsistent status traffic")
         rejects, starts, gaps = [], [], {}
         for port in (0, 1):
             value, fired = take(fr"port={port} rejects=(\d+) starts=(\d+) holds=\d+(?:,\d+){{6}}")
@@ -247,6 +250,14 @@ def verify(path, runs, *, open_air=False, export_points=False, app_pairs=None, r
         if v2:
             train = open_air and generation >= 3 and generation % 2 == 1
             pairs = 10 if train else app_pairs if app_work else 0
+            if app_work and (gaps["statusTx"]["n"] != sent_a + sent_b
+                             or gaps["statusGap"]["n"] != sent_a + sent_b - 1):
+                raise ValueError("Missing app status timing")
+            if any(rejects) or any(not n for n, _ in totals) or (train and any(
+                    not gaps[name]["n"] for name in ("loopP", "loopR"))):
+                raise ValueError("Rejected or missing pressure samples")
+            if train and any(points[-1][key] <= points[1][key] for key in ("n0", "n1")):
+                raise ValueError("No pressure sampling progress during trace export")
             windows = read_windows(take, identity, pairs, starts, gaps, tails)
             if (not updates or not low * 1000 <= mean * 1000 + fraction <= high * 1000
                     or (pairs and critical["admission"][0] < 2 * pairs)):
@@ -256,7 +267,8 @@ def verify(path, runs, *, open_air=False, export_points=False, app_pairs=None, r
                               minimum_heap_bytes=minimum, scan_us=scan, stack_words=stack))
         if v2:
             summaries[-1].update(recorder_version=2, peak_windows=windows, starts=starts,
-                                 intervals=gaps, update_max_us=high,
+                                 intervals=gaps, rejects=rejects, update_max_us=high,
+                                 attempts=[attempts_a, attempts_b], sent=[sent_a, sent_b],
                                  critical_max_us={key: timing[1] for key, timing in critical.items()})
         if app_pairs is not None:
             count = app_pairs if app_work else 0
