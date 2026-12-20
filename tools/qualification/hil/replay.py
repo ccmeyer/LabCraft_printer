@@ -1,9 +1,12 @@
 """Offline observations and mandatory checks. No Qt, serial or machine imports."""
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+import traceback
 
 from .. import app_pressure_report as reference
 from ..app_mcu_report import STATUS_FIELDS
+
+ANALYZER = "hil-4.1"
 
 
 @dataclass(frozen=True)
@@ -110,6 +113,18 @@ def _continuity(events):
     return {"host_ack": max_ack_ns / 1000, "host_status_gap": max_gap_ns / 1000}
 
 
+def progress_sample(row, sequence, requested, *, started, index):
+    """Allow an idle frame in flight before the first active observation."""
+    done, left = row["drop_total"], row["drop_remain"]
+    if not (_counter(done) and _counter(left)):
+        raise ValueError(f"dispense event {index} incomplete counts")
+    if not started and (done, left) == (0, 0) and row["Current_command"] < sequence:
+        return None
+    if done + left != requested:
+        raise ValueError(f"dispense event {index} reported {done}/{left}, expected sum {requested}")
+    return done, left
+
+
 def _window(ordinal, stage, check, events):
     step = stage.expected
     rows = [(i, e) for i, e in enumerate(events) if e["case"] == step.name]
@@ -120,26 +135,30 @@ def _window(ordinal, stage, check, events):
         for i, row in rows:
             if "drop_total" not in row:
                 continue
-            done, left = row["drop_total"], row["drop_remain"]
-            if (not progress and (done, left) == (0, 0)
-                    and row["Current_command"] < check["details"]["last_completed"]):
-                continue  # pre-command idle status still in flight
-            if min(done, left) < 0 or done + left != requested:
-                raise ValueError(f"{step.name} event {i} reported {done}/{left}, expected sum {requested}")
-            progress.append((done, left))
+            pair = progress_sample(row, check["details"]["last_completed"], requested,
+                                   started=bool(progress), index=i)
+            if pair is not None:
+                progress.append(pair)
     commands = tuple(e["seq"] for _, e in rows if e["kind"] == "tx")
     return Window(step.name, stage.operation, ordinal, commands, rows[0][0], rows[-1][0],
                   check["details"]["elapsed_ms"],
                   tuple(e["P"] for e in positions), tuple(e["R"] for e in positions), tuple(progress))
 
 
-def observations(plan, events, checks, session, *, synthetic):
-    """Called only with the independent command replay and verified recorder session."""
+def app_observations(plan, events, checks):
     peaks = _continuity(events)
-    if not _counter(events[0]["session"]) or session["run_id"] != events[0]["seq"] or session["generation"] != 2:
-        raise ValueError("Wrong workload session")
+    if not _counter(events[0]["session"]):
+        raise ValueError("Invalid regulator session")
     windows = tuple(_window(i, s, c, events)
                     for i, (s, c) in enumerate(zip(plan.stages, checks, strict=True), 1))
+    return windows, peaks
+
+
+def observations(plan, events, checks, session, *, synthetic):
+    """Called only with the independent command replay and verified recorder session."""
+    windows, peaks = app_observations(plan, events, checks)
+    if session["run_id"] != events[0]["seq"] or session["generation"] != 2:
+        raise ValueError("Wrong workload session")
     gaps = session["intervals"]
 
     def gap(key):
@@ -165,3 +184,22 @@ def observations(plan, events, checks, session, *, synthetic):
     if plan.action == reference.SUSTAINED and perf.adjacent.mean_us * 95 > 30852 * 100:
         review.append(f"Alternating mean {perf.adjacent.mean_us} us exceeds 5% rate loss threshold")
     return run, peaks, review
+
+
+def assess(case, plan, events, checks, session, *, synthetic):
+    """Apply the same independent check during offline replay and after restoration."""
+    if not __debug__:
+        raise ValueError("Python assertions disabled")
+    run, peaks, review = observations(plan, events, checks, session, synthetic=synthetic)
+    report = dict(analyzer=ANALYZER, status="failed", observed=asdict(run), peaks_us=peaks,
+                  review=review, check=case.check.__name__)
+    try:
+        outcome = case.check(run)
+        if outcome is not None:
+            raise ValueError("Checks must assert and return None")
+    except Exception as exc:
+        frame = traceback.extract_tb(exc.__traceback__)[-1]
+        report["error"] = f"{report['check']} line {frame.lineno} {frame.line} {exc}".strip()
+        return report
+    report["status"] = "review" if review else "passed"
+    return report

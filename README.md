@@ -693,6 +693,11 @@ for one dry vacuum transition and `--sustained-candidate` for one 200-pair
 open-air command. Each needs its own fixture confirmation and grant. The
 dispense timeout runs on the host. Read the loss-of-link procedure before use.
 
+Both actions use the [reviewed Python pressure cases](tools/qualification/hil/README.md#attended-pressure-cases).
+Check the expanded `hil_pressure` plan in the timed wrapper's dry run. Review
+`timing.json` after restoration. A `review` outcome requires investigation
+before proceeding. The offline simulator and replay CLI have no live mode.
+
 Both heartbeat receipts list gaps over 1.5 seconds. Each valid Pi read must
 finish within three seconds of the last accepted heartbeat. A late batch closes
 the session and starts recovery. For slow reads, the [heartbeat margin investigation](docs/pi_development_workflow_plan.md#heartbeat-margin-on-lc-001)

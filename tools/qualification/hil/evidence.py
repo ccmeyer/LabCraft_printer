@@ -1,14 +1,12 @@
 """Read one saved simulation or attended pressure campaign without modifying it."""
 
-from dataclasses import asdict
 import hashlib
 import json
-import traceback
 
 from ... import hil_pilot_contract as contract, pressure_performance_log
 from .. import app_pressure_report as reference
 from ..app_mcu_report import evidence_bytes
-from .replay import observations
+from .replay import ANALYZER, assess
 
 
 def _sha(data):
@@ -43,7 +41,26 @@ def _archive(folder, plan, report):
     stages = remote["stages"]
     report.update(source="archived", original=app["status"], transaction=app["session"],
                   candidate=bound["commit"], image=bound["image"])
-    if (any(d["status"] != "passed" for d in (timing, outer, remote, probe, app))
+    if "hil" in bound or "hil" in timing or "hil_pressure" in outer:
+        # Historical campaigns have neither field. New ones must agree on the
+        # original case and check identity even when replaying a revised check.
+        identity = bound["hil"]
+        result = timing["hil"]
+        if (evidence_bytes(identity) != evidence_bytes(result["identity"])
+                or evidence_bytes(identity) != evidence_bytes(outer["hil_pressure"])
+                or type(identity["schema"]) is not int or identity["schema"] != 1 or identity["case"] != plan.name
+                or identity["check"] != result["check"] or type(identity["check_revision"]) is not int
+                or type(identity["revision"]) is not int or bool(result["review"]) != (result["status"] == "review")
+                or identity["revision"] != report["revision"] or identity["plan_sha256"] != report["plan_sha256"]
+                or result["app_sha256"] != probe["app_report_sha256"]
+                or result["recorder_sha256"] != timing["performance"]["sha256"]
+                or result["status"] != timing["status"] or result["status"] not in ("passed", "review")):
+            raise ValueError("Archived pressure plan or assessment binding differs")
+        report["original_assessment"] = dict(identity=identity, analyzer=result["analyzer"],
+                                             status=result["status"], review=result["review"])
+    elif timing["status"] != "passed":
+        raise ValueError("Incomplete archived pressure campaign")
+    if (any(d["status"] != "passed" for d in (outer, remote, probe, app))
             or any(d["action"] != plan.action for d in (outer, remote, bound))
             or not (timing["run_id"] == outer["transaction_id"] == remote["transaction_id"] == app["session"])
             or not (timing[key + "_candidate"] == stages[0]["source_commit"] == bound["commit"])
@@ -70,7 +87,7 @@ def _archive(folder, plan, report):
 
 
 def replay(case, folder):
-    report = dict(analyzer="hil-3.1", case=case.name, revision=case.revision,
+    report = dict(analyzer=ANALYZER, case=case.name, revision=case.revision,
                   check_revision=case.check_revision, status="failed",
                   authority="offline only", inputs={}, reference="unchecked", review=[])
     try:
@@ -108,18 +125,8 @@ def replay(case, folder):
         if (log_data["sha256"] != expected["sha256"] or log_data["sha256"] != report["inputs"][log.name]
                 or (original is not None and log_data["sessions"] != expected["sessions"])):
             raise ValueError("Recorder differs from saved evidence")
-        run, peaks, review = observations(plan, events, checks, log_data["sessions"][1],
-                                         synthetic=report["source"] == "synthetic")
-        report.update(observed=asdict(run), peaks_us=peaks, review=review, check=case.check.__name__)
-        try:
-            outcome = case.check(run)
-            if outcome is not None:
-                raise ValueError("Checks must assert and return None")
-        except Exception as exc:
-            frame = traceback.extract_tb(exc.__traceback__)[-1]
-            report["error"] = f"{report['check']} line {frame.lineno} {frame.line} {exc}".strip()
-            return report
-        report["status"] = "review" if review else "passed"
+        report.update(assess(case, plan, events, checks, log_data["sessions"][1],
+                             synthetic=report["source"] == "synthetic"))
     except (OSError, ValueError, TypeError, IndexError, KeyError, AttributeError, AssertionError) as exc:
         report["error"] = f"{type(exc).__name__} {exc}".strip()
     return report

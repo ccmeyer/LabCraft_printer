@@ -1,4 +1,4 @@
-# HIL-3 | Offline Python pressure cases
+# Python HIL pressure cases
 
 Start in [cases.py](cases.py). Each case pairs a sequence with an independent check.
 `sustained(p)` builds a six-stage plan that includes one command for 200 pairs.
@@ -63,6 +63,32 @@ The recorder verifier enforces counts and minimum gaps. The separate
 screen peak gaps, rate and selected latency measurements. Host ACK and status
 peaks appear in both modes. Only archived bench runs use Pi host timing thresholds.
 Stalls and stage deadlines apply in both modes.
+
+## Attended pressure cases
+
+Only `startup` and `sustained` are connected to the existing
+[attended pressure workflow](../../../docs/pi_development_workflow_plan.md#attended-app-pressure-checks).
+Use its timed wrapper and exact recorder bench revision for dry runs and
+authorized collection. The offline CLI has no hardware switch.
+
+1. Windows expands the recipe. [Admission](attended.py) checks it against the
+   independently maintained command list. The Pi checks the plan identity
+   from its own checkout before flashing. The single-use permit binds it to
+   the existing action, image, machine and SAFE run.
+2. The collector checks the binding before opening the UART. The app executes
+   the frozen stages through its existing frame guard and shutdown path.
+   A contradictory count such as 75/0 stops the workload immediately.
+3. After close, the collector and Pi owner check the app events. The timed
+   wrapper verifies the witness, released restoration, final status and
+   recorder capture before calling the same check used for offline replay.
+   A passing app report alone cannot pass the campaign.
+4. Inspect `timing.json` and its `hil` assessment. Exit 2 can indicate review
+   or failure. A review blocks sign-off. No automatic retry or second case
+   follows. Replay the original folder with the offline command above.
+
+To roll back the integration, revert the HIL-4 change on the development
+branch and retire its bench candidate. Any interrupted hardware session must
+complete the documented released recovery independently of source changes.
 
 ## Other comparisons
 

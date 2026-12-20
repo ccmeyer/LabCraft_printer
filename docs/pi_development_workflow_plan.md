@@ -1248,6 +1248,16 @@ $piHost = '192.168.0.78'
 .\env\Scripts\python.exe tools\run_timed_safe_pilot.py --sustained-candidate $candidate --pi-host $piHost --run-id ([guid]::NewGuid().ToString()) --dry-run
 ```
 
+Each preview includes `hil_pressure` with the expanded command parameters,
+stage deadlines, case and check revisions, and a plan digest. Startup must
+have 11 stages and 15 commands. Sustained must have 6 stages and 10 commands.
+Use the [Python pressure catalog](../tools/qualification/hil/cases.py) for
+these two actions only. The controller frame allowlist remains independent.
+The permit contains the plan identity, never a script or user-defined steps.
+The Pi re-expands the plan on the exact detached checkout before a flash
+and the collector compares it again before opening the command UART.
+An optimized Python interpreter cannot run these checks.
+
 Before requesting **each** grant, check status, sync and validate the
 published revision, run the bench lock trial and the
 [debug adapter inventory](#pressure-performance-capture). Verify passive
@@ -1299,6 +1309,16 @@ estimates. Timer spacing and completed pair counts cannot establish fluid
 delivery. Review sampling gaps, latency, memory and any unexpected resets
 before proceeding. Use the existing session reconciliation and recovery
 procedure on failure. Never replay an interrupted workload.
+
+After verified restoration, the Windows timed wrapper joins the Pi app
+evidence to the three recorder summaries. It runs the same Python assertions
+as offline replay. The `hil` entry in `timing.json` records the plan and check
+identity, app and recorder digests, stage observations and timing flags.
+The app report retains its own verdict. A measurement or assertion failure
+fails the campaign. A screening excursion returns exit code 2 with status
+`review`. Keep the original record and resolve the finding before another
+grant. Earlier captures without HIL identities remain readable offline only.
+Reanalysis reads saved files and never reissues commands.
 
 ### LAB-18 attended open-air 2104
 

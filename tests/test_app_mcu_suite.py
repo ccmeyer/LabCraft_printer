@@ -473,6 +473,11 @@ def test_collector_bootstraps_bound_development_store_before_uart(qapp, tmp_path
             assert not opened
             monkeypatch.setattr(pinned, "LC001_MACHINE_UUID", machine_uuid)
             monkeypatch.setattr(pinned, "M45_RECORDER_IMAGE", bound["image"])
+            from tools.qualification.hil import attended
+            with pytest.raises(ValueError, match="grant"):
+                session.collect(permit, key, folder)
+            assert not opened
+            bound["hil"] = attended.select(mode).identity()
         if regulators:
             bound.update(suite=recovery_report.SUITE, safe_run=88)
             with pytest.raises(ValueError, match="Wrong regulator recovery"):

@@ -23,6 +23,7 @@ import pressure_performance_log as performance
 import motion_completion_report
 import service_motion
 from qualification import app_mcu_report, app_pressure_report, production_service
+from qualification.hil import attended as pressure_trials, replay as pressure_replay
 from qualification.artifacts import create_run_artifacts
 from qualification.manifest import load_manifest
 from qualification.report import write_qualification_artifacts
@@ -153,6 +154,9 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                    else "attended_2104" if open_air else "pressure_freshness")
     pilot_step = "attended-2019" if envelope else "attended-2002" if motion else "attended-2104" if open_air else "safe-pilot"
     if app_action:
+        if not getattr(args, "capture_performance", False) or not args.app_candidate:
+            raise ValueError("An app pressure campaign requires the recorder and an exact candidate")
+        trial = pressure_trials.select(app_action)
         measurement = app_action.replace("-", "_")
         pilot_step = app_action
     record = {"run_id": args.run_id, "status": "running", "phases": [],
@@ -214,6 +218,8 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                 observer = performance.capture(root, args.pi_host, args.ssh_identity_file,
                                                int(contract.pilot_seconds_left(args.expires_utc)))
             with observer as log:
+                if app_action and not log:
+                    raise ValueError("Recorder did not start for the app pressure campaign")
                 contract.pilot_seconds_left(args.expires_utc)
                 output = step(pilot_step, FIRMWARE, pilot_step.title(), BenchMode=True, Execute=True,
                               PilotExpiresUtc=args.expires_utc, ReleasedTag=RELEASE_TAG,
@@ -253,13 +259,18 @@ def execute(args, parent, *, started, started_utc, run=invoke):
             if app_action:
                 report = probe["app_report"]
                 bound = report["binding"]
-                checks = app_pressure_report.analyze(report["events"], app_action)
+                trial.require_binding(bound)
+                if app_mcu_report.evidence_bytes(pilot["hil_pressure"]) != app_mcu_report.evidence_bytes(trial.identity()):
+                    raise ValueError("Windows pressure plan differs from the original grant")
+                checks = trial.confirm(report["events"])
                 witness = probe["qualification_raw"]
                 if (stages[0]["artifact_sha256"] != contract.M45_RECORDER_IMAGE
                         or bound["action"] != app_action or bound["commit"] != candidate
                         or bound["image"] != stages[0]["artifact_sha256"]
                         or bound["machine_uuid"] != contract.LC001_MACHINE_UUID
                         or bound["safe_run"] != probe["prior_run_id"]
+                        or pilot["action"] != app_action or remote["action"] != app_action
+                        or probe["cleanup_unverified"] is not False
                         or report["session"] != args.run_id or report["status"] != "passed"
                         or report["suite"] != app_pressure_report.SUITE or bound["suite"] != report["suite"]
                         or report["host_checks"] != checks or witness["host_checks"][-len(checks):] != checks
@@ -299,6 +310,18 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                 ids = [probe["prior_run_id"], report["events"][0]["seq"], witness["run_id"]]
                 pairs = app_pressure_report.PAIRS if app_action == app_pressure_report.SUSTAINED else 0
                 record["performance"] = performance.verify(log, ids, app_pairs=pairs)
+                # The observer has closed and final released status has been
+                # verified. A second hardware run is never part of assessment.
+                result = pressure_replay.assess(trial.case, trial.plan, report["events"], checks,
+                                                record["performance"]["sessions"][1], synthetic=False)
+                record["hil"] = dict(result, identity=trial.identity(), app_sha256=probe["app_report_sha256"],
+                                     recorder_sha256=record["performance"]["sha256"])
+                if result["status"] == "failed":
+                    raise ValueError(result["error"])
+                if result["status"] == "review":
+                    record["status"] = "review"
+                    print(json.dumps({"status": "review", "review": result["review"]}, indent=2))
+                    return 2
             elif motion:
                 checked = (service_motion if envelope else motion_completion_report).analyze(probe["motion_report"])
                 if envelope:
@@ -354,7 +377,7 @@ def execute(args, parent, *, started, started_utc, run=invoke):
         record["status"] = "passed"
         print(json.dumps(record[measurement if candidate else "comparison"], indent=2))
         return 0
-    except (OSError, ValueError, KeyError, TypeError, KeyboardInterrupt) as exc:
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, KeyboardInterrupt) as exc:
         record.update(status="failed", error=str(exc) or type(exc).__name__)
         if open_air and getattr(args, "reduced_home", False):
             try:
@@ -511,7 +534,8 @@ def main(argv=None):
             sequence = contract.app_pressure_preview(args.app_action, images[0]["sha256"])
             if args.dry_run:
                 print(json.dumps(dict(run_id=args.run_id, action=args.app_action, images=images, release=RELEASE_TAG,
-                                      cp2102_capture=True, sequence=sequence, recovery_reserve_s=600), indent=2))
+                                      cp2102_capture=True, sequence=sequence, recovery_reserve_s=600,
+                                      hil_pressure=pressure_trials.select(args.app_action).preview()), indent=2))
                 return 0
         if args.dry_run:
             if args.production_service_candidate:

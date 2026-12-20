@@ -1,1 +1,1 @@
-"""Offline HIL plans and analysis. No connection, firmware or launch APIs."""
+"""Python HIL plans and analysis. Only the existing supervisor owns attended sessions."""
