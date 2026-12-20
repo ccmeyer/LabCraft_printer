@@ -20,11 +20,14 @@ change or hardware grant is part of this handoff.
    dispatch and ACK wait, status intervals, sample gaps, flags, workload
    and restoration. Separate setup cost from steady-state cost. Never drop
    the first SAFE from analysis. Powered testing stays on hold.
-2. **Reliability first for tracked work.** Reproduce the B08 failures with
-   the committed [mock UART suite](../tests/test_recovery_reader_boundaries.py).
-   Agree a durable review boundary and live dispatch rule before integrating
-   any F or G adapter. Require all cases unmasked, including the original
-   75 independent cases. A collector change does not resolve these defects.
+2. **Reliability first for tracked work.** Recheck the
+   [mock UART suite](../tests/test_recovery_reader_boundaries.py) and
+   original 75 independent cases unmasked on any future combined tree.
+   Reliability `82b07e03` waits for the observed burst, retains the last
+   cleared result and rejects approval on its still-current sequence.
+   Record the verified later idle frontier or new session used for review.
+   Preserve the [storage limitation](execution_plan_v1.md) after release.
+   No adapter integration or hardware acceptance is implied.
 3. **Joint interface review.** HIL owns action registration, independent
    command lists, transport guards, custody and failure export. Reliability
    supplies expected outcomes, file comparisons and case-specific rejection

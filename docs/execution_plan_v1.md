@@ -810,25 +810,39 @@ used to dispatch another well. The recovery export preserves both outcomes
 and leaves outstanding counts unknown. Ordinary checkpoints keep their
 existing versions when no observation is on hold.
 
-Retirement and delivery of already buffered frames must both complete
-before confirmation. An early partial stays unresolved if the app exits or
-cannot create the conflict stage. A matching retired partial still requires
-explicit review. For a reader-delivered interruption at a paired boundary,
-the app first records a provisional observation. After matching retirement it
-stores the result with the existing `uncertain` checkpoint state. The result
-alone cannot authorize review, repair, activation or reissue after a crash.
-Only the live owner of that exact checkpoint can change it back to `printing`
-with its pending intent intact. This happens on a confirmed Clear or orderly
-disconnect after detaching the command, with the same reader, timely delivery,
-no backlog or partial frame and no conflict or failed save. The operator
-must still approve the count after machine and file revalidation. For example,
-approval of six of ten leaves four. Declining credits nothing.
+For a tracked dispense the reader must deliver the observed burst before
+credit. This includes bytes left in the decoder, unread bytes known at the
+last port read and stamped callbacks. The same reader must still be current,
+healthy and timely. The queue checks again after writing the result and
+before sending another tracked dispense. A lost fragment, rejected suffix
+or unresolved drain reaching 2.5 seconds cannot authorize progress.
 
-The app revokes that opportunity before attempting a conflict write. If even
-creating the stage fails, a restart sees the earlier hold. A crash, lost
-reader or failed final save can therefore strand a genuine partial. There is
-no timeout or automatic approval. A clean close covers received evidence
-through detachment, not future frames or bytes still outside the reader.
+A provisional paired observation becomes a result in the existing
+`uncertain` checkpoint state at matching retirement. This includes a full
+success between the result write and the verified completion handler.
+If the app stops in this interval, keep the well on hold. For an interrupted
+command only the live owner of that exact checkpoint can release a single
+undisputed result to `printing` with the intent intact. Confirmed Clear or
+orderly disconnect can do this after the reader drains. Clear retains the
+cancelled command for comparison in the current controller session.
+
+**Operator recovery.** A result can appear in the report while the controller
+is still reporting the same sequence. Approval requires a verified idle
+status beyond the interrupted command or a new synchronized session,
+along with the existing machine, rack and file checks. If the controller
+is still reporting the command, reconnect and verify machine recovery
+before reviewing it. No command is sent to advance the sequence for review.
+Approving six of ten leaves four. Declining credits nothing.
+
+A contradiction stops dispatch. The conflict stage protects against a
+crash during replacement. If creation fails before release, the earlier
+hold survives. For a later dispute after Clear, the app also tries to
+restore the hold through the guarded checkpoint writer if no stage exists.
+If **all writes fail after release**, the earlier file cannot record the
+new dispute. Even if reopening offers review, keep the plate on hold,
+preserve the entire folder and incident records, and do not approve or
+reissue the allocation. Never edit the checkpoint to force recovery.
+
 Synchronous simulated completions supplied directly with all four counters
 at the command can be final immediately. Physical status delivery always
 uses the stamped reader. A cancellation retired short of completion is
@@ -839,8 +853,9 @@ transit. Those results remain evidence only and cannot run a completion
 handler. A contradiction for the last completed command after the next
 dispatch puts the prior credit back in dispute, preserving the saved bytes
 and the later intent. The report distinguishes saved from credited counts.
-This comparison covers the last verified command within its MCU session,
-not an unlimited history of prior commands.
+The comparison window covers the pending command, last verified dispense
+and last cleared result within the current MCU session. It relies on ordered
+status delivery and does not provide an unlimited replay history.
 
 A conflict write exclusively creates `execution_resume.conflict.json` in the
 experiment folder, flushes the new checkpoint and atomically replaces

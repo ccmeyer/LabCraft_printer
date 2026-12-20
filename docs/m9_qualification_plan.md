@@ -12,9 +12,10 @@ the production application and independent observations. Retain the two
 existing single-port staging profiles. Finish on the exact Production bytes
 with a loaded plate. No new MCU sequence is proposed for implementation now.
 
-**M9B review hold.** See the [offline findings](m9b_offline_review.md)
-and [B14 handoff](m9b_hil_handoff.md). Five unmasked regression failures
-require review before integration. The HIL owner reported that the four
+**M9B.1 review hold.** See the [offline corrections](m9b_offline_review.md)
+and [B14 handoff](m9b_hil_handoff.md). The five original failures now pass
+offline. Review the approval boundary, complete storage loss after release
+and bench latency before acceptance. The HIL owner reported that the four
 passive service checks and restoration passed. Two first-SAFE timing
 thresholds need review. Powered tests remain on hold. C05 and the logic
 analyzer investigation are deferred. Retain independent electrical

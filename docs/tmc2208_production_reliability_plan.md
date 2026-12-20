@@ -1132,10 +1132,11 @@ and open measurements. Independent HIL-6E verification passed all 75
 offline recovery cases on the app from `38d94231`. The HIL task owns
 HIL-6E.3. The bench results, final pairing and M9 acceptance remain open.
 
-**M9B offline checkpoint.** The [review and proposed defaults](m9b_offline_review.md)
-record five failing cases for post-Clear contradictions, fragmented status
-delivery and premature dispatch. Keep tracked recovery, branch integration
-and M9C on hold for review. See the [B14 coordination draft](m9b_hil_handoff.md)
+**M9B.1 offline checkpoint.** The [review and proposed defaults](m9b_offline_review.md)
+record the original five failures and the corrections in `82b07e03`.
+All 75 independent recovery cases passed unmasked on that tree. Review the
+remaining storage and timing limits before integration. M9C and hardware
+acceptance stay open. See the [B14 coordination draft](m9b_hil_handoff.md)
 for adapter boundaries, negative tests and the separate HIL-6E.3 timing
 review. Independent electrical measurements remain deferred.
 

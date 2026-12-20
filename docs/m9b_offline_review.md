@@ -1,18 +1,102 @@
 # M9B · Offline qualification checkpoint
 
-**Hold for reliability review.** The existing recovery regression set
-passed. Five new failures cover three outcomes at the boundary between
-the serial reader, queue Clear and tracked dispensing. One outcome affects
-a valid repeated partial without any contradictory MCU evidence. No
-production code, data format, firmware, collector or hardware workflow
-changed. No bench operation, integration, M9C, release or M10 decision.
+**M9B.1 review checkpoint.** Application commit `82b07e03` corrects all
+five original failures offline. The scope is receipt tracking, explicit
+review and checkpoint handling. Device protocol, file formats, firmware
+and shared HIL code are unchanged. Keep M9C, integration and acceptance
+open pending review of the remaining limits.
 
 Read with the [case matrix](m9_qualification_matrix.csv),
 [acceptance gates](m9_qualification_plan.md#acceptance-gates-for-the-matrix)
 and [B14 handoff](m9b_hil_handoff.md). B01–B13 below describe offline
 evidence only. B14 is a proposed contract with negative test requirements.
 
-## Decision first
+## M9B.1 verification
+
+The baseline at `7c51c0f7` reproduced five failures and 42 passes with
+`--runxfail`. The [reader regressions](../tests/test_recovery_reader_boundaries.py)
+now have 70 passing cases with no expected-failure markers. The 12 focused
+files passed 316 cases including these 70. The 47-file regression run
+passed 1,229 cases with 37 existing Qt deprecation warnings. These local
+sets overlap. The independent five-file run passed all 75 cases. All
+three runs used `--runxfail` with zero skips. The broad run began with
+the final changes present before committing. The focused run used the
+commit. The exported application and Core for the independent run came from
+Git tree `8a044a860e40d95049a14c726628626160a77e39`, identical to the
+tree of `82b07e03`. Tests, tooling and inventory came from `86d7c4c1`
+in a disposable directory. No branch merge or device operation was involved.
+
+| Case | New decision and observed controls |
+| --- | --- |
+| R3 | Keep the last cleared receipt alongside the current and last verified commands for this MCU session. Six then seven or ten faults and saves both observations. Reopening cannot approve either. An identical repeat does not credit the well. The controller refuses approval at the same or an earlier idle sequence. A later verified idle sequence or new session still needs all recovery checks and explicit approval. |
+| R4 | Clear retires work separately from receipt delivery. The same reader must finish the observed burst before the live checkpoint owner releases a paired interruption. A matching six permits one explicit decision with four remaining. A conflicting seven stays disputed. A fragment arriving during the checkpoint write also defers release. |
+| R5 | Ten followed by six in one burst produces no credit and only the original send. Ten followed by ten credits once and sends the next command once. The same rules cover short reads ending exactly between frames, pending ACK bytes, the periodic queue pump and input arriving during a write. A pending full result stays uncertain until verified completion. |
+
+The app accounts for the decoder, bytes known to remain at the port,
+delivery counters and generation. It checks again after persistence and
+before tracked transmission. It requires no extra idle interval. A bad
+suffix or a drain still unresolved at the 2.5 s limit blocks release.
+Failure, closure and reader replacement cannot establish delivery.
+The tests exercise reader callbacks and the timer deterministically.
+They cannot establish thread scheduling or rule out later arrivals.
+The existing per-session MCU ordering assumption applies.
+
+**Storage limit for owner review.** Before release, loss of storage leaves
+the earlier durable hold. After Clear releases a clean partial, an exclusive
+conflict-stage creation failure now triggers a guarded hold write. The
+failure-injection test verifies that reopening remains blocked when that
+second path works. If the entire volume becomes unwritable after release,
+the live app stops and withdraws review, but an earlier clean file can
+still offer review after restart. Preserve the plate, folder and incident
+records. Do not credit or repeat the allocation. Keep B08 open for this
+combined failure. A guarantee under total loss would require retaining
+the durable hold until a proven producer transition or using independent
+durable evidence. That stricter policy would change which ordinary
+interrupted runs can be recovered after a crash.
+
+**Remaining checks.** On a separately reviewed candidate repeat the
+unmasked suites, preserve the 4.5D timing criteria, measure checkpoint
+and next-send latency under matched traffic, and check same-session and
+reconnect recovery on the intended fixture. The app does not send extra
+work to manufacture a later sequence. Keep B14 with the HIL owner.
+See [operator recovery](execution_plan_v1.md#resume-checkpoint-schema) for the review rules.
+
+### Local cost and evidence
+
+The unmodified independent `test_checkpoint_work_through_following_dispatch`
+ran in four batches, baseline, fix, fix, baseline. Each batch ran both
+cases five times on Windows. All 40 observations credited once and made
+five resume saves. Medians below are milliseconds with ten samples per
+revision and delivery pattern. Callback time includes the simulated
+dispatch, file reads and test callbacks. Save time is the median of the
+five-write totals.
+
+| Stamped input | Callback before | Callback after | Saves before | Saves after |
+| --- | ---: | ---: | ---: | ---: |
+| One receipt | 31.30 | 35.93 | 5.91 | 6.26 |
+| Buffered duplicate | 33.53 | 35.37 | 6.10 | 6.40 |
+
+The single-frame baseline batch medians themselves ranged from 30.42
+to 36.82 ms. Both combined medians rose. These samples cannot isolate
+the code cost, measure an actual fragment wait or establish Pi array
+throughput. Keep the matched traffic and loaded checks open.
+
+The workstation evidence folder is
+`LabCraft-verification/LAB-113-M9B1-82b07e03` under the user's home.
+It contains the commands, JUnit, output, raw timings and revision record.
+The SHA-256 of `sha256.json` is
+`7902fa8841cb341a38eada40af5cb7d0c07d70a2b8125e0b4b1806ea628d18f5`.
+The earlier sandbox could not create the hard links used by the export
+checks. All final suites used isolated Windows temporary directories with
+hard-link support. No firmware build or artifact change was required.
+To roll back the local fix, revert the M9B.1 documentation commit and
+then `82b07e03`. Preserve all checkpoint, conflict and incident files.
+Rollback reintroduces R3–R5 and cannot clear a disputed well.
+
+## Original M9B findings
+
+The following tables, reproduction and resource results describe the
+pre-fix baseline. Retain those failures alongside the M9B.1 results.
 
 | Finding | What happened in the mock transport | Recommended priority |
 | --- | --- | --- |
@@ -44,25 +128,25 @@ thread timing or a filesystem power-loss guarantee.
   191 and 205 bytes. One read decodes the first and retains 68 bytes of
   the second. The remaining 137 bytes are already on the mock port.
   This schedule differs from stamping two complete callbacks together.
-- [Clear settlement](../FreeRTOS-interface/Machine_FreeRTOS.py#L7073)
-  and [receipt settlement](../FreeRTOS-interface/Machine_FreeRTOS.py#L7390).
+- [Clear settlement](../FreeRTOS-interface/Machine_FreeRTOS.py#L7084)
+  and [receipt settlement](../FreeRTOS-interface/Machine_FreeRTOS.py#L7434).
   Clear marks the intent cleared while a callback is pending. Once counted
   callbacks finish, settlement drops the pending reference. A cancelled
   partial does not become the last verified success. A later frame therefore
   finds no command to dispute. This happens before any later verified
   dispense. Widening only the history of successes would miss this case.
-- [Review release](../FreeRTOS-interface/Machine_FreeRTOS.py#L7344)
+- [Review release](../FreeRTOS-interface/Machine_FreeRTOS.py#L7386)
   consumes the close function before testing for an empty buffer. A split
   frame can prevent release after the command was already detached. The
   [model's durable hold](../FreeRTOS-interface/Model.py#L15934) correctly
   survives. No live owner remains to release it after a matching duplicate.
-- [Dispatch readiness](../FreeRTOS-interface/Machine_FreeRTOS.py#L8868)
+- [Dispatch readiness](../FreeRTOS-interface/Machine_FreeRTOS.py#L8928)
   ordinarily checks delivered callbacks and age without requiring the
   decoder to be empty. A valid success can therefore complete the well
   while the next frame is still buffered. R5 also differs from a new
   contradiction arriving after an unrelated, later verified command.
 
-### Proposed remediation for review
+### Original remediation proposal
 
 1. Define the end of an observation separately from queue settlement.
    Keep the interrupted binding and its durable hold through the last
@@ -97,7 +181,7 @@ Until reviewed, a disputed or unexpectedly held allocation should remain
 blocked with the entire folder retained. Never manually change its state
 or infer a remainder. No count is an independent measurement of liquid.
 
-## Verification record
+## Original verification record
 
 | Gate | Result and scope |
 | --- | --- |
@@ -178,7 +262,7 @@ are 393,216 application flash and 131,072 RAM including reservations.
   adjacent gap of 65,015 µs. Keep the three later peak alerts and the
   initial HIL-6E.3 SAFE review separate. Electrical measurements are deferred.
 
-## Reproduction and evidence
+## Original reproduction and evidence
 
 The [Windows setup](windows_worktrees.md) and the [firmware instructions](../firmware/AGENTS.md)
 apply. With the independent environment verified, run the focused
@@ -215,8 +299,8 @@ commands, build logs, comparison hashes, resources, archive index and
 manifest. The SHA-256 of `sha256.json` covering 33 evidence files is
 `855503587aac22834bc88e80e3d054d751ebd1157b82928ae33c7bac7518ab44`.
 Preserve failed runs. The source reports remain in their
-original LAB folders. This review changes only tests and documents.
-For offline rollback revert the documentation and test commits together.
+original LAB folders. The original M9B review changed only tests and documents.
+For rollback of that baseline revert its documentation and test commits together.
 Removing tests cannot make an affected candidate acceptable.
 
 ## Recommended defaults for owner review
@@ -231,5 +315,5 @@ Removing tests cannot make an affected candidate acceptable.
 | Fixtures and faults | Separate, independently reviewed early switch fixtures per port with measured clearance. No manual switch exercise, raised threshold or forced obstruction. Prefer synthetic faults and a benign approved witness. Require separate review for a precise fault trigger or new MCU evidence. No added vacuum dwell unless intended use requires it. |
 | Recovery policy | Preserve explicit paired partial review only at a trustworthy boundary. Keep uncertain allocations and every dispute blocked. Verify the new boundary across restart, failed persistence, normal duplicates and a changed calibration before reconsidering M9C. |
 
-**Next checkpoint.** Review R3–R5 and the HIL handoff. Leave the final
+**Next checkpoint.** Review M9B.1 and the HIL handoff. Leave the final
 pairing, remaining hardware results and acceptance decision open.
