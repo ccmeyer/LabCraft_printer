@@ -943,6 +943,18 @@ the temporary test copy. No protocol or firmware changes. The production
 timing cost of persisting an early observation and its subsequent
 confirmation remains for attended qualification.
 
+The 96-well simulation also exposed nine unnecessary full progress builds
+during calibration checks. The parity failure reproduced on unchanged M8.
+Calibration now compares the live assignments, stock counts and completion
+flags directly with the validated checkpoint. Both the normal and stalled
+96-well runs passed the original criteria, including 96 cached updates and
+zero full rebuilds. This change can be reverted independently of receipt
+handling.
+
+Across the local recovery, compatibility, calibration and simulation runs,
+1,186 distinct tests passed, including all 18 reference cases. Six optimizer
+tests skipped because their external data was unavailable.
+
 ### 8 — Separate current and historical fault evidence in support bundles
 
 [LAB-112](https://linear.app/labcraft-workspace/issue/LAB-112/8-separate-current-and-historical-fault-evidence-in-support-bundles) · Requires 1A

@@ -10727,21 +10727,33 @@ class ExperimentModel(QObject):
             raise RuntimeError("The durable execution plan changed before calibration.")
         with open(self.progress_file_path, encoding="utf-8") as handle:
             persisted = decode_execution_progress(plan, json.load(handle)).progress_wells
-        live = self._well_entries_from_progress_payload(self._build_progress_payload_from_runtime())
-        for well in plan.wells:
-            for dispense in well.dispenses:
-                sid = dispense.stock_id
-                actual = live.get(well.well_id, {}).get("reagents", {}).get(sid, {})
-                saved = persisted[well.well_id]["reagents"].get(sid, {})
-                if (int(actual.get("target_droplets", 0)) != dispense.target_dispenses
-                        or int(actual.get("added_droplets", 0)) != int(saved.get("added_droplets", 0))):
-                    raise RuntimeError("Live execution progress differs from the durable checkpoint.")
+        # The decoder already validated saved targets and calibration boundaries
+        # against the plan. Check live objects directly, without constructing and
+        # then decoding a second full progress file for each calibration preview.
+        mismatch = "Live execution progress differs from the durable checkpoint."
+        for well in self._runtime_well_plate.get_all_wells():
+            reaction = well.get_assigned_reaction()
+            if reaction is None:
+                continue
+            saved = persisted[well.well_id]
+            reagents = reaction.get_all_reagents()
+            if reaction.unique_id != saved["reaction_id"] or reagents.keys() != saved["reagents"].keys():
+                raise RuntimeError(mismatch)
+            for sid, reagent in reagents.items():
+                expected = saved["reagents"][sid]
+                target, added = reagent.get_target_droplets(), reagent.added_droplets
+                if (type(target) is not int or type(added) is not int
+                        or target != expected["target_droplets"] or added != expected["added_droplets"]):
+                    raise RuntimeError(mismatch)
+            if reaction.check_all_complete() != saved["completed"]:
+                raise RuntimeError(mismatch)
         if session is not None and any(intent.status == "pending" for intent in session.resume.intents):
             raise RuntimeError("Calibration cannot change an execution with pending print commands.")
         return {
             "plan": plan.to_dict(),
             "progress": copy.deepcopy(persisted),
-            "live_progress": copy.deepcopy(live),
+            # The comparison above proved equality. Preserve independent copies.
+            "live_progress": copy.deepcopy(persisted),
             "resume": session.resume.to_dict() if session is not None else None,
         }
 
