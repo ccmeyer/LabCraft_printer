@@ -5080,7 +5080,15 @@ The integration gate runs the host firmware tests and builds the Production diag
 powershell -ExecutionPolicy Bypass -File firmware/scripts/run_fw_checks.ps1 -Config Debug
 ```
 
-The Production gate uses the [worktree Python environment](docs/windows_worktrees.md)
+For Debug Production, Pressure, PressureLimitRefuel and PressureLimitPrint,
+the gate uses the [worktree Python environment](docs/windows_worktrees.md)
+before copying the binary. It requires at least 2,048 bytes of linked main
+stack, checks the actual linker location change separately from the heap,
+and matches the initial stack pointer and the current Debug `_sbrk` literal
+pool against the image. A different compiler layout requires review.
+See the [M9C.5 verification](docs/m9c5_main_stack.md) for the limits of this check.
+
+The Production gate also uses the worktree Python environment
 to check the linked ARM listing against the binary and estimate flash, RAM and
 task stack margins. It fails on an image mismatch or an exhausted modeled
 budget. To inspect the largest estimated call chain for each task after a build,

@@ -5,7 +5,8 @@ param(
   [string]$ArtifactFileName,
   [ValidateSet("Developer","Production","Pressure","PressureHome","PressureLimitRefuel","PressureLimitPrint")]
   [string]$DiagnosticsProfile = "Production",
-  [string]$ProductionBuildDirectory = ""
+  [string]$ProductionBuildDirectory = "",
+  [switch]$CheckMainStack
 )
 
 $ErrorActionPreference = "Stop"
@@ -160,6 +161,11 @@ if ($Config -eq "Debug") {
       $imageText.Contains("pressure_session_probe") -ne ($developer -or $pressure)) {
     throw "Linked diagnostic profile mismatch. Artifact was not copied."
   }
+}
+
+if ($CheckMainStack) {
+  & (Join-Path $PSScriptRoot '..\..\env\Scripts\python.exe') (Join-Path $PSScriptRoot 'check_firmware_resources.py') --main-stack-only $bin.FullName
+  if ($LASTEXITCODE -ne 0) { throw "Linked main stack check failed. Artifact was not copied." }
 }
 
 New-Item -ItemType Directory -Force -Path $artifactDir | Out-Null

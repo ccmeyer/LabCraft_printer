@@ -99,3 +99,43 @@ def test_gate_requires_space_after_context(tmp_path, monkeypatch, margin, expect
         listing += f"{i} {section} 00000008 20000000 \n"
     (tmp_path / "Debug/LabCraft_firmware.list").write_text(listing, encoding="utf-8")
     assert resources.main() == expected
+
+
+STACK_MAP = """\
+                0x20020000   _estack = (ORIGIN (RAM) + LENGTH (RAM))
+                0x00000800   _Min_Stack_Size = 0x800
+ .text._sbrk    0x08000008   0xc ./Core/Src/sysmem.o
+                0x200187c8   . = (. + _Min_Heap_Size)
+                0x20018fc8   . = (. + _Min_Stack_Size)
+"""
+STACK_BIN = bytes.fromhex("00000220 00000000 00000000 00000220 00080000")
+
+
+def test_main_stack_check_reads_adjacent_map(tmp_path, monkeypatch):
+    binary = tmp_path / "LabCraft_firmware.bin"
+    binary.write_bytes(STACK_BIN)
+    binary.with_suffix(".map").write_text(STACK_MAP, encoding="utf-8")
+    monkeypatch.setattr("sys.argv", ["check_firmware_resources.py", "--main-stack-only", str(binary)])
+    assert resources.main() == 0
+
+
+def test_larger_heap_cannot_mask_old_stack_reservation():
+    # Keep the combined heap and stack end unchanged.
+    old = STACK_MAP.replace("0x00000800", "0x00000400").replace("0x800", "0x400")
+    old = old.replace("187c8", "18bc8")
+    with pytest.raises(ValueError, match="1024 B is below 2048"):
+        resources.check_main_stack(old, STACK_BIN[:-4] + bytes.fromhex("00040000"))
+
+
+@pytest.mark.parametrize("link_map, image, reason", [
+    (STACK_MAP.replace("18fc8", "18bc8"), STACK_BIN, "placement"),
+    (STACK_MAP.replace("187c8", "1fc00").replace("18fc8", "20400"), STACK_BIN, "exceeds RAM"),
+    (STACK_MAP.replace("_Min_Stack_Size =", "_other ="), STACK_BIN, "Missing"),
+    (STACK_MAP + STACK_MAP, STACK_BIN, "ambiguous"),
+    (STACK_MAP, b"\x01" + STACK_BIN[1:], "Initial MSP"),
+    (STACK_MAP, STACK_BIN[:-4] + bytes.fromhex("00040000"), "_sbrk"),
+    (STACK_MAP.replace("0xc ", "0x4 "), STACK_BIN, "_sbrk"),
+])
+def test_inconsistent_linked_main_stack_is_rejected(link_map, image, reason):
+    with pytest.raises(ValueError, match=reason):
+        resources.check_main_stack(link_map, image)

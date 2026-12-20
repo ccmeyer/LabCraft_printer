@@ -123,10 +123,51 @@ def estimate(symbols, frames, calls, roots):
     return result
 
 
+def check_main_stack(link_map: str, image: bytes) -> int:
+    """Check GNU ld placement and the F446 Debug _sbrk literal pool."""
+    def unique(pattern):
+        matches = re.findall(pattern, link_map, re.MULTILINE)
+        if len(matches) != 1:
+            raise ValueError(f"Missing or ambiguous linked stack evidence for {pattern}")
+        return matches[0]
+
+    def address(expression):
+        return int(unique(r"^\s*(0x[\da-f]+)\s+" + re.escape(expression) + r"(?:\s|$)"), 16)
+
+    top = address("_estack =")
+    size = address("_Min_Stack_Size =")
+    start = address(". = (. + _Min_Heap_Size)")
+    end = address(". = (. + _Min_Stack_Size)")
+    if size < 2048:
+        raise ValueError(f"Linked main stack reservation {size} B is below 2048 B")
+    if top != 0x20020000 or int.from_bytes(image[:4], "little") != top:
+        raise ValueError("Initial MSP differs from the F446 RAM limit")
+    if end - start != size or not 0x20000000 <= start < end <= top:
+        raise ValueError("Linked stack placement disagrees with the reservation or exceeds RAM")
+
+    # The current Debug build loads adjacent _estack and _Min_Stack_Size
+    # words. Reject a stale map or changed code generation pending review.
+    addr, length = unique(r"^[ \t]+\.text\._sbrk\s+(0x[\da-f]+)\s+(0x[\da-f]+)\s")
+    offset = int(addr, 16) - 0x08000000
+    stop = offset + int(length, 16)
+    literals = image[:4] + size.to_bytes(4, "little")
+    if not 0 <= offset < stop <= len(image) or image[offset:stop].count(literals) != 1:
+        raise ValueError("Review linked _sbrk stack constants and map against the binary")
+    return size
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--paths", action="store_true", help="show estimated deepest calls")
+    parser.add_argument("--main-stack-only", type=Path, metavar="BIN",
+                        help="check a Debug binary and its adjacent linker map before copying")
     args = parser.parse_args()
+    if args.main_stack_only:
+        binary = args.main_stack_only
+        link_map = binary.with_suffix(".map").read_text(encoding="utf-8", errors="replace")
+        size = check_main_stack(link_map, binary.read_bytes())
+        print(f"Linked main stack reservation {size} B, _sbrk ceiling 0x{0x20020000 - size:08x}")
+        return 0
     build = ROOT / "Debug/LabCraft_firmware"
     image = build.with_suffix(".bin").read_bytes()
     if image != (ROOT / "artifacts/LabCraft_firmware.bin").read_bytes():
