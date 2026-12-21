@@ -1,4 +1,4 @@
-"""Offline validation of the fixed Pressure v4 shutdown window."""
+"""Validate the fixed Pressure v4 shutdown window in a completed capture."""
 
 REASONS = (None, "rail_low", "rail_high", "spike", "acquisition", "sensor_status")
 PINS = (None, False, True)

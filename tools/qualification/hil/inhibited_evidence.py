@@ -218,8 +218,17 @@ def verify_item(parent, item, index, start):
             "Incomplete drain or changed boot")
     runs = [start["run"], *(c["details"]["run_id"] for c in checks), finish["run"]]
     observer, data = verify_observer(item)
-    measured = perf.verify(data, runs, recorder_version=plan["recorder"])
-    if plan["profile"] == "c01-passive-v1":
+    c01 = plan["profile"] == "c01-passive-v1"
+    build = None
+    if c01:
+        candidate = plan["candidate"]
+        identity = (candidate["sha256"], candidate["build_stamp"])
+        require(identity == (contract.C01_IMAGE, contract.C01_STAMP) and plan["source"] == contract.C01_SOURCE
+                and plan["recorder"] == contract.C01_RECORDER, "Changed C01 recorder or build")
+        if contract.C01_RECORDER == 4:
+            build = identity
+    measured = perf.verify(data, runs, recorder_version=plan["recorder"], recorder_build=build)
+    if c01:
         for case, run in zip(report["cases"], runs[1:-1], strict=True):
             check_service(case, run)
         require(len(set(runs)) == 6 and all(type(run) is int for run in runs), "Reused C01 run")
@@ -229,10 +238,21 @@ def verify_item(parent, item, index, start):
             require(row["starts"] == [0, 0] and all(words * 4 >= peaks.STACK_WORDS[key]
                     for key, words in row["stack_words"].items()), "Unexpected C01 starts or stack margin")
     review = peaks.screen_campaign(measured["sessions"])["review"]
-    return dict(claim=expected, boot=start["boot"], runs=runs, witness=finish, checks=checks,
-                reader=data.splitlines()[0].decode(), observer=observer["id"], log=measured["sha256"],
-                service=item["service_sha256"], capture=digest([observer, item["started"], item["drain_s"]]),
-                status="review" if review else "passed", review=review)
+    receipt = dict(claim=expected, boot=start["boot"], runs=runs, witness=finish, checks=checks,
+                   reader=data.splitlines()[0].decode(), observer=observer["id"], log=measured["sha256"],
+                   service=item["service_sha256"], capture=digest([observer, item["started"], item["drain_s"]]),
+                   status="review" if review else "passed", review=review)
+    if build:
+        # Report costs per generation, including both SAFE witnesses. The raw
+        # capture remains the source for replay of every visit and vent edge.
+        receipt["recorder"] = dict(version=4, bytes=len(data), drain_s=item["drain_s"], generations=[
+            dict(run=row["run_id"], generation=row["generation"], elapsed_ms=row["elapsed_ms"],
+                 visits=sum(len(p["visits"]) for p in row["shutdown"]["ports"]),
+                 max_us={k: row["intervals"][k]["max_us"] for k in ("freshP", "freshR", "dispatch", "ackwait")},
+                 update_us=row["update_max_us"], critical_us=row["critical_max_us"], scan_us=row["scan_us"],
+                 free_words=row["stack_words"], minimum_heap_bytes=row["minimum_heap_bytes"])
+            for row in measured["sessions"]])
+    return receipt
 
 
 def verify_installation_option(stage, session, boot):

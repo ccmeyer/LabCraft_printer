@@ -543,7 +543,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, epilog=(
         "Pressure recorder format is fixed by the candidate SHA-256. Review cp2102_capture, "
         "candidate_waits_for_idle_status and "
-        "recorder_version in the dry run. For v2 and v3, preserve the complete numbered shutdown log."))
+        "recorder_version in the dry run. For v2 through v4, preserve the complete numbered shutdown log."))
     parser.add_argument("--pi-host", required=True)
     parser.add_argument("--ssh-identity-file", type=Path)
     parser.add_argument("--run-id", required=True)

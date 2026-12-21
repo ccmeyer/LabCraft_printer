@@ -134,8 +134,9 @@ def pressure_profile(action, image, *, production_service=False):
     recorder version alone nor an unrelated pilot carrying it opts into this.
     """
     if ((action == "safe-pilot" and production_service and image in (INHIBITED_IMAGE, C01_IMAGE))
-            or (action == "attended-c02" and image == C01_IMAGE)):
-        return dict(cp2102_capture=True, recorder_version=3, candidate_waits_for_idle_status=True)
+            or (action == "attended-c02" and image == C01_IMAGE and c02_image_ready())):
+        return dict(cp2102_capture=True, recorder_version=C01_RECORDER if image == C01_IMAGE else 3,
+                    candidate_waits_for_idle_status=True)
     pressure = (action in APP_PRESSURE or action == "attended-2104"
                 or (action == "safe-pilot" and production_service))
     capture = pressure and performance_image(image)
@@ -268,7 +269,7 @@ INHIBITED_STAMP = "Dec 20 2026 19:05:21"
 RETIRED_INHIBITED_IMAGE = "fe1853709d5446168c7cc971f924eb096fccabffb8320e418ab81f6a2f3bf450"
 # HIL-8E.1 review artifact. Deny standalone use even if someone stages the bytes.
 POWERED_REVIEW_IMAGE = "98add47a9cb75a89155df721acc362e3ee2f2c4a71beb5ed35c8f34c196103a0"
-# Offline evidence binding only. Neither v4 build has a live admission path.
+# V4 replay is bound to the final build. The preview remains offline.
 SHUTDOWN_REVIEW_BUILD = ("ebd9c4cb7843f95cfdb830293a56b75007e95c509adffe3018a8456fbbaee397",
                          "Dec 21 2026 12:40:07")
 SHUTDOWN_PREVIEW_IMAGE = "1ddb5a41f74d17826323c16c9f943800f44ba71ce883bac408997caa984145e6"
@@ -277,12 +278,13 @@ INHIBITED_PARENT = None
 
 # The C01 pin can enable one motor-inhibited suite only. C02 requires a
 # separate review of that session and its own exclusive bench pin.
-C01_SOURCE = "9e6a073c2d88aa4d15665fae81fbf43b4a089d3d"
-C01_IMAGE = "3a57e9dea37aa0069d9163b4e644e7a6093f3bf7f0792c657468c3d57f29ef4e"
-C01_STAMP = "Dec 21 2026 08:36:45"
+C01_SOURCE = "8f375cf7e407f2e8422144cf2a7c4d9d9b00b081"
+C01_IMAGE, C01_STAMP = SHUTDOWN_REVIEW_BUILD
+C01_RECORDER = 4
 C01_PARENT = None
 C02_PARENT = None
 # HIL-8E.7b C01 and its verified v1.3.1 restoration. See docs/hil_8e7c_c02.md.
+C02_PRIOR_IMAGE = "3a57e9dea37aa0069d9163b4e644e7a6093f3bf7f0792c657468c3d57f29ef4e"
 C02_PRIOR = dict(session="c2b192e1-3bed-4c24-95ab-1e94c9ab84c2",
                  commit="3d10253ab0a87e598970e0587760950b73655f9e",
                  grant="7ef0caeb5219b706b4c80a3c3a071a943cbf2de8c24f71d37adec207bd8622a5",
@@ -301,14 +303,21 @@ INHIBITED_RELEASE = "ff40b46ff1a3273d6996bfafda04fea0f5971feac3563eef0468a900fc0
 def reserved_pair_image(digest):
     """Keep the current and retired pair images out of all standalone grants."""
     return digest in (INHIBITED_IMAGE, RETIRED_INHIBITED_IMAGE, POWERED_REVIEW_IMAGE, C01_IMAGE,
-                      SHUTDOWN_REVIEW_BUILD[0], SHUTDOWN_PREVIEW_IMAGE)
+                      C02_PRIOR_IMAGE, SHUTDOWN_REVIEW_BUILD[0], SHUTDOWN_PREVIEW_IMAGE)
+
+
+def c02_image_ready():
+    """The archived C01 pass and powered decoder cover only the prior v3 build."""
+    return C01_IMAGE == C02_PRIOR_IMAGE and C01_RECORDER == 3
 
 
 def reserved_message(digest):
+    if digest == C01_IMAGE:
+        return "Pressure image reserved for separately reviewed C01 qualification"
+    if digest == C02_PRIOR_IMAGE:
+        return "Retired Pressure v3 image reserved for historical qualification"
     if digest in (SHUTDOWN_REVIEW_BUILD[0], SHUTDOWN_PREVIEW_IMAGE):
         return "Pressure v4 is restricted to offline shutdown review"
-    if digest == C01_IMAGE:
-        return "Pressure v3 image reserved for separately reviewed C01/C02 qualification"
     return "Image reserved for the inhibited pair"
 
 
@@ -328,7 +337,9 @@ def check_inhibited_stage(repo, stage, git_text, *, c01=False):
 
 def check_inhibited_source(repo, commit, git_text, git_bytes, *, c01=False, c02=False):
     """Both ends verify the staged revision plus one reviewed parent pin."""
-    if c02 and (c01 or C01_PARENT is not None or INHIBITED_PARENT is not None):
+    if c01 and (C02_PARENT is not None or INHIBITED_PARENT is not None):
+        raise ValueError("C01 requires an exclusive bench pin")
+    if c02 and (c01 or not c02_image_ready() or C01_PARENT is not None or INHIBITED_PARENT is not None):
         raise ValueError("C02 requires an exclusive bench pin")
     parent = C02_PARENT if c02 else C01_PARENT if c01 else INHIBITED_PARENT
     policy = "tools/hil_pilot_contract.py"
@@ -430,7 +441,8 @@ def inhibited_plan(candidate, *, c01=False):
                 watchdog=dict(arm_result="armed", enabled=1, live_n=4, req_n=4, raw_sr=0,
                               sticky_ct=0, recovery_boot=0, late_task="none"),
                 source=C01_SOURCE if c01 else INHIBITED_SOURCE, parent=parent, reviewed_image=reviewed,
-                admitted=bool(reviewed and isinstance(parent, str) and re.fullmatch("[a-f0-9]{40}", parent)),
+                admitted=bool(reviewed and isinstance(parent, str) and re.fullmatch("[a-f0-9]{40}", parent)
+                              and (not c01 or (C02_PARENT is None and INHIBITED_PARENT is None))),
                 machine=LC001_MACHINE_UUID, usb="3-1", port=LC001_UART, bench=LC001_WIRED_POLICY,
                 fixture=("motor power inhibited throughout, unchanged wiring, both sensors and CP2102, "
                          "stationary, ambient, switches released, clear, empty gripper, head-free, no reagent, "
@@ -439,13 +451,14 @@ def inhibited_plan(candidate, *, c01=False):
                 maximum_s=2700, reserve_s=PILOT_RECOVERY_RESERVE_S, install_s=390, reset_s=0 if c01 else 390,
                 items=[dict(case="production_service_v1", checks=["sample-timing", "ambient-pressure",
                             "driver-config", "reject-1049"], seconds=570) for _ in range(count)],
-                reset=reset, recorder=3, observers=count, generations_per_boot=6, pairs=0,
+                reset=reset, recorder=C01_RECORDER if c01 else 3, observers=count, generations_per_boot=6, pairs=0,
                 sequence=sequence)
 
 
 def c02_preview(candidate):
     """One fixed powered fixture with the same install and release policy as C01."""
     plan = inhibited_plan(candidate, c01=True)
+    plan["reviewed_image"] = plan["reviewed_image"] and c02_image_ready()
     plan.update(profile=C02_SUITE, parent=C02_PARENT, prior=dict(C02_PRIOR),
                 admitted=bool(plan["reviewed_image"] and C01_PARENT is None and INHIBITED_PARENT is None
                               and isinstance(C02_PARENT, str) and re.fullmatch("[a-f0-9]{40}", C02_PARENT)),
@@ -592,7 +605,8 @@ def stage_recorder_version(stage):
 
 def service_image_allowed(digest, *, inhibited_pair=False, c01=False):
     if c01:
-        return bool(not inhibited_pair and digest == C01_IMAGE and isinstance(C01_PARENT, str)
+        return bool(not inhibited_pair and C02_PARENT is None and INHIBITED_PARENT is None
+                    and digest == C01_IMAGE and isinstance(C01_PARENT, str)
                     and re.fullmatch("[a-f0-9]{40}", C01_PARENT))
     if inhibited_pair:
         return INHIBITED_PARENT is not None and digest == INHIBITED_IMAGE

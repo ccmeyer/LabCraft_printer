@@ -30,6 +30,11 @@ def test_c01_only_runs_once_and_never_issues_a_reset(rig, pilot, bench, recovery
     final = firmware.file_sha256(pilot.state)
     item, = evidence.replay(remote, rig.plan, rig.key, remote["operator"], final)
     assert len(set(item["runs"])) == 6 and item["boot"] == 20 and not item["review"]
+    recorder = item["recorder"]
+    assert recorder["version"] == rig.plan["recorder"] == 4 and recorder["drain_s"] >= contract.PERF_DRAIN_S
+    assert [row["run"] for row in recorder["generations"]] == item["runs"]
+    assert all(row["visits"] == 12 and row["max_us"]["freshP"] == 10000 and row["critical_us"]["sample"] == 6
+               for row in recorder["generations"])
     close = evidence.verify_c01_close(remote, final)
     assert close["boot"] == (22 if recovery else 21)
     assert close["history"]["sticky_ct"] == (12 if recovery else 10)
@@ -45,7 +50,7 @@ def test_c01_only_runs_once_and_never_issues_a_reset(rig, pilot, bench, recovery
 @pytest.mark.parametrize("fault", [
     "denied-before", "competing-reader", "no-reader", "no-budget", "stale-clock",
     "lost-contact", "pressure", "reset-in-witness", "changed-target", "watchdog-skip",
-    "proof-replaced", "reader-too-short", "truncate", "review", "release-failure",
+    "proof-replaced", "reader-too-short", "truncate", "review", "release-failure", "v3-log", "wrong-window", "reject",
     "worker-cleanup", "stale-release", "sticky-release", "release-unarmed", "release-wrong-count",
 ])
 def test_c01_failure_is_final_even_when_restored(rig, pilot, bench, fault):
@@ -66,6 +71,10 @@ def test_c01_failure_is_final_even_when_restored(rig, pilot, bench, fault):
         assert [row["id"] for row in journal["requests"]] == ["candidate-1", "close"]
         if fault == "review":
             assert remote["production_service"]["items"][0]["status"] == "review"
+        if fault in ("v3-log", "wrong-window"):
+            assert "invalid pressure summary" in remote["production_service"]["error"]
+        if fault == "reject":
+            assert "Rejected or missing pressure samples" in remote["production_service"]["error"]
         if fault == "stale-release":
             assert "Stale release boot" in remote["failure"]
         if fault in ("sticky-release", "release-wrong-count"):
@@ -255,7 +264,7 @@ def test_c01_pin_never_enables_open_air_apps_or_standalone_service(rig, pilot):
         with pytest.raises(ValueError):
             contract.app_pressure_preview(action, image)
     preview = contract.c02_preview(dict(commit=pilot.commit, sha256=image, build_stamp=contract.C01_STAMP))
-    assert preview["reviewed_image"] and not preview["admitted"]
+    assert not preview["reviewed_image"] and not preview["admitted"]
 
 
 @pytest.mark.parametrize("scope", ["c01", "c02"])

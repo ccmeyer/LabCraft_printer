@@ -1,78 +1,20 @@
 """Synthetic Pressure v4 streams. No live candidate is admitted."""
 import hashlib
-import re
 
 import pytest
 
 from tests.fakes.pressure_log import diagnostic_log
+from tests.fakes.pressure_shutdown import shutdown_log
 from tools import hil_pilot_contract as contract, pressure_performance_log as log
 from tools.qualification.hil.peaks import screen_campaign
 
 
 BUILD = contract.SHUTDOWN_REVIEW_BUILD
 IDS = [11, 23, 12]
-ORIGIN = 2**32 - 1100000  # The first post-open print stamp is exactly zero.
-
-
-def window(identity, spike):
-    gap = "0,19992" if spike else f"{ORIGIN},{ORIGIN+10000}"
-    yield (f"vent {identity} origin_us={ORIGIN} end_us=500000 open_us=4294962296,4294962306 "
-           f"close_us=495000,495010 gap_us={gap}")
-    for port in range(2):
-        values = ([2075, 2075, 1700, 1640, 1640, 1640] if port else
-                  [2512, 2512, 2022, 2287 if spike else 1950, 1900, 1710])
-        previous = values[0]
-        for slot, word in enumerate(values):
-            time = (slot-2)*10000 + 4000*port
-            if spike and not port and slot == 4:
-                time -= 8
-            reason = 3 if spike and port == 0 and slot == 3 else 0
-            committed = previous if reason else word
-            yield (f"visit {identity} port={port} slot={slot} us={time % 2**32} "
-                   f"raw={word},{previous},{committed} reason={reason} pin={2 if slot >= 2 else 0}")
-            previous = committed
 
 
 def capture(spike=True, *, passive=False):
-    raw = diagnostic_log(IDS if not passive else list(range(1, 7)), passive=passive)
-    rows = []
-    for line in raw.splitlines():
-        if not line.startswith("[Perf] "):
-            rows.append(line)
-            continue
-        _, _, body = line.split(" ", 2)
-        if body.startswith("begin "):
-            identity = " ".join(body.split()[2:4])
-            body = f"begin v=4 {identity} ms=1600 flags=0"
-            failed = spike and identity == "id=12 generation=3"
-            number = 0
-        if body.startswith(("freshP ", "freshR ")):
-            body = body.split()[0]
-            if failed and body == "freshP":
-                body += " n=158 us=10000,10063,19992 bins=0,0,156,2,0,0"
-            else:
-                body += " n=159 us=10000,10000,10000 bins=0,0,159,0,0,0"
-        if body.startswith("critical sample "):
-            body = "critical sample n=320 us=4,4,6"
-        if body.startswith("export "):
-            ms = [800, 900, 990][int(body.split()[1])]
-            n = ms // 10 - 1
-            body = re.sub(r"ms=\d+ n=\d+,\d+ gap_us=3,3", f"ms={ms} n={n},{n} gap_us=10000,10000", body)
-        if body.startswith("peak "):
-            body = re.sub(r"start_us=(\d+)", lambda m: f"start_us={ORIGIN+50000+int(m[1])}", body)
-        if failed and body.startswith("port=0 "):
-            body = body.replace("rejects=0", "rejects=1")
-        if body.startswith("updates "):
-            for entry in window(identity, failed):
-                rows.append(f"[Perf] {number} {entry}")
-                number += 1
-        rows.append(f"[Perf] {number} {body}")
-        number += 1
-        if failed and body.startswith("port=1 "):
-            rows.append(f"[Perf] {number} reject {identity} port=0 reason=3 ms=1110 timer_us=10000 "
-                        "raw=2287,2022 select=0 hal=0,0 active=0 starts=10,10")
-            number += 1
-    return ("\n".join(rows) + "\n").encode()
+    return shutdown_log(list(range(1, 7)) if passive else IDS, spike=spike, passive=passive)
 
 
 def decode(raw, build=BUILD):
@@ -165,15 +107,40 @@ def test_malformed_windows_cannot_be_used_even_for_rejection_diagnostics(old, ne
     assert not isinstance(err.value, log.RejectedSamples)
 
 
-def test_shutdown_images_are_offline_only():
-    for digest in (BUILD[0], contract.SHUTDOWN_PREVIEW_IMAGE):
+def test_v4_requires_exclusive_c01_pin_and_exact_build(monkeypatch):
+    for key in ("C01_PARENT", "INHIBITED_PARENT", "C02_PARENT"):
+        monkeypatch.setattr(contract, key, None)
+    image = dict(sha256=BUILD[0], build_stamp=BUILD[1])
+    assert contract.inhibited_plan(image, c01=True)["reviewed_image"]
+    assert not contract.inhibited_plan(image, c01=True)["admitted"]
+    for digest in (BUILD[0], contract.SHUTDOWN_PREVIEW_IMAGE, contract.C02_PRIOR_IMAGE):
         assert contract.reserved_pair_image(digest)
         assert not contract.service_image_allowed(digest) and not contract.performance_image(digest)
-        assert "offline" in contract.reserved_message(digest)
-        candidate = dict(sha256=digest, build_stamp=BUILD[1])
-        for plan in (contract.inhibited_plan(candidate), contract.inhibited_plan(candidate, c01=True),
-                     contract.c02_preview(candidate)):
-            assert not plan["reviewed_image"] and not plan["admitted"]
+        assert not contract.service_image_allowed(digest, c01=True)
+    monkeypatch.setattr(contract, "C01_PARENT", "1"*40)
+    plan = contract.inhibited_plan(image, c01=True)
+    assert plan["admitted"] and plan["recorder"] == 4 and plan["pairs"] == 0
+    assert contract.service_image_allowed(BUILD[0], c01=True)
+    assert contract.pressure_profile("safe-pilot", BUILD[0], production_service=True)["recorder_version"] == 4
+    assert not contract.pressure_profile("attended-c02", BUILD[0])["cp2102_capture"]
+    for other in (dict(image, build_stamp="Dec 21 2026 08:36:45"), dict(image, sha256=contract.SHUTDOWN_PREVIEW_IMAGE),
+                  dict(sha256=contract.C02_PRIOR_IMAGE, build_stamp="Dec 21 2026 08:36:45")):
+        assert not contract.inhibited_plan(other, c01=True)["reviewed_image"]
+    for other in ("C02_PARENT", "INHIBITED_PARENT"):
+        with monkeypatch.context() as patch:
+            patch.setattr(contract, other, "2"*40)
+            assert not contract.inhibited_plan(image, c01=True)["admitted"]
+            assert not contract.service_image_allowed(BUILD[0], c01=True)
+    monkeypatch.setattr(contract, "C01_PARENT", None)
+    monkeypatch.setattr(contract, "C02_PARENT", "2"*40)
+    for candidate in (image, dict(sha256=contract.C02_PRIOR_IMAGE, build_stamp="Dec 21 2026 08:36:45")):
+        assert not contract.c02_preview(candidate)["admitted"]
+        assert not contract.inhibited_plan(candidate)["reviewed_image"]
+    monkeypatch.setattr(contract, "C02_PRIOR_IMAGE", BUILD[0])
+    assert not contract.c02_preview(image)["admitted"]  # Powered replay still requires v3.
+
+
+def test_unrecognized_v4_markers_are_refused():
     for marker in (b"begin v=4 id=", b"[Perf] %u vent id=", b"[Perf] %u visit id="):
         with pytest.raises(ValueError, match="offline"):
             contract.check_pressure_profile(b"pressure_session_probe trace_2104=1 " + marker, 1)

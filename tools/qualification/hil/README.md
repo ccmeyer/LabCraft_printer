@@ -236,8 +236,11 @@ its fault examples. The existing v2 bench pin and thresholds still apply.
 ## Offline Pressure v4
 
 [HIL-8E.7e](../../../docs/hil_8e7e_recorder.md) records a short window on
-each side of the shutdown vent commands. Both v4 images are excluded
-from live sessions. Exercise the synthetic examples from the worktree root.
+each side of the shutdown vent commands. The preview remains offline.
+[HIL-8E.7f](../../../docs/hil_8e7f_c01.md) binds the final image to the
+separately authorized passive C01 workflow. The same decoder runs in
+the owner and during independent replay. Exercise the synthetic examples
+from the worktree root.
 
 ```powershell
 .\env\Scripts\python.exe -B -m pytest -q tests/test_pressure_shutdown_log.py tests/test_pressure_rejection_log.py

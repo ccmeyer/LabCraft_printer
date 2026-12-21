@@ -24,6 +24,7 @@ from test_production_service import serial_fixture
 from test_timed_safe_pilot import runner, host_status, bench_trial
 from tests.fakes.gpio import fake_gpio
 from tests.fakes.pressure_log import diagnostic_log
+from tests.fakes.pressure_shutdown import shutdown_log
 from tests.fakes.diagnostic_qualification import C02_DIAGNOSTICS
 from tools import lc001_bench
 from tools import hil_pilot_contract as local, pi_hil_session as hil
@@ -54,7 +55,8 @@ def release_safe(raw, boot, fault=None):
 
 @pytest.fixture
 def rig(pilot, bench, monkeypatch, tmp_path, request):
-    c01 = getattr(request, "param", None) == "c01"
+    prior = getattr(request, "param", None) == "prior-c01"
+    c01 = prior or getattr(request, "param", None) == "c01"
     c02 = getattr(request, "param", None) == "c02"
     scope = "c02" if c02 else "c01" if c01 else "inhibited_pair"
     pin_name = "C02_PARENT" if c02 else "C01_PARENT" if c01 else "INHIBITED_PARENT"
@@ -78,6 +80,10 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
                     INHIBITED_RELEASE_STAMP=contract.pilot_build_stamp(pilot.release))
     else:
         pins.update(INHIBITED_IMAGE=digest, INHIBITED_STAMP=stamp)
+    if prior or c02:
+        pins.update(C02_PRIOR_IMAGE=digest, C01_RECORDER=3)
+    elif c01:
+        pins["SHUTDOWN_REVIEW_BUILD"] = (digest, stamp)
     if c02:
         pins["C02_PRIOR"] = dict(contract.C02_PRIOR, state=baseline)
     for name, value in dict(**pins, INHIBITED_TAG_COMMIT="e"*40, INHIBITED_RELEASE=release,
@@ -229,12 +235,16 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
         def wait(self, timeout):
             active.clear()
             if len(state.ids) == (3 if c02 else 6):
-                if c01 and state.fault != "reader-too-short":
-                    clock[0] += 1
-                text = diagnostic_log(state.ids, passive=not c02).replace("begin v=2", "begin v=3")
+                if c01 and not prior and state.fault != "v3-log":
+                    text = shutdown_log(state.ids, passive=True, spike=state.fault == "reject").decode()
+                    if state.fault == "wrong-window":
+                        text = text.replace("port=1 slot=5", "port=1 slot=4", 1)
+                else:
+                    text = diagnostic_log(state.ids, passive=not c02).replace("begin v=2", "begin v=3")
                 if c02:
-                    clock[0] += 40
                     text = text.replace("ms=100 flags=0", "ms=12000 flags=0")
+                if (c01 or c02) and state.fault != "reader-too-short":
+                    clock[0] += 40 if c02 else 1 if prior else 10
                     with closing(sqlite3.connect(root / "sessions.sqlite")) as db, db:
                         db.execute("UPDATE inhibited_contact_v1 SET contact=? WHERE session=?", (clock[0], key))
                 if state.fault == "review":

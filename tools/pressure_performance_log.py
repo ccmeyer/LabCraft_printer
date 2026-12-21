@@ -198,7 +198,7 @@ def verify(path, runs, *, open_air=False, export_points=False, app_pairs=None, r
             from hil_pilot_contract import SHUTDOWN_REVIEW_BUILD
             from qualification.hil.shutdown import check_train, read_shutdown
         if recorder_build != SHUTDOWN_REVIEW_BUILD:
-            raise ValueError("Missing or mismatched offline Pressure v4 build")
+            raise ValueError("Missing or mismatched reviewed Pressure v4 build")
     elif recorder_build is not None:
         raise ValueError("Unexpected shutdown build for legacy recorder")
     has_peaks = recorder_version >= 2

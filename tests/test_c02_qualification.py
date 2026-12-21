@@ -268,7 +268,7 @@ def test_simulated_c02_isolates_checkout_pins_and_refuses_mixed_policy(rig, pilo
                               single_candidate=True, c02=True)
 
 
-@pytest.mark.parametrize("rig", ["c01"], indirect=True)
+@pytest.mark.parametrize("rig", ["prior-c01"], indirect=True)
 def test_c02_prior_requires_the_actual_last_closed_c01(rig, pilot, monkeypatch):
     code, remote = rig.execute()
     assert code == 0

@@ -13,6 +13,7 @@ from .batch import digest, locked, require
 
 def verify_predecessor(db, session, boot):
     """Under the owner lock, require the reviewed C01 as the last closed session."""
+    require(contract.c02_image_ready(), "No reviewed C01 predecessor for this powered image")
     prior = contract.C02_PRIOR
     row = db.execute("""SELECT id,binding,boot,state,close_requested,report FROM sessions
                       WHERE id<>? ORDER BY rowid DESC LIMIT 1""", (session,)).fetchone()
@@ -134,7 +135,8 @@ def verify_item(parent, item, expected, start):
             "Unexpected C02 workload")
     bound = work["binding"]
     plan = parent["plan"]
-    require(bound["suite"] == contract.C02_SUITE and digest(bound["plan"]) == digest(plan)
+    require(contract.c02_image_ready() and plan["recorder"] == 3
+            and bound["suite"] == contract.C02_SUITE and digest(bound["plan"]) == digest(plan)
             and digest(bound["entry"]) == digest(start) and digest(bound["claim"]) == digest(expected)
             and bound["approval"] == parent["grant"] and bound["observer"] == item["observer"]["id"]
             and bound["image"] == contract.C01_IMAGE and bound["state_sha256"] == parent["state"]

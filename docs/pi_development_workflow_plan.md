@@ -1466,9 +1466,9 @@ image and previous-session requirements.
 
 ### C01 on LC-001
 
-[HIL-8E.4](hil_8e4_qualification.md) prepares one motor-inhibited suite.
+[HIL-8E.7f](hil_8e7f_c01.md) prepares one motor-inhibited suite.
 The C01 scope permits two read-only watchdog samples, one conditional
-installation of the exact reviewed Pressure v3 build, one passive suite
+installation of the exact reviewed Pressure v4 build, one passive suite
 and v1.3.1 restoration. No intervening application reset, retry, second
 suite, powered work or app launch is included. The pin starts empty.
 A C01 pin cannot admit C02. An earlier paired run cannot qualify this build.
@@ -1508,8 +1508,10 @@ A C01 pin cannot admit C02. An earlier paired run cannot qualify this build.
    `InhibitedPairState` or separate reader.
 5. Require two matching software-start samples on the verified controller,
    pin startup, idle SAFE 30/30, 1054, 2210, 2090, the exact 1049 refusal,
-   same-boot SAFE 30/30 and six complete v3 generations with zero starts.
-   Review the raw checks, timing, stacks, reader log and diagnostics.
+   same-boot SAFE 30/30 and six complete v4 generations with zero starts.
+   Require 12 shutdown visits per generation, a complete reader drain
+   and no rejections. Review the raw checks, timing, stacks, heap, reader
+   log and diagnostics against the [assessment criteria](hil_8e7f_c01.md).
    A timing review blocks advancement. A failed check remains failed
    after successful restoration.
 6. Follow the [original transaction recovery procedure](#pi-session-ownership-expiry-and-reconnect)
@@ -1529,9 +1531,10 @@ A C01 pin cannot admit C02. An earlier paired run cannot qualify this build.
 
 ### C02 on LC-001
 
-[HIL-8E.7c](hil_8e7c_c02.md) prepares the [original ten-pair sequence](hil_8e6_c02.md)
-on the same Pressure v3 bytes as the latest successful C01. This is a
-separate powered setup. The ordinary 2104 command cannot use these bytes.
+**Closed for Pressure v4.** The following steps document the previous
+[HIL-8E.7c](hil_8e7c_c02.md) campaign on Pressure v3. Its pass prerequisite
+and [ten-pair sequence](hil_8e6_c02.md) cannot be used on the v4 branch.
+A new powered review would need its own v4 predecessor and replay checks.
 
 1. Review C01 transaction `c2b192e1-3bed-4c24-95ab-1e94c9ab84c2` and its
    verified v1.3.1 restoration at revision 748. Check both
