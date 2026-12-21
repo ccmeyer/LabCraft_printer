@@ -1454,6 +1454,15 @@ application reset and one verified v1.3.1 restoration. This engineering
 demonstration earns no C01 or M9D credit. Keep the powered workflows
 separate. Never use a manual reset or a second launch to continue.
 
+The [v2 startup policy](hil_8d1_inhibited_pair.md#hil-8d2c-startup-and-watchdog-checks)
+supersedes the first trial's software restart expectation. Use only a newly
+reviewed candidate and matching helper. Both startups must report a pin
+reset without recovery. All four candidate SAFE reports must show 4/4
+live, armed, zero current status and zero new sticky events. Preserve
+`baseline_evidence` with the original state and SAFE bytes. Windows
+rechecks both against preflight. Any unexplained change from that recorded
+history stops the test. Release restoration still uses the v1.3.1 checks.
+
 1. Use the [local preview](../README.md#multi-candidate-safe-pilot) on
    the clean reviewed bench commit. Require `admitted: true`, the exact
    Pressure v3 digest and stamp in the review, its reviewed parent and

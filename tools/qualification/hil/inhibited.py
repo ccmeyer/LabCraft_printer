@@ -231,11 +231,17 @@ def safe_bytes(stage):
     return dict(raw=base64.b64encode(path.read_bytes()).decode(), sha256=stage["collector_evidence"]["sha256"])
 
 
-def exercise(owner, request, folder, result, *, install, continuity, collect, run_child, save):
+def exercise(owner, request, folder, result, *, released, install, continuity, collect, run_child, save):
     """Wrap the existing one-candidate dispatch. Its owner still owes exactly one close."""
     pair = request["inhibited_pair"]
     plan = pair["plan"]
     contract.check_inhibited_request(request)
+    # Capture the already verified released state and SAFE report before the
+    # first transition replaces the state file. No extra device interaction.
+    evidence = dict(state=base64.b64encode(released.path.read_bytes()).decode(),
+                    safe=base64.b64encode(Path(released.payload["safe_evidence_path"]).read_bytes()).decode())
+    baseline = proof.verify_baseline(evidence, pair["released_state"])
+    result["baseline_evidence"] = evidence
     grant = digest(contract.candidate_grant(request, 1))
     require(all(item["case"] == service.SUITE and item["checks"] == list(service.CASES) for item in plan["items"]),
             "Passive service changed")
@@ -269,7 +275,6 @@ def exercise(owner, request, folder, result, *, install, continuity, collect, ru
                 parent = result["parent"] = dict(session=owner.id, grant=grant, plan=plan, pi_boot=owner.boot,
                     baseline=pair["released_state"], operator=request["operator"], state=state, target=identity,
                     workflow=request["workflow_config_canonical_sha256"])
-                cause = "soft"
             else:
                 owner.attendance_phase = "reset-only"
                 require(reader["id"] != prior["observer"]
@@ -281,18 +286,14 @@ def exercise(owner, request, folder, result, *, install, continuity, collect, ru
                 spend_reset(owner, reset, token, check, proc)
                 check(seconds=340 + plan["items"][1]["seconds"])
                 stage = collect("inhibited-restart")
-                cause = plan["reset"]["expected"]
             item["entry"] = safe_bytes(stage)
-            start = proof.verify_safe(item["entry"], plan, cause, entry=True)
+            start = proof.verify_entry(item, plan, baseline, prior)
             if prior:
-                require(start["boot"] == prior["boot"] + 1 and start["run"] not in prior["runs"],
-                        "Missing, stale or skipped reset witness")
                 check()
                 transition = dict(claim=reset["claim"], entry=start, status="passed")
                 seal(owner, reset, transition)
                 result["reset"] = transition
             else:
-                require(start["boot"] < 0xffffffff, "Cannot verify a wrapped restart")
                 result["prior_run_id"] = start["run"]
             owner.attendance_phase = step
             require(check(seconds=batch.reserve(parent, step)) == parent["state"], "Installation changed")

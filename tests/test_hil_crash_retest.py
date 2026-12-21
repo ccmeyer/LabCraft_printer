@@ -134,6 +134,12 @@ class OfflinePrinter:
             payload = _safe_report()
             payload["run_id"] = len(self.dispatched)
             payload["startup_reset_report"] = {"boot_count": 12}
+            if image == self.release:
+                # A prior release can have sticky history and a recovery boot.
+                next(row for row in payload["results"] if row["test_id"] == 1041).update(
+                    name="crash_record_retained_safe", metrics=dict(boot=12, sticky=1, sticky_ct=10, raw_sr=3))
+                payload["startup_reset_report"].update(watchdog_sticky_count=10, watchdog_raw_sr=3,
+                                                       recovery_boot=1)
             payload["host_checks"] = [
                 {"name": name, "pass": True, "details": {"run_id": payload["run_id"]}}
                 for name in ("hello_ack", "goodbye_ack", "goodbye_done")

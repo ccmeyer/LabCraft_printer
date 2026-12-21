@@ -1,6 +1,7 @@
 """HIL-8D. Execute the actual Windows/Pi owner source with no physical devices."""
 from contextlib import closing, redirect_stdout
 from copy import deepcopy
+import base64
 from datetime import datetime, timedelta, timezone
 import hashlib
 import io
@@ -39,7 +40,7 @@ def rig(pilot, bench, monkeypatch, tmp_path):
     baseline = firmware.file_sha256(pilot.state)
     root = pilot.root / "control"
     namespace = pilot.worker
-    state = SimpleNamespace(fault=None, key=key, calls=[], workers=[], baseline=baseline,
+    state = SimpleNamespace(fault=None, mutate=None, key=key, calls=[], workers=[], baseline=baseline,
                             gpio=fake_gpio(1, tmp_path, monkeypatch), pulses=[], starts=[], logs=[], boot=20, ids=[], root=root)
     parent = "c"*40
     for name, value in dict(INHIBITED_IMAGE=digest, INHIBITED_STAMP=stamp, INHIBITED_PARENT=parent,
@@ -195,7 +196,7 @@ def rig(pilot, bench, monkeypatch, tmp_path):
             raw["host_checks"] = [c for c in raw["host_checks"] if c["name"] != "passive_startup_status"]
             for c in raw["host_checks"]:
                 c["details"]["run_id"] = run_id
-            cause = "pin" if state.pulses else "soft"
+            cause = "pin"
             if state.pulses and state.fault == "watchdog":
                 cause = "iwdg"
             if role == "inhibited-item-1-witness":
@@ -208,17 +209,18 @@ def rig(pilot, bench, monkeypatch, tmp_path):
                 cause = "soft"
             row = next(r for r in raw["results"] if r["test_id"] == 1041)
             row["metrics"] = dict(boot=state.boot, reset=cause, fault="none", wdg_ct=0,
-                                  pending=0, fault_ct=0, wdg_late="none")
-            recovery = int(not state.pulses or state.fault == "recovery-pin")
+                                  pending=0, fault_ct=0, wdg_late="none", sticky=1, sticky_ct=10, raw_sr=3)
+            recovery = int(bool(state.pulses) and state.fault == "recovery-pin")
             wd = next(r for r in raw["results"] if r["test_id"] == 1042)
             wd.update(name="watchdog_supervisor_safe", metrics=dict(enabled=1, arm_result="armed",
-                      live_n=4, req_n=4, recovery_boot=recovery, late_task="none"))
+                      live_n=4, req_n=4, recovery_boot=recovery, late_task="none", raw_sr=0, sticky_ct=0))
             if role == "inhibited-item-1-witness" and state.fault == "watchdog-skip":
                 wd["metrics"].update(arm_result="sticky_status_skip", enabled=0, live_n=0, req_n=0)
             raw["startup_reset_report"] = None
             if startup:
                 raw["startup_reset_report"] = dict(boot_count=state.boot, reset_seq32=run_id,
-                    reset_cause=2 if state.pulses else 3, fault_count=0, watchdog_count=0, last_fault=0,
+                    reset_cause=2, reset_flags=5, watchdog_sticky_count=10, watchdog_raw_sr=3,
+                    fault_count=0, watchdog_count=0, last_fault=0,
                     active_command=0, watchdog_late_task=0, recovery_boot=recovery)
                 if state.pulses and state.fault == "wrong-cause":
                     raw["startup_reset_report"]["reset_cause"] = 3
@@ -226,6 +228,8 @@ def rig(pilot, bench, monkeypatch, tmp_path):
                     raw["startup_reset_report"] = None
                 if not state.pulses or state.fault != "missing-idle":
                     raw["host_checks"].append(startup_check(run_id))
+            if state.mutate:
+                state.mutate(role, raw)
             path.write_text(json.dumps(raw))
         return result
     monkeypatch.setitem(namespace, "run", dispatch)
@@ -272,6 +276,10 @@ def test_one_install_one_application_reset_and_one_verified_release(rig, pilot, 
     assert "attended_confirmation" not in json.loads((Path(remote["session_path"]) / "request.json").read_bytes())
     verified = evidence.replay(remote, rig.plan, rig.key, remote["operator"], firmware.file_sha256(pilot.state))
     assert [row["boot"] for row in verified] == [20, 21]
+    assert rig.plan["profile"] == "inhibited-pair-v2"
+    for row in verified:
+        assert row["witness"]["cause"] == "pin" and row["witness"]["recovery_boot"] == 0
+        assert row["witness"]["history"] == {"sticky": 1, "sticky_ct": 10, "raw_sr": 3}
     assert "token" not in json.dumps(remote["production_service"])
     with pytest.raises(RuntimeError, match="already claimed"):
         pilot.worker["firmware_session"](pilot.last_request)
@@ -348,6 +356,7 @@ def test_pair_scope_is_not_a_simulation_or_standalone_grant(rig, pilot):
         with pytest.raises(ValueError):
             grant(dict(original, **extra))
     for name, value in (("reset", {"count": 2}), ("items", []), ("reserve_s", 599),
+                        ("profile", "inhibited-pair-v1"), ("watchdog", {"live_n": 3, "req_n": 3}),
                         ("profile", "passive-v1"), ("pairs", 200), ("recorder", 2),
                         ("parent", "1"*40), ("source", "2"*40), ("max_attempts", 2)):
         changed = deepcopy(original)
@@ -488,6 +497,9 @@ def test_current_head_preview_and_no_standalone_grant(monkeypatch, tmp_path, cap
     assert runner.main([*args, "--dry-run"]) == 0
     plan = json.loads(capsys.readouterr().out)
     reviewed = hashlib.sha256(data).hexdigest() == contract.INHIBITED_IMAGE
+    assert plan["profile"] == "inhibited-pair-v2" and plan["reset"]["expected"] == "pin"
+    assert plan["watchdog"] == dict(arm_result="armed", enabled=1, live_n=4, req_n=4, raw_sr=0,
+                                    sticky_ct=0, recovery_boot=0, late_task="none")
     assert plan["reviewed_image"] is reviewed
     assert plan["admitted"] is (reviewed and contract.INHIBITED_PARENT is not None)
     assert len(plan["items"]) == 2 and plan["reset"]["count"] == 1 and plan["pairs"] == 0
@@ -629,3 +641,147 @@ def test_exit_refusal_keeps_holder_evidence_and_failed_journal(rig, pilot, monke
     assert journal["report"]["bench_exit_owner_pid"] == os.getpid()
     assert [r["id"] for r in journal["requests"]] == ["candidate-1", "close"]
     assert len(pilot.downloads) == 2 and rig.pulses == [200]
+
+
+def change_watchdog(raw, fault):
+    rows = {r["test_id"]: r["metrics"] for r in raw["results"]}
+    crash, wd = rows[1041], rows[1042]
+    startup = raw.get("startup_reset_report")
+    if fault == "software":
+        startup["reset_cause"] = 3
+        crash["reset"] = "soft"
+    elif fault == "recovery":
+        wd["recovery_boot"] = 1
+        startup["recovery_boot"] = 1
+    elif fault == "missing-sr":
+        del wd["raw_sr"]
+    elif fault == "three":
+        wd.update(live_n=3, req_n=3)
+    elif fault == "sticky-change":
+        crash["sticky_ct"] += 1
+        if startup:
+            startup["watchdog_sticky_count"] += 1
+    elif fault == "raw-change":
+        crash["raw_sr"] = 1
+        if startup:
+            startup["watchdog_raw_sr"] = 1
+    elif fault == "clear-history":
+        crash.update(sticky=0, sticky_ct=0, raw_sr=0)
+        startup.update(reset_flags=1, watchdog_sticky_count=0, watchdog_raw_sr=0)
+    elif fault == "stale-install":
+        startup["boot_count"] = crash["boot"] = 12
+    else:
+        field, key, value = fault
+        {"wd": wd, "crash": crash, "startup": startup}[field][key] = value
+
+
+@pytest.mark.parametrize("slot,fault", [
+    (0, "software"), (0, "recovery"), (0, "stale-install"), (0, "clear-history"),
+    (0, "sticky-change"), (0, ("startup", "watchdog_raw_sr", 1)),
+    (1, ("wd", "raw_sr", 3)), (1, "sticky-change"), (1, "three"),
+    (2, "missing-sr"), (2, ("wd", "sticky_ct", 1)), (2, "raw-change"),
+    (2, ("startup", "watchdog_sticky_count", 11)), (2, ("startup", "reset_flags", 1)),
+    (3, "three"), (3, ("wd", "recovery_boot", 1)), (3, ("crash", "raw_sr", 0)),
+])
+def test_owner_stops_at_first_bad_watchdog_proof(rig, pilot, slot, fault):
+    roles = ["candidate-1", "inhibited-item-1-witness", "inhibited-restart", "inhibited-item-2-witness"]
+
+    def mutate(role, raw):
+        if role == roles[slot]:
+            change_watchdog(raw, fault)
+
+    rig.mutate = mutate
+    code, remote = rig.execute()
+    assert code != 0 and remote["status"] == "failed"
+    assert rig.starts == roles[:slot+1] and len(rig.workers) == (slot+1)//2
+    assert rig.pulses == ([200] if slot >= 2 else [])
+    assert pilot.dispatched == [pilot.corrected, pilot.release] and remote["final_evidence_verified"]
+    assert hil.hil_lookup(rig.root, rig.key)["state"] == "closed"
+
+
+def test_windows_rechecks_each_watchdog_record_with_fresh_digests(rig, pilot):
+    code, original = rig.execute()
+    assert code == 0
+    for slot in range(4):
+        faults = ["missing-sr", "three", "sticky-change", "raw-change", ("wd", "raw_sr", 3),
+                  ("wd", "sticky_ct", 1), ("wd", "enabled", True), ("wd", "live_n", 4.0),
+                  ("wd", "sticky_ct", False), ("crash", "pending", False), ("crash", "sticky", True),
+                  ("crash", "sticky_ct", -1), ("crash", "raw_sr", 2**32)]
+        if slot % 2 == 0:
+            faults.extend(["software", "recovery", "clear-history", ("startup", "reset_cause", 3),
+                           ("startup", "watchdog_raw_sr", 1), ("startup", "reset_flags", 13),
+                           ("startup", "watchdog_sticky_count", 11), ("startup", "recovery_boot", False)])
+        for fault in faults:
+            remote = deepcopy(original)
+            item = remote["production_service"]["items"][slot // 2]
+            receipt = item["witness" if slot % 2 else "entry"]
+            raw = json.loads(base64.b64decode(receipt["raw"]))
+            change_watchdog(raw, fault)
+            data = json.dumps(raw).encode()
+            receipt.update(raw=base64.b64encode(data).decode(), sha256=hashlib.sha256(data).hexdigest())
+            if slot == 0:
+                remote["stages"][0]["collector_evidence"]["sha256"] = receipt["sha256"]
+            # Detect the metric itself, before a downstream receipt mismatch.
+            with pytest.raises(ValueError, match="watchdog|Watchdog|startup|crash|history"):
+                evidence.replay(remote, rig.plan, rig.key, remote["operator"], firmware.file_sha256(pilot.state))
+
+
+@pytest.mark.parametrize("part", ["state", "safe"])
+def test_baseline_bytes_are_bound_to_the_approved_state(rig, pilot, part):
+    code, remote = rig.execute()
+    assert code == 0
+    baseline = remote["production_service"]["baseline_evidence"]
+    baseline[part] = base64.b64encode(base64.b64decode(baseline[part]) + b" ").decode()
+    with pytest.raises(ValueError, match="digest"):
+        evidence.replay(remote, rig.plan, rig.key, remote["operator"], firmware.file_sha256(pilot.state))
+
+
+def test_bad_baseline_stops_before_installation(rig, pilot, monkeypatch):
+    original = evidence.verify_baseline
+
+    def changed_safe(data, state):
+        return original(dict(data, safe=base64.b64encode(b"wrong SAFE").decode()), state)
+
+    monkeypatch.setattr(evidence, "verify_baseline", changed_safe)
+    code, remote = rig.execute()
+    assert code != 0 and "before installation" in remote["failure"]
+    assert "digest changed" in remote["production_service"]["error"]
+    assert remote["unchanged_release_sha256"] == rig.baseline == firmware.file_sha256(pilot.state)
+    assert not hil.hil_lookup(rig.root, rig.key)["requests"]
+    assert not pilot.downloads and not rig.workers and not rig.pulses
+
+
+def test_released_history_may_be_empty_and_must_agree_with_startup(rig, pilot):
+    code, remote = rig.execute()
+    assert code == 0
+    pair_data = remote["production_service"]
+    receipt = pair_data["baseline_evidence"]
+    state = json.loads(base64.b64decode(receipt["state"]))
+    safe = json.loads(base64.b64decode(receipt["safe"]))
+
+    def seal_baseline():
+        raw = json.dumps(safe).encode()
+        state["safe_evidence_sha256"] = hashlib.sha256(raw).hexdigest()
+        encoded = json.dumps(state).encode()
+        sealed = dict(state=base64.b64encode(encoded).decode(), safe=base64.b64encode(raw).decode())
+        return evidence.verify_baseline(sealed, hashlib.sha256(encoded).hexdigest())
+
+    history = dict(sticky=0, sticky_ct=0, raw_sr=0)
+    crash = next(r["metrics"] for r in safe["results"] if r["test_id"] == 1041)
+    crash.update(history)
+    with pytest.raises(ValueError, match="release watchdog history"):
+        seal_baseline()
+    safe["startup_reset_report"].update(watchdog_sticky_count=0, watchdog_raw_sr=0)
+    baseline = seal_baseline()
+    assert baseline == dict(history=history, boot=12)
+    entry = pair_data["items"][0]["entry"]
+    raw = json.loads(base64.b64decode(entry["raw"]))
+    change_watchdog(raw, "clear-history")
+    data = json.dumps(raw).encode()
+    entry.update(raw=base64.b64encode(data).decode(), sha256=hashlib.sha256(data).hexdigest())
+    assert evidence.verify_entry(pair_data["items"][0], rig.plan, baseline, None)["history"] == history
+    for key, value in (("role", "development"), ("source_commit", "0"*40), ("artifact_sha256", "0"*64)):
+        old, state[key] = state[key], value
+        with pytest.raises(ValueError, match="Wrong inhibited release baseline"):
+            seal_baseline()
+        state[key] = old

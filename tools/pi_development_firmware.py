@@ -1109,7 +1109,8 @@ def execute_firmware(request, owner):
                 def save():
                     atomic_json(session / "inhibited-pair.json", pair)
 
-                inhibited.exercise(owner, request, session, pair, install=install, continuity=continuity,
+                inhibited.exercise(owner, request, session, pair, released=state_before,
+                                   install=install, continuity=continuity,
                                    collect=collect, run_child=child, save=save)
             except Exception as exc:
                 pair.update(status="failed", error=str(exc))

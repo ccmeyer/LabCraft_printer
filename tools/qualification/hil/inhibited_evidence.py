@@ -16,7 +16,47 @@ def unseal(encoded, expected):
     return json.loads(raw)
 
 
-def verify_safe(data, plan, cause, *, entry):
+def _require_fields(metrics, expected, label):
+    # Never let JSON bools or floats satisfy an integer evidence field.
+    require(isinstance(metrics, dict), f"Missing {label}")
+    wrong = [key for key, value in expected.items()
+             if type(metrics.get(key)) is not type(value) or metrics[key] != value]
+    require(not wrong, f"Invalid {label} fields {', '.join(wrong)}")
+
+
+def _history(crash):
+    """1041 reports retained history, including events from older images."""
+    require(isinstance(crash, dict) and all(type(crash.get(k)) is int for k in ("sticky", "sticky_ct", "raw_sr"))
+            and 0 <= crash["sticky_ct"] <= 0xffffffff and 0 <= crash["raw_sr"] <= 3
+            and crash["sticky"] == int(crash["sticky_ct"] > 0)
+            and (crash["sticky"] or crash["raw_sr"] == 0), "Invalid retained watchdog history")
+    return {key: crash[key] for key in ("sticky", "sticky_ct", "raw_sr")}
+
+
+def verify_baseline(evidence, expected_state):
+    """Follow the preflight state digest to the previous release SAFE bytes.
+
+    Replay never opens a path supplied by the other host. The release has its
+    own SAFE contract and may have armed in recovery with nonzero status.
+    """
+    require(isinstance(evidence, dict) and set(evidence) == {"state", "safe"}
+            and all(isinstance(value, str) for value in evidence.values()), "Missing release baseline evidence")
+    state = unseal(evidence["state"], expected_state)
+    require(state["role"] == "released" and state["source_commit"] == contract.INHIBITED_TAG_COMMIT
+            and state["artifact_sha256"] == contract.INHIBITED_RELEASE, "Wrong inhibited release baseline")
+    raw = unseal(evidence["safe"], state["safe_evidence_sha256"])
+    firmware_safe_hil.validate_safe_report(raw)
+    boot = contract.safe_boot_count(raw)
+    crash, = (r["metrics"] for r in raw["results"] if r["test_id"] == 1041)
+    history = _history(crash)
+    startup = raw.get("startup_reset_report")
+    if startup is not None:
+        _require_fields(startup, dict(boot_count=boot, watchdog_sticky_count=history["sticky_ct"],
+                                      watchdog_raw_sr=history["raw_sr"]), "release watchdog history")
+    return dict(boot=boot, history=history)
+
+
+def verify_safe(data, plan, history, *, entry):
     raw = unseal(data["raw"], data["sha256"])
     firmware_safe_hil.validate_safe_report(raw)
     run = raw["run_id"]
@@ -37,33 +77,39 @@ def verify_safe(data, plan, cause, *, entry):
     contract.pilot_live_stamp(raw, plan["candidate"]["build_stamp"])
     boot = contract.safe_boot_count(raw)
     startup = raw.get("startup_reset_report")
-    # Generic SAFE also accepts an explicitly skipped watchdog. That cannot
-    # witness a healthy handoff between two service suites.
+    # Both the updater's final pulse and the inter-suite pulse reset by pin.
+    # A software boot after either is a stop, even when SAFE itself passed.
+    cause = plan["reset"]["expected"]
     watchdog, = (r for r in raw["results"] if r["test_id"] == 1042)
-    wd = watchdog["metrics"]
-    require(watchdog["name"] == "watchdog_supervisor_safe" and watchdog["pass"] is True
-            and wd["arm_result"] == "armed" and wd["late_task"] == "none"
-            and all(type(wd[k]) is int for k in ("enabled", "live_n", "req_n", "recovery_boot"))
-            and wd["enabled"] == 1 and wd["live_n"] == wd["req_n"] > 0
-            and wd["recovery_boot"] in (0, 1) and (cause != "pin" or wd["recovery_boot"] == 0),
-            "Watchdog unavailable or recovery boot at reset boundary")
-    if entry:
-        require(startup and all(type(startup[k]) is int for k in (
-                    "boot_count", "reset_seq32", "reset_cause", "recovery_boot", "fault_count",
-                    "watchdog_count", "last_fault", "active_command", "watchdog_late_task"))
-                and startup["recovery_boot"] == wd["recovery_boot"]
-                and startup["boot_count"] == boot and startup["reset_seq32"] == run
-                and startup["reset_cause"] == {"soft": 3, "pin": 2}[cause]
-                and all(startup[k] == 0 for k in ("fault_count", "watchdog_count", "last_fault",
-                                                  "active_command", "watchdog_late_task")),
-                "Uncorrelated or faulted startup reset report")
-    else:
-        require(not startup, "Unexpected restart during passive service")
+    require(watchdog["name"] == "watchdog_supervisor_safe" and watchdog["pass"] is True,
+            "Missing current watchdog evidence (1042)")
+    _require_fields(watchdog.get("metrics"), plan["watchdog"], "current watchdog (1042)")
     crash, = (r["metrics"] for r in raw["results"] if r["test_id"] == 1041)
-    require(crash["reset"] == cause and crash["pending"] == 0 and crash["fault"] == "none"
-            and crash["wdg_late"] == "none" and crash["wdg_ct"] == crash["fault_ct"] == 0,
-            "Unexpected reset, crash or watchdog evidence")
-    return dict(boot=boot, run=run, cause=cause, recovery_boot=wd["recovery_boot"], sha256=data["sha256"])
+    _require_fields(crash, dict(reset=cause, pending=0, fault="none", wdg_late="none", wdg_ct=0, fault_ct=0),
+                    "retained crash record (1041)")
+    require(_history(crash) == history, "Retained watchdog history changed since released SAFE")
+    if entry:
+        # The only retained flags allowed here are VALID and the historical
+        # WDT_ARM_STICKY bit. A recovery request must never remain pending.
+        expected = dict(boot_count=boot, reset_seq32=run, reset_cause=plan["reset"]["expected_id"],
+                        reset_flags=1 | (history["sticky"] << 2), recovery_boot=plan["watchdog"]["recovery_boot"],
+                        watchdog_sticky_count=history["sticky_ct"], watchdog_raw_sr=history["raw_sr"],
+                        fault_count=0, watchdog_count=0, last_fault=0, active_command=0, watchdog_late_task=0)
+        _require_fields(startup, expected, "startup reset report")
+    else:
+        require(startup is None, "Unexpected restart during passive service")
+    return dict(boot=boot, run=run, cause=cause, recovery_boot=watchdog["metrics"]["recovery_boot"],
+                history=history, sha256=data["sha256"])
+
+
+def verify_entry(item, plan, baseline, prior):
+    start = verify_safe(item["entry"], plan, baseline["history"], entry=True)
+    if prior is None:
+        require(baseline["boot"] < start["boot"] < 0xffffffff, "Stale or wrapped installation boot")
+    else:
+        require(start["boot"] == prior["boot"] + 1 and start["run"] not in prior["runs"],
+                "Missing, stale or skipped reset witness")
+    return start
 
 
 def claim(parent, step, prior, boot):
@@ -85,7 +131,7 @@ def verify_item(parent, item, index, start):
             and binding["observer"] == item["observer"]["id"], "Unbound passive suite")
     ambient = checks[1]["details"]
     require(all(abs(ambient["raw" + i] - 1638) <= 44 for i in "01"), "Pressure outside ambient tolerance")
-    finish = verify_safe(item["witness"], plan, start["cause"], entry=False)
+    finish = verify_safe(item["witness"], plan, start["history"], entry=False)
     require(finish["boot"] == start["boot"] and finish["recovery_boot"] == start["recovery_boot"]
             and item["drain_s"] >= contract.PERF_DRAIN_S,
             "Incomplete drain or changed boot")
@@ -133,17 +179,18 @@ def replay(remote, plan, session, operator, released_state):
         require(stage["rom_identity"]["usb_path"] == plan["usb"]
                 and stage["rom_identity"]["serial"] == parent["target"]["serial"]
                 and stage["safe_validation"]["result_count"] == 30, "Target or SAFE changed")
+    baseline = verify_baseline(pair.get("baseline_evidence"), parent["baseline"])
     prior = None
     receipts = []
     for index, item in enumerate((first, second), 1):
-        start = verify_safe(item["entry"], plan, "soft" if index == 1 else plan["reset"]["expected"], entry=True)
+        start = verify_entry(item, plan, baseline, prior)
         if prior is None:
             require(start["sha256"] == candidate["collector_evidence"]["sha256"]
                     and start["run"] == pair["prior_run_id"], "Wrong installation")
         else:
             reset = pair["reset"]
             require(reset == dict(claim=claim(parent, "reset-only", prior, prior["boot"]),
-                                  entry=start, status="passed") and start["boot"] == prior["boot"] + 1
+                                  entry=start, status="passed")
                     and first["observer"]["closed"] <= second["observer"]["started"],
                     "Wrong reset or overlapping captures")
         verified = verify_item(parent, item, index, start)

@@ -299,7 +299,9 @@ def inhibited_plan(candidate):
     """Only this fixed order. No remote recipe, GPIO, wait or repetition inputs."""
     digest, stamp = candidate["sha256"], candidate["build_stamp"]
     reviewed = (digest, stamp) == (INHIBITED_IMAGE, INHIBITED_STAMP)
-    return dict(profile="inhibited-pair-v1", candidate=dict(candidate),
+    return dict(profile="inhibited-pair-v2", candidate=dict(candidate),
+                watchdog=dict(arm_result="armed", enabled=1, live_n=4, req_n=4, raw_sr=0,
+                              sticky_ct=0, recovery_boot=0, late_task="none"),
                 source=INHIBITED_SOURCE, parent=INHIBITED_PARENT, reviewed_image=reviewed,
                 admitted=bool(INHIBITED_PARENT and reviewed),
                 machine=LC001_MACHINE_UUID, usb="3-1", port=LC001_UART, bench=LC001_WIRED_POLICY,
@@ -311,10 +313,10 @@ def inhibited_plan(candidate):
                 items=[dict(case="production_service_v1", checks=["sample-timing", "ambient-pressure",
                             "driver-config", "reject-1049"], seconds=570) for _ in range(2)],
                 reset=dict(count=1, chip="gpiochip0", boot=24, reset=23, boot_high=True,
-                           reset_low=False, pulse_ms=200, mode="application", expected="pin"),
+                           reset_low=False, pulse_ms=200, mode="application", expected="pin", expected_id=2),
                 recorder=3, observers=2, generations_per_boot=6, pairs=0,
-                sequence=["install + idle SAFE", "passive suite + SAFE witness + drain",
-                          "one reset without download + idle SAFE", "passive suite + SAFE witness + drain",
+                sequence=["install ending in pin reset + idle SAFE", "passive suite + SAFE witness + drain",
+                          "one pin reset without download + idle SAFE", "passive suite + SAFE witness + drain",
                           "restore release + SAFE + independent status"])
 
 

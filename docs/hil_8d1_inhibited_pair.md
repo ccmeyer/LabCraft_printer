@@ -1,8 +1,8 @@
 # HIL-8D.1 | Two inhibited service checks under one owner
 
-**HIL-8D.1 was verified offline.** See the [HIL-8D.2 bench review](#hil-8d2-bench-review)
-for the candidate and the [HIL-8D.2a update](#hil-8d2a-observer-preflight)
-before scheduling a repeat. This change connects
+**Admission is closed on the integration branch.** See the
+[HIL-8D.2c startup checks](#hil-8d2c-startup-and-watchdog-checks) and
+[HIL-8D.2a observer preflight](#hil-8d2a-observer-preflight). This change connects
 the [HIL-8A design](hil_8a_sessions.md) to the existing timed Windows supervisor
 and detached Pi owner. The operator would approve one fixed plan after
 preflight and stay at the machine through recovery. There is no prompt or
@@ -100,9 +100,60 @@ Only Production is tracked here. The original HIL-8D.1 results below
 describe the pre-merge build. Reverting the integration with the HIL
 parent would restore the undersized stack. Keep that image off the bench.
 
+## HIL-8D.2c startup and watchdog checks
+
+**Offline only.** The integration branch keeps admission closed. The first
+bench pair failed at the reset boundary and retains that verdict. Its
+[GPIO cleanup review](hil_8d2b_gpio_cleanup.md) covers the separate failure
+to restore ordinary host access. The updated policy requires a new review
+of the integrated watchdog firmware, helper and Pressure image before use.
+
+The old procedure expected the extra software restart seen after download.
+The [updater](../FreeRTOS-interface/dfu_update.py) finishes with BOOT
+disabled and a physical pulse. The second suite starts after the same
+kind of pulse with no download. For the corrected firmware, the
+[fixed plan](../tools/hil_pilot_contract.py) expects pin cause 2 for both.
+The actual post-download cause on a corrected board remains unverified.
+An unexpected result stops the session for review.
+
+The Pi owner checks the original bytes before releasing each service
+permission. Windows runs [the same checks](../tools/qualification/hil/inhibited_evidence.py)
+independently on the returned evidence. `inhibited-pair-v2` is a new
+plan version. Historical receipts keep their original plan and verdict.
+Use the matching historical revision to inspect them. Never relabel a
+v1 receipt or reuse an old bench grant.
+
+| Evidence | Required for the candidate |
+| --- | --- |
+| Prior release | Before installation, authenticate the released state against the preflight digest and the existing v1.3.1 SAFE report against the state. Retain both files as `baseline_evidence` for offline replay. |
+| Installation | Require a later retained boot with room for one more increment. Correlate the startup report with the SAFE run and row 1041. |
+| Between suites | Require exactly one additional boot, a new run ID, pin cause and no recovery. Keep the single spent reset permission. |
+| Both closing checks | Require the entry boot and cause, no new startup report and a complete drain. |
+| Row 1041 | Preserve the prior sticky flag, count and saved status on all four observations. At each entry, match the startup counters, status and retained flags. Reject new, missing, cleared or conflicting evidence. |
+| Row 1042 | Require enabled and armed, four of four tasks live, no late task, no recovery boot, zero current status and zero current sticky events. Missing fields and wrong types fail. |
+
+A historical status of 3 can coexist with a current status of 0. The prior
+SAFE report records the state at the previous verification. An intervening
+boot of the older firmware could have changed history before installation.
+Stop on a discrepancy and keep the original evidence. Its timing or cause
+cannot be inferred from the two readings alone.
+
+A malformed baseline stops before the first installation request. A later
+failure skips remaining work and retains the normal close and release
+restoration requirements. The restored release follows its own original
+SAFE rules. No new UART command, GPIO action, grant or flash is added.
+
+The [offline regression tests](../tests/test_inhibited_pair.py) cover
+both clean and nonzero history, invalid startup and watchdog records in
+each slot, replay with recomputed digests, refusal before installation,
+interruption and restoration. Row 1042 alone cannot prove the supervisor
+task exists or establish the physical timeout. The independent firmware
+review and inhibited hardware demonstration remain separate gates.
+
 ## HIL-8D.2 bench review
 
-Use the Pressure v3 bytes in the table above from `d2f8adf9`. Keep the
+This historical staging review used the Pressure v3 bytes from `d2f8adf9`.
+Do not stage that image for the v2 procedure. Keep the
 default Production build on `codex/python-hil-framework`. The local bench
 branch is `codex/hil-8d-inhibited-bench`. Its first commit changes only the
 tracked binary. The preview shows `reviewed_image: true` and `admitted: false`
@@ -129,9 +180,9 @@ grants do not cover the new image.
   uses cause 3 for software and 2 for pin. Its `reset_flags` field is
   crash-log metadata. Do not interpret it as raw reset register bits.
 - The prior HIL-6E.3d.2 passive installation at `fd395a83` reported
-  software recovery on boot 160 with the watchdog armed. Allow software
-  startup only on installation. On each entry and witness require 1042
-  armed, all required tasks live and no late task. The
+  software recovery on boot 160 with the watchdog armed. The v1 plan
+  required software startup on installation. The v2 plan requires pin
+  startup on both entries. The
   [generic SAFE policy](../firmware/Core/Src/CrashWatchdogSelfTestPolicy.cpp)
   also permits a skipped watchdog. The paired service rejects that outcome.
 - Require one new boot, no recovery boot and matching

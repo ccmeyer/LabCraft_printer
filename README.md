@@ -860,6 +860,10 @@ as the paired reader. Require the matching commit and adapter in
 The [HIL-8D.2b investigation](docs/hil_8d2b_gpio_cleanup.md) explains
 the separate reset and bench exit failures, the local GPIO fix and the
 required helper update before another trial.
+[HIL-8D.2c](docs/hil_8d1_inhibited_pair.md#hil-8d2c-startup-and-watchdog-checks)
+requires pin resets on both candidate startups, unchanged watchdog history
+and four live tasks at every SAFE check on that candidate. The v2 plan
+remains closed pending firmware integration and a new bench review.
 
 ```powershell
 .\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host offline.invalid --run-id ([guid]::NewGuid().ToString()) --inhibited-pair-candidate (git rev-parse HEAD) --dry-run
