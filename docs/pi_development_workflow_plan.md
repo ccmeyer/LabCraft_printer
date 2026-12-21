@@ -1458,9 +1458,13 @@ The [v2 startup policy](hil_8d1_inhibited_pair.md#hil-8d2c-startup-and-watchdog-
 supersedes the first trial's software restart expectation. Use only a newly
 reviewed candidate and matching helper. Follow the
 [HIL-8D.2e verification plan](hil_8d1_inhibited_pair.md#hil-8d2e-candidate-and-guarded-verification).
-A host lock trial cannot confirm the board's watchdog option. Obtain the
-separate board evidence before physical use. Both startups must report a pin
-reset without recovery. All four candidate SAFE reports must show 4/4
+A host lock trial cannot confirm the board's watchdog option. The
+[v3 plan](hil_8d1_inhibited_pair.md#hil-8d2f-read-only-watchdog-check)
+requires two matching read-only F446 option uploads before the first
+download. A failed check stops candidate work and can still require
+release restoration. Loss of target identity blocks automated writes.
+Both startups must report a pin reset without recovery. All four candidate
+SAFE reports must show 4/4
 live, armed, zero current status and zero new sticky events. Preserve
 `baseline_evidence` with the original state and SAFE bytes. Windows
 rechecks both against preflight. Any unexplained change from that recorded
@@ -1484,7 +1488,7 @@ history stops the test. Release restoration still uses the v1.3.1 checks.
    can also run this trial with the image staged and admission closed.
    Repeat on the final admitted commit before any attended session.
 3. Require the operator's name and this exact confirmation for one run.
-   `I authorize two passive Production suites and one application reset with motor power inhibited on LC-001`.
+   `I authorize a read-only watchdog option check, two passive Production suites and one application reset with motor power inhibited on LC-001`.
    Confirm both motors stay inhibited through restoration, the sole Octopus
    remains on USB 3-1 with unchanged BOOT, RESET and UART, both sensors and
    CP2102 connected, outlets head-free, no reagent, gripper empty, switches

@@ -59,6 +59,51 @@ def before_wired_reset(permit):
             raise ValueError("Unexpected ROM device before the wired LC-001 reset")
 
 
+def verify_watchdog_option(permit, number, workdir):
+    """One bounded, read-only F446 option check during the original ROM visit."""
+    from datetime import datetime, timezone
+    from tools import hil_pilot_contract as contract
+
+    policy = contract.watchdog_option_policy()
+    select = [policy["tool"], "-d", ",0483:df11", "--path", PORT, "-S", SERIAL, "--devnum", str(number)]
+    proof = dict(session=permit.session, request=permit.request, candidate=permit.digest,
+                 predecessor=permit.preimage, devnum=number, policy=policy, samples=[])
+
+    def inspect(*args):
+        proof["boot"] = permit.check_watchdog_grant()
+        try:
+            return subprocess.run([*select, *args], check=True, timeout=5, stdout=subprocess.PIPE, text=True)
+        finally:
+            with checking_target(permit):
+                if enumeration() != number:
+                    raise ValueError("USB enumeration changed during watchdog option check")
+
+    try:
+        listing = inspect("-l").stdout
+        lines = sorted(line.strip() for line in listing.splitlines() if any(
+            hint in line for hint in ("alt=0,", "alt=1,", "@Option Bytes", "@Internal Flash")))
+        proof["descriptors"] = lines
+        with checking_target(permit):
+            contract.check_option_descriptor(lines, number)
+        with tempfile.TemporaryDirectory(dir=workdir) as temp:
+            for i in range(policy["samples"]):
+                path = Path(temp) / f"options-{i}.bin"
+                inspect("-a", str(policy["alt"]), "-s", f'{policy["address"]}:{policy["size"]}', "-U", str(path))
+                with path.open("rb") as source:
+                    block = source.read(policy["size"] + 1)
+                proof["samples"].append(block.hex())
+                if len(block) != policy["size"]:
+                    raise ValueError("Wrong F446 option block length")
+        proof.update(sha256=hashlib.sha256(block).hexdigest(), wdg_sw=(block[0] >> 5) & 1,
+                     observed_utc=datetime.now(timezone.utc).isoformat())
+        contract.check_watchdog_option(proof, permit.session, proof["boot"], number, permit.digest, permit.preimage)
+    except Exception as exc:
+        proof["error"] = str(exc)
+        raise
+    finally:
+        permit.record_watchdog(proof)
+
+
 def admit_wired_download(permit, image):
     started = time.monotonic()
     with checking_target(permit):
@@ -71,6 +116,11 @@ def admit_wired_download(permit, image):
         if digest != permit.preimage or len(actual) != len(predecessor) or enumeration() != number:
             raise ValueError("LC-001 flash readback or USB enumeration changed")
         permit.record_readback(digest, number)
+    if permit.watchdog:
+        verify_watchdog_option(permit, number, image.parent.parent)
+        with checking_target(permit):
+            if enumeration() != number:
+                raise ValueError("USB device changed before watchdog admission")
     # Revocation/expiry is a separate decision from physical target loss.
     permit.admit_download(image, (SERIAL, PORT))
     print(json.dumps({"operation": "verified-pilot-readback", "bytes": len(actual), "sha256": digest,

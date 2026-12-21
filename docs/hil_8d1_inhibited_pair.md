@@ -1,6 +1,7 @@
 # HIL-8D.1 | Two inhibited service checks under one owner
 
 **Admission is closed on the integration branch.** See the
+[HIL-8D.2f read-only check](#hil-8d2f-read-only-watchdog-check),
 [HIL-8D.2e candidate review](#hil-8d2e-candidate-and-guarded-verification),
 [HIL-8D.2d firmware integration](#hil-8d2d-firmware-integration),
 [HIL-8D.2c startup checks](#hil-8d2c-startup-and-watchdog-checks) and
@@ -19,7 +20,8 @@ download between the two suites. The existing single-action procedures and
    both sensors and the CP2102 connected, sole Octopus on USB 3-1, the
    fixture stationary, ambient, clear, empty and safe for reset and venting.
    Stay within reach of the E-stop. No app, updater or serial viewer may run.
-2. Start a read-only Pi debug reader. Install one exact Pressure v3
+2. Start a read-only Pi debug reader. Verify the watchdog option during
+   the release readback, then install one exact Pressure v3
    candidate, wait for the idle queue and check SAFE 30/30, live build and
    retained boot. Run the four existing passive checks in order. They measure
    sample timing and ambient pressure, verify driver configuration and
@@ -104,19 +106,19 @@ parent would restore the undersized stack. Keep that image off the bench.
 
 ## HIL-8D.2e candidate and guarded verification
 
-The v2 pair uses only the HIL-8D.2d Pressure v3 image from `ec1986d7`.
-The old pair and its failed result remain historical. General pilots
+The v2 and v3 plans use only the HIL-8D.2d Pressure v3 image from `ec1986d7`.
+The original pair and its failed result remain historical. General pilots
 and standalone service cannot use either image. The integration branch
 tracks Production and leaves the parent pin empty.
 
 | Offline evidence | SHA-256 |
 | --- | --- |
 | Pressure v3, `Dec 20 2026 19:05:21` | `27a1ea7689bae197589112429aa39faaa718d27e3d7d5a0f4ec118ea49e13e25` |
-| Rebuilt Production, `Dec 20 2026 19:12:09` | `75a113c553a4fed9c34101e0631bab12b3ae67d57f72c3df5f4c48618acd7913` |
+| HIL-8D.2e Production, `Dec 20 2026 19:12:09` | `75a113c553a4fed9c34101e0631bab12b3ae67d57f72c3df5f4c48618acd7913` |
 | Reviewed [Pi helper](../tools/lc001_bench.py) | `c117c67b8b1defb2e55dad28d98ced60dde221ab10812241bf29bb73ff5dbf0f` |
 | Prior helper on the previous bench revision | `f507bf77ae6b1466595110af8b67df130072b423d586cac17c3b99ef999651f4` |
 
-The Production rebuild passed all 643 host tests and differs from
+The HIL-8D.2e Production rebuild passed all 643 host tests and differs from
 `ec1986d7` only by its build timestamp. See external verification
 `HIL-8D2e-ec1986d7`. Keep the staged branch `codex/hil-8d2e-inhibited-bench`
 separate. Its first commit changes only the tracked binary. Require a
@@ -142,30 +144,75 @@ exit. A rehearsal with admission closed requires a new trial on the
 admitted commit. Roll back the helper only while idle outside custody,
 with its matching revision. Preserve any original refusal.
 
+## HIL-8D.2f read-only watchdog check
+
+**Offline implementation. LC-001's option bytes are still unknown.**
+The v3 plan adds this check to the first installation. A Pi host lock
+trial and SAFE result 1042 cannot establish how the board starts its
+watchdog. The earlier bench commit `a00d0191` lacks this check. Keep it
+closed. Stage the same reviewed Pressure v3 bytes over this implementation
+on a new bench branch before considering a separate parent pin. A fresh
+[attended grant](pi_development_workflow_plan.md#inhibited-pair-on-lc-001)
+must cover the read and both suites. Old grants and plan versions fail.
+
 ### Watchdog option before physical use
 
-**Board setting unverified.** Previous reports and host preflight do
-not read option bytes. Row 1042 reports the running supervisor.
-[ST RM0390, table 9](https://www.st.com/resource/en/reference_manual/dm00135183.pdf#page=73)
-defines `WDG_SW` as bit 5 of the USER byte. Require software start
-(`WDG_SW = 1`) on the current LC-001 Octopus before using this candidate.
-Do not assume a default, change options or infer a setting from elapsed time.
+1. During the existing wired ROM visit, first identify LC-001 and verify
+   the full installed v1.3.1 predecessor. The pair's first download permit
+   is bound to this session and cannot be spent twice. There is no standalone
+   read command, additional reset, second bootloader visit or new MCU code.
+2. List descriptors with the pinned [DFU helper](../tools/lc001_restore_dfu.py).
+   Require a unique STM32 ROM, USB 3-1, the same device number, serial
+   descriptor, revision, 512 KiB flash layout and 16-byte option alternate.
+   The [published F446 example](https://sourceforge.net/p/dfu-util/tickets/187/)
+   supplies the expected layout for simulation. Its serial string is common
+   across boards. The operator must still verify the sole board and wiring.
+   A different descriptor on LC-001 stops the run for review.
+3. [ST AN3156 section 4.1](https://www.st.com/resource/en/application_note/an3156-usb-dfu-protocol-used-in-the-stm32-bootloader-stmicroelectronics.pdf#page=10)
+   requires the entire option block. Make two uploads with fixed arguments
+   `-a 1 -s 0x1FFFC000:16 -U` into separate temporary files.
+   Bound each tool invocation to five seconds. Neither the grant nor the
+   command line can select an address or issue an option write, erase,
+   unprotect or leave operation. A failed read ends the check without retry.
+4. Require two exact, identical 16-byte results.
+   [ST RM0390 tables 8 and 9](https://www.st.com/resource/zh/reference_manual/DM00135183.pdf#page=73)
+   place USER first, then RDP. Require bit 5 set for software start,
+   bit 4 clear and RDP `0xAA` consistent with the flash readback. Preserve
+   other bytes without assuming a complement layout. A software-start
+   result alone cannot establish that firmware actually armed the watchdog.
+   The startup, four-task liveness and retained-history checks still apply.
+5. Check the session, Pi boot, live attendance, original grant, reviewed
+   images, closure flag and recovery reserve before each operation and
+   at download admission. The Pi records both raw blocks, SHA-256, mode,
+   descriptors, device number, time and binding in `lc001_watchdog_v1`.
+   The stage records `rom_identity.watchdog_option` on success and
+   `watchdog_attempt` on failure when available. The Pi and Windows
+   recompute the mode and check the installation time window. The Pi
+   also checks the journal against that receipt between steps.
 
-Plan a separately reviewed, attended read with motor power inhibited.
-Bind the observation to the actual board, tool, timestamp and immutable
-raw evidence. Prefer an independent read that preserves the application
-and boot history. If using the Pi's ROM path, review a read during the
-existing guarded predecessor check before admitting the first download,
-so there is no extra reset. This path would require implementation,
-simulation, explicit approval and renewed review of the bench revision.
-[ST AN3156, section 4.1](https://www.st.com/resource/en/application_note/an3156-usb-dfu-protocol-used-in-the-stm32-bootloader-stmicroelectronics.pdf#page=10)
-requires the complete option block. Verify the target, descriptor,
-block size, layout and stable enumeration. Refuse ambiguous, short,
-unreadable or hardware-start results. Never write, unprotect or erase
-options. Require a tested release recovery path for any interruption
-after entering the bootloader. A changed boot history needs review
-against the original baseline. No option read, hardware command or
-additional permission is part of host preflight.
+A failed check never admits the candidate or an application reset.
+With verified target custody, the existing owner still attempts one
+v1.3.1 restoration after checking its predecessor again. This can write
+the release even if no candidate bytes were sent. Restoration never
+requires the option check. A changed device or conflicting layout blocks
+both downloads. Preserve the lock and failed journal for attended recovery.
+An interrupted session without verified restoration cannot earn a pass.
+
+The offline fixture in [test_inhibited_pair.py](../tests/test_inhibited_pair.py)
+runs the real admission, owner and replay code with synthetic USB, GPIO
+and serial data. It covers hardware start, protected, malformed or
+inconsistent bytes, read interruption, grant loss, identity changes,
+recovery and altered evidence. It cannot establish the physical board
+setting, installed tool behavior or real reset timing. No physical run
+or production qualification credit follows from this simulation.
+
+The offline sweep over all 65,536 USER/RDP combinations accepted only
+the 64 values matching the three checks above. The Production gate passed
+643 host tests. Its 330,240-byte binary differs from HIL-8D.2e only at
+the build stamp `Dec 20 2026 19:31:51`. The SHA-256 is
+`5a25a6e5c226ac3b5599092e4eae6c24f666924d55cee7971d2331d652ec61fd`.
+See external evidence `HIL-8D2f-99a9865a`. To roll back, revert the
+HIL-8D.2f commit as a unit and leave admission closed.
 
 ## HIL-8D.2d firmware integration
 
@@ -227,8 +274,7 @@ An unexpected result stops the session for review.
 
 The Pi owner checks the original bytes before releasing each service
 permission. Windows runs [the same checks](../tools/qualification/hil/inhibited_evidence.py)
-independently on the returned evidence. `inhibited-pair-v2` is a new
-plan version. Historical receipts keep their original plan and verdict.
+independently on the returned evidence. HIL-8D.2c introduced the v2 plan. Historical receipts keep their original plan and verdict.
 Use the matching historical revision to inspect them. Never relabel a
 v1 receipt or reuse an old bench grant.
 

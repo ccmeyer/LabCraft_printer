@@ -49,6 +49,51 @@ def rig(pilot, bench, monkeypatch, tmp_path):
         monkeypatch.setattr(contract, name, value)
         monkeypatch.setattr(local, name, value)
         monkeypatch.setitem(namespace, name, value)
+    original_dfu = pilot.usb.run_dfu
+    state.option_commands = []
+
+    def option_dfu(cmd, **kwargs):
+        if cmd[-1] != "-l" and cmd[9:11] != ["-a", "1"]:
+            return original_dfu(cmd, **kwargs)
+        assert pilot.usb.stage == "candidate-1" and pilot.usb.readbacks == [pilot.release] and not pilot.downloads
+        assert cmd[:9] == ["/usr/bin/dfu-util", "-d", ",0483:df11", "--path", "3-1", "-S",
+                           "STM32FxSTM32", "--devnum", "16"]
+        assert kwargs["timeout"] == 5 and kwargs["check"] is True
+        state.option_commands.append(cmd)
+        if cmd[9:] == ["-l"]:
+            prefix = 'Found DFU: [0483:df11] ver=2200, devnum=16, cfg=1, intf=0, path="3-1", alt='
+            suffix = '", serial="STM32FxSTM32"'
+            option = prefix + '1, name="@Option Bytes  /0x1FFFC000/01*016 e' + suffix
+            flash = prefix + '0, name="@Internal Flash  /0x08000000/04*016Kg,01*064Kg,03*128Kg' + suffix
+            lines = [option, flash]
+            if state.fault == "ambiguous-options":
+                lines.append(option)
+            if state.fault == "wrong-layout":
+                lines[0] = option.replace("016 e", "032 e")
+            if state.fault == "wrong-flash":
+                lines[1] = flash.replace("03*128", "07*128")
+            return subprocess.CompletedProcess(cmd, 0, "\n".join(lines))
+        assert cmd[9:-1] == ["-a", "1", "-s", "0x1FFFC000:16", "-U"]
+        assert not Path(cmd[-1]).exists()
+        block = bytes.fromhex("edaa1255edaa1255ff7f0080ff7f0080")
+        second = len(state.option_commands) == 3
+        if state.fault == "option-timeout":
+            raise subprocess.TimeoutExpired(cmd, 5)
+        if state.fault == "option-error" and second:
+            raise subprocess.CalledProcessError(1, cmd)
+        if state.fault == "option-swap":
+            pilot.usb.devnum += 1
+        if state.fault == "option-revoke":
+            hil.hil_request_close(root, key)
+        if state.fault == "option-stale" and second:
+            clock[0] += 3
+        if state.fault == "option-drift" and second:
+            block = block[:-1] + b"0"
+        block = {"hardware-start": b"\xcd" + block[1:], "wrong-rdp": b"\xed\x00" + block[2:],
+                 "blank": b"\xff"*16, "short": block[:-1], "oversize": block + b"0"}.get(state.fault, block)
+        Path(cmd[-1]).write_bytes(block)
+        return subprocess.CompletedProcess(cmd, 0)
+    monkeypatch.setattr(pilot.usb, "run_dfu", option_dfu)
     original_text, original_bytes = namespace["git_text"], namespace["git_bytes"]
     def text(repo, cmd, *args):
         if cmd == "rev-list":
@@ -179,6 +224,8 @@ def rig(pilot, bench, monkeypatch, tmp_path):
                 state.ids.extend(c["raw"]["run_id"] for c in raw["cases"])
             return subprocess.CompletedProcess(command, code, "", "")
         result = run(command, **kw)
+        if result.returncode:
+            return result
         if "bash" in command or "-u" in command:
             filename = "--report" if "bash" in command else "--out"
             path = Path(command[command.index(filename) + 1])
@@ -190,6 +237,9 @@ def rig(pilot, bench, monkeypatch, tmp_path):
             startup = role in ("candidate-1", "inhibited-restart")
             assert kw["env"].get("LABCRAFT_PASSIVE_STARTUP") == ("1" if startup else None)
             state.starts.append(role)
+            if state.fault == "proof-replaced" and role == "inhibited-item-1-witness":
+                with closing(sqlite3.connect(root / "sessions.sqlite")) as db, db:
+                    db.execute("UPDATE lc001_watchdog_v1 SET evidence=NULL")
             raw = json.loads(path.read_bytes())
             run_id = raw["run_id"] = 100 + len(state.starts)
             state.ids.append(run_id)
@@ -276,7 +326,13 @@ def test_one_install_one_application_reset_and_one_verified_release(rig, pilot, 
     assert "attended_confirmation" not in json.loads((Path(remote["session_path"]) / "request.json").read_bytes())
     verified = evidence.replay(remote, rig.plan, rig.key, remote["operator"], firmware.file_sha256(pilot.state))
     assert [row["boot"] for row in verified] == [20, 21]
-    assert rig.plan["profile"] == "inhibited-pair-v2"
+    assert rig.plan["profile"] == "inhibited-pair-v3"
+    assert len(rig.option_commands) == 3
+    assert rig.option_commands[1][-1] != rig.option_commands[2][-1]
+    assert all(not Path(cmd[-1]).exists() for cmd in rig.option_commands[1:])
+    proof = remote["stages"][0]["rom_identity"]["watchdog_option"]
+    assert proof["samples"] == ["edaa1255edaa1255ff7f0080ff7f0080"]*2
+    assert proof["policy"] == rig.plan["watchdog_option"] and proof["wdg_sw"] == 1
     for row in verified:
         assert row["witness"]["cause"] == "pin" and row["witness"]["recovery_boot"] == 0
         assert row["witness"]["history"] == {"sticky": 1, "sticky_ct": 10, "raw_sr": 3}
@@ -294,7 +350,7 @@ def test_one_install_one_application_reset_and_one_verified_release(rig, pilot, 
     ("missing-idle", 1, 1), ("stale-clock", 0, 0), ("extra-soft-reset", 1, 1),
     ("reset-in-witness", 1, 0), ("changed-target", 1, 0), ("no-budget", 0, 0),
     ("worker-cleanup", 0, 0), ("release-failure", 2, 1), ("wrong-cause", 1, 1),
-    ("missing-reset", 1, 1), ("watchdog-skip", 1, 0), ("recovery-pin", 1, 1),
+    ("missing-reset", 1, 1), ("watchdog-skip", 1, 0), ("recovery-pin", 1, 1), ("proof-replaced", 1, 0),
 ])
 def test_interruptions_stop_before_next_slot(rig, pilot, bench, monkeypatch, fault, items, pulses):
     rig.fault = fault
@@ -341,12 +397,103 @@ def test_interruptions_stop_before_next_slot(rig, pilot, bench, monkeypatch, fau
             assert db.execute("SELECT state FROM inhibited_work_v1 WHERE step='reset-only'").fetchone() == ("spent",)
 
 
+@pytest.mark.parametrize("fault,commands", [
+    ("hardware-start", 3), ("wrong-rdp", 3), ("blank", 3), ("short", 2), ("oversize", 2),
+    ("option-timeout", 2), ("option-error", 3), ("option-drift", 3), ("option-revoke", 2),
+    ("option-stale", 3), ("option-reserve", 3), ("missing-proof", 3), ("foreign-proof", 3),
+    ("spent-slot", 3),
+])
+def test_option_refusal_never_admits_candidate_and_still_restores(rig, pilot, bench, monkeypatch, fault, commands):
+    rig.fault = fault
+    original = hil.HilDfuPermit.record_watchdog
+
+    def save(permit, proof):
+        if fault == "missing-proof":
+            return
+        if fault == "foreign-proof":
+            proof = dict(proof, session=str(uuid4()))
+        if fault == "option-reserve":
+            with permit.db:
+                permit.db.execute("UPDATE sessions SET expires=? WHERE id=?",
+                                  (hil.hil_clock() + 600, rig.key))
+        original(permit, proof)
+        if fault == "spent-slot":
+            original(permit, proof)
+    monkeypatch.setattr(hil.HilDfuPermit, "record_watchdog", save)
+    code, remote = rig.execute()
+    assert code != 0 and not rig.starts and not rig.workers and not rig.pulses
+    assert len(rig.option_commands) == commands
+    assert pilot.usb.readbacks == [pilot.release, pilot.release]
+    assert len(pilot.downloads) == 1 and pilot.usb.image == pilot.release
+    assert remote["final_evidence_verified"] and bench[0][-1] == "leave"
+    assert hil.hil_lookup(rig.root, rig.key)["state"] == "closed"
+    failed, release = remote["stages"]
+    assert failed["status"] == "failed" and release["status"] == "passed"
+    assert "watchdog_option" not in release["rom_identity"]
+    with closing(sqlite3.connect(rig.root / "sessions.sqlite")) as db:
+        assert db.execute("SELECT serial FROM dfu_permits WHERE request='candidate-1'").fetchone() == (None,)
+        entry, = db.execute("SELECT evidence FROM lc001_watchdog_v1").fetchone()
+        assert failed["watchdog_attempt"] == (json.loads(entry) if entry else None)
+    if fault == "hardware-start":
+        assert failed["watchdog_attempt"]["wdg_sw"] == 0
+        assert "WDG_SW=0" in failed["watchdog_attempt"]["error"]
+
+
+@pytest.mark.parametrize("fault,commands", [
+    ("ambiguous-options", 1), ("wrong-layout", 1), ("wrong-flash", 1), ("option-swap", 2), ("late-swap", 3),
+])
+def test_lost_option_target_quarantines_both_downloads(rig, pilot, bench, monkeypatch, fault, commands):
+    rig.fault = fault
+    if fault == "late-swap":
+        original = hil.HilDfuPermit.record_watchdog
+
+        def swap(permit, proof):
+            original(permit, proof)
+            pilot.usb.devnum += 1
+        monkeypatch.setattr(hil.HilDfuPermit, "record_watchdog", swap)
+    code, remote = rig.execute()
+    assert code != 0 and not rig.workers and not rig.pulses and not rig.starts
+    assert len(rig.option_commands) == commands and not pilot.downloads
+    assert pilot.usb.readbacks == [pilot.release] and "leave" not in bench[0]
+    assert hil.hil_lookup(rig.root, rig.key)["state"] == "recovery-required"
+    assert not remote.get("final_evidence_verified")
+
+
+def test_option_replay_recomputes_raw_configuration_and_session_binding(rig, pilot):
+    code, remote = rig.execute()
+    assert code == 0
+    original = remote["stages"][0]["rom_identity"]["watchdog_option"]
+    for name, value in (("session", str(uuid4())), ("boot", "other"), ("request", "close"),
+                        ("devnum", 17), ("candidate", "f"*64), ("predecessor", "e"*64),
+                        ("sha256", "0"*64), ("wdg_sw", True), ("samples", original["samples"][:1]),
+                        ("descriptors", original["descriptors"][::-1]),
+                        ("observed_utc", "2001-02-03T04:05:06+00:00"), ("policy", dict(original["policy"], alt=0)),
+                        ("hardware", None), ("missing", None), ("on-release", None)):
+        altered = deepcopy(remote)
+        candidate, release = altered["stages"]
+        target = candidate["rom_identity"]
+        if name == "hardware":
+            # Even a matching digest on two identical reads must not admit hardware start.
+            raw = "cd" + original["samples"][0][2:]
+            target["watchdog_option"].update(wdg_sw=0, samples=[raw]*2, sha256=hashlib.sha256(bytes.fromhex(raw)).hexdigest())
+        elif name == "missing":
+            del target["watchdog_option"]
+        elif name == "on-release":
+            release["rom_identity"]["watchdog_option"] = original
+        else:
+            target["watchdog_option"][name] = value
+        altered["production_service"]["parent"]["target"] = deepcopy(target)
+        with pytest.raises(ValueError):
+            evidence.replay(altered, rig.plan, rig.key, remote["operator"], firmware.file_sha256(pilot.state))
+
+
 def test_pair_scope_is_not_a_simulation_or_standalone_grant(rig, pilot):
     assert rig.execute()[0] == 0
     grant = pilot.worker["session_grant"]
     original = pilot.last_request
     assert grant(original)["max_attempts"] == 1
-    for extra in ({"attended_confirmation": contract.PRODUCTION_SERVICE_CONFIRMATION},
+    old = "I authorize two passive Production suites and one application reset with motor power inhibited on LC-001"
+    for extra in ({"attended_confirmation": old}, {"attended_confirmation": contract.PRODUCTION_SERVICE_CONFIRMATION},
                   {"attended_confirmation": ""}, {"inhibited_pair": {}}, {"bench_mode": False},
                   {"production_service_id": None}, {"app_mcu_id": rig.key}, {"pressure_trains": 2},
                   {"action": "attended-startup"}, {"action": "roundtrip"}, {"reset": "simulation"},
@@ -356,7 +503,8 @@ def test_pair_scope_is_not_a_simulation_or_standalone_grant(rig, pilot):
         with pytest.raises(ValueError):
             grant(dict(original, **extra))
     for name, value in (("reset", {"count": 2}), ("items", []), ("reserve_s", 599),
-                        ("profile", "inhibited-pair-v1"), ("watchdog", {"live_n": 3, "req_n": 3}),
+                        ("profile", "inhibited-pair-v1"), ("profile", "inhibited-pair-v2"),
+                        ("watchdog_option", {"required": False}), ("watchdog", {"live_n": 3, "req_n": 3}),
                         ("profile", "passive-v1"), ("pairs", 200), ("recorder", 2),
                         ("parent", "1"*40), ("source", "2"*40), ("max_attempts", 2)):
         changed = deepcopy(original)
@@ -518,7 +666,7 @@ def test_current_head_preview_and_no_standalone_grant(monkeypatch, tmp_path, cap
     assert runner.main([*args, "--dry-run"]) == 0
     plan = json.loads(capsys.readouterr().out)
     reviewed = hashlib.sha256(data).hexdigest() == contract.INHIBITED_IMAGE
-    assert plan["profile"] == "inhibited-pair-v2" and plan["reset"]["expected"] == "pin"
+    assert plan["profile"] == "inhibited-pair-v3" and plan["reset"]["expected"] == "pin"
     assert plan["watchdog"] == dict(arm_result="armed", enabled=1, live_n=4, req_n=4, raw_sr=0,
                                     sticky_ct=0, recovery_boot=0, late_task="none")
     assert plan["reviewed_image"] is reviewed

@@ -862,9 +862,12 @@ the separate reset and bench exit failures, the local GPIO fix and the
 required helper update before another trial.
 [HIL-8D.2c](docs/hil_8d1_inhibited_pair.md#hil-8d2c-startup-and-watchdog-checks)
 requires pin resets on both candidate startups, unchanged watchdog history
-and four live tasks at every SAFE check on that candidate. The v2 plan
+and four live tasks at every SAFE check on that candidate. The v3 plan
 uses the [HIL-8D.2e candidate](docs/hil_8d1_inhibited_pair.md#hil-8d2e-candidate-and-guarded-verification).
-Review the matching helper and confirm the watchdog option separately.
+The [HIL-8D.2f check](docs/hil_8d1_inhibited_pair.md#hil-8d2f-read-only-watchdog-check)
+requires two matching reads of the software-start watchdog setting during
+the initial release readback. It adds no reset. Host preflight cannot verify
+the board setting. The fresh attended grant must include this read.
 The integration branch keeps admission closed.
 
 ```powershell

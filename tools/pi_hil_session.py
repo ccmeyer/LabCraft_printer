@@ -33,6 +33,36 @@ class HilDfuPermit(NamedTuple):
     kind: str
     digest: str
     preimage: str | None = None
+    watchdog: bool = False
+
+    def check_watchdog_grant(self):
+        """Check the same live pair before reads and again inside download admission."""
+        from tools.hil_pilot_contract import INHIBITED_IMAGE, INHIBITED_RELEASE, PILOT_RECOVERY_RESERVE_S
+        row = self.db.execute("""SELECT s.boot,s.expires,h.contact FROM sessions s
+            JOIN inhibited_contact_v1 h ON s.id=h.session
+            JOIN lc001_watchdog_v1 w ON s.id=w.session AND s.binding=w.approval
+            JOIN lc001_readbacks r ON s.id=r.session AND w.request=r.request
+            JOIN dfu_permits p ON (p.session,p.request)=(r.session,r.request)
+            JOIN requests q ON q.session=s.id AND q.id=w.request AND q.kind='candidate' AND q.state='started'
+            WHERE s.id=? AND w.request=? AND s.state='open' AND s.close_requested=0
+            AND p.sha=? AND p.used=1 AND p.strict=1 AND p.serial IS NULL
+            AND r.expected=r.observed AND r.expected=? AND r.refusal IS NULL""",
+            (self.session, self.request, self.digest, self.preimage)).fetchone()
+        now = hil_clock()
+        if (not self.watchdog or not self.strict or self.kind != "candidate" or self.request != "candidate-1"
+                or self.digest != INHIBITED_IMAGE or self.preimage != INHIBITED_RELEASE
+                or not row or row[0] != hil_boot_id() or row[2] is None
+                or not 0 <= now - row[2] < 3 or not now < row[1] - PILOT_RECOVERY_RESERVE_S):
+            raise HilMachineBusy("Missing, stale or revoked watchdog option grant")
+        return row[0]
+
+    def record_watchdog(self, proof):
+        with self.db:
+            updated = self.db.execute("""UPDATE lc001_watchdog_v1 SET evidence=?
+                WHERE session=? AND request=? AND evidence IS NULL""",
+                (json.dumps(proof, sort_keys=True, allow_nan=False), self.session, self.request))
+            if updated.rowcount != 1:
+                raise HilMachineBusy("Missing or spent watchdog observation slot")
 
     def previous_target(self):
         return self.db.execute("SELECT serial,usb_path FROM dfu_permits "
@@ -67,6 +97,15 @@ class HilDfuPermit(NamedTuple):
                     or (self.kind == "candidate" and closing)
                     or hashlib.sha256(image.read_bytes()).hexdigest() != self.digest):
                 raise HilMachineBusy("DFU authorization or image changed before download")
+            if self.watchdog:
+                from tools.hil_pilot_contract import check_watchdog_option
+                boot = self.check_watchdog_grant()
+                row = self.db.execute("""SELECT w.evidence,r.devnum FROM lc001_watchdog_v1 w
+                    JOIN lc001_readbacks r USING(session,request) WHERE session=? AND request=?""",
+                    (self.session, self.request)).fetchone()
+                if not row or not row[0] or target != ("STM32FxSTM32", "3-1"):
+                    raise HilMachineBusy("Missing watchdog observation or wrong target")
+                check_watchdog_option(json.loads(row[0]), self.session, boot, row[1], self.digest, self.preimage)
             if self.strict:
                 previous = self.previous_target()
                 if target is None or (previous and previous != target):
@@ -118,7 +157,13 @@ def hil_dfu_access(image=None):
         preimage = None
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lc001_readbacks'").fetchone():
             preimage = db.execute("SELECT expected FROM lc001_readbacks WHERE session=? AND request=?", row[:2]).fetchone()
-        yield HilDfuPermit(db, row[0], row[1], bool(row[4]), row[9], row[3], preimage[0] if preimage else None)
+        # The marker is inside the already verified one-use token. A missing
+        # readback row must never downgrade this operation to generic DFU.
+        watchdog = token.startswith("wdg1.")
+        if watchdog and (not row[4] or row[9] != "candidate" or not preimage):
+            raise HilMachineBusy("Missing wired watchdog prerequisite")
+        yield HilDfuPermit(db, row[0], row[1], bool(row[4]), row[9], row[3], preimage[0] if preimage else None,
+                           watchdog)
 
 
 def hil_boot_id():
@@ -245,6 +290,7 @@ class PiHilSession:
         self.clock = clock
         self.expires = expires
         self.reserve = reserve
+        self.inhibited_grant = None
 
     @classmethod
     @contextmanager
@@ -296,6 +342,7 @@ class PiHilSession:
             owner = cls(conn, session_id, boot, clock, expires, reserve)
             owner.recovery_only = recovery_only
             owner.previous_sessions = [row[0] for row in unsettled]
+            owner.inhibited_grant = hil_digest(grant) if "inhibited_pair" in grant.get("request", {}) else None
             owner.candidates = grant["candidates"]
             owner.max_attempts = grant["max_attempts"]
             owner.release = recovery_binding["release"]
@@ -305,6 +352,14 @@ class PiHilSession:
     def dfu_permit(self, request_id, artifact, digest, *, strict, lc001_wired=False, motion_predecessor=None):
         token = secrets.token_hex(32)
         with self.conn:
+            if self.inhibited_grant and request_id != "close":
+                if not lc001_wired or not strict or request_id != "candidate-1" or digest != self.candidates[0][1]:
+                    raise HilMachineBusy("Watchdog check requires the first wired candidate")
+                token = "wdg1." + token
+                self.conn.execute("""CREATE TABLE IF NOT EXISTS lc001_watchdog_v1 (
+                    session TEXT PRIMARY KEY, request TEXT NOT NULL, approval TEXT NOT NULL, evidence TEXT)""")
+                self.conn.execute("INSERT INTO lc001_watchdog_v1(session,request,approval) VALUES(?,?,?)",
+                                  (self.id, request_id, self.inhibited_grant))
             if lc001_wired:
                 if not strict or self.conn.execute("SELECT 1 FROM lc001_readbacks WHERE session=? AND refusal IS NOT NULL",
                                                    (self.id,)).fetchone():

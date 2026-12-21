@@ -943,6 +943,13 @@ def execute_firmware(request, owner):
                 raise RuntimeError("Staged image differs from the granted SHA-256")
             token = owner.dfu_permit(request_id, artifact, digest, strict=pilot or bench_recovery, lc001_wired=wired,
                                      motion_predecessor=request["development_artifact_sha256"] if motion_recovery else None)
+            needs_options = "inhibited_pair" in request and request_id == "candidate-1"
+
+            def observation():
+                row = owner.conn.execute("SELECT evidence FROM lc001_watchdog_v1 WHERE session=? AND request=?",
+                                         (owner.id, request_id)).fetchone()
+                return json.loads(row[0]) if row and row[0] else None
+
             def witness():
                 row = owner.conn.execute("SELECT serial,usb_path FROM dfu_permits WHERE session=? AND request=? AND used=1",
                                          (owner.id, request_id)).fetchone()
@@ -955,9 +962,19 @@ def execute_firmware(request, owner):
                     if not readback or readback[0] != readback[1] or not readback[2] or readback[3]:
                         raise ValueError("Missing verified LC-001 predecessor readback")
                     identity.update(policy=LC001_WIRED_POLICY, predecessor_sha256=readback[1], devnum=readback[2])
+                if needs_options:
+                    identity["watchdog_option"] = observation()
+                    check_watchdog_option(identity["watchdog_option"], owner.id, owner.boot, identity["devnum"],
+                                          digest, identity["predecessor_sha256"])
                 return identity
-            return run_stage(stage_request, role=role, artifact=artifact, session=session, permit=token,
-                             device_witness=witness, expected_stamp=pilot_build_stamp(artifact.read_bytes()) if pilot or bench_recovery else None)
+
+            result = run_stage(stage_request, role=role, artifact=artifact, session=session, permit=token,
+                               device_witness=witness,
+                               expected_stamp=pilot_build_stamp(artifact.read_bytes()) if pilot or bench_recovery else None)
+            if needs_options and result["status"] != "passed":
+                result["watchdog_attempt"] = observation()
+                atomic_json(session / role / "stage.json", result)
+            return result
 
         def publish_passed(result, role, artifact, commit, digest):
             safe_report = session / result["role"] / "safe-report.json"
@@ -1073,12 +1090,15 @@ def execute_firmware(request, owner):
                             raise ValueError("Released state differs from inhibited preflight")
                     else:
                         permits = owner.conn.execute("""SELECT p.request,p.used,p.sha,p.serial,p.usb_path,r.expected,r.observed,
-                            r.refusal FROM dfu_permits p LEFT JOIN lc001_readbacks r
-                            ON (p.session,p.request)=(r.session,r.request) WHERE p.session=?""", (owner.id,)).fetchall()
+                            r.refusal,r.devnum,w.evidence FROM dfu_permits p LEFT JOIN lc001_readbacks r
+                            ON (p.session,p.request)=(r.session,r.request) LEFT JOIN lc001_watchdog_v1 w
+                            ON (p.session,p.request)=(w.session,w.request) WHERE p.session=?""", (owner.id,)).fetchall()
+                        target = development_stage["rom_identity"]
                         if (current_state.role != "development" or current_state.payload["flash_transaction_id"] != owner.id
                                 or current_state.payload["artifact_sha256"] != owner.candidates[0][1]
                                 or permits != [("candidate-1", 1, owner.candidates[0][1],
-                                    development_stage["rom_identity"]["serial"], "3-1", owner.release[1], owner.release[1], None)]):
+                                    target["serial"], "3-1", owner.release[1], owner.release[1], None,
+                                    target["devnum"], json.dumps(target["watchdog_option"], sort_keys=True))]):
                             raise ValueError("Inhibited transfer or installation changed")
                     return current_state.sha256
 

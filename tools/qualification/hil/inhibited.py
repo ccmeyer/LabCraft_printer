@@ -269,6 +269,7 @@ def exercise(owner, request, folder, result, *, released, install, continuity, c
             if index == 1:
                 stage = install()
                 state = check()
+                proof.verify_installation_option(stage, owner.id, owner.boot)
                 identity = stage["rom_identity"]
                 require(identity["usb_path"] == plan["usb"] and identity["policy"] == plan["bench"]
                         and identity["predecessor_sha256"] == plan["release"][1], "Wrong installed target")

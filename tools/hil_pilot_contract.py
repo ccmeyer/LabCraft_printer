@@ -264,8 +264,8 @@ INHIBITED_STAMP = "Dec 20 2026 19:05:21"
 RETIRED_INHIBITED_IMAGE = "fe1853709d5446168c7cc971f924eb096fccabffb8320e418ab81f6a2f3bf450"
 # A separately approved policy-only commit can name its exact staged parent.
 INHIBITED_PARENT = None
-INHIBITED_CONFIRMATION = ("I authorize two passive Production suites and one application reset "
-                          "with motor power inhibited on LC-001")
+INHIBITED_CONFIRMATION = ("I authorize a read-only watchdog option check, two passive Production "
+                          "suites and one application reset with motor power inhibited on LC-001")
 INHIBITED_TAG_COMMIT = "7349a5492f096c2537ecc07a632016c1b625fbb9"
 INHIBITED_RELEASE = "ff40b46ff1a3273d6996bfafda04fea0f5971feac3563eef0468a900fc08fb45"
 
@@ -302,11 +302,70 @@ def check_inhibited_source(repo, commit, git_text, git_bytes):
         raise ValueError("Unexpected inhibited bench policy change")
 
 
+# The F446 ROM exposes one 16-byte option block. No caller supplies a
+# selector, address, length, bit position or dfu-util modifier.
+def watchdog_option_policy():
+    return dict(tool="/usr/bin/dfu-util", alt=1, address="0x1FFFC000", size=16, samples=2,
+                required="WDG_SW=1", serial="STM32FxSTM32", port="3-1")
+
+
+def check_option_descriptor(lines, devnum):
+    """Require the exact F446 flash and option layout on the same USB device."""
+    if type(devnum) is not int or not 1 <= devnum <= 127:
+        raise ValueError("Invalid watchdog USB device number")
+    header = (f'Found DFU: [0483:df11] ver=2200, devnum={devnum}, cfg=1, intf=0, '
+              'path="3-1", alt=')
+    expected = [header + f'{alt}, name="{name}", serial="STM32FxSTM32"'
+                for alt, name in enumerate(("@Internal Flash /0x08000000/04*016Kg,01*064Kg,03*128Kg",
+                                            "@Option Bytes /0x1FFFC000/01*016 e"))]
+    if type(lines) is not list or len(lines) != 2 or any(
+            type(line) is not str or not line.isascii() or len(line) > 256
+            or " ".join(line.split()) != spec for line, spec in zip(lines, expected)):
+        raise ValueError("Wrong or ambiguous STM32F446 option descriptor")
+
+
+def check_watchdog_option(proof, session, boot, devnum, candidate, predecessor):
+    """Recompute eligibility from both original uploads at admission and replay."""
+    fields = {"session", "boot", "request", "candidate", "predecessor", "devnum", "policy",
+              "descriptors", "samples", "wdg_sw", "observed_utc", "sha256"}
+    if not isinstance(proof, dict) or set(proof) != fields:
+        raise ValueError("Missing or malformed watchdog option evidence")
+    if (proof["session"] != session or proof["boot"] != boot or proof["request"] != "candidate-1"
+            or proof["candidate"] != candidate or proof["predecessor"] != predecessor
+            or candidate != INHIBITED_IMAGE or predecessor != INHIBITED_RELEASE
+            or type(devnum) is not int or proof["devnum"] != devnum
+            or json.dumps(proof["policy"], sort_keys=True) != json.dumps(watchdog_option_policy(), sort_keys=True)):
+        raise ValueError("Watchdog option evidence belongs to a different installation")
+    check_option_descriptor(proof["descriptors"], proof["devnum"])
+    samples = proof["samples"]
+    if (type(samples) is not list or len(samples) != 2 or samples[0] != samples[1]
+            or type(samples[0]) is not str or not re.fullmatch(r"[0-9a-f]{32}", samples[0])):
+        raise ValueError("Short, malformed or inconsistent watchdog option reads")
+    block = bytes.fromhex(samples[0])
+    if hashlib.sha256(block).hexdigest() != proof["sha256"]:
+        raise ValueError("Watchdog option block digest changed")
+    # RM0390 tables 8 and 9. Reserved storage is opaque. An erased or
+    # protected RDP byte cannot corroborate the completed flash readback.
+    if block[1] != 0xAA or block[0] & 0x10:
+        raise ValueError("Unexpected STM32F446 USER or protection byte")
+    if type(proof["wdg_sw"]) is not int or proof["wdg_sw"] != (block[0] >> 5) & 1:
+        raise ValueError("Watchdog mode disagrees with raw option block")
+    if not proof["wdg_sw"]:
+        raise ValueError("WDG_SW=0: hardware watchdog start, candidate refused")
+    if type(proof["observed_utc"]) is not str or not proof["observed_utc"].endswith("+00:00"):
+        raise ValueError("Invalid watchdog observation time")
+    observed = datetime.fromisoformat(proof["observed_utc"])
+    if observed.tzinfo != timezone.utc or observed.isoformat() != proof["observed_utc"]:
+        raise ValueError("Noncanonical watchdog observation time")
+    return observed
+
+
 def inhibited_plan(candidate):
     """Only this fixed order. No remote recipe, GPIO, wait or repetition inputs."""
     digest, stamp = candidate["sha256"], candidate["build_stamp"]
     reviewed = (digest, stamp) == (INHIBITED_IMAGE, INHIBITED_STAMP)
-    return dict(profile="inhibited-pair-v2", candidate=dict(candidate),
+    return dict(profile="inhibited-pair-v3", candidate=dict(candidate),
+                watchdog_option=watchdog_option_policy(),
                 watchdog=dict(arm_result="armed", enabled=1, live_n=4, req_n=4, raw_sr=0,
                               sticky_ct=0, recovery_boot=0, late_task="none"),
                 source=INHIBITED_SOURCE, parent=INHIBITED_PARENT, reviewed_image=reviewed,
@@ -322,7 +381,7 @@ def inhibited_plan(candidate):
                 reset=dict(count=1, chip="gpiochip0", boot=24, reset=23, boot_high=True,
                            reset_low=False, pulse_ms=200, mode="application", expected="pin", expected_id=2),
                 recorder=3, observers=2, generations_per_boot=6, pairs=0,
-                sequence=["install ending in pin reset + idle SAFE", "passive suite + SAFE witness + drain",
+                sequence=["verify watchdog options before install + pin reset + idle SAFE", "passive suite + SAFE witness + drain",
                           "one pin reset without download + idle SAFE", "passive suite + SAFE witness + drain",
                           "restore release + SAFE + independent status"])
 

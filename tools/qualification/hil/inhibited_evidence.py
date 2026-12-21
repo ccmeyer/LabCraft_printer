@@ -1,5 +1,6 @@
 """Read-only validation shared by the Pi handoff and Windows replay."""
 import base64
+from datetime import datetime
 import hashlib
 import json
 from uuid import UUID, uuid5
@@ -153,6 +154,17 @@ def verify_item(parent, item, index, start):
                 status="review" if review else "passed", review=review)
 
 
+def verify_installation_option(stage, session, boot):
+    target = stage["rom_identity"]
+    observed = contract.check_watchdog_option(target.get("watchdog_option"), session, boot, target["devnum"],
+                                              stage["artifact_sha256"], target["predecessor_sha256"])
+    require(target["serial"] == contract.watchdog_option_policy()["serial"]
+            and stage["pi_boot_id"] == boot and stage["role"] == "candidate-1"
+            and datetime.fromisoformat(stage["started_at_utc"].replace("Z", "+00:00")) <= observed
+            <= datetime.fromisoformat(stage["completed_at_utc"].replace("Z", "+00:00")),
+            "Watchdog observation outside the bound installation")
+
+
 def replay(remote, plan, session, operator, released_state):
     """Require both original raw streams. A child pass cannot stand in for recovery."""
     contract.verify_peak_restoration(remote, contract.INHIBITED_RELEASE, released_state)
@@ -175,8 +187,11 @@ def replay(remote, plan, session, operator, released_state):
             and remote["attendance"]["status"] == "live"
             and remote["postflight"]["processes"] == [] and remote["status"] == pair["status"] == "passed",
             "Unverified session binding or restoration")
+    verify_installation_option(candidate, session, parent["pi_boot"])
+    require("watchdog_option" not in release["rom_identity"], "Unexpected release option read")
     for stage in (candidate, release):
         require(stage["rom_identity"]["usb_path"] == plan["usb"]
+                and stage["rom_identity"]["policy"] == plan["bench"]
                 and stage["rom_identity"]["serial"] == parent["target"]["serial"]
                 and stage["safe_validation"]["result_count"] == 30, "Target or SAFE changed")
     baseline = verify_baseline(pair.get("baseline_evidence"), parent["baseline"])
