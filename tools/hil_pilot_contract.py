@@ -257,15 +257,22 @@ def fixture_grant(action, request, *, preview=False):
 
 # This recorder is exclusive to the inhibited pair. Never add it to the
 # historical recorder list, which also grants eligibility for powered tests.
-INHIBITED_SOURCE = "d2f8adf910041d8def17786c3fe6bf50fd721aff"
-INHIBITED_IMAGE = "fe1853709d5446168c7cc971f924eb096fccabffb8320e418ab81f6a2f3bf450"
-INHIBITED_STAMP = "Dec 20 2026 14:09:52"
+INHIBITED_SOURCE = "ec1986d7663bb84d19b5b7ed45a400d37acbac09"
+INHIBITED_IMAGE = "27a1ea7689bae197589112429aa39faaa718d27e3d7d5a0f4ec118ea49e13e25"
+INHIBITED_STAMP = "Dec 20 2026 19:05:21"
+# Retiring a candidate must never make it eligible for a general pilot.
+RETIRED_INHIBITED_IMAGE = "fe1853709d5446168c7cc971f924eb096fccabffb8320e418ab81f6a2f3bf450"
 # A separately approved policy-only commit can name its exact staged parent.
 INHIBITED_PARENT = None
 INHIBITED_CONFIRMATION = ("I authorize two passive Production suites and one application reset "
                           "with motor power inhibited on LC-001")
 INHIBITED_TAG_COMMIT = "7349a5492f096c2537ecc07a632016c1b625fbb9"
 INHIBITED_RELEASE = "ff40b46ff1a3273d6996bfafda04fea0f5971feac3563eef0468a900fc08fb45"
+
+
+def reserved_pair_image(digest):
+    """Keep the current and retired pair images out of all standalone grants."""
+    return digest in (INHIBITED_IMAGE, RETIRED_INHIBITED_IMAGE)
 
 
 def check_inhibited_stage(repo, stage, git_text):
@@ -435,7 +442,7 @@ def service_image_allowed(digest, *, inhibited_pair=False):
 def check_pressure_profile(data, count, reduced_home=False, staged_home=None):
     pressure_confirmation(count, reduced_home, staged_home)
     digest = hashlib.sha256(data).hexdigest()
-    if digest == INHIBITED_IMAGE:
+    if reserved_pair_image(digest):
         raise ValueError("Inhibited pair image cannot run open-air tests")
     if b"begin v=3 id=" in data or b"[Perf] %u reject id=" in data:
         if digest != HIL6E_V3_IMAGE:
@@ -491,7 +498,7 @@ def pilot_images(commits, read_image, release, *, single_candidate=False, pressu
     if inhibited_pair:
         if not inhibited_plan(images[0])["admitted"] or hashlib.sha256(release).hexdigest() != INHIBITED_RELEASE:
             raise ValueError("Unexpected inhibited candidate or release")
-    elif any(row["sha256"] == INHIBITED_IMAGE for row in images):
+    elif any(reserved_pair_image(row["sha256"]) for row in images):
         raise ValueError("Image reserved for the inhibited pair")
     if production_service and not service_image_allowed(images[0]["sha256"], inhibited_pair=inhibited_pair):
         raise ValueError("The candidate differs from the pinned service images")

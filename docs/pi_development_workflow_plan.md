@@ -1456,7 +1456,10 @@ separate. Never use a manual reset or a second launch to continue.
 
 The [v2 startup policy](hil_8d1_inhibited_pair.md#hil-8d2c-startup-and-watchdog-checks)
 supersedes the first trial's software restart expectation. Use only a newly
-reviewed candidate and matching helper. Both startups must report a pin
+reviewed candidate and matching helper. Follow the
+[HIL-8D.2e verification plan](hil_8d1_inhibited_pair.md#hil-8d2e-candidate-and-guarded-verification).
+A host lock trial cannot confirm the board's watchdog option. Obtain the
+separate board evidence before physical use. Both startups must report a pin
 reset without recovery. All four candidate SAFE reports must show 4/4
 live, armed, zero current status and zero new sticky events. Preserve
 `baseline_evidence` with the original state and SAFE bytes. Windows

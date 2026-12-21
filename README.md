@@ -863,7 +863,9 @@ required helper update before another trial.
 [HIL-8D.2c](docs/hil_8d1_inhibited_pair.md#hil-8d2c-startup-and-watchdog-checks)
 requires pin resets on both candidate startups, unchanged watchdog history
 and four live tasks at every SAFE check on that candidate. The v2 plan
-remains closed pending firmware integration and a new bench review.
+uses the [HIL-8D.2e candidate](docs/hil_8d1_inhibited_pair.md#hil-8d2e-candidate-and-guarded-verification).
+Review the matching helper and confirm the watchdog option separately.
+The integration branch keeps admission closed.
 
 ```powershell
 .\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host offline.invalid --run-id ([guid]::NewGuid().ToString()) --inhibited-pair-candidate (git rev-parse HEAD) --dry-run

@@ -1490,8 +1490,8 @@ def session_grant(request):
     if "inhibited_pair" in request:
         check_inhibited_request(request)
     elif (request["action"] != "restore-released"
-          and (request.get("development_artifact_sha256") == INHIBITED_IMAGE
-               or any(row["sha256"] == INHIBITED_IMAGE for row in request.get("pilot_candidates", [])))):
+          and (reserved_pair_image(request.get("development_artifact_sha256"))
+               or any(reserved_pair_image(row["sha256"]) for row in request.get("pilot_candidates", [])))):
         raise ValueError("Image reserved for the inhibited pair")
     comparison = request.get("comparison_id")
     leg = request.get("comparison_leg")
@@ -2575,7 +2575,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             report["artifact_provenance"] = provenance
             if (args.action != "restore-released" and args.inhibited_pair_state is None
-                    and provenance["development"]["sha256"] == pilot_contract.INHIBITED_IMAGE):
+                    and pilot_contract.reserved_pair_image(provenance["development"]["sha256"])):
                 raise FirmwareWorkflowError("Image reserved for the inhibited pair")
             if pilot:
                 if pre_remote["development_machine_data"]["selected"]["machine_uuid"] != args.pilot_machine_uuid:

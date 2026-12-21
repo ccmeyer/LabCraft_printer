@@ -1,6 +1,7 @@
 # HIL-8D.1 | Two inhibited service checks under one owner
 
 **Admission is closed on the integration branch.** See the
+[HIL-8D.2e candidate review](#hil-8d2e-candidate-and-guarded-verification),
 [HIL-8D.2d firmware integration](#hil-8d2d-firmware-integration),
 [HIL-8D.2c startup checks](#hil-8d2c-startup-and-watchdog-checks) and
 [HIL-8D.2a observer preflight](#hil-8d2a-observer-preflight). This change connects
@@ -100,6 +101,71 @@ and logs are under `C:\Users\conar\LabCraft-verification\HIL-M9C5-0ddd2018-d54e4
 Only Production is tracked here. The original HIL-8D.1 results below
 describe the pre-merge build. Reverting the integration with the HIL
 parent would restore the undersized stack. Keep that image off the bench.
+
+## HIL-8D.2e candidate and guarded verification
+
+The v2 pair uses only the HIL-8D.2d Pressure v3 image from `ec1986d7`.
+The old pair and its failed result remain historical. General pilots
+and standalone service cannot use either image. The integration branch
+tracks Production and leaves the parent pin empty.
+
+| Offline evidence | SHA-256 |
+| --- | --- |
+| Pressure v3, `Dec 20 2026 19:05:21` | `27a1ea7689bae197589112429aa39faaa718d27e3d7d5a0f4ec118ea49e13e25` |
+| Rebuilt Production, `Dec 20 2026 19:12:09` | `75a113c553a4fed9c34101e0631bab12b3ae67d57f72c3df5f4c48618acd7913` |
+| Reviewed [Pi helper](../tools/lc001_bench.py) | `c117c67b8b1defb2e55dad28d98ced60dde221ab10812241bf29bb73ff5dbf0f` |
+| Prior helper on the previous bench revision | `f507bf77ae6b1466595110af8b67df130072b423d586cac17c3b99ef999651f4` |
+
+The Production rebuild passed all 643 host tests and differs from
+`ec1986d7` only by its build timestamp. See external verification
+`HIL-8D2e-ec1986d7`. Keep the staged branch `codex/hil-8d2e-inhibited-bench`
+separate. Its first commit changes only the tracked binary. Require a
+matching source tree, exact image and stamp, a closed local preview and
+owner review. A separate admission commit may change only
+`INHIBITED_PARENT` to that reviewed staging commit. Never merge either
+bench commit back into HIL.
+
+### Host preparation
+
+Use the [attended procedure](pi_development_workflow_plan.md#inhibited-pair-on-lc-001).
+With explicit approval, publish just the reviewed bench branch and
+run Status, Sync and Validate. Separately authorize the helper replacement.
+On an idle, released LC-001, verify the existing helper, retain the
+previous bytes with their matching revision, and install the exact
+Git blob as directed in [bench mode](pi_development_workflow_plan.md#lc-001-bench-mode).
+Refuse a different machine, an outstanding session or reservation,
+changed helper or release, or an occupied device. Leave the production
+checkout, udev rules and service untouched. Verify the installed hash,
+root ownership and mode 0644. Require a successful lock trial with the
+exact revision and one CP2102, verified release and normal access after
+exit. A rehearsal with admission closed requires a new trial on the
+admitted commit. Roll back the helper only while idle outside custody,
+with its matching revision. Preserve any original refusal.
+
+### Watchdog option before physical use
+
+**Board setting unverified.** Previous reports and host preflight do
+not read option bytes. Row 1042 reports the running supervisor.
+[ST RM0390, table 9](https://www.st.com/resource/en/reference_manual/dm00135183.pdf#page=73)
+defines `WDG_SW` as bit 5 of the USER byte. Require software start
+(`WDG_SW = 1`) on the current LC-001 Octopus before using this candidate.
+Do not assume a default, change options or infer a setting from elapsed time.
+
+Plan a separately reviewed, attended read with motor power inhibited.
+Bind the observation to the actual board, tool, timestamp and immutable
+raw evidence. Prefer an independent read that preserves the application
+and boot history. If using the Pi's ROM path, review a read during the
+existing guarded predecessor check before admitting the first download,
+so there is no extra reset. This path would require implementation,
+simulation, explicit approval and renewed review of the bench revision.
+[ST AN3156, section 4.1](https://www.st.com/resource/en/application_note/an3156-usb-dfu-protocol-used-in-the-stm32-bootloader-stmicroelectronics.pdf#page=10)
+requires the complete option block. Verify the target, descriptor,
+block size, layout and stable enumeration. Refuse ambiguous, short,
+unreadable or hardware-start results. Never write, unprotect or erase
+options. Require a tested release recovery path for any interruption
+after entering the bootloader. A changed boot history needs review
+against the original baseline. No option read, hardware command or
+additional permission is part of host preflight.
 
 ## HIL-8D.2d firmware integration
 

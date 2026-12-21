@@ -387,6 +387,27 @@ def test_worker_rechecks_bench_source_before_install(rig, pilot):
     assert not pilot.downloads and not rig.pulses and not rig.workers
 
 
+def test_retired_pair_never_becomes_a_general_candidate(monkeypatch, pilot):
+    retired = contract.RETIRED_INHIBITED_IMAGE
+    assert retired != contract.INHIBITED_IMAGE
+    monkeypatch.setattr(contract, "INHIBITED_PARENT", "c" * 40)
+    assert not contract.inhibited_plan(dict(sha256=retired, build_stamp=contract.INHIBITED_STAMP))["admitted"]
+    assert not contract.service_image_allowed(retired, inhibited_pair=True)
+    assert not contract.service_image_allowed(retired)
+    assert contract.peak_recorder(retired) is None
+    assert pilot.pilot()[0] == 0
+    for digest in (retired, contract.INHIBITED_IMAGE):
+        for field in (dict(development_artifact_sha256=digest), dict(pilot_candidates=[dict(sha256=digest)])):
+            with pytest.raises(ValueError, match="reserved for the inhibited pair"):
+                pilot.worker["session_grant"]({**pilot.last_request, **field})
+    # Exercise the Windows pilot selector with actual bytes and a distinct release.
+    monkeypatch.setattr(contract, "RETIRED_INHIBITED_IMAGE", hashlib.sha256(pilot.corrected).hexdigest())
+    with pytest.raises(ValueError, match="reserved for the inhibited pair"):
+        contract.pilot_images(["a" * 40], lambda _: pilot.corrected, pilot.release, single_candidate=True)
+    with pytest.raises(ValueError, match="Inhibited pair image"):
+        contract.check_pressure_profile(pilot.corrected, 1)
+
+
 def test_pair_image_does_not_extend_standalone_permissions(monkeypatch):
     image = contract.INHIBITED_IMAGE
     stamp = contract.INHIBITED_STAMP
@@ -412,7 +433,7 @@ def test_source_and_image_pins_checked_locally(monkeypatch, change):
     policy = "tools/hil_pilot_contract.py"
     artifact = firmware.ARTIFACT_RELATIVE_PATH
     release = b"Jan  1 2026 00:00:00\0"
-    image = b"Dec 20 2026 14:09:52\0"
+    image = contract.INHIBITED_STAMP.encode("ascii") + b"\0"
     monkeypatch.setattr(contract, "INHIBITED_PARENT", parent)
     monkeypatch.setattr(contract, "INHIBITED_IMAGE", hashlib.sha256(image).hexdigest())
     monkeypatch.setattr(contract, "INHIBITED_RELEASE", hashlib.sha256(release).hexdigest())
