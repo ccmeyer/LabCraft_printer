@@ -208,7 +208,7 @@ def test_powershell_argument_transport_offline(tmp_path):
     digest = hashlib.sha256(image).hexdigest()
     if digest in (runner.contract.INHIBITED_IMAGE, runner.contract.C01_IMAGE):
         c01 = digest == runner.contract.C01_IMAGE
-        reason = "reserved for separately reviewed C01/C02" if c01 else "Image reserved for the inhibited pair"
+        reason = runner.contract.reserved_message(digest)
         assert result.returncode == 1 and reason in result.stderr
         assert "Firmware wrapper elapsed_ms=" in result.stdout
         state = {"C01State" if c01 else "InhibitedPairState": "a"*64}
