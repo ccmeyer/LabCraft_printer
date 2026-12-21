@@ -263,7 +263,7 @@ INHIBITED_STAMP = "Dec 20 2026 19:05:21"
 # Retiring a candidate must never make it eligible for a general pilot.
 RETIRED_INHIBITED_IMAGE = "fe1853709d5446168c7cc971f924eb096fccabffb8320e418ab81f6a2f3bf450"
 # A separately approved policy-only commit can name its exact staged parent.
-INHIBITED_PARENT = None
+INHIBITED_PARENT = "3555f0643ddbedf02109f985254c74c17b997d93"
 INHIBITED_CONFIRMATION = ("I authorize a read-only watchdog option check, two passive Production "
                           "suites and one application reset with motor power inhibited on LC-001")
 INHIBITED_TAG_COMMIT = "7349a5492f096c2537ecc07a632016c1b625fbb9"
