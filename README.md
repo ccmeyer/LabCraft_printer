@@ -890,6 +890,12 @@ before requesting any access. [HIL-8E.5a](docs/hil_8e5a_restoration.md)
 checks candidate history through the last SAFE and verifies v1.3.1
 startup separately. The original failed C01 remains closed to C02.
 
+[HIL-8E.6](docs/hil_8e6_c02.md) binds the successful C01 repeat and
+verified restoration to one separately reviewed C02. Only a dedicated
+C02 bench pin can admit its powered grant. See the
+[C02 procedure](docs/pi_development_workflow_plan.md#c02-on-lc-001)
+for the fixture, preflight, operator grant and recovery requirements.
+
 The attended printer procedure still covers one pressure action per grant.
 See [HIL-8C](docs/hil_8c_session_review.md) for interruption results and
 the remaining steps before an inhibited demonstration.

@@ -133,7 +133,8 @@ def pressure_profile(action, image, *, production_service=False):
     The pinned images have the plain two-chunk status layout above. Neither a
     recorder version alone nor an unrelated pilot carrying it opts into this.
     """
-    if action == "safe-pilot" and production_service and image in (INHIBITED_IMAGE, C01_IMAGE):
+    if ((action == "safe-pilot" and production_service and image in (INHIBITED_IMAGE, C01_IMAGE))
+            or (action == "attended-c02" and image == C01_IMAGE)):
         return dict(cp2102_capture=True, recorder_version=3, candidate_waits_for_idle_status=True)
     pressure = (action in APP_PRESSURE or action == "attended-2104"
                 or (action == "safe-pilot" and production_service))
@@ -198,7 +199,9 @@ def app_pressure_preview(action, image):
             "stop, shutdown and vent", "same-image SAFE witness", "release SAFE"]
 
 
+C02_CONFIRMATION = "I authorize a read-only watchdog option check and one attended open-air C02 at 20 Hz on LC-001"
 ATTENDED_FIXTURES = {
+    "attended-c02": ("attended_c02_id", C02_CONFIRMATION),
     **{name: (name.replace("-", "_") + "_id", phrase) for name, phrase in APP_PRESSURE.items()},
     "attended-regulators": ("attended_regulators_id", ATTENDED_REGULATORS),
     "attended-print": ("attended_print_id", ATTENDED_PRINT),
@@ -269,11 +272,19 @@ POWERED_REVIEW_IMAGE = "98add47a9cb75a89155df721acc362e3ee2f2c4a71beb5ed35c8f34c
 INHIBITED_PARENT = None
 
 # The C01 pin can enable one motor-inhibited suite only. C02 requires a
-# separate review of that session and has no execution path in this revision.
+# separate review of that session and its own exclusive bench pin.
 C01_SOURCE = "9e6a073c2d88aa4d15665fae81fbf43b4a089d3d"
 C01_IMAGE = "3a57e9dea37aa0069d9163b4e644e7a6093f3bf7f0792c657468c3d57f29ef4e"
 C01_STAMP = "Dec 21 2026 08:36:45"
 C01_PARENT = None
+C02_PARENT = None
+# Offline replay and verified restoration of the exact C01 installation.
+C02_PRIOR = dict(session="ffaf0522-fafe-4e6e-b60b-7c119be7e1ad",
+                 commit="0cab0dff0dbdc39ce9e5f6d0ee614edefc66ba66",
+                 grant="e251d993ab559ab6c2175e1d9f92c596846d7bb9fa98a5d5318a98c603fb7b0b",
+                 service="63d37faa4923e5e0b92e580b8f1ae34ff78454ef49fd0824805fec8da4508f95",
+                 state="e8210f9d0dc2ee07b07512796e6d93e3fdf2e0174abeca2526d51083d4920c8d")
+C02_SUITE = "c02-open-air"
 C01_CONFIRMATION = ("I authorize a read-only watchdog option check and one passive C01 Production suite "
                     "with motor power inhibited on LC-001")
 INHIBITED_CONFIRMATION = ("I authorize a read-only watchdog option check, two passive Production "
@@ -308,19 +319,21 @@ def check_inhibited_stage(repo, stage, git_text, *, c01=False):
         raise ValueError("Different inhibited source or bench files")
 
 
-def check_inhibited_source(repo, commit, git_text, git_bytes, *, c01=False):
+def check_inhibited_source(repo, commit, git_text, git_bytes, *, c01=False, c02=False):
     """Both ends verify the staged revision plus one reviewed parent pin."""
-    parent = C01_PARENT if c01 else INHIBITED_PARENT
+    if c02 and (c01 or C01_PARENT is not None or INHIBITED_PARENT is not None):
+        raise ValueError("C02 requires an exclusive bench pin")
+    parent = C02_PARENT if c02 else C01_PARENT if c01 else INHIBITED_PARENT
     policy = "tools/hil_pilot_contract.py"
     if (not isinstance(parent, str) or not re.fullmatch("[a-f0-9]{40}", parent)
             or git_text(repo, "rev-list", "--parents", "-1", commit).split() != [commit, parent]
             or git_text(repo, "diff", "--no-renames", "--name-only", parent, commit) != policy):
         raise ValueError("Different inhibited source, parent or bench files")
-    check_inhibited_stage(repo, parent, git_text, c01=c01)
-    if c01 and git_text(repo, "tag", "--points-at", commit):
-        raise ValueError("C01 requires an untagged bench commit")
+    check_inhibited_stage(repo, parent, git_text, c01=c01 or c02)
+    if (c01 or c02) and git_text(repo, "tag", "--points-at", commit):
+        raise ValueError("Qualification requires an untagged bench commit")
     base = git_bytes(repo, f"{parent}:{policy}")
-    key = "C01_PARENT" if c01 else "INHIBITED_PARENT"
+    key = "C02_PARENT" if c02 else "C01_PARENT" if c01 else "INHIBITED_PARENT"
     marker = f"\n{key} = None\n".encode()
     pin = f'\n{key} = "{parent}"\n'.encode()
     if base.count(marker) != 1 or git_bytes(repo, f"{commit}:{policy}") != base.replace(marker, pin):
@@ -424,26 +437,39 @@ def inhibited_plan(candidate, *, c01=False):
 
 
 def c02_preview(candidate):
-    """The C01 grant can never admit a powered command."""
-    return dict(profile="c02-open-air", candidate=dict(candidate), source=C01_SOURCE,
-                reviewed_image=(candidate["sha256"], candidate["build_stamp"]) == (C01_IMAGE, C01_STAMP),
-                admitted=False, requires="Owner-reviewed C01 pass and verified restoration on this image",
-                fixture="open air, powered regulators, separate attended grant",
-                resets=0, attempts=1, recorder=3, pairs=10, requested_hz=20,
-                sequence=["watchdog option reads", "idle SAFE", "2149 SAFE", "one 2149 FULL with 2104 trace",
-                          "restore release + SAFE + independent status"])
+    """One fixed powered fixture with the same install and release policy as C01."""
+    plan = inhibited_plan(candidate, c01=True)
+    plan.update(profile=C02_SUITE, parent=C02_PARENT, prior=dict(C02_PRIOR),
+                admitted=bool(plan["reviewed_image"] and C01_PARENT is None and INHIBITED_PARENT is None
+                              and isinstance(C02_PARENT, str) and re.fullmatch("[a-f0-9]{40}", C02_PARENT)),
+                requires="Owner-reviewed C01 pass and verified restoration on this image",
+                fixture=("Both regulators powered, free to home, switches released, ambient, both outlets open "
+                         "to air, no heads or reagent, empty gripper, unchanged wiring, both sensors and CP2102, "
+                         "clear travel, safe reset and vent, no viewers, attended with E-stop"),
+                items=[dict(case=C02_SUITE, selector=2149, seconds=570)],
+                resets=0, attempts=1, generations_per_boot=3, pairs=10, requested_hz=20,
+                targets_psi=[1.0, 0.5], widths_us=[1300, 3000],
+                sequence=["verify C01 and restored state", "watchdog option reads", "idle SAFE", "2149 SAFE",
+                          "one 2149 FULL with 2104 trace", "restore release + SAFE + independent status"])
+    return plan
 
 
-def passive_scope(request):
-    if "c01" in request:
-        if "inhibited_pair" in request:
-            raise ValueError("Choose one passive grant")
-        return "c01"
-    return "inhibited_pair" if "inhibited_pair" in request else None
+def monitored_scope(request):
+    selected = {"c01", "inhibited_pair", "c02"}.intersection(request)
+    if len(selected) > 1:
+        raise ValueError("Choose one qualification grant")
+    return next(iter(selected), None)
+
+
+def qualification_plan(candidate, *, c01=False, c02=False):
+    if c01 and c02:
+        raise ValueError("Choose one qualification grant")
+    return c02_preview(candidate) if c02 else inhibited_plan(candidate, c01=c01)
 
 
 def check_inhibited_request(request):
-    scope = passive_scope(request)
+    scope = monitored_scope(request)
+    c02 = scope == "c02"
     c01 = scope == "c01"
     required = set("""action windows_transaction_id retest_of_transaction_id machine_uuid production_repo
         development_repo shared_python workflow_config workflow_config_canonical_sha256 remote_session_root
@@ -451,33 +477,37 @@ def check_inhibited_request(request):
         development_artifact_sha256 released_tag released_tag_commit released_artifact_sha256 firmware_state_path
         pilot_candidates pilot_expires_utc production_service_id attended_confirmation bench_mode
         pilot_target_policy bench_sha256""".split()) | {scope}
+    if c02:
+        required.remove("production_service_id")
+        required.add("attended_c02_id")
     if (not scope or set(request) != required or not isinstance(request["pilot_candidates"], list)
             or len(request["pilot_candidates"]) != 1):
-        raise ValueError("Unexpected inhibited session scope")
+        raise ValueError("Unexpected C02 session scope" if c02 else "Unexpected inhibited session scope")
     candidate, = request["pilot_candidates"]
     pair = request[scope]
     if (not isinstance(candidate, dict) or set(candidate) != {"commit", "sha256", "build_stamp"}
             or not isinstance(candidate["commit"], str) or not re.fullmatch("[0-9a-f]{40}", candidate["commit"])):
-        raise ValueError("Invalid inhibited candidate")
-    plan = inhibited_plan(candidate, c01=c01)
+        raise ValueError("Invalid C02 candidate" if c02 else "Invalid inhibited candidate")
+    plan = qualification_plan(candidate, c01=c01, c02=c02)
     if (not plan["admitted"]
             or not isinstance(pair, dict) or set(pair) != {"plan", "released_state"}
             or not isinstance(pair["released_state"], str) or not re.fullmatch("[0-9a-f]{64}", pair["released_state"])
             or json.dumps(pair["plan"], sort_keys=True) != json.dumps(plan, sort_keys=True)
-            or request["retest_of_transaction_id"] is not None or request["action"] != "safe-pilot"
-            or request["production_service_id"] != request["windows_transaction_id"]
+            or request["retest_of_transaction_id"] is not None or request["action"] != ("attended-c02" if c02 else "safe-pilot")
+            or (c02 and pair["released_state"] != C02_PRIOR["state"])
+            or request["attended_c02_id" if c02 else "production_service_id"] != request["windows_transaction_id"]
             or request["bench_mode"] is not True or request["machine_uuid"] != LC001_MACHINE_UUID
             or request["development_repo"] != PRINT_CHECKOUT or request["shared_python"] != PRINT_PYTHON
             or request["port"] != LC001_UART or request["released_tag"] != "v1.3.1"
             or request["pilot_target_policy"] != LC001_WIRED_POLICY
             or not isinstance(request["operator"], str) or not request["operator"].strip()
-            or request["attended_confirmation"] != (C01_CONFIRMATION if c01 else INHIBITED_CONFIRMATION)
+            or request["attended_confirmation"] != (C02_CONFIRMATION if c02 else C01_CONFIRMATION if c01 else INHIBITED_CONFIRMATION)
             or request["released_tag_commit"] != INHIBITED_TAG_COMMIT
             or request["artifact_relative_path"] != "firmware/artifacts/LabCraft_firmware.bin"
             or request["released_artifact_sha256"] != INHIBITED_RELEASE
             or request["development_artifact_sha256"] != candidate["sha256"]
             or request["expected_commit"] != candidate["commit"]):
-        raise ValueError("Unapproved inhibited build, plan or fixture")
+        raise ValueError("Unapproved C02 build, plan or fixture" if c02 else "Unapproved inhibited build, plan or fixture")
 
 
 def idle_session_id(request):
@@ -486,7 +516,7 @@ def idle_session_id(request):
 
 
 def requires_windows_heartbeat(request):
-    return request.get("action") in ("attended-2002", "attended-2104", "attended-regulators", *APP_PRESSURE) or bool(idle_session_id(request))
+    return request.get("action") in ("attended-2002", "attended-2104", "attended-c02", "attended-regulators", *APP_PRESSURE) or bool(idle_session_id(request))
 
 
 def candidate_grant(request, max_attempts):
@@ -598,9 +628,12 @@ def check_pressure_profile(data, count, reduced_home=False, staged_home=None):
 
 
 def pilot_images(commits, read_image, release, *, single_candidate=False, pressure_freshness=False, production_service=False,
-                 pressure_trains=None, reduced_home=False, staged_home=None, inhibited_pair=False, c01=False):
+                 pressure_trains=None, reduced_home=False, staged_home=None, inhibited_pair=False, c01=False, c02=False):
     if reserved_pair_image(hashlib.sha256(release).hexdigest()):
         raise ValueError("A reserved bench image cannot be a recovery release")
+    if c02 and (inhibited_pair or c01 or production_service or not single_candidate or pressure_freshness
+                or pressure_trains is not None or reduced_home or staged_home is not None):
+        raise ValueError("C02 requires an exclusive one-train session")
     if inhibited_pair and c01:
         raise ValueError("Choose one passive grant")
     if (inhibited_pair or c01) and (not production_service or not single_candidate or pressure_freshness
@@ -625,8 +658,9 @@ def pilot_images(commits, read_image, release, *, single_candidate=False, pressu
             raise ValueError("The two candidates and release require distinguishable build stamps")
         stamps.add(stamp)
         images.append({"commit": commit, "sha256": hashlib.sha256(data).hexdigest(), "build_stamp": stamp})
-    if inhibited_pair or c01:
-        if not inhibited_plan(images[0], c01=c01)["admitted"] or hashlib.sha256(release).hexdigest() != INHIBITED_RELEASE:
+    if inhibited_pair or c01 or c02:
+        if (not qualification_plan(images[0], c01=c01, c02=c02)["admitted"]
+                or hashlib.sha256(release).hexdigest() != INHIBITED_RELEASE):
             raise ValueError("Unexpected inhibited candidate or release")
     else:
         for row in images:

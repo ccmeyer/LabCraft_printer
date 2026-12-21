@@ -114,12 +114,13 @@ def _passive(work, entry, runs):
     return dict(service=[row["details"] for row in checks], witness=end["boot"])
 
 
-def check_pressure(raw, entry, run, *, probe):
-    diagnostic_header(raw, run, "SAFE" if probe else "FULL", 3 if probe else 24)
-    cadence.validate_attended_handshake(raw)
-    rows = raw["results"]
+def pressure_witnesses(rows, entry, stamp):
+    """Check the same live witnesses before RESUME and during replay."""
+    require([r["test_id"] for r in rows] == [1006, 1041] and all(r["pass"] is True for r in rows),
+            "Missing pressure readiness evidence")
+    raw = {"results": rows}
     build, crash = (row["metrics"] for row in rows[:2])
-    contract.pilot_live_stamp(raw, STAMP)
+    contract.pilot_live_stamp(raw, stamp)
     inhibited._require_fields(build, dict(attended_2104=1, timer_2104=1, trace_2104=1, pr_qual=1,
                                           motion_2002=0, service_2019=1), "2104 capabilities")
     require(contract.safe_boot_count(raw) == entry["boot"]
@@ -128,6 +129,13 @@ def check_pressure(raw, entry, run, *, probe):
             "Wrong 2104 boot, image capability or workload")
     inhibited._require_fields(crash, dict(**entry["history"], reset="pin", pending=0, fault="none",
                                          wdg_late="none", wdg_ct=0, fault_ct=0), "2104 crash history")
+
+
+def check_pressure(raw, entry, run, *, probe, stamp=STAMP):
+    diagnostic_header(raw, run, "SAFE" if probe else "FULL", 3 if probe else 24)
+    cadence.validate_attended_handshake(raw)
+    rows = raw["results"]
+    pressure_witnesses(rows[:2], entry, stamp)
     if probe:
         require([r["test_id"] for r in rows] == [1006, 1041, 2149]
                 and all(r["pass"] is True for r in rows)
@@ -137,12 +145,12 @@ def check_pressure(raw, entry, run, *, probe):
                 and not raw.get("trace_frames_hex"), "Missing non-actuating 2149 probe")
 
 
-def _open_air(work, entry, runs):
+def check_open_air(work, entry, runs, *, stamp=STAMP):
     probe, train = work["probe"], work["train"]
-    check_pressure(probe, entry, runs[1], probe=True)
+    check_pressure(probe, entry, runs[1], probe=True, stamp=stamp)
     require(work["confirmed"] == digest([entry, probe, runs[2], "one 2149 FULL"]),
             "FULL not bound to this SAFE probe")
-    check_pressure(train, entry, runs[2], probe=False)
+    check_pressure(train, entry, runs[2], probe=False, stamp=stamp)
     require(train["results"][2]["name"] == "pressure_home"
             and train["results"][3]["name"] == cadence.TRACE_NAME[:32], "Wrong train result identity")
     cadence.verify_train(train, ordinal=1)
@@ -166,7 +174,7 @@ def check_work(bound, trial, baseline):
     work = trial["work"]
     require(set(work) == ({"probe", "train", "confirmed"} if active else {"cases", "witness"}),
             "Wrong diagnostic sequence")
-    details = (_open_air if active else _passive)(work, entry, runs)
+    details = (check_open_air if active else _passive)(work, entry, runs)
     reader = trial["reader"]
     data = reader["log"].encode("ascii")
     require(reader["binding"] == digest([bound, entry, work, sha256(data).hexdigest()])
@@ -175,6 +183,11 @@ def check_work(bound, trial, baseline):
             and type(reader["elapsed_ms"]) is int and reader["drain_ms"] < reader["elapsed_ms"] <= 1000000,
             "Unbound, interrupted or expired recording")
     capture = perf.verify(data, runs, recorder_version=3, open_air=active, export_points=active)
+    return check_capture(capture, runs, entry, reader, details, work, active)
+
+
+def check_capture(capture, runs, entry, reader, details, work, active):
+    """Use identical stack, span, pressure and peak checks for simulated and captured data."""
     sessions = capture["sessions"]
     require(sum(s["elapsed_ms"] for s in sessions) + reader["drain_ms"] <= reader["elapsed_ms"],
             "Recorder generations outlast reader")

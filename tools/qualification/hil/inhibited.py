@@ -1,4 +1,4 @@
-"""Pi owner adapter for one passive suite or the inhibited pair. No standalone reset entrypoint."""
+"""Shared Pi owner for monitored qualification sessions. No standalone reset entrypoint."""
 import base64
 import hashlib
 from contextlib import closing, contextmanager
@@ -91,15 +91,15 @@ bound_input = True
 def live(db, session, approval, boot, now, needed=0):
     state = db.execute("""SELECT s.binding,s.boot,s.state,s.close_requested,s.expires,h.contact
         FROM sessions s JOIN inhibited_contact_v1 h ON h.session=s.id WHERE s.id=?""", (session,)).fetchone()
-    require(state and state[:4] == (approval, boot, "open", 0) and 0 <= now - state[5] < 3
+    require(state and state[:4] == (approval, boot, "open", 0) and state[5] is not None and 0 <= now - state[5] < 3
             and now < state[4] - batch.RECOVERY and now + needed <= state[4] - batch.RECOVERY,
-            "Lost contact, closing, expired or changed inhibited session")
+            "Lost contact, closing, expired or changed qualification session")
 
 
 def remaining(bound, step):
     plan = bound["plan"]
-    if plan["profile"] == "c01-passive-v1":
-        require(step in ("install", "item-1"), "C01 has no reset or second service")
+    if plan["profile"] in ("c01-passive-v1", contract.C02_SUITE):
+        require(step in ("install", "item-1"), "Single suite has no reset or second service")
         return plan["items"][0]["seconds"] + (plan["install_s"] if step == "install" else 0)
     return batch.reserve(bound, step)
 
@@ -110,8 +110,9 @@ def reserve(owner, parent, step, prior, boot, reader, folder):
     index = batch.ORDER.index(step)
     plan = parent["plan"]
     c01 = plan["profile"] == "c01-passive-v1"
-    require(plan == contract.inhibited_plan(plan["candidate"], c01=c01) and plan["admitted"]
-            and (not c01 or step == "item-1")
+    c02 = plan["profile"] == contract.C02_SUITE
+    require(digest(plan) == digest(contract.qualification_plan(plan["candidate"], c01=c01, c02=c02))
+            and plan["admitted"] and (not (c01 or c02) or step == "item-1")
             and parent["session"] == owner.id and owner.boot == parent["pi_boot"]
             and owner.max_attempts == 1 and owner.reserve == batch.RECOVERY and not owner.recovery_only,
             "Foreign or unsupported session")
@@ -119,6 +120,9 @@ def reserve(owner, parent, step, prior, boot, reader, folder):
     binding = dict(suite=service.SUITE, claim=claim, image=plan["candidate"]["sha256"],
                    machine_uuid=plan["machine"], folder=str(folder), observer=reader["id"],
                    state_sha256=parent["state"], approval=parent["grant"], pi_boot=owner.boot)
+    if c02:
+        require(parent["baseline"] == contract.C02_PRIOR["state"], "Wrong C01 restoration")
+        binding.update(suite=contract.C02_SUITE, entry=prior, plan=plan)
     db = owner.conn
     with locked(db):
         now = owner.clock()
@@ -178,6 +182,7 @@ def service_child(session, token):
     with closing(sqlite3.connect(uri, uri=True, timeout=.25)) as db:
         permit = ServicePermit(db, session, token)
         require(Path.cwd() == Path(permit.binding["folder"]), "Unexpected service directory")
+        require(permit.binding["suite"] == service.SUITE, "Wrong passive suite")
         c01 = permit.binding["image"] == contract.C01_IMAGE
         return service.collect(permit, session, Path.cwd(), inhibited_pair=not c01, c01=c01)
 
@@ -245,9 +250,10 @@ def safe_bytes(stage):
 def exercise(owner, request, folder, result, *, released, install, continuity, collect, run_child, save):
     """Wrap the existing one-candidate dispatch. Its owner still owes exactly one close."""
     contract.check_inhibited_request(request)
-    pair = request[contract.passive_scope(request)]
+    pair = request[contract.monitored_scope(request)]
+    powered = "c02" in request
     plan = pair["plan"]
-    require(len(result["items"]) == len(plan["items"]), "Different passive item count")
+    require(len(result["items"]) == len(plan["items"]), "Different qualification item count")
     # Capture the already verified released state and SAFE report before the
     # first transition replaces the state file. No extra device interaction.
     evidence = dict(state=base64.b64encode(released.path.read_bytes()).decode(),
@@ -255,7 +261,7 @@ def exercise(owner, request, folder, result, *, released, install, continuity, c
     baseline = proof.verify_baseline(evidence, pair["released_state"])
     result["baseline_evidence"] = evidence
     grant = digest(contract.candidate_grant(request, 1))
-    require(all(item["case"] == service.SUITE and item["checks"] == list(service.CASES) for item in plan["items"]),
+    require(powered or all(item["case"] == service.SUITE and item["checks"] == list(service.CASES) for item in plan["items"]),
             "Passive service changed")
     with owner.conn:
         owner.conn.execute("""CREATE TABLE IF NOT EXISTS inhibited_work_v1(
@@ -313,14 +319,18 @@ def exercise(owner, request, folder, result, *, released, install, continuity, c
             binding, token = reserve(owner, parent, step, start, start["boot"], reader, target)
             item["status"] = "failed"
             run_child(target, token)
-            raw = (target / "production-service.json").read_bytes()
-            report = json.loads(raw)
-            require(report["binding"] == binding and report["status"] == "passed"
-                    and report["host_checks"] == service.analyze(report["cases"]), "Passive collector failed")
-            item.update(service=base64.b64encode(raw).decode(), service_sha256=hashlib.sha256(raw).hexdigest())
-            check(seconds=340)
-            owner.attendance_phase = step + "-witness"
-            item["witness"] = safe_bytes(collect("inhibited-" + step + "-witness"))
+            if powered:
+                from .c02 import capture
+                capture(owner, target, item, binding)
+            else:
+                raw = (target / "production-service.json").read_bytes()
+                report = json.loads(raw)
+                require(report["binding"] == binding and report["status"] == "passed"
+                        and report["host_checks"] == service.analyze(report["cases"]), "Passive collector failed")
+                item.update(service=base64.b64encode(raw).decode(), service_sha256=hashlib.sha256(raw).hexdigest())
+                check(seconds=340)
+                owner.attendance_phase = step + "-witness"
+                item["witness"] = safe_bytes(collect("inhibited-" + step + "-witness"))
             begin = owner.clock()
             time.sleep(contract.PERF_DRAIN_S)
             item["drain_s"] = owner.clock() - begin

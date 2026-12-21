@@ -54,8 +54,9 @@ def release_safe(raw, boot, fault=None):
 @pytest.fixture
 def rig(pilot, bench, monkeypatch, tmp_path, request):
     c01 = getattr(request, "param", None) == "c01"
-    scope = "c01" if c01 else "inhibited_pair"
-    pin_name = "C01_PARENT" if c01 else "INHIBITED_PARENT"
+    c02 = getattr(request, "param", None) == "c02"
+    scope = "c02" if c02 else "c01" if c01 else "inhibited_pair"
+    pin_name = "C02_PARENT" if c02 else "C01_PARENT" if c01 else "INHIBITED_PARENT"
     key = str(uuid4())
     clock = [100.]
     digest = hashlib.sha256(pilot.corrected).hexdigest()
@@ -69,7 +70,10 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
     parent = "c"*40
     pins = (dict(C01_IMAGE=digest, C01_STAMP=stamp, C01_PARENT=parent) if c01 else
             dict(INHIBITED_IMAGE=digest, INHIBITED_STAMP=stamp, INHIBITED_PARENT=parent))
-    if c01:
+    if c02:
+        pins = dict(C01_IMAGE=digest, C01_STAMP=stamp, C02_PARENT=parent,
+                    C02_PRIOR=dict(contract.C02_PRIOR, state=baseline))
+    if c01 or c02:
         pins["INHIBITED_RELEASE_STAMP"] = contract.pilot_build_stamp(pilot.release)
     for name, value in dict(**pins, INHIBITED_TAG_COMMIT="e"*40, INHIBITED_RELEASE=release,
                             LC001_MACHINE_UUID=pilot.uuid).items():
@@ -218,10 +222,15 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
             return 1 if state.fault == "no-reader" else self.returncode
         def wait(self, timeout):
             active.clear()
-            if len(state.ids) == 6:
+            if len(state.ids) == (3 if c02 else 6):
                 if c01 and state.fault != "reader-too-short":
                     clock[0] += 1
-                text = diagnostic_log(state.ids, passive=True).replace("begin v=2", "begin v=3")
+                text = diagnostic_log(state.ids, passive=not c02).replace("begin v=2", "begin v=3")
+                if c02:
+                    clock[0] += 40
+                    text = text.replace("ms=100 flags=0", "ms=12000 flags=0")
+                    with closing(sqlite3.connect(root / "sessions.sqlite")) as db, db:
+                        db.execute("UPDATE inhibited_contact_v1 SET contact=? WHERE session=?", (clock[0], key))
                 if state.fault == "review":
                     text = text.replace("dispatch n=1 us=3,3,3", "dispatch n=1 us=3,3,13000")
                 if state.fault == "truncate":
@@ -233,6 +242,10 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
                                                             TimeoutExpired=subprocess.TimeoutExpired))
     run = namespace["run"]
     def dispatch(command, **kw):
+        if "LABCRAFT_C02_PERMIT" in kw.get("env", {}):
+            assert c02 and kw["owned_group"] and command[-1] == key
+            assert not {"LABCRAFT_PRESSURE_PERMIT", "LABCRAFT_INHIBITED_PERMIT", "LABCRAFT_DFU_PERMIT"} & kw["env"].keys()
+            return state.powered_child(command, **kw)
         token = kw.get("env", {}).get("LABCRAFT_INHIBITED_PERMIT")
         if token:
             if state.fault == "worker-cleanup":
@@ -262,7 +275,7 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
             path = Path(command[command.index(filename) + 1])
             role = path.parent.name
             if role == "released-restore":
-                if c01:
+                if c01 or c02:
                     raw = json.loads(path.read_bytes())
                     release_safe(raw, state.boot, state.fault)
                     path.write_text(json.dumps(raw))
@@ -334,11 +347,12 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
 
     def execute():
         deadline = (datetime.now(timezone.utc) + timedelta(minutes=18)).isoformat() if state.fault == "no-budget" else expiry
-        code, _, receipt = pilot.attempt("--action", "safe-pilot", "--bench-mode", "--execute",
+        code, _, receipt = pilot.attempt("--action", "attended-c02" if c02 else "safe-pilot", "--bench-mode", "--execute",
             "--candidate-commit", pilot.commit, "--pilot-machine-uuid", pilot.uuid, "--pilot-expires-utc", deadline,
-            "--operator", "offline operator", "--production-service-id", key, "--attended-confirmation",
+            "--operator", "offline operator", "--attended-c02-id" if c02 else "--production-service-id", key,
+            "--attended-confirmation", contract.C02_CONFIRMATION if c02 else
             contract.C01_CONFIRMATION if c01 else contract.INHIBITED_CONFIRMATION,
-            "--c01-state" if c01 else "--inhibited-pair-state", baseline)
+            "--c02-state" if c02 else "--c01-state" if c01 else "--inhibited-pair-state", baseline)
         state.wrapper = receipt
         assert "remote_roundtrip" in receipt, receipt.get("failure")
         remote = receipt["remote_roundtrip"]
@@ -728,6 +742,12 @@ def test_current_head_preview_and_no_standalone_grant(monkeypatch, tmp_path, cap
 def test_timed_runner_uses_only_owner_observers_and_requires_final_status(rig, pilot, tmp_path, monkeypatch, fault):
     rig.fault = fault
     code, remote = rig.execute()
+    check_timed_wrapper(rig, pilot, tmp_path, monkeypatch, fault, code, remote)
+
+
+def check_timed_wrapper(rig, pilot, tmp_path, monkeypatch, fault, code, remote):
+    c02 = "c02" in pilot.last_request
+    action = "attended-c02" if c02 else "safe-pilot"
     wrapper = rig.wrapper
     if fault in ("denied-before", "changed-after"):
         assert code != 0
@@ -735,7 +755,7 @@ def test_timed_runner_uses_only_owner_observers_and_requires_final_status(rig, p
             remote["bench_exit"]["result"]["restored"] = False
     else:
         assert code == 0, (remote.get("failure"), remote.get("production_service", {}).get("error"))
-        assert wrapper["inhibited_grant_sha256"] == remote["production_service"]["parent"]["grant"]
+        assert wrapper["inhibited_grant_sha256"] == remote["attended_c02" if c02 else "production_service"]["parent"]["grant"]
     monkeypatch.setattr(runner.wired, "RELEASE", local.INHIBITED_RELEASE)
     monkeypatch.setattr(runner, "CONFIG_SHA", runner.workflow.canonical_sha256({}))
     monkeypatch.setattr(runner.performance, "capture", lambda *a: pytest.fail("duplicate reader"))
@@ -744,6 +764,9 @@ def test_timed_runner_uses_only_owner_observers_and_requires_final_status(rig, p
         inhibited_pair_candidate=pilot.commit, inhibited_plan=rig.plan, candidate_image=pilot.last_request["development_artifact_sha256"],
         attended_confirmation=contract.INHIBITED_CONFIRMATION)
     c01 = "c01" in pilot.last_request
+    if c02:
+        args.c02_candidate, args.inhibited_pair_candidate = pilot.commit, None
+        args.attended_confirmation = contract.C02_CONFIRMATION
     if c01:
         args.c01_candidate, args.inhibited_pair_candidate = pilot.commit, None
         args.attended_confirmation = contract.C01_CONFIRMATION
@@ -764,16 +787,18 @@ def test_timed_runner_uses_only_owner_observers_and_requires_final_status(rig, p
                 device = "56" if fault == "swapped" else "55"
                 trial["inhibited_observer"] = dict(commit=pilot.commit, adapter="CP2102 /dev/ttyUSB0 " + device)
             out = json.dumps(trial)
-        if folder.name == "safe-pilot":
-            assert params["C01State" if c01 else "InhibitedPairState"] == rig.baseline
+        if folder.name == action:
+            assert params["C02State" if c02 else "C01State" if c01 else "InhibitedPairState"] == rig.baseline
             assert ("InhibitedPairState" if c01 else "C01State") not in params
-            assert params["ProductionServiceId"] == rig.key
+            assert params["AttendedC02Id" if c02 else "ProductionServiceId"] == rig.key
+            assert ("ProductionServiceId" in params) != c02
             (child / "roundtrip.json").write_text(json.dumps(wrapper))
             out = "Firmware wrapper elapsed_ms=120000"
-        return subprocess.CompletedProcess([], code if folder.name == "safe-pilot" else 0, out, "")
+        return subprocess.CompletedProcess([], code if folder.name == action else 0, out, "")
     result = runner.execute(args, tmp_path / "timed", started=time.monotonic(), started_utc="now", run=run)
     assert result == (2 if fault else 0)
-    assert calls == [step for step in runner.STEPS if fault != "missing-proof" or step != "safe-pilot"]
+    assert calls == [action if step == "safe-pilot" else step for step in runner.STEPS
+                     if fault != "missing-proof" or step != "safe-pilot"]
     record = json.loads(next((tmp_path / "timed").rglob("timing.json")).read_text())
     if fault == "denied-before":
         assert "CP2102 holder check failed" in record["error"] and "verified unchanged" in record["error"]

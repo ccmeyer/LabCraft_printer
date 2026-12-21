@@ -120,9 +120,9 @@ def _sha256_bytes(data: bytes) -> str:
 
 
 def local_pilot_images(commits, tag, head, *, single_candidate=False, pressure_freshness=False, production_service=False,
-                       pressure_trains=None, reduced_home=False, staged_home=None, inhibited_pair=False, c01=False):
-    if inhibited_pair or c01:
-        pilot_contract.check_inhibited_source(REPO_ROOT, head, _git_text, _git_bytes, c01=c01)
+                       pressure_trains=None, reduced_home=False, staged_home=None, inhibited_pair=False, c01=False, c02=False):
+    if inhibited_pair or c01 or c02:
+        pilot_contract.check_inhibited_source(REPO_ROOT, head, _git_text, _git_bytes, c01=c01, c02=c02)
     if (single_candidate or pressure_freshness or production_service) and list(commits) != [head]:
         raise FirmwareWorkflowError("A single-candidate session requires exactly the synced HEAD")
     def read(revision):
@@ -133,7 +133,7 @@ def local_pilot_images(commits, tag, head, *, single_candidate=False, pressure_f
     return pilot_contract.pilot_images(commits, read, _git_bytes(REPO_ROOT, f"{tag}:{ARTIFACT_RELATIVE_PATH}"),
                                        single_candidate=single_candidate or pressure_freshness, production_service=production_service,
                                        pressure_trains=pressure_trains, reduced_home=reduced_home, staged_home=staged_home,
-                                       inhibited_pair=inhibited_pair, c01=c01)
+                                       inhibited_pair=inhibited_pair, c01=c01, c02=c02)
 
 
 def collect_local_artifact_provenance(
@@ -431,10 +431,11 @@ def inhibited_observer_preflight(commit, checkout):
     if image not in (INHIBITED_IMAGE, C01_IMAGE):
         raise ValueError("Unexpected CP2102 preflight image")
     c01 = image == C01_IMAGE
-    if (C01_PARENT if c01 else INHIBITED_PARENT) is None:
+    c02 = c01 and C02_PARENT is not None
+    if (C02_PARENT if c02 else C01_PARENT if c01 else INHIBITED_PARENT) is None:
         check_inhibited_stage(development, commit, git_text, c01=c01)
     else:
-        check_inhibited_source(development, commit, git_text, git_bytes, c01=c01)
+        check_inhibited_source(development, commit, git_text, git_bytes, c01=c01 and not c02, c02=c02)
     return dict(commit=commit, adapter=probe_debug_adapter(PRINT_PYTHON))
 
 
@@ -449,9 +450,9 @@ def prepare_pilot(request, production, development, session, released_bytes):
             expected = git_bytes(development, f"{commit}:{relative}")
             if installed != sha_bytes(expected):
                 raise RuntimeError(f"Deployed lock coverage is unqualified: {relative}")
-    if passive_scope(request):
+    if monitored_scope(request):
         check_inhibited_request(request)
-        check_inhibited_source(development, commit, git_text, git_bytes, c01="c01" in request)
+        check_inhibited_source(development, commit, git_text, git_bytes, c01="c01" in request, c02="c02" in request)
     candidates = request["pilot_candidates"]
     commits = [row["commit"] for row in candidates]
     def read_candidate(revision):
@@ -461,11 +462,11 @@ def prepare_pilot(request, production, development, session, released_bytes):
             raise ValueError("Candidate is outside the synced pilot history")
         return git_bytes(development, f'{revision}:{request["artifact_relative_path"]}')
     if pilot_images(commits, read_candidate, released_bytes,
-                    single_candidate=bool(request.get("pressure_freshness_id") or request.get("attended_2104_id") or
+                    single_candidate=bool("c02" in request or request.get("pressure_freshness_id") or request.get("attended_2104_id") or
                                           request.get("attended_2002_id") or request.get("attended_2019_id") or request.get("attended_print_id") or
                                           request.get("attended_regulators_id") or request["action"] in APP_PRESSURE or idle_session_id(request)),
                     production_service=bool(request.get("production_service_id")),
-                    inhibited_pair="inhibited_pair" in request, c01="c01" in request,
+                    inhibited_pair="inhibited_pair" in request, c01="c01" in request, c02="c02" in request,
                     pressure_trains=request.get("pressure_trains", 1) if request.get("attended_2104_id") else None,
                     reduced_home=request.get("reduced_home", False), staged_home=request.get("staged_home")) != candidates:
         raise ValueError("Pi candidate provenance differs from Windows")
@@ -738,7 +739,7 @@ def execute_firmware(request, owner):
     idle = bool(idle_session_id(request))
     pilot = attended or request["action"] == "safe-pilot"
     comparison_leg = request.get("comparison_leg")
-    probe_key = (request["action"].replace("-", "_") if app_pressure else
+    probe_key = (request["action"].replace("-", "_") if app_pressure or "c02" in request else
                  "attended_regulators" if regulators else "operator_print" if operator_print else "production_service" if service else "app_mcu" if idle else "attended_2019" if envelope else "attended_2002" if motion else "attended_2104" if attended else
                  "pressure_freshness" if request.get("pressure_freshness_id") else
                  "same_image_retest" if comparison_leg == 3 else None)
@@ -865,7 +866,7 @@ def execute_firmware(request, owner):
         }
         request_path = session / "request.json"
         saved_request = dict(request)
-        if passive_scope(request):
+        if monitored_scope(request):
             saved_request.pop("attended_confirmation")
             saved_request["grant_sha256"] = hil_digest(candidate_grant(request, 1))
         atomic_json(request_path, saved_request)
@@ -952,7 +953,7 @@ def execute_firmware(request, owner):
                 raise RuntimeError("Staged image differs from the granted SHA-256")
             token = owner.dfu_permit(request_id, artifact, digest, strict=pilot or bench_recovery, lc001_wired=wired,
                                      motion_predecessor=request["development_artifact_sha256"] if motion_recovery else None)
-            needs_options = passive_scope(request) is not None and request_id == "candidate-1"
+            needs_options = monitored_scope(request) is not None and request_id == "candidate-1"
 
             def observation():
                 row = owner.conn.execute("SELECT evidence FROM lc001_watchdog_v1 WHERE session=? AND request=?",
@@ -1028,7 +1029,7 @@ def execute_firmware(request, owner):
                     raise RuntimeError("No verified controller identity for automated recovery")
                 def check_restore_custody():
                     verify_session_target(workflow_payload, request)
-                    if passive_scope(request) and (pi_boot_id() != owner.boot or
+                    if monitored_scope(request) and (pi_boot_id() != owner.boot or
                             worktree_state(production) != production_state or worktree_state(development) != development_state):
                         raise RuntimeError("Lost Pi or checkout custody before inhibited recovery")
                     if relevant_processes() or sha_file(release_artifact) != request["released_artifact_sha256"]:
@@ -1061,7 +1062,7 @@ def execute_firmware(request, owner):
                 development_stage = {"role": role, "status": "failed", "error": str(exc)}
             report["stages"].append(development_stage)
             development_stage["source_commit"] = binding[0]
-            if probe_key and not passive_scope(request) and development_stage.get("status") == "passed":
+            if probe_key and not monitored_scope(request) and development_stage.get("status") == "passed":
                 retest_start = time.monotonic_ns()
                 first = report[probe_key] = same_image_retest(binding)
                 if probe_key == "attended_2104" and request.get("pressure_trains", 1) > 1:
@@ -1076,13 +1077,20 @@ def execute_firmware(request, owner):
                 report["retest_excluded_ms"] = (time.monotonic_ns() - retest_start) / 1e6
 
         def dispatch_inhibited(index):
-            count = 1 if "c01" in request else 2
-            pair = report["production_service"] = dict(status="failed", items=[{"status": "skipped"} for _ in range(count)])
+            scope = monitored_scope(request)
+            powered = scope == "c02"
+            name = "inhibited-pair.json" if scope == "inhibited_pair" else scope + ".json"
+            count = len(request[scope]["plan"]["items"])
+            pair = report[probe_key] = dict(status="failed", items=[{"status": "skipped"} for _ in range(count)])
             try:
                 sys.dont_write_bytecode = True
                 sys.path.insert(0, str(development))
                 sys.path.insert(0, str(runner / "FreeRTOS-interface"))
                 from tools.qualification.hil import inhibited
+
+                if powered:
+                    from tools.qualification.hil.c02 import verify_predecessor
+                    verify_predecessor(owner.conn, owner.id, owner.boot)
 
                 def continuity(before):
                     bench_control(request, "status")
@@ -1094,10 +1102,10 @@ def execute_firmware(request, owner):
                             or sha_file(dev_artifact) != owner.candidates[0][1]
                             or any(sha_file(Path(current_state.payload[k + "_path"])) != current_state.payload[k + "_sha256"]
                                    for k in ("artifact", "safe_evidence", "flash_evidence"))):
-                        raise ValueError("Lost inhibited checkout, image, process or target custody")
+                        raise ValueError("Lost qualification checkout, image, process or target custody")
                     if before:
-                        if current_state.role != "released" or current_state.sha256 != request[passive_scope(request)]["released_state"]:
-                            raise ValueError("Released state differs from inhibited preflight")
+                        if current_state.role != "released" or current_state.sha256 != request[monitored_scope(request)]["released_state"]:
+                            raise ValueError("Released state differs from qualification preflight")
                     else:
                         permits = owner.conn.execute("""SELECT p.request,p.used,p.sha,p.serial,p.usb_path,r.expected,r.observed,
                             r.refusal,r.devnum,w.evidence FROM dfu_permits p LEFT JOIN lc001_readbacks r
@@ -1109,7 +1117,7 @@ def execute_firmware(request, owner):
                                 or permits != [("candidate-1", 1, owner.candidates[0][1],
                                     target["serial"], "3-1", owner.release[1], owner.release[1], None,
                                     target["devnum"], json.dumps(target["watchdog_option"], sort_keys=True))]):
-                            raise ValueError("Inhibited transfer or installation changed")
+                            raise ValueError("Qualification transfer or installation changed")
                     return current_state.sha256
 
                 def install():
@@ -1125,19 +1133,25 @@ def execute_firmware(request, owner):
 
                 def child(target, token):
                     env = collector_env()
-                    env.update(LABCRAFT_INHIBITED_PERMIT=token, LABCRAFT_LC001_BENCH="1")
-                    entry = ("import os,sys; sys.path.insert(0,sys.argv[1]); "
-                             "from tools.qualification.hil.inhibited import service_child; "
-                             "sys.exit(service_child(sys.argv[2],os.environ.pop('LABCRAFT_INHIBITED_PERMIT')))")
+                    env["LABCRAFT_LC001_BENCH"] = "1"
+                    if powered:
+                        env["LABCRAFT_C02_PERMIT"] = token
+                        entry = ("import sys; sys.path.insert(0,sys.argv[1]); "
+                                 "from tools.qualification.hil.c02 import collect; sys.exit(collect(sys.argv[2]))")
+                    else:
+                        env["LABCRAFT_INHIBITED_PERMIT"] = token
+                        entry = ("import os,sys; sys.path.insert(0,sys.argv[1]); "
+                                 "from tools.qualification.hil.inhibited import service_child; "
+                                 "sys.exit(service_child(sys.argv[2],os.environ.pop('LABCRAFT_INHIBITED_PERMIT')))")
                     proc = run(["/usr/bin/setpriv", "--no-new-privs", "--", request["shared_python"],
                                 "-I", "-B", "-c", entry, str(development), owner.id],
-                               env=env, cwd=target, owned_group=True, timeout=180)
+                               env=env, cwd=target, owned_group=True, timeout=400 if powered else 180)
                     (target / "collector.log").write_text(proc.stdout + proc.stderr, encoding="utf-8")
                     if proc.returncode:
-                        raise ValueError("Inhibited passive service stopped")
+                        raise ValueError(f"{scope} collector stopped")
 
                 def save():
-                    atomic_json(session / ("c01.json" if "c01" in request else "inhibited-pair.json"), pair)
+                    atomic_json(session / name, pair)
 
                 inhibited.exercise(owner, request, session, pair, released=state_before,
                                    install=install, continuity=continuity,
@@ -1147,7 +1161,7 @@ def execute_firmware(request, owner):
                 if development_stage and isinstance(exc, (HilCleanupUnverified, inhibited.CleanupUnverified)):
                     development_stage["cleanup_unverified"] = True
             finally:
-                atomic_json(session / ("c01.json" if "c01" in request else "inhibited-pair.json"), pair)
+                atomic_json(session / name, pair)
 
         def same_image_retest(binding, ordinal=1):
             nonlocal fixture_offered
@@ -1420,7 +1434,7 @@ def execute_firmware(request, owner):
                         and not development_stage.get("cleanup_unverified")):
                     return None
             return next(commands, None)
-        owner.serve(receive, dispatch_inhibited if passive_scope(request) else dispatch_candidate, close)
+        owner.serve(receive, dispatch_inhibited if monitored_scope(request) else dispatch_candidate, close)
 
         owner.attendance_phase = "postflight"
         post_production = worktree_state(production)
@@ -1463,12 +1477,12 @@ def execute_firmware(request, owner):
             else qualified and final_state.role == "development"
         )
         report["status"] = "passed" if stage_success and bound and unchanged and not post_processes else "failed"
-        if "c01" in request and bound:
-            report["c01_close"] = dict(state=base64.b64encode(state_path.read_bytes()).decode(),
+        if ("c01" in request or "c02" in request) and bound:
+            report["c02_close" if "c02" in request else "c01_close"] = dict(state=base64.b64encode(state_path.read_bytes()).decode(),
                                         safe=base64.b64encode(Path(final["safe_evidence_path"]).read_bytes()).decode())
             if report["status"] == "passed":
-                from tools.qualification.hil.inhibited_evidence import verify_c01_close
-                verify_c01_close(report, final_state.sha256)
+                from tools.qualification.hil.inhibited_evidence import verify_single_close
+                verify_single_close(report, final_state.sha256, c02="c02" in request)
         if pilot and not stage_success:
             report["failure"] = ("The legacy roundtrip or same-image SAFE retest did not pass." if comparison_leg
                                  else "The complete A/B/A and release SAFE sequence did not pass.")
@@ -1482,17 +1496,17 @@ def execute_firmware(request, owner):
             report["failure"] = "Released firmware could not be restored and SAFE-verified."
         elif action in {"roundtrip", "activate-development"} and not qualified:
             report["failure"] = "Development firmware did not pass SAFE; released firmware was restored."
-        elif (passive_scope(request) and not report["stages"]
+        elif (monitored_scope(request) and not report["stages"]
               and not report.get("firmware_state_transitions")
               and not owner.conn.execute("SELECT 1 FROM requests WHERE session=?", (owner.id,)).fetchone()):
             # No download was requested, so this transaction cannot have a
             # fresh SAFE receipt. Keep the run failed and check the baseline.
-            detail = report.get("production_service", {}).get("error", "No candidate request")
-            profile = "C01" if "c01" in request else "Inhibited pair"
+            detail = report.get(probe_key, {}).get("error", "No candidate request")
+            profile = "C02" if "c02" in request else "C01" if "c01" in request else "Inhibited pair"
             report["failure"] = f"{profile} stopped before installation ({detail})."
             if (unchanged and not post_processes and final_state.role == "released"
                     and report["firmware_state_before"] == report["firmware_state_after"]
-                    and final_state.sha256 == request[passive_scope(request)]["released_state"]
+                    and final_state.sha256 == request[monitored_scope(request)]["released_state"]
                     and all(sha_file(Path(final[k + "_path"])) == final[k + "_sha256"]
                             for k in ("artifact", "safe_evidence", "flash_evidence"))):
                 report["unchanged_release_sha256"] = final_state.sha256
@@ -1524,9 +1538,11 @@ def execute_firmware(request, owner):
 
 
 def session_grant(request):
+    if (request.get("action") == "attended-c02") != ("c02" in request):
+        raise ValueError("C02 requires its own plan, predecessor and powered grant")
     if reserved_pair_image(request.get("released_artifact_sha256")):
         raise ValueError("A reserved bench image cannot be a recovery release")
-    if passive_scope(request):
+    if monitored_scope(request):
         check_inhibited_request(request)
     elif request["action"] != "restore-released":
         digests = [request.get("development_artifact_sha256"),
@@ -1770,7 +1786,7 @@ def firmware_session(request, attendance_fd=None):
                     verify_staged_passive_session(owner.conn, key, request["pilot_candidates"][0], request["staged_home"], pi_boot_id())
                 owner.attendance_phase = "bench-entry"
                 options = {}
-                if passive_scope(request):
+                if monitored_scope(request):
                     with owner.conn:
                         owner.conn.execute("CREATE TABLE IF NOT EXISTS inhibited_contact_v1(session TEXT PRIMARY KEY, contact REAL)")
                         owner.conn.execute("INSERT INTO inhibited_contact_v1 VALUES(?,NULL)", (key,))
@@ -2243,6 +2259,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--candidate-commit", action="append", default=[])
     parser.add_argument("--comparison-id", help="Stable UUID for the three LC-001 legacy roundtrips")
     parser.add_argument("--app-mcu-id", help="Single-use attended app-to-MCU suite UUID")
+    parser.add_argument("--attended-c02-id", help="Single use powered C02 session UUID")
+    parser.add_argument("--c02-state", help="Exact released state verified after C01")
     parser.add_argument("--c01-state", help="Initial released state for one inhibited C01 suite only")
     parser.add_argument("--inhibited-pair-state", help="Exact initial released state for the inhibited pair only")
     parser.add_argument("--production-service-id", help="Single-use passive Production service UUID")
@@ -2289,7 +2307,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     timing = SupervisorTiming()
     args = build_parser().parse_args(argv)
     c01 = args.c01_state is not None
-    initial_state = args.c01_state if c01 else args.inhibited_pair_state
+    c02 = args.action == "attended-c02"
+    initial_state = args.c02_state if c02 else args.c01_state if c01 else args.inhibited_pair_state
     if args.operator is None and initial_state is None:
         args.operator = getpass.getuser()
     envelope = args.action == "attended-2019"
@@ -2310,9 +2329,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise FirmwareWorkflowError("Choose one idle session suite")
         idle_id = pilot_contract.idle_session_id(vars(args))
         idle_confirmation = pilot_contract.PRODUCTION_SERVICE_CONFIRMATION if args.production_service_id else pilot_contract.APP_MCU_CONFIRMATION
+        if (c02 != (args.c02_state is not None) or c02 != (args.attended_c02_id is not None)
+                or (c02 and (idle_id is not None or c01 or args.inhibited_pair_state is not None
+                    or not (args.operator or "").strip() or pilot_contract.C02_PARENT is None
+                    or initial_state != pilot_contract.C02_PRIOR["state"]))):
+            raise FirmwareWorkflowError("C02 requires an approved parent, C01 state, operator and exclusive grant")
         if c01 and args.inhibited_pair_state is not None:
             raise FirmwareWorkflowError("Choose one passive grant")
-        if initial_state is not None:
+        if initial_state is not None and not c02:
             if (not args.production_service_id or not re.fullmatch("[0-9a-f]{64}", initial_state)
                     or (pilot_contract.C01_PARENT if c01 else pilot_contract.INHIBITED_PARENT) is None):
                 if c01:
@@ -2430,7 +2454,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 plan = local_pilot_images(args.candidate_commit, args.released_tag, _git_text(REPO_ROOT, "rev-parse", "HEAD"),
                                           single_candidate=bool(args.pressure_freshness_id or attended or idle_id),
                                           production_service=bool(args.production_service_id),
-                                          inhibited_pair=args.inhibited_pair_state is not None, c01=c01,
+                                          inhibited_pair=args.inhibited_pair_state is not None, c01=c01, c02=c02,
                                           pressure_trains=args.pressure_trains if args.attended_2104_id else None,
                                           reduced_home=args.reduced_home, staged_home=args.staged_home)
                 if regulators and plan[0]["sha256"] != pilot_contract.M45_RECOVERY_IMAGE:
@@ -2445,10 +2469,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.production_service_id:
                 sequence = ["candidate SAFE", "SAFE 1054, 2210, 2090, reject 1049", "same-image SAFE witness", "release SAFE"]
             if initial_state is not None:
-                sequence = pilot_contract.inhibited_plan(plan[0], c01=c01)["sequence"]
+                sequence = pilot_contract.qualification_plan(plan[0], c01=c01, c02=c02)["sequence"]
             if comparison_key:
                 sequence = {1: ["A", "release"], 2: ["B", "release"], 3: ["A", "retest A (UART only)", "release"]}[args.comparison_leg]
-            if attended:
+            if attended and not c02:
                 sequence = ["candidate SAFE", "SAFE capability probe", "head-free motion 2002" if motion else "FULL regulator homes and open-air 2104 with post-idle trace export", "release SAFE"]
                 if args.pressure_trains > 1:
                     sequence = [sequence[0], *(sequence[1:3] * args.pressure_trains), sequence[-1]]
@@ -2634,7 +2658,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 report["pilot_candidates"] = local_pilot_images(args.candidate_commit, args.released_tag, str(local["head"]),
                     single_candidate=bool(args.pressure_freshness_id or attended or idle_id),
                     production_service=bool(args.production_service_id),
-                    inhibited_pair=args.inhibited_pair_state is not None, c01=c01,
+                    inhibited_pair=args.inhibited_pair_state is not None, c01=c01, c02=c02,
                     pressure_trains=args.pressure_trains if args.attended_2104_id else None, reduced_home=args.reduced_home, staged_home=args.staged_home)
                 report["pilot_expires_utc"] = args.pilot_expires_utc
                 if args.action in pilot_contract.APP_PRESSURE:
@@ -2714,8 +2738,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if initial_state is not None:
             if pre_remote["firmware_state"]["sha256"] != initial_state:
                 raise FirmwareWorkflowError("Inhibited initial state changed after preflight")
-            plan = pilot_contract.inhibited_plan(report["pilot_candidates"][0], c01=c01)
-            request["c01" if c01 else "inhibited_pair"] = dict(plan=plan, released_state=initial_state)
+            plan = pilot_contract.qualification_plan(report["pilot_candidates"][0], c01=c01, c02=c02)
+            request["c02" if c02 else "c01" if c01 else "inhibited_pair"] = dict(plan=plan, released_state=initial_state)
             pilot_contract.check_inhibited_request(request)
             report["inhibited_grant_sha256"] = hil_digest(pilot_contract.candidate_grant(request, 1))
             workflow._atomic_json(report_path, report)
@@ -2797,16 +2821,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             else "failed"
         )
         if initial_state is not None and report["status"] == "passed":
-            if (remote_result["production_service"]["parent"]["grant"] != report["inhibited_grant_sha256"]
+            if (remote_result["attended_c02" if c02 else "production_service"]["parent"]["grant"] != report["inhibited_grant_sha256"]
                     or remote_result["attendance"]["status"] != "live"):
-                raise FirmwareWorkflowError("Changed inhibited grant or lost attendance")
-            if c01:
+                raise FirmwareWorkflowError("Changed qualification grant or lost attendance")
+            if c01 or c02:
                 sys.path.insert(0, str(REPO_ROOT))
                 from tools.qualification.hil.inhibited_evidence import replay
                 try:
-                    replay(remote_result, plan, idle_id, args.operator.strip(), post_remote["firmware_state"]["sha256"])
+                    replay(remote_result, plan, attended_id if c02 else idle_id, args.operator.strip(), post_remote["firmware_state"]["sha256"])
                 except (KeyError, TypeError, ValueError) as exc:
-                    raise FirmwareWorkflowError(f"C01 release or evidence verification failed: {exc}") from exc
+                    raise FirmwareWorkflowError(f"Qualification release or evidence verification failed: {exc}") from exc
         if pilot and report["status"] == "passed":
             pilot_contract.campaign_startup(remote_result, args.action, report["pilot_candidates"][0]["sha256"],
                                             production_service=bool(args.production_service_id))

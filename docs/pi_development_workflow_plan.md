@@ -1464,7 +1464,7 @@ The C01 scope permits two read-only watchdog samples, one conditional
 installation of the exact reviewed Pressure v3 build, one passive suite
 and v1.3.1 restoration. No intervening application reset, retry, second
 suite, powered work or app launch is included. The pin starts empty.
-C02 remains preview-only. An earlier paired run cannot qualify this build.
+A C01 pin cannot admit C02. An earlier paired run cannot qualify this build.
 
 1. Review the [offline previews](../README.md#multi-candidate-safe-pilot).
    Require the exact digest and build stamp. Confirm a single untagged
@@ -1520,10 +1520,55 @@ C02 remains preview-only. An earlier paired run cannot qualify this build.
    Keep the original `roundtrip.json`, `timing.json`,
    Pi `c01.json` and journal. Unverified recovery blocks both applications.
 
-C02 requires owner review of the actual C01 result and restored state
-on this image. The next review must bind that evidence to a separate
-open-air fixture, one fresh grant and one monitored train before adding
-a powered route. The ordinary 2104 command does not accept this image.
+### C02 on LC-001
+
+[HIL-8E.6](hil_8e6_c02.md) reserves one attended open-air train on the
+same Pressure v3 bytes as the successful C01 repeat. This is a separate
+powered setup. The ordinary 2104 command cannot use these bytes.
+
+1. Review C01 transaction `ffaf0522-fafe-4e6e-b60b-7c119be7e1ad` and its
+   verified restored state. Check both [offline previews](../README.md#multi-candidate-safe-pilot)
+   on the clean, untagged image-only stage. Both must be closed. Only
+   after explicit approval of this stage may a bench-only child set
+   `C02_PARENT` to the full stage ID in `tools/hil_pilot_contract.py`.
+   Require exactly that one-line change, both passive pins empty and
+   only C02 admitted. Leave the integration branch closed.
+2. Obtain publication and shared checkout approval. Publish only that
+   bench branch. Run Status, Sync, Validate and the
+   [bench lock trial](#lc-001-bench-mode) on the approved revision.
+   Verify the sole CP2102, protected checkout, store, released state
+   and normal access after the trial. An intervening session, Pi reboot
+   or changed C01 state stops this route. Never edit the journal.
+3. Obtain a fresh operator name and the exact grant below. Confirm the
+   sole Octopus on USB 3-1, unchanged BOOT, RESET and UART wiring, both
+   sensors and CP2102 connected, both outlets unobstructed and open to
+   air, no heads or reagent, gripper empty, pressure ambient, switches
+   released, both syringes free to home and safe venting and reset.
+   Close Chromium, apps, updaters and viewers. Enable both regulator
+   drives only when safe after preflight. Remain present through
+   restoration. Stay clear with the E-stop in reach. A lost link may
+   leave motion or pressure active. Use the E-stop immediately for
+   unexpected operation or failure to stop.
+
+   `I authorize a read-only watchdog option check and one attended open-air C02 at 20 Hz on LC-001`
+4. Use the timed runner with `--c02-candidate` at the approved HEAD,
+   the confirmed Pi host and SSH identity, a new UUID, external output
+   directory, operator, confirmation, UTC expiry and `--execute`.
+   The 45-minute maximum includes ten minutes reserved for recovery.
+   Allow at least 960 seconds of work time before installation. The
+   grant covers two read-only watchdog samples, a conditional Pressure
+   v3 install, idle SAFE, one 2149 SAFE probe and one 2149 FULL with
+   both homes and ten dry print/refuel pairs at requested 20 Hz,
+   1.0/0.5 psi and 1300/3000 µs. It includes debug capture and automatic
+   v1.3.1 restoration with SAFE checks. Even an option refusal may
+   require release recovery. No application reset, retry or app launch.
+5. Inspect the [evidence checks](hil_8e6_c02.md#shared-lifecycle-and-powered-boundary),
+   operator observations and final independent Status. Retain
+   `timing.json`, `roundtrip.json`, the Pi's `c02.json`, raw item
+   reports, recorder log and journal. Hold for owner review before
+   advancing. On interruption follow the
+   [original transaction procedure](#pi-session-ownership-expiry-and-reconnect).
+   Unverified restoration blocks both applications.
 
 ### Inhibited pair on LC-001
 

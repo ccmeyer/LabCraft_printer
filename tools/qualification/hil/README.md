@@ -60,6 +60,13 @@ raw simulated inputs again and ignores any prior verdict. Exit 2 requires
 review and blocks the next campaign. Exit 1 includes unverified recovery.
 The simulation has no device access, candidate or live grant.
 
+For the separate hardware workflow see the
+[C02 procedure](../../../docs/pi_development_workflow_plan.md#c02-on-lc-001).
+The [powered worker](c02.py) uses the existing 2149 collector under the
+monitored owner. It shares the pressure and recorder checks in
+[qualification.py](qualification.py) with the simulated rehearsal.
+A simulated result can never supply the C01 predecessor.
+
 ## Inhibited pair integration
 
 [HIL-8D.2](../../../docs/hil_8d1_inhibited_pair.md#hil-8d2-bench-review)

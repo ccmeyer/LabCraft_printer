@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-  [ValidateSet("Roundtrip", "Safe-Pilot", "Attended-2002", "Attended-2019", "Attended-2104", "Attended-Print", "Attended-Startup", "Attended-Sustained", "Attended-Regulators", "Pilot-Lock-Status", "Restore-Released", "Activate-Development")]
+  [ValidateSet("Roundtrip", "Safe-Pilot", "Attended-2002", "Attended-2019", "Attended-2104", "Attended-C02", "Attended-Print", "Attended-Startup", "Attended-Sustained", "Attended-Regulators", "Pilot-Lock-Status", "Restore-Released", "Activate-Development")]
   [string]$Action = "Roundtrip",
   [Parameter(Mandatory = $true)]
   [string]$PiHost,
@@ -28,6 +28,8 @@ param(
   [string]$ProductionServiceId = "",
   [string]$InhibitedPairState = "",
   [string]$C01State = "",
+  [string]$AttendedC02Id = "",
+  [string]$C02State = "",
   [string]$PressureFreshnessId = "",
   [string]$Attended2019Id = "",
   [string]$AttendedPrintId = "",
@@ -47,7 +49,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-if ($Action -in @("Safe-Pilot", "Attended-2002", "Attended-2019", "Attended-2104", "Attended-Print", "Attended-Startup", "Attended-Sustained", "Attended-Regulators") -and -not $PSBoundParameters.ContainsKey("ReleasedTag")) {
+if ($Action -in @("Safe-Pilot", "Attended-2002", "Attended-2019", "Attended-2104", "Attended-C02", "Attended-Print", "Attended-Startup", "Attended-Sustained", "Attended-Regulators") -and -not $PSBoundParameters.ContainsKey("ReleasedTag")) {
   throw "Safe-Pilot requires the explicitly granted recovery release tag."
 }
 $wrapperClock = [Diagnostics.Stopwatch]::StartNew()
@@ -92,6 +94,14 @@ if ($DryRun.IsPresent) {
 }
 if ($AppMcuId) {
   $arguments += @("--app-mcu-id", $AppMcuId)
+}
+if ($Action -eq "Attended-C02" -or $PSBoundParameters.ContainsKey("AttendedC02Id") -or $PSBoundParameters.ContainsKey("C02State")) {
+  if ($Action -ne "Attended-C02" -or -not $AttendedC02Id -or $C02State -cnotmatch '^[0-9a-f]{64}$' -or
+      -not $PSBoundParameters.ContainsKey("Operator") -or [string]::IsNullOrWhiteSpace($Operator) -or
+      $ProductionServiceId -or $C01State -or $InhibitedPairState) {
+    throw "C02 requires its own operator, session and verified C01 release."
+  }
+  $arguments += @("--attended-c02-id", $AttendedC02Id, "--c02-state", $C02State)
 }
 if ($PSBoundParameters.ContainsKey("C01State")) {
   if ($PSBoundParameters.ContainsKey("InhibitedPairState") -or -not $PSBoundParameters.ContainsKey("Operator") -or

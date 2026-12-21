@@ -150,9 +150,25 @@ def check_service(case, run):
             "Invalid service exit code or unexpected trace")
 
 
+def verify_observer(item):
+    observer = item["observer"]
+    data = base64.b64decode(observer["log"], validate=True)
+    errors = base64.b64decode(observer["diagnostics"], validate=True)
+    require(type(observer["pid"]) is int and observer["pid"] > 0 and data
+            and observer["holder"] == dict(adapter=data.splitlines()[0].decode(), sole_reader=observer["pid"])
+            and 0 <= observer["ready"] - observer["started"] < 15, "Missing CP2102 holder evidence")
+    require(0 < len(data) <= 1048576 and not errors.strip() and
+            observer["started"] <= observer["ready"] <= item["started"] < observer["closed"]
+            <= observer["started"] + 1000, "Observer error or invalid lifetime")
+    return observer, data
+
+
 def verify_item(parent, item, index, start):
     plan = parent["plan"]
     expected = claim(parent, f"item-{index}", start, start["boot"])
+    if plan["profile"] == contract.C02_SUITE:
+        from .c02 import verify_item as verify_powered
+        return verify_powered(parent, item, expected, start)
     report = unseal(item["service"], item["service_sha256"])
     binding = report["binding"]
     checks = service.analyze(report["cases"])
@@ -169,15 +185,7 @@ def verify_item(parent, item, index, start):
             and item["drain_s"] >= contract.PERF_DRAIN_S,
             "Incomplete drain or changed boot")
     runs = [start["run"], *(c["details"]["run_id"] for c in checks), finish["run"]]
-    observer = item["observer"]
-    data = base64.b64decode(observer["log"], validate=True)
-    errors = base64.b64decode(observer["diagnostics"], validate=True)
-    require(type(observer["pid"]) is int and observer["pid"] > 0 and data
-            and observer["holder"] == dict(adapter=data.splitlines()[0].decode(), sole_reader=observer["pid"])
-            and 0 <= observer["ready"] - observer["started"] < 15, "Missing CP2102 holder evidence")
-    require(0 < len(data) <= 1048576 and not errors.strip() and
-            observer["started"] <= observer["ready"] <= item["started"] < observer["closed"]
-            <= observer["started"] + 1000, "Observer error or invalid lifetime")
+    observer, data = verify_observer(item)
     measured = perf.verify(data, runs, recorder_version=plan["recorder"])
     if plan["profile"] == "c01-passive-v1":
         for case, run in zip(report["cases"], runs[1:-1], strict=True):
@@ -207,7 +215,7 @@ def verify_installation_option(stage, session, boot):
 
 
 def verify_release_startup(raw, prior):
-    """Match v1.3.1 startup to the last verified candidate SAFE on LC-001."""
+    """Match v1.3.1 startup to the last verified candidate boot witness on LC-001."""
     contract.pilot_live_stamp(raw, contract.INHIBITED_RELEASE_STAMP)
     boot = contract.safe_boot_count(raw)
     delta = boot - prior["boot"]
@@ -251,13 +259,17 @@ def verify_release_startup(raw, prior):
 
 
 def verify_c01_close(remote, released_state):
+    return verify_single_close(remote, released_state, c02=False)
+
+
+def verify_single_close(remote, released_state, *, c02):
     """Validate the exact release against the candidate's final same-boot witness."""
-    service_result = remote["production_service"]
+    service_result = remote["attended_c02" if c02 else "production_service"]
     parent = service_result["parent"]
     require(service_result["status"] == "passed" and "reset" not in service_result
-            and parent["plan"]["profile"] == "c01-passive-v1"
+            and parent["plan"]["profile"] == (contract.C02_SUITE if c02 else "c01-passive-v1")
             and parent["plan"]["candidate"]["sha256"] == contract.C01_IMAGE
-            and parent["session"] == remote["transaction_id"], "Unbound C01 service")
+            and parent["session"] == remote["transaction_id"], "Unbound qualification session")
     baseline = verify_baseline(service_result["baseline_evidence"], remote["firmware_state_before"]["sha256"])
     item, = service_result["items"]
     start = verify_entry(item, parent["plan"], baseline, None)
@@ -267,11 +279,11 @@ def verify_c01_close(remote, released_state):
             and candidate["artifact_sha256"] == contract.C01_IMAGE
             and start["sha256"] == candidate["collector_evidence"]["sha256"]
             and start["run"] == service_result["prior_run_id"], "Unverified candidate witness")
-    return _verify_c01_release(remote, released_state, receipt)
+    return _verify_release(remote, released_state, receipt, c02=c02)
 
 
-def _verify_c01_release(remote, released_state, receipt):
-    state, raw, final = _release_records(remote["c01_close"], released_state)
+def _verify_release(remote, released_state, receipt, *, c02):
+    state, raw, final = _release_records(remote["c02_close" if c02 else "c01_close"], released_state)
     stage = remote["stages"][-1]
     collector = stage["collector_evidence"]
     require(state["flash_transaction_id"] == remote["transaction_id"]
@@ -288,7 +300,7 @@ def _verify_c01_release(remote, released_state, receipt):
             and stage["safe_validation"]["report_sha256"] == state["safe_evidence_sha256"]
             and state["flash_evidence_sha256"] == stage["log_sha256"]
             and raw["run_id"] == stage["safe_validation"]["run_id"],
-            "Unbound C01 release evidence")
+            "Unbound qualification release evidence")
     require(raw["run_id"] not in receipt["runs"], "Reused release run")
     verify_release_startup(raw, receipt["witness"])
     return final
@@ -297,15 +309,19 @@ def _verify_c01_release(remote, released_state, receipt):
 def replay(remote, plan, session, operator, released_state):
     """Check the original streams, single-use plan and restored firmware."""
     contract.verify_peak_restoration(remote, contract.INHIBITED_RELEASE, released_state)
-    pair = remote["production_service"]
+    c02 = plan["profile"] == contract.C02_SUITE
+    pair = remote["attended_c02" if c02 else "production_service"]
     parent = pair["parent"]
     c01 = plan["profile"] == "c01-passive-v1"
-    if c01:
-        require(len(pair["items"]) == 1 and "reset" not in pair, "C01 has no second item or reset")
+    if c02:
+        require(parent["baseline"] == contract.C02_PRIOR["state"] and remote["action"] == "attended-c02"
+                and "production_service" not in remote, "Missing C01 restoration or mixed session")
+    if c01 or c02:
+        require(len(pair["items"]) == 1 and "reset" not in pair, "No second item or reset")
     else:
         first, second = pair["items"]
     candidate, release = remote["stages"]
-    expected = contract.inhibited_plan(plan["candidate"], c01=c01)
+    expected = contract.qualification_plan(plan["candidate"], c01=c01, c02=c02)
     require(plan["admitted"] is True and digest(plan) == digest(expected)
             and digest(parent["plan"]) == digest(plan)
             and parent["session"] == remote["transaction_id"] == session and parent["operator"] == remote["operator"] == operator
@@ -350,6 +366,6 @@ def replay(remote, plan, session, operator, released_state):
                     and not set(prior["runs"]).intersection(verified["runs"]), "Stale reader or reused run")
         receipts.append(verified)
         prior = verified
-    if c01:
-        _verify_c01_release(remote, released_state, receipts[0])
+    if c01 or c02:
+        _verify_release(remote, released_state, receipts[0], c02=c02)
     return receipts
