@@ -104,7 +104,7 @@ $run | Select-Object status,items,downloads,resets,recovery,folder
 .\env\Scripts\python.exe -m tools.qualification.hil replay-session $run.folder
 ```
 
-The other profiles are `passive-v1` and `powered-v1`. Both commands that accept a profile
+The other profiles are `passive-v1`, `powered-v1` and `powered-v2`. Both commands that accept a profile
 require its explicit name. There is no arbitrary sequence, repeat count,
 extra action or hardware switch. Exit 0 means a successful preview or a
 fully verified simulation. A skipped item, review, failure or unverified
@@ -115,6 +115,7 @@ directory. Preserve the whole directory to replay the result.
 | --- | --- | --- | --- |
 | `pressure-v1` | Startup and dry vacuum | 200 pairs at requested 20 Hz | Initial SAFE, Qt app with in-memory board, final SAFE |
 | `powered-v1` | C03 startup and dry vacuum | C04 open-air 200 pairs | In-memory SAFE collector, Qt app, post-vent status, closing SAFE and synthetic independent observations |
+| `powered-v2` | C03 startup and dry vacuum | C04 open-air 200 pairs | Same checks with the reviewed v4 identity, shutdown visits and recorder costs |
 | `passive-v1` | Four inhibited service cases | Same four cases on a fresh boot | Initial SAFE, four synthetic collector reports, final SAFE |
 
 For [HIL-8E.2](../../../docs/hil_8e2_simulation.md) substitute `powered-v1`
@@ -123,6 +124,51 @@ directories, parent report and SQLite journal together. The [checks](powered.py)
 require separate simulated sensor and mechanical evidence. The plain UART
 stream alone cannot supply it. Run `tests/test_hil_powered_pair.py` alongside
 the existing batch and interruption suites.
+
+### C03 and C04 with Pressure v4
+
+The current HIL-8F rehearsal runs both Python recipes under one simulated
+owner. Use the following commands in the Windows worktree. All printer
+interfaces are simulated. Keep the session directory for independent replay.
+
+```powershell
+.\env\Scripts\python.exe -B -m tools.qualification.hil preview-session powered-v2
+$run = .\env\Scripts\python.exe -B -m tools.qualification.hil simulate-session powered-v2 | ConvertFrom-Json
+$run | Select-Object status,items,stop,downloads,resets,recovery,folder
+.\env\Scripts\python.exe -B -m tools.qualification.hil replay-session $run.folder
+```
+
+| Step | Expected behavior |
+| --- | --- |
+| Install | Check the [reviewed v4 build](../../../docs/hil_8e7g_c02.md#reviewed-c01), two watchdog samples, exclusive reader, idle startup and 30 SAFE results. |
+| C03 | Home both regulators, check independent targets, stop and restart, enter dry −1 psi refuel once, return to ambient and +0.5 psi, then stop. Eleven stages, 15 commands and zero dispense starts. |
+| Handoff | Verify shutdown, post-vent status, same-boot SAFE, recorder drain and independent fixture evidence. Recheck the sealed result and second reader before a single reset. Require one boot increment and a fresh idle SAFE. |
+| C04 | From a new app session, home, preset 1.0/0.5 psi, enable and set 1,300/3,000 µs widths. Request 200 pairs at 20 Hz once, then stop. Six stages and ten commands. Preserve the 30 s host deadline. |
+| Close | Check 400 timer completions, 399 adjacent intervals, 199 per valve and five peak records. Require a second shutdown witness, one release restoration, release SAFE and independent final status. |
+
+Each of the two logs has entry SAFE, app and closing SAFE generations,
+with 12 shutdown visits each. The profile binds the image and stamp to
+the plan. It checks the retained C04 pulses and minimum time for the
+other starts against vent opening on the same MCU clock. It retains the
+[app timing and resource limits](../../../docs/hil_8e1_powered_session.md#hil-8e2-exit-criteria).
+An unresolved C03 review, a failed handoff or an uncertain reset prevents
+C04. The C02 venting exception requires its ten-pair trace and export
+snapshots. It cannot waive a rejected app sample.
+
+**Before considering hardware**, resolve the [predecessor decision](../../../docs/hil_8e7g_c02.md#lc-001-result)
+and [joint review](../../../docs/hil_8e1_powered_session.md#qualification-order).
+C01 passed. C02 passed offline with a venting note and has no original
+pass receipt. Keep both records. The simulator cannot authorize either app
+on the v4 image. The real UART lacks conversion IDs, and the simulator
+supplies independent standstill, switch and valve observations. No
+automatic powered reset is available. If the dry vacuum and open-air
+setups require a physical change or clearance cannot be established,
+plan separately restored campaigns. The [handoff criteria](../../../docs/hil_8e1_powered_session.md#what-must-be-true-before-resetting)
+and [time allowances](../../../docs/hil_8e2_simulation.md#time-and-cancellation)
+remain in force for review.
+
+Use `powered-v1` for the previous v3 rehearsal. Removing `powered-v2`
+and its matching Production rebuild together withdraws this preparation.
 
 ### What a pass covers
 
@@ -152,7 +198,7 @@ the existing batch and interruption suites.
 
 The [bench fixture](../../../tests/fakes/hil_batch.py) supplies machine
 identity, protected state, transfer and reset evidence, physical conditions,
-SAFE reports, service observations and Pressure v3 recorder data. The
+SAFE reports, service observations and Pressure v3 or v4 recorder data. The
 app path uses real controller methods and a simulated serial peer.
 The fixture derives status totals from the simulated stream. Independent
 instrument coverage, cable behavior, real heartbeat transport, fixture safety,
@@ -161,9 +207,9 @@ physical reset provenance and measured savings still need separate proof.
 The 2,700 s ceiling includes 600 s reserved for recovery. The original
 `pressure-v1` simulation uses a provisional 340 s transition including SAFE.
 Together with installation and both app budgets that leaves 60 s of slack.
-The newer `powered-v1` uses 390 s for each setup, 600 s per app including
+Both powered profiles use 390 s for each setup, 600 s per app including
 its closing checks and 60 s for handoff. Keep the existing one-action
-powered workflow. Neither profile supplies measured Pi timing or authority.
+powered workflow. No simulation supplies measured Pi timing or authority.
 
 Run `.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests/test_hil_batch.py')`
 for the original offline session tests. Include

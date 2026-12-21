@@ -11,16 +11,20 @@ def pulse_stamp(start_us):
     return (ORIGIN + 50000 + start_us) % 2**32
 
 
-def window(identity, spike):
-    gap = "0,19992" if spike else f"{ORIGIN},{ORIGIN+10000}"
-    yield (f"vent {identity} origin_us={ORIGIN} end_us=500000 open_us=4294962296,4294962306 "
-           f"close_us=495000,495010 gap_us={gap}")
+def window(identity, spike, *, origin=ORIGIN, first=0, ambient=False):
+    # The first post-open print visit can land on either side of TIM5 wrap.
+    opened = (first - 5000) % 2**32
+    gap = "0,19992" if spike else f"{origin},{origin+10000}"
+    yield (f"vent {identity} origin_us={origin} end_us={first+500000} open_us={opened},{opened+10} "
+           f"close_us={first+495000},{first+495010} gap_us={gap}")
     for port in range(2):
         values = ([2075, 2075, 1700, 1640, 1640, 1640] if port else
                   [2512, 2512, 2022, 2287 if spike else 1950, 1900, 1710])
+        if ambient:
+            values = [1638] * 6
         previous = values[0]
         for slot, word in enumerate(values):
-            time = (slot-2)*10000 + 4000*port
+            time = first + (slot-2)*10000 + 4000*port
             if spike and not port and slot == 4:
                 time -= 8
             reason = 3 if spike and port == 0 and slot == 3 else 0
@@ -28,6 +32,33 @@ def window(identity, spike):
             yield (f"visit {identity} port={port} slot={slot} us={time % 2**32} "
                    f"raw={word},{previous},{committed} reason={reason} pin={2 if slot >= 2 else 0}")
             previous = committed
+
+
+def app_windows(data):
+    """Add v4 shutdown rows to the three synthetic 16 s app recorder generations."""
+    rows = []
+    for line in data.decode("ascii").splitlines():
+        if not line.startswith("[Perf] "):
+            rows.append(line)
+            continue
+        body = line.split(" ", 2)[2]
+        if body.startswith("begin "):
+            identity = " ".join(body.split()[2:4])
+            body = f"begin v=4 {identity} ms=16000 flags=0"
+            number = 0
+        if body.startswith(("freshP ", "freshR ")):
+            body = body.split()[0] + " n=1599 us=10000,10000,10000 bins=0,0,1599,0,0,0"
+        if body.startswith("critical sample "):
+            body = "critical sample n=3200 us=4,4,6"
+        if body.startswith("updates "):
+            # The synthetic 400-pulse train starts 1 s after origin and wraps once.
+            for entry in window(identity, False, origin=2**32-6000001, first=9499999,
+                                ambient=not identity.endswith("generation=2")):
+                rows.append(f"[Perf] {number} {entry}")
+                number += 1
+        rows.append(f"[Perf] {number} {body}")
+        number += 1
+    return ("\n".join(rows) + "\n").encode()
 
 
 def shutdown_log(ids, *, spike=False, passive=False):

@@ -174,6 +174,21 @@ def c02_vent_spike(sessions, visit_limit_us):
                 through_export_gap_us=after["gap0_us"], rejection=event)
 
 
+def check_sustained(shutdown, windows, gaps):
+    """Bound the 400 starts by the app recording and first vent on the same timer."""
+    origin = shutdown["origin_us"]
+    vent = (shutdown["ports"][0]["open_us"] - origin) % 2**32
+    phase = gaps["phase"]
+    # The recorded mean rounds down. The five peak rows give individual
+    # timestamps, including the exact interval ending at each retained pulse.
+    require(phase["n"] == 399 and phase["n"] * phase["mean_us"] < vent)
+    for window in windows.values():
+        for row in window["ending_pulses"]:
+            tick = (row["start_us"] - origin) % 2**32
+            require((row["ordinal"] - 2) * phase["min_us"] + row["gap_us"] <= tick)
+            require(tick + (400 - row["ordinal"]) * phase["min_us"] < vent)
+
+
 def check_train(shutdown, points, windows, gaps):
     """Keep the pulse observations before idle and shutdown on the same clock."""
     origin = shutdown["origin_us"]

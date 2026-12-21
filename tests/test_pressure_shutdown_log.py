@@ -22,6 +22,33 @@ def decode(raw, build=BUILD):
     return log.verify(raw, IDS, open_air=True, export_points=True, recorder_version=4, recorder_build=build)
 
 
+def test_v4_sustained_requires_all_pulses_before_shutdown():
+    from tests.fakes.pressure_log import peak_fixture
+    from tests.fakes.pressure_shutdown import app_windows
+
+    raw, _ = peak_fixture(IDS, sent=(3, 3), nominal=True)
+    data = app_windows(raw.encode())
+
+    def read(stream):
+        return log.verify(stream, IDS, app_pairs=200, recorder_version=4, recorder_build=BUILD)
+
+    result = read(data)
+    full = result["sessions"][1]
+    assert full["starts"] == [200, 200] and full["intervals"]["phase"]["n"] == 399
+    assert sum(len(w["ending_pulses"]) for w in full["peak_windows"].values()) == 5
+    # Translate the five retained peaks together, preserving all interval lengths.
+    import re
+    for offset in (-2000000, 6000000):
+        changed = re.sub(rb"start_us=(\d+)",
+                         lambda m: b"start_us=" + str((int(m[1]) + offset) % 2**32).encode(), data)
+        with pytest.raises(ValueError, match="shutdown evidence"):
+            read(changed)
+    with pytest.raises(ValueError):
+        read(data.replace(b"begin v=4", b"begin v=3", 1))
+    with pytest.raises(ValueError):
+        read(data.replace(b"done=400", b"done=399"))
+
+
 def test_shutdown_replay_retains_exact_rejection_and_gap_across_wrap():
     raw = capture()
     with pytest.raises(log.RejectedSamples) as err:

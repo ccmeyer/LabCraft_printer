@@ -13,7 +13,9 @@ from .. import app_pressure_report as pressure, production_service as service
 from . import attended
 
 POWERED = "powered-v1"
-PROFILES = ("pressure-v1", "passive-v1", POWERED)
+POWERED_V2 = "powered-v2"
+POWERED_PROFILES = (POWERED, POWERED_V2)
+PROFILES = ("pressure-v1", "passive-v1", *POWERED_PROFILES)
 RELEASE = ["v1.3.1", "ff40b46ff1a3273d6996bfafda04fea0f5971feac3563eef0468a900fc08fb45"]
 INSTALL, RESTORE, RESET, MAXIMUM = 340, 340, 340, 2700
 RECOVERY = contract.PILOT_RECOVERY_RESERVE_S
@@ -28,9 +30,9 @@ def require(ok, message):
 
 def preview(profile):
     require(__debug__ and profile in PROFILES, "Unknown or disabled simulation profile")
-    if profile == POWERED:
+    if profile in POWERED_PROFILES:
         from .powered import configure
-        return configure(preview("pressure-v1"))
+        return configure(preview("pressure-v1"), profile)
     active = profile == "pressure-v1"
     if active:
         items = [dict(attended.select(action).preview(), action=action, mode="simulation", seconds=680)
@@ -187,7 +189,7 @@ class Permit:
         check_owner(self.db, self.bound, now)
         require(row and 0 <= now - row[0] < 3 and now < row[1], "Stale or revoked worker")
         plan = self.bound["plan"]
-        if plan["profile"] == POWERED and self.key[1] != ORDER[1]:
+        if plan["profile"] in POWERED_PROFILES and self.key[1] != ORDER[1]:
             require(now < row[1] - (plan["items"][0]["seconds"] - plan["app_s"]),
                     "App runtime exhausted, leave time for closure")
 

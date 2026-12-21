@@ -20,11 +20,31 @@ def read(result):
     return folder, json.loads((folder / "session.json").read_bytes())
 
 
-@pytest.fixture(scope="module")
-def pair():
-    result = sim.simulate_session(batch.POWERED)
+@pytest.fixture(scope="module", params=batch.POWERED_PROFILES)
+def pair(request):
+    result = sim.simulate_session(request.param)
     assert result["status"] == "passed", result
     return read(result)
+
+
+def test_v4_pair_is_offline_and_cannot_mix_predecessors(monkeypatch):
+    bound = batch.grant(batch.POWERED_V2, str(uuid4()), 0)
+    plan = bound["plan"]
+    assert plan["recorder"] == 4 and plan["reviewed_source"] == contract.C01_SOURCE
+    assert (plan["image"], plan["stamp"]) == contract.SHUTDOWN_REVIEW_BUILD
+    assert not plan["admitted"] and not plan["standalone"] and plan["authority"] == "offline only"
+    assert plan["items"] == batch.preview(batch.POWERED)["items"]
+    assert batch.reserve(bound, "install") == 2040
+    for item in plan["items"]:
+        with pytest.raises(ValueError):
+            contract.app_pressure_preview(item["action"], plan["image"])
+    for edit in (dict(admitted=True), dict(recorder=3), dict(profile=batch.POWERED),
+                 dict(stamp=powered.STAMP), dict(image=contract.POWERED_REVIEW_IMAGE)):
+        with pytest.raises(ValueError, match="Changed session plan"):
+            batch.validate(dict(bound, plan=dict(plan, **edit)))
+    monkeypatch.setattr(contract, "C02_PRIOR_BUILD", ("0"*64, plan["stamp"]))
+    with pytest.raises(ValueError, match="identity"):
+        batch.preview(batch.POWERED_V2)
 
 
 def test_frozen_profiles_and_no_standalone_authority(monkeypatch):
@@ -113,7 +133,15 @@ def test_witness_and_independent_replay(pair):
         assert witness["safe"]["startup_reset_report"] is None
         assert witness["window"]["run"] == item["runs"][2]
         assert witness["worker"] > 0 and witness["drain_ms"] >= 1100
-        assert len((folder / f"item-{i}" / "pressure-performance.log").read_bytes().split(b"begin v=3")) == 4
+        version = result["grant"]["plan"]["recorder"]
+        data = (folder / f"item-{i}" / "pressure-performance.log").read_bytes()
+        assert data.count(f"begin v={version} ".encode()) == 3
+        if version == 4:
+            recorder = item["assessment"]["recorder"]
+            assert recorder["version"] == version and recorder["bytes"] == len(data)
+            assert [r["visits"] for r in recorder["generations"]] == [12, 12, 12]
+            assert [r["run"] for r in recorder["generations"]] == item["runs"]
+            assert len(item["assessment"]["peak_windows"]) == (0 if i == 1 else 3)
     assert result["recovery"]["independent_status"]["access"] == "released"
 
 
@@ -263,7 +291,7 @@ def test_interruption_stops_progress_and_preserves_custody(monkeypatch, pair, fa
     monkeypatch.setattr(batch.Permit, "spend_reset", revoke)
     monkeypatch.setattr(bench, "start", pulse)
     monkeypatch.setattr(bench, "restore", close)
-    result = sim.simulate_session(batch.POWERED)
+    result = sim.simulate_session(pair[1]["grant"]["plan"]["profile"])
     folder, report = read(result)
     original = hil.hil_lookup(folder, report["grant"]["session"])
     assert result["status"] == "failed" and result["stop"], result
@@ -326,8 +354,10 @@ def test_independent_policy_rejects_even_resealed_changes(pair, change):
     elif change == "missing-ack":
         witness["safe"]["host_checks"].pop(1)
     from tools.pressure_performance_log import verify
+    plan = bound["plan"]
+    build = (plan["image"], plan["stamp"]) if plan["recorder"] == 4 else None
     sessions = verify(pair[0] / "item-1/pressure-performance.log", first["runs"],
-                      app_pairs=0, recorder_version=3)["sessions"]
+                      app_pairs=0, recorder_version=plan["recorder"], recorder_build=build)["sessions"]
     assert powered.check_collector(original["items"][0]["witness"]["safe"]) == 138
     with pytest.raises(ValueError):
         powered.check_witness(bound, start, witness, 1, sessions)

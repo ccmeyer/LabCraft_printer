@@ -8,7 +8,7 @@ from tools import firmware_safe_hil as safe, hil_pilot_contract as contract, pre
 from tools.pi_hil_session import hil_lookup
 from .. import app_pressure_report as pressure, production_service as service
 from . import attended, peaks, replay
-from .batch import ORDER, POWERED, RELEASE, SOURCE, binding, digest, receipt, require, validate
+from .batch import ORDER, POWERED_PROFILES, RELEASE, SOURCE, binding, digest, receipt, require, validate
 
 MAX_CAPTURE = 1024 * 1024
 RELEASE_STAMP = contract.INHIBITED_RELEASE_STAMP
@@ -34,7 +34,7 @@ def check_start(bound, start, index, previous=None):
             and start["approval"] == digest(bound)
             and start["image"] == plan["image"] and start["observer"] == f"reader-{index}"
             and start["downloads"] == 1 and start["ready"] is True, "Wrong image or observer")
-    if plan["profile"] == POWERED:
+    if plan["profile"] in POWERED_PROFILES:
         from .powered import check_entry
         check_entry(bound, start, index, previous)
     else:
@@ -63,7 +63,7 @@ def check_item(folder, bound, start, claim, witness):
     item = bound["plan"]["items"][index-1]
     boot = start["boot"]
     require(claim == binding(bound, ORDER[2*(index-1)], boot, start), "Mismatched child binding")
-    if bound["plan"]["profile"] != POWERED:
+    if bound["plan"]["profile"] not in POWERED_PROFILES:
         check_safe(witness["safe"], boot, bound["plan"]["stamp"], CAUSES[index-1])
     else:
         from .powered import check_file
@@ -75,7 +75,9 @@ def check_item(folder, bound, start, claim, witness):
             and witness["capture_ms"] >= witness["drain_ms"] >= 1100
             and witness["request"] == claim["request"], "Incomplete observer handoff")
     log = folder / "pressure-performance.log"
-    require(0 < log.stat().st_size <= MAX_CAPTURE, "Invalid recorder size")
+    require(log.is_file() and not log.is_symlink() and 0 < log.stat().st_size <= MAX_CAPTURE,
+            "Invalid recorder size")
+    recording = log.read_bytes()
     data = (folder / "events.jsonl").read_bytes()
     identity, *events = [json.loads(line) for line in data.splitlines()]
     require(identity == claim, "Wrong events owner")
@@ -90,9 +92,13 @@ def check_item(folder, bound, start, claim, witness):
         pairs = None
         runs = [row["details"]["run_id"] for row in checks]
     ids = [start["safe"]["run_id"], *runs, witness["safe"]["run_id"]]
-    measured = pressure_performance_log.verify(log, ids, app_pairs=pairs, recorder_version=3)
+    plan = bound["plan"]
+    version = plan["recorder"]
+    build = (plan["image"], plan["stamp"]) if version == 4 else None
+    measured = pressure_performance_log.verify(recording, ids, app_pairs=pairs, recorder_version=version,
+                                               recorder_build=build)
     sessions = measured["sessions"]
-    if bound["plan"]["profile"] == POWERED:
+    if bound["plan"]["profile"] in POWERED_PROFILES:
         from .powered import check_witness
         check_witness(bound, start, witness, index, sessions)
     screening = peaks.screen_campaign(sessions, app=app)
@@ -103,6 +109,9 @@ def check_item(folder, bound, start, claim, witness):
         require(observed == sessions[1]["sent"], "App and recorder status totals differ")
         verdict = replay.assess(trial.case, trial.plan, events, checks, sessions[1], synthetic=True)
         verdict["review"].extend(screening["review"])
+        if version == 4:
+            from .inhibited_evidence import recorder_costs
+            verdict["recorder"] = recorder_costs(measured, recording, witness["drain_ms"] / 1000)
     if verdict["status"] == "passed" and verdict["review"]:
         verdict["status"] = "review"
     return dict(claim=claim, boot=boot, status=verdict["status"], assessment=verdict,
@@ -115,7 +124,7 @@ def check_restore(bound, recovery):
             and recovery["release"] == RELEASE and recovery["readback"] == RELEASE[1]
             and recovery["request"] == "close" and recovery["final_status"] == "released"
             and recovery["protected"] == bound["protected"], "Release verification failed")
-    if bound["plan"]["profile"] == POWERED:
+    if bound["plan"]["profile"] in POWERED_PROFILES:
         raw = recovery["safe"]
         safe.validate_safe_report(raw)
         contract.pilot_live_stamp(raw, RELEASE_STAMP)
@@ -147,7 +156,7 @@ def verify(folder, report):
     require(report["recovery"]["boot"] == prior["boot"] + 1, "Release boot did not advance once")
     captured = sum(item["witness"]["capture_ms"] for item in report["items"])
     require(1000 * report["elapsed_s"] >= captured, "Elapsed time shorter than both captures")
-    if bound["plan"]["profile"] == POWERED:
+    if bound["plan"]["profile"] in POWERED_PROFILES:
         from .powered import check_file, check_recovery
         check_recovery(report["recovery"], prior)
         check_file(folder / "release.json", report["recovery"])
@@ -168,7 +177,7 @@ def replay_session(folder):
                 [("candidate-1", "candidate", "complete"), ("close", "restore", "complete")],
                 "Wrong transfer history")
         first, last = original["requests"]
-        if bound["plan"]["profile"] == POWERED:
+        if bound["plan"]["profile"] in POWERED_PROFILES:
             from .powered import check_timeline
             check_timeline(report, first, last)
         require(bound["started"] <= first["started_boottime_s"] <= first["completed_boottime_s"]
@@ -180,7 +189,7 @@ def replay_session(folder):
             rows = db.execute("""SELECT step,heartbeat,deadline FROM simulated_work_v1
                 WHERE session=? ORDER BY rowid""", (bound["session"],)).fetchall()
             require([r[0] for r in rows] == list(ORDER), "Incomplete work journal")
-            if bound["plan"]["profile"] == POWERED:
+            if bound["plan"]["profile"] in POWERED_PROFILES:
                 workers = db.execute("""SELECT parent,worker FROM simulated_work_v1
                     WHERE session=? ORDER BY rowid""", (bound["session"],)).fetchall()
                 pid = workers[1][0]

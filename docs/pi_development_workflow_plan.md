@@ -1376,6 +1376,14 @@ hosts. No timed pilot, app permit or development action can redeem the
 simulation. Retain separate powered campaigns pending verified post-vent
 evidence, time bounds and explicit review of the shared fixture.
 
+[HIL-8F](../tools/qualification/hil/README.md#c03-and-c04-with-pressure-v4)
+rehearses both app cases using the C01/C02 v4 build identity. The
+[C02 review](hil_8e7g_c02.md#lc-001-result) closes the venting investigation.
+Its offline assessment does not supply the missing original C02 receipt.
+Keep the [qualification order](hil_8e1_powered_session.md#qualification-order)
+and the current hardware restrictions. The v4 image remains unavailable
+to standalone app commands.
+
 [HIL-8E.3a](hil_8e3a_qualification.md) rehearses C01 and C02 offline.
 Its synthetic evidence cannot grant a session or select an image. Before
 a powered C02, require a separately reviewed C01 pass and verified release

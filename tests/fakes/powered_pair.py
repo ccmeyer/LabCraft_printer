@@ -195,7 +195,8 @@ class PoweredBench(Bench):
 
     def entry(self, index, extra):
         self.run = int(digest([self.owner.id, index])[:7], 16) + 1
-        raw, _ = collect(self.observer.parent, "entry", self.boot, self.run, index, self.watch)
+        raw, _ = collect(self.observer.parent, "entry", self.boot, self.run, index, self.watch,
+                         stamp=self.bound["plan"]["stamp"])
         idle, = [c for c in raw["host_checks"] if c["name"] == "passive_startup_status"]
         self.capture["entry"] = self.owner.clock()
         return dict(status="passed", observer=self.reader, ready=True, approval=digest(self.bound),
@@ -210,6 +211,9 @@ class PoweredBench(Bench):
 
     def recording(self, index, events):
         data = super().recording(index, events)
+        if self.bound["plan"]["recorder"] == 4:
+            from .pressure_shutdown import app_windows
+            data = app_windows(data)
         before, final = data.rsplit(b"[Perf] 0 begin", 1)
         final = final.replace(b"attempts=1,1 sent=1,1", b"attempts=3,3 sent=3,3")
         for key, n in (("freshP", 6), ("freshR", 6), ("statusTx", 6), ("statusGap", 5)):
@@ -234,7 +238,8 @@ class PoweredBench(Bench):
         batch.check_owner(self.owner.conn, self.bound, began,
                           batch.reserve(self.bound, claim["step"]) - plan["app_s"] - plan["drain_s"])
         check()
-        raw, window = collect(self.observer.parent, "witness", self.boot, self.run + 9, index, check)
+        raw, window = collect(self.observer.parent, "witness", self.boot, self.run + 9, index, check,
+                              stamp=plan["stamp"])
         check()
         done = self.owner.clock()
         time.sleep(plan["drain_s"])

@@ -44,7 +44,7 @@ def _child(owner, bound, bench, folder, claim, start):
         bench.contact()
         bench.identity(bound, bound["plan"]["image"])
         bench.require_reader(folder)
-        if bound["plan"]["profile"] == batch.POWERED:
+        if bound["plan"]["profile"] in batch.POWERED_PROFILES:
             bench.watch()
             batch.require(owner.clock() - bench.app_started < bound["plan"]["app_s"], "App deadline")
         batch.require(bench.boot == start["boot"], "Unexpected boot during workload")
@@ -93,13 +93,13 @@ def _reset(owner, bound, previous, bench, report):
     with batch.locked(owner.conn):
         bench.contact()
         permit.check(spent=True)
-        if bound["plan"]["profile"] == batch.POWERED:
+        if bound["plan"]["profile"] in batch.POWERED_PROFILES:
             proof.recheck_item(bench.folder / "item-1", bound, report["installation"], previous)
             bench.require_reader(bench.folder / "item-2")
             batch.check_owner(owner.conn, bound, owner.clock(), batch.reserve(bound, "reset-only"))
             permit.check(spent=True)
         result = bench.start(bound, 2, claim=claim)
-    if bound["plan"]["profile"] == batch.POWERED:
+    if bound["plan"]["profile"] in batch.POWERED_PROFILES:
         result = bench.entry(2, result)
     report["reset"] = result
     try:
@@ -114,7 +114,7 @@ def _reset(owner, bound, previous, bench, report):
 
 def _exercise(owner, bound, folder, bench, result):
     plan = bound["plan"]
-    powered = plan["profile"] == batch.POWERED
+    powered = plan["profile"] in batch.POWERED_PROFILES
     image = plan["image"]
     batch.initialize(owner)
     previous = None
@@ -195,7 +195,7 @@ def simulate_session(profile):
     with hil.PiHilSession.open(folder, bound["session"], bound, boot=bound["boot"],
                                clock=time.monotonic, duration=batch.MAXIMUM, reserve=batch.RECOVERY,
                                recovery_binding={"release": batch.RELEASE}) as owner:
-        if profile == batch.POWERED:
+        if profile in batch.POWERED_PROFILES:
             from tests.fakes.powered_pair import PoweredBench
             bench = PoweredBench(owner, bound, folder)
         else:
@@ -217,7 +217,7 @@ def simulate_session(profile):
                                              lambda: bench.restore(bound), timeout_s=batch.RESTORE)
                     result["recovery"] = recovery
                     proof.check_restore(bound, recovery)
-                    if profile == batch.POWERED:
+                    if profile in batch.POWERED_PROFILES:
                         from .powered import check_file, check_recovery
                         check_file(folder / "release.json", recovery)
                         check_recovery(recovery, bench.previous)

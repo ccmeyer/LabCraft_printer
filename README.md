@@ -869,6 +869,9 @@ The [two-test session simulator](tools/qualification/hil/README.md#two-test-sess
 exercises a verified restart with one simulated installation and restoration.
 [HIL-8E.2](docs/hil_8e2_simulation.md) adds the offline `powered-v1` profile
 with the SAFE collector, simulated post-vent evidence and reset refusal checks.
+[HIL-8F](tools/qualification/hil/README.md#c03-and-c04-with-pressure-v4)
+uses `powered-v2` to rehearse the same two app tests with Pressure v4.
+Both profiles run locally with simulated devices.
 [HIL-8E.3a](docs/hil_8e3a_qualification.md) adds a local rehearsal of
 the separate C01 and C02 campaigns. See the [offline commands](tools/qualification/hil/README.md#rehearse-c01-and-c02).
 
@@ -901,7 +904,8 @@ That repeat failed on a rejected pressure sample. The
 requires a reviewed v4 C01 predecessor and a fresh attended grant.
 The [shutdown venting rule](docs/hil_8e7g_c02.md#c02-shutdown-venting-note)
 records a single verified print rebound as a note. The v4 capture passes
-offline under this rule. The original failed sessions stay on record.
+offline under this rule. The spike investigation is closed. The original
+failed sessions stay on record.
 
 The attended printer procedure still covers one pressure action per grant.
 See [HIL-8C](docs/hil_8c_session_review.md) for interruption results and

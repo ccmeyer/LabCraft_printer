@@ -89,6 +89,12 @@ The pin reading alone cannot establish physical valve movement or cause.
 
 ### LC-001 result
 
+**Investigation closed.** Record the isolated reading as a shutdown
+venting note. Retain the original result. No further spike investigation,
+regulator change or repeat solely for this observation is planned.
+[C03 and C04 preparation](../tools/qualification/hil/README.md#c03-and-c04-with-pressure-v4)
+uses the verified v4 build in simulation.
+
 The archived v4 run completed all 20 timers. Print pressure fell from
 2,487 to 2,015 counts. At 15.456 ms after the vent command it rose to
 2,283. The MCU filtered the 268-count rise, then accepted 2,204 and

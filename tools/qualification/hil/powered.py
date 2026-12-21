@@ -15,13 +15,13 @@ PLANS = ("580a74f615e576beb1396fa7fde3c2207e64c97304b27213f2c017cda698f9d2",
 FIXTURE = "synthetic dry vacuum and open air, unchanged, no heads or reagent"
 
 
-def configure(plan):
+def configure(plan, profile):
     require(tuple(item["plan_sha256"] for item in plan["items"]) == PLANS
             and [len(item["stages"]) for item in plan["items"]] == [11, 6],
             "Unreviewed powered recipe")
     for item in plan["items"]:
         item["seconds"] = 600
-    plan.update(profile=batch.POWERED, analyzer="powered-v1", admitted=False, fixture=FIXTURE,
+    plan.update(profile=profile, analyzer=profile, admitted=False, fixture=FIXTURE,
                 image=contract.POWERED_REVIEW_IMAGE, stamp=STAMP,
                 reviewed_source="7d0bfafcf5f3e693c98cc3d7ec7cc3f209894c4f",
                 install_s=390, reset_s=390, handoff_s=60, app_s=340, witness_s=170,
@@ -29,6 +29,10 @@ def configure(plan):
                 observations="simulated fixture and conversion counters required",
                 expected_reset="pin", option="two matching WDG_SW=1 samples",
                 observers=2, generations_per_boot=3, standalone=False)
+    if profile == batch.POWERED_V2:
+        require(contract.c02_image_ready(), "Changed C01/C02 recorder identity")
+        plan.update(image=contract.C01_IMAGE, stamp=contract.C01_STAMP, recorder=4,
+                    reviewed_source=contract.C01_SOURCE)
     return plan
 
 
@@ -53,9 +57,9 @@ def sealed(raw):
     return dict(raw=base64.b64encode(data).decode(), sha256=sha256(data).hexdigest())
 
 
-def safe_policy():
+def safe_policy(stamp=STAMP):
     # Reuse only the data validators. Never grant this image an inhibited plan.
-    return dict(candidate=dict(build_stamp=STAMP), reset=dict(expected="pin", expected_id=2),
+    return dict(candidate=dict(build_stamp=stamp), reset=dict(expected="pin", expected_id=2),
                 watchdog=dict(enabled=1, arm_result="armed", req_n=4, live_n=4, raw_sr=0,
                               sticky_ct=0, recovery_boot=0, late_task="none",
                               timeout_ms=4000, init_timeout_ms=20))
@@ -99,7 +103,8 @@ def check_entry(bound, start, index, previous):
         baseline = check_install(bound, start["baseline"], start["option"])
     else:
         baseline = previous["witness"]["baseline"]
-    entry = inhibited.verify_entry({"entry": sealed(start["safe"])}, safe_policy(), baseline, previous)
+    entry = inhibited.verify_entry({"entry": sealed(start["safe"])}, safe_policy(bound["plan"]["stamp"]),
+                                   baseline, previous)
     require(entry["boot"] == start["boot"] and start["baseline_summary"] == baseline
             and entry["run"] == start["safe"]["run_id"], "Wrong powered entry")
     idle, = [c for c in start["safe"]["host_checks"] if c["name"] == "passive_startup_status"]
@@ -191,7 +196,8 @@ def check_witness(bound, start, witness, index, sessions):
     plan = bound["plan"]
     baseline = start["baseline_summary"]
     require(check_collector(witness["safe"]) <= plan["witness_s"], "Closing SAFE cannot fit")
-    finish = inhibited.verify_safe(sealed(witness["safe"]), safe_policy(), baseline["history"], entry=False)
+    finish = inhibited.verify_safe(sealed(witness["safe"]), safe_policy(plan["stamp"]),
+                                   baseline["history"], entry=False)
     require(type(witness["worker"]) is int and witness["worker"] > 0
             and finish["boot"] == start["boot"] and witness["baseline"] == baseline
             and witness["reader"] == start["reader"] and witness["operator"] == "simulation"

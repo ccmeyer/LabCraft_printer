@@ -196,10 +196,10 @@ def verify(path, runs, *, open_air=False, export_points=False, app_pairs=None, r
     if recorder_version == 4:
         if __package__:
             from .hil_pilot_contract import SHUTDOWN_REVIEW_BUILD
-            from .qualification.hil.shutdown import check_train, read_shutdown
+            from .qualification.hil.shutdown import check_sustained, check_train, read_shutdown
         else:
             from hil_pilot_contract import SHUTDOWN_REVIEW_BUILD
-            from qualification.hil.shutdown import check_train, read_shutdown
+            from qualification.hil.shutdown import check_sustained, check_train, read_shutdown
         if recorder_build != SHUTDOWN_REVIEW_BUILD:
             raise ValueError("Missing or mismatched reviewed Pressure v4 build")
     elif recorder_build is not None:
@@ -323,6 +323,8 @@ def verify(path, runs, *, open_air=False, export_points=False, app_pairs=None, r
             windows = read_windows(take, identity, pairs, starts, gaps, tails)
             if recorder_version == 4 and train:
                 check_train(shutdown, points, windows, gaps)
+            if recorder_version == 4 and app_work and pairs:
+                check_sustained(shutdown, windows, gaps)
             if (not updates or not low * 1000 <= mean * 1000 + fraction <= high * 1000
                     or (pairs and critical["admission"][0] < 2 * pairs)):
                 raise ValueError("Incomplete recorder cost evidence")
