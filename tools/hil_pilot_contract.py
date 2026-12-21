@@ -273,7 +273,7 @@ INHIBITED_PARENT = None
 C01_SOURCE = "9e6a073c2d88aa4d15665fae81fbf43b4a089d3d"
 C01_IMAGE = "3a57e9dea37aa0069d9163b4e644e7a6093f3bf7f0792c657468c3d57f29ef4e"
 C01_STAMP = "Dec 21 2026 08:36:45"
-C01_PARENT = None
+C01_PARENT = "a0a28f545c51b4b1d653eb0e2082f4c64d85c597"
 C01_CONFIRMATION = ("I authorize a read-only watchdog option check and one passive C01 Production suite "
                     "with motor power inhibited on LC-001")
 INHIBITED_CONFIRMATION = ("I authorize a read-only watchdog option check, two passive Production "
