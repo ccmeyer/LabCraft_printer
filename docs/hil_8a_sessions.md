@@ -1,5 +1,9 @@
 # HIL-8A | One attended session for several pressure tests
 
+**Follow-up.** [HIL-8E.1](hil_8e1_powered_session.md) records the inhibited
+demonstration, the proposed qualification image and the conditions for a
+powered handoff. Use its revised timing analysis for the app pair.
+
 **Recommendation.** Approve a short list of tests once, install one verified
 image, run each test with its own evidence and restore the release once.
 For independent app tests, restart the board between tests without writing
