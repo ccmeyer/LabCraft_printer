@@ -849,6 +849,13 @@ The attended printer procedure still covers one pressure action per grant.
 See [HIL-8C](docs/hil_8c_session_review.md) for interruption results and
 the remaining steps before an inhibited demonstration.
 
+The [LC-001 host access recovery](docs/pi_development_workflow_plan.md#verified-host-access-recovery)
+on this incident branch applies only to the verified release and failed
+bench exit from session `2ab4799d-9094-4016-9337-6900005361ed`. Preserve the
+failed run. Keep both apps closed until the journal, helper and independent
+status confirm release and ordinary access. There is no printer command
+in this recovery.
+
 [HIL-8D.2](docs/hil_8d1_inhibited_pair.md#hil-8d2-bench-review) stages two
 motor-inhibited passive suites with one intervening reset. Review the
 [attended procedure](docs/pi_development_workflow_plan.md#inhibited-pair-on-lc-001)

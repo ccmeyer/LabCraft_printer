@@ -1237,6 +1237,51 @@ remove its matching unit, udev rules and helper, reload systemd and udev, and
 retire the unused group. The protected checkout uses its original installation
 throughout the operation.
 
+### Verified host access recovery
+
+The [one-session tool](../tools/recover_lc001_exit.py) covers the failed
+HIL-8D.2 bench exit on `01f54229` only. After the passive reset check
+stopped suite two, release installation and SAFE 30/30 succeeded. The
+helper refused exit at its device-holder check and retained custody.
+Never repeat a download or reset to clear an access failure.
+
+1. Obtain specific approval for host recovery. Keep motor power inhibited,
+   applications closed and the Pi on the same boot. Use the original
+   `-StatusOf` receipt and independent `Status` to verify the machine,
+   workflow, clean checkouts, released state revision 728 and empty process
+   inventory. Preserve the SQLite journal and all receipts.
+2. Verify a clean published recovery branch and the hash of the script.
+   Leave the protected checkout and detached Pi development checkout
+   unchanged. Send only the Git blob of `tools/recover_lc001_exit.py` over
+   the established SSH connection on stdin to the same bench account
+   and group as the supervisor, using `/usr/bin/python3 -I -B -`.
+   First supply `--inspect`. It takes the exclusive HIL lock and checks
+   the exact failed journal digest, outstanding reservation, completed
+   requests, target readbacks, consumed reset, original report, durable
+   release files, strict SAFE evidence and device holders. A refusal
+   requires investigation. No inspection result grants permission.
+3. With the same verified bytes and the host-only grant, supply
+   `--restore-access` and the original UUID once. Require the original
+   Pi deadline to have at least three minutes remaining. A deterministic
+   recovery owner with no candidates repeats all checks under exclusive
+   custody. It records verification of the existing release through the
+   standard recovery journal before the installed helper can leave. The
+   original failed report is preserved. A release-verified phase alone
+   does not prove access. Require the helper to restore its saved access
+   metadata and verify normal credentials. An exit failure or uncertain
+   postflight keeps recovery outstanding. If disconnected, inspect the
+   journal and reservation before any further action.
+4. Require a closed recovery receipt in `exit-verified` with no requests,
+   the original session reconciled with its failed verdict intact, a
+   matching release digest, no reservation, no remaining holders and
+   independent normal `Status`. Save the receipts externally. This path
+   gives no credit to the failed qualification. Any unresolved condition
+   keeps both applications out of use.
+
+Use `tests/test_lc001_exit_recovery.py` for the offline refusal and
+recovery cases. Withdraw the incident branch after use. It installs no
+new privileged code and changes neither firmware state nor Pi sources.
+
 ### Attended LC-001 pressure freshness diagnostic
 
 Use the exact pushed LAB-18 revision, an external evidence directory, an absolute SSH identity path and a fresh run UUID. Dry-run checks local provenance. Execute under an attended grant binding that UUID, candidate and absolute UTC expiry, with ten minutes reserved for recovery.
