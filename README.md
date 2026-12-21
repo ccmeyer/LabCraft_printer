@@ -853,6 +853,10 @@ the remaining steps before an inhibited demonstration.
 motor-inhibited passive suites with one intervening reset. Review the
 [attended procedure](docs/pi_development_workflow_plan.md#inhibited-pair-on-lc-001)
 separately. The preview reads only local Git objects.
+For [HIL-8D.2a](docs/hil_8d1_inhibited_pair.md#hil-8d2a-observer-preflight),
+the bench lock trial includes the CP2102 check under the same identity
+as the paired reader. Require the matching commit and adapter in
+`inhibited_observer` before requesting attendance.
 
 ```powershell
 .\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host offline.invalid --run-id ([guid]::NewGuid().ToString()) --inhibited-pair-candidate (git rev-parse HEAD) --dry-run

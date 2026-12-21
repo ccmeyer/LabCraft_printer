@@ -88,6 +88,7 @@ def verify_lock(output, release_state):
     exit_result = trial["exit"]["result"]
     if exit_result["restored"] is not True or exit_result["released_state_sha256"] != release_state:
         raise ValueError("Lock trial did not restore normal access on the original released state")
+    return trial
 
 
 def compare(legacy, observed):
@@ -195,7 +196,10 @@ def execute(args, parent, *, started, started_utc, run=invoke):
             step("sync", HOST, "Sync")
             step("validate", HOST, "Validate")
             contract.pilot_seconds_left(args.expires_utc)
-            verify_lock(step("lock-check", FIRMWARE, "Pilot-Lock-Status", BenchMode=True), initial_state)
+            lock = step("lock-check", FIRMWARE, "Pilot-Lock-Status", BenchMode=True)
+            trial_record = verify_lock(lock, initial_state)
+            if pair:
+                record["inhibited_observer"] = firmware.debug_adapter.verify_debug_probe(trial_record, pair)
             contract.pilot_seconds_left(args.expires_utc)
             scope = (dict(PressureFreshnessId=args.run_id, CandidateCommit=[candidate]) if candidate else
                      dict(TimedPilotId=args.run_id, CandidateCommit=list(CANDIDATES)))
@@ -278,6 +282,8 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                     raise ValueError("Inhibited grant or protected preflight changed")
                 record[measurement] = replay(remote, args.inhibited_plan, args.run_id,
                                              args.operator.strip(), record["final_released_state_sha256"])
+                if any(item["reader"] != record["inhibited_observer"] for item in record[measurement]):
+                    raise ValueError("Captured CP2102 differs from lock trial")
                 record["status"] = "passed"
                 print(json.dumps(record[measurement], indent=2))
                 return 0
@@ -416,6 +422,20 @@ def execute(args, parent, *, started, started_utc, run=invoke):
         return 0
     except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, KeyboardInterrupt) as exc:
         record.update(status="failed", error=str(exc) or type(exc).__name__)
+        if pair and record.get("final_released_state_sha256"):
+            try:
+                failed = receipt(root / pilot_step, "*/roundtrip.json")
+                stopped = failed["remote_roundtrip"]
+                if (failed["transaction_id"] == stopped["transaction_id"] == args.run_id
+                        and failed["status"] == stopped["status"] == "failed"
+                        and stopped["stages"] == [] and not stopped.get("firmware_state_transitions")
+                        and stopped["bench_exit"]["result"]["restored"] is True
+                        and stopped["unchanged_release_sha256"] == initial_state == record["final_released_state_sha256"]
+                        == stopped["bench_exit"]["result"]["released_state_sha256"]
+                        and failed["pre_invariant_sha256"] == failed["post_invariant_sha256"]):
+                    record["error"] = stopped["failure"] + " Released firmware and access verified unchanged."
+            except (OSError, KeyError, ValueError, TypeError, IndexError, AttributeError):
+                pass  # Never replace the original failure without an unchanged-state proof.
         if isinstance(exc, performance.RejectedSamples):
             record["pressure_rejection"] = exc.evidence
         if open_air and getattr(args, "reduced_home", False):

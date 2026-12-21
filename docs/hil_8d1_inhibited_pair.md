@@ -1,7 +1,8 @@
 # HIL-8D.1 | Two inhibited service checks under one owner
 
 **HIL-8D.1 was verified offline.** See the [HIL-8D.2 bench review](#hil-8d2-bench-review)
-for the candidate and remaining hardware checks. This change connects
+for the candidate and the [HIL-8D.2a update](#hil-8d2a-observer-preflight)
+before scheduling a repeat. This change connects
 the [HIL-8A design](hil_8a_sessions.md) to the existing timed Windows supervisor
 and detached Pi owner. The operator would approve one fixed plan after
 preflight and stay at the machine through recovery. There is no prompt or
@@ -161,6 +162,64 @@ neither real reset behavior nor elapsed time savings. To withdraw the
 candidate keep the bench branch unpublished and use the integration
 branch with the parent pin empty. Reverting the HIL-8D.2 integration commit
 also removes these checks and restores the M9C.5 Production build.
+
+## HIL-8D.2a observer preflight
+
+The first LC-001 attempt on `2f4d32d5` stopped before opening the debug
+port. Session `25533b19-3ce9-4f74-9256-ddc5cdcd78f8` closed with zero
+requests, firmware transitions or resets. Both items were skipped.
+The original v1.3.1 record stayed at revision 724 and normal access
+returned. Preserve that failed attempt under
+`C:\Users\conar\LabCraft-verification\HIL-8D2-2f4d32d5\review-25533b19-3ce9-4f74-9256-ddc5cdcd78f8`.
+The original reader saved a generic refusal. A subsequent comparison
+reproduced 657 file descriptor warnings with the bench group. Both
+ordinary-user scans were silent. All three scans returned 1, so that
+exit code alone cannot establish exclusive access.
+
+The [shared inventory](../tools/hil_debug_adapter.py) runs the reader's
+isolated Python with the bench group and no new privileges. It verifies
+one CP2102, the matching character device and read permission. The owner
+runs only `/usr/bin/sudo -n /usr/bin/fuser` with that validated tty path
+for this check. The unused-device result must be exit 1 and two empty
+streams. Repeat discovery and require the same node and device number.
+The lock trial performs these steps under custody without opening a tty.
+Its receipt binds the adapter to the exact checked-out revision.
+
+At each live start, repeat the check and compare the adapter again in
+the unprivileged reader before opening it read-only. Keep its file lock
+and descriptor checks. Before installation or reset, require the owner
+to see exactly that reader PID and the device label. A warning, timeout,
+wrong PID or competing holder stops the run. The reader never invokes
+sudo. No changes to sudo policy or the installed bench helper are needed
+by the code. Actual availability of the fixed query needs Pi verification.
+Windows checks both capture records against the trial during replay.
+The header identifies the device node and number. It cannot distinguish
+a physical replacement that reuses both. Keep the wiring unchanged.
+
+A failed session with no requests, stages or firmware transitions can
+report the existing released state as unchanged after rechecking the
+evidence files, protected resources and processes. Windows also checks
+the transaction, bench exit and independent final status. This never
+earns a new SAFE result. A failure after installation still requires
+the original owner's verified restoration. See the
+[operating procedure](pi_development_workflow_plan.md#inhibited-pair-on-lc-001).
+
+Use `codex/hil-8d2a-inhibited-bench` for a new image-only stage over
+the corrected integration. Keep `codex/hil-8d-inhibited-bench` as history.
+The same parent review, separate publication approval and fresh grant
+apply. Withdraw by leaving admission closed or reverting this integration
+commit with its Production binary. Do not rerun the old bench revision.
+
+The [probe tests](../tests/test_hil_debug_adapter.py) and
+[paired simulations](../tests/test_inhibited_pair.py) cover identity,
+owner custody, competing readers, interrupted setup, reset refusal,
+recovery and replay. The combined gate passed 615 host tests with three
+existing compiler warnings. The 330,352 byte Production image differs
+from `28b57c78` only in four timestamp digits. Its SHA-256 is
+`10c57043671a62855b82dee724bee61175dd280c419fe65933cfef2c38fadcb1`.
+Pressure v3 remains unchanged. Local evidence is under
+`C:\Users\conar\LabCraft-verification\HIL-8D2a-28b57c78`. Physical
+capture, the reset signature and elapsed savings remain unverified.
 
 ## HIL-8D.1 verification and rollback
 

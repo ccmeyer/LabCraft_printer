@@ -12,7 +12,7 @@ import threading
 import time
 from uuid import uuid4
 
-from tools import hil_pilot_contract as contract, pi_hil_session as hil, pressure_performance_log as performance
+from tools import hil_debug_adapter as debug, hil_pilot_contract as contract, pi_hil_session as hil, pressure_performance_log as performance
 from .. import production_service as service
 from . import batch, inhibited_evidence as proof
 from .batch import digest, locked, require
@@ -29,20 +29,30 @@ def observe(folder, python, clock, session):
     errors = folder / "debug-reader.stderr"
     started = clock()
     # Count every received byte, including diagnostics and unterminated lines.
-    program = performance.INVENTORY + "bound_input = True\n" + performance.READER
+    header = debug.probe_debug_adapter(python)
+    program = debug.BENCH_ADAPTER + r"""
+import sys
+if f'CP2102 {node} {device}' != sys.argv[2]:
+    raise RuntimeError('CP2102 changed before reader open')
+bound_input = True
+""" + performance.READER
     with log.open("xb") as output, errors.open("xb") as diag:
-        proc = subprocess.Popen(["/usr/bin/setpriv", "--no-new-privs", "--", python,
-                                 "-I", "-B", "-u", "-c", program, "1000"],
+        proc = subprocess.Popen([*debug.observer_command(python, program), "1000", header],
                                 cwd=folder, stdin=subprocess.PIPE, stdout=output, stderr=diag,
                                 start_new_session=True)
         try:
             while proc.poll() is None and clock() - started < 15:
-                if log.read_bytes().splitlines()[1:2] == [b"READY"]:
+                lines = log.read_bytes().splitlines()
+                if lines[1:2] == [b"READY"]:
+                    require(lines[0] == header.encode(), "Changed CP2102 before readiness")
+                    debug.check_debug_holder(header, reader_pid=proc.pid)
+                    require(proc.poll() is None and clock() - started < 15, "CP2102 readiness expired")
                     break
                 time.sleep(.05)
             else:
                 raise ValueError("Missing CP2102 readiness before candidate or reset")
-            record = dict(id=str(uuid4()), pid=proc.pid, started=started, ready=clock())
+            record = dict(id=str(uuid4()), pid=proc.pid, started=started, ready=clock(),
+                          holder=dict(adapter=header, sole_reader=proc.pid))
             stopped = threading.Event()
 
             def monitor():

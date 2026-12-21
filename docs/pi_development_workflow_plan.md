@@ -1108,7 +1108,9 @@ separate review. No grant, command frame, SAFE inventory or restoration
 step changes.
 
 Keep the single CP2102 (USB `10c4:ea60`) connected to the Pi and close
-all serial viewers.
+all serial viewers. For the [inhibited pair](#inhibited-pair-on-lc-001),
+use its integrated lock trial and two Pi-owned readers. The separate SSH
+inventory and reader below apply to the standalone pressure campaigns.
 Before requesting attendance, use the normal status, sync, validate and bench
 lock trial. With the same host and key, `pressure_performance_log.command(host, key)`
 builds the read-only SSH inventory command. It checks the USB identity, device
@@ -1450,10 +1452,17 @@ separate. Never use a manual reset or a second launch to continue.
    the fixed order. A blank parent means admission remains closed.
 2. Only with publication and Pi preflight authorization, publish that
    exact bench branch, obtain exclusive use of the development checkout,
-   run Status, Sync, Validate, [the lock trial](#lc-001-bench-mode) and
-   [the CP2102 inventory](#pressure-performance-capture). Verify the
-   approved machine, release and external data binding. Resolve conflicts
-   before requesting the fresh attended grant.
+   run Status, Sync, Validate and [the lock trial](#lc-001-bench-mode)
+   from that checkout. On the pair image the lock trial automatically
+   includes the [observer preflight](hil_8d1_inhibited_pair.md#hil-8d2a-observer-preflight).
+   Require exit code zero, `inhibited_observer.commit` equal to the bench
+   HEAD, one `inhibited_observer.adapter` and verified exit on the original
+   release. A missing proof, warning or holder stops the trial. Inspect
+   both the error and the exit receipt. Do not open a port to diagnose it.
+   Verify the approved machine, release and external data binding before
+   requesting the fresh attended grant. A separately approved rehearsal
+   can also run this trial with the image staged and admission closed.
+   Repeat on the final admitted commit before any attended session.
 3. Require the operator's name and this exact confirmation for one run.
    `I authorize two passive Production suites and one application reset with motor power inhibited on LC-001`.
    Confirm both motors stay inhibited through restoration, the sole Octopus
@@ -1472,8 +1481,12 @@ separate. Never use a manual reset or a second launch to continue.
 5. A watchdog skip, missing or extra boot, wrong cause, pressure excursion,
    lost contact or conflicting evidence stops further work. Follow the
    [session recovery procedure](#pi-session-ownership-expiry-and-reconnect)
-   with the **original** transaction. Require verified release restoration,
-   SAFE 30/30, normal permissions, unchanged protected state, no remaining
+   with the **original** transaction. For a stop before any flash request,
+   check the empty journal request list, zero transitions, matching
+   `unchanged_release_sha256`, bench exit and independent release status.
+   The session failed and earned no SAFE result. Once a request exists,
+   require verified release restoration, SAFE 30/30, normal permissions,
+   unchanged protected state, no remaining
    processes and final independent status. Unresolved recovery blocks both
    applications. Retain both raw logs and reset reports, the journal,
    `roundtrip.json` and `timing.json` for review. Assess actual elapsed time

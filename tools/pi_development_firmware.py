@@ -26,6 +26,7 @@ from typing import Any, Mapping, Sequence
 from uuid import UUID, uuid4
 
 import firmware_safe_hil
+import hil_debug_adapter as debug_adapter
 import hil_pilot_contract as pilot_contract
 import pi_development_workflow as workflow
 from pi_hil_session import hil_digest
@@ -222,7 +223,10 @@ def validate_remote_session_root(
 SESSION_SUPPORT = Path(__file__).with_name("pi_hil_session.py").read_text(encoding="utf-8")
 RECOVERY_DFU = Path(__file__).with_name("lc001_restore_dfu.py").read_text(encoding="utf-8")
 RECOVERY_PAYLOAD = base64.b64encode(RECOVERY_DFU.encode("utf-8")).decode("ascii")
-REMOTE_FIRMWARE_ROUNDTRIP = SESSION_SUPPORT + f"\nimport base64\nRECOVERY_DFU = base64.b64decode('{RECOVERY_PAYLOAD}').decode()\n" + Path(pilot_contract.__file__).read_text(encoding="utf-8") + r'''
+# The lock trial runs the same read-only probe as each live reader, under
+# bench custody, without importing an arbitrary checkout or opening the port.
+DEBUG_PROBE_SOURCE = Path(debug_adapter.__file__).read_text(encoding="utf-8")
+REMOTE_FIRMWARE_ROUNDTRIP = SESSION_SUPPORT + "\n" + DEBUG_PROBE_SOURCE + f"\nimport base64\nRECOVERY_DFU = base64.b64decode('{RECOVERY_PAYLOAD}').decode()\n" + Path(pilot_contract.__file__).read_text(encoding="utf-8") + r'''
 
 import base64
 from bisect import bisect_left, bisect_right
@@ -414,6 +418,20 @@ def bench_control(request, action):
     if result.returncode:
         raise RuntimeError(f"LC-001 bench {action} failed: {result.stderr.strip()}")
     return json.loads(result.stdout)
+
+
+def inhibited_observer_preflight(commit, checkout):
+    development = Path(PRINT_CHECKOUT)
+    if (not re.fullmatch("[0-9a-f]{40}", commit)
+            or checkout != {"head": commit, "branch": None, "status": []}):
+        raise ValueError("CP2102 preflight requires the clean detached bench revision")
+    if INHIBITED_PARENT is None:
+        check_inhibited_stage(development, commit, git_text)
+    else:
+        check_inhibited_source(development, commit, git_text, git_bytes)
+    if sha_bytes(git_bytes(development, commit + ":firmware/artifacts/LabCraft_firmware.bin")) != INHIBITED_IMAGE:
+        raise ValueError("Unexpected CP2102 preflight image")
+    return dict(commit=commit, adapter=probe_debug_adapter(PRINT_PYTHON))
 
 
 def prepare_pilot(request, production, development, session, released_bytes):
@@ -1427,6 +1445,21 @@ def execute_firmware(request, owner):
             report["failure"] = "Released firmware could not be restored and SAFE-verified."
         elif action in {"roundtrip", "activate-development"} and not qualified:
             report["failure"] = "Development firmware did not pass SAFE; released firmware was restored."
+        elif ("inhibited_pair" in request and not report["stages"]
+              and not report.get("firmware_state_transitions")
+              and not owner.conn.execute("SELECT 1 FROM requests WHERE session=?", (owner.id,)).fetchone()):
+            # No download was requested, so this transaction cannot have a
+            # fresh SAFE receipt. Keep the run failed and check the baseline.
+            detail = report.get("production_service", {}).get("error", "No candidate request")
+            report["failure"] = f"Inhibited pair stopped before installation ({detail})."
+            if (unchanged and not post_processes and final_state.role == "released"
+                    and report["firmware_state_before"] == report["firmware_state_after"]
+                    and final_state.sha256 == request["inhibited_pair"]["released_state"]
+                    and all(sha_file(Path(final[k + "_path"])) == final[k + "_sha256"]
+                            for k in ("artifact", "safe_evidence", "flash_evidence"))):
+                report["unchanged_release_sha256"] = final_state.sha256
+            else:
+                report["failure"] += " Could not verify unchanged released state and protected resources."
         elif not bound or not unchanged or post_processes:
             report["failure"] = "Protected postflight differs after released restoration."
     except Exception as exc:
@@ -1868,6 +1901,13 @@ def main():
                         if git["status"]:
                             raise RuntimeError("Bench view changed Git state")
                         result[str(path)] = git
+                    if "inhibited_observer_commit" in request:
+                        commit = request["inhibited_observer_commit"]
+                        try:
+                            result["inhibited_observer"] = inhibited_observer_preflight(commit, result[PRINT_CHECKOUT])
+                        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                            # Preserve the refusal alongside the independent exit receipt.
+                            result["inhibited_observer"] = dict(commit=commit, error=str(exc))
                 finally:
                     result["exit"] = bench_control(request, "leave")
         else:
@@ -2419,10 +2459,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.bench_mode:
                 inventory.update(bench_mode=True, bench_sha256=_sha256_bytes(_git_bytes(REPO_ROOT, "HEAD:tools/lc001_bench.py")),
                                  windows_transaction_id=str(uuid4()))
+                if _sha256_bytes(_git_bytes(REPO_ROOT, "HEAD:" + ARTIFACT_RELATIVE_PATH)) == pilot_contract.INHIBITED_IMAGE:
+                    commit = _git_text(REPO_ROOT, "rev-parse", "HEAD")
+                    if _git_text(REPO_ROOT, "status", "--porcelain=v1", "--untracked-files=all"):
+                        raise FirmwareWorkflowError("Inhibited lock trial requires a clean checkout")
+                    inventory["inhibited_observer_commit"] = commit
             result = run_remote_roundtrip(pi_host=args.pi_host, pi_user=args.pi_user, identity_file=identity,
                                           request=inventory, timeout_seconds=100)
             if args.bench_mode:
                 print(json.dumps(result, indent=2))
+                if "inhibited_observer_commit" in inventory:
+                    debug_adapter.verify_debug_probe(result, inventory["inhibited_observer_commit"])
                 return 0 if result["exit"]["result"]["restored"] else 2
             rows = {}
             for path in pilot_contract.PILOT_GUARD_FILES:
@@ -2706,6 +2753,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                                             production_service=bool(args.production_service_id))
         report["timing"] = timing.snapshot()
         workflow._atomic_json(report_path, report)
+        if args.inhibited_pair_state is not None and remote_result.get("failure"):
+            print(remote_result["failure"], file=sys.stderr)
         print(f"Firmware {args.action}: {report['status'].upper()}")
         print(f"Final firmware role: {remote_result.get('final_firmware_role')}")
         print(f"Evidence: {report_path}")

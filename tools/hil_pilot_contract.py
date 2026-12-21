@@ -337,6 +337,7 @@ def check_inhibited_request(request):
             or request["retest_of_transaction_id"] is not None or request["action"] != "safe-pilot"
             or request["production_service_id"] != request["windows_transaction_id"]
             or request["bench_mode"] is not True or request["machine_uuid"] != LC001_MACHINE_UUID
+            or request["development_repo"] != PRINT_CHECKOUT or request["shared_python"] != PRINT_PYTHON
             or request["port"] != LC001_UART or request["released_tag"] != "v1.3.1"
             or request["pilot_target_policy"] != LC001_WIRED_POLICY or not request["operator"].strip()
             or request["attended_confirmation"] != INHIBITED_CONFIRMATION

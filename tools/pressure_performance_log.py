@@ -8,29 +8,12 @@ import time
 
 
 # A fixed, unprivileged command. Preflight ends here, before opening any tty.
-INVENTORY = r"""
-from pathlib import Path
-import os, stat, subprocess
+if __package__:
+    from .hil_debug_adapter import ADAPTER
+else:
+    from hil_debug_adapter import ADAPTER
 
-def adapter():
-    matches = []
-    for tty in Path('/sys/class/tty').glob('ttyUSB[0-9]*'):
-        for usb in (tty / 'device').resolve(strict=True).parents:
-            if (usb / 'idVendor').exists():
-                if [(usb / key).read_text().strip() for key in ('idVendor','idProduct')] == ['10c4','ea60']:
-                    matches.append(tty)
-                break
-    if len(matches) != 1:
-        raise RuntimeError('Expected exactly one CP2102 debug adapter')
-    tty, = matches
-    node = Path('/dev') / tty.name
-    device = os.makedev(*map(int, (tty / 'dev').read_text().split(':')))
-    info = node.lstat()
-    if not stat.S_ISCHR(info.st_mode) or info.st_rdev != device or not os.access(node, os.R_OK):
-        raise RuntimeError('Debug adapter unavailable')
-    return node, device
-
-node, device = adapter()
+INVENTORY = ADAPTER + r"""
 busy = subprocess.run(['fuser', str(node)], capture_output=True)
 if busy.returncode != 1 or busy.stdout or busy.stderr:
     raise RuntimeError('Cannot confirm unused debug adapter')

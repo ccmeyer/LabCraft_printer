@@ -93,6 +93,9 @@ def verify_item(parent, item, index, start):
     observer = item["observer"]
     data = base64.b64decode(observer["log"], validate=True)
     errors = base64.b64decode(observer["diagnostics"], validate=True)
+    require(type(observer["pid"]) is int and observer["pid"] > 0 and data
+            and observer["holder"] == dict(adapter=data.splitlines()[0].decode(), sole_reader=observer["pid"])
+            and 0 <= observer["ready"] - observer["started"] < 15, "Missing CP2102 holder evidence")
     require(0 < len(data) <= 1048576 and not errors.strip() and
             observer["started"] <= observer["ready"] <= item["started"] < observer["closed"]
             <= observer["started"] + 1000, "Observer error or invalid lifetime")

@@ -102,14 +102,34 @@ def rig(pilot, bench, monkeypatch):
         return value
     monkeypatch.setitem(namespace, "bench_control", custody)
 
+    active = []
+
+    def probe(cmd):
+        if cmd[0] == "/usr/bin/setpriv":
+            assert cmd[-1] == pair.debug.BENCH_ADAPTER
+            return subprocess.CompletedProcess(cmd, 0, b"CP2102 /dev/ttyUSB0 55\n", b"")
+        assert cmd == ["/usr/bin/sudo", "-n", "/usr/bin/fuser", "/dev/ttyUSB0"]
+        if not active:
+            denied = state.fault in ("denied-before", "changed-after") or (
+                state.fault == "denied-second" and state.logs)
+            error = b"Cannot stat /proc/5/fd/1: Permission denied" if denied else b""
+            return subprocess.CompletedProcess(cmd, 1, b"", error)
+        extra = b"  999" if state.fault == "competing-reader" else b""
+        return subprocess.CompletedProcess(cmd, 0, str(active[0]).encode() + extra, b"/dev/ttyUSB0:")
+    monkeypatch.setattr(pair.debug, "_probe_command", probe)
+
     class Reader:
         def __init__(self, command, *, cwd, stdin, stdout, stderr, start_new_session):
-            assert start_new_session and "os.O_RDONLY" in command[-2] and "ssh" not in command
-            compile(command[-2], "<reader>", "exec")
+            assert start_new_session and "os.O_RDONLY" in command[-3] and "ssh" not in command
+            assert "sudo" not in command[-3] and "fuser" not in command[-3]
+            assert command[-2:] == ["1000", "CP2102 /dev/ttyUSB0 55"]
+            compile(command[-3], "<reader>", "exec")
             self.returncode = None
             self.stdout = stdout
             self.stdin = io.BytesIO()
             self.pid = 41 + len(state.logs)
+            assert not active
+            active.append(self.pid)
             state.logs.append(cwd.name)
             self.header = b"CP2102 /dev/ttyUSB0 55\nREADY\n"
             if len(state.logs) == 2 and state.fault == "reader-swap":
@@ -120,6 +140,7 @@ def rig(pilot, bench, monkeypatch):
         def poll(self):
             return 1 if state.fault == "no-reader" else self.returncode
         def wait(self, timeout):
+            active.clear()
             if len(state.ids) == 6:
                 text = diagnostic_log(state.ids, passive=True).replace("begin v=2", "begin v=3")
                 if state.fault == "review":
@@ -252,6 +273,7 @@ def test_one_install_one_application_reset_and_one_verified_release(rig, pilot, 
 
 
 @pytest.mark.parametrize("fault,items,pulses", [
+    ("denied-before", 0, 0), ("denied-second", 1, 0), ("competing-reader", 0, 0),
     ("no-reader", 0, 0), ("lost-contact", 1, 0), ("pressure", 1, 0), ("truncate", 1, 0),
     ("reader-swap", 1, 0), ("review", 1, 0), ("stop-after-spend", 1, 0),
     ("lost-pulse", 1, 1), ("unchanged", 1, 1), ("skipped", 1, 1), ("watchdog", 1, 1),
@@ -279,12 +301,17 @@ def test_interruptions_stop_before_next_slot(rig, pilot, bench, monkeypatch, fau
     if fault == "review":
         assert result["items"][0]["status"] == "review"
     journal = hil.hil_lookup(rig.root, rig.key)
-    if fault in ("stale-clock", "no-reader", "no-budget"):
+    if fault in ("stale-clock", "no-reader", "no-budget", "denied-before", "competing-reader"):
         assert not pilot.downloads and not journal["requests"]
+        assert "before installation" in remote["failure"] and not remote["final_evidence_verified"]
+        assert remote["unchanged_release_sha256"] == rig.baseline
+        if fault == "denied-before":
+            assert not rig.logs and "CP2102 holder check failed" in remote["failure"]
     elif fault in ("worker-cleanup", "release-failure"):
         assert not remote.get("final_evidence_verified") and journal["state"] == "recovery-required"
         assert "leave" not in bench[0]
     else:
+        assert "unchanged_release_sha256" not in remote
         assert remote["final_evidence_verified"] and journal["state"] == "closed"
         assert [r["id"] for r in journal["requests"]] == ["candidate-1", "close"]
         assert pilot.dispatched == [pilot.corrected, pilot.release]
@@ -411,7 +438,7 @@ def test_source_and_image_pins_checked_locally(monkeypatch, change):
 
 def test_replay_rejects_mixed_or_incomplete_evidence(rig, pilot):
     _, remote = rig.execute()
-    for fault in ("grant", "reset", "swap", "release", "service", "idle", "observer", "drain", "controller"):
+    for fault in ("grant", "reset", "swap", "release", "service", "idle", "observer", "holder", "drain", "controller"):
         changed = deepcopy(remote)
         report = changed["production_service"]
         a, b = report["items"]
@@ -429,6 +456,8 @@ def test_replay_rejects_mixed_or_incomplete_evidence(rig, pilot):
             b["entry"] = a["entry"]
         elif fault == "observer":
             b["observer"]["log"] = a["observer"]["log"]
+        elif fault == "holder":
+            b["observer"]["holder"]["sole_reader"] += 1
         elif fault == "drain":
             a["drain_s"] = 0
         else:
@@ -457,11 +486,18 @@ def test_current_head_preview_and_no_standalone_grant(monkeypatch, tmp_path, cap
     assert not list(tmp_path.iterdir())
 
 
-def test_timed_runner_uses_only_owner_observers_and_requires_final_status(rig, pilot, tmp_path, monkeypatch):
+@pytest.mark.parametrize("fault", [None, "denied-before", "changed-after", "missing-proof", "swapped"])
+def test_timed_runner_uses_only_owner_observers_and_requires_final_status(rig, pilot, tmp_path, monkeypatch, fault):
+    rig.fault = fault
     code, remote = rig.execute()
-    assert code == 0
     wrapper = rig.wrapper
-    assert wrapper["inhibited_grant_sha256"] == remote["production_service"]["parent"]["grant"]
+    if fault in ("denied-before", "changed-after"):
+        assert code != 0
+        if fault == "changed-after":
+            remote["bench_exit"]["result"]["restored"] = False
+    else:
+        assert code == 0
+        assert wrapper["inhibited_grant_sha256"] == remote["production_service"]["parent"]["grant"]
     monkeypatch.setattr(runner.wired, "RELEASE", local.INHIBITED_RELEASE)
     monkeypatch.setattr(runner, "CONFIG_SHA", runner.workflow.canonical_sha256({}))
     monkeypatch.setattr(runner.performance, "capture", lambda *a: pytest.fail("duplicate reader"))
@@ -482,14 +518,25 @@ def test_timed_runner_uses_only_owner_observers_and_requires_final_status(rig, p
         if folder.name == "lock-check":
             trial = bench_trial()
             trial["exit"]["result"]["released_state_sha256"] = rig.baseline
+            if fault != "missing-proof":
+                device = "56" if fault == "swapped" else "55"
+                trial["inhibited_observer"] = dict(commit=pilot.commit, adapter="CP2102 /dev/ttyUSB0 " + device)
             out = json.dumps(trial)
         if folder.name == "safe-pilot":
             assert params["InhibitedPairState"] == rig.baseline and params["ProductionServiceId"] == rig.key
             (child / "roundtrip.json").write_text(json.dumps(wrapper))
             out = "Firmware wrapper elapsed_ms=120000"
-        return subprocess.CompletedProcess([], 0, out, "")
-    assert runner.execute(args, tmp_path / "timed", started=time.monotonic(), started_utc="now", run=run) == 0
-    assert calls == list(runner.STEPS)
+        return subprocess.CompletedProcess([], code if folder.name == "safe-pilot" else 0, out, "")
+    result = runner.execute(args, tmp_path / "timed", started=time.monotonic(), started_utc="now", run=run)
+    assert result == (2 if fault else 0)
+    assert calls == [step for step in runner.STEPS if fault != "missing-proof" or step != "safe-pilot"]
+    record = json.loads(next((tmp_path / "timed").rglob("timing.json")).read_text())
+    if fault == "denied-before":
+        assert "CP2102 holder check failed" in record["error"] and "verified unchanged" in record["error"]
+    if fault == "changed-after":
+        assert "verified unchanged" not in record["error"]
+    if fault in ("missing-proof", "swapped"):
+        assert "CP2102" in record["error"]
 
 
 @pytest.mark.parametrize("age", [None, 2.99, 3.0, 4.0])

@@ -47,7 +47,11 @@ microseconds. Empty intervals have a count of zero and null statistics.
 [HIL-8D.2](../../../docs/hil_8d1_inhibited_pair.md#hil-8d2-bench-review)
 binds the timed runner and Pi owner to one reviewed Pressure v3 image.
 Use the [local preview](../../../README.md#multi-candidate-safe-pilot)
-and `tests/test_inhibited_pair.py`. The integration branch stays closed.
+and run `tests/test_hil_debug_adapter.py` and `tests/test_inhibited_pair.py`.
+The [observer preflight](../../../docs/hil_8d1_inhibited_pair.md#hil-8d2a-observer-preflight)
+checks the device under bench custody without opening it. Each capture
+must also identify its reader as the sole holder at readiness. The
+integration branch stays closed.
 The [pair procedure](../../../docs/pi_development_workflow_plan.md#inhibited-pair-on-lc-001)
 requires separate bench approval, preflight and fresh attendance. Its
 permit cannot run a powered case or redeem a simulation claim.
