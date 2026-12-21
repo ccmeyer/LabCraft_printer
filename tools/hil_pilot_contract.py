@@ -277,7 +277,7 @@ C01_SOURCE = "9e6a073c2d88aa4d15665fae81fbf43b4a089d3d"
 C01_IMAGE = "3a57e9dea37aa0069d9163b4e644e7a6093f3bf7f0792c657468c3d57f29ef4e"
 C01_STAMP = "Dec 21 2026 08:36:45"
 C01_PARENT = None
-C02_PARENT = None
+C02_PARENT = "5a348b9948427dc6b106f96a721698485985db2c"
 # Offline replay and verified restoration of the exact C01 installation.
 C02_PRIOR = dict(session="ffaf0522-fafe-4e6e-b60b-7c119be7e1ad",
                  commit="0cab0dff0dbdc39ce9e5f6d0ee614edefc66ba66",
