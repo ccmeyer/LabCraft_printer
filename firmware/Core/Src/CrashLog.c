@@ -258,6 +258,10 @@ void CrashLog_EarlyBootInit(void)
   }
   g_watchdogRecoveryBoot = (((flags & CRASHLOG_FLAG_WDT_RECOVERY_PENDING) != 0u) &&
       (resetCause == CRASH_RESET_SOFTWARE)) ? 1u : 0u;
+  // Consume a legacy one-shot request even if this boot never reaches HELLO.
+  if ((flags & CRASHLOG_FLAG_WDT_RECOVERY_PENDING) != 0u) {
+    CrashLog_Write(CRASHLOG_BKP_FLAGS, CrashLog_FlagsWithVersion(flags & ~CRASHLOG_FLAG_WDT_RECOVERY_PENDING));
+  }
   if (resetCause == CRASH_RESET_IWDG) {
     CrashLog_Write(CRASHLOG_BKP_WATCHDOG_COUNT, CrashLog_Read(CRASHLOG_BKP_WATCHDOG_COUNT) + 1u);
   }
@@ -416,51 +420,31 @@ void CrashLog_RecordAndHaltFromHandler(CrashFaultKind kind, CrashTaskId taskIdHi
   }
 }
 
-void CrashLog_RecordWatchdogSticky(uint32_t rawStatus)
+void CrashLog_RecordWatchdogInitFailure(uint32_t rawStatus)
 {
 #if (LC_CRASHLOG_ENABLE == 0)
   (void)rawStatus;
   return;
 #endif
-  CrashLog_EnableBackupAccess();
-  if (CrashLog_IsStorageValid() == 0u) {
-    CrashLog_ResetStorage();
+  // Early boot already opened the backup domain. Do not wait on LSIRDY
+  // again here, especially when clock startup itself timed out.
+  if ((PWR->CR & PWR_CR_DBP) == 0u || (RCC->BDCR & RCC_BDCR_RTCEN) == 0u ||
+      !CrashLog_IsStorageValid()) {
+    return;
   }
   const uint32_t flags = CrashLog_FlagsOnly(CrashLog_Read(CRASHLOG_BKP_FLAGS));
-  CrashLog_Write(CRASHLOG_BKP_FLAGS, CrashLog_FlagsWithVersion(flags | CRASHLOG_FLAG_VALID | CRASHLOG_FLAG_WDT_ARM_STICKY));
-  CrashLog_Write(CRASHLOG_BKP_WATCHDOG_STICKY_COUNT, CrashLog_Read(CRASHLOG_BKP_WATCHDOG_STICKY_COUNT) + 1u);
-  CrashLog_Write(CRASHLOG_BKP_WATCHDOG_RAW_STATUS, rawStatus);
-}
-
-void CrashLog_RequestWatchdogRecoveryReset(uint32_t rawStatus)
-{
-#if (LC_CRASHLOG_ENABLE == 0)
-  (void)rawStatus;
-  return;
-#endif
-  CrashLog_EnableBackupAccess();
-  if (CrashLog_IsStorageValid() == 0u) {
-    CrashLog_ResetStorage();
+  if ((rawStatus & (IWDG_SR_RVU | IWDG_SR_PVU)) != 0u) {
+    CrashLog_Write(CRASHLOG_BKP_FLAGS, CrashLog_FlagsWithVersion(flags | CRASHLOG_FLAG_WDT_ARM_STICKY));
+    CrashLog_Write(CRASHLOG_BKP_WATCHDOG_STICKY_COUNT, CrashLog_Read(CRASHLOG_BKP_WATCHDOG_STICKY_COUNT) + 1u);
+    CrashLog_Write(CRASHLOG_BKP_WATCHDOG_RAW_STATUS, rawStatus);
   }
-  const uint32_t flags = CrashLog_FlagsOnly(CrashLog_Read(CRASHLOG_BKP_FLAGS));
-  CrashLog_Write(CRASHLOG_BKP_FLAGS, CrashLog_FlagsWithVersion(flags |
-      CRASHLOG_FLAG_VALID |
-      CRASHLOG_FLAG_WDT_ARM_STICKY |
-      CRASHLOG_FLAG_WDT_RECOVERY_PENDING));
-  CrashLog_Write(CRASHLOG_BKP_WATCHDOG_RAW_STATUS, rawStatus);
-}
-
-void CrashLog_ClearWatchdogRecoveryReset(void)
-{
-#if (LC_CRASHLOG_ENABLE == 0)
-  return;
-#endif
-  CrashLog_EnableBackupAccess();
-  if (CrashLog_IsStorageValid() == 0u) {
-    CrashLog_ResetStorage();
+  // Do not overwrite a pending crash during a failed attempt to reconnect.
+  if ((flags & CRASHLOG_FLAG_PENDING) == 0u) {
+    CrashLog_ClearFaultContext();
+    PressureSensorWatchdogTelemetry_ClearRetainedContext(&g_pressureSensorContext);
+    CrashLog_WriteFaultRecord(CRASH_FAULT_ERROR, CRASH_TASK_WATCHDOG, CRASH_TASK_NONE,
+                              HAL_GetTick(), SCB->CFSR, SCB->HFSR, SCB->MMFAR, SCB->BFAR, 0u);
   }
-  const uint32_t flags = CrashLog_FlagsOnly(CrashLog_Read(CRASHLOG_BKP_FLAGS));
-  CrashLog_Write(CRASHLOG_BKP_FLAGS, CrashLog_FlagsWithVersion((flags & ~CRASHLOG_FLAG_WDT_RECOVERY_PENDING) | CRASHLOG_FLAG_VALID));
 }
 
 static void CrashLog_RecordExceptionCommon(CrashFaultKind kind,

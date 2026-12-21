@@ -1,6 +1,7 @@
 # HIL-8D.1 | Two inhibited service checks under one owner
 
 **Admission is closed on the integration branch.** See the
+[HIL-8D.2d firmware integration](#hil-8d2d-firmware-integration),
 [HIL-8D.2c startup checks](#hil-8d2c-startup-and-watchdog-checks) and
 [HIL-8D.2a observer preflight](#hil-8d2a-observer-preflight). This change connects
 the [HIL-8A design](hil_8a_sessions.md) to the existing timed Windows supervisor
@@ -99,6 +100,48 @@ and logs are under `C:\Users\conar\LabCraft-verification\HIL-M9C5-0ddd2018-d54e4
 Only Production is tracked here. The original HIL-8D.1 results below
 describe the pre-merge build. Reverting the integration with the HIL
 parent would restore the undersized stack. Keep that image off the bench.
+
+## HIL-8D.2d firmware integration
+
+This milestone applies the reviewed [M9C.6 watchdog changes](m9c6_watchdog_startup.md)
+to HIL `5c598504`. From the reliability changes between `86abb93f` and
+`f04a8a54`, HIL took only firmware source, host tests and documentation.
+HIL retained the recorder, the 2,048-byte main stack and the v2 pair checks.
+Only the locally rebuilt Debug Production binary is tracked.
+
+- `1de606c7` starts the watchdog at arming and verifies both settings before
+  acknowledging HELLO. It removes the old preflight software reset.
+- `8081e065` keeps communications closed until the watchdog service task
+  exists. If creation fails, startup cannot claim a healthy session.
+- `f04a8a54` samples check-ins around a single clock reading. It retries
+  on a change and treats tick zero as valid. Deadlines stay unchanged.
+
+| Debug profile | Flash bytes | Linked RAM bytes | Embedded stamp | SHA-256 |
+| --- | ---: | ---: | --- | --- |
+| Production | 330,240 | 102,344 | Dec 20 2026 19:05:09 | `e0c5b0cfc662b4490c8201b48ce28fd527aeecfc561283335c39135c8ae5980f` |
+| Pressure v3 | 343,504 | 104,072 | Dec 20 2026 19:05:21 | `27a1ea7689bae197589112429aa39faaa718d27e3d7d5a0f4ec118ea49e13e25` |
+| PressureLimitRefuel | 340,552 | 102,792 | Dec 20 2026 19:05:33 | `51f24fa620e5e305d8d7e3060d2d08d79a762ca109146edace7c1242f603390b` |
+| PressureLimitPrint | 340,536 | 102,792 | Dec 20 2026 19:05:45 | `7be3b686943b0946cf071d010da14b09c3a6ac6a2e82e074b1535e760607d905` |
+
+All four builds passed the same 643 host tests. Each image matched its
+linked ELF and, apart from its timestamp, the independent review image.
+All 18 task budgets remained positive in the static estimates. The watchdog
+task has an estimated 832 bytes left after context. The 146 independent
+simulations reproduced the review, including 24 missed deadlines that
+still stopped refresh. See `HIL-8D2d-M9C6-5c598504` in the external Windows
+verification archive for the logs, maps, images and source hashes.
+
+**Bench admission remains closed.** No new digest, stamp or parent was
+authorized. The previous failed pair retains its verdict. Confirm the
+board's software-start watchdog option and separately review the candidate
+and [matching Pi helper](hil_8d2b_gpio_cleanup.md#before-another-bench-attempt)
+before another attempt. The [v2 procedure](#hil-8d2c-startup-and-watchdog-checks)
+still requires physical evidence. A passing pair cannot establish actual
+watchdog expiry or worst-case scheduling.
+
+For local rollback, revert the full integration commit including its
+Production image. The prior firmware has the known watchdog defects.
+Keep it off the bench.
 
 ## HIL-8D.2c startup and watchdog checks
 

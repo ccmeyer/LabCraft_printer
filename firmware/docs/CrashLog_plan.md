@@ -318,17 +318,18 @@ late task ID, if any
 Behavior:
 
 Watchdog_EarlyInit() zeros supervisor state. In the default build it does not arm IWDG.
-Watchdog_StartTask() creates a low-priority watchdog task once scheduler is live.
-the first accepted HELLO is the normal arming point; immediate arming is available only through the explicit LC_WATCHDOG_ARM_MODE build override
-critical tasks call Watchdog_EnableTask(id) once they are fully initialized; enable/disable mask transitions and the initial timestamp are one short task-context critical section
-critical tasks call Watchdog_CheckIn(id) once per normal loop iteration; check-in updates only the aligned timestamp and cannot change participation
+Comm::begin() allocates the transmit mutex and status task, then calls Watchdog_StartTask() while status is paused and RX is still closed. Startup publishes the supervisor handle only after pdPASS and a non-null handle. When supervision is enabled, failure leaves RX closed, inhibits arming and records the existing watchdog initialization fault if possible. No automatic reset or allocation retry is requested. A HELLO before RX is listening can require a host retry.
+The first accepted HELLO is the normal arming point, before its ACK is sent. Immediate arming is available only through the explicit LC_WATCHDOG_ARM_MODE build override.
+The [M9C.6 initialization sequence](../../docs/m9c6_watchdog_startup.md) verifies both watchdog registers after start. A legacy recovery marker cannot bypass verification. A failed arm prevents session acknowledgment and requests a reset with retained evidence where available.
+Watchdog_EnableTask(id) publishes an initial timestamp with participation in one short task-context critical section. An enabled task has a valid timestamp even at tick zero.
+Watchdog_CheckIn(id) updates only the aligned timestamp. Task-context readers check timestamps on both sides of a reference tick and retry if enrollment or a selected timestamp changed. Readers do not mask interrupts. Row 1042 uses one evaluation for both counts and late identity.
 watchdog task wakes every 100 ms
 if every enabled task is within deadline:
 refresh IWDG
-if healthy window exceeds 10 s, clear pending
+at 10 s of healthy operation, clear pending
 if any task is late:
 record CRASH_FAULT_WDT_STARVE
-record late task_id
+retain the late task_id until reset, including after a check-in or disable
 stop refreshing IWDG
 remain passive until reset
 No direct software reset should be used for watchdog-starve detection. Let IWDG time out naturally.

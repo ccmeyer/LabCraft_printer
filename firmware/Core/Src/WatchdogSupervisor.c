@@ -24,7 +24,7 @@ static volatile uint32_t g_lastSeen[CRASH_TASK_COUNT] = {0u};
 static volatile CrashTaskId g_lateTask = CRASH_TASK_NONE;
 static volatile uint32_t g_starved = 0u;
 static volatile uint32_t g_healthyStartMs = 0u;
-static volatile uint32_t g_bootMarkedHealthy = 0u;
+static enum { GRACE_IDLE, GRACE_RUNNING, GRACE_MARKED } g_bootGrace = GRACE_IDLE;
 static volatile WatchdogArmResult g_armResult = WATCHDOG_ARM_RESULT_NOT_ATTEMPTED;
 static volatile uint32_t g_lastRawSr = 0u;
 static volatile uint32_t g_stickyStatusCount = 0u;
@@ -55,20 +55,6 @@ static void Watchdog_Refresh(void)
   IWDG->KR = 0xAAAAu;
 }
 
-static uint32_t Watchdog_WaitMask(uint32_t (*read_reg)(void), uint32_t mask, uint32_t desired)
-{
-  const uint32_t startMs = HAL_GetTick();
-  for (;;) {
-    const uint32_t value = read_reg();
-    if ((value & mask) == desired) {
-      return 1u;
-    }
-    if ((HAL_GetTick() - startMs) >= kWatchdogInitTimeoutMs) {
-      return 0u;
-    }
-  }
-}
-
 static uint32_t Watchdog_ReadRccCsr(void)
 {
   return RCC->CSR;
@@ -79,103 +65,118 @@ static uint32_t Watchdog_ReadIwdgSr(void)
   return IWDG->SR;
 }
 
-static WatchdogArmResult Watchdog_ConfigureIwdg(uint32_t recordSticky)
+static uint32_t Watchdog_WaitMask(uint32_t (*read_reg)(void), uint32_t mask,
+                                  uint32_t desired, uint32_t startMs)
 {
-  RCC->CSR |= RCC_CSR_LSION;
-  if (Watchdog_WaitMask(Watchdog_ReadRccCsr, RCC_CSR_LSIRDY, RCC_CSR_LSIRDY) == 0u) {
-    g_lastRawSr = RCC->CSR;
-    return WATCHDOG_ARM_RESULT_TIMEOUT_LSI;
-  }
-
-  IWDG->KR = 0x5555u;
-  IWDG->PR = kPrescalerReg;
-  IWDG->RLR = kReloadValue;
-
-  if (Watchdog_WaitMask(Watchdog_ReadIwdgSr, IWDG_SR_PVU | IWDG_SR_RVU, 0u) == 0u) {
-    g_lastRawSr = IWDG->SR;
-    if (recordSticky != 0u) {
-      g_stickyStatusCount++;
-      CrashLog_RecordWatchdogSticky(g_lastRawSr);
+  // Keep the HAL deadline, even across wrap. A poll costs more than one
+  // CPU cycle, so this backstop also terminates if the tick stops advancing.
+  uint32_t polls = (SystemCoreClock / 1000u) * kWatchdogInitTimeoutMs;
+  while (polls-- != 0u) {
+    if ((read_reg() & mask) == desired) {
+      return 1u;
     }
-    return WATCHDOG_ARM_RESULT_SKIPPED_STICKY_STATUS;
+    if ((HAL_GetTick() - startMs) >= kWatchdogInitTimeoutMs) {
+      break;
+    }
   }
-
-  g_lastRawSr = IWDG->SR;
-  return WATCHDOG_ARM_RESULT_NOT_ATTEMPTED;
+  return 0u;
 }
 
 static WatchdogArmResult Watchdog_InitIwdg(void)
 {
-  const WatchdogArmResult configResult = Watchdog_ConfigureIwdg(1u);
-  if (configResult == WATCHDOG_ARM_RESULT_SKIPPED_STICKY_STATUS &&
-      (CrashLog_IsWatchdogRecoveryBoot() != 0u)) {
-    IWDG->KR = 0xCCCCu;
-    Watchdog_Refresh();
-    g_lastRawSr = IWDG->SR;
-    return WATCHDOG_ARM_RESULT_ARMED;
+  const uint32_t busy = IWDG_SR_PVU | IWDG_SR_RVU;
+  RCC->CSR |= RCC_CSR_LSION;
+  if (!Watchdog_WaitMask(Watchdog_ReadRccCsr, RCC_CSR_LSIRDY, RCC_CSR_LSIRDY, HAL_GetTick())) {
+    return WATCHDOG_ARM_RESULT_TIMEOUT_LSI;
   }
-  if (configResult != WATCHDOG_ARM_RESULT_NOT_ATTEMPTED) {
-    return configResult;
-  }
+
+  // RM0390 section 20 and STM32F4 HAL_IWDG_Init. LSIRDY alone does not
+  // establish that an unstarted IWDG can complete PR/RLR transfers.
+  const uint32_t startMs = HAL_GetTick();
   IWDG->KR = 0xCCCCu;
-  Watchdog_Refresh();
-  g_lastRawSr = IWDG->SR;
-  return WATCHDOG_ARM_RESULT_ARMED;
-}
-
-static uint32_t Watchdog_Evaluate(uint32_t nowMs, uint32_t* requiredCount, uint32_t* liveCount, CrashTaskId* lateTask)
-{
-  uint32_t req = 0u;
-  uint32_t live = 0u;
-  CrashTaskId late = CRASH_TASK_NONE;
-  uint32_t enabledMask = 0u;
-  uint32_t lastSeenSnapshot[CRASH_TASK_COUNT] = {0u};
-  uint32_t generationBefore = 0u;
-  uint32_t generationAfter = 0u;
-
-  /*
-   * Enable/disable transitions are rare and publish an even generation only
-   * after both the participation bit and its initial timestamp are coherent.
-   * Check-ins remain a single aligned timestamp store and never mask IRQs.
-   */
-  do {
-    generationBefore = g_participationGeneration;
-    if ((generationBefore & 1u) != 0u) {
-      continue;
-    }
-    __DMB();
-    enabledMask = g_enabledMask;
-    for (uint32_t id = (uint32_t)CRASH_TASK_BOOT;
-         id < (uint32_t)CRASH_TASK_COUNT;
-         ++id) {
-      if ((enabledMask & Watchdog_TaskBit((CrashTaskId)id)) != 0u) {
-        lastSeenSnapshot[id] = g_lastSeen[id];
+  if (Watchdog_WaitMask(Watchdog_ReadIwdgSr, busy, 0u, startMs)) {
+    IWDG->KR = 0x5555u;
+    IWDG->PR = kPrescalerReg;
+    IWDG->RLR = kReloadValue;
+    if (Watchdog_WaitMask(Watchdog_ReadIwdgSr, busy, 0u, startMs)) {
+      const uint32_t prescaler = IWDG->PR & IWDG_PR_PR;
+      const uint32_t reload = IWDG->RLR & IWDG_RLR_RL;
+      g_lastRawSr = IWDG->SR;
+      if ((g_lastRawSr & busy) == 0u && prescaler == kPrescalerReg && reload == kReloadValue) {
+        Watchdog_Refresh();
+        return WATCHDOG_ARM_RESULT_ARMED;
       }
     }
+  }
+
+  g_lastRawSr = IWDG->SR;
+  if ((g_lastRawSr & busy) != 0u) {
+    ++g_stickyStatusCount;
+  }
+  return WATCHDOG_ARM_RESULT_TIMEOUT_STATUS;
+}
+
+// Task-context readers only. Copy [first, end) around one reference tick.
+// The enabled bit publishes a valid timestamp, including zero. Recheck the
+// timestamps as well as enrollment because check-ins do not bump generation.
+// A concurrent update retries the read without masking interrupts or
+// extending a deadline. A single-task caller needs only one timestamp.
+static uint32_t Watchdog_ReadTimes(uint32_t first, uint32_t end,
+                                   uint32_t* lastSeen, uint32_t* nowMs)
+{
+  for (;;) {
+    const uint32_t generation = g_participationGeneration;
+    if ((generation & 1u) != 0u) continue;
     __DMB();
-    generationAfter = g_participationGeneration;
-  } while ((generationBefore != generationAfter) ||
-           ((generationAfter & 1u) != 0u));
+    const uint32_t mask = g_enabledMask;
+    for (uint32_t id = first; id < end; ++id) {
+      if ((mask & (1u << id)) != 0u) {
+        lastSeen[id - first] = g_lastSeen[id];
+      }
+    }
+    *nowMs = HAL_GetTick();
+    __DMB();
+    uint32_t id;
+    for (id = first; id < end; ++id) {
+      if ((mask & (1u << id)) != 0u && lastSeen[id - first] != g_lastSeen[id]) break;
+    }
+    __DMB();
+    if (id == end && generation == g_participationGeneration) return mask;
+  }
+}
+
+typedef struct {
+  uint32_t nowMs, enabledMask;
+  uint32_t required, live;
+  CrashTaskId late;
+  uint32_t pAgeMs, rAgeMs, pressureAgeMs;
+} WatchdogEvaluation;
+
+static uint32_t Watchdog_Evaluate(WatchdogEvaluation* sample)
+{
+  uint32_t lastSeen[CRASH_TASK_COUNT];
+  sample->enabledMask = Watchdog_ReadTimes(0u, CRASH_TASK_COUNT, lastSeen, &sample->nowMs);
+  sample->required = 0u;
+  sample->live = 0u;
+  sample->late = CRASH_TASK_NONE;
+  sample->pAgeMs = sample->rAgeMs = REG_TEL_AGE_UNKNOWN;
+  sample->pressureAgeMs = PRESSURE_SENSOR_WDG_AGE_UNKNOWN;
 
   for (uint32_t id = (uint32_t)CRASH_TASK_BOOT; id < (uint32_t)CRASH_TASK_COUNT; ++id) {
     const uint32_t bit = Watchdog_TaskBit((CrashTaskId)id);
-    if ((enabledMask & bit) == 0u) continue;
-    req++;
-    const uint32_t deadline = Watchdog_DeadlineMs((CrashTaskId)id);
-    const uint32_t lastSeen = lastSeenSnapshot[id];
-    if ((lastSeen != 0u) && ((nowMs - lastSeen) <= deadline)) {
-      live++;
-      continue;
-    }
-    if (late == CRASH_TASK_NONE) {
-      late = (CrashTaskId)id;
+    if ((sample->enabledMask & bit) == 0u) continue;
+    sample->required++;
+    const uint32_t age = sample->nowMs - lastSeen[id];
+    if (id == CRASH_TASK_PREG_P) sample->pAgeMs = age;
+    if (id == CRASH_TASK_PREG_R) sample->rAgeMs = age;
+    if (id == CRASH_TASK_PRESSURE) sample->pressureAgeMs = age;
+    if (age <= Watchdog_DeadlineMs((CrashTaskId)id)) {
+      sample->live++;
+    } else if (sample->late == CRASH_TASK_NONE) {
+      sample->late = (CrashTaskId)id;
     }
   }
-
-  if (requiredCount) *requiredCount = req;
-  if (liveCount) *liveCount = live;
-  if (lateTask) *lateTask = late;
-  return (req == live) ? 1u : 0u;
+  return sample->required == sample->live;
 }
 
 static void Watchdog_Task(void* argument)
@@ -189,8 +190,6 @@ static void Watchdog_Task(void* argument)
 #endif
 
     if (g_watchdogArmed == 0u) {
-      g_lateTask = CRASH_TASK_NONE;
-      g_healthyStartMs = 0u;
       continue;
     }
 
@@ -198,52 +197,41 @@ static void Watchdog_Task(void* argument)
       continue;
     }
 
-    const uint32_t nowMs = HAL_GetTick();
-    uint32_t req = 0u;
-    uint32_t live = 0u;
-    CrashTaskId late = CRASH_TASK_NONE;
-    const uint32_t healthy = Watchdog_Evaluate(nowMs, &req, &live, &late);
-
-    if (healthy != 0u) {
+    WatchdogEvaluation sample;
+    if (Watchdog_Evaluate(&sample)) {
       Watchdog_Refresh();
-      g_lateTask = CRASH_TASK_NONE;
-      if (req > 0u) {
-        if (g_healthyStartMs == 0u) {
-          g_healthyStartMs = nowMs;
-        } else if ((g_bootMarkedHealthy == 0u) && ((nowMs - g_healthyStartMs) >= kHealthyBootGraceMs)) {
+      if (sample.required > 0u) {
+        if (g_bootGrace == GRACE_IDLE) {
+          g_healthyStartMs = sample.nowMs;
+          g_bootGrace = GRACE_RUNNING;
+        } else if (g_bootGrace == GRACE_RUNNING && sample.nowMs - g_healthyStartMs >= kHealthyBootGraceMs) {
           CrashLog_MarkBootHealthy();
-          g_bootMarkedHealthy = 1u;
+          g_bootGrace = GRACE_MARKED;
         }
       }
       continue;
     }
 
+    const CrashTaskId late = sample.late;
     g_lateTask = late;
     g_starved = 1u;
-    g_healthyStartMs = 0u;
-    uint32_t pAgeMs = REG_TEL_AGE_UNKNOWN;
-    uint32_t rAgeMs = REG_TEL_AGE_UNKNOWN;
-    (void)Watchdog_GetTaskLastSeenAgeMs(CRASH_TASK_PREG_P, &pAgeMs);
-    (void)Watchdog_GetTaskLastSeenAgeMs(CRASH_TASK_PREG_R, &rAgeMs);
     RegulatorTelemetryResetContext regulatorContext;
     PressureRegulator_CaptureTelemetryContext(
         &regulatorContext,
-        Watchdog_IsTaskEnabled(CRASH_TASK_PREG_P),
-        pAgeMs,
-        Watchdog_IsTaskEnabled(CRASH_TASK_PREG_R),
-        rAgeMs,
-        nowMs);
+        (sample.enabledMask & Watchdog_TaskBit(CRASH_TASK_PREG_P)) != 0u,
+        sample.pAgeMs,
+        (sample.enabledMask & Watchdog_TaskBit(CRASH_TASK_PREG_R)) != 0u,
+        sample.rAgeMs,
+        sample.nowMs);
     CrashLog_CaptureRegulatorContext(&regulatorContext);
     if (late == CRASH_TASK_PRESSURE) {
       PressureSensorWatchdogSnapshot livePressure;
       PressureSensorWatchdogResetContext pressureContext = {0};
       if (PressureSensorWatchdog_GetSnapshot(&livePressure) != 0u) {
-        uint32_t pressureAgeMs = PRESSURE_SENSOR_WDG_AGE_UNKNOWN;
-        (void)Watchdog_GetTaskLastSeenAgeMs(CRASH_TASK_PRESSURE, &pressureAgeMs);
         pressureContext.valid = livePressure.valid;
         pressureContext.phase = livePressure.phase;
         pressureContext.saturated = livePressure.saturated;
-        pressureContext.watchdogAgeMs = pressureAgeMs;
+        pressureContext.watchdogAgeMs = sample.pressureAgeMs;
         pressureContext.phaseAgeMs = livePressure.phaseAgeMs;
         pressureContext.lastLoopAgeMs = livePressure.lastLoopAgeMs;
         pressureContext.maxCheckInGapMs = livePressure.maxCheckInGapMs;
@@ -273,7 +261,7 @@ void Watchdog_EarlyInit(void)
   g_lateTask = CRASH_TASK_NONE;
   g_starved = 0u;
   g_healthyStartMs = 0u;
-  g_bootMarkedHealthy = 0u;
+  g_bootGrace = GRACE_IDLE;
   g_armResult = WATCHDOG_ARM_RESULT_NOT_ATTEMPTED;
   g_lastRawSr = 0u;
   g_stickyStatusCount = 0u;
@@ -283,21 +271,13 @@ void Watchdog_EarlyInit(void)
   g_watchdogArmed = 0u;
 }
 
-uint32_t Watchdog_ShouldRunRecoveryReset(void)
+uint32_t Watchdog_TaskReady(void)
 {
-#if (LC_WATCHDOG_ENABLE == 0) || (LC_WATCHDOG_ARM_ENABLE == 0)
-  return 0u;
-#endif
-  if (CrashLog_IsWatchdogRecoveryBoot() != 0u) {
-    return 0u;
-  }
-  const WatchdogArmResult result = Watchdog_ConfigureIwdg(1u);
-  if (result != WATCHDOG_ARM_RESULT_SKIPPED_STICKY_STATUS) {
-    return 0u;
-  }
-  CrashLog_RequestWatchdogRecoveryReset(g_lastRawSr);
-  g_armResult = WATCHDOG_ARM_RESULT_RECOVERY_RESET_REQUIRED;
+#if (LC_WATCHDOG_ENABLE == 0)
   return 1u;
+#else
+  return g_watchdogTaskHandle != NULL;
+#endif
 }
 
 void Watchdog_StartTask(void)
@@ -308,7 +288,17 @@ void Watchdog_StartTask(void)
   if (g_watchdogTaskHandle != NULL) {
     return;
   }
-  (void)xTaskCreate(Watchdog_Task, "Wdog", 384, NULL, tskIDLE_PRIORITY + 2, &g_watchdogTaskHandle);
+  // FreeRTOS may run the new task before xTaskCreate returns. Publish the
+  // handle only after both allocation results are known.
+  TaskHandle_t created = NULL;
+  if (xTaskCreate(Watchdog_Task, "Wdog", 384, NULL, tskIDLE_PRIORITY + 2, &created) != pdPASS ||
+      created == NULL) {
+#if (LC_WATCHDOG_ENABLE != 0)
+    CrashLog_RecordWatchdogInitFailure(0u);
+#endif
+    return;
+  }
+  g_watchdogTaskHandle = created;
 #if (LC_WATCHDOG_ENABLE != 0) && (LC_WATCHDOG_ARM_ENABLE != 0) && (LC_WATCHDOG_ARM_MODE == WATCHDOG_ARM_IMMEDIATE)
   Watchdog_Arm();
 #endif
@@ -319,17 +309,16 @@ void Watchdog_Arm(void)
 #if (LC_WATCHDOG_ENABLE == 0) || (LC_WATCHDOG_TASK_ENABLE == 0) || (LC_WATCHDOG_ARM_ENABLE == 0)
   return;
 #endif
-  if (g_watchdogArmed != 0u) {
+  if (!Watchdog_TaskReady() || g_watchdogArmed != 0u) {
     return;
   }
   g_armResult = Watchdog_InitIwdg();
   if (g_armResult != WATCHDOG_ARM_RESULT_ARMED) {
-    if (CrashLog_IsWatchdogRecoveryBoot() != 0u) {
-      CrashLog_ClearWatchdogRecoveryReset();
-    }
-    g_watchdogArmed = 0u;
-    g_lateTask = CRASH_TASK_NONE;
-    g_healthyStartMs = 0u;
+    // The counter may already be running. Never acknowledge a usable
+    // session or let the service task feed an unverified configuration.
+    __disable_irq();
+    CrashLog_RecordWatchdogInitFailure(g_lastRawSr);
+    NVIC_SystemReset();
     return;
   }
   const uint32_t nowMs = HAL_GetTick();
@@ -338,11 +327,11 @@ void Watchdog_Arm(void)
       g_lastSeen[id] = nowMs;
     }
   }
-  CrashLog_ClearWatchdogRecoveryReset();
-  g_watchdogArmed = 1u;
   g_starved = 0u;
   g_lateTask = CRASH_TASK_NONE;
   g_healthyStartMs = 0u;
+  g_bootGrace = GRACE_IDLE;
+  g_watchdogArmed = 1u;
 }
 
 void Watchdog_EnableTask(CrashTaskId taskId)
@@ -377,9 +366,7 @@ void Watchdog_DisableTask(CrashTaskId taskId)
   __DMB();
   g_enabledMask = WatchdogParticipation_Disable(g_enabledMask, bit);
   g_lastSeen[(uint32_t)taskId] = 0u;
-  if (g_lateTask == taskId) {
-    g_lateTask = CRASH_TASK_NONE;
-  }
+  // A latched starvation belongs to this boot, even if the task leaves.
   __DMB();
   ++g_participationGeneration;
   taskEXIT_CRITICAL();
@@ -459,45 +446,38 @@ uint32_t Watchdog_GetTimeoutMs(void)
   return kWatchdogTimeoutMs;
 }
 
+void Watchdog_GetHealth(uint32_t* required, uint32_t* live, CrashTaskId* late)
+{
+  WatchdogEvaluation sample = {0};
+#if (LC_WATCHDOG_SELFTEST_ENABLE != 0)
+  if (g_watchdogArmed != 0u) {
+    (void)Watchdog_Evaluate(&sample);
+    if (g_starved != 0u) sample.late = g_lateTask;
+  }
+#endif
+  if (required) *required = sample.required;
+  if (live) *live = sample.live;
+  if (late) *late = sample.late;
+}
+
 uint32_t Watchdog_GetRequiredTaskCount(void)
 {
-#if (LC_WATCHDOG_SELFTEST_ENABLE == 0)
-  return 0u;
-#endif
-  if (g_watchdogArmed == 0u) {
-    return 0u;
-  }
   uint32_t req = 0u;
-  (void)Watchdog_Evaluate(HAL_GetTick(), &req, NULL, NULL);
+  Watchdog_GetHealth(&req, NULL, NULL);
   return req;
 }
 
 uint32_t Watchdog_GetLiveTaskCount(void)
 {
-#if (LC_WATCHDOG_SELFTEST_ENABLE == 0)
-  return 0u;
-#endif
-  if (g_watchdogArmed == 0u) {
-    return 0u;
-  }
   uint32_t live = 0u;
-  (void)Watchdog_Evaluate(HAL_GetTick(), NULL, &live, NULL);
+  Watchdog_GetHealth(NULL, &live, NULL);
   return live;
 }
 
 CrashTaskId Watchdog_GetLateTask(void)
 {
-#if (LC_WATCHDOG_SELFTEST_ENABLE == 0)
-  return CRASH_TASK_NONE;
-#endif
-  if (g_watchdogArmed == 0u) {
-    return CRASH_TASK_NONE;
-  }
-  if (g_starved != 0u) {
-    return g_lateTask;
-  }
   CrashTaskId late = CRASH_TASK_NONE;
-  (void)Watchdog_Evaluate(HAL_GetTick(), NULL, NULL, &late);
+  Watchdog_GetHealth(NULL, NULL, &late);
   return late;
 }
 
@@ -526,13 +506,10 @@ uint32_t Watchdog_GetTaskLastSeenAgeMs(CrashTaskId taskId, uint32_t* ageMs)
   }
   *ageMs = REG_TEL_AGE_UNKNOWN;
   const uint32_t bit = Watchdog_TaskBit(taskId);
-  if ((bit == 0u) || ((g_enabledMask & bit) == 0u)) {
-    return 0u;
-  }
-  const uint32_t lastSeen = g_lastSeen[(uint32_t)taskId];
-  if (lastSeen == 0u) {
-    return 0u;
-  }
-  *ageMs = HAL_GetTick() - lastSeen;
+  if (bit == 0u) return 0u;
+  uint32_t lastSeen, nowMs;
+  const uint32_t id = (uint32_t)taskId;
+  if ((Watchdog_ReadTimes(id, id + 1u, &lastSeen, &nowMs) & bit) == 0u) return 0u;
+  *ageMs = nowMs - lastSeen;
   return 1u;
 }

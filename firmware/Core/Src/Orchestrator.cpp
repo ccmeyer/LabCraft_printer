@@ -1546,7 +1546,8 @@ void Orchestrator::drainAckQueue() {
   }
   AckMessage ack{};
   while (xQueueReceive(_ackQueue, &ack, 0) == pdTRUE) {
-    if (ack.ackCmd == CMD_HELLO_ACK && _sessionDrain != SessionDrain::None) continue;
+    if (ack.ackCmd == CMD_HELLO_ACK &&
+        (_sessionDrain != SessionDrain::None || !Watchdog_TaskReady())) continue;
 #if LC_PRESSURE_QUALIFICATION == 1
     if (ack.ackCmd == CMD_HELLO_ACK)
       PressureProbe::begin(ack.includeSeq32 ? ack.seq32 : ack.seq8, ack.adjacentIdentityHello);

@@ -1,0 +1,639 @@
+// Compile the actual startup and arming paths against a deterministic F446
+// register model. Pending writes progress only after the start key.
+#include <initializer_list>
+#include "WatchdogSupervisor.h"
+#include "WatchdogParticipationPolicy.h"
+#include "CrashWatchdogSelfTestPolicy.h"
+#include "CrashLogCodec.h"
+#include "CppUTest/TestHarness.h"
+
+namespace model {
+using TaskHandle_t = void*;
+constexpr uint32_t IWDG_SR_PVU = 1, IWDG_SR_RVU = 2;
+constexpr uint32_t IWDG_PR_PR = 7, IWDG_RLR_RL = 4095;
+constexpr uint32_t RCC_CSR_LSION = 1, RCC_CSR_LSIRDY = 2, RCC_CSR_RMVF = 1u << 24;
+constexpr uint32_t SystemCoreClock = 180000000;
+static uint32_t tick, resets, starts, feeds, invalidWrites, reads, blocked, wrong;
+static bool started, unlocked, frozen;
+struct Clock { uint32_t CSR, BDCR; } clockRegs;
+#define RCC (&clockRegs)
+static unsigned clockReads;
+static uint32_t HAL_GetTick() { ++clockReads; return frozen ? tick : tick++; }
+static void NVIC_SystemReset() { ++resets; }
+#define __disable_irq()
+// Simulate a higher-priority task at a selected publication barrier.
+static unsigned skipBarriers;
+static void (*interruptAtBarrier)();
+static void barrier() {
+    if (!interruptAtBarrier) return;
+    if (skipBarriers) { --skipBarriers; return; }
+    auto callback = interruptAtBarrier;
+    interruptAtBarrier = nullptr;
+    callback();
+}
+#define __DMB() barrier()
+#define taskENTER_CRITICAL()
+#define taskEXIT_CRITICAL()
+constexpr int pdPASS = 1;
+static int allocation;
+static bool publishHandle;
+static unsigned creations, rxStarts;
+static void (*duringCreate)();
+static int createTask(TaskHandle_t* dest) {
+    ++creations;
+    *dest = publishHandle ? &clockRegs : nullptr;
+    if (duringCreate) duringCreate();
+    return allocation;
+}
+#define xTaskCreate(fn,name,words,arg,priority,handle) createTask(handle)
+
+struct Status {
+    uint32_t bits, delay;
+    operator uint32_t() {
+        if (started && bits) {
+            if (delay) --delay;
+            else bits &= blocked;
+        }
+        return bits;
+    }
+};
+static Status status;
+struct Key {
+    void operator=(uint32_t key) {
+        unlocked = key == 0x5555;
+        if (key == 0xcccc) { started = true; ++starts; }
+        if (key == 0xaaaa) {
+            if (!started || status.bits || reads != 3) ++invalidWrites;
+            ++feeds;
+        }
+    }
+};
+struct Field {
+    uint32_t bit, value;
+    void operator=(uint32_t v) {
+        if (!started || !unlocked || (status.bits & bit)) ++invalidWrites;
+        value = v;
+        status.bits |= bit;
+        status.delay = 2;
+    }
+    operator uint32_t() const {
+        if (status.bits & bit) ++invalidWrites;
+        reads |= bit;
+        return value ^ ((wrong & bit) ? 1u : 0u);
+    }
+};
+struct Registers { Key KR; Field PR, RLR; Status& SR; };
+static Registers device{{}, {1,0}, {2,4095}, status};
+#define IWDG (&device)
+
+// Backup domain survives resets. Use the production classifier and boot code.
+enum { CRASHLOG_BKP_FLAGS, CRASHLOG_BKP_BOOT_COUNT, CRASHLOG_BKP_RESET_FLAGS,
+       CRASHLOG_BKP_RESET_CAUSE, CRASHLOG_BKP_WATCHDOG_COUNT,
+       CRASHLOG_BKP_WATCHDOG_STICKY_COUNT, CRASHLOG_BKP_WATCHDOG_RAW_STATUS };
+static uint32_t backup[7], g_watchdogRecoveryBoot;
+static CrashBootStage g_bootStage;
+#define CrashLog_EnableBackupAccess()
+#define CrashLog_IsStorageValid() 1u
+#define CrashLog_ResetStorage()
+#define CrashLog_Read(i) backup[i]
+#define CrashLog_Write(i,v) (backup[i] = (v))
+#define CrashLog_FlagsOnly(v) (v)
+#define CrashLog_FlagsWithVersion(v) (v)
+#define CrashLog_ShouldKeepRegulatorContext(cause) 1
+#define RegulatorTelemetry_ClearRetainedContext(...)
+#define PressureSensorWatchdogTelemetry_ClearRetainedContext(...)
+#define CrashLog_ClearFaultContext()
+#define XyMotionFaultContext_ClearRetained(...)
+#define CrashLog_IsWatchdogRecoveryBoot() g_watchdogRecoveryBoot
+@BOOT@
+constexpr uint32_t PWR_CR_DBP = 1, RCC_BDCR_RTCEN = 1;
+struct Power { uint32_t CR; } powerRegs;
+struct Fault { uint32_t CFSR, HFSR, MMFAR, BFAR; } faultRegs;
+#define PWR (&powerRegs)
+#define SCB (&faultRegs)
+static uint32_t faults;
+static void CrashLog_WriteFaultRecord(CrashFaultKind kind, CrashTaskId task, CrashTaskId,
+                                      uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {
+    LONGS_EQUAL(CRASH_FAULT_ERROR, kind);
+    LONGS_EQUAL(CRASH_TASK_WATCHDOG, task);
+    ++faults;
+    backup[CRASHLOG_BKP_FLAGS] |= CRASHLOG_FLAG_PENDING;
+}
+@ARM_FAULT@
+@IWDG_INIT@
+@IWDG_ARM@
+namespace immediate {
+#undef LC_WATCHDOG_ARM_MODE
+#define LC_WATCHDOG_ARM_MODE WATCHDOG_ARM_IMMEDIATE
+@IWDG_CREATE@
+#undef LC_WATCHDOG_ARM_MODE
+#define LC_WATCHDOG_ARM_MODE WATCHDOG_ARM_AFTER_HELLO_ACK
+}
+@IWDG_EVAL@
+// Avoid C++ argument-dependent lookup of the board's external C declaration.
+#define Watchdog_GetHealth HostWatchdog_GetHealth
+@IWDG_HEALTH@
+
+// A single real service iteration per call. Replace only the scheduler and
+// external sinks for healthy boot and retained fault evidence.
+static unsigned iterations, healthyMarks, lateRecords;
+static uint32_t faultAge, faultTick, sensorAge;
+#define vTaskDelay(...) if (iterations++ != 0) return
+#define CrashLog_MarkBootHealthy() (++healthyMarks)
+#define PressureRegulator_CaptureTelemetryContext(ctx,p,age,r,ra,t) do { faultAge = (age); faultTick = (t); } while (0)
+#define CrashLog_CaptureRegulatorContext(...)
+#define PressureSensorWatchdog_GetSnapshot(ptr) ((*(ptr) = PressureSensorWatchdogSnapshot{}), 1u)
+static void saveSensor(const PressureSensorWatchdogResetContext* context) {
+    if (context) sensorAge = context->watchdogAgeMs;
+}
+#define CrashLog_CapturePressureSensorContext(ptr) saveSensor(ptr)
+#define CrashLog_RecordWatchdogFault(...) (++lateRecords)
+@IWDG_SERVICE@
+static void service() { iterations = 0; Watchdog_Task(nullptr); }
+
+static WatchdogSelfTestSnapshot lastRow;
+static bool row1042() {
+    @IWDG_ROW@
+    lastRow = snap;
+    return pass;
+}
+#undef Watchdog_GetHealth
+
+// Deliver HELLO synchronously at the earliest possible RX boundary.
+#define MX_PRESSURE_REGP_Init(...)
+static bool readyAtRx;
+static void firstHello() {
+    ++rxStarts;
+    readyAtRx = g_watchdogTaskHandle != nullptr;
+    Watchdog_Arm();
+}
+static bool mutexOk, statusOk;
+struct Comm {
+    Comm* _instance = nullptr;
+    void* _txMutex = nullptr;
+    bool _needRxRearm = false, _statusPaused = false;
+    void begin();
+};
+#undef xTaskCreate
+#define xTaskCreate(...) (statusOk ? pdPASS : -1)
+#define xSemaphoreCreateMutex() (mutexOk ? &clockRegs : nullptr)
+#define HAL_OK 0
+#define HAL_UART_Receive_IT(...) (firstHello(), HAL_OK)
+#define CrashLog_SetBootStage(...)
+// Only the status task is allocated directly by Comm::begin. Watchdog
+// allocation is exercised above through createTask.
+@IWDG_COMM@
+#define MX_COMM_Init(...) Comm{}.begin()
+#define Watchdog_EnableTask(...) model::Watchdog_EnableTask(__VA_ARGS__)
+#define Watchdog_CheckIn(...) model::Watchdog_CheckIn(__VA_ARGS__)
+static void startComms() {
+    @IWDG_START@
+}
+#undef Watchdog_EnableTask
+#undef Watchdog_CheckIn
+
+static void boot(uint32_t cause) {
+    clockRegs.CSR = cause | RCC_CSR_LSIRDY;
+    started = unlocked = false;
+    status = {};
+    device.PR.value = 0;
+    device.RLR.value = 4095;
+    g_watchdogTaskHandle = nullptr;
+    CrashLog_EarlyBootInit();
+    @EARLY@
+}
+static void supervise(uint32_t last) {
+    boot(CRASHLOG_RCC_CSR_PINRSTF);
+    Watchdog_StartTask();
+    Watchdog_Arm();
+    LONGS_EQUAL(1, feeds);
+    feeds = 0;
+    frozen = true;
+    tick = last;
+    model::Watchdog_EnableTask(CRASH_TASK_PREG_P);
+}
+static void checkArm() {
+    Watchdog_StartTask();
+    LONGS_EQUAL(0, starts);
+    Watchdog_Arm();
+    LONGS_EQUAL(0, resets);
+    LONGS_EQUAL(1, starts);
+    LONGS_EQUAL(1, feeds);
+    LONGS_EQUAL(0, invalidWrites);
+    LONGS_EQUAL(4, device.PR.value);
+    LONGS_EQUAL(1999, device.RLR.value);
+    LONGS_EQUAL(0, status.bits);
+    LONGS_EQUAL(0, g_lastRawSr);
+    LONGS_EQUAL(WATCHDOG_ARM_RESULT_ARMED, g_armResult);
+    LONGS_EQUAL(1, g_watchdogArmed);
+    Watchdog_Arm();
+    LONGS_EQUAL(1, starts);
+    LONGS_EQUAL(1, feeds);
+}
+}
+
+using namespace model;
+
+TEST_GROUP(WatchdogStartup) {
+    void setup() override {
+        for (auto& r : backup) r = 0;
+        tick = resets = starts = feeds = invalidWrites = reads = blocked = wrong = 0;
+        frozen = false;
+        faults = 0;
+        creations = rxStarts = 0;
+        allocation = pdPASS;
+        publishHandle = true;
+        readyAtRx = false;
+        mutexOk = statusOk = true;
+        duringCreate = nullptr;
+        interruptAtBarrier = nullptr;
+        skipBarriers = healthyMarks = lateRecords = faultAge = faultTick = sensorAge = 0;
+        powerRegs.CR = PWR_CR_DBP;
+        clockRegs.BDCR = RCC_BDCR_RTCEN;
+    }
+};
+
+TEST(WatchdogStartup, CheckInDuringServiceCannotCreateFutureAge) {
+    for (unsigned phase : {0u, 1u}) {
+        setup();
+        supervise(phase ? 1u : 99u);
+        tick = phase ? 1001u : 100u;
+        skipBarriers = phase;
+        interruptAtBarrier = [] { ++tick; model::Watchdog_CheckIn(CRASH_TASK_PREG_P); };
+        clockReads = 0;
+        service();
+        CHECK(interruptAtBarrier == nullptr);
+        LONGS_EQUAL(phase ? 3 : 2, clockReads); // check-in, sample, possible retry
+        LONGS_EQUAL(0, g_starved);
+        LONGS_EQUAL(1, feeds);
+        service();
+        LONGS_EQUAL(2, feeds);
+        LONGS_EQUAL(0, lateRecords);
+    }
+}
+
+TEST(WatchdogStartup, HealthReadCannotUnderflowAfterPreemption) {
+    supervise(99);
+    tick = 100;
+    interruptAtBarrier = [] { ++tick; model::Watchdog_CheckIn(CRASH_TASK_PREG_P); };
+    LONGS_EQUAL(CRASH_TASK_NONE, model::Watchdog_GetLateTask());
+    LONGS_EQUAL(1, model::Watchdog_GetLiveTaskCount());
+    LONGS_EQUAL(0, feeds);
+}
+
+TEST(WatchdogStartup, Row1042CannotCombineTwoParticipationSets) {
+    supervise(99);
+    tick = 100;
+    // One change during sampling must yield one whole, healthy set.
+    skipBarriers = 1;
+    interruptAtBarrier = [] { model::Watchdog_EnableTask(CRASH_TASK_PREG_R); };
+    CHECK(row1042());
+    LONGS_EQUAL(2, lastRow.requiredTaskCount);
+    LONGS_EQUAL(2, lastRow.liveTaskCount);
+    clockReads = 0;
+    CHECK(row1042());
+    LONGS_EQUAL(1, clockReads); // stable set, one reference for all three fields
+    LONGS_EQUAL(0, feeds);
+}
+
+TEST(WatchdogStartup, AgeReadRetriesWhenParticipationChanges) {
+    supervise(99);
+    tick = 100;
+    interruptAtBarrier = [] { model::Watchdog_DisableTask(CRASH_TASK_PREG_P); };
+    uint32_t age = 0;
+    CHECK_FALSE(model::Watchdog_GetTaskLastSeenAgeMs(CRASH_TASK_PREG_P, &age));
+    UNSIGNED_LONGS_EQUAL(REG_TEL_AGE_UNKNOWN, age);
+}
+
+TEST(WatchdogStartup, ZeroAfterWrapIsAValidCheckInAndAge) {
+    supervise(UINT32_MAX);
+    tick = 0;
+    model::Watchdog_CheckIn(CRASH_TASK_PREG_P);
+    tick = 1;
+    service();
+    LONGS_EQUAL(1, feeds);
+    CHECK(row1042());
+    uint32_t age = 0;
+    CHECK(model::Watchdog_GetTaskLastSeenAgeMs(CRASH_TASK_PREG_P, &age));
+    LONGS_EQUAL(1, age);
+}
+
+TEST(WatchdogStartup, EnabledAtZeroStartsHealthyGraceAtZero) {
+    supervise(0);
+    service();
+    LONGS_EQUAL(1, feeds);
+    for (tick = 100; tick <= 10000; tick += 100) {
+        model::Watchdog_CheckIn(CRASH_TASK_PREG_P);
+        service();
+        LONGS_EQUAL(tick == 10000 ? 1 : 0, healthyMarks);
+    }
+}
+
+TEST(WatchdogStartup, ExactDeadlineIsLiveOneTickLaterStaysLatched) {
+    for (const auto last : {2u, UINT32_MAX, 0u}) {
+        setup();
+        supervise(last);
+        tick = last + 1000u;
+        service();
+        LONGS_EQUAL(1, feeds);
+        CHECK(row1042());
+        ++tick;
+        service();
+        LONGS_EQUAL(1, g_starved);
+        LONGS_EQUAL(1001, faultAge);
+        UNSIGNED_LONGS_EQUAL(tick, faultTick);
+        model::Watchdog_CheckIn(CRASH_TASK_PREG_P);
+        model::Watchdog_EnableTask(CRASH_TASK_PREG_R);
+        model::Watchdog_DisableTask(CRASH_TASK_PREG_P);
+        service();
+        LONGS_EQUAL(1, feeds);
+        LONGS_EQUAL(1, lateRecords);
+        CHECK_FALSE(row1042());
+        LONGS_EQUAL(CRASH_TASK_PREG_P, lastRow.lateTask);
+    }
+}
+
+TEST(WatchdogStartup, VeryOldHeartbeatIsNeverClampedToFresh) {
+    supervise(20);
+    tick = 4;
+    service();
+    LONGS_EQUAL(0, feeds);
+    LONGS_EQUAL(1, lateRecords);
+    UNSIGNED_LONGS_EQUAL(UINT32_MAX - 15u, faultAge);
+}
+
+TEST(WatchdogStartup, ConcurrentRegulatorCheckInDoesNotHideLatePressureSensor) {
+    supervise(UINT32_MAX);
+    tick = 0;
+    model::Watchdog_EnableTask(CRASH_TASK_PRESSURE);
+    tick = 500;
+    service();
+    LONGS_EQUAL(1, feeds);
+    interruptAtBarrier = [] { ++tick; model::Watchdog_CheckIn(CRASH_TASK_PREG_P); };
+    service();
+    LONGS_EQUAL(1, feeds);
+    LONGS_EQUAL(1, lateRecords);
+    LONGS_EQUAL(CRASH_TASK_PRESSURE, g_lateTask);
+    LONGS_EQUAL(501, faultTick);
+    LONGS_EQUAL(501, sensorAge);
+    LONGS_EQUAL(0, faultAge);
+    model::Watchdog_CheckIn(CRASH_TASK_PRESSURE);
+    service();
+    LONGS_EQUAL(1, feeds);
+    LONGS_EQUAL(1, lateRecords);
+    CHECK_FALSE(row1042());
+    LONGS_EQUAL(CRASH_TASK_PRESSURE, lastRow.lateTask);
+}
+
+TEST(WatchdogStartup, DisableDuringSampleExcludesEvenAStrayHeartbeat) {
+    supervise(1);
+    tick = 2000;
+    model::Watchdog_EnableTask(CRASH_TASK_PREG_R);
+    skipBarriers = 1;
+    interruptAtBarrier = [] {
+        model::Watchdog_DisableTask(CRASH_TASK_PREG_P);
+        model::Watchdog_CheckIn(CRASH_TASK_PREG_P);
+    };
+    service();
+    LONGS_EQUAL(1, feeds);
+    CHECK(row1042());
+    LONGS_EQUAL(1, lastRow.requiredTaskCount);
+    uint32_t age = 0;
+    CHECK_FALSE(model::Watchdog_GetTaskLastSeenAgeMs(CRASH_TASK_PREG_P, &age));
+    UNSIGNED_LONGS_EQUAL(REG_TEL_AGE_UNKNOWN, age);
+}
+
+TEST(WatchdogStartup, FailedCreationNeverExposesRxOrHealthyRow) {
+    for (const auto mode : {0,1,2}) {
+        setup();
+        boot(CRASHLOG_RCC_CSR_PINRSTF);
+        allocation = mode == 2 ? pdPASS : -1;
+        publishHandle = mode == 1; // even a stray handle cannot override failure
+        startComms();
+        for (auto id : {CRASH_TASK_BOOT, CRASH_TASK_ORCH, CRASH_TASK_STATUS, CRASH_TASK_PRESSURE})
+            g_enabledMask |= Watchdog_TaskBit(id);
+        model::Watchdog_Arm();
+        CHECK_FALSE(row1042());
+        LONGS_EQUAL(0, rxStarts);
+        LONGS_EQUAL(0, resets);
+        LONGS_EQUAL(0, starts);
+        LONGS_EQUAL(0, feeds);
+        LONGS_EQUAL(1, faults);
+        CHECK(g_watchdogTaskHandle == nullptr);
+    }
+}
+
+TEST(WatchdogStartup, EarlyArmDeclinedUntilAllocationReturnsThenFirstHelloSucceedsOnce) {
+    boot(CRASHLOG_RCC_CSR_PINRSTF);
+    model::Watchdog_Arm();
+    LONGS_EQUAL(0, starts);
+    duringCreate = [] {
+        model::Watchdog_Arm();
+        LONGS_EQUAL(0, starts);
+        CHECK_FALSE(row1042());
+    };
+    startComms();
+    CHECK(readyAtRx);
+    LONGS_EQUAL(1, rxStarts);
+    model::Watchdog_StartTask();
+    model::Watchdog_Arm();
+    LONGS_EQUAL(1, creations);
+    LONGS_EQUAL(1, starts);
+    LONGS_EQUAL(1, feeds);
+    LONGS_EQUAL(0, resets);
+    LONGS_EQUAL(0, faults);
+}
+
+TEST(WatchdogStartup, EarliestHelloSeesSupervisorAndHealthyParticipants) {
+    boot(CRASHLOG_RCC_CSR_PINRSTF);
+    for (auto id : {CRASH_TASK_BOOT, CRASH_TASK_ORCH, CRASH_TASK_STATUS, CRASH_TASK_PRESSURE})
+        g_enabledMask |= Watchdog_TaskBit(id);
+    startComms();
+    CHECK(readyAtRx);
+    CHECK(row1042());
+    LONGS_EQUAL(1, feeds);
+}
+
+TEST(WatchdogStartup, StartupDoesNotExposeRxWithoutStatusOrTxMutex) {
+    for (bool haveMutex : {true, false}) {
+        setup();
+        boot(CRASHLOG_RCC_CSR_PINRSTF);
+        mutexOk = haveMutex;
+        statusOk = !haveMutex;
+        startComms();
+        LONGS_EQUAL(0, rxStarts);
+        LONGS_EQUAL(0, starts);
+        LONGS_EQUAL(0, resets);
+    }
+}
+
+TEST(WatchdogStartup, FailedCreationPreservesPriorFault) {
+    backup[CRASHLOG_BKP_FLAGS] = CRASHLOG_FLAG_PENDING;
+    boot(CRASHLOG_RCC_CSR_IWDGRSTF);
+    allocation = -1;
+    publishHandle = false;
+    startComms();
+    LONGS_EQUAL(0, rxStarts);
+    LONGS_EQUAL(0, faults);
+    LONGS_EQUAL(CRASHLOG_FLAG_PENDING, backup[CRASHLOG_BKP_FLAGS]);
+    LONGS_EQUAL(1, backup[CRASHLOG_BKP_WATCHDOG_COUNT]);
+}
+
+TEST(WatchdogStartup, ImmediateModeRequiresSuccessfulCreationAndArmsOnce) {
+    boot(CRASHLOG_RCC_CSR_PINRSTF);
+    allocation = -1;
+    immediate::Watchdog_StartTask();
+    LONGS_EQUAL(0, starts);
+    LONGS_EQUAL(0, resets);
+    allocation = pdPASS;
+    immediate::Watchdog_StartTask();
+    immediate::Watchdog_StartTask();
+    model::Watchdog_Arm();
+    LONGS_EQUAL(2, creations);
+    LONGS_EQUAL(1, starts);
+    LONGS_EQUAL(1, feeds);
+    LONGS_EQUAL(CRASHLOG_FLAG_PENDING, backup[CRASHLOG_BKP_FLAGS]);
+}
+
+TEST(WatchdogStartup, OnePinResetAdvancesOneBootWithoutRecovery) {
+    backup[CRASHLOG_BKP_BOOT_COUNT] = 168;
+    backup[CRASHLOG_BKP_WATCHDOG_STICKY_COUNT] = 168;
+    boot(CRASHLOG_RCC_CSR_PINRSTF);
+    LONGS_EQUAL(0, resets);
+    LONGS_EQUAL(169, backup[CRASHLOG_BKP_BOOT_COUNT]);
+    LONGS_EQUAL(CRASH_RESET_PIN, backup[CRASHLOG_BKP_RESET_CAUSE]);
+    LONGS_EQUAL(0, g_watchdogRecoveryBoot);
+    LONGS_EQUAL(0, status.bits);
+    checkArm();
+    LONGS_EQUAL(168, backup[CRASHLOG_BKP_WATCHDOG_STICKY_COUNT]);
+}
+
+TEST(WatchdogStartup, LegacyRecoveryStillRequiresConfirmedSettings) {
+    backup[CRASHLOG_BKP_FLAGS] = CRASHLOG_FLAG_WDT_RECOVERY_PENDING | CRASHLOG_FLAG_PENDING;
+    boot(CRASHLOG_RCC_CSR_SFTRSTF | CRASHLOG_RCC_CSR_PINRSTF);
+    LONGS_EQUAL(1, g_watchdogRecoveryBoot);
+    LONGS_EQUAL(CRASHLOG_FLAG_PENDING, backup[CRASHLOG_BKP_FLAGS]);
+    checkArm();
+    LONGS_EQUAL(CRASHLOG_FLAG_PENDING, backup[CRASHLOG_BKP_FLAGS]);
+}
+
+TEST(WatchdogStartup, PowerSoftwareAndWatchdogBootsDoNotRequestRecovery) {
+    for (const auto cause : {CRASHLOG_RCC_CSR_PORRSTF, CRASHLOG_RCC_CSR_SFTRSTF,
+                             CRASHLOG_RCC_CSR_IWDGRSTF}) {
+        setup();
+        boot(cause);
+        LONGS_EQUAL(1, backup[CRASHLOG_BKP_BOOT_COUNT]);
+        LONGS_EQUAL(CrashLog_ClassifyResetFlags(cause), backup[CRASHLOG_BKP_RESET_CAUSE]);
+        LONGS_EQUAL(cause == CRASHLOG_RCC_CSR_IWDGRSTF, backup[CRASHLOG_BKP_WATCHDOG_COUNT]);
+        LONGS_EQUAL(0, g_watchdogRecoveryBoot);
+        checkArm();
+    }
+}
+
+TEST(WatchdogStartup, PinBootConsumesStaleMarkerEvenWithoutHello) {
+    backup[CRASHLOG_BKP_FLAGS] = CRASHLOG_FLAG_WDT_RECOVERY_PENDING | CRASHLOG_FLAG_WDT_ARM_STICKY;
+    boot(CRASHLOG_RCC_CSR_PINRSTF);
+    boot(CRASHLOG_RCC_CSR_SFTRSTF);
+    LONGS_EQUAL(0, g_watchdogRecoveryBoot);
+    LONGS_EQUAL(CRASHLOG_FLAG_WDT_ARM_STICKY, backup[CRASHLOG_BKP_FLAGS]);
+    checkArm();
+}
+
+TEST(WatchdogStartup, WaitsForEarlierTransfersAndHandlesTickWrap) {
+    boot(CRASHLOG_RCC_CSR_SFTRSTF);
+    tick = UINT32_MAX - 2u;
+    status = {3, 3};
+    checkArm();
+}
+
+TEST(WatchdogStartup, BusyBeforeUnlockCannotBeOverwritten) {
+    boot(CRASHLOG_RCC_CSR_PINRSTF);
+    status = {3, 0};
+    blocked = 3;
+    model::Watchdog_StartTask();
+    model::Watchdog_Arm();
+    LONGS_EQUAL(1, resets);
+    LONGS_EQUAL(0, invalidWrites);
+    LONGS_EQUAL(0, device.PR.value);
+    LONGS_EQUAL(4095, device.RLR.value);
+    LONGS_EQUAL(0, feeds);
+}
+
+TEST(WatchdogStartup, EitherStuckFlagFailsEvenDuringLegacyRecovery) {
+    for (unsigned bits = 1; bits <= 3; ++bits) {
+        setup();
+        backup[CRASHLOG_BKP_FLAGS] = CRASHLOG_FLAG_WDT_RECOVERY_PENDING;
+        boot(CRASHLOG_RCC_CSR_SFTRSTF);
+        blocked = bits;
+        tick = UINT32_MAX - 5u;
+        model::Watchdog_StartTask();
+        model::Watchdog_Arm();
+        LONGS_EQUAL(1, resets);
+        LONGS_EQUAL(0, g_watchdogArmed);
+        LONGS_EQUAL(WATCHDOG_ARM_RESULT_TIMEOUT_STATUS, g_armResult);
+        LONGS_EQUAL(0, reads);
+        LONGS_EQUAL(0, feeds);
+        LONGS_EQUAL(1, faults);
+        LONGS_EQUAL(bits, backup[CRASHLOG_BKP_WATCHDOG_RAW_STATUS]);
+        LONGS_EQUAL(1, backup[CRASHLOG_BKP_WATCHDOG_STICKY_COUNT]);
+        LONGS_EQUAL(CRASHLOG_FLAG_PENDING | CRASHLOG_FLAG_WDT_ARM_STICKY, backup[CRASHLOG_BKP_FLAGS]);
+        CHECK(tick < 20);
+    }
+}
+
+TEST(WatchdogStartup, WrongPrescalerOrReloadNeverFeedsOrArms) {
+    for (unsigned bit = 1; bit <= 2; ++bit) {
+        setup();
+        boot(CRASHLOG_RCC_CSR_PINRSTF);
+        wrong = bit;
+        model::Watchdog_StartTask();
+        model::Watchdog_Arm();
+        LONGS_EQUAL(1, resets);
+        LONGS_EQUAL(1, faults);
+        LONGS_EQUAL(0, g_watchdogArmed);
+        LONGS_EQUAL(0, feeds);
+        LONGS_EQUAL(0, backup[CRASHLOG_BKP_WATCHDOG_STICKY_COUNT]);
+    }
+}
+
+TEST(WatchdogStartup, FailedArmPreservesPriorCrashAndNextBootCanVerify) {
+    boot(CRASHLOG_RCC_CSR_IWDGRSTF);
+    backup[CRASHLOG_BKP_FLAGS] = CRASHLOG_FLAG_PENDING;
+    blocked = 3;
+    model::Watchdog_StartTask();
+    model::Watchdog_Arm();
+    LONGS_EQUAL(0, faults);
+    LONGS_EQUAL(1, resets);
+    LONGS_EQUAL(1, backup[CRASHLOG_BKP_WATCHDOG_COUNT]);
+    resets = starts = blocked = 0;
+    boot(CRASHLOG_RCC_CSR_SFTRSTF);
+    LONGS_EQUAL(0, g_watchdogRecoveryBoot);
+    checkArm();
+    LONGS_EQUAL(1, backup[CRASHLOG_BKP_WATCHDOG_STICKY_COUNT]);
+    LONGS_EQUAL(CRASHLOG_FLAG_PENDING | CRASHLOG_FLAG_WDT_ARM_STICKY, backup[CRASHLOG_BKP_FLAGS]);
+}
+
+TEST(WatchdogStartup, MissingLsiAtArmFailsBeforeStart) {
+    boot(CRASHLOG_RCC_CSR_PINRSTF);
+    clockRegs.CSR = 0;
+    model::Watchdog_StartTask();
+    model::Watchdog_Arm();
+    LONGS_EQUAL(1, resets);
+    LONGS_EQUAL(1, faults);
+    LONGS_EQUAL(WATCHDOG_ARM_RESULT_TIMEOUT_LSI, g_armResult);
+    LONGS_EQUAL(0, starts);
+    LONGS_EQUAL(0, feeds);
+}
+
+TEST(WatchdogStartup, FrozenTickAndUnavailableBackupDomainStillFailClosed) {
+    boot(CRASHLOG_RCC_CSR_PINRSTF);
+    frozen = true;
+    blocked = 3;
+    powerRegs.CR = 0;
+    model::Watchdog_StartTask();
+    model::Watchdog_Arm();
+    LONGS_EQUAL(1, resets);
+    LONGS_EQUAL(0, feeds);
+    LONGS_EQUAL(0, faults);
+    LONGS_EQUAL(0, g_watchdogArmed);
+}

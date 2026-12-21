@@ -384,9 +384,6 @@ int main(void)
   /* USER CODE BEGIN 2 */
   MX_MotionLimitDebounceTimer_Init();
   Watchdog_EarlyInit();
-  if (Watchdog_ShouldRunRecoveryReset() != 0u) {
-    NVIC_SystemReset();
-  }
   // initialize our C++-backed LED task
   MX_LED_Init();
 
@@ -1436,10 +1433,9 @@ void StartDefaultTask(void const * argument)
   MX_PRESSURE_REGR_Init(1638, 2000,40000,3);
 #endif
 
-  MX_COMM_Init(&huart2);     // start the Comm task on UART2
-  Watchdog_StartTask();
   Watchdog_EnableTask(CRASH_TASK_BOOT);
   Watchdog_CheckIn(CRASH_TASK_BOOT);
+  MX_COMM_Init(&huart2);  // creates the watchdog service task before enabling RX
 
   /* Infinite loop */
   for(;;)

@@ -149,9 +149,7 @@ void CrashLog_RecordFaultFromHandler(CrashFaultKind kind, CrashTaskId taskIdHint
 void CrashLog_RecordStackOverflowFromHook(CrashTaskId taskIdHint, const char* taskName);
 void CrashLog_RecordAndHalt(CrashFaultKind kind, CrashTaskId taskIdHint);
 void CrashLog_RecordAndHaltFromHandler(CrashFaultKind kind, CrashTaskId taskIdHint);
-void CrashLog_RecordWatchdogSticky(uint32_t rawStatus);
-void CrashLog_RequestWatchdogRecoveryReset(uint32_t rawStatus);
-void CrashLog_ClearWatchdogRecoveryReset(void);
+void CrashLog_RecordWatchdogInitFailure(uint32_t rawStatus);
 void CrashLog_CaptureRegulatorContext(const RegulatorTelemetryResetContext* context);
 void CrashLog_CapturePressureSensorContext(const PressureSensorWatchdogResetContext* context);
 void CrashLog_CaptureXyMotionContext(const XyMotionFaultContext* context);

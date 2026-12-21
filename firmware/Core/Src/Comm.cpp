@@ -90,13 +90,20 @@ uint16_t Comm::crc16(const uint8_t* data, uint16_t len) {
 }
 
 void Comm::begin() {
-    _instance = this;
-
-    // Create TX mutex
-    _txMutex = xSemaphoreCreateMutex();
-
     CrashLog_SetBootStage(CRASH_BOOT_STAGE_COMM_INIT);
+    // Preserve allocation order. Neither status traffic nor a HELLO may
+    // race creation of the task that services the watchdog.
+    _statusPaused = true;
+    _txMutex = xSemaphoreCreateMutex();
+    if (!_txMutex ||
+        xTaskCreate(statusTaskEntry, "Status", 512, this, tskIDLE_PRIORITY+1, nullptr) != pdPASS) {
+        return;
+    }
+    Watchdog_StartTask();
+    if (!Watchdog_TaskReady()) return;
 
+    _instance = this;
+    _statusPaused = false;
     // arm the HAL RX interrupt for 1 byte
     if (HAL_UART_Receive_IT(_huart, &_rxByte, 1) == HAL_OK) {
         CrashLog_SetBootStage(CRASH_BOOT_STAGE_COMM_RX_ARMED);
@@ -104,13 +111,6 @@ void Comm::begin() {
         _needRxRearm = true;
     }
 
-    // spawn status‐sender task @50 ms intervals
-    xTaskCreate(
-      statusTaskEntry, "Status", 512,
-      this,                // pvParameters
-      tskIDLE_PRIORITY+1,  // priority
-      nullptr
-    );
 }
 
 // C‐API entry: call once from main.c

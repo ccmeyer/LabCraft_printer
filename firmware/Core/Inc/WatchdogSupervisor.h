@@ -52,7 +52,7 @@ typedef enum {
 #endif
 
 void Watchdog_EarlyInit(void);
-uint32_t Watchdog_ShouldRunRecoveryReset(void);
+uint32_t Watchdog_TaskReady(void);
 void Watchdog_StartTask(void);
 void Watchdog_Arm(void);
 void Watchdog_EnableTask(CrashTaskId taskId);
@@ -66,10 +66,13 @@ uint32_t Watchdog_GetRawStatus(void);
 uint32_t Watchdog_GetInitTimeoutMs(void);
 uint32_t Watchdog_GetStickyStatusCount(void);
 uint32_t Watchdog_GetTimeoutMs(void);
+// Task context only. Read the participant counts and late identity together.
+void Watchdog_GetHealth(uint32_t* required, uint32_t* live, CrashTaskId* late);
 uint32_t Watchdog_GetRequiredTaskCount(void);
 uint32_t Watchdog_GetLiveTaskCount(void);
 CrashTaskId Watchdog_GetLateTask(void);
 uint32_t Watchdog_IsTaskEnabled(CrashTaskId taskId);
+// Task context only. A successful read implies participation, even at tick zero.
 uint32_t Watchdog_GetTaskLastSeenAgeMs(CrashTaskId taskId, uint32_t* ageMs);
 
 #ifdef __cplusplus

@@ -10504,9 +10504,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
 						    WatchdogSelfTestSnapshot snap{};
 						    snap.armResult = Watchdog_GetArmResult();
 						    snap.enabled = Watchdog_IsEnabled();
-						    snap.requiredTaskCount = Watchdog_GetRequiredTaskCount();
-						    snap.liveTaskCount = Watchdog_GetLiveTaskCount();
-						    snap.lateTask = Watchdog_GetLateTask();
+						    Watchdog_GetHealth(&snap.requiredTaskCount, &snap.liveTaskCount, &snap.lateTask);
 						    snap.recoveryBoot = CrashLog_IsWatchdogRecoveryBoot();
 						    snap.timeoutMs = Watchdog_GetTimeoutMs();
 						    snap.initTimeoutMs = Watchdog_GetInitTimeoutMs();

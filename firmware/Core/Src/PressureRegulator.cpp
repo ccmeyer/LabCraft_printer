@@ -277,9 +277,8 @@ void PressureRegulator::_recordTelemetryEvent(RegulatorTelemetryEvent event) {
 RegulatorTelemetrySnapshot PressureRegulator::getTelemetrySnapshot() const {
   RegulatorTelemetrySnapshot snapshot{};
   snapshot.flags = _buildTelemetryFlags();
-  snapshot.watchdogEnabled = static_cast<uint8_t>(Watchdog_IsTaskEnabled(_watchdogTaskId()) ? 1u : 0u);
-  snapshot.watchdogAgeMs = REG_TEL_AGE_UNKNOWN;
-  (void)Watchdog_GetTaskLastSeenAgeMs(_watchdogTaskId(), &snapshot.watchdogAgeMs);
+  snapshot.watchdogEnabled = static_cast<uint8_t>(
+      Watchdog_GetTaskLastSeenAgeMs(_watchdogTaskId(), &snapshot.watchdogAgeMs));
   snapshot.lastEvent = static_cast<uint8_t>(_lastTelemetryEvent);
   snapshot.lastEventAgeMs = REG_TEL_AGE_UNKNOWN;
   const uint32_t eventTick = static_cast<uint32_t>(_lastTelemetryEventTickMs);
