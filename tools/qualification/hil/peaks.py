@@ -137,6 +137,14 @@ def compare_trace(session, trace):
     pulses = trace["pulses"]
     if peak_windows(pulses, pairs=pairs) != session["peak_windows"]:
         raise ValueError("Peak windows differ from the full trace")
+    if session.get("recorder_version") == 4:
+        # The peak rows omit most pulses. Bound the complete 2104 train by
+        # this generation's TIM5 origin and its first idle snapshot.
+        origin = session["shutdown"]["origin_us"]
+        idle = session["export"]["idle"]["ms"] * 1000 + 2000
+        ticks = [(pulse["start_us"] - origin) % 2**32 for pulse in pulses]
+        if ticks != sorted(ticks) or ticks[-1] > idle:
+            raise ValueError("Pulse train outside the recorded pre-shutdown interval")
     for metric, series in (("phase", pulses), ("pulseP", pulses[::2]), ("pulseR", pulses[1::2])):
         intervals = [(b["start_us"] - a["start_us"]) % 2**32 for a, b in zip(series, series[1:])]
         if session["intervals"][metric] != dict(n=len(intervals), min_us=min(intervals),

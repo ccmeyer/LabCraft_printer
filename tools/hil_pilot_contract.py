@@ -283,13 +283,18 @@ C01_IMAGE, C01_STAMP = SHUTDOWN_REVIEW_BUILD
 C01_RECORDER = 4
 C01_PARENT = None
 C02_PARENT = None
-# HIL-8E.7b C01 and its verified v1.3.1 restoration. See docs/hil_8e7c_c02.md.
-C02_PRIOR_IMAGE = "3a57e9dea37aa0069d9163b4e644e7a6093f3bf7f0792c657468c3d57f29ef4e"
-C02_PRIOR = dict(session="c2b192e1-3bed-4c24-95ab-1e94c9ab84c2",
-                 commit="3d10253ab0a87e598970e0587760950b73655f9e",
-                 grant="7ef0caeb5219b706b4c80a3c3a071a943cbf2de8c24f71d37adec207bd8622a5",
-                 service="1297468f934cff72a0c8056ae196612cd35e87a396728a986f4a64c8615fbf20",
-                 state="651001ccf9b2fc56592264ba4d9cef7d9b2b5add4f6f59848f445101cdd8fae8")
+# Never release the previous C01/C02 build to standalone pilots.
+RETIRED_C01_IMAGE = "3a57e9dea37aa0069d9163b4e644e7a6093f3bf7f0792c657468c3d57f29ef4e"
+# Bind powered review independently of future changes to the passive build.
+# HIL-8E.7f, closed session and restored v1.3.1 revision 756. See docs/hil_8e7g_c02.md.
+C02_PRIOR_BUILD = ("ebd9c4cb7843f95cfdb830293a56b75007e95c509adffe3018a8456fbbaee397",
+                   "Dec 21 2026 12:40:07")
+C02_PRIOR = dict(session="34f3a1ee-c54e-445c-b31f-0b3cc9242a07",
+                 commit="d166e1a8738a33b9348b87a919d7ac6427bb6f30",
+                 grant="dc70340d5e928520bf352b62bfc10b095a8ad95e5a1acc8d74c6dbdd7200bc59",
+                 service="0b71074ce83cee6dff0e2159450cb632334ec059193c42441ba88252b1aff1dc",
+                 state="ce8baa0de859c8d622c856f41106e19147d7a8b33a2aa87c25414303bdd30cad",
+                 report="14cee1a6e8315f2c8e5ff95523b514c0315a1611c413afc6822861735b696a30")
 C02_SUITE = "c02-open-air"
 C01_CONFIRMATION = ("I authorize a read-only watchdog option check and one passive C01 Production suite "
                     "with motor power inhibited on LC-001")
@@ -303,18 +308,18 @@ INHIBITED_RELEASE = "ff40b46ff1a3273d6996bfafda04fea0f5971feac3563eef0468a900fc0
 def reserved_pair_image(digest):
     """Keep the current and retired pair images out of all standalone grants."""
     return digest in (INHIBITED_IMAGE, RETIRED_INHIBITED_IMAGE, POWERED_REVIEW_IMAGE, C01_IMAGE,
-                      C02_PRIOR_IMAGE, SHUTDOWN_REVIEW_BUILD[0], SHUTDOWN_PREVIEW_IMAGE)
+                      RETIRED_C01_IMAGE, C02_PRIOR_BUILD[0], SHUTDOWN_REVIEW_BUILD[0], SHUTDOWN_PREVIEW_IMAGE)
 
 
 def c02_image_ready():
-    """The archived C01 pass and powered decoder cover only the prior v3 build."""
-    return C01_IMAGE == C02_PRIOR_IMAGE and C01_RECORDER == 3
+    """Only the v4 image from the reviewed C01 can use the powered decoder."""
+    return C01_RECORDER == 4 and (C01_IMAGE, C01_STAMP) == C02_PRIOR_BUILD == SHUTDOWN_REVIEW_BUILD
 
 
 def reserved_message(digest):
     if digest == C01_IMAGE:
-        return "Pressure image reserved for separately reviewed C01 qualification"
-    if digest == C02_PRIOR_IMAGE:
+        return "Pressure image reserved for separately reviewed C01/C02 qualification"
+    if digest == RETIRED_C01_IMAGE:
         return "Retired Pressure v3 image reserved for historical qualification"
     if digest in (SHUTDOWN_REVIEW_BUILD[0], SHUTDOWN_PREVIEW_IMAGE):
         return "Pressure v4 is restricted to offline shutdown review"
@@ -618,11 +623,12 @@ def service_image_allowed(digest, *, inhibited_pair=False, c01=False):
 def check_pressure_profile(data, count, reduced_home=False, staged_home=None):
     pressure_confirmation(count, reduced_home, staged_home)
     digest = hashlib.sha256(data).hexdigest()
+    if digest == C01_IMAGE:
+        raise ValueError(reserved_message(digest))
     if any(marker in data for marker in (b"begin v=4 id=", b"[Perf] %u vent id=", b"[Perf] %u visit id=")):
         raise ValueError("Pressure v4 is restricted to offline shutdown review")
     if reserved_pair_image(digest):
-        raise ValueError(reserved_message(digest) if digest == C01_IMAGE else
-                         "Inhibited pair image cannot run open-air tests")
+        raise ValueError("Inhibited pair image cannot run open-air tests")
     if b"begin v=3 id=" in data or b"[Perf] %u reject id=" in data:
         if digest != HIL6E_V3_IMAGE:
             raise ValueError("Unreviewed v3 pressure image")

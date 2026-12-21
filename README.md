@@ -872,8 +872,9 @@ with the SAFE collector, simulated post-vent evidence and reset refusal checks.
 [HIL-8E.3a](docs/hil_8e3a_qualification.md) adds a local rehearsal of
 the separate C01 and C02 campaigns. See the [offline commands](tools/qualification/hil/README.md#rehearse-c01-and-c02).
 
-[HIL-8E.7f](docs/hil_8e7f_c01.md) reserves the reviewed Pressure v4
-image for one motor-inhibited C01 assessment. From the clean
+[HIL-8E.7f](docs/hil_8e7f_c01.md) qualified the reviewed Pressure v4
+image for passive C01. [HIL-8E.7g](docs/hil_8e7g_c02.md) prepares a
+separate powered C02 on the same bytes. From the clean
 image-only bench branch, preview the committed bytes locally with
 
 ```powershell
@@ -882,9 +883,10 @@ $candidate = git rev-parse HEAD
 .\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host offline.invalid --run-id ([guid]::NewGuid().ToString()) --c02-candidate $candidate --dry-run
 ```
 
-Expect only C01 to recognize the staged image. Both previews must show
-`admitted: false`. Production on the integration branch is ineligible.
-Only a separately approved bench pin can admit C01. C02 stays closed.
+Both previews should recognize the image-only stage and show
+`admitted: false`. Production on integration remains ineligible.
+Only one separately approved bench pin may be present. After pinning,
+the other preview must refuse the policy commit.
 See the [C01 procedure](docs/pi_development_workflow_plan.md#c01-on-lc-001)
 before requesting any access. [HIL-8E.5a](docs/hil_8e5a_restoration.md)
 checks candidate history through the last SAFE and verifies v1.3.1
@@ -894,8 +896,10 @@ startup separately. The original failed C01 remains closed to C02.
 The first C02 remains failed. [HIL-8E.7a](docs/hil_8e7a_diagnostics.md)
 corrected the startup diagnostic check. [HIL-8E.7c](docs/hil_8e7c_c02.md)
 bound the v3 repeat to the passive C01 restoration at revision 748.
-The [shutdown investigation](docs/hil_8e7f_c01.md) keeps that result
-separate. Neither a v3 pass nor a C02 pin qualifies v4 for powered use.
+That repeat failed on a rejected pressure sample. The
+[C02 procedure](docs/pi_development_workflow_plan.md#c02-on-lc-001)
+now requires the v4 C01 restoration at revision 756, the same Pi boot
+and a fresh attended grant. Keep the previous failures on record.
 
 The attended printer procedure still covers one pressure action per grant.
 See [HIL-8C](docs/hil_8c_session_review.md) for interruption results and
@@ -5205,8 +5209,9 @@ contain these measurements. [Pressure v4](docs/hil_8e7e_recorder.md)
 retains the [v3 first rejection](docs/hil_6e3d1_rejections.md) and adds a
 short window of readings around the shutdown vent commands. The build
 checks the header, rejection, shutdown, peak and end markers and excludes
-them from other profiles. The final v4 build requires the separate
-[C01 procedure](docs/pi_development_workflow_plan.md#c01-on-lc-001).
+them from other profiles. The final v4 build is reserved for separate
+[C01](docs/pi_development_workflow_plan.md#c01-on-lc-001) and
+[C02](docs/pi_development_workflow_plan.md#c02-on-lc-001) qualifications.
 The preview stays offline and the prior v3 bench image remains reserved.
 
 The ignored output is `firmware/artifacts/pressure/LabCraft_firmware_pressure.bin`. For the M1B.3A variant use

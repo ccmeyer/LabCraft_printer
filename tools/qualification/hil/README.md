@@ -71,7 +71,10 @@ For the separate hardware workflow see the
 The [powered worker](c02.py) uses the existing 2149 collector under the
 monitored owner. It shares the pressure and recorder checks in
 [qualification.py](qualification.py) with the simulated rehearsal.
-A simulated result can never supply the C01 predecessor.
+A simulated result can never supply the C01 predecessor. The original
+synthetic rehearsal retains its v3 format. For the v4 supervisor path,
+run `tests/test_c02_qualification.py` and `tests/test_pressure_shutdown_log.py`
+using the worktree test runner.
 
 ## Inhibited pair integration
 
@@ -237,9 +240,13 @@ its fault examples. The existing v2 bench pin and thresholds still apply.
 
 [HIL-8E.7e](../../../docs/hil_8e7e_recorder.md) records a short window on
 each side of the shutdown vent commands. The preview remains offline.
-[HIL-8E.7f](../../../docs/hil_8e7f_c01.md) binds the final image to the
-separately authorized passive C01 workflow. The same decoder runs in
-the owner and during independent replay. Exercise the synthetic examples
+[HIL-8E.7f](../../../docs/hil_8e7f_c01.md) and
+[HIL-8E.7g](../../../docs/hil_8e7g_c02.md) use separate C01 and C02
+grants for the final image. The owner and independent replay use
+the same decoder. A complete C02 sample rejection with a matching
+pulse trace leaves `rejected_samples` on the failed item. Its
+`sessions` include shutdown evidence for the affected generations.
+No successful receipt is issued. Exercise the synthetic examples
 from the worktree root.
 
 ```powershell

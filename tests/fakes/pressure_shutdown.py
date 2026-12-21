@@ -7,6 +7,10 @@ from tests.fakes.pressure_log import diagnostic_log
 ORIGIN = 2**32 - 1100000  # The first post-open print stamp is exactly zero.
 
 
+def pulse_stamp(start_us):
+    return (ORIGIN + 50000 + start_us) % 2**32
+
+
 def window(identity, spike):
     gap = "0,19992" if spike else f"{ORIGIN},{ORIGIN+10000}"
     yield (f"vent {identity} origin_us={ORIGIN} end_us=500000 open_us=4294962296,4294962306 "
@@ -52,7 +56,7 @@ def shutdown_log(ids, *, spike=False, passive=False):
             n = ms // 10 - 1
             body = re.sub(r"ms=\d+ n=\d+,\d+ gap_us=3,3", f"ms={ms} n={n},{n} gap_us=10000,10000", body)
         if body.startswith("peak "):
-            body = re.sub(r"start_us=(\d+)", lambda m: f"start_us={ORIGIN+50000+int(m[1])}", body)
+            body = re.sub(r"start_us=(\d+)", lambda m: f"start_us={pulse_stamp(int(m[1]))}", body)
         if failed and body.startswith("port=0 "):
             body = body.replace("rejects=0", "rejects=1")
         if body.startswith("updates "):

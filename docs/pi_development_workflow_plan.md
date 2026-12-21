@@ -1458,11 +1458,11 @@ cannot bind the recorder bytes and cannot become a pass. See the
 the saved digest and matching first-rejection record for replay.
 
 [Pressure v4](hil_8e7e_recorder.md) adds shutdown context on the
-independent logger. Both review builds remain excluded from live grants
-and restoration. The offline decoder checks the image identity, numbered
-rows and observation times through CLOSED. A rejected reading still fails.
-The existing C01 and C02 routes below remain bound to their reviewed v3
-image and previous-session requirements.
+independent logger. The preview build remains offline. Only the final
+reviewed image can use the separate C01 and C02 procedures below.
+Both exclude standalone use and restoration with v4. The decoder checks
+image identity, numbered rows and observation times through CLOSED.
+A rejected reading still fails.
 
 ### C01 on LC-001
 
@@ -1531,16 +1531,15 @@ A C01 pin cannot admit C02. An earlier paired run cannot qualify this build.
 
 ### C02 on LC-001
 
-**Closed for Pressure v4.** The following steps document the previous
-[HIL-8E.7c](hil_8e7c_c02.md) campaign on Pressure v3. Its pass prerequisite
-and [ten-pair sequence](hil_8e6_c02.md) cannot be used on the v4 branch.
-A new powered review would need its own v4 predecessor and replay checks.
+[HIL-8E.7g](hil_8e7g_c02.md) prepares the [ten-pair sequence](hil_8e6_c02.md)
+on the exact Pressure v4 image used by the verified passive run.
+The previous v3 campaigns remain failed.
 
-1. Review C01 transaction `c2b192e1-3bed-4c24-95ab-1e94c9ab84c2` and its
-   verified v1.3.1 restoration at revision 748. Check both
+1. Review C01 transaction `34f3a1ee-c54e-445c-b31f-0b3cc9242a07` and its
+   verified v1.3.1 restoration at revision 756. Check both
    [offline previews](../README.md#multi-candidate-safe-pilot) on the clean,
    untagged image-only stage. Match the C02 prerequisite to the complete
-   [reviewed record](hil_8e7c_c02.md#reviewed-c01). Both must be closed. Only
+   [reviewed record](hil_8e7g_c02.md#reviewed-c01). Both must be closed. Only
    after explicit approval of this stage may a bench-only child set
    `C02_PARENT` to the full stage ID in `tools/hil_pilot_contract.py`.
    Require exactly that one-line change, both passive pins empty and
@@ -1569,7 +1568,7 @@ A new powered review would need its own v4 predecessor and replay checks.
    The 45-minute maximum includes ten minutes reserved for recovery.
    Allow at least 960 seconds of work time before installation. The
    grant covers two read-only watchdog samples, a conditional Pressure
-   v3 install, idle SAFE, one 2149 SAFE probe and one 2149 FULL with
+   v4 install, idle SAFE, one 2149 SAFE probe and one 2149 FULL with
    both homes and ten dry print/refuel pairs at requested 20 Hz,
    1.0/0.5 psi and 1300/3000 µs. It includes debug capture and automatic
    v1.3.1 restoration with SAFE checks. Even an option refusal may
@@ -1581,6 +1580,8 @@ A new powered review would need its own v4 predecessor and replay checks.
    [C02 diagnostic check](hil_8e7a_diagnostics.md) expects both released
    home reports followed by regulator starts on ports 1 and 0. Treat
    missing, extra or malformed lines as a failure. Preserve the raw files.
+   Check three v4 generations and all 36 visits using the
+   [shutdown checks](hil_8e7g_c02.md#assessing-the-run).
    Hold for owner review before advancing. On interruption follow the
    [original transaction procedure](#pi-session-ownership-expiry-and-reconnect).
    Unverified restoration blocks both applications.

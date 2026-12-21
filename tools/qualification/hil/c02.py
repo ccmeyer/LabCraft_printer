@@ -20,6 +20,7 @@ def verify_predecessor(db, session, boot):
     require(row and row[:5] == (prior["session"], prior["grant"], boot, "closed", 0),
             "Missing immediate verified C01 on this Pi boot")
     report = json.loads(row[5])
+    require(digest(report) == prior["report"], "Changed C01 journal report")
     service = report["production_service"]
     parent = service["parent"]
     require(digest(service) == prior["service"] and parent["session"] == prior["session"]
@@ -135,7 +136,7 @@ def verify_item(parent, item, expected, start):
             "Unexpected C02 workload")
     bound = work["binding"]
     plan = parent["plan"]
-    require(contract.c02_image_ready() and plan["recorder"] == 3
+    require(plan["prior"] == contract.C02_PRIOR and parent["baseline"] == contract.C02_PRIOR["state"]
             and bound["suite"] == contract.C02_SUITE and digest(bound["plan"]) == digest(plan)
             and digest(bound["entry"]) == digest(start) and digest(bound["claim"]) == digest(expected)
             and bound["approval"] == parent["grant"] and bound["observer"] == item["observer"]["id"]
@@ -148,10 +149,25 @@ def verify_item(parent, item, expected, start):
     details = qualification.check_open_air(work, start, runs, stamp=contract.C01_STAMP)
     require(work["trace_sha256"] == details["trace_sha256"], "Changed C02 trace export")
     observer, data = proof.verify_observer(item, profile=plan["profile"])
-    capture = perf.verify(data, runs, recorder_version=3, open_air=True, export_points=True)
     reader = dict(drain_ms=item["drain_s"] * 1000, elapsed_ms=(observer["closed"] - observer["ready"]) * 1000)
-    result = qualification.check_capture(capture, runs, start, reader, details, work, True)
-    require(result["starts"] == [10, 10] and result["generations"] == 3, "Unexpected C02 activity")
+
+    def check_train(capture):
+        result = qualification.check_capture(capture, runs, start, reader, details, work, True)
+        require(result["starts"] == [10, 10] and result["generations"] == 3, "Unexpected C02 activity")
+        result["recorder"] = proof.recorder_costs(capture, data, item["drain_s"])
+        return result
+
+    try:
+        capture = proof.verify_recorder(plan, data, runs)
+    except perf.RejectedSamples as exc:
+        # A spike still fails. Only report its timing as belonging to this
+        # train if the complete reader lifetime and independent trace agree.
+        checked = check_train(dict(sessions=exc.summaries, sha256=exc.evidence["sha256"]))
+        exc.evidence.update(recorder=checked["recorder"], review=checked["review"],
+                            trace_sha256=details["trace_sha256"])
+        raise
+    require("rejected_samples" not in item, "Contradictory C02 rejection evidence")
+    result = check_train(capture)
     # FULL's 1041 has just been matched to the same boot and retained history.
     result.update(claim=expected, witness=dict(boot=start["boot"], history=start["history"]),
                   reader=data.splitlines()[0].decode(), observer=observer["id"], pressure=item["pressure_sha256"],

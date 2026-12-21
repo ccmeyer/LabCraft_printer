@@ -12,6 +12,7 @@ import pytest
 
 from test_inhibited_pair import bench, contract, evidence, firmware, local, pilot, rig
 from tests.fakes.diagnostic_qualification import C02_DIAGNOSTICS, _pressure
+from tests.fakes.pressure_shutdown import pulse_stamp
 from tools import attended_pressure, pressure_performance_log
 from tools.qualification.hil import c02
 from tools.qualification.hil.batch import digest
@@ -32,6 +33,9 @@ def powered(rig, monkeypatch):
         run = scope.new_run_id()
         rig.ids.append(run)
         raw = _pressure(run, rig.boot, probe)
+        for pulse in raw["results"][4:]:
+            metrics = pulse["metrics"]
+            metrics["start_us"] = pulse_stamp(metrics["start_us"])
         raw["results"][0]["metrics"]["build_epoch"] = contract.C01_STAMP
         raw["results"][1]["metrics"]["sticky_ct"] = 10
 
@@ -174,6 +178,29 @@ def test_windows_replay_binds_even_valid_diagnostic_bytes(powered, pilot):
 
 
 @pytest.mark.parametrize("rig", ["c02"], indirect=True)
+def test_c02_checks_every_pulse_against_recorder_clock(powered, pilot):
+    from tools.qualification.hil import peaks
+
+    code, remote = powered.execute()
+    assert code == 0
+    parent = remote["attended_c02"]["parent"]
+    item, = remote["attended_c02"]["items"]
+    work = evidence.unseal(item["pressure"], item["pressure_sha256"])
+    last = work["train"]["run_id"]
+    pulses = [row["metrics"] for row in work["train"]["results"][4:]]
+    trace = dict(run_id=last, generation=3, pulses=pulses)
+    runs = [work["binding"]["entry"]["run"], work["probe"]["run_id"], last]
+    capture = evidence.verify_recorder(parent["plan"], base64.b64decode(item["observer"]["log"]), runs)
+    train = capture["sessions"][-1]
+    peaks.compare_trace(train, trace)
+    # Leave the five peak records unchanged. The final pulse now lies
+    # beyond the first idle snapshot, even with 2 ms clock tolerance.
+    train["export"]["idle"]["ms"] = 510
+    with pytest.raises(ValueError, match="pre-shutdown"):
+        peaks.compare_trace(train, trace)
+
+
+@pytest.mark.parametrize("rig", ["c02"], indirect=True)
 def test_c02_one_probe_one_train_release(powered, pilot):
     code, remote = powered.execute()
     assert code == 0, (remote.get("failure"), remote.get("attended_c02", {}).get("error"), powered.wrapper.get("failure"))
@@ -186,6 +213,9 @@ def test_c02_one_probe_one_train_release(powered, pilot):
     receipt, = evidence.replay(remote, powered.plan, powered.key, remote["operator"], final)
     assert receipt["starts"] == [10, 10] and receipt["details"]["completed_timers"] == 20
     assert receipt["generations"] == 3 and receipt["details"]["span_us"] > 0
+    assert receipt["recorder"]["version"] == powered.plan["recorder"] == 4
+    assert [row["visits"] for row in receipt["recorder"]["generations"]] == [12, 12, 12]
+    assert [row["run"] for row in receipt["recorder"]["generations"]] == receipt["runs"]
 
 
 @pytest.mark.parametrize("rig", ["c02"], indirect=True)
@@ -193,6 +223,8 @@ def test_c02_one_probe_one_train_release(powered, pilot):
     ("missing-prior", 0), ("no-reader", 0), ("lost-contact", 1), ("bad-probe", 1),
     ("wrong-image", 2), ("uncertain-write", 2), ("restart", 2), ("watchdog", 2), ("revoked", 2),
     ("trace", 3), ("truncate", 3), ("review", 3), ("release-failure", 3),
+    ("reject", 3), ("reject-mismatch", 3), ("reject-overlap", 3),
+    ("wrong-window", 3), ("v3-log", 3), ("reader-too-short", 3),
 ])
 def test_c02_fail_closed_restores_without_retry(powered, pilot, fault, writes):
     powered.fault = fault
@@ -208,8 +240,29 @@ def test_c02_fail_closed_restores_without_retry(powered, pilot, fault, writes):
             assert not remote["final_evidence_verified"]
         else:
             assert remote["final_evidence_verified"] and remote["bench_exit"]["result"]["restored"]
+        item, = remote["attended_c02"]["items"]
         if fault == "review":
-            assert remote["attended_c02"]["items"][0]["review"]
+            assert item["review"]
+        if fault == "reject":
+            assert "receipt_sha256" not in item and item["status"] == "failed"
+            rejected = item["rejected_samples"]
+            assert rejected["sha256"] == hashlib.sha256(base64.b64decode(item["observer"]["log"])).hexdigest()
+            assert rejected["recorder"]["version"] == 4 and len(rejected["recorder"]["generations"]) == 3
+            assert rejected["trace_sha256"] == evidence.unseal(item["pressure"], item["pressure_sha256"])["trace_sha256"]
+            row, = rejected["sessions"]
+            assert row["generation"] == 3 and row["rejects"] == [1, 0]
+            assert row["shutdown"]["first_rejection_from_open_us"] == 15000
+            assert row["shutdown"]["first_rejection_in_print_gap"]
+        else:
+            assert "rejected_samples" not in item
+        if fault == "reject-overlap":
+            assert "Disagreement between overlapping peak windows" in remote["attended_c02"]["error"]
+        if fault == "reject-mismatch":
+            assert "Peak windows differ" in remote["attended_c02"]["error"]
+        if fault in ("v3-log", "wrong-window"):
+            assert "invalid pressure summary" in remote["attended_c02"]["error"]
+        if fault == "reader-too-short":
+            assert "outlast reader" in remote["attended_c02"]["error"]
 
 
 @pytest.mark.parametrize("rig", ["c02"], indirect=True)
@@ -226,7 +279,7 @@ def test_active_grant_is_exclusive_and_exact(powered, pilot):
         for check in (pilot.worker["session_grant"], contract.check_inhibited_request):
             with pytest.raises(ValueError):
                 check(dict(req, **change))
-    for change in (dict(attempts=2), dict(pairs=11), dict(requested_hz=21), dict(prior=None),
+    for change in (dict(attempts=2), dict(pairs=11), dict(requested_hz=21), dict(prior=None), dict(recorder=3),
                    dict(reset=dict(count=1)), dict(watchdog_option=None), dict(observers=True)):
         changed = deepcopy(req)
         changed["c02"]["plan"].update(change)
@@ -268,7 +321,7 @@ def test_simulated_c02_isolates_checkout_pins_and_refuses_mixed_policy(rig, pilo
                               single_candidate=True, c02=True)
 
 
-@pytest.mark.parametrize("rig", ["prior-c01"], indirect=True)
+@pytest.mark.parametrize("rig", ["c01"], indirect=True)
 def test_c02_prior_requires_the_actual_last_closed_c01(rig, pilot, monkeypatch):
     code, remote = rig.execute()
     assert code == 0
@@ -277,12 +330,14 @@ def test_c02_prior_requires_the_actual_last_closed_c01(rig, pilot, monkeypatch):
     boot = parent["pi_boot"]
     state = firmware.file_sha256(pilot.state)
     prior = dict(service=digest(service), state=state, grant=parent["grant"], session=rig.key, commit=pilot.commit)
-    monkeypatch.setattr(local, "C02_PRIOR", prior)
     # Exercise exactly what the owner persisted before the SSH wrapper returned.
     db = sqlite3.connect(":memory:")
     source = sqlite3.connect(rig.root / "sessions.sqlite")
     source.backup(db)
     source.close()
+    saved = json.loads(db.execute("SELECT report FROM sessions WHERE id=?", (rig.key,)).fetchone()[0])
+    prior["report"] = digest(saved)
+    monkeypatch.setattr(local, "C02_PRIOR", prior)
     c02.verify_predecessor(db, "next", boot)
     for field in prior:
         with monkeypatch.context() as patch:
@@ -296,8 +351,8 @@ def test_c02_prior_requires_the_actual_last_closed_c01(rig, pilot, monkeypatch):
         with pytest.raises(ValueError):
             c02.verify_predecessor(db, "next", boot)
         db.execute("ROLLBACK TO trial")
-    for key in ("service", "release", "restore", "status", "cleanup"):
-        changed = deepcopy(remote)
+    for key in ("service", "release", "restore", "status", "cleanup", "other-field"):
+        changed = deepcopy(saved)
         if key == "service":
             changed["production_service"]["items"][0]["receipt_sha256"] = "b"*64
         elif key == "release":
@@ -306,12 +361,19 @@ def test_c02_prior_requires_the_actual_last_closed_c01(rig, pilot, monkeypatch):
             changed["bench_exit"]["result"]["restored"] = False
         elif key == "status":
             changed["status"] = "failed"
+        elif key == "other-field":
+            changed["operator"] = "changed"
         else:
             changed["postflight"]["processes"] = ["viewer"]
         db.execute("UPDATE sessions SET report=? WHERE id=?", (json.dumps(changed), rig.key))
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="Changed C01 journal report"):
             c02.verify_predecessor(db, "next", boot)
-    db.execute("UPDATE sessions SET report=? WHERE id=?", (json.dumps(remote), rig.key))
+        if key != "other-field":
+            with monkeypatch.context() as patch:
+                patch.setattr(local, "C02_PRIOR", dict(prior, report=digest(changed)))
+                with pytest.raises(ValueError):
+                    c02.verify_predecessor(db, "next", boot)
+    db.execute("UPDATE sessions SET report=? WHERE id=?", (json.dumps(saved), rig.key))
     db.execute("INSERT INTO sessions(id,binding,boot,expires,state,recovery,can_close) "
                "VALUES('intervening-attempt','other',?,0,'closed',0,1)", (boot,))
     with pytest.raises(ValueError):

@@ -148,6 +148,9 @@ class RejectedSamples(ValueError):
 
     def __init__(self, digest, sessions):
         super().__init__("Rejected or missing pressure samples")
+        # The powered verifier also checks the complete timing and pulse
+        # summaries against the independent 2104 trace before reporting a rejection.
+        self.summaries = sessions
         self.evidence = dict(sha256=digest, sessions=[
             dict(generation=s["generation"], run_id=s["run_id"], rejects=s["rejects"],
                  max_sample_gap_us=[s["intervals"][k]["max_us"] for k in ("freshP", "freshR")],

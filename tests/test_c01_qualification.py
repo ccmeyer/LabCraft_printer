@@ -264,7 +264,7 @@ def test_c01_pin_never_enables_open_air_apps_or_standalone_service(rig, pilot):
         with pytest.raises(ValueError):
             contract.app_pressure_preview(action, image)
     preview = contract.c02_preview(dict(commit=pilot.commit, sha256=image, build_stamp=contract.C01_STAMP))
-    assert not preview["reviewed_image"] and not preview["admitted"]
+    assert preview["reviewed_image"] and not preview["admitted"]
 
 
 @pytest.mark.parametrize("scope", ["c01", "c02"])

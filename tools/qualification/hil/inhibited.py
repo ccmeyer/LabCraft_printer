@@ -336,7 +336,13 @@ def exercise(owner, request, folder, result, *, released, install, continuity, c
             item["drain_s"] = owner.clock() - begin
             check()
         continuity(False)
-        verified = proof.verify_item(parent, item, index, start)
+        try:
+            verified = proof.verify_item(parent, item, index, start)
+        except performance.RejectedSamples as exc:
+            # The decoder consumed the complete stream. Keep the failed
+            # observations, but never seal a receipt or advance the session.
+            item["rejected_samples"] = exc.evidence
+            raise
         if prior:
             require(not set(prior["runs"]).intersection(verified["runs"]), "Service run reused across boots")
         seal(owner, binding, verified)

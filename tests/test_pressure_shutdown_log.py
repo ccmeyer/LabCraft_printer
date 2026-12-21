@@ -107,13 +107,13 @@ def test_malformed_windows_cannot_be_used_even_for_rejection_diagnostics(old, ne
     assert not isinstance(err.value, log.RejectedSamples)
 
 
-def test_v4_requires_exclusive_c01_pin_and_exact_build(monkeypatch):
+def test_v4_requires_exclusive_qualification_pin_and_exact_build(monkeypatch):
     for key in ("C01_PARENT", "INHIBITED_PARENT", "C02_PARENT"):
         monkeypatch.setattr(contract, key, None)
     image = dict(sha256=BUILD[0], build_stamp=BUILD[1])
     assert contract.inhibited_plan(image, c01=True)["reviewed_image"]
     assert not contract.inhibited_plan(image, c01=True)["admitted"]
-    for digest in (BUILD[0], contract.SHUTDOWN_PREVIEW_IMAGE, contract.C02_PRIOR_IMAGE):
+    for digest in (BUILD[0], contract.SHUTDOWN_PREVIEW_IMAGE, contract.RETIRED_C01_IMAGE):
         assert contract.reserved_pair_image(digest)
         assert not contract.service_image_allowed(digest) and not contract.performance_image(digest)
         assert not contract.service_image_allowed(digest, c01=True)
@@ -122,9 +122,9 @@ def test_v4_requires_exclusive_c01_pin_and_exact_build(monkeypatch):
     assert plan["admitted"] and plan["recorder"] == 4 and plan["pairs"] == 0
     assert contract.service_image_allowed(BUILD[0], c01=True)
     assert contract.pressure_profile("safe-pilot", BUILD[0], production_service=True)["recorder_version"] == 4
-    assert not contract.pressure_profile("attended-c02", BUILD[0])["cp2102_capture"]
+    assert contract.pressure_profile("attended-c02", BUILD[0])["recorder_version"] == 4
     for other in (dict(image, build_stamp="Dec 21 2026 08:36:45"), dict(image, sha256=contract.SHUTDOWN_PREVIEW_IMAGE),
-                  dict(sha256=contract.C02_PRIOR_IMAGE, build_stamp="Dec 21 2026 08:36:45")):
+                  dict(sha256=contract.RETIRED_C01_IMAGE, build_stamp="Dec 21 2026 08:36:45")):
         assert not contract.inhibited_plan(other, c01=True)["reviewed_image"]
     for other in ("C02_PARENT", "INHIBITED_PARENT"):
         with monkeypatch.context() as patch:
@@ -133,11 +133,17 @@ def test_v4_requires_exclusive_c01_pin_and_exact_build(monkeypatch):
             assert not contract.service_image_allowed(BUILD[0], c01=True)
     monkeypatch.setattr(contract, "C01_PARENT", None)
     monkeypatch.setattr(contract, "C02_PARENT", "2"*40)
-    for candidate in (image, dict(sha256=contract.C02_PRIOR_IMAGE, build_stamp="Dec 21 2026 08:36:45")):
-        assert not contract.c02_preview(candidate)["admitted"]
-        assert not contract.inhibited_plan(candidate)["reviewed_image"]
-    monkeypatch.setattr(contract, "C02_PRIOR_IMAGE", BUILD[0])
-    assert not contract.c02_preview(image)["admitted"]  # Powered replay still requires v3.
+    assert contract.c02_preview(image)["admitted"]
+    assert not contract.inhibited_plan(image, c01=True)["admitted"]
+    assert not contract.inhibited_plan(image)["reviewed_image"]
+    assert not contract.c02_preview(dict(sha256=contract.RETIRED_C01_IMAGE,
+                                         build_stamp="Dec 21 2026 08:36:45"))["admitted"]
+    for other in ((contract.RETIRED_C01_IMAGE, BUILD[1]), (BUILD[0], "wrong stamp")):
+        monkeypatch.setattr(contract, "C02_PRIOR_BUILD", other)
+        assert not contract.c02_preview(image)["admitted"]
+    monkeypatch.setattr(contract, "C02_PRIOR_BUILD", BUILD)
+    monkeypatch.setattr(contract, "C01_RECORDER", 3)
+    assert not contract.c02_preview(image)["admitted"]
 
 
 def test_unrecognized_v4_markers_are_refused():

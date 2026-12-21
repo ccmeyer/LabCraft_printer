@@ -55,8 +55,7 @@ def release_safe(raw, boot, fault=None):
 
 @pytest.fixture
 def rig(pilot, bench, monkeypatch, tmp_path, request):
-    prior = getattr(request, "param", None) == "prior-c01"
-    c01 = prior or getattr(request, "param", None) == "c01"
+    c01 = getattr(request, "param", None) == "c01"
     c02 = getattr(request, "param", None) == "c02"
     scope = "c02" if c02 else "c01" if c01 else "inhibited_pair"
     pin_name = "C02_PARENT" if c02 else "C01_PARENT" if c01 else "INHIBITED_PARENT"
@@ -76,14 +75,11 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
     pins = dict(C01_PARENT=None, C02_PARENT=None, INHIBITED_PARENT=None)
     pins[pin_name] = parent
     if c01 or c02:
-        pins.update(C01_IMAGE=digest, C01_STAMP=stamp,
+        pins.update(C01_IMAGE=digest, C01_STAMP=stamp, SHUTDOWN_REVIEW_BUILD=(digest, stamp),
+                    C02_PRIOR_BUILD=(digest, stamp),
                     INHIBITED_RELEASE_STAMP=contract.pilot_build_stamp(pilot.release))
     else:
         pins.update(INHIBITED_IMAGE=digest, INHIBITED_STAMP=stamp)
-    if prior or c02:
-        pins.update(C02_PRIOR_IMAGE=digest, C01_RECORDER=3)
-    elif c01:
-        pins["SHUTDOWN_REVIEW_BUILD"] = (digest, stamp)
     if c02:
         pins["C02_PRIOR"] = dict(contract.C02_PRIOR, state=baseline)
     for name, value in dict(**pins, INHIBITED_TAG_COMMIT="e"*40, INHIBITED_RELEASE=release,
@@ -235,16 +231,19 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
         def wait(self, timeout):
             active.clear()
             if len(state.ids) == (3 if c02 else 6):
-                if c01 and not prior and state.fault != "v3-log":
-                    text = shutdown_log(state.ids, passive=True, spike=state.fault == "reject").decode()
+                if (c01 or c02) and state.fault != "v3-log":
+                    spike = state.fault in ("reject", "reject-overlap", "reject-mismatch")
+                    text = shutdown_log(state.ids, passive=c01, spike=spike).decode()
+                    if state.fault in ("reject-overlap", "reject-mismatch"):
+                        # Alter one overlapping row or all copies to test
+                        # consistency within the log and against the 2104 trace.
+                        text = text.replace("ms=12,0,0,2", "ms=11,0,0,3", 1 if state.fault == "reject-overlap" else -1)
                     if state.fault == "wrong-window":
                         text = text.replace("port=1 slot=5", "port=1 slot=4", 1)
                 else:
                     text = diagnostic_log(state.ids, passive=not c02).replace("begin v=2", "begin v=3")
-                if c02:
-                    text = text.replace("ms=100 flags=0", "ms=12000 flags=0")
                 if (c01 or c02) and state.fault != "reader-too-short":
-                    clock[0] += 40 if c02 else 1 if prior else 10
+                    clock[0] += 10
                     with closing(sqlite3.connect(root / "sessions.sqlite")) as db, db:
                         db.execute("UPDATE inhibited_contact_v1 SET contact=? WHERE session=?", (clock[0], key))
                 if state.fault == "review":

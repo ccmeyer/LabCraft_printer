@@ -195,6 +195,30 @@ def verify_observer(item, *, profile=None):
     return observer, data
 
 
+def verify_recorder(plan, data, runs):
+    """Select the reviewed decoder from the plan, never from a log header."""
+    candidate = plan["candidate"]
+    build = (candidate["sha256"], candidate["build_stamp"])
+    powered = plan["profile"] == contract.C02_SUITE
+    require(build == (contract.C01_IMAGE, contract.C01_STAMP) and plan["source"] == contract.C01_SOURCE
+            and plan["recorder"] == contract.C01_RECORDER == 4
+            and (contract.c02_image_ready() if powered else plan["profile"] == "c01-passive-v1"),
+            "Changed qualification recorder or build")
+    return perf.verify(data, runs, recorder_version=plan["recorder"], recorder_build=build,
+                       open_air=powered, export_points=powered)
+
+
+def recorder_costs(measured, data, drain_s):
+    """Keep the same per-generation screens and raw evidence for C01 and C02."""
+    return dict(version=4, bytes=len(data), drain_s=drain_s, generations=[
+        dict(run=row["run_id"], generation=row["generation"], elapsed_ms=row["elapsed_ms"],
+             visits=sum(len(p["visits"]) for p in row["shutdown"]["ports"]),
+             max_us={k: row["intervals"][k]["max_us"] for k in ("freshP", "freshR", "dispatch", "ackwait")},
+             update_us=row["update_max_us"], critical_us=row["critical_max_us"], scan_us=row["scan_us"],
+             free_words=row["stack_words"], minimum_heap_bytes=row["minimum_heap_bytes"])
+        for row in measured["sessions"]])
+
+
 def verify_item(parent, item, index, start):
     plan = parent["plan"]
     expected = claim(parent, f"item-{index}", start, start["boot"])
@@ -219,15 +243,8 @@ def verify_item(parent, item, index, start):
     runs = [start["run"], *(c["details"]["run_id"] for c in checks), finish["run"]]
     observer, data = verify_observer(item)
     c01 = plan["profile"] == "c01-passive-v1"
-    build = None
-    if c01:
-        candidate = plan["candidate"]
-        identity = (candidate["sha256"], candidate["build_stamp"])
-        require(identity == (contract.C01_IMAGE, contract.C01_STAMP) and plan["source"] == contract.C01_SOURCE
-                and plan["recorder"] == contract.C01_RECORDER, "Changed C01 recorder or build")
-        if contract.C01_RECORDER == 4:
-            build = identity
-    measured = perf.verify(data, runs, recorder_version=plan["recorder"], recorder_build=build)
+    measured = (verify_recorder(plan, data, runs) if c01 else
+                perf.verify(data, runs, recorder_version=plan["recorder"]))
     if c01:
         for case, run in zip(report["cases"], runs[1:-1], strict=True):
             check_service(case, run)
@@ -242,16 +259,8 @@ def verify_item(parent, item, index, start):
                    reader=data.splitlines()[0].decode(), observer=observer["id"], log=measured["sha256"],
                    service=item["service_sha256"], capture=digest([observer, item["started"], item["drain_s"]]),
                    status="review" if review else "passed", review=review)
-    if build:
-        # Report costs per generation, including both SAFE witnesses. The raw
-        # capture remains the source for replay of every visit and vent edge.
-        receipt["recorder"] = dict(version=4, bytes=len(data), drain_s=item["drain_s"], generations=[
-            dict(run=row["run_id"], generation=row["generation"], elapsed_ms=row["elapsed_ms"],
-                 visits=sum(len(p["visits"]) for p in row["shutdown"]["ports"]),
-                 max_us={k: row["intervals"][k]["max_us"] for k in ("freshP", "freshR", "dispatch", "ackwait")},
-                 update_us=row["update_max_us"], critical_us=row["critical_max_us"], scan_us=row["scan_us"],
-                 free_words=row["stack_words"], minimum_heap_bytes=row["minimum_heap_bytes"])
-            for row in measured["sessions"]])
+    if c01:
+        receipt["recorder"] = recorder_costs(measured, data, item["drain_s"])
     return receipt
 
 
