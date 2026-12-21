@@ -189,6 +189,28 @@ def verify_peak_restoration(remote, release, final_state):
         raise ValueError("Unverified pressure release restoration")
 
 
+def app_recording_evidence(remote, action, image, release, final_state):
+    """Postflight only. Decoding a known recorder never admits its image to a pilot."""
+    stage = remote["stages"][0]
+    if action not in APP_PRESSURE or stage["artifact_sha256"] != image:
+        raise ValueError("Wrong app action or recorder image")
+    build = None
+    if image == SHUTDOWN_REVIEW_BUILD[0]:
+        version = 4
+        build = (image, stage.get("live_build_stamp"))
+        if build != SHUTDOWN_REVIEW_BUILD:
+            raise ValueError("Unexpected live v4 recorder build")
+    else:
+        app_pressure_preview(action, image)
+        version = stage_recorder_version(stage)
+    startup = {}
+    if version >= 2:
+        verify_peak_restoration(remote, release, final_state)
+        prior = remote[action.replace("-", "_")]["prior_run_id"]
+        startup["passive_startup"] = verify_candidate_startup(stage, prior)
+    return version, build, startup
+
+
 def app_pressure_preview(action, image):
     if action not in APP_PRESSURE or (image != M45_RECORDER_IMAGE and peak_recorder(image) is None):
         raise ValueError("App pressure checks require the reviewed recorder image")

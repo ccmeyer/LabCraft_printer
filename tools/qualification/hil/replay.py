@@ -190,23 +190,28 @@ def observations(plan, events, checks, session, *, synthetic):
     return run, peaks, review
 
 
-def assess(case, plan, events, checks, session, *, synthetic, campaign=None):
+def assess(case, plan, events, checks, measured, *, synthetic, drain_s=None, legacy_fixture=False):
     """Apply the same independent check during offline replay and after restoration."""
     if not __debug__:
         raise ValueError("Python assertions disabled")
+    campaign = measured["sessions"]
+    if len(campaign) != 3:
+        raise ValueError("Missing associated recorder sessions")
+    session = campaign[1]
     run, peaks, review = observations(plan, events, checks, session, synthetic=synthetic)
     report = dict(analyzer=ANALYZER, status="failed", observed=asdict(run), peaks_us=peaks,
                   review=review, check=case.check.__name__)
     if session.get("recorder_version") in (2, 3, 4):
-        if not synthetic:
-            from .peaks import screen_campaign
-            if not campaign or len(campaign) != 3 or campaign[1] != session:
-                raise ValueError("Missing associated recorder sessions")
+        from .peaks import recorder_costs, screen_campaign
+        # The original --peaks fixture predates correlated UART totals.
+        if not (legacy_fixture and synthetic and session["recorder_version"] in (2, 3)):
             # Comm sends pressure/queue in chunk 0 and positions in chunk 1.
             received = [sum(e["kind"] == "status" and field in e for e in events) for field in ("cmd_depth", "P")]
             if received != session["sent"]:
                 raise ValueError("App and recorder status totals differ")
             review.extend(screen_campaign(campaign, app=True)["review"])
+        if session["recorder_version"] == 4:
+            report["recorder"] = recorder_costs(measured, measured["capture_bytes"], drain_s)
         report.update(analyzer="hil-6d.1" if synthetic else "hil-6e.1", peak_windows=session["peak_windows"],
                       critical_max_us=session["critical_max_us"])
     try:

@@ -1379,10 +1379,13 @@ evidence, time bounds and explicit review of the shared fixture.
 [HIL-8F](../tools/qualification/hil/README.md#c03-and-c04-with-pressure-v4)
 rehearses both app cases using the C01/C02 v4 build identity. The
 [C02 review](hil_8e7g_c02.md#lc-001-result) closes the venting investigation.
-Its offline assessment does not supply the missing original C02 receipt.
-Keep the [qualification order](hil_8e1_powered_session.md#qualification-order)
-and the current hardware restrictions. The v4 image remains unavailable
-to standalone app commands.
+The [owner decision](hil_8e7g_c02.md#c02-qualification-decision)
+satisfies the C02 prerequisite only for the exact reviewed v4 image.
+Preserve the failed journal and absent receipt. [HIL-8G](../tools/qualification/hil/README.md#standalone-pressure-v4-simulation)
+supports separate offline app rehearsals. Keep the [qualification order](hil_8e1_powered_session.md#qualification-order).
+Plan a separate installation and verified release restoration for each
+app, with C03 reviewed before C04. Live app admission and automatic
+powered reset remain closed.
 
 [HIL-8E.3a](hil_8e3a_qualification.md) rehearses C01 and C02 offline.
 Its synthetic evidence cannot grant a session or select an image. Before

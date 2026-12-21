@@ -68,28 +68,42 @@ def run_peer(plan, folder, *, permit=None, stream=None):
     return trace.events
 
 
-def simulate(case, folder, *, peaks=False):
+def simulate(case, folder, *, peaks=False, pressure_v4=False):
     from tests.fakes.pressure_log import perf_data
 
     plan = case.plan()
     if peaks and plan.action != reference.SUSTAINED:
         raise ValueError("The peak fixture requires the sustained case")
+    if pressure_v4:
+        from ... import hil_pilot_contract as contract
+        from .attended import select
+        if peaks or select(plan.action).plan != plan:
+            raise ValueError("Pressure v4 requires a single reviewed app recipe")
     events = run_peer(plan, folder)
 
     # No instrument is attached. Generate a separately identified parser fixture.
     ids = [11, events[0]["seq"], 12]
     pairs = reference.PAIRS if plan.action == reference.SUSTAINED else 0
     metadata = {}
-    if peaks:
+    if pressure_v4:
+        from tests.fakes.pressure_log import app_fixture
+        from tests.fakes.pressure_shutdown import app_windows
+        raw, pulses = app_fixture(ids, events, startup=not pairs)
+        log = app_windows(raw.encode("ascii"))
+        metadata.update(recorder_version=4, image=contract.SHUTDOWN_REVIEW_BUILD[0],
+                        build_stamp=contract.SHUTDOWN_REVIEW_BUILD[1])
+    elif peaks:
         from tests.fakes.pressure_log import peak_fixture
         raw, pulses = peak_fixture(ids)
         log = raw.encode("ascii")
+        metadata.update(recorder_version=2)
+    else:
+        log = perf_data(ids, pairs).encode("ascii")
+    if pairs and (peaks or pressure_v4):
         reference_bytes = evidence_bytes(pulses)
         with (folder / "pulses.json").open("xb") as stream:
             stream.write(reference_bytes)
-        metadata.update(recorder_version=2, pulses_sha256=hashlib.sha256(reference_bytes).hexdigest())
-    else:
-        log = perf_data(ids, pairs).encode("ascii")
+        metadata.update(pulses_sha256=hashlib.sha256(reference_bytes).hexdigest())
     with (folder / "pressure-performance.log").open("xb") as stream:
         stream.write(log)
     with (folder / "simulation.json").open("xb") as stream:

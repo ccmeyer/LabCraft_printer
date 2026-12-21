@@ -104,10 +104,31 @@ readings was 20 ms and the maximum through export was 14 ms.
 Offline replay **passes with a venting note** under this rule. The original
 failed session `f9e0b777-533b-4983-a8b1-a42f603a8378` remains closed
 with verified v1.3.1 restoration, SAFE 30/30 and no qualification receipt.
-The earlier v3 logs cannot establish these conditions. Review this result
-separately from formal qualification. The archived session cannot be reused
-for admission. To withdraw this rule, revert the C02 venting change and its
-matching build together. No hardware operation is required.
+The earlier v3 logs cannot establish these conditions. The archived
+session cannot be reopened or reused as an operator grant.
+
+## C02 qualification decision
+
+**2026-12-21 · Accepted by owner review for LC-001.** The owner accepted
+C02 as the prerequisite for C03 and C04 on the [exact v4 build](#reviewed-c01)
+after independent reliability review. All 20 timers completed, the
+[revised rule](#c02-shutdown-venting-note) accounts for the isolated
+reading and the verified v1.3.1 restoration passed SAFE 30/30.
+The original journal remains failed. No pass receipt was issued.
+
+| Evidence | Identity |
+| --- | --- |
+| C02 session | `f9e0b777-533b-4983-a8b1-a42f603a8378` |
+| C02 bench commit | `0dcbebd562efb19cc78ca26c8f056a8b5c92b8d4` |
+| Image SHA-256 | `ebd9c4cb7843f95cfdb830293a56b75007e95c509adffe3018a8456fbbaee397` |
+| Original 120-file archive manifest SHA-256 | `5f4cbfada25992080a33db5d034af7c743a59ef5a6955695dff715f0e22e5885` |
+| Revised C02 rule | `3eb27aff422fe10b1301f969c0aa42e5c9f94d85` |
+| HIL-8F and HIL-8G `replay.json` SHA-256 | `fbddb65d622e4405a318f6c2951195c3017c00a6c8bab26508c85ad9ad34f8db` |
+
+This decision grants no machine access and covers no other build,
+session or rejected app sample. Keep [C03 and C04](../tools/qualification/hil/README.md#standalone-pressure-v4-simulation)
+separate. Require C03 review before C04. Withdrawing the rule also
+withdraws this decision. Retain the historical record.
 
 ## Verification and withdrawal
 

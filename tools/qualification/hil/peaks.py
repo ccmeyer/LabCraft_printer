@@ -138,12 +138,13 @@ def compare_trace(session, trace):
     if peak_windows(pulses, pairs=pairs) != session["peak_windows"]:
         raise ValueError("Peak windows differ from the full trace")
     if session.get("recorder_version") == 4:
-        # The peak rows omit most pulses. Bound the complete 2104 train by
-        # this generation's TIM5 origin and its first idle snapshot.
-        origin = session["shutdown"]["origin_us"]
-        idle = session["export"]["idle"]["ms"] * 1000 + 2000
+        # C02 exports an idle snapshot. C04 must finish strictly before vent.
+        window = session["shutdown"]
+        origin = window["origin_us"]
+        limit = (session["export"]["idle"]["ms"] * 1000 + 2000 if pairs == 10 else
+                 (window["ports"][0]["open_us"] - origin) % 2**32 - 1)
         ticks = [(pulse["start_us"] - origin) % 2**32 for pulse in pulses]
-        if ticks != sorted(ticks) or ticks[-1] > idle:
+        if ticks != sorted(ticks) or ticks[-1] > limit:
             raise ValueError("Pulse train outside the recorded pre-shutdown interval")
     for metric, series in (("phase", pulses), ("pulseP", pulses[::2]), ("pulseR", pulses[1::2])):
         intervals = [(b["start_us"] - a["start_us"]) % 2**32 for a, b in zip(series, series[1:])]
@@ -160,6 +161,17 @@ STACK_WORDS = {
     "LEDFade": 192, "Orch": 5120, "IDLE": 192, "Tmr Svc": 256,
     "HomeX": 768, "HomeY": 768, "HomeZ": 768, "HomePR_P": 768, "HomePR_R": 768,
 }
+
+
+def recorder_costs(measured, size, drain_s):
+    """Summarize all verified v4 generations. Offline fixtures have no measured drain."""
+    return dict(version=4, bytes=size, drain_s=drain_s, generations=[
+        dict(run=row["run_id"], generation=row["generation"], elapsed_ms=row["elapsed_ms"],
+             visits=sum(len(p["visits"]) for p in row["shutdown"]["ports"]),
+             max_us={k: row["intervals"][k]["max_us"] for k in ("freshP", "freshR", "dispatch", "ackwait")},
+             update_us=row["update_max_us"], critical_us=row["critical_max_us"], scan_us=row["scan_us"],
+             free_words=row["stack_words"], minimum_heap_bytes=row["minimum_heap_bytes"])
+        for row in measured["sessions"]])
 
 
 def screen_campaign(sessions, trains=(), *, app=False):

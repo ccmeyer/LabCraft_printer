@@ -6,7 +6,7 @@ import sqlite3
 
 from tools import firmware_safe_hil as safe, hil_pilot_contract as contract, pressure_performance_log
 from tools.pi_hil_session import hil_lookup
-from .. import app_pressure_report as pressure, production_service as service
+from .. import production_service as service
 from . import attended, peaks, replay
 from .batch import ORDER, POWERED_PROFILES, RELEASE, SOURCE, binding, digest, receipt, require, validate
 
@@ -85,35 +85,29 @@ def check_item(folder, bound, start, claim, witness):
     if app:
         trial = attended.select(item["action"])
         checks = trial.confirm(events)
-        pairs = pressure.PAIRS if trial.case.action == pressure.SUSTAINED else 0
         runs = [events[0]["seq"]]
     else:
         checks = service.analyze(events)
-        pairs = None
         runs = [row["details"]["run_id"] for row in checks]
     ids = [start["safe"]["run_id"], *runs, witness["safe"]["run_id"]]
     plan = bound["plan"]
     version = plan["recorder"]
     build = (plan["image"], plan["stamp"]) if version == 4 else None
-    measured = pressure_performance_log.verify(recording, ids, app_pairs=pairs, recorder_version=version,
-                                               recorder_build=build)
+    if app:
+        measured = pressure_performance_log.verify_app(recording, ids, item["action"], recorder_version=version,
+                                                       recorder_build=build)
+    else:
+        measured = pressure_performance_log.verify(recording, ids, recorder_version=version, recorder_build=build)
     sessions = measured["sessions"]
     if bound["plan"]["profile"] in POWERED_PROFILES:
         from .powered import check_witness
         check_witness(bound, start, witness, index, sessions)
-    screening = peaks.screen_campaign(sessions, app=app)
-    verdict = dict(status="passed", review=list(screening["review"]))
     if app:
-        # Synthetic host latency is not a Pi measurement. Still compare both status streams.
-        observed = [sum(e["kind"] == "status" and k in e for e in events) for k in ("cmd_depth", "P")]
-        require(observed == sessions[1]["sent"], "App and recorder status totals differ")
-        verdict = replay.assess(trial.case, trial.plan, events, checks, sessions[1], synthetic=True)
-        verdict["review"].extend(screening["review"])
-        if version == 4:
-            from .inhibited_evidence import recorder_costs
-            verdict["recorder"] = recorder_costs(measured, recording, witness["drain_ms"] / 1000)
-    if verdict["status"] == "passed" and verdict["review"]:
-        verdict["status"] = "review"
+        verdict = replay.assess(trial.case, trial.plan, events, checks, measured, synthetic=True,
+                                drain_s=witness["drain_ms"] / 1000)
+    else:
+        review = list(peaks.screen_campaign(sessions)["review"])
+        verdict = dict(status="review" if review else "passed", review=review)
     return dict(claim=claim, boot=boot, status=verdict["status"], assessment=verdict,
                 witness=witness, runs=ids, checks=checks, events_sha256=sha256(data).hexdigest(),
                 recorder_sha256=measured["sha256"])

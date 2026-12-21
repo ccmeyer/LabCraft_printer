@@ -17,7 +17,9 @@ def main():
         sub = modes.add_parser(mode)
         sub.add_argument("case", choices=sorted(CASES))
         if mode == "simulate":
-            sub.add_argument("--peaks", action="store_true", help="synthetic sustained timing review")
+            recorder = sub.add_mutually_exclusive_group()
+            recorder.add_argument("--peaks", action="store_true", help="synthetic sustained timing review")
+            recorder.add_argument("--pressure-v4", action="store_true", help="synthetic C03 or C04 shutdown capture")
         if mode == "replay":
             sub.add_argument("folder", type=Path)
     from .batch import PROFILES
@@ -70,7 +72,7 @@ def main():
         folder = Path(tempfile.mkdtemp(prefix="labcraft-hil-sim-"))
         try:
             with (folder / "application.txt").open("x", encoding="utf-8") as stream, redirect_stdout(stream):
-                simulate(case, folder, peaks=args.peaks)
+                simulate(case, folder, peaks=args.peaks, pressure_v4=args.pressure_v4)
         except Exception as exc:
             report = dict(case=case.name, revision=case.revision, source="synthetic", authority="offline only",
                           status="failed", error=f"{type(exc).__name__} {exc}")

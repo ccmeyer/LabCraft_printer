@@ -5,7 +5,7 @@ import time
 from tools import firmware_safe_hil as safe, hil_pilot_contract as contract
 from tools.qualification import production_service as service
 from tools.qualification.hil import batch, batch_evidence as proof
-from .pressure_log import diagnostic_log, peak_fixture
+from .pressure_log import app_fixture, diagnostic_log
 
 
 def safe_result(run, boot, cause, stamp):
@@ -136,8 +136,7 @@ class Bench:
             text = diagnostic_log(ids, passive=True)
         else:
             ids = [run, events[0]["seq"], run + 9]
-            sent = [sum(e["kind"] == "status" and field in e for e in events) for field in ("cmd_depth", "P")]
-            text, _ = peak_fixture(ids, startup=index == 1, sent=sent, nominal=True)
+            text, _ = app_fixture(ids, events, startup=index == 1)
         return text.replace("begin v=2", "begin v=3").encode("ascii")
 
     def drain(self, index, claim, events):

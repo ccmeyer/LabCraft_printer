@@ -40,6 +40,12 @@ def headroom(raw):
     return raw
 
 
+def app_fixture(ids, events, *, startup):
+    """Use the same synthetic workload and observed status totals in either session layout."""
+    sent = [sum(e["kind"] == "status" and field in e for e in events) for field in ("cmd_depth", "P")]
+    return peak_fixture(ids, startup=startup, sent=sent, nominal=True)
+
+
 def peak_fixture(ids, *, startup=False, sent=(1, 1), nominal=False):
     """One possible overlap of the three HIL-4 maxima. All per-pulse data is invented."""
     from itertools import accumulate

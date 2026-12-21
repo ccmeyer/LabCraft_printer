@@ -127,7 +127,7 @@ the existing batch and interruption suites.
 
 ### C03 and C04 with Pressure v4
 
-The current HIL-8F rehearsal runs both Python recipes under one simulated
+The HIL-8F rehearsal runs both Python recipes under one simulated
 owner. Use the following commands in the Windows worktree. All printer
 interfaces are simulated. Keep the session directory for independent replay.
 
@@ -155,20 +155,44 @@ An unresolved C03 review, a failed handoff or an uncertain reset prevents
 C04. The C02 venting exception requires its ten-pair trace and export
 snapshots. It cannot waive a rejected app sample.
 
-**Before considering hardware**, resolve the [predecessor decision](../../../docs/hil_8e7g_c02.md#lc-001-result)
-and [joint review](../../../docs/hil_8e1_powered_session.md#qualification-order).
-C01 passed. C02 passed offline with a venting note and has no original
-pass receipt. Keep both records. The simulator cannot authorize either app
-on the v4 image. The real UART lacks conversion IDs, and the simulator
-supplies independent standstill, switch and valve observations. No
-automatic powered reset is available. If the dry vacuum and open-air
-setups require a physical change or clearance cannot be established,
-plan separately restored campaigns. The [handoff criteria](../../../docs/hil_8e1_powered_session.md#what-must-be-true-before-resetting)
-and [time allowances](../../../docs/hil_8e2_simulation.md#time-and-cancellation)
-remain in force for review.
+The [C02 owner review](../../../docs/hil_8e7g_c02.md#c02-qualification-decision)
+satisfies the C02 prerequisite on this exact build. The joint review
+recommends separate restorations. The UART lacks conversion IDs and
+cannot establish the independent standstill, switch and valve observations
+used in simulation. The 60-second handoff allowance does not replace the
+[simulator’s 20 ms freshness check](../../../docs/hil_8e2_simulation.md#when-the-second-test-must-stop).
+There is no live powered reset. Use `powered-v1` for the previous v3 rehearsal.
 
-Use `powered-v1` for the previous v3 rehearsal. Removing `powered-v2`
-and its matching Production rebuild together withdraws this preparation.
+### Standalone Pressure v4 simulation
+
+Use HIL-8G to exercise one app at a time, without a Pi, serial port or
+installation. Each command creates a fresh directory. The last command
+rechecks a saved run without launching Qt.
+
+```powershell
+$c03 = .\env\Scripts\python.exe -B -m tools.qualification.hil simulate startup --pressure-v4 | ConvertFrom-Json
+$c04 = .\env\Scripts\python.exe -B -m tools.qualification.hil simulate sustained --pressure-v4 | ConvertFrom-Json
+.\env\Scripts\python.exe -B -m tools.qualification.hil replay sustained $c04.folder
+```
+
+The app talks to an in-memory board. The recorder data are synthetic.
+Both layouts use the same workload, two status counts, timing screens,
+shutdown checks and Python assertions. Each app checks three generations
+and 36 visits. C03 forbids dispensing. C04 compares all 400 synthetic
+starts with the peak records and interval statistics and checks that
+the last start precedes venting. A physical app log has only five peak
+records. Replay never reconstructs the missing per-pulse trace.
+
+`--pressure-v4` accepts only these two recipes and excludes `--peaks`.
+The standalone fixture supplies no physical drain measurement or release
+evidence. The Windows postflight tests use a simulated wrapper to check
+the first SAFE, live build stamp, final witness and verified restoration.
+A failed restoration or a rejected sample still fails the run.
+
+For hardware, retain the [qualification order](../../../docs/hil_8e1_powered_session.md#qualification-order).
+Plan one installation and restoration per case, with C03 reviewed before
+C04. Both live v4 app actions remain disabled. Revert HIL-8G with its
+Production rebuild to withdraw the new simulation and replay support.
 
 ### What a pass covers
 
@@ -259,7 +283,7 @@ The example checks the numbered log against all 400 starts in `pulses.json`.
 Its per-pulse waits are invented. Earlier captures retain their original
 aggregate checks. The [HIL-6E bench child](../../../docs/hil_6e_verification.md)
 selects version 2 by its exact image digest. There is no live `--peaks` option.
-For archived v2 and v3 app runs, replay reads the real shutdown rows, checks the
+For archived v2 through v4 app runs, replay reads the recorder rows, checks the
 two status counts and re-evaluates resource headroom across all three
 sessions. Only a synthetic replay uses `pulses.json`. The train comparison
 reports the measured number of adjacent gaps over 75 ms for v2. A v1

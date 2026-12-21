@@ -187,6 +187,25 @@ def _first_rejection(take, identity, elapsed, rejects, starts):
                 regulating=bool(active), starts=[p, r])
 
 
+def verify_app(path, runs, action, *, recorder_version, recorder_build=None):
+    """Decode entry SAFE, one app session and closing SAFE under the selected workload."""
+    if __package__:
+        from .qualification import app_pressure_report as reference
+    else:
+        from qualification import app_pressure_report as reference
+    pairs = {reference.STARTUP: 0, reference.SUSTAINED: reference.PAIRS}
+    if action not in pairs:
+        raise ValueError("Unknown app pressure workload")
+    data = path if isinstance(path, bytes) else path.read_bytes()
+    result = verify(data, runs, app_pairs=pairs[action], recorder_version=recorder_version,
+                    recorder_build=recorder_build)
+    if not isinstance(path, bytes):
+        result["path"] = str(path)
+    if recorder_version == 4:
+        result["capture_bytes"] = len(data)
+    return result
+
+
 def verify(path, runs, *, open_air=False, export_points=False, app_pairs=None, recorder_version=1,
            recorder_build=None):
     """Replay only after restoration. Missing, interrupted or mixed sessions never qualify."""

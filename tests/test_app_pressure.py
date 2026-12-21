@@ -131,6 +131,9 @@ def test_refuse_bad_performance(tmp_path, key, change):
 @pytest.mark.parametrize("action,fault", [
     (report.STARTUP, None), (report.SUSTAINED, None), (report.STARTUP, "binding"), (report.STARTUP, "no_log"),
     (report.SUSTAINED, "review"), (report.SUSTAINED, "minimum"), (report.SUSTAINED, "checks"),
+    (report.STARTUP, "v4"), (report.SUSTAINED, "v4"),
+    (report.SUSTAINED, "v4_stamp"), (report.SUSTAINED, "v4_rejection"),
+    (report.STARTUP, "v4_restore"), (report.SUSTAINED, "v4_old_log"),
     (report.STARTUP, "v2"), (report.SUSTAINED, "v2"), (report.STARTUP, "v2_old_log"),
     (report.SUSTAINED, "v2_rejection"), (report.SUSTAINED, "v3_rejection"),
     (report.SUSTAINED, "v3"), (report.STARTUP, "v3"), (report.SUSTAINED, "v3_stamp"),
@@ -142,17 +145,30 @@ def test_replay_on_windows(campaign, tmp_path, qapp, monkeypatch, action, fault)
     checks = report.analyze(events, action)
     remote = campaign.pilot["remote_roundtrip"]
     candidate = remote["stages"][0]
-    peaks = (fault or "").startswith(("v2", "v3"))
+    peaks = (fault or "").startswith(("v2", "v3", "v4"))
+    v4 = (fault or "").startswith("v4")
     v3 = (fault or "").startswith("v3")
     image = contract.HIL6E_RECORDER_IMAGE if peaks else contract.M45_RECORDER_IMAGE
     if v3:
         image = contract.HIL6E_V3_IMAGE
+    if v4:
+        image, stamp = contract.SHUTDOWN_REVIEW_BUILD
+        # Exercise postflight with a fake wrapper. Neither the CLI nor the real
+        # Pi admits this image. No grant or new image is installed by this test.
+        from test_timed_safe_pilot import runner
+        with pytest.raises(ValueError, match="reviewed recorder"):
+            runner.contract.app_pressure_preview(action, image)
+        monkeypatch.setattr(runner.contract, "app_pressure_preview", lambda action, image: None)
     candidate["artifact_sha256"] = image
     if peaks:
         bind_startup(candidate, 11)
     if peaks and fault != "v2_stamp":
         candidate["live_build_stamp"] = (contract.HIL6E_V3_STAMP if v3 and fault != "v3_stamp" else
                                           contract.HIL6E_RECORDER_STAMP)
+    if v4 and fault != "v4_stamp":
+        candidate["live_build_stamp"] = stamp
+    if fault == "v4_restore":
+        remote["bench_exit"]["result"]["released_state_sha256"] = "unverified"
     campaign.args.candidate_image = {"v2_preflight": contract.M45_RECORDER_IMAGE,
                                      "v3_preflight": contract.HIL6E_RECORDER_IMAGE}.get(fault, image)
     remote["stages"] = [candidate, remote["stages"][-1]]
@@ -195,10 +211,21 @@ def test_replay_on_windows(campaign, tmp_path, qapp, monkeypatch, action, fault)
         log_data = peak_fixture(ids, startup=not pairs, sent=sent)[0]
         if v3 and fault != "v3_old_log":
             log_data = log_data.replace("begin v=2", "begin v=3")
-        if fault == "v3_rejection":
+        if v4:
+            from tests.fakes.pressure_shutdown import app_windows
+            log_data = log_data.replace("begin v=2", "begin v=3")
+            if fault != "v4_old_log":
+                log_data = app_windows(log_data.encode()).decode()
+        if fault in ("v3_rejection", "v4_rejection"):
             from test_pressure_rejection_log import RECORD, capture
             row = RECORD.replace("id=23 ", f"id={ids[1]} ")
+            if v4:
+                row = row.replace("timer_us=4294967295", f"timer_us={2**32 - 6000001 + 1510000}")
             log_data = capture(row, raw=log_data).decode()
+            if v4:
+                # Both rejected reads count as sample critical sections.
+                entry, app, closing = log_data.split("critical sample n=3200", 2)
+                log_data = entry + "critical sample n=3200" + app + "critical sample n=3202" + closing
         if fault == "v2_rejection":
             log_data = log_data.replace("port=0 rejects=0 starts=200", "port=0 rejects=1 starts=200")
     else:
@@ -216,7 +243,7 @@ def test_replay_on_windows(campaign, tmp_path, qapp, monkeypatch, action, fault)
         assert campaign.calls[-1] == "final-status" and action not in campaign.calls
         return
     assert campaign.calls[-1] == "final-status" and campaign.calls.count(action) == 1
-    if fault in ("v2_rejection", "v3_rejection"):
+    if fault in ("v2_rejection", "v3_rejection", "v4_rejection"):
         assert code == 2 and timing["status"] == "failed"
         assert "hil" not in timing and "performance" not in timing
         assert timing["error"] == "Rejected or missing pressure samples"
@@ -231,8 +258,8 @@ def test_replay_on_windows(campaign, tmp_path, qapp, monkeypatch, action, fault)
         assert result["pressure_rejection"] == timing["pressure_rejection"]
         assert result["recorder_digest_bound"] is True and "Rejected" in result["error"]
         session, = result["pressure_rejection"]["sessions"]
-        assert session["generation"] == 2 and session["rejects"] == [2 if v3 else 1, 0]
-        if v3:
+        assert session["generation"] == 2 and session["rejects"] == [2 if v3 or v4 else 1, 0]
+        if v3 or v4:
             first = session["first_rejection"]
             assert first["reason"] == "spike" and first["starts"] == [28, 27] and first["elapsed_ms"] == 1510
             recorder.write_bytes(path.read_bytes().replace(b"2240,1700", b"2241,1700"))
@@ -240,7 +267,7 @@ def test_replay_on_windows(campaign, tmp_path, qapp, monkeypatch, action, fault)
             recorder.write_bytes(path.read_bytes())
             timing.pop("pressure_rejection")
             (folder / "timing.json").write_text(json.dumps(timing))
-            assert "Missing archived v3 rejection" in evidence.replay(case, folder)["error"]
+            assert f"Missing archived v{4 if v4 else 3} rejection" in evidence.replay(case, folder)["error"]
             return
         assert session["first_rejection"] is None
         recorder.write_bytes(path.read_bytes().replace(b"rejects=1", b"rejects=2"))
@@ -263,10 +290,11 @@ def test_replay_on_windows(campaign, tmp_path, qapp, monkeypatch, action, fault)
         assert "startup evidence" in evidence.replay(case, folder)["error"]
         return
     if fault in ("v2_old_log", "legacy_new_log", "v2_stamp", "v2_preflight", "v2_status",
-                 "v3_old_log", "v3_stamp", "v3_preflight"):
+                 "v3_old_log", "v3_stamp", "v3_preflight", "v4_old_log", "v4_stamp", "v4_restore"):
         assert code == 2 and timing["status"] == "failed"
         reason = {"v2_stamp": "live v2", "v2_preflight": "preflight", "v2_status": "status totals",
-                  "v3_stamp": "live v3", "v3_preflight": "preflight"}
+                  "v3_stamp": "live v3", "v3_preflight": "preflight",
+                  "v4_stamp": "live v4", "v4_restore": "restoration"}
         assert reason.get(fault, "invalid pressure") in timing["error"]
         return
     if fault in ("minimum", "binding", "checks"):
@@ -288,6 +316,14 @@ def test_replay_on_windows(campaign, tmp_path, qapp, monkeypatch, action, fault)
     result = evidence.replay(case, folder)
     assert result["source"] == "archived" and result["status"] in ("passed", "review"), result.get("error")
     if peaks:
+        if v4:
+            assert result["recorder"] == timing["hil"]["recorder"]
+            assert [r["visits"] for r in result["recorder"]["generations"]] == [12] * 3
+            tampered = copy.deepcopy(timing)
+            tampered["hil"]["recorder"]["generations"][-1]["visits"] = 11
+            (folder / "timing.json").write_text(json.dumps(tampered))
+            assert "recorder summary" in evidence.replay(case, folder)["error"]
+            (folder / "timing.json").write_text(json.dumps(timing))
         assert timing["passive_startup"] == candidate["passive_startup"]["details"]
         tampered = copy.deepcopy(timing)
         tampered["passive_startup"]["wait_us"] += 1

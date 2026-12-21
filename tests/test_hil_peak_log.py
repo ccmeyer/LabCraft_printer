@@ -139,6 +139,76 @@ def test_synthetic_replay_costs_and_trace_binding(tmp_path, qapp, version):
     assert "differ" in replay(case, tmp_path)["error"]
 
 
+@pytest.mark.parametrize("name,starts", [("startup", 0), ("sustained", 200)])
+def test_standalone_v4_app_is_offline_and_bound(tmp_path, qapp, name, starts):
+    from tools import hil_pilot_contract as contract
+    from tests.fakes.pressure_shutdown import app_windows
+
+    case = cases.CASES[name]
+    image, stamp = contract.SHUTDOWN_REVIEW_BUILD
+    with pytest.raises(ValueError, match="reviewed recorder"):
+        contract.app_pressure_preview(case.action, image)
+    assert contract.peak_recorder(image) is None
+    assert not contract.pressure_profile(case.action, image)["cp2102_capture"]
+    simulate(case, tmp_path, pressure_v4=True)
+    result = replay(case, tmp_path)
+    assert result["status"] == result["reference"] == "passed", result.get("error")
+    assert result["source"] == "synthetic" and result["authority"] == "offline only"
+    assert (result["image"], result["build_stamp"]) == (image, stamp)
+    assert result["observed"]["perf"]["starts"] == (starts, starts)
+    assert [s["visits"] for s in result["recorder"]["generations"]] == [12, 12, 12]
+    assert result["recorder"]["drain_s"] is None
+    path = tmp_path / "simulation.json"
+    saved = json.loads(path.read_bytes())
+    for change in (dict(image=contract.SHUTDOWN_PREVIEW_IMAGE), dict(build_stamp="other"),
+                   dict(ids=saved["ids"][::-1]), dict(recorder_version=3)):
+        path.write_text(json.dumps(dict(saved, **change)))
+        assert replay(case, tmp_path)["status"] == "failed"
+
+    data = tmp_path / "pressure-performance.log"
+    raw = data.read_bytes()
+
+    def substitute(other):
+        data.write_bytes(other)
+        path.write_text(json.dumps(dict(saved, log_sha256=hashlib.sha256(other).hexdigest())))
+        return replay(case, tmp_path)
+
+    wrong, _ = peak_fixture(saved["ids"], startup=not starts, sent=(1, 1), nominal=True)
+    assert "status totals" in substitute(app_windows(wrong.encode()))["error"]
+    assert substitute(raw.replace(b"slot=5 ", b"slot=4 ", 1))["status"] == "failed"
+    assert substitute(raw.removesuffix(b"CLOSED\n"))["status"] == "failed"
+    reviewed = substitute(raw.replace(b"scan_us=210", b"scan_us=5001", 1))
+    assert reviewed["status"] == "review" and "Generation 1" in str(reviewed["review"])
+    assert substitute(raw)["status"] == "passed"
+    pulses = tmp_path / "pulses.json"
+    if starts:
+        assert result["trace_comparison"] == "matched synthetic pulses"
+        trace = json.loads(pulses.read_bytes())
+        assert len(trace["pulses"]) == 400
+        decoded = log.verify_app(raw, saved["ids"], case.action, recorder_version=4,
+                                 recorder_build=(image, stamp))
+        session = decoded["sessions"][1]
+        session["shutdown"]["ports"][0]["open_us"] = trace["pulses"][-1]["start_us"]
+        with pytest.raises(ValueError, match="pre-shutdown"):
+            compare_trace(session, trace)
+        trace["pulses"][-1]["done"] = 0
+        pulses.write_text(json.dumps(trace))
+        path.write_text(json.dumps(dict(saved, pulses_sha256=hashlib.sha256(pulses.read_bytes()).hexdigest())))
+        assert "Unverified pulse 400" in replay(case, tmp_path)["error"]
+    else:
+        assert not result["peak_windows"] and not pulses.exists()
+        pulses.write_text("{}")
+        assert "Unexpected pulse trace" in replay(case, tmp_path)["error"]
+
+
+def test_v4_simulation_rejects_mixed_or_custom_work_before_peer(tmp_path):
+    with pytest.raises(ValueError):
+        simulate(cases.CASES["cycle"], tmp_path, pressure_v4=True)
+    with pytest.raises(ValueError):
+        simulate(cases.CASES["sustained"], tmp_path, peaks=True, pressure_v4=True)
+    assert not list(tmp_path.iterdir())
+
+
 def test_trace_cannot_mix_generations_or_hide_an_unfinished_timer(tmp_path):
     raw, trace = peak_fixture(IDS)
     train = read(tmp_path, raw)[1]

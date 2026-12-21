@@ -872,6 +872,9 @@ with the SAFE collector, simulated post-vent evidence and reset refusal checks.
 [HIL-8F](tools/qualification/hil/README.md#c03-and-c04-with-pressure-v4)
 uses `powered-v2` to rehearse the same two app tests with Pressure v4.
 Both profiles run locally with simulated devices.
+[HIL-8G](tools/qualification/hil/README.md#standalone-pressure-v4-simulation)
+adds separate `simulate startup --pressure-v4` and `simulate sustained --pressure-v4`
+runs with the same application checks. Hardware admission remains closed.
 [HIL-8E.3a](docs/hil_8e3a_qualification.md) adds a local rehearsal of
 the separate C01 and C02 campaigns. See the [offline commands](tools/qualification/hil/README.md#rehearse-c01-and-c02).
 

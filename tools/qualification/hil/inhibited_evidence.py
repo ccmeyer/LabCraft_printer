@@ -209,14 +209,8 @@ def verify_recorder(plan, data, runs):
 
 
 def recorder_costs(measured, data, drain_s):
-    """Keep the same per-generation screens and raw evidence for C01 and C02."""
-    return dict(version=4, bytes=len(data), drain_s=drain_s, generations=[
-        dict(run=row["run_id"], generation=row["generation"], elapsed_ms=row["elapsed_ms"],
-             visits=sum(len(p["visits"]) for p in row["shutdown"]["ports"]),
-             max_us={k: row["intervals"][k]["max_us"] for k in ("freshP", "freshR", "dispatch", "ackwait")},
-             update_us=row["update_max_us"], critical_us=row["critical_max_us"], scan_us=row["scan_us"],
-             free_words=row["stack_words"], minimum_heap_bytes=row["minimum_heap_bytes"])
-        for row in measured["sessions"]])
+    """Keep the raw-capture interface used by the C01/C02 archive readers."""
+    return peaks.recorder_costs(measured, len(data), drain_s)
 
 
 def verify_item(parent, item, index, start):

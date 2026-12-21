@@ -285,12 +285,17 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                     or probe["status"] != "passed" or probe["flash_count"] != 0
                     or (not idle and not c02 and not app_action and probe["motion_validation" if motion else "pressure_validation"]["report_sha256"] != probe["collector_evidence"]["sha256"])):
                 raise ValueError("Missing candidate qualification or verified release/host restoration")
-            if contract.peak_recorder(stages[0]["artifact_sha256"]) is not None:
+            if not app_action and contract.peak_recorder(stages[0]["artifact_sha256"]) is not None:
                 contract.verify_peak_restoration(remote, wired.RELEASE, record["final_released_state_sha256"])
             if getattr(args, "candidate_image", None) and stages[0]["artifact_sha256"] != args.candidate_image:
                 raise ValueError("Returned image differs from local preflight")
-            record.update(contract.campaign_startup(remote, pilot_step, stages[0]["artifact_sha256"],
-                                                    production_service=bool(service)))
+            if app_action:
+                version, build, startup = contract.app_recording_evidence(
+                    remote, app_action, stages[0]["artifact_sha256"], wired.RELEASE, record["final_released_state_sha256"])
+                record.update(startup)
+            else:
+                record.update(contract.campaign_startup(remote, pilot_step, stages[0]["artifact_sha256"],
+                                                        production_service=bool(service)))
             if pair:
                 # Import the same offline validators from the local worktree.
                 sys.path.insert(0, str(firmware.REPO_ROOT))
@@ -357,14 +362,12 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                 record[measurement] = probe["motion_validation" if motion else "pressure_validation"]
             if app_action:
                 ids = [probe["prior_run_id"], report["events"][0]["seq"], witness["run_id"]]
-                pairs = app_pressure_report.PAIRS if app_action == app_pressure_report.SUSTAINED else 0
-                version = contract.stage_recorder_version(stages[0])
-                record["performance"] = performance.verify(log, ids, app_pairs=pairs, recorder_version=version)
+                record["performance"] = performance.verify_app(log, ids, app_action, recorder_version=version,
+                                                                recorder_build=build)
                 # The observer has closed and final released status has been
                 # verified. A second hardware run is never part of assessment.
                 result = pressure_replay.assess(trial.case, trial.plan, report["events"], checks,
-                                                record["performance"]["sessions"][1], synthetic=False,
-                                                campaign=record["performance"]["sessions"])
+                                                record["performance"], synthetic=False)
                 record["hil"] = dict(result, identity=trial.identity(), app_sha256=probe["app_report_sha256"],
                                      recorder_sha256=record["performance"]["sha256"])
                 if result["status"] == "failed":

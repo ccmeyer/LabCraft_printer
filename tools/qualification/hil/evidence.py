@@ -41,9 +41,10 @@ def _archive(folder, plan, report):
     stages = remote["stages"]
     report.update(source="archived", original=app["status"], transaction=app["session"],
                   candidate=bound["commit"], image=bound["image"])
-    contract.app_pressure_preview(plan.action, bound["image"])
-    version = contract.stage_recorder_version(stages[0])
-    if version in (2, 3) or "hil" in bound or "hil" in timing or "hil_pressure" in outer:
+    from ...lc001_restore_dfu import RELEASE
+    version, build, startup = contract.app_recording_evidence(
+        remote, plan.action, bound["image"], RELEASE, timing.get("final_released_state_sha256"))
+    if version in (2, 3, 4) or "hil" in bound or "hil" in timing or "hil_pressure" in outer:
         # Historical campaigns have neither field. New ones must agree on the
         # original case and check identity even when replaying a revised check.
         identity = bound["hil"]
@@ -52,11 +53,8 @@ def _archive(folder, plan, report):
                 or type(identity["check_revision"]) is not int or type(identity["revision"]) is not int
                 or identity["revision"] != report["revision"] or identity["plan_sha256"] != report["plan_sha256"]):
             raise ValueError("Archived pressure plan or assessment binding differs")
-        if version in (2, 3):
-            from ...lc001_restore_dfu import RELEASE
-            contract.verify_peak_restoration(remote, RELEASE, timing["final_released_state_sha256"])
-            startup = contract.campaign_startup(remote, plan.action, bound["image"])["passive_startup"]
-            if evidence_bytes(startup) != evidence_bytes(timing.get("passive_startup")):
+        if version in (2, 3, 4):
+            if evidence_bytes(startup["passive_startup"]) != evidence_bytes(timing.get("passive_startup")):
                 raise ValueError("Archived candidate startup evidence differs")
         if timing["status"] == "failed" and "hil" not in timing:
             # A recorder refusal happens before the runner can publish either
@@ -78,7 +76,7 @@ def _archive(folder, plan, report):
                     or result["recorder_sha256"] != timing["performance"]["sha256"]
                     or result["status"] != timing["status"] or result["status"] not in ("passed", "review")):
                 raise ValueError("Archived pressure plan or assessment binding differs")
-            if version in (2, 3):
+            if version in (2, 3, 4):
                 session = timing["performance"]["sessions"][1]
                 if (result["peak_windows"] != session["peak_windows"]
                         or result["critical_max_us"] != session["critical_max_us"]):
@@ -110,7 +108,7 @@ def _archive(folder, plan, report):
     if checks != timing[key] or witness["host_checks"][-len(checks):] != checks:
         raise ValueError("Conflicting archived host checks")
     ids = [probe["prior_run_id"], app["events"][0]["seq"], witness["run_id"]]
-    return app["events"], ids, checks, timing.get("performance"), version
+    return app["events"], ids, checks, timing.get("performance"), version, build, timing.get("hil")
 
 
 def replay(case, folder):
@@ -136,8 +134,20 @@ def replay(case, folder):
             events, ids, original = saved["events"], saved["ids"], None
             expected = {"sha256": saved["log_sha256"]}
             version = saved.get("recorder_version", 1)
+            build = archived = None
+            if version == 4:
+                from .attended import select
+                build = (saved["image"], saved["build_stamp"])
+                if (build != contract.SHUTDOWN_REVIEW_BUILD or select(plan.action).plan != plan
+                        or ids != [11, events[0]["seq"], 12]):
+                    raise ValueError("Wrong v4 simulation build, plan or sessions")
+                if plan.action == reference.STARTUP and ("pulses_sha256" in saved or (folder / "pulses.json").exists()):
+                    raise ValueError("Unexpected pulse trace for startup")
+                report.update(image=build[0], build_stamp=build[1])
+            elif "image" in saved or "build_stamp" in saved:
+                raise ValueError("Unexpected simulation recorder identity")
         else:
-            events, ids, original, expected, version = _archive(folder, plan, report)
+            events, ids, original, expected, version, build, archived = _archive(folder, plan, report)
 
         log = folder / "pressure-performance.log"
         report["inputs"][log.name] = _sha(log.read_bytes())
@@ -151,17 +161,20 @@ def replay(case, folder):
         report["checks"] = checks
         if original is not None and original != checks:
             raise ValueError("Recalculated stages disagree with archived checks")
-        pairs = reference.PAIRS if plan.action == reference.SUSTAINED else 0
         original_result = report.get("original_assessment", {})
         try:
-            log_data = pressure_performance_log.verify(log, ids, app_pairs=pairs, recorder_version=version)
+            if plan.action:
+                log_data = pressure_performance_log.verify_app(log, ids, plan.action, recorder_version=version,
+                                                                recorder_build=build)
+            else:
+                log_data = pressure_performance_log.verify(log, ids, app_pairs=0, recorder_version=version)
         except pressure_performance_log.RejectedSamples as exc:
             if exc.evidence["sha256"] != report["inputs"][log.name]:
                 raise ValueError("Recorder changed during replay") from exc
             if expected is not None and expected["sha256"] != exc.evidence["sha256"]:
                 raise ValueError("Recorder differs from saved evidence") from exc
-            if version == 3 and report["source"] == "archived" and "pressure_rejection" not in original_result:
-                raise ValueError("Missing archived v3 rejection evidence") from exc
+            if version in (3, 4) and report["source"] == "archived" and "pressure_rejection" not in original_result:
+                raise ValueError(f"Missing archived v{version} rejection evidence") from exc
             if "pressure_rejection" in original_result:
                 if evidence_bytes(original_result["pressure_rejection"]) != evidence_bytes(exc.evidence):
                     raise ValueError("Recorder differs from archived rejection") from exc
@@ -170,18 +183,24 @@ def replay(case, folder):
             raise
         if original_result.get("status") == "failed":
             raise ValueError("Original pressure failure cannot be cleared by replay: " + original_result["error"])
-        if version in (2, 3) and report["source"] == "synthetic":
+        synthetic = report["source"] == "synthetic"
+        if synthetic and (version in (2, 3) or (version == 4 and plan.action == reference.SUSTAINED)):
             from .peaks import compare_trace
             trace = _load(folder / "pulses.json", report)
-            if not pairs or report["inputs"]["pulses.json"] != saved["pulses_sha256"]:
+            if plan.action != reference.SUSTAINED or report["inputs"]["pulses.json"] != saved["pulses_sha256"]:
                 raise ValueError("Unbound synthetic peak reference")
             compare_trace(log_data["sessions"][1], trace)
             report["trace_comparison"] = "matched synthetic pulses"
         if (log_data["sha256"] != expected["sha256"] or log_data["sha256"] != report["inputs"][log.name]
                 or (original is not None and log_data["sessions"] != expected["sessions"])):
             raise ValueError("Recorder differs from saved evidence")
-        report.update(assess(case, plan, events, checks, log_data["sessions"][1],
-                             synthetic=report["source"] == "synthetic", campaign=log_data["sessions"]))
+        result = assess(case, plan, events, checks, log_data, synthetic=synthetic,
+                        legacy_fixture=synthetic and version in (2, 3))
+        if archived is not None and version == 4:
+            if (evidence_bytes(archived["recorder"]) != evidence_bytes(result["recorder"])
+                    or expected["capture_bytes"] != log_data["capture_bytes"]):
+                raise ValueError("Archived v4 recorder summary differs")
+        report.update(result)
     except (OSError, ValueError, TypeError, IndexError, KeyError, AttributeError, AssertionError) as exc:
         report["error"] = f"{type(exc).__name__} {exc}".strip()
     return report
