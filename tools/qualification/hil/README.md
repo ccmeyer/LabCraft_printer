@@ -189,10 +189,20 @@ evidence. The Windows postflight tests use a simulated wrapper to check
 the first SAFE, live build stamp, final witness and verified restoration.
 A failed restoration or a rejected sample still fails the run.
 
-For hardware, retain the [qualification order](../../../docs/hil_8e1_powered_session.md#qualification-order).
-Plan one installation and restoration per case, with C03 reviewed before
-C04. Both live v4 app actions remain disabled. Revert HIL-8G with its
-Production rebuild to withdraw the new simulation and replay support.
+For hardware, follow the [HIL-8H standalone procedure](../../../docs/pi_development_workflow_plan.md#standalone-pressure-v4-apps-on-lc-001).
+The [app verifier](app_qualification.py) uses the same Python recipes and
+timing checks under the monitored owner. The Pi admits one child, binds
+the app to the selected development store and checks the closing SAFE on
+the same boot. Windows repeats the assessment from the returned bytes.
+The two home messages can arrive in either order. App starts are print
+then refuel. C03 also requires the restart, refuel home and vacuum
+messages. A missing or extra line fails. Test both cases without a
+printer using `tests/test_app_qualification.py`.
+
+The integration pins stay empty. Legacy startup and sustained grants
+still refuse v4. Withhold the bench pin to withdraw a stage. Revert the
+HIL-8H change and matching Production rebuild together to withdraw the
+workflow, preserving original evidence.
 
 ### What a pass covers
 

@@ -136,6 +136,14 @@ def verified_comparison(initial, final, pilot, run_id, wrapper_s):
             "outside_wrapper_s": elapsed - wrapper_s}
 
 
+def _qualification_app(args):
+    selected = [(case, getattr(args, case + "_candidate", None)) for case in contract.APP_CASES
+                if getattr(args, case + "_candidate", None) is not None]
+    if len(selected) > 1 or (selected and not selected[0][1]):
+        raise ValueError("Choose one standalone app qualification")
+    return selected[0] if selected else (None, None)
+
+
 def execute(args, parent, *, started, started_utc, run=invoke):
     contract.pilot_seconds_left(args.expires_utc)
     common = {"PiHost": args.pi_host, "Operator": args.operator}
@@ -150,18 +158,20 @@ def execute(args, parent, *, started, started_utc, run=invoke):
     c01 = getattr(args, "c01_candidate", None)
     c02 = getattr(args, "c02_candidate", None)
     inhibited = getattr(args, "inhibited_pair_candidate", None)
-    if sum(bool(v) for v in (c01, c02, inhibited)) > 1:
+    app_scope, qualified_app = _qualification_app(args)
+    if sum(bool(v) for v in (c01, c02, inhibited, qualified_app)) > 1:
         raise ValueError("Qualification grants are exclusive")
-    pair = c01 or c02 or inhibited
+    pair = c01 or c02 or inhibited or qualified_app
     service = c01 or inhibited or getattr(args, "production_service_candidate", None)
-    if c02 and (service or app_mcu or motion or envelope or open_air or getattr(args, "app_candidate", None)
+    if (c02 or qualified_app) and (service or app_mcu or motion or envelope or open_air or getattr(args, "app_candidate", None)
                 or getattr(args, "pressure_candidate", None) or getattr(args, "app_action", None)
                 or getattr(args, "capture_performance", False)):
-        raise ValueError("C02 cannot share a fixture or observer")
-    confirmation = contract.C02_CONFIRMATION if c02 else contract.C01_CONFIRMATION if c01 else contract.INHIBITED_CONFIRMATION
+        raise ValueError(f"{app_scope.upper() if app_scope else 'C02'} cannot share a fixture or observer")
+    confirmation = (contract.APP_CONFIRMATIONS[app_scope] if app_scope else contract.C02_CONFIRMATION if c02 else
+                    contract.C01_CONFIRMATION if c01 else contract.INHIBITED_CONFIRMATION)
     if pair and (not args.inhibited_plan["admitted"] or args.attended_confirmation != confirmation
                  or args.inhibited_plan != contract.qualification_plan(args.inhibited_plan["candidate"],
-                                                                      c01=bool(c01), c02=bool(c02))
+                                                                      c01=bool(c01), c02=bool(c02), app_scope=app_scope)
                  or pair != args.inhibited_plan["candidate"]["commit"]):
         raise ValueError("Missing approved qualification plan and fresh grant")
     idle = app_mcu or service
@@ -170,6 +180,10 @@ def execute(args, parent, *, started, started_utc, run=invoke):
     measurement = ("production_service" if service else "app_mcu" if app_mcu else "attended_2019" if envelope else "attended_2002" if motion
                    else "attended_2104" if open_air else "pressure_freshness")
     pilot_step = "attended-2019" if envelope else "attended-2002" if motion else "attended-2104" if open_air else "safe-pilot"
+    if app_scope:
+        candidate, measurement, pilot_step = qualified_app, "attended_" + app_scope, "attended-" + app_scope
+        if pressure_trials.select(contract.APP_CASES[app_scope]).identity() != args.inhibited_plan["items"][0]["hil"]:
+            raise ValueError("Unexpected app recipe or assertion revision")
     if c02:
         candidate, measurement, pilot_step = c02, "attended_c02", "attended-c02"
     if app_action:
@@ -180,7 +194,7 @@ def execute(args, parent, *, started, started_utc, run=invoke):
         pilot_step = app_action
     record = {"run_id": args.run_id, "status": "running", "phases": [],
               "started_at_utc": started_utc, "expires_utc": args.expires_utc}
-    record.update({(measurement + "_candidate" if idle or app_action or c02 else "motion_candidate" if motion else "open_air_candidate" if open_air else "pressure_candidate"): candidate} if candidate else {"legacy": LEGACY})
+    record.update({(measurement + "_candidate" if idle or app_action or c02 or app_scope else "motion_candidate" if motion else "open_air_candidate" if open_air else "pressure_candidate"): candidate} if candidate else {"legacy": LEGACY})
     path = root / "timing.json"
 
     def step(name, script, action, **extra):
@@ -205,6 +219,8 @@ def execute(args, parent, *, started, started_utc, run=invoke):
         step("initial-status", HOST, "Status")
         initial = receipt(root / "initial-status", "*/status.json")
         initial_state = released_status(initial)
+        if app_scope and initial_state != contract.app_prior(app_scope)["state"]:
+            raise ValueError("Expected the verified predecessor restoration")
         if c02 and initial_state != contract.C02_PRIOR["state"]:
             raise ValueError("Expected the verified release following C01")
         try:
@@ -222,7 +238,10 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                 scope = dict(AppMcuId=args.run_id, CandidateCommit=[candidate], AttendedConfirmation=args.attended_confirmation)
             if service:
                 scope = dict(ProductionServiceId=args.run_id, CandidateCommit=[candidate], AttendedConfirmation=args.attended_confirmation)
-            if c02:
+            if app_scope:
+                scope = {"Attended" + app_scope.upper() + "Id": args.run_id, "AppState": initial_state,
+                         "CandidateCommit": [candidate], "AttendedConfirmation": args.attended_confirmation}
+            elif c02:
                 scope = dict(AttendedC02Id=args.run_id, C02State=initial_state,
                              CandidateCommit=[candidate], AttendedConfirmation=args.attended_confirmation)
             elif pair:
@@ -283,7 +302,7 @@ def execute(args, parent, *, started, started_utc, run=invoke):
                     or stages[0]["source_commit"] != candidate or stages[1]["artifact_sha256"] != wired.RELEASE
                     or any(s["safe_validation"]["result_count"] != 30 for s in stages)
                     or probe["status"] != "passed" or probe["flash_count"] != 0
-                    or (not idle and not c02 and not app_action and probe["motion_validation" if motion else "pressure_validation"]["report_sha256"] != probe["collector_evidence"]["sha256"])):
+                    or (not idle and not c02 and not app_scope and not app_action and probe["motion_validation" if motion else "pressure_validation"]["report_sha256"] != probe["collector_evidence"]["sha256"])):
                 raise ValueError("Missing candidate qualification or verified release/host restoration")
             if not app_action and contract.peak_recorder(stages[0]["artifact_sha256"]) is not None:
                 contract.verify_peak_restoration(remote, wired.RELEASE, record["final_released_state_sha256"])
@@ -554,6 +573,8 @@ def main(argv=None):
     candidates.add_argument("--startup-candidate", help="One app startup and dry vacuum transition")
     candidates.add_argument("--sustained-candidate", help="One app dispense of 200 open-air pairs")
     candidates.add_argument("--c01-candidate", help="One motor-inhibited C01 suite at the reviewed bench HEAD")
+    candidates.add_argument("--c03-candidate", help="One monitored v4 startup and dry vacuum at the reviewed HEAD")
+    candidates.add_argument("--c04-candidate", help="One monitored v4 200-pair command after reviewed C03")
     candidates.add_argument("--c02-candidate", help="One attended open-air C02 at the separately reviewed bench HEAD")
     candidates.add_argument("--inhibited-pair-candidate", help="Two motor-inhibited suites on the reviewed Pressure v3 bench HEAD only.")
     candidates.add_argument("--production-service-candidate", help="Exact HEAD carrying a pinned Production or Pressure image for passive service checks")
@@ -599,15 +620,18 @@ def main(argv=None):
             raise ValueError("A fresh attended passive Production fixture confirmation is required")
         c01 = args.c01_candidate is not None
         c02 = args.c02_candidate is not None
-        if args.inhibited_pair_candidate is not None or c01 or c02:
-            if (args.c01_candidate or args.c02_candidate or args.inhibited_pair_candidate) != head:
+        app_scope, qualified_app = _qualification_app(args)
+        if args.inhibited_pair_candidate is not None or c01 or c02 or app_scope:
+            if (args.c01_candidate or args.c02_candidate or args.inhibited_pair_candidate or qualified_app) != head:
                 raise ValueError("Qualification requires exact HEAD")
             data = firmware._git_bytes(firmware.REPO_ROOT, f"{head}:{firmware.ARTIFACT_RELATIVE_PATH}")
             image = dict(commit=head, sha256=hashlib.sha256(data).hexdigest(),
                          build_stamp=contract.pilot_build_stamp(data))
-            if (c01 or c02) and firmware._git_text(firmware.REPO_ROOT, "status", "--porcelain=v1", "--untracked-files=all"):
-                raise ValueError("Review the clean committed C01/C02 image only")
-            args.inhibited_plan = contract.qualification_plan(image, c01=c01, c02=c02)
+            if (c01 or c02 or app_scope) and firmware._git_text(firmware.REPO_ROOT, "status", "--porcelain=v1", "--untracked-files=all"):
+                raise ValueError("Review the clean committed qualification image only")
+            args.inhibited_plan = contract.qualification_plan(image, c01=c01, c02=c02, app_scope=app_scope)
+            if app_scope and pressure_trials.select(contract.APP_CASES[app_scope]).identity() != args.inhibited_plan["items"][0]["hil"]:
+                raise ValueError("Changed pressure app or assertion revision")
             if args.inhibited_plan["reviewed_image"]:
                 release = firmware._git_bytes(firmware.REPO_ROOT, f"{RELEASE_TAG}:{firmware.ARTIFACT_RELATIVE_PATH}")
                 if (firmware._git_text(firmware.REPO_ROOT, "rev-parse", RELEASE_TAG + "^{commit}") != contract.INHIBITED_TAG_COMMIT
@@ -615,28 +639,28 @@ def main(argv=None):
                     raise ValueError("Unexpected inhibited release")
                 if args.inhibited_plan["admitted"]:
                     contract.check_inhibited_source(firmware.REPO_ROOT, head, firmware._git_text, firmware._git_bytes,
-                                                    c01=c01, c02=c02)
+                                                    c01=c01, c02=c02, app_scope=app_scope)
                 else:
-                    contract.check_inhibited_stage(firmware.REPO_ROOT, head, firmware._git_text, c01=c01 or c02)
+                    contract.check_inhibited_stage(firmware.REPO_ROOT, head, firmware._git_text, c01=c01 or c02 or bool(app_scope))
             if args.dry_run:
                 preview = args.inhibited_plan
                 print(json.dumps(dict(run_id=args.run_id, **preview), indent=2))
                 return 0
-            confirmation = (contract.C02_CONFIRMATION if c02 else
+            confirmation = (contract.APP_CONFIRMATIONS[app_scope] if app_scope else contract.C02_CONFIRMATION if c02 else
                             contract.C01_CONFIRMATION if c01 else contract.INHIBITED_CONFIRMATION)
             if not args.inhibited_plan["admitted"] or args.attended_confirmation != confirmation:
                 raise ValueError("No approved qualification image and fresh grant")
-            if not c02:
+            if not c02 and not app_scope:
                 args.production_service_candidate = head
         args.app_candidate = args.startup_candidate or args.sustained_candidate
         args.app_action = (app_pressure_report.STARTUP if args.startup_candidate else
                            app_pressure_report.SUSTAINED if args.sustained_candidate else None)
         if args.app_action and args.execute and args.attended_confirmation != contract.APP_PRESSURE[args.app_action]:
             raise ValueError("A separate attended grant is required for this app pressure case")
-        candidate = args.c02_candidate or args.app_candidate or args.envelope_candidate or args.production_service_candidate or args.motion_candidate or args.app_mcu_candidate or args.open_air_candidate or args.pressure_candidate
+        candidate = qualified_app or args.c02_candidate or args.app_candidate or args.envelope_candidate or args.production_service_candidate or args.motion_candidate or args.app_mcu_candidate or args.open_air_candidate or args.pressure_candidate
         images = (firmware.local_pilot_images([candidate], RELEASE_TAG, head, single_candidate=True,
                                               production_service=bool(args.production_service_candidate),
-                                              inhibited_pair=bool(args.inhibited_pair_candidate), c01=c01, c02=c02,
+                                              inhibited_pair=bool(args.inhibited_pair_candidate), c01=c01, c02=c02, app_scope=app_scope,
                                               pressure_trains=args.pressure_trains if args.open_air_candidate else None,
                                               reduced_home=args.reduced_home, staged_home=args.staged_home)
                   if candidate else firmware.local_pilot_images(list(CANDIDATES), RELEASE_TAG, head))
@@ -647,11 +671,11 @@ def main(argv=None):
         if not candidate and {i["commit"]: i["sha256"] for i in images} != CANDIDATES:
             raise ValueError("Candidate images differ from the recorded comparison")
         args.candidate_image = images[0]["sha256"] if candidate else None
-        action = "attended-c02" if c02 else args.app_action or ("attended-2104" if args.open_air_candidate else "safe-pilot")
+        action = "attended-" + app_scope if app_scope else "attended-c02" if c02 else args.app_action or ("attended-2104" if args.open_air_candidate else "safe-pilot")
         profile = contract.pressure_profile(action, args.candidate_image,
                                             production_service=bool(args.production_service_candidate))
         # The inhibited owner manages the reader. No competing Windows reader.
-        args.capture_performance = profile["cp2102_capture"] and not (args.inhibited_pair_candidate or c01 or c02)
+        args.capture_performance = profile["cp2102_capture"] and not (args.inhibited_pair_candidate or c01 or c02 or app_scope)
         if args.app_action:
             sequence = contract.app_pressure_preview(args.app_action, images[0]["sha256"])
             if args.dry_run:

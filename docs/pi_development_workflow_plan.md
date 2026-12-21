@@ -1384,8 +1384,8 @@ satisfies the C02 prerequisite only for the exact reviewed v4 image.
 Preserve the failed journal and absent receipt. [HIL-8G](../tools/qualification/hil/README.md#standalone-pressure-v4-simulation)
 supports separate offline app rehearsals. Keep the [qualification order](hil_8e1_powered_session.md#qualification-order).
 Plan a separate installation and verified release restoration for each
-app, with C03 reviewed before C04. Live app admission and automatic
-powered reset remain closed.
+app, with C03 reviewed before C04. The [HIL-8H workflow](#standalone-pressure-v4-apps-on-lc-001)
+requires its own bench pin and separate grant. Automatic powered reset stays closed.
 
 [HIL-8E.3a](hil_8e3a_qualification.md) rehearses C01 and C02 offline.
 Its synthetic evidence cannot grant a session or select an image. Before
@@ -1599,6 +1599,68 @@ The previous v3 campaigns remain failed.
    Hold for owner review before advancing. On interruption follow the
    [original transaction procedure](#pi-session-ownership-expiry-and-reconnect).
    Unverified restoration blocks both applications.
+
+### Standalone Pressure v4 apps on LC-001
+
+HIL-8H reuses the monitored installation, watchdog check and verified
+release from C01 and C02. The operator grant must match one action. Keep
+the regulator drives inhibited for setup and preflight. The two app cases
+require separate installations and restorations. The paired simulator
+cannot admit a machine run.
+
+| Case | Timed choice | Required predecessor | Only permitted work |
+| --- | --- | --- | --- |
+| C03 | `--c03-candidate` | [Owner-reviewed C02](hil_8e7g_c02.md#c02-qualification-decision) | Home both, exercise independent targets, stop and restart, enter dry refuel vacuum once, return to ambient and +0.5 psi, then stop. Zero dispense starts. |
+| C04 | `--c04-candidate` | Owner-reviewed C03 pass and verified restoration | Home both, preset 1.0/0.5 psi, enable, set 1,300/3,000 µs and request 200 dry pairs at 20 Hz once. |
+
+1. Start from a clean integration commit with all pins empty. Stage only
+   the [reviewed v4 image](hil_8e7g_c02.md#reviewed-c01) on a separate
+   untagged bench branch. Check the [four previews](../README.md#multi-candidate-safe-pilot)
+   locally. All must refuse execution. C04 also needs the independently
+   reviewed C03 journal, grant, commit, image, released state, session and
+   replay digests recorded in `C03_REVIEW` before its separate stage.
+   Leave that record empty while C03 is pending. After explicit approval
+   of the exact stage only, set its full commit ID in `C03_PARENT` or
+   `C04_PARENT` as the only changed line on a bench-only child.
+2. With separate publication and checkout approval, push only the bench
+   branch. Check Status, the immediate predecessor in the read-only Pi
+   journal, Sync, Validate and the [bench lock trial](#lc-001-bench-mode).
+   Verify normal access after the trial and the same CP2102 and released
+   state. The owner rechecks the last closed session under lock. A Pi
+   reboot, another session or any changed predecessor requires review.
+   Preserve C02's original failure and absent receipt. The exact reviewed
+   report digest is the sole exception to requiring a passing predecessor.
+3. Obtain a fresh operator name and the exact grant for that case only.
+   Confirm sole Octopus on USB 3-1, unchanged wiring, both sensors and
+   CP2102 connected, no heads or reagent, gripper empty, ambient pressure,
+   released switches, clear travel, both syringes free to home and safe
+   reset and venting. C03 requires a dry path safe for -1 psi. C04 requires
+   both outlets unobstructed and open to air. Close Chromium, apps,
+   updaters and viewers. Enable both regulator drives only when safe.
+   Stay clear and present through restoration. Keep the E-stop in reach.
+   A lost link can leave a command running beyond the host deadline.
+   Use the E-stop immediately for unexpected operation or failure to stop.
+
+   - C03 · `I authorize a read-only watchdog option check and one attended C03 startup and dry refuel vacuum to -1 psi on LC-001`
+   - C04 · `I authorize a read-only watchdog option check and one attended 200-pair open-air C04 at 20 Hz on LC-001`
+
+4. Use the timed runner with the matching choice, approved HEAD, confirmed
+   Pi host and SSH identity, fresh UUID, external evidence directory,
+   operator, exact confirmation, UTC expiry and `--execute`. The 45-minute
+   maximum includes ten minutes reserved for recovery. The owner requires
+   1,110 seconds of work budget before installation. One exclusive reader
+   covers the idle SAFE, the app and same-boot SAFE witness. Two read-only
+   watchdog samples precede the candidate download. A refused option
+   check can still require release recovery. No application reset, retry,
+   second item or automatic progression is available.
+5. Check restoration to v1.3.1, release SAFE 30/30, restored access,
+   unchanged protected state and independent final Status. Keep the
+   original journal, `timing.json`, `roundtrip.json`, `c03.json` or
+   `c04.json`, app events, witness, recorder and diagnostics. Record the
+   operator's observations. Review the [app checks](../tools/qualification/hil/README.md#standalone-pressure-v4-simulation)
+   and any timing flags. Every rejected app sample fails. Review C03
+   before preparing C04. On interruption use the [original transaction](#pi-session-ownership-expiry-and-reconnect).
+   Unverified restoration blocks application use.
 
 ### Inhibited pair on LC-001
 

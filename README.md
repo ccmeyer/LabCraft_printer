@@ -889,10 +889,18 @@ $candidate = git rev-parse HEAD
 .\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host offline.invalid --run-id ([guid]::NewGuid().ToString()) --c02-candidate $candidate --dry-run
 ```
 
-Both previews should recognize the image-only stage and show
+HIL-8H adds the [separate C03 and C04 app qualifications](docs/pi_development_workflow_plan.md#standalone-pressure-v4-apps-on-lc-001).
+Use these additional local previews on the same unpinned v4 stage.
+
+```powershell
+.\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host offline.invalid --run-id ([guid]::NewGuid().ToString()) --c03-candidate $candidate --dry-run
+.\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host offline.invalid --run-id ([guid]::NewGuid().ToString()) --c04-candidate $candidate --dry-run
+```
+
+All four previews should recognize the image-only stage and show
 `admitted: false`. Production on integration remains ineligible.
 Only one separately approved bench pin may be present. After pinning,
-the other preview must refuse the policy commit.
+the other previews must refuse the policy commit.
 See the [C01 procedure](docs/pi_development_workflow_plan.md#c01-on-lc-001)
 before requesting any access. [HIL-8E.5a](docs/hil_8e5a_restoration.md)
 checks candidate history through the last SAFE and verifies v1.3.1

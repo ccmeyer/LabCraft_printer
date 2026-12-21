@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-  [ValidateSet("Roundtrip", "Safe-Pilot", "Attended-2002", "Attended-2019", "Attended-2104", "Attended-C02", "Attended-Print", "Attended-Startup", "Attended-Sustained", "Attended-Regulators", "Pilot-Lock-Status", "Restore-Released", "Activate-Development")]
+  [ValidateSet("Roundtrip", "Safe-Pilot", "Attended-2002", "Attended-2019", "Attended-2104", "Attended-C02", "Attended-C03", "Attended-C04", "Attended-Print", "Attended-Startup", "Attended-Sustained", "Attended-Regulators", "Pilot-Lock-Status", "Restore-Released", "Activate-Development")]
   [string]$Action = "Roundtrip",
   [Parameter(Mandatory = $true)]
   [string]$PiHost,
@@ -30,6 +30,9 @@ param(
   [string]$C01State = "",
   [string]$AttendedC02Id = "",
   [string]$C02State = "",
+  [string]$AttendedC03Id = "",
+  [string]$AttendedC04Id = "",
+  [string]$AppState = "",
   [string]$PressureFreshnessId = "",
   [string]$Attended2019Id = "",
   [string]$AttendedPrintId = "",
@@ -49,7 +52,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-if ($Action -in @("Safe-Pilot", "Attended-2002", "Attended-2019", "Attended-2104", "Attended-C02", "Attended-Print", "Attended-Startup", "Attended-Sustained", "Attended-Regulators") -and -not $PSBoundParameters.ContainsKey("ReleasedTag")) {
+if ($Action -in @("Safe-Pilot", "Attended-2002", "Attended-2019", "Attended-2104", "Attended-C02", "Attended-C03", "Attended-C04", "Attended-Print", "Attended-Startup", "Attended-Sustained", "Attended-Regulators") -and -not $PSBoundParameters.ContainsKey("ReleasedTag")) {
   throw "Safe-Pilot requires the explicitly granted recovery release tag."
 }
 $wrapperClock = [Diagnostics.Stopwatch]::StartNew()
@@ -94,6 +97,19 @@ if ($DryRun.IsPresent) {
 }
 if ($AppMcuId) {
   $arguments += @("--app-mcu-id", $AppMcuId)
+}
+if ($Action -in @("Attended-C03", "Attended-C04") -or $PSBoundParameters.ContainsKey("AppState") -or
+    $PSBoundParameters.ContainsKey("AttendedC03Id") -or $PSBoundParameters.ContainsKey("AttendedC04Id")) {
+  if ($Action -notin @("Attended-C03", "Attended-C04") -or $AppState -cnotmatch '^[0-9a-f]{64}$' -or
+      -not $PSBoundParameters.ContainsKey("Operator") -or [string]::IsNullOrWhiteSpace($Operator) -or
+      $C02State -or $AttendedC02Id -or $ProductionServiceId -or $C01State -or $InhibitedPairState -or
+      (($Action -eq "Attended-C03") -ne [bool]$AttendedC03Id) -or
+      (($Action -eq "Attended-C04") -ne [bool]$AttendedC04Id)) {
+    throw "App qualification requires its own operator, session and verified predecessor."
+  }
+  $arguments += @("--app-state", $AppState)
+  if ($AttendedC03Id) { $arguments += @("--attended-c03-id", $AttendedC03Id) }
+  if ($AttendedC04Id) { $arguments += @("--attended-c04-id", $AttendedC04Id) }
 }
 if ($Action -eq "Attended-C02" -or $PSBoundParameters.ContainsKey("AttendedC02Id") -or $PSBoundParameters.ContainsKey("C02State")) {
   if ($Action -ne "Attended-C02" -or -not $AttendedC02Id -or $C02State -cnotmatch '^[0-9a-f]{64}$' -or

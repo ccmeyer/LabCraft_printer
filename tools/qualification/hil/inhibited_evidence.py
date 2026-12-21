@@ -166,8 +166,12 @@ def check_c02_diagnostics(data):
     lines = data.split(b"\n", 4)
     require(len(lines) == 5 and lines[-1] == b"", "Incomplete or extra C02 diagnostics")
     require(set(lines[:2]) == _C02_HOMES, "Unexpected C02 home diagnostics")
+    _check_starts(lines[2:4], (b"1", b"0"))
+
+
+def _check_starts(lines, ports):
     handles = set()
-    for port, line in zip((b"1", b"0"), lines[2:4], strict=True):
+    for port, line in zip(ports, lines, strict=True):
         match = _C02_START.fullmatch(line)
         require(match and match[1] == port, "Unexpected C02 regulator startup")
         # F446 SRAM is 128 KiB. FreeRTOS task handles are distinct and
@@ -176,6 +180,21 @@ def check_c02_diagnostics(data):
         require(0x20000000 <= handle < 0x20020000 and handle % 8 == 0 and handle not in handles,
                 "Invalid C02 regulator handle")
         handles.add(handle)
+
+
+def check_app_diagnostics(data, scope):
+    """The app enables print before refuel. C03 then restarts and enters vacuum."""
+    lines = data.split(b"\n")
+    require(len(lines) == (12 if scope == "c03" else 5) and lines[-1] == b"", "Incomplete app diagnostics")
+    home_a, home_b, start_p, start_r = lines[:4]
+    require({home_a, home_b} == _C02_HOMES, "Unexpected app home diagnostics")
+    _check_starts((start_p, start_r), (b"0", b"1"))
+    if scope == "c03":
+        home_r, = (line for line in _C02_HOMES if line.startswith(b"LC-DIAG [Home 4]"))
+        require(lines[4:-1] == [start_p, start_r, home_r, start_r,
+                               b"LC-DIAG [PReg] Vacuum mode active target=764 prep=20000",
+                               start_r, b"LC-DIAG [PReg] Vacuum mode exited restore=2075"],
+                "Unexpected C03 restart or vacuum diagnostics")
 
 
 def verify_observer(item, *, profile=None):
@@ -187,9 +206,11 @@ def verify_observer(item, *, profile=None):
             and 0 <= observer["ready"] - observer["started"] < 15, "Missing CP2102 holder evidence")
     require(0 < len(data) <= 1048576, "Invalid CP2102 recording size")
     require(observer["started"] <= observer["ready"] <= item["started"] < observer["closed"]
-            <= observer["started"] + 1000, "Invalid CP2102 observer lifetime")
+            <= observer["started"] + (contract.APP_OBSERVER_S if profile in contract.APP_CASES else 1000), "Invalid CP2102 observer lifetime")
     if profile == contract.C02_SUITE:
         check_c02_diagnostics(diagnostics)
+    elif profile in contract.APP_CASES:
+        check_app_diagnostics(diagnostics, profile)
     else:
         require(not diagnostics, "Unexpected passive CP2102 diagnostics")
     return observer, data
@@ -216,6 +237,9 @@ def recorder_costs(measured, data, drain_s):
 def verify_item(parent, item, index, start):
     plan = parent["plan"]
     expected = claim(parent, f"item-{index}", start, start["boot"])
+    if plan["profile"] in contract.APP_CASES:
+        from .app_qualification import verify_item as verify_app
+        return verify_app(parent, item, expected, start)
     if plan["profile"] == contract.C02_SUITE:
         from .c02 import verify_item as verify_powered
         return verify_powered(parent, item, expected, start)
@@ -317,12 +341,12 @@ def verify_c01_close(remote, released_state):
     return verify_single_close(remote, released_state, c02=False)
 
 
-def verify_single_close(remote, released_state, *, c02):
+def verify_single_close(remote, released_state, *, c02, app_scope=None):
     """Validate the exact release against the candidate's final same-boot witness."""
-    service_result = remote["attended_c02" if c02 else "production_service"]
+    service_result = remote["attended_" + app_scope if app_scope else "attended_c02" if c02 else "production_service"]
     parent = service_result["parent"]
     require(service_result["status"] == "passed" and "reset" not in service_result
-            and parent["plan"]["profile"] == (contract.C02_SUITE if c02 else "c01-passive-v1")
+            and parent["plan"]["profile"] == (app_scope or (contract.C02_SUITE if c02 else "c01-passive-v1"))
             and parent["plan"]["candidate"]["sha256"] == contract.C01_IMAGE
             and parent["session"] == remote["transaction_id"], "Unbound qualification session")
     baseline = verify_baseline(service_result["baseline_evidence"], remote["firmware_state_before"]["sha256"])
@@ -334,11 +358,11 @@ def verify_single_close(remote, released_state, *, c02):
             and candidate["artifact_sha256"] == contract.C01_IMAGE
             and start["sha256"] == candidate["collector_evidence"]["sha256"]
             and start["run"] == service_result["prior_run_id"], "Unverified candidate witness")
-    return _verify_release(remote, released_state, receipt, c02=c02)
+    return _verify_release(remote, released_state, receipt, c02=c02, app_scope=app_scope)
 
 
-def _verify_release(remote, released_state, receipt, *, c02):
-    state, raw, final = _release_records(remote["c02_close" if c02 else "c01_close"], released_state)
+def _verify_release(remote, released_state, receipt, *, c02, app_scope=None):
+    state, raw, final = _release_records(remote[app_scope + "_close" if app_scope else "c02_close" if c02 else "c01_close"], released_state)
     stage = remote["stages"][-1]
     collector = stage["collector_evidence"]
     require(state["flash_transaction_id"] == remote["transaction_id"]
@@ -365,18 +389,25 @@ def replay(remote, plan, session, operator, released_state):
     """Check the original streams, single-use plan and restored firmware."""
     contract.verify_peak_restoration(remote, contract.INHIBITED_RELEASE, released_state)
     c02 = plan["profile"] == contract.C02_SUITE
-    pair = remote["attended_c02" if c02 else "production_service"]
+    app_scope = plan["profile"] if plan["profile"] in contract.APP_CASES else None
+    key = "attended_" + app_scope if app_scope else "attended_c02" if c02 else "production_service"
+    pair = remote[key]
+    if app_scope:
+        require(remote["action"] == "attended-" + app_scope and pair["flash_count"] == 0
+                and {"attended_c02", "attended_c03", "attended_c04", "production_service",
+                     "attended_startup", "attended_sustained"}.intersection(remote) == {key},
+                "Mixed standalone app session")
     parent = pair["parent"]
     c01 = plan["profile"] == "c01-passive-v1"
     if c02:
         require(parent["baseline"] == contract.C02_PRIOR["state"] and remote["action"] == "attended-c02"
                 and "production_service" not in remote, "Missing C01 restoration or mixed session")
-    if c01 or c02:
+    if c01 or c02 or app_scope:
         require(len(pair["items"]) == 1 and "reset" not in pair, "No second item or reset")
     else:
         first, second = pair["items"]
     candidate, release = remote["stages"]
-    expected = contract.qualification_plan(plan["candidate"], c01=c01, c02=c02)
+    expected = contract.qualification_plan(plan["candidate"], c01=c01, c02=c02, app_scope=app_scope)
     require(plan["admitted"] is True and digest(plan) == digest(expected)
             and digest(parent["plan"]) == digest(plan)
             and parent["session"] == remote["transaction_id"] == session and parent["operator"] == remote["operator"] == operator
@@ -414,6 +445,8 @@ def replay(remote, plan, session, operator, released_state):
                     and first["observer"]["closed"] <= second["observer"]["started"],
                     "Wrong reset or overlapping captures")
         verified = verify_item(parent, item, index, start)
+        if app_scope:
+            require(item["review"] == verified["review"] == [], "Unresolved standalone app review")
         require(verified["status"] == item["status"] == "passed" and digest(verified) == item["receipt_sha256"],
                 "Changed or incomplete item")
         if prior:
@@ -421,6 +454,6 @@ def replay(remote, plan, session, operator, released_state):
                     and not set(prior["runs"]).intersection(verified["runs"]), "Stale reader or reused run")
         receipts.append(verified)
         prior = verified
-    if c01 or c02:
-        _verify_release(remote, released_state, receipts[0], c02=c02)
+    if c01 or c02 or app_scope:
+        _verify_release(remote, released_state, receipts[0], c02=c02, app_scope=app_scope)
     return receipts

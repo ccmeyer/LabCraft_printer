@@ -8,8 +8,7 @@ from . import batch, inhibited_evidence as inhibited
 from .batch import digest, require
 
 STAMP = "Dec 20 2026 20:05:35"
-PLANS = ("580a74f615e576beb1396fa7fde3c2207e64c97304b27213f2c017cda698f9d2",
-         "d08b6c7ce082e6998cc5243d12750fa3ecedca08178c2b92aecc15ed4ed91ee6")
+PLANS = tuple(contract.APP_PLAN_SHA256[k] for k in ("c03", "c04"))
 # Synthetic fixture channels. The current UART has no sensor conversion ID
 # or physical valve feedback. A live implementation cannot invent either.
 FIXTURE = "synthetic dry vacuum and open air, unchanged, no heads or reagent"

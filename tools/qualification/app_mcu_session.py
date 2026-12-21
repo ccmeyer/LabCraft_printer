@@ -58,8 +58,14 @@ def collect(permit, session, folder):
     app_pressure = bound.get("suite") == pressure.SUITE
     if app_pressure:
         from .hil import attended
-        contract.app_pressure_preview(bound["action"], bound["image"])
-        trial = attended.select(bound["action"])
+        if "plan" in bound:
+            from .hil import app_qualification, inhibited
+            if not isinstance(permit, inhibited.ServicePermit):
+                raise ValueError("The monitored app requires its own permit")
+            trial = app_qualification.check_binding(bound, session)
+        else:
+            contract.app_pressure_preview(bound["action"], bound["image"])
+            trial = attended.select(bound["action"])
         trial.require_binding(bound)
         if bound["machine_uuid"] != contract.LC001_MACHINE_UUID or not bound.get("safe_run"):
             raise ValueError("Missing pressure fixture or SAFE witness")

@@ -23,7 +23,7 @@ class CleanupUnverified(RuntimeError):
 
 
 @contextmanager
-def observe(folder, python, clock, session):
+def observe(folder, python, clock, session, *, app=False):
     """Use the same read-only, exclusive reader and wire format as a standalone run."""
     log = folder / "pressure-performance.log"
     errors = folder / "debug-reader.stderr"
@@ -37,7 +37,7 @@ if f'CP2102 {node} {device}' != sys.argv[2]:
 bound_input = True
 """ + performance.READER
     with log.open("xb") as output, errors.open("xb") as diag:
-        proc = subprocess.Popen([*debug.observer_command(python, program), "1000", header],
+        proc = subprocess.Popen([*debug.observer_command(python, program), str(contract.APP_OBSERVER_S) if app else "1000", header],
                                 cwd=folder, stdin=subprocess.PIPE, stdout=output, stderr=diag,
                                 start_new_session=True)
         try:
@@ -98,21 +98,22 @@ def live(db, session, approval, boot, now, needed=0):
 
 def remaining(bound, step):
     plan = bound["plan"]
-    if plan["profile"] in ("c01-passive-v1", contract.C02_SUITE):
+    if plan["profile"] in ("c01-passive-v1", contract.C02_SUITE, *contract.APP_CASES):
         require(step in ("install", "item-1"), "Single suite has no reset or second service")
         return plan["items"][0]["seconds"] + (plan["install_s"] if step == "install" else 0)
     return batch.reserve(bound, step)
 
 
-def reserve(owner, parent, step, prior, boot, reader, folder):
+def reserve(owner, parent, step, prior, boot, reader, folder, *, app_context=None):
     """Separate namespace from simulations, DFU and legacy single-use app permits."""
     claim = proof.claim(parent, step, prior, boot)
     index = batch.ORDER.index(step)
     plan = parent["plan"]
     c01 = plan["profile"] == "c01-passive-v1"
     c02 = plan["profile"] == contract.C02_SUITE
-    require(digest(plan) == digest(contract.qualification_plan(plan["candidate"], c01=c01, c02=c02))
-            and plan["admitted"] and (not (c01 or c02) or step == "item-1")
+    scope = plan["profile"] if plan["profile"] in contract.APP_CASES else None
+    require(digest(plan) == digest(contract.qualification_plan(plan["candidate"], c01=c01, c02=c02, app_scope=scope))
+            and plan["admitted"] and (not (c01 or c02 or scope) or step == "item-1")
             and parent["session"] == owner.id and owner.boot == parent["pi_boot"]
             and owner.max_attempts == 1 and owner.reserve == batch.RECOVERY and not owner.recovery_only,
             "Foreign or unsupported session")
@@ -120,6 +121,9 @@ def reserve(owner, parent, step, prior, boot, reader, folder):
     binding = dict(suite=service.SUITE, claim=claim, image=plan["candidate"]["sha256"],
                    machine_uuid=plan["machine"], folder=str(folder), observer=reader["id"],
                    state_sha256=parent["state"], approval=parent["grant"], pi_boot=owner.boot)
+    if scope:
+        from .app_qualification import bind
+        bind(binding, parent, prior, app_context)
     if c02:
         require(parent["baseline"] == contract.C02_PRIOR["state"], "Wrong C01 restoration")
         binding.update(suite=contract.C02_SUITE, entry=prior, plan=plan)
@@ -175,6 +179,17 @@ class ServicePermit:
         with locked(self.db):
             self.check()
             operation()
+
+
+def app_child(session, token):
+    from .. import app_mcu_session
+    from .app_qualification import check_binding
+    uri = (hil.hil_control_root() / "sessions.sqlite").as_uri() + "?mode=rw"
+    with closing(sqlite3.connect(uri, uri=True, timeout=.25)) as db:
+        permit = ServicePermit(db, session, token)
+        check_binding(permit.binding, session)
+        require(Path.cwd() == Path(permit.binding["folder"]), "Unexpected app directory")
+        return app_mcu_session.collect(permit, session, Path.cwd())
 
 
 def service_child(session, token):
@@ -247,10 +262,11 @@ def safe_bytes(stage):
     return dict(raw=base64.b64encode(path.read_bytes()).decode(), sha256=stage["collector_evidence"]["sha256"])
 
 
-def exercise(owner, request, folder, result, *, released, install, continuity, collect, run_child, save):
+def exercise(owner, request, folder, result, *, released, install, continuity, collect, run_child, save, app_context=None):
     """Wrap the existing one-candidate dispatch. Its owner still owes exactly one close."""
     contract.check_inhibited_request(request)
     pair = request[contract.monitored_scope(request)]
+    app = contract.monitored_scope(request) in contract.APP_CASES
     powered = "c02" in request
     plan = pair["plan"]
     require(len(result["items"]) == len(plan["items"]), "Different qualification item count")
@@ -261,7 +277,7 @@ def exercise(owner, request, folder, result, *, released, install, continuity, c
     baseline = proof.verify_baseline(evidence, pair["released_state"])
     result["baseline_evidence"] = evidence
     grant = digest(contract.candidate_grant(request, 1))
-    require(powered or all(item["case"] == service.SUITE and item["checks"] == list(service.CASES) for item in plan["items"]),
+    require(app or powered or all(item["case"] == service.SUITE and item["checks"] == list(service.CASES) for item in plan["items"]),
             "Passive service changed")
     with owner.conn:
         owner.conn.execute("""CREATE TABLE IF NOT EXISTS inhibited_work_v1(
@@ -276,7 +292,7 @@ def exercise(owner, request, folder, result, *, released, install, continuity, c
         needed = remaining(pair, "install" if index == 1 else "reset-only")
         live(owner.conn, owner.id, grant, owner.boot, owner.clock(), needed)
         continuity(index == 1)
-        with observe(target, request["shared_python"], owner.clock, owner.id) as (proc, reader):
+        with observe(target, request["shared_python"], owner.clock, owner.id, app=app) as (proc, reader):
             def check(before=False, seconds=0):
                 state = continuity(before)
                 live(owner.conn, owner.id, grant, owner.boot, owner.clock(), seconds)
@@ -294,6 +310,8 @@ def exercise(owner, request, folder, result, *, released, install, continuity, c
                 parent = result["parent"] = dict(session=owner.id, grant=grant, plan=plan, pi_boot=owner.boot,
                     baseline=pair["released_state"], operator=request["operator"], state=state, target=identity,
                     workflow=request["workflow_config_canonical_sha256"])
+                if app:
+                    parent["app_context_sha256"] = digest(app_context)
             else:
                 owner.attendance_phase = "reset-only"
                 require(reader["id"] != prior["observer"]
@@ -316,18 +334,23 @@ def exercise(owner, request, folder, result, *, released, install, continuity, c
                 result["prior_run_id"] = start["run"]
             owner.attendance_phase = step
             require(check(seconds=remaining(parent, step)) == parent["state"], "Installation changed")
-            binding, token = reserve(owner, parent, step, start, start["boot"], reader, target)
+            binding, token = reserve(owner, parent, step, start, start["boot"], reader, target,
+                                     app_context=app_context)
             item["status"] = "failed"
             run_child(target, token)
             if powered:
                 from .c02 import capture
                 capture(owner, target, item, binding)
+            elif app:
+                from .app_qualification import capture
+                capture(target, item, binding)
             else:
                 raw = (target / "production-service.json").read_bytes()
                 report = json.loads(raw)
                 require(report["binding"] == binding and report["status"] == "passed"
                         and report["host_checks"] == service.analyze(report["cases"]), "Passive collector failed")
                 item.update(service=base64.b64encode(raw).decode(), service_sha256=hashlib.sha256(raw).hexdigest())
+            if not powered:
                 check(seconds=340)
                 owner.attendance_phase = step + "-witness"
                 item["witness"] = safe_bytes(collect("inhibited-" + step + "-witness"))
