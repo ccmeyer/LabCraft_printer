@@ -282,7 +282,7 @@ C01_SOURCE = "8f375cf7e407f2e8422144cf2a7c4d9d9b00b081"
 C01_IMAGE, C01_STAMP = SHUTDOWN_REVIEW_BUILD
 C01_RECORDER = 4
 C01_PARENT = None
-C02_PARENT = None
+C02_PARENT = "ba484c61f8866aa7ea7dbd5bffcb5217feda5000"
 # Never release the previous C01/C02 build to standalone pilots.
 RETIRED_C01_IMAGE = "3a57e9dea37aa0069d9163b4e644e7a6093f3bf7f0792c657468c3d57f29ef4e"
 # Bind powered review independently of future changes to the passive build.
