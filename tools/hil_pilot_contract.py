@@ -318,7 +318,7 @@ C01_RECORDER = 4
 C01_PARENT = None
 C02_PARENT = None
 C03_PARENT = None
-C04_PARENT = None
+C04_PARENT = "644388621d7655da9a59a785c3c154ddbe7dde76"
 # Owner decision in docs/hil_8e7g_c02.md. This is a specific failed journal
 # with a verified restoration, never a generic "failed but restored" rule.
 C02_REVIEW = dict(session="f9e0b777-533b-4983-a8b1-a42f603a8378",
