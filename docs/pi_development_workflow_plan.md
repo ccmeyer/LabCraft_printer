@@ -1457,6 +1457,69 @@ cannot bind the recorder bytes and cannot become a pass. See the
 [v3 diagnostics](hil_6e3d1_rejections.md). An archived v3 rejection requires
 the saved digest and matching first-rejection record for replay.
 
+### C01 on LC-001
+
+[HIL-8E.4](hil_8e4_qualification.md) prepares one motor-inhibited suite.
+The C01 scope permits two read-only watchdog samples, one conditional
+installation of the exact reviewed Pressure v3 build, one passive suite
+and v1.3.1 restoration. No intervening application reset, retry, second
+suite, powered work or app launch is included. The pin starts empty.
+C02 remains preview-only. An earlier paired run cannot qualify this build.
+
+1. Review the [offline previews](../README.md#multi-candidate-safe-pilot).
+   Require the exact digest and build stamp. Confirm a single untagged
+   image-only commit over the reviewed integration. Only after owner
+   approval may a bench-only child set `C01_PARENT` to that full stage ID
+   in `tools/hil_pilot_contract.py`. Change only that line. Review the
+   committed diff and repeat both previews. Only C01 may show admission.
+2. After separate publication and checkout approval, publish only the
+   reviewed bench branch. Reserve exclusive use of the development checkout.
+   Run Status, Sync and Validate on the exact revision, then the
+   [bench lock trial](#lc-001-bench-mode). Verify the released state,
+   protected checkout, machine and external store, and the sole CP2102
+   in `inhibited_observer` at that exact revision. A trial with the pin
+   empty can check host readiness. Repeat on the approved revision.
+   A failed trial or unresolved holder stops the campaign.
+3. Obtain a fresh operator name and the following exact confirmation
+   from the person attending through release restoration. Keep motor
+   power inhibited throughout, both pressure sensors and the CP2102
+   connected, sole Octopus on USB 3-1 and unchanged BOOT, RESET and UART
+   wiring. Confirm clear travel, ambient pressure, released switches,
+   head-free outlets, empty gripper, no reagent and safe reset and venting.
+   Close Chromium, apps, updaters and viewers. Stay clear with the E-stop
+   in reach and use it for unexpected operation.
+
+   `I authorize a read-only watchdog option check and one passive C01 Production suite with motor power inhibited on LC-001`
+4. Use the timed runner with `--c01-candidate` at the approved HEAD,
+   the confirmed Pi host and SSH identity, a fresh run UUID, external
+   evidence directory, explicit operator, confirmation, UTC expiry and
+   `--execute`. The 45-minute maximum includes ten minutes for recovery.
+   The owner needs at least 960 seconds of work time remaining before
+   installation. The runner repeats preflight, passes the original
+   released-state digest as `C01State` and checks final Status even on
+   failure. Never substitute an old state, standalone service ID,
+   `InhibitedPairState` or separate reader.
+5. Require two matching software-start samples on the verified controller,
+   pin startup, idle SAFE 30/30, 1054, 2210, 2090, the exact 1049 refusal,
+   same-boot SAFE 30/30 and six complete v3 generations with zero starts.
+   Review the raw checks, timing, stacks, reader log and diagnostics.
+   A timing review blocks advancement. A failed check remains failed
+   after successful restoration.
+6. Follow the [original transaction recovery procedure](#pi-session-ownership-expiry-and-reconnect)
+   for any interruption. An option refusal can require a release download.
+   Lost target identity or uncertain worker cleanup blocks automatic writes.
+   With no download request, require unchanged release, zero transitions,
+   an empty request journal, restored access and independent Status.
+   Otherwise require exact release readback, later boot, unchanged retained
+   history, released SAFE 30/30, protected state, normal access and no
+   remaining process. Keep the original `roundtrip.json`, `timing.json`,
+   Pi `c01.json` and journal. Unverified recovery blocks both applications.
+
+C02 requires owner review of the actual C01 result and restored state
+on this image. The next review must bind that evidence to a separate
+open-air fixture, one fresh grant and one monitored train before adding
+a powered route. The ordinary 2104 command does not accept this image.
+
 ### Inhibited pair on LC-001
 
 The [HIL-8D.2 bench review](hil_8d1_inhibited_pair.md#hil-8d2-bench-review)

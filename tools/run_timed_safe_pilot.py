@@ -147,10 +147,14 @@ def execute(args, parent, *, started, started_utc, run=invoke):
     motion = envelope or getattr(args, "motion_candidate", None)
     open_air = getattr(args, "open_air_candidate", None)
     app_mcu = getattr(args, "app_mcu_candidate", None)
-    pair = getattr(args, "inhibited_pair_candidate", None)
+    c01 = getattr(args, "c01_candidate", None)
+    if getattr(args, "c02_candidate", None) or (c01 and getattr(args, "inhibited_pair_candidate", None)):
+        raise ValueError("C02 is closed and passive grants are exclusive")
+    pair = c01 or getattr(args, "inhibited_pair_candidate", None)
     service = pair or getattr(args, "production_service_candidate", None)
-    if pair and (not args.inhibited_plan["admitted"] or args.attended_confirmation != contract.INHIBITED_CONFIRMATION
-                 or args.inhibited_plan != contract.inhibited_plan(args.inhibited_plan["candidate"])
+    if pair and (not args.inhibited_plan["admitted"]
+                 or args.attended_confirmation != (contract.C01_CONFIRMATION if c01 else contract.INHIBITED_CONFIRMATION)
+                 or args.inhibited_plan != contract.inhibited_plan(args.inhibited_plan["candidate"], c01=bool(c01))
                  or pair != args.inhibited_plan["candidate"]["commit"]):
         raise ValueError("Missing approved inhibited pair and fresh grant")
     idle = app_mcu or service
@@ -208,7 +212,7 @@ def execute(args, parent, *, started, started_utc, run=invoke):
             if service:
                 scope = dict(ProductionServiceId=args.run_id, CandidateCommit=[candidate], AttendedConfirmation=args.attended_confirmation)
             if pair:
-                scope["InhibitedPairState"] = initial_state
+                scope["C01State" if c01 else "InhibitedPairState"] = initial_state
             if open_air:
                 scope = dict(Attended2104Id=args.run_id, CandidateCommit=[candidate],
                              AttendedConfirmation=args.attended_confirmation)
@@ -532,6 +536,8 @@ def main(argv=None):
     candidates = parser.add_mutually_exclusive_group()
     candidates.add_argument("--startup-candidate", help="One app startup and dry vacuum transition")
     candidates.add_argument("--sustained-candidate", help="One app dispense of 200 open-air pairs")
+    candidates.add_argument("--c01-candidate", help="One motor-inhibited C01 suite at the reviewed bench HEAD")
+    candidates.add_argument("--c02-candidate", help="Preview only. Requires separate review after C01.")
     candidates.add_argument("--inhibited-pair-candidate", help="Two motor-inhibited suites on the reviewed Pressure v3 bench HEAD only.")
     candidates.add_argument("--production-service-candidate", help="Exact HEAD carrying a pinned Production or Pressure image for passive service checks")
     candidates.add_argument("--app-mcu-candidate", help="Exact reviewed HEAD for the attended app transport suite")
@@ -574,27 +580,36 @@ def main(argv=None):
             raise ValueError("A fresh attended app-to-MCU fixture confirmation is required")
         if args.production_service_candidate and args.execute and args.attended_confirmation != contract.PRODUCTION_SERVICE_CONFIRMATION:
             raise ValueError("A fresh attended passive Production fixture confirmation is required")
-        if args.inhibited_pair_candidate is not None:
-            if args.inhibited_pair_candidate != head:
+        c01 = args.c01_candidate is not None
+        c02 = args.c02_candidate is not None
+        if args.inhibited_pair_candidate is not None or c01 or c02:
+            if c02 and args.execute:
+                raise ValueError("C02 execution is closed pending reviewed C01 restoration")
+            if (args.c01_candidate or args.c02_candidate or args.inhibited_pair_candidate) != head:
                 raise ValueError("Inhibited pair requires exact HEAD")
             data = firmware._git_bytes(firmware.REPO_ROOT, f"{head}:{firmware.ARTIFACT_RELATIVE_PATH}")
             image = dict(commit=head, sha256=hashlib.sha256(data).hexdigest(),
                          build_stamp=contract.pilot_build_stamp(data))
-            args.inhibited_plan = contract.inhibited_plan(image)
+            if (c01 or c02) and firmware._git_text(firmware.REPO_ROOT, "status", "--porcelain=v1", "--untracked-files=all"):
+                raise ValueError("Review the clean committed C01/C02 image only")
+            args.inhibited_plan = contract.inhibited_plan(image, c01=c01 or c02)
             if args.inhibited_plan["reviewed_image"]:
                 release = firmware._git_bytes(firmware.REPO_ROOT, f"{RELEASE_TAG}:{firmware.ARTIFACT_RELATIVE_PATH}")
                 if (firmware._git_text(firmware.REPO_ROOT, "rev-parse", RELEASE_TAG + "^{commit}") != contract.INHIBITED_TAG_COMMIT
                         or hashlib.sha256(release).hexdigest() != contract.INHIBITED_RELEASE):
                     raise ValueError("Unexpected inhibited release")
                 if args.inhibited_plan["admitted"]:
-                    contract.check_inhibited_source(firmware.REPO_ROOT, head, firmware._git_text, firmware._git_bytes)
+                    contract.check_inhibited_source(firmware.REPO_ROOT, head, firmware._git_text, firmware._git_bytes,
+                                                    c01=c01 or c02)
                 else:
-                    contract.check_inhibited_stage(firmware.REPO_ROOT, head, firmware._git_text)
+                    contract.check_inhibited_stage(firmware.REPO_ROOT, head, firmware._git_text, c01=c01 or c02)
             if args.dry_run:
-                print(json.dumps(dict(run_id=args.run_id, **args.inhibited_plan), indent=2))
+                preview = contract.c02_preview(image) if c02 else args.inhibited_plan
+                print(json.dumps(dict(run_id=args.run_id, **preview), indent=2))
                 return 0
-            if not args.inhibited_plan["admitted"] or args.attended_confirmation != contract.INHIBITED_CONFIRMATION:
-                raise ValueError("No approved inhibited image and fresh pair grant")
+            confirmation = contract.C01_CONFIRMATION if c01 else contract.INHIBITED_CONFIRMATION
+            if not args.inhibited_plan["admitted"] or args.attended_confirmation != confirmation:
+                raise ValueError("No approved inhibited image and fresh passive grant")
             args.production_service_candidate = head
         args.app_candidate = args.startup_candidate or args.sustained_candidate
         args.app_action = (app_pressure_report.STARTUP if args.startup_candidate else
@@ -604,7 +619,7 @@ def main(argv=None):
         candidate = args.app_candidate or args.envelope_candidate or args.production_service_candidate or args.motion_candidate or args.app_mcu_candidate or args.open_air_candidate or args.pressure_candidate
         images = (firmware.local_pilot_images([candidate], RELEASE_TAG, head, single_candidate=True,
                                               production_service=bool(args.production_service_candidate),
-                                              inhibited_pair=bool(args.inhibited_pair_candidate),
+                                              inhibited_pair=bool(args.inhibited_pair_candidate), c01=c01,
                                               pressure_trains=args.pressure_trains if args.open_air_candidate else None,
                                               reduced_home=args.reduced_home, staged_home=args.staged_home)
                   if candidate else firmware.local_pilot_images(list(CANDIDATES), RELEASE_TAG, head))
@@ -618,8 +633,8 @@ def main(argv=None):
         action = args.app_action or ("attended-2104" if args.open_air_candidate else "safe-pilot")
         profile = contract.pressure_profile(action, args.candidate_image,
                                             production_service=bool(args.production_service_candidate))
-        # The pair owns one separate Pi reader per boot. No competing Windows reader.
-        args.capture_performance = profile["cp2102_capture"] and not args.inhibited_pair_candidate
+        # The inhibited owner manages the reader. No competing Windows reader.
+        args.capture_performance = profile["cp2102_capture"] and not (args.inhibited_pair_candidate or c01)
         if args.app_action:
             sequence = contract.app_pressure_preview(args.app_action, images[0]["sha256"])
             if args.dry_run:

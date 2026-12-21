@@ -10,6 +10,7 @@ from tools import pressure_cadence_report as cadence, pressure_performance_log a
 from .. import production_service as service
 from . import batch_evidence, inhibited_evidence as inhibited, peaks, powered
 from .batch import RELEASE, digest, require
+from .inhibited_evidence import check_ambient, check_service, diagnostic_header
 
 SOURCE = "synthetic-c01-c02-v1"
 STAMP = "Jan  1 2000 00:00:00"
@@ -100,33 +101,6 @@ def check_entry(raw, baseline, run):
     return entry
 
 
-def _header(raw, run, profile, count):
-    require(type(raw["run_id"]) is int and raw["run_id"] == run and raw["profile"] == profile
-            and raw["aborted"] is False and not any(raw.get(k) for k in
-            ("startup_reset_report", "reset_report", "reset_capture", "operator_interactions")),
-            "Wrong diagnostic run, unexpected reset or intervention")
-    rows = raw["results"]
-    require(len(rows) == count and all(type(r["test_id"]) is int for r in rows)
-            and all(type(v) is int for v in raw["summary"].values()), "Malformed diagnostic inventory")
-    for key in ("hello_ack", "selftest_start_ack", "goodbye_ack", "goodbye_done"):
-        ack, = (c["details"] for c in raw["host_checks"] if c["name"] == key)
-        require(type(ack["run_id"]) is int and ack["run_id"] == run, "Uncorrelated diagnostic handshake")
-        if key == "selftest_start_ack":
-            require(ack["ack_result"] == "accepted" and type(ack["seq32"]) is int
-                    and type(ack["observed_seq32"]) is int and ack["seq32"] == ack["observed_seq32"] == 1,
-                    "Rejected or uncorrelated START")
-
-
-def check_ambient(metrics):
-    require(all(abs(metrics["raw" + i] - 1638) <= 44 for i in "01"), "Ambient pressure outside tolerance")
-
-
-def check_service(case, run):
-    _header(case["raw"], run, "SAFE", 1)
-    require(type(case["exit_code"]) is int and not case["raw"].get("trace_frames_hex"),
-            "Invalid service exit code or unexpected trace")
-
-
 def _passive(work, entry, runs):
     cases = work["cases"]
     for case, run in zip(cases, runs[1:-1], strict=True):
@@ -141,7 +115,7 @@ def _passive(work, entry, runs):
 
 
 def check_pressure(raw, entry, run, *, probe):
-    _header(raw, run, "SAFE" if probe else "FULL", 3 if probe else 24)
+    diagnostic_header(raw, run, "SAFE" if probe else "FULL", 3 if probe else 24)
     cadence.validate_attended_handshake(raw)
     rows = raw["results"]
     build, crash = (row["metrics"] for row in rows[:2])

@@ -1,4 +1,4 @@
-"""Pi owner adapter for one inhibited pair. No standalone reset entrypoint."""
+"""Pi owner adapter for one passive suite or the inhibited pair. No standalone reset entrypoint."""
 import base64
 import hashlib
 from contextlib import closing, contextmanager
@@ -96,12 +96,22 @@ def live(db, session, approval, boot, now, needed=0):
             "Lost contact, closing, expired or changed inhibited session")
 
 
+def remaining(bound, step):
+    plan = bound["plan"]
+    if plan["profile"] == "c01-passive-v1":
+        require(step in ("install", "item-1"), "C01 has no reset or second service")
+        return plan["items"][0]["seconds"] + (plan["install_s"] if step == "install" else 0)
+    return batch.reserve(bound, step)
+
+
 def reserve(owner, parent, step, prior, boot, reader, folder):
     """Separate namespace from simulations, DFU and legacy single-use app permits."""
     claim = proof.claim(parent, step, prior, boot)
     index = batch.ORDER.index(step)
     plan = parent["plan"]
-    require(plan == contract.inhibited_plan(plan["candidate"]) and plan["admitted"]
+    c01 = plan["profile"] == "c01-passive-v1"
+    require(plan == contract.inhibited_plan(plan["candidate"], c01=c01) and plan["admitted"]
+            and (not c01 or step == "item-1")
             and parent["session"] == owner.id and owner.boot == parent["pi_boot"]
             and owner.max_attempts == 1 and owner.reserve == batch.RECOVERY and not owner.recovery_only,
             "Foreign or unsupported session")
@@ -112,7 +122,7 @@ def reserve(owner, parent, step, prior, boot, reader, folder):
     db = owner.conn
     with locked(db):
         now = owner.clock()
-        live(db, owner.id, parent["grant"], owner.boot, now, batch.reserve(parent, step))
+        live(db, owner.id, parent["grant"], owner.boot, now, remaining(parent, step))
         rows = db.execute("""SELECT step,state,receipt FROM inhibited_work_v1
                          WHERE session=? ORDER BY rowid""", (owner.id,)).fetchall()
         require([(k, s) for k, s, _ in rows] == [(s, "complete") for s in batch.ORDER[:index]],
@@ -168,7 +178,8 @@ def service_child(session, token):
     with closing(sqlite3.connect(uri, uri=True, timeout=.25)) as db:
         permit = ServicePermit(db, session, token)
         require(Path.cwd() == Path(permit.binding["folder"]), "Unexpected service directory")
-        return service.collect(permit, session, Path.cwd(), inhibited_pair=True)
+        c01 = permit.binding["image"] == contract.C01_IMAGE
+        return service.collect(permit, session, Path.cwd(), inhibited_pair=not c01, c01=c01)
 
 
 def spend_reset(owner, binding, token, check, reader):
@@ -233,9 +244,10 @@ def safe_bytes(stage):
 
 def exercise(owner, request, folder, result, *, released, install, continuity, collect, run_child, save):
     """Wrap the existing one-candidate dispatch. Its owner still owes exactly one close."""
-    pair = request["inhibited_pair"]
-    plan = pair["plan"]
     contract.check_inhibited_request(request)
+    pair = request[contract.passive_scope(request)]
+    plan = pair["plan"]
+    require(len(result["items"]) == len(plan["items"]), "Different passive item count")
     # Capture the already verified released state and SAFE report before the
     # first transition replaces the state file. No extra device interaction.
     evidence = dict(state=base64.b64encode(released.path.read_bytes()).decode(),
@@ -255,7 +267,7 @@ def exercise(owner, request, folder, result, *, released, install, continuity, c
         owner.attendance_phase = step
         target = folder / step
         target.mkdir(exist_ok=False)
-        needed = batch.reserve(pair, "install" if index == 1 else "reset-only")
+        needed = remaining(pair, "install" if index == 1 else "reset-only")
         live(owner.conn, owner.id, grant, owner.boot, owner.clock(), needed)
         continuity(index == 1)
         with observe(target, request["shared_python"], owner.clock, owner.id) as (proc, reader):
@@ -297,7 +309,7 @@ def exercise(owner, request, folder, result, *, released, install, continuity, c
             else:
                 result["prior_run_id"] = start["run"]
             owner.attendance_phase = step
-            require(check(seconds=batch.reserve(parent, step)) == parent["state"], "Installation changed")
+            require(check(seconds=remaining(parent, step)) == parent["state"], "Installation changed")
             binding, token = reserve(owner, parent, step, start, start["boot"], reader, target)
             item["status"] = "failed"
             run_child(target, token)

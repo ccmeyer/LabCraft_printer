@@ -89,6 +89,10 @@ warnings remain, one unused helper and two C++17 extension warnings.
 
 ## Before any staging
 
+**Follow-up.** [HIL-8E.4](hil_8e4_qualification.md) closes the generic
+image admission gap described below. It keeps C01 admission closed on
+the integration branch and C02 limited to preview.
+
 The new digest is outside the current reservations. Offline filter calls
 rejected it for C01, C02, repeat, reduced and staged homes, the inhibited
 pair and both app actions. The generic single-candidate filter accepted

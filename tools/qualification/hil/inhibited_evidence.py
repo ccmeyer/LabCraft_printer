@@ -118,6 +118,33 @@ def claim(parent, step, prior, boot):
                 step=step, boot=boot, predecessor=digest(prior), approval=digest(parent))
 
 
+def diagnostic_header(raw, run, profile, count):
+    require(type(raw["run_id"]) is int and raw["run_id"] == run and raw["profile"] == profile
+            and raw["aborted"] is False and not any(raw.get(k) for k in
+            ("startup_reset_report", "reset_report", "reset_capture", "operator_interactions")),
+            "Wrong diagnostic run, unexpected reset or intervention")
+    rows = raw["results"]
+    require(len(rows) == count and all(type(r["test_id"]) is int for r in rows)
+            and all(type(v) is int for v in raw["summary"].values()), "Malformed diagnostic inventory")
+    for key in ("hello_ack", "selftest_start_ack", "goodbye_ack", "goodbye_done"):
+        ack, = (c["details"] for c in raw["host_checks"] if c["name"] == key)
+        require(type(ack["run_id"]) is int and ack["run_id"] == run, "Uncorrelated diagnostic handshake")
+        if key == "selftest_start_ack":
+            require(ack["ack_result"] == "accepted" and type(ack["seq32"]) is int
+                    and type(ack["observed_seq32"]) is int and ack["seq32"] == ack["observed_seq32"] == 1,
+                    "Rejected or uncorrelated START")
+
+
+def check_ambient(metrics):
+    require(all(abs(metrics["raw" + i] - 1638) <= 44 for i in "01"), "Ambient pressure outside tolerance")
+
+
+def check_service(case, run):
+    diagnostic_header(case["raw"], run, "SAFE", 1)
+    require(type(case["exit_code"]) is int and not case["raw"].get("trace_frames_hex"),
+            "Invalid service exit code or unexpected trace")
+
+
 def verify_item(parent, item, index, start):
     plan = parent["plan"]
     expected = claim(parent, f"item-{index}", start, start["boot"])
@@ -131,7 +158,7 @@ def verify_item(parent, item, index, start):
             and binding["approval"] == parent["grant"] and binding["pi_boot"] == parent["pi_boot"]
             and binding["observer"] == item["observer"]["id"], "Unbound passive suite")
     ambient = checks[1]["details"]
-    require(all(abs(ambient["raw" + i] - 1638) <= 44 for i in "01"), "Pressure outside ambient tolerance")
+    check_ambient(ambient)
     finish = verify_safe(item["witness"], plan, start["history"], entry=False)
     require(finish["boot"] == start["boot"] and finish["recovery_boot"] == start["recovery_boot"]
             and item["drain_s"] >= contract.PERF_DRAIN_S,
@@ -147,6 +174,15 @@ def verify_item(parent, item, index, start):
             observer["started"] <= observer["ready"] <= item["started"] < observer["closed"]
             <= observer["started"] + 1000, "Observer error or invalid lifetime")
     measured = perf.verify(data, runs, recorder_version=plan["recorder"])
+    if plan["profile"] == "c01-passive-v1":
+        for case, run in zip(report["cases"], runs[1:-1], strict=True):
+            check_service(case, run)
+        require(len(set(runs)) == 6 and all(type(run) is int for run in runs), "Reused C01 run")
+        require(sum(row["elapsed_ms"] for row in measured["sessions"]) + item["drain_s"] * 1000
+                <= (observer["closed"] - observer["ready"]) * 1000, "C01 capture exceeds reader lifetime")
+        for row in measured["sessions"]:
+            require(row["starts"] == [0, 0] and all(words * 4 >= peaks.STACK_WORDS[key]
+                    for key, words in row["stack_words"].items()), "Unexpected C01 starts or stack margin")
     review = peaks.screen_campaign(measured["sessions"])["review"]
     return dict(claim=expected, boot=start["boot"], runs=runs, witness=finish, checks=checks,
                 reader=data.splitlines()[0].decode(), observer=observer["id"], log=measured["sha256"],
@@ -165,14 +201,46 @@ def verify_installation_option(stage, session, boot):
             "Watchdog observation outside the bound installation")
 
 
+def verify_c01_close(remote, released_state):
+    """Check the release state and raw SAFE independently of the candidate result."""
+    service_result = remote["production_service"]
+    evidence = remote["c01_close"]
+    final = verify_baseline(evidence, released_state)
+    state = unseal(evidence["state"], released_state)
+    stage = remote["stages"][-1]
+    raw = unseal(evidence["safe"], state["safe_evidence_sha256"])
+    require(state["flash_transaction_id"] == remote["transaction_id"]
+            and remote["firmware_state_after"]["role"] == state["role"] == "released"
+            and stage["status"] == "passed" and stage["artifact_sha256"] == contract.INHIBITED_RELEASE
+            and stage["role"] == "released-restore"
+            and state["safe_evidence_sha256"] == stage["collector_evidence"]["sha256"]
+            and stage["safe_validation"]["report_sha256"] == state["safe_evidence_sha256"]
+            and state["flash_evidence_sha256"] == stage["log_sha256"]
+            and raw["run_id"] == stage["safe_validation"]["run_id"],
+            "Unbound C01 release evidence")
+    contract.pilot_live_stamp(raw, stage["live_build_stamp"])
+    baseline = verify_baseline(service_result["baseline_evidence"], remote["firmware_state_before"]["sha256"])
+    item, = service_result["items"]
+    start = verify_entry(item, service_result["parent"]["plan"], baseline, None)
+    require(final["boot"] > start["boot"] and final["history"] == baseline["history"],
+            "Stale release or changed watchdog history")
+    return final
+
+
 def replay(remote, plan, session, operator, released_state):
-    """Require both original raw streams. A child pass cannot stand in for recovery."""
+    """Check the original streams, single-use plan and restored firmware."""
     contract.verify_peak_restoration(remote, contract.INHIBITED_RELEASE, released_state)
     pair = remote["production_service"]
     parent = pair["parent"]
-    first, second = pair["items"]
+    c01 = plan["profile"] == "c01-passive-v1"
+    if c01:
+        require(len(pair["items"]) == 1 and "reset" not in pair, "C01 has no second item or reset")
+        verify_c01_close(remote, released_state)
+    else:
+        first, second = pair["items"]
     candidate, release = remote["stages"]
-    require(plan["admitted"] is True and digest(plan) == digest(contract.inhibited_plan(plan["candidate"]))
+    expected = contract.inhibited_plan(plan["candidate"], c01=c01)
+    require(plan["admitted"] is True and digest(plan) == digest(expected)
             and digest(parent["plan"]) == digest(plan)
             and parent["session"] == remote["transaction_id"] == session and parent["operator"] == remote["operator"] == operator
             and parent["workflow"] == remote["preflight"]["workflow_config_canonical_sha256"]
@@ -197,7 +265,7 @@ def replay(remote, plan, session, operator, released_state):
     baseline = verify_baseline(pair.get("baseline_evidence"), parent["baseline"])
     prior = None
     receipts = []
-    for index, item in enumerate((first, second), 1):
+    for index, item in enumerate(pair["items"], 1):
         start = verify_entry(item, plan, baseline, prior)
         if prior is None:
             require(start["sha256"] == candidate["collector_evidence"]["sha256"]

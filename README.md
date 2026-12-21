@@ -871,6 +871,23 @@ exercises a verified restart with one simulated installation and restoration.
 with the SAFE collector, simulated post-vent evidence and reset refusal checks.
 [HIL-8E.3a](docs/hil_8e3a_qualification.md) adds a local rehearsal of
 the separate C01 and C02 campaigns. See the [offline commands](tools/qualification/hil/README.md#rehearse-c01-and-c02).
+
+[HIL-8E.4](docs/hil_8e4_qualification.md) reserves the integrated
+Pressure v3 image for separate C01 and C02 review. From the clean
+image-only bench branch, preview the committed bytes locally with
+
+```powershell
+$candidate = git rev-parse HEAD
+.\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host offline.invalid --run-id ([guid]::NewGuid().ToString()) --c01-candidate $candidate --dry-run
+.\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host offline.invalid --run-id ([guid]::NewGuid().ToString()) --c02-candidate $candidate --dry-run
+```
+
+Expect `reviewed_image: true` and `admitted: false` on the staged branch.
+Production on the integration branch is ineligible. Only a separate
+reviewed pin can admit C01. C02 is preview-only even with that pin.
+See the [C01 procedure](docs/pi_development_workflow_plan.md#c01-on-lc-001)
+before requesting any access.
+
 The attended printer procedure still covers one pressure action per grant.
 See [HIL-8C](docs/hil_8c_session_review.md) for interruption results and
 the remaining steps before an inhibited demonstration.

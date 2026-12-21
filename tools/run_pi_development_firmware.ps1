@@ -27,6 +27,7 @@ param(
   [string]$AppMcuId = "",
   [string]$ProductionServiceId = "",
   [string]$InhibitedPairState = "",
+  [string]$C01State = "",
   [string]$PressureFreshnessId = "",
   [string]$Attended2019Id = "",
   [string]$AttendedPrintId = "",
@@ -91,6 +92,13 @@ if ($DryRun.IsPresent) {
 }
 if ($AppMcuId) {
   $arguments += @("--app-mcu-id", $AppMcuId)
+}
+if ($PSBoundParameters.ContainsKey("C01State")) {
+  if ($PSBoundParameters.ContainsKey("InhibitedPairState") -or -not $PSBoundParameters.ContainsKey("Operator") -or
+      [string]::IsNullOrWhiteSpace($Operator) -or -not $ProductionServiceId -or $C01State -cnotmatch '^[0-9a-f]{64}$') {
+    throw "C01 requires an exclusive passive session, fresh operator and initial released state."
+  }
+  $arguments += @("--c01-state", $C01State)
 }
 if ($PSBoundParameters.ContainsKey("InhibitedPairState")) {
   if (-not $PSBoundParameters.ContainsKey("Operator") -or [string]::IsNullOrWhiteSpace($Operator)) {
