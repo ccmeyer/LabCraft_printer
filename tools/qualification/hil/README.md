@@ -60,6 +60,12 @@ raw simulated inputs again and ignores any prior verdict. Exit 2 requires
 review and blocks the next campaign. Exit 1 includes unverified recovery.
 The simulation has no device access, candidate or live grant.
 
+C02 now includes the [recorded startup messages](../../../docs/hil_8e7a_diagnostics.md)
+in the simulated reader evidence. Replay checks their contents and the
+digest of the exact bytes. Older offline rehearsals with an empty stream
+and the original log-only digest retain their previous results. Every
+attended C02 requires the four messages. Passive readers must be silent.
+
 For the separate hardware workflow see the
 [C02 procedure](../../../docs/pi_development_workflow_plan.md#c02-on-lc-001).
 The [powered worker](c02.py) uses the existing 2149 collector under the

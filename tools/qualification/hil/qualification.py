@@ -161,6 +161,13 @@ def check_open_air(work, entry, runs, *, stamp=STAMP):
                 trace_sha256=sha256(cadence.trace_bytes(trace)).hexdigest())
 
 
+def reader_binding(bound, entry, work, data, diagnostics):
+    fields = [bound, entry, work, sha256(data).hexdigest()]
+    if bound["plan"]["stage"] == "C02":
+        fields.append(sha256(diagnostics).hexdigest())
+    return digest(fields)
+
+
 def check_work(bound, trial, baseline):
     require(set(trial) - {"restoration", "recovery_stop"} ==
             {"authorization", "operations", "installation", "entry", "work", "reader"}
@@ -177,8 +184,17 @@ def check_work(bound, trial, baseline):
     details = (check_open_air if active else _passive)(work, entry, runs)
     reader = trial["reader"]
     data = reader["log"].encode("ascii")
-    require(reader["binding"] == digest([bound, entry, work, sha256(data).hexdigest()])
-            and reader["diagnostics"] == "" and reader["closed"] is True
+    diagnostics = reader["diagnostics"].encode("ascii")
+    # Only archived, offline rehearsals used a blank C02 stream and a
+    # log-only binding. No live item or new simulation uses this format.
+    legacy = (active and not diagnostics and
+              reader["binding"] == digest([bound, entry, work, sha256(data).hexdigest()]))
+    if active and not legacy:
+        inhibited.check_c02_diagnostics(diagnostics)
+    else:
+        require(not diagnostics, "Unexpected rehearsal diagnostics")
+    require((legacy or reader["binding"] == reader_binding(bound, entry, work, data, diagnostics))
+            and reader["closed"] is True
             and type(reader["drain_ms"]) is int and reader["drain_ms"] >= contract.PERF_DRAIN_S * 1000
             and type(reader["elapsed_ms"]) is int and reader["drain_ms"] < reader["elapsed_ms"] <= 1000000,
             "Unbound, interrupted or expired recording")

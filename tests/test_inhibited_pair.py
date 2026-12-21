@@ -24,6 +24,7 @@ from test_production_service import serial_fixture
 from test_timed_safe_pilot import runner, host_status, bench_trial
 from tests.fakes.gpio import fake_gpio
 from tests.fakes.pressure_log import diagnostic_log
+from tests.fakes.diagnostic_qualification import C02_DIAGNOSTICS
 from tools import lc001_bench
 from tools import hil_pilot_contract as local, pi_hil_session as hil
 from tools.qualification import production_service as service
@@ -67,6 +68,7 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
     namespace = pilot.worker
     state = SimpleNamespace(fault=None, mutate=None, key=key, calls=[], workers=[], baseline=baseline,
                             gpio=fake_gpio(1, tmp_path, monkeypatch), pulses=[], starts=[], logs=[], boot=20, ids=[], root=root)
+    state.diagnostics = C02_DIAGNOSTICS if c02 else b""
     parent = "c"*40
     pins = (dict(C01_IMAGE=digest, C01_STAMP=stamp, C01_PARENT=parent) if c01 else
             dict(INHIBITED_IMAGE=digest, INHIBITED_STAMP=stamp, INHIBITED_PARENT=parent))
@@ -207,6 +209,7 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
             compile(command[-3], "<reader>", "exec")
             self.returncode = None
             self.stdout = stdout
+            self.stderr = stderr
             self.stdin = io.BytesIO()
             self.pid = 41 + len(state.logs)
             assert not active
@@ -236,6 +239,7 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
                 if state.fault == "truncate":
                     text = text[:-10]
                 self.stdout.write(text.encode()[len(self.header):])
+                self.stderr.write(state.diagnostics)
             self.returncode = 0
             return 0
     monkeypatch.setattr(pair, "subprocess", SimpleNamespace(Popen=Reader, PIPE=subprocess.PIPE,

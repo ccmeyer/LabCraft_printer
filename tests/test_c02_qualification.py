@@ -1,5 +1,8 @@
 """Run the real C02 supervisors, owner and collector against fake LC-001 devices."""
+import base64
 from copy import deepcopy
+import hashlib
+import io
 import json
 from pathlib import Path
 import sqlite3
@@ -8,8 +11,8 @@ import subprocess
 import pytest
 
 from test_inhibited_pair import bench, contract, evidence, firmware, local, pilot, rig
-from tests.fakes.diagnostic_qualification import _pressure
-from tools import attended_pressure
+from tests.fakes.diagnostic_qualification import C02_DIAGNOSTICS, _pressure
+from tools import attended_pressure, pressure_performance_log
 from tools.qualification.hil import c02
 from tools.qualification.hil.batch import digest
 
@@ -88,6 +91,86 @@ def powered(rig, monkeypatch):
     monkeypatch.setattr(attended_pressure.uart, "run", uart)
     monkeypatch.setattr(attended_pressure, "time", type("Time", (), dict(sleep=lambda _: None)))
     return rig
+
+
+def test_c02_diagnostics_match_recorded_startup_and_allow_async_homes():
+    # The digest comes from HIL-8E.7's original debug-reader.stderr.
+    assert hashlib.sha256(C02_DIAGNOSTICS).hexdigest() == (
+        "4abc9b51bbfb863c4d85991a72d4b573f3ed5fd35bd4a5eaa6a3f10b71120d95")
+    # Exercise the Pi's routing function with CR-terminated controller lines.
+    scope = {}
+    exec(pressure_performance_log.ROUTING, scope)
+    performance, diagnostics = io.BytesIO(), io.BytesIO()
+    for line in C02_DIAGNOSTICS.splitlines():
+        scope["route"](line.removeprefix(b"LC-DIAG ") + b"\r", performance, diagnostics)
+    assert performance.getvalue() == b"" and diagnostics.getvalue() == C02_DIAGNOSTICS
+    evidence.check_c02_diagnostics(diagnostics.getvalue())
+    home_p, home_r, refuel, print_start = C02_DIAGNOSTICS.splitlines(keepends=True)
+    evidence.check_c02_diagnostics(home_r + home_p + refuel.replace(b"14778", b"14760")
+                                   + print_start.replace(b"13650", b"13638"))
+    for damaged in (home_p + home_p + refuel + print_start, home_p + home_r + print_start + refuel,
+                    home_p + refuel + home_r + print_start, home_p + home_r + refuel + refuel):
+        with pytest.raises(ValueError, match="C02"):
+            evidence.check_c02_diagnostics(damaged)
+
+
+@pytest.mark.parametrize("old,new", [
+    (b"Home 3", b"Home 2"), (b"pin=2048", b"pin=4096"), (b"activeHigh=1", b"activeHigh=0"),
+    (b"initial_raw=released", b"initial_raw=PRESSED"), (b"initial_stable=released", b"initial_stable=PRESSED"),
+    (b"stable_cycles=0", b"stable_cycles=5"), (b"timebase=1", b"timebase=0"),
+    (b"port=1", b"port=0"), (b"START", b"STOP"), (b"START", b"START fault"),
+    (b"0x20014778", b"0x20013650"), (b"0x20014778", b"(nil)"), (b"0x20014778", b"0x00000000"),
+    (b"0x20014778", b"0x20020000"), (b"0x20014778", b"0x20014779"),
+    (b"0x20014778", b"0x20014778 fault"), (b"0x20014778", b"0x20014778\x00"),
+    (b"LC-DIAG ", b""), (b"LC-DIAG ", b"\xff"), (b"\n", b"\r\n"),
+])
+def test_c02_rejects_malformed_or_contradictory_line(old, new):
+    assert old in C02_DIAGNOSTICS
+    with pytest.raises(ValueError, match="C02"):
+        evidence.check_c02_diagnostics(C02_DIAGNOSTICS.replace(old, new, 1))
+
+
+@pytest.mark.parametrize("rig", ["c02"], indirect=True)
+@pytest.mark.parametrize("stream", [
+    b"", C02_DIAGNOSTICS[:-1], C02_DIAGNOSTICS + b"\n", C02_DIAGNOSTICS * 2,
+    C02_DIAGNOSTICS + b"LC-DIAG [Regulator] fault port=0 phase=10 reason=9\n",
+    C02_DIAGNOSTICS + b"LC-DIAG [Pressure] source=control check=flat\n",
+    C02_DIAGNOSTICS + b"LC-DIAG [Home] failure latched\n",
+    b"RuntimeError: reader disconnected\n" + C02_DIAGNOSTICS,
+], ids=["empty", "truncated", "blank-line", "repeated", "regulator", "pressure", "home", "reader"])
+def test_invalid_diagnostics_fail_the_item_and_still_restore(powered, pilot, stream):
+    powered.diagnostics = stream
+    code, remote = powered.execute()
+    result = remote["attended_c02"]
+    item, = result["items"]
+    assert code != 0 and remote["status"] == result["status"] == item["status"] == "failed"
+    assert "C02 diagnostics" in result["error"] and "receipt_sha256" not in item
+    assert base64.b64decode(item["observer"]["diagnostics"]) == stream
+    assert len(powered.wire) == 3 and powered.workers == ["item-1"]
+    assert pilot.dispatched == [pilot.corrected, pilot.release]
+    assert remote["final_evidence_verified"] and remote["bench_exit"]["result"]["restored"]
+
+
+@pytest.mark.parametrize("rig", ["c01", "pair"], indirect=True)
+def test_passive_sessions_reject_even_valid_c02_startup(rig, pilot):
+    rig.diagnostics = C02_DIAGNOSTICS
+    code, remote = rig.execute()
+    assert code != 0 and remote["status"] == "failed"
+    assert "passive CP2102 diagnostics" in remote["production_service"]["error"]
+    assert not rig.pulses and pilot.dispatched == [pilot.corrected, pilot.release]
+    assert remote["final_evidence_verified"] and remote["bench_exit"]["result"]["restored"]
+
+
+@pytest.mark.parametrize("rig", ["c02"], indirect=True)
+def test_windows_replay_binds_even_valid_diagnostic_bytes(powered, pilot):
+    code, remote = powered.execute()
+    assert code == 0
+    item, = remote["attended_c02"]["items"]
+    assert base64.b64decode(item["observer"]["diagnostics"]) == C02_DIAGNOSTICS
+    for stream in (C02_DIAGNOSTICS.replace(b"14778", b"14760"), C02_DIAGNOSTICS + b"LC-DIAG [Home 4] canceled\n"):
+        item["observer"]["diagnostics"] = base64.b64encode(stream).decode()
+        with pytest.raises(ValueError, match="Changed or incomplete item|C02 diagnostics"):
+            evidence.replay(remote, powered.plan, powered.key, remote["operator"], firmware.file_sha256(pilot.state))
 
 
 @pytest.mark.parametrize("rig", ["c02"], indirect=True)
@@ -209,8 +292,6 @@ def test_c02_prior_requires_the_actual_last_closed_c01(rig, pilot, monkeypatch):
 
 @pytest.mark.parametrize("rig", ["c02"], indirect=True)
 def test_c02_replay_rejects_substitution_even_with_resealed_bytes(powered, pilot):
-    import base64
-    import hashlib
     _, original = powered.execute()
     final = firmware.file_sha256(pilot.state)
     for fault in ("grant", "history", "probe", "timer", "trace", "resume", "extra", "retry", "release", "reader"):

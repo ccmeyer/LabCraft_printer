@@ -3,6 +3,7 @@ import base64
 from datetime import datetime
 import hashlib
 import json
+import re
 from uuid import UUID, uuid5
 
 from tools import firmware_safe_hil, hil_pilot_contract as contract, pressure_performance_log as perf
@@ -150,16 +151,47 @@ def check_service(case, run):
             "Invalid service exit code or unexpected trace")
 
 
-def verify_observer(item):
+# The two homes run asynchronously. Diagnostics.cpp then starts refuel
+# before print. Compare whole routed lines, including the final newline.
+_C02_HOMES = {
+    (f"LC-DIAG [Home {axis}] lim pin={pin} activeHigh=1 initial_raw=released "
+     "initial_stable=released stable_cycles=0 timebase=1").encode("ascii")
+    for axis, pin in ((3, 2048), (4, 4096))
+}
+_C02_START = re.compile(rb"LC-DIAG \[PReg\] START port=([01]) handle=0x([0-9a-f]{8})")
+
+
+def check_c02_diagnostics(data):
+    """Accept only the four healthy startup records of the pinned LC-001 fixture."""
+    lines = data.split(b"\n", 4)
+    require(len(lines) == 5 and lines[-1] == b"", "Incomplete or extra C02 diagnostics")
+    require(set(lines[:2]) == _C02_HOMES, "Unexpected C02 home diagnostics")
+    handles = set()
+    for port, line in zip((b"1", b"0"), lines[2:4], strict=True):
+        match = _C02_START.fullmatch(line)
+        require(match and match[1] == port, "Unexpected C02 regulator startup")
+        # F446 SRAM is 128 KiB. FreeRTOS task handles are distinct and
+        # portBYTE_ALIGNMENT is 8. Their actual addresses can vary.
+        handle = int(match[2], 16)
+        require(0x20000000 <= handle < 0x20020000 and handle % 8 == 0 and handle not in handles,
+                "Invalid C02 regulator handle")
+        handles.add(handle)
+
+
+def verify_observer(item, *, profile=None):
     observer = item["observer"]
     data = base64.b64decode(observer["log"], validate=True)
-    errors = base64.b64decode(observer["diagnostics"], validate=True)
+    diagnostics = base64.b64decode(observer["diagnostics"], validate=True)
     require(type(observer["pid"]) is int and observer["pid"] > 0 and data
             and observer["holder"] == dict(adapter=data.splitlines()[0].decode(), sole_reader=observer["pid"])
             and 0 <= observer["ready"] - observer["started"] < 15, "Missing CP2102 holder evidence")
-    require(0 < len(data) <= 1048576 and not errors.strip() and
-            observer["started"] <= observer["ready"] <= item["started"] < observer["closed"]
-            <= observer["started"] + 1000, "Observer error or invalid lifetime")
+    require(0 < len(data) <= 1048576, "Invalid CP2102 recording size")
+    require(observer["started"] <= observer["ready"] <= item["started"] < observer["closed"]
+            <= observer["started"] + 1000, "Invalid CP2102 observer lifetime")
+    if profile == contract.C02_SUITE:
+        check_c02_diagnostics(diagnostics)
+    else:
+        require(not diagnostics, "Unexpected passive CP2102 diagnostics")
     return observer, data
 
 

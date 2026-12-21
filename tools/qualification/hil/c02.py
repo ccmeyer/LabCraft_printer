@@ -145,7 +145,7 @@ def verify_item(parent, item, expected, start):
     require(len(set(runs)) == 3 and all(type(r) is int and 0 < r < 2**32 for r in runs), "Reused C02 run")
     details = qualification.check_open_air(work, start, runs, stamp=contract.C01_STAMP)
     require(work["trace_sha256"] == details["trace_sha256"], "Changed C02 trace export")
-    observer, data = proof.verify_observer(item)
+    observer, data = proof.verify_observer(item, profile=plan["profile"])
     capture = perf.verify(data, runs, recorder_version=3, open_air=True, export_points=True)
     reader = dict(drain_ms=item["drain_s"] * 1000, elapsed_ms=(observer["closed"] - observer["ready"]) * 1000)
     result = qualification.check_capture(capture, runs, start, reader, details, work, True)

@@ -36,7 +36,39 @@ def rebind(doc, index):
     bound = trial["authorization"]
     entry = q.check_entry(trial["entry"], q.released(baseline), q.run_ids(bound)[0])
     log = trial["reader"]["log"].encode()
-    trial["reader"]["binding"] = digest([bound, entry, trial["work"], sha256(log).hexdigest()])
+    diagnostics = trial["reader"]["diagnostics"].encode("ascii")
+    trial["reader"]["binding"] = q.reader_binding(bound, entry, trial["work"], log, diagnostics)
+
+
+def test_simulated_c02_binds_startup_and_rejects_faults(evidence, tmp_path):
+    trial = evidence["trials"][1]
+    reader = trial["reader"]
+    raw = fake.C02_DIAGNOSTICS.decode("ascii")
+    assert reader["diagnostics"] == raw
+    reader["diagnostics"] = raw.replace("14778", "14760")
+    assert replay(tmp_path, evidence)["status"] == "failed"
+    rebind(evidence, 1)
+    assert replay(tmp_path, evidence)["status"] == "passed"
+    for invalid in ("", raw[:-1], raw + "LC-DIAG [Stepper 1] wait timeout\n"):
+        reader["diagnostics"] = invalid
+        rebind(evidence, 1)
+        result = replay(tmp_path, evidence)
+        assert result["status"] == "failed" and result["stages"][-1]["restoration"] == "passed"
+
+
+def test_legacy_blank_simulation_stays_offline(evidence, tmp_path):
+    trial = evidence["trials"][1]
+    reader = trial["reader"]
+    reader["diagnostics"] = ""
+    assert replay(tmp_path, evidence)["status"] == "failed"
+    bound = trial["authorization"]
+    baseline = q.released(evidence["trials"][0]["restoration"]["safe"])
+    entry = q.check_entry(trial["entry"], baseline, q.run_ids(bound)[0])
+    reader["binding"] = digest([bound, entry, trial["work"], sha256(reader["log"].encode()).hexdigest()])
+    result = replay(tmp_path, evidence)
+    assert result["status"] == "passed" and result["authority"] == "offline only" and not result["admitted"]
+    reader["diagnostics"] = fake.C02_DIAGNOSTICS.decode("ascii")
+    assert replay(tmp_path, evidence)["status"] == "failed"
 
 
 def test_two_independent_campaigns(example, tmp_path):

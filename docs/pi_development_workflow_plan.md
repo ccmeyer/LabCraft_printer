@@ -1565,8 +1565,11 @@ powered setup. The ordinary 2104 command cannot use these bytes.
 5. Inspect the [evidence checks](hil_8e6_c02.md#shared-lifecycle-and-powered-boundary),
    operator observations and final independent Status. Retain
    `timing.json`, `roundtrip.json`, the Pi's `c02.json`, raw item
-   reports, recorder log and journal. Hold for owner review before
-   advancing. On interruption follow the
+   reports, recorder log, `debug-reader.stderr` and journal. The
+   [C02 diagnostic check](hil_8e7a_diagnostics.md) expects both released
+   home reports followed by regulator starts on ports 1 and 0. Treat
+   missing, extra or malformed lines as a failure. Preserve the raw files.
+   Hold for owner review before advancing. On interruption follow the
    [original transaction procedure](#pi-session-ownership-expiry-and-reconnect).
    Unverified restoration blocks both applications.
 

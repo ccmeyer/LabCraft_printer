@@ -16,6 +16,14 @@ from .hil_batch import service_event
 from .powered_pair import collect, inventory
 from .pressure_log import diagnostic_log
 
+# Byte-for-byte routed startup messages from the LC-001 HIL-8E.7 C02 recording.
+C02_DIAGNOSTICS = (
+    b"LC-DIAG [Home 3] lim pin=2048 activeHigh=1 initial_raw=released initial_stable=released stable_cycles=0 timebase=1\n"
+    b"LC-DIAG [Home 4] lim pin=4096 activeHigh=1 initial_raw=released initial_stable=released stable_cycles=0 timebase=1\n"
+    b"LC-DIAG [PReg] START port=1 handle=0x20014778\n"
+    b"LC-DIAG [PReg] START port=0 handle=0x20013650\n"
+)
+
 
 def _safe(role, run, boot):
     # The actual SAFE collector exchanges frames with a private in-memory peer.
@@ -83,8 +91,9 @@ def installation(bound):
 def observe(bound, entry, work, runs):
     data = diagnostic_log(runs, passive="cases" in work).replace("begin v=2", "begin v=3")
     data = data.replace("ms=100 flags=0", "ms=12000 flags=0")
-    return dict(log=data, closed=True, drain_ms=1100, elapsed_ms=98000, diagnostics="",
-                binding=digest([bound, entry, work, sha256(data.encode("ascii")).hexdigest()]))
+    diagnostics = "" if "cases" in work else C02_DIAGNOSTICS.decode("ascii")
+    return dict(log=data, closed=True, drain_ms=1100, elapsed_ms=98000, diagnostics=diagnostics,
+                binding=q.reader_binding(bound, entry, work, data.encode("ascii"), diagnostics.encode("ascii")))
 
 
 def restore(bound, run, boot):
