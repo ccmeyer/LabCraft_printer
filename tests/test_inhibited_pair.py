@@ -232,8 +232,11 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
             active.clear()
             if len(state.ids) == (3 if c02 else 6):
                 if (c01 or c02) and state.fault != "v3-log":
-                    spike = state.fault in ("reject", "reject-overlap", "reject-mismatch")
+                    spike = state.fault in ("vent-spike", "vent-review", "reject", "reject-overlap", "reject-mismatch")
                     text = shutdown_log(state.ids, passive=c01, spike=spike).decode()
+                    if c02 and state.fault == "reject":
+                        # A 301-count rebound still fails, even inside the vent window.
+                        text = text.replace("2287,2022", "2323,2022")
                     if state.fault in ("reject-overlap", "reject-mismatch"):
                         # Alter one overlapping row or all copies to test
                         # consistency within the log and against the 2104 trace.
@@ -246,7 +249,7 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
                     clock[0] += 10
                     with closing(sqlite3.connect(root / "sessions.sqlite")) as db, db:
                         db.execute("UPDATE inhibited_contact_v1 SET contact=? WHERE session=?", (clock[0], key))
-                if state.fault == "review":
+                if state.fault in ("review", "vent-review"):
                     text = text.replace("dispatch n=1 us=3,3,3", "dispatch n=1 us=3,3,13000")
                 if state.fault == "truncate":
                     text = text[:-10]

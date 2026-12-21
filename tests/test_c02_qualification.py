@@ -216,6 +216,31 @@ def test_c02_one_probe_one_train_release(powered, pilot):
     assert receipt["recorder"]["version"] == powered.plan["recorder"] == 4
     assert [row["visits"] for row in receipt["recorder"]["generations"]] == [12, 12, 12]
     assert [row["run"] for row in receipt["recorder"]["generations"]] == receipt["runs"]
+    assert "vent_spike" not in receipt["details"]
+
+
+@pytest.mark.parametrize("rig", ["c02"], indirect=True)
+def test_c02_records_filtered_vent_spike_and_replays_after_restoration(powered, pilot):
+    powered.fault = "vent-spike"
+    code, remote = powered.execute()
+    assert code == 0 and remote["status"] == "passed"
+    assert powered.wire[:2] == [b"SAFE", b"FULL"] and len(powered.wire) == 3
+    assert pilot.dispatched == [pilot.corrected, pilot.release]
+    assert remote["final_evidence_verified"] and remote["bench_exit"]["result"]["restored"]
+    final = firmware.file_sha256(pilot.state)
+    receipt, = evidence.replay(remote, powered.plan, powered.key, remote["operator"], final)
+    note = receipt["details"]["vent_spike"]
+    assert not receipt["review"] and note["run_id"] == receipt["runs"][-1]
+    assert note["rise_raw"] == 265 and note["from_open_us"] == 15000
+    assert note["rejection"]["reason"] == "spike" and note["recovered_raw"] == 1900
+    assert note["through_export_gap_us"] == 10000
+    assert note["gap_us"] == receipt["details"]["sample_gaps_us"][-1][0] == 19992
+    assert receipt["recorder"]["generations"][-1]["max_us"]["freshP"] == 19992
+    item, = remote["attended_c02"]["items"]
+    del receipt["details"]["vent_spike"]
+    item["receipt_sha256"] = digest(receipt)
+    with pytest.raises(ValueError):
+        evidence.replay(remote, powered.plan, powered.key, remote["operator"], final)
 
 
 @pytest.mark.parametrize("rig", ["c02"], indirect=True)
@@ -223,7 +248,7 @@ def test_c02_one_probe_one_train_release(powered, pilot):
     ("missing-prior", 0), ("no-reader", 0), ("lost-contact", 1), ("bad-probe", 1),
     ("wrong-image", 2), ("uncertain-write", 2), ("restart", 2), ("watchdog", 2), ("revoked", 2),
     ("trace", 3), ("truncate", 3), ("review", 3), ("release-failure", 3),
-    ("reject", 3), ("reject-mismatch", 3), ("reject-overlap", 3),
+    ("reject", 3), ("reject-mismatch", 3), ("reject-overlap", 3), ("vent-review", 3),
     ("wrong-window", 3), ("v3-log", 3), ("reader-too-short", 3),
 ])
 def test_c02_fail_closed_restores_without_retry(powered, pilot, fault, writes):
@@ -241,8 +266,8 @@ def test_c02_fail_closed_restores_without_retry(powered, pilot, fault, writes):
         else:
             assert remote["final_evidence_verified"] and remote["bench_exit"]["result"]["restored"]
         item, = remote["attended_c02"]["items"]
-        if fault == "review":
-            assert item["review"]
+        if fault in ("review", "vent-review"):
+            assert item["review"] and all("dispatch" in flag for flag in item["review"])
         if fault == "reject":
             assert "receipt_sha256" not in item and item["status"] == "failed"
             rejected = item["rejected_samples"]

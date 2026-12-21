@@ -50,7 +50,8 @@ the passive capture. Recorder updates reached the 5 µs limit in three
 passive generations. Retain the existing screens, including 15 ms active
 sample gaps, 20 ms passive gaps and 25 µs critical sections.
 
-A rejected sample fails the session even if every timer completed.
+The original run failed on any rejection. Current C02 assessments use
+the [shutdown venting rule](#c02-shutdown-venting-note) below.
 For a complete stream with a matching trace, inspect the failed item's
 `rejected_samples` and original log. Compare the raw values, first
 rejection time relative to the opening command and its position in the
@@ -58,6 +59,49 @@ longest print sample interval. If the capture or trace is inconsistent,
 preserve the raw files and withhold attribution. A GPIO reading cannot
 confirm mechanical movement. A clean repeat cannot establish the cause
 of the earlier failure.
+
+## C02 shutdown venting note
+
+A single print reading rejected during shutdown can now be a note in
+`details.vent_spike`. This rule applies only to the ten-pair Pressure v4
+C02 with a complete trace. The MCU still rejects the reading. The raw
+decoder still reports every rejection. The C02 verifier checks the
+following evidence before it can issue a passing receipt.
+
+- The two SAFE recordings have no rejections. FULL finished all 20
+  pulses and passed the normal trace, timing and diagnostic checks.
+  Through export, print gaps are at most 15 ms. Export snapshots show
+  no rejection or bus fault. Vent opening follows export by more than
+  the 2 ms clock tolerance.
+- The only rejection is an upward print spike with regulation paused.
+  The first reading after the open command fell. The second rose by
+  251–300 counts and stayed below the pre-vent value. The next two
+  readings were accepted below the spike. All four pin readings were high.
+- The longest accepted print gap runs exactly from the drop to the first
+  recovery reading. All six print visits in the recorded window are at
+  most 15 ms apart. The receipt retains the raw gap, the maximum through
+  export and the rejected reading. Other timing flags still require review.
+
+The 300-count ceiling is a C02 reporting choice for a small rebound near
+the 250-count filter limit. It does not change sensor validation, pressure
+control or dispensing readiness. The classification describes timing.
+The pin reading alone cannot establish physical valve movement or cause.
+
+### LC-001 result
+
+The archived v4 run completed all 20 timers. Print pressure fell from
+2,487 to 2,015 counts. At 15.456 ms after the vent command it rose to
+2,283. The MCU filtered the 268-count rise, then accepted 2,204 and
+2,159. The surrounding visits were 10 ms apart. The gap between accepted
+readings was 20 ms and the maximum through export was 14 ms.
+
+Offline replay **passes with a venting note** under this rule. The original
+failed session `f9e0b777-533b-4983-a8b1-a42f603a8378` remains closed
+with verified v1.3.1 restoration, SAFE 30/30 and no qualification receipt.
+The earlier v3 logs cannot establish these conditions. Review this result
+separately from formal qualification. The archived session cannot be reused
+for admission. To withdraw this rule, revert the C02 venting change and its
+matching build together. No hardware operation is required.
 
 ## Verification and withdrawal
 

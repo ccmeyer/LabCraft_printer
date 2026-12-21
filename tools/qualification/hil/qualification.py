@@ -221,6 +221,8 @@ def check_capture(capture, runs, entry, reader, details, work, active):
         details.update(span_us=screen["spans_us"][0])
         details.update(gaps={k: last["intervals"][k]["n"] for k in ("phase", "pulseP", "pulseR")},
                        peaks=last["peak_windows"], export=last["export"])
+    if "vent_spike" in screen:
+        details["vent_spike"] = screen["vent_spike"]
     return dict(boot=entry["boot"], runs=runs, generations=len(sessions), evidence=capture["sha256"],
                 starts=[sum(s["starts"][i] for s in sessions) for i in (0, 1)],
                 review=screen["review"], details=details)

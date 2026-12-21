@@ -243,14 +243,15 @@ each side of the shutdown vent commands. The preview remains offline.
 [HIL-8E.7f](../../../docs/hil_8e7f_c01.md) and
 [HIL-8E.7g](../../../docs/hil_8e7g_c02.md) use separate C01 and C02
 grants for the final image. The owner and independent replay use
-the same decoder. A complete C02 sample rejection with a matching
-pulse trace leaves `rejected_samples` on the failed item. Its
-`sessions` include shutdown evidence for the affected generations.
-No successful receipt is issued. Exercise the synthetic examples
-from the worktree root.
+the same decoder. Only the C02 verifier with a matched trace can record
+a [shutdown venting note](../../../docs/hil_8e7g_c02.md#c02-shutdown-venting-note)
+in `details.vent_spike`. The receipt includes the rejected reading and
+actual gap. Any other rejection in a complete matched capture leaves
+`rejected_samples` on the failed item without a successful receipt.
+Exercise the synthetic examples from the worktree root.
 
 ```powershell
-.\env\Scripts\python.exe -B -m pytest -q tests/test_pressure_shutdown_log.py tests/test_pressure_rejection_log.py
+.\env\Scripts\python.exe -B -m pytest -q tests/test_pressure_shutdown_log.py tests/test_pressure_rejection_log.py tests/test_c02_qualification.py
 ```
 
 For local analysis, pass the ordered IDs from the session and the build

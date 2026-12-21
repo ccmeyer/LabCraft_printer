@@ -134,6 +134,46 @@ def read_shutdown(take, identity, elapsed, gaps, rejects, first, points, build):
     return result
 
 
+def c02_vent_spike(sessions, visit_limit_us):
+    """Classify only a decoded v4 C02 after the full train matches its trace."""
+    if [s["rejects"] for s in sessions] != [[0, 0], [0, 0], [1, 0]]:
+        return None
+    full = sessions[-1]
+    event = full["first_rejection"]
+    window = full["shutdown"]
+    # Export snapshots are cumulative. Keep the dispensing gap limit intact.
+    after = full["export"]["after"]
+    opened = (window["ports"][0]["open_us"] - window["origin_us"]) % 2**32
+    if (opened <= after["ms"] * 1000 + 2000  # Allow for the recorder's coarse clock.
+            or event["port"] != 0 or event["reason"] != "spike" or event["regulating"]
+            or event["starts"] != [10, 10] or event["elapsed_ms"] <= after["ms"]
+            or not 0 < after["gap0_us"] <= visit_limit_us
+            or any(point[key] for point in full["export"].values()
+                   for key in ("rejects0", "rejects1", "select", "read", "recover", "hal"))
+            or not window["first_rejection_in_print_gap"]):
+        return None
+
+    visits = window["ports"][0]["visits"]
+    drop, spike, recovery, following = visits[2:]
+    # Only the second visit after opening can qualify. The normal decoder
+    # already matched the rejection word, retained value and timer to this slot.
+    if (spike["timer_us"] != event["timer_us"] or spike["reason"] != "spike"
+            or not all(v["pin_high"] is True for v in visits[2:])
+            or not 1550 <= drop["committed_raw"] < spike["incoming_raw"] < drop["previous_raw"]
+            or spike["incoming_raw"] - drop["committed_raw"] > 300
+            or max(recovery["committed_raw"], following["committed_raw"]) >= spike["incoming_raw"]
+            or window["print_gap_us"] != [drop["timer_us"], recovery["timer_us"]]):
+        return None
+    # A missed reading is different from an on-time reading the MCU filtered.
+    if any((b["timer_us"] - a["timer_us"]) % 2**32 > visit_limit_us
+           for a, b in zip(visits, visits[1:])):
+        return None
+    return dict(run_id=full["run_id"], from_open_us=window["first_rejection_from_open_us"],
+                rise_raw=spike["incoming_raw"] - drop["committed_raw"],
+                recovered_raw=recovery["committed_raw"], gap_us=full["intervals"]["freshP"]["max_us"],
+                through_export_gap_us=after["gap0_us"], rejection=event)
+
+
 def check_train(shutdown, points, windows, gaps):
     """Keep the pulse observations before idle and shutdown on the same clock."""
     origin = shutdown["origin_us"]

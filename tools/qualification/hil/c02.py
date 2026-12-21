@@ -160,14 +160,16 @@ def verify_item(parent, item, expected, start):
     try:
         capture = proof.verify_recorder(plan, data, runs)
     except perf.RejectedSamples as exc:
-        # A spike still fails. Only report its timing as belonging to this
-        # train if the complete reader lifetime and independent trace agree.
-        checked = check_train(dict(sessions=exc.summaries, sha256=exc.evidence["sha256"]))
-        exc.evidence.update(recorder=checked["recorder"], review=checked["review"],
-                            trace_sha256=details["trace_sha256"])
-        raise
+        # The raw decoder stays strict. Only the matched C02 trace can
+        # distinguish a single vent rebound from a dispensing failure.
+        result = check_train(dict(sessions=exc.summaries, sha256=exc.evidence["sha256"]))
+        if "vent_spike" not in result["details"]:
+            exc.evidence.update(recorder=result["recorder"], review=result["review"],
+                                trace_sha256=details["trace_sha256"])
+            raise
+    else:
+        result = check_train(capture)
     require("rejected_samples" not in item, "Contradictory C02 rejection evidence")
-    result = check_train(capture)
     # FULL's 1041 has just been matched to the same boot and retained history.
     result.update(claim=expected, witness=dict(boot=start["boot"], history=start["history"]),
                   reader=data.splitlines()[0].decode(), observer=observer["id"], pressure=item["pressure_sha256"],

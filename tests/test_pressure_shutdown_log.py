@@ -7,6 +7,7 @@ from tests.fakes.pressure_log import diagnostic_log
 from tests.fakes.pressure_shutdown import shutdown_log
 from tools import hil_pilot_contract as contract, pressure_performance_log as log
 from tools.qualification.hil.peaks import screen_campaign
+from tools.qualification.hil.shutdown import c02_vent_spike
 
 
 BUILD = contract.SHUTDOWN_REVIEW_BUILD
@@ -39,6 +40,38 @@ def test_shutdown_replay_retains_exact_rejection_and_gap_across_wrap():
     assert r["visits"][2]["committed_raw"] == 1700
 
 
+@pytest.mark.parametrize("old,new", [
+    (b"active=0 starts=10,10", b"active=1 starts=10,10"),
+    (b"active=0 starts=10,10", b"active=0 starts=10,9"),
+    (b"2287,2022", b"2323,2022"),
+    (b"2287,2022", b"1700,2022"),
+    (b"2287,2022,2022 reason=3 pin=2", b"2287,2022,2022 reason=3 pin=1"),
+    (b"1900,2022,1900 reason=0 pin=2", b"1900,2022,1900 reason=0 pin=0"),
+    (b"export 2 ms=990 n=98,98 gap_us=10000", b"export 2 ms=990 n=98,98 gap_us=15001"),
+    (b"recover=0 hal=0", b"recover=1 hal=0"),
+])
+def test_c02_cannot_waive_other_rejections_or_active_gaps(old, new):
+    raw = capture()
+    assert old in raw
+    with pytest.raises(log.RejectedSamples) as err:
+        decode(raw.replace(old, new))
+    assert c02_vent_spike(err.value.summaries, 15000) is None
+
+
+def test_c02_requires_one_isolated_rejection_and_timely_visits():
+    with pytest.raises(log.RejectedSamples) as err:
+        decode(capture().replace(b"2287,2022", b"2322,2022"))
+    sessions = err.value.summaries
+    assert c02_vent_spike(sessions, 15000)["rise_raw"] == 300
+    for index, counts in [(0, [1, 0]), (1, [0, 1]), (2, [2, 0]), (2, [0, 1]), (2, [1, 1])]:
+        changed = sessions.copy()
+        changed[index] = dict(sessions[index], rejects=counts)
+        assert c02_vent_spike(changed, 15000) is None
+    visits = sessions[-1]["shutdown"]["ports"][0]["visits"]
+    visits[0]["timer_us"] -= 5001
+    assert c02_vent_spike(sessions, 15000) is None
+
+
 def test_rejection_before_window_is_preserved_without_assigning_it_to_venting():
     raw = capture().replace(b"ms=1110 timer_us=10000", b"ms=1010 timer_us=4294877296")
     raw = raw.replace(b"gap_us=0,19992", b"gap_us=4294867296,4294887288")
@@ -47,6 +80,7 @@ def test_rejection_before_window_is_preserved_without_assigning_it_to_venting():
     with pytest.raises(log.RejectedSamples) as err:
         decode(raw)
     window = err.value.evidence["sessions"][0]["shutdown"]
+    assert c02_vent_spike(err.value.summaries, 15000) is None
     assert window["first_rejection_from_open_us"] == -85000
     assert window["first_rejection_in_print_gap"]
 
@@ -78,6 +112,7 @@ def test_inactive_pin_and_acquisition_are_not_conflated():
     with pytest.raises(log.RejectedSamples) as err:
         decode(raw)
     p = err.value.evidence["sessions"][0]["shutdown"]["ports"][0]["visits"]
+    assert c02_vent_spike(err.value.summaries, 15000) is None
     assert p[3]["incoming_raw"] is None and p[3]["pin_high"] is None
     assert p[4]["pin_high"] is False
 

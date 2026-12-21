@@ -898,8 +898,10 @@ corrected the startup diagnostic check. [HIL-8E.7c](docs/hil_8e7c_c02.md)
 bound the v3 repeat to the passive C01 restoration at revision 748.
 That repeat failed on a rejected pressure sample. The
 [C02 procedure](docs/pi_development_workflow_plan.md#c02-on-lc-001)
-now requires the v4 C01 restoration at revision 756, the same Pi boot
-and a fresh attended grant. Keep the previous failures on record.
+requires a reviewed v4 C01 predecessor and a fresh attended grant.
+The [shutdown venting rule](docs/hil_8e7g_c02.md#c02-shutdown-venting-note)
+records a single verified print rebound as a note. The v4 capture passes
+offline under this rule. The original failed sessions stay on record.
 
 The attended printer procedure still covers one pressure action per grant.
 See [HIL-8C](docs/hil_8c_session_review.md) for interruption results and

@@ -1582,6 +1582,9 @@ The previous v3 campaigns remain failed.
    missing, extra or malformed lines as a failure. Preserve the raw files.
    Check three v4 generations and all 36 visits using the
    [shutdown checks](hil_8e7g_c02.md#assessing-the-run).
+   Record a single verified [shutdown venting spike](hil_8e7g_c02.md#c02-shutdown-venting-note)
+   in the C02 receipt under `details.vent_spike`. Retain its actual gap.
+   All other rejections still fail. Independent timing flags still block a pass.
    Hold for owner review before advancing. On interruption follow the
    [original transaction procedure](#pi-session-ownership-expiry-and-reconnect).
    Unverified restoration blocks both applications.

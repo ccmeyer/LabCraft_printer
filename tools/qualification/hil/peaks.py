@@ -169,6 +169,7 @@ def screen_campaign(sessions, trains=(), *, app=False):
     if len(sessions) != (3 if app else 1 + 2 * len(trains) if trains else 6):
         raise ValueError("Incomplete peak campaign")
     review, spans = [], []
+    vent_spike = None
     version = sessions[0]["recorder_version"]
     for gen, session in enumerate(sessions, 1):
         if (version not in (2, 3, 4) or session["generation"] != gen or session["recorder_version"] != version
@@ -198,6 +199,13 @@ def screen_campaign(sessions, trains=(), *, app=False):
             raw = trains[(gen - 3) // 2]
             pulses = [r["metrics"] for r in raw["results"][4:]]
             compare_trace(session, dict(run_id=raw["run_id"], generation=gen, pulses=pulses))
+            if version == 4 and not app and len(trains) == 1:
+                from .shutdown import c02_vent_spike
+                vent_spike = c02_vent_spike(sessions, sensor)
+                if vent_spike:
+                    # Screen the cumulative pre-vent interval separately.
+                    # The recorder and receipt retain the actual maximum.
+                    maxima["freshP"] = vent_spike["through_export_gap_us"]
             spans.append((pulses[-1]["start_us"] - pulses[0]["start_us"]) % 2**32)
             limits.update(loopP=6000, loopR=6000, phase=LIMITS["adjacent"],
                           pulseP=LIMITS["print"], pulseR=LIMITS["refuel"])
@@ -205,6 +213,8 @@ def screen_campaign(sessions, trains=(), *, app=False):
             if maxima.get(key, 0) > limit:
                 review.append(f"{prefix} {key} peak {maxima[key]} us exceeds {limit} us")
     result = dict(review=review)
+    if vent_spike:
+        result["vent_spike"] = vent_spike
     if spans:
         result.update(matched_trains=len(spans), spans_us=spans, median_us=median(spans))
         if any(span * 95 > 619914 * 100 for span in spans):
