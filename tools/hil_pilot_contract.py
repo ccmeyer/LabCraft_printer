@@ -277,7 +277,7 @@ C01_SOURCE = "9e6a073c2d88aa4d15665fae81fbf43b4a089d3d"
 C01_IMAGE = "3a57e9dea37aa0069d9163b4e644e7a6093f3bf7f0792c657468c3d57f29ef4e"
 C01_STAMP = "Dec 21 2026 08:36:45"
 C01_PARENT = None
-C02_PARENT = None
+C02_PARENT = "2bead74b107aa720eb786737a8dfcd8689822100"
 # HIL-8E.7b C01 and its verified v1.3.1 restoration. See docs/hil_8e7c_c02.md.
 C02_PRIOR = dict(session="c2b192e1-3bed-4c24-95ab-1e94c9ab84c2",
                  commit="3d10253ab0a87e598970e0587760950b73655f9e",
