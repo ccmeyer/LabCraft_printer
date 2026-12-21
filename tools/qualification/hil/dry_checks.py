@@ -31,8 +31,8 @@ def before_control(rows, name, seq, session):
         require([e["seq"] for e in rows if e["kind"] == "accepted"] == [seq], "Correction not acknowledged")
     pressure, position = _chunks(rows)
     require(min(len(pressure), len(position)) >= 3
-            and all(e["Tar_print"] == app.PRESET and app.REFUEL < e["Pressure_P"] < app.PRESET - 44
-                    for e in pressure), "Expected an unfinished print correction before " + name)
+            and all(e["Tar_refuel"] == 3386 and app.REFUEL < e["Pressure_R"] < 3386 - 44
+                    for e in pressure), "Expected an unfinished refuel correction before " + name)
     for e in pressure + position:
         require(e["Transport_paused"] == int(paused) and e["Current_command"] == e["Last_accepted"] == seq
                 and e["Last_completed"] == e["Last_retired"] == seq - 1,
@@ -42,12 +42,15 @@ def before_control(rows, name, seq, session):
         app.check_status(dict(e, Transport_paused=0), session)
     require(all(e["print_active"] == e["refuel_active"] == int(not paused) for e in position),
             "Regulators did not follow pause")
-    require(all(e["Tar_refuel"] == app.REFUEL and abs(e["Pressure_R"] - app.REFUEL) <= 44
+    require(all(e["Tar_print"] == app.PRINT and abs(e["Pressure_P"] - app.PRINT) <= 44
                 and e["drop_total"] == e["drop_remain"] == e["cmd_depth"] == 0
                 for e in pressure), "Peer drift or unexpected work during correction")
     if paused:
         require(all((e["P"], e["R"]) == (before["P"], before["R"]) for e in position),
                 "Paused position changed")
+    else:
+        require(position[-1]["R"] > position[0]["R"] and pressure[-1]["Pressure_R"] > pressure[0]["Pressure_R"],
+                "No refuel correction in progress")
 
 
 def _controls(rows, seq, session):
@@ -130,7 +133,9 @@ def stage_result(stage, rows, seq, previous, session):
         prior, pos = _chunks(previous)
         key = "Tar_print" if axis == "P" else "Tar_refuel"
         delta = pressure[-1][key] - prior[-1][key]
-        require((position[-1][axis] - pos[-1][axis]) * delta > 0, "Stationary or wrong-way correction")
+        progress = (position[-1][axis] - pos[-1][axis]) * delta
+        require(progress > 0 or (abs(delta) < 16 and progress == 0), "Stationary or wrong-way correction")
+        result["targets"] = list(step.targets)
         require(all(e[peer] == pos[-1][peer] for e in position), "Peer position changed")
     if step.name in ("enable-both", "vacuum", "restore", "stop") and step.targets != dry.AMBIENT:
         require(all(e["Refuel_width"] == 3000 for e in pressure), "Lost saved refuel width")
@@ -143,7 +148,7 @@ def stage_result(stage, rows, seq, previous, session):
         require(all(1200 <= e["Pressure_R"] <= 7000 for e in rows[second:] if "cmd_depth" in e),
                 "Refuel outside normal rails after exit")
         require(all(e["R"] == 500 for e in position[-3:]), "Missing simulated exit reset")
-    if stage.hold_s:
+    if stage.hold_s or stage.operation == "set_pressure":
         result.update(_hold(stage, rows, seq))
     return result
 
@@ -158,10 +163,10 @@ def analyze(recipe, events):
         if e["kind"] == "status":
             require(not e.get("drop_total") and not e.get("drop_remain"), "Unexpected dispense")
         if e["kind"] in ("tx_PAUSE", "tx_RESUME"):
-            require(e["case"] == "middle-P", "Unplanned pause or resume")
+            require(e["case"] == "rise-R", "Unplanned pause or resume")
             paused = e["kind"] == "tx_PAUSE"
         elif paused:
-            require(e["case"] == "middle-P" and e["kind"] == "status"
+            require(e["case"] == "rise-R" and e["kind"] == "status"
                     and e["Regulator_motion"]["session"] == events[0]["session"], "Invalid pause interval")
         else:
             queue.append(e)
@@ -181,14 +186,19 @@ def analyze(recipe, events):
 
 
 def replay(profile, folder):
-    report = dict(profile=profile, source=dry.SOURCE, authority="offline only", check_revision=1,
+    report = dict(profile=profile, source=dry.SOURCE, authority="offline only", check_revision=2,
                   inputs={}, status="failed", physical_qualification=False)
     try:
         recipe = dry.plan(profile)
         saved = _load(folder / "dry.json", report)
         events = saved.pop("events")
         require(evidence_bytes(saved) == evidence_bytes(dry.identity(profile)), "Wrong dry simulation identity")
-        report.update(stages=analyze(recipe, events), plan_sha256=saved["plan_sha256"], status="passed")
+        report.update(stages=analyze(recipe, events), plan_sha256=saved["plan_sha256"],
+                      command_replay="passed", status="passed")
+        if profile == "D03":
+            # A UART average cannot prove the last individual vacuum conversion.
+            # Preserve the actual direct exit and keep the product question visible.
+            report.update(status="review", review=[dry.DIRECT_EXIT_REVIEW])
     except (ValueError, TypeError, KeyError, IndexError, AttributeError, OSError, StopIteration) as exc:
         report["error"] = f"{type(exc).__name__} {exc}"
     return report

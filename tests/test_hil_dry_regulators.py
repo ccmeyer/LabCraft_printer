@@ -22,7 +22,7 @@ def events(runs, profile):
     return json.loads((runs[profile] / "dry.json").read_bytes())["events"]
 
 
-@pytest.mark.parametrize("name,commands", [("D01", 4), ("D02", 15), ("D01+D02", 18), ("D03", 11)])
+@pytest.mark.parametrize("name,commands", [("D01", 4), ("D02", 25), ("D01+D02", 28), ("D03", 11)])
 def test_app_rehearsal_and_replay(runs, name, commands):
     preview = dry.preview(name)
     assert preview["mode"] == "offline" and preview["commands"] == commands
@@ -30,7 +30,10 @@ def test_app_rehearsal_and_replay(runs, name, commands):
     with pytest.raises(ValueError):
         attended.select(name)
     report = dry_checks.replay(name, runs[name])
-    assert report["status"] == "passed", report
+    assert report["status"] == ("review" if name == "D03" else "passed"), report
+    assert report["command_replay"] == "passed"
+    if name == "D03":
+        assert report["review"] == [dry.DIRECT_EXIT_REVIEW]
     assert report["authority"] == "offline only" and report["physical_qualification"] is False
     assert report["stages"][-1]["retired"] == commands
     raw = events(runs, name)
@@ -45,7 +48,16 @@ def test_combined_boundary_and_immediate_controls(runs):
     report = dry_checks.replay(profile, runs[profile])
     assert [s["end_steps"] for s in report["stages"][:5]] == [
         [250, 250], [500, 250], [500, 500], [250, 250], [250, 250]]
-    assert len([s for s in report["stages"] if s.get("hold_ms", 0) >= 1000]) == 10
+    plateaus = [s for s in report["stages"] if "targets" in s]
+    assert [s["stage"] for s in plateaus if s["hold_ms"] >= 15000] == ["working-R"]
+    assert plateaus[1]["targets"] == [2512, 2075]
+    for axis, working, trim in (("P", 2512, 2521), ("R", 2075, 2084)):
+        i = "PR".index(axis)
+        changes = [s for s in plateaus if s["stage"].endswith("-" + axis)]
+        targets = [s["targets"][i] for s in changes]
+        assert targets == [working, 1900, working, trim, working, 3386, 6007, 3386, working, 1638]
+        assert all(abs(b - a) <= 3000 for a, b in zip(targets, targets[1:]))
+        assert changes[3]["end_steps"] == changes[2]["end_steps"]  # Exact trim can be in tolerance.
     raw = events(runs, profile)
     assert [e["command"][0] for e in raw if e["kind"] == "tx"][:6] == [
         "HOME_PR_BOTH", "RESET_P", "RESET_R", "HOME_PR_BOTH", "REGULATE_PRESSURE_P", "REGULATE_PRESSURE_R"]
@@ -67,11 +79,13 @@ def test_real_dialog_restores_width_then_exits_directly(runs):
     ("D01", "reset-P", "stationary"), ("D01", "reset-R", "peer"),
     ("D01+D02", "rehome", "wrong-home"), ("D01+D02", "rehome", "wrong-session"),
     ("D01+D02", "rehome", "missing-ack"), ("D01+D02", "enable", "old-reader"),
-    ("D02", "middle-P", "early-retirement"), ("D02", "middle-P", "active-during-pause"),
-    ("D02", "middle-P", "movement"), ("D02", "middle-P", "no-pause"),
-    ("D02", "middle-P", "no-resume"), ("D02", "middle-P", "already-settled"),
-    ("D02", "middle-P", "paused-fault"), ("D02", "middle-P", "pause-outside"),
+    ("D02", "rise-R", "early-retirement"), ("D02", "rise-R", "active-during-pause"),
+    ("D02", "rise-R", "movement"), ("D02", "rise-R", "no-pause"),
+    ("D02", "rise-R", "no-resume"), ("D02", "rise-R", "already-settled"),
+    ("D02", "rise-R", "paused-fault"), ("D02", "rise-R", "pause-outside"),
     ("D02", "reverse-P", "direction"), ("D02", "reverse-R", "peer"),
+    ("D02", "high-R", "clamped"), ("D02", "trim-P", "ignored-trim"),
+    ("D02", "rise-R", "missed-window"), ("D02", "working-R", "short"),
     ("D02", "high-P", "late"), ("D02", "ambient-R", "excursion"),
     ("D03", "vacuum", "short"), ("D03", "vacuum", "gap"), ("D03", "vacuum", "stale"),
     ("D03", "vacuum", "excursion"), ("D03", "vacuum", "motion"),
@@ -87,7 +101,7 @@ def test_corrupt_raw_observations_are_refused(runs, name, stage, fault):
     samples = [e for e in rows if "Pressure_R" in e]
     if fault in ("stationary", "wrong-home", "direction", "no-reset"):
         field, value = {"stationary": ("P", 250), "wrong-home": ("R", 500),
-                        "direction": ("P", 1200), "no-reset": ("R", 18000)}[fault]
+                        "direction": ("P", 5000), "no-reset": ("R", 18000)}[fault]
         for e in pos:
             e[field] = value
     elif fault == "peer":
@@ -98,6 +112,14 @@ def test_corrupt_raw_observations_are_refused(runs, name, stage, fault):
         raw.remove(rows[1])
     elif fault == "old-reader":
         pos[0]["generation"] = "previous"
+    elif fault == "ignored-trim":
+        for e in samples:
+            e["Tar_print"] = 2512
+    elif fault == "clamped":
+        for e in samples:
+            e["Tar_refuel"] = e["Pressure_R"] = 5075
+    elif fault == "missed-window":
+        pos[0]["R"] = pos[1]["R"]
     elif fault == "early-retirement":
         for e in samples + pos:
             e["Last_completed"] = e["Last_retired"] = e["Current_command"]
@@ -110,7 +132,7 @@ def test_corrupt_raw_observations_are_refused(runs, name, stage, fault):
     elif fault == "no-resume":
         raw.remove(next(e for e in rows if e["kind"] == "tx_RESUME"))
     elif fault == "already-settled":
-        samples[0]["Pressure_P"] = 2293
+        samples[0]["Pressure_R"] = 3386
     elif fault == "paused-fault":
         next(e for e in pos if e["Transport_paused"])["Regulator_motion"]["fault_id"] = 1
     elif fault == "pause-outside":
@@ -124,7 +146,7 @@ def test_corrupt_raw_observations_are_refused(runs, name, stage, fault):
     elif fault == "stale":
         samples[15]["Last_retired"] -= 1
     elif fault == "excursion":
-        samples[10]["Pressure_R"] += 121
+        samples[3]["Pressure_R"] += 121
     elif fault == "motion":
         pos[100]["R"] -= 100
     elif fault == "inactive":

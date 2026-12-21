@@ -11,6 +11,11 @@ PROFILES = ("D01", "D02", "D01+D02", "D03")
 AMBIENT = (app.AMBIENT, app.AMBIENT)
 HOME = app.steps(app.STARTUP)[0]
 SOURCE = "synthetic-dry-v1"
+DIRECT_EXIT_REVIEW = (
+    "M9D.1 direct vacuum exit is blocked for review. A valid last raw sample below 950 "
+    "cannot meet both the 1200 normal floor and 250-count step limit on the next conversion. "
+    "App status averages do not establish either raw sample."
+)
 
 
 @dataclass(frozen=True)
@@ -30,14 +35,30 @@ def _motion():
 def _positive():
     yield DryStage("toggle_regulation", app.Step("enable", app.ON, True, AMBIENT))
     targets = list(AMBIENT)
-    # Exercise a correction in each direction. Simulation examples only.
-    for label, raw in (("low", app.REFUEL), ("middle", app.PRESET), ("high", app.PRINT),
-                       ("reverse", app.PRESET), ("ambient", app.AMBIENT)):
-        for i, port in enumerate("PR"):
-            targets[i] = raw
-            command = ("ABSOLUTE_PRESSURE_" + port, raw, 0, 0)
-            step = app.Step(f"{label}-{port}", (command,), True, tuple(targets))
-            yield DryStage("set_pressure", step, hold_s=1, pause_correction=step.name == "middle-P")
+
+    def change(port, label, raw, *, hold=0, pause=False):
+        index = "PR".index(port)
+        if abs(raw - targets[index]) > 3000:
+            raise ValueError("Dry target would be clamped by firmware")
+        targets[index] = raw
+        command = ("ABSOLUTE_PRESSURE_" + port, raw, 0, 0)
+        step = app.Step(f"{label}-{port}", (command,), True, tuple(targets), 12 + hold)
+        return DryStage("set_pressure", step, hold_s=hold, pause_correction=pause)
+
+    yield change("P", "working", app.PRINT)
+    yield change("R", "working", app.REFUEL, hold=15)
+    for port, working, trim in (("P", app.PRINT, 2521), ("R", app.REFUEL, 2084)):
+        yield change(port, "low", 1900)
+        yield change(port, "return", working)
+        yield change(port, "trim", trim)
+        yield change(port, "undo", working)
+        # Bridge both directions via 2 psi to stay within the 3,000-count step limit.
+        yield change(port, "rise", 3386, pause=port == "R")
+        yield change(port, "high", 6007)
+        yield change(port, "reverse", 3386)
+        yield change(port, "recover", working)
+    yield change("P", "ambient", app.AMBIENT)
+    yield change("R", "ambient", app.AMBIENT)
     yield DryStage("toggle_regulation", app.Step("stop", app.OFF, False, AMBIENT))
 
 
@@ -74,7 +95,8 @@ def plan(profile):
 def preview(profile):
     recipe = plan(profile)
     result = recipe.preview()
-    result.update(source=SOURCE, authority="offline only", revision=1, provisional=True,
+    result.update(source=SOURCE, authority="offline only", provisional=True,
+                  revision=2 if "D02" in profile else 1,
                   observations=["app UART", "synthetic status samples on a virtual clock"],
                   sessions=1, controls=[])
     for row, stage in zip(result["stages"], recipe.stages, strict=True):

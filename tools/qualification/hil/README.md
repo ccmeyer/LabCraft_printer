@@ -61,9 +61,18 @@ $run.stages | Format-Table stage,retired,end_steps,hold_ms
 | Profile | Simulated sequence | What replay checks |
 | --- | --- | --- |
 | D01 | Home both, reset print, reset refuel, home both again. | Home ends at 250 per axis. Each individual reset ends at 500 with the peer stationary. |
-| D02 | Home, enable, stagger 0.5, 0.75 and 1.0 psi, reverse to 0.75, return to ambient, disable. | Direction, peer stability, one second of settled samples per change, and a confirmed Pause then Resume during the unfinished print correction. |
-| D01+D02 | Share D01's verified second home as D02's starting point. | One app connection and 18 queued commands. Pause and Resume consume no queue numbers. The target stays pending with both regulators paused and retires after Resume. A failed D01 blocks enable. |
+| D02 | Hold 1.0/0.5 psi for 15 virtual seconds. Exercise each port at 0.30 psi, a +0.01 working correction and 5 psi via 2 psi in both directions, then return to ambient. | Exact targets, direction, peer stability, and Pause then Resume while refuel is still approaching 2 psi. A small correction within tolerance need not move the motor. |
+| D01+D02 | Share D01's verified second home as D02's starting point. | One app connection and 28 queued commands. Pause and Resume consume no queue numbers. The target stays pending with both regulators paused and retires after Resume. A failed D01 blocks enable. |
 | D03 | Use the real offscreen Printer Head Recovery dialog. Hold −1 psi with print at 0.75 psi, then Restore/Close and disable. | Confirm at least 60 virtual seconds after settling. Restore the saved 3,000 µs width before direct exit to the saved +0.5 psi target. C03's separate ambient command would fail here. |
+
+D03 deliberately returns **review** (exit 2) even on successful command
+replay. M9D.1 identified an unresolved boundary in the
+[filter](../../../firmware/Core/Inc/PressureChannel.h). If the preceding
+valid raw reading is below 950, even a rise of 250 cannot reach the
+ordinary 1,200 floor. The prior C03 return to ambient and the falling
+positive vent exception do not cover this direct exit. The simulated board
+has no raw sensor filter. A command trace cannot clear this review.
+Missing or inconsistent evidence still fails (exit 1).
 
 The [recipes](dry.py) specify expected command bytes and deadlines. The
 [peer](../../../tests/fakes/dry_regulators.py) calls the application in psi

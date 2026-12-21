@@ -21,6 +21,14 @@ class DryBoard(PressureBoard):
 
     def pairs(self, count):
         self.frames += 2 * count
+        if self.executing and not self.paused:
+            # Two observations as refuel approaches the target before the pause.
+            self.feedback = [self.target[0], 2100]
+            self.pos[1] = 250 + 2100 - 1638
+            first = super().pairs(1)
+            self.feedback[1] = 2300
+            self.pos[1] = 250 + 2300 - 1638
+            return first + super().pairs(count - 1)
         return super().pairs(count)
 
     def write(self, data):
@@ -33,7 +41,7 @@ class DryBoard(PressureBoard):
             if not self.paused:
                 self.executing = False
                 self.feedback = None
-                self.pos[0] = 250 + self.target[0] - 1638
+                self.pos[1] = 250 + self.target[1] - 1638
             self.append_inbound(self.pairs(7))
             return len(data)
         for i, port in enumerate("PR"):
@@ -41,12 +49,11 @@ class DryBoard(PressureBoard):
                 self.pos[i] = 500
             if op == cmd["ABSOLUTE_PRESSURE_" + port] and self.active[i]:
                 raw = int.from_bytes(data[12:16], "little")
-                if i == 0 and self.target[i] == 2075 and raw == 2293:
+                if i == 1 and self.target[i] == 2075 and raw == 3386:
                     # Orchestrator waits for pressure ready before retiring this target.
                     self.executing = True
-                    self.feedback = [2180, self.target[1]]
-                    raw = self.feedback[i]
-                self.pos[i] = 250 + raw - 1638
+                elif abs(self.target[i] - raw) >= 16:
+                    self.pos[i] = 250 + raw - 1638
             if op == cmd["REGULATE_PRESSURE_" + port]:
                 self.pos[i] = 250 + self.target[i] - 1638
         if op == cmd["REFUEL_VACUUM_ENTER"]:
@@ -108,7 +115,10 @@ def run(app, model, recipe, folder):
         name = stage.expected.name
         if stage.operation == "set_pressure":
             label, port = name.split("-")
-            psi = {"low": 0.5, "middle": 0.75, "high": 1.0, "reverse": 0.75, "ambient": 0.0}[label]
+            working = 1.0 if port == "P" else 0.5
+            psi = {"working": working, "low": 0.30, "return": working, "trim": working + 0.01,
+                   "undo": working, "rise": 2.0, "high": 5.0, "reverse": 2.0, "recover": working,
+                   "ambient": 0.0}[label]
             setter = controller.set_absolute_print_pressure if port == "P" else controller.set_absolute_refuel_pressure
             return setter(psi)
         if stage.operation == "preset":

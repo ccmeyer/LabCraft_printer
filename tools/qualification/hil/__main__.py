@@ -70,7 +70,10 @@ def main():
     is_dry = args.mode.endswith("-dry")
     if is_dry:
         if args.mode == "preview-dry":
-            print(json.dumps(dry.preview(args.case), indent=2))
+            preview = dry.preview(args.case)
+            if args.case == "D03":
+                preview["review"] = [dry.DIRECT_EXIT_REVIEW]
+            print(json.dumps(preview, indent=2))
             return 0
         from .dry_checks import replay as dry_replay
         case, replay_case = args.case, dry_replay
@@ -92,7 +95,7 @@ def main():
                 else:
                     simulate(case, folder, peaks=args.peaks, pressure_v4=args.pressure_v4)
         except Exception as exc:
-            report = dict(case=args.case, revision=1 if is_dry else case.revision,
+            report = dict(case=args.case, revision=dry.preview(case)["revision"] if is_dry else case.revision,
                           source=dry.SOURCE if is_dry else "synthetic", authority="offline only",
                           status="failed", error=f"{type(exc).__name__} {exc}")
         else:
