@@ -1,0 +1,505 @@
+// Same deterministic task services as test_task_transitions.cpp.in. Simulate
+// received controls at task boundaries, deferring them until the outer unlock.
+namespace {
+using O=Orchestrator;
+using Reason=RegulatorMotion::Reason;
+enum class Signal { Pause, Clear, Shutdown, Session, Fault };
+static Signal signalAtPoint;
+static Point point=Point::None;
+static bool pending;
+static int slice;
+static void inject(Point here) {
+    if (point!=here || (here==Point::Settle && settleSlices!=slice)) return;
+    if (criticalDepth) { pending=true; return; }
+    point=Point::None;
+    auto& o=*owner;
+    o._regulatorFault.invalidate();
+    switch (signalAtPoint) {
+        case Signal::Pause:
+            o._paused=o._pauseRequested=o._resumeRequested=true; // immediate Resume
+            break;
+        case Signal::Clear:
+            o._inFlight.cmd=0xF2;
+            o._clearRequested=true;
+            break;
+        case Signal::Shutdown:
+            o._inFlight.cmd=0xF5;
+            o._shutdownRequested=o._paused=o._pauseRequested=true;
+            break;
+        case Signal::Session: o._sessionResetRequested=true; break;
+        case Signal::Fault:
+            o._regulatorFault.trip(0,RegulatorMotion::Phase::Regulation,Reason::PressureSafety,
+                                   8,o._activeOpcode,7);
+            o._paused=true;
+            break;
+        default: FAIL("unknown control");
+    }
+}
+static void leaveCritical() {
+    if (--criticalDepth || !pending) return;
+    pending=false;
+    LONGS_EQUAL(8,owner->_lastExecutedCmdNum);
+    CHECK_FALSE(owner->_hasInFlightCommand);
+    inject(point);
+}
+Stepper::DirectMoveStartStatus Stepper::moveTo(bool,unsigned dest,unsigned,unsigned,bool vacuumMove) {
+    inject(Point::Arm);
+    const CancellationToken* _homeCancelToken=nullptr;
+    const bool _homeSequenceActive=false;
+    const unsigned stopGeneration=0,_regulatorStopGeneration=0;
+    bool vacuumCanceled=false;
+    @VAC_ARM@
+    if (vacuumCanceled) return DirectMoveStartStatus::VacuumCanceled;
+    if (!admitted || failStart) return DirectMoveStartStatus::Unavailable;
+    ++armed;
+    running=true;
+    target=dest;
+    return DirectMoveStartStatus::Started;
+}
+void PressureRegulator::motionFailed(RegulatorMotion::Phase phase,Reason reason) {
+    owner->_regulatorFault.trip(_sensorPort,phase,reason,8,owner->_activeOpcode,7);
+    owner->_paused=true;
+    _stepper->stop();
+}
+@VAC_HOME@
+@VAC_ALLOW@
+@VAC_OUTCOME@
+@VAC_MOVE@
+@VAC_HANDLERS@
+@VAC_ENTER@
+void Orchestrator::finish(Command cmd,bool commandCompleted,bool canceledVacuumHome) {
+    @VAC_FINISH@
+} // namespace
+
+TEST_GROUP(VacuumInterruption) {
+    Orchestrator orch;
+    PressureRegulator& r=ports[1];
+    void setup() {
+        orch=Orchestrator{};
+        orch._cmdQueue=&orch.commands;
+        orch._ackQueue=&orch.acks;
+        owner=&orch;
+        pending=false;
+        now=50;
+        PressureSensor::instance()->safety=false;
+        Printer::instance()->idle=true;
+        Printer::instance()->timerFailed=false;
+        checkIns=0;
+        beforeVent=duringDelay=duringHome=nullptr;
+        travel=settleSlices=armed=releases=starts=targetWrites=criticalDepth=0;
+        failTimer=failStart=badEndpoint=limitAbort=freezeEdges=false;
+        point=Point::None;
+        slice=1;
+        signalAtPoint=Signal::Pause;
+        motor=Stepper{};
+        motor.pos=20000;
+        ports[0]=PressureRegulator{};
+        ports[0]._active=true;
+        r=PressureRegulator{};
+        r._sensorPort=1;
+        r._minTarget=1638;
+        r._target=764;
+        r._active=r._vacuumMode=true;
+        orch._currentCmdNum=8;
+        orch._lastExecutedCmdNum=orch._lastRetiredCmdNum=7;
+        orch._lastAcceptedCmdNum=9;
+        orch.commands.depth=1;
+        orch._hasInFlightCommand=true;
+    }
+    void teardown() { point=Point::None; pending=false; LONGS_EQUAL(0,criticalDepth); }
+    void run(int cmd=O::CMD_REFUEL_VACUUM_EXIT,int target=2162) {
+        Command request;
+        request.seq32=orch._currentCmdNum;
+        request.cmd=cmd;
+        request.p1=target;
+        if (cmd==O::CMD_REFUEL_VACUUM_ENTER) {
+            r._vacuumMode=false;
+            motor.pos=500;
+            request.p1=764; request.p2=20000; request.p3=5000;
+        } else if (cmd==O::CMD_REFUEL_VACUUM_SET_TARGET) request.p1=1201;
+        orch.dispatchVacuum(request);
+        CHECK_FALSE(orch.homeRestore);
+        CHECK_FALSE(r._vent.open || r._resetting);
+    }
+    void stopped() {
+        LONGS_EQUAL(7,orch._lastExecutedCmdNum);
+        LONGS_EQUAL(7,orch._lastRetiredCmdNum);
+        LONGS_EQUAL(0,releases);
+        LONGS_EQUAL(0,starts);
+        LONGS_EQUAL(0,targetWrites);
+        CHECK_FALSE(r._active);
+        CHECK(ports[0]._active); // before servicing global Pause
+    }
+    void clear() {
+        orch._clearRequested=true;
+        orch.settle();
+    }
+    void finishHome(int cmd) {
+        orch._inFlight.cmd=orch._activeOpcode=cmd;
+        orch._hasInFlightCommand=true;
+        ++orch._currentCmdNum;
+        orch._argsHomeR.outcome=orch._argsHomeP.outcome=Outcome::Succeeded;
+        orch.finish(orch._inFlight,true);
+    }
+    void prepareFresh() {
+        setup();
+        point=Point::Travel;
+        run();
+        orch.handleControls();
+        CHECK(orch.receive(O::CMD_CLEAR));
+        orch.settle();
+        CHECK(orch._vacuumHomeRequired);
+        CHECK_FALSE(orch._vacuumClearRequired || orch._paused || r._active || ports[0]._active);
+        LONGS_EQUAL(9,orch._lastRetiredCmdNum);
+        LONGS_EQUAL(0,orch.commands.depth);
+        orch.realHome=true;
+        beforeVent=[] { boundary(Boundary::Vent); };
+        watchdogReady=true;
+    }
+    void requestHome(int op, Boundary where=Boundary::None, int control=0, uint32_t seq=10) {
+        Command request;
+        request.cmd=op;
+        request.seq32=orch._lastAcceptedCmdNum=seq;
+        request.p1=10000; request.p2=1000; request.p3=1000;
+        orch.control=control;
+        orch.stop=where;
+        orch.dispatchVacuum(request);
+        CHECK(orch.stop==Boundary::None);
+        CHECK_FALSE(r._vent.open || ports[0]._vent.open || orch._argsHomeR.active || orch._argsHomeP.active);
+    }
+    void stillHeld() {
+        LONGS_EQUAL(7,orch._lastExecutedCmdNum);
+        LONGS_EQUAL(0,releases);
+        CHECK(orch._vacuumHomeRequired);
+        for (int op : {O::CMD_R_REG_START,O::CMD_PR_REFUEL,O::CMD_REFUEL_VACUUM_ENTER,O::CMD_DISPENSE})
+            CHECK_FALSE(orch.vacuumAllows(op));
+    }
+};
+TEST(VacuumInterruption, BeforeTimer) {
+    point=Point::Arm; run();
+    LONGS_EQUAL(0,armed);
+    stopped();
+    CHECK_FALSE(orch._vacuumHomeRequired);
+    orch.handleControls();
+    clear();
+    CHECK(orch.vacuumAllows(O::CMD_REFUEL_VACUUM_ENTER));
+}
+TEST(VacuumInterruption, InFlightReset) {
+    point=Point::Travel; run();
+    LONGS_EQUAL(1,armed);
+    LONGS_EQUAL(500,motor.pos);
+    LONGS_EQUAL(4,checkIns);
+    LONGS_EQUAL(0,settleSlices);
+    stopped();
+}
+TEST(VacuumInterruption, PostHomePreparation) {
+    point=Point::Travel; run(O::CMD_REFUEL_VACUUM_ENTER);
+    LONGS_EQUAL(1,armed);
+    LONGS_EQUAL(20000,motor.pos);
+    stopped();
+}
+TEST(VacuumInterruption, Settling) {
+    for (int target : {2075,3386,1638,2162}) for (int i=1;i<=50;++i) {
+        setup();
+        slice=i; point=Point::Settle; run(O::CMD_REFUEL_VACUUM_EXIT,target);
+        LONGS_EQUAL(i,settleSlices);
+        CHECK(orch._vacuumHomeRequired);
+        stopped();
+    }
+}
+TEST(VacuumInterruption, AlreadyAtResetPosition) {
+    motor.pos=500; point=Point::Settle; run();
+    LONGS_EQUAL(0,armed);
+    stopped();
+    CHECK_FALSE(orch._vacuumHomeRequired);
+}
+TEST(VacuumInterruption, RefillDispatch) {
+    r._vacuumMode=false; r._target=3386;
+    point=Point::Entry;
+    run(); stopped();
+    CHECK(orch._vacuumClearRequired && !orch._vacuumHomeRequired);
+}
+TEST(VacuumInterruption, EditDispatch) {
+    point=Point::Entry;
+    run(O::CMD_REFUEL_VACUUM_SET_TARGET);
+    LONGS_EQUAL(0,targetWrites);
+    LONGS_EQUAL(7,orch._lastExecutedCmdNum);
+}
+TEST(VacuumInterruption, BeforeActivation) {
+    point=Point::Start; run(); stopped();
+}
+TEST(VacuumInterruption, PublicationReleaseAndSuccessAreIndivisible) {
+    for (auto site : {Point::Publish,Point::Release,Point::Finish}) {
+        setup();
+        point=site; run();
+        CHECK(point==Point::None);
+        LONGS_EQUAL(8,orch._lastExecutedCmdNum);
+        CHECK_FALSE(orch._hasInFlightCommand);
+        orch.servicePause();
+        CHECK_FALSE(r._active);
+        CHECK(orch._regulatorPauseSnapshot.refuelWasActive);
+    }
+}
+TEST(VacuumInterruption, LateStops) {
+    for (auto input : {Signal::Clear, Signal::Shutdown, Signal::Session, Signal::Fault}) {
+        setup();
+        signalAtPoint=input; point=Point::Start; run(); stopped();
+        CHECK(point==Point::None);
+    }
+}
+TEST(VacuumInterruption, NormalPaths) {
+    for (int target : {2075,3386,1638,2162}) {
+        setup(); run(O::CMD_REFUEL_VACUUM_EXIT,target);
+        LONGS_EQUAL(50,settleSlices);
+        LONGS_EQUAL(target,r._target);
+        CHECK(r._active && !r._vacuumMode && !orch._hasInFlightCommand);
+        LONGS_EQUAL(8,orch._lastExecutedCmdNum);
+        LONGS_EQUAL(8,orch._lastRetiredCmdNum);
+        LONGS_EQUAL(1,releases);
+    }
+    setup(); r._vacuumMode=false; run();
+    LONGS_EQUAL(0,armed); LONGS_EQUAL(0,settleSlices); LONGS_EQUAL(2162,r._target);
+    setup(); run(O::CMD_REFUEL_VACUUM_ENTER);
+    CHECK(r._vacuumMode && r._active); LONGS_EQUAL(764,r._target);
+    setup(); run(O::CMD_REFUEL_VACUUM_SET_TARGET);
+    LONGS_EQUAL(1201,r._target); LONGS_EQUAL(0,starts);
+    LONGS_EQUAL(8,orch._lastExecutedCmdNum);
+}
+TEST(VacuumInterruption, OnlyCanceledWorkerCanRestartOnResume) {
+    orch.homeDone=false;
+    orch.homeResult=Outcome::Canceled;
+    run(O::CMD_REFUEL_VACUUM_ENTER);
+    CHECK_FALSE(orch._vacuumClearRequired);
+    CHECK(orch._pauseRequested);
+    orch._resumeRequested=true;
+    orch.handleControls();
+    LONGS_EQUAL(1,orch.executions);
+    LONGS_EQUAL(7,orch._lastExecutedCmdNum);
+    LONGS_EQUAL(0,releases);
+    setup();
+    orch.homeDone=false;
+    orch.homeResult=Outcome::Succeeded; // worker finished before stop was serviced
+    run(O::CMD_REFUEL_VACUUM_ENTER);
+    orch._resumeRequested=true;
+    orch.handleControls();
+    CHECK(orch._vacuumClearRequired);
+    LONGS_EQUAL(0,orch.executions);
+}
+TEST(VacuumInterruption, NoReplayOrTailEvenWithRepeatedResume) {
+    for (int cmd : {O::CMD_REFUEL_VACUUM_ENTER,O::CMD_REFUEL_VACUUM_EXIT,O::CMD_REFUEL_VACUUM_SET_TARGET}) {
+        setup();
+        point=cmd==O::CMD_REFUEL_VACUUM_SET_TARGET ? Point::Entry : Point::Arm;
+        run(cmd);
+        CHECK(orch._vacuumClearRequired);
+        CHECK_FALSE(orch._regulatorFault.blocked());
+        CHECK_FALSE(O::vacuumInterrupted()); // ordinary Pause does not change sample validation
+        orch.handleControls();
+        orch._resumeRequested=true;
+        orch.handleControls();
+        orch.dispatch();
+        CHECK(orch._paused && !orch._interruptedCommandHome && !orch._resumeRequested);
+        LONGS_EQUAL(0,orch.executions);
+        LONGS_EQUAL(1,orch.commands.depth);
+        LONGS_EQUAL(7,orch._lastExecutedCmdNum);
+        CHECK_FALSE(ports[0]._active || r._active);
+        orch._clearRequested=true;
+        orch.settle();
+        CHECK_FALSE(orch._hasInFlightCommand || orch._regulatorPauseSnapshot.valid);
+        LONGS_EQUAL(9,orch._lastRetiredCmdNum);
+        LONGS_EQUAL(7,orch._lastExecutedCmdNum);
+        LONGS_EQUAL(0,orch.commands.depth);
+        LONGS_EQUAL(0,starts);
+    }
+}
+TEST(VacuumInterruption, ReconnectDoesNotSubstituteForClear) {
+    point=Point::Settle; run();
+    CHECK_FALSE(orch.hello());
+    orch.settle();
+    CHECK(orch.hello());
+    CHECK(orch._vacuumClearRequired && orch._paused);
+    LONGS_EQUAL(0,orch.commands.depth);
+    LONGS_EQUAL(0,starts);
+}
+TEST(VacuumInterruption, ClearAndShutdownWinAgainstPendingResume) {
+    for (auto input : {Signal::Clear,Signal::Shutdown}) {
+        setup();
+        signalAtPoint=input;
+        orch._resumeRequested=true;
+        point=Point::Start; run();
+        orch.handleControls();
+        if (input==Signal::Clear) orch.settle();
+        else orch.drainShutdown();
+        CHECK_FALSE(orch._hasInFlightCommand || orch._resumeRequested);
+        LONGS_EQUAL(0,orch.commands.depth);
+        LONGS_EQUAL(9,orch._lastRetiredCmdNum);
+        LONGS_EQUAL(7,orch._lastExecutedCmdNum);
+        LONGS_EQUAL(0,releases);
+        LONGS_EQUAL(0,starts);
+    }
+}
+TEST(VacuumInterruption, RetainFirstFaultAndFailedStart) {
+    signalAtPoint=Signal::Fault;
+    point=Point::Travel; run();
+    CHECK(orch._regulatorFault.blocked());
+    CHECK(orch._regulatorFault.fault.reason==Reason::PressureSafety);
+    LONGS_EQUAL(0,orch._regulatorFault.fault.channel);
+    LONGS_EQUAL(8,orch._regulatorFault.fault.interrupted);
+    stopped();
+    setup();
+    failStart=true;
+    run();
+    CHECK(orch._regulatorFault.fault.reason==Reason::StartRejected);
+    stopped();
+}
+TEST(VacuumInterruption, SafetyLatchAndInactiveEditNeverAdvance) {
+    PressureSensor::instance()->safety=true;
+    run(); stopped();
+    CHECK(PressureSensor::instance()->safety);
+    CHECK(orch._paused);
+    setup();
+    Printer::instance()->timerFailed=true;
+    run(); stopped();
+    CHECK(Printer::instance()->timerFaulted());
+    setup();
+    r._vacuumMode=false;
+    run(O::CMD_REFUEL_VACUUM_SET_TARGET);
+    orch.dispatch();
+    LONGS_EQUAL(0,orch.executions);
+    LONGS_EQUAL(7,orch._lastExecutedCmdNum);
+}
+TEST(VacuumInterruption, DiagnosticDoesNotRetireEnclosingCommand) {
+    orch._activeOpcode=O::CMD_SELFTEST_START;
+    CHECK(r.exitVacuumMode(2075,1));
+    CHECK(orch._hasInFlightCommand);
+    LONGS_EQUAL(7,orch._lastExecutedCmdNum);
+    setup();
+    orch._activeOpcode=O::CMD_SELFTEST_START;
+    orch._selfTestAbortRequested=true;
+    CHECK_FALSE(r.exitVacuumMode(2075,1));
+    stopped();
+}
+TEST(VacuumInterruption, VentedTravelNeedsOrderedRecoveryAndFreshCommand) {
+    for (auto cmd : {O::CMD_REFUEL_VACUUM_ENTER,O::CMD_REFUEL_VACUUM_EXIT})
+    for (auto home : {O::CMD_HOME_REFUEL,O::CMD_HOME_PR_BOTH}) {
+        setup();
+        point=Point::Travel; run(cmd);
+        stopped();
+        orch.handleControls();
+        CHECK_FALSE(orch.vacuumAllows(home));
+        CHECK(orch._vacuumClearRequired && orch._vacuumHomeRequired);
+        CHECK_FALSE(orch._regulatorFault.blocked());
+        CHECK_FALSE(orch._interruptedCommandHome);
+        Printer::instance()->idle=false;
+        clear();
+        CHECK_FALSE(orch.vacuumAllows(home));
+        Printer::instance()->idle=true;
+        clear();
+        CHECK_FALSE(orch._paused || orch._vacuumClearRequired);
+        CHECK(orch.vacuumAllows(home));
+        CHECK(orch.vacuumAllows(O::CMD_HOME_Z) && orch.vacuumAllows(O::CMD_HOME_XY));
+        for (auto op : {O::CMD_REFUEL_VACUUM_ENTER,O::CMD_REFUEL_VACUUM_EXIT,
+                        O::CMD_REFUEL_VACUUM_SET_TARGET,O::CMD_PR_REFUEL,O::CMD_R_REG_START,
+                        O::CMD_DISPENSE})
+            CHECK_FALSE(orch.vacuumAllows(op));
+        CHECK_FALSE(orch.vacuumAllows(O::CMD_SELFTEST_START));
+        // An old successful outcome, reconnect, another Clear or a P-only home is insufficient.
+        orch._argsHomeR.outcome=Outcome::Succeeded;
+        CHECK(orch.hello());
+        orch._sessionResetRequested=false;
+        clear();
+        finishHome(O::CMD_HOME_PRINT);
+        CHECK(orch._vacuumHomeRequired);
+        finishHome(home);
+        CHECK_FALSE(orch._vacuumHomeRequired);
+        CHECK(orch.vacuumAllows(cmd));
+        CHECK_FALSE(r._active);
+        LONGS_EQUAL(0,starts);
+        LONGS_EQUAL(0,releases);
+        orch._hasInFlightCommand=true;
+        ++orch._currentCmdNum;
+        run(O::CMD_REFUEL_VACUUM_EXIT,2075);
+        CHECK(r._active);
+        LONGS_EQUAL(2075,r._target);
+        LONGS_EQUAL(1,starts);
+    }
+}
+TEST(VacuumInterruption, LateStopCannotApproveHome) {
+    for (auto input : {Signal::Pause, Signal::Shutdown, Signal::Clear, Signal::Fault}) {
+        setup();
+        point=Point::Settle; run();
+        orch.handleControls(); clear();
+        point=Point::Finish; signalAtPoint=input; inject(Point::Finish);
+        finishHome(O::CMD_HOME_REFUEL);
+        CHECK(orch._vacuumHomeRequired);
+        LONGS_EQUAL(7,orch._lastExecutedCmdNum);
+        CHECK_FALSE(orch.vacuumAllows(O::CMD_R_REG_START));
+    }
+}
+TEST(VacuumInterruption, FaultsDuringProtectiveTravelRemainFaults) {
+    for (auto expected : {Reason::TimerStopped,Reason::NoProgress,Reason::UnexpectedLimit,Reason::Endpoint}) {
+        setup();
+        failTimer=expected==Reason::TimerStopped;
+        freezeEdges=expected==Reason::NoProgress;
+        limitAbort=expected==Reason::UnexpectedLimit;
+        badEndpoint=expected==Reason::Endpoint;
+        point=Point::Travel; run();
+        CHECK(point==Point::None);
+        CHECK(orch._regulatorFault.fault.reason==expected);
+        CHECK(orch._regulatorFault.fault.phase==RegulatorMotion::Phase::SyringeReset);
+        stopped();
+    }
+}
+TEST(VacuumInterruption, StrongerControlsAbortTravel) {
+    for (auto input : {Signal::Clear, Signal::Shutdown, Signal::Session}) {
+        setup();
+        signalAtPoint=input; point=Point::Travel; run();
+        LONGS_EQUAL(1,travel);
+        CHECK(orch._regulatorFault.fault.reason==Reason::EarlyStop);
+        stopped();
+    }
+}
+TEST(VacuumInterruption, StopBetweenSelectionAndOwnershipPreservesControl) {
+    for (auto input : {Signal::Clear, Signal::Shutdown}) {
+        setup();
+        orch._hasInFlightCommand=false;
+        orch._currentCmdNum=7;
+        point=Point::Entry; signalAtPoint=input; inject(Point::Entry);
+        const int control=orch._inFlight.cmd;
+        Command cmd;
+        cmd.cmd=O::CMD_REFUEL_VACUUM_EXIT;
+        cmd.seq32=8;
+        orch.dispatchVacuum(cmd);
+        LONGS_EQUAL(control,orch._inFlight.cmd);
+        LONGS_EQUAL(7,orch._currentCmdNum);
+        CHECK_FALSE(orch._hasInFlightCommand);
+        LONGS_EQUAL(0,armed);
+        LONGS_EQUAL(0,targetWrites);
+    }
+}
+TEST(VacuumInterruption, PauseCannotTurnRealTravelFailureIntoAHomeRetry) {
+    point=Point::Travel;
+    badEndpoint=true;
+    run(O::CMD_REFUEL_VACUUM_ENTER);
+    CHECK(orch._regulatorFault.fault.reason==Reason::Endpoint);
+    CHECK(orch._regulatorFault.fault.phase==RegulatorMotion::Phase::VacuumPrep);
+    orch.handleControls();
+    LONGS_EQUAL(0,orch.executions);
+    LONGS_EQUAL(0,starts);
+}
+TEST(VacuumInterruption, ControlsOnEitherSideOfCommit) {
+    for (auto input : {Signal::Clear, Signal::Shutdown, Signal::Fault}) {
+        for (auto site : {Point::Start,Point::Publish,Point::Release,Point::Finish}) {
+            setup();
+            signalAtPoint=input; point=site; run();
+            CHECK(point==Point::None);
+            if (site==Point::Start) stopped();
+            else {
+                LONGS_EQUAL(8,orch._lastExecutedCmdNum);
+                LONGS_EQUAL(8,orch._lastRetiredCmdNum);
+                LONGS_EQUAL(1,starts);
+                LONGS_EQUAL(1,releases);
+                CHECK_FALSE(orch._hasInFlightCommand);
+            }
+        }
+    }
+}

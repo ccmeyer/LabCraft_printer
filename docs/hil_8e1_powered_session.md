@@ -41,6 +41,10 @@ work and recovery. Report failures separately. No measured saving yet.
 
 ## Frozen build for review
 
+**Historical build.** The image below predates the vacuum and regulator
+home fixes. Keep its reservation for replay. Use the
+[HIL-8E.3b.1 build record](hil_8e3b1_integration.md) for the next review.
+
 Select the integrated M9C.6 code with the HIL recorder and enlarged main
 stack. Preserve the inhibited-only reservation by building a separate Debug
 Pressure v3 image once. Use these exact bytes for any future C01 through C04

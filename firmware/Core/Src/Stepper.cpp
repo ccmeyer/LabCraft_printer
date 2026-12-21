@@ -67,6 +67,7 @@ static StepperLimitPolicy::HomeMoveStartKind homeMoveStartKind(
     case Stepper::DirectMoveStartStatus::Busy:
     case Stepper::DirectMoveStartStatus::InvalidRequest:
     case Stepper::DirectMoveStartStatus::PositionOutOfRange:
+    case Stepper::DirectMoveStartStatus::VacuumCanceled:
       return StepperLimitPolicy::HomeMoveStartKind::OtherFailure;
   }
   return StepperLimitPolicy::HomeMoveStartKind::OtherFailure;
@@ -576,13 +577,14 @@ Stepper::DirectMoveStartStatus Stepper::_moveWithInitialRate(
   LC_PROBE_START();
   _directMoveSnapshot.state = DirectMoveState::Running;
   bool armed = false;
+  bool vacuumCanceled = false;
   if (regulator) {
-    const bool canceled = HomeInterruptionPolicy::cancellationRequested(_homeCancelToken) ||
-        (vacuumMove && Orchestrator::vacuumInterrupted());
+    const bool canceled = HomeInterruptionPolicy::cancellationRequested(_homeCancelToken);
     const bool admitted = RegulatorMotion::mayArmTimer(
         stopGeneration != _regulatorStopGeneration, canceled, Orchestrator::regulatorBlocked(),
         _homeSequenceActive && Orchestrator::recoveringRegulators());
-    armed = admitted && HAL_TIM_Base_Start_IT(_htim) == HAL_OK;
+    vacuumCanceled = admitted && vacuumMove && Orchestrator::vacuumInhibited();
+    armed = admitted && !vacuumCanceled && HAL_TIM_Base_Start_IT(_htim) == HAL_OK;
     LC_PROBE_END(Arm);
   }
   taskEXIT_CRITICAL();
@@ -592,16 +594,18 @@ Stepper::DirectMoveStartStatus Stepper::_moveWithInitialRate(
     _togglesDone = 0u;
     DirectStepperProfile::abort(_directProfileState);
     taskENTER_CRITICAL();
-    _directMoveSnapshot.startStatus = DirectMoveStartStatus::Unavailable;
-    _directMoveSnapshot.state = DirectMoveState::Faulted;
-    _directMoveSnapshot.terminalReason = DirectMoveTerminalReason::StartRejected;
+    const auto status = vacuumCanceled ? DirectMoveStartStatus::VacuumCanceled : DirectMoveStartStatus::Unavailable;
+    _directMoveSnapshot.startStatus = status;
+    _directMoveSnapshot.state = vacuumCanceled ? DirectMoveState::Canceled : DirectMoveState::Faulted;
+    _directMoveSnapshot.terminalReason = vacuumCanceled ? DirectMoveTerminalReason::Canceled :
+                                                         DirectMoveTerminalReason::StartRejected;
     _directMoveSnapshot.endPosition = _pos;
     _directMoveSnapshot.emittedEdges = _directMoveEmittedOffset;
     if (resuming) ++_directMoveSnapshot.resumeStartFailures;
     _targetPos = _pos;
     taskEXIT_CRITICAL();
     xEventGroupSetBits(Orchestrator::getDoneEvents(), _doneBit);
-    return DirectMoveStartStatus::Unavailable;
+    return status;
   }
   return DirectMoveStartStatus::Started;
 }

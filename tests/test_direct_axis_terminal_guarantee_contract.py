@@ -33,10 +33,20 @@ def test_direct_gantry_commands_share_the_terminal_execution_helper():
 def test_paused_direct_move_retains_the_original_terminal_contract():
     stepper = _read("firmware/Core/Src/Stepper.cpp")
 
-    assert "_directMoveResumeSnapshot = paused" in stepper
-    assert "paused.targetPosition" in stepper
-    assert "_directMoveEmittedOffset + _totalToggles" in stepper
-    assert "Do not leave STEP asserted across a pause" in stepper
+    pause = stepper.split("void Stepper::pauseMove()", 1)[1].split("Stepper::resumeMove()", 1)[0]
+    resume = stepper.split("Stepper::resumeMove()", 1)[1].split("bool Stepper::stepIsLow()", 1)[0]
+    tick = stepper.split("void Stepper::_stepTick()", 1)[1]
+    complete = tick.split("if (rem == 0)", 1)[1].split("xEventGroupSetBitsFromISR(", 1)[0]
+
+    assert "++_directMoveSnapshot.pauseCleanupEdges;" in pause
+    assert "_stepPort->BSRR = static_cast<uint32_t>(_stepPin) << 16u;" in pause
+    assert "_directMoveEmittedOffset + _togglesDone;" in pause
+    assert "remainingMove(_pos, paused.targetPosition)" in resume
+    assert "_directMoveResumeSnapshot = paused;" in resume
+    assert "_directMoveEmittedOffset = resuming ? resumedFrom.emittedEdges : 0u;" in stepper
+    # Count observed edges across segments. The programmed count can mask lost edges.
+    assert tick.index("uint32_t done = _togglesDone;") < tick.index("if (rem == 0)")
+    assert "_directMoveSnapshot.emittedEdges = _directMoveEmittedOffset + done;" in complete
 
 
 def test_stepper_records_fault_before_signaling_direct_completion():

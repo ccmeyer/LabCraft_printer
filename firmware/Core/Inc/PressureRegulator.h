@@ -226,8 +226,12 @@ public:
   static void handleInnerLimitFromIsr(uint16_t pin);
 
 private:
+  bool canStart(bool clearSafetyFault);
+  void prepareStart(bool transportResume);
+  void wakeAfterStart();
+  bool commitVacuumTarget(int32_t target, bool vacuum, bool restart);
   RegulatorMotion::Reason moveAndVerify(int32_t target, uint32_t rate, CrashTaskId caller,
-                                       bool vacuumMove = false);
+                                       bool vacuumMove, bool& canceled);
   void motionFailed(RegulatorMotion::Phase phase, RegulatorMotion::Reason reason);
   RegulatorMotion::Progress _driveProgress{};
   PressureResponse::Vent _vent{};

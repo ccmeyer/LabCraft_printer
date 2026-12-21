@@ -889,6 +889,10 @@ void Printer::pauseDispense() {
 void Printer::resumeDispense() {
   if (Orchestrator::regulatorBlocked()) return;
   PrinterControlPolicy::requestResume(_control);
+  notifyDispenseTask();
+}
+
+void Printer::notifyDispenseTask() {
   if (_taskHandle) {
     xTaskNotifyGive(_taskHandle);
   }

@@ -47,6 +47,7 @@ public:
     InvalidRequest = 4u,
     PositionOutOfRange = 5u,
     LimitBlocked = 6u,
+    VacuumCanceled = 7u, // internal only, timer never armed
   };
 
   enum class DirectMoveState : uint8_t {

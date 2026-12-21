@@ -161,15 +161,30 @@ def test_regulator_interlock_guards_queue_waits_and_final_valve_admission():
     hello = _function_body(receive, "case CMD_HELLO:", "case CMD_GOODBYE:")
     assert "_regulatorFault.hello(" in hello and "_regulatorFault.blocked()" in hello
     assert "_regulatorFault.invalidate()" in _function_body(receive, "case CMD_GOODBYE:", "case CMD_PAUSE:")
-    assert "if (!_regulatorFault.blocked()) _resumeRequested = true;" in receive
+    resume = _function_body(receive, "case CMD_RESUME:", "case CMD_RECOVER_REGULATORS:")
+    assert resume.count("_resumeRequested = true;") == 1
+    assert (
+        "if (!_regulatorFault.blocked() && !_vacuumClearRequired && !_clearRequested && "
+        "!_shutdownRequested && !_clearing) _resumeRequested = true;"
+    ) in " ".join(resume.split())
     assert receive.rindex("_regulatorFault.blocked()") < receive.index("ACK_RESULT_BUSY")
     run = _function_body(source, "void Orchestrator::_run()", "void Orchestrator::executeCommand(")
     assert "_regulatorFault.cleared(clearSettled && !_autonomousHomeFailureRequested, _regulatorClearPending)" in run
-    assert "_paused = sessionDrain || !clearSettled || _regulatorFault.blocked()" in run
+    assert "if (!sessionDrain && clearSettled && !_shutdownRequested) _vacuumClearRequired = false;" in run
+    assert "_paused = _vacuumClearRequired || sessionDrain || !clearSettled || _regulatorFault.blocked();" in run
     assert run.index("if (_regulatorFault.blocked() || _sessionDrain != SessionDrain::None) continue;") < run.index("executeCommand(cmd)")
-    assert source.count("retireIfRegulatorsHealthy();") == 2
+    vacuum = _function_body(source, "void Orchestrator::retireVacuumCommandLocked(",
+                            "void Orchestrator::retireIfRegulatorsHealthy(")
+    assert "o->retireIfRegulatorsHealthy();" in vacuum
+    assert source.count("retireIfRegulatorsHealthy();") == 3
     retire = _function_body(source, "void Orchestrator::retireIfRegulatorsHealthy(", "void Orchestrator::performShutdown(")
-    assert retire.index("if (!_regulatorFault.blocked())") < retire.index("retireCurrentCommand(")
+    assert (
+        retire.index("if (!_regulatorFault.blocked())")
+        < retire.index("if (_vacuumHomeRequired &&")
+        < retire.index("!homeCommandSucceeded(")
+        < retire.index("_vacuumHomeRequired = false;")
+        < retire.index("retireCurrentCommand(")
+    )
     for signature, end in (("waitForBit(", "waitForBits("), ("waitForBits(", "drainAckQueue(")):
         wait = _function_body(source, "bool Orchestrator::" + signature, "Orchestrator::" + end)
         assert "return !_regulatorFault.blocked();" in wait

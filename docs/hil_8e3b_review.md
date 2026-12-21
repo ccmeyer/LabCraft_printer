@@ -1,5 +1,9 @@
 # HIL-8E.3b | Recovery application integrated, firmware on hold
 
+**Follow-up.** [HIL-8E.3b.1](hil_8e3b1_integration.md) reproduces the
+finding below and integrates the corrected firmware. The two preview
+builds in this earlier review remain excluded.
+
 **Decision.** Keep C01 through C04 and D03 closed. The application changes
 from M9C.8 and M9C.9 passed independent review. The M9C.10 preview passed
 the original vacuum checks. A separate test found that a stop can still

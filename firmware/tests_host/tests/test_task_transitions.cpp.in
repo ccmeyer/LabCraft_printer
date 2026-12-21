@@ -4,6 +4,7 @@
 #include "RegulatorPausePolicy.h"
 #include "HomeInterruptionPolicy.h"
 #include "PressureResponsePolicy.h"
+#include "OrchestratorCompletionPolicy.h"
 #include "CppUTest/TestHarness.h"
 
 namespace {
@@ -14,17 +15,28 @@ static uint32_t now;
 static void (*duringDelay)();
 static void (*duringHome)();
 static void (*beforeVent)();
+enum class Boundary { None, Dequeued, Owned, Admission, Notified, Vent, Timer, Moving, Between, Done };
+static void boundary(Boundary);
+static void homeTimer(CancellationToken*);
+enum class Point { None, Entry, Arm, Travel, Settle, Publish, Start, Release, Finish };
+static void inject(Point);
+static void leaveCritical();
+static int travel, settleSlices, armed, releases, starts, targetWrites, criticalDepth, checkIns;
+static bool failTimer, failStart, badEndpoint, limitAbort, freezeEdges;
 static uint32_t HAL_GetTick() { return now; }
 static void vTaskDelay(uint32_t ticks) {
+    LONGS_EQUAL(0,criticalDepth);
+    if (ticks==5) { ++travel; inject(Point::Travel); }
+    if (ticks==20) { ++settleSlices; inject(Point::Settle); }
     now += ticks;
     auto fn = duringDelay;
     duringDelay = nullptr;
     if (fn) fn();
 }
 #define LC_PRESSURE_PORTS 2
-#define taskENTER_CRITICAL()
-#define taskEXIT_CRITICAL()
-#define vTaskResume(x)
+#define taskENTER_CRITICAL() (++criticalDepth)
+#define taskEXIT_CRITICAL() leaveCritical()
+#define vTaskResume(x) do { LONGS_EQUAL(0,criticalDepth); ++starts; } while (0)
 #define vTaskSuspend(x)
 #define xTaskGetCurrentTaskHandle() nullptr
 #define __HAL_GPIO_EXTI_CLEAR_FLAG(x)
@@ -32,7 +44,10 @@ static void vTaskDelay(uint32_t ticks) {
 #define _holdWatchdog(...)
 #define _releaseWatchdog(...)
 #define _recordTelemetryEvent(...)
-#define Watchdog_CheckIn(...)
+#define Watchdog_CheckIn(...) (++checkIns)
+using CrashTaskId=int;
+constexpr int CRASH_TASK_NONE=0;
+#define sampleOrchStack(...)
 static bool watchdogReady;
 static int armAttempts;
 #define Watchdog_TaskReady() watchdogReady
@@ -56,32 +71,63 @@ struct Printer {
     bool clearTimerFaultIfIdle() { return idle; }
     bool idleForSensorDiagnostic() { return idle; }
     static Printer* instance() { static Printer p; return &p; }
-    bool timerFaulted() { return false; }
-    void resumeDispense() {}
+    bool timerFailed=false;
+    bool timerFaulted() { return timerFailed; }
+    void permitDispenseLocked() { inject(Point::Release); ++releases; }
+    void notifyDispenseTask() { LONGS_EQUAL(0,criticalDepth); }
+    void resumeDispense() { ++releases; }
     void pauseDispense() { if (beforeVent) beforeVent(); }
     void cancelDispense() {}
     bool hasReachedPauseBoundary() { return true; }
 };
 struct PressureSensor {
     static PressureSensor* instance() { static PressureSensor s; return &s; }
-    bool isSafetyFaultLatched(int) { return false; }
-    void clearSafetyFault(int) {}
+    bool safety=false;
+    bool isSafetyFaultLatched(int) { inject(Point::Start); return safety; }
+    void clearSafetyFault(int) { safety=false; }
     PressureControlSample getControlSample(int) { return {}; }
 };
 struct Stepper {
     static Stepper* stepperP() { static Stepper p; return &p; }
     static Stepper* stepperR() { static Stepper r; return &r; }
-    bool regulatorDriveIdle() { return true; }
+    enum class DirectMoveStartStatus { Started, Unavailable, VacuumCanceled };
+    enum class DirectMoveState { Running, Completed, LimitAborted };
+    enum class DirectMoveTerminalReason { Completed };
+    struct Snapshot {
+        DirectMoveState state;
+        DirectMoveTerminalReason terminalReason=DirectMoveTerminalReason::Completed;
+        int targetPosition=0,endPosition=0;
+        unsigned requestedEdges=0,emittedEdges=0;
+    };
+    int pos=0, target=0;
+    bool running=false;
+    bool regulatorDriveIdle() { return !running; }
+    bool isLimitAssertedForDiagnostics() { return false; }
+    static unsigned recommendedWaitTimeoutMs(unsigned,unsigned) { return 30000; }
+    DirectMoveStartStatus moveTo(bool,unsigned,unsigned,unsigned,bool);
+    Snapshot getLastDirectMoveSnapshot() {
+        if (travel<3 || freezeEdges) return {DirectMoveState::Running};
+        running=false;
+        if (limitAbort) return {DirectMoveState::LimitAborted};
+        pos=target;
+        return {DirectMoveState::Completed,DirectMoveTerminalReason::Completed,target,
+                pos+int(badEndpoint),100,100};
+    }
+    RegulatorMotion::Reason checkRegulatorProgress(RegulatorMotion::Progress& p,unsigned hz,bool) {
+        return p.check(now,running,!(failTimer && travel),freezeEdges ? 0 : travel+1,hz);
+    }
     void enableMotor() {}
-    void stop() {}
-    int getPosition() { return 0; }
+    void stop() { running=false; }
+    int getPosition() { return pos; }
     struct HomeDiagnosticSnapshot {
         enum class Phase { NotStarted, FinalBackoff = int(RegulatorMotion::Phase::FinalBackoff) };
         Phase phase{};
         RegulatorMotion::Reason failure{};
+        bool success=true;
     };
     HomeDiagnosticSnapshot getLastHomeDiagnosticSnapshot() { return {}; }
     Outcome home(int,int,int,CancellationToken* token) {
+        homeTimer(token);
         if (duringHome) duringHome();
         return token->requested ? Outcome::Canceled : Outcome::Succeeded;
     }
@@ -106,12 +152,25 @@ struct PressureRegulator {
     PressureResponse::Vent _vent{};
     PressureResponse::Monitor _response{};
     PressureResponse::Failure failure{};
-    void motionFailed(RegulatorMotion::Phase, RegulatorMotion::Reason) { FAIL("Unexpected motion fault"); }
+    void motionFailed(RegulatorMotion::Phase, RegulatorMotion::Reason);
     void pressureFailed(const PressureResponse::Evidence& e) { failure=e.failure; }
     int seedFromMeasurement(uint32_t) { return 1700; }
     int controlTargetRaw() { return _target; }
-    void updateRequestedTarget(int t) { _target=t; }
-    void cancelVacuumMode() {}
+    int _resetPos=500, _vacuumMinTarget=764, _maxTarget=6007;
+    void updateRequestedTarget(int t) {
+        if (t!=_minTarget) { inject(Point::Publish); ++targetWrites; }
+        _target=t;
+    }
+    void cancelVacuumMode();
+    bool canStart(bool);
+    void prepareStart(bool);
+    void wakeAfterStart();
+    bool commitVacuumTarget(int32_t,bool,bool);
+    RegulatorMotion::Reason moveAndVerify(int32_t,uint32_t,CrashTaskId,bool,bool&);
+    bool resetSyringe(CrashTaskId,bool);
+    bool enterVacuumModeAfterHome(int32_t,uint32_t,uint32_t,CrashTaskId);
+    bool setVacuumTargetSafe(int32_t);
+    bool exitVacuumMode(int32_t,CrashTaskId);
     bool isActive() { return _active; }
     void start(bool clear=true, bool transportResume=false);
     void resumeAfterPause();
@@ -131,6 +190,9 @@ struct Command {
     int cmd=0, seq8=1;
     uint32_t seq32=1, p1Len=4,p2Len=4,p3Len=4,p1=RegulatorMotion::HelloV1,p2=123,p3=0;
     bool hasSeq32=true;
+    uint32_t p1u() const { return p1; }
+    uint32_t p2u() const { return p2; }
+    uint32_t p3u() const { return p3; }
 };
 struct AckMessage {
     int ackCmd=0,seq8=0;
@@ -158,7 +220,8 @@ struct Orchestrator {
     enum class SessionDrain { None, Requested, Unsettled, Settled };
     SessionDrain _sessionDrain=SessionDrain::None;
     enum { CMD_SELFTEST_START=80 };
-    enum { CMD_HELLO=1, CMD_HELLO_ACK=2, CMD_BYE_ACK=3, CMD_CLEAR_ACK=4,
+    enum { CMD_PAUSE=96, CMD_CLEAR, CMD_GOODBYE, CMD_RESUME,
+           CMD_HELLO=1, CMD_HELLO_ACK=2, CMD_BYE_ACK=3, CMD_CLEAR_ACK=4,
            TRANSPORT_CAPABILITIES=1, TRANSPORT_CAP_REGULATOR_MOTION=2, TRANSPORT_CAP_DISPENSE_RESULT=4,
            pdPASS=1,pdTRUE=1,pdFALSE=0,WAIT_QUANTUM_MS=5,BIT_FLASH_DONE=1 };
     struct Lease { bool active() { return false; } void end() {} } _motionSessionLease, _pressureSessionLease;
@@ -178,14 +241,90 @@ struct Orchestrator {
     Queue<AckMessage>* _ackQueue=&acks;
     Queue<Command>* _cmdQueue=&commands;
     int executions=0;
-    static bool regulatorBlocked() { return false; }
-    static bool recoveringRegulators() { return false; }
+    using CmdType=int;
+    enum { CMD_HOME_X=5,CMD_HOME_Y,CMD_HOME_Z,CMD_HOME_XY,CMD_HOME_PRINT,CMD_HOME_REFUEL,
+           CMD_HOME_PR_BOTH,CMD_REFUEL_VACUUM_ENTER,CMD_REFUEL_VACUUM_EXIT,CMD_REFUEL_VACUUM_SET_TARGET,
+           CMD_ENABLE_MOTORS,CMD_DISABLE_MOTORS,CMD_R_REG_STOP,CMD_P_REG_STOP,CMD_STOP_FLASH,
+           CMD_GRIPPER_OFF,CMD_R_REG_START,CMD_PR_REFUEL,CMD_DISPENSE };
+    static Orchestrator* instance();
+    @VAC_PREDICATES@
+    bool _trackedWakeConsumed=false, _interruptedCommandHome=false, _restartingInterruptedHome=false;
+    bool _vacuumClearRequired=false, _vacuumHomeRequired=false, _vacuumTravelStarted=false;
+    bool vacuumAllows(CmdType) const;
+    bool freshHomeStopped() const;
+    void signalFreshHomeStop();
+    enum { BIT_HOME_R_DONE=2, BIT_HOME_P_DONE=4, CRASH_TASK_ORCH=1 };
+    using EventBits_t=int;
+    int _doneEvents=0;
+    @HOME_ARGS@
+    RegHomeTaskArgs _argsHomeR{},_argsHomeP{},_argsHomeX{},_argsHomeY{},_argsHomeZ{};
+    TaskHandle_t _taskHomeP=&ports[0], _taskHomeR=&ports[1];
+    PressureResponse::Evidence _pressureFailure{};
+    void reportRegulatorFault(uint8_t,RegulatorMotion::Phase,RegulatorMotion::Reason,
+                              const PressureResponse::Evidence* = nullptr);
+    bool realHome=false, immediateResume=false, deferPrint=false;
+    int control=0, workers=0, vents=0, timers=0;
+    Boundary stop=Boundary::None;
+    int receive(int op,uint32_t seq=994) {
+        Command cmd;
+        cmd.cmd=op; cmd.seq32=seq;
+        int* pxHigherPriorityTaskWoken=nullptr;
+        switch(op) {
+            @HOME_STOPS@
+            @HOME_CLEAR@
+            case CMD_RESUME: @HOME_RESUME@
+        }
+        return pdFALSE;
+    }
+    bool homeRestore=false, homeDone=true;
+    Outcome homeResult=Outcome::Succeeded;
+    void createHomeWorkers() { boundary(Boundary::Admission); }
+    void xEventGroupSetBits(int,int) {}
+    void xTaskNotifyGive(TaskHandle_t);
+    void runWorker(RegHomeTaskArgs*);
+    void startRegHomeAsync(PressureRegulator*,uint32_t,uint32_t,uint32_t,int,bool,bool=false);
+    bool enterRefuelVacuumModeWithAsyncHome(int32_t,uint32_t,uint32_t,bool*);
+    int _activeOpcode=0;
+    uint32_t _trackedSession=0, _activeSequence=0, _completedBeforeActive=0, _trackedCount=0;
+    Lifecycle _homeLifecycle{};
+    Command _lastPausedCmd{};
+    static bool isHomeCommand(CmdType);
+    bool homeCommandSucceeded(CmdType) const;
+    void latchHomeFailure(const char*) { FAIL("Unexpected home failure"); }
+    void pauseCurrent() { pausePressureRegulators(); }
+    void servicePause() { @VAC_PAUSE@ }
+    void retireIfRegulatorsHealthy();
+    void finish(Command cmd,bool commandCompleted,bool canceledVacuumHome=false);
+    void dispatchVacuum(const Command& cmd) {
+        boundary(Boundary::Dequeued);
+        @VAC_BEGIN@
+        inject(Point::Entry);
+        boundary(Boundary::Owned);
+        switch (cmd.cmd) {
+            @HOME_SINGLE@
+            @HOME_BOTH@
+            @VAC_CASES@
+            default: FAIL("unexpected command");
+        }
+        inject(Point::Finish);
+        boundary(Boundary::Done);
+        finish(cmd,commandCompleted,canceledVacuumHome);
+    }
+    void handleControls() {
+        for (int i=0;i<1;++i) {
+            servicePause();
+            @VAC_RESTART@
+                FAIL("unexpected ordinary resume");
+            }
+        }
+    }
+    void drainShutdown() { @VAC_BYE@ }
     void pausePressureRegulators();
     void resumePressureRegulators();
     void discardPressureRegulatorResume();
     void cancelActiveHomesForPause() {}
     void cancelCurrent() {}
-    void discardInterruptedHomes() { _homeFailureLatched=_regulatorFault.blocked(); }
+    void discardInterruptedHomes();
     void clearGantryMotionFailure() { _gantryMotionFailureLatched=false; }
     bool waitForHomesSettled(int) { return true; }
     void retireAcceptedPendingCommands();
@@ -198,9 +337,13 @@ struct Orchestrator {
     void drainAckQueue();
     bool pauseAwareDelayTicks(TickType_t&);
     int enqueueAckFromISR(AckMessage a, int*) { acks.item=a; ++acks.depth; return pdPASS; }
-    void executeCommand(Command) { ++executions; }
+    void executeCommand(Command cmd) { ++executions; if (realHome) dispatchVacuum(cmd); }
     void latchDispenseFailure() { FAIL("Unexpected timer failure"); }
-    void waitForBit(int) {}
+    bool waitForBit(int) { return homeDone; }
+    bool waitForBits(int) {
+        if (deferPrint && _argsHomeP.active) runWorker(&_argsHomeP);
+        return homeDone;
+    }
     int hello() {
         Command cmd;
         cmd.cmd=CMD_HELLO;
@@ -224,6 +367,7 @@ struct Orchestrator {
 @VALVES@
 @HOME@
 static Orchestrator* owner;
+Orchestrator* Orchestrator::instance() { return owner; }
 static int port;
 static void interruptHome() {
     CHECK(ports[port].cancelActiveHome());
@@ -421,6 +565,9 @@ TEST(TaskTransitions, Port1StepLimitAfter) { homeAcrossPause(1,Origin::StepLimit
 TEST(TaskTransitions, Port1InnerLimitBefore) { homeAcrossPause(1,Origin::InnerLimit,0); }
 TEST(TaskTransitions, Port1InnerLimitDuring) { homeAcrossPause(1,Origin::InnerLimit,1); }
 TEST(TaskTransitions, Port1InnerLimitAfter) { homeAcrossPause(1,Origin::InnerLimit,2); }
+
+#include "vacuum_interruption.inc"
+#include "fresh_home.inc"
 
 // Integrated recovery checks. Exercise real task transitions with deterministic
 // interleavings. There is no timer or device I/O in this host harness.

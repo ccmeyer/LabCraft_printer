@@ -253,6 +253,28 @@ the specific M4.5C retained print limit, use the separately authorized
 [attended regulator recovery](docs/pi_development_workflow_plan.md#retained-print-limit-recovery-on-lc-001).
 No other fault or customer machine is covered by this fixture procedure.
 
+### Pausing Printer Head Recovery
+
+On the HIL firmware candidate, **Pause** during a vacuum transition
+can leave the refuel syringe finishing one move that already started
+with the vent open. Keep clear. The paused indicator alone cannot
+confirm standstill or ambient pressure. If the initial home was canceled,
+**Resume** can restart that home. Once the controller holds a partially
+applied transition for clearing, **Resume** cannot replay it.
+
+After an interrupted transition, wait for movement to stop and check
+both pressure readings. Use **Clear Queue** and wait for confirmation.
+After vented travel the controller also requires a new regulator home.
+When both syringes can move and vent safely, select **Home Regulators**
+and wait for success before requesting recovery again. For a regulator
+fault, follow the recovery bar procedure above.
+
+If you pause that new home, **Resume** can restart homing. **Clear Queue**
+or disconnect cancels it. After cancellation, check the fixture and issue
+a new home when safe. Reconnecting alone leaves the requirement in place.
+See the [firmware review](docs/hil_8e3b1_integration.md) for the scope of
+the offline checks.
+
 ## Run Python Tests
 
 On this Windows checkout, use the repo virtual environment directly:

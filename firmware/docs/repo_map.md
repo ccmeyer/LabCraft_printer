@@ -197,6 +197,17 @@ Only in that build, the receive interrupt marks consecutive collector identity H
 
 ### Vacuum/gripper/valves
 
+- [Vacuum interruption and the required home](../../docs/hil_8e3b1_integration.md)
+  use `Orchestrator::vacuumAllows` for queue admission and `vacuumInhibited`
+  for new motion and pressure. `vacuumInterrupted` retains the checks for
+  cancellation and sensor validation. `PressureRegulator::commitVacuumTarget`
+  publishes the target and retires the command under the same lock.
+- `Orchestrator::freshHomeStopped` checks the handoff to each home worker
+  while the reference is missing. `signalFreshHomeStop` sets cancellation
+  tokens checked before vent opening and timer start. The task harness
+  covers [vacuum transitions](../tests_host/tests/vacuum_interruption.inc.in)
+  and [replacement homes](../tests_host/tests/fresh_home.inc.in).
+
 - `firmware/Core/Inc/Gripper.h`, `firmware/Core/Src/Gripper.cpp`
 - Key functions:
   - `Gripper::open`, `Gripper::close`, `Gripper::enableDeferredRefresh`, `Gripper::disableDeferredRefresh`, `Gripper::claimPendingRefreshAfterDispenseWithGateHeld`

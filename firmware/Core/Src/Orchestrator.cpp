@@ -275,7 +275,7 @@ void Orchestrator::retireAcceptedPendingCommands() {
 }
 
 void Orchestrator::applyPauseAfterWatermark() {
-    if (_regulatorFault.blocked() || _pauseAfterSeq32 == 0u) {
+    if (_regulatorFault.blocked() || _vacuumClearRequired || _pauseAfterSeq32 == 0u) {
         return;
     }
     if (_lastRetiredCmdNum < _pauseAfterSeq32) {
@@ -292,6 +292,40 @@ void Orchestrator::applyPauseAfterWatermark() {
     _pauseRequested = false;
     _pauseAfterSeq32 = 0u;
     _pauseWatermarkReached = true;
+}
+
+// Immediate controls have their own path. Do not queue pressure, dispensing
+// or diagnostic work behind an unverified home. The normal application Home
+// sequence uses Z, XY and both regulators. Home Regulators uses just BOTH.
+bool Orchestrator::vacuumAllows(CmdType cmd) const {
+  if (_vacuumClearRequired) return false;
+  if (!_vacuumHomeRequired) return true;
+  return cmd == CMD_HOME_REFUEL || cmd == CMD_HOME_PR_BOTH ||
+         cmd == CMD_HOME_Z || cmd == CMD_HOME_XY || cmd == CMD_HOME_PRINT ||
+         cmd == CMD_ENABLE_MOTORS || cmd == CMD_DISABLE_MOTORS ||
+         cmd == CMD_P_REG_STOP || cmd == CMD_R_REG_STOP ||
+         cmd == CMD_STOP_FLASH || cmd == CMD_GRIPPER_OFF;
+}
+
+// The required reference is an ordinary home. Unlike vacuumInhibited(),
+// the reference requirement itself must not veto its own replacement.
+bool Orchestrator::freshHomeStopped() const {
+  return _vacuumHomeRequired && _hasInFlightCommand &&
+      (_activeOpcode == CMD_HOME_REFUEL || _activeOpcode == CMD_HOME_PR_BOTH ||
+       _activeOpcode == CMD_HOME_PRINT) &&
+      (_paused || _pauseRequested || _clearRequested || _shutdownRequested ||
+       _sessionDrain != SessionDrain::None || _regulatorFault.blocked() ||
+       _autonomousHomeFailureRequested);
+}
+
+// RX interrupt or fault critical section. Admission publishes active and
+// resets the token under the same interrupt mask. Never stop hardware here.
+void Orchestrator::signalFreshHomeStop() {
+  if (!_vacuumHomeRequired || !_hasInFlightCommand) return;
+  if (_argsHomeP.active) _argsHomeP.cancelToken.requested = true;
+#if LC_PRESSURE_PORTS > 1
+  if (_argsHomeR.active) _argsHomeR.cancelToken.requested = true;
+#endif
 }
 
 BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigherPriorityTaskWoken) {
@@ -321,6 +355,7 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
                 _paused = true;
                 _resumeRequested = false;
                 _clearRequested = true;
+                signalFreshHomeStop();
                 if (_hasInFlightCommand && _inFlight.cmd == CMD_SELFTEST_START)
                   _selfTestAbortRequested = true;
                 return pdFALSE; // no HELLO_ACK until a retry after settlement
@@ -349,7 +384,7 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
 			    _autonomousHomeFailureRequested = true;
 			    retainedRegulatorFault.save(_regulatorFault.fault);
 			  }
-			  _paused = _homeFailureLatched || _gantryMotionFailureLatched ||
+			  _paused = _vacuumClearRequired || _homeFailureLatched || _gantryMotionFailureLatched ||
                         _dispenseFailureLatched || _regulatorFault.blocked();
 			  _pauseRequested = false;
 		  _seqEpoch=0; _lastSeq8=0; _currentCmdNum=0; _lastExecutedCmdNum=0;
@@ -388,6 +423,7 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
 		  _paused = true;
 		  _pauseRequested = true;
 		  _shutdownRequested = true;
+		  signalFreshHomeStop();
 		  AckMessage ack{};
 		  ack.ackCmd = CMD_BYE_ACK;
 		  ack.seq8 = cmd.seq8;
@@ -400,6 +436,8 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
 		  _regulatorFault.invalidate();
 		  _paused = true;
 		  _pauseRequested = true;
+		  if (_vacuumHomeRequired) _resumeRequested = false;
+		  signalFreshHomeStop();
 		  return pdFALSE;
 		case CMD_RESUME:
           if (_sessionDrain != SessionDrain::None) return pdFALSE;
@@ -419,7 +457,8 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
               _motionSessionLease.acknowledge(cmd.seq32, HAL_GetTick());
             return pdFALSE;
           }
-		  if (!_regulatorFault.blocked()) _resumeRequested = true;
+		  if (!_regulatorFault.blocked() && !_vacuumClearRequired && !_clearRequested &&
+		      !_shutdownRequested && !_clearing) _resumeRequested = true;
 		  return pdFALSE;
 	      case CMD_RECOVER_REGULATORS:
               if (_sessionDrain != SessionDrain::None) return pdFALSE;
@@ -434,8 +473,9 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
               if (_sessionDrain != SessionDrain::None) return pdFALSE;
 			  _regulatorClearPending = _regulatorFault.blocked() && cmd.hasSeq32 ? cmd.seq32 : 0;
 			  _regulatorFault.invalidate();
-			  _inFlight = cmd;
+			  if (!_shutdownRequested) _inFlight = cmd; // BYE_DONE still owns the shutdown sequence.
 	    	  _clearRequested = true;
+              signalFreshHomeStop();
 	    	  AckMessage ack{};
 	    	  ack.ackCmd = CMD_CLEAR_ACK;
 	    	  ack.seq8 = cmd.seq8;
@@ -495,7 +535,8 @@ BaseType_t Orchestrator::enqueueFromISR(const Command& cmd, BaseType_t* pxHigher
 	// A terminal gantry or dispense failure requires CMD_CLEAR. Keep the
 	// expected frontier fixed so no normal command can become accepted while
 	// the failure latch is active. Control commands were handled above.
-	if (_gantryMotionFailureLatched || _dispenseFailureLatched || _regulatorFault.blocked()) {
+	if (_gantryMotionFailureLatched || _dispenseFailureLatched || _regulatorFault.blocked() ||
+	    !vacuumAllows(cmd.cmd) || _shutdownRequested || _clearing || _clearRequested) {
 #if LC_PRODUCTION_DIAGNOSTICS
         // ACK this one fixed identity check out of band. No queue insertion,
         // work sequence credit, regulator receipt or ordinary command dispatch.
@@ -1337,6 +1378,7 @@ void Orchestrator::reportRegulatorFault(uint8_t channel, RegulatorMotion::Phase 
   o->_paused = true;
   o->_resumeRequested = false;
   o->_autonomousHomeFailureRequested = true;
+  o->signalFreshHomeStop();
   taskEXIT_CRITICAL();
 }
 
@@ -1654,7 +1696,7 @@ void Orchestrator::_run() {
 	  }
 	  if (_pauseRequested) {
 		    Logger::instance()->log("Run\r\n");
-	        _interruptedCommandHome = _hasInFlightCommand && isHomeCommand(_inFlight.cmd);
+	        _interruptedCommandHome = !_vacuumClearRequired && _hasInFlightCommand && isHomeCommand(_inFlight.cmd);
 	        if (_hasInFlightCommand) {
 	          _lastPausedCmd = _inFlight;
 	        }
@@ -1669,6 +1711,7 @@ void Orchestrator::_run() {
 	        }
 	      }
 
+	  if (_vacuumClearRequired || _clearRequested || _shutdownRequested) _resumeRequested = false;
 	  if (_resumeRequested) {
 		if (_dispenseFailureLatched || _regulatorFault.blocked()) {
 		    _resumeRequested = false;
@@ -1704,8 +1747,13 @@ void Orchestrator::_run() {
 			const Command restartCommand = _lastPausedCmd;
 			executeCommand(restartCommand);
 			_restartingInterruptedHome = false;
-			_resumeRequested = false;
-			if (!_homeFailureLatched && !_pauseRequested &&
+			// A new Pause cleared the previous Resume. Preserve only its
+			// own subsequent Resume until the next pause service pass.
+			taskENTER_CRITICAL();
+			if (!_vacuumHomeRequired || !_pauseRequested) _resumeRequested = false;
+			taskEXIT_CRITICAL();
+			if (!_homeFailureLatched && !_pauseRequested && !_clearRequested && !_shutdownRequested &&
+			    !_regulatorFault.blocked() &&
 			    _lastExecutedCmdNum == _currentCmdNum) {
 				_interruptedCommandHome = false;
 				resumePressureRegulators();
@@ -1847,7 +1895,8 @@ void Orchestrator::_run() {
         if (!sessionDrain && _clearRequested && !_shutdownRequested)
           _regulatorFault.cleared(clearSettled && !_autonomousHomeFailureRequested, _regulatorClearPending);
         _regulatorClearPending = 0;
-        _paused = sessionDrain || !clearSettled || _regulatorFault.blocked();
+        if (!sessionDrain && clearSettled && !_shutdownRequested) _vacuumClearRequired = false;
+        _paused = _vacuumClearRequired || sessionDrain || !clearSettled || _regulatorFault.blocked();
         _homeFailureLatched = retainedHomeFailure || !homesSettled || _regulatorFault.blocked();
         if (sessionDrain)
           _sessionDrain = clearSettled && !_flashInProgress ? SessionDrain::Settled : SessionDrain::Unsettled;
@@ -1913,7 +1962,6 @@ void Orchestrator::_run() {
         }
         if (_regulatorFault.blocked() || _sessionDrain != SessionDrain::None) continue;
         // We got a real command—execute it
-        _inFlight = cmd;
         CrashLog_SetActiveContext(CRASH_TASK_ORCH, static_cast<uint8_t>(cmd.cmd));
 #if LC_PRESSURE_QUALIFICATION == 1
         PressureProbe::latency(false, cmd.received);
@@ -1993,6 +2041,8 @@ void Orchestrator::recoverRegulators() {
       settled && !_shutdownRequested && !_clearRequested && !_pauseRequested && !_autonomousHomeFailureRequested);
   if (recovered) {
     retainedRegulatorFault.marker = 0;
+    // A genuine retained fault uses the stronger, verified two-port recovery.
+    _vacuumHomeRequired = false;
     _pressureFailure = {};
     _homeFailureLatched = false;
     _paused = false;
@@ -2012,11 +2062,15 @@ void Orchestrator::recoverRegulators() {
 /// factor out all your “case CMD_MOVE_X / CMD_LED / etc” into this:
 void Orchestrator::executeCommand(const Command &cmd) {
   bool commandCompleted = true;
+  bool canceledVacuumHome = false;
 	taskENTER_CRITICAL();
-	if (_regulatorFault.blocked() || _sessionDrain != SessionDrain::None) {
+	if (_regulatorFault.blocked() || _sessionDrain != SessionDrain::None ||
+	    _clearRequested || _shutdownRequested || !vacuumAllows(cmd.cmd)) {
 	  taskEXIT_CRITICAL();
 	  return;
 	}
+	_inFlight = cmd;
+	_vacuumTravelStarted = false;
 	_hasInFlightCommand = true;
 	if (isHomeCommand(cmd.cmd) && !_restartingInterruptedHome) {
 	  (void)HomeInterruptionPolicy::begin(_homeLifecycle, false);
@@ -2036,6 +2090,12 @@ void Orchestrator::executeCommand(const Command &cmd) {
   _trackedCount = _trackedSession ? uint16_t(cmd.p1) : 0;
   if (_trackedSession && cmd.seq32 == _lastAcceptedCmdNum) _undispatchedPairs = 0;
   _completedBeforeActive = _lastExecutedCmdNum;
+  // Pause in the dequeue gap still needs an owned command for explicit
+  // Resume. Clear, shutdown and session drain already won above.
+  if (freshHomeStopped()) {
+    taskEXIT_CRITICAL();
+    return;
+  }
   taskEXIT_CRITICAL();
   sampleOrchStack(ORCH_STACK_PHASE_CMD_START);
 //  _currentCmdNum = cmd.seq;
@@ -2367,7 +2427,7 @@ void Orchestrator::executeCommand(const Command &cmd) {
         case CMD_HOME_PRINT: {
           xEventGroupClearBits(_doneEvents, BIT_HOME_P_DONE);
           startRegHomeAsync(&PressureRegulator::regP(), cmd.p1, cmd.p2, cmd.p3, BIT_HOME_P_DONE,
-                            !_restartingInterruptedHome);
+                            !_restartingInterruptedHome && !_vacuumHomeRequired);
           commandCompleted = OrchestratorCompletionPolicy::didInterruptibleWaitComplete(waitForBit(BIT_HOME_P_DONE));
           break;
         }
@@ -2375,7 +2435,7 @@ void Orchestrator::executeCommand(const Command &cmd) {
 		#if (LC_PRESSURE_PORTS > 1)
 		  xEventGroupClearBits(_doneEvents, BIT_HOME_R_DONE);
 		  startRegHomeAsync(&PressureRegulator::regR(), cmd.p1, cmd.p2, cmd.p3, BIT_HOME_R_DONE,
-		                    !_restartingInterruptedHome);
+		                    !_restartingInterruptedHome && !_vacuumHomeRequired);
 		  commandCompleted = OrchestratorCompletionPolicy::didInterruptibleWaitComplete(waitForBit(BIT_HOME_R_DONE));
 		#else
 		  Logger::instance()->log("Legacy has no refuel channel");
@@ -2408,9 +2468,9 @@ void Orchestrator::executeCommand(const Command &cmd) {
 		#if (LC_PRESSURE_PORTS > 1)
 		  xEventGroupClearBits(_doneEvents, BIT_HOME_P_DONE | BIT_HOME_R_DONE);
 		  startRegHomeAsync(&PressureRegulator::regP(), fastHz, slowHz, backoff, BIT_HOME_P_DONE,
-		                    !_restartingInterruptedHome);
+		                    !_restartingInterruptedHome && !_vacuumHomeRequired);
 		  startRegHomeAsync(&PressureRegulator::regR(), fastHz, slowHz, backoff, BIT_HOME_R_DONE,
-		                    !_restartingInterruptedHome);
+		                    !_restartingInterruptedHome && !_vacuumHomeRequired);
 		  commandCompleted = OrchestratorCompletionPolicy::didInterruptibleWaitComplete(
 		      waitForBits(BIT_HOME_P_DONE | BIT_HOME_R_DONE)
 		  );
@@ -2539,7 +2599,7 @@ void Orchestrator::executeCommand(const Command &cmd) {
 				  if (!enterRefuelVacuumModeWithAsyncHome(
 				          targetRaw,
 				          prepPositionSteps,
-				          moveHz)) {
+				          moveHz, &canceledVacuumHome)) {
 				    Logger::instance()->log("[PReg] Refuel vacuum enter failed\r\n");
 				    commandCompleted = false;
 				  }
@@ -2760,6 +2820,34 @@ void Orchestrator::executeCommand(const Command &cmd) {
       	HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_13);
           break;
       }
+  if (!commandCompleted && !canceledVacuumHome &&
+      (cmd.cmd == CMD_REFUEL_VACUUM_ENTER || cmd.cmd == CMD_REFUEL_VACUUM_EXIT ||
+       cmd.cmd == CMD_REFUEL_VACUUM_SET_TARGET)) {
+      // No Resume path exists for partially applied vacuum work. Hold its
+      // sequence and the tail for cancellation, never successful retirement.
+      // A real fault owns its own retained evidence and recovery sequence.
+      taskENTER_CRITICAL();
+      if (!_regulatorFault.blocked()) {
+        _vacuumClearRequired = true;
+        if (_vacuumTravelStarted) _vacuumHomeRequired = true;
+        _paused = true;
+      }
+      _interruptedCommandHome = false;
+      _resumeRequested = false;
+      taskEXIT_CRITICAL();
+#if LC_PRESSURE_PORTS > 1
+      PressureRegulator::regR().cancelVacuumMode();
+#endif
+      return;
+  }
+  if (commandCompleted && !_hasInFlightCommand) {
+      // A vacuum transition published success with its final state change.
+      sampleOrchStack(ORCH_STACK_PHASE_CMD_DONE);
+      return;
+  }
+  // The done event can win a wait just as a stop arrives. Do not convert
+  // cooperative cancellation into a home fault or consume the reference.
+  if (freshHomeStopped()) return;
   if (commandCompleted && isHomeCommand(cmd.cmd) && !homeCommandSucceeded(cmd.cmd)) {
       latchHomeFailure("home_attempt_failed");
       commandCompleted = false;
@@ -2777,6 +2865,25 @@ void Orchestrator::executeCommand(const Command &cmd) {
   retireIfRegulatorsHealthy();
 }
 
+// The caller holds the same critical section as the pressure publication.
+// A diagnostic using these helpers still owns its enclosing self-test.
+void Orchestrator::retireVacuumCommandLocked() {
+  auto* o = instance();
+  if (!o->_hasInFlightCommand) return;
+  switch (o->_activeOpcode) {
+    case CMD_REFUEL_VACUUM_ENTER:
+      // The worker outcome was verified before vented preparation.
+      HomeInterruptionPolicy::noteOutcome(o->_homeLifecycle,
+          HomeInterruptionPolicy::Outcome::Succeeded, o->_homeLifecycle.generation);
+      break;
+    case CMD_REFUEL_VACUUM_EXIT:
+    case CMD_REFUEL_VACUUM_SET_TARGET:
+      break;
+    default: return;
+  }
+  o->retireIfRegulatorsHealthy();
+}
+
 void Orchestrator::retireIfRegulatorsHealthy() {
   taskENTER_CRITICAL();
   if (_trackedSession && (dispenseInterrupted(_trackedSession) || !_trackedWakeConsumed)) {
@@ -2784,6 +2891,16 @@ void Orchestrator::retireIfRegulatorsHealthy() {
     return;
   }
   if (!_regulatorFault.blocked()) {
+    if (_vacuumHomeRequired && (_activeOpcode == CMD_HOME_REFUEL || _activeOpcode == CMD_HOME_PR_BOTH)) {
+      // Only the normal, outcome-checked command completion can supply the
+      // new reference. A stale worker snapshot or an interrupted home cannot.
+      if (_paused || _pauseRequested || _clearRequested || _shutdownRequested ||
+          _vacuumClearRequired || !homeCommandSucceeded(static_cast<CmdType>(_activeOpcode))) {
+        taskEXIT_CRITICAL();
+        return;
+      }
+      _vacuumHomeRequired = false;
+    }
     OrchestratorCompletionPolicy::retireCurrentCommand(_currentCmdNum, _lastExecutedCmdNum, _lastRetiredCmdNum);
     _hasInFlightCommand = false;
   }
@@ -2840,6 +2957,9 @@ void Orchestrator::performShutdown(uint8_t byeSeq8, uint32_t byeSeq32, bool have
   }
 
   retireAcceptedPendingCommands();
+  _hasInFlightCommand = false;
+  _interruptedCommandHome = false;
+  _resumeRequested = false;
   _pauseAfterSeq32 = 0u;
   _pauseWatermarkReached = false;
   xEventGroupClearBits(_doneEvents,
@@ -3047,9 +3167,9 @@ void Orchestrator::startRegHomeAsync(PressureRegulator* r,
                                      uint32_t slowHz,
                                      uint32_t backoffSteps,
                                      EventBits_t doneBit,
-                                     bool restoreDispenseOnSuccess)
+                                     bool restoreDispenseOnSuccess,
+                                     bool vacuumHome)
 {
-  createHomeWorkers();
   TaskHandle_t*    handle = nullptr;
   RegHomeTaskArgs* args   = nullptr;
   const char*      name   = "HomePR";
@@ -3070,6 +3190,15 @@ void Orchestrator::startRegHomeAsync(PressureRegulator* r,
     return;
   }
 
+  // P may have run or faulted before dispatch reaches R. Skip even lazy
+  // creation for a stopped home. The done bit only wakes the waiter.
+  if (freshHomeStopped()) {
+    if (!args->active) args->outcome = HomeInterruptionPolicy::Outcome::NotStarted;
+    xEventGroupSetBits(_doneEvents, doneBit);
+    return;
+  }
+
+  createHomeWorkers();
   if (*handle == nullptr) {
     Logger::instance()->log("[HomePR] Worker unavailable for %s\r\n", name);
     reportRegulatorFault(r == &PressureRegulator::regP() ? 0 : 1,
@@ -3094,34 +3223,54 @@ void Orchestrator::startRegHomeAsync(PressureRegulator* r,
   args->backoffSteps = backoffSteps;
   args->doneBit      = doneBit;
   args->restoreDispenseOnSuccess = restoreDispenseOnSuccess;
+  // Admission after worker creation. Once handed off, normal cooperative
+  // home cancellation owns this worker through its terminal outcome.
+  taskENTER_CRITICAL();
+  if ((vacuumHome && vacuumInhibited()) || freshHomeStopped()) {
+    args->outcome = HomeInterruptionPolicy::Outcome::NotStarted;
+    taskEXIT_CRITICAL();
+    xEventGroupSetBits(_doneEvents, doneBit);
+    return;
+  }
   args->cancelToken.requested = false;
   ++args->cancelToken.generation;
   args->outcome = HomeInterruptionPolicy::Outcome::Running;
   args->active = true;
+  taskEXIT_CRITICAL();
   xTaskNotifyGive(*handle);
 }
 
 bool Orchestrator::enterRefuelVacuumModeWithAsyncHome(int32_t targetRaw,
                                                       uint32_t prepPositionSteps,
-                                                      uint32_t moveHz)
+                                                      uint32_t moveHz,
+                                                      bool* canceledHome)
 {
 #if (LC_PRESSURE_PORTS > 1)
-  if (vacuumInterrupted()) return false;
+  if (vacuumInhibited()) return false;
   if (_argsHomeR.active) {
     Logger::instance()->log("[PReg] Refuel vacuum enter refused: async home already running\r\n");
     return false;
   }
 
+  // The home worker must not resume the old pressure or release the printer
+  // between home success and the vented preparation move.
+  PressureRegulator::regR().pause();
   xEventGroupClearBits(_doneEvents, BIT_HOME_R_DONE);
+  if (vacuumInhibited()) return false;
   startRegHomeAsync(
       &PressureRegulator::regR(),
       PressureRegulator::kHomeFastHzDefault,
       PressureRegulator::kHomeSlowHzDefault,
       PressureRegulator::kHomeBackoffDefault,
-      BIT_HOME_R_DONE);
+      BIT_HOME_R_DONE, false, true);
 
   const bool homeDone = waitForBit(BIT_HOME_R_DONE);
   if (!homeDone) {
+    if (canceledHome && _pauseRequested && !vacuumInterrupted()) {
+      cancelActiveHomesForPause();
+      if (!waitForHomesSettled(100u)) latchHomeFailure("cancel_timeout");
+      else *canceledHome = _argsHomeR.outcome == HomeInterruptionPolicy::Outcome::Canceled;
+    }
     Logger::instance()->log("[PReg] Refuel vacuum enter interrupted during async home\r\n");
     return false;
   }

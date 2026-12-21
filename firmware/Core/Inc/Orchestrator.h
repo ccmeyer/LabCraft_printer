@@ -294,6 +294,14 @@ public:
            (o->_activeOpcode == CMD_SELFTEST_START && o->_hasInFlightCommand && o->_selfTestAbortRequested) ||
            o->_regulatorFault.blocked();
   }
+  // Admission only. Ordinary Pause must not change the sensor envelope.
+  static bool vacuumInhibited() {
+    const auto* o = instance();
+    return vacuumInterrupted() || o->_pauseRequested || o->_paused || o->_autonomousHomeFailureRequested ||
+           o->_vacuumClearRequired || o->_vacuumHomeRequired;
+  }
+  static void noteVacuumTravel() { instance()->_vacuumTravelStarted = true; }
+  static void retireVacuumCommandLocked();
   static bool recoveringRegulators() {
     return instance() && instance()->_regulatorFault.state == RegulatorMotion::Latch::State::Recovering;
   }
@@ -347,6 +355,12 @@ public:
   uint8_t   _lastSeq8             = 0;
 
   volatile bool _pauseRequested  = false;
+  volatile bool _vacuumClearRequired = false;
+  volatile bool _vacuumHomeRequired = false;
+  bool _vacuumTravelStarted = false;
+  bool vacuumAllows(CmdType cmd) const;
+  bool freshHomeStopped() const;
+  void signalFreshHomeStop();
   bool _pressurePauseDeferred = false;
   volatile bool _resumeRequested = false;
   volatile bool _clearRequested  = false;
@@ -525,11 +539,13 @@ public:
                          uint32_t slowHz,
                          uint32_t backoffSteps,
                          EventBits_t doneBit,
-                         bool restoreDispenseOnSuccess = true);
+                         bool restoreDispenseOnSuccess = true,
+                         bool vacuumHome = false);
 
   bool enterRefuelVacuumModeWithAsyncHome(int32_t targetRaw,
                                           uint32_t prepPositionSteps,
-                                          uint32_t moveHz);
+                                          uint32_t moveHz,
+                                          bool* canceledHome = nullptr);
 
 private:
   static Orchestrator* 	_instance;

@@ -104,6 +104,11 @@ public:
   /// Resume dispensing, picking up where we left off
   void resumeDispense();
 
+  // Vacuum transitions publish permission under the command lock, then
+  // notify the task outside it. Neither step starts a new dispense.
+  void permitDispenseLocked() { PrinterControlPolicy::requestResume(_control); }
+  void notifyDispenseTask();
+
   /// Stop & clear the current command entirely
   void cancelDispense();
 

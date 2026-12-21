@@ -1,0 +1,273 @@
+// Ordinary regulator homing after an interrupted vacuum move. Use the production
+// worker slots and tokens. Deliver controls before task-level stop service runs.
+namespace {
+@HOME_START@
+@HOME_DISCARD@
+@HOME_FAULT@
+
+static void boundary(Boundary here) {
+    auto& o=*owner;
+    if (!o.realHome || o.stop!=here) return;
+    LONGS_EQUAL(0,criticalDepth);
+    o.stop=Boundary::None;
+    if (o.control==O::CMD_HELLO) {
+        CHECK_FALSE(o.hello());
+    } else {
+        o.receive(o.control);
+        if (o.immediateResume) o.receive(O::CMD_RESUME);
+    }
+}
+
+void Orchestrator::xTaskNotifyGive(TaskHandle_t h) {
+    LONGS_EQUAL(0,criticalDepth);
+    auto* a=h==_taskHomeP ? &_argsHomeP : &_argsHomeR;
+    CHECK(a->active && a->outcome==Outcome::Running);
+    homeRestore=a->restoreDispenseOnSuccess;
+    if (!realHome) {
+        // The existing vacuum ENTER cases prescribe the preceding home outcome.
+        a->outcome=homeResult;
+        a->active=false;
+        if (!homeDone) _paused=_pauseRequested=true;
+        return;
+    }
+    ++workers;
+    LONGS_EQUAL(10000,a->fastHz);
+    LONGS_EQUAL(1000,a->slowHz);
+    LONGS_EQUAL(1000,a->backoffSteps);
+    if (h!=_taskHomeP || !deferPrint) runWorker(a);
+    if (h==_taskHomeP) boundary(Boundary::Between);
+}
+
+void Orchestrator::runWorker(RegHomeTaskArgs* a) {
+    boundary(Boundary::Notified);
+    @HOME_CALL@
+    a->active=false;
+}
+
+static void homeTimer(CancellationToken* token) {
+    auto& o=*owner;
+    if (!o.realHome) return;
+    auto& reg=token==&o._argsHomeP.cancelToken ? ports[0] : ports[1];
+    CHECK(reg._vent.open);
+    ++o.vents;
+    boundary(Boundary::Timer);
+    const auto* _homeCancelToken=token;
+    const bool _homeSequenceActive=true, vacuumMove=false;
+    const unsigned stopGeneration=0,_regulatorStopGeneration=0;
+    bool vacuumCanceled=false;
+    @VAC_ARM@
+    if (admitted && !vacuumCanceled) {
+        ++o.timers;
+        boundary(Boundary::Moving);
+    }
+}
+} // namespace
+
+TEST(VacuumInterruption, FreshHomeStopBeforeWorker) {
+    int late=0;
+    for (int op : {O::CMD_HOME_REFUEL,O::CMD_HOME_PR_BOTH})
+    for (int control : {O::CMD_PAUSE,O::CMD_CLEAR,O::CMD_GOODBYE})
+    for (auto when : {Boundary::Dequeued,Boundary::Owned,Boundary::Admission,Boundary::Between}) {
+        if (when==Boundary::Between && op!=O::CMD_HOME_PR_BOTH) continue;
+        prepareFresh();
+        requestHome(op,when,control);
+        stillHeld();
+        const int prior=when==Boundary::Between ? 1 : 0;
+        LONGS_EQUAL(orch.workers,orch.vents);
+        LONGS_EQUAL(orch.workers,orch.timers);
+        late+=orch.workers-prior;
+        CHECK(orch.workers>=prior);
+        if (control!=O::CMD_PAUSE) {
+            LONGS_EQUAL(control,orch._inFlight.cmd);
+            LONGS_EQUAL(994,orch._inFlight.seq32);
+        }
+    }
+    LONGS_EQUAL(0,late);
+}
+
+TEST(VacuumInterruption, FreshHomeStopBeforeVent) {
+    for (int op : {O::CMD_HOME_REFUEL,O::CMD_HOME_PR_BOTH})
+    for (auto when : {Boundary::Notified,Boundary::Vent})
+    for (int control : {O::CMD_PAUSE,O::CMD_CLEAR,O::CMD_GOODBYE,O::CMD_HELLO}) {
+        prepareFresh();
+        requestHome(op,when,control);
+        LONGS_EQUAL(0,orch.vents);
+        LONGS_EQUAL(0,orch.timers);
+        LONGS_EQUAL(1,orch.workers);
+        CHECK((op==O::CMD_HOME_REFUEL?orch._argsHomeR:orch._argsHomeP).outcome==Outcome::Canceled);
+        stillHeld();
+    }
+}
+
+TEST(VacuumInterruption, FreshHomeStopAfterVent) {
+    for (int op : {O::CMD_HOME_REFUEL,O::CMD_HOME_PR_BOTH})
+    for (auto when : {Boundary::Timer,Boundary::Moving})
+    for (int control : {O::CMD_PAUSE,O::CMD_CLEAR,O::CMD_GOODBYE,O::CMD_HELLO}) {
+        prepareFresh();
+        requestHome(op,when,control);
+        LONGS_EQUAL(1,orch.vents);
+        LONGS_EQUAL(when==Boundary::Moving,orch.timers);
+        LONGS_EQUAL(1,orch.workers);
+        CHECK((op==O::CMD_HOME_REFUEL?orch._argsHomeR:orch._argsHomeP).outcome==Outcome::Canceled);
+        stillHeld();
+    }
+}
+
+TEST(VacuumInterruption, FreshHomeRequiresNewSuccessOnResume) {
+    for (int op : {O::CMD_HOME_REFUEL,O::CMD_HOME_PR_BOTH})
+    for (bool immediate : {false,true})
+    for (auto when : {Boundary::Dequeued,Boundary::Owned,Boundary::Moving,Boundary::Between,Boundary::Done}) {
+        if (when==Boundary::Between && op!=O::CMD_HOME_PR_BOTH) continue;
+        prepareFresh();
+        orch.immediateResume=immediate;
+        requestHome(op,when,O::CMD_PAUSE);
+        stillHeld();
+        CHECK(orch._hasInFlightCommand && orch._pauseRequested);
+        const int prior=orch.workers;
+        if (!immediate) {
+            orch.handleControls();
+            CHECK(orch._interruptedCommandHome && orch._paused);
+            stillHeld();
+            orch.receive(O::CMD_RESUME);
+        }
+        orch.handleControls();
+        LONGS_EQUAL(prior+(op==O::CMD_HOME_PR_BOTH?2:1),orch.workers);
+        LONGS_EQUAL(10,orch._lastExecutedCmdNum);
+        LONGS_EQUAL(10,orch._lastRetiredCmdNum);
+        CHECK_FALSE(orch._hasInFlightCommand || orch._vacuumHomeRequired || orch._paused || r._active);
+        CHECK(orch.vacuumAllows(O::CMD_DISPENSE));
+        LONGS_EQUAL(0,releases);
+    }
+}
+
+TEST(VacuumInterruption, FreshHomeRepeatedClearAndDisconnectCancelTail) {
+    for (int control : {O::CMD_PAUSE,O::CMD_GOODBYE,O::CMD_CLEAR,O::CMD_HELLO}) {
+        prepareFresh();
+        orch.immediateResume=control==O::CMD_PAUSE;
+        requestHome(O::CMD_HOME_PR_BOTH,Boundary::Between,control);
+        orch.commands.depth=1;
+        orch._lastAcceptedCmdNum=11;
+        if (control!=O::CMD_HELLO) {
+            orch.receive(O::CMD_CLEAR,995);
+            orch.receive(O::CMD_CLEAR,996);
+            LONGS_EQUAL(control==O::CMD_GOODBYE?994:996,orch._inFlight.seq32);
+        }
+        orch.handleControls();
+        orch.settle();
+        if (control==O::CMD_GOODBYE) {
+            LONGS_EQUAL(994,orch._inFlight.seq32);
+            orch.drainShutdown();
+            orch._shutdownRequested=false;
+        }
+        stillHeld();
+        LONGS_EQUAL(11,orch._lastRetiredCmdNum);
+        LONGS_EQUAL(0,orch.commands.depth);
+        LONGS_EQUAL(1,orch.workers);
+        CHECK_FALSE(orch._interruptedCommandHome || orch._hasInFlightCommand || orch._resumeRequested);
+        CHECK(orch.hello());
+        CHECK_FALSE(orch.vacuumAllows(O::CMD_R_REG_START) || orch.vacuumAllows(O::CMD_DISPENSE));
+        requestHome(O::CMD_HOME_REFUEL,Boundary::None,0,1);
+        LONGS_EQUAL(1,orch._lastExecutedCmdNum);
+        CHECK(orch.vacuumAllows(O::CMD_DISPENSE));
+    }
+}
+
+TEST(VacuumInterruption, FreshHomeWorkerUnavailableRetainsFirstFailure) {
+    for (int channel : {0,1}) {
+        prepareFresh();
+        (channel?orch._taskHomeR:orch._taskHomeP)=nullptr;
+        requestHome(O::CMD_HOME_PR_BOTH);
+        LONGS_EQUAL(channel,orch.workers);
+        CHECK(orch._regulatorFault.blocked());
+        CHECK(orch._autonomousHomeFailureRequested);
+        orch.receive(O::CMD_CLEAR);
+        orch.settle();
+        CHECK(orch.hello());
+        const auto& f=orch._regulatorFault.fault;
+        CHECK(f.reason==Reason::StartRejected);
+        LONGS_EQUAL(channel,f.channel);
+        LONGS_EQUAL(10,f.interrupted);
+        LONGS_EQUAL(7,f.lastCompleted);
+        CHECK(orch._paused && orch._vacuumHomeRequired);
+    }
+}
+
+TEST(VacuumInterruption, FreshHomeFaultAfterControlKeepsOriginalOwner) {
+    for (int control : {O::CMD_PAUSE,O::CMD_CLEAR,O::CMD_GOODBYE}) {
+        prepareFresh();
+        orch.immediateResume=true;
+        duringHome=[] {
+            owner->reportRegulatorFault(0,RegulatorMotion::Phase::FinalBackoff,Reason::NoProgress);
+        };
+        requestHome(O::CMD_HOME_PR_BOTH,Boundary::Moving,control);
+        stillHeld();
+        LONGS_EQUAL(1,orch.workers);
+        CHECK(orch._regulatorFault.blocked() && orch._autonomousHomeFailureRequested);
+        CHECK_FALSE(orch._resumeRequested);
+        const auto& f=orch._regulatorFault.fault;
+        CHECK(f.reason==Reason::NoProgress && f.phase==RegulatorMotion::Phase::FinalBackoff);
+        LONGS_EQUAL(O::CMD_HOME_PR_BOTH,f.opcode);
+        LONGS_EQUAL(10,f.interrupted);
+        LONGS_EQUAL(7,f.lastCompleted);
+    }
+}
+
+TEST(VacuumInterruption, FreshHomePrintWaitingWhenRefuelStops) {
+    for (int control : {O::CMD_PAUSE,O::CMD_CLEAR,O::CMD_GOODBYE,O::CMD_HELLO})
+    for (auto when : {Boundary::Between,Boundary::Notified,Boundary::Vent,Boundary::Timer,Boundary::Moving}) {
+        prepareFresh();
+        orch.deferPrint=true;
+        requestHome(O::CMD_HOME_PR_BOTH,when,control);
+        LONGS_EQUAL(when==Boundary::Between?1:2,orch.workers);
+        LONGS_EQUAL(when==Boundary::Timer || when==Boundary::Moving,orch.vents);
+        LONGS_EQUAL(when==Boundary::Moving,orch.timers);
+        CHECK(orch._argsHomeP.outcome==Outcome::Canceled);
+        CHECK(orch._argsHomeR.outcome==(when==Boundary::Between?Outcome::NotStarted:Outcome::Canceled));
+        stillHeld();
+    }
+}
+
+TEST(VacuumInterruption, FreshHomeStopBeforeMissingSecondWorkerIsNoAttempt) {
+    prepareFresh();
+    orch._taskHomeR=nullptr;
+    requestHome(O::CMD_HOME_PR_BOTH,Boundary::Between,O::CMD_PAUSE);
+    CHECK_FALSE(orch._regulatorFault.blocked());
+    CHECK(orch._argsHomeR.outcome==Outcome::NotStarted);
+    stillHeld();
+}
+
+TEST(VacuumInterruption, FreshHomePauseSupersedesOldResumeButKeepsNewOneOnRetry) {
+    prepareFresh();
+    orch.receive(O::CMD_RESUME);
+    requestHome(O::CMD_HOME_PR_BOTH,Boundary::Owned,O::CMD_PAUSE);
+    orch.handleControls();
+    CHECK(orch._interruptedCommandHome && orch._paused);
+    LONGS_EQUAL(0,orch.workers);
+    orch.stop=Boundary::Between;
+    orch.immediateResume=true;
+    orch.receive(O::CMD_RESUME);
+    orch.handleControls(); // a second Pause with its own Resume during retry
+    stillHeld();
+    LONGS_EQUAL(1,orch.workers);
+    CHECK(orch._pauseRequested && orch._resumeRequested);
+    orch.handleControls();
+    LONGS_EQUAL(3,orch.workers);
+    LONGS_EQUAL(10,orch._lastExecutedCmdNum);
+    CHECK(orch.vacuumAllows(O::CMD_DISPENSE));
+    LONGS_EQUAL(0,releases);
+}
+
+TEST(VacuumInterruption, FreshHomeOrderedAndOrdinaryControls) {
+    for (int op : {O::CMD_HOME_REFUEL,O::CMD_HOME_PR_BOTH}) {
+        prepareFresh();
+        requestHome(O::CMD_HOME_PRINT);
+        CHECK_FALSE(orch.vacuumAllows(O::CMD_DISPENSE));
+        requestHome(op,Boundary::None,0,11);
+        LONGS_EQUAL(11,orch._lastExecutedCmdNum);
+        CHECK(orch.vacuumAllows(O::CMD_DISPENSE));
+        LONGS_EQUAL(0,releases);
+        requestHome(op,Boundary::None,0,12);
+        LONGS_EQUAL(12,orch._lastExecutedCmdNum);
+        LONGS_EQUAL(op==O::CMD_HOME_REFUEL?1:2,releases);
+    }
+}
