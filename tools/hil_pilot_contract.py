@@ -328,8 +328,14 @@ C02_REVIEW = dict(session="f9e0b777-533b-4983-a8b1-a42f603a8378",
                   report="d0f23ebbbda023e5f67f49c2eec8b4fb8f6b9367405d6d11617bb1b87a9767fe",
                   state="e3ff90342fa7b322b9b8844a36452c27e9a7fd8c1350e3366b76edf7867d09f2",
                   replay="fbddb65d622e4405a318f6c2951195c3017c00a6c8bab26508c85ad9ad34f8db")
-# Only a separate owner review of a passing C03 may supply a C04 predecessor.
-C03_REVIEW = None
+# C03 passed on this exact v4 image. See the C03 review in docs/pi_development_workflow_plan.md.
+C03_REVIEW = dict(session="f9d6187b-47bf-4ce4-8649-67cf1365c1f0",
+                  commit="809675beceaa2df88ee0080c34e8d23c84f9fbaa",
+                  image="ebd9c4cb7843f95cfdb830293a56b75007e95c509adffe3018a8456fbbaee397",
+                  grant="780f57da815eb99be7c9c9b412d2ea9ea22070a86ae9bc714dc4ee8d7bf5bbb9",
+                  report="0f1a0694f38692f15e25bf718019b41f19171a88e410acd71c900d7b8b72581c",
+                  state="020001a495f635be333028fceaaa13174d37e32560a5280b2f6ca9563126945b",
+                  replay="291ea29f9b5187fa70e0878577f11cec33203c0575662ecdb29d8ad3508d1352")
 # Never release the previous C01/C02 build to standalone pilots.
 RETIRED_C01_IMAGE = "3a57e9dea37aa0069d9163b4e644e7a6093f3bf7f0792c657468c3d57f29ef4e"
 # Bind powered review independently of future changes to the passive build.

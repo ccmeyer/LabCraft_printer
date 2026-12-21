@@ -1611,7 +1611,7 @@ cannot admit a machine run.
 | Case | Timed choice | Required predecessor | Only permitted work |
 | --- | --- | --- | --- |
 | C03 | `--c03-candidate` | [Owner-reviewed C02](hil_8e7g_c02.md#c02-qualification-decision) | Home both, exercise independent targets, stop and restart, enter dry refuel vacuum once, return to ambient and +0.5 psi, then stop. Zero dispense starts. |
-| C04 | `--c04-candidate` | Owner-reviewed C03 pass and verified restoration | Home both, preset 1.0/0.5 psi, enable, set 1,300/3,000 µs and request 200 dry pairs at 20 Hz once. |
+| C04 | `--c04-candidate` | [Reviewed C03 pass and verified restoration](#c03-review-for-c04) | Home both, preset 1.0/0.5 psi, enable, set 1,300/3,000 µs and request 200 dry pairs at 20 Hz once. |
 
 1. Start from a clean integration commit with all pins empty. Stage only
    the [reviewed v4 image](hil_8e7g_c02.md#reviewed-c01) on a separate
@@ -1661,6 +1661,26 @@ cannot admit a machine run.
    and any timing flags. Every rejected app sample fails. Review C03
    before preparing C04. On interruption use the [original transaction](#pi-session-ownership-expiry-and-reconnect).
    Unverified restoration blocks application use.
+
+#### C03 review for C04
+
+On 21 December 2026, Conary attended LC-001 session
+`f9d6187b-47bf-4ce4-8649-67cf1365c1f0` on bench commit
+`809675beceaa2df88ee0080c34e8d23c84f9fbaa`. All 15 commands and 11
+checks passed. The final three readings at the −1 psi vacuum setting
+were −0.880, −0.908 and −0.922 psi, within the existing 120-count
+observation limit. Both channels recorded zero rejected samples and
+zero dispense starts. The independent replay matched the journal
+receipt and all eight original Pi files. No timing flags remained.
+
+The Pi closed the session after restoring v1.3.1 at revision 764.
+Release SAFE passed 30/30 and normal access returned. Conary reported
+normal sound and no intervention and requested C04. This satisfies
+the C03 prerequisite only for the same Pressure v4 image. The
+[review record](../tools/hil_pilot_contract.py) binds the session,
+commit, image, grant, journal, released state and replay. C04 still
+requires its own image-only stage, owner-approved pin, preflight and
+attended grant.
 
 ### Inhibited pair on LC-001
 
