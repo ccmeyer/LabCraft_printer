@@ -10,23 +10,42 @@ from ..app_mcu_report import evidence_bytes
 from .. import app_pressure_report as reference
 
 
-def run_peer(plan, folder, *, permit=None, stream=None):
-    """Run one fresh in-memory peer. A session supplies its own write fence."""
+def _environment(folder):
+    """Create the same offscreen app and isolated model for every offline peer."""
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     interface = str(Path(__file__).resolve().parents[3] / "FreeRTOS-interface")
     if interface not in sys.path:
         sys.path.insert(0, interface)
     from PySide6.QtWidgets import QApplication
-    from Controller import Controller
     from Model import Model
+    from .. import app_mcu_suite as suite
+
+    app = QApplication.instance() or QApplication([])
+    model = Model(profile=suite.UART_PROFILE, config_root=folder / "config",
+                  experiments_root=folder / "experiments", calibration_memory_root=folder / "memory")
+
+    return app, model
+
+
+def simulate_dry(profile, folder):
+    from . import dry
+    recipe = dry.plan(profile)
+    app, model = _environment(folder)
+    from tests.fakes.dry_regulators import run
+    events = run(app, model, recipe, folder)
+    with (folder / "dry.json").open("xb") as stream:
+        stream.write(evidence_bytes(dict(**dry.identity(profile), events=events)))
+
+
+def run_peer(plan, folder, *, permit=None, stream=None):
+    """Run one fresh in-memory peer. A session supplies its own write fence."""
+    app, model = _environment(folder)
+    from Controller import Controller
     from tests.fakes.pressure_board import PressureBoard
     from .. import app_mcu_suite as suite, app_pressure as pressure
 
-    app = QApplication.instance() or QApplication([])
     board = PressureBoard()
     trace = suite.Trace(stream)
-    model = Model(profile=suite.UART_PROFILE, config_root=folder / "config",
-                  experiments_root=folder / "experiments", calibration_memory_root=folder / "memory")
 
     def open_peer(*args, **kwargs):
         permit.check()

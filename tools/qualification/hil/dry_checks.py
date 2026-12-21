@@ -1,0 +1,194 @@
+"""Independent replay of synthetic dry runs. No Qt, device or operator authority."""
+
+from .. import app_pressure_report as app
+from ..app_mcu_report import STATUS_FIELDS, evidence_bytes
+from . import dry
+from .batch import require
+from .evidence import _load
+from .replay import app_observations
+
+
+def _chunks(rows):
+    return ([e for e in rows if "cmd_depth" in e], [e for e in rows if "P" in e])
+
+
+def initial(events):
+    frames = [e for e in events if e["kind"] == "status"]
+    for row in frames:
+        app.check_status(row, events[0]["session"])
+    require(app.settled(app.Step("initial", (), False, dry.AMBIENT), frames, 0, None),
+            "Initial dry fixture is not ambient and idle")
+
+
+def before_control(rows, name, seq, session):
+    paused = name == "RESUME"
+    if paused:
+        boundary = next(i for i, e in enumerate(rows) if e["kind"] == "tx_PAUSE")
+        before = _chunks(rows[:boundary])[1][-1]
+        rows = rows[boundary + 1:]
+        require(all(e["kind"] == "status" for e in rows), "Command during pause")
+    else:
+        require([e["seq"] for e in rows if e["kind"] == "accepted"] == [seq], "Correction not acknowledged")
+    pressure, position = _chunks(rows)
+    require(min(len(pressure), len(position)) >= 3
+            and all(e["Tar_print"] == app.PRESET and app.REFUEL < e["Pressure_P"] < app.PRESET - 44
+                    for e in pressure), "Expected an unfinished print correction before " + name)
+    for e in pressure + position:
+        require(e["Transport_paused"] == int(paused) and e["Current_command"] == e["Last_accepted"] == seq
+                and e["Last_completed"] == e["Last_retired"] == seq - 1,
+                "Missing pause state or target no longer pending")
+        # The generic app check requires running transport. Check that one bit
+        # above and all other health fields here without modifying the trace.
+        app.check_status(dict(e, Transport_paused=0), session)
+    require(all(e["print_active"] == e["refuel_active"] == int(not paused) for e in position),
+            "Regulators did not follow pause")
+    require(all(e["Tar_refuel"] == app.REFUEL and abs(e["Pressure_R"] - app.REFUEL) <= 44
+                and e["drop_total"] == e["drop_remain"] == e["cmd_depth"] == 0
+                for e in pressure), "Peer drift or unexpected work during correction")
+    if paused:
+        require(all((e["P"], e["R"]) == (before["P"], before["R"]) for e in position),
+                "Paused position changed")
+
+
+def _controls(rows, seq, session):
+    controls = [(i, e) for i, e in enumerate(rows) if e["kind"] in ("tx_PAUSE", "tx_RESUME")]
+    require([(e["kind"], e["seq"]) for i, e in controls] == [("tx_PAUSE", 0), ("tx_RESUME", 0)],
+            "Missing or reordered correction controls")
+    for index, event in controls:
+        before_control(rows[:index], event["kind"][3:], seq, session)
+    return rows[controls[-1][0] + 1:]
+
+
+def settled(stage, rows, seq):
+    frames = [e for e in rows if e["kind"] == "status"]
+    app.check_window(stage.expected, frames)
+    require(app.settled(stage.expected, frames, seq, None), "Unsettled " + stage.expected.name)
+
+
+def hold_samples(step, frames, seq):
+    pressure, position = _chunks(frames)
+    require(min(len(pressure), len(position)) >= 3, "Insufficient dwell samples")
+    # The synthetic peer settles immediately after the last ACK/resume.
+    # No sliding restart after a bad sample, no credit for pre-settlement time.
+    for chunk in (pressure, position):
+        require(all(all(e[k] == seq for k in STATUS_FIELDS[1:5]) for e in chunk), "Stale dwell sequence")
+        require(all(0 < b["at_ns"] - a["at_ns"] <= 85_000_000 for a, b in zip(chunk, chunk[1:])),
+                "Dwell sample gap")
+    require(all(app.empty(e) and (e["Tar_print"], e["Tar_refuel"]) == step.targets
+                and abs(e["Pressure_P"] - step.targets[0]) <= 44
+                and abs(e["Pressure_R"] - step.targets[1]) <= (120 if step.name == "vacuum" else 44)
+                for e in pressure), "Pressure outside hold band")
+    require(all(e["print_active"] == e["refuel_active"] == 1 for e in position),
+            "Regulation interrupted during hold")
+    require(len({(e["P"], e["R"]) for e in position}) == 1, "Unexpected travel during synthetic hold")
+    return pressure, position
+
+
+def _hold(stage, rows, seq):
+    step = stage.expected
+    start = max(i for i, e in enumerate(rows) if e["kind"] in ("accepted", "tx_RESUME"))
+    pressure, position = hold_samples(step, rows[start + 1:], seq)
+    ready = max(pressure[2]["at_ns"], position[2]["at_ns"])
+    end = min(pressure[-1]["at_ns"], position[-1]["at_ns"])
+    require(ready - rows[0]["at_ns"] <= (step.timeout - stage.hold_s) * 10**9,
+            "Late settling before dwell")
+    require(end - ready >= stage.hold_s * 10**9, "Short dwell after settling")
+    return dict(hold_ms=(end - ready) // 10**6, samples=len(pressure),
+                pressure_range={key: [min(e[key] for e in pressure), max(e[key] for e in pressure)]
+                                for key in ("Pressure_P", "Pressure_R")})
+
+
+def stage_result(stage, rows, seq, previous, session):
+    step = stage.expected
+    require(rows and rows[-1]["at_ns"] - rows[0]["at_ns"] <= step.timeout * 10**9,
+            "Dry stage deadline exceeded " + step.name)
+    running = _controls(rows, seq, session) if stage.pause_correction else rows
+    pressure, position = _chunks(rows)
+    numbers = list(range(seq - len(step.commands) + 1, seq + 1))
+    require([e["seq"] for e in rows if e["kind"] == "accepted"] == numbers, "Missing dry acknowledgment")
+    for row in running:
+        if row["kind"] == "status":
+            app.check_status(row, session)
+    require(all(e["drop_total"] == e["drop_remain"] == 0 for e in pressure), "Unexpected dispense")
+    settled(stage, running, seq)
+    result = dict(stage=step.name, retired=seq, end_steps=[position[-1][k] for k in "PR"])
+    if stage.operation == "home_regulators" or step.name.startswith("reset-"):
+        expected = {"reset-P": (500, 250), "reset-R": (500, 500)}.get(step.name, (250, 250))
+        require(all(e["print_active"] == e["refuel_active"] == 0 for e in position)
+                and all((e["P"], e["R"]) == expected for e in position[-3:])
+                and all(abs(e[k] - app.AMBIENT) <= 44 for e in pressure for k in ("Pressure_P", "Pressure_R")),
+                "Wrong home/reset endpoint or pressure")
+        if step.name.startswith("reset-"):
+            axis = step.name[-1]
+            peer = "R" if axis == "P" else "P"
+            entry = _chunks(previous)[1][-1]
+            require(entry[axis] == 250 and all(e[peer] == entry[peer] for e in position),
+                    "Stationary reset or peer drift")
+    if stage.operation == "set_pressure":
+        axis = step.name[-1]
+        peer = "R" if axis == "P" else "P"
+        prior, pos = _chunks(previous)
+        key = "Tar_print" if axis == "P" else "Tar_refuel"
+        delta = pressure[-1][key] - prior[-1][key]
+        require((position[-1][axis] - pos[-1][axis]) * delta > 0, "Stationary or wrong-way correction")
+        require(all(e[peer] == pos[-1][peer] for e in position), "Peer position changed")
+    if step.name in ("enable-both", "vacuum", "restore", "stop") and step.targets != dry.AMBIENT:
+        require(all(e["Refuel_width"] == 3000 for e in pressure), "Lost saved refuel width")
+    if step.name == "restore":
+        first, second = [i for i, e in enumerate(rows) if e["kind"] == "tx"]
+        require(any(e.get("Last_completed") == e.get("Last_retired") == seq - 1
+                    for e in rows[first + 1:second]), "Exit preceded width completion")
+        require(all(abs(e["Pressure_R"] - app.VACUUM) <= 120 and e["Tar_refuel"] == app.VACUUM
+                    for e in rows[:second] if "cmd_depth" in e), "Vacuum lost before explicit exit")
+        require(all(1200 <= e["Pressure_R"] <= 7000 for e in rows[second:] if "cmd_depth" in e),
+                "Refuel outside normal rails after exit")
+        require(all(e["R"] == 500 for e in position[-3:]), "Missing simulated exit reset")
+    if stage.hold_s:
+        result.update(_hold(stage, rows, seq))
+    return result
+
+
+def analyze(recipe, events):
+    # The standard replay accepts only queue traffic. Retain every frame for
+    # continuity, then verify the immediate controls in the full stage below.
+    require(isinstance(events, list) and events, "Missing synthetic events")
+    queue = []
+    paused = False
+    for e in events:
+        if e["kind"] == "status":
+            require(not e.get("drop_total") and not e.get("drop_remain"), "Unexpected dispense")
+        if e["kind"] in ("tx_PAUSE", "tx_RESUME"):
+            require(e["case"] == "middle-P", "Unplanned pause or resume")
+            paused = e["kind"] == "tx_PAUSE"
+        elif paused:
+            require(e["case"] == "middle-P" and e["kind"] == "status"
+                    and e["Regulator_motion"]["session"] == events[0]["session"], "Invalid pause interval")
+        else:
+            queue.append(e)
+    checks = app._analyze_steps(queue, None, tuple(s.expected for s in recipe.stages))
+    windows, _ = app_observations(recipe, events, checks)
+    require(len({e["generation"] for e in events if e["kind"] == "status"}) == 1,
+            "Reader generation changed")
+    require(all(a["at_ns"] < b["at_ns"] for a, b in zip(events, events[1:])), "Invalid virtual clock")
+    initial([e for e in events if e["case"] == "initial"])
+    previous = None
+    results = []
+    for stage, window in zip(recipe.stages, windows, strict=True):
+        rows = events[window.first_event:window.last_event + 1]
+        results.append(stage_result(stage, rows, window.command_sequences[-1], previous, events[0]["session"]))
+        previous = rows
+    return results
+
+
+def replay(profile, folder):
+    report = dict(profile=profile, source=dry.SOURCE, authority="offline only", check_revision=1,
+                  inputs={}, status="failed", physical_qualification=False)
+    try:
+        recipe = dry.plan(profile)
+        saved = _load(folder / "dry.json", report)
+        events = saved.pop("events")
+        require(evidence_bytes(saved) == evidence_bytes(dry.identity(profile)), "Wrong dry simulation identity")
+        report.update(stages=analyze(recipe, events), plan_sha256=saved["plan_sha256"], status="passed")
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError, OSError, StopIteration) as exc:
+        report["error"] = f"{type(exc).__name__} {exc}"
+    return report

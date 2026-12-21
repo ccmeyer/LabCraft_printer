@@ -889,6 +889,10 @@ $candidate = git rev-parse HEAD
 .\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host offline.invalid --run-id ([guid]::NewGuid().ToString()) --c02-candidate $candidate --dry-run
 ```
 
+For Windows-only D01–D03 simulations, see the
+[dry regulator rehearsals](tools/qualification/hil/README.md#dry-regulator-rehearsals).
+They use a synthetic peer and have no Pi action.
+
 HIL-8H adds the [separate C03 and C04 app qualifications](docs/pi_development_workflow_plan.md#standalone-pressure-v4-apps-on-lc-001).
 Use these additional local previews on the same unpinned v4 stage.
 

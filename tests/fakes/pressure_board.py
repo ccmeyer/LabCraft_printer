@@ -29,6 +29,9 @@ class PressureBoard(FakeSerialMain):
         super().__init__()
         self.seq = self.session = 0
         self.active = [0, 0]
+        self.paused = False
+        self.executing = False
+        self.feedback = None
         self.pos = [0, 0]
         self.target = [1638, 1638]
         self.width = [0, 0]
@@ -40,9 +43,10 @@ class PressureBoard(FakeSerialMain):
     def status(self, half):
         def field(tag, v, size=4):
             return _tlv(tag, int(v).to_bytes(size, "little"))
-        data = b"".join(field(tag, self.seq) for tag in (
-            mcu.TAG_CURR_CMD, mcu.TAG_LAST_CMD, mcu.TAG_LAST_ACCEPTED_CMD, mcu.TAG_LAST_RETIRED_CMD))
-        data += field(mcu.TAG_TRANSPORT_PAUSED, 0, 1) + field(mcu.TAG_PAUSE_WATERMARK_REACHED, 0, 1)
+        completed = self.seq - int(self.executing)
+        data = field(mcu.TAG_CURR_CMD, self.seq) + field(mcu.TAG_LAST_CMD, completed)
+        data += field(mcu.TAG_LAST_ACCEPTED_CMD, self.seq) + field(mcu.TAG_LAST_RETIRED_CMD, completed)
+        data += field(mcu.TAG_TRANSPORT_PAUSED, self.paused, 1) + field(mcu.TAG_PAUSE_WATERMARK_REACHED, 0, 1)
         data += field(mcu.TAG_PAUSE_AFTER_CMD, 0)
         data += _tlv(mcu.TAG_REGULATOR_MOTION, mcu.REGULATOR_STATUS_V1.pack(
             1, 0, 0, 0, 0, 0, 0, 0, 0, 0, self.session, 0, 0))
@@ -55,9 +59,12 @@ class PressureBoard(FakeSerialMain):
             data += field(mcu.TAG_DISP_FREQ, self.frequency, 2)
             for i, tags in enumerate(((mcu.TAG_PRINT_P, mcu.TAG_TAR_PRINT_P, mcu.TAG_PRINT_PW),
                                       (mcu.TAG_REFUEL_P, mcu.TAG_TAR_REFUEL_P, mcu.TAG_REFUEL_PW))):
-                data += field(tags[0], self.target[i], 2) + field(tags[1], self.target[i], 2)
+                data += field(tags[0], (self.feedback or self.target)[i], 2) + field(tags[1], self.target[i], 2)
                 data += field(tags[2], self.width[i], 2)
         return _frame(bytes([mcu.CMD_STATUS]) + data)
+
+    def pairs(self, count):
+        return (self.status(False) + self.status(True)) * count
 
     def write(self, data):
         written = super().write(data)
@@ -99,5 +106,5 @@ class PressureBoard(FakeSerialMain):
                 self.remaining = 0 if self.fault == "zero_remaining" else p1 - self.count
                 reply += self.status(False)
                 self.count, self.remaining = p1, 0
-        self.append_inbound(reply + (self.status(False) + self.status(True)) * 7)
+        self.append_inbound(reply + self.pairs(7))
         return written

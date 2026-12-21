@@ -1600,6 +1600,13 @@ The previous v3 campaigns remain failed.
    [original transaction procedure](#pi-session-ownership-expiry-and-reconnect).
    Unverified restoration blocks both applications.
 
+### Dry regulator rehearsal boundary
+
+The [HIL-9A profiles](../tools/qualification/hil/README.md#dry-regulator-rehearsals)
+are Windows simulations only. Their synthetic traces, including the shared
+D01+D02 connection, cannot serve as Pi evidence, prerequisites or authority.
+No change to the installed helper, recorder image or attended actions is needed.
+
 ### Standalone Pressure v4 apps on LC-001
 
 HIL-8H reuses the monitored installation, watchdog check and verified

@@ -42,6 +42,52 @@ microseconds. Empty intervals have a count of zero and null statistics.
 | 1 | Collection, evidence validation or a check failed. |
 | 2 | Review a screening threshold. Invalid CLI arguments also use 2. |
 
+## Dry regulator rehearsals
+
+HIL-9A tests the application with a simulated serial peer on Windows.
+Each profile uses one connection, an isolated model, guarded command frames,
+one terminal GOODBYE and a fresh external temporary folder. Preview and
+replay work without Qt. No profile can request a grant, touch the Pi, load
+an image or qualify hardware.
+
+```powershell
+.\env\Scripts\python.exe -B -m tools.qualification.hil preview-dry D01+D02
+$run = .\env\Scripts\python.exe -B -m tools.qualification.hil simulate-dry D01+D02 | ConvertFrom-Json
+$run.stages | Format-Table stage,retired,end_steps,hold_ms
+.\env\Scripts\python.exe -B -m tools.qualification.hil replay-dry D01+D02 $run.folder
+.\env\Scripts\python.exe -B -m tools.qualification.hil simulate-dry D03
+```
+
+| Profile | Simulated sequence | What replay checks |
+| --- | --- | --- |
+| D01 | Home both, reset print, reset refuel, home both again. | Home ends at 250 per axis. Each individual reset ends at 500 with the peer stationary. |
+| D02 | Home, enable, stagger 0.5, 0.75 and 1.0 psi, reverse to 0.75, return to ambient, disable. | Direction, peer stability, one second of settled samples per change, and a confirmed Pause then Resume during the unfinished print correction. |
+| D01+D02 | Share D01's verified second home as D02's starting point. | One app connection and 18 queued commands. Pause and Resume consume no queue numbers. The target stays pending with both regulators paused and retires after Resume. A failed D01 blocks enable. |
+| D03 | Use the real offscreen Printer Head Recovery dialog. Hold −1 psi with print at 0.75 psi, then Restore/Close and disable. | Confirm at least 60 virtual seconds after settling. Restore the saved 3,000 µs width before direct exit to the saved +0.5 psi target. C03's separate ambient command would fail here. |
+
+The [recipes](dry.py) specify expected command bytes and deadlines. The
+[peer](../../../tests/fakes/dry_regulators.py) calls the application in psi
+and checks its emitted frames. [Replay](dry_checks.py) checks the original
+`dry.json` against the current plan and both status chunks. It ignores prior
+verdicts in `report.json`. A failed collection may leave only
+`incomplete.json` and the application log. Run
+[the focused tests](../../../tests/test_hil_dry_regulators.py) for injected
+failures and confirmation that subsequent work stops.
+
+All pressures, positions and elapsed sample times are synthetic. The peer
+alternates status chunks at 20 virtual ms intervals. The hold starts after
+both chunks confirm retirement and stability. A missing interval, bad sample
+or interruption fails the hold. Fixed positions during a synthetic hold
+are a property of this fake. Physical regulation can require corrections.
+These examples establish no supported pressure range or hold duration.
+
+Before an attended design, reconcile M9D.1 targets, fixture ratings and
+observation requirements. Verify independent travel, switch edges, vents,
+pressure, uninterrupted sensor conversions and task margins where required.
+A combined physical session still needs its own reviewed stop, ownership,
+time budget, observation and restoration checks. Keep sustained vacuum on
+a separate suitable fixture. Existing live actions remain unchanged.
+
 ## Rehearse C01 and C02
 
 [HIL-8E.3a](../../../docs/hil_8e3a_qualification.md) models two independently

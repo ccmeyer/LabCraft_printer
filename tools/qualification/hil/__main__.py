@@ -22,6 +22,12 @@ def main():
             recorder.add_argument("--pressure-v4", action="store_true", help="synthetic C03 or C04 shutdown capture")
         if mode == "replay":
             sub.add_argument("folder", type=Path)
+    from . import dry
+    for mode in ("preview-dry", "simulate-dry", "replay-dry"):
+        sub = modes.add_parser(mode)
+        sub.add_argument("case", choices=dry.PROFILES)
+        if mode == "replay-dry":
+            sub.add_argument("folder", type=Path)
     from .batch import PROFILES
     for mode in ("preview-session", "simulate-session"):
         modes.add_parser(mode).add_argument("profile", choices=PROFILES)
@@ -61,28 +67,41 @@ def main():
             result = replay_session(args.folder)
         print(json.dumps(result, indent=2, allow_nan=False))
         return 0 if result["status"] == "passed" else 1
-    case = CASES[args.case]
+    is_dry = args.mode.endswith("-dry")
+    if is_dry:
+        if args.mode == "preview-dry":
+            print(json.dumps(dry.preview(args.case), indent=2))
+            return 0
+        from .dry_checks import replay as dry_replay
+        case, replay_case = args.case, dry_replay
+    else:
+        case, replay_case = CASES[args.case], replay
     if args.mode == "preview":
         print(json.dumps(dict(revision=case.revision, **case.plan().preview()), indent=2))
         return 0
-    if args.mode == "simulate":
+    if args.mode in ("simulate", "simulate-dry"):
         if not __debug__:
             parser.error("Python assertions disabled")
         from .simulation import simulate
         folder = Path(tempfile.mkdtemp(prefix="labcraft-hil-sim-"))
         try:
             with (folder / "application.txt").open("x", encoding="utf-8") as stream, redirect_stdout(stream):
-                simulate(case, folder, peaks=args.peaks, pressure_v4=args.pressure_v4)
+                if is_dry:
+                    from .simulation import simulate_dry
+                    simulate_dry(case, folder)
+                else:
+                    simulate(case, folder, peaks=args.peaks, pressure_v4=args.pressure_v4)
         except Exception as exc:
-            report = dict(case=case.name, revision=case.revision, source="synthetic", authority="offline only",
+            report = dict(case=args.case, revision=1 if is_dry else case.revision,
+                          source=dry.SOURCE if is_dry else "synthetic", authority="offline only",
                           status="failed", error=f"{type(exc).__name__} {exc}")
         else:
-            report = replay(case, folder)
+            report = replay_case(case, folder)
         with (folder / "report.json").open("x", encoding="utf-8") as stream:
             json.dump(report, stream, indent=2, allow_nan=False)
     else:
         folder = args.folder
-        report = replay(case, folder)
+        report = replay_case(case, folder)
     report["folder"] = str(folder.resolve())
     print(json.dumps(report, indent=2, allow_nan=False))
     return {"passed": 0, "review": 2, "failed": 1}[report["status"]]
