@@ -845,6 +845,8 @@ Check the expanded `hil_pressure` plan in the timed wrapper's dry run. Review
 before proceeding. The offline simulator and replay CLI have no live mode.
 The [two-test session simulator](tools/qualification/hil/README.md#two-test-sessions-in-simulation)
 exercises a verified restart with one simulated installation and restoration.
+[HIL-8E.2](docs/hil_8e2_simulation.md) adds the offline `powered-v1` profile
+with the SAFE collector, simulated post-vent evidence and reset refusal checks.
 The attended printer procedure still covers one pressure action per grant.
 See [HIL-8C](docs/hil_8c_session_review.md) for interruption results and
 the remaining steps before an inhibited demonstration.

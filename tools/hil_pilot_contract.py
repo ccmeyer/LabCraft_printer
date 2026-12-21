@@ -262,6 +262,8 @@ INHIBITED_IMAGE = "27a1ea7689bae197589112429aa39faaa718d27e3d7d5a0f4ec118ea49e13
 INHIBITED_STAMP = "Dec 20 2026 19:05:21"
 # Retiring a candidate must never make it eligible for a general pilot.
 RETIRED_INHIBITED_IMAGE = "fe1853709d5446168c7cc971f924eb096fccabffb8320e418ab81f6a2f3bf450"
+# HIL-8E.1 review artifact. Deny standalone use even if someone stages the bytes.
+POWERED_REVIEW_IMAGE = "98add47a9cb75a89155df721acc362e3ee2f2c4a71beb5ed35c8f34c196103a0"
 # A separately approved policy-only commit can name its exact staged parent.
 INHIBITED_PARENT = None
 INHIBITED_CONFIRMATION = ("I authorize a read-only watchdog option check, two passive Production "
@@ -272,7 +274,7 @@ INHIBITED_RELEASE = "ff40b46ff1a3273d6996bfafda04fea0f5971feac3563eef0468a900fc0
 
 def reserved_pair_image(digest):
     """Keep the current and retired pair images out of all standalone grants."""
-    return digest in (INHIBITED_IMAGE, RETIRED_INHIBITED_IMAGE)
+    return digest in (INHIBITED_IMAGE, RETIRED_INHIBITED_IMAGE, POWERED_REVIEW_IMAGE)
 
 
 def check_inhibited_stage(repo, stage, git_text):
@@ -337,6 +339,17 @@ def check_watchdog_option(proof, session, boot, devnum, candidate, predecessor):
             or json.dumps(proof["policy"], sort_keys=True) != json.dumps(watchdog_option_policy(), sort_keys=True)):
         raise ValueError("Watchdog option evidence belongs to a different installation")
     check_option_descriptor(proof["descriptors"], proof["devnum"])
+    check_option_samples(proof)
+    if type(proof["observed_utc"]) is not str or not proof["observed_utc"].endswith("+00:00"):
+        raise ValueError("Invalid watchdog observation time")
+    observed = datetime.fromisoformat(proof["observed_utc"])
+    if observed.tzinfo != timezone.utc or observed.isoformat() != proof["observed_utc"]:
+        raise ValueError("Noncanonical watchdog observation time")
+    return observed
+
+
+def check_option_samples(proof):
+    """Check the raw option bytes only. Installation binding is checked separately."""
     samples = proof["samples"]
     if (type(samples) is not list or len(samples) != 2 or samples[0] != samples[1]
             or type(samples[0]) is not str or not re.fullmatch(r"[0-9a-f]{32}", samples[0])):
@@ -352,12 +365,6 @@ def check_watchdog_option(proof, session, boot, devnum, candidate, predecessor):
         raise ValueError("Watchdog mode disagrees with raw option block")
     if not proof["wdg_sw"]:
         raise ValueError("WDG_SW=0: hardware watchdog start, candidate refused")
-    if type(proof["observed_utc"]) is not str or not proof["observed_utc"].endswith("+00:00"):
-        raise ValueError("Invalid watchdog observation time")
-    observed = datetime.fromisoformat(proof["observed_utc"])
-    if observed.tzinfo != timezone.utc or observed.isoformat() != proof["observed_utc"]:
-        raise ValueError("Noncanonical watchdog observation time")
-    return observed
 
 
 def inhibited_plan(candidate):

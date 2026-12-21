@@ -8,7 +8,7 @@ from tools import firmware_safe_hil as safe, hil_pilot_contract as contract, pre
 from tools.pi_hil_session import hil_lookup
 from .. import app_pressure_report as pressure, production_service as service
 from . import attended, peaks, replay
-from .batch import ORDER, RELEASE, SOURCE, binding, digest, receipt, require, validate
+from .batch import ORDER, POWERED, RELEASE, SOURCE, binding, digest, receipt, require, validate
 
 MAX_CAPTURE = 1024 * 1024
 RELEASE_STAMP = "Oct 16 2026 13:41:34"
@@ -34,7 +34,11 @@ def check_start(bound, start, index, previous=None):
             and start["approval"] == digest(bound)
             and start["image"] == plan["image"] and start["observer"] == f"reader-{index}"
             and start["downloads"] == 1 and start["ready"] is True, "Wrong image or observer")
-    check_safe(raw, start["boot"], plan["stamp"], CAUSES[index-1])
+    if plan["profile"] == POWERED:
+        from .powered import check_entry
+        check_entry(bound, start, index, previous)
+    else:
+        check_safe(raw, start["boot"], plan["stamp"], CAUSES[index-1])
     contract.verify_passive_startup(start["idle"], raw["run_id"])
     if index == 1:
         require(start["readback"] == plan["image"] and start["prior"] == RELEASE[1]
@@ -59,7 +63,12 @@ def check_item(folder, bound, start, claim, witness):
     item = bound["plan"]["items"][index-1]
     boot = start["boot"]
     require(claim == binding(bound, ORDER[2*(index-1)], boot, start), "Mismatched child binding")
-    check_safe(witness["safe"], boot, bound["plan"]["stamp"], CAUSES[index-1])
+    if bound["plan"]["profile"] != POWERED:
+        check_safe(witness["safe"], boot, bound["plan"]["stamp"], CAUSES[index-1])
+    else:
+        from .powered import check_file
+        for role, source in (("entry", start), ("witness", witness)):
+            check_file(folder / (role + ".json"), source)
     check_boundary(witness["boundary"])
     require(witness["safe"]["run_id"] == start["safe"]["run_id"] + 9
             and witness["observer"] == start["observer"]
@@ -83,6 +92,9 @@ def check_item(folder, bound, start, claim, witness):
     ids = [start["safe"]["run_id"], *runs, witness["safe"]["run_id"]]
     measured = pressure_performance_log.verify(log, ids, app_pairs=pairs, recorder_version=3)
     sessions = measured["sessions"]
+    if bound["plan"]["profile"] == POWERED:
+        from .powered import check_witness
+        check_witness(bound, start, witness, index, sessions)
     screening = peaks.screen_campaign(sessions, app=app)
     verdict = dict(status="passed", review=list(screening["review"]))
     if app:
@@ -103,7 +115,14 @@ def check_restore(bound, recovery):
             and recovery["release"] == RELEASE and recovery["readback"] == RELEASE[1]
             and recovery["request"] == "close" and recovery["final_status"] == "released"
             and recovery["protected"] == bound["protected"], "Release verification failed")
-    check_safe(recovery["safe"], recovery["boot"], RELEASE_STAMP, CAUSES[2])
+    if bound["plan"]["profile"] == POWERED:
+        raw = recovery["safe"]
+        safe.validate_safe_report(raw)
+        contract.pilot_live_stamp(raw, RELEASE_STAMP)
+        require(contract.safe_boot_count(raw) == recovery["boot"] and not raw["reset_report"]
+                and all(c["pass"] is True for c in raw["host_checks"]), "Failed release SAFE")
+    else:
+        check_safe(recovery["safe"], recovery["boot"], RELEASE_STAMP, CAUSES[2])
     check_boundary(recovery["boundary"])
 
 
@@ -128,6 +147,10 @@ def verify(folder, report):
     require(report["recovery"]["boot"] == prior["boot"] + 1, "Release boot did not advance once")
     captured = sum(item["witness"]["capture_ms"] for item in report["items"])
     require(1000 * report["elapsed_s"] >= captured, "Elapsed time shorter than both captures")
+    if bound["plan"]["profile"] == POWERED:
+        from .powered import check_file, check_recovery
+        check_recovery(report["recovery"], prior)
+        check_file(folder / "release.json", report["recovery"])
     check_restore(bound, report["recovery"])
 
 
@@ -145,6 +168,9 @@ def replay_session(folder):
                 [("candidate-1", "candidate", "complete"), ("close", "restore", "complete")],
                 "Wrong transfer history")
         first, last = original["requests"]
+        if bound["plan"]["profile"] == POWERED:
+            from .powered import check_timeline
+            check_timeline(report, first, last)
         require(bound["started"] <= first["started_boottime_s"] <= first["completed_boottime_s"]
                 <= last["started_boottime_s"] <= last["completed_boottime_s"] <= original["expires_at_boottime_s"],
                 "Invalid transfer chronology")
@@ -154,6 +180,13 @@ def replay_session(folder):
             rows = db.execute("""SELECT step,heartbeat,deadline FROM simulated_work_v1
                 WHERE session=? ORDER BY rowid""", (bound["session"],)).fetchall()
             require([r[0] for r in rows] == list(ORDER), "Incomplete work journal")
+            if bound["plan"]["profile"] == POWERED:
+                workers = db.execute("""SELECT parent,worker FROM simulated_work_v1
+                    WHERE session=? ORDER BY rowid""", (bound["session"],)).fetchall()
+                pid = workers[1][0]
+                require(workers == [(pid, report["items"][0]["witness"]["worker"]), (pid, pid),
+                                    (pid, report["items"][1]["witness"]["worker"])]
+                        and all(pid != workers[i][1] for i in (0, 2)), "Worker identity changed")
             sequence = (report["items"][0], report["reset"], report["items"][1])
             previous = first["completed_boottime_s"]
             for (_, heartbeat, deadline), member in zip(rows, sequence):

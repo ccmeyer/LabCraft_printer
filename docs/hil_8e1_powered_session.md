@@ -7,6 +7,9 @@ the complete plan fits the time limits. Otherwise retain separate campaigns.
 The [operating procedure](pi_development_workflow_plan.md) is unchanged.
 This review authorizes no publication, admission, flash, reset or machine work.
 
+[HIL-8E.2](hil_8e2_simulation.md) implements the offline profile and closes
+the generic image filter gap described below. Live admission stays closed.
+
 ## What the demonstration proved
 
 Replayed LC-001 session `efe21b0e-583f-447a-922c-8416b9814e8e` with its

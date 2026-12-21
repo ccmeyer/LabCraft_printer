@@ -157,7 +157,7 @@ class Bench:
                     safe=safe_result(self.run + 9, self.boot, proof.CAUSES[index-1], contract.HIL6E_V3_STAMP))
 
     def restore(self, bound):
-        self.preflight(bound, contract.HIL6E_V3_IMAGE)
+        self.preflight(bound, bound["plan"]["image"])
         self.downloads += 1
         self.boot += 1
         self.image = batch.RELEASE[1]

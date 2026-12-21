@@ -44,6 +44,9 @@ def _child(owner, bound, bench, folder, claim, start):
         bench.contact()
         bench.identity(bound, bound["plan"]["image"])
         bench.require_reader(folder)
+        if bound["plan"]["profile"] == batch.POWERED:
+            bench.watch()
+            batch.require(owner.clock() - bench.app_started < bound["plan"]["app_s"], "App deadline")
         batch.require(bench.boot == start["boot"], "Unexpected boot during workload")
         batch.check_owner(owner.conn, bound, owner.clock())
 
@@ -56,7 +59,8 @@ def _child(owner, bound, bench, folder, claim, start):
         bench.children += 1
         try:
             supervise()
-            token = batch.issue(owner, bound, claim, child.pid, start)
+            worker = child.pid
+            token = batch.issue(owner, bound, claim, worker, start)
             supervise()
             send.send(token)
             while child.is_alive():
@@ -75,6 +79,7 @@ def _child(owner, bound, bench, folder, claim, start):
             if not child.is_alive():
                 bench.children -= 1
                 child.close()
+    return worker
 
 
 def _reset(owner, bound, previous, bench, report):
@@ -88,7 +93,15 @@ def _reset(owner, bound, previous, bench, report):
     with batch.locked(owner.conn):
         bench.contact()
         permit.check(spent=True)
-        result = report["reset"] = bench.start(bound, 2, claim=claim)
+        if bound["plan"]["profile"] == batch.POWERED:
+            proof.recheck_item(bench.folder / "item-1", bound, report["installation"], previous)
+            bench.require_reader(bench.folder / "item-2")
+            batch.check_owner(owner.conn, bound, owner.clock(), batch.reserve(bound, "reset-only"))
+            permit.check(spent=True)
+        result = bench.start(bound, 2, claim=claim)
+    if bound["plan"]["profile"] == batch.POWERED:
+        result = bench.entry(2, result)
+    report["reset"] = result
     try:
         bench.contact()
         proof.check_start(bound, result, 2, previous)
@@ -100,7 +113,9 @@ def _reset(owner, bound, previous, bench, report):
 
 
 def _exercise(owner, bound, folder, bench, result):
-    image = bound["plan"]["image"]
+    plan = bound["plan"]
+    powered = plan["profile"] == batch.POWERED
+    image = plan["image"]
     batch.initialize(owner)
     previous = None
     for index in (1, 2):
@@ -119,10 +134,11 @@ def _exercise(owner, bound, folder, bench, result):
             def install():
                 with batch.locked(owner.conn):
                     batch.check_owner(owner.conn, bound, owner.clock(), batch.reserve(bound, "install"))
-                    return bench.start(bound, 1)
+                    transfer = bench.start(bound, 1)
+                return bench.entry(1, transfer) if powered else transfer
 
             start = owner.execute("candidate-1", "candidate", bound["candidates"][0], install,
-                                  timeout_s=batch.INSTALL)
+                                  timeout_s=plan["install_s"])
             result["installation"] = start
             try:
                 proof.check_start(bound, start, index)
@@ -139,13 +155,28 @@ def _exercise(owner, bound, folder, bench, result):
         batch.check_owner(owner.conn, bound, owner.clock(), batch.reserve(bound, step))
         claim = batch.binding(bound, step, start["boot"], start)
         result["items"][index-1] = dict(status="failed", claim=claim)
-        _child(owner, bound, bench, target, claim, start)
+        if powered:
+            from .powered import check_file
+            check_file(target / "entry.json", start)
+            bench.verified_boot = start["boot"]
+            bench.begin_app()
+            batch.check_owner(owner.conn, bound, owner.clock(), batch.reserve(bound, step))
+        worker = _child(owner, bound, bench, target, claim, start)
         events = [json.loads(row) for row in (target / "events.jsonl").read_bytes().splitlines()[1:]]
         witness = bench.drain(index, claim, events)
+        if powered:
+            witness["worker"] = worker
         result["items"][index-1]["witness"] = witness
         bench.contact()
         bench.preflight(bound, image)
         checked = proof.check_item(target, bound, start, claim, witness)
+        if powered:
+            batch.require(owner.clock() - bench.app_started <= plan["items"][index-1]["seconds"],
+                          "Item validation exceeded slot")
+            bench.quiet = True
+            bench.previous = checked
+            if index == 1:
+                batch.check_owner(owner.conn, bound, owner.clock(), batch.reserve(bound, "handoff"))
         result["items"][index-1] = checked
         batch.seal(owner, bound, claim, checked)
         bench.contact()
@@ -156,15 +187,19 @@ def _exercise(owner, bound, folder, bench, result):
 def simulate_session(profile):
     from tests.fakes.hil_batch import Bench
 
-    bench = Bench()
     bound = batch.grant(profile, str(uuid4()), time.monotonic())
     folder = Path(tempfile.mkdtemp(prefix="labcraft-hil-batch-")).resolve()
     result = dict(source=batch.SOURCE, grant=bound, approval=batch.digest(bound), status="failed",
                   installation=None, reset=None, stop=None, recovery={"status": "not needed"},
                   items=[dict(status="skipped"), dict(status="skipped")])
-    with hil.PiHilSession.open(folder, bound["session"], bound, boot=bench.pi_boot,
+    with hil.PiHilSession.open(folder, bound["session"], bound, boot=bound["boot"],
                                clock=time.monotonic, duration=batch.MAXIMUM, reserve=batch.RECOVERY,
                                recovery_binding={"release": batch.RELEASE}) as owner:
+        if profile == batch.POWERED:
+            from tests.fakes.powered_pair import PoweredBench
+            bench = PoweredBench(owner, bound, folder)
+        else:
+            bench = Bench()
         try:
             _exercise(owner, bound, folder, bench, result)
         except (Exception, KeyboardInterrupt) as exc:
@@ -182,11 +217,20 @@ def simulate_session(profile):
                                              lambda: bench.restore(bound), timeout_s=batch.RESTORE)
                     result["recovery"] = recovery
                     proof.check_restore(bound, recovery)
+                    if profile == batch.POWERED:
+                        from .powered import check_file, check_recovery
+                        check_file(folder / "release.json", recovery)
+                        check_recovery(recovery, bench.previous)
+                        batch.require(owner.clock() <= min(owner.expires, bound["started"] + batch.MAXIMUM,
+                                                          recovery["restore_started"] + batch.RESTORE),
+                                      "Recovery deadline exceeded")
                     batch.require(recovery["boot"] == bench.boot == expected_boot, "Wrong recovery boot")
                     bench.preflight(bound, batch.RELEASE[1])
                     verified = True
                 except (Exception, KeyboardInterrupt) as exc:
                     result["recovery"].update(status="unverified", error=str(exc))
+                    if not result["stop"]:
+                        result["stop"] = f"Recovery unverified: {exc}"
             if not result["stop"]:
                 try:
                     bench.contact()

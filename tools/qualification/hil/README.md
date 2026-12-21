@@ -70,7 +70,7 @@ $run | Select-Object status,items,downloads,resets,recovery,folder
 .\env\Scripts\python.exe -m tools.qualification.hil replay-session $run.folder
 ```
 
-The other fixed profile is `passive-v1`. Both commands that accept a profile
+The other profiles are `passive-v1` and `powered-v1`. Both commands that accept a profile
 require its explicit name. There is no arbitrary sequence, repeat count,
 extra action or hardware switch. Exit 0 means a successful preview or a
 fully verified simulation. A skipped item, review, failure or unverified
@@ -80,7 +80,15 @@ directory. Preserve the whole directory to replay the result.
 | Profile | First item | Second item | Evidence per boot |
 | --- | --- | --- | --- |
 | `pressure-v1` | Startup and dry vacuum | 200 pairs at requested 20 Hz | Initial SAFE, Qt app with in-memory board, final SAFE |
+| `powered-v1` | C03 startup and dry vacuum | C04 open-air 200 pairs | In-memory SAFE collector, Qt app, post-vent status, closing SAFE and synthetic independent observations |
 | `passive-v1` | Four inhibited service cases | Same four cases on a fresh boot | Initial SAFE, four synthetic collector reports, final SAFE |
+
+For [HIL-8E.2](../../../docs/hil_8e2_simulation.md) substitute `powered-v1`
+in both preview and simulation. Keep the five SAFE JSON files, both item
+directories, parent report and SQLite journal together. The [checks](powered.py)
+require separate simulated sensor and mechanical evidence. The plain UART
+stream alone cannot supply it. Run `tests/test_hil_powered_pair.py` alongside
+the existing batch and interruption suites.
 
 ### What a pass covers
 
@@ -116,11 +124,12 @@ The fixture derives status totals from the simulated stream. Independent
 instrument coverage, cable behavior, real heartbeat transport, fixture safety,
 physical reset provenance and measured savings still need separate proof.
 
-The 2,700 s ceiling includes 600 s reserved for recovery. The simulation
-uses a **provisional** 340 s transition allowance, including the next SAFE.
+The 2,700 s ceiling includes 600 s reserved for recovery. The original
+`pressure-v1` simulation uses a provisional 340 s transition including SAFE.
 Together with installation and both app budgets that leaves 60 s of slack.
-No timing claim or live admission follows. Keep the existing one-action
-workflow until the failure tests, procedure and inhibited pilot are reviewed.
+The newer `powered-v1` uses 390 s for each setup, 600 s per app including
+its closing checks and 60 s for handoff. Keep the existing one-action
+powered workflow. Neither profile supplies measured Pi timing or authority.
 
 Run `.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests/test_hil_batch.py')`
 for the original offline session tests. Include

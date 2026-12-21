@@ -12,7 +12,8 @@ from tools.pi_hil_session import hil_digest as digest
 from .. import app_pressure_report as pressure, production_service as service
 from . import attended
 
-PROFILES = ("pressure-v1", "passive-v1")
+POWERED = "powered-v1"
+PROFILES = ("pressure-v1", "passive-v1", POWERED)
 RELEASE = ["v1.3.1", "ff40b46ff1a3273d6996bfafda04fea0f5971feac3563eef0468a900fc08fb45"]
 INSTALL, RESTORE, RESET, MAXIMUM = 340, 340, 340, 2700
 RECOVERY = contract.PILOT_RECOVERY_RESERVE_S
@@ -27,6 +28,9 @@ def require(ok, message):
 
 def preview(profile):
     require(__debug__ and profile in PROFILES, "Unknown or disabled simulation profile")
+    if profile == POWERED:
+        from .powered import configure
+        return configure(preview("pressure-v1"))
     active = profile == "pressure-v1"
     if active:
         items = [dict(attended.select(action).preview(), action=action, mode="simulation", seconds=680)
@@ -60,8 +64,10 @@ def reserve(bound, step):
     plan = bound["plan"]
     a, b = plan["items"]
     transition = plan["reset_s"] + b["seconds"]
-    return {"install": plan["install_s"] + a["seconds"] + transition,
-            ORDER[0]: a["seconds"] + transition, ORDER[1]: transition, ORDER[2]: b["seconds"]}[step]
+    handoff = plan.get("handoff_s", 0) + transition
+    return {"install": plan["install_s"] + a["seconds"] + handoff,
+            ORDER[0]: a["seconds"] + handoff, "handoff": handoff,
+            ORDER[1]: transition, ORDER[2]: b["seconds"]}[step]
 
 
 def binding(bound, step, boot, predecessor):
@@ -140,7 +146,8 @@ def issue(owner, bound, claim, worker, predecessor):
         previous = json.loads(rows[-1][2] if rows else installs[0][3])
         require(previous["status"] == "passed" and digest(previous) == claim["predecessor"]
                 and previous["boot"] == claim["boot"], "Predecessor has no bound pass")
-        duration = RESET if i == 1 else bound["plan"]["items"][i // 2]["seconds"]
+        plan = bound["plan"]
+        duration = plan["reset_s"] if i == 1 else plan["items"][i // 2]["seconds"]
         db.execute("INSERT INTO simulated_work_v1 VALUES(?,?,?,?,?,?,?,?,?,'issued',NULL)",
                    (owner.id, step, claim["request"], digest(claim), token_binding(db, token),
                     os.getpid(), worker, now + duration, now))
@@ -179,6 +186,10 @@ class Permit:
         now = self.clock()
         check_owner(self.db, self.bound, now)
         require(row and 0 <= now - row[0] < 3 and now < row[1], "Stale or revoked worker")
+        plan = self.bound["plan"]
+        if plan["profile"] == POWERED and self.key[1] != ORDER[1]:
+            require(now < row[1] - (plan["items"][0]["seconds"] - plan["app_s"]),
+                    "App runtime exhausted, leave time for closure")
 
     def spend_reset(self):
         """Commit consumption before the simulated pulse. No retries after a lost reply."""

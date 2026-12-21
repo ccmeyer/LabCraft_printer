@@ -1370,6 +1370,12 @@ On lost contact stop further admissions, preserve the original transaction
 and reconcile its status. Continue only the approved recovery path.
 Unverified restoration blocks both applications.
 
+[HIL-8E.2](hil_8e2_simulation.md) exercises C03 and C04 with simulated
+peers only. The review image is reserved against standalone use on both
+hosts. No timed pilot, app permit or development action can redeem the
+simulation. Retain separate powered campaigns pending verified post-vent
+evidence, time bounds and explicit review of the shared fixture.
+
 The [inhibited pair](#inhibited-pair-on-lc-001) has a separate image,
 procedure and grant. Never supply `InhibitedPairState` to a standalone
 campaign. The following powered grants remain separate.
