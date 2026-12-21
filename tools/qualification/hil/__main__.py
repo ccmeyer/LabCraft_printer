@@ -24,7 +24,26 @@ def main():
     for mode in ("preview-session", "simulate-session"):
         modes.add_parser(mode).add_argument("profile", choices=PROFILES)
     modes.add_parser("replay-session").add_argument("folder", type=Path)
+    modes.add_parser("preview-qualification")
+    modes.add_parser("simulate-qualification")
+    modes.add_parser("replay-qualification").add_argument("folder", type=Path)
     args = parser.parse_args()
+    if args.mode.endswith("-qualification"):
+        from . import qualification
+        if args.mode == "preview-qualification":
+            print(json.dumps(qualification.preview(), indent=2))
+            return 0
+        if args.mode == "simulate-qualification":
+            if not __debug__:
+                parser.error("Python assertions disabled")
+            from tests.fakes.diagnostic_qualification import simulate
+            folder = Path(tempfile.mkdtemp(prefix="labcraft-hil-c01-c02-"))
+            result = simulate(folder)
+        else:
+            folder = args.folder
+            result = qualification.replay(folder)
+        print(json.dumps(dict(result, folder=str(folder.resolve())), indent=2, allow_nan=False))
+        return {"passed": 0, "review": 2, "failed": 1}[result["status"]]
     if args.mode.endswith("-session"):
         if not __debug__:
             parser.error("Python assertions disabled")

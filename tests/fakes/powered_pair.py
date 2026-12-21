@@ -59,7 +59,7 @@ def post_vent(uart, run, boot, index, hello):
     return window
 
 
-def collect(folder, role, boot, run, index, check):
+def collect(folder, role, boot, run, index, check, *, stamp=None):
     # Isolate the actual collector module. Never modify the process-wide serial factory.
     source = Path(__file__).resolve().parents[2] / "tools/run_selftest.py"
     spec = util.spec_from_file_location("tools._simulated_collector", source)
@@ -70,7 +70,8 @@ def collect(folder, role, boot, run, index, check):
     )
 
     entry = role == "entry"
-    stamp = proof.RELEASE_STAMP if role == "release" else powered.STAMP
+    if stamp is None:
+        stamp = proof.RELEASE_STAMP if role == "release" else powered.STAMP
     window = {}
     inventory_rows = inventory(run, boot, stamp)["results"]
 

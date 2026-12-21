@@ -1376,6 +1376,11 @@ hosts. No timed pilot, app permit or development action can redeem the
 simulation. Retain separate powered campaigns pending verified post-vent
 evidence, time bounds and explicit review of the shared fixture.
 
+[HIL-8E.3a](hil_8e3a_qualification.md) rehearses C01 and C02 offline.
+Its synthetic evidence cannot grant a session or select an image. Before
+a powered C02, require a separately reviewed C01 pass and verified release
+restoration on the same candidate, then fresh preflight and attendance.
+
 The [inhibited pair](#inhibited-pair-on-lc-001) has a separate image,
 procedure and grant. Never supply `InhibitedPairState` to a standalone
 campaign. The following powered grants remain separate.

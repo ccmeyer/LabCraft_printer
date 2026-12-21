@@ -42,6 +42,24 @@ microseconds. Empty intervals have a count of zero and null statistics.
 | 1 | Collection, evidence validation or a check failed. |
 | 2 | Review a screening threshold. Invalid CLI arguments also use 2. |
 
+## Rehearse C01 and C02
+
+[HIL-8E.3a](../../../docs/hil_8e3a_qualification.md) models two independently
+restored campaigns. C01 exercises passive service checks. C02 exercises
+one open-air train. Run from the source checkout with its test environment.
+
+```powershell
+.\env\Scripts\python.exe -m tools.qualification.hil preview-qualification
+$trial = .\env\Scripts\python.exe -m tools.qualification.hil simulate-qualification | ConvertFrom-Json
+$trial.stages | Format-Table stage,status,restoration,generations,starts
+.\env\Scripts\python.exe -m tools.qualification.hil replay-qualification $trial.folder
+```
+
+Replay needs only the generated folder's `qualification.json`. It checks the
+raw simulated inputs again and ignores any prior verdict. Exit 2 requires
+review and blocks the next campaign. Exit 1 includes unverified recovery.
+The simulation has no device access, candidate or live grant.
+
 ## Inhibited pair integration
 
 [HIL-8D.2](../../../docs/hil_8d1_inhibited_pair.md#hil-8d2-bench-review)

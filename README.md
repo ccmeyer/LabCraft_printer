@@ -847,6 +847,8 @@ The [two-test session simulator](tools/qualification/hil/README.md#two-test-sess
 exercises a verified restart with one simulated installation and restoration.
 [HIL-8E.2](docs/hil_8e2_simulation.md) adds the offline `powered-v1` profile
 with the SAFE collector, simulated post-vent evidence and reset refusal checks.
+[HIL-8E.3a](docs/hil_8e3a_qualification.md) adds a local rehearsal of
+the separate C01 and C02 campaigns. See the [offline commands](tools/qualification/hil/README.md#rehearse-c01-and-c02).
 The attended printer procedure still covers one pressure action per grant.
 See [HIL-8C](docs/hil_8c_session_review.md) for interruption results and
 the remaining steps before an inhibited demonstration.
