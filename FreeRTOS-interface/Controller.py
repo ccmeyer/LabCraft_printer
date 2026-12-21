@@ -7139,6 +7139,39 @@ class Controller(QObject):
             return None
         return pressure
 
+    def printer_head_recovery_ready(self):
+        """This dialog must not leave commands waiting for a future session or Clear."""
+        machine = self.machine
+        state = self.model.machine_model
+        return bool(
+            state.is_connected() and not state.paused and not state.transport_paused
+            and self.get_queue_clear_state()["state"] == "idle"
+            and getattr(machine, "_transport_ready", False)
+            and not machine._awaiting_first_status_after_hello
+            and not machine._disconnect_in_progress
+            and not machine._tx_paused and not machine._sequence_pause
+            and not machine._pending_clear_request and not machine._clear_unconfirmed
+            and not machine._waiting_for_post_clear_status
+            and not machine._command_queue_blocked_reason
+            and not machine._transport_fault_report and not machine.regulator_motion_fault
+        )
+
+    def printer_head_recovery_entry_ready(self):
+        """Require idle only at entry. Recovery must still observe its own in-flight work."""
+        if not self.printer_head_recovery_ready() or not self.check_if_all_completed():
+            return False
+        state = self.model.machine_model
+        current, completed, accepted, retired = state.get_command_numbers()
+        # is_busy() covers depth and execution, but accepted work can also
+        # be ahead of retirement. Clear can legitimately retire without completing.
+        return (
+            not state.is_busy() and state.command_depth == 0
+            and not state.pause_watermark_reached and not state.pause_after_seq32
+            and all(type(n) is int for n in (current, completed, accepted, retired))
+            and 0 <= completed <= retired == current == accepted
+            and retired >= self.machine._session_accepted
+        )
+
     def enter_refuel_vacuum_mode(
         self,
         target_psi=-1.0,
@@ -11145,7 +11178,7 @@ class Controller(QObject):
     
     def refuel_only(self,droplets,manual=False):
         """Activate the refuel valve a specified number of times without printing."""
-        self.machine.refuel_only(droplets,manual=manual)
+        return self.machine.refuel_only(droplets,manual=manual)
 
     def print_calibration_droplets(self,droplets,manual=False,pressure=None,pulse_width=None):
         """Print a specified number of droplets for calibration."""

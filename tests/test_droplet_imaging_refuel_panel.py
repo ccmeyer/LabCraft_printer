@@ -203,6 +203,7 @@ def _build_droplet_dialog(
         refuel_only=_command_mock("refuel_only"),
         move_to_location=_command_mock("move_to_location"),
         check_if_all_completed=Mock(return_value=True),
+        printer_head_recovery_entry_ready=Mock(return_value=True),
     )
 
     checkpoint_counter = {"value": 0}
@@ -1494,6 +1495,7 @@ def test_printer_head_recovery_opens_in_pull_back_and_commits_on_editing_finishe
 
     assert dialog.printer_head_recovery_button.text() == "Printer Head Recovery"
 
+    dialog.show()
     dialog.open_printer_head_recovery_dialog()
     qapp.processEvents()
 
@@ -1510,6 +1512,7 @@ def test_printer_head_recovery_opens_in_pull_back_and_commits_on_editing_finishe
     assert recovery.pulse_button.isEnabled() is False
 
     enter_kwargs["handler"]()
+    qapp.processEvents()
     assert recovery.pulse_button.isEnabled() is True
     assert recovery.camera_button.isEnabled() is False
     assert recovery.switch_to_refill_button.isEnabled() is True
@@ -1530,11 +1533,13 @@ def test_printer_head_recovery_opens_in_pull_back_and_commits_on_editing_finishe
 def test_printer_head_recovery_refill_mode_and_camera_return(monkeypatch, qapp):
     dialog, _refuel_model, controller = _build_droplet_dialog(monkeypatch, qapp)
 
+    dialog.show()
     dialog.open_printer_head_recovery_dialog()
     qapp.processEvents()
 
     recovery = dialog._printer_head_recovery_dialog
     controller.enter_refuel_vacuum_mode.call_args.kwargs["handler"]()
+    qapp.processEvents()
     controller._command_calls.clear()
 
     recovery._switch_to_refill_mode()
@@ -1547,13 +1552,18 @@ def test_printer_head_recovery_refill_mode_and_camera_return(monkeypatch, qapp):
     assert recovery.pulse_button.isEnabled() is False
     assert controller.exit_refuel_vacuum_mode.call_args.args == (2.0,)
     assert controller.exit_refuel_vacuum_mode.call_args.kwargs["manual"] is True
-    controller.set_refuel_pulse_width.assert_called_with(5000, handler=recovery._on_refill_entered, manual=True)
+    controller.set_refuel_pulse_width.assert_not_called()
+    controller.exit_refuel_vacuum_mode.call_args.kwargs["handler"]()
+    qapp.processEvents()
+    assert not recovery.camera_button.isEnabled()
+    controller.set_refuel_pulse_width.assert_called_with(5000, handler=ANY, manual=True)
     assert [entry[0] for entry in controller._command_calls[-2:]] == [
         "exit_refuel_vacuum_mode",
         "set_refuel_pulse_width",
     ]
 
     controller.set_refuel_pulse_width.call_args.kwargs["handler"]()
+    qapp.processEvents()
     assert recovery.pulse_button.isEnabled() is True
     assert recovery.camera_button.isEnabled() is True
     assert recovery.switch_to_pull_back_button.isEnabled() is True
@@ -1573,13 +1583,18 @@ def test_printer_head_recovery_refill_mode_and_camera_return(monkeypatch, qapp):
 def test_printer_head_recovery_can_switch_back_to_pull_back(monkeypatch, qapp):
     dialog, _refuel_model, controller = _build_droplet_dialog(monkeypatch, qapp)
 
+    dialog.show()
     dialog.open_printer_head_recovery_dialog()
     qapp.processEvents()
 
     recovery = dialog._printer_head_recovery_dialog
     controller.enter_refuel_vacuum_mode.call_args.kwargs["handler"]()
+    qapp.processEvents()
     recovery._switch_to_refill_mode()
+    controller.exit_refuel_vacuum_mode.call_args.kwargs["handler"]()
+    qapp.processEvents()
     controller.set_refuel_pulse_width.call_args.kwargs["handler"]()
+    qapp.processEvents()
     controller.enter_refuel_vacuum_mode.reset_mock()
 
     recovery._switch_to_pull_back_mode()
@@ -1593,6 +1608,7 @@ def test_printer_head_recovery_can_switch_back_to_pull_back(monkeypatch, qapp):
     enter_kwargs = controller.enter_refuel_vacuum_mode.call_args.kwargs
     assert enter_kwargs["target_psi"] == -1.0
     enter_kwargs["handler"]()
+    qapp.processEvents()
     assert recovery.pulse_button.isEnabled() is True
     assert recovery.camera_button.isEnabled() is False
 
@@ -1600,11 +1616,13 @@ def test_printer_head_recovery_can_switch_back_to_pull_back(monkeypatch, qapp):
 def test_printer_head_recovery_pulse_action_commits_active_edits_first(monkeypatch, qapp):
     dialog, _refuel_model, controller = _build_droplet_dialog(monkeypatch, qapp)
 
+    dialog.show()
     dialog.open_printer_head_recovery_dialog()
     qapp.processEvents()
 
     recovery = dialog._printer_head_recovery_dialog
     controller.enter_refuel_vacuum_mode.call_args.kwargs["handler"]()
+    qapp.processEvents()
 
     recovery.pressure_spin.setValue(-0.5)
     recovery.pulse_width_spin.setValue(3500)
@@ -1619,11 +1637,13 @@ def test_printer_head_recovery_pulse_action_commits_active_edits_first(monkeypat
 def test_printer_head_recovery_shortcuts_queue_dialog_refuel_counts(monkeypatch, qapp):
     dialog, _refuel_model, controller = _build_droplet_dialog(monkeypatch, qapp)
 
+    dialog.show()
     dialog.open_printer_head_recovery_dialog()
     qapp.processEvents()
 
     recovery = dialog._printer_head_recovery_dialog
     controller.enter_refuel_vacuum_mode.call_args.kwargs["handler"]()
+    qapp.processEvents()
 
     recovery.shortcut_refuel_many.activated.emit()
     recovery.shortcut_refuel_few.activated.emit()
@@ -1642,11 +1662,13 @@ def test_printer_head_recovery_escape_pauses_without_closing_or_restoring(monkey
         main_window=main_window,
     )
 
+    dialog.show()
     dialog.open_printer_head_recovery_dialog()
     qapp.processEvents()
 
     recovery = dialog._printer_head_recovery_dialog
     controller.enter_refuel_vacuum_mode.call_args.kwargs["handler"]()
+    qapp.processEvents()
     recovery.pressure_spin.setValue(-0.5)
 
     event = QtGui.QKeyEvent(
@@ -1668,16 +1690,25 @@ def test_printer_head_recovery_escape_pauses_without_closing_or_restoring(monkey
 def test_printer_head_recovery_window_close_restores_without_motion(monkeypatch, qapp):
     dialog, _refuel_model, controller = _build_droplet_dialog(monkeypatch, qapp)
 
+    dialog.show()
     dialog.open_printer_head_recovery_dialog()
     qapp.processEvents()
 
     recovery = dialog._printer_head_recovery_dialog
     controller.enter_refuel_vacuum_mode.call_args.kwargs["handler"]()
+    qapp.processEvents()
     recovery.close()
     qapp.processEvents()
 
-    controller.set_refuel_pulse_width.assert_called_once_with(3200, manual=True)
-    controller.exit_refuel_vacuum_mode.assert_called_once_with(0.6, manual=True)
+    controller.set_refuel_pulse_width.assert_called_once_with(3200, handler=ANY, manual=True)
+    controller.exit_refuel_vacuum_mode.assert_not_called()
+    controller.set_refuel_pulse_width.call_args.kwargs["handler"]()
+    qapp.processEvents()
+    controller.exit_refuel_vacuum_mode.assert_called_once_with(0.6, handler=ANY, manual=True)
+    assert recovery.isVisible()
+    controller.exit_refuel_vacuum_mode.call_args.kwargs["handler"]()
+    qapp.processEvents()
+    assert dialog._printer_head_recovery_dialog is None
     controller.move_to_location.assert_not_called()
 
 
@@ -1689,17 +1720,26 @@ def test_printer_head_recovery_reject_restores_without_pause(monkeypatch, qapp):
         main_window=main_window,
     )
 
+    dialog.show()
     dialog.open_printer_head_recovery_dialog()
     qapp.processEvents()
 
     recovery = dialog._printer_head_recovery_dialog
     controller.enter_refuel_vacuum_mode.call_args.kwargs["handler"]()
+    qapp.processEvents()
     recovery.reject()
     qapp.processEvents()
 
     main_window.pause_machine.assert_not_called()
-    controller.set_refuel_pulse_width.assert_called_once_with(3200, manual=True)
-    controller.exit_refuel_vacuum_mode.assert_called_once_with(0.6, manual=True)
+    controller.set_refuel_pulse_width.assert_called_once_with(3200, handler=ANY, manual=True)
+    controller.exit_refuel_vacuum_mode.assert_not_called()
+    controller.set_refuel_pulse_width.call_args.kwargs["handler"]()
+    qapp.processEvents()
+    controller.exit_refuel_vacuum_mode.assert_called_once_with(0.6, handler=ANY, manual=True)
+    assert recovery.isVisible()
+    controller.exit_refuel_vacuum_mode.call_args.kwargs["handler"]()
+    qapp.processEvents()
+    assert dialog._printer_head_recovery_dialog is None
     controller.move_to_location.assert_not_called()
 
 

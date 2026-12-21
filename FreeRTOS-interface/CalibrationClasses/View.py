@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtWidgets import QApplication, QDialog, QVBoxLayout, QLabel, QPushButton, QHBoxLayout, QWidget, QGraphicsEllipseItem, QGraphicsScene, QGraphicsView, QGraphicsRectItem
 from PySide6.QtGui import QShortcut, QKeySequence, QPixmap, QColor, QPen, QBrush, QImage, QPainter, QIcon
 from PySide6.QtCore import Qt, QTimer, QEventLoop, Signal, Slot
+from shiboken6 import isValid
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 import matplotlib.pyplot as plt
@@ -1570,21 +1571,13 @@ class PrinterHeadRecoveryDialog(QtWidgets.QDialog):
         self.model = model
         self.controller = controller
         self._mode = self.MODE_PULL_BACK
-        self._entered = False
-        self._transitioning = False
-        self._restore_queued = False
+        self._phase = "opening"
+        self._step_token = None
+        self._pending_command = None
         self._last_committed_pressure = None
         self._last_committed_pulse_width = None
-        self._saved_refuel_pressure = self._read_float_setting(
-            ("get_target_refuel_pressure", "get_current_refuel_pressure"),
-            default=0.0,
-        )
-        if self._saved_refuel_pressure is None or self._saved_refuel_pressure < 0:
-            self._saved_refuel_pressure = 0.0
-        self._saved_refuel_pulse_width = self._read_int_setting(
-            ("get_refuel_pulse_width",),
-            default=None,
-        )
+        self._saved_refuel_pressure = None
+        self._saved_refuel_pulse_width = None
 
         self.setWindowTitle("Printer Head Recovery")
         self.setModal(True)
@@ -1592,7 +1585,21 @@ class PrinterHeadRecoveryDialog(QtWidgets.QDialog):
         self._build_ui()
         self._setup_shortcuts()
         self._apply_mode_ui(self.MODE_PULL_BACK, enabled=False, set_pressure_default=True)
-        QTimer.singleShot(0, self._enter_pull_back_mode)
+        self.restore_close_button.setEnabled(False)
+        queue = getattr(getattr(controller, "machine", None), "command_queue", None)
+        self._connections = []
+        for source, name, slot in (
+            (controller, "machine_workflow_interrupted_signal", self._interrupted),
+            (self._machine_model(), "machine_paused", self._check_context),
+            (self._machine_model(), "machine_state_updated", self._check_context),
+            (self._machine_model(), "command_numbers_updated", self._check_context),
+            (queue, "queue_updated", self._queue_updated),
+        ):
+            signal = getattr(source, name, None)
+            if signal is not None:
+                signal.connect(slot)
+                self._connections.append((signal, slot))
+        QTimer.singleShot(0, self, self._enter_pull_back_mode)
 
     def _machine_model(self):
         return getattr(self.model, "machine_model", None)
@@ -1640,11 +1647,7 @@ class PrinterHeadRecoveryDialog(QtWidgets.QDialog):
         self.pulse_width_spin = QtWidgets.QSpinBox()
         self.pulse_width_spin.setRange(100, 10000)
         self.pulse_width_spin.setSingleStep(50)
-        self.pulse_width_spin.setValue(
-            int(self._saved_refuel_pulse_width)
-            if self._saved_refuel_pulse_width and self._saved_refuel_pulse_width >= 100
-            else 3000
-        )
+        self.pulse_width_spin.setValue(3000)
         self._configure_recovery_spinbox(self.pulse_width_spin, self._commit_pulse_width_spin)
         form.addRow("Refuel pulse width (us):", self.pulse_width_spin)
 
@@ -1722,6 +1725,9 @@ class PrinterHeadRecoveryDialog(QtWidgets.QDialog):
                 spinbox.clearFocus()
 
     def _apply_mode_ui(self, mode, enabled, set_pressure_default=False, set_pulse_default=False):
+        # Changing ranges or disabling a focused spin box can emit editingFinished.
+        if self._phase == "active":
+            self._phase = "preparing"
         self._mode = mode
         if mode == self.MODE_PULL_BACK:
             self.mode_label.setText("Pull Back Mode")
@@ -1738,7 +1744,7 @@ class PrinterHeadRecoveryDialog(QtWidgets.QDialog):
         self._set_controls_enabled(enabled)
 
     def _set_controls_enabled(self, enabled):
-        enabled = bool(enabled) and not self._restore_queued and not self._transitioning
+        enabled = bool(enabled) and self._phase == "active"
         for widget in (
             self.pressure_spin,
             self.pulse_width_spin,
@@ -1751,179 +1757,270 @@ class PrinterHeadRecoveryDialog(QtWidgets.QDialog):
         self.switch_to_refill_button.setEnabled(enabled and self._mode == self.MODE_PULL_BACK)
         self.switch_to_pull_back_button.setEnabled(enabled and self._mode == self.MODE_REFILL)
 
-    def _enter_pull_back_mode(self):
-        if self._restore_queued:
+    def _block(self, message):
+        if self._phase in ("blocked", "closed"):
             return
-        self._transitioning = True
-        self._entered = False
-        self._apply_mode_ui(self.MODE_PULL_BACK, enabled=False, set_pressure_default=True)
-        self.status_label.setText("Preparing Pull Back Mode...")
-        enter = getattr(self.controller, "enter_refuel_vacuum_mode", None)
-        if not callable(enter):
-            self.status_label.setText("Pull Back Mode is unavailable.")
-            return
-        result = enter(
-            target_psi=float(self.pressure_spin.value()),
-            prep_position_steps=self.DEFAULT_PREP_POSITION_STEPS,
-            move_hz=self.DEFAULT_PREP_MOVE_HZ,
-            handler=self._on_pull_back_entered,
-            manual=True,
+        self._phase = "blocked"
+        self._step_token = self._pending_command = None
+        self._set_controls_enabled(False)
+        self.restore_close_button.setText("Close without restoring")
+        self.restore_close_button.setEnabled(True)
+        self.status_label.setText(
+            f"{message} Saved settings are unconfirmed. Earlier commands may still run. "
+            "Closing does not stop regulation. Check pressure and machine state before continuing."
         )
-        if result is False:
-            self.status_label.setText("Failed to queue Pull Back Mode.")
 
-    def _on_pull_back_entered(self):
-        if self._restore_queued:
+    def _interrupted(self, *_args):
+        self._block("Printer Head Recovery interrupted.")
+
+    def _check_context(self, *_args):
+        if self._phase in ("blocked", "closed"):
+            return False
+        owner = self.parent()
+        if owner is not None and (
+            owner._printer_head_recovery_dialog is not self or not owner._recovery_window_active()
+        ):
+            self.close_for_parent()
+            return False
+        ready = getattr(self.controller, "printer_head_recovery_ready", None)
+        if callable(ready) and not ready():
+            self._interrupted()
+            return False
+        return True
+
+    def _queue_updated(self):
+        command = self._pending_command
+        if not self._check_context() or command is None:
             return
-        self._transitioning = False
-        self._entered = True
+        status = getattr(command, "status", None)
+        if status is None:
+            return
+        queue = self.controller.machine.command_queue
+        # A session reset can discard even a completed command before Qt
+        # delivers its continuation. A reused sequence number is not ownership.
+        if status == "Canceled" or (command not in queue.queue and command not in queue.completed):
+            self._interrupted()
+        elif status in ("Accepted", "Executing"):
+            self.status_label.setText(f"{self._step_label} accepted by controller. Waiting for completion.")
+
+    def _request_step(self, label, method, on_complete, *args, **kwargs):
+        """Submit only one transition command. Its successor needs its own completion."""
+        if not self._check_context():
+            return
+        self._phase = "requesting"
+        self._step_label = label
+        token = self._step_token = object()
+        self._set_controls_enabled(False)
+        self.restore_close_button.setEnabled(False)
+        self.status_label.setText(f"Requesting {label}…")
+        if not callable(method):
+            self._block(f"{label} unavailable.")
+            return
+
+        def deliver(last_completed):
+            if token is not self._step_token or not self._check_context():
+                return
+            # CommandQueue completes a whole prefix. A later command's
+            # counter alone cannot confirm this particular transition.
+            number = getattr(self._pending_command, "command_number", None)
+            if (getattr(self._pending_command, "status", "Completed") != "Completed"
+                    or (number is not None and number != last_completed)):
+                self._block(f"{label} completion could not be verified.")
+                return
+            self._step_token = self._pending_command = None
+            on_complete()
+
+        # A completion can run inside queue reconciliation, even while a fault
+        # is being latched. Finish that turn before considering the next step.
+        early = False
+
+        def completed():
+            nonlocal early
+            if token is not self._step_token or not isValid(self):
+                return
+            if self._phase == "requesting":
+                early = True
+            else:
+                last = getattr(self._machine_model(), "last_completed_command_num", None)
+                QTimer.singleShot(0, self, lambda: deliver(last))
+
+        try:
+            command = method(*args, **kwargs, manual=True, handler=completed)
+        except Exception as exc:
+            self._block(f"{label} failed. {exc}")
+            return
+        if token is not self._step_token or not self._check_context():
+            return
+        if not command:
+            self._block(f"{label} refused.")
+            return
+        self._pending_command = command
+        self._phase = "waiting"
+        self.status_label.setText(f"{label} queued locally. Waiting for completion.")
+        if early:
+            completed()
+
+    def _enter_pull_back_mode(self):
+        if self._phase not in ("opening", "active") or not self._check_context():
+            return
+        # This also runs on the next event turn after opening. Never take
+        # restoration settings from work that was still in progress.
+        if not self.controller.printer_head_recovery_entry_ready():
+            if self._phase == "opening":
+                self._block("Printer not idle. Pull Back was not started.")
+            else:
+                self.status_label.setText("Wait for outstanding commands before switching to Pull Back.")
+            return
+        if self._phase == "opening":
+            target = self._read_float_setting(
+                ("get_target_refuel_pressure", "get_current_refuel_pressure"), default=0.0,
+            )
+            self._saved_refuel_pressure = max(0.0, target)
+            self._saved_refuel_pulse_width = self._read_int_setting(("get_refuel_pulse_width",))
+            if self._saved_refuel_pulse_width is not None and self._saved_refuel_pulse_width >= 100:
+                self._set_spinbox_value(self.pulse_width_spin, self._saved_refuel_pulse_width)
+        self._apply_mode_ui(self.MODE_PULL_BACK, enabled=False, set_pressure_default=True)
+        self._request_step(
+            "Pull Back", getattr(self.controller, "enter_refuel_vacuum_mode", None),
+            self._mode_completed, target_psi=float(self.pressure_spin.value()),
+            prep_position_steps=self.DEFAULT_PREP_POSITION_STEPS, move_hz=self.DEFAULT_PREP_MOVE_HZ,
+        )
+
+    def _mode_completed(self):
+        self._phase = "active"
         self._last_committed_pressure = float(self.pressure_spin.value())
         self._last_committed_pulse_width = int(self.pulse_width_spin.value())
         self._set_controls_enabled(True)
-        self.status_label.setText("Pull Back Mode active.")
+        self.restore_close_button.setEnabled(True)
+        self.status_label.setText(f"{self.mode_label.text()} active.")
 
     def _switch_to_refill_mode(self):
-        if self._restore_queued or self._mode == self.MODE_REFILL:
+        if not self._active() or self._mode == self.MODE_REFILL:
             return
-        self._transitioning = True
-        self._entered = False
+        width = getattr(self.controller, "set_refuel_pulse_width", None)
+        if not callable(width):
+            self._block("Refill pulse width unavailable.")
+            return
         self._apply_mode_ui(
-            self.MODE_REFILL,
-            enabled=False,
-            set_pressure_default=True,
-            set_pulse_default=True,
+            self.MODE_REFILL, enabled=False, set_pressure_default=True, set_pulse_default=True,
         )
-        self.status_label.setText("Preparing Refill Mode...")
-        exit_mode = getattr(self.controller, "exit_refuel_vacuum_mode", None)
-        pulse_width = getattr(self.controller, "set_refuel_pulse_width", None)
-        if not callable(exit_mode) or not callable(pulse_width):
-            self.status_label.setText("Refill Mode is unavailable.")
-            return
-        exit_result = exit_mode(self.DEFAULT_REFILL_PRESSURE_PSI, manual=True)
-        pulse_result = pulse_width(
-            self.DEFAULT_REFILL_PULSE_WIDTH_US,
-            handler=self._on_refill_entered,
-            manual=True,
-        )
-        if exit_result is False or pulse_result is False:
-            self.status_label.setText("Failed to queue Refill Mode.")
 
-    def _on_refill_entered(self):
-        if self._restore_queued:
-            return
-        self._transitioning = False
-        self._entered = True
-        self._last_committed_pressure = float(self.pressure_spin.value())
-        self._last_committed_pulse_width = int(self.pulse_width_spin.value())
-        self._set_controls_enabled(True)
-        self.status_label.setText("Refill Mode active.")
+        def set_width():
+            self._request_step("Refill pulse width", width, self._mode_completed,
+                               self.DEFAULT_REFILL_PULSE_WIDTH_US)
+
+        self._request_step(
+            f"Refill pressure ({self.DEFAULT_REFILL_PRESSURE_PSI:.2f} psi)",
+            getattr(self.controller, "exit_refuel_vacuum_mode", None),
+            set_width, self.DEFAULT_REFILL_PRESSURE_PSI,
+        )
 
     def _switch_to_pull_back_mode(self):
-        if self._restore_queued or self._mode == self.MODE_PULL_BACK:
-            return
-        self._enter_pull_back_mode()
+        if self._active() and self._mode == self.MODE_REFILL:
+            self._enter_pull_back_mode()
+
+    def _active(self):
+        return self._phase == "active" and self._check_context()
+
+    def _manual_command(self, label, method, *args):
+        if not self._active():
+            return False
+        try:
+            command = callable(method) and method(*args, manual=True)
+        except Exception as exc:
+            self._block(f"{label} failed. {exc}")
+            return False
+        if not self._active():
+            return False
+        if not command:
+            self._block(f"{label} refused.")
+            return False
+        self.status_label.setText(f"Queued {label}.")
+        return True
 
     def _commit_pressure_spin(self):
-        if not self._entered or self._transitioning or self._restore_queued:
-            return
+        if not self._active():
+            return False
         self.pressure_spin.interpretText()
         value = float(self.pressure_spin.value())
         if self._last_committed_pressure is not None and abs(value - self._last_committed_pressure) < 0.0005:
-            return
+            return True
         if self._mode == self.MODE_PULL_BACK:
             setter = getattr(self.controller, "set_refuel_vacuum_pressure", None)
         else:
             setter = getattr(self.controller, "set_absolute_refuel_pressure", None)
-        if callable(setter) and setter(value, manual=True) is not False:
-            self._last_committed_pressure = value
-            self.status_label.setText(f"Queued {self.mode_label.text()} pressure {value:.2f} psi.")
-        else:
-            self.status_label.setText(f"Failed to queue {self.mode_label.text()} pressure.")
+        if not self._manual_command(f"{self.mode_label.text()} pressure {value:.2f} psi", setter, value):
+            return False
+        self._last_committed_pressure = value
         self._clear_spinbox_focus()
+        return True
 
     def _commit_pulse_width_spin(self):
-        if not self._entered or self._transitioning or self._restore_queued:
-            return
+        if not self._active():
+            return False
         self.pulse_width_spin.interpretText()
         value = int(self.pulse_width_spin.value())
-        if self._last_committed_pulse_width is not None and value == self._last_committed_pulse_width:
-            return
+        if value == self._last_committed_pulse_width:
+            return True
         setter = getattr(self.controller, "set_refuel_pulse_width", None)
-        if callable(setter) and setter(value, manual=True) is not False:
-            self._last_committed_pulse_width = value
-            self.status_label.setText(f"Queued {self.mode_label.text()} pulse width {value} us.")
-        else:
-            self.status_label.setText("Failed to queue refuel pulse width.")
+        if not self._manual_command(f"{self.mode_label.text()} pulse width {value} us", setter, value):
+            return False
+        self._last_committed_pulse_width = value
         self._clear_spinbox_focus()
-
-    def _commit_setting_edits(self):
-        for spinbox in (self.pressure_spin, self.pulse_width_spin, self.pulse_count_spin):
-            spinbox.interpretText()
-        self._commit_pressure_spin()
-        self._commit_pulse_width_spin()
+        return True
 
     def _pulse_refuel(self):
+        self.pulse_count_spin.interpretText()
         self._pulse_refuel_count(int(self.pulse_count_spin.value()))
 
     def _pulse_refuel_count(self, count):
-        if not self._entered or self._transitioning or self._restore_queued:
-            return
-        self._commit_setting_edits()
-        pulse = getattr(self.controller, "refuel_only", None)
-        if callable(pulse):
-            pulse(int(count), manual=True)
-            self.status_label.setText(f"Queued {int(count)} refuel pulses in {self.mode_label.text()}.")
+        if self._commit_pressure_spin() and self._commit_pulse_width_spin():
+            self._manual_command(f"{int(count)} refuel pulses in {self.mode_label.text()}",
+                                 getattr(self.controller, "refuel_only", None), int(count))
 
     def _move_to_loading(self):
-        mover = getattr(self.controller, "move_to_location", None)
-        if callable(mover) and mover("loading", manual=True) is not False:
-            self.status_label.setText("Queued move to loading.")
-        else:
-            self.status_label.setText("Failed to queue move to loading.")
+        self._manual_command("move to loading", getattr(self.controller, "move_to_location", None), "loading")
 
     def _move_to_camera(self):
-        if self._mode != self.MODE_REFILL:
-            return
-        mover = getattr(self.controller, "move_to_location", None)
-        if callable(mover) and mover("camera", manual=True) is not False:
-            self.status_label.setText("Queued move to camera.")
-        else:
-            self.status_label.setText("Failed to queue move to camera.")
+        if self._mode == self.MODE_REFILL:
+            self._manual_command("move to camera", getattr(self.controller, "move_to_location", None), "camera")
 
-    def _queue_restore(self):
-        if self._restore_queued:
+    def _request_close(self, result):
+        if self._phase in ("opening", "blocked"):
+            super().reject()
             return
-        self._restore_queued = True
-        self._transitioning = True
-        self._entered = False
-        self._set_controls_enabled(False)
-        if self._saved_refuel_pulse_width is not None:
-            setter = getattr(self.controller, "set_refuel_pulse_width", None)
-            if callable(setter):
-                setter(int(self._saved_refuel_pulse_width), manual=True)
+        if not self._active():
+            return
         exit_mode = getattr(self.controller, "exit_refuel_vacuum_mode", None)
-        if callable(exit_mode):
-            exit_mode(float(self._saved_refuel_pressure), manual=True)
-        self.status_label.setText("Queued Printer Head Recovery restore.")
+        if not callable(exit_mode):
+            self._block("Restore unavailable.")
+            return
+
+        def finish():
+            self.status_label.setText("Restore commands completed.")
+            self.done(result)
+
+        def restore_target():
+            self._request_step(
+                f"Saved refuel pressure ({self._saved_refuel_pressure:.2f} psi)",
+                exit_mode, finish, self._saved_refuel_pressure,
+            )
+
+        if self._saved_refuel_pulse_width is None:
+            restore_target()
+        else:
+            self._request_step("Saved pulse width", getattr(self.controller, "set_refuel_pulse_width", None),
+                               restore_target, self._saved_refuel_pulse_width)
 
     def _pause_from_escape(self):
-        parent = self.parent()
-        main_window = getattr(parent, "main_window", None)
+        # Invalidate callbacks before pause can enter a nested operator dialog.
+        self._interrupted()
+        main_window = getattr(self.parent(), "main_window", None)
         pause = getattr(main_window, "pause_machine", None)
-        if callable(pause):
-            pause()
-            self.status_label.setText(
-                "Pause requested. Printer Head Recovery remains open until Restore/Close."
-            )
-            return
-        pause_commands = getattr(self.controller, "pause_commands", None)
-        if callable(pause_commands):
-            pause_commands()
-            self.status_label.setText(
-                "Pause requested. Printer Head Recovery remains open until Restore/Close."
-            )
-        else:
-            self.status_label.setText("Pause shortcut is unavailable in Printer Head Recovery.")
+        if not callable(pause):
+            pause = getattr(self.controller, "pause_commands", None)
+        if not callable(pause) or pause() is False:
+            self.status_label.setText("Pause could not be confirmed. Check machine state immediately.")
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Escape:
@@ -1933,16 +2030,31 @@ class PrinterHeadRecoveryDialog(QtWidgets.QDialog):
         super().keyPressEvent(event)
 
     def accept(self):
-        self._queue_restore()
-        super().accept()
+        self._request_close(QtWidgets.QDialog.Accepted)
 
-    def reject(self):
-        self._queue_restore()
+    def close_for_parent(self):
+        """Owner teardown never expresses an operator's intent to restore pressure."""
+        self._block("Imaging session closing.")
         super().reject()
 
+    def reject(self):
+        if self._phase in ("requesting", "waiting"):
+            self._block("Close requested before the transition completed.")
+        else:
+            self._request_close(QtWidgets.QDialog.Rejected)
+
     def closeEvent(self, event):
-        self._queue_restore()
-        super().closeEvent(event)
+        self.reject()
+        # Keep errors visible and wait for deliberate restoration to finish.
+        event.setAccepted(not self.isVisible())
+
+    def hideEvent(self, event):
+        self._phase = "closed"
+        self._step_token = self._pending_command = None
+        for signal, slot in self._connections:
+            signal.disconnect(slot)
+        self._connections.clear()
+        super().hideEvent(event)
 
 
 class PrinterHeadCleaningDialog(QtWidgets.QDialog):
@@ -5151,18 +5263,17 @@ class DropletImagingDialog(QtWidgets.QDialog):
             return False
         force_close = str(reason or "").strip().lower() == "force_close"
         self._session_state = "closing"
+        self._close_recovery_for_parent()
         self._cancel_calibration_mode_setting_confirmation(reset_action=True)
         self._stream_capture_dialog_closing = True
-        for child_name in ("_printer_head_recovery_dialog", "_printer_head_cleaning_dialog"):
-            child = getattr(self, child_name, None)
-            if child is None:
-                continue
+        child = getattr(self, "_printer_head_cleaning_dialog", None)
+        if child is not None:
             try:
                 closer = getattr(child, "close_for_parent", None)
                 closer() if callable(closer) else child.close()
             except Exception:
                 pass
-            setattr(self, child_name, None)
+            self._printer_head_cleaning_dialog = None
         if getattr(self, "_optics_session_active", False) and not force_close:
             try:
                 self.model.droplet_camera_model.stop_saving()
@@ -6114,7 +6225,41 @@ class DropletImagingDialog(QtWidgets.QDialog):
                     pass
         self._schedule_refuel_level_panel_refresh(force=True)
 
+    def _recovery_window_active(self):
+        return (
+            self._session_state == "active" and self.isVisible()
+            and not self._stream_capture_dialog_closing and not self._imager_force_close_requested
+        )
+
+    def _close_recovery_for_parent(self):
+        dialog = getattr(self, "_printer_head_recovery_dialog", None)
+        if dialog is None:
+            return
+        # Revoke ownership before any Qt signals or nested event loops.
+        self._printer_head_recovery_dialog = None
+        if isValid(dialog):
+            dialog.close_for_parent()
+        warning = (
+            "Printer Head Recovery interrupted. Saved settings are unconfirmed. "
+            "Commands may still run. Check pressure and machine state."
+        )
+        self.update_stage_and_log(warning, "orange")
+        status_bar = getattr(self.main_window, "statusBar", None)
+        if callable(status_bar):
+            status_bar().showMessage(warning)
+
+    def _recovery_finished(self, _result):
+        if self.sender() is self._printer_head_recovery_dialog:
+            self._printer_head_recovery_dialog = None
+
     def open_printer_head_recovery_dialog(self):
+        if not self._recovery_window_active():
+            return
+        existing = self._printer_head_recovery_dialog
+        if existing is not None and isValid(existing) and existing.isVisible():
+            existing.raise_()
+            existing.activateWindow()
+            return
         if DropletImagingDialog._is_calibration_busy(self):
             QtWidgets.QMessageBox.warning(
                 self,
@@ -6122,14 +6267,15 @@ class DropletImagingDialog(QtWidgets.QDialog):
                 "Finish the active calibration before opening Printer Head Recovery.",
             )
             return
-        existing = getattr(self, "_printer_head_recovery_dialog", None)
-        if existing is not None and existing.isVisible():
-            existing.raise_()
-            existing.activateWindow()
+        if not self.controller.printer_head_recovery_entry_ready():
+            self.update_stage_and_log(
+                "Wait for the printer and command queue to be idle before opening Printer Head Recovery.",
+                "orange",
+            )
             return
         dialog = PrinterHeadRecoveryDialog(self, self.model, self.controller)
         self._printer_head_recovery_dialog = dialog
-        dialog.finished.connect(lambda _result: setattr(self, "_printer_head_recovery_dialog", None))
+        dialog.finished.connect(self._recovery_finished)
         dialog.open()
 
     def _head_cleaning_commands_idle(self):
@@ -13883,6 +14029,10 @@ class DropletImagingDialog(QtWidgets.QDialog):
             self.bridge_design_stock_label.setText(f"Stock concentration(s): {scs_txt} {units}")
         self._bridge_clear_preview()
         
+    def hideEvent(self, event):
+        self._close_recovery_for_parent()
+        super().hideEvent(event)
+
     def showEvent(self, ev):
         super().showEvent(ev)
         if not self._startup_focus_initialized:
@@ -16427,6 +16577,7 @@ class DropletImagingDialog(QtWidgets.QDialog):
 
     def _request_imager_force_close(self):
         self._imager_force_close_requested = True
+        self._close_recovery_for_parent()
         self._imager_close_after_stop_requested = False
         self._imager_close_after_stop_started_monotonic = None
         self._imager_close_retry_count = 0
@@ -16580,6 +16731,11 @@ class DropletImagingDialog(QtWidgets.QDialog):
 
     def closeEvent(self, event):
         """Handle the closing of the dialog."""
+        # Camera cancellation and the confirmation prompt can process Qt
+        # events before deactivate_session runs, including queued completions.
+        if getattr(self, "_session_state", None) == "active":
+            self._session_state = "closing"
+        self._close_recovery_for_parent()
         if bool(getattr(self, "_imager_force_close_requested", False)):
             self._imager_force_close_requested = False
             self._imager_close_after_stop_requested = False
@@ -16639,6 +16795,8 @@ class DropletImagingDialog(QtWidgets.QDialog):
                             updater("Close cancelled; calibration stop completed.", "orange")
                         except Exception:
                             pass
+                elif getattr(self, "_session_state", None) == "closing":
+                    self._session_state = "active"
                 event.ignore()
                 return
 
