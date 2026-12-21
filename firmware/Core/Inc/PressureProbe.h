@@ -5,7 +5,7 @@
 // Only the standard Pressure image. The staged profiles and Production
 // compile out the calls, data, extra queue timestamps and log export.
 #if LC_PRESSURE_QUALIFICATION == 1
-#include "PressurePerformance.h"
+#include "PressureShutdown.h"
 struct PressureAdmission;
 struct PressureControlSample;
 
@@ -30,9 +30,10 @@ void statusPaused(bool paused);
 Tx attempt(uint8_t chunk);
 void result(uint8_t chunk, Tx tx, bool success);
 void loop(uint8_t port, bool restart = false);
-void acceptedSample(uint8_t port);
-void rejectedSample(uint8_t port, const PressureControlSample& sample,
-                    bool selectFailed, uint8_t halStatus, uint32_t halError);
+void armShutdown();
+void ventCommand(uint8_t port, bool opening);
+void sensor(uint8_t port, const PressureControlSample& sample, PressureShutdown::Pin pin,
+            bool selectFailed, uint8_t halStatus, uint32_t halError);
 void denied(uint8_t port, Hold reason);
 void newTrain(unsigned peakPairs);
 void missedFreshness(uint8_t port);

@@ -861,12 +861,18 @@ void PressureRegulator::openValve() {
     _vent.command(true, HAL_GetTick());
     _pressureOk = false;
     _pulseReadiness = {};
-	HAL_GPIO_WritePin(_valvePort, _valvePin, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(_valvePort, _valvePin, GPIO_PIN_SET);
+#if LC_PRESSURE_QUALIFICATION == 1
+    PressureProbe::ventCommand(_sensorPort, true);
+#endif
     taskEXIT_CRITICAL();
 }
 void PressureRegulator::closeValve() {
     taskENTER_CRITICAL();
-	HAL_GPIO_WritePin(_valvePort, _valvePin, GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(_valvePort, _valvePin, GPIO_PIN_RESET);
+#if LC_PRESSURE_QUALIFICATION == 1
+    PressureProbe::ventCommand(_sensorPort, false);
+#endif
     if (_vent.open) {
       const uint32_t now = HAL_GetTick();
       _vent.command(false, now);

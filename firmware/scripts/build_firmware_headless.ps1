@@ -149,7 +149,10 @@ if ($Config -eq "Debug") {
   if (!$imageText.Contains("fw_build_info") -or !$imageText.Contains("pressure_recovery_trace_custom") -or
       $imageText.Contains("pressure_sweep_summary_s2301") -ne $developer -or
       $imageText.Contains("[Perf] %u begin v=2 ") -or
-      $imageText.Contains("[Perf] %u begin v=3 ") -ne ($DiagnosticsProfile -eq "Pressure") -or
+      $imageText.Contains("[Perf] %u begin v=3 ") -or
+      $imageText.Contains("[Perf] %u begin v=4 ") -ne ($DiagnosticsProfile -eq "Pressure") -or
+      $imageText.Contains("[Perf] %u vent id=") -ne ($DiagnosticsProfile -eq "Pressure") -or
+      $imageText.Contains("[Perf] %u visit id=") -ne ($DiagnosticsProfile -eq "Pressure") -or
       $imageText.Contains("[Perf] %u reject id=") -ne ($DiagnosticsProfile -eq "Pressure") -or
       $imageText.Contains("[Perf] %u peaks pairs=") -ne ($DiagnosticsProfile -eq "Pressure") -or
       $imageText.Contains("[Perf] %u peak %u id=") -ne ($DiagnosticsProfile -eq "Pressure") -or

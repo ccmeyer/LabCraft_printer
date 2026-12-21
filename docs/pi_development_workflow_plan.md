@@ -1457,6 +1457,13 @@ cannot bind the recorder bytes and cannot become a pass. See the
 [v3 diagnostics](hil_6e3d1_rejections.md). An archived v3 rejection requires
 the saved digest and matching first-rejection record for replay.
 
+[Pressure v4](hil_8e7e_recorder.md) adds shutdown context on the
+independent logger. Both review builds remain excluded from live grants
+and restoration. The offline decoder checks the image identity, numbered
+rows and observation times through CLOSED. A rejected reading still fails.
+The existing C01 and C02 routes below remain bound to their reviewed v3
+image and previous-session requirements.
+
 ### C01 on LC-001
 
 [HIL-8E.4](hil_8e4_qualification.md) prepares one motor-inhibited suite.

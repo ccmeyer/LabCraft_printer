@@ -173,8 +173,8 @@ void PressureSensor::taskLoop() {
             taskENTER_CRITICAL();
             _channels[port].reject(RejectReason::Acquisition);
 #if LC_PRESSURE_QUALIFICATION == 1
-            PressureProbe::rejectedSample(port, _channels[port].sample, true,
-                                          selectStatus, HAL_I2C_GetError(_hi2c));
+            PressureProbe::sensor(port, _channels[port].sample, PressureShutdown::Unobserved,
+                                  true, selectStatus, HAL_I2C_GetError(_hi2c));
 #endif
             taskEXIT_CRITICAL();
             PressureSensorWatchdogTelemetry_NoteSelectFailure(&g_pressureWatchdogTelemetry);
@@ -208,12 +208,12 @@ void PressureSensor::taskLoop() {
         if (_probe.measuring && _channels[port].sample.valid) _probe.measurement(port, readTick);
         LC_PROBE_END(Sample);
 #if LC_PRESSURE_QUALIFICATION == 1
-        if (_channels[port].sample.valid) {
-          PressureProbe::acceptedSample(port);
-        } else {
-          PressureProbe::rejectedSample(port, _channels[port].sample, false,
-                                        readStatus, readStatus == HAL_OK ? 0u : HAL_I2C_GetError(_hi2c));
-        }
+        // Reuse the GPIO result above. Outside the command window no pin was read.
+        const auto pin = ventOpening ? PressureShutdown::High :
+            regulator && regulator->ventCommand().opening(readTick) ? PressureShutdown::Low :
+            PressureShutdown::Unobserved;
+        PressureProbe::sensor(port, _channels[port].sample, pin, false,
+                              readStatus, readStatus == HAL_OK ? 0u : HAL_I2C_GetError(_hi2c));
 #endif
         taskEXIT_CRITICAL();
         if (readStatus != HAL_OK) {

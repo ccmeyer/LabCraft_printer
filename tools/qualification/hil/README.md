@@ -233,6 +233,39 @@ A failed v3 rejection replay also requires the original rejection record.
 Run `python -m pytest -q tests/test_pressure_rejection_log.py` to check
 its fault examples. The existing v2 bench pin and thresholds still apply.
 
+## Offline Pressure v4
+
+[HIL-8E.7e](../../../docs/hil_8e7e_recorder.md) records a short window on
+each side of the shutdown vent commands. Both v4 images are excluded
+from live sessions. Exercise the synthetic examples from the worktree root.
+
+```powershell
+.\env\Scripts\python.exe -B -m pytest -q tests/test_pressure_shutdown_log.py tests/test_pressure_rejection_log.py
+```
+
+For local analysis, pass the ordered IDs from the session and the build
+identity derived independently from the reviewed image. The following
+function reads an open-air recording. It never opens a serial port.
+
+```python
+from hashlib import sha256
+from tools import hil_pilot_contract as contract, pressure_performance_log as perf
+
+
+def review_shutdown(log_path, image_path, run_ids):
+    image = image_path.read_bytes()
+    build = (sha256(image).hexdigest(), contract.pilot_build_stamp(image))
+    return perf.verify(log_path, run_ids, open_air=True, export_points=True,
+                       recorder_version=4, recorder_build=build)
+```
+
+A complete rejected capture raises `perf.RejectedSamples`. Inspect
+`exc.evidence["sessions"]` for the affected generations while preserving
+the failure. Each `shutdown` record includes raw TIM5 endpoints and
+chronological visits. Pin values are true, false or unknown. A decoder
+result alone cannot establish which firmware was installed or qualify
+a session. Never derive the expected IDs or build from the log itself.
+
 ## Attended pressure cases
 
 Only `startup` and `sustained` are connected to the existing

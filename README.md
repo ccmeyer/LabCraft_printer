@@ -5202,11 +5202,13 @@ Only the standard Pressure profile includes the [M4.5B performance summary](docs
 It collects bounded counters during a session and emits numbered `[Perf]` lines
 on the separate USART1 debug log after an orderly shutdown. Preserve that
 log through the matching end line. The self-test report alone does not
-contain these measurements. The current [Pressure v3 build](docs/hil_6e3d1_rejections.md)
-also retains the first rejected conversion in each session. The build checks
-its header, rejection, peak and end markers and excludes them from other
-profiles. The bench child carries the reviewed v3 image separately from Production.
-The app protocol, SAFE inventory and attended permissions are unchanged.
+contain these measurements. [Pressure v4](docs/hil_8e7e_recorder.md)
+retains the [v3 first rejection](docs/hil_6e3d1_rejections.md) and adds a
+short window of readings around the shutdown vent commands. The build
+checks the header, rejection, shutdown, peak and end markers and excludes
+them from other profiles. The new image is for offline review only.
+The separately reserved v3 bench images, application protocol, SAFE
+inventory and attended permissions are unchanged.
 
 The ignored output is `firmware/artifacts/pressure/LabCraft_firmware_pressure.bin`. For the M1B.3A variant use
 

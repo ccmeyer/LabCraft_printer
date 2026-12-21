@@ -18,6 +18,7 @@ using namespace PressurePerformance;
 namespace {
 Measurements data;
 FirstRejection first;
+PressureShutdown::Recorder vents;
 PressurePeaks::Recorder peaks;
 uint32_t session, generation;
 bool collecting;
@@ -88,6 +89,7 @@ void begin(uint32_t id, bool adjacentIdentityHello) {
   std::memset(&data, 0, sizeof(data));
   peaks = {};
   first = {};
+  vents = {};
   std::memset(snapshots, 0, sizeof(snapshots));
   if (action == HelloSequence::Action::Interrupt) data.errors |= Interrupted;
   if (!clockRunning()) data.errors |= Clock;
@@ -149,16 +151,23 @@ void loop(uint8_t port, bool restart) {
   });
 }
 
-void acceptedSample(uint8_t port) {
-  record([&] { data.sensor(port, true, now()); });
+void armShutdown() {
+  record([] { vents.arm(); });
 }
 
-void rejectedSample(uint8_t port, const PressureControlSample& sample,
-                    bool selectFailed, uint8_t halStatus, uint32_t halError) {
+void ventCommand(uint8_t port, bool opening) {
+  // Already in the GPIO writer's critical section. No second GPIO read.
+  if (!collecting || !vents.armed) return;
+  record([&] { vents.command(port, opening, TIM5->CNT); });
+}
+
+void sensor(uint8_t port, const PressureControlSample& sample, PressureShutdown::Pin pin,
+            bool selectFailed, uint8_t halStatus, uint32_t halError) {
   record([&] {
     const Stamp at = now();
-    data.sensor(port, false, at);
-    if (first.reason) return;
+    vents.sample(data, port, at, sample, pin);
+    data.sensor(port, sample.valid, at);
+    if (sample.valid || first.reason) return;
     const auto* regulator = PressureRegulator::tryGet(port);
     first.observe(data, opened.ms, at, port, sample, selectFailed, halStatus, halError,
                   regulator && regulator->isActive());
@@ -219,6 +228,7 @@ void shutdown() {
   const auto closed = now();
   taskEXIT_CRITICAL();
   data.finish();
+  if (!vents.complete(data)) data.errors |= InvalidShutdown;
   if (!peaks.complete(data.starts[0], data.starts[1])) data.errors |= InvalidPeaks;
   if (!clockRunning()) data.errors |= Clock;
 
@@ -248,7 +258,7 @@ void shutdown() {
     if (!logReady(reportStartMs)) return; \
     log->log("[Perf] %u " format "\r\n", line++, __VA_ARGS__); \
   } while (0)
-  REPORT("begin v=3 id=%lu generation=%lu ms=%lu flags=%lu", session, generation,
+  REPORT("begin v=4 id=%lu generation=%lu ms=%lu flags=%lu", session, generation,
          closed.ms - opened.ms, data.errors);
   REPORT("memory heap=%u minimum=%u scan_us=%lu tasks=%u flash_n=%lu flash_words=%lu",
          heap, minimum, scanUs, live, flashTasks, flashTasks ? flashWords : 0u);
@@ -295,6 +305,17 @@ void shutdown() {
            i, s.ms, s.count[0], s.count[1], s.gap[0], s.gap[1], s.rejected[0], s.rejected[1],
            unsigned(b.valid && b.diagnosticWindowActive && !b.saturated), b.maxCheckInGapMs,
            b.selectFailureCount, b.readFailureCount, b.recoveryCount, b.lastReadHalError);
+  }
+  REPORT("vent id=%lu generation=%lu origin_us=%lu end_us=%lu open_us=%lu,%lu close_us=%lu,%lu gap_us=%lu,%lu",
+         session, generation, opened.us, closed.us, vents.ports[0].openUs, vents.ports[1].openUs,
+         vents.ports[0].closeUs, vents.ports[1].closeUs, vents.gapStart, vents.gapEnd);
+  for (unsigned port = 0; port < 2; ++port) {
+    for (unsigned slot = 0; slot < 6; ++slot) {
+      const auto& v = vents.ports[port].at(slot);
+      REPORT("visit id=%lu generation=%lu port=%u slot=%u us=%lu raw=%u,%u,%u reason=%u pin=%u",
+             session, generation, port, slot, v.us, unsigned(v.incoming), unsigned(v.previous),
+             unsigned(v.committed), unsigned(v.reason), unsigned(v.pin));
+    }
   }
   REPORT("updates n=%lu us=%lu,%lu.%03lu,%lu",
          cost.count, cost.low, cost.mean(), cost.fraction(), cost.high);

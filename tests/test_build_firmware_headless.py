@@ -16,7 +16,8 @@ ORIGINAL = b'<project env-hash="old"><language id="original"/></project>\n'
 COMMON = b"fw_build_info\0pressure_recovery_trace_custom\0"
 SWEEP = b"pressure_sweep_summary_s2301"
 PROBE = b"pressure_session_probe"
-PERF = (b"[Perf] %u begin v=3 \0[Perf] %u reject id=\0[Perf] %u end id="
+PERF = (b"[Perf] %u begin v=4 \0[Perf] %u reject id=\0[Perf] %u end id="
+        b"\0[Perf] %u vent id=\0[Perf] %u visit id="
         b"\0[Perf] %u peaks pairs=\0[Perf] %u peak %u id=")
 
 
@@ -61,7 +62,11 @@ if mode == 'partial-perf':
 if mode == 'missing-rejection':
     summary = summary.replace(b'reject id=', b'')
 if mode == 'old-recorder':
-    summary = summary.replace(b'begin v=3', b'begin v=2')
+    summary = summary.replace(b'begin v=4', b'begin v=3')
+if mode == 'missing-vent':
+    summary = summary.replace(b'vent id=', b'')
+if mode == 'missing-visit':
+    summary = summary.replace(b'visit id=', b'')
 if mode == 'missing-windows':
     summary = summary.split(b'[Perf] %u peak %u')[0]
 image = {COMMON!r} + marker + ({SWEEP!r} if dev else b'')
@@ -136,7 +141,7 @@ def test_pressure_profile_is_isolated_and_checked_before_publication(builder):
     result = run(*args)
     assert result.returncode == 0, result.stdout + result.stderr
     for mode in ("ignored", "wrong-profile", "oversize", "failure", "swap-perf", "partial-perf", "missing-windows",
-                 "missing-rejection", "old-recorder"):
+                 "missing-rejection", "old-recorder", "missing-vent", "missing-visit"):
         assert run(*args, mode=mode).returncode != 0
     for profile in ("Production", "Developer", "PressureHome", "PressureLimitPrint", "PressureLimitRefuel"):
         assert run("-DiagnosticsProfile", profile, mode="swap-perf").returncode != 0

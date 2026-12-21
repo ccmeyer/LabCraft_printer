@@ -2930,6 +2930,9 @@ void Orchestrator::performShutdown(uint8_t byeSeq8, uint32_t byeSeq32, bool have
 //
 //  // 3) Pressure regulators and valves safe
   PressureRegulator::regP().pause();
+#if LC_PRESSURE_QUALIFICATION == 1
+  PressureProbe::armShutdown();
+#endif
   PressureRegulator::regP().openValve();
 
 #if (LC_PRESSURE_PORTS > 1)

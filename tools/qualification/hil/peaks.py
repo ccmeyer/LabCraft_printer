@@ -64,7 +64,7 @@ def short_reference(report):
 
 
 def read_windows(take, identity, pairs, starts, gaps, tails):
-    """Decode only a v2 shutdown block. The calling verifier binds and numbers all lines."""
+    """Decode the peak block shared by v2 and later recorders. The calling verifier binds and numbers all lines."""
     requested, done, *over = map(int, take(r"peaks pairs=(\d+) done=(\d+) over=(\d+),(\d+),(\d+)"))
     if requested != pairs or done != 2 * pairs or starts != [pairs, pairs]:
         raise ValueError("Wrong peak workload or incomplete timers")
@@ -163,7 +163,8 @@ def screen_campaign(sessions, trains=(), *, app=False):
     review, spans = [], []
     version = sessions[0]["recorder_version"]
     for gen, session in enumerate(sessions, 1):
-        if version not in (2, 3) or session["generation"] != gen or session["recorder_version"] != version:
+        if (version not in (2, 3, 4) or session["generation"] != gen or session["recorder_version"] != version
+                or (version == 4) != ("shutdown" in session)):
             raise ValueError("Mixed recorder generations")
         prefix = f"Generation {gen}"
         for name, free in session["stack_words"].items():

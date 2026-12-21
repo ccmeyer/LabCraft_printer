@@ -151,7 +151,8 @@ class RejectedSamples(ValueError):
         self.evidence = dict(sha256=digest, sessions=[
             dict(generation=s["generation"], run_id=s["run_id"], rejects=s["rejects"],
                  max_sample_gap_us=[s["intervals"][k]["max_us"] for k in ("freshP", "freshR")],
-                 first_rejection=s.get("first_rejection"))
+                 first_rejection=s.get("first_rejection"),
+                 **({"shutdown": s["shutdown"]} if "shutdown" in s else {}))
             for s in sessions if any(s["rejects"])
         ])
 
@@ -183,11 +184,23 @@ def _first_rejection(take, identity, elapsed, rejects, starts):
                 regulating=bool(active), starts=[p, r])
 
 
-def verify(path, runs, *, open_air=False, export_points=False, app_pairs=None, recorder_version=1):
+def verify(path, runs, *, open_air=False, export_points=False, app_pairs=None, recorder_version=1,
+           recorder_build=None):
     """Replay only after restoration. Missing, interrupted or mixed sessions never qualify."""
     # Select the format from the reviewed image, never the log.
-    if type(recorder_version) is not int or recorder_version not in (1, 2, 3):
+    if type(recorder_version) is not int or recorder_version not in (1, 2, 3, 4):
         raise ValueError("Unsupported pressure recorder")
+    if recorder_version == 4:
+        if __package__:
+            from .hil_pilot_contract import SHUTDOWN_REVIEW_BUILD
+            from .qualification.hil.shutdown import check_train, read_shutdown
+        else:
+            from hil_pilot_contract import SHUTDOWN_REVIEW_BUILD
+            from qualification.hil.shutdown import check_train, read_shutdown
+        if recorder_build != SHUTDOWN_REVIEW_BUILD:
+            raise ValueError("Missing or mismatched offline Pressure v4 build")
+    elif recorder_build is not None:
+        raise ValueError("Unexpected shutdown build for legacy recorder")
     has_peaks = recorder_version >= 2
     if has_peaks:
         if __package__:
@@ -243,7 +256,7 @@ def verify(path, runs, *, open_air=False, export_points=False, app_pairs=None, r
             rejects.append(int(value))
             starts.append(int(fired))
         first = None
-        if recorder_version == 3 and any(rejects):
+        if recorder_version >= 3 and any(rejects):
             first = _first_rejection(take, identity, int(elapsed), rejects, starts)
         totals, tails = [], {}
         for name in INTERVALS:
@@ -283,6 +296,15 @@ def verify(path, runs, *, open_air=False, export_points=False, app_pairs=None, r
                                for p, (n, high) in enumerate(totals))):
                     raise ValueError("Inconsistent pressure export snapshot")
                 points.append(point)
+        if recorder_version == 4:
+            shutdown = read_shutdown(take, identity, int(elapsed), gaps, rejects, first, points, recorder_build)
+            # Failed mux selections never enter the sample critical section.
+            accepted = sum(n + 1 for n, _ in totals)
+            skipped = accepted + sum(rejects) - critical["sample"][0]
+            min_skips = int(bool(first) and first["operation"] == "select")
+            max_skips = sum(rejects) - int(bool(first) and first["operation"] == "read")
+            if not min_skips <= skipped <= max_skips:
+                raise ValueError("Inconsistent Pressure v4 sample totals")
         updates, low, mean, fraction, high = map(int, take(r"updates n=(\d+) us=(\d+),(\d+)\.(\d{3}),(\d+)"))
         if has_peaks:
             train = open_air and generation >= 3 and generation % 2 == 1
@@ -296,6 +318,8 @@ def verify(path, runs, *, open_air=False, export_points=False, app_pairs=None, r
             if train and any(points[-1][key] <= points[1][key] for key in ("n0", "n1")):
                 raise ValueError("No pressure sampling progress during trace export")
             windows = read_windows(take, identity, pairs, starts, gaps, tails)
+            if recorder_version == 4 and train:
+                check_train(shutdown, points, windows, gaps)
             if (not updates or not low * 1000 <= mean * 1000 + fraction <= high * 1000
                     or (pairs and critical["admission"][0] < 2 * pairs)):
                 raise ValueError("Incomplete recorder cost evidence")
@@ -303,8 +327,10 @@ def verify(path, runs, *, open_air=False, export_points=False, app_pairs=None, r
         summaries.append(dict(run_id=run, generation=generation, elapsed_ms=int(elapsed),
                               minimum_heap_bytes=minimum, scan_us=scan, stack_words=stack))
         if has_peaks:
-            if recorder_version == 3:
+            if recorder_version >= 3:
                 summaries[-1]["first_rejection"] = first
+            if recorder_version == 4:
+                summaries[-1]["shutdown"] = shutdown
             summaries[-1].update(recorder_version=recorder_version, peak_windows=windows, starts=starts,
                                  intervals=gaps, rejects=rejects, update_max_us=high,
                                  attempts=[attempts_a, attempts_b], sent=[sent_a, sent_b],

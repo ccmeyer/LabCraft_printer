@@ -268,6 +268,10 @@ INHIBITED_STAMP = "Dec 20 2026 19:05:21"
 RETIRED_INHIBITED_IMAGE = "fe1853709d5446168c7cc971f924eb096fccabffb8320e418ab81f6a2f3bf450"
 # HIL-8E.1 review artifact. Deny standalone use even if someone stages the bytes.
 POWERED_REVIEW_IMAGE = "98add47a9cb75a89155df721acc362e3ee2f2c4a71beb5ed35c8f34c196103a0"
+# Offline evidence binding only. Neither v4 build has a live admission path.
+SHUTDOWN_REVIEW_BUILD = ("ebd9c4cb7843f95cfdb830293a56b75007e95c509adffe3018a8456fbbaee397",
+                         "Dec 21 2026 12:40:07")
+SHUTDOWN_PREVIEW_IMAGE = "1ddb5a41f74d17826323c16c9f943800f44ba71ce883bac408997caa984145e6"
 # A separately approved policy-only commit can name its exact staged parent.
 INHIBITED_PARENT = None
 
@@ -296,10 +300,13 @@ INHIBITED_RELEASE = "ff40b46ff1a3273d6996bfafda04fea0f5971feac3563eef0468a900fc0
 
 def reserved_pair_image(digest):
     """Keep the current and retired pair images out of all standalone grants."""
-    return digest in (INHIBITED_IMAGE, RETIRED_INHIBITED_IMAGE, POWERED_REVIEW_IMAGE, C01_IMAGE)
+    return digest in (INHIBITED_IMAGE, RETIRED_INHIBITED_IMAGE, POWERED_REVIEW_IMAGE, C01_IMAGE,
+                      SHUTDOWN_REVIEW_BUILD[0], SHUTDOWN_PREVIEW_IMAGE)
 
 
 def reserved_message(digest):
+    if digest in (SHUTDOWN_REVIEW_BUILD[0], SHUTDOWN_PREVIEW_IMAGE):
+        return "Pressure v4 is restricted to offline shutdown review"
     if digest == C01_IMAGE:
         return "Pressure v3 image reserved for separately reviewed C01/C02 qualification"
     return "Image reserved for the inhibited pair"
@@ -597,6 +604,8 @@ def service_image_allowed(digest, *, inhibited_pair=False, c01=False):
 def check_pressure_profile(data, count, reduced_home=False, staged_home=None):
     pressure_confirmation(count, reduced_home, staged_home)
     digest = hashlib.sha256(data).hexdigest()
+    if any(marker in data for marker in (b"begin v=4 id=", b"[Perf] %u vent id=", b"[Perf] %u visit id=")):
+        raise ValueError("Pressure v4 is restricted to offline shutdown review")
     if reserved_pair_image(digest):
         raise ValueError(reserved_message(digest) if digest == C01_IMAGE else
                          "Inhibited pair image cannot run open-air tests")
