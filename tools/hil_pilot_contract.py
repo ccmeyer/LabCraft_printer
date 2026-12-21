@@ -278,12 +278,12 @@ C01_IMAGE = "3a57e9dea37aa0069d9163b4e644e7a6093f3bf7f0792c657468c3d57f29ef4e"
 C01_STAMP = "Dec 21 2026 08:36:45"
 C01_PARENT = None
 C02_PARENT = None
-# Offline replay and verified restoration of the exact C01 installation.
-C02_PRIOR = dict(session="ffaf0522-fafe-4e6e-b60b-7c119be7e1ad",
-                 commit="0cab0dff0dbdc39ce9e5f6d0ee614edefc66ba66",
-                 grant="e251d993ab559ab6c2175e1d9f92c596846d7bb9fa98a5d5318a98c603fb7b0b",
-                 service="63d37faa4923e5e0b92e580b8f1ae34ff78454ef49fd0824805fec8da4508f95",
-                 state="e8210f9d0dc2ee07b07512796e6d93e3fdf2e0174abeca2526d51083d4920c8d")
+# HIL-8E.7b C01 and its verified v1.3.1 restoration. See docs/hil_8e7c_c02.md.
+C02_PRIOR = dict(session="c2b192e1-3bed-4c24-95ab-1e94c9ab84c2",
+                 commit="3d10253ab0a87e598970e0587760950b73655f9e",
+                 grant="7ef0caeb5219b706b4c80a3c3a071a943cbf2de8c24f71d37adec207bd8622a5",
+                 service="1297468f934cff72a0c8056ae196612cd35e87a396728a986f4a64c8615fbf20",
+                 state="651001ccf9b2fc56592264ba4d9cef7d9b2b5add4f6f59848f445101cdd8fae8")
 C02_SUITE = "c02-open-air"
 C01_CONFIRMATION = ("I authorize a read-only watchdog option check and one passive C01 Production suite "
                     "with motor power inhibited on LC-001")

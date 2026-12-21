@@ -1522,13 +1522,15 @@ A C01 pin cannot admit C02. An earlier paired run cannot qualify this build.
 
 ### C02 on LC-001
 
-[HIL-8E.6](hil_8e6_c02.md) reserves one attended open-air train on the
-same Pressure v3 bytes as the successful C01 repeat. This is a separate
-powered setup. The ordinary 2104 command cannot use these bytes.
+[HIL-8E.7c](hil_8e7c_c02.md) prepares the [original ten-pair sequence](hil_8e6_c02.md)
+on the same Pressure v3 bytes as the latest successful C01. This is a
+separate powered setup. The ordinary 2104 command cannot use these bytes.
 
-1. Review C01 transaction `ffaf0522-fafe-4e6e-b60b-7c119be7e1ad` and its
-   verified restored state. Check both [offline previews](../README.md#multi-candidate-safe-pilot)
-   on the clean, untagged image-only stage. Both must be closed. Only
+1. Review C01 transaction `c2b192e1-3bed-4c24-95ab-1e94c9ab84c2` and its
+   verified v1.3.1 restoration at revision 748. Check both
+   [offline previews](../README.md#multi-candidate-safe-pilot) on the clean,
+   untagged image-only stage. Match the C02 prerequisite to the complete
+   [reviewed record](hil_8e7c_c02.md#reviewed-c01). Both must be closed. Only
    after explicit approval of this stage may a bench-only child set
    `C02_PARENT` to the full stage ID in `tools/hil_pilot_contract.py`.
    Require exactly that one-line change, both passive pins empty and

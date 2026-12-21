@@ -70,13 +70,16 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
                             gpio=fake_gpio(1, tmp_path, monkeypatch), pulses=[], starts=[], logs=[], boot=20, ids=[], root=root)
     state.diagnostics = C02_DIAGNOSTICS if c02 else b""
     parent = "c"*40
-    pins = (dict(C01_IMAGE=digest, C01_STAMP=stamp, C01_PARENT=parent) if c01 else
-            dict(INHIBITED_IMAGE=digest, INHIBITED_STAMP=stamp, INHIBITED_PARENT=parent))
-    if c02:
-        pins = dict(C01_IMAGE=digest, C01_STAMP=stamp, C02_PARENT=parent,
-                    C02_PRIOR=dict(contract.C02_PRIOR, state=baseline))
+    # A simulated bench has one parent regardless of the checkout running pytest.
+    pins = dict(C01_PARENT=None, C02_PARENT=None, INHIBITED_PARENT=None)
+    pins[pin_name] = parent
     if c01 or c02:
-        pins["INHIBITED_RELEASE_STAMP"] = contract.pilot_build_stamp(pilot.release)
+        pins.update(C01_IMAGE=digest, C01_STAMP=stamp,
+                    INHIBITED_RELEASE_STAMP=contract.pilot_build_stamp(pilot.release))
+    else:
+        pins.update(INHIBITED_IMAGE=digest, INHIBITED_STAMP=stamp)
+    if c02:
+        pins["C02_PRIOR"] = dict(contract.C02_PRIOR, state=baseline)
     for name, value in dict(**pins, INHIBITED_TAG_COMMIT="e"*40, INHIBITED_RELEASE=release,
                             LC001_MACHINE_UUID=pilot.uuid).items():
         monkeypatch.setattr(contract, name, value)

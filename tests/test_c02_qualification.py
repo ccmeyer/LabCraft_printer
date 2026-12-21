@@ -244,6 +244,30 @@ def test_active_grant_is_exclusive_and_exact(powered, pilot):
         contract.check_pressure_profile(pilot.corrected, 1)
 
 
+@pytest.fixture
+def c01_checkout(pilot, monkeypatch):
+    # Recreate the C01 bench policy before the simulated C02 rig is built.
+    monkeypatch.setattr(contract, "C01_PARENT", "a"*40)
+    monkeypatch.setattr(local, "C01_PARENT", "a"*40)
+    monkeypatch.setitem(pilot.worker, "C01_PARENT", "a"*40)
+
+
+@pytest.mark.usefixtures("c01_checkout")
+@pytest.mark.parametrize("rig", ["c02"], indirect=True)
+@pytest.mark.parametrize("extra", ["C01_PARENT", "INHIBITED_PARENT"])
+def test_simulated_c02_isolates_checkout_pins_and_refuses_mixed_policy(rig, pilot, monkeypatch, extra):
+    image = dict(commit=pilot.commit, sha256=contract.C01_IMAGE, build_stamp=contract.C01_STAMP)
+    previews = (contract.c02_preview, local.c02_preview, pilot.worker["c02_preview"])
+    assert all(preview(image)["admitted"] for preview in previews)
+    for module in (contract, local):
+        monkeypatch.setattr(module, extra, "e"*40)
+    monkeypatch.setitem(pilot.worker, extra, "e"*40)
+    assert all(not preview(image)["admitted"] for preview in previews)
+    with pytest.raises(ValueError, match="Unexpected inhibited candidate"):
+        contract.pilot_images([pilot.commit], lambda _: pilot.corrected, pilot.release,
+                              single_candidate=True, c02=True)
+
+
 @pytest.mark.parametrize("rig", ["c01"], indirect=True)
 def test_c02_prior_requires_the_actual_last_closed_c01(rig, pilot, monkeypatch):
     code, remote = rig.execute()
@@ -260,6 +284,11 @@ def test_c02_prior_requires_the_actual_last_closed_c01(rig, pilot, monkeypatch):
     source.backup(db)
     source.close()
     c02.verify_predecessor(db, "next", boot)
+    for field in prior:
+        with monkeypatch.context() as patch:
+            patch.setattr(local, "C02_PRIOR", dict(prior, **{field: "stale"}))
+            with pytest.raises(ValueError):
+                c02.verify_predecessor(db, "next", boot)
     for field, value in (("binding", "other"), ("close_requested", 1), ("state", "recovery-required"),
                          ("boot", "other"), ("id", "old")):
         db.execute("SAVEPOINT trial")
