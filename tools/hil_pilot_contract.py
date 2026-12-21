@@ -279,6 +279,7 @@ C01_CONFIRMATION = ("I authorize a read-only watchdog option check and one passi
 INHIBITED_CONFIRMATION = ("I authorize a read-only watchdog option check, two passive Production "
                           "suites and one application reset with motor power inhibited on LC-001")
 INHIBITED_TAG_COMMIT = "7349a5492f096c2537ecc07a632016c1b625fbb9"
+INHIBITED_RELEASE_STAMP = "Oct 16 2026 13:41:34"
 INHIBITED_RELEASE = "ff40b46ff1a3273d6996bfafda04fea0f5971feac3563eef0468a900fc08fb45"
 
 

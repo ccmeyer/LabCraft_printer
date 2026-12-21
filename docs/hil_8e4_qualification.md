@@ -58,7 +58,9 @@ one-use service permissions and [watchdog checks](../tools/pi_hil_session.py).
 4. Restore the exact release. The [evidence checks](../tools/qualification/hil/inhibited_evidence.py)
    bind the released state and raw SAFE to the flash, session and final
    status. Recovery requires an advancing boot and unchanged retained
-   history for qualification. Windows verifies the evidence independently.
+   history for qualification under the original rule. The
+   [HIL-8E.5a follow-up](hil_8e5a_restoration.md) supersedes that rule only
+   for the transition back to v1.3.1. Windows verifies the evidence independently.
    Restoration cannot erase an earlier failure or timing flag.
 
 The original journal remains authoritative for interrupted recovery.

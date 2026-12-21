@@ -886,7 +886,9 @@ Expect `reviewed_image: true` and `admitted: false` on the staged branch.
 Production on the integration branch is ineligible. Only a separate
 reviewed pin can admit C01. C02 is preview-only even with that pin.
 See the [C01 procedure](docs/pi_development_workflow_plan.md#c01-on-lc-001)
-before requesting any access.
+before requesting any access. [HIL-8E.5a](docs/hil_8e5a_restoration.md)
+checks candidate history through the last SAFE and verifies v1.3.1
+startup separately. The original failed C01 remains closed to C02.
 
 The attended printer procedure still covers one pressure action per grant.
 See [HIL-8C](docs/hil_8c_session_review.md) for interruption results and

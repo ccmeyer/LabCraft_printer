@@ -205,17 +205,20 @@ def test_powershell_argument_transport_offline(tmp_path):
                   ReleasedTag=runner.RELEASE_TAG)
     image = runner.firmware._git_bytes(runner.firmware.REPO_ROOT, f"{head}:{runner.firmware.ARTIFACT_RELATIVE_PATH}")
     result = runner.invoke(runner.FIRMWARE, dict(params, PressureFreshnessId=key))
-    if hashlib.sha256(image).hexdigest() == runner.contract.INHIBITED_IMAGE:
-        # Even a valid standalone request must not select the staged pair image.
-        assert result.returncode == 1 and "Image reserved for the inhibited pair" in result.stderr
+    digest = hashlib.sha256(image).hexdigest()
+    if digest in (runner.contract.INHIBITED_IMAGE, runner.contract.C01_IMAGE):
+        c01 = digest == runner.contract.C01_IMAGE
+        reason = "reserved for separately reviewed C01/C02" if c01 else "Image reserved for the inhibited pair"
+        assert result.returncode == 1 and reason in result.stderr
         assert "Firmware wrapper elapsed_ms=" in result.stdout
-        result = runner.invoke(runner.FIRMWARE, dict(params, ProductionServiceId=key, InhibitedPairState="a"*64))
-        if runner.contract.INHIBITED_PARENT is None:
+        state = {"C01State" if c01 else "InhibitedPairState": "a"*64}
+        result = runner.invoke(runner.FIRMWARE, dict(params, ProductionServiceId=key, **state))
+        if (runner.contract.C01_PARENT if c01 else runner.contract.INHIBITED_PARENT) is None:
             assert result.returncode == 1 and "no approved firmware" in result.stderr
             assert not list(tmp_path.iterdir())
             return
-        expected = runner.contract.inhibited_plan(dict(commit=head, sha256=runner.contract.INHIBITED_IMAGE,
-                                                       build_stamp=runner.contract.INHIBITED_STAMP))["sequence"]
+        candidate = dict(commit=head, sha256=digest, build_stamp=runner.contract.pilot_build_stamp(image))
+        expected = runner.contract.inhibited_plan(candidate, c01=c01)["sequence"]
     else:
         expected = ["candidate SAFE", "pressure freshness (UART only)", "release SAFE"]
     assert result.returncode == 0, result.stderr

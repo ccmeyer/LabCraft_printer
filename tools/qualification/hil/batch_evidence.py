@@ -11,7 +11,7 @@ from . import attended, peaks, replay
 from .batch import ORDER, POWERED, RELEASE, SOURCE, binding, digest, receipt, require, validate
 
 MAX_CAPTURE = 1024 * 1024
-RELEASE_STAMP = "Oct 16 2026 13:41:34"
+RELEASE_STAMP = contract.INHIBITED_RELEASE_STAMP
 # Fixture labels only. No physical reset signature has been qualified.
 CAUSES = ("simulated-install", "simulated-reset-only", "simulated-restore")
 

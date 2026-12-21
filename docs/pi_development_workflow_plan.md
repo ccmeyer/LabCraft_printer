@@ -1510,9 +1510,14 @@ C02 remains preview-only. An earlier paired run cannot qualify this build.
    Lost target identity or uncertain worker cleanup blocks automatic writes.
    With no download request, require unchanged release, zero transitions,
    an empty request journal, restored access and independent Status.
-   Otherwise require exact release readback, later boot, unchanged retained
-   history, released SAFE 30/30, protected state, normal access and no
-   remaining process. Keep the original `roundtrip.json`, `timing.json`,
+   Otherwise require exact release readback, a later boot, SAFE 30/30, protected
+   state, normal access and no remaining process. For C01 qualification
+   require unchanged retained history through the final candidate SAFE.
+   Compare the restored v1.3.1 boot to that witness using the
+   [release startup checks](hil_8e5a_restoration.md). Require either a
+   single pin boot with unchanged history or the fully corroborated
+   two-boot software recovery. A counter increase alone is insufficient.
+   Keep the original `roundtrip.json`, `timing.json`,
    Pi `c01.json` and journal. Unverified recovery blocks both applications.
 
 C02 requires owner review of the actual C01 result and restored state

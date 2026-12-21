@@ -34,8 +34,8 @@ def _history(crash):
     return {key: crash[key] for key in ("sticky", "sticky_ct", "raw_sr")}
 
 
-def verify_baseline(evidence, expected_state):
-    """Follow the preflight state digest to the previous release SAFE bytes.
+def _release_records(evidence, expected_state):
+    """Follow a released state digest to its SAFE bytes.
 
     Replay never opens a path supplied by the other host. The release has its
     own SAFE contract and may have armed in recovery with nonzero status.
@@ -54,7 +54,12 @@ def verify_baseline(evidence, expected_state):
     if startup is not None:
         _require_fields(startup, dict(boot_count=boot, watchdog_sticky_count=history["sticky_ct"],
                                       watchdog_raw_sr=history["raw_sr"]), "release watchdog history")
-    return dict(boot=boot, history=history)
+    return state, raw, dict(boot=boot, history=history)
+
+
+def verify_baseline(evidence, expected_state):
+    _, _, baseline = _release_records(evidence, expected_state)
+    return baseline
 
 
 def verify_safe(data, plan, history, *, entry):
@@ -201,29 +206,91 @@ def verify_installation_option(stage, session, boot):
             "Watchdog observation outside the bound installation")
 
 
+def verify_release_startup(raw, prior):
+    """Match v1.3.1 startup to the last verified candidate SAFE on LC-001."""
+    contract.pilot_live_stamp(raw, contract.INHIBITED_RELEASE_STAMP)
+    boot = contract.safe_boot_count(raw)
+    delta = boot - prior["boot"]
+    require(delta in (1, 2), "Stale release boot or unexpected boot count")
+    # v1.3.1 Watchdog_ShouldRunRecoveryReset records one sticky event before
+    # the software reset. Watchdog_InitIwdg records another on the recovery
+    # boot observed here. No other change to retained history is qualified.
+    recovery = int(delta == 2)
+    history = prior["history"]
+    if recovery:
+        history = dict(sticky=1, sticky_ct=history["sticky_ct"] + 2, raw_sr=3)
+    run = raw["run_id"]
+    require(type(run) is int and 0 < run < 2**32 and raw.get("aborted") is False
+            and not any(raw.get(k) for k in ("reset_report", "reset_capture", "operator_interactions")),
+            "Interrupted release SAFE")
+    checks = raw["host_checks"]
+    require([row["name"] for row in checks] == ["hello_ack", "selftest_start_ack", "goodbye_ack",
+                                                "goodbye_done", "selftest_progress_watchdog"]
+            and all(row["pass"] is True for row in checks), "Incomplete release handshake")
+    for row in checks[:-1]:
+        _require_fields(row["details"], dict(run_id=run), "release handshake")
+    startup = raw.get("startup_reset_report")
+    _require_fields(startup, dict(boot_count=boot, reset_seq32=run, reset_cause=3 if recovery else 2,
+                    reset_flags=1 | (history["sticky"] << 2), recovery_boot=recovery,
+                    watchdog_sticky_count=history["sticky_ct"], watchdog_raw_sr=history["raw_sr"],
+                    fault_count=0, watchdog_count=0, last_fault=0, last_task=0,
+                    active_command=0, watchdog_late_task=0), "release startup")
+    progress = checks[-1]["details"]
+    require(not progress.get("reset_report") and digest(progress.get("startup_reset_report")) == digest(startup),
+            "Conflicting release startup reports")
+    crash, = (row["metrics"] for row in raw["results"] if row["test_id"] == 1041)
+    require(_history(crash) == history, "Changed release watchdog history")
+    _require_fields(crash, dict(reset="soft" if recovery else "pin", pending=0, fault="none", task="none",
+                                wdg_late="none", wdg_ct=0, fault_ct=0), "release crash record (1041)")
+    watchdog, = (row for row in raw["results"] if row["test_id"] == 1042)
+    require(watchdog["name"] == "watchdog_supervisor_safe" and watchdog["pass"] is True,
+            "Missing release watchdog evidence (1042)")
+    _require_fields(watchdog.get("metrics"), dict(arm_result="armed", enabled=1, req_n=4, live_n=4,
+                    late_task="none", recovery_boot=recovery, sticky_ct=recovery, raw_sr=3 if recovery else 0,
+                    timeout_ms=4000, init_timeout_ms=20), "release watchdog (1042)")
+
+
 def verify_c01_close(remote, released_state):
-    """Check the release state and raw SAFE independently of the candidate result."""
+    """Validate the exact release against the candidate's final same-boot witness."""
     service_result = remote["production_service"]
-    evidence = remote["c01_close"]
-    final = verify_baseline(evidence, released_state)
-    state = unseal(evidence["state"], released_state)
+    parent = service_result["parent"]
+    require(service_result["status"] == "passed" and "reset" not in service_result
+            and parent["plan"]["profile"] == "c01-passive-v1"
+            and parent["plan"]["candidate"]["sha256"] == contract.C01_IMAGE
+            and parent["session"] == remote["transaction_id"], "Unbound C01 service")
+    baseline = verify_baseline(service_result["baseline_evidence"], remote["firmware_state_before"]["sha256"])
+    item, = service_result["items"]
+    start = verify_entry(item, parent["plan"], baseline, None)
+    receipt = verify_item(parent, item, 1, start)
+    candidate, _ = remote["stages"]
+    require(digest(receipt) == item["receipt_sha256"] and receipt["status"] == item["status"] == "passed"
+            and candidate["artifact_sha256"] == contract.C01_IMAGE
+            and start["sha256"] == candidate["collector_evidence"]["sha256"]
+            and start["run"] == service_result["prior_run_id"], "Unverified candidate witness")
+    return _verify_c01_release(remote, released_state, receipt)
+
+
+def _verify_c01_release(remote, released_state, receipt):
+    state, raw, final = _release_records(remote["c01_close"], released_state)
     stage = remote["stages"][-1]
-    raw = unseal(evidence["safe"], state["safe_evidence_sha256"])
+    collector = stage["collector_evidence"]
     require(state["flash_transaction_id"] == remote["transaction_id"]
+            and remote["firmware_state_after"]["sha256"] == released_state
             and remote["firmware_state_after"]["role"] == state["role"] == "released"
+            and stage["live_build_stamp"] == contract.INHIBITED_RELEASE_STAMP
+            and stage["rom_identity"]["predecessor_sha256"] == contract.C01_IMAGE
+            and collector["host_handshake_complete"] is True and not collector["failed_host_checks"]
+            and raw["run_id"] == collector["run_id"]
+            and digest(raw.get("startup_reset_report")) == digest(collector.get("startup_reset_report"))
             and stage["status"] == "passed" and stage["artifact_sha256"] == contract.INHIBITED_RELEASE
             and stage["role"] == "released-restore"
-            and state["safe_evidence_sha256"] == stage["collector_evidence"]["sha256"]
+            and state["safe_evidence_sha256"] == collector["sha256"]
             and stage["safe_validation"]["report_sha256"] == state["safe_evidence_sha256"]
             and state["flash_evidence_sha256"] == stage["log_sha256"]
             and raw["run_id"] == stage["safe_validation"]["run_id"],
             "Unbound C01 release evidence")
-    contract.pilot_live_stamp(raw, stage["live_build_stamp"])
-    baseline = verify_baseline(service_result["baseline_evidence"], remote["firmware_state_before"]["sha256"])
-    item, = service_result["items"]
-    start = verify_entry(item, service_result["parent"]["plan"], baseline, None)
-    require(final["boot"] > start["boot"] and final["history"] == baseline["history"],
-            "Stale release or changed watchdog history")
+    require(raw["run_id"] not in receipt["runs"], "Reused release run")
+    verify_release_startup(raw, receipt["witness"])
     return final
 
 
@@ -235,7 +302,6 @@ def replay(remote, plan, session, operator, released_state):
     c01 = plan["profile"] == "c01-passive-v1"
     if c01:
         require(len(pair["items"]) == 1 and "reset" not in pair, "C01 has no second item or reset")
-        verify_c01_close(remote, released_state)
     else:
         first, second = pair["items"]
     candidate, release = remote["stages"]
@@ -284,4 +350,6 @@ def replay(remote, plan, session, operator, released_state):
                     and not set(prior["runs"]).intersection(verified["runs"]), "Stale reader or reused run")
         receipts.append(verified)
         prior = verified
+    if c01:
+        _verify_c01_release(remote, released_state, receipts[0])
     return receipts

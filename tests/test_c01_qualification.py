@@ -1,5 +1,7 @@
 """C01 and C02 policy against the actual supervisors and simulated LC-001."""
 from copy import deepcopy
+import base64
+import hashlib
 import json
 from uuid import uuid4
 
@@ -9,7 +11,10 @@ from test_inhibited_pair import bench, contract, evidence, firmware, hil, local,
 
 
 @pytest.mark.parametrize("rig", ["c01"], indirect=True)
-def test_c01_only_runs_once_and_never_issues_a_reset(rig, pilot, bench):
+@pytest.mark.parametrize("recovery", [False, True])
+def test_c01_only_runs_once_and_never_issues_a_reset(rig, pilot, bench, recovery):
+    if recovery:
+        rig.fault = "release-recovery"
     code, remote = rig.execute()
     assert code == 0, remote.get("failure")
     assert rig.workers == rig.logs == ["item-1"]
@@ -25,7 +30,9 @@ def test_c01_only_runs_once_and_never_issues_a_reset(rig, pilot, bench):
     final = firmware.file_sha256(pilot.state)
     item, = evidence.replay(remote, rig.plan, rig.key, remote["operator"], final)
     assert len(set(item["runs"])) == 6 and item["boot"] == 20 and not item["review"]
-    assert evidence.verify_c01_close(remote, final)["boot"] == 21
+    close = evidence.verify_c01_close(remote, final)
+    assert close["boot"] == (22 if recovery else 21)
+    assert close["history"]["sticky_ct"] == (12 if recovery else 10)
     for step in ("reset-only", "item-2"):
         with pytest.raises(ValueError):
             pair.remaining({"plan": rig.plan}, step)
@@ -39,7 +46,7 @@ def test_c01_only_runs_once_and_never_issues_a_reset(rig, pilot, bench):
     "denied-before", "competing-reader", "no-reader", "no-budget", "stale-clock",
     "lost-contact", "pressure", "reset-in-witness", "changed-target", "watchdog-skip",
     "proof-replaced", "reader-too-short", "truncate", "review", "release-failure",
-    "worker-cleanup", "stale-release", "sticky-release",
+    "worker-cleanup", "stale-release", "sticky-release", "release-unarmed", "release-wrong-count",
 ])
 def test_c01_failure_is_final_even_when_restored(rig, pilot, bench, fault):
     rig.fault = fault
@@ -59,8 +66,12 @@ def test_c01_failure_is_final_even_when_restored(rig, pilot, bench, fault):
         assert [row["id"] for row in journal["requests"]] == ["candidate-1", "close"]
         if fault == "review":
             assert remote["production_service"]["items"][0]["status"] == "review"
-        if fault in ("stale-release", "sticky-release"):
-            assert "Stale release" in remote["failure"]
+        if fault == "stale-release":
+            assert "Stale release boot" in remote["failure"]
+        if fault in ("sticky-release", "release-wrong-count"):
+            assert "release startup" in remote["failure"]
+        if fault == "release-unarmed":
+            assert "release watchdog (1042)" in remote["failure"]
 
 
 @pytest.mark.parametrize("rig", ["c01"], indirect=True)
@@ -110,7 +121,8 @@ def test_c01_replay_requires_bound_close_and_exact_suite(rig, pilot):
     assert rig.execute()[0] == 0
     original = rig.wrapper["remote_roundtrip"]
     final = firmware.file_sha256(pilot.state)
-    for change in ("reset", "extra", "lost", "state", "safe", "grant", "checksum", "option", "status"):
+    for change in ("reset", "extra", "lost", "state", "safe", "grant", "checksum", "option", "status",
+                   "stamp", "predecessor", "collector", "handshake"):
         remote = deepcopy(original)
         result = remote["production_service"]
         if change == "reset":
@@ -129,8 +141,97 @@ def test_c01_replay_requires_bound_close_and_exact_suite(rig, pilot):
             remote["stages"][0]["rom_identity"]["watchdog_option"]["candidate"] = local.INHIBITED_IMAGE
         elif change == "status":
             remote["firmware_state_after"]["sha256"] = rig.baseline
+        elif change == "stamp":
+            remote["stages"][-1]["live_build_stamp"] = local.C01_STAMP
+        elif change == "predecessor":
+            remote["stages"][-1]["rom_identity"]["predecessor_sha256"] = local.INHIBITED_RELEASE
+        elif change == "collector":
+            remote["stages"][-1]["collector_evidence"]["startup_reset_report"] = None
+        elif change == "handshake":
+            remote["stages"][-1]["collector_evidence"]["host_handshake_complete"] = False
         with pytest.raises(ValueError):
             evidence.replay(remote, rig.plan, rig.key, remote["operator"], final)
+
+
+@pytest.mark.parametrize("rig", ["c01"], indirect=True)
+def test_release_recovery_cannot_excuse_a_candidate_fault(rig, pilot):
+    rig.fault = "release-recovery"
+
+    def mutate(role, raw):
+        if role == "inhibited-item-1-witness":
+            rows = {r["test_id"]: r["metrics"] for r in raw["results"]}
+            rows[1041].update(reset="soft", boot=22, sticky_ct=12)
+            rows[1042].update(recovery_boot=1, raw_sr=3, sticky_ct=1)
+
+    rig.mutate = mutate
+    code, remote = rig.execute()
+    assert code != 0 and remote["status"] == "failed"
+    assert remote["production_service"]["status"] != "passed"
+    assert remote["final_evidence_verified"] and pilot.dispatched == [pilot.corrected, pilot.release]
+
+
+@pytest.mark.parametrize("rig", ["c01"], indirect=True)
+def test_recovery_needs_consistent_release_proof_on_both_hosts(rig, pilot):
+    rig.fault = "release-recovery"
+    code, original = rig.execute()
+    assert code == 0
+    original_final = firmware.file_sha256(pilot.state)
+    # Keep all outer hashes consistent so each refusal exercises the contents.
+    def reseal(fields, key, data):
+        encoded = json.dumps(data).encode()
+        fields[key] = base64.b64encode(encoded).decode()
+        return hashlib.sha256(encoded).hexdigest()
+
+    for field, key, value in (
+        ("startup", "reset_cause", 2), ("startup", "recovery_boot", 0),
+        ("startup", "reset_flags", 13), ("startup", "reset_seq32", 0),
+        ("startup", "watchdog_count", 1), ("startup", "active_command", 1),
+        ("startup", "watchdog_sticky_count", 10), ("startup", "watchdog_raw_sr", 1),
+        ("crash", "reset", "pin"), ("crash", "wdg_ct", 1), ("crash", "fault_ct", 1),
+        ("crash", "pending", 1), ("crash", "wdg_late", "PRNT"), ("crash", "fault", "hard"),
+        ("wd", "arm_result", "sticky_status_skip"), ("wd", "enabled", True),
+        ("wd", "req_n", 3), ("wd", "live_n", 3), ("wd", "late_task", "PRNT"),
+        ("wd", "sticky_ct", 0), ("wd", "recovery_boot", True), ("wd", "raw_sr", 0),
+        ("wd", "timeout_ms", 0), ("wd", "init_timeout_ms", None),
+        ("boot", "boot", 20), ("boot", "boot", 21), ("boot", "boot", 23),
+        ("count", "sticky_ct", 10), ("count", "sticky_ct", 11), ("count", "sticky_ct", 13),
+        ("progress", "startup_reset_report", None), ("hello", "run_id", 0),
+    ):
+        remote = deepcopy(original)
+        close, stage = remote["c01_close"], remote["stages"][-1]
+        state = evidence.unseal(close["state"], original_final)
+        raw = evidence.unseal(close["safe"], state["safe_evidence_sha256"])
+        startup = raw["startup_reset_report"]
+        rows = {r["test_id"]: r["metrics"] for r in raw["results"]}
+        progress = raw["host_checks"][-1]["details"]
+        progress["startup_reset_report"] = startup
+        if field == "boot":
+            startup["boot_count"] = rows[1041]["boot"] = value
+        elif field == "count":
+            startup["watchdog_sticky_count"] = rows[1041]["sticky_ct"] = value
+        else:
+            target = {"wd": rows[1042], "crash": rows[1041], "startup": startup, "progress": progress,
+                      "hello": raw["host_checks"][0]["details"]}[field]
+            if value is None:
+                del target[key]
+            else:
+                target[key] = value
+        sha = reseal(close, "safe", raw)
+        state["safe_evidence_sha256"] = stage["safe_validation"]["report_sha256"] = sha
+        stage["collector_evidence"].update(sha256=sha, startup_reset_report=startup)
+        final = remote["firmware_state_after"]["sha256"] = reseal(close, "state", state)
+        remote["bench_exit"]["result"]["released_state_sha256"] = final
+        with pytest.raises(ValueError):
+            evidence.verify_c01_close(remote, final)
+        with pytest.raises(ValueError):
+            evidence.replay(remote, rig.plan, rig.key, remote["operator"], final)
+
+    # Rechecking the restoration must never upgrade a failed campaign.
+    original["status"] = "failed"
+    assert evidence.verify_c01_close(original, original_final)["boot"] == 22
+    with pytest.raises(ValueError, match="Unverified session"):
+        evidence.replay(original, rig.plan, rig.key, original["operator"], original_final)
+    assert original["status"] == "failed"
 
 
 @pytest.mark.parametrize("rig", ["c01"], indirect=True)

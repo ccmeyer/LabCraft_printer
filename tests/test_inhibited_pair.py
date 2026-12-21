@@ -30,6 +30,27 @@ from tools.qualification import production_service as service
 from tools.qualification.hil import inhibited as pair, inhibited_evidence as evidence
 
 
+def release_safe(raw, boot, fault=None):
+    """v1.3.1 can arm directly or via its own software recovery reset."""
+    recovery = int(fault in ("release-recovery", "release-unarmed", "release-wrong-count"))
+    count = 10 + 2 * recovery + int(fault == "sticky-release") - int(fault == "release-wrong-count")
+    boot += int(fault != "stale-release") + recovery
+    crash = next(row for row in raw["results"] if row["test_id"] == 1041)
+    crash["metrics"].update(boot=boot, sticky=1, sticky_ct=count, raw_sr=3, pending=0, wdg_late="none",
+                            fault="none", task="none", reset="soft" if recovery else "pin", fault_ct=0, wdg_ct=0)
+    watchdog = next(row for row in raw["results"] if row["test_id"] == 1042)
+    watchdog.update(name="watchdog_supervisor_safe", metrics=dict(
+        enabled=int(fault != "release-unarmed"), arm_result="armed", live_n=4, req_n=4,
+        recovery_boot=recovery, late_task="none", raw_sr=3 if recovery else 0, sticky_ct=recovery,
+        timeout_ms=4000, init_timeout_ms=20))
+    raw["startup_reset_report"] = dict(boot_count=boot, watchdog_sticky_count=count, watchdog_raw_sr=3,
+        reset_seq32=raw["run_id"], reset_cause=3 if recovery else 2, reset_flags=5, recovery_boot=recovery,
+        fault_count=0, watchdog_count=0, last_fault=0, last_task=0, active_command=0, watchdog_late_task=0)
+    raw["host_checks"].insert(1, {"name": "selftest_start_ack", "pass": True, "details": {"run_id": raw["run_id"]}})
+    raw["host_checks"].append({"name": "selftest_progress_watchdog", "pass": True,
+                               "details": {"startup_reset_report": deepcopy(raw["startup_reset_report"])}})
+
+
 @pytest.fixture
 def rig(pilot, bench, monkeypatch, tmp_path, request):
     c01 = getattr(request, "param", None) == "c01"
@@ -48,6 +69,8 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
     parent = "c"*40
     pins = (dict(C01_IMAGE=digest, C01_STAMP=stamp, C01_PARENT=parent) if c01 else
             dict(INHIBITED_IMAGE=digest, INHIBITED_STAMP=stamp, INHIBITED_PARENT=parent))
+    if c01:
+        pins["INHIBITED_RELEASE_STAMP"] = contract.pilot_build_stamp(pilot.release)
     for name, value in dict(**pins, INHIBITED_TAG_COMMIT="e"*40, INHIBITED_RELEASE=release,
                             LC001_MACHINE_UUID=pilot.uuid).items():
         monkeypatch.setattr(contract, name, value)
@@ -241,11 +264,7 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
             if role == "released-restore":
                 if c01:
                     raw = json.loads(path.read_bytes())
-                    crash = next(row for row in raw["results"] if row["test_id"] == 1041)
-                    crash["metrics"].update(boot=state.boot + int(state.fault != "stale-release"), sticky=1,
-                                            sticky_ct=10 + int(state.fault == "sticky-release"), raw_sr=3)
-                    raw["startup_reset_report"].update(boot_count=crash["metrics"]["boot"],
-                                                       watchdog_sticky_count=crash["metrics"]["sticky_ct"])
+                    release_safe(raw, state.boot, state.fault)
                     path.write_text(json.dumps(raw))
                 if state.fault == "release-failure":
                     result.returncode = 1
