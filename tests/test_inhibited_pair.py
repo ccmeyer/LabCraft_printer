@@ -21,14 +21,16 @@ from test_hil_safe_pilot import bench, pilot, contract, firmware
 from test_passive_startup import startup_check
 from test_production_service import serial_fixture
 from test_timed_safe_pilot import runner, host_status, bench_trial
+from tests.fakes.gpio import fake_gpio
 from tests.fakes.pressure_log import diagnostic_log
+from tools import lc001_bench
 from tools import hil_pilot_contract as local, pi_hil_session as hil
 from tools.qualification import production_service as service
 from tools.qualification.hil import inhibited as pair, inhibited_evidence as evidence
 
 
 @pytest.fixture
-def rig(pilot, bench, monkeypatch):
+def rig(pilot, bench, monkeypatch, tmp_path):
     key = str(uuid4())
     clock = [100.]
     digest = hashlib.sha256(pilot.corrected).hexdigest()
@@ -38,7 +40,7 @@ def rig(pilot, bench, monkeypatch):
     root = pilot.root / "control"
     namespace = pilot.worker
     state = SimpleNamespace(fault=None, key=key, calls=[], workers=[], baseline=baseline,
-                            events=[], pulses=[], starts=[], logs=[], boot=20, ids=[], root=root)
+                            gpio=fake_gpio(1, tmp_path, monkeypatch), pulses=[], starts=[], logs=[], boot=20, ids=[], root=root)
     parent = "c"*40
     for name, value in dict(INHIBITED_IMAGE=digest, INHIBITED_STAMP=stamp, INHIBITED_PARENT=parent,
                             INHIBITED_TAG_COMMIT="e"*40, INHIBITED_RELEASE=release,
@@ -69,9 +71,8 @@ def rig(pilot, bench, monkeypatch):
     monkeypatch.setattr(os, "getppid", os.getpid)
     monkeypatch.setattr(service, "time", SimpleNamespace(monotonic=time.monotonic, sleep=lambda delay: None))
     monkeypatch.setattr(dfu_update, "_rom_devices", lambda: [])
-    monkeypatch.setattr(dfu_update.BootReset, "__enter__", lambda pins: pins)
-    monkeypatch.setattr(dfu_update.BootReset, "__exit__", lambda *args: None)
-    monkeypatch.setattr(dfu_update.BootReset, "set_boot_enabled", lambda pins, enabled: state.events.append(enabled))
+    # Keep the application reset and its cleanup real. Only the chip is fake.
+    pulse_reset = dfu_update.BootReset.pulse_reset
 
     def pulse(pins, low_ms):
         assert (pins.boot_chip, pins.rst_chip,
@@ -79,6 +80,7 @@ def rig(pilot, bench, monkeypatch):
                     "gpiochip0", "gpiochip0", 24, 23, True, False)
         with closing(sqlite3.connect(root / "sessions.sqlite")) as db:
             assert db.execute("SELECT state FROM inhibited_work_v1 WHERE step='reset-only'").fetchone() == ("spent",)
+        pulse_reset(pins, low_ms=low_ms)
         state.pulses.append(low_ms)
         if state.fault == "lost-pulse":
             raise OSError("lost reset reply")
@@ -261,7 +263,10 @@ def test_one_install_one_application_reset_and_one_verified_release(rig, pilot, 
     assert code == 0, (remote.get("failure"), remote.get("production_service", {}).get("error"))
     assert rig.workers == rig.logs == ["item-1", "item-2"]
     assert rig.starts == ["candidate-1", "inhibited-item-1-witness", "inhibited-restart", "inhibited-item-2-witness"]
-    assert rig.pulses == [200] and rig.events == [False]
+    assert rig.pulses == [200]
+    assert [call for call in rig.gpio.calls if call[0] == "set"] == [
+        ("set", 24, 0), ("set", 23, 1), ("set", 23, 0), ("set", 24, 0)]
+    assert len(rig.gpio.handles) == 2 and all(h.closed for h in rig.gpio.handles)
     assert len(rig.calls) == 8 and len(pilot.downloads) == 2
     assert remote["final_evidence_verified"] and bench[0][-1] == "leave"
     assert "attended_confirmation" not in json.loads((Path(remote["session_path"]) / "request.json").read_bytes())
@@ -276,6 +281,7 @@ def test_one_install_one_application_reset_and_one_verified_release(rig, pilot, 
     ("denied-before", 0, 0), ("denied-second", 1, 0), ("competing-reader", 0, 0),
     ("no-reader", 0, 0), ("lost-contact", 1, 0), ("pressure", 1, 0), ("truncate", 1, 0),
     ("reader-swap", 1, 0), ("review", 1, 0), ("stop-after-spend", 1, 0),
+    ("gpio-request", 1, 0), ("gpio-release", 1, 1),
     ("lost-pulse", 1, 1), ("unchanged", 1, 1), ("skipped", 1, 1), ("watchdog", 1, 1),
     ("missing-idle", 1, 1), ("stale-clock", 0, 0), ("extra-soft-reset", 1, 1),
     ("reset-in-witness", 1, 0), ("changed-target", 1, 0), ("no-budget", 0, 0),
@@ -284,6 +290,10 @@ def test_one_install_one_application_reset_and_one_verified_release(rig, pilot, 
 ])
 def test_interruptions_stop_before_next_slot(rig, pilot, bench, monkeypatch, fault, items, pulses):
     rig.fault = fault
+    if fault == "gpio-request":
+        rig.gpio.fail = ("request", 23)
+    elif fault == "gpio-release":
+        rig.gpio.fail = ("release", 24)
     if fault == "stop-after-spend":
         spend = pair.spend_reset
         def cancel(owner, binding, token, check, reader):
@@ -315,7 +325,10 @@ def test_interruptions_stop_before_next_slot(rig, pilot, bench, monkeypatch, fau
         assert remote["final_evidence_verified"] and journal["state"] == "closed"
         assert [r["id"] for r in journal["requests"]] == ["candidate-1", "close"]
         assert pilot.dispatched == [pilot.corrected, pilot.release]
-    if fault in ("stop-after-spend", "lost-pulse"):
+    if fault in ("gpio-request", "gpio-release"):
+        assert len(rig.gpio.handles) == 2 and all(h.closed for h in rig.gpio.handles)
+        assert result["reset"]["status"] == "uncertain"
+    if fault in ("stop-after-spend", "lost-pulse", "gpio-request", "gpio-release"):
         with closing(sqlite3.connect(rig.root / "sessions.sqlite")) as db:
             assert db.execute("SELECT state FROM inhibited_work_v1 WHERE step='reset-only'").fetchone() == ("spent",)
 
@@ -590,3 +603,29 @@ def test_operator_must_be_explicit_even_if_system_account_exists(rig, pilot, cap
         "--attended-confirmation", contract.INHIBITED_CONFIRMATION, "--inhibited-pair-state", rig.baseline]) == 1
     assert "fresh operator" in capsys.readouterr().err
     assert not pilot.downloads
+
+
+def test_exit_refusal_keeps_holder_evidence_and_failed_journal(rig, pilot, monkeypatch):
+    control = pilot.worker["bench_control"]
+
+    def custody(request, action):
+        if action == "leave":
+            assert len(rig.gpio.handles) == 2 and all(h.closed for h in rig.gpio.handles)
+            scan = subprocess.CompletedProcess(["fuser"], 0, " 143", "/dev/gpiochip0: F")
+            with monkeypatch.context() as patch:
+                patch.setattr(lc001_bench, "rom_entries", lambda: [])
+                patch.setattr(lc001_bench, "call", lambda *a, **kw: scan)
+                lc001_bench.check_holders()
+        return control(request, action)
+    monkeypatch.setitem(pilot.worker, "bench_control", custody)
+    rig.fault = "extra-soft-reset"
+    code, remote = rig.execute()
+    assert code != 0 and remote["status"] == "failed" and remote["final_evidence_verified"]
+    assert remote["production_service"]["items"][1]["status"] == "skipped"
+    assert "pids=[143]" in remote["bench_exit_error"] and "/dev/gpiochip0" in remote["bench_exit_error"]
+    assert remote["bench_exit_owner_pid"] == os.getpid()
+    journal = hil.hil_lookup(rig.root, rig.key)
+    assert journal["state"] == "recovery-required"
+    assert journal["report"]["bench_exit_owner_pid"] == os.getpid()
+    assert [r["id"] for r in journal["requests"]] == ["candidate-1", "close"]
+    assert len(pilot.downloads) == 2 and rig.pulses == [200]

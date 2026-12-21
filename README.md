@@ -857,6 +857,9 @@ For [HIL-8D.2a](docs/hil_8d1_inhibited_pair.md#hil-8d2a-observer-preflight),
 the bench lock trial includes the CP2102 check under the same identity
 as the paired reader. Require the matching commit and adapter in
 `inhibited_observer` before requesting attendance.
+The [HIL-8D.2b investigation](docs/hil_8d2b_gpio_cleanup.md) explains
+the separate reset and bench exit failures, the local GPIO fix and the
+required helper update before another trial.
 
 ```powershell
 .\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host offline.invalid --run-id ([guid]::NewGuid().ToString()) --inhibited-pair-candidate (git rev-parse HEAD) --dry-run

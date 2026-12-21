@@ -146,11 +146,38 @@ def _gpiofind(line_name: str):
         f"GPIO line {line_name!r} was not found. Available chips: {available}.{detail}"
     )
 
+
+class _OutputLine:
+    """Own one line request and its separately opened GPIO chip."""
+
+    def __init__(self, chip, request, offset, values=None):
+        self.chip = chip
+        self.request = request
+        self.offset = offset
+        self.values = values
+
+    def set_value(self, value):
+        if self.values is None:  # libgpiod v1
+            self.request.set_value(1 if value else 0)
+        else:
+            level = self.values.ACTIVE if value else self.values.INACTIVE
+            self.request.set_values({self.offset: level})
+
+    def release(self):
+        # The paired HIL owner stays alive for a subsequent holder check.
+        # Line release alone does not guarantee the chip descriptor is closed.
+        if self.chip is None:
+            return
+        chip, self.chip = self.chip, None
+        request, self.request = self.request, None
+        try:
+            request.release()
+        finally:
+            chip.close()
+
+
 def _make_output_line(chip_name, offset, initial=0, consumer="dfu_updater"):
-    """
-    Return an object with .set_value(v:int) and .release() that controls a single GPIO line.
-    Works with libgpiod v1 and v2.
-    """
+    """Acquire a single output using libgpiod v1 or v2."""
     try:
         import gpiod
     except Exception as e:
@@ -159,42 +186,23 @@ def _make_output_line(chip_name, offset, initial=0, consumer="dfu_updater"):
             "On Raspberry Pi OS: sudo apt install python3-libgpiod gpiod"
         ) from e
 
-    # Detect v2 by presence of the 'line' namespace
-    is_v2 = hasattr(gpiod, "line")
+    chip = _open_chip(chip_name)
+    try:
+        if hasattr(gpiod, "line"):
+            values = gpiod.line.Value
+            settings = gpiod.LineSettings()
+            settings.direction = gpiod.line.Direction.OUTPUT
+            settings.output_value = values.ACTIVE if initial else values.INACTIVE
+            request = chip.request_lines(consumer=consumer, config={offset: settings})
+            return _OutputLine(chip, request, offset, values)
 
-    if is_v2:
-        # ----- libgpiod v2 API -----
-        chip = _open_chip(chip_name)
-        ls = gpiod.LineSettings()
-
-        # v2 enums live in gpiod.line
-        Direction = gpiod.line.Direction
-        Value     = gpiod.line.Value
-
-        ls.direction    = Direction.OUTPUT
-        ls.output_value = Value.ACTIVE if initial else Value.INACTIVE
-
-        req = chip.request_lines(consumer=consumer, config={offset: ls})
-
-        class OutV2:
-            def set_value(self, v: int):
-                req.set_values({offset: Value.ACTIVE if v else Value.INACTIVE})
-            def release(self):
-                req.release()
-        return OutV2()
-
-    else:
-        # ----- libgpiod v1 API -----
-        chip = _open_chip(chip_name)
         line = chip.get_line(offset)
         line.request(consumer=consumer, type=gpiod.LINE_REQ_DIR_OUT, default_vals=[initial])
+        return _OutputLine(chip, line, offset)
+    except BaseException:
+        chip.close()
+        raise
 
-        class OutV1:
-            def set_value(self, v: int):
-                line.set_value(1 if v else 0)
-            def release(self):
-                line.release()
-        return OutV1()
 
 class BootReset:
     """
@@ -221,6 +229,8 @@ class BootReset:
         self._rst = None
 
     def __enter__(self):
+        if self._boot is not None or self._rst is not None:
+            raise RuntimeError("GPIO controls already acquired")
         # If names provided (e.g., 'GPIO24'), resolve to chip+offset dynamically
         if self.boot_line_name:
             self.boot_chip, self.boot_offset = _gpiofind(self.boot_line_name)
@@ -232,21 +242,29 @@ class BootReset:
         rst_init  = 1 if self.reset_active_low else 0
 
         self._boot = _make_output_line(self.boot_chip, self.boot_offset,
-                                    initial=boot_init, consumer="dfu_boot")
-        self._rst  = _make_output_line(self.rst_chip,  self.rst_offset,
-                                    initial=rst_init,  consumer="dfu_reset")
+                                       initial=boot_init, consumer="dfu_boot")
+        try:
+            self._rst = _make_output_line(self.rst_chip, self.rst_offset,
+                                          initial=rst_init, consumer="dfu_reset")
+        except BaseException:
+            # __exit__ is not called when __enter__ fails. BOOT is already disabled.
+            boot, self._boot = self._boot, None
+            boot.release()
+            raise
         return self
 
     def __exit__(self, exc_type, exc, tb):
         try:
-            if self._boot:
+            if self._boot is not None:
                 try:
                     self.set_boot_enabled(False)
                 finally:
-                    self._boot.release()
+                    boot, self._boot = self._boot, None
+                    boot.release()
         finally:
-            if self._rst:
-                self._rst.release()
+            if self._rst is not None:
+                reset, self._rst = self._rst, None
+                reset.release()
 
     def set_boot_enabled(self, enabled: bool):
         # enabled=True => BOOT0 asserted (enter DFU on next reset)

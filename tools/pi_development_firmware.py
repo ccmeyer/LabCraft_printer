@@ -1791,7 +1791,7 @@ def firmware_session(request, attendance_fd=None):
             try:
                 report["bench_exit"] = bench_control(request, "leave")
             except Exception as exc:
-                report.update(status="failed", bench_exit_error=str(exc))
+                report.update(status="failed", bench_exit_error=str(exc), bench_exit_owner_pid=os.getpid())
                 owner.finish(report, verified=False)
                 return report
         owner.finish(report, verified=bool(verified or not touched))

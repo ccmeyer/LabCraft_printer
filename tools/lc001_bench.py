@@ -168,7 +168,17 @@ def snapshot():
 def check_holders():
     require(not list(rom_entries()), "Existing STM32 ROM needs attended reconciliation")
     ports = call("fuser", *NODES, check=False)
-    require(ports.returncode == 1 and not (ports.stdout + ports.stderr).strip(), "Device holder or failed fuser inventory")
+    if ports.returncode != 1 or (ports.stdout + ports.stderr).strip():
+        # fuser separates the PID stream from the device labels. Report both
+        # sets without inventing a mapping or exporting privileged diagnostics.
+        pids = [int(token) for token in ports.stdout.split() if re.fullmatch(r"[1-9][0-9]{0,9}", token)]
+        nodes = [node.as_posix() for node in NODES if node.as_posix() + ":" in ports.stderr]
+        raise RuntimeError(
+            f"Device holder or failed fuser inventory (exit={ports.returncode}, "
+            f"pids={pids[:16]}, pid_count={len(pids)}, nodes={nodes}, "
+            f"stdout_chars={len(ports.stdout)}, stderr_chars={len(ports.stderr)}, "
+            f"permission_denied={'Permission denied' in ports.stderr})"
+        )
     lines = Path("/sys/kernel/debug/gpio").read_text()
     for n in (23, 24):
         require(re.search(rf"\(GPIO{n}\s*\)\s*$", lines, re.MULTILINE), f"GPIO{n} is occupied or unknown")

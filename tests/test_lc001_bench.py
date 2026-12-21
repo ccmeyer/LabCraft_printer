@@ -55,3 +55,37 @@ def test_queued_acl_requires_an_unoccupied_bench_seat(monkeypatch, seat, active,
     else:
         with pytest.raises(RuntimeError):
             bench.verify_seat(bench.CHIP)
+
+
+@pytest.mark.parametrize("code,out,err,expected", [
+    (0, "    143  900", "/dev/gpiochip0: F\n/dev/ttyAMA0:\n", ("143", "900", "/dev/gpiochip0", "/dev/ttyAMA0")),
+    (1, "", "Cannot stat /proc/666/fd/9: Permission denied", ("permission_denied=True", "pids=[]")),
+    (0, " ".join(map(str, range(1, 31))), "/dev/gpiochip0: Permission denied",
+     ("pid_count=30", "15, 16]", "permission_denied=True")),
+    (1, "junk", "", ("pids=[]", "stdout_chars=4")),
+    (2, "", "bad scan", ("pids=[]", "stderr_chars=8")),
+    (0, "", "/dev/gpiomem4:", ("/dev/gpiomem4", "pids=[]")),
+])
+def test_failed_holder_scan_preserves_first_result_without_raw_output(monkeypatch, code, out, err, expected):
+    seen = []
+
+    def scan(*args, check):
+        seen.append(args)
+        assert not check
+        return SimpleNamespace(returncode=code, stdout=out, stderr=err)
+    monkeypatch.setattr(bench, "call", scan)
+    monkeypatch.setattr(bench, "rom_entries", lambda: [])
+    with pytest.raises(RuntimeError) as failure:
+        bench.check_holders()
+    assert seen == [("fuser", *bench.NODES)]
+    text = str(failure.value)
+    assert f"exit={code}" in text and all(field in text for field in expected)
+    assert "/proc/" not in text and "bad scan" not in text and "junk" not in text
+
+
+def test_clean_scan_still_checks_both_gpio_lines(monkeypatch):
+    monkeypatch.setattr(bench, "rom_entries", lambda: [])
+    monkeypatch.setattr(bench, "call", lambda *a, **kw: SimpleNamespace(returncode=1, stdout="", stderr=""))
+    monkeypatch.setattr(bench, "Path", lambda p: SimpleNamespace(read_text=lambda: " (GPIO23)\n (GPIO24) in use\n"))
+    with pytest.raises(RuntimeError, match="GPIO24"):
+        bench.check_holders()

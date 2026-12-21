@@ -1196,6 +1196,14 @@ against the Git blob, then run
 This installs conditional udev rules and a boot service for outstanding reservations.
 The helper checks the Pi's OS machine ID on every administrative call.
 
+The [HIL-8D.2b GPIO investigation](hil_8d2b_gpio_cleanup.md) changed the
+helper's refusal diagnostics. An older installed helper blocks the new
+revision. Update only with separate authorization on an idle, released
+machine and repeat the lock trial. On a refused exit, preserve the original
+journal report. Compare `bench_exit_owner_pid` with the bounded PID list
+in `bench_exit_error`. The list and device labels are independent. A later
+clear scan cannot authorize access or erase the original refusal.
+
 `Pilot-Lock-Status -BenchMode` takes the normal exclusive HIL lock for a
 host-only entry and exit trial. It verifies the existing v1.3.1 release evidence,
 checks device holders and saves kernel access metadata in a root-owned snapshot.
