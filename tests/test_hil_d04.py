@@ -16,6 +16,7 @@ from test_regulator_motion_recovery import _outcome
 from test_stream_history_responsiveness import _history, _make_model
 from tests.fakes.pressure_exit import IDS
 from tools.qualification.hil import array_observer as obs, d04, d04_replay
+from tools.qualification.hil.d04_capture import Collector
 
 
 def telemetry(seq, position, *, dispense=False, paused=False):
@@ -34,12 +35,8 @@ def telemetry(seq, position, *, dispense=False, paused=False):
 
 
 class Peer:
-    def __init__(self, run, profile, bounds, probe, trace):
+    def __init__(self, run, profile, bounds, probe, trace, geometry):
         self.run = run
-        self.profile = profile
-        self.bounds = bounds
-        self.trace = trace
-        self.probe = probe
         board = run.board
         self.port = board.ser = _Port()
         board.port = "FAKE_MAIN"
@@ -47,6 +44,7 @@ class Peer:
         self.reader.status_received.connect(board.update_status)
         self.reader.ackReceived.connect(board._on_any_ack)
         board._start_ack_wait = mfr.Machine._start_ack_wait.__get__(board)
+        self.capture = Collector(trace, run.controller, profile, bounds, self.reader, IDS[1], geometry=geometry)
         read, write = self.port.read, self.port.write
 
         def receive(size):
@@ -55,10 +53,9 @@ class Peer:
             return data
 
         def send(frame):
-            self.guard.check(frame)
             if frame[2] == mfr.CMD_MAP["DISPENSE"] and not run.credits:
                 probe.start("busy")
-            trace.write(frame, self.reader, run.experiment)
+            self.capture.before_write(frame)
             return write(frame)
 
         self.port.read = receive
@@ -85,7 +82,7 @@ class Peer:
             batch = self.reader._read_batch()
             assert batch
             for signal, frame in batch:
-                self.trace.delivery(frame)
+                self.capture.delivery(frame)
                 signal.emit(frame)
             self.run.board.pump_send_queue()
 
@@ -97,12 +94,7 @@ class Peer:
         run = self.run
         assert not run.pending.exists()
         run.inventory(name in ("loaded", "parked"))
-        if name == "ready":
-            self.route = d04.plan(run.controller, self.profile, self.bounds, self.reader.generation, IDS[1])
-            self.guard = d04.Guard(self.route, run.last)
-        data = d04.observe_boundary(self.route, run.controller, self.profile, self.bounds, name)
-        self.guard.boundary(*data[:2])
-        self.trace.record("handoff", data)
+        self.capture.handoff(name)
 
     def pickup(self):
         self.run.click()
@@ -143,12 +135,15 @@ class Peer:
 
 @pytest.fixture
 def journey(rack_run, profile, bounds, tmp_path, qtbot, experiment_model_factory):
-    run = rack_run
+    return rehearse(rack_run, profile, bounds, tmp_path, qtbot, experiment_model_factory)
+
+
+def rehearse(run, profile, bounds, tmp_path, qtbot, experiment_model_factory, *, geometry=None):
     model = _make_model(tmp_path)
     stream = _history(model, 0, 96)
     trace = obs.Observer()
     probe = obs.HistoryProbe(QObject(), model.calibration_memory_store, stream, trace)
-    peer = Peer(run, profile, bounds, probe, trace)
+    peer = Peer(run, profile, bounds, probe, trace, geometry)
     timer = QTimer()
     timer.timeout.connect(lambda: trace.record("beat"))
     timer.start(5)
@@ -161,7 +156,8 @@ def journey(rack_run, profile, bounds, tmp_path, qtbot, experiment_model_factory
     try:
         d04.run_offline(peer, probe, wait)
         _, reopened = _open(experiment_model_factory, run.experiment)
-        return peer.route, trace.events, obs.snapshot(reopened)
+        assert peer.capture.returned and peer.capture.failure is None
+        return peer.capture.route, trace.events, obs.snapshot(reopened)
     finally:
         timer.stop()
         run.board._cancel_pending_acks()

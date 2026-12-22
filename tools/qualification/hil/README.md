@@ -60,6 +60,12 @@ the mock rack transactions, reader, four wells, history and D05 inventory.
 The offline projection and replay add no Pi action. Stop for Conary if
 head possession or clearance is uncertain.
 
+[HIL-10A](../../../docs/hil_10a_water_geometry.md) checks read-only
+development snapshots with [d04_geometry](d04_geometry.py). The simulated
+peer uses [d04_capture](d04_capture.py) before writes, at delivery and at
+each handoff. A failed collection stays closed. It cannot stop a machine.
+Run the synthetic tests without a Pi or machine-data directory.
+
 ## Dry regulator rehearsals
 
 HIL-9A tests the application with a simulated serial peer on Windows.

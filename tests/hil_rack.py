@@ -5,6 +5,7 @@ retirement of several earlier frames, including an approach move.
 """
 
 import time
+from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -26,19 +27,19 @@ SEQUENCE = "pickup_slot_imager_return"
 
 
 @pytest.fixture
-def rack_run(experiment_model_factory, machine, fake_serial_main, tmp_path):
+def rack_run(experiment_model_factory, machine, fake_serial_main, tmp_path, request):
     controller = build_launch(experiment_model_factory, machine, replicates=4)
     # Use real interruption persistence, isolated from the experiment and every machine.
     controller.machine_data_paths.metadata_root = tmp_path / "metadata"
     controller.machine_data_paths.metadata_root.mkdir()
     try:
-        yield RackRun(controller, fake_serial_main)
+        yield RackRun(controller, fake_serial_main, geometry=deepcopy(getattr(request, "param", None)))
     finally:
         machine._gripper_idle_timer.stop()
 
 
 class RackRun:
-    def __init__(self, controller, serial):
+    def __init__(self, controller, serial, *, geometry=None):
         self.controller = c = controller
         self.board = board = c.machine
         self.pending = c.machine_data_paths.metadata_root / "rack-transfer.pending"
@@ -71,13 +72,29 @@ class RackRun:
         self.head.printer_head_id = binding.printer_head_id
         self.head.current_volume = 20.0
         self.head.target_droplet_volume = 10.0
-        self.rack = c.model.rack_model = RackModel(3, {
-            "rack_position_Left": dict(SEAT, Y=3000),
-            "rack_position_Right": dict(SEAT, Y=11000),
-        })
+        if geometry is None:
+            self.rack = RackModel(3, {
+                "rack_position_Left": dict(SEAT, Y=3000),
+                "rack_position_Right": dict(SEAT, Y=11000),
+            })
+        else:
+            self.rack = RackModel(5, geometry["locations"])
+            plate = c.model.well_plate
+            plate.current_plate_data = geometry["plate"][0]
+            plate.calibrations = plate.current_plate_data["calibrations"]
+            plate.apply_calibration_data()
+            c.model.location_model.get_boundaries = lambda: geometry["obstacles"]["boundaries"]
+            c.model.location_model.get_obstacles = lambda: geometry["obstacles"]["obstacles"]
+            from ConfigurationSafetyPolicy import (
+                ConfigurationChangeGuard, load_configuration_change_policy, parse_safety_bounds,
+            )
+            c.configuration_safety_guard = ConfigurationChangeGuard(
+                load_configuration_change_policy(), parse_safety_bounds(geometry["obstacles"]))
+        c.model.rack_model = self.rack
         self.rack.update_slot_with_printer_head(0, self.head)
         self.rack.confirm_slot(0)
-        assert self.rack.get_slot_coordinates(0) == SEAT
+        if geometry is None:
+            assert self.rack.get_slot_coordinates(0) == SEAT
         self.transfers = []
         self.rack.gripper_updated.connect(lambda: self.transfers.append(
             (self.last, self.position.copy(), self.rack.gripper_printer_head)))
@@ -86,7 +103,7 @@ class RackRun:
                                   update_unassigned_printer_heads=Mock())
         self.click = RackBox.create_combined_button_callback(self.ui, 0)
 
-        locations = {"pause": dict(PARK, Z=10000), "camera": CAMERA}
+        locations = geometry["locations"] if geometry else {"pause": dict(PARK, Z=10000), "camera": CAMERA}
         c.model.location_model.get_location_dict.side_effect = lambda name: locations.get(name.lower())
         c.saved_target_authorizer = Mock()
         c.saved_target_authorizer.authorize.return_value = SimpleNamespace(allowed=True)

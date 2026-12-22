@@ -7,7 +7,7 @@ from .batch import require
 from .d04 import Guard, PLATE, WELLS, water_status
 
 
-def _complete(last, parked):
+def check_completion(last, parked):
     active, before, progress = last.decode()
     complete, after, final = parked.decode()
     require(complete.state.value == "completed" and complete == replace(
@@ -99,7 +99,7 @@ def _checked(route, events, reopened):
                 require(saved == route.recipe.initial, "Experiment changed before printing")
             elif name == "parked":
                 require(credits == 4, "Missing credits before park")
-                _complete(last, saved)
+                check_completion(last, saved)
                 parked = saved
             else:
                 require(saved == parked and saved.decode() == reopened.decode(),

@@ -1633,6 +1633,13 @@ Keep motion blocked and stop for Conary if clearance is uncertain. See
 admission has been added. Verify the saved development binding, physical
 orientation, clearances and loaded recovery before powered work.
 
+[HIL-10A](hil_10a_water_geometry.md) verified the saved development
+geometry read-only against the existing published checkout. The Windows
+simulation checks each rounded motion endpoint and all four handoffs.
+Refresh the binding and keep physical checks open. Rehearse the full
+startup, shutdown and recovery sequence offline before considering a
+single attended D04 session with D05 observations.
+
 ### Dry regulator rehearsal boundary
 
 The [HIL-9A profiles](../tools/qualification/hil/README.md#dry-regulator-rehearsals)

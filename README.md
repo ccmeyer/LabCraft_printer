@@ -930,6 +930,9 @@ and checks that interrupted transfers stay blocked until review.
 [HIL-9Z](docs/hil_9z_water_round_trip.md) combines simulated slot 1 pickup,
 four wells, history traffic, park, return and D05 resource review. If
 clearance is uncertain, stop for Conary. Physical qualification stays open.
+[HIL-10A](docs/hil_10a_water_geometry.md) verified LC-001's saved rack
+and shallow plate calibration and replayed that route on Windows.
+The collector has no live device connection.
 
 For Windows-only D01–D03 simulations, see the
 [dry regulator rehearsals](tools/qualification/hil/README.md#dry-regulator-rehearsals).

@@ -40,10 +40,16 @@ class Route:
             yield x, y, z
 
     @property
+    def seated(self):
+        # The final command before pickup Close is the move into the seat.
+        return tuple(self.endpoints())[len(self.pickup) - 2]
+
+    @property
     def boundaries(self):
         start = len(self.pickup)
+        parked = start + len(self.printing)
         return {0: ("ready", self.home), start: ("loaded", self.plate.origin),
-                start + len(self.printing): ("parked", self.plate.parking[-1]),
+                parked: ("parked", tuple(self.endpoints())[parked]),
                 len(self.commands): ("returned", self.withdrawn)}
 
 
@@ -87,7 +93,9 @@ def plan(controller, profile, bounds, generation, hello):
                      ("ABSOLUTE_Z", 1, *values, 30000) for axes, values in steps)
 
     pickup = (OPEN, *move(outer), *move(seat))
-    require(position == seat, "Review rounded slot position")
+    # Preserve the saved slot for authorization. Compare the actual
+    # endpoints using the same displacement quantization as the MCU.
+    seated = position
     pickup += (CLOSE, *move(inner))
     plate = project(controller, head, bounds, position)
     require(tuple(n for n, _ in plate.mapped) == WELLS, "Expected A1 through D1 in order")
@@ -105,11 +113,11 @@ def plan(controller, profile, bounds, generation, hello):
     printing.append(("DISABLE_PRINT_PROFILE", 0, 0, 0))
     for point in plate.parking:
         printing.extend(move(point))
-    px, py, _ = plate.parking[-1]
+    px, py, _ = position
     returning = (*move((px, py, PLATE_DOCK_SAFE_Z)),
                  *move((px + PLATE_DOCK_X_OFFSET, py, PLATE_DOCK_SAFE_Z)),
                  *move(inner), *move(seat))
-    require(position == seat, "Review return seat")
+    require(position == seated, "Different pickup and return seats after rounding")
     returning += (OPEN, *move(outer), CLOSE)
     require(frontier + len(pickup) + len(printing) + len(returning) < 2**32, "Review sequence wrap")
     return Route(recipe, frontier, plate, home, seat, position, pickup, tuple(printing), returning)
