@@ -1647,6 +1647,14 @@ missing shutdown reply fails the run even when the app reports a
 disconnect. Physical operation and installed recovery remain outside
 this Windows rehearsal.
 
+[HIL-10C](hil_10c_attended_water.md) adds only a local
+`--d04-candidate <HEAD> --dry-run` preview to the timed pilot.
+The Windows mock uses the same attended work table and permission
+checks as the Pi. It requires a verified return and a completed service
+receipt before simulated restoration. A dry-session close cannot decide
+whether a loaded head is clear. Leave D04 out of the live request schema,
+the powered registry and the Pi launcher pending a reviewed recovery path.
+
 ### Dry regulator rehearsal boundary
 
 The [HIL-9A profiles](../tools/qualification/hil/README.md#dry-regulator-rehearsals)

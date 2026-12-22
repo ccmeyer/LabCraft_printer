@@ -23,6 +23,11 @@ def trial_for(plan):
 def verify_predecessor(db, session, boot, plan):
     """Only the named predecessor decision applies. Never change the journal."""
     trial_for(plan)
+    check_predecessor_report(db, session, boot, plan, contract.app_build(plan["profile"]))
+
+
+def check_predecessor_report(db, session, boot, plan, build):
+    """Read-only evidence comparison. This does not grant a trial."""
     prior = plan["prior"]
     row = db.execute("""SELECT id,binding,boot,state,close_requested,report FROM sessions
                       WHERE id<>? ORDER BY rowid DESC LIMIT 1""", (session,)).fetchone()
@@ -31,12 +36,13 @@ def verify_predecessor(db, session, boot, plan):
     report = json.loads(row[5])
     require(digest(report) == prior["report"], "Changed predecessor journal")
     c02 = plan["profile"] == "c03"
-    reviewed = {"d12": ("c04", "88500.52"), "d03": ("d12", "125230.871")}.get(plan["profile"])
+    reviewed = {"d12": ("c04", "88500.52"), "d03": ("d12", "125230.871"),
+                "d04": ("d03", "124589.64")}.get(plan["profile"])
     key = "attended_" + (reviewed[0] if reviewed else "c02" if c02 else "c03")
     result = report[key]
     parent = result["parent"]
     item, = result["items"]
-    image, stamp = contract.app_build(plan["profile"])
+    image, stamp = build
     require(report["transaction_id"] == parent["session"] == prior["session"]
             and report["action"] == key.replace("_", "-") and parent["grant"] == prior["grant"]
             and parent["pi_boot"] == boot and report["attendance"]["status"] == "live"

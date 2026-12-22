@@ -935,6 +935,9 @@ and shallow plate calibration and replayed that route on Windows.
 The collector has no live device connection.
 [HIL-10B](docs/hil_10b_water_session.md) rehearses one connection from
 Home through printing and shutdown, with simulated release recovery.
+[HIL-10C](docs/hil_10c_attended_water.md) adds a local D04 preview
+and exercises the attended permission checks with a simulated printer.
+D05 observations share that session. D04 execution remains disabled.
 
 For Windows-only D01–D03 simulations, see the
 [dry regulator rehearsals](tools/qualification/hil/README.md#dry-regulator-rehearsals).

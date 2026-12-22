@@ -72,6 +72,13 @@ in [startup and shutdown checks](d04_session.py) with a temporary
 checking the recorder. Stop for inspection if the head could be engaged.
 The Windows fixture issues no live permissions.
 
+[HIL-10C](../../../docs/hil_10c_attended_water.md) adds the
+[Water preview](d04_qualification.py) and a [simulated worker](d04_attended.py)
+that uses the attended journal, contact checks, write lock and service receipt.
+Run `tests/test_hil_d04_qualification.py` in the isolated Windows test wrapper.
+Keep D04 outside the live app registry. A failed or missing worker receipt
+leaves the simulated session blocked for inspection.
+
 ## Dry regulator rehearsals
 
 HIL-9A tests the application with a simulated serial peer on Windows.

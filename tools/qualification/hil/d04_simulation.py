@@ -52,6 +52,17 @@ class Rehearsal:
                           max_attempts=1, restore_on_close=True)
         self.recording = self.analysis = None
 
+    def service(self, owner, bench, result, watch):
+        app = bench.exercise(watch)
+        watch()
+        result["closing"], pressure = bench.capture()
+        self.recording = (*app, pressure)
+        batch_evidence.check_safe(result["closing"], result["boot"], exit_evidence.BUILD[1], "simulated-install")
+        watch()
+
+    def clear_for_restore(self, owner, bench, result):
+        return bench.safe_to_reset()
+
     def run(self, bench):
         grant = self.grant
         result = dict(source=SOURCE, session=grant["session"], binding=hil.hil_digest(grant),
@@ -83,12 +94,7 @@ class Rehearsal:
                 boot = result["boot"]
                 watch()
                 batch_evidence.check_safe(result["entry"], boot, exit_evidence.BUILD[1], "simulated-install")
-                app = bench.exercise(watch)
-                watch()
-                result["closing"], pressure = bench.capture()
-                self.recording = (*app, pressure)
-                batch_evidence.check_safe(result["closing"], boot, exit_evidence.BUILD[1], "simulated-install")
-                watch()
+                self.service(owner, bench, result, watch)
             except (Exception, KeyboardInterrupt) as exc:
                 result["stop"] = f"{type(exc).__name__}: {exc}"
             finally:
@@ -99,7 +105,8 @@ class Rehearsal:
                     bench.quiesce(result["stop"])
                     if attempted:
                         result["clearance"] = "unconfirmed"
-                        require(bench.safe_to_reset() is True, "Stop for operator inspection before reset")
+                        require(self.clear_for_restore(owner, bench, result) is True,
+                                "Stop for operator inspection before reset")
                         result["clearance"] = "clear"
                         recovery = owner.execute("close", "restore", grant["release"], bench.restore,
                                                  timeout_s=batch.RESTORE)

@@ -153,6 +153,8 @@ def _qualification_app(args):
 
 
 def execute(args, parent, *, started, started_utc, run=invoke):
+    if getattr(args, "d04_candidate", None) is not None:
+        raise ValueError("D04 is preview-only")
     contract.pilot_seconds_left(args.expires_utc)
     common = {"PiHost": args.pi_host, "Operator": args.operator}
     if args.ssh_identity_file:
@@ -583,6 +585,7 @@ def main(argv=None):
     candidates.add_argument("--c01-candidate", help="One motor-inhibited C01 suite at the reviewed Pressure v5 bench HEAD")
     candidates.add_argument("--c03-candidate", help="One monitored v5 startup and dry vacuum at the reviewed HEAD")
     candidates.add_argument("--d12-candidate", help="One combined dry D01/D02 app on the reviewed Pressure v5 image")
+    candidates.add_argument("--d04-candidate", help="Preview only. Water round trip with D05 resource observations")
     candidates.add_argument("--d03-candidate", help="One dry 60 s Pull Back and direct Restore/Close on Pressure v5")
     candidates.add_argument("--c04-candidate", help="One monitored v5 200-pair command after reviewed C03")
     candidates.add_argument("--c02-candidate", help="One attended open-air C02 at the reviewed Pressure v5 bench HEAD")
@@ -605,6 +608,9 @@ def main(argv=None):
     mode.add_argument("--execute", action="store_true")
     args = parser.parse_args(argv)
     try:
+        water = args.d04_candidate is not None
+        if water and not args.dry_run:
+            raise ValueError("D04 is preview-only")
         parent = args.output_root.resolve()
         if (str(UUID(args.run_id)) != args.run_id or not args.output_root.is_absolute()
                 or ".." in args.output_root.parts or parent in (Path(parent.anchor), Path.home())
@@ -631,15 +637,21 @@ def main(argv=None):
         c01 = args.c01_candidate is not None
         c02 = args.c02_candidate is not None
         app_scope, qualified_app = _qualification_app(args)
-        if args.inhibited_pair_candidate is not None or c01 or c02 or app_scope:
-            if (args.c01_candidate or args.c02_candidate or args.inhibited_pair_candidate or qualified_app) != head:
+        if args.inhibited_pair_candidate is not None or c01 or c02 or app_scope or water:
+            if (args.c01_candidate or args.c02_candidate or args.inhibited_pair_candidate or qualified_app or args.d04_candidate) != head:
                 raise ValueError("Qualification requires exact HEAD")
             data = firmware._git_bytes(firmware.REPO_ROOT, f"{head}:{firmware.ARTIFACT_RELATIVE_PATH}")
             image = dict(commit=head, sha256=hashlib.sha256(data).hexdigest(),
                          build_stamp=contract.pilot_build_stamp(data))
-            if (c01 or c02 or app_scope) and firmware._git_text(firmware.REPO_ROOT, "status", "--porcelain=v1", "--untracked-files=all"):
+            if (c01 or c02 or app_scope or water) and firmware._git_text(firmware.REPO_ROOT, "status", "--porcelain=v1", "--untracked-files=all"):
                 raise ValueError("Review the clean committed qualification image only")
-            args.inhibited_plan = contract.qualification_plan(image, c01=c01, c02=c02, app_scope=app_scope)
+            if water:
+                if str(firmware.REPO_ROOT) not in sys.path:
+                    sys.path.insert(0, str(firmware.REPO_ROOT))
+                from tools.qualification.hil import d04_qualification
+                args.inhibited_plan = d04_qualification.preview(image)
+            else:
+                args.inhibited_plan = contract.qualification_plan(image, c01=c01, c02=c02, app_scope=app_scope)
             if app_scope and _app_identity(app_scope) != args.inhibited_plan["items"][0]["hil"]:
                 raise ValueError("Changed pressure app or assertion revision")
             if args.inhibited_plan["reviewed_image"]:
@@ -650,6 +662,8 @@ def main(argv=None):
                 if args.inhibited_plan["admitted"]:
                     contract.check_inhibited_source(firmware.REPO_ROOT, head, firmware._git_text, firmware._git_bytes,
                                                     c01=c01, c02=c02, app_scope=app_scope)
+                elif water:
+                    d04_qualification.check_stage(firmware.REPO_ROOT, head, firmware._git_text)
                 else:
                     contract.check_inhibited_stage(firmware.REPO_ROOT, head, firmware._git_text, image=image["sha256"])
             if args.dry_run:

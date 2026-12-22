@@ -52,11 +52,16 @@ class Peer:
             trace.record("read", (bytes(data), self.port.in_waiting))
             return data
 
+        def transmit(frame, operation):
+            self.capture.before_write(frame)
+            return operation(frame)
+
+        self.transmit = transmit
+
         def send(frame):
             if frame[2] == mfr.CMD_MAP["DISPENSE"] and not run.credits:
                 probe.start("busy")
-            self.capture.before_write(frame)
-            return write(frame)
+            return self.transmit(frame, write)
 
         self.port.read = receive
         self.port.write = send

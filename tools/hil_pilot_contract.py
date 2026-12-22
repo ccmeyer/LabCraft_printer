@@ -754,6 +754,8 @@ def app_plan(candidate, scope):
 
 
 def monitored_scope(request):
+    if "d04" in request or request.get("action") == "attended-d04":
+        raise ValueError("D04 is preview-only")
     selected = {"c01", "inhibited_pair", "c02", *APP_CASES}.intersection(request)
     if len(selected) > 1:
         raise ValueError("Choose one qualification grant")

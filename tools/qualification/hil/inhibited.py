@@ -105,6 +105,23 @@ def remaining(bound, step):
     return batch.reserve(bound, step)
 
 
+def initialize_work(owner):
+    with owner.conn:
+        owner.conn.execute("""CREATE TABLE IF NOT EXISTS inhibited_work_v1(
+            session TEXT, step TEXT, request TEXT UNIQUE, token TEXT UNIQUE, parent INTEGER, worker INTEGER,
+            binding TEXT, deadline REAL, state TEXT, receipt TEXT, PRIMARY KEY(session,step))""")
+
+
+def issue_work(owner, binding, token, deadline):
+    """Store one permission inside the caller's checked reservation transaction."""
+    db = owner.conn
+    claim = binding["claim"]
+    require(db.in_transaction and claim["session"] == owner.id, "Unbound work reservation")
+    db.execute("INSERT INTO inhibited_work_v1 VALUES(?,?,?,?,?,?,?,?,'issued',NULL)",
+               (owner.id, claim["step"], claim["request"], batch.token_binding(db, token), os.getpid(), None,
+                json.dumps(binding), deadline))
+
+
 def reserve(owner, parent, step, prior, boot, reader, folder, *, app_context=None):
     """Separate namespace from simulations, DFU and legacy single-use app permits."""
     claim = proof.claim(parent, step, prior, boot)
@@ -148,9 +165,7 @@ def reserve(owner, parent, step, prior, boot, reader, folder, *, app_context=Non
                     and install["collector_evidence"]["sha256"] == prior["sha256"],
                     "Missing candidate receipt")
         deadline = now + (plan["reset_s"] if index == 1 else plan["items"][index // 2]["seconds"])
-        db.execute("INSERT INTO inhibited_work_v1 VALUES(?,?,?,?,?,?,?,?,'issued',NULL)",
-                   (owner.id, step, claim["request"], batch.token_binding(db, token), os.getpid(), None,
-                    json.dumps(binding), deadline))
+        issue_work(owner, binding, token, deadline)
     return binding, token
 
 
@@ -280,10 +295,7 @@ def exercise(owner, request, folder, result, *, released, install, continuity, c
     grant = digest(contract.candidate_grant(request, 1))
     require(app or powered or all(item["case"] == service.SUITE and item["checks"] == list(service.CASES) for item in plan["items"]),
             "Passive service changed")
-    with owner.conn:
-        owner.conn.execute("""CREATE TABLE IF NOT EXISTS inhibited_work_v1(
-            session TEXT, step TEXT, request TEXT UNIQUE, token TEXT UNIQUE, parent INTEGER, worker INTEGER,
-            binding TEXT, deadline REAL, state TEXT, receipt TEXT, PRIMARY KEY(session,step))""")
+    initialize_work(owner)
     prior = None
     for index, item in enumerate(result["items"], 1):
         step = f"item-{index}"

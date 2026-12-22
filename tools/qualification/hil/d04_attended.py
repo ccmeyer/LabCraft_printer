@@ -1,0 +1,150 @@
+"""D04 attended protocol rehearsal in an isolated journal. No Pi dispatch or device access."""
+
+from contextlib import closing
+from dataclasses import asdict
+from hashlib import sha256
+import json
+import secrets
+import sqlite3
+
+from . import d04_qualification as water, d04_session, d04_simulation, exit_evidence, inhibited, inhibited_evidence
+from .batch import digest, locked, require
+
+SUITE = "simulated-d04-worker-v1"
+
+
+def _plan():
+    image, stamp = exit_evidence.BUILD
+    return water.preview(dict(commit="simulation", sha256=image, build_stamp=stamp))
+
+
+def _binding(grant, result):
+    plan = _plan()
+    geometry = grant["geometry"]
+    require(grant["source"] == result["source"] == d04_simulation.SOURCE
+            and grant["session"] == result["session"] and grant["operator"] == "simulated"
+            and digest(grant["plan"]) == digest(plan) and grant["candidates"] == [list(exit_evidence.BUILD)]
+            and grant["release"] == plan["release"] and grant["max_attempts"] == 1
+            and result["binding"] == digest(grant) and result["admitted"] is False,
+            "Unbound D04 simulation")
+    claim = inhibited_evidence.claim(grant, "item-1", result["entry"], result["boot"])
+    return dict(suite=SUITE, claim=claim, plan=plan, approval=result["binding"], pi_boot="mock-host",
+                machine_uuid=geometry["machine_uuid"], store=geometry["store_id"], geometry=digest(geometry),
+                observer=grant["observer"], operator=grant["operator"])
+
+
+def _reserve(owner, grant, result):
+    binding = _binding(grant, result)
+    seconds = binding["plan"]["items"][0]["seconds"]
+    db = owner.conn
+    token = secrets.token_hex(32)
+    with locked(db):
+        now = owner.clock()
+        require(owner.id == grant["session"] and owner.boot == binding["pi_boot"]
+                and not owner.recovery_only, "Unexpected D04 owner")
+        inhibited.live(db, owner.id, binding["approval"], owner.boot, now, seconds)
+        row, = db.execute("SELECT id,state,binding,receipt FROM requests WHERE session=?", (owner.id,))
+        require(row[:3] == ("candidate-1", "complete", digest(grant["candidates"][0]))
+                and digest(json.loads(row[3])) == digest(dict(boot=result["boot"], entry=result["entry"]))
+                and not db.execute("SELECT 1 FROM inhibited_work_v1 WHERE session=?", (owner.id,)).fetchone(),
+                "Missing D04 installation or spent permission")
+        inhibited.issue_work(owner, binding, token, now + seconds)
+    return binding, token
+
+
+class Worker:
+    """Use a second connection, exactly one claim and the attended lock on every write."""
+
+    def __init__(self, db, grant, result, token, adapter, watch):
+        self.permit = inhibited.ServicePermit(db, grant["session"], token)
+        require(digest(self.permit.binding) == digest(_binding(grant, result))
+                and digest(asdict(adapter.collector.geometry)) == self.permit.binding["geometry"],
+                "Changed D04 worker, store or geometry")
+        self.adapter = adapter
+        self.watch = watch
+        adapter.watch = self.check
+        self.writes = 0
+
+    def check(self):
+        self.watch()
+        self.permit.check()
+
+    def transmit(self, frame, write):
+        frame = bytes(frame)
+        try:
+            self.adapter.before_write(frame)
+
+            def send():
+                require(write(frame) == len(frame), "Incomplete D04 write")
+                self.writes += 1
+
+            self.permit.write(send)
+            return len(frame)
+        except (Exception, KeyboardInterrupt) as exc:
+            self.adapter.collector.stop(exc)
+            raise
+
+    def retired(self):
+        self.check()
+        c = self.adapter
+        require(self.writes and c.closed and c.confirmed and c.collector.returned and not c.uncertain
+                and not c.collector.failure and not c.collector.controller.rack_recovery_required(),
+                "Unverified D04 retirement")
+
+
+def _recording_digest(recording):
+    def encode(value):
+        return dict(hex=value.hex()) if isinstance(value, bytes) else asdict(value)
+    data = json.dumps(recording, default=encode, sort_keys=True, allow_nan=False, separators=(",", ":"))
+    return sha256(data.encode()).hexdigest()
+
+
+def _receipt(binding, result, recording):
+    return dict(status="passed", worker=digest(binding), closing=digest(result["closing"]),
+                recording=_recording_digest(recording))
+
+
+def verify_work(db, grant, result, recording):
+    """Recheck the durable permission and the exact recording before considering recovery."""
+    row, = db.execute("""SELECT step,request,binding,state,receipt FROM inhibited_work_v1
+                         WHERE session=?""", (grant["session"],))
+    binding = _binding(grant, result)
+    require(db.execute("SELECT binding,boot FROM sessions WHERE id=?", (grant["session"],)).fetchone()
+            == (binding["approval"], binding["pi_boot"]), "Changed D04 owner")
+    require(row[:2] == ("item-1", binding["claim"]["request"]) and row[3] == "complete"
+            and digest(json.loads(row[2])) == digest(binding), "D04 service incomplete or changed")
+    receipt = _receipt(binding, result, recording)
+    require(json.loads(row[4]) == receipt and result["service"] == digest(receipt),
+            "Changed D04 service receipt or recording")
+
+
+class Attended(d04_simulation.Rehearsal):
+    """A single fake child in a disposable owner. A claimed service alone never proves clearance."""
+
+    def __init__(self, geometry, *, clock):
+        super().__init__(geometry, clock=clock)
+        self.grant.update(operator="simulated", plan=_plan(), observer=secrets.token_hex(16))
+        self.started = False
+
+    def service(self, owner, bench, result, watch):
+        inhibited.initialize_work(owner)
+        bench.contact_owner(owner, self.grant["observer"])
+        binding, token = _reserve(owner, self.grant, result)
+        self.started = True
+        uri = (self.folder / "sessions.sqlite").as_uri() + "?mode=rw"
+        with closing(sqlite3.connect(uri, uri=True, timeout=.25)) as db:
+            worker = Worker(db, self.grant, result, token, bench.peer.capture, watch)
+            bench.peer.transmit = worker.transmit
+            super().service(owner, bench, result, worker.check)
+            worker.retired()
+        require(bench.safe_to_reset() is True, "Missing D04 clearance")
+        d04_session.assess(*self.recording)
+        watch()
+        receipt = _receipt(binding, result, self.recording)
+        inhibited.seal(owner, binding, receipt)
+        result["service"] = digest(receipt)
+
+    def clear_for_restore(self, owner, bench, result):
+        if self.started:
+            verify_work(owner.conn, self.grant, result, self.recording)
+        return super().clear_for_restore(owner, bench, result)
