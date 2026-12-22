@@ -5044,6 +5044,7 @@ class Machine(QObject):
         self._regulator_session = 0
         self._rack_transfer = None
         self._rack_blocked = False
+        self._rack_interruption = 0
         self._rack_countdown = False
         self._idle_dispense_frontier = None
         self._idle_dispense_at_ns = 0
@@ -8399,9 +8400,16 @@ class Machine(QObject):
                 return False
         elif rack or self._rack_countdown:
             return False
-        if rack and (not rack.building or command_type not in RACK_STEPS):
-            return False
-        if self._rack_blocked and command_type in RACK_CONFLICTS:
+        if rack:
+            if not rack.building:
+                return False
+            if rack.homing:
+                index = len(rack.staged.queue)
+                if index >= len(rack.steps) or command_type != rack.steps[index]:
+                    return False
+            elif command_type not in RACK_STEPS:
+                return False
+        if self._rack_blocked and command_type in RACK_CONFLICTS and not (rack and rack.review):
             self.error_occurred.emit("Use Review Rack before moving, operating the gripper or dispensing.")
             return False
         if command_type in DISPENSE_COMMAND_TYPES and self._dispense_blocked():
@@ -8431,7 +8439,9 @@ class Machine(QObject):
             and int(getattr(self, "_xy_rehome_batch_index", 0)) < len(recovery_types)
             and command_type == recovery_types[int(self._xy_rehome_batch_index)]
         )
-        if blocked_reason and not recovery_authorized:
+        reviewed_xy = (rack and rack.homing and rack.xy_recovery and recovery_state == "home_required"
+                       and blocked_reason == "xy_rehome_required")
+        if blocked_reason and not (recovery_authorized or reviewed_xy):
             if recovery_state in {"clear_required", "clear_pending"}:
                 message = (
                     f"Cannot queue {command_type}: {blocked_reason}. "
@@ -9374,6 +9384,7 @@ class Machine(QObject):
         self.pump_send_queue()
     
     def pause_commands(self):
+        self._rack_interruption += 1
         print('Pausing commands')
         new_command = Command(0, 'PAUSE', 0, 0, 0)
         if self.sent_command is not None:
@@ -9426,6 +9437,7 @@ class Machine(QObject):
             except Exception: pass
 
         # Optionally pause TX for safety while waiting
+        self._rack_interruption += 1
         self._tx_paused = True
         self._operator_pause = None
         if self._rack_transfer:
@@ -9581,7 +9593,10 @@ class Machine(QObject):
     
     def disable_motors(self,handler=None,kwargs=None,manual=False):
         outcome = self.add_command_to_queue('DISABLE_MOTORS',0,0,0,handler=handler,kwargs=kwargs, manual=manual)
-        self.add_command_to_queue('GRIPPER_OFF',0,0,0)
+        # During rack review possession is unknown. Never deliberately
+        # interrupt grip maintenance or assume this establishes isolation.
+        if outcome and not self._rack_blocked:
+            self.add_command_to_queue('GRIPPER_OFF',0,0,0)
         return outcome
 
     def set_axis_maxspeed(self, axis_idx, max_speed):
@@ -10003,6 +10018,9 @@ class Machine(QObject):
             additional_handler(**dict(additional_kwargs or {}))
 
     def home_motors(self,handler=None,kwargs=None,manual=False):
+        if self._rack_blocked or self._rack_transfer:
+            self.error_occurred.emit("Use Review Rack and Home before continuing.")
+            return False
         # A new home invalidates the previous coordinate reference immediately.
         # Only the final command handler may mark the machine homed again.
         self.homed = False

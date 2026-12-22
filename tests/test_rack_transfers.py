@@ -74,6 +74,7 @@ class Trial:
         b.command_queue.commands_completed.connect(lambda: c._on_commands_completed_for_sequence())
         b.gripper_open.connect(mm.open_gripper)
         b.gripper_closed.connect(mm.close_gripper)
+        b.homing_completed.connect(lambda: c.home_complete_handler())
         b.error_occurred.connect(lambda msg:c.handle_error(msg))
         self.status(40)
         assert c._array_recovery_boundary()
@@ -102,7 +103,11 @@ class Trial:
         assert cmd.status in ("Sent", "Accepted") and cmd.frame in self.s.writes
         raw = None
         kind = cmd.command_type
-        if kind == 'ABSOLUTE_XY':
+        if kind == 'HOME_Z':
+            self.pos['Z'] = 500
+        elif kind == 'HOME_XY':
+            self.pos.update(X=500, Y=500)
+        elif kind == 'ABSOLUTE_XY':
             self.pos.update(X=cmd.param1, Y=cmd.param2)
         elif kind == 'ABSOLUTE_Z':
             self.pos.update(Z=cmd.param2)
@@ -793,17 +798,19 @@ def test_explicit_review_and_new_home_required_after_clear(rig, handoff):
     count = len(t.s.writes)
     assert t.c.review_rack_transfer(confirm)
     assert requests == [(1, t.head.printer_head_id)]
-    assert not marker.exists()
+    assert marker.exists()
     assert not t.mm.motors_are_homed()
-    assert not t.r.slots[0].confirmed and t.r.slots[0].printer_head is t.head
-    assert not t.r.gripper_printer_head
     t.click()
     assert len(t.s.writes) == count
-    t.pos = dict(HOME)
-    t.c.home_complete_handler()
-    t.status(46)
+    assert t.c.home_machine()
+    t.drain()
+    assert not marker.exists()
+    count = len(t.s.writes)
+    assert not t.r.slots[0].confirmed and t.r.slots[0].printer_head is t.head
+    assert not t.r.gripper_printer_head
     t.click()  # Confirm slot only.
     assert t.r.slots[0].confirmed and len(t.s.writes) == count
+    t.status(t.last)  # fresh position in the new Home epoch
     t.click()
     t.drain()
     assert t.r.gripper_printer_head is t.head
@@ -837,8 +844,197 @@ def test_same_slot_and_new_controller_recovery_after_restart(rig):
     assert t.c.review_rack_transfer(lambda slot, head: slot == 1 and head == t.head.printer_head_id)
     assert not t.s.writes
     assert not t.mm.motors_are_homed()
+    assert RackHold(t.c.machine_data_paths).token is not None
+    assert t.c.home_machine()
+    t.drain()
     assert not t.r.slots[0].confirmed
     assert RackHold(t.c.machine_data_paths).token is None
+
+
+def interrupted(t):
+    from RackTransfer import RackHold
+    marker = RackHold(t.c.machine_data_paths)
+    marker.reserve(0, t.head, session=122)
+    assert t.c.rack_recovery_required()
+    return marker.path
+
+
+@pytest.mark.parametrize("handoff", [False, True])
+def test_loaded_review_preserves_head_through_home_and_ordinary_unload(rig, handoff):
+    t = rig
+    if handoff:
+        t.waiting_return()
+    marker = interrupted(t)
+    stock = t.head.stock_solution
+    assert t.c.review_rack_transfer(lambda *args: "loaded")
+    assert marker.exists() and not t.s.writes and not t.mm.motors_are_homed()
+    assert t.c.home_machine()
+    assert [c.command_type for c in t.b.command_queue.queue] == ["HOME_Z", "HOME_XY", "HOME_PR_BOTH"]
+    for _ in range(3):
+        t.step()
+        assert marker.exists()
+    t.status(t.last)
+    assert not marker.exists() and t.mm.motors_are_homed(), t.c.error_occurred_signal.calls
+    assert t.r.gripper_printer_head is t.r.expected_gripper_printer_head is t.head
+    assert t.head.current_volume == 20 and t.head.stock_solution is stock
+    assert t.r.slots[0].locked and t.r.slots[0].confirmed and t.r.gripper_slot_number == 0
+    assert not t.positions
+    t.status(t.last)
+    t.click()
+    t.drain()
+    assert t.r.slots[0].printer_head is t.head and t.r.gripper_printer_head is None
+
+
+def test_restart_without_assignment_requires_deliberate_return_only(rig):
+    t = rig
+    marker = interrupted(t)
+    t.r.update_slot_with_printer_head(0, None)
+    assert t.c.review_rack_transfer(lambda *args: "loaded")
+    assert t.c.home_machine()
+    t.drain()
+    assert marker.exists() and not t.positions and t.mm.motors_are_homed()
+    t.status(t.last)
+    count = len(t.s.writes)
+    t.c.print_array(evap_plate_dock_confirmed=True)
+    assert not t.b.set_absolute_X(5000)
+    assert not t.c.return_reviewed_head(lambda *args: False)
+    assert len(t.s.writes) == count
+    assert t.c.return_reviewed_head(lambda *args: True), t.c.error_occurred_signal.calls
+    t.drain()
+    assert not marker.exists() and not t.wells
+    assert t.r.slots[0].printer_head is t.r.gripper_printer_head is None
+    assert [(step, pos) for _, step, pos in t.positions] == [
+        ("OPEN_GRIPPER", SLOT), ("CLOSE_GRIPPER", dict(SLOT, X=14000))]
+
+
+def test_held_disable_never_requests_gripper_off(rig):
+    t = rig
+    interrupted(t)
+    errors = list(t.c.error_occurred_signal.calls)
+    t.c.toggle_motors()
+    assert [c.command_type for c in t.b.command_queue.queue] == ["DISABLE_MOTORS"]
+    assert t.c.error_occurred_signal.calls == errors
+
+
+@pytest.mark.parametrize("event", ["clear", "disconnect", "session", "fault", "mismatch", "cancelled"])
+def test_home_interruption_and_late_completion_cannot_release_or_change_inventory(rig, event):
+    t = rig
+    marker = interrupted(t)
+    assert t.c.review_rack_transfer(lambda *args: "loaded")
+    assert t.c.home_machine()
+    assert t.b.home_motors() is False
+    assert not t.c.home_machine()
+    assert not t.b.close_gripper()
+    assert not t.b.set_absolute_X(500)
+    last = t.b.command_queue.queue[-1]
+    late = last.handler
+    t.step()
+    if event == "clear":
+        assert t.c.clear_command_queue(confirmed=True)
+        t.confirm_clear(43, 41)
+    elif event == "disconnect":
+        t.b._clear_transport_after_unclean_serial_loss()
+        t.c.update_machine_connection_status(False)
+    elif event == "session":
+        t.b._invalidate_regulator_session()
+    elif event == "fault":
+        t.b._handle_transport_fault("synthetic failure")
+    elif event == "cancelled":
+        t.status(41, Last_retired=43, Last_accepted=43)
+    else:
+        t.step()
+        t.step()
+        t.pos["Z"] += 1
+        t.status(t.last)
+    last.status = "Completed"
+    late()
+    assert marker.exists() and not t.mm.motors_are_homed()
+    assert not t.r.gripper_printer_head and t.r.slots[0].printer_head is t.head
+    assert_held(t)
+    assert not t.c.home_machine()
+
+
+@pytest.mark.parametrize("event", ["clear", "new_session", "assignment", "busy", "record", "stale",
+                                   "refused_z", "refused_xy", "refused_regulators"])
+def test_review_only_permits_a_complete_unchanged_home(rig, event, monkeypatch):
+    t = rig
+    marker = interrupted(t)
+    assert t.c.review_rack_transfer(lambda *args: "loaded")
+    if event == "clear":
+        assert t.c.clear_command_queue(confirmed=True)
+        t.confirm_clear(40, 40)
+    elif event == "new_session":
+        t.b._regulator_session += 1
+    elif event == "assignment":
+        t.head.printer_head_id = "other"
+    elif event == "busy":
+        t.mm.machine_free = False
+    elif event == "record":
+        marker.write_bytes(b"broken")
+    elif event == "stale":
+        t.b._idle_dispense_at_ns = 0
+    else:
+        rejected = {"refused_z": "HOME_Z", "refused_xy": "HOME_XY",
+                    "refused_regulators": "HOME_PR_BOTH"}[event]
+        add = t.b.add_command_to_queue
+        monkeypatch.setattr(t.b, "add_command_to_queue",
+                            lambda kind, *a, **kw: False if kind == rejected else add(kind, *a, **kw))
+    before = len(t.s.writes)
+    assert not t.c.home_machine()
+    t.b.pump_send_queue()
+    assert not t.b.command_queue.queue and len(t.s.writes) == before
+    assert marker.exists() and t.c.rack_recovery_required()
+
+
+def test_review_combined_with_xy_fault_requires_clear_and_full_home(rig):
+    t = rig
+    marker = interrupted(t)
+    t.b._set_xy_motion_recovery_state("clear_required")
+    assert not t.c.review_rack_transfer(lambda *args: "loaded")
+    assert t.c.clear_xy_motion_recovery()
+    t.confirm_clear(40, 40)
+    assert t.b.get_xy_motion_recovery_state() == "home_required"
+    assert t.c.review_rack_transfer(lambda *args: "loaded"), t.c.error_occurred_signal.calls
+    assert t.c.home_machine()
+    assert t.b.get_xy_motion_recovery_state() == "home_in_progress"
+    t.drain()
+    assert t.b.get_xy_motion_recovery_state() == "idle"
+    assert not marker.exists() and t.mm.motors_are_homed()
+
+
+def test_loaded_home_array_and_return_preserves_progress_and_volume(rig):
+    t = rig
+    t.head.set_calibration_data(1, 0, 10, Mock(), Mock(), 1300)
+    interrupted(t)
+    assert t.c.review_rack_transfer(lambda *args: "loaded")
+    assert t.c.home_machine()
+    t.drain()
+    t.status(t.last)
+    assert not t.wells and not t.positions
+    t.c.print_array(evap_plate_dock_confirmed=True)
+    t.drain()
+    assert t.wells == ["A1", "B1"] and t.pos == PARK
+    t.click()
+    t.drain()
+    assert t.r.slots[0].printer_head is t.head and t.head.current_volume == pytest.approx(19.8)
+
+
+def test_interrupted_unassigned_return_never_allows_dispensing(rig):
+    t = rig
+    marker = interrupted(t)
+    t.r.update_slot_with_printer_head(0, None)
+    assert t.c.review_rack_transfer(lambda *args: "loaded")
+    assert t.c.home_machine()
+    t.drain()
+    t.status(t.last)
+    assert t.c.return_reviewed_head(lambda *args: True)
+    while t.step() != "OPEN_GRIPPER":
+        pass
+    assert t.c.clear_command_queue(confirmed=True)
+    t.confirm_clear(t.b.command_queue.command_number, t.last)
+    assert marker.exists() and t.c.rack_recovery_required()
+    assert not t.c.return_reviewed_head(lambda *args: True)
+    assert_held(t)
 
 
 def test_rack_review_invalidated_during_prompt(rig):
@@ -893,5 +1089,30 @@ def test_no_hardware_application_roundtrip(qapp, tmp_path, monkeypatch):
         _wait_until(qapp, m.check_if_all_completed)
         assert rack.slots[0].printer_head is head
         assert m.ser is None and not c.rack_recovery_required()
+        c._rack_storage().reserve(0, head, None)
+        import View
+        box = components.view.rack_box
+        box.update_gripper()
+        assert not box.review_rack_button.isHidden()
+
+        def choose(label):
+            dialog = qapp.activeModalWidget()
+            assert isinstance(dialog, View.QMessageBox)
+            assert dialog.defaultButton() == dialog.button(View.QMessageBox.Cancel)
+            if not label:
+                dialog.reject()
+            else:
+                next(b for b in dialog.buttons() if b.text().startswith(label)).click()
+
+        View.QtCore.QTimer.singleShot(0, lambda: choose(None))
+        box.review_rack_button.click()
+        assert c.rack_recovery_required() and not c.home_machine()
+        View.QtCore.QTimer.singleShot(0, lambda: choose("Securely held"))
+        box.review_rack_button.click()
+        assert box.gripper_label.text() == "Home required" and m.check_if_all_completed()
+        assert c.home_machine(), errors
+        _wait_until(qapp, m.check_if_all_completed)
+        assert not c.rack_recovery_required() and rack.gripper_printer_head is head, errors
+        assert box.review_rack_button.isHidden()
     finally:
         components.close()

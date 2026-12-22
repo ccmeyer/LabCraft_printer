@@ -2,7 +2,7 @@ from PySide6.QtCore import QObject, Signal
 from PySide6 import QtCore
 from serial.tools.list_ports import comports
 from Model import Model,PrinterHead,Slot
-from RackTransfer import RackHold, RackTransfer
+from RackTransfer import RackHold, RackTransfer, RackReview, RackHome
 from dfu_update_worker import DfuUpdateWorker
 from DispenseResult import MAX_ARRAY_PAIRS
 from HostBlackBoxLog import EvidenceWriter, append_reset_entry
@@ -4728,7 +4728,11 @@ class Controller(QObject):
         )
 
     def _emit_machine_workflow_interrupted(self, reason, *, notify_user=False):
-        rack = getattr(self.machine, "_rack_transfer", None)
+        rack = getattr(getattr(self, "machine", None), "_rack_transfer", None)
+        if (getattr(self, "_rack_home_review", None) is not None
+                or getattr(self, "_rack_return_review", None) is not None):
+            self._rack_home_review = self._rack_return_review = None
+            self._emit_optional("rack_transfer_changed")
         if isinstance(rack, RackTransfer) and reason != "machine_paused":
             rack.abort(str(reason))
         if (getattr(self, "_seq_state", None) == "countdown"
@@ -7516,6 +7520,8 @@ class Controller(QObject):
 
     def home_machine(self):
         """Home the machine."""
+        if getattr(self, "_rack_home_review", None) is not None:
+            return self._start_reviewed_home()
         if self._rack_controls_blocked():
             return False
         if isinstance(getattr(self.machine, "regulator_motion_fault", None), dict):
@@ -11066,47 +11072,52 @@ class Controller(QObject):
         return False
 
     def review_rack_transfer(self, confirm):
-        """Reconcile to an explicitly verified empty, clear gripper. Never move here."""
-        m, mm, rack = self.machine, self.model.machine_model, self.model.rack_model
-        hold = self._rack_storage()
-        token = hold.token
-        session = getattr(m, "_regulator_session", None)
-        epoch = mm.get_motion_trust_epoch()
-
-        def ready():
-            return (self.rack_recovery_required() and hold.token == token and token
-                    and self.model.rack_model is rack and self.machine is m
-                    and mm.is_connected() and mm.get_motion_trust_epoch() == epoch
-                    and self.get_queue_clear_state()["state"] == "idle"
-                    and m.check_if_all_completed() and not mm.is_busy()
-                    and (hold.simulation or (session == m._regulator_session and m.rack_idle(review=True))))
-
-        if not self.rack_recovery_required():
-            self.error_occurred_signal.emit("Review Rack", "No interrupted rack transfer to review.")
-            return False
-        if not ready():
-            self.error_occurred_signal.emit(
-                "Review Rack", "Check recovery storage, connection and Clear Queue confirmation. "
-                "Wait for a stopped machine and an idle queue. Do not home yet.")
-            return False
+        """Inspect only. Approval permits one subsequent, deliberate Home."""
+        self._rack_home_review = self._rack_return_review = None
         try:
-            record = json.loads(token)
-            slot = record["slot"] - 1
-            if (type(record["slot"]) is not int or not 0 <= slot < len(rack.slots)
-                    or not isinstance(record["head"], str) or not record.get("id")):
-                raise ValueError("Unknown rack slot.")
-            if confirm(record["slot"], record["head"]) is not True or not ready():
+            review = RackReview(self)
+            if not review.inspect(confirm):
                 return False
-            rack.reconcile_empty_gripper(slot)
-            mm.reset_home_status()
-            mm.home_status_signal.emit()
-            hold.release(token)
-        except (ValueError, TypeError, KeyError, OSError) as exc:
+            self._rack_home_review = review
+            self.model.machine_model.home_status_signal.emit()
+            return True
+        except (ValueError, TypeError, OSError) as exc:
             self.error_occurred_signal.emit("Rack Review Incomplete", str(exc))
             return False
-        m._rack_blocked = False
-        self._emit_optional("rack_transfer_changed")
-        return True
+        finally:
+            self._emit_optional("rack_transfer_changed")
+
+    def _start_reviewed_home(self):
+        review, self._rack_home_review = self._rack_home_review, None
+        try:
+            review.check()
+            if not self.model.machine_model.motors_are_enabled():
+                raise ValueError("Enable motors and wait for idle, then review the rack again.")
+            self._emit_machine_workflow_interrupted("homing_started")
+            review.check()
+            return RackHome(self, review).launch()
+        except (ValueError, TypeError, OSError) as exc:
+            self.error_occurred_signal.emit("Home unavailable", str(exc))
+            return False
+        finally:
+            self._emit_optional("rack_transfer_changed")
+
+    def return_reviewed_head(self, confirm):
+        """After restart, no saved stock is needed to return a verified head."""
+        review = getattr(self, "_rack_return_review", None)
+        if not review:
+            return False
+        try:
+            review.check()
+            if confirm(review.slot + 1, review.identity) is not True:
+                return False
+            review.check()
+            op = self._rack_request(review.slot, returning=True, review=review)
+            self._rack_return_review = None
+            return op.launch()
+        except (ValueError, TypeError, OSError) as exc:
+            self.error_occurred_signal.emit("Return unavailable", str(exc))
+            return False
 
     def _stop_rack_prefix(self, op):
         m = self.machine
@@ -11142,10 +11153,11 @@ class Controller(QObject):
             return False
         return not self._rack_controls_blocked()
 
-    def _rack_request(self, slot, returning=False, *, sequence=False):
+    def _rack_request(self, slot, returning=False, *, sequence=False, review=None):
         mm, m, rack = self.model.machine_model, self.machine, self.model.rack_model
         if (type(slot) is not int or not 0 <= slot < len(rack.slots)
-                or isinstance(getattr(m, "_rack_transfer", None), RackTransfer) or self.rack_recovery_required()
+                or isinstance(getattr(m, "_rack_transfer", None), RackTransfer)
+                or (self.rack_recovery_required() and review is None)
                 or self.get_queue_clear_state()["state"] != "idle"
                 or getattr(self, "_soft_stop_clear_uncertain", False)
                 or self.get_array_run_state() not in ("idle", "resume_ready")
@@ -11161,6 +11173,12 @@ class Controller(QObject):
             reasons.discard("sequence_runner_active")
         if reasons or (not readiness["ready"] and not sequence):
             raise ValueError("Wait for verified rack positioning. " + ", ".join(sorted(reasons)))
+        if review is not None:
+            if (review is not self._rack_return_review or not returning or sequence
+                    or review.head is not None or slot != review.slot):
+                raise ValueError("Review the loaded head before returning it.")
+            review.check()
+            return RackTransfer(self, slot, True, False, review=review)
         verify = rack.verify_transfer_from_gripper if returning else rack.verify_transfer_to_gripper
         for expected in (False, True):
             ok, reason = verify(slot, use_expected=expected)

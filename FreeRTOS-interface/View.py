@@ -4419,6 +4419,9 @@ class OpticsCalibrationApproachWizardDialog(QtWidgets.QDialog):
             self.continue_manual_alignment()
 
     def begin(self):
+        if getattr(self.controller, "rack_recovery_required", lambda: False)() is True:
+            self._set_status("Rack recovery required.", "Complete Review Rack and Home before calibration.", "red")
+            return
         if not self._commands_idle():
             self._set_status("Commands still running.", "Wait for the current commands to finish before starting.", "red")
             return
@@ -10440,6 +10443,7 @@ class RackBox(QGroupBox):
         gripper_layout.addWidget(self.gripper_volume_label)
 
         self.gripper_state = QLabel("Closed")
+        self.gripper_state.setToolTip("Last commanded gripper state. Head retention is not sensed.")
         self.gripper_state.setAlignment(Qt.AlignCenter)
         self.gripper_state.setStyleSheet(f"background-color: {self.color_dict['darker_gray']}; color: white;")
         self.gripper_state.setMaximumHeight(20)
@@ -10452,6 +10456,9 @@ class RackBox(QGroupBox):
         self.review_rack_button = QPushButton("Review Rack")
         self.review_rack_button.clicked.connect(self.review_rack)
         gripper_layout.addWidget(self.review_rack_button)
+        self.return_reviewed_button = QPushButton("Return to original slot")
+        self.return_reviewed_button.clicked.connect(self.return_reviewed_head)
+        gripper_layout.addWidget(self.return_reviewed_button)
 
          # Add a spacer to separate slots and gripper visually
         spacer = QSpacerItem(20, 0, QSizePolicy.Minimum, QSizePolicy.Expanding)
@@ -10515,20 +10522,41 @@ class RackBox(QGroupBox):
     
     def review_rack(self):
         def confirm(slot, head):
-            result = QMessageBox.warning(
-                self, "Verify interrupted rack transfer",
-                f"Check slot {slot} and head {head or '(unidentified)'}.\n\n"
-                "Confirm only after an approved recovery procedure. The machine must be stopped, "
-                "the gripper empty and clear of the rack, and the correct head back in its original slot. "
-                "If unsure, cancel and contact support.\n\n"
-                "Have you verified these conditions and the clearance for Home? "
-                "This only updates inventory. No motion will be requested.",
-                QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
-            return result == QMessageBox.Yes
+            prompt = QMessageBox(self)
+            prompt.setWindowTitle("Check the rack before Home")
+            prompt.setIcon(QMessageBox.Warning)
+            prompt.setTextFormat(QtCore.Qt.PlainText)
+            prompt.setText(f"Check head {head} and slot {slot}.\n\n"
+                           "If the head or gripper is still engaged, cancel. Follow the approved "
+                           "physical recovery procedure or contact support. Disable Motors alone "
+                           "does not verify isolation or grip.\n\n"
+                           "Confirm only with the machine stopped and the entire Home path clear. "
+                           "Select the verified location of this head. If unsure, cancel. "
+                           "This check requests no motion.")
+            empty = prompt.addButton("In slot · gripper empty", QMessageBox.ActionRole)
+            loaded = prompt.addButton("Securely held · slot empty", QMessageBox.ActionRole)
+            cancel = prompt.addButton(QMessageBox.Cancel)
+            prompt.setDefaultButton(cancel)
+            prompt.setEscapeButton(cancel)
+            prompt.exec()
+            return {empty: "empty", loaded: "loaded"}.get(prompt.clickedButton())
 
         if self.controller.review_rack_transfer(confirm):
             self.popup_message_signal.emit(
-                "Rack Reviewed", "Check the rack assignments, then Home and reconfirm slots before use.")
+                "Rack checked", "When clear, select Home. The warning stays until Home is verified. "
+                "Check assignments and reconfirm slots before printing. If the loaded head has no "
+                "assignment, return it to its original slot first.")
+
+    def return_reviewed_head(self):
+        def confirm(slot, head):
+            return QMessageBox.warning(
+                self, "Return unassigned head",
+                f"Return head {head} to slot {slot}? This moves the gantry and operates the gripper. "
+                "Confirm the head is securely held, the original slot is empty, the route is clear "
+                "and everyone is clear of the machine.",
+                QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel) == QMessageBox.Yes
+
+        self.controller.return_reviewed_head(confirm)
 
     def open_rack_calibration_dialog(self):
         """Open the rack calibration dialog."""
@@ -11113,8 +11141,13 @@ class RackBox(QGroupBox):
         """Update the UI when the gripper state changes."""
         review = getattr(self.controller, "rack_recovery_required", lambda: False)() is True
         self.review_rack_button.setVisible(review)
+        returning = review and getattr(self.controller, "_rack_return_review", None) is not None
+        self.return_reviewed_button.setVisible(returning)
+        self.gripper_state.setVisible(not review)
         if review:
-            self.gripper_label.setText("Head or clearance unverified")
+            waiting = getattr(self.controller, "_rack_home_review", None) is not None
+            self.gripper_label.setText("Return unassigned head" if returning else
+                                       "Home required" if waiting else "Head or clearance unverified")
             self.gripper_volume_label.setText("---")
             return
         if self.rack_model.gripper_printer_head:

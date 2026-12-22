@@ -1,6 +1,6 @@
 # Pickup and return after an interruption
 
-**If Review Rack is visible, do not Home or try the transfer again.**
+**If Review Rack is visible, review the transfer before Home or another request.**
 The application has lost confirmation of head location, safe withdrawal or
 both. The displayed slot assignment is the last inventory information.
 The controller can report completion of a gripper command without detecting
@@ -10,23 +10,35 @@ whether a head is present.
 
 1. Stop and keep clear of the machine. Follow the existing machine fault and
    emergency procedures. Resolve communication and Clear Queue as appropriate.
-   Wait for a confirmed stop and an idle queue. Do not use Resume to retry a
-   failed transfer. If machine recovery asks for Home, resolve the rack first.
-2. Have the head, gripper and clearance checked under the approved physical
-   recovery procedure. Use **Review Rack** in the rack panel to identify the
-   original slot and head. **Cancel** leaves the block in place. If the head
-   may still be engaged, the assignment is uncertain, or an approved procedure
-   is unavailable, stop and contact support. This document does not authorize
-   manual extraction or machine movement.
-3. Only confirm **Yes** after verifying the correct head is back in its
-   original slot, the gripper is empty and clear, and the path for Home is
-   clear. Review rechecks the same idle connection and outstanding record.
-   It requests no motion. Check the assignments again, especially if the app
-   was restarted. Review does not invent a missing head or reassign stock.
-4. Complete any required machine recovery, perform a fresh Home and reconfirm
-   the slots. Deliberately request any new transfer. Plate recovery and
-   interrupted dispense review remain separate. This procedure cannot award
-   well credit or resume a print.
+   Wait for a confirmed stop. Never use Resume to retry a failed transfer.
+2. Check the head and the whole gripper against the rack. If either remains
+   engaged or the location is uncertain, cancel and use the approved physical
+   recovery procedure or contact support. Do not Home. The proposed +X
+   disengagement requires separate approval and physical validation. This
+   document does not authorize reaching inside or manual extraction.
+3. Once physically clear, complete any required Clear or regulator recovery.
+   If gantry recovery asks for Home, inspect the rack first. When safe,
+   enable motors, wait for the idle connection and choose **Review Rack**.
+   Verify the displayed head, original slot and clearance for the full Home
+   path. Choose **In slot** for an empty gripper with the head back in its
+   slot, or **Securely held** for the identified head in the gripper with
+   the original slot empty. Cancel if unsure. Review requests no motion.
+4. With everyone clear, deliberately select **Home**. Wait for verified
+   completion. A changed connection, another command, interruption or failed
+   Home may require another inspection. Do not repeat an uncertain transfer.
+5. Check the head assignment, remaining volume and other slots. The same
+   loaded head keeps its existing assignment and can be unloaded normally.
+   If no assignment exists after restart, the warning remains. Use **Return
+   to original slot** only after rechecking the held head and empty original
+   slot. This separate action performs a normal return. Wait for withdrawal,
+   reopen the original experiment and verify the assignments before use.
+   No recovery action credits a well or resumes printing.
+
+**Motor controls.** During a rack hold, disabling motors requests only motor
+disable. It does not send the usual additional gripper-off command. Neither
+the button state nor a completed gripper pulse proves grip retention, drive
+isolation or physical clearance. A disconnect, shutdown, or power interruption
+can change grip maintenance. Verify the physical condition again.
 
 A normal Pause on an admitted route can still be resumed deliberately. A new
 Load or Unload never requests Resume. Cancelling or interrupting the idle
@@ -55,8 +67,11 @@ No automatic withdrawal, gripper compensation, Home, park or retry is added.
 A physical application creates `rack-transfer.pending` exclusively under
 the authorized machine's external `metadata_root` before releasing commands.
 The record contains a transfer ID, original slot, head identity and transport
-session. It survives interruption and is removed on verified completion or
-explicit review. Missing storage prevents starting a transfer. Preserve the
+session. It survives interruption. An inspection is single-use and never
+restored from storage. The record remains until an ordinary verified
+transfer or the reviewed Home completes, including the separate verified
+return if an unassigned head is loaded. Missing storage prevents starting
+a transfer. Preserve the
 record and machine folder for support if the record cannot be read, written
 or matched. Never edit or delete it to unlock the app. The no-hardware
 simulator uses an in-memory hold. Offline fake serial tests supply a
@@ -75,7 +90,9 @@ serial responses. They do not verify seating, mechanical capture, clearance,
 liquid delivery or the timing of a physical stop. Before powered use, the
 owner must review the physical recovery procedure and the HIL team must
 independently verify the host behavior. A subsequent authorized attended
-check should verify correct seating, pickup, park and return to the same slot.
+check should verify grip retention and clearance through loaded Home,
+correct seating, pickup, park and return to the same slot. Software tests
+do not authorize inducing a jam or manual movement.
 
 For rollback, stop use and resolve outstanding rack uncertainty under the
 review procedure before reverting the application commit. Older builds do

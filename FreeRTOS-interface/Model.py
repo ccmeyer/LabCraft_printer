@@ -23241,18 +23241,27 @@ class RackModel(QObject):
         self.sync_expected_to_actual()
         return True, ""
     
-    def reconcile_empty_gripper(self, slot_number):
-        """After operator inspection only. A fresh assignment still needs confirmation."""
+    def reconcile_rack_transfer(self, slot_number, *, loaded):
+        """Only after inspection and verified Home. Never synthesize a head."""
         slot = self.slots[slot_number]
-        if self.gripper_printer_head is not None:
+        if loaded:
+            head = self.gripper_printer_head or slot.printer_head
+            if head is None:
+                raise ValueError("Missing assignment for the loaded head.")
+            self.gripper_printer_head = head
+            self.gripper_slot_number = slot_number
+            slot.change_printer_head(None)
+        elif self.gripper_printer_head is not None:
             if self.gripper_slot_number != slot_number or slot.printer_head is not None:
                 raise ValueError("The loaded head and its original rack slot disagree.")
             slot.change_printer_head(self.gripper_printer_head)
             self.gripper_printer_head = None
             self.gripper_slot_number = None
-        slot.set_locked(False)
+        slot.set_locked(loaded)
         for item in self.slots:
             item.unconfirm()
+        if loaded:
+            slot.confirm()  # The locked slot's action is Unload, never pickup.
         self.sync_expected_to_actual()
         self.slot_updated.emit()
         self.gripper_updated.emit()

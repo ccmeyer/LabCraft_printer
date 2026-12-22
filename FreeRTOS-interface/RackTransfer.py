@@ -52,21 +52,113 @@ class RackHold:
             raise
         self.token = data
 
-    def release(self, token):
+    def verify(self, token):
         if not token or token != self.token:
             raise ValueError("Cannot verify the rack recovery record.")
+        if not self.simulation and self.path.read_bytes() != token:
+            raise ValueError("Rack recovery record changed.")
+
+    def release(self, token):
+        self.verify(token)
         if not self.simulation:
-            if self.path.read_bytes() != token:
-                raise ValueError("Rack recovery record changed.")
             self.path.unlink()
             self._sync_directory()
         self.token = None
 
 
+class RackReview:
+    """One inspection, bound to an unchanged idle connection. Never reload consent."""
+
+    def __init__(self, controller):
+        self.controller = controller
+        self.hold = controller._rack_storage()
+        self.token = self.hold.token
+        self.hold.verify(self.token)
+        record = json.loads(self.token)
+        self.rack = controller.model.rack_model
+        if (not isinstance(record, dict) or type(record.get("slot")) is not int
+                or not 1 <= record["slot"] <= len(self.rack.slots)
+                or not isinstance(record.get("head"), str) or not record["head"].strip()
+                or not isinstance(record.get("id"), str) or not record["id"]):
+            raise ValueError("Unreadable rack record. Preserve the machine folder and contact support.")
+        self.slot = record["slot"] - 1
+        self.identity = record["head"]
+        self.source = self.rack.slots[self.slot]
+        self.machine = controller.machine
+        self.head = self._inventory()
+        self.stock_id = self.head.get_stock_id() if self.head is not None else None
+        self.loaded = False
+        self.boundary = self._boundary()
+
+    def _inventory(self):
+        r = self.rack
+        head = r.gripper_printer_head
+        if head is not None:
+            if r.gripper_slot_number != self.slot or self.source.printer_head is not None:
+                raise ValueError("Loaded head and original slot disagree.")
+        else:
+            head = self.source.printer_head
+        if head is not None and str(head.printer_head_id or head.get_stock_id()) != self.identity:
+            raise ValueError("Head identity changed. Check the original slot and contact support.")
+        return head
+
+    def _boundary(self):
+        m = self.machine
+        return (getattr(m, "_regulator_session", None), m.command_queue.command_number,
+                getattr(m, "_rack_interruption", 0), self.controller.model.machine_model.get_motion_trust_epoch(),
+                self.rack.gripper_printer_head, self.rack.gripper_slot_number,
+                self.source.printer_head, self.source.locked, dict(self.source.coordinates or {}))
+
+    def same_inventory(self):
+        try:
+            return (self.controller.model.rack_model is self.rack and self.machine is self.controller.machine
+                    and self.slot < len(self.rack.slots) and self.rack.slots[self.slot] is self.source
+                    and (self.head is None or self.head.get_stock_id() == self.stock_id)
+                    and self._inventory() is self.head and self.boundary[4:] == self._boundary()[4:])
+        except ValueError:
+            return False
+
+    def check(self):
+        c, m = self.controller, self.machine
+        mm = c.model.machine_model
+        self.hold.verify(self.token)
+        if (not self.same_inventory() or self.boundary != self._boundary()
+                or not c.rack_recovery_required() or not mm.is_connected()
+                or mm.is_busy() or mm.paused or mm.transport_paused
+                or c.get_queue_clear_state()["state"] != "idle" or not m.check_if_all_completed()
+                or c.get_array_run_state() not in ("idle", "resume_ready")
+                or getattr(c, "_soft_stop_clear_uncertain", False)
+                or getattr(c, "_seq_state", "idle") != "idle"
+                or c._plate_calibration_motion_is_blocked()
+                or not self.hold.simulation and (
+                    not m.rack_idle(review=True) or m._tx_paused or m._sequence_pause
+                    or m.regulator_motion_fault or m.get_xy_motion_recovery_state() not in ("idle", "home_required")
+                    or m._command_queue_blocked_reason not in (None, "xy_rehome_required"))):
+            raise ValueError("Complete any required Clear or regulator recovery. Wait for an idle "
+                             "connection, then review the rack again.")
+
+    def inspect(self, confirm):
+        self.check()
+        choice = confirm(self.slot + 1, self.identity)
+        if choice is not True and choice not in ("empty", "loaded"):
+            return False
+        self.check()
+        self.loaded = choice == "loaded"
+        mm = self.controller.model.machine_model
+        if not mm.motors_are_enabled():
+            raise ValueError("When safe to enable motors, do so and wait for idle. "
+                             "Then confirm the rack and Home path again.")
+        mm.reset_home_status()
+        self.boundary = self._boundary()
+        return True
+
+
 class RackTransfer:
     """Build the entire route privately. Only publish it if every prerequisite passed."""
 
-    def __init__(self, controller, slot, returning, sequence):
+    homing = False
+
+    def __init__(self, controller, slot, returning, sequence, *, review=None):
         self.controller = controller
         self.machine = controller.machine
         self.rack = controller.model.rack_model
@@ -74,6 +166,7 @@ class RackTransfer:
         self.source = self.rack.slots[slot]
         self.location = dict(self.source.coordinates or {})
         self.returning = returning
+        self.review = review
         self.sequence = sequence
         self.loaded = returning
         self.head = self.rack.gripper_printer_head if returning else self.rack.slots[slot].printer_head
@@ -113,6 +206,10 @@ class RackTransfer:
                     or m._command_queue_blocked_reason or m._transport_fault_report
                     or m.get_xy_motion_recovery_state() != "idle")):
             return False
+        if self.review:
+            # A restart may have no experiment loaded. Allow only the inspected
+            # physical return, never create a replacement stock or inventory.
+            return self.review.same_inventory() and self.review.head is None and self.returning
         slot = self.rack.slots[self.slot]
         return (getattr(self.head, "printer_head_id", None) == self.head_id
                 and slot.printer_head is (None if self.loaded else self.head)
@@ -128,9 +225,10 @@ class RackTransfer:
 
     def leg(self, returning):
         c = self.controller
-        plan = self.rack.plan_transfer_from_gripper if returning else self.rack.plan_transfer_to_gripper
-        ok, reason = plan(self.slot)
-        self.require(ok, reason)
+        if not self.review:
+            plan = self.rack.plan_transfer_from_gripper if returning else self.rack.plan_transfer_to_gripper
+            ok, reason = plan(self.slot)
+            self.require(ok, reason)
         coords = self.rack.get_slot_coordinates(self.slot)
         self.require(coords and coords == self.location, "missing or changed slot coordinates")
         name = f"Slot-{self.slot + 1}"
@@ -147,36 +245,45 @@ class RackTransfer:
         if returning:
             self.require(c.close_gripper(**self.owner), "closing after withdrawal")
 
+    def prepare(self):
+        self.leg(self.returning)
+        if self.sequence:
+            self.require(self.controller.move_to_location("camera", **self.owner), "imager movement")
+            self.leg(True)
+        self.target = dict(self.controller.expected_position)
+
     def launch(self):
         c, m = self.controller, self.machine
         m._rack_transfer = self
         if self.simulation:
             m.set_sequence_pause(True)
         try:
-            self.leg(self.returning)
-            if self.sequence:
-                self.require(c.move_to_location("camera", **self.owner), "imager movement")
-                self.leg(True)
-            self.target = dict(c.expected_position)
+            self.prepare()
             self.commands = tuple(self.staged.queue)
             self.require(self.commands and not self.failed, "command preparation")
             if not self.simulation:
                 mm = c.model.machine_model
                 self.require(not self.queue.queue and self.queue.command_number == self.start
-                             and m.rack_idle() and not mm.paused and not mm.transport_paused
-                             and not mm.is_busy() and mm.get_current_position_dict_capital() == self.origin[0],
+                             and m.rack_idle(review=self.homing) and not mm.paused and not mm.transport_paused
+                             and not mm.is_busy() and (self.homing or mm.get_current_position_dict_capital() == self.origin[0]),
                              "queue and position verification")
             self.building = False
             for cmd in self.commands:
                 self.bind(cmd)
             storage = c._rack_storage()
-            storage.reserve(self.slot, self.head, self.session)
+            if self.review:
+                storage.verify(self.review.token)
+            else:
+                storage.reserve(self.slot, self.head, self.session)
             self.token = storage.token
             self.published = True
             if not self.simulation:
                 self.queue.queue.extend(self.commands)
                 self.queue.command_number = self.staged.command_number
                 self.queue._empty_completion_emitted = False
+                if self.homing and self.xy_recovery:
+                    m._xy_rehome_command_numbers = {cmd.command_number for cmd in self.commands}
+                    m._set_xy_motion_recovery_state("home_in_progress")
                 for cmd in self.commands:
                     self.queue._emit_command_event(cmd, "queued")
             m.set_sequence_pause(False)
@@ -212,6 +319,8 @@ class RackTransfer:
         if self.loaded != returning or not self.valid():
             raise ValueError("Unexpected rack handoff.")
         self.loaded = not returning
+        if self.review:
+            return
         if returning:
             self.rack.transfer_from_gripper(self.slot)
         else:
@@ -239,12 +348,13 @@ class RackTransfer:
             return
         if self.queue.queue or self.prompt is not None:
             return
-        if self.completed != len(self.commands) or self.loaded != (not self.returning and not self.sequence):
+        if self.completed != len(self.commands) or (not self.homing and
+                self.loaded != (not self.returning and not self.sequence)):
             self.abort("Missing rack command completion.", stop=True)
             return
         c = self.controller
         if not self.simulation:
-            if not self.machine.rack_idle():
+            if not self.machine.rack_idle(review=self.homing):
                 return
             state = c._advance_position_reconciliation().get("state")
             if state == "pending":
@@ -254,19 +364,27 @@ class RackTransfer:
                 self.abort("Withdrawal position was not verified.")
                 return
         try:
-            c._rack_storage().release(self.token)
+            self.finish()
         except (OSError, ValueError) as exc:
             self.abort(str(exc))
             return
         self.machine._rack_transfer = None
+        if self.review:
+            self.machine._rack_blocked = c.rack_recovery_required()
+            c._emit_optional("rack_transfer_changed")
         if self.sequence:
             c._finish_sequence()
+
+    def finish(self):
+        self.controller._rack_storage().release(self.token)
 
     def abort(self, reason, *, stop=False):
         if self.failed or self.machine._rack_transfer is not self:
             return
         self.failed = True
         c, m = self.controller, self.machine
+        if self.homing and self.xy_recovery and m.get_xy_motion_recovery_state() == "home_in_progress":
+            m._set_xy_motion_recovery_state("home_required")
         m._rack_transfer = None
         if self.published:
             # Also fence requeued commands and stale callbacks across ACKs and Resume.
@@ -304,3 +422,62 @@ class RackTransfer:
             # Clear and disconnect run inside the transport. Never delay either
             # behind a modal error. The rack itself retains the review warning.
             c.error_occurred_signal.emit("Head Transfer Blocked", reason)
+
+
+class RackHome(RackTransfer):
+    """Reuse route staging, ownership and cancellation for one inspected Home."""
+
+    homing = True
+    steps = ("HOME_Z", "HOME_XY", "HOME_PR_BOTH")
+
+    def __init__(self, controller, review):
+        super().__init__(controller, review.slot, False, False, review=review)
+        self.xy_recovery = not self.simulation and self.machine.get_xy_motion_recovery_state() == "home_required"
+
+    def valid(self):
+        m, c = self.machine, self.controller
+        mm = c.model.machine_model
+        if (m._rack_transfer is not self or self.failed or not self.review.same_inventory()
+                or not mm.is_connected() or not mm.motors_are_enabled()
+                or c.get_queue_clear_state()["state"] != "idle"):
+            return False
+        if self.simulation:
+            return True
+        xy = ("home_required", "home_in_progress") if self.xy_recovery else ("idle",)
+        return (m._regulator_session == self.session and mm.get_motion_trust_epoch() == self.epoch
+                and m._transport_ready and not m._disconnect_in_progress and not m._clear_unconfirmed
+                and not m._pending_clear_request and not m.regulator_motion_fault and not m._transport_fault_report
+                and m.get_xy_motion_recovery_state() in xy and (self.xy_recovery or not m._command_queue_blocked_reason))
+
+    def prepare(self):
+        m = self.machine
+        self.target = dict.fromkeys("XYZ", 500)
+        if self.simulation:
+            self.require(m.home_motors(), "simulated Home")
+        else:
+            m.homed, m.location = False, "Unknown"
+            for step in self.steps:
+                self.require(m.add_command_to_queue(step, 10000, 1000, 1000,
+                                                     kwargs=self.owner), step)
+        self.require(tuple(cmd.command_type for cmd in self.staged.queue) == self.steps, "full Home")
+        self.controller.expected_position = dict(self.target)
+        self.controller._pending_motion_endpoint_evidence = None
+
+    def finish(self):
+        c, m, review = self.controller, self.machine, self.review
+        storage = c._rack_storage()
+        storage.verify(self.token)
+        # Without an assignment keep the marker for a separately confirmed return.
+        needs_return = review.loaded and review.head is None
+        if not needs_return:
+            self.rack.reconcile_rack_transfer(self.slot, loaded=review.loaded)
+            if self.failed or m._rack_transfer is not self:
+                raise ValueError("Home interrupted during inventory review.")
+            storage.release(self.token)
+        if not self.simulation:
+            if self.xy_recovery:
+                m._complete_xy_rehome()
+            else:
+                m.home_motor_handler()
+        if needs_return:
+            c._rack_return_review = RackReview(c)
