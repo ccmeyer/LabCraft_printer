@@ -333,7 +333,7 @@ V4_IMAGE, V4_STAMP = SHUTDOWN_REVIEW_BUILD
 V4_RECORDER = 4
 C01_PARENT = None
 C02_PARENT = None
-C03_PARENT = None
+C03_PARENT = "bdefde885bc63909a3111098c9da4f7dd773a3a0"
 C04_PARENT = None
 D12_PARENT = None
 # HIL-9J owner-reviewed timing flags. This record never replaces the original
