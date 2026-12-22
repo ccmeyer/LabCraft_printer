@@ -135,7 +135,7 @@ def read_shutdown(take, identity, elapsed, gaps, rejects, first, points, build):
 
 
 def c02_vent_spike(sessions, visit_limit_us):
-    """Classify only a decoded v4 C02 after the full train matches its trace."""
+    """Classify only a decoded v4/v5 C02 after the full train matches its trace."""
     if [s["rejects"] for s in sessions] != [[0, 0], [0, 0], [1, 0]]:
         return None
     full = sessions[-1]

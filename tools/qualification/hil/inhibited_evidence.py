@@ -190,16 +190,18 @@ def check_app_diagnostics(data, scope):
                 and lines[4:6] == lines[6:8], "Expected two dual homes and one matching regulator restart")
         _check_starts(lines[4:6], (b"0", b"1"))
         return
-    require(len(lines) == (12 if scope == "c03" else 5) and lines[-1] == b"", "Incomplete app diagnostics")
+    count = {"c03": 12, "d03": 10}.get(scope, 5)
+    require(len(lines) == count and lines[-1] == b"", "Incomplete app diagnostics")
     home_a, home_b, start_p, start_r = lines[:4]
     require({home_a, home_b} == _C02_HOMES, "Unexpected app home diagnostics")
     _check_starts((start_p, start_r), (b"0", b"1"))
-    if scope == "c03":
+    if scope in ("c03", "d03"):
         home_r, = (line for line in _C02_HOMES if line.startswith(b"LC-DIAG [Home 4]"))
-        require(lines[4:-1] == [start_p, start_r, home_r, start_r,
+        restart = [start_p, start_r] if scope == "c03" else []
+        require(lines[4:-1] == [*restart, home_r, start_r,
                                b"LC-DIAG [PReg] Vacuum mode active target=764 prep=20000",
                                start_r, b"LC-DIAG [PReg] Vacuum mode exited restore=2075"],
-                "Unexpected C03 restart or vacuum diagnostics")
+                "Unexpected C03 restart or vacuum diagnostics" if scope == "c03" else "Unexpected D03 diagnostics")
 
 
 def verify_observer(item, *, profile=None):
@@ -216,7 +218,7 @@ def verify_observer(item, *, profile=None):
             <= observer["started"] + lifetime, "Invalid CP2102 observer lifetime")
     if profile == contract.C02_SUITE:
         check_c02_diagnostics(diagnostics)
-    elif profile in contract.APP_CASES:
+    elif profile in contract.APP_CASES or profile == "d03":
         check_app_diagnostics(diagnostics, profile)
     else:
         require(not diagnostics, "Unexpected passive CP2102 diagnostics")

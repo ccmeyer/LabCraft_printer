@@ -878,6 +878,11 @@ runs with the same application checks. Hardware admission remains closed.
 [HIL-8E.3a](docs/hil_8e3a_qualification.md) adds a local rehearsal of
 the separate C01 and C02 campaigns. See the [offline commands](tools/qualification/hil/README.md#rehearse-c01-and-c02).
 
+[HIL-9F](docs/hil_9f_candidate.md) reserves the new Pressure v5 candidate
+for [offline preview and replay](tools/qualification/hil/README.md#pressure-v5-qualification-replay).
+The following bench commands and historical v4 prerequisites do not
+admit v5. No previous review transfers to the new candidate.
+
 [HIL-8E.7f](docs/hil_8e7f_c01.md) qualified the reviewed Pressure v4
 image for passive C01. [HIL-8E.7g](docs/hil_8e7g_c02.md) prepares a
 separate powered C02 on the same bytes. From the clean
@@ -5236,8 +5241,10 @@ on the separate USART1 debug log after an orderly shutdown. Preserve that
 log through the matching end line. The self-test report alone does not
 contain these measurements. [Pressure v4](docs/hil_8e7e_recorder.md)
 retains the [v3 first rejection](docs/hil_6e3d1_rejections.md) and adds a
-short window of readings around the shutdown vent commands. The build
-checks the header, rejection, shutdown, peak and end markers and excludes
+short window of readings around the shutdown vent commands.
+[Pressure v5](docs/hil_9e_exit_evidence.md) also records one monitored
+vacuum exit. The current build checks the v5 header, rejection,
+shutdown, EXIT, peak and end markers and excludes
 them from other profiles. The final v4 build is reserved for separate
 [C01](docs/pi_development_workflow_plan.md#c01-on-lc-001) and
 [C02](docs/pi_development_workflow_plan.md#c02-on-lc-001) qualifications.

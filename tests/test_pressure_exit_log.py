@@ -3,57 +3,10 @@ from hashlib import sha256
 
 import pytest
 
-from tests.fakes.pressure_log import peak_fixture
-from tests.fakes.pressure_shutdown import app_windows, shutdown_log
+from tests.fakes.pressure_exit import IDS, IMAGE, capture
 from tools import hil_pilot_contract as contract, pressure_performance_log as perf
 from tools.qualification import app_pressure_report as app
 from tools.qualification.hil import dry, exit_evidence as v5
-
-
-IMAGE = b"test only\0Dec 21 2026 18:37:59\0"
-IDS = (11, 23, 12)
-
-
-def terminal(identity, case):
-    seq, prior = (9, 764) if case == "D03" else (13, 1638)
-    yield f"request {identity} session=101 seq={seq} ms=60500 fence=4294967294 prior={prior} saved=2075 continuity=3 rejects=2"
-    for i, (serial, start, raw) in enumerate([(4294967295, 5, 1634), (0, 15, 1638),
-                                               (1, 25, 1639), (154, 1555, 1640)]):
-        yield (f"read {identity} slot={i} serial={serial} ms={start},{start+1} raw={raw} "
-               f"vacuum={int(i < 2)} reason=0")
-    yield f"reset {identity} switch=18 handoff=0 open=28 high=1 arm=30 from=20000 rate=40000 timeout=4488"
-    yield (f"settle {identity} observed=550 target=500 end=500 edges=19500,19500 reason=0 close=560 "
-           "fence=54 low=1 waits=50 ticks=1000 ok=1")
-    yield (f"outcome {identity} stage=9 stop=0 fault=0 interrupted_travel=0 finished=1 "
-           "decision=1561 latest=154 restored=2075 retired=1")
-
-
-def capture(case="D03", *, spike=False, emit=terminal):
-    if case in ("C01", "C02"):
-        raw = shutdown_log(list(range(1, 7)) if case == "C01" else IDS, passive=case == "C01", spike=spike)
-    else:
-        base, _ = peak_fixture(IDS, startup=case != "C04", sent=(3, 3), nominal=True)
-        raw = app_windows(base.encode(), duration_ms=16000 if case == "C04" else 80000)
-    result = []
-    for line in raw.decode("ascii").splitlines():
-        if not line.startswith("[Perf] "):
-            result.append(line)
-            continue
-        body = line.split(" ", 2)[2].replace("begin v=4 ", "begin v=5 ")
-        if body.startswith("begin "):
-            identity = " ".join(body.split()[2:4])
-            number = 0
-        if body.startswith("updates "):
-            count = int(case in ("C03", "D03") and identity.endswith("generation=2"))
-            result.append(f"[Perf] {number} exit {identity} boot=75 count={count}")
-            number += 1
-            if count:
-                for message in emit(identity, case):
-                    result.append(f"[Perf] {number} {message}")
-                    number += 1
-        result.append(f"[Perf] {number} {body}")
-        number += 1
-    return ("\n".join(result) + "\n").encode()
 
 
 def decode(data, case="D03", **changed):
@@ -70,7 +23,7 @@ def candidate(monkeypatch):
 def test_closed_to_existing_attended_and_synthetic_paths():
     assert contract.SHUTDOWN_REVIEW_BUILD != v5.BUILD
     assert not contract.performance_image(v5.BUILD[0])
-    assert not contract.reserved_pair_image(v5.BUILD[0])
+    assert contract.reserved_pair_image(v5.BUILD[0])
     assert v5.ORDER == ("C01", "C02", "C03", "C04", "D01+D02", "D03")
     with pytest.raises(ValueError, match="Wrong offline"):
         decode(capture())
@@ -109,6 +62,29 @@ def test_fixed_generation_layout(candidate, case):
 def test_submillisecond_read_is_legal_and_serial_fences_same_tick_start(candidate):
     data = capture("C03").replace(b"ms=5,6", b"ms=0,6").replace(b"ms=15,16", b"ms=15,15")
     assert decode(data, "C03")["sessions"][1]["vacuum_exit"]["samples"][1]["end_ms"] == 15
+
+
+def test_board_same_tick_requires_first_serial_and_distinct_pair_ticks(candidate):
+    # The qualifying pair can start precisely at the request, including
+    # completing its first acquisition on tick zero.
+    raw = capture("C03").replace(b"ms=5,6", b"ms=0,0").replace(b"ms=15,16", b"ms=9,10").replace(
+        b"ms=25,26", b"ms=19,20").replace(b"ms=1555,1556", b"ms=1549,1550")
+    assert decode(raw, "C03")["sessions"][1]["vacuum_exit"]["samples"][0]["end_ms"] == 0
+    for other in (raw.replace(b"fence=4294967294", b"fence=4294967293"),
+                  raw.replace(b"ms=9,10", b"ms=0,0")):
+        with pytest.raises(ValueError):
+            decode(other, "C03")
+
+
+def test_travel_floor_and_prevent_overlap(candidate):
+    raw = capture()
+    for bad in (raw.replace(b"observed=550", b"observed=31"),
+                raw.replace(b"ms=60500", b"ms=77931")):
+        with pytest.raises(ValueError, match="Impossible reset travel|pre-vent R"):
+            decode(bad)
+    # A slower observation and a legitimate matching overlap are allowed.
+    overlap = raw.replace(b"ms=60500", b"ms=77928").replace(b"raw=1640 vacuum=0", b"raw=2075 vacuum=0")
+    assert decode(overlap)["sessions"][1]["vacuum_exit"]["raw"][-1] == 2075
 
 
 def test_evidence_cannot_move_between_cases(candidate):

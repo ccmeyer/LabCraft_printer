@@ -35,7 +35,26 @@ def main():
     modes.add_parser("preview-qualification")
     modes.add_parser("simulate-qualification")
     modes.add_parser("replay-qualification").add_argument("folder", type=Path)
+    from .exit_evidence import ORDER
+    modes.add_parser("preview-v5")
+    v5 = modes.add_parser("replay-v5")
+    v5.add_argument("case", choices=ORDER)
+    v5.add_argument("folder", type=Path)
     args = parser.parse_args()
+    if args.mode in ("preview-v5", "replay-v5"):
+        from . import candidate
+        try:
+            image = candidate.local_image()
+            if args.mode == "preview-v5":
+                result = candidate.preview(image)
+            else:
+                result = candidate.read(args.folder, image, args.case)
+            print(json.dumps(result, indent=2, allow_nan=False))
+        except (OSError, ValueError, TypeError, KeyError, IndexError, StopIteration, OverflowError,
+                AttributeError, AssertionError) as exc:
+            print(json.dumps(dict(status="failed", admitted=False, error=str(exc))))
+            return 1
+        return 0 if args.mode == "preview-v5" else 2
     if args.mode.endswith("-qualification"):
         from . import qualification
         if args.mode == "preview-qualification":

@@ -307,6 +307,11 @@ INHIBITED_STAMP = "Dec 20 2026 19:05:21"
 RETIRED_INHIBITED_IMAGE = "fe1853709d5446168c7cc971f924eb096fccabffb8320e418ab81f6a2f3bf450"
 # HIL-8E.1 review artifact. Deny standalone use even if someone stages the bytes.
 POWERED_REVIEW_IMAGE = "98add47a9cb75a89155df721acc362e3ee2f2c4a71beb5ed35c8f34c196103a0"
+# One offline candidate. Both supervisors import this contract. A digest
+# reservation denies use even when a generic pilot only asks for a stamp.
+EXIT_REVIEW_SOURCE = "3b7358cb12d4db85c6889f532e533aa055850aa9"
+EXIT_REVIEW_BUILD = ("fdec9d56d483e17f7916ed31874b69fed0072e0ebe898b3b78354057d548e58a",
+                     "Dec 21 2026 18:37:59")
 # V4 replay is bound to the final build. The preview remains offline.
 SHUTDOWN_REVIEW_BUILD = ("ebd9c4cb7843f95cfdb830293a56b75007e95c509adffe3018a8456fbbaee397",
                          "Dec 21 2026 12:40:07")
@@ -374,7 +379,7 @@ INHIBITED_RELEASE = "ff40b46ff1a3273d6996bfafda04fea0f5971feac3563eef0468a900fc0
 
 def reserved_pair_image(digest):
     """Keep the current and retired pair images out of all standalone grants."""
-    return digest in (INHIBITED_IMAGE, RETIRED_INHIBITED_IMAGE, POWERED_REVIEW_IMAGE, C01_IMAGE,
+    return digest in (EXIT_REVIEW_BUILD[0], INHIBITED_IMAGE, RETIRED_INHIBITED_IMAGE, POWERED_REVIEW_IMAGE, C01_IMAGE,
                       RETIRED_C01_IMAGE, C02_PRIOR_BUILD[0], SHUTDOWN_REVIEW_BUILD[0], SHUTDOWN_PREVIEW_IMAGE)
 
 
@@ -384,6 +389,8 @@ def c02_image_ready():
 
 
 def reserved_message(digest):
+    if digest == EXIT_REVIEW_BUILD[0]:
+        return "Pressure v5 is reserved for offline EXIT review"
     if digest == C01_IMAGE:
         return "Pressure image reserved for separately reviewed C01/C02 qualification"
     if digest == RETIRED_C01_IMAGE:
@@ -774,6 +781,8 @@ def check_pressure_profile(data, count, reduced_home=False, staged_home=None):
     digest = hashlib.sha256(data).hexdigest()
     if digest == C01_IMAGE:
         raise ValueError(reserved_message(digest))
+    if digest == EXIT_REVIEW_BUILD[0] or b"begin v=5 id=" in data:
+        raise ValueError(reserved_message(EXIT_REVIEW_BUILD[0]))
     if any(marker in data for marker in (b"begin v=4 id=", b"[Perf] %u vent id=", b"[Perf] %u visit id=")):
         raise ValueError("Pressure v4 is restricted to offline shutdown review")
     if reserved_pair_image(digest):
@@ -833,6 +842,8 @@ def pilot_images(commits, read_image, release, *, single_candidate=False, pressu
     stamps = {pilot_build_stamp(release)}
     for commit in commits:
         data = read_image(commit)
+        if b"[Perf] %u begin v=5 id=" in data:
+            raise ValueError(reserved_message(EXIT_REVIEW_BUILD[0]))
         if pressure_trains is not None:
             check_pressure_profile(data, pressure_trains, reduced_home, staged_home)
         stamp = pilot_build_stamp(data)

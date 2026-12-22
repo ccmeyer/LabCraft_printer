@@ -137,7 +137,7 @@ def compare_trace(session, trace):
     pulses = trace["pulses"]
     if peak_windows(pulses, pairs=pairs) != session["peak_windows"]:
         raise ValueError("Peak windows differ from the full trace")
-    if session.get("recorder_version") == 4:
+    if session.get("recorder_version") in (4, 5):
         # C02 exports an idle snapshot. C04 must finish strictly before vent.
         window = session["shutdown"]
         origin = window["origin_us"]
@@ -164,13 +164,17 @@ STACK_WORDS = {
 
 
 def recorder_costs(measured, size, drain_s):
-    """Summarize all verified v4 generations. Offline fixtures have no measured drain."""
-    return dict(version=4, bytes=size, drain_s=drain_s, generations=[
+    """Summarize all verified shutdown generations. Offline fixtures have no measured drain."""
+    version = measured["sessions"][0]["recorder_version"]
+    if version not in (4, 5) or any(row["recorder_version"] != version for row in measured["sessions"]):
+        raise ValueError("Mixed recorder costs")
+    return dict(version=version, bytes=size, drain_s=drain_s, generations=[
         dict(run=row["run_id"], generation=row["generation"], elapsed_ms=row["elapsed_ms"],
              visits=sum(len(p["visits"]) for p in row["shutdown"]["ports"]),
              max_us={k: row["intervals"][k]["max_us"] for k in ("freshP", "freshR", "dispatch", "ackwait")},
              update_us=row["update_max_us"], critical_us=row["critical_max_us"], scan_us=row["scan_us"],
-             free_words=row["stack_words"], minimum_heap_bytes=row["minimum_heap_bytes"])
+             free_words=row["stack_words"], minimum_heap_bytes=row["minimum_heap_bytes"],
+             **(dict(updates=row["updates"], arm_decisions=row["critical_counts"]["arm"]) if version == 5 else {}))
         for row in measured["sessions"]])
 
 
@@ -184,8 +188,9 @@ def screen_campaign(sessions, trains=(), *, app=False):
     vent_spike = None
     version = sessions[0]["recorder_version"]
     for gen, session in enumerate(sessions, 1):
-        if (version not in (2, 3, 4) or session["generation"] != gen or session["recorder_version"] != version
-                or (version == 4) != ("shutdown" in session)):
+        if (version not in (2, 3, 4, 5) or session["generation"] != gen or session["recorder_version"] != version
+                or (version >= 4) != ("shutdown" in session)
+                or (version == 5) != ("vacuum_exit" in session)):
             raise ValueError("Mixed recorder generations")
         prefix = f"Generation {gen}"
         for name, free in session["stack_words"].items():
@@ -211,7 +216,7 @@ def screen_campaign(sessions, trains=(), *, app=False):
             raw = trains[(gen - 3) // 2]
             pulses = [r["metrics"] for r in raw["results"][4:]]
             compare_trace(session, dict(run_id=raw["run_id"], generation=gen, pulses=pulses))
-            if version == 4 and not app and len(trains) == 1:
+            if version in (4, 5) and not app and len(trains) == 1:
                 from .shutdown import c02_vent_spike
                 vent_spike = c02_vent_spike(sessions, sensor)
                 if vent_spike:

@@ -61,7 +61,7 @@ def _terminal(proof, session, seq, ack, generation):
                               motion, outcome["decision_ms"], outcome["latest_id"])
 
 
-def check_observations(slots, request_fence, handoff_id, switch, motion, decision, latest_id, *, tick_slack=0):
+def check_observations(slots, request_fence, handoff_id, switch, motion, decision, latest_id, *, board_clock=False):
     """Relative acquisition and motion bounds common to both clocks.
 
     Callers independently validate their envelopes, event sources and state flags.
@@ -71,9 +71,11 @@ def check_observations(slots, request_fence, handoff_id, switch, motion, decisio
     for i, slot in enumerate(slots):
         _sample(slot, i < 2)
     # ID zero is valid after wrap. Fences refer to starts, not read completions.
-    require(_plausible(request_fence, left["id"], left["end_ms"])
+    next_start = _advance(request_fence, left["id"]) == 1
+    same_tick = board_clock and next_start and left["start_ms"] == 0
+    require((_plausible(request_fence, left["id"], left["end_ms"]) or same_tick and left["end_ms"] == 0)
             and _advance(left["id"], right["id"]) == 1 and right["id"] == handoff_id
-            and (left["start_ms"] > 0 or tick_slack and left["id"] == (request_fence + 1) & MASK)
+            and (left["start_ms"] > 0 or same_tick)
             and left["start_ms"] <= left["end_ms"] <= right["start_ms"]
             and 0 < right["end_ms"] - left["end_ms"] <= 20
             and 0 <= switch - right["end_ms"] <= 20 and switch < 12000,
@@ -88,12 +90,18 @@ def check_observations(slots, request_fence, handoff_id, switch, motion, decisio
     # Both cases use the configured R reset rate and one logical unit per STEP
     # transition. Check the reported budget against Stepper::recommendedWaitTimeoutMs.
     rate = motion["rate_hz"]
+    # TIM14, prescaler 0, APB1 timer clock 90 MHz. The direct driver
+    # floors ticks per transition. Allow an immediate first toggle and
+    # two coarse ticks. Start at opening, before the driver is admitted.
+    ticks = 90_000_000 // rate
+    require((motion["terminal_ms"] - motion["open_ms"] + 2) * 90_000
+            >= (motion["requested"] - 1) * ticks, "Impossible reset travel time")
     travel_ms = (motion["requested"] * 1000 + rate - 1) // rate
     require(motion["timeout_ms"] == min(30000, 4000 + travel_ms)
             and motion["terminal_ms"] - motion["arm_ms"] < motion["timeout_ms"],
             "Wrong reset budget or late terminal observation")
     close = motion["close_ms"]
-    require(1000 <= motion["settle_ticks"] <= decision - close + tick_slack
+    require(1000 <= motion["settle_ticks"] <= decision - close + (2 if board_clock else 0)
             and _plausible(first["id"], motion["close_fence"], close - first["start_ms"])
             and _plausible(motion["close_fence"], post["id"], post["end_ms"] - close)
             and post["id"] == latest_id
@@ -105,8 +113,8 @@ def check_observations(slots, request_fence, handoff_id, switch, motion, decisio
                 sample_ids=[s["id"] for s in slots], raw=[s["raw"] for s in slots])
 
 
-def verify(rows, seq, session, proof):
-    """Correlate the terminal observation with the untouched app trace."""
+def check_order(rows, seq):
+    """Check width retirement before the direct EXIT, independently of the observation clock."""
     tx_width, ack_width, tx_exit, ack_exit = [e for e in rows if e["kind"] != "status"]
     require([e["kind"] for e in (tx_width, ack_width, tx_exit, ack_exit)] == ["tx", "accepted"] * 2
             and [e["seq"] for e in (tx_width, ack_width, tx_exit, ack_exit)] == [seq - 1, seq - 1, seq, seq]
@@ -117,7 +125,12 @@ def verify(rows, seq, session, proof):
     require(any(ack_width["at_ns"] < e["at_ns"] < tx_exit["at_ns"]
                 and all(e[k] == seq - 1 for k in STATUS_FIELDS[1:5]) for e in frames),
             "Exit preceded width completion")
-    at = ack_exit["at_ns"]
+    return ack_exit["at_ns"], frames
+
+
+def verify(rows, seq, session, proof):
+    """Correlate the terminal observation with the untouched app trace."""
+    at, frames = check_order(rows, seq)
     result = _terminal(proof, session, seq, at, frames[0]["generation"])
     seen = set()
     previous = {}

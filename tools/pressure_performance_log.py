@@ -344,6 +344,17 @@ def _decode(path, runs, *, open_air, export_points, app_pairs, recorder_version,
         if has_peaks:
             train = open_air and generation >= 3 and generation % 2 == 1
             pairs = 10 if train else app_pairs if app_work else 0
+            if recorder_version == 5:
+                # Every critical section, sensor observation and pair of
+                # synchronous status attempt/result calls makes a probe update.
+                sent = sent_a + sent_b
+                floor = sum(n for n, _ in critical.values()) + accepted + sum(rejects) + 2 * sent
+                passive = not train and not app_work
+                if ((passive and critical["arm"][0]) or (exit_record and not critical["arm"][0])):
+                    raise ValueError("Unexpected regulator arm inventory")
+                if (not floor <= updates <= 0xffffffff or gaps["statusTx"]["n"] != sent
+                        or gaps["statusGap"]["n"] > max(0, sent - 1)):
+                    raise ValueError("Inconsistent v5 status or observer inventory")
             if app_work and (gaps["statusTx"]["n"] != sent_a + sent_b
                              or gaps["statusGap"]["n"] != sent_a + sent_b - 1):
                 raise ValueError("Missing app status timing")
@@ -369,7 +380,8 @@ def _decode(path, runs, *, open_air, export_points, app_pairs, recorder_version,
             if recorder_version >= 4:
                 summaries[-1]["shutdown"] = shutdown
             if exit_reader is not None:
-                summaries[-1]["vacuum_exit"] = exit_record
+                summaries[-1].update(vacuum_exit=exit_record, updates=updates,
+                                     critical_counts={key: v[0] for key, v in critical.items()})
             summaries[-1].update(recorder_version=recorder_version, peak_windows=windows, starts=starts,
                                  intervals=gaps, rejects=rejects, update_max_us=high,
                                  attempts=[attempts_a, attempts_b], sent=[sent_a, sent_b],

@@ -68,7 +68,7 @@ def settled(stage, rows, seq):
     require(app.settled(stage.expected, frames, seq, None), "Unsettled " + stage.expected.name)
 
 
-def hold_samples(step, frames, seq):
+def hold_samples(step, frames, seq, *, stationary=True):
     pressure, position = _chunks(frames)
     require(min(len(pressure), len(position)) >= 3, "Insufficient dwell samples")
     # The synthetic peer settles immediately after the last ACK/resume.
@@ -83,7 +83,8 @@ def hold_samples(step, frames, seq):
                 for e in pressure), "Pressure outside hold band")
     require(all(e["print_active"] == e["refuel_active"] == 1 for e in position),
             "Regulation interrupted during hold")
-    require(len({(e["P"], e["R"]) for e in position}) == 1, "Unexpected travel during synthetic hold")
+    if stationary:
+        require(len({(e["P"], e["R"]) for e in position}) == 1, "Unexpected travel during synthetic hold")
     return pressure, position
 
 
@@ -91,6 +92,29 @@ def _hold(stage, rows, seq):
     step = stage.expected
     start = max(i for i, e in enumerate(rows) if e["kind"] in ("accepted", "tx_RESUME"))
     pressure, position = hold_samples(step, rows[start + 1:], seq)
+    return _hold_summary(stage, rows, pressure, position)
+
+
+def measured_hold(stage, rows, seq):
+    """Start once at the first confirmed plateau. Preserve subsequent deviations."""
+    from collections import deque
+    recent = (deque(maxlen=3), deque(maxlen=3))
+    ack, = [e for e in rows if e["kind"] == "accepted"]
+    for e in rows:
+        if e["at_ns"] <= ack["at_ns"] or e["kind"] != "status":
+            continue
+        recent[int("P" in e)].append(e)
+        if min(map(len, recent)) < 3:
+            continue
+        if app.settled(stage.expected, sorted((*recent[0], *recent[1]), key=lambda row: row["at_ns"]), seq, None):
+            begin = min(chunk[0]["at_ns"] for chunk in recent)
+            samples = [row for row in rows if row["at_ns"] >= begin]
+            return _hold_summary(stage, rows, *hold_samples(stage.expected, samples, seq, stationary=False))
+    raise ValueError("No confirmed vacuum plateau")
+
+
+def _hold_summary(stage, rows, pressure, position):
+    step = stage.expected
     ready = max(pressure[2]["at_ns"], position[2]["at_ns"])
     end = min(pressure[-1]["at_ns"], position[-1]["at_ns"])
     require(ready - rows[0]["at_ns"] <= (step.timeout - stage.hold_s) * 10**9,

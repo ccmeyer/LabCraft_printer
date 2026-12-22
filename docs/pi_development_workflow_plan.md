@@ -1475,6 +1475,17 @@ Both exclude standalone use and restoration with v4. The decoder checks
 image identity, numbered rows and observation times through CLOSED.
 A rejected reading still fails.
 
+### Pressure v5 preparation
+
+[HIL-9F](hil_9f_candidate.md) reserves the exact HIL-9E diagnostic
+image in the contract used by the Windows supervisor and Pi worker.
+It is ineligible for the generic pilot, normal round trip, recovery
+release and existing attended cases. Use only the
+[offline case reader](../tools/qualification/hil/README.md#pressure-v5-qualification-replay).
+The following procedures document the prior v4 campaigns. Keep all
+pins empty on integration. Any v5 pilot requires a separately reviewed
+supervisor, image-only stage, owner decision and attended grant.
+
 ### C01 on LC-001
 
 [HIL-8E.7f](hil_8e7f_c01.md) prepares one motor-inhibited suite.

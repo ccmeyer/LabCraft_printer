@@ -445,6 +445,40 @@ A failed v3 rejection replay also requires the original rejection record.
 Run `python -m pytest -q tests/test_pressure_rejection_log.py` to check
 its fault examples. The existing v2 bench pin and thresholds still apply.
 
+## Pressure v5 qualification replay
+
+Use the [HIL-9F batch](../../../docs/hil_9f_candidate.md) from a source
+checkout with the archived HIL-9E Pressure binary at
+`firmware/artifacts/pressure/LabCraft_firmware_pressure.bin`. A new build
+has a different stamp and cannot replace it. The preview verifies the
+source and bytes and lists all six workloads with admission closed.
+
+```powershell
+.\env\Scripts\python.exe -B -m tools.qualification.hil preview-v5
+.\env\Scripts\python.exe -B -m tools.qualification.hil replay-v5 C03 $folder
+```
+
+The second command takes one saved offline case. The folder contains
+`observations.json` with exactly four fields. Use
+[the example generator](../../../tests/fakes/pressure_candidate.py)
+and [reader tests](../../../tests/test_pressure_candidate.py) for the
+complete input shapes. Preserve raw observations and independent IDs.
+
+* `case` matches the selected C01, C02, C03, C04, D01+D02 or D03.
+* `baseline` holds the release state SHA-256 and the original sealed
+  state and SAFE evidence, as in the inhibited workflow.
+* `item` contains the sealed entry SAFE, observer with raw CP2102 bytes
+  and diagnostics, start and drain times, and the closing SAFE witness.
+  C02 uses its FULL boot and build witnesses instead of a closing SAFE.
+* `work` holds the four service cases for C01, the probe, train,
+  confirmation and trace digest for C02, or the app event stream.
+  Supply no verdict, grant, synthetic EXIT or assumed clock offset.
+
+The preview returns 0. Replay returns 2 on review and 1 on invalid
+evidence. Review leaves custody, restoration, hardware observations and
+sign-off open. These inputs cannot serve as an attended-session journal.
+The CLI has no transport, firmware installation or live approval mode.
+
 ## Offline Pressure v5
 
 [HIL-9E](../../../docs/hil_9e_exit_evidence.md) adds four raw refuel

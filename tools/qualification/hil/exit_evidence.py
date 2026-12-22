@@ -8,9 +8,8 @@ from .batch import require
 from .dry_exit import MASK, check_observations
 
 
-# This is a local analysis identity. No admission checks import it.
-BUILD = ("fdec9d56d483e17f7916ed31874b69fed0072e0ebe898b3b78354057d548e58a",
-         "Dec 21 2026 18:37:59")
+# Shared with the Windows/Pi denial list, never an admission predicate.
+BUILD = contract.EXIT_REVIEW_BUILD
 ORDER = ("C01", "C02", "C03", "C04", "D01+D02", "D03")
 # Fixed one-based positions in the existing command plans, including both ON commands.
 EXIT = {"C03": (13, app.AMBIENT), "D03": (9, app.VACUUM)}
@@ -53,13 +52,27 @@ def _terminal(take, identity, case, session, shutdown, fresh):
     motion = dict(open_ms=opened, arm_ms=arm, terminal_ms=terminal, close_ms=close, close_fence=boundary,
                   from_steps=origin, requested=requested, emitted=emitted, settle_ticks=ticks,
                   timeout_ms=timeout, rate_hz=40000, end=500)
-    result = check_observations(slots, fence, handoff, switch, motion, decision, latest, tick_slack=2)
+    result = check_observations(slots, fence, handoff, switch, motion, decision, latest, board_clock=True)
     # HELLO gives HAL and TIM5 the same session origin. Compare offsets, never
     # absolute timer values or synthetic status clocks. Shutdown must come last.
     first_open = (shutdown["ports"][0]["open_us"] - shutdown["origin_us"]) & MASK
     require(decision < 36000 and (request + decision) * 1000 <= first_open + 2000,
             "Late EXIT or overlap with shutdown")
     require(0 < ((latest - fence) & MASK) <= fresh["n"] + 1, "EXIT exceeds acquisition inventory")
+    # The two R visits before the shutdown opening are consecutive.
+    # The final EXIT sample must precede both or be one of them. On a
+    # clean R stream the first visit also carries its predecessor's raw.
+    post = slots[3]
+    time_us = (request + post["end_ms"]) * 1000
+    before = shutdown["ports"][1]["visits"][:2]
+    times = [(v["timer_us"] - shutdown["origin_us"]) & MASK for v in before]
+    gap = times[0] - time_us
+    minimum = fresh["min_us"]
+    earlier = gap + 2000 >= minimum and (gap + 2000 >= 2 * minimum or post["raw"] == before[0]["previous_raw"])
+    matches = any(abs(time_us - t) <= 2000 and post["raw"] == visit["incoming_raw"]
+                  for t, visit in zip(times, before, strict=True))
+    require(earlier or matches, "EXIT contradicts pre-vent R observations")
+
     # Every accepted sample contributes a TIM5 interval. The fences count
     # starts, so allow one in-flight conversion either side of a fence.
     def span(start_id, end_id, elapsed_ms, slack):
@@ -78,11 +91,15 @@ def _terminal(take, identity, case, session, shutdown, fresh):
                 samples=slots, handoff_id=handoff, motion=motion, latest_id=latest)
 
 
+def check_image(image):
+    require(type(image) is bytes and (sha256(image).hexdigest(), contract.pilot_build_stamp(image)) == BUILD,
+            "Wrong offline Pressure v5 build")
+
+
 def review(data, *, image, case, boot, runs, regulator_session=None):
     """Supply independent binary, boot and UART identities, never values inferred from the log."""
-    require(type(data) is bytes and type(image) is bytes and case in ORDER, "Invalid review input")
-    require((sha256(image).hexdigest(), contract.pilot_build_stamp(image)) == BUILD,
-            "Wrong offline Pressure v5 build")
+    require(type(data) is bytes and case in ORDER, "Invalid review input")
+    check_image(image)
     require(_positive(boot) and isinstance(runs, (tuple, list)) and len(runs) == (6 if case == "C01" else 3)
             and all(map(_positive, runs)), "Invalid boot or HELLO inventory")
     require(_positive(regulator_session) if case in EXIT else regulator_session is None,

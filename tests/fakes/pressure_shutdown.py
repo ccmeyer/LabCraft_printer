@@ -53,7 +53,7 @@ def app_windows(data, *, duration_ms=16000):
             body = f"critical sample n={duration_ms // 5} us=4,4,6"
         if body.startswith("updates "):
             # The synthetic 400-pulse train starts 1 s after origin and wraps once.
-            for entry in window(identity, False, origin=2**32-6000001, first=duration_ms*1000-6500001,
+            for entry in window(identity, False, origin=2**32-6000001, first=(duration_ms * 1000 - 6500001) % 2**32,
                                 ambient=not identity.endswith("generation=2")):
                 rows.append(f"[Perf] {number} {entry}")
                 number += 1

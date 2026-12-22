@@ -175,7 +175,7 @@ def observations(plan, events, checks, session, *, synthetic):
     limits = dict(phase=75000, pulseP=110000, pulseR=110000, freshP=15000, freshR=15000,
                   loopP=6000, loopR=6000, dispatch=2000, ackwait=50000, statusTx=25000,
                   statusGap=85000)
-    if session.get("recorder_version") in (2, 3, 4):
+    if session.get("recorder_version") in (2, 3, 4, 5):
         peaks.update(update=session["update_max_us"], critical=max(session["critical_max_us"].values()),
                      stack_scan=session["scan_us"])
         limits.update(update=5, critical=25, stack_scan=5000)
@@ -201,7 +201,7 @@ def assess(case, plan, events, checks, measured, *, synthetic, drain_s=None, leg
     run, peaks, review = observations(plan, events, checks, session, synthetic=synthetic)
     report = dict(analyzer=ANALYZER, status="failed", observed=asdict(run), peaks_us=peaks,
                   review=review, check=case.check.__name__)
-    if session.get("recorder_version") in (2, 3, 4):
+    if session.get("recorder_version") in (2, 3, 4, 5):
         from .peaks import recorder_costs, screen_campaign
         # The original --peaks fixture predates correlated UART totals.
         if not (legacy_fixture and synthetic and session["recorder_version"] in (2, 3)):
@@ -210,7 +210,7 @@ def assess(case, plan, events, checks, measured, *, synthetic, drain_s=None, leg
             if received != session["sent"]:
                 raise ValueError("App and recorder status totals differ")
             review.extend(screen_campaign(campaign, app=True)["review"])
-        if session["recorder_version"] == 4:
+        if session["recorder_version"] in (4, 5):
             report["recorder"] = recorder_costs(measured, measured["capture_bytes"], drain_s)
         report.update(analyzer="hil-6d.1" if synthetic else "hil-6e.1", peak_windows=session["peak_windows"],
                       critical_max_us=session["critical_max_us"])
