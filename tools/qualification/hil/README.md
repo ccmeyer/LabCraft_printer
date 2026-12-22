@@ -484,7 +484,11 @@ separate [C01 bench workflow](../../../docs/pi_development_workflow_plan.md#c01-
 [HIL-9I](../../../docs/hil_9i_c02.md) uses it for a separately authorized
 [C02](../../../docs/pi_development_workflow_plan.md#c02-on-lc-001) on the same image.
 C01 checks six empty EXIT summaries and C02 checks three. Neither
-exercises a vacuum exit. Operator and approval checks live in the bench workflows.
+exercises a vacuum exit. [HIL-9K](../../../docs/hil_9k_c03.md) requires
+an empty summary in each C03 SAFE and a complete EXIT in the app generation.
+The supervised check and offline replay share the same pressure, shutdown
+and EXIT assessment. Only the bench workflow verifies the operator grant,
+predecessor, session ownership and release.
 
 ## Offline Pressure v5
 

@@ -1,4 +1,4 @@
-"""One separately restored Pressure v4 application. No transport or reset selection."""
+"""One separately restored Pressure application. No transport or reset selection."""
 import base64
 import hashlib
 import json
@@ -37,14 +37,14 @@ def verify_predecessor(db, session, boot, plan):
     parent = result["parent"]
     item, = result["items"]
     expected = "failed" if c02 or c04 else "passed"
+    image, stamp = contract.app_build(plan["profile"])
     require(report["transaction_id"] == parent["session"] == prior["session"]
             and report["action"] == key.replace("_", "-") and parent["grant"] == prior["grant"]
             and parent["pi_boot"] == boot and report["attendance"]["status"] == "live"
             and report["status"] == result["status"] == expected
-            and item["status"] == ("review" if c04 else expected)
+            and item["status"] == ("review" if c04 or c02 else expected)
             and report["postflight"]["processes"] == [] and "reset" not in result
-            and parent["plan"]["candidate"] == dict(commit=prior["commit"], sha256=contract.V4_IMAGE,
-                                                    build_stamp=contract.V4_STAMP),
+            and parent["plan"]["candidate"] == dict(commit=prior["commit"], sha256=image, build_stamp=stamp),
             "Changed predecessor build, verdict or closing evidence")
     contract.verify_peak_restoration(report, contract.INHIBITED_RELEASE, prior["state"])
     proof.verify_installation_option(report["stages"][0], prior["session"], boot)
@@ -55,12 +55,14 @@ def verify_predecessor(db, session, boot, plan):
                 "D12 requires the exact owner-reviewed C04 timing exception")
         proof.verify_baseline(report["c04_close"], prior["state"])
     elif c02:
-        require("receipt_sha256" not in item and "rejected_samples" in item
-                and parent["plan"]["profile"] == contract.C02_SUITE,
-                "C02 owner decision does not match the original failure")
-        # The immutable report digest includes the original rejected stream and
-        # release SAFE. Its independently reviewed replay is bound in the plan.
-        proof.verify_baseline(report["c02_close"], prior["state"])
+        require(digest(result) == prior["service"] and parent["plan"]["profile"] == contract.C02_SUITE
+                and parent["plan"]["prior"] == contract.C02_PRIOR
+                and parent["baseline"] == contract.C02_PRIOR["state"] == report["firmware_state_before"]["sha256"]
+                and result["error"] == "Pressure timing review required"
+                and item.get("receipt_sha256") == prior["receipt"] and "rejected_samples" not in item
+                and item["review"] == list(contract.C03_PRIOR_FLAGS),
+                "C03 requires the exact owner-reviewed v5 C02 timing exception")
+        proof.verify_c02_review(report, prior["state"])
     else:
         require(item["receipt_sha256"] and not item["review"] and "rejected_samples" not in item
                 and parent["plan"]["profile"] == "c03" and parent["plan"]["prior"] == contract.C02_REVIEW,
@@ -85,10 +87,10 @@ def check_binding(binding, session):
     trial = trial_for(plan)
     trial.require_binding(binding)
     require(binding["claim"]["step"] == "item-1" and binding["claim"]["session"] == session
-            and binding["commit"] == plan["candidate"]["commit"] and binding["image"] == contract.V4_IMAGE
+            and binding["commit"] == plan["candidate"]["commit"] and binding["image"] == plan["candidate"]["sha256"]
             and binding["checkout"] == contract.PRINT_CHECKOUT and binding["release"] == contract.INHIBITED_RELEASE
             and binding["machine_uuid"] == contract.LC001_MACHINE_UUID and binding["safe_run"],
-            "Unbound Pressure v4 child")
+            "Unbound Pressure qualification child")
     return trial
 
 
@@ -126,15 +128,25 @@ def verify_item(parent, item, expected, start):
     observer, data = proof.verify_observer(item, profile=plan["profile"])
     candidate = plan["candidate"]
     build = (candidate["sha256"], candidate["build_stamp"])
-    if plan["profile"] == "d12":
+    startup = plan["profile"] == "c03"
+    if startup:
+        from . import exit_evidence
+        measured = exit_evidence.decode_startup(data, build, start["boot"], runs, events[0]["session"])
+        measured["capture_bytes"] = len(data)
+    elif plan["profile"] == "d12":
         measured = recorder.verify(data, runs, app_pairs=0, recorder_version=plan["recorder"], recorder_build=build)
         measured["capture_bytes"] = len(data)
     else:
         measured = recorder.verify_app(data, runs, trial.case.action, recorder_version=plan["recorder"],
                                        recorder_build=build)
+    origin = item["started"] if startup else observer["ready"]
     require(sum(row["elapsed_ms"] for row in measured["sessions"]) + item["drain_s"] * 1000
-            <= (observer["closed"] - observer["ready"]) * 1000, "App capture exceeds reader lifetime")
-    result = replay.assess(trial.case, trial.plan, events, checks, measured, synthetic=False, drain_s=item["drain_s"])
+            <= (observer["closed"] - origin) * 1000, "App capture exceeds reader lifetime")
+    if startup:
+        from .candidate import assess_app_capture
+        result = assess_app_capture("C03", events, measured, item["drain_s"], trial.case, trial.plan, checks)
+    else:
+        result = replay.assess(trial.case, trial.plan, events, checks, measured, synthetic=False, drain_s=item["drain_s"])
     require(result["status"] != "failed", result.get("error", "App assertion failed"))
     return dict(claim=expected, boot=start["boot"], runs=runs, witness=finish, checks=checks,
                 reader=data.splitlines()[0].decode(), observer=observer["id"], log=measured["sha256"],

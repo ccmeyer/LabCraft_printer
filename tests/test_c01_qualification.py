@@ -280,7 +280,7 @@ def test_c01_pin_never_enables_open_air_apps_or_standalone_service(rig, pilot):
     assert preview["reviewed_image"] and not preview["admitted"]
 
 
-@pytest.mark.parametrize("scope", ["c01", "c02"])
+@pytest.mark.parametrize("scope", ["c01", "c02", "c03"])
 def test_main_policy_is_closed_before_any_connection(scope, monkeypatch, tmp_path):
     monkeypatch.setattr(contract, "C01_PARENT", None)
     monkeypatch.setattr(runner.contract, "C01_PARENT", None)
@@ -296,7 +296,7 @@ def test_main_policy_is_closed_before_any_connection(scope, monkeypatch, tmp_pat
     assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize("scope", ["c01", "c02"])
+@pytest.mark.parametrize("scope", ["c01", "c02", "c03"])
 def test_current_checkout_preview_uses_only_the_reviewed_stage(monkeypatch, tmp_path, capsys, scope):
     head = firmware._git_text(firmware.REPO_ROOT, "rev-parse", "HEAD")
     raw = firmware._git_bytes(firmware.REPO_ROOT, f"{head}:{firmware.ARTIFACT_RELATIVE_PATH}")
@@ -305,7 +305,9 @@ def test_current_checkout_preview_uses_only_the_reviewed_stage(monkeypatch, tmp_
     dirty = firmware._git_text(firmware.REPO_ROOT, "status", "--porcelain=v1", "--untracked-files=all")
     result = runner.main(["--pi-host", "offline.invalid", "--run-id", str(uuid4()),
                           "--output-root", str(tmp_path), f"--{scope}-candidate", head, "--dry-run"])
-    parent, other = (contract.C01_PARENT, contract.C02_PARENT) if scope == "c01" else (contract.C02_PARENT, contract.C01_PARENT)
+    pins = dict(c01=contract.C01_PARENT, c02=contract.C02_PARENT, c03=contract.C03_PARENT)
+    parent = pins.pop(scope)
+    other = any(pins.values())
     if not dirty and other and digest == contract.C01_IMAGE:
         assert result == 1 and "Different inhibited source" in capsys.readouterr().err
         return
@@ -325,6 +327,8 @@ def test_current_checkout_preview_uses_only_the_reviewed_stage(monkeypatch, tmp_
         assert preview["pairs"] == (10 if scope == "c02" else 0)
         if scope == "c02":
             assert preview["prior"] == contract.C02_PRIOR and preview["generations_per_boot"] == 3
+        if scope == "c03":
+            assert preview["prior"] == contract.C03_PRIOR and preview["generations_per_boot"] == 3
         assert len(preview["items"]) == preview["max_attempts"] == preview["observers"] == 1
     assert not list(tmp_path.iterdir())
 
@@ -349,8 +353,8 @@ def test_c01_v5_pin_is_exclusive_even_with_matching_stamp(monkeypatch):
             patch.setattr(contract, "C01_PARENT", None)
             args = {} if key == "INHIBITED" else {"c02": True} if key == "C02" else {"app_scope": key.lower()}
             other = contract.qualification_plan(image, **args)
-            assert other["admitted"] is (key == "C02")
-            assert other["reviewed_image"] is (key == "C02")
+            assert other["admitted"] is (key in ("C02", "C03"))
+            assert other["reviewed_image"] is (key in ("C02", "C03"))
 
 
 @pytest.mark.parametrize("change", ["application", "unrelated", "tagged", "merge"])
@@ -371,7 +375,7 @@ def test_c01_stage_excludes_unreviewed_sources_and_releases(change):
         return ""
 
     with pytest.raises(ValueError, match="source"):
-        contract.check_inhibited_stage(None, stage, git, c01=True)
+        contract.check_inhibited_stage(None, stage, git, image=contract.C01_IMAGE)
 
 
 @pytest.mark.parametrize("rig", ["c01"], indirect=True)

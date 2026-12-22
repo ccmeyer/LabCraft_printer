@@ -153,6 +153,14 @@ def _application(case, events, measured, drain):
     else:
         trial = _trial(case)
         spec, plan, checks = trial.case, trial.plan, trial.confirm(events)
+    result = assess_app_capture(case, events, measured, drain, spec, plan, checks)
+    if case == "D03":
+        result.update(dwell=dwell, pending="Fixture, physical response and independent travel evidence")
+    return result
+
+
+def assess_app_capture(case, events, measured, drain, spec, plan, checks):
+    """Match a decoded v5 capture to the verified app stream in both replay and qualification."""
     # The shutdown vent opens after GOODBYE and closes before BYE_DONE.
     # Bound the unknown MCU clock origin by the host handshake.
     middle = measured["sessions"][1]
@@ -169,8 +177,6 @@ def _application(case, events, measured, drain):
         record = measured["sessions"][1]["vacuum_exit"]
         _restore(events, case, record)
         result["exit"] = record
-    if case == "D03":
-        result.update(dwell=dwell, pending="Fixture, physical response and independent travel evidence")
     return result
 
 

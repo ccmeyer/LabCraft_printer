@@ -45,6 +45,10 @@ def _simulate(case, folder):
         for e in events[events.index(samples[-1])+1:]:
             e["at_ns"] += 13_000_000_000
         return events
+    return model_startup_reset(events)
+
+
+def model_startup_reset(events):
     # The legacy peer retires C03 instantly. Model both status halves during
     # the monitored reset, preserving the writer's actual command order.
     first = next(i for i, e in enumerate(events) if e["case"] == "restore" and e["kind"] == "status")
@@ -89,8 +93,6 @@ def observations(case, folder, *, spike=False):
     baseline = _baseline()
     ids = list(range(1, 7)) if case == "C01" else [11, 23, 12]
     item = dict(entry=_safe("entry", ids[0]), started=1, drain_s=1.2)
-    sent = (3, 3)
-    duration_ms = None
     if case != "C02":
         item.update(witness=_safe("closing", ids[-1]))
     if case == "C01":
@@ -110,11 +112,21 @@ def observations(case, folder, *, spike=False):
         events = _simulate(case, folder)
         # There is no physical 500 ms vent wait on the private peer.
         events[-1]["at_ns"] += 550_000_000
-        bye, = [e for e in events if e["kind"] == "tx_GOODBYE"]
-        duration_ms = ((bye["at_ns"] - events[0]["at_ns"]) // 10_000_000 + 52) * 10
         work = dict(events=events)
         ids[1] = events[0]["seq"]
-        sent = [sum(e["kind"] == "status" and field in e for e in events) for field in ("cmd_depth", "P")]
+
+    log = (capture(case, spike=spike, ids=ids) if case in ("C01", "C02")
+           else app_capture(case, events, ids))
+    item["observer"] = dict(started=0, ready=0.1, closed=400, pid=123,
+                            holder=dict(adapter=log.splitlines()[0].decode(), sole_reader=123),
+                            log=base64.b64encode(log).decode(), diagnostics=base64.b64encode(_diagnostics(case)).decode())
+    return dict(case=case, item=item, baseline=baseline, work=work)
+
+
+def app_capture(case, events, ids, *, boot=75):
+    bye, = [e for e in events if e["kind"] == "tx_GOODBYE"]
+    duration_ms = ((bye["at_ns"] - events[0]["at_ns"]) // 10_000_000 + 52) * 10
+    sent = [sum(e["kind"] == "status" and field in e for e in events) for field in ("cmd_depth", "P")]
 
     def emit(identity, name):
         tx, = [e for e in events if e["kind"] == "tx" and e["command"][0] == "REFUEL_VACUUM_EXIT"]
@@ -135,8 +147,4 @@ def observations(case, folder, *, spike=False):
         for line in terminal(identity, name):
             yield line.replace("session=101 ", f"session={events[0]['session']} ").replace("ms=60500 ", f"ms={request} ")
 
-    log = capture(case, spike=spike, emit=emit, ids=ids, sent=sent, duration_ms=duration_ms)
-    item["observer"] = dict(started=0, ready=0.1, closed=400, pid=123,
-                            holder=dict(adapter=log.splitlines()[0].decode(), sole_reader=123),
-                            log=base64.b64encode(log).decode(), diagnostics=base64.b64encode(_diagnostics(case)).decode())
-    return dict(case=case, item=item, baseline=baseline, work=work)
+    return capture(case, emit=emit, ids=ids, sent=sent, duration_ms=duration_ms, boot=boot)

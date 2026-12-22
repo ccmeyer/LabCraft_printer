@@ -110,6 +110,13 @@ def decode_qualification(data, build, boot, runs, *, c02):
     return _decode(data, build, "C02" if c02 else "C01", boot, runs, None)
 
 
+def decode_startup(data, build, boot, runs, regulator_session):
+    """The bound C03 plan supplies the build, SAFE boot and independent HELLO session."""
+    require(type(data) is bytes and build == contract.EXIT_REVIEW_BUILD and contract.c03_image_ready(),
+            "Wrong C03 Pressure v5 build")
+    return _decode(data, build, "C03", boot, runs, regulator_session)
+
+
 def _decode(data, build, case, boot, runs, regulator_session):
     require(_positive(boot) and isinstance(runs, (tuple, list)) and len(runs) == (6 if case == "C01" else 3)
             and all(map(_positive, runs)), "Invalid boot or HELLO inventory")

@@ -581,7 +581,7 @@ def main(argv=None):
     candidates.add_argument("--startup-candidate", help="One app startup and dry vacuum transition")
     candidates.add_argument("--sustained-candidate", help="One app dispense of 200 open-air pairs")
     candidates.add_argument("--c01-candidate", help="One motor-inhibited C01 suite at the reviewed Pressure v5 bench HEAD")
-    candidates.add_argument("--c03-candidate", help="One monitored v4 startup and dry vacuum at the reviewed HEAD")
+    candidates.add_argument("--c03-candidate", help="One monitored v5 startup and dry vacuum at the reviewed HEAD")
     candidates.add_argument("--d12-candidate", help="One combined dry D01/D02 app on the reviewed Pressure v4 image")
     candidates.add_argument("--c04-candidate", help="One monitored v4 200-pair command after reviewed C03")
     candidates.add_argument("--c02-candidate", help="One attended open-air C02 at the reviewed Pressure v5 bench HEAD")
@@ -650,8 +650,7 @@ def main(argv=None):
                     contract.check_inhibited_source(firmware.REPO_ROOT, head, firmware._git_text, firmware._git_bytes,
                                                     c01=c01, c02=c02, app_scope=app_scope)
                 else:
-                    contract.check_inhibited_stage(firmware.REPO_ROOT, head, firmware._git_text,
-                                                    c01=c01, c02=c02, app=bool(app_scope))
+                    contract.check_inhibited_stage(firmware.REPO_ROOT, head, firmware._git_text, image=image["sha256"])
             if args.dry_run:
                 preview = args.inhibited_plan
                 print(json.dumps(dict(run_id=args.run_id, **preview), indent=2))

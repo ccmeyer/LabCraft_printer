@@ -371,23 +371,37 @@ def verify_single_close(remote, released_state, *, c02, app_scope=None, predeces
     """Validate the exact release against the candidate's final same-boot witness."""
     service_result = remote["attended_" + app_scope if app_scope else "attended_c02" if c02 else "production_service"]
     parent = service_result["parent"]
-    image = contract.V4_IMAGE if app_scope else contract.C01_IMAGE
+    image = contract.app_build(app_scope)[0] if app_scope else contract.C01_IMAGE
     if not (c02 or app_scope or predecessor):
         _check_c01_install(remote, parent["plan"])
     require(service_result["status"] == "passed" and "reset" not in service_result
             and parent["plan"]["profile"] == (app_scope or (contract.C02_SUITE if c02 else "c01-passive-v1"))
             and parent["plan"]["candidate"]["sha256"] == image
             and parent["session"] == remote["transaction_id"], "Unbound qualification session")
+    receipt = _verify_single_item(remote, service_result, image, "passed")
+    return _verify_release(remote, released_state, receipt, c02=c02, app_scope=app_scope)
+
+
+def verify_c02_review(remote, released_state):
+    """Recheck a reviewed predecessor without granting a new C02 or treating it as a pass."""
+    service_result = remote["attended_c02"]
+    receipt = _verify_single_item(remote, service_result, contract.C01_IMAGE, "review")
+    require(receipt["review"] == list(contract.C03_PRIOR_FLAGS), "Changed C02 timing review")
+    _verify_release(remote, released_state, receipt, c02=True)
+
+
+def _verify_single_item(remote, service_result, image, status):
+    parent = service_result["parent"]
     baseline = verify_baseline(service_result["baseline_evidence"], remote["firmware_state_before"]["sha256"])
     item, = service_result["items"]
     start = verify_entry(item, parent["plan"], baseline, None)
     receipt = verify_item(parent, item, 1, start)
     candidate, _ = remote["stages"]
-    require(digest(receipt) == item["receipt_sha256"] and receipt["status"] == item["status"] == "passed"
+    require(digest(receipt) == item["receipt_sha256"] and receipt["status"] == item["status"] == status
             and candidate["artifact_sha256"] == image
             and start["sha256"] == candidate["collector_evidence"]["sha256"]
             and start["run"] == service_result["prior_run_id"], "Unverified candidate witness")
-    return _verify_release(remote, released_state, receipt, c02=c02, app_scope=app_scope)
+    return receipt
 
 
 def _verify_release(remote, released_state, receipt, *, c02, app_scope=None):

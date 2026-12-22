@@ -105,6 +105,10 @@ def app(rig, pilot, qapp, monkeypatch):
                 return 2
         else:
             events = rig.events = exercise(folder, trial.case.action, permit=permit)
+            if bound["plan"]["profile"] == "c03":
+                from tests.fakes.pressure_candidate import model_startup_reset
+                model_startup_reset(events)
+                events[-1]["at_ns"] += 550_000_000
         rig.ids.append(events[0]["seq"])
         record = dict(status="passed", binding=deepcopy(bound), suite=bound["suite"], session=session,
                       events=events, host_checks=trial.confirm(events))
@@ -145,7 +149,28 @@ def test_single_app_and_timed_replay(app, pilot, tmp_path, monkeypatch):
     assert receipt["assessment"]["observed"]["perf"]["starts"] == ((200, 200) if scope == "c04" else (0, 0))
     assert len(receipt["checks"]) == {"c03": 11, "c04": 6, "d12": 26}[scope]
     assert [g["visits"] for g in receipt["assessment"]["recorder"]["generations"]] == [12, 12, 12]
+    if scope == "c03":
+        assert app.plan["recorder"] == 5
+        result = receipt["assessment"]["exit"]
+        assert result["session"] == app.events[0]["session"]
+        assert (result["sequence"], result["prior"], result["restored"]) == (13, 1638, 2075)
     check_timed_wrapper(app, pilot, tmp_path, monkeypatch, None, code, remote)
+
+
+@pytest.mark.parametrize("rig", ["c03"], indirect=True)
+@pytest.mark.parametrize("fault", [
+    "v4-log", "exit-boot", "exit-active", "exit-session", "exit-sequence", "exit-ambient",
+    "exit-retirement", "exit-travel", "exit-waits",
+])
+def test_startup_requires_complete_bound_exit(app, pilot, fault):
+    app.fault = fault
+    code, remote = app.execute()
+    assert code != 0 and remote["status"] == "failed"
+    item, = remote["attended_c03"]["items"]
+    assert item["status"] == "failed" and not item.get("receipt_sha256")
+    assert app.workers == ["item-1"] and not app.pulses
+    assert pilot.dispatched == [pilot.corrected, pilot.release]
+    assert remote["final_evidence_verified"] and remote["bench_exit"]["result"]["restored"]
 
 
 @pytest.mark.parametrize("rig", ["c03", "c04", "d12"], indirect=True)
@@ -363,6 +388,7 @@ def test_v4_requires_its_own_pin_and_review(monkeypatch):
     assert not contract.app_ready("c03")
     monkeypatch.setattr(contract, "C04_PARENT", None)
     assert contract.app_ready("c03")
+    assert not contract.app_plan(image, "c03")["admitted"]
     for wrong in (dict(sha256=contract.SHUTDOWN_PREVIEW_IMAGE), dict(build_stamp="other")):
         assert not contract.app_plan(dict(image, **wrong), "c03")["admitted"]
 
@@ -392,7 +418,15 @@ def test_c04_requires_reviewed_closed_c03(app, pilot, monkeypatch):
         monkeypatch.setattr(local, "C03_PARENT", None)
         monkeypatch.setattr(local, "C04_PARENT", "d"*40)
         monkeypatch.setattr(local, "C03_REVIEW", prior)
-        candidate = dict(app.plan["candidate"], commit="e"*40)
+        candidate = dict(commit="e"*40, sha256=local.V4_IMAGE, build_stamp=local.V4_STAMP)
+        with pytest.raises(ValueError, match="predecessor build"):
+            verify_predecessor(db, "next", boot, local.app_plan(candidate, "c04"))
+        # Model the historical v4 header in the private database for the legacy C04 gate.
+        report["attended_c03"]["parent"]["plan"].update(
+            candidate=dict(candidate, commit=pilot.commit), prior=local.C02_REVIEW,
+            source=local.V4_SOURCE, recorder=4)
+        prior.update(report=digest(report))
+        db.execute("UPDATE sessions SET report=? WHERE id=?", (json.dumps(report), app.key))
         plan = local.app_plan(candidate, "c04")
         verify_predecessor(db, "next", boot, plan)
         for field, value in (("state", "recovery-required"), ("close_requested", 1), ("binding", "stale"),
@@ -415,7 +449,8 @@ def test_c04_requires_reviewed_closed_c03(app, pilot, monkeypatch):
 @pytest.mark.parametrize("rig", ["c03", "c04", "d12"], indirect=True)
 def test_apps_cannot_borrow_a_legacy_or_other_pin(app, pilot, monkeypatch):
     scope = next(s for s in local.APP_CASES if local.app_parent(s))
-    candidate = dict(commit=pilot.commit, sha256=local.V4_IMAGE, build_stamp=local.V4_STAMP)
+    image, stamp = local.app_build(scope)
+    candidate = dict(commit=pilot.commit, sha256=image, build_stamp=stamp)
     plan = local.app_plan(candidate, scope)
     assert plan["admitted"]
     assert local.pilot_images([pilot.commit], lambda _: pilot.corrected, pilot.release,

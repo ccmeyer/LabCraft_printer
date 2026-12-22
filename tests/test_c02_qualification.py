@@ -1,5 +1,6 @@
 """Run the real C02 supervisors, owner and collector against fake LC-001 devices."""
 import base64
+from contextlib import closing
 from copy import deepcopy
 import hashlib
 import io
@@ -14,7 +15,7 @@ from test_inhibited_pair import bench, contract, evidence, firmware, local, pilo
 from tests.fakes.diagnostic_qualification import C02_DIAGNOSTICS, _pressure
 from tests.fakes.pressure_shutdown import pulse_stamp
 from tools import attended_pressure, pressure_performance_log
-from tools.qualification.hil import c02
+from tools.qualification.hil import app_qualification, c02
 from tools.qualification.hil.batch import digest
 
 
@@ -26,7 +27,9 @@ def test_only_reviewed_v5_can_use_c02_parent(monkeypatch):
     assert contract.c02_preview(image)["admitted"]
     assert contract.pressure_profile("attended-c02", image["sha256"])["recorder_version"] == 5
     for scope in contract.APP_CASES:
-        assert not contract.app_plan(image, scope)["reviewed_image"]
+        preview = contract.app_plan(image, scope)
+        assert preview["reviewed_image"] is (scope == "c03")
+        assert not preview["admitted"]
     for changed in (dict(image, sha256=contract.V4_IMAGE), dict(image, build_stamp=contract.V4_STAMP)):
         assert not contract.c02_preview(changed)["reviewed_image"]
     for key, changed in (("C02_PRIOR_BUILD", contract.SHUTDOWN_REVIEW_BUILD),
@@ -311,6 +314,42 @@ def test_c02_fail_closed_restores_without_retry(powered, pilot, fault, writes):
             assert "invalid pressure summary" in remote["attended_c02"]["error"]
         if fault == "reader-too-short":
             assert "outlast reader" in remote["attended_c02"]["error"]
+
+
+@pytest.mark.parametrize("rig", ["c02"], indirect=True)
+def test_c03_replays_exact_reviewed_c02_and_its_release(powered, pilot, monkeypatch):
+    powered.fault = "review"
+    code, remote = powered.execute()
+    assert code and remote["status"] == "failed"
+    with closing(sqlite3.connect(powered.root / "sessions.sqlite")) as db:
+        report = json.loads(db.execute("SELECT report FROM sessions WHERE id=?", (powered.key,)).fetchone()[0])
+        result = report["attended_c02"]
+        item, = result["items"]
+        parent = result["parent"]
+        boot = parent["pi_boot"]
+        prior = dict(commit=pilot.commit, image=local.C01_IMAGE, session=powered.key, grant=parent["grant"],
+                     state=firmware.file_sha256(pilot.state), report=digest(report), service=digest(result),
+                     receipt=item["receipt_sha256"], replay="8"*64)
+        monkeypatch.setattr(local, "C03_PRIOR", prior)
+        monkeypatch.setattr(local, "C02_PARENT", None)
+        monkeypatch.setattr(local, "C03_PARENT", "d"*40)
+        candidate = dict(parent["plan"]["candidate"], commit="9"*40)
+        plan = local.app_plan(candidate, "c03")
+        # Synthetic dispatch flags are not the owner's two approved cadence flags.
+        with pytest.raises(ValueError, match="timing exception"):
+            app_qualification.verify_predecessor(db, "next", boot, plan)
+        monkeypatch.setattr(local, "C03_PRIOR_FLAGS", tuple(item["review"]))
+        app_qualification.verify_predecessor(db, "next", boot, plan)
+        with pytest.raises(ValueError, match="immediate reviewed"):
+            app_qualification.verify_predecessor(db, "next", "other-boot", plan)
+        for field in ("receipt", "service", "state", "grant", "report"):
+            with monkeypatch.context() as patch:
+                patch.setattr(local, "C03_PRIOR", dict(prior, **{field: "0"*64}))
+                with pytest.raises(ValueError):
+                    app_qualification.verify_predecessor(db, "next", boot, local.app_plan(candidate, "c03"))
+        with pytest.raises(ValueError):
+            evidence.verify_single_close(report, prior["state"], c02=True)
+        assert db.total_changes == 0
 
 
 @pytest.mark.parametrize("rig", ["c02"], indirect=True)

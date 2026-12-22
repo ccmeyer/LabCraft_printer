@@ -63,7 +63,7 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
     pin_name = "INHIBITED_PARENT" if scope == "inhibited_pair" else scope.upper() + "_PARENT"
     key = str(uuid4())
     clock = [100.]
-    if c01 or c02:
+    if c01 or c02 or scope == "c03":
         pilot.corrected += b"[Perf] %u begin v=5 id=%lu\0[Perf] %u exit id=%lu\0"
         pilot.images[pilot.commit] = pilot.candidate = pilot.corrected
     digest = hashlib.sha256(pilot.corrected).hexdigest()
@@ -79,7 +79,7 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
     # A simulated bench has one parent regardless of the checkout running pytest.
     pins = dict(C01_PARENT=None, C02_PARENT=None, C03_PARENT=None, C04_PARENT=None, D12_PARENT=None, INHIBITED_PARENT=None)
     pins[pin_name] = parent
-    if c01 or c02:
+    if c01 or c02 or scope == "c03":
         pins.update(C01_IMAGE=digest, C01_STAMP=stamp, EXIT_REVIEW_BUILD=(digest, stamp),
                     C02_PRIOR_BUILD=(digest, stamp),
                     INHIBITED_RELEASE_STAMP=contract.pilot_build_stamp(pilot.release))
@@ -88,7 +88,9 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
                     INHIBITED_RELEASE_STAMP=contract.pilot_build_stamp(pilot.release))
     else:
         pins.update(INHIBITED_IMAGE=digest, INHIBITED_STAMP=stamp)
-    if app:
+    if scope == "c03":
+        pins["C03_PRIOR"] = dict(contract.C03_PRIOR, state=baseline, image=digest)
+    elif app:
         pins["C02_REVIEW"] = dict(contract.C02_REVIEW, state=baseline, image=digest)
         if scope == "d12":
             pins["C04_REVIEW"] = dict(contract.C04_REVIEW, state=baseline, image=digest)
@@ -245,7 +247,24 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
         def wait(self, timeout):
             active.clear()
             if len(state.ids) == (3 if c02 or app else 6):
-                if app:
+                if scope == "c03" and state.fault not in ("v3-log", "v4-log"):
+                    from tests.fakes.pressure_candidate import app_capture
+                    text = app_capture("C03", state.events, state.ids, boot=state.boot).decode()
+                    faults = {
+                        "exit-boot": (f"boot={state.boot} count=1", "boot=123 count=1"),
+                        "exit-active": ("count=0\n", "count=1\n"),
+                        "exit-session": (f"session={state.events[0]['session']} seq=13", "session=0 seq=13"),
+                        "exit-sequence": ("seq=13 ms=", "seq=9 ms="),
+                        "exit-ambient": ("prior=1638", "prior=764"),
+                        "exit-retirement": ("restored=2075 retired=1", "restored=2075 retired=0"),
+                        "exit-travel": ("target=500 end=500", "target=500 end=501"),
+                        "exit-waits": ("low=1 waits=50", "low=1 waits=49"),
+                    }
+                    if state.fault in faults:
+                        old, new = faults[state.fault]
+                        assert old in text
+                        text = text.replace(old, new, 1)
+                elif app:
                     from tests.fakes.pressure_log import app_fixture
                     from tests.fakes.pressure_shutdown import app_windows
                     raw, _ = app_fixture(state.ids, state.events, startup=scope != "c04")
@@ -665,6 +684,7 @@ def test_retired_pair_never_becomes_a_general_candidate(monkeypatch, pilot):
 
 
 def test_pair_image_does_not_extend_standalone_permissions(monkeypatch):
+    monkeypatch.setattr(contract, "C03_PARENT", None)
     image = contract.INHIBITED_IMAGE
     stamp = contract.INHIBITED_STAMP
     candidate = dict(commit="f"*40, build_stamp=stamp, sha256=image)
