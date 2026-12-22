@@ -4716,6 +4716,10 @@ class Controller(QObject):
         )
 
     def _emit_machine_workflow_interrupted(self, reason, *, notify_user=False):
+        # Gripper confirmation and motion errors can run a nested Qt event loop.
+        context = getattr(self, "_array_context", None)
+        if context and context.get("positioning"):
+            context["approach_interrupted"] = True
         payload = {
             "reason": str(reason or "machine_workflow_interrupted"),
             "notify_user": bool(notify_user),
@@ -6666,6 +6670,10 @@ class Controller(QObject):
         if failed_axis is not None:
             evidence["failed_axis"] = str(failed_axis)
         self._pending_motion_endpoint_evidence = evidence
+        context = getattr(self, "_array_context", None)
+        if context and context.get("positioning"):
+            # Even an intermediate safe-Z or a partial XY/Z move may be on the wire.
+            context["approach_motion_queued"] = True
         self._log_motion_endpoint_evidence(evidence)
         return copy.deepcopy(evidence)
 
@@ -10578,6 +10586,14 @@ class Controller(QObject):
 
     def move_to_location(self, name, direct=True, safe_y=False, x_offset: int = 0,z_offset: int = 0,manual=False,coords=None,override=False,ignore_safe_height=False,on_complete=None):
         """Move to the saved location."""
+        def move_error(message):
+            context = getattr(self, "_array_context", None)
+            if name == "pause" and context and context.get("positioning"):
+                # Cancel the accepted prefix before opening a modal error dialog.
+                context["approach_error"] = message
+            else:
+                self.error_occurred_signal.emit("Move Error", message)
+
         if self.profile.name != "legacy":
             safe_z = 35000
         else:
@@ -10603,12 +10619,12 @@ class Controller(QObject):
             original_target = self.model.location_model.get_location_dict(name)
 
         if original_target is None:
-            self.error_occurred_signal.emit("Move Error", f"Location '{name}' not found")
+            move_error(f"Location '{name}' not found")
             print(f"Move aborted: location '{name}' not found")
             return False
 
         if not isinstance(original_target, dict) or not all(axis in original_target for axis in ("X", "Y", "Z")):
-            self.error_occurred_signal.emit("Move Error", f"Location '{name}' has invalid coordinates")
+            move_error(f"Location '{name}' has invalid coordinates")
             print(f"Move aborted: location '{name}' has invalid coordinates: {original_target}")
             return False
 
@@ -10618,7 +10634,7 @@ class Controller(QObject):
             target['Y'] = int(target['Y'])
             target['Z'] = int(target['Z'])
         except (TypeError, ValueError, KeyError):
-            self.error_occurred_signal.emit("Move Error", f"Location '{name}' has non-numeric coordinates")
+            move_error(f"Location '{name}' has non-numeric coordinates")
             print(f"Move aborted: location '{name}' has non-numeric coordinates: {original_target}")
             return False
 
@@ -10665,7 +10681,7 @@ class Controller(QObject):
         def queue_safe_z(safe_z_value):
             print(f'Must move up to safe height before moving to {name} from {current_location}')
             if self.set_absolute_Z(safe_z_value, manual=manual, override=override) is False:
-                self.error_occurred_signal.emit('Move Error', 'Failed to move to safe Z height')
+                move_error('Failed to move to safe Z height')
                 return False
             return True
 
@@ -10680,7 +10696,7 @@ class Controller(QObject):
                 manual=manual,
                 override=override,
             ) is False:
-                self.error_occurred_signal.emit('Move Error', error_detail)
+                move_error(error_detail)
                 return False
             return True
 
@@ -10734,10 +10750,10 @@ class Controller(QObject):
             print(f'Must move up to safe height before moving to {name} from {current_location}')
             print("Must move to safe Y before moving to or from balance")
             if self.set_absolute_Y(15000, manual=manual, override=override) is False:
-                self.error_occurred_signal.emit('Move Error', 'Failed to move to safe Y height')
+                move_error('Failed to move to safe Y height')
                 return False
             if self.set_absolute_X(balance_safe_x, manual=manual, override=override) is False:
-                self.error_occurred_signal.emit('Move Error', 'Failed to move to target X for balance route')
+                move_error('Failed to move to target X for balance route')
                 return False
 
         if needs_plate_entry_dogleg:
@@ -10764,7 +10780,7 @@ class Controller(QObject):
             handler=final_location_handler,
             kwargs={'name': name}
         ) is False:
-            self.error_occurred_signal.emit('Move Error', 'Failed to move to target coordinates')
+            move_error('Failed to move to target coordinates')
             return False
 
         self.expected_location = name
@@ -12679,6 +12695,51 @@ class Controller(QObject):
             Controller._emit_optional(self, "dispense_recovery_changed")
         return approved
 
+    def _array_approach_interrupted(self, context):
+        return bool(
+            context.get("approach_interrupted")
+            or self.get_queue_clear_state()["state"] != "idle"
+            or not self._queue_clear_machine_is_connected()
+            or self.get_xy_motion_recovery_state() != "idle"
+            or getattr(self.machine, "regulator_motion_fault", None)
+            or getattr(self.machine, "_transport_fault_report", None)
+            or getattr(self.machine, "_disconnect_in_progress", False)
+            or getattr(self.machine, "_operator_pause", None)
+        )
+
+    def _cancel_array_approach(self, context):
+        """Abandon this launch only. No well, profile or acceleration change was queued."""
+        moved = context.get("approach_motion_queued", False)
+        if moved:
+            self.expected_location = None
+            self._pending_motion_endpoint_evidence = None
+            mm = self.model.machine_model
+            if callable(getattr(mm, "reset_home_status", None)):
+                mm.reset_home_status()
+                mm.home_status_signal.emit()
+        self._mark_evap_plate_dock_check_required("array_approach_failed")
+
+        # The gripper close alone may still be pending. Never countermand it by
+        # opening a loaded gripper, or take over an existing fault/clear workflow.
+        if not self._array_approach_interrupted(context) and not self.check_if_all_completed():
+            context["finalize_reason"] = "hard_abort"
+            self._request_array_terminal_queue_clear()
+
+        # A normal hard-abort finalizer would permanently abort the saved plan.
+        # Keep its checkpoint and the pre-launch idle/resume_ready state intact.
+        self._array_context = None
+        reason = context.get("approach_error", "Positioning at the pause waypoint was interrupted")
+        self._record_print_array_audit_event(
+            "print_array_approach_failed", "Print array positioning failed",
+            details={"reason": reason, "motion_queued": moved}, level="error",
+        )
+        self.error_occurred_signal.emit(
+            "Move Error",
+            f"{reason}. Printing did not start. Confirm the queue is clear and check "
+            "the gripper and plate before retrying."
+            + (" Position is uncertain. Home the motors before printing." if moved else ""),
+        )
+
     def print_array(
         self,
         *,
@@ -12691,6 +12752,8 @@ class Controller(QObject):
         Iterates through all wells with an assigned reaction and prints the 
         required number of droplets for the currently loaded printer head.
         '''
+        if (getattr(self, "_array_context", None) or {}).get("positioning"):
+            return
         if isinstance(getattr(self.machine, "regulator_motion_fault", None), dict):
             self.error_occurred_signal.emit(
                 "Print Array Unavailable", "Complete regulator recovery before printing."
@@ -13049,24 +13112,31 @@ class Controller(QObject):
                 "evap_plate_dock_check_reasons": list(dock_check.get("reasons") or []),
             },
         )
-        if request_kind == "resume":
-            self._record_print_array_audit_event(
-                "print_array_resumed",
-                "Print array resumed",
-                details={"transport_resumed": transport_resumed},
-            )
-        
+
+        context = self._array_context
+        context["positioning"] = True
         if self.close_gripper() is False:
+            context.pop("positioning")
             self.error_occurred_signal.emit(
                 'Print Array Error',
                 'Failed to queue the initial gripper close command',
             )
             self._complete_array_finalize("hard_abort")
             return
-        # self.wait_command()
 
-        self.move_to_location('pause',z_offset=-5000)
-        self.move_to_location('pause', ignore_safe_height=True)
+        def position(**kwargs):
+            return (self._array_context is context
+                    and not self._array_approach_interrupted(context)
+                    and self.move_to_location("pause", **kwargs) is True)
+
+        positioned = position(z_offset=-5000) and position(ignore_safe_height=True)
+        if self._array_context is not context:
+            return
+        if not positioned or self._array_approach_interrupted(context):
+            self._cancel_array_approach(context)
+            return
+        context.pop("positioning")
+        context.pop("approach_motion_queued", None)
         if not self._apply_array_run_acceleration():
             self._complete_array_finalize("hard_abort")
             return
@@ -13082,6 +13152,12 @@ class Controller(QObject):
         self._array_context["print_profile_enable_queued"] = True
 
         self._set_array_run_state("running")
+        if request_kind == "resume":
+            self._record_print_array_audit_event(
+                "print_array_resumed",
+                "Print array resumed",
+                details={"transport_resumed": transport_resumed},
+            )
         lookahead_added = self._fill_array_lookahead()
         if self.get_array_run_state() == "running":
             self._record_print_array_audit_event(

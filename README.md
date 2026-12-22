@@ -164,6 +164,19 @@ Focused hardware-free startup validation:
 
 ## Print-Array Pause and Queue-Clear Safety
 
+**Move Error during Print Array startup** means the printer could not complete
+the command sequence for the `pause` waypoint. This is a physical location.
+If either approach is refused, the app stops the launch before enabling the
+print profile or queuing a well. It preserves saved progress. The gripper may
+already be closed and earlier moves may have started.
+
+Keep clear until motion stops. Wait for a confirmed empty queue and resolve
+any fault or pending Clear. Check the loaded head, gripper and plate, and
+correct the reported positioning problem. If any approach motion was queued,
+use **Home** once safe and wait for fresh position readings. Confirm the
+evaporation plate is docked before deliberately starting or resuming the array.
+The app does not automatically open the gripper, park, home or retry.
+
 The full-height `Pause` button in the Connection group pauses command transport
 immediately and opens explicit actions. During an active print array, prefer
 `Finish Current Well and Stop`;
