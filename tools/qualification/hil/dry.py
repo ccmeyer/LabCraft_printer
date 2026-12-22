@@ -53,7 +53,7 @@ def _positive():
         yield change(port, "undo", working)
         # Bridge both directions via 2 psi to stay within the 3,000-count step limit.
         yield change(port, "rise", 3386, pause=port == "R")
-        yield change(port, "high", 6007)
+        yield change(port, "high", 5570)
         yield change(port, "reverse", 3386)
         yield change(port, "recover", working)
     yield change("P", "ambient", app.AMBIENT)
@@ -75,7 +75,7 @@ def issue_positive(controller, name):
     setter = {"P": controller.set_absolute_print_pressure, "R": controller.set_absolute_refuel_pressure}[port]
     working = 1.0 if port == "P" else 0.5
     psi = {"working": working, "low": 0.30, "return": working, "trim": working + 0.01,
-           "undo": working, "rise": 2.0, "high": 5.0, "reverse": 2.0, "recover": working,
+           "undo": working, "rise": 2.0, "high": 4.5, "reverse": 2.0, "recover": working,
            "ambient": 0.0}[label]
     return setter(psi)
 
@@ -118,7 +118,7 @@ def describe(recipe):
     profile = recipe.name
     result = recipe.preview()
     result.update(source=SOURCE, authority="offline only", provisional=True,
-                  revision=2 if "D02" in profile else 1,
+                  revision=3 if "D02" in profile else 1,
                   observations=["app UART", "synthetic status samples on a virtual clock"],
                   sessions=1, controls=[])
     if profile == "D03":

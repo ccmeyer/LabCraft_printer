@@ -229,7 +229,7 @@ def app_pressure_preview(action, image):
 C02_CONFIRMATION = "I authorize a read-only watchdog option check and one attended open-air C02 at 20 Hz on LC-001"
 APP_CASES = {"c03": "attended-startup", "c04": "attended-sustained", "d12": "attended-dry-regulators"}
 APP_PLAN_SHA256 = {
-    "d12": "a05b26bafe27921138f0bc71be86c8e81682f59ba668620d56cf52f95da8fdfe",
+    "d12": "78558cfbc1802a8d2683395e35ac4bf1b6830ff31c0c0fac79e1440662903cab",
     "c03": "580a74f615e576beb1396fa7fde3c2207e64c97304b27213f2c017cda698f9d2",
     "c04": "d08b6c7ce082e6998cc5243d12750fa3ecedca08178c2b92aecc15ed4ed91ee6",
 }
@@ -237,7 +237,7 @@ APP_OBSERVER_S = 1150
 D12_WORKER_S = 450  # 375 s of stages plus connection, shutdown and process overhead.
 D12_OBSERVER_S = 1260
 APP_CONFIRMATIONS = {
-    "d12": "I authorize a read-only watchdog option check and one attended dry D01 and D02 session with setpoints up to 5 psi on LC-001",
+    "d12": "I authorize a read-only watchdog option check and one attended dry D01 and D02 session with setpoints up to 4.5 psi on LC-001",
     "c03": "I authorize a read-only watchdog option check and one attended C03 startup and dry refuel vacuum to -1 psi on LC-001",
     "c04": "I authorize a read-only watchdog option check and one attended 200-pair open-air C04 at 20 Hz on LC-001",
 }
@@ -699,16 +699,16 @@ def app_plan(candidate, scope):
                           "app connect and home both regulators", work, "stop, shutdown and vent",
                           "same-boot SAFE witness and drain", "restore release + SAFE + independent status"])
     if scope == "d12":
-        identity.update(revision=2, check="check_dry_regulators", check_revision=2)
+        identity.update(revision=3, check="check_dry_regulators", check_revision=2)
         plan.update(pairs=0, observer_s=D12_OBSERVER_S,
                     fixture=("Both regulators powered, free to home, initially ambient, switches released, "
-                             "both dry paths approved for 5 psi setpoints with transient margin, "
+                             "both dry paths approved for 4.5 psi setpoints with transient margin, "
                              "confirmed pressure stop limits and safe venting, no heads or reagent, "
                              "empty gripper, unchanged wiring, sensors and CP2102, clear travel, "
                              "safe reset, no viewers, attended with E-stop"),
                     sequence=["verify owner-reviewed C04 and restoration", "watchdog option reads", "idle SAFE",
                               "D01 dual home, reset print, reset refuel, dual home at ambient",
-                              "D02 enable, hold 1.0/0.5 psi for 15 s, exercise 0.30 to 5 psi and trims",
+                              "D02 enable, hold 1.0/0.5 psi for 15 s, exercise 0.30 to 4.5 psi and trims",
                               "pause during refuel correction to 2 psi, resume once, complete progression",
                               "return to ambient, disable, shutdown and vent", "same-boot SAFE witness and drain",
                               "restore release + SAFE + independent status"])

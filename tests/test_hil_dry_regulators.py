@@ -88,7 +88,7 @@ def test_combined_boundary_and_immediate_controls(runs):
         i = "PR".index(axis)
         changes = [s for s in plateaus if s["stage"].endswith("-" + axis)]
         targets = [s["targets"][i] for s in changes]
-        assert targets == [working, 1900, working, trim, working, 3386, 6007, 3386, working, 1638]
+        assert targets == [working, 1900, working, trim, working, 3386, 5570, 3386, working, 1638]
         assert all(abs(b - a) <= 3000 for a, b in zip(targets, targets[1:]))
         assert changes[3]["end_steps"] == changes[2]["end_steps"]  # Exact trim can be in tolerance.
     raw = events(runs, profile)
@@ -117,6 +117,7 @@ def test_real_dialog_restores_width_then_exits_directly(runs):
     ("D02", "rise-R", "no-resume"), ("D02", "rise-R", "already-settled"),
     ("D02", "rise-R", "paused-fault"), ("D02", "rise-R", "pause-outside"),
     ("D02", "reverse-P", "direction"), ("D02", "reverse-R", "peer"),
+    ("D02", "high-P", "old-high"), ("D01+D02", "high-R", "old-high"),
     ("D02", "high-R", "clamped"), ("D02", "trim-P", "ignored-trim"),
     ("D02", "rise-R", "missed-window"), ("D02", "working-R", "short"),
     ("D02", "high-P", "late"), ("D02", "ambient-R", "excursion"),
@@ -146,6 +147,10 @@ def test_corrupt_raw_observations_are_refused(runs, name, stage, fault):
         raw.remove(rows[1])
     elif fault == "old-reader":
         pos[0]["generation"] = "previous"
+    elif fault == "old-high":
+        tx, = [e for e in rows if e["kind"] == "tx"]
+        assert tx["command"][1] == 5570
+        tx["command"][1] = 6007
     elif fault == "ignored-trim":
         for e in samples:
             e["Tar_print"] = 2512

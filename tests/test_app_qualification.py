@@ -163,7 +163,10 @@ def test_single_app_and_timed_replay(app, pilot, tmp_path, monkeypatch):
     if scope == "d12":
         assert app.plan["recorder"] == 5 and app.plan["pairs"] == 0
         assert app.plan["items"][0]["hil"]["check_revision"] == 2
-        assert "5 psi setpoints with transient margin" in app.plan["fixture"]
+        assert "4.5 psi setpoints with transient margin" in app.plan["fixture"]
+        assert app.plan["items"][0]["hil"]["revision"] == 3
+        assert [e["command"] for e in app.events if e["kind"] == "tx" and e["case"].startswith("high-")] == [
+            ["ABSOLUTE_PRESSURE_P", 5570, 0, 0], ["ABSOLUTE_PRESSURE_R", 5570, 0, 0]]
         assert receipt["assessment"]["mcu_per_host"] == 1.0 and "exit" not in receipt["assessment"]
     if scope == "c03":
         assert app.plan["recorder"] == 5
@@ -244,6 +247,16 @@ def test_exclusive_grant_and_replay(app, pilot):
     other = "c03" if scope == "c04" else "c04"
     via_pi = pilot.worker["session_grant"]
     assert via_pi(request) == contract.candidate_grant(request, 1)
+    if scope == "d12":
+        grant = request["attended_confirmation"]
+        assert "setpoints up to 4.5 psi" in grant
+        with pytest.raises(ValueError):
+            via_pi(dict(request, attended_confirmation=grant.replace("4.5 psi", "5 psi")))
+        stale = deepcopy(request)
+        stale["d12"]["plan"]["items"][0]["hil"].update(
+            revision=2, plan_sha256="a05b26bafe27921138f0bc71be86c8e81682f59ba668620d56cf52f95da8fdfe")
+        with pytest.raises(ValueError):
+            via_pi(stale)
     for mutation in ({"action": contract.APP_CASES[scope]}, {"attended_confirmation": contract.APP_CONFIRMATIONS[other]},
                      {"operator": "  "}, {other: request[scope]}, {"c02": request[scope]}, {"pressure_trains": 1},
                      {"attended_2104_id": app.key}, {"production_service_id": app.key},

@@ -60,7 +60,7 @@ $run.stages | Format-Table stage,retired,end_steps,hold_ms
 | Profile | Simulated sequence | What replay checks |
 | --- | --- | --- |
 | D01 | Home both, reset print, reset refuel, home both again. | Home ends at 250 per axis. Each individual reset ends at 500 with the peer stationary. |
-| D02 | Hold 1.0/0.5 psi for 15 virtual seconds. Exercise each port at 0.30 psi, a +0.01 working correction and 5 psi via 2 psi in both directions, then return to ambient. | Exact targets, direction, peer stability, and Pause then Resume while refuel is still approaching 2 psi. A small correction within tolerance need not move the motor. |
+| D02 | Hold 1.0/0.5 psi for 15 virtual seconds. Exercise each port at 0.30 psi, a +0.01 working correction and 4.5 psi via 2 psi in both directions, then return to ambient. | Exact targets, direction, peer stability, and Pause then Resume while refuel is still approaching 2 psi. A small correction within tolerance need not move the motor. |
 | D01+D02 | Share D01's verified second home as D02's starting point. | One app connection and 28 queued commands. Pause and Resume consume no queue numbers. The target stays pending with both regulators paused and retires after Resume. A failed D01 blocks enable. |
 | D03 | Use the real offscreen Printer Head Recovery dialog. Hold −1 psi with print at 0.75 psi, then Restore/Close and disable. | Confirm at least 60 virtual seconds after settling. Restore the saved 3,000 µs width before direct exit to the saved +0.5 psi target. C03's separate ambient command would fail here. |
 
@@ -138,7 +138,9 @@ independent observations and the fixture.
 The [D12 procedure](../../../docs/pi_development_workflow_plan.md#combined-d01-and-d02-on-lc-001)
 uses the fixed D01+D02 recipe and controller calls above. It has its own
 single-use permit and [Pressure v5 evidence](../../../docs/hil_9o_d12.md). The simulation CLI cannot issue
-the permit. The shared digest includes stage order, deadlines, exact UART
+the permit. [HIL-9P](../../../docs/hil_9o_d12.md#hil-9p-setpoints) uses recipe
+revision 3 with a high target of 5,570 counts per port. Replay rejects the
+earlier 5 psi run. The shared digest includes stage order, deadlines, exact UART
 commands, hold length and placement of both immediate controls. The actual
 application session and its fresh evidence must match the approved grant.
 

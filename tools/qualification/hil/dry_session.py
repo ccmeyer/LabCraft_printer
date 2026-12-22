@@ -63,7 +63,7 @@ def trial():
     require(__debug__, "Disabled dry qualification checks")
     action = contract.APP_CASES["d12"]
     case = DryCase("dry-regulators", "head-free dry regulators", dry.plan, check_dry_regulators, action,
-                   revision=2, check_revision=2)
+                   revision=3, check_revision=2)
     plan = case.plan()
     require(action == "attended-dry-regulators" and plan.fixture == case.fixture
             and dry.plan_digest(plan) == contract.APP_PLAN_SHA256["d12"]
