@@ -50,8 +50,11 @@ microseconds. Empty intervals have a count of zero and null statistics.
 Windows rehearsal uses mock transport and disposable experiments. It
 covers the loaded-head approach, four tracked wells, history traffic,
 Pause at completion and final parking. A separate simulated refusal
-checks each approach move. The resource reader is offline only. Rack
-transfer and powered operation remain outside this rehearsal.
+checks each approach move. The resource reader is offline only.
+
+[HIL-9X](../../../docs/hil_9x_rack_array.md) adds simulated slot 1 pickup
+and return around the four wells. Use the strict run in the guide for
+the unresolved interruption cases. Keep powered rack tests on hold.
 
 ## Dry regulator rehearsals
 

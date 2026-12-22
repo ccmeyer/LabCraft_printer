@@ -1622,7 +1622,10 @@ cannot qualify a real task lifetime or a powered array.
 [HIL-9U](hil_9u_array_fixture.md) records the proposed loaded water
 fixture. [HIL-9W](hil_9w_array_integration.md) integrates both application
 fixes and exercises the command and route checks in Windows simulations
-only. The rehearsal starts with the head already assigned to the gripper.
+only. That rehearsal starts with the head already assigned to the gripper.
+[HIL-9X](hil_9x_rack_array.md) exercises pickup from position 1, printing,
+park and return in Windows simulation. Keep powered rack work on hold
+pending correction and verification of interrupted transfers.
 
 ### Dry regulator rehearsal boundary
 

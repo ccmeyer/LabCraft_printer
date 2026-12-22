@@ -919,6 +919,9 @@ history lookup on Windows. It provides no Pi command or physical grant.
 Print Array startup and parking with the proposed water fixture.
 [HIL-9W](docs/hil_9w_array_integration.md) integrates the Pause and
 positioning fixes and tests the complete four-well sequence offline.
+[HIL-9X](docs/hil_9x_rack_array.md) starts with a simulated Water head
+in rack position 1 and checks pickup, printing, park and return.
+The interruption tests reproduce unsafe transfers. Hold powered rack work.
 
 For Windows-only D01–D03 simulations, see the
 [dry regulator rehearsals](tools/qualification/hil/README.md#dry-regulator-rehearsals).
