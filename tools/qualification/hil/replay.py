@@ -170,6 +170,15 @@ def observations(plan, events, checks, session, *, synthetic):
     perf = Performance(tuple(session["starts"]), gap("phase"), gap("pulseP"), gap("pulseR"))
     generation = next(e["generation"] for e in events if e["kind"] == "status")
     run = Run(events[0]["session"], generation, windows, perf)
+    peaks, review = screen_timing(session, peaks, synthetic=synthetic)
+    if plan.action == reference.SUSTAINED and perf.adjacent.mean_us * 95 > 30852 * 100:
+        review.append(f"Alternating mean {perf.adjacent.mean_us} us exceeds 5% rate loss threshold")
+    return run, peaks, review
+
+
+def screen_timing(session, peaks, *, synthetic):
+    """Apply the common app timing budgets separately from workload-specific rate checks."""
+    gaps = session["intervals"]
     # Screening only, separate from the mandatory minima and counts enforced
     # by pressure_performance_log.verify. No tuning of runtime limits here.
     limits = dict(phase=75000, pulseP=110000, pulseR=110000, freshP=15000, freshR=15000,
@@ -185,9 +194,7 @@ def observations(plan, events, checks, session, *, synthetic):
     peaks.update({key: value["max_us"] for key, value in gaps.items() if value["n"]})
     review = [f"{key} peak {peaks[key]} us exceeds {limit} us" for key, limit in limits.items()
               if key in peaks and peaks[key] > limit]
-    if plan.action == reference.SUSTAINED and perf.adjacent.mean_us * 95 > 30852 * 100:
-        review.append(f"Alternating mean {perf.adjacent.mean_us} us exceeds 5% rate loss threshold")
-    return run, peaks, review
+    return peaks, review
 
 
 def assess(case, plan, events, checks, measured, *, synthetic, drain_s=None, legacy_fixture=False):

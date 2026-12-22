@@ -896,6 +896,9 @@ $candidate = git rev-parse HEAD
 .\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host offline.invalid --run-id ([guid]::NewGuid().ToString()) --c02-candidate $candidate --dry-run
 ```
 
+[HIL-9T](docs/hil_9t_four_wells.md) rehearses four tracked wells and
+history lookup on Windows. It provides no Pi command or physical grant.
+
 For Windows-only D01–D03 simulations, see the
 [dry regulator rehearsals](tools/qualification/hil/README.md#dry-regulator-rehearsals).
 They use a synthetic peer and have no Pi action. [HIL-9C](tools/qualification/hil/README.md#d03-vacuum-recovery-replay)

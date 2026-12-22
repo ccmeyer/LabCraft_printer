@@ -1613,6 +1613,13 @@ on the exact Pressure v5 image from HIL-9H. Preserve the original v4
    [original transaction procedure](#pi-session-ownership-expiry-and-reconnect).
    Unverified restoration blocks both applications.
 
+### Four-well rehearsal boundary
+
+[HIL-9T](hil_9t_four_wells.md) checks synthetic four-well commands,
+checkpoints, Pause/Resume, queued status, history and v5 resource evidence.
+Keep D04, F03 and F04 outside the live wrappers. Simulated D05 observations
+cannot qualify a real task lifetime or a powered array.
+
 ### Dry regulator rehearsal boundary
 
 The [HIL-9A profiles](../tools/qualification/hil/README.md#dry-regulator-rehearsals)

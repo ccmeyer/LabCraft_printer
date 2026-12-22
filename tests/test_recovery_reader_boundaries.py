@@ -41,10 +41,12 @@ def test_receipt_presence_requires_a_field_boundary():
             assert mfr.parse_tlv_payload(prefix + receipt[:size])["Dispense_result"] is None
 
 
-def _status(result, chunk, *, receipt_field=None):
+def _status(result, chunk, *, receipt_field=None, completed=None, position=(0, 0, 0), paused=False):
     """Comm.cpp status fields. Only chunk 0 carries queue depth."""
     session, seq = struct.unpack_from("<II", result)
-    completed = seq if result == FULL else seq - 1
+    retired = seq if completed is None else completed
+    if completed is None:
+        completed = seq if result == FULL else seq - 1
 
     motion = struct.pack("<7B6I", 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, session, 0, 0)
     # The other telemetry fields have their normal wire lengths.
@@ -56,16 +58,18 @@ def _status(result, chunk, *, receipt_field=None):
                  + zeros(range(0x32, 0x35), 2) + zeros(range(0x70, 0x76), 4)
                  + zeros((0x50,), 4))
     else:
-        extra = (zeros(range(0x20, 0x28), 4) + zeros(range(0x60, 0x63), 4)
+        xyz = b"".join(_tlv(0x20 + i, struct.pack("<i", v)) for i, v in enumerate(position))
+        extra = (xyz + zeros(range(0x23, 0x28), 4) + zeros(range(0x60, 0x63), 4)
                  + zeros((0x63,), 2) + zeros((0x64,), 4) + zeros((0x40, 0x41), 2)
                  + zeros((0x80, 0x81), 4))
     counters = b"".join(_tlv(tag, struct.pack("<I", value))
                         for tag, value in ((0x52, seq), (0x51, completed),
-                                           (0x53, seq), (0x54, seq), (0x55, 0)))
+                                           (0x53, seq), (0x54, retired), (0x55, 0)))
     stack = zeros((0x90,), 2) + zeros((0x91,), 1) + zeros((0x92,), 4)
     if receipt_field is None:
         receipt_field = _tlv(0x59, result)
-    return _frame(bytes([mfr.CMD_STATUS]) + extra + counters + zeros((0x56, 0x57), 1)
+    return _frame(bytes([mfr.CMD_STATUS]) + extra + counters + zeros((0x56,), 1)
+                  + _tlv(0x57, bytes([paused]))
                   + _tlv(0x58, motion) + stack + receipt_field)
 
 

@@ -1,0 +1,276 @@
+"""Strict offline replay of one fixed-height, four-well app trace. No hardware entry point."""
+
+from collections import deque
+from math import isfinite
+
+from . import array_resources
+from .batch import require
+from .tracked import Dispatch
+
+
+class PauseViolation(ValueError):
+    """The app transmitted more work between Pause and Resume."""
+
+
+def _traffic(events, recipe):
+    """Replay the real bounded reads, including a suffix awaiting the next read."""
+    import Machine_FreeRTOS as mcu
+
+    decoder = mcu._SerialFrameBuffer()
+    queue = deque()
+    received = delivered = unread = previous = last_rx = 0
+    for event in events:
+        at, kind, value = event.at, event.kind, event.value
+        require(type(at) is int and at >= previous and at > 0, "Invalid event clock")
+        previous = at
+        if kind == "read":
+            raw, remaining = value
+            require(type(raw) is bytes and raw and type(remaining) is int and remaining >= 0
+                    and len(raw) + remaining >= unread, "Lost burst suffix")
+            unread = remaining
+            batch = decoder.feed(raw, at)
+            require(decoder.stats["last_rejection_ns"] is None, "UART framing loss")
+            received += len(batch)
+            queue.extend(batch)
+        elif kind == "delivery":
+            generation, number, rx = value
+            delivered += 1
+            require(queue and generation == recipe.generation and type(number) is int and number == delivered,
+                    "Missing or stale callback")
+            payload, arrival = queue.popleft()
+            require(type(rx) is int and arrival <= rx <= at and rx >= last_rx, "Invalid receive timestamp")
+            require(not last_rx or rx-last_rx < 2_500_000_000, "Serial silence")
+            last_rx = rx
+            yield at, "frame", (payload, rx)
+        elif kind == "write":
+            frame, saved, generation, count, processed, buffered, backlog = value
+            require((generation, count, processed, buffered, backlog) ==
+                    (recipe.generation, received, delivered, len(decoder.data), unread), "Wrong reader snapshot")
+            require(not (unread or decoder.data or queue) and last_rx and at-last_rx < 2_500_000_000,
+                    "Transmission during backlog or silence")
+            yield at, kind, (frame, saved)
+        else:
+            require(kind != "frame", "Unverified frame")
+            if kind in ("saving", "credit", "saved"):
+                require(not (unread or decoder.data or queue), "Credit with unread evidence")
+            yield at, kind, value
+    require(not (queue or unread or decoder.data), "Undelivered array evidence")
+
+
+def _validate(recipe):
+    plan, doc, wells = recipe.initial.decode()
+    names = [name for name, _ in recipe.targets]
+    coords = [xyz for _, xyz in recipe.targets]
+    require(len(names) == len(set(names)) == len(set(coords)) == 4 and
+            all(len(p) == 3 and all(type(v) is int for v in p) for p in coords)
+            and len({p[2] for p in coords}) == 1, "Expected four distinct mapped targets at one height")
+    require(set(names) == {w.well_id for w in plan.wells} and
+            all([(d.stock_id, d.target_dispenses) for d in w.dispenses if d.target_dispenses] ==
+                [(recipe.stock, 10)] for w in plan.wells), "Wrong finalized allocations")
+    require(not (doc.intents or doc.reviews or doc.last_dispense) and
+            all(wells[n]["reagents"][recipe.stock]["added_droplets"] == 0 for n in names),
+            "Expected a fresh four-well experiment")
+    require(recipe.generation and all(type(n) is int and 0 < n < 2**32 for n in (recipe.session, recipe.hello)),
+            "Missing array identity")
+
+
+def _status(payload, session):
+    import Machine_FreeRTOS as mcu
+
+    status = mcu.parse_tlv_payload(payload)
+    tags = mcu.parse_tlvs(payload)
+    require(sum(2 + len(v) for v in tags.values()) == len(payload), "Malformed or duplicate status fields")
+    motion = status.get("Regulator_motion") or {}
+    require(motion.get("session") == session and motion.get("fault_id") == 0
+            and status.get("Pause_watermark_reached") == 0 and status.get("Transport_paused") in (0, 1),
+            "Fault or invalid transport status")
+    first = "cmd_depth" in status
+    require(first != ("X" in status) and (first or all(k in status for k in ("Y", "Z"))),
+            "Missing position or queue chunk")
+    fields = ("Current_command", "Last_completed", "Last_accepted", "Last_retired")
+    counters = tuple(status.get(key) for key in fields)
+    require(all(type(c) is int for c in counters), "Missing retirement counters")
+    receipt = tags.get(mcu.TAG_DISPENSE_RESULT)
+    require(receipt is None or status.get("Dispense_result"), "Malformed receipt")
+    return status, int(not first), counters, receipt
+
+
+def printing(recipe, events, reopened):
+    """Check dispatch, pause and disk continuity independently of the history worker."""
+    import Machine_FreeRTOS as mcu
+
+    _validate(recipe)
+    writes = deque()
+    ack = deque()
+    outcomes, deliveries, ack_times, arrivals = [], [], [], []
+    chunks = [0, 0]
+    prior = recipe.initial
+    pending = save = credit = pause = resumed = confirmed = None
+    frontier = last_chunk = None
+    released = False
+    for at, kind, value in _traffic(events, recipe):
+        if kind == "write":
+            frame, saved = value
+            require(type(frame) is bytes and len(frame) >= 10, "Truncated command")
+            code = frame[2]
+            if code == mcu.CMD_MAP["PAUSE"]:
+                require(pending and pending["index"] == 1 and not pause and not ack
+                        and frame == mcu.build_frame(code, 0, p1=0, p2=0, p3=0), "Unexpected Pause")
+                pause = at
+                continue
+            if code == mcu.CMD_MAP["RESUME"]:
+                require(confirmed and not resumed and frame == mcu.build_frame(code, 0, p1=0, p2=0, p3=0),
+                        "Resume without confirmed Pause")
+                resumed = at
+                continue
+            if pause and not released:
+                raise PauseViolation("Next array command transmitted during Pause")
+            require(frontier is not None and not pending and len(outcomes) < 4, "Premature or extra dispatch")
+            index = len(outcomes)
+            name, position = recipe.targets[index]
+            if not writes:
+                writes.append(("ABSOLUTE_XY", position[0], position[1], 30000))
+                if not index:
+                    writes.append(("WAIT", 200, 0, 0))
+                writes.append(("DISPENSE", 10, 20, recipe.session))
+            op, a, b, c = writes.popleft()
+            frontier += 1
+            require(frame == mcu.build_frame(mcu.CMD_MAP[op], frontier, p1=a, p2=b, p3=c),
+                    "Wrong command, order, sequence, endpoint or settings")
+            ack.append((frontier, at))
+            if op == "DISPENSE":
+                plan, doc, wells = saved.decode()
+                old_plan, old, baseline = prior.decode()
+                require(plan == old_plan and doc.session_id == old.session_id and wells == baseline
+                        and doc.last_dispense == old.last_dispense and not doc.reviews and len(doc.intents) == 1,
+                        "Dispatch broke checkpoint continuity")
+                intent, = doc.intents
+                require(intent.dispense and intent.dispense.session == recipe.session
+                        and (intent.well_id, intent.command_seq32, intent.commanded_droplets, intent.baseline_added) ==
+                        (name, frontier, 10, 0), "Wrong active intent")
+                pending = dict(index=index, name=name, position=position, tx=at, before=saved,
+                               receipts=[], endpoint=False, retired=None)
+            continue
+        if kind == "frame":
+            payload, rx = value
+            deliveries.append(at-rx)
+            if payload[0] == mcu.CMD_QUEUE_ACK:
+                require(ack, "Unexpected ACK")
+                seq, tx = ack.popleft()
+                result = mcu.SerialReader._parse_ack(payload)
+                require(result["seq32"] == seq and result["seq8"] == seq % 256
+                        and result["ack_result"] == "accepted" and tx <= rx, "Wrong queue ACK")
+                ack_times.append(rx-tx)
+                continue
+            require(payload[0] == mcu.CMD_STATUS, "Unexpected controller frame")
+            status, chunk, counters, raw = _status(payload[1:], recipe.session)
+            require(last_chunk != chunk, "Repeated status chunk")
+            last_chunk = chunk
+            chunks[chunk] += 1
+            arrivals.append(rx)
+            if frontier is None:
+                frontier = counters[0]
+                require(counters == (frontier,) * 4 and status.get("cmd_depth") == 0 and raw is None,
+                        "Missing idle entry")
+            if status["Transport_paused"]:
+                require(pause and not resumed and rx >= pause and counters[0] == counters[2] == frontier
+                        and counters[1] == counters[3] and counters[1] in (frontier-1, frontier),
+                        "Unexpected paused status")
+                confirmed = confirmed or at
+            else:
+                require(not confirmed or resumed, "Pause released without Resume")
+                if resumed and rx >= resumed:
+                    released = True
+            if raw:
+                require(pending and not ack and counters == (frontier,) * 4 and pending["tx"] <= rx
+                        and (chunk or status.get("cmd_depth") == 0),
+                        "Unexpected receipt or missing retirement")
+                pending["receipts"].append(raw)
+                pending["retired"] = pending["retired"] or at
+                if chunk:
+                    require(tuple(status[k] for k in "XYZ") == pending["position"], "Wrong reported endpoint")
+                    pending["endpoint"] = True
+            continue
+        if kind == "saving":
+            require(pending and value == pending["name"] and pending["retired"] and not save,
+                    "Save without retirement")
+            save = at
+        elif kind == "credit":
+            require(save and not credit, "Missing save or duplicate credit")
+            credit = value
+        elif kind == "saved":
+            require(save and credit and pending and pending["endpoint"], "Missing credit, endpoint or save")
+            after = value
+            run = Dispatch(pending["before"], after, tuple(pending["receipts"]), (credit,), 0).replay()
+            require(run.observed.added == 10 and run.observed.completion_credits == 1,
+                    "Expected one durable ten-pair credit")
+            outcomes.append(dict(well=pending["name"], sequence=frontier, tx=pending["tx"],
+                                 retired=pending["retired"], saved=at, save_ns=at-save,
+                                 receipt_count=len(pending["receipts"])))
+            pending, save, credit, prior = None, None, None, after
+        else:
+            require(kind in ("beat", "lookup", "result", "cancel", "error", "stale"), "Unknown event")
+    require(not (writes or pending or ack or save) and len(outcomes) == 4 and all(chunks),
+            "Unfinished array or missing status")
+    require(pause and confirmed and resumed and released and pause <= confirmed <= resumed <= outcomes[2]["tx"],
+            "Missing Pause/Resume")
+    require(reopened.decode() == prior.decode(), "Reopened experiment differs from saved progress")
+    for current, following in zip(outcomes, outcomes[1:]):
+        current["next_ns"] = following["tx"] - current["saved"]
+    return dict(wells=outcomes, sent=chunks, pause_ns=resumed-pause, confirmation_ns=confirmed-pause,
+                between_wells=outcomes[1]["retired"] <= resumed,
+                delivery_ns=deliveries, ack_ns=ack_times,
+                status_ns=[b-a for a, b in zip(arrivals, arrivals[1:])])
+
+
+def history(events, wells):
+    """Keep missed overlap separate from a failed print. No synthetic Pi deadlines."""
+    names = deque(("idle", "busy", "repeat", "cancel", "refresh"))
+    jobs, pending = {}, None
+    beats = [e.at for e in events if e.kind == "beat"]
+    for e in events:
+        if e.kind == "lookup":
+            require(not pending and names and e.value == names.popleft(), "Wrong history job order")
+            pending = e
+        elif e.kind == "cancel":
+            require(pending and pending.value == "cancel", "Wrong cancelled job")
+            pending = None
+        elif e.kind == "result":
+            name, metrics, published = e.value
+            require(pending and name == pending.value and name != "cancel" and published is (name == "refresh"),
+                    "Stale or premature publication")
+            require(all(metrics.get(k) == n for k, n in
+                        (("summary_reads", 96), ("validations", 96), ("index_reads", 1), ("unusable", 0)))
+                    and all(isfinite(metrics[k]) and metrics[k] >= 0 for k in ("validation_ms", "lookup_ms")),
+                    "Incomplete history validation")
+            start = pending.at
+            done = metrics["worker_done_ns"]
+            require(type(done) is int and start <= done <= e.at, "Wrong history worker clock")
+            ticks = [start, *(t for t in beats if start < t < e.at), e.at]
+            require(len(ticks) > 2, "Missing Qt heartbeat")
+            if name == "idle":
+                require(e.at < wells[0]["tx"], "Missing idle lookup")
+            if name == "busy":
+                require(any(start <= w["tx"] <= w["retired"] <= e.at and w["tx"] < done for w in wells)
+                        and any(start < t.at < done and t.kind == "delivery" for t in events),
+                        "Missing history overlap with active printing")
+            jobs[name] = dict(**metrics, duration_ns=e.at-start, publication_ns=e.at-done, heartbeat_gap_ns=max(
+                b-a for a, b in zip(ticks, ticks[1:])))
+            pending = None
+        elif e.kind in ("stale", "error"):
+            raise ValueError("Stale or failed history job")
+    require(not pending and not names, "Missing history observations")
+    return jobs
+
+
+def assess(recipe, events, reopened, *, pressure=None):
+    """Both variants share the app replay. Neither result can qualify physical operation."""
+    events = tuple(events)
+    run = printing(recipe, events, reopened)
+    jobs = history(events, run["wells"])
+    resources = None
+    if pressure is not None:
+        require(len(pressure["runs"]) == 3 and pressure["runs"][1] == recipe.hello, "Wrong recorder HELLO")
+        resources = array_resources.resources(**pressure, sent=run["sent"])
+    return dict(printing=run, history=jobs, resources=resources, admitted=False, physical_qualification=False,
+                open_checks=[] if run["between_wells"] else ["Pause at the completed well boundary"])

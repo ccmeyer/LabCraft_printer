@@ -225,7 +225,8 @@ def verify(path, runs, *, open_air=False, export_points=False, app_pairs=None, r
                    recorder_version=recorder_version, recorder_build=recorder_build, exit_reader=None)
 
 
-def _decode(path, runs, *, open_air, export_points, app_pairs, recorder_version, recorder_build, exit_reader):
+def _decode(path, runs, *, open_air, export_points, app_pairs, recorder_version, recorder_build, exit_reader,
+            four_wells=False):
     """Shared stream grammar. Only the v5 reader supplies EXIT expectations."""
     if (recorder_version == 5) != (exit_reader is not None):
         raise ValueError("Missing or unexpected EXIT reader")
@@ -243,7 +244,11 @@ def _decode(path, runs, *, open_air, export_points, app_pairs, recorder_version,
         if (any(type(r) is not int or not 0 < r < 2**32 for r in runs)
                 or (open_air and (len(runs) < 3 or len(runs) % 2 == 0 or not export_points))):
             raise ValueError("Invalid recorder identities or workload")
-    if app_pairs is not None and (type(app_pairs) is not int or app_pairs not in (0, 200)
+    # Only the offline array observer selects four separate tracked commands.
+    # The existing public readers still accept exactly their original recipes.
+    if four_wells and (recorder_version != 5 or app_pairs != 40):
+        raise ValueError("Expected four tracked ten-pair commands on Pressure v5")
+    if app_pairs is not None and (type(app_pairs) is not int or app_pairs not in ((40,) if four_wells else (0, 200))
                                   or open_air or export_points or len(runs) != 3):
         raise ValueError("Invalid pressure app workload")
     data = path if isinstance(path, bytes) else path.read_bytes()
@@ -365,10 +370,16 @@ def _decode(path, runs, *, open_air, export_points, app_pairs, recorder_version,
                 raise ValueError("Rejected or missing pressure samples")
             if train and any(points[-1][key] <= points[1][key] for key in ("n0", "n1")):
                 raise ValueError("No pressure sampling progress during trace export")
-            windows = read_windows(take, identity, pairs, starts, gaps, tails)
+            if four_wells and app_work:
+                # Ordinary tens leave PressurePeaks disabled. Starts and
+                # intervals are still measured. Only receipts prove completion.
+                take(r"peaks pairs=0 done=0 over=0,0,0")
+                windows = {}
+            else:
+                windows = read_windows(take, identity, pairs, starts, gaps, tails)
             if recorder_version >= 4 and train:
                 check_train(shutdown, points, windows, gaps)
-            if recorder_version >= 4 and app_work and pairs:
+            if recorder_version >= 4 and app_work and pairs and not four_wells:
                 check_sustained(shutdown, windows, gaps)
             if (not updates or not low * 1000 <= mean * 1000 + fraction <= high * 1000
                     or (pairs and critical["admission"][0] < 2 * pairs)):
@@ -389,16 +400,22 @@ def _decode(path, runs, *, open_air, export_points, app_pairs, recorder_version,
                                  attempts=[attempts_a, attempts_b], sent=[sent_a, sent_b],
                                  critical_max_us={key: timing[1] for key, timing in critical.items()})
         if app_pairs is not None:
+            if four_wells:
+                if retired or words or not 0 < scan <= 0xffffffff or not 0 < int(elapsed) <= 0xffffffff:
+                    raise ValueError("Unexpected imaging worker or invalid array scan")
+                summaries[-1].update(heap_bytes=heap, retired_flash_tasks=retired)
             count = app_pairs if app_work else 0
             if starts != [count, count] or (not has_peaks and any(rejects)):
                 raise ValueError("Unexpected valve start count or pressure rejection")
             for metric, n in (("phase", 2 * count), ("pulseP", count), ("pulseR", count)):
                 minimum_us = 25000 if metric == "phase" else 50000
-                if gaps[metric]["n"] != max(0, n - 1) or (n and gaps[metric]["min_us"] < minimum_us):
+                # newTrain resets the three gap anchors before every command.
+                expected_n = max(0, n - (4 if four_wells else 1))
+                if gaps[metric]["n"] != expected_n or (n and gaps[metric]["min_us"] < minimum_us):
                     raise ValueError(
                         f"Missing or compressed app pulse intervals for {metric} in run {run}. "
                         f"Observed {gaps[metric]['n']} intervals with minimum {gaps[metric]['min_us']} us. "
-                        f"Expected {max(0, n - 1)} intervals with minimum {minimum_us if n else 0} us."
+                        f"Expected {expected_n} intervals with minimum {minimum_us if n else 0} us."
                     )
             if app_work and any(not gaps[name]["n"] for name in ("freshP", "freshR", "loopP", "loopR", "statusGap")):
                 raise ValueError("Missing pressure sampling or status traffic")

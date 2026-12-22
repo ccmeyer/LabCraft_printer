@@ -27,11 +27,12 @@ def snapshot(em):
 
 
 class ArrayTrial:
-    """One real two-well array with a fake serial boundary. No physical connections."""
+    """Real array dispatch with a fake serial boundary. No physical connections."""
 
-    def __init__(self, factory, board):
+    def __init__(self, factory, board, **design_options):
         self.factory, self.board = factory, board
-        model, self.em, _, stock, head = _prepared_execution(factory)
+        model, self.em, _, stock, head = _prepared_execution(factory, **design_options)
+        self.experiment_model_owner = model
         self.em.ensure_execution_resume_checkpoint()
         _apply(self.em, stock, 10.0)
         plan = self.em.get_execution_plan_snapshot()
@@ -73,6 +74,9 @@ class ArrayTrial:
         board._write_frame.side_effect = self._send
         board.status_updated.connect(lambda s: board.update_command_numbers(
             s["Current_command"], s["Last_completed"], s["Last_accepted"], s["Last_retired"]))
+        self._start(ctrl, board)
+
+    def _start(self, ctrl, board):
         assert ctrl._start_array_run_context()
         assert ctrl._fill_array_lookahead(), ctrl.error_occurred_signal.calls
         (frame, self.before), = self.sends

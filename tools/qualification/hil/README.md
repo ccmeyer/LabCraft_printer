@@ -42,6 +42,13 @@ microseconds. Empty intervals have a count of zero and null statistics.
 | 1 | Collection, evidence validation or a check failed. |
 | 2 | Review a screening threshold. Invalid CLI arguments also use 2. |
 
+## Four-well rehearsal
+
+[HIL-9T](../../../docs/hil_9t_four_wells.md) uses a fake serial peer,
+the application queue and disposable experiments. Review the documented
+Pause race before any powered tracked campaign. The new resource reader
+is offline only.
+
 ## Dry regulator rehearsals
 
 HIL-9A tests the application with a simulated serial peer on Windows.

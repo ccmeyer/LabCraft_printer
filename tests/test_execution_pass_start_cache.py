@@ -24,7 +24,7 @@ from ExecutionProgressStore import (
 from Model import Model
 
 
-def _configure_design(experiment_model):
+def _configure_design(experiment_model, *, replicates=2):
     experiment_model.factors = []
     experiment_model.add_additive(
         "PASS_START_TEST",
@@ -37,7 +37,7 @@ def _configure_design(experiment_model):
         randomize_assignments=False,
         start_row=0,
         start_col=0,
-        replicates=2,
+        replicates=replicates,
         target_reaction_volume_nL=100.0,
         final_reaction_volume_nL=100.0,
         printed_volume_tolerance_nL=0.0,
@@ -49,10 +49,10 @@ def _configure_design(experiment_model):
     experiment_model.save_experiment()
 
 
-def _prepared_execution(experiment_model_factory):
+def _prepared_execution(experiment_model_factory, **design_options):
     model = experiment_model_factory()
     experiment = model.experiment_model
-    _configure_design(experiment)
+    _configure_design(experiment, **design_options)
     Model.load_experiment_from_model(
         model,
         load_progress=False,
