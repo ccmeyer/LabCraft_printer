@@ -31,9 +31,9 @@ def test_c01_only_runs_once_and_never_issues_a_reset(rig, pilot, bench, recovery
     item, = evidence.replay(remote, rig.plan, rig.key, remote["operator"], final)
     assert len(set(item["runs"])) == 6 and item["boot"] == 20 and not item["review"]
     recorder = item["recorder"]
-    assert recorder["version"] == rig.plan["recorder"] == 4 and recorder["drain_s"] >= contract.PERF_DRAIN_S
+    assert recorder["version"] == rig.plan["recorder"] == 5 and recorder["drain_s"] >= contract.PERF_DRAIN_S
     assert [row["run"] for row in recorder["generations"]] == item["runs"]
-    assert all(row["visits"] == 12 and row["max_us"]["freshP"] == 10000 and row["critical_us"]["sample"] == 6
+    assert all(row["arm_decisions"] == 0 and row["updates"] > 0 and row["visits"] == 12 and row["max_us"]["freshP"] == 10000 and row["critical_us"]["sample"] == 6
                for row in recorder["generations"])
     close = evidence.verify_c01_close(remote, final)
     assert close["boot"] == (22 if recovery else 21)
@@ -50,7 +50,8 @@ def test_c01_only_runs_once_and_never_issues_a_reset(rig, pilot, bench, recovery
 @pytest.mark.parametrize("fault", [
     "denied-before", "competing-reader", "no-reader", "no-budget", "stale-clock",
     "lost-contact", "pressure", "reset-in-witness", "changed-target", "watchdog-skip",
-    "proof-replaced", "reader-too-short", "truncate", "review", "release-failure", "v3-log", "wrong-window", "reject",
+    "proof-replaced", "reader-too-short", "truncate", "review", "release-failure", "v3-log", "v4-log", "wrong-window", "reject",
+    "exit-boot", "exit-active", "arm",
     "worker-cleanup", "stale-release", "sticky-release", "release-unarmed", "release-wrong-count",
 ])
 def test_c01_failure_is_final_even_when_restored(rig, pilot, bench, fault):
@@ -71,7 +72,7 @@ def test_c01_failure_is_final_even_when_restored(rig, pilot, bench, fault):
         assert [row["id"] for row in journal["requests"]] == ["candidate-1", "close"]
         if fault == "review":
             assert remote["production_service"]["items"][0]["status"] == "review"
-        if fault in ("v3-log", "wrong-window"):
+        if fault in ("v3-log", "v4-log", "wrong-window", "exit-boot", "exit-active"):
             assert "invalid pressure summary" in remote["production_service"]["error"]
         if fault == "reject":
             assert "Rejected or missing pressure samples" in remote["production_service"]["error"]
@@ -106,7 +107,7 @@ def test_c01_grant_is_exact_on_both_hosts(rig, pilot):
     for field, value in [
         ("profile", "c02-open-air"), ("watchdog_option", None), ("observers", 2), ("reset", {"count": 1}),
         ("maximum_s", 2701), ("reserve_s", 599), ("pairs", 10), ("items", plan["items"] * 2),
-        ("sequence", plan["sequence"] + ["2149 FULL"]), ("admitted", 1), ("source", "f"*40),
+        ("sequence", plan["sequence"] + ["2149 FULL"]), ("recorder", 4), ("admitted", 1), ("source", "f"*40),
     ]:
         changes.append({"c01": dict(original["c01"], plan={**plan, field: value})})
     for change in changes:
@@ -131,10 +132,19 @@ def test_c01_replay_requires_bound_close_and_exact_suite(rig, pilot):
     original = rig.wrapper["remote_roundtrip"]
     final = firmware.file_sha256(pilot.state)
     for change in ("reset", "extra", "lost", "state", "safe", "grant", "checksum", "option", "status",
-                   "stamp", "predecessor", "collector", "handshake"):
+                   "stamp", "predecessor", "collector", "handshake", "wrong-build", "powered", "wrong-boot"):
         remote = deepcopy(original)
         result = remote["production_service"]
-        if change == "reset":
+        if change == "wrong-build":
+            remote["stages"][0]["live_build_stamp"] = local.C02_STAMP
+        elif change == "powered":
+            remote["attended_c02"] = {}
+        elif change == "wrong-boot":
+            observer = result["items"][0]["observer"]
+            raw = base64.b64decode(observer["log"])
+            assert raw.count(b"boot=20 count=0") == 6
+            observer["log"] = base64.b64encode(raw.replace(b"boot=20 count=0", b"boot=19 count=0", 1)).decode()
+        elif change == "reset":
             result["reset"] = {}
         elif change == "extra":
             result["items"] *= 2
@@ -158,6 +168,9 @@ def test_c01_replay_requires_bound_close_and_exact_suite(rig, pilot):
             remote["stages"][-1]["collector_evidence"]["startup_reset_report"] = None
         elif change == "handshake":
             remote["stages"][-1]["collector_evidence"]["host_handshake_complete"] = False
+        if change in ("wrong-build", "powered", "wrong-boot"):
+            with pytest.raises(ValueError, match="C01 installation|invalid pressure summary"):
+                evidence.verify_c01_close(remote, final)
         with pytest.raises(ValueError):
             evidence.replay(remote, rig.plan, rig.key, remote["operator"], final)
 
@@ -264,12 +277,14 @@ def test_c01_pin_never_enables_open_air_apps_or_standalone_service(rig, pilot):
         with pytest.raises(ValueError):
             contract.app_pressure_preview(action, image)
     preview = contract.c02_preview(dict(commit=pilot.commit, sha256=image, build_stamp=contract.C01_STAMP))
-    assert preview["reviewed_image"] and not preview["admitted"]
+    assert not preview["reviewed_image"] and not preview["admitted"]
 
 
 @pytest.mark.parametrize("scope", ["c01", "c02"])
 def test_main_policy_is_closed_before_any_connection(scope, monkeypatch, tmp_path):
-    assert contract.C01_PARENT is None and contract.INHIBITED_PARENT is None
+    monkeypatch.setattr(contract, "C01_PARENT", None)
+    monkeypatch.setattr(runner.contract, "C01_PARENT", None)
+    assert contract.INHIBITED_PARENT is None
     head = firmware._git_text(firmware.REPO_ROOT, "rev-parse", "HEAD")
     monkeypatch.setattr(runner, "execute", lambda *a, **kw: pytest.fail("unexpected bench operation"))
     args = ["--pi-host", "offline.invalid", "--run-id", str(uuid4()), f"--{scope}-candidate", head,
@@ -277,6 +292,55 @@ def test_main_policy_is_closed_before_any_connection(scope, monkeypatch, tmp_pat
     assert runner.main([*args, "--execute", "--operator", "offline", "--expires-utc", "2099-01-01T12:00:00Z",
                         "--attended-confirmation", contract.C01_CONFIRMATION]) != 0
     assert not list(tmp_path.iterdir())
+
+
+def test_current_checkout_c01_preview_uses_only_the_reviewed_stage(monkeypatch, tmp_path, capsys):
+    head = firmware._git_text(firmware.REPO_ROOT, "rev-parse", "HEAD")
+    raw = firmware._git_bytes(firmware.REPO_ROOT, f"{head}:{firmware.ARTIFACT_RELATIVE_PATH}")
+    digest = hashlib.sha256(raw).hexdigest()
+    monkeypatch.setattr(runner, "execute", lambda *a, **kw: pytest.fail("unexpected bench operation"))
+    dirty = firmware._git_text(firmware.REPO_ROOT, "status", "--porcelain=v1", "--untracked-files=all")
+    result = runner.main(["--pi-host", "offline.invalid", "--run-id", str(uuid4()),
+                          "--output-root", str(tmp_path), "--c01-candidate", head, "--dry-run"])
+    if dirty:
+        assert result == 1 and "clean committed" in capsys.readouterr().err
+        return
+    assert result == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert preview["candidate"]["sha256"] == digest
+    assert preview["reviewed_image"] is (digest == contract.EXIT_REVIEW_BUILD[0])
+    assert preview["admitted"] is (preview["reviewed_image"] and contract.C01_PARENT is not None)
+    if preview["reviewed_image"]:
+        assert b"[Perf] %u begin v=5 id=" in raw and b"[Perf] %u exit id=" in raw
+        assert preview["candidate"]["build_stamp"] == contract.EXIT_REVIEW_BUILD[1]
+        assert preview["recorder"] == 5 and preview["source"] == contract.EXIT_REVIEW_SOURCE
+        assert preview["pairs"] == preview["reset"]["count"] == 0
+        assert len(preview["items"]) == preview["max_attempts"] == preview["observers"] == 1
+    assert not list(tmp_path.iterdir())
+
+
+def test_c01_v5_pin_is_exclusive_even_with_matching_stamp(monkeypatch):
+    image = dict(sha256=contract.EXIT_REVIEW_BUILD[0], build_stamp=contract.EXIT_REVIEW_BUILD[1])
+    for key in ("INHIBITED", "C01", "C02", "C03", "C04", "D12"):
+        monkeypatch.setattr(contract, key + "_PARENT", None)
+    assert contract.inhibited_plan(image, c01=True)["reviewed_image"]
+    assert not contract.inhibited_plan(image, c01=True)["admitted"]
+    monkeypatch.setattr(contract, "C01_PARENT", "1"*40)
+    plan = contract.inhibited_plan(image, c01=True)
+    assert plan["admitted"] and plan["recorder"] == 5 and plan["source"] == contract.EXIT_REVIEW_SOURCE
+    assert contract.service_image_allowed(image["sha256"], c01=True)
+    for changed in (dict(image, sha256=contract.C02_IMAGE), dict(image, build_stamp=contract.C02_STAMP)):
+        assert not contract.inhibited_plan(changed, c01=True)["reviewed_image"]
+    for key in ("INHIBITED", "C02", "C03", "C04", "D12"):
+        with monkeypatch.context() as patch:
+            patch.setattr(contract, key + "_PARENT", "2"*40)
+            assert not contract.inhibited_plan(image, c01=True)["admitted"]
+            assert not contract.service_image_allowed(image["sha256"], c01=True)
+            patch.setattr(contract, "C01_PARENT", None)
+            args = {} if key == "INHIBITED" else {"c02": True} if key == "C02" else {"app_scope": key.lower()}
+            other = contract.qualification_plan(image, **args)
+            assert not other["admitted"] and not other["reviewed_image"]
+
 
 @pytest.mark.parametrize("change", ["application", "unrelated", "tagged", "merge"])
 def test_c01_stage_excludes_unreviewed_sources_and_releases(change):

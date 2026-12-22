@@ -25,6 +25,7 @@ from test_timed_safe_pilot import runner, host_status, bench_trial
 from tests.fakes.gpio import fake_gpio
 from tests.fakes.pressure_log import diagnostic_log
 from tests.fakes.pressure_shutdown import shutdown_log
+from tests.fakes.pressure_exit import capture
 from tests.fakes.diagnostic_qualification import C02_DIAGNOSTICS
 from tools import lc001_bench
 from tools import hil_pilot_contract as local, pi_hil_session as hil
@@ -62,6 +63,9 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
     pin_name = "INHIBITED_PARENT" if scope == "inhibited_pair" else scope.upper() + "_PARENT"
     key = str(uuid4())
     clock = [100.]
+    if c01:
+        pilot.corrected += b"[Perf] %u begin v=5 id=%lu\0[Perf] %u exit id=%lu\0"
+        pilot.images[pilot.commit] = pilot.candidate = pilot.corrected
     digest = hashlib.sha256(pilot.corrected).hexdigest()
     stamp = contract.pilot_build_stamp(pilot.corrected)
     release = hashlib.sha256(pilot.release).hexdigest()
@@ -75,8 +79,11 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
     # A simulated bench has one parent regardless of the checkout running pytest.
     pins = dict(C01_PARENT=None, C02_PARENT=None, C03_PARENT=None, C04_PARENT=None, D12_PARENT=None, INHIBITED_PARENT=None)
     pins[pin_name] = parent
-    if c01 or c02 or app:
-        pins.update(C01_IMAGE=digest, C01_STAMP=stamp, SHUTDOWN_REVIEW_BUILD=(digest, stamp),
+    if c01:
+        pins.update(C01_IMAGE=digest, C01_STAMP=stamp, EXIT_REVIEW_BUILD=(digest, stamp),
+                    INHIBITED_RELEASE_STAMP=contract.pilot_build_stamp(pilot.release))
+    elif c02 or app:
+        pins.update(C02_IMAGE=digest, C02_STAMP=stamp, SHUTDOWN_REVIEW_BUILD=(digest, stamp),
                     C02_PRIOR_BUILD=(digest, stamp),
                     INHIBITED_RELEASE_STAMP=contract.pilot_build_stamp(pilot.release))
     else:
@@ -245,7 +252,16 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
                     text = app_windows(raw.encode()).decode() if state.fault != "v3-log" else raw
                 elif (c01 or c02) and state.fault != "v3-log":
                     spike = state.fault in ("vent-spike", "vent-review", "reject", "reject-overlap", "reject-mismatch")
-                    text = shutdown_log(state.ids, passive=c01, spike=spike).decode()
+                    if c01 and state.fault != "v4-log":
+                        text = capture("C01", ids=state.ids, boot=state.boot, spike=spike).decode()
+                        if state.fault == "exit-boot":
+                            text = text.replace(f"boot={state.boot} count=0", "boot=123 count=0", 1)
+                        if state.fault == "exit-active":
+                            text = text.replace("count=0\n", "count=1\n", 1)
+                        if state.fault == "arm":
+                            text = text.replace("arm n=0 us=0,0,0", "arm n=1 us=3,3,3", 1)
+                    else:
+                        text = shutdown_log(state.ids, passive=c01, spike=spike).decode()
                     if c02 and state.fault == "reject":
                         # A 301-count rebound still fails, even inside the vent window.
                         text = text.replace("2287,2022", "2323,2022")
@@ -674,6 +690,8 @@ def test_source_and_image_pins_checked_locally(monkeypatch, change, c01):
     artifact = firmware.ARTIFACT_RELATIVE_PATH
     release = b"Jan  1 2026 00:00:00\0"
     image = getattr(contract, prefix + "_STAMP").encode("ascii") + b"\0"
+    if c01:
+        monkeypatch.setattr(contract, "EXIT_REVIEW_BUILD", (hashlib.sha256(image).hexdigest(), contract.C01_STAMP))
     monkeypatch.setattr(contract, prefix + "_PARENT", parent)
     monkeypatch.setattr(contract, prefix + "_IMAGE", hashlib.sha256(image).hexdigest())
     monkeypatch.setattr(contract, "INHIBITED_RELEASE", hashlib.sha256(release).hexdigest())

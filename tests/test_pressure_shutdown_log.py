@@ -169,11 +169,11 @@ def test_malformed_windows_cannot_be_used_even_for_rejection_diagnostics(old, ne
     assert not isinstance(err.value, log.RejectedSamples)
 
 
-def test_v4_requires_exclusive_qualification_pin_and_exact_build(monkeypatch):
+def test_v4_requires_its_own_powered_pin_and_exact_build(monkeypatch):
     for key in ("C01_PARENT", "INHIBITED_PARENT", "C02_PARENT"):
         monkeypatch.setattr(contract, key, None)
     image = dict(sha256=BUILD[0], build_stamp=BUILD[1])
-    assert contract.inhibited_plan(image, c01=True)["reviewed_image"]
+    assert not contract.inhibited_plan(image, c01=True)["reviewed_image"]
     assert not contract.inhibited_plan(image, c01=True)["admitted"]
     for digest in (BUILD[0], contract.SHUTDOWN_PREVIEW_IMAGE, contract.RETIRED_C01_IMAGE):
         assert contract.reserved_pair_image(digest)
@@ -181,9 +181,9 @@ def test_v4_requires_exclusive_qualification_pin_and_exact_build(monkeypatch):
         assert not contract.service_image_allowed(digest, c01=True)
     monkeypatch.setattr(contract, "C01_PARENT", "1"*40)
     plan = contract.inhibited_plan(image, c01=True)
-    assert plan["admitted"] and plan["recorder"] == 4 and plan["pairs"] == 0
-    assert contract.service_image_allowed(BUILD[0], c01=True)
-    assert contract.pressure_profile("safe-pilot", BUILD[0], production_service=True)["recorder_version"] == 4
+    assert not plan["admitted"] and not plan["reviewed_image"]
+    assert not contract.service_image_allowed(BUILD[0], c01=True)
+    assert not contract.pressure_profile("safe-pilot", BUILD[0], production_service=True)["cp2102_capture"]
     assert contract.pressure_profile("attended-c02", BUILD[0])["recorder_version"] == 4
     for other in (dict(image, build_stamp="Dec 21 2026 08:36:45"), dict(image, sha256=contract.SHUTDOWN_PREVIEW_IMAGE),
                   dict(sha256=contract.RETIRED_C01_IMAGE, build_stamp="Dec 21 2026 08:36:45")):
@@ -204,7 +204,7 @@ def test_v4_requires_exclusive_qualification_pin_and_exact_build(monkeypatch):
         monkeypatch.setattr(contract, "C02_PRIOR_BUILD", other)
         assert not contract.c02_preview(image)["admitted"]
     monkeypatch.setattr(contract, "C02_PRIOR_BUILD", BUILD)
-    monkeypatch.setattr(contract, "C01_RECORDER", 3)
+    monkeypatch.setattr(contract, "C02_RECORDER", 3)
     assert not contract.c02_preview(image)["admitted"]
 
 

@@ -428,19 +428,22 @@ def inhibited_observer_preflight(commit, checkout):
             or checkout != {"head": commit, "branch": None, "status": []}):
         raise ValueError("CP2102 preflight requires the clean detached bench revision")
     image = sha_bytes(git_bytes(development, commit + ":firmware/artifacts/LabCraft_firmware.bin"))
-    if image not in (INHIBITED_IMAGE, C01_IMAGE):
+    if image not in monitored_images():
         raise ValueError("Unexpected CP2102 preflight image")
     c01 = image == C01_IMAGE
-    c02 = c01 and C02_PARENT is not None
+    powered = image == C02_IMAGE
     apps = [scope for scope in APP_CASES if app_parent(scope) is not None]
+    parent = C01_PARENT if c01 else C02_PARENT if powered else INHIBITED_PARENT
     if apps:
-        if len(apps) != 1 or not c01:
+        if len(apps) != 1 or not powered:
             raise ValueError("Conflicting CP2102 trial")
         check_inhibited_source(development, commit, git_text, git_bytes, app_scope=apps[0])
-    elif (C02_PARENT if c02 else C01_PARENT if c01 else INHIBITED_PARENT) is None:
-        check_inhibited_stage(development, commit, git_text, c01=c01)
+    elif parent is None:
+        if any(pin is not None for pin in (C01_PARENT, C02_PARENT, INHIBITED_PARENT)):
+            raise ValueError("Conflicting CP2102 trial")
+        check_inhibited_stage(development, commit, git_text, c01=c01, powered=powered)
     else:
-        check_inhibited_source(development, commit, git_text, git_bytes, c01=c01 and not c02, c02=c02)
+        check_inhibited_source(development, commit, git_text, git_bytes, c01=c01, c02=powered)
     return dict(commit=commit, adapter=probe_debug_adapter(PRINT_PYTHON))
 
 
@@ -2572,8 +2575,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.bench_mode:
                 inventory.update(bench_mode=True, bench_sha256=_sha256_bytes(_git_bytes(REPO_ROOT, "HEAD:tools/lc001_bench.py")),
                                  windows_transaction_id=str(uuid4()))
-                if _sha256_bytes(_git_bytes(REPO_ROOT, "HEAD:" + ARTIFACT_RELATIVE_PATH)) in (
-                        pilot_contract.INHIBITED_IMAGE, pilot_contract.C01_IMAGE):
+                if _sha256_bytes(_git_bytes(REPO_ROOT, "HEAD:" + ARTIFACT_RELATIVE_PATH)) in pilot_contract.monitored_images():
                     commit = _git_text(REPO_ROOT, "rev-parse", "HEAD")
                     if _git_text(REPO_ROOT, "status", "--porcelain=v1", "--untracked-files=all"):
                         raise FirmwareWorkflowError("Inhibited lock trial requires a clean checkout")

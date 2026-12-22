@@ -30,8 +30,8 @@ def configure(plan, profile):
                 observers=2, generations_per_boot=3, standalone=False)
     if profile == batch.POWERED_V2:
         require(contract.c02_image_ready(), "Changed C01/C02 recorder identity")
-        plan.update(image=contract.C01_IMAGE, stamp=contract.C01_STAMP, recorder=4,
-                    reviewed_source=contract.C01_SOURCE)
+        plan.update(image=contract.C02_IMAGE, stamp=contract.C02_STAMP, recorder=4,
+                    reviewed_source=contract.C02_SOURCE)
     return plan
 
 

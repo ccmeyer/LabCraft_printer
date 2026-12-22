@@ -226,7 +226,7 @@ def verify(path, runs, *, open_air=False, export_points=False, app_pairs=None, r
 
 
 def _decode(path, runs, *, open_air, export_points, app_pairs, recorder_version, recorder_build, exit_reader):
-    """Shared stream grammar. Only the offline v5 reader supplies EXIT expectations."""
+    """Shared stream grammar. Only the v5 reader supplies EXIT expectations."""
     if (recorder_version == 5) != (exit_reader is not None):
         raise ValueError("Missing or unexpected EXIT reader")
     if recorder_version >= 4:

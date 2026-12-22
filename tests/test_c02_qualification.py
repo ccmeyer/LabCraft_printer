@@ -36,7 +36,7 @@ def powered(rig, monkeypatch):
         for pulse in raw["results"][4:]:
             metrics = pulse["metrics"]
             metrics["start_us"] = pulse_stamp(metrics["start_us"])
-        raw["results"][0]["metrics"]["build_epoch"] = contract.C01_STAMP
+        raw["results"][0]["metrics"]["build_epoch"] = contract.C02_STAMP
         raw["results"][1]["metrics"]["sticky_ct"] = 10
 
         def write(frame):
@@ -317,7 +317,7 @@ def test_active_grant_is_exclusive_and_exact(powered, pilot):
         with pytest.raises(ValueError):
             contract.pilot_images([pilot.commit], lambda _: pilot.corrected, pilot.release,
                                   single_candidate=True, c02=True, **other)
-    assert not contract.service_image_allowed(contract.C01_IMAGE, c01=True)
+    assert not contract.service_image_allowed(contract.C02_IMAGE, c01=True)
     with pytest.raises(ValueError):
         contract.check_pressure_profile(pilot.corrected, 1)
 
@@ -334,7 +334,7 @@ def c01_checkout(pilot, monkeypatch):
 @pytest.mark.parametrize("rig", ["c02"], indirect=True)
 @pytest.mark.parametrize("extra", ["C01_PARENT", "INHIBITED_PARENT"])
 def test_simulated_c02_isolates_checkout_pins_and_refuses_mixed_policy(rig, pilot, monkeypatch, extra):
-    image = dict(commit=pilot.commit, sha256=contract.C01_IMAGE, build_stamp=contract.C01_STAMP)
+    image = dict(commit=pilot.commit, sha256=contract.C02_IMAGE, build_stamp=contract.C02_STAMP)
     previews = (contract.c02_preview, local.c02_preview, pilot.worker["c02_preview"])
     assert all(preview(image)["admitted"] for preview in previews)
     for module in (contract, local):
@@ -363,6 +363,14 @@ def test_c02_prior_requires_the_actual_last_closed_c01(rig, pilot, monkeypatch):
     saved = json.loads(db.execute("SELECT report FROM sessions WHERE id=?", (rig.key,)).fetchone()[0])
     prior["report"] = digest(saved)
     monkeypatch.setattr(local, "C02_PRIOR", prior)
+    # Even the exact journal from a new C01 cannot satisfy an older image review.
+    with pytest.raises(ValueError, match="Changed or failed C01"):
+        c02.verify_predecessor(db, "next", boot)
+    # Isolate predecessor custody checks with a matching synthetic build.
+    monkeypatch.setattr(local, "C02_IMAGE", local.C01_IMAGE)
+    monkeypatch.setattr(local, "C02_STAMP", local.C01_STAMP)
+    monkeypatch.setattr(local, "C02_PRIOR_BUILD", local.EXIT_REVIEW_BUILD)
+    monkeypatch.setattr(local, "SHUTDOWN_REVIEW_BUILD", local.EXIT_REVIEW_BUILD)
     c02.verify_predecessor(db, "next", boot)
     for field in prior:
         with monkeypatch.context() as patch:

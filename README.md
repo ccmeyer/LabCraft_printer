@@ -878,15 +878,13 @@ runs with the same application checks. Hardware admission remains closed.
 [HIL-8E.3a](docs/hil_8e3a_qualification.md) adds a local rehearsal of
 the separate C01 and C02 campaigns. See the [offline commands](tools/qualification/hil/README.md#rehearse-c01-and-c02).
 
-[HIL-9F](docs/hil_9f_candidate.md) reserves the new Pressure v5 candidate
-for [offline preview and replay](tools/qualification/hil/README.md#pressure-v5-qualification-replay).
-The following bench commands and historical v4 prerequisites do not
-admit v5. No previous review transfers to the new candidate.
+[HIL-9G](docs/hil_9g_c01.md) prepares one motor-inhibited C01 on the
+[HIL-9F candidate](docs/hil_9f_candidate.md). All six cases still support
+[offline preview and replay](tools/qualification/hil/README.md#pressure-v5-qualification-replay).
+The powered procedures retain their separate v4 prerequisites. No
+previous review transfers to v5.
 
-[HIL-8E.7f](docs/hil_8e7f_c01.md) qualified the reviewed Pressure v4
-image for passive C01. [HIL-8E.7g](docs/hil_8e7g_c02.md) prepares a
-separate powered C02 on the same bytes. From the clean
-image-only bench branch, preview the committed bytes locally with
+From the clean image-only bench branch, preview the committed bytes locally with
 
 ```powershell
 $candidate = git rev-parse HEAD
@@ -906,7 +904,7 @@ and restoration. It excludes D03. Preview the fixed sequence locally with
 `--d12-candidate`. The proposed 5 psi maximum requires fixture review.
 
 HIL-8H adds the [separate C03 and C04 app qualifications](docs/pi_development_workflow_plan.md#standalone-pressure-v4-apps-on-lc-001).
-Use these additional local previews on the same unpinned v4 stage.
+Use these additional previews to check that powered sessions stay closed on v5.
 
 ```powershell
 .\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host offline.invalid --run-id ([guid]::NewGuid().ToString()) --c03-candidate $candidate --dry-run
@@ -914,10 +912,10 @@ Use these additional local previews on the same unpinned v4 stage.
 .\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host offline.invalid --run-id ([guid]::NewGuid().ToString()) --d12-candidate $candidate --dry-run
 ```
 
-All five previews should recognize the image-only stage and show
-`admitted: false`. Production on integration remains ineligible.
-Only one separately approved bench pin may be present. After pinning,
-the other previews must refuse the policy commit.
+On the unpinned v5 stage, only C01 should show `reviewed_image: true`.
+All five should show `admitted: false`. Production on integration remains
+ineligible. Only a separately approved bench child may pin C01. The
+powered previews must remain closed even after that pin.
 See the [C01 procedure](docs/pi_development_workflow_plan.md#c01-on-lc-001)
 before requesting any access. [HIL-8E.5a](docs/hil_8e5a_restoration.md)
 checks candidate history through the last SAFE and verifies v1.3.1
@@ -5245,10 +5243,10 @@ short window of readings around the shutdown vent commands.
 [Pressure v5](docs/hil_9e_exit_evidence.md) also records one monitored
 vacuum exit. The current build checks the v5 header, rejection,
 shutdown, EXIT, peak and end markers and excludes
-them from other profiles. The final v4 build is reserved for separate
-[C01](docs/pi_development_workflow_plan.md#c01-on-lc-001) and
-[C02](docs/pi_development_workflow_plan.md#c02-on-lc-001) qualifications.
-The preview stays offline and the prior v3 bench image remains reserved.
+them from other profiles. Only the reviewed v5 build can proceed to
+[C01](docs/pi_development_workflow_plan.md#c01-on-lc-001) with a separate
+pin and operator grant. The [C02](docs/pi_development_workflow_plan.md#c02-on-lc-001)
+prerequisite still refers to the earlier v4 session.
 
 The ignored output is `firmware/artifacts/pressure/LabCraft_firmware_pressure.bin`. For the M1B.3A variant use
 

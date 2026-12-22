@@ -66,7 +66,8 @@ def test_probe_cannot_block_or_fall_back(monkeypatch, error):
 
 @pytest.mark.parametrize("fault", [None, "staged", "denied", "busy", "changed", "wrong-group",
                                    "wrong-checkout", "wrong-image", "wrong-parent"])
-def test_inhibited_lock_trial_rehearses_reader_without_open(monkeypatch, capsys, fault):
+@pytest.mark.parametrize("scope", ["INHIBITED", "C01", "C02"])
+def test_inhibited_lock_trial_rehearses_reader_without_open(monkeypatch, capsys, fault, scope):
     env = {"__name__": "offline"}
     exec(firmware.REMOTE_FIRMWARE_ROUNDTRIP, env)
     events = []
@@ -79,6 +80,11 @@ def test_inhibited_lock_trial_rehearses_reader_without_open(monkeypatch, capsys,
         revision = args[-1]
         if action == "rev-list":
             return revision + " " + (parent if revision != stage else "c" * 40)
+        if action == "merge-base":
+            assert args[0] == env[scope + "_SOURCE"]
+            return args[0]
+        if action == "tag":
+            return ""
         assert action == "diff"
         if "--no-renames" in args:
             return artifact if revision == stage else "tools/hil_pilot_contract.py"
@@ -90,7 +96,7 @@ def test_inhibited_lock_trial_rehearses_reader_without_open(monkeypatch, capsys,
             return b"wrong" if fault == "wrong-image" else b"image"
         assert spec.endswith(":tools/hil_pilot_contract.py")
         pin = "None" if spec.startswith(stage) or fault == "wrong-parent" else f'"{parent}"'
-        return f"\nINHIBITED_PARENT = {pin}\n".encode()
+        return f"\n{scope}_PARENT = {pin}\n".encode()
 
     def probe(cmd):
         if cmd[0] == "/usr/bin/sudo":
@@ -110,7 +116,12 @@ def test_inhibited_lock_trial_rehearses_reader_without_open(monkeypatch, capsys,
             return subprocess.CompletedProcess(cmd, 1, b"", b"Wrong CP2102 observer identity")
         return subprocess.CompletedProcess(cmd, 0, ((HEADER + ("1" if swapped else "")) + "\n").encode(), b"")
 
-    env.update(Path=PurePosixPath, INHIBITED_PARENT=parent, INHIBITED_IMAGE=env["sha_bytes"](b"image"),
+    for key in ("INHIBITED", "C01", "C02", "C03", "C04", "D12"):
+        env[key + "_PARENT"] = parent if key == scope else None
+    env[scope + "_IMAGE"] = env["sha_bytes"](b"image")
+    if scope == "C02":
+        env["C02_PRIOR_BUILD"] = env["SHUTDOWN_REVIEW_BUILD"] = env["C02_IMAGE"], env["C02_STAMP"]
+    env.update(Path=PurePosixPath,
                git_text=git, git_bytes=read, hil_control_root=lambda: None, hil_machine_lock=lambda root: nullcontext(),
                hil_require_idle=lambda root: events.append("idle"), _probe_command=probe,
                bench_control=lambda request, action: events.append(action) or {"action": action},
@@ -135,8 +146,9 @@ def test_inhibited_lock_trial_rehearses_reader_without_open(monkeypatch, capsys,
 
 
 @pytest.mark.parametrize("case", ["other", "pair", "missing", "error", "dirty"])
-def test_windows_lock_trial_requests_and_requires_proof(monkeypatch, tmp_path, case):
-    monkeypatch.setattr(firmware.pilot_contract, "INHIBITED_IMAGE", firmware._sha256_bytes(b"pressure"))
+@pytest.mark.parametrize("scope", ["INHIBITED", "C01", "C02"])
+def test_windows_lock_trial_requests_and_requires_proof(monkeypatch, tmp_path, case, scope):
+    monkeypatch.setattr(firmware.pilot_contract, scope + "_IMAGE", firmware._sha256_bytes(b"pressure"))
     monkeypatch.setattr(firmware, "_git_bytes", lambda repo, path: b"other" if case == "other" else b"pressure")
     monkeypatch.setattr(firmware, "_git_text", lambda repo, action, *args:
                         COMMIT if action == "rev-parse" else "M unsafe" if case == "dirty" else "")

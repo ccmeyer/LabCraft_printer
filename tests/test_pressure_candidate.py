@@ -75,6 +75,7 @@ def test_fifth_recorder_is_never_a_generic_candidate(kw):
 
 
 def test_digest_protects_ordinary_roundtrip_and_release(monkeypatch):
+    monkeypatch.setattr(contract, "C01_PARENT", None)
     image_hash = contract.EXIT_REVIEW_BUILD[0]
     assert contract.reserved_pair_image(image_hash)
     assert "v5" in contract.reserved_message(image_hash)

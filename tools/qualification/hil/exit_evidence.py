@@ -1,4 +1,4 @@
-"""Offline Pressure v5 replay for a single candidate. Contains no run authority."""
+"""Pressure v5 decoding for a single candidate. Contains no run authority."""
 
 from hashlib import sha256
 
@@ -8,7 +8,7 @@ from .batch import require
 from .dry_exit import MASK, check_observations
 
 
-# Shared with the Windows/Pi denial list, never an admission predicate.
+# The offline entry point checks the binary independently of session policy.
 BUILD = contract.EXIT_REVIEW_BUILD
 ORDER = ("C01", "C02", "C03", "C04", "D01+D02", "D03")
 # Fixed one-based positions in the existing command plans, including both ON commands.
@@ -100,6 +100,17 @@ def review(data, *, image, case, boot, runs, regulator_session=None):
     """Supply independent binary, boot and UART identities, never values inferred from the log."""
     require(type(data) is bytes and case in ORDER, "Invalid review input")
     check_image(image)
+    result = _decode(data, BUILD, case, boot, runs, regulator_session)
+    return dict(**result, case=case, boot=boot, status="review", physical_qualification=False)
+
+
+def passive(data, build, boot, runs):
+    """The supervisor supplies the verified installation and UART identities."""
+    require(type(data) is bytes and build == contract.EXIT_REVIEW_BUILD, "Wrong passive Pressure v5 build")
+    return _decode(data, build, "C01", boot, runs, None)
+
+
+def _decode(data, build, case, boot, runs, regulator_session):
     require(_positive(boot) and isinstance(runs, (tuple, list)) and len(runs) == (6 if case == "C01" else 3)
             and all(map(_positive, runs)), "Invalid boot or HELLO inventory")
     require(_positive(regulator_session) if case in EXIT else regulator_session is None,
@@ -110,7 +121,6 @@ def review(data, *, image, case, boot, runs, regulator_session=None):
         take(f"exit {identity} boot={boot} count={expected}")
         return _terminal(take, identity, case, regulator_session, shutdown, fresh) if expected else None
 
-    result = perf._decode(data, tuple(runs), open_air=case == "C02", export_points=case == "C02",
-                          app_pairs=None if case in ("C01", "C02") else app.PAIRS if case == "C04" else 0,
-                          recorder_version=5, recorder_build=BUILD, exit_reader=read)
-    return dict(**result, case=case, boot=boot, status="review", physical_qualification=False)
+    return perf._decode(data, tuple(runs), open_air=case == "C02", export_points=case == "C02",
+                        app_pairs=None if case in ("C01", "C02") else app.PAIRS if case == "C04" else 0,
+                        recorder_version=5, recorder_build=build, exit_reader=read)

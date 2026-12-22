@@ -573,14 +573,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, epilog=(
         "Pressure recorder format is fixed by the candidate SHA-256. Review cp2102_capture, "
         "candidate_waits_for_idle_status and "
-        "recorder_version in the dry run. For v2 through v4, preserve the complete numbered shutdown log."))
+        "recorder_version in the dry run. For v2 through v5, preserve the complete numbered shutdown log."))
     parser.add_argument("--pi-host", required=True)
     parser.add_argument("--ssh-identity-file", type=Path)
     parser.add_argument("--run-id", required=True)
     candidates = parser.add_mutually_exclusive_group()
     candidates.add_argument("--startup-candidate", help="One app startup and dry vacuum transition")
     candidates.add_argument("--sustained-candidate", help="One app dispense of 200 open-air pairs")
-    candidates.add_argument("--c01-candidate", help="One motor-inhibited C01 suite at the reviewed bench HEAD")
+    candidates.add_argument("--c01-candidate", help="One motor-inhibited C01 suite at the reviewed Pressure v5 bench HEAD")
     candidates.add_argument("--c03-candidate", help="One monitored v4 startup and dry vacuum at the reviewed HEAD")
     candidates.add_argument("--d12-candidate", help="One combined dry D01/D02 app on the reviewed Pressure v4 image")
     candidates.add_argument("--c04-candidate", help="One monitored v4 200-pair command after reviewed C03")
@@ -650,7 +650,8 @@ def main(argv=None):
                     contract.check_inhibited_source(firmware.REPO_ROOT, head, firmware._git_text, firmware._git_bytes,
                                                     c01=c01, c02=c02, app_scope=app_scope)
                 else:
-                    contract.check_inhibited_stage(firmware.REPO_ROOT, head, firmware._git_text, c01=c01 or c02 or bool(app_scope))
+                    contract.check_inhibited_stage(firmware.REPO_ROOT, head, firmware._git_text,
+                                                    c01=c01, powered=c02 or bool(app_scope))
             if args.dry_run:
                 preview = args.inhibited_plan
                 print(json.dumps(dict(run_id=args.run_id, **preview), indent=2))

@@ -3,6 +3,7 @@ import base64
 from datetime import datetime
 import hashlib
 import json
+import math
 import re
 from uuid import UUID, uuid5
 
@@ -225,13 +226,20 @@ def verify_observer(item, *, profile=None):
     return observer, data
 
 
-def verify_recorder(plan, data, runs):
+def verify_recorder(plan, data, runs, *, boot=None):
     """Select the reviewed decoder from the plan, never from a log header."""
     candidate = plan["candidate"]
     build = (candidate["sha256"], candidate["build_stamp"])
     powered = plan["profile"] == contract.C02_SUITE
-    require(build == (contract.C01_IMAGE, contract.C01_STAMP) and plan["source"] == contract.C01_SOURCE
-            and plan["recorder"] == contract.C01_RECORDER == 4
+    if not powered and build == contract.EXIT_REVIEW_BUILD:
+        from . import exit_evidence
+        require(contract.c01_image_ready() and plan["profile"] == "c01-passive-v1"
+                and plan["source"] == contract.C01_SOURCE and plan["recorder"] == contract.C01_RECORDER,
+                "Changed C01 recorder or source")
+        return exit_evidence.passive(data, build, boot, runs)
+    # A v4 C01 may still be replayed as the historical C02 predecessor.
+    require(build == (contract.C02_IMAGE, contract.C02_STAMP) and plan["source"] == contract.C02_SOURCE
+            and plan["recorder"] == contract.C02_RECORDER == 4
             and (contract.c02_image_ready() if powered else plan["profile"] == "c01-passive-v1"),
             "Changed qualification recorder or build")
     return perf.verify(data, runs, recorder_version=plan["recorder"], recorder_build=build,
@@ -270,18 +278,22 @@ def verify_item(parent, item, index, start):
     runs = [start["run"], *(c["details"]["run_id"] for c in checks), finish["run"]]
     observer, data = verify_observer(item)
     c01 = plan["profile"] == "c01-passive-v1"
-    measured = (verify_recorder(plan, data, runs) if c01 else
+    measured = (verify_recorder(plan, data, runs, boot=start["boot"]) if c01 else
                 perf.verify(data, runs, recorder_version=plan["recorder"]))
     if c01:
         for case, run in zip(report["cases"], runs[1:-1], strict=True):
             check_service(case, run)
         require(len(set(runs)) == 6 and all(type(run) is int for run in runs), "Reused C01 run")
-        require(sum(row["elapsed_ms"] for row in measured["sessions"]) + item["drain_s"] * 1000
-                <= (observer["closed"] - observer["ready"]) * 1000, "C01 capture exceeds reader lifetime")
-        for row in measured["sessions"]:
-            require(row["starts"] == [0, 0] and all(words * 4 >= peaks.STACK_WORDS[key]
-                    for key, words in row["stack_words"].items()), "Unexpected C01 starts or stack margin")
-    review = peaks.screen_campaign(measured["sessions"])["review"]
+        from . import qualification
+        require(all(type(t) in (int, float) and math.isfinite(t) and t >= 0 for t in (
+            item["drain_s"], item["started"], observer["started"], observer["ready"], observer["closed"])),
+            "Invalid C01 observer clock")
+        reader = dict(drain_ms=item["drain_s"] * 1000, elapsed_ms=(observer["closed"] - item["started"]) * 1000)
+        screen = qualification.check_capture(measured, runs, start, reader, {}, {}, False)
+        require(screen["starts"] == [0, 0], "Unexpected C01 starts")
+        review = screen["review"]
+    else:
+        review = peaks.screen_campaign(measured["sessions"])["review"]
     receipt = dict(claim=expected, boot=start["boot"], runs=runs, witness=finish, checks=checks,
                    reader=data.splitlines()[0].decode(), observer=observer["id"], log=measured["sha256"],
                    service=item["service_sha256"], capture=digest([observer, item["started"], item["drain_s"]]),
@@ -346,17 +358,32 @@ def verify_release_startup(raw, prior):
                     timeout_ms=4000, init_timeout_ms=20), "release watchdog (1042)")
 
 
+def _check_c01_install(remote, plan):
+    """Check the v5 plan and installation on the Pi and again during independent replay."""
+    stage = remote["stages"][0]
+    candidate = plan["candidate"]
+    expected = contract.qualification_plan(candidate, c01=True)
+    require(expected["admitted"] and digest(plan) == digest(expected)
+            and remote["action"] == "safe-pilot" and not any(k.startswith("attended_") for k in remote)
+            and stage["live_build_stamp"] == candidate["build_stamp"]
+            and stage["source_commit"] == candidate["commit"]
+            and stage["artifact_sha256"] == candidate["sha256"], "Mixed or changed C01 installation")
+
+
 def verify_c01_close(remote, released_state):
     return verify_single_close(remote, released_state, c02=False)
 
 
-def verify_single_close(remote, released_state, *, c02, app_scope=None):
+def verify_single_close(remote, released_state, *, c02, app_scope=None, predecessor=False):
     """Validate the exact release against the candidate's final same-boot witness."""
     service_result = remote["attended_" + app_scope if app_scope else "attended_c02" if c02 else "production_service"]
     parent = service_result["parent"]
+    image = contract.C02_IMAGE if c02 or app_scope or predecessor else contract.C01_IMAGE
+    if not (c02 or app_scope or predecessor):
+        _check_c01_install(remote, parent["plan"])
     require(service_result["status"] == "passed" and "reset" not in service_result
             and parent["plan"]["profile"] == (app_scope or (contract.C02_SUITE if c02 else "c01-passive-v1"))
-            and parent["plan"]["candidate"]["sha256"] == contract.C01_IMAGE
+            and parent["plan"]["candidate"]["sha256"] == image
             and parent["session"] == remote["transaction_id"], "Unbound qualification session")
     baseline = verify_baseline(service_result["baseline_evidence"], remote["firmware_state_before"]["sha256"])
     item, = service_result["items"]
@@ -364,7 +391,7 @@ def verify_single_close(remote, released_state, *, c02, app_scope=None):
     receipt = verify_item(parent, item, 1, start)
     candidate, _ = remote["stages"]
     require(digest(receipt) == item["receipt_sha256"] and receipt["status"] == item["status"] == "passed"
-            and candidate["artifact_sha256"] == contract.C01_IMAGE
+            and candidate["artifact_sha256"] == image
             and start["sha256"] == candidate["collector_evidence"]["sha256"]
             and start["run"] == service_result["prior_run_id"], "Unverified candidate witness")
     return _verify_release(remote, released_state, receipt, c02=c02, app_scope=app_scope)
@@ -378,7 +405,7 @@ def _verify_release(remote, released_state, receipt, *, c02, app_scope=None):
             and remote["firmware_state_after"]["sha256"] == released_state
             and remote["firmware_state_after"]["role"] == state["role"] == "released"
             and stage["live_build_stamp"] == contract.INHIBITED_RELEASE_STAMP
-            and stage["rom_identity"]["predecessor_sha256"] == contract.C01_IMAGE
+            and stage["rom_identity"]["predecessor_sha256"] == remote["stages"][0]["artifact_sha256"]
             and collector["host_handshake_complete"] is True and not collector["failed_host_checks"]
             and raw["run_id"] == collector["run_id"]
             and digest(raw.get("startup_reset_report")) == digest(collector.get("startup_reset_report"))
@@ -411,6 +438,8 @@ def replay(remote, plan, session, operator, released_state):
     if c02:
         require(parent["baseline"] == contract.C02_PRIOR["state"] and remote["action"] == "attended-c02"
                 and "production_service" not in remote, "Missing C01 restoration or mixed session")
+    if c01:
+        _check_c01_install(remote, parent["plan"])
     if c01 or c02 or app_scope:
         require(len(pair["items"]) == 1 and "reset" not in pair, "No second item or reset")
     else:

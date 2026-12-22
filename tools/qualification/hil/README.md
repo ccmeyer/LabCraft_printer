@@ -479,6 +479,12 @@ evidence. Review leaves custody, restoration, hardware observations and
 sign-off open. These inputs cannot serve as an attended-session journal.
 The CLI has no transport, firmware installation or live approval mode.
 
+[HIL-9G](../../../docs/hil_9g_c01.md) uses the same decoder in the
+separate [C01 bench workflow](../../../docs/pi_development_workflow_plan.md#c01-on-lc-001).
+The operator and approval checks live in that workflow. C01 checks an
+empty EXIT summary on each of six generations. Powered EXIT behavior
+remains unqualified.
+
 ## Offline Pressure v5
 
 [HIL-9E](../../../docs/hil_9e_exit_evidence.md) adds four raw refuel

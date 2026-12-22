@@ -21,9 +21,11 @@ def terminal(identity, case):
            "decision=1561 latest=154 restored=2075 retired=1")
 
 
-def capture(case="D03", *, spike=False, emit=terminal, ids=IDS, sent=(3, 3), duration_ms=None):
+def capture(case="D03", *, spike=False, emit=terminal, ids=None, sent=(3, 3), duration_ms=None, boot=75):
+    if ids is None:
+        ids = list(range(1, 7)) if case == "C01" else IDS
     if case in ("C01", "C02"):
-        raw = shutdown_log(list(range(1, 7)) if case == "C01" else ids, passive=case == "C01", spike=spike)
+        raw = shutdown_log(ids, passive=case == "C01", spike=spike)
     else:
         base, _ = peak_fixture(ids, startup=case != "C04", sent=sent, nominal=True)
         raw = app_windows(base.encode(), duration_ms=duration_ms or (16000 if case == "C04" else 80000))
@@ -44,7 +46,7 @@ def capture(case="D03", *, spike=False, emit=terminal, ids=IDS, sent=(3, 3), dur
         if body.startswith("updates "):
             body = "updates n=50000 us=0,0.125,1"
             count = int(case in ("C03", "D03") and identity.endswith("generation=2"))
-            result.append(f"[Perf] {number} exit {identity} boot=75 count={count}")
+            result.append(f"[Perf] {number} exit {identity} boot={boot} count={count}")
             number += 1
             if count:
                 for message in emit(identity, case):

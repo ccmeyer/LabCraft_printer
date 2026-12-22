@@ -1479,18 +1479,17 @@ A rejected reading still fails.
 
 [HIL-9F](hil_9f_candidate.md) reserves the exact HIL-9E diagnostic
 image in the contract used by the Windows supervisor and Pi worker.
-It is ineligible for the generic pilot, normal round trip, recovery
-release and existing attended cases. Use only the
-[offline case reader](../tools/qualification/hil/README.md#pressure-v5-qualification-replay).
-The following procedures document the prior v4 campaigns. Keep all
-pins empty on integration. Any v5 pilot requires a separately reviewed
-supervisor, image-only stage, owner decision and attended grant.
+[HIL-9G](hil_9g_c01.md) connects the shared v5 decoder to C01 only.
+Keep all pins empty on integration. The generic pilot, normal round trip,
+recovery release, inhibited pair and powered campaigns cannot use this
+image. The [offline case reader](../tools/qualification/hil/README.md#pressure-v5-qualification-replay)
+cannot grant admission. The C02 and later powered procedures below still
+refer to the earlier v4 campaigns.
 
 ### C01 on LC-001
 
-[HIL-8E.7f](hil_8e7f_c01.md) prepares one motor-inhibited suite.
 The C01 scope permits two read-only watchdog samples, one conditional
-installation of the exact reviewed Pressure v4 build, one passive suite
+installation of the exact reviewed [Pressure v5 build](hil_9g_c01.md), one passive suite
 and v1.3.1 restoration. No intervening application reset, retry, second
 suite, powered work or app launch is included. The pin starts empty.
 A C01 pin cannot admit C02. An earlier paired run cannot qualify this build.
@@ -1500,7 +1499,7 @@ A C01 pin cannot admit C02. An earlier paired run cannot qualify this build.
    image-only commit over the reviewed integration. Only after owner
    approval may a bench-only child set `C01_PARENT` to that full stage ID
    in `tools/hil_pilot_contract.py`. Change only that line. Review the
-   committed diff and repeat both previews. Only C01 may show admission.
+   committed diff and repeat all previews. Only C01 may show admission.
 2. After separate publication and checkout approval, publish only the
    reviewed bench branch. Reserve exclusive use of the development checkout.
    Run Status, Sync and Validate on the exact revision, then the
@@ -1530,8 +1529,10 @@ A C01 pin cannot admit C02. An earlier paired run cannot qualify this build.
    `InhibitedPairState` or separate reader.
 5. Require two matching software-start samples on the verified controller,
    pin startup, idle SAFE 30/30, 1054, 2210, 2090, the exact 1049 refusal,
-   same-boot SAFE 30/30 and six complete v4 generations with zero starts.
-   Require 12 shutdown visits per generation, a complete reader drain
+   same-boot SAFE 30/30 and six complete v5 generations with zero starts.
+   Match each HELLO and boot to the UART evidence. Require an EXIT
+   summary with count zero, no regulator arm decisions, a matching status and observer
+   inventory, 12 shutdown visits per generation, a complete reader drain
    and no rejections. Review the raw checks, timing, stacks, heap, reader
    log and diagnostics against the [assessment criteria](hil_8e7f_c01.md).
    A timing review blocks advancement. A failed check remains failed

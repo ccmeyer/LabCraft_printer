@@ -37,7 +37,7 @@ class HilDfuPermit(NamedTuple):
 
     def check_watchdog_grant(self):
         """Check the same live pair before reads and again inside download admission."""
-        from tools.hil_pilot_contract import C01_IMAGE, INHIBITED_IMAGE, INHIBITED_RELEASE, PILOT_RECOVERY_RESERVE_S
+        from tools.hil_pilot_contract import INHIBITED_RELEASE, PILOT_RECOVERY_RESERVE_S, monitored_images
         row = self.db.execute("""SELECT s.boot,s.expires,h.contact FROM sessions s
             JOIN inhibited_contact_v1 h ON s.id=h.session
             JOIN lc001_watchdog_v1 w ON s.id=w.session AND s.binding=w.approval
@@ -50,7 +50,7 @@ class HilDfuPermit(NamedTuple):
             (self.session, self.request, self.digest, self.preimage)).fetchone()
         now = hil_clock()
         if (not self.watchdog or not self.strict or self.kind != "candidate" or self.request != "candidate-1"
-                or self.digest not in (INHIBITED_IMAGE, C01_IMAGE) or self.preimage != INHIBITED_RELEASE
+                or self.digest not in monitored_images() or self.preimage != INHIBITED_RELEASE
                 or not row or row[0] != hil_boot_id() or row[2] is None
                 or not 0 <= now - row[2] < 3 or not now < row[1] - PILOT_RECOVERY_RESERVE_S):
             raise HilMachineBusy("Missing, stale or revoked watchdog option grant")
