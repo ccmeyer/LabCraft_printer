@@ -925,7 +925,9 @@ Print Array startup and parking with the proposed water fixture.
 positioning fixes and tests the complete four-well sequence offline.
 [HIL-9X](docs/hil_9x_rack_array.md) starts with a simulated Water head
 in rack position 1 and checks pickup, printing, park and return.
-The interruption tests reproduce unsafe transfers. Hold powered rack work.
+[HIL-9Y](docs/hil_9y_rack_integration.md) integrates the rack correction
+and checks that interrupted transfers stay blocked until review.
+Powered work still requires agreement on physical recovery.
 
 For Windows-only D01–D03 simulations, see the
 [dry regulator rehearsals](tools/qualification/hil/README.md#dry-regulator-rehearsals).

@@ -1,7 +1,8 @@
 # HIL-9X · Slot 1 pickup, four tracked wells and return
 
-**Windows simulation only. Hold powered rack work.** The application at
-`461ecf24` can send a gripper command away from the slot and later issue
+**Windows simulation only. Hold powered rack work.** This page records
+the baseline before [HIL-9Y](hil_9y_rack_integration.md). At `461ecf24`
+the app could send a gripper command away from the slot and later issue
 four tracked dispenses after a failed pickup. A receipt confirms what the
 controller reported about a dispense. It cannot identify the head.
 
@@ -53,7 +54,8 @@ history checks remain in [HIL-9T](hil_9t_four_wells.md).
 ## Baseline and acceptance
 
 Run in the [isolated Windows environment](windows_worktrees.md).
-The strict run is intended to fail on the uncorrected app.
+The original test revision is `b461b3de`. The integrated branch requires
+all 39 cases to pass.
 
 ```powershell
 .\tools\run_worktree_tests.ps1 -PytestArgs @(
@@ -76,16 +78,13 @@ also reproduced 28 failures across these groups.
 | 5 | Refuse an empty slot, missing Home, pending Clear, failed sequence construction or refused camera move without false success or later transmission. |
 | 2 | Interrupting gripper confirmation with Clear or refusing Resume must leave no work for a later pump or Resume. |
 
-The default suite marks only the reproduced `TransferViolation` exceptions
-as strict expected failures. An unexpected pass or a different exception
-fails that suite. Review the reliability correction independently against
-the same inputs with `--runxfail`. Require all 39 cases to pass and remove
-the marks on integration. Review any changed fixture setup or route
-against the actual app. Keep the recovery and restart tests for the
-corrected application separate. Agree on operator reconciliation of
-uncertain possession and clearance before considering physical use.
+The original suite marked only the reproduced `TransferViolation` exceptions
+as strict expected failures. HIL-9Y removed those marks after the unchanged
+tests passed against `ed58cf10` with a disposable metadata directory.
+The integrated checks also exercise persistence and simulated review.
+Agree on physical recovery before considering powered use.
 
 This adds no Pi entry point, hardware approval or [D04/D05](hil_9s_tracked_resources.md)
 credit. The future loaded fixture, handling, travel, recorder and resource
-checks still need review. Revert the HIL-9X commit with its matching
-Production build to undo the offline changes. No printer rollback is needed.
+checks still need review. See the [integrated rollback order](hil_9y_rack_integration.md#rollback)
+before reverting the original HIL-9X tests.

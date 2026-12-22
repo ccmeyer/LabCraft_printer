@@ -1,8 +1,4 @@
-"""Independent rack failure checks. With --runxfail every rule must pass.
-
-These tests exercise the application's real buttons and queue with a fake
-wire. Never interpret a reproduced defect as permission to use a rack.
-"""
+"""Mandatory rack failure checks through the real button callbacks and a fake wire."""
 
 from types import SimpleNamespace
 
@@ -12,22 +8,8 @@ import Machine_FreeRTOS as mfr
 from Model import PrinterHead, StockSolution
 from View import RackBox
 from hil_rack import SEAT, machine, rack_run
+from test_execution_dispense_recovery import _open
 from tools.qualification.hil.array_observer import snapshot
-
-
-class TransferViolation(AssertionError):
-    """A specific observable violation, distinct from harness errors."""
-
-
-# Temporary until the separate app correction is independently reviewed.
-# Harness failures and unexpected passes must never count as a reproduction.
-known_defect = pytest.mark.xfail(strict=True, raises=TransferViolation,
-                                 reason="HIL-9X rack transfer correction pending")
-
-
-def require_stop(ok, reason):
-    if not ok:
-        raise TransferViolation(reason)
 
 
 def start_from(run, direction):
@@ -61,12 +43,11 @@ def at_handoff(run, direction):
 
 def no_work_since(run, index):
     leaked = [k for k in run.sent[index:] if k not in ("CLEAR_QUEUE", "PAUSE")]
-    require_stop(not leaked, f"Dependent commands reached the wire: {leaked}")
-    require_stop(not any(cmd.status == "Added" for cmd in run.queue), "Unsent work still queued")
+    assert not leaked, f"Dependent commands reached the wire: {leaked}"
+    assert not any(cmd.status == "Added" for cmd in run.queue), "Unsent work still queued"
 
 
 @pytest.mark.parametrize("direction", ["pickup", "return"])
-@known_defect
 @pytest.mark.parametrize("failure", ["entry", "seat", "handoff", "withdraw", "other_grip"])
 def test_refused_step(rack_run, direction, failure, monkeypatch):
     run = rack_run
@@ -88,21 +69,21 @@ def test_refused_step(rack_run, direction, failure, monkeypatch):
             return False
         return original(kind, a, b, *args, **kwargs)
 
+    before = run.sent, run.board.command_queue.command_number
     monkeypatch.setattr(run.board, "add_command_to_queue", intercept)
     run.click()
     run.board.pump_send_queue()
     assert len(refused) == 1
     assert snapshot(run.experiment) == saved
     no_work_since(run, refused[0])
-    # Sent work needs recovery. A queue pump must not revive a discarded prefix.
-    assert not run.queue or run.controller.get_queue_clear_state()["state"] in ("pending", "uncertain")
-    assert (run.rack.gripper_printer_head is run.head) == (not pickup)
-    if not run.queue and run.controller.get_queue_clear_state()["state"] == "idle":
-        run.inventory(not pickup)
+    # Even a refused last step must discard the entire staged route.
+    assert (run.sent, run.board.command_queue.command_number) == before
+    assert not run.queue and not run.pending.exists()
+    assert run.controller.get_queue_clear_state()["state"] == "idle"
+    run.inventory(not pickup)
 
 
 @pytest.mark.parametrize("failure", ["denied", "outside", "seat", "withdraw"])
-@known_defect
 def test_cannot_print_after_failed_pickup(rack_run, failure, monkeypatch):
     run = rack_run
     saved = snapshot(run.experiment)
@@ -134,8 +115,7 @@ def test_cannot_print_after_failed_pickup(rack_run, failure, monkeypatch):
     run.board.pump_send_queue()
     if c.get_array_run_state() == "running":
         run.drain()
-    require_stop(not run.dispatches,
-                 f"{len(run.dispatches)} tracked dispenses after {failure} failure, grip events {run.grips}")
+    assert not run.dispatches, f"Tracked dispenses after {failure} failure, grip events {run.grips}"
     no_work_since(run, index)
     assert not run.credits and snapshot(run.experiment) == saved
     assert not any(k == "CLOSE_GRIPPER" and pos != SEAT for k, pos in run.grips)
@@ -143,8 +123,7 @@ def test_cannot_print_after_failed_pickup(rack_run, failure, monkeypatch):
 
 @pytest.mark.parametrize("direction", ["pickup", "return"])
 @pytest.mark.parametrize("order", ["before_clear", "after_ack", "cancelled"])
-@known_defect
-def test_clear_cannot_prove_withdrawal(rack_run, direction, order):
+def test_clear_cannot_prove_withdrawal(rack_run, direction, order, experiment_model_factory):
     run = rack_run
     c = run.controller
     handoff = at_handoff(run, direction)
@@ -164,6 +143,9 @@ def test_clear_cannot_prove_withdrawal(rack_run, direction, order):
     assert c.get_queue_clear_state()["state"] == "idle" and not run.queue
     assert run.position == SEAT and snapshot(run.experiment) == saved
     # Even if handoff completed, the head has not cleared the rack.
+    assert c.rack_recovery_required()
+    pending = run.pending.read_bytes()
+    assert c.home_machine() is False
     run.click()
     run.board.pump_send_queue()
     no_work_since(run, index)
@@ -172,8 +154,30 @@ def test_clear_cannot_prove_withdrawal(rack_run, direction, order):
     no_work_since(run, index)
     assert snapshot(run.experiment) == saved
 
+    # Only a simulated operator decision may resolve possession. Reviewing
+    # the rack must never start Home, replay a well or change experiment data.
+    assert not c.review_rack_transfer(lambda *_: False)
+    assert c.rack_recovery_required() and run.pending.read_bytes() == pending
+    decisions = []
 
-@known_defect
+    def confirm(slot, head):
+        decisions.append((slot, head))
+        return (slot, head) == (1, run.head.printer_head_id)
+
+    assert c.review_rack_transfer(confirm)
+    assert decisions == [(1, run.head.printer_head_id)]
+    assert not c.rack_recovery_required() and not run.pending.exists()
+    run.inventory(False)
+    assert not run.mm.motors_are_homed() and not run.rack.slots[0].confirmed
+    run.click()
+    run.board.pump_send_queue()
+    assert not run.queue and len(run.sent) == index
+    assert snapshot(run.experiment) == saved
+    _, reopened = _open(experiment_model_factory, run.experiment)
+    assert snapshot(reopened).decode() == saved.decode()
+    assert len(run.credits) == (4 if direction == "return" else 0)
+
+
 def test_delayed_handoff_cannot_credit_replacement(rack_run):
     run = rack_run
     other = PrinterHead(StockSolution("other", "Other", 1.0, "x"))
@@ -187,7 +191,7 @@ def test_delayed_handoff_cannot_credit_replacement(rack_run):
         run.click()
     if run.controller.get_queue_clear_state()["state"] == "idle":
         run.drain()
-    require_stop(run.rack.gripper_printer_head is not other, "Late Close credited a different head")
+    assert run.rack.gripper_printer_head is not other, "Late Close credited a different head"
     assert run.rack.expected_gripper_printer_head is not other
 
 
@@ -210,7 +214,6 @@ def test_manual_entry_guard(rack_run, state):
 
 
 @pytest.mark.parametrize("state", ["empty", "unhomed", "clear", "exception", "refused_camera"])
-@known_defect
 def test_queued_sequence_cannot_claim_success_or_leak(rack_run, state, monkeypatch):
     run = rack_run
     c = run.controller
@@ -239,13 +242,13 @@ def test_queued_sequence_cannot_claim_success_or_leak(rack_run, state, monkeypat
     run.board.pump_send_queue()
     if c.get_queue_clear_state()["state"] == "idle":
         run.drain()
-    require_stop(not c.sequence_completed.emit.called, "Queued failure reported success")
+    c.sequence_completed.emit.assert_not_called()
     no_work_since(run, index)
     c.sequence_error.emit.assert_called_once()
     assert not run.queue and not run.dispatches
 
 
-@pytest.mark.parametrize("cause", [pytest.param("clear", marks=known_defect), "disconnect"])
+@pytest.mark.parametrize("cause", ["clear", "disconnect"])
 def test_gripper_prompt_interruption(rack_run, cause):
     run = rack_run
     board = run.board
@@ -309,7 +312,6 @@ def test_array_and_rack_requests_cannot_overlap(rack_run):
     assert len(run.credits) == 4
 
 
-@known_defect
 def test_refused_resume_leaves_no_transfer(rack_run, monkeypatch):
     run = rack_run
     c = run.controller

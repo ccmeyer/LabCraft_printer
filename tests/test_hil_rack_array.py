@@ -83,10 +83,12 @@ def test_water_round_trip(rack_run, profile, bounds, experiment_model_factory, p
     run.inventory(False)
     assert run.rack.slots[0].confirmed and not run.head.is_calibration_chip()
     run.click()
-    assert run.rack.gripper_printer_head is None
+    assert run.rack.gripper_printer_head is None and run.pending.is_file()
     for kind, *_ in PICKUP:
         assert run.retire(duplicate=kind == "CLOSE_GRIPPER") == kind
+        assert run.pending.is_file()
     run.drain()
+    assert not run.pending.exists()
     run.inventory(True)
     assert run.transfers == [(45, SEAT, run.head)]
     assert run.grips == [("OPEN_GRIPPER", HOME), ("CLOSE_GRIPPER", SEAT)]
@@ -131,7 +133,9 @@ def test_water_round_trip(rack_run, profile, bounds, experiment_model_factory, p
     assert run.rack.gripper_printer_head is run.head
     for kind, *_ in RETURN:
         assert run.retire(duplicate=kind == "OPEN_GRIPPER") == kind
+        assert run.pending.is_file()
     run.drain()
+    assert not run.pending.exists()
     assert run.wire.writes == list(expected_frames(commands + RETURN))
     assert run.transfers == [(45, SEAT, run.head), (71, SEAT, None)]
     assert run.grips[2:] == [("CLOSE_GRIPPER", dict(SEAT, X=8000)), ("OPEN_GRIPPER", SEAT),

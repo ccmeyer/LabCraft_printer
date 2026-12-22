@@ -26,8 +26,11 @@ SEQUENCE = "pickup_slot_imager_return"
 
 
 @pytest.fixture
-def rack_run(experiment_model_factory, machine, fake_serial_main):
+def rack_run(experiment_model_factory, machine, fake_serial_main, tmp_path):
     controller = build_launch(experiment_model_factory, machine, replicates=4)
+    # Use real interruption persistence, isolated from the experiment and every machine.
+    controller.machine_data_paths.metadata_root = tmp_path / "metadata"
+    controller.machine_data_paths.metadata_root.mkdir()
     try:
         yield RackRun(controller, fake_serial_main)
     finally:
@@ -38,6 +41,7 @@ class RackRun:
     def __init__(self, controller, serial):
         self.controller = c = controller
         self.board = board = c.machine
+        self.pending = c.machine_data_paths.metadata_root / "rack-transfer.pending"
         self.experiment = c.model.experiment_model
         self.mm = mm = c.model.machine_model
         self.wire = serial

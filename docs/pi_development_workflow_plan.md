@@ -1624,8 +1624,10 @@ fixture. [HIL-9W](hil_9w_array_integration.md) integrates both application
 fixes and exercises the command and route checks in Windows simulations
 only. That rehearsal starts with the head already assigned to the gripper.
 [HIL-9X](hil_9x_rack_array.md) exercises pickup from position 1, printing,
-park and return in Windows simulation. Keep powered rack work on hold
-pending correction and verification of interrupted transfers.
+park and return in Windows simulation. [HIL-9Y](hil_9y_rack_integration.md)
+integrates the rack correction and verifies interruption handling offline.
+Keep powered work on hold pending agreement on physical recovery of a
+possibly engaged head. See [Review Rack](rack_transfer_recovery.md).
 
 ### Dry regulator rehearsal boundary
 

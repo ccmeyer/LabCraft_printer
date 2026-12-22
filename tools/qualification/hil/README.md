@@ -53,8 +53,9 @@ Pause at completion and final parking. A separate simulated refusal
 checks each approach move. The resource reader is offline only.
 
 [HIL-9X](../../../docs/hil_9x_rack_array.md) adds simulated slot 1 pickup
-and return around the four wells. Use the strict run in the guide for
-the unresolved interruption cases. Keep powered rack tests on hold.
+and return around the four wells. [HIL-9Y](../../../docs/hil_9y_rack_integration.md)
+makes all 39 cases mandatory and checks that recovery preserves the
+saved wells. Keep powered rack tests on hold pending physical review.
 
 ## Dry regulator rehearsals
 
