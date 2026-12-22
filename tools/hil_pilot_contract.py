@@ -334,7 +334,7 @@ V4_RECORDER = 4
 C01_PARENT = None
 C02_PARENT = None
 C03_PARENT = None
-C04_PARENT = None
+C04_PARENT = "af626e7c214d1e52b6d085919e601e70e2dc4af1"
 D12_PARENT = None
 # HIL-9J owner-reviewed timing flags. This record never replaces the original
 # v4 rejected-sample review used by the historical app chain below.
