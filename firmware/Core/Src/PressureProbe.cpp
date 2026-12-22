@@ -2,6 +2,7 @@
 #if LC_PRESSURE_QUALIFICATION == 1
 #include "Orchestrator.h"
 #include "PressurePeaks.h"
+#include "PressureExit.h"
 #include "PressureRejection.h"
 #include "Logger.h"
 #include "WatchdogSupervisor.h"
@@ -19,6 +20,7 @@ namespace {
 Measurements data;
 FirstRejection first;
 PressureShutdown::Recorder vents;
+PressureExit::Recorder exits;
 PressurePeaks::Recorder peaks;
 uint32_t session, generation;
 bool collecting;
@@ -90,6 +92,7 @@ void begin(uint32_t id, bool adjacentIdentityHello) {
   peaks = {};
   first = {};
   vents = {};
+  exits = {};
   std::memset(snapshots, 0, sizeof(snapshots));
   if (action == HelloSequence::Action::Interrupt) data.errors |= Interrupted;
   if (!clockRunning()) data.errors |= Clock;
@@ -221,6 +224,55 @@ void retiringFlashTask(void* handle) {
   data.increment(flashTasks);
 }
 
+void exitBoot(uint32_t boot) {
+  record([&] { exits.bind(boot); });
+}
+
+void exitBegin(uint32_t ms, uint32_t sessionId, uint32_t sequence, uint32_t fence,
+               int32_t prior, int32_t saved, const PressureControlSample& sample) {
+  record([&] { exits.begin(ms, ms - opened.ms, sessionId, sequence, fence, prior, saved, sample); });
+}
+
+void exitStart(uint32_t serial) {
+  record([&] { exits.start(serial, HAL_GetTick()); });
+}
+
+void exitRead(uint32_t serial, uint32_t ms, bool vacuum, const PressureControlSample& sample) {
+  record([&] { exits.finish(serial, ms, vacuum, sample); });
+}
+
+void exitSwitch(uint32_t serial, uint32_t ms) {
+  record([&] { exits.handoff(serial, ms); });
+}
+
+void exitOpen(bool high) {
+  record([&] { exits.open(HAL_GetTick(), high); });
+}
+
+void exitArm(uint32_t ms, int32_t pos, uint32_t hz, uint32_t timeout) {
+  record([&] { exits.arm(ms, pos, hz, timeout); });
+}
+
+void exitObserve(int32_t goal, int32_t pos, uint32_t wanted, uint32_t actual) {
+  record([&] { exits.observe(HAL_GetTick(), goal, pos, wanted, actual); });
+}
+
+void exitClose(uint32_t serial, bool shut, uint8_t reason) {
+  record([&] { exits.close(serial, HAL_GetTick(), shut, reason); });
+}
+
+void exitSettle(uint8_t waits, uint32_t elapsed, bool ok) {
+  record([&] { exits.settle(waits, elapsed, ok); });
+}
+
+void exitPublish(uint32_t serial, int32_t target, uint32_t executed, uint32_t done) {
+  record([&] { exits.publish(HAL_GetTick(), serial, target, executed, done); });
+}
+
+void exitFailure(uint8_t flags, uint32_t fault, bool travel) {
+  record([&] { exits.fail(HAL_GetTick(), flags, fault, travel); });
+}
+
 void shutdown() {
   if (!collecting) return;
   taskENTER_CRITICAL();
@@ -228,6 +280,7 @@ void shutdown() {
   const auto closed = now();
   taskEXIT_CRITICAL();
   data.finish();
+  if (!exits.complete()) data.errors |= InvalidExit;
   if (!vents.complete(data)) data.errors |= InvalidShutdown;
   if (!peaks.complete(data.starts[0], data.starts[1])) data.errors |= InvalidPeaks;
   if (!clockRunning()) data.errors |= Clock;
@@ -258,7 +311,7 @@ void shutdown() {
     if (!logReady(reportStartMs)) return; \
     log->log("[Perf] %u " format "\r\n", line++, __VA_ARGS__); \
   } while (0)
-  REPORT("begin v=4 id=%lu generation=%lu ms=%lu flags=%lu", session, generation,
+  REPORT("begin v=5 id=%lu generation=%lu ms=%lu flags=%lu", session, generation,
          closed.ms - opened.ms, data.errors);
   REPORT("memory heap=%u minimum=%u scan_us=%lu tasks=%u flash_n=%lu flash_words=%lu",
          heap, minimum, scanUs, live, flashTasks, flashTasks ? flashWords : 0u);
@@ -317,6 +370,7 @@ void shutdown() {
              unsigned(v.committed), unsigned(v.reason), unsigned(v.pin));
     }
   }
+#include "PressureExitReport.inc"
   REPORT("updates n=%lu us=%lu,%lu.%03lu,%lu",
          cost.count, cost.low, cost.mean(), cost.fraction(), cost.high);
   REPORT("peaks pairs=%u done=%u over=%lu,%lu,%lu", unsigned(peaks.pairs),

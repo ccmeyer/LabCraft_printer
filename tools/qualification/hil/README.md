@@ -129,7 +129,8 @@ This is a test fixture for the proposed observations. It cannot verify
 the sensor producer, actual interrupt timing, a lost link, motor travel,
 pressure or vent flow. A real capture would also need an unambiguous boot,
 recorder generation, image and time mapping. Pressure v4 has no such
-terminal record. Keep D03 off the bench pending review of the firmware,
+terminal record. [Pressure v5](#offline-pressure-v5) adds the MCU evidence.
+Keep D03 off the bench pending review of the firmware,
 independent observations and the fixture.
 
 ## Monitored D01 and D02
@@ -443,6 +444,36 @@ The [v3 recorder](../../../docs/hil_6e3d1_rejections.md) requires the
 A failed v3 rejection replay also requires the original rejection record.
 Run `python -m pytest -q tests/test_pressure_rejection_log.py` to check
 its fault examples. The existing v2 bench pin and thresholds still apply.
+
+## Offline Pressure v5
+
+[HIL-9E](../../../docs/hil_9e_exit_evidence.md) adds four raw refuel
+conversions and the EXIT outcome to the standard Pressure debug log.
+The [reader](exit_evidence.py) validates the complete CP2102 stream
+against one local image. It keeps the v4 shutdown and peak checks.
+It cannot start a session, extend a permit or qualify the printer.
+
+Use the saved bytes and independently established identities. Supply
+the HELLO sequence numbers in order, the boot count and, for C03 or
+D03, the app HELLO P2 motion session. For example, given those inputs
+for D03, the following extracts the terminal readings.
+
+```python
+from tools.qualification.hil.exit_evidence import review
+
+result = review(observer_bytes, image=pressure_image_bytes, case="D03",
+                boot=boot_count, runs=hello_sequences, regulator_session=hello_p2)
+exit_record = result["sessions"][1]["vacuum_exit"]
+print(exit_record["sample_ids"], exit_record["raw"], exit_record["published_ms"])
+```
+
+Missing evidence raises an error. A clean decode returns `review` and
+`physical_qualification=False`. C03 requires the pre-staged ambient
+target. D03 requires direct Restore/Close. No synthetic record or
+host ACK time substitutes for a board observation. The reader cannot
+validate the actual app sequence, dwell or physical response on its
+own. Use the [offline regression tests](../../../tests/test_pressure_exit_log.py)
+for example inputs and refusal cases.
 
 ## Offline Pressure v4
 

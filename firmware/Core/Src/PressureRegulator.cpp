@@ -1235,10 +1235,17 @@ RegulatorMotion::Reason PressureRegulator::moveAndVerify(
   const uint32_t start = HAL_GetTick();
   RegulatorMotion::Progress progress;
   progress.begin(start);
+#if LC_PRESSURE_QUALIFICATION == 1
+  if (exitReset) PressureProbe::exitArm(start, origin, rate, timeout);
+#endif
   for (;;) {
     if (caller != CRASH_TASK_NONE) Watchdog_CheckIn(caller);
     const auto move = _stepper->getLastDirectMoveSnapshot();
     if (move.state != Stepper::DirectMoveState::Running) {
+#if LC_PRESSURE_QUALIFICATION == 1
+      if (exitReset) PressureProbe::exitObserve(move.targetPosition, move.endPosition,
+                                               move.requestedEdges, move.emittedEdges);
+#endif
       const bool complete = move.state == Stepper::DirectMoveState::Completed &&
           move.terminalReason == Stepper::DirectMoveTerminalReason::Completed;
       const auto reason = RegulatorMotion::finiteResult(complete,
@@ -1295,6 +1302,9 @@ bool PressureRegulator::resetSyringe(CrashTaskId callerWatchdogTaskId, bool vacu
                         sensor.refuelExit().firstNormal() && exitPermittedLocked(sensor) &&
                         !_vent.open && !isValveOpen() && _stepper->regulatorDriveIdle();
       if (open) openValve();
+#if LC_PRESSURE_QUALIFICATION == 1
+      if (open) PressureProbe::exitOpen(_vent.open && isValveOpen());
+#endif
       taskEXIT_CRITICAL();
       if (!open) {
         _resetting = false;
@@ -1319,6 +1329,10 @@ bool PressureRegulator::resetSyringe(CrashTaskId callerWatchdogTaskId, bool vacu
     taskENTER_CRITICAL();
     closeValve();
     if (vacuumExit) PressureSensor::instance()->refuelExit().closed();
+#if LC_PRESSURE_QUALIFICATION == 1
+    if (vacuumExit) PressureProbe::exitClose(PressureSensor::instance()->refuelExit().serial,
+                                             !_vent.open && !isValveOpen(), uint8_t(reason));
+#endif
     taskEXIT_CRITICAL();
     unsigned slices = 0;
     const TickType_t start = xTaskGetTickCount();
@@ -1339,6 +1353,9 @@ bool PressureRegulator::resetSyringe(CrashTaskId callerWatchdogTaskId, bool vacu
     const bool resetOk = !canceled && reason == RegulatorMotion::Reason::None && !Orchestrator::regulatorBlocked() &&
                          (!vacuumExit || (!Orchestrator::vacuumInhibited() && slices == 50 &&
                           xTaskGetTickCount() - start >= 50u * slice && exitEndpoint()));
+#if LC_PRESSURE_QUALIFICATION == 1
+    if (vacuumExit) PressureProbe::exitSettle(uint8_t(slices), xTaskGetTickCount() - start, resetOk);
+#endif
     if (resetOk && !vacuumExit) Printer::instance()->resumeDispense();
     _resetting = false;
     _releaseWatchdog(WatchdogHold::Recovery, true);
@@ -1473,6 +1490,10 @@ bool PressureRegulator::commitVacuumTarget(int32_t target, bool vacuum, bool res
         printer->permitDispenseLocked();
       }
       Orchestrator::retireVacuumCommandLocked();
+#if LC_PRESSURE_QUALIFICATION == 1
+      if (!vacuum) PressureProbe::exitPublish(sensor->refuelExit().serial, _target,
+                                              Orchestrator::getLastCmdNum(), Orchestrator::getLastRetiredCmdNum());
+#endif
     }
     taskEXIT_CRITICAL();
     if (allowed && restart) {
@@ -1560,6 +1581,9 @@ bool PressureRegulator::waitForAmbient(PressureSensor& sensor, CrashTaskId calle
       if (ready) {
         // The R acquisition reservation shares this lock. No transfer can
         // straddle the validation change. Task suspension and driver stop follow.
+#if LC_PRESSURE_QUALIFICATION == 1
+        PressureProbe::exitSwitch(exit.serial, now);
+#endif
         _active = false;
         _vacuumMode = false;
       }
@@ -1584,6 +1608,10 @@ bool PressureRegulator::exitVacuumMode(int32_t restoreTargetRaw,
     const uint32_t entered = HAL_GetTick();
     exit.begin(wasVacuumMode, factoryCleanup, owner->dispenseSession(),
                Orchestrator::getCurrentCmdNum(), sample, entered);
+#if LC_PRESSURE_QUALIFICATION == 1
+    if (wasVacuumMode && !factoryCleanup)
+      PressureProbe::exitBegin(entered, exit.session, exit.sequence, exit.serial, _target, restoreTargetRaw, sample);
+#endif
     const bool available = wasVacuumMode && _active && _taskHandle && _stepper &&
         !_resetting && !_vent.open && !isValveOpen();
     const bool eligible = available && exitPermittedLocked(*sensor) &&

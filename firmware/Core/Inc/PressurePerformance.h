@@ -11,7 +11,7 @@
 namespace PressurePerformance {
 enum Error : uint32_t {
   Saturated = 1, Clock = 2, StackInventory = 4, InFlight = 8, Interrupted = 16,
-  InvalidPeaks = 32, InvalidShutdown = 64
+  InvalidPeaks = 32, InvalidShutdown = 64, InvalidExit = 128
 };
 enum Interval : uint8_t {
   LoopP, LoopR, FreshP, FreshR, Dispatch, AckWait, StatusTx, StatusGap,

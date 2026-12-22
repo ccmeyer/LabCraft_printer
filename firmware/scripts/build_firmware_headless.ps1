@@ -150,7 +150,14 @@ if ($Config -eq "Debug") {
       $imageText.Contains("pressure_sweep_summary_s2301") -ne $developer -or
       $imageText.Contains("[Perf] %u begin v=2 ") -or
       $imageText.Contains("[Perf] %u begin v=3 ") -or
-      $imageText.Contains("[Perf] %u begin v=4 ") -ne ($DiagnosticsProfile -eq "Pressure") -or
+      $imageText.Contains("[Perf] %u begin v=4 ") -or
+      $imageText.Contains("[Perf] %u begin v=5 ") -ne ($DiagnosticsProfile -eq "Pressure") -or
+      $imageText.Contains("[Perf] %u exit id=") -ne ($DiagnosticsProfile -eq "Pressure") -or
+      $imageText.Contains("[Perf] %u request id=") -ne ($DiagnosticsProfile -eq "Pressure") -or
+      $imageText.Contains("[Perf] %u read id=") -ne ($DiagnosticsProfile -eq "Pressure") -or
+      $imageText.Contains("[Perf] %u reset id=") -ne ($DiagnosticsProfile -eq "Pressure") -or
+      $imageText.Contains("[Perf] %u settle id=") -ne ($DiagnosticsProfile -eq "Pressure") -or
+      $imageText.Contains("[Perf] %u outcome id=") -ne ($DiagnosticsProfile -eq "Pressure") -or
       $imageText.Contains("[Perf] %u vent id=") -ne ($DiagnosticsProfile -eq "Pressure") -or
       $imageText.Contains("[Perf] %u visit id=") -ne ($DiagnosticsProfile -eq "Pressure") -or
       $imageText.Contains("[Perf] %u reject id=") -ne ($DiagnosticsProfile -eq "Pressure") -or

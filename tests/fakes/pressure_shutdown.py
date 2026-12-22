@@ -34,8 +34,8 @@ def window(identity, spike, *, origin=ORIGIN, first=0, ambient=False):
             previous = committed
 
 
-def app_windows(data):
-    """Add v4 shutdown rows to the three synthetic 16 s app recorder generations."""
+def app_windows(data, *, duration_ms=16000):
+    """Add v4 shutdown rows to the three synthetic app recorder generations."""
     rows = []
     for line in data.decode("ascii").splitlines():
         if not line.startswith("[Perf] "):
@@ -44,15 +44,16 @@ def app_windows(data):
         body = line.split(" ", 2)[2]
         if body.startswith("begin "):
             identity = " ".join(body.split()[2:4])
-            body = f"begin v=4 {identity} ms=16000 flags=0"
+            body = f"begin v=4 {identity} ms={duration_ms} flags=0"
             number = 0
         if body.startswith(("freshP ", "freshR ")):
-            body = body.split()[0] + " n=1599 us=10000,10000,10000 bins=0,0,1599,0,0,0"
+            n = duration_ms // 10 - 1
+            body = body.split()[0] + f" n={n} us=10000,10000,10000 bins=0,0,{n},0,0,0"
         if body.startswith("critical sample "):
-            body = "critical sample n=3200 us=4,4,6"
+            body = f"critical sample n={duration_ms // 5} us=4,4,6"
         if body.startswith("updates "):
             # The synthetic 400-pulse train starts 1 s after origin and wraps once.
-            for entry in window(identity, False, origin=2**32-6000001, first=9499999,
+            for entry in window(identity, False, origin=2**32-6000001, first=duration_ms*1000-6500001,
                                 ambient=not identity.endswith("generation=2")):
                 rows.append(f"[Perf] {number} {entry}")
                 number += 1

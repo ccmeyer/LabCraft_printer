@@ -14,6 +14,20 @@ using PressurePerformance::Stamp;
 using PressurePerformance::Section;
 using PressurePerformance::Hold;
 
+void exitBoot(uint32_t boot);
+void exitBegin(uint32_t ms, uint32_t sessionId, uint32_t sequence, uint32_t fence,
+               int32_t prior, int32_t saved, const PressureControlSample& sample);
+void exitStart(uint32_t serial);
+void exitRead(uint32_t serial, uint32_t ms, bool vacuum, const PressureControlSample& sample);
+void exitSwitch(uint32_t serial, uint32_t ms);
+void exitOpen(bool high);
+void exitArm(uint32_t ms, int32_t pos, uint32_t hz, uint32_t timeout);
+void exitObserve(int32_t goal, int32_t pos, uint32_t wanted, uint32_t actual);
+void exitClose(uint32_t serial, bool shut, uint8_t reason);
+void exitSettle(uint8_t waits, uint32_t elapsed, bool ok);
+void exitPublish(uint32_t serial, int32_t target, uint32_t executed, uint32_t done);
+void exitFailure(uint8_t flags, uint32_t fault, bool travel);
+
 struct Tx {
   Stamp start;
   uint32_t generation;

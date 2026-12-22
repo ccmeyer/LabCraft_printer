@@ -152,7 +152,7 @@ CLEAR and verified homing of both regulators. See the
 
 `PressurePerformance.h` holds the fixed-size timing and counter calculations. `PressureProbe.h` and `PressureProbe.cpp` connect them to the standard Pressure build only. Comm, Orchestrator, PressureSensor, PressureRegulator, Printer and Stepper supply observations. The orchestrator collects the task inventory after shutdown and sends the [performance summary](../../docs/tmc2208_production_reliability_plan.md#45b--add-lightweight-diagnostic-measurements) to the debug logger. The summary has no control authority.
 [PressureRejection.h](../Core/Inc/PressureRejection.h) stores the first
-invalid conversion per Pressure v3 or v4 session alongside the existing counters.
+invalid conversion per Pressure v3–v5 session alongside the existing counters.
 The sensor task records it before recovery. Only the shutdown export formats
 it. See [HIL-6E.3d.1](../../docs/hil_6e3d1_rejections.md).
 
@@ -161,6 +161,12 @@ it. See [HIL-6E.3d.1](../../docs/hil_6e3d1_rejections.md).
 arms the capture, PressureRegulator marks GPIO commands and PressureSensor
 supplies existing observations. PressureProbe owns the session, clock,
 maximum print gap and debug export. The recorder has no control authority.
+
+[PressureExit.h](../Core/Inc/PressureExit.h) stores the four refuel
+conversions and terminal observations for a single monitored vacuum EXIT.
+[Pressure v5](../../docs/hil_9e_exit_evidence.md) retains the v4 shutdown
+window and adds the [numbered rows](../Core/Inc/PressureExitReport.inc)
+at shutdown. The app command and status formats are unchanged.
 
 In the standard Pressure build, [PressurePeaks.h](../Core/Inc/PressurePeaks.h)
 records the ending pulses of the largest adjacent and same-valve gaps.

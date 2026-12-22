@@ -52,14 +52,29 @@ def _terminal(proof, session, seq, ack, generation):
             permission=True, active_vacuum=True, vent_closed=True, busy=False)
     slots = proof["samples"]
     require(isinstance(slots, list) and len(slots) == 4, "Expected exactly four R observations")
+    _fields(motion, "open_ms", "arm_ms", "terminal_ms", "close_ms", "close_fence",
+            "from_steps", "requested", "emitted", "settle_ticks", "timeout_ms",
+            rate_hz=40000, target=500, end=500, live=500,
+            vent_open=True, authorized=True, monitored=True, reason="complete", idle=True, limit=False,
+            close_command=True, output_closed=True, slices=50, settle_uninterrupted=True)
+    return check_observations(slots, identity["request_fence"], handoff["latest_id"], handoff["switch_ms"],
+                              motion, outcome["decision_ms"], outcome["latest_id"])
+
+
+def check_observations(slots, request_fence, handoff_id, switch, motion, decision, latest_id, *, tick_slack=0):
+    """Relative acquisition and motion bounds common to both clocks.
+
+    Callers independently validate their envelopes, event sources and state flags.
+    HAL and scheduler millisecond ticks can straddle a boundary on the board.
+    """
     left, right, first, post = slots
     for i, slot in enumerate(slots):
         _sample(slot, i < 2)
-    switch, decision = handoff["switch_ms"], outcome["decision_ms"]
     # ID zero is valid after wrap. Fences refer to starts, not read completions.
-    require(_plausible(identity["request_fence"], left["id"], left["end_ms"])
-            and _advance(left["id"], right["id"]) == 1 and right["id"] == handoff["latest_id"]
-            and 0 < left["start_ms"] <= left["end_ms"] <= right["start_ms"]
+    require(_plausible(request_fence, left["id"], left["end_ms"])
+            and _advance(left["id"], right["id"]) == 1 and right["id"] == handoff_id
+            and (left["start_ms"] > 0 or tick_slack and left["id"] == (request_fence + 1) & MASK)
+            and left["start_ms"] <= left["end_ms"] <= right["start_ms"]
             and 0 < right["end_ms"] - left["end_ms"] <= 20
             and 0 <= switch - right["end_ms"] <= 20 and switch < 12000,
             "Unqualified or stale ambient handoff")
@@ -67,15 +82,10 @@ def _terminal(proof, session, seq, ack, generation):
             and 0 < first["end_ms"] - right["end_ms"] <= 20
             and abs(first["raw"] - right["raw"]) <= 250, "Missing or invalid first ordinary R sample")
 
-    _fields(motion, "open_ms", "arm_ms", "terminal_ms", "close_ms", "close_fence",
-            "from_steps", "requested", "emitted", "settle_ticks", "timeout_ms",
-            rate_hz=40000, target=500, end=500, live=500,
-            vent_open=True, authorized=True, monitored=True, reason="complete", idle=True, limit=False,
-            close_command=True, output_closed=True, slices=50, settle_uninterrupted=True)
     require(first["end_ms"] <= motion["open_ms"] <= motion["arm_ms"] < motion["terminal_ms"] <= motion["close_ms"]
             and 0 < motion["requested"] == motion["emitted"] == abs(motion["from_steps"] - 500),
             "Unverified vented reset to 500")
-    # D03 uses the configured R reset rate and one logical unit per STEP
+    # Both cases use the configured R reset rate and one logical unit per STEP
     # transition. Check the reported budget against Stepper::recommendedWaitTimeoutMs.
     rate = motion["rate_hz"]
     travel_ms = (motion["requested"] * 1000 + rate - 1) // rate
@@ -83,10 +93,10 @@ def _terminal(proof, session, seq, ack, generation):
             and motion["terminal_ms"] - motion["arm_ms"] < motion["timeout_ms"],
             "Wrong reset budget or late terminal observation")
     close = motion["close_ms"]
-    require(1000 <= motion["settle_ticks"] <= decision - close
+    require(1000 <= motion["settle_ticks"] <= decision - close + tick_slack
             and _plausible(first["id"], motion["close_fence"], close - first["start_ms"])
             and _plausible(motion["close_fence"], post["id"], post["end_ms"] - close)
-            and post["id"] == outcome["latest_id"]
+            and post["id"] == latest_id
             and close < post["start_ms"] <= post["end_ms"] and 0 <= decision - post["end_ms"] <= 20,
             "Missing closure, settling or fresh post-closure sample")
     return dict(switch_ms=switch, reset_ms=motion["terminal_ms"], reset_steps=motion["end"],

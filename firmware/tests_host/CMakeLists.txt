@@ -21,6 +21,7 @@ add_executable(fw_tests
     tests/test_pressure_pulse_freshness.cpp
     tests/test_pressure_peaks.cpp
     tests/test_pressure_shutdown.cpp
+    tests/test_pressure_exit.cpp
     tests/test_hil_refuel_exit.cpp
     tests/test_regulator_profile_command_policy.cpp
     tests/test_pressure_qualification_math.cpp

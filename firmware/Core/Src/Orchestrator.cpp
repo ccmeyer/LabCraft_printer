@@ -158,6 +158,9 @@ void runGripperOpenWatchdogCrashTest() {
 void maybeSendResetReport(uint8_t seq8, uint32_t seq32, bool hostReady) {
   CrashLogSnapshot snap{};
   CrashLog_GetSnapshot(&snap);
+#if LC_PRESSURE_QUALIFICATION == 1
+  PressureProbe::exitBoot(snap.bootCount);
+#endif
   if (!ResetReport_ShouldAttemptDelivery(&snap, hostReady, s_resetReportSent)) {
     return;
   }
@@ -2827,6 +2830,14 @@ void Orchestrator::executeCommand(const Command &cmd) {
       // sequence and the tail for cancellation, never successful retirement.
       // A real fault owns its own retained evidence and recovery sequence.
       taskENTER_CRITICAL();
+#if LC_PRESSURE_QUALIFICATION == 1
+      if (cmd.cmd == CMD_REFUEL_VACUUM_EXIT) {
+        const uint8_t stops = _pauseRequested | (_paused << 1) | (_clearRequested << 2) |
+                              (_shutdownRequested << 3) | (_sessionResetRequested << 4);
+        PressureProbe::exitFailure(stops, _regulatorFault.blocked() ? _regulatorFault.fault.id : 0,
+                                   _vacuumTravelStarted);
+      }
+#endif
       if (!_regulatorFault.blocked()) {
         _vacuumClearRequired = true;
         if (_vacuumTravelStarted) _vacuumHomeRequired = true;

@@ -162,6 +162,9 @@ void PressureSensor::taskLoop() {
         focusPort = _diagnosticFocusPort;
         port = PressureSensorFocusPolicy::portForRead(port, _numPorts, focusEnabled, focusPort);
         if (port == 1u) _refuelExit.startRead();
+#if LC_PRESSURE_QUALIFICATION == 1
+        if (port == 1u && _refuelExit.monitored()) PressureProbe::exitStart(_refuelExit.serial);
+#endif
         taskEXIT_CRITICAL();
         // 1) switch the I²C multiplexer
         setTelemetryPhase(PRESSURE_SENSOR_WDG_PHASE_SELECT_PORT);
@@ -175,6 +178,9 @@ void PressureSensor::taskLoop() {
             _channels[port].reject(RejectReason::Acquisition);
             if (port == 1u) _refuelExit.finishRead(_channels[port].sample, false);
 #if LC_PRESSURE_QUALIFICATION == 1
+            if (port == 1u && _refuelExit.monitored())
+              PressureProbe::exitRead(_refuelExit.serial, HAL_GetTick(), _refuelExit.approaching(),
+                                      _channels[port].sample);
             PressureProbe::sensor(port, _channels[port].sample, PressureShutdown::Unobserved,
                                   true, selectStatus, HAL_I2C_GetError(_hi2c));
 #endif
@@ -211,6 +217,9 @@ void PressureSensor::taskLoop() {
           const auto& sample = _channels[port].sample;
           _refuelExit.finishRead(sample, _refuelExit.approaching() && vacuum &&
               regulator->exitSampleEligible(sample.raw));
+#if LC_PRESSURE_QUALIFICATION == 1
+          if (_refuelExit.monitored()) PressureProbe::exitRead(_refuelExit.serial, readTick, vacuum, sample);
+#endif
         }
         if (_probe.measuring && _channels[port].sample.valid) _probe.measurement(port, readTick);
         LC_PROBE_END(Sample);
