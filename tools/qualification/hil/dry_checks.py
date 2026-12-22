@@ -2,7 +2,7 @@
 
 from .. import app_pressure_report as app
 from ..app_mcu_report import STATUS_FIELDS, evidence_bytes
-from . import dry
+from . import dry, dry_exit
 from .batch import require
 from .evidence import _load
 from .replay import app_observations
@@ -101,7 +101,7 @@ def _hold(stage, rows, seq):
                                 for key in ("Pressure_P", "Pressure_R")})
 
 
-def stage_result(stage, rows, seq, previous, session):
+def stage_result(stage, rows, seq, previous, session, exit_record=None):
     step = stage.expected
     require(rows and rows[-1]["at_ns"] - rows[0]["at_ns"] <= step.timeout * 10**9,
             "Dry stage deadline exceeded " + step.name)
@@ -140,23 +140,17 @@ def stage_result(stage, rows, seq, previous, session):
     if step.name in ("enable-both", "vacuum", "restore", "stop") and step.targets != dry.AMBIENT:
         require(all(e["Refuel_width"] == 3000 for e in pressure), "Lost saved refuel width")
     if step.name == "restore":
-        first, second = [i for i, e in enumerate(rows) if e["kind"] == "tx"]
-        require(any(e.get("Last_completed") == e.get("Last_retired") == seq - 1
-                    for e in rows[first + 1:second]), "Exit preceded width completion")
-        require(all(abs(e["Pressure_R"] - app.VACUUM) <= 120 and e["Tar_refuel"] == app.VACUUM
-                    for e in rows[:second] if "cmd_depth" in e), "Vacuum lost before explicit exit")
-        require(all(1200 <= e["Pressure_R"] <= 7000 for e in rows[second:] if "cmd_depth" in e),
-                "Refuel outside normal rails after exit")
-        require(all(e["R"] == 500 for e in position[-3:]), "Missing simulated exit reset")
+        result["exit"] = dry_exit.verify(rows, seq, session, exit_record)
     if stage.hold_s or stage.operation == "set_pressure":
         result.update(_hold(stage, rows, seq))
     return result
 
 
-def analyze(recipe, events):
+def analyze(recipe, events, exit_record=None):
     # The standard replay accepts only queue traffic. Retain every frame for
     # continuity, then verify the immediate controls in the full stage below.
     require(isinstance(events, list) and events, "Missing synthetic events")
+    require((recipe.name == "D03") == (exit_record is not None), "Wrong EXIT evidence scope")
     queue = []
     paused = False
     for e in events:
@@ -180,25 +174,29 @@ def analyze(recipe, events):
     results = []
     for stage, window in zip(recipe.stages, windows, strict=True):
         rows = events[window.first_event:window.last_event + 1]
-        results.append(stage_result(stage, rows, window.command_sequences[-1], previous, events[0]["session"]))
+        results.append(stage_result(stage, rows, window.command_sequences[-1], previous,
+                                    events[0]["session"], exit_record))
         previous = rows
     return results
 
 
 def replay(profile, folder):
-    report = dict(profile=profile, source=dry.SOURCE, authority="offline only", check_revision=2,
+    report = dict(profile=profile, source=dry.SOURCE, authority="offline only",
+                  check_revision=3 if profile == "D03" else 2,
                   inputs={}, status="failed", physical_qualification=False)
     try:
         recipe = dry.plan(profile)
         saved = _load(folder / "dry.json", report)
         events = saved.pop("events")
+        exit_record = None
+        if profile == "D03":
+            require("exit" in saved, "D03 needs new EXIT evidence. Rehearse revision 2 offline.")
+            exit_record = saved.pop("exit")
         require(evidence_bytes(saved) == evidence_bytes(dry.identity(profile)), "Wrong dry simulation identity")
-        report.update(stages=analyze(recipe, events), plan_sha256=saved["plan_sha256"],
+        report.update(stages=analyze(recipe, events, exit_record), plan_sha256=saved["plan_sha256"],
                       command_replay="passed", status="passed")
         if profile == "D03":
-            # A UART average cannot prove the last individual vacuum conversion.
-            # Preserve the actual direct exit and keep the product question visible.
-            report.update(status="review", review=[dry.DIRECT_EXIT_REVIEW])
+            report.update(status="review", simulated_exit="passed", review=[dry.DIRECT_EXIT_REVIEW])
     except (ValueError, TypeError, KeyError, IndexError, AttributeError, OSError, StopIteration) as exc:
         report["error"] = f"{type(exc).__name__} {exc}"
     return report

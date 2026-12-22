@@ -891,7 +891,9 @@ $candidate = git rev-parse HEAD
 
 For Windows-only D01–D03 simulations, see the
 [dry regulator rehearsals](tools/qualification/hil/README.md#dry-regulator-rehearsals).
-They use a synthetic peer and have no Pi action.
+They use a synthetic peer and have no Pi action. [HIL-9C](tools/qualification/hil/README.md#d03-vacuum-recovery-replay)
+rehearses a proposed return to ambient during D03. Even successful
+simulations stay on review pending firmware and hardware evidence.
 
 HIL-9B prepares [one monitored D01+D02 session](docs/pi_development_workflow_plan.md#combined-d01-and-d02-on-lc-001)
 on the same v4 image. D12 shares the installation, connection, authorization

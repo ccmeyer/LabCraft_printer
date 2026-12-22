@@ -1,0 +1,154 @@
+"""Replay the proposed deliberate vacuum exit on the synthetic D03 clock only."""
+
+from .. import app_pressure_report as app
+from ..app_mcu_report import STATUS_FIELDS, evidence_bytes
+from .batch import require
+
+SOURCE = "synthetic-d03-exit-v1"
+MASK = 0xffffffff
+
+
+def _fields(record, *counters, **fixed):
+    """Reject extra fields and JSON aliases such as True for an edge count."""
+    require(isinstance(record, dict) and record.keys() == set(counters) | fixed.keys()
+            and all(type(record[k]) is int and 0 <= record[k] <= MASK for k in counters)
+            and all(evidence_bytes(record[k]) == evidence_bytes(v) for k, v in fixed.items()),
+            "Malformed or unsuccessful EXIT evidence")
+
+
+def _advance(old, new):
+    return (new - old) & MASK
+
+
+def _plausible(fence, last, elapsed):
+    # At most one acquisition could already be in flight at a fence. Even
+    # with that credit, a sparse ID sequence cannot cover a long silent gap.
+    count = _advance(fence, last)
+    return 0 < count <= elapsed and elapsed <= (count + 1) * 20
+
+
+def _sample(row, vacuum):
+    _fields(row, "id", "start_ms", "end_ms", "raw", mode="vacuum" if vacuum else "normal",
+            result="valid")
+    require(0 <= row["end_ms"] - row["start_ms"] <= 20, "Invalid refuel acquisition duration")
+    if vacuum:
+        require(abs(row["raw"] - app.AMBIENT) <= 8, "Ambient pair outside ready band")
+    else:
+        require(1200 <= row["raw"] <= 7000, "Normal raw sample outside rails")
+
+
+def _terminal(proof, session, seq, ack, generation):
+    """Offsets start at acceptance in this model. Real clocks need their own binding."""
+    require(isinstance(proof, dict), "Missing D03 EXIT evidence")
+    require(proof.keys() == {"identity", "handoff", "samples", "motion", "outcome"},
+            "Incomplete or mixed EXIT record")
+    identity, handoff, motion, outcome = (proof[key] for key in ("identity", "handoff", "motion", "outcome"))
+    _fields(identity, "request_fence", source=SOURCE, session=session, reader=generation,
+            origin="restore_close", seq=seq, saved=app.REFUEL, accepted_ns=ack)
+    _fields(outcome, "decision_ms", "latest_id", phase="published", stop=None, fault=None, fresh_home=False,
+            published=app.REFUEL, retirements=1, permission=True, busy=False,
+            continuity_break=False, reject_delta=0)
+    _fields(handoff, "switch_ms", "latest_id", ramp_complete=True, consecutive_ready=True,
+            permission=True, active_vacuum=True, vent_closed=True, busy=False)
+    slots = proof["samples"]
+    require(isinstance(slots, list) and len(slots) == 4, "Expected exactly four R observations")
+    left, right, first, post = slots
+    for i, slot in enumerate(slots):
+        _sample(slot, i < 2)
+    switch, decision = handoff["switch_ms"], outcome["decision_ms"]
+    # ID zero is valid after wrap. Fences refer to starts, not read completions.
+    require(_plausible(identity["request_fence"], left["id"], left["end_ms"])
+            and _advance(left["id"], right["id"]) == 1 and right["id"] == handoff["latest_id"]
+            and 0 < left["start_ms"] <= left["end_ms"] <= right["start_ms"]
+            and 0 < right["end_ms"] - left["end_ms"] <= 20
+            and 0 <= switch - right["end_ms"] <= 20 and switch < 12000,
+            "Unqualified or stale ambient handoff")
+    require(_advance(right["id"], first["id"]) == 1 and first["start_ms"] >= switch
+            and 0 < first["end_ms"] - right["end_ms"] <= 20
+            and abs(first["raw"] - right["raw"]) <= 250, "Missing or invalid first ordinary R sample")
+
+    _fields(motion, "open_ms", "arm_ms", "terminal_ms", "close_ms", "close_fence",
+            "from_steps", "requested", "emitted", "settle_ticks", target=500, end=500, live=500,
+            vent_open=True, authorized=True, monitored=True, reason="complete", idle=True, limit=False,
+            close_command=True, output_closed=True, slices=50, settle_uninterrupted=True)
+    require(switch <= motion["open_ms"] <= motion["arm_ms"] < motion["terminal_ms"] <= motion["close_ms"]
+            and 0 < motion["requested"] == motion["emitted"] == abs(motion["from_steps"] - 500),
+            "Unverified vented reset to 500")
+    close = motion["close_ms"]
+    require(first["end_ms"] <= close and 1000 <= motion["settle_ticks"] <= decision - close
+            and _plausible(first["id"], motion["close_fence"], close - first["start_ms"])
+            and _plausible(motion["close_fence"], post["id"], post["end_ms"] - close)
+            and post["id"] == outcome["latest_id"]
+            and close < post["start_ms"] <= post["end_ms"] and 0 <= decision - post["end_ms"] <= 20,
+            "Missing closure, settling or fresh post-closure sample")
+    return dict(switch_ms=switch, reset_ms=motion["terminal_ms"], reset_steps=motion["end"],
+                closed_ms=close, settle_ticks=motion["settle_ticks"], published_ms=decision,
+                sample_ids=[s["id"] for s in slots], raw=[s["raw"] for s in slots])
+
+
+def verify(rows, seq, session, proof):
+    """Correlate the terminal observation with the untouched app trace."""
+    tx_width, ack_width, tx_exit, ack_exit = [e for e in rows if e["kind"] != "status"]
+    require([e["kind"] for e in (tx_width, ack_width, tx_exit, ack_exit)] == ["tx", "accepted"] * 2
+            and [e["seq"] for e in (tx_width, ack_width, tx_exit, ack_exit)] == [seq - 1, seq - 1, seq, seq]
+            and tx_width["command"] == ["SET_WIDTH_R", 3000, 0, 0]
+            and tx_exit["command"] == ["REFUEL_VACUUM_EXIT", app.REFUEL, 0, 0],
+            "Wrong Restore/Close commands")
+    frames = [e for e in rows if e["kind"] == "status"]
+    require(any(ack_width["at_ns"] < e["at_ns"] < tx_exit["at_ns"]
+                and all(e[k] == seq - 1 for k in STATUS_FIELDS[1:5]) for e in frames),
+            "Exit preceded width completion")
+    at = ack_exit["at_ns"]
+    result = _terminal(proof, session, seq, at, frames[0]["generation"])
+    seen = set()
+    previous = {}
+    # Each port needs a fresh conversion within 20 ms for continuity.
+    # Once five normal samples have arrived, even the rolling average must
+    # be inside the ordinary rails.
+    normal_average_ms = proof["samples"][2]["end_ms"] + 4 * 20
+    print_position = next(e["P"] for e in frames if "P" in e)
+    motion = proof["motion"]
+    position = motion["from_steps"]
+    moved = False
+    for e in frames:
+        pressure = "cmd_depth" in e
+        t = e["at_ns"] - at
+        if pressure in previous:
+            require(0 < t - previous[pressure] <= 85_000_000, "Restore status gap")
+        previous[pressure] = t
+        require(e["generation"] == frames[0]["generation"], "Changed EXIT reader")
+        if t < 0:
+            phase, current, completed, target = "width", seq - 1, seq - 1, app.VACUUM
+        elif t < result["published_ms"] * 10**6:
+            phase = ("approach" if t < result["switch_ms"] * 10**6 else
+                     "reset" if t < result["closed_ms"] * 10**6 else "settle")
+            current, completed, target = seq, seq - 1, app.AMBIENT
+        else:
+            phase, current, completed, target = "restored", seq, seq, app.REFUEL
+        require(e["Current_command"] == e["Last_accepted"] == current
+                and e["Last_completed"] == e["Last_retired"] == completed,
+                "EXIT acknowledged or retired out of order")
+        seen.add((phase, pressure))
+        if pressure:
+            # The reported average can still contain vacuum history after the switch.
+            require(e["cmd_depth"] == 0 and e["Refuel_width"] == 3000 and e["Tar_refuel"] == target
+                    and e["Tar_print"] == app.PRESET and abs(e["Pressure_P"] - app.PRESET) <= 44,
+                    "Changed peer, width or premature target")
+            if phase == "width":
+                require(abs(e["Pressure_R"] - app.VACUUM) <= 120, "Vacuum lost before EXIT")
+            floor = 1200 if t >= normal_average_ms * 10**6 else 240
+            require(floor <= e["Pressure_R"] <= 7000, "Impossible average during EXIT")
+        else:
+            require(e["P"] == print_position, "Unexpected simulated print travel")
+            require(e["print_active"] == 1 and e["refuel_active"] == int(phase not in ("reset", "settle")),
+                    "Unexpected regulation state during EXIT")
+            if motion["arm_ms"] * 10**6 <= t < motion["terminal_ms"] * 10**6:
+                require(500 <= e["R"] <= position, "Wrong reset direction")
+                moved |= e["R"] < position
+                position = e["R"]
+            if motion["terminal_ms"] * 10**6 <= t < result["published_ms"] * 10**6:
+                require(e["R"] == 500, "Unconfirmed reset while settling")
+    require(moved, "No observed reset progress")
+    require(all((phase, half) in seen for phase in ("width", "approach", "reset", "settle", "restored")
+                for half in (True, False)), "Missing EXIT phase or status half")
+    return result

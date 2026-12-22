@@ -12,9 +12,8 @@ AMBIENT = (app.AMBIENT, app.AMBIENT)
 HOME = app.steps(app.STARTUP)[0]
 SOURCE = "synthetic-dry-v1"
 DIRECT_EXIT_REVIEW = (
-    "M9D.1 direct vacuum exit is blocked for review. A valid last raw sample below 950 "
-    "cannot meet both the 1200 normal floor and 250-count step limit on the next conversion. "
-    "App status averages do not establish either raw sample."
+    "Proposed MCU return to ambient is simulated only. Production behavior awaits owner review. "
+    "Pressure v4 cannot establish the raw handoff, reset and settling evidence."
 )
 
 
@@ -122,6 +121,10 @@ def describe(recipe):
                   revision=2 if "D02" in profile else 1,
                   observations=["app UART", "synthetic status samples on a virtual clock"],
                   sessions=1, controls=[])
+    if profile == "D03":
+        from .dry_exit import SOURCE as exit_source
+        result.update(revision=2, exit_evidence=exit_source)
+        result["observations"].append("one synthetic EXIT record with four raw R acquisitions")
     for row, stage in zip(result["stages"], recipe.stages, strict=True):
         row.update(hold_after_settling_s=stage.hold_s)
         if stage.pause_correction:

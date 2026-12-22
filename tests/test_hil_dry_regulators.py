@@ -6,7 +6,7 @@ import sys
 
 import pytest
 
-from tools.qualification.hil import attended, dry, dry_checks, simulation
+from tools.qualification.hil import attended, dry, dry_checks, dry_exit, simulation
 
 
 @pytest.fixture(scope="module")
@@ -95,7 +95,8 @@ def test_real_dialog_restores_width_then_exits_directly(runs):
     ("D03", "restore", "no-reset"), ("D03", "close", "interrupted"),
 ])
 def test_corrupt_raw_observations_are_refused(runs, name, stage, fault):
-    raw = events(runs, name)
+    record = json.loads((runs[name] / "dry.json").read_bytes())
+    raw = record["events"]
     rows = [e for e in raw if e["case"] == stage]
     pos = [e for e in rows if "P" in e]
     samples = [e for e in rows if "Pressure_R" in e]
@@ -161,13 +162,13 @@ def test_corrupt_raw_observations_are_refused(runs, name, stage, fault):
         for e in pos[:7] + samples[:7]:
             e["Last_completed"] -= 1
     elif fault == "normal-floor":
-        samples[7]["Pressure_R"] = 764
+        record["exit"]["samples"][2]["raw"] = 1199
     elif fault == "interrupted":
         raw.pop()
     else:
         pytest.fail(fault)
     with pytest.raises(ValueError):
-        dry_checks.analyze(dry.plan(name), raw)
+        dry_checks.analyze(dry.plan(name), raw, record.get("exit"))
 
 
 @pytest.mark.parametrize("profile,fault,error,last", [
@@ -198,18 +199,150 @@ def test_first_failure_blocks_followup_and_closes(qapp, monkeypatch, tmp_path, p
     assert dry_checks.replay(profile, tmp_path)["status"] == "failed"
 
 
-def test_replay_has_no_qt_or_serial_and_ignores_verdict(runs):
-    folder = runs["D01"]
+@pytest.fixture
+def restoration(runs):
+    record = json.loads((runs["D03"] / "dry.json").read_bytes())
+    rows = [e for e in record["events"] if e["case"] == "restore"]
+    return rows, record["events"][0]["session"], record["exit"]
+
+
+def test_d03_returns_to_ambient_inside_exit(runs, restoration):
+    rows, session, proof = restoration
+    report = dry_checks.replay("D03", runs["D03"])
+    assert report["check_revision"] == 3 and report["simulated_exit"] == "passed"
+    assert report["status"] == "review" and not report["physical_qualification"]
+    assert len(report["stages"]) == 6 and dry.preview("D03")["revision"] == 2
+    result = report["stages"][4]
+    assert result["exit"]["reset_steps"] == 500 and result["end_steps"][1] != 500
+    assert result["exit"]["settle_ticks"] == 1000
+    assert len(proof["samples"]) == 4
+    assert dry_exit.verify(rows, 9, session, proof) == result["exit"]
+    # An average after the command can still be below the normal raw floor.
+    first = next(e for e in rows if e.get("Last_accepted") == 9 and "Pressure_R" in e)
+    assert first["Pressure_R"] < 1200 and first["Tar_refuel"] == 1638
+    assert first["Last_retired"] == 8
+
+
+@pytest.mark.parametrize("group,key,bad", [
+    ("identity", "source", "hardware"), ("identity", "session", -1), ("identity", "reader", "other"),
+    ("identity", "seq", 8), ("identity", "saved", 0), ("identity", "origin", "factory"),
+    ("identity", "accepted_ns", 0), ("identity", "request_fence", 53),
+    (0, "start_ms", 0), (0, "raw", 1629), (0, "id", 52), (0, "end_ms", 540),
+    (1, "raw", 1647), (1, "id", 53), (1, "start_ms", 518), (1, "result", "rejected"),
+    ("handoff", "busy", True), ("handoff", "consecutive_ready", False),
+    ("handoff", "vent_closed", False), ("handoff", "permission", False),
+    ("handoff", "ramp_complete", False), ("handoff", "switch_ms", 561),
+    ("handoff", "switch_ms", 12000), ("handoff", "latest_id", 55),
+    (2, "mode", "vacuum"), (2, "start_ms", 539), (2, "id", 56), (2, "raw", 1889),
+    (2, "result", "invalid"), (3, "raw", 7001), (3, "start_ms", 2560), (3, "id", 256),
+    ("motion", "arm_ms", 540), ("motion", "authorized", False), ("motion", "vent_open", False),
+    ("motion", "terminal_ms", 550), ("motion", "reason", "stalled"), ("motion", "monitored", False),
+    ("motion", "requested", 0), ("motion", "emitted", 19499), ("motion", "target", 501),
+    ("motion", "end", 499), ("motion", "live", 501), ("motion", "idle", False),
+    ("motion", "limit", True), ("motion", "close_ms", 2549), ("motion", "output_closed", False),
+    ("motion", "close_command", False), ("motion", "close_fence", 356),
+    ("motion", "slices", 49), ("motion", "settle_ticks", 999), ("motion", "settle_uninterrupted", False),
+    ("outcome", "decision_ms", 2561), ("outcome", "latest_id", 357), ("outcome", "published", 1638),
+    ("outcome", "retirements", True), ("outcome", "retirements", 2), ("outcome", "busy", True),
+    ("outcome", "permission", False), ("outcome", "continuity_break", True),
+    ("outcome", "reject_delta", 1), ("outcome", "stop", "pause"), ("outcome", "fault", 42),
+    ("outcome", "fresh_home", True),
+])
+def test_exit_requires_one_consistent_record(restoration, group, key, bad):
+    rows, session, proof = restoration
+    part = proof["samples"][group] if isinstance(group, int) else proof[group]
+    part[key] = bad
+    with pytest.raises(ValueError):
+        dry_exit.verify(rows, 9, session, proof)
+
+
+def test_exit_id_wrap_and_first_normal_step_boundary(restoration):
+    rows, session, proof = restoration
+    for record, key in [(proof["identity"], "request_fence"), (proof["handoff"], "latest_id"),
+                        (proof["motion"], "close_fence"), (proof["outcome"], "latest_id"),
+                        *((s, "id") for s in proof["samples"])]:
+        record[key] = (record[key] - 55) & 0xffffffff
+    proof["samples"][2]["raw"] = 1888
+    result = dry_exit.verify(rows, 9, session, proof)
+    assert result["sample_ids"][:3] == [0xfffffffe, 0xffffffff, 0]
+    proof["samples"][2]["raw"] += 1
+    with pytest.raises(ValueError, match="first ordinary"):
+        dry_exit.verify(rows, 9, session, proof)
+
+
+@pytest.mark.parametrize("field,bad", [
+    ("Last_completed", 9), ("Last_retired", 9), ("Current_command", 8), ("Last_accepted", 8),
+    ("Tar_refuel", 2075), ("Tar_print", 2512), ("Pressure_P", 2340), ("Refuel_width", 5000),
+    ("cmd_depth", 1), ("print_active", 0), ("refuel_active", 0), ("P", 5000),
+])
+def test_exit_cannot_retire_or_restore_early(restoration, field, bad):
+    rows, session, proof = restoration
+    first = next(r for r in rows if r.get("Last_accepted") == 9 and field in r)
+    first[field] = bad
+    with pytest.raises(ValueError):
+        dry_exit.verify(rows, 9, session, proof)
+
+
+def test_normal_average_can_lag_the_switch_but_cannot_remain_in_vacuum(restoration):
+    rows, session, proof = restoration
+    ack = proof["identity"]["accepted_ns"]
+    pressure = {int((e["at_ns"] - ack) // 10**6): e for e in rows if "Pressure_R" in e}
+    pressure[540]["Pressure_R"] = 1500
+    dry_exit.verify(rows, 9, session, proof)
+    pressure[660]["Pressure_R"] = 1190
+    with pytest.raises(ValueError, match="Impossible average"):
+        dry_exit.verify(rows, 9, session, proof)
+
+
+def test_d03_replay_refuses_older_or_incomplete_proof(runs, tmp_path):
+    record = json.loads((runs["D03"] / "dry.json").read_bytes())
+    proof = record.pop("exit")
+    (tmp_path / "report.json").write_text('{"status":"passed"}')
+    for bad in (record, dict(record, exit=None), dict(record, exit=[proof, proof]),
+                dict(record, exit=dict(proof, samples=proof["samples"][:-1])),
+                dict(record, exit=dict(proof, samples=proof["samples"][::-1])),
+                dict(record, exit=proof, plan_sha256="0"*64)):
+        (tmp_path / "dry.json").write_text(json.dumps(bad))
+        assert dry_checks.replay("D03", tmp_path)["status"] == "failed"
+
+
+@pytest.mark.parametrize("at,cause", [
+    (100, "pause"), (540, "clear"), (550, "goodbye"), (1000, "pause"),
+    (1900, "fault"), (2560, "session"), (3000, "abort"), (3560, "clear"),
+])
+def test_d03_interruption_withholds_exit_and_cancels_tail(qapp, monkeypatch, tmp_path, at, cause):
+    from tests.fakes import dry_exit as peer
+    respond = peer.exit_reply
+    monkeypatch.setattr(peer, "exit_reply", lambda board, target: respond(board, target, stop=(at, cause)))
+    with pytest.raises(ValueError, match="EXIT withheld " + cause):
+        simulation.simulate_dry("D03", tmp_path)
+    record = json.loads((tmp_path / "incomplete.json").read_bytes())
+    outcome, motion = record["exit"]["outcome"], record["exit"]["motion"]
+    assert outcome["stop"] == cause and outcome["stop_ms"] == at
+    assert outcome["retirements"] == 0 and outcome["published"] is None
+    assert outcome["fresh_home"] == (at > peer.ARM)
+    assert ("close_ms" in motion) == (at > peer.CLOSE or (cause == "pause" and at > peer.ARM))
+    sent = [e["seq"] for e in record["events"] if e["kind"] == "tx"]
+    assert sent == list(range(1, 10))  # No retry or subsequent disable commands.
+    assert all(e.get("Last_retired", 0) < 9 and e.get("Last_completed", 0) < 9 for e in record["events"])
+    assert [e["kind"] for e in record["events"] if "BYE" in e["kind"]] == ["tx_GOODBYE", "BYE_ACK", "BYE_DONE"]
+    assert not (tmp_path / "dry.json").exists()
+    assert dry_checks.replay("D03", tmp_path)["status"] == "failed"
+
+
+@pytest.mark.parametrize("name,expected", [("D01", "passed"), ("D03", "review")])
+def test_replay_has_no_qt_or_serial_and_ignores_verdict(runs, name, expected):
+    folder = runs[name]
     before = (folder / "dry.json").read_bytes()
     (folder / "report.json").write_text('{"status":"failed"}')
     script = """
 import sys
 from pathlib import Path
 from tools.qualification.hil.dry_checks import replay
-assert replay('D01', Path(sys.argv[1]))['status'] == 'passed'
+assert replay(sys.argv[2], Path(sys.argv[1]))['status'] == sys.argv[3]
 assert not {'PySide6', 'serial', 'Machine_FreeRTOS', 'Controller'}.intersection(sys.modules)
 """
-    subprocess.run([sys.executable, "-B", "-c", script, str(folder)], check=True, timeout=20)
+    subprocess.run([sys.executable, "-B", "-c", script, str(folder), name, expected], check=True, timeout=20)
     assert (folder / "dry.json").read_bytes() == before
     assert dry_checks.replay("D02", folder)["status"] == "failed"
 

@@ -18,8 +18,13 @@ class DryBoard(PressureBoard):
     def __init__(self):
         super().__init__()
         self.frames = 0
+        self.exit_target = None
 
     def pairs(self, count):
+        if self.exit_target is not None:
+            from tests.fakes.dry_exit import exit_reply
+            target, self.exit_target = self.exit_target, None
+            return exit_reply(self, target)
         self.frames += 2 * count
         if self.executing and not self.paused:
             # Two observations as refuel approaches the target before the pause.
@@ -59,19 +64,22 @@ class DryBoard(PressureBoard):
         if op == cmd["REFUEL_VACUUM_ENTER"]:
             self.pos[1] = 18000
         if op == cmd["REFUEL_VACUUM_EXIT"]:
-            self.pos[1] = 500
+            self.exit_target = int.from_bytes(data[12:16], "little")
         return super().write(data)
 
 
 class ClockTrace(suite.Trace):
     frames = 0
     now = 0
+    exit_record = None
 
     def record(self, kind, **fields):
         super().record(kind, **fields)
         self.frames += kind == "status"
         self.now += 20_000_000 if kind == "status" else 1_000_000
         self.events[-1]["at_ns"] = self.now
+        if kind == "accepted" and self.exit_record and fields["seq"] == self.exit_record["identity"]["seq"]:
+            self.exit_record["identity"]["accepted_ns"] = self.now
 
 
 class DryMachine(pressure._StageMachine):
@@ -92,6 +100,7 @@ class DryMachine(pressure._StageMachine):
 def run(app, model, recipe, folder):
     trace = ClockTrace()
     board = DryBoard()
+    board.trace = trace
     machine = DryMachine(model, trace, lambda send: send(), serial_factory=lambda *a, **kw: board,
                          black_box_log_dir=folder)
     machine.plan = iter(stage.expected for stage in recipe.stages)
@@ -105,8 +114,12 @@ def run(app, model, recipe, folder):
                 require(not trace.error, trace.error)
             if trace.case != "close" and dialog is not None and dialog._phase == "blocked":
                 raise ValueError(dialog.status_label.text())
-            if ready() and trace.frames == board.frames:
-                return
+            if trace.frames == board.frames:
+                if trace.case == "restore" and trace.exit_record:
+                    outcome = trace.exit_record["outcome"]
+                    require(outcome.get("phase") == "published", "Synthetic EXIT withheld " + str(outcome.get("stop")))
+                if ready():
+                    return
             time.sleep(0.001)
         raise TimeoutError("Synthetic peer stalled at " + trace.case)
 
@@ -160,8 +173,15 @@ def run(app, model, recipe, folder):
                     wait(lambda: True, machine.deadline)
                     dry_checks.hold_samples(stage.expected, trace.events[offset:], machine.sent)
             rows = trace.events[start:]
-            dry_checks.stage_result(stage, rows, machine.sent, previous, trace.events[0]["session"])
+            dry_checks.stage_result(stage, rows, machine.sent, previous, trace.events[0]["session"],
+                                    trace.exit_record)
             previous = rows
+
+    def capture():
+        record = dict(events=trace.events)
+        if trace.exit_record is not None:
+            record["exit"] = trace.exit_record
+        return record
 
     try:
         try:
@@ -184,6 +204,6 @@ def run(app, model, recipe, folder):
         require(not trace.error and not board.is_open, trace.error or "Simulated peer did not close")
     except Exception:
         with (folder / "incomplete.json").open("xb") as stream:
-            stream.write(evidence_bytes(dict(**dry.identity(recipe.name), events=trace.events)))
+            stream.write(evidence_bytes(dict(**dry.identity(recipe.name), **capture())))
         raise
-    return trace.events
+    return capture()

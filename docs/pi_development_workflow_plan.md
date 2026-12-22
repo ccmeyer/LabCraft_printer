@@ -1607,6 +1607,11 @@ are Windows simulations only. Their synthetic traces, including the shared
 D01+D02 connection, cannot serve as Pi evidence, prerequisites or authority.
 The installed helper and recorder image are unchanged.
 
+[HIL-9C](../tools/qualification/hil/README.md#d03-vacuum-recovery-replay)
+adds a Windows-only D03 revision. The synthetic EXIT record belongs to
+the offline capture. Pressure v4 does not provide this record. D03 has
+no Pi action and cannot be appended to D12 or credited from C03.
+
 ### Combined D01 and D02 on LC-001
 
 HIL-9B prepares a single attended dry session called D12. Admission on

@@ -32,9 +32,9 @@ def simulate_dry(profile, folder):
     recipe = dry.plan(profile)
     app, model = _environment(folder)
     from tests.fakes.dry_regulators import run
-    events = run(app, model, recipe, folder)
+    capture = run(app, model, recipe, folder)
     with (folder / "dry.json").open("xb") as stream:
-        stream.write(evidence_bytes(dict(**dry.identity(profile), events=events)))
+        stream.write(evidence_bytes(dict(**dry.identity(profile), **capture)))
 
 
 def run_peer(plan, folder, *, permit=None, stream=None):
