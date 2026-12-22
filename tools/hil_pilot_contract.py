@@ -335,7 +335,7 @@ C01_PARENT = None
 C02_PARENT = None
 C03_PARENT = None
 C04_PARENT = None
-D12_PARENT = None
+D12_PARENT = "398bb8fcfee71e0eaa590eb37b732ad25bd4775f"
 # HIL-9J owner-reviewed timing flags. This record never replaces the original
 # v4 rejected-sample review used by the historical app chain below.
 C03_PRIOR = dict(session="7d5d5c0f-fc74-4fdf-9486-388fbac4a80d",
