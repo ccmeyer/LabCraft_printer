@@ -173,7 +173,11 @@ class RackRun:
             assert self.controller.pause_commands()
         self.last = cmd.command_number
         receipt = None
-        if kind == "ABSOLUTE_XY":
+        if kind == "HOME_Z":
+            self.position["Z"] = HOME["Z"]
+        elif kind == "HOME_XY":
+            self.position.update(X=HOME["X"], Y=HOME["Y"])
+        elif kind == "ABSOLUTE_XY":
             self.position.update(X=cmd.param1, Y=cmd.param2)
         elif kind == "ABSOLUTE_Z":
             self.position.update(Z=cmd.param2)

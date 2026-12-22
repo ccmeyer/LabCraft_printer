@@ -12,6 +12,8 @@ from uuid import uuid4
 
 import pytest
 
+import Machine_FreeRTOS as mcu
+
 from tools import hil_pilot_contract as contract, pi_hil_session as hil
 from tools.qualification.hil import app_qualification, batch, d04_attended as service
 from tools.qualification.hil import d04_qualification as water, inhibited
@@ -81,6 +83,51 @@ def run(peer, image, clock, qtbot, factory, fault=None):
                     with permit.db:
                         permit.db.execute("UPDATE inhibited_contact_v1 SET contact=NULL")
             peer.capture.before_write = drop
+        if fault in ("loaded", "parked", "returned"):
+            handoff = peer.handoff
+
+            def interrupt(name):
+                handoff(name)
+                if name == fault:
+                    bench.cut = len(peer.port.writes)
+                    raise KeyboardInterrupt(f"Interrupted at {name}")
+
+            peer.handoff = interrupt
+        if fault == "release":
+            status = peer.status
+
+            def stop_at_open(**fields):
+                status(**fields)
+                if len(peer.run.transfers) == 2:
+                    bench.cut = len(peer.port.writes)
+                    raise ValueError("Interrupted before withdrawal")
+
+            peer.status = stop_at_open
+        if fault in ("duplicate", "position"):
+            def clearance():
+                bench.cut = len(peer.port.writes)
+                if fault == "duplicate":
+                    peer.run.rack.slots[1].printer_head = peer.run.head
+                else:
+                    peer.ctrl.expected_position["X"] += 1
+                return True
+
+            peer.clearance = clearance
+        if fault in ("off", "goodbye", "hold"):
+            check = peer.capture.before_write
+            target = mcu.GOODBYE if fault == "goodbye" else mcu.CMD_MAP["GRIPPER_OFF"]
+
+            def change_before_write(frame):
+                check(frame)
+                if frame[2] == target:
+                    bench.cut = len(peer.port.writes)
+                    if fault == "hold":
+                        with permit.db:
+                            permit.db.execute("UPDATE hil_rack_hold_v1 SET binding='changed'")
+                    else:
+                        peer.run.rack.slots[0].printer_head = None
+
+            peer.capture.before_write = change_before_write
         try:
             return peer.exercise(qtbot, factory)
         except Exception as exc:
@@ -88,7 +135,8 @@ def run(peer, image, clock, qtbot, factory, fault=None):
                 raise ValueError(peer.capture.collector.failure) from exc
             raise
 
-    if fault in ("lost", "partial", "pickup", "unclear", "prompt"):
+    if fault in ("lost", "partial", "pickup", "unclear", "prompt", "loaded", "parked", "release", "returned",
+                 "duplicate", "position", "off", "goodbye", "hold"):
         bench.safe_to_reset = lambda: True  # Transient fixture state cannot overrule the journal.
     bench.app = app
     return trial, bench, trial.run(bench)
@@ -119,10 +167,15 @@ def test_attended(peer, image, clock, qtbot, experiment_model_factory, tmp_path)
             service.verify_work(db, dict(trial.grant, observer="changed"), report, trial.recording)
         with closing(sqlite3.connect(":memory:")) as damaged:
             db.backup(damaged)
+            with damaged:
+                damaged.execute("UPDATE hil_rack_hold_v1 SET clearance=NULL")
+                with pytest.raises(ValueError, match="rack hold"):
+                    service.verify_work(damaged, trial.grant, report, trial.recording)
             damaged.execute("UPDATE inhibited_work_v1 SET state='claimed'")
             with pytest.raises(ValueError, match="service incomplete"):
                 service.verify_work(damaged, trial.grant, report, trial.recording)
         service.verify_work(db, trial.grant, report, trial.recording)
+    hil.hil_require_idle(trial.folder)
 
 
 @pytest.mark.parametrize("rack_run", [inputs()[0]], indirect=True)
@@ -132,14 +185,49 @@ def test_unsealed_service_requires_inspection(peer, image, clock, qtbot, experim
     trial, bench, journal = run(peer, image, clock, qtbot, experiment_model_factory, fault)
     assert journal["state"] == "recovery-required" and journal["report"]["status"] == "failed"
     assert "restore" not in bench.calls and "service" not in journal["report"]
-    with pytest.raises(hil.HilMachineBusy):
+    with pytest.raises(hil.HilMachineBusy, match="Rack clearance"):
         hil.hil_require_idle(trial.folder)
+    refuse_reentry(trial)
     if fault in ("lost", "partial"):
         assert len(peer.port.writes) == 11 and not peer.run.credits
         assert ("Lost contact" if fault == "lost" else "Incomplete D04") in peer.capture.collector.failure
         assert peer.capture.collector.failure in journal["report"]["stop"]
     if fault in ("parent", "changed-boot", "stale", "altered", "deadline", "reserve", "closed"):
         assert not peer.port.writes
+
+
+def refuse_reentry(trial):
+    grant = dict(trial.grant, session=str(uuid4()))
+    with pytest.raises(hil.HilMachineBusy, match="Rack clearance"):
+        with hil.PiHilSession.open(trial.folder, grant["session"], grant, boot="next-boot", clock=trial.clock,
+                                   duration=batch.MAXIMUM, reserve=batch.RECOVERY, recovery_only=True,
+                                   recovery_binding={"release": grant["release"]}):
+            pytest.fail("An unresolved worker admitted another owner")
+    assert hil.hil_lookup(trial.folder, grant["session"])["state"] == "unknown"
+
+
+@pytest.mark.parametrize("rack_run", [inputs()[0]], indirect=True)
+@pytest.mark.parametrize("fault", ["loaded", "parked", "release", "returned", "duplicate", "position",
+                                   "off", "goodbye", "hold"])
+def test_no_automatic_recovery_with_water_head(peer, image, clock, qtbot, experiment_model_factory, fault):
+    trial, bench, journal = run(peer, image, clock, qtbot, experiment_model_factory, fault)
+    assert journal["state"] == "recovery-required" and journal["report"]["clearance"] == "unconfirmed"
+    assert [r["stage"] for r in journal["requests"]] == ["candidate"] and "restore" not in bench.calls
+    assert peer.capture.collector.failure and not peer.port.is_open
+    assert len(peer.port.writes) == bench.cut and len(peer.run.credits) == (0 if fault == "loaded" else 4)
+    codes = [frame[2] for frame in peer.port.writes]
+    assert mcu.GOODBYE not in codes
+    assert codes.count(mcu.CMD_MAP["GRIPPER_OFF"]) == int(fault == "goodbye")
+    if fault in ("loaded", "parked", "returned"):
+        assert not peer.run.pending.exists()  # A completed transfer alone cannot release the session.
+        peer.run.inventory(fault != "returned")
+    if fault == "release":
+        assert peer.run.pending.exists() and peer.run.transfers[-1][2] is None
+    if fault in ("off", "goodbye", "duplicate"):
+        assert "rack return" in peer.capture.collector.failure
+    if fault == "hold":
+        assert "Lost D04 rack hold" in peer.capture.collector.failure
+    refuse_reentry(trial)
 
 
 def test_no_live_route(monkeypatch, tmp_path, capsys):
@@ -213,7 +301,7 @@ def test_stage(changed):
 
 @pytest.mark.parametrize("rack_run", [inputs()[0]], indirect=True)
 @pytest.mark.parametrize("fault", ["geometry", "install", "observer", "contact", "second", "spent", "wrong-child"])
-def test_refuse_foreign_or_spent_work(peer, image, clock, fault):
+def test_refuse_foreign_or_spent_work(peer, image, clock, fault, monkeypatch):
     geometry = peer.capture.collector.geometry
     bench = Bench(image, geometry)
     trial = service.Attended(geometry, clock=lambda: clock.now)
@@ -241,6 +329,19 @@ def test_refuse_foreign_or_spent_work(peer, image, clock, fault):
         if fault == "second":
             with pytest.raises(ValueError, match="spent"):
                 service._reserve(owner, grant, result)
+            with pytest.raises(hil.HilMachineBusy, match="Rack clearance"):
+                owner.execute("close", "restore", grant["release"], bench.restore, timeout_s=batch.RESTORE)
+            with pytest.raises(hil.HilMachineBusy, match="Rack clearance"):
+                owner.dfu_permit("close", "unused", grant["release"][1], strict=True)
+            with pytest.raises(hil.HilMachineBusy, match="Rack clearance"):
+                owner.finish({}, verified=True)
+            assert "restore" not in bench.calls and not owner.conn.execute("SELECT * FROM dfu_permits").fetchall()
+            monkeypatch.setattr(hil, "hil_is_printer_host", lambda: True)
+            monkeypatch.setattr(hil, "hil_control_root", lambda: trial.folder)
+            monkeypatch.setenv("LABCRAFT_DFU_PERMIT", "unused")
+            with pytest.raises(hil.HilMachineBusy, match="Rack clearance"):
+                with hil.hil_dfu_access("unused"):
+                    pytest.fail("Unexpected DFU access")
         else:
             if fault == "geometry":
                 peer.capture.collector.geometry = replace(geometry, store_id="other")

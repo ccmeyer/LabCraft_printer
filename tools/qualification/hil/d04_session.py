@@ -4,7 +4,7 @@ from collections import deque
 from time import monotonic_ns
 
 from .. import app_pressure_report as app
-from . import array_replay, array_resources, d04_replay
+from . import array_replay, array_resources, d04, d04_replay
 from .array_fixture import WATER_COUNTS
 from .batch import require
 
@@ -178,6 +178,7 @@ class Adapter:
         self.board = collector.controller.machine
         self.trace = collector.trace
         self.window = None
+        self.rack = self.slot = self.head = None
         self.replies = deque()
         self.closed = self.confirmed = self.uncertain = False
 
@@ -211,6 +212,8 @@ class Adapter:
             require(self.confirmed or not self.collector.guard.index, "Awaiting gripper confirmation")
             self.collector.before_write(frame)
         else:
+            if self.collector.returned:
+                self.verify_return()
             if self.window.steps:
                 require(self.board._regulator_session == self.collector.session, "D04 session changed")
                 self.window.write(frame, now)
@@ -264,6 +267,9 @@ class Adapter:
         self.collector.handoff(name)
         if name == "ready":
             self.uncertain = True
+            self.rack = self.collector.controller.model.rack_model
+            self.slot = self.rack.slots[0]
+            self.head = self.slot.printer_head
             require(self.collector.route.frontier == sum(len(s.commands) for s in START), "Wrong startup frontier")
 
     def confirm_open(self, prompt):
@@ -274,11 +280,32 @@ class Adapter:
         self.trace.record("confirmed", prompt)
         self.confirmed = True
 
+    def verify_return(self):
+        """Keep the original inventory bound through GRIPPER_OFF and GOODBYE."""
+        c = self.collector.controller
+        rack = c.model.rack_model
+        plate = self.collector.route.plate
+        require(self.collector.returned and rack is self.rack and rack.slots[0] is self.slot
+                and self.slot.printer_head is rack.expected_slot_printer_heads[0] is self.head
+                and self.head.printer_head_id == plate.head and self.head.get_stock_id() == plate.stock
+                and not self.slot.locked and rack.gripper_printer_head is rack.expected_gripper_printer_head is None
+                and rack.gripper_slot_number is rack.expected_gripper_slot_number is None
+                and all(s.printer_head is None or s.printer_head.printer_head_id != plate.head
+                        for s in rack.slots[1:])
+                and not c.rack_recovery_required() and not c._rack_in_use(), "Unverified D04 rack return")
+
     def shutdown(self, *, clear):
-        self._idle()
-        require(self.uncertain and self.confirmed and self.collector.returned and clear is True
-                and not self.collector.controller.rack_recovery_required(), "Uncertain head or clearance")
-        route = self.collector.route
+        try:
+            self._idle()
+            require(self.uncertain and self.confirmed and clear is True, "Uncertain head or clearance")
+            self.verify_return()
+            capture = self.collector
+            route = capture.route
+            receipt = d04.observe_boundary(route, capture.controller, capture.profile, capture.bounds, "returned")
+            require(receipt == ("returned", route.withdrawn, capture.parked), "Changed D04 withdrawal")
+        except Exception as exc:
+            self.collector.stop(exc)
+            raise
         self.trace.record("shutdown", route.withdrawn)
         self.window = StageMonitor(self.collector.session, monotonic_ns(), returned=route.withdrawn,
                                    frontier=route.frontier + len(route.commands))

@@ -938,6 +938,8 @@ Home through printing and shutdown, with simulated release recovery.
 [HIL-10C](docs/hil_10c_attended_water.md) adds a local D04 preview
 and exercises the attended permission checks with a simulated printer.
 D05 observations share that session. D04 execution remains disabled.
+[HIL-10D.1](docs/hil_10d1_loaded_stop.md) keeps an interrupted Water
+session blocked across a restart until the head and withdrawal are resolved.
 
 For Windows-only D01–D03 simulations, see the
 [dry regulator rehearsals](tools/qualification/hil/README.md#dry-regulator-rehearsals).

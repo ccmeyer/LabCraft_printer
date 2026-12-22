@@ -79,6 +79,13 @@ Run `tests/test_hil_d04_qualification.py` in the isolated Windows test wrapper.
 Keep D04 outside the live app registry. A failed or missing worker receipt
 leaves the simulated session blocked for inspection.
 
+[HIL-10D.1](../../../docs/hil_10d1_loaded_stop.md) reserves the rack hold
+with the work permission. The worker checks the hold inside the write lock.
+Only the verified normal path records clearance. The same release image,
+a fresh connection or a successful application Home cannot clear a failed
+HIL session. Run the D04 qualification, rack interruption and Pi session
+tests together when changing this boundary.
+
 ## Dry regulator rehearsals
 
 HIL-9A tests the application with a simulated serial peer on Windows.

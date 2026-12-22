@@ -1655,6 +1655,14 @@ receipt before simulated restoration. A dry-session close cannot decide
 whether a loaded head is clear. Leave D04 out of the live request schema,
 the powered registry and the Pi launcher pending a reviewed recovery path.
 
+[HIL-10D.1](hil_10d1_loaded_stop.md) adds a persistent rack hold to
+the Windows rehearsal. A worker interruption can leave a head in the
+gripper even after an application transfer completed. A matching release
+alone cannot authorize recovery. An unresolved hold blocks another owner,
+DFU and verified close. Stop for Conary if clearance is uncertain. Preserve
+the original journal. No manual clearing or physical recovery is provided
+by this milestone.
+
 ### Dry regulator rehearsal boundary
 
 The [HIL-9A profiles](../tools/qualification/hil/README.md#dry-regulator-rehearsals)

@@ -142,6 +142,7 @@ def hil_dfu_access(image=None):
     with closing(sqlite3.connect((root / "sessions.sqlite").as_uri() + "?mode=rw", uri=True)) as db:
         with db:
             db.execute("BEGIN IMMEDIATE")
+            _require_rack_clear(db)
             row = db.execute("""SELECT p.session,p.request,p.path,p.sha,p.strict,s.boot,s.expires,
                 s.state,s.close_requested,r.kind,r.state FROM dfu_permits p
                 JOIN sessions s ON s.id=p.session JOIN requests r ON r.session=p.session AND r.id=p.request
@@ -197,10 +198,18 @@ def hil_digest(value):
     return hashlib.sha256(raw).hexdigest()
 
 
+def _require_rack_clear(db):
+    """An image match alone cannot resolve an interrupted rack transfer."""
+    if (db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='hil_rack_hold_v1'").fetchone()
+            and db.execute("SELECT 1 FROM hil_rack_hold_v1 WHERE clearance IS NULL LIMIT 1").fetchone()):
+        raise HilMachineBusy("Rack clearance unresolved. Stop for operator inspection before reset or recovery.")
+
+
 def hil_require_idle(root):
     db = root / "sessions.sqlite"
     if db.exists():
         with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+            _require_rack_clear(conn)
             if conn.execute("SELECT 1 FROM sessions WHERE state NOT IN ('closed','reconciled') LIMIT 1").fetchone():
                 raise HilMachineBusy("a HIL session or its recovery remains outstanding")
 
@@ -324,6 +333,7 @@ class PiHilSession:
                 if previous[0] != hil_digest(grant):
                     raise RuntimeError("session ID is already bound to another request")
                 raise RuntimeError("session already exists; reconcile its original receipt")
+            _require_rack_clear(conn)
             unsettled = conn.execute("SELECT id,recovery FROM sessions WHERE state NOT IN ('closed','reconciled')").fetchall()
             recovery = hil_digest(recovery_binding)
             if unsettled and (not recovery_only or any(row[1] != recovery for row in unsettled)):
@@ -353,6 +363,8 @@ class PiHilSession:
     def dfu_permit(self, request_id, artifact, digest, *, strict, lc001_wired=False, motion_predecessor=None):
         token = secrets.token_hex(32)
         with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            _require_rack_clear(self.conn)
             if self.inhibited_grant and request_id != "close":
                 if not lc001_wired or not strict or request_id != "candidate-1" or digest != self.candidates[0][1]:
                     raise HilMachineBusy("Watchdog check requires the first wired candidate")
@@ -427,6 +439,7 @@ class PiHilSession:
         with self.conn:
             # Serialize the final admission check with a concurrently requested close.
             self.conn.execute("BEGIN IMMEDIATE")
+            _require_rack_clear(self.conn)
             if kind == "candidate" and self.closing():
                 raise RuntimeError("session close requested or recovery time is reserved")
             self.conn.execute("INSERT INTO requests VALUES(?,?,?,?,?,NULL,?,NULL)",
@@ -442,6 +455,9 @@ class PiHilSession:
     def finish(self, report, *, verified):
         # Even a successfully restored failed candidate keeps its original failed verdict.
         with self.conn:
+            if verified:
+                self.conn.execute("BEGIN IMMEDIATE")
+                _require_rack_clear(self.conn)
             self.conn.execute("UPDATE sessions SET state=?,report=? WHERE id=?",
                               ("closed" if verified else "recovery-required", json.dumps(report), self.id))
             if verified and self.recovery_only and report.get("final_firmware_role") == "released" and report.get("status") == "passed":

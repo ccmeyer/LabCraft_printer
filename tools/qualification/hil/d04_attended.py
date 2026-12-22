@@ -48,6 +48,11 @@ def _reserve(owner, grant, result):
                 and digest(json.loads(row[3])) == digest(dict(boot=result["boot"], entry=result["entry"]))
                 and not db.execute("SELECT 1 FROM inhibited_work_v1 WHERE session=?", (owner.id,)).fetchone(),
                 "Missing D04 installation or spent permission")
+        # Commit the recovery hold and work permission together, before a child
+        # can claim it. A lost owner must leave the same stop as a lost child.
+        db.execute("""CREATE TABLE IF NOT EXISTS hil_rack_hold_v1 (
+            session TEXT PRIMARY KEY, binding TEXT NOT NULL, clearance TEXT)""")
+        db.execute("INSERT INTO hil_rack_hold_v1(session,binding) VALUES(?,?)", (owner.id, digest(binding)))
         inhibited.issue_work(owner, binding, token, now + seconds)
     return binding, token
 
@@ -60,6 +65,7 @@ class Worker:
         require(digest(self.permit.binding) == digest(_binding(grant, result))
                 and digest(asdict(adapter.collector.geometry)) == self.permit.binding["geometry"],
                 "Changed D04 worker, store or geometry")
+        self.binding_digest = digest(self.permit.binding)
         self.adapter = adapter
         self.watch = watch
         adapter.watch = self.check
@@ -75,6 +81,11 @@ class Worker:
             self.adapter.before_write(frame)
 
             def send():
+                require(self.permit.db.execute(
+                    "SELECT binding,clearance FROM hil_rack_hold_v1 WHERE session=?",
+                    (self.permit.session,)).fetchone() == (self.binding_digest, None), "Lost D04 rack hold")
+                if self.adapter.collector.returned:
+                    self.adapter.verify_return()
                 require(write(frame) == len(frame), "Incomplete D04 write")
                 self.writes += 1
 
@@ -87,6 +98,7 @@ class Worker:
     def retired(self):
         self.check()
         c = self.adapter
+        c.verify_return()
         require(self.writes and c.closed and c.confirmed and c.collector.returned and not c.uncertain
                 and not c.collector.failure and not c.collector.controller.rack_recovery_required(),
                 "Unverified D04 retirement")
@@ -104,7 +116,7 @@ def _receipt(binding, result, recording):
                 recording=_recording_digest(recording))
 
 
-def verify_work(db, grant, result, recording):
+def verify_work(db, grant, result, recording, *, held=False):
     """Recheck the durable permission and the exact recording before considering recovery."""
     row, = db.execute("""SELECT step,request,binding,state,receipt FROM inhibited_work_v1
                          WHERE session=?""", (grant["session"],))
@@ -116,6 +128,9 @@ def verify_work(db, grant, result, recording):
     receipt = _receipt(binding, result, recording)
     require(json.loads(row[4]) == receipt and result["service"] == digest(receipt),
             "Changed D04 service receipt or recording")
+    expected = None if held else result["service"]
+    require(db.execute("SELECT binding,clearance FROM hil_rack_hold_v1 WHERE session=?",
+                       (grant["session"],)).fetchone() == (digest(binding), expected), "Changed D04 rack hold")
 
 
 class Attended(d04_simulation.Rehearsal):
@@ -145,6 +160,14 @@ class Attended(d04_simulation.Rehearsal):
         result["service"] = digest(receipt)
 
     def clear_for_restore(self, owner, bench, result):
+        if super().clear_for_restore(owner, bench, result) is not True:
+            return False
         if self.started:
-            verify_work(owner.conn, self.grant, result, self.recording)
-        return super().clear_for_restore(owner, bench, result)
+            with locked(owner.conn):
+                verify_work(owner.conn, self.grant, result, self.recording, held=True)
+                bench.peer.capture.verify_return()
+                changed = owner.conn.execute("""UPDATE hil_rack_hold_v1 SET clearance=?
+                    WHERE session=? AND binding=? AND clearance IS NULL""",
+                    (result["service"], owner.id, digest(_binding(self.grant, result))))
+                require(changed.rowcount == 1, "Missing D04 rack hold")
+        return True

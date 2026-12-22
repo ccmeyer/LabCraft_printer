@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 import Machine_FreeRTOS as mfr
+import RackTransfer
 from Model import PrinterHead, StockSolution
 from View import RackBox
 from hil_rack import SEAT, machine, rack_run
@@ -123,9 +124,15 @@ def test_cannot_print_after_failed_pickup(rack_run, failure, monkeypatch):
 
 @pytest.mark.parametrize("direction", ["pickup", "return"])
 @pytest.mark.parametrize("order", ["before_clear", "after_ack", "cancelled"])
-def test_clear_cannot_prove_withdrawal(rack_run, direction, order, experiment_model_factory):
+# Keep the current HIL application under test until the reviewed Home changes land.
+@pytest.mark.parametrize("choice", ["empty", "loaded"] if hasattr(RackTransfer, "RackHome") else ["legacy-empty"])
+def test_clear_cannot_prove_withdrawal(rack_run, direction, order, choice, experiment_model_factory):
     run = rack_run
     c = run.controller
+    reviewed_home = choice != "legacy-empty"
+    assert hasattr(type(c), "return_reviewed_head") == reviewed_home
+    if reviewed_home:
+        run.board.homing_completed.connect(c.home_complete_handler)
     handoff = at_handoff(run, direction)
     saved = snapshot(run.experiment)
     sent = [cmd for cmd in run.queue if cmd.status == "Sent"]
@@ -159,19 +166,41 @@ def test_clear_cannot_prove_withdrawal(rack_run, direction, order, experiment_mo
     assert not c.review_rack_transfer(lambda *_: False)
     assert c.rack_recovery_required() and run.pending.read_bytes() == pending
     decisions = []
+    stock, volume = run.head.stock_solution, run.head.current_volume
 
     def confirm(slot, head):
         decisions.append((slot, head))
-        return (slot, head) == (1, run.head.printer_head_id)
+        assert (slot, head) == (1, run.head.printer_head_id)
+        return choice if reviewed_home else True
 
     assert c.review_rack_transfer(confirm)
     assert decisions == [(1, run.head.printer_head_id)]
+    assert not run.queue and len(run.sent) == index and not run.mm.motors_are_homed()
+    if reviewed_home:
+        assert c.rack_recovery_required() and run.pending.read_bytes() == pending
+        assert c.home_machine()
+        home = ["HOME_Z", "HOME_XY", "HOME_PR_BOTH"]
+        assert [cmd.command_type for cmd in run.queue] == home
+        for _ in home:
+            run.retire()
+            assert run.pending.read_bytes() == pending
+        run.report()
+        assert run.mm.motors_are_homed() and run.sent[index:] == home
+        run.report()
     assert not c.rack_recovery_required() and not run.pending.exists()
-    run.inventory(False)
-    assert not run.mm.motors_are_homed() and not run.rack.slots[0].confirmed
-    run.click()
-    run.board.pump_send_queue()
-    assert not run.queue and len(run.sent) == index
+    run.inventory(choice == "loaded")
+    assert run.head.stock_solution is stock and run.head.current_volume == volume
+    if choice == "loaded":
+        # A separate, deliberate return must reach the seat before release.
+        run.click()
+        run.drain()
+        run.inventory(False)
+        assert run.grips[-2] == ("OPEN_GRIPPER", SEAT) and not run.pending.exists()
+    else:
+        assert not run.rack.slots[0].confirmed
+        run.click()
+        run.board.pump_send_queue()
+        assert not run.queue and len(run.sent) == index + (3 if reviewed_home else 0)
     assert snapshot(run.experiment) == saved
     _, reopened = _open(experiment_model_factory, run.experiment)
     assert snapshot(reopened).decode() == saved.decode()
