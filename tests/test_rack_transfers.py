@@ -731,10 +731,35 @@ def test_nested_request_cannot_inject_into_private_build(rig):
 
 def test_marker_creation_failure_sends_nothing(rig, monkeypatch):
     t = rig
-    monkeypatch.setattr("RackTransfer.os.fsync", Mock(side_effect=OSError("disk full")))
-    assert not t.c.pick_up_printer_head(0)
+    with monkeypatch.context() as override:
+        override.setattr("RackTransfer.os.fsync", Mock(side_effect=OSError("disk full")))
+        assert not t.c.pick_up_printer_head(0)
+        t.click()
+        t.sequence()
+        t.c.print_array(evap_plate_dock_confirmed=True)
+        t.b.pump_send_queue()
+    assert not t.s.writes and not t.b.command_queue.queue
+    assert not t.c.rack_recovery_required() and not t.c._rack_storage().path.exists()
+    assert t.r.gripper_printer_head is None and t.r.slots[0].printer_head is t.head
+    assert t.b.command_queue.command_number == 40
+    t.status(40)
+    assert not t.s.writes
+    assert t.c.pick_up_printer_head(0)
+    t.drain()
+    assert t.r.gripper_printer_head is t.head and not t.wells
+
+
+def test_published_record_with_sync_failure_is_reviewable_without_restart(rig, monkeypatch):
+    t = rig
+    with monkeypatch.context() as override:
+        override.setattr(t.c._rack_storage(), "_sync_directory", Mock(side_effect=OSError("disk full")))
+        assert not t.c.pick_up_printer_head(0)
     assert not t.s.writes and not t.b.command_queue.queue
     assert_held(t)
+    assert t.c.review_rack_transfer(lambda *args: "empty")
+    assert t.c.home_machine()
+    t.drain()
+    assert not t.c.rack_recovery_required() and t.mm.motors_are_homed()
 
 
 @pytest.mark.parametrize("case", ["missing_root", "stale_origin", "altered_head", "cancelled_countdown"])
@@ -1017,6 +1042,39 @@ def test_loaded_home_array_and_return_preserves_progress_and_volume(rig):
     t.click()
     t.drain()
     assert t.r.slots[0].printer_head is t.head and t.head.current_volume == pytest.approx(19.8)
+
+
+def test_retained_regulator_fault_and_loaded_rack_hold_recover_independently(rig):
+    from test_regulator_motion_recovery import _status
+
+    t = rig
+    marker = interrupted(t)
+
+    def report(state, receipt=0, request=0):
+        t.b.update_status(_status(state=state, receipt=receipt, request=request, current_session=False,
+                                  phase=10, reason=9, channel=0, opcode=0xFA, interrupted=1, completed=0,
+                                  Last_completed=40, Last_accepted=40, Last_retired=40, Current_command=40,
+                                  __host_rx_monotonic_ns=time.monotonic_ns(), **HOME))
+
+    report(1)
+    assert not t.c.review_rack_transfer(lambda *args: "loaded")
+    assert not t.c.home_machine()
+    assert t.c.confirm_regulator_recovery(t.c.regulator_recovery_snapshot())
+    receipt = t.b._pending_clear_request["seq32"]
+    t.b._on_clear_ack()
+    report(2, receipt)
+    assert marker.exists() and not t.c.home_machine()
+    assert t.c.confirm_regulator_recovery(t.c.regulator_recovery_snapshot())
+    request = t.b._regulator_request
+    report(3, receipt, request)
+    report(0, receipt, request)
+    assert t.b.regulator_recovery_state == "idle" and marker.exists()
+    assert not t.c.home_machine()
+    assert t.c.review_rack_transfer(lambda *args: "loaded"), t.c.error_occurred_signal.calls
+    assert t.c.home_machine()
+    t.drain()
+    assert t.mm.motors_are_homed() and not marker.exists()
+    assert t.r.gripper_printer_head is t.head and not t.wells
 
 
 def test_interrupted_unassigned_return_never_allows_dispensing(rig):

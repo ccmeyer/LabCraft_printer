@@ -414,6 +414,7 @@ def test_ready_bootstrap_precedes_settings_and_component_construction(
     class Components:
         def __init__(self):
             self.view = view
+            self.machine = SimpleNamespace(evidence=SimpleNamespace())
             self.close_calls = 0
 
         def close(self):
@@ -456,6 +457,7 @@ def test_ready_bootstrap_precedes_settings_and_component_construction(
     assert events.index("bootstrap_inspected") < events.index("bootstrap_open_ready")
     assert events.index("bootstrap_open_ready") < events.index("settings_consumed")
     assert events.index("settings_consumed") < events.index("components_constructed")
+    assert "app_version" in components.machine.evidence.identity
     assert components.close_calls == 1
     assert context.close_calls == 1
     assert events[-1] == "app_lock_released"

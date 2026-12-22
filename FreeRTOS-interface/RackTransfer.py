@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import stat
 import uuid
 
 
@@ -13,14 +14,21 @@ class RackHold:
         root = getattr(paths, "metadata_root", None)
         self.simulation = simulation
         self.path = None if simulation or not root else Path(root) / "rack-transfer.pending"
-        self.token = None
-        if self.path:
-            try:
-                self.token = self.path.read_bytes()
-            except FileNotFoundError:
-                pass
-            except OSError:
-                self.token = b""  # unreadable also means blocked
+        self.token = self._read() if self.path else None
+
+    def _read(self):
+        try:
+            info = self.path.lstat()
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return b""
+        if not stat.S_ISREG(info.st_mode):
+            return b""
+        try:
+            return self.path.read_bytes()
+        except OSError:
+            return b""  # A record seen but not readable must still block.
 
     def _sync_directory(self):
         if os.name == "posix":
@@ -41,21 +49,43 @@ class RackHold:
             return
         if not self.path or not self.path.is_absolute():
             raise ValueError("Machine-specific rack recovery storage is unavailable.")
+        # Never expose an empty or torn marker on a pre-transmission failure.
+        # A complete final name is the only record that can authorize sending.
+        stage = self.path.with_name(f".rack-transfer-{uuid.uuid4().hex}.tmp")
+        created = False
         try:
-            with self.path.open("xb") as f:
-                f.write(data)
+            with stage.open("xb") as f:
+                created = True
+                if f.write(data) != len(data):
+                    raise OSError("Incomplete rack record.")
                 f.flush()
                 os.fsync(f.fileno())
+            if os.name == "nt":
+                stage.rename(self.path)  # Windows rename refuses an existing target
+                created = False
+            else:
+                os.link(stage, self.path)  # POSIX rename would overwrite
+                stage.unlink()
+                created = False
             self._sync_directory()
         except OSError:
-            self.token = b""
+            # A competing record or a failed directory sync still requires
+            # review. If no final name exists, this route was never published.
+            self.token = self._read()
             raise
+        finally:
+            if created:
+                try:
+                    stage.unlink()
+                except OSError:
+                    pass  # Never delete or replace another writer's final record.
         self.token = data
 
     def verify(self, token):
         if not token or token != self.token:
-            raise ValueError("Cannot verify the rack recovery record.")
-        if not self.simulation and self.path.read_bytes() != token:
+            raise ValueError("Cannot verify the rack record. Check storage and restart the app. "
+                             "If still blocked, preserve the machine folder and contact support.")
+        if not self.simulation and self._read() != token:
             raise ValueError("Rack recovery record changed.")
 
     def release(self, token):
@@ -74,7 +104,10 @@ class RackReview:
         self.hold = controller._rack_storage()
         self.token = self.hold.token
         self.hold.verify(self.token)
-        record = json.loads(self.token)
+        try:
+            record = json.loads(self.token)
+        except ValueError as exc:
+            raise ValueError("Unreadable rack record. Preserve the machine folder and contact support.") from exc
         self.rack = controller.model.rack_model
         if (not isinstance(record, dict) or type(record.get("slot")) is not int
                 or not 1 <= record["slot"] <= len(self.rack.slots)

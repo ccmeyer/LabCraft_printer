@@ -79,6 +79,9 @@ An idle report behind a command the controller has already acknowledged
 cannot confirm Clear. Wait for confirmed retirement or follow the recovery
 prompt if confirmation times out.
 
+For multiple warnings or a restart, see [recovery order and persistent
+blocks](docs/persistent_recovery_audit.md).
+
 If **Review Rack** is visible, follow the [interrupted rack transfer
 procedure](docs/rack_transfer_recovery.md). Confirm clearance and head
 location before a deliberate Home. An inspected loaded head can remain in
