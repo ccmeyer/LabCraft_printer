@@ -593,7 +593,7 @@ def inspect_firmware_state(path):
 def collect_processes():
     needles = (
         "FreeRTOS-interface/App.py",
-        "tools/run_development_app.py",
+        "tools/run_development_app.py", "tools/run_water_rehearsal.py",
         "tools/update_window.py",
         "tools/update_and_restart.py",
         "firmware/hil/flash_and_test.sh",
@@ -794,7 +794,7 @@ def parse_worktrees(text):
 
 def relevant_processes():
     needles = (
-        "FreeRTOS-interface/App.py", "tools/run_development_app.py",
+        "FreeRTOS-interface/App.py", "tools/run_development_app.py", "tools/run_water_rehearsal.py",
         "tools/update_window.py", "tools/update_and_restart.py",
         "firmware/hil/flash_and_test.sh", "dfu_update.py",
     )
@@ -963,7 +963,7 @@ def lexical_absolute(value):
 
 def relevant_processes():
     needles = (
-        "FreeRTOS-interface/App.py", "tools/run_development_app.py",
+        "FreeRTOS-interface/App.py", "tools/run_development_app.py", "tools/run_water_rehearsal.py",
         "tools/update_window.py", "tools/update_and_restart.py",
         "firmware/hil/flash_and_test.sh", "dfu_update.py",
     )
@@ -1415,7 +1415,7 @@ def environment_inventory(shared_python):
 
 def relevant_processes():
     needles = (
-        "FreeRTOS-interface/App.py", "tools/run_development_app.py",
+        "FreeRTOS-interface/App.py", "tools/run_development_app.py", "tools/run_water_rehearsal.py",
         "tools/update_window.py", "tools/update_and_restart.py",
         "firmware/hil/flash_and_test.sh", "dfu_update.py",
     )
@@ -1545,7 +1545,7 @@ def load_json_evidence(path, *, expected_schema, expected_commit, expected_store
 def main():
     request = json.loads(base64.urlsafe_b64decode(sys.argv[1]).decode("utf-8"))
     mode = request["launch_mode"]
-    if mode not in {"offscreen", "visible"}:
+    if mode not in {"offscreen", "visible", "water"}:
         raise RuntimeError(f"Unsupported launch mode: {mode}")
     timeout_seconds = int(request["timeout_seconds"])
     if not 10 <= timeout_seconds <= 1800:
@@ -1565,6 +1565,20 @@ def main():
     expected_production_head = request["expected_production_head"]
     expected_production_branch = request["expected_production_branch"]
     session_root = resolved(request["remote_session_root"])
+    if mode == "water":
+        home = Path("/home/labcraft")
+        fixed = {
+            "production_repo": home / "LabCraft_printer",
+            "development_repo": home / "LabCraft_printer-dev",
+            "shared_python": home / "LabCraft_printer/env/bin/python",
+            "workflow_config": home / ".config/LabCraft/development_workflow.json",
+            "remote_session_root": home / ".local/share/LabCraft/LabCraft Printer/development-workflow/sessions",
+        }
+        if (any(request[k] != str(v) for k, v in fixed.items()) or auto_close is not None
+                or not re.fullmatch("[0-9a-f]{40}", expected_commit)):
+            raise RuntimeError("Water uses only the fixed LC-001 rehearsal paths")
+        for key, path in fixed.items():
+            reject_link_ancestors(path.parent if key == "shared_python" else path)
     if session_root in {production, development} or production in session_root.parents or development in session_root.parents:
         raise RuntimeError("Remote launch evidence root overlaps a code worktree.")
     reject_link_ancestors(session_root)
@@ -1606,6 +1620,18 @@ def main():
     session_id = str(uuid4())
     session_dir = session_root / f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{session_id}"
     session_dir.mkdir(parents=True, exist_ok=False, mode=0o700)
+    if mode == "water":
+        sys.dont_write_bytecode = True
+        sys.path.insert(0, str(development))
+        from tools import pi_water_sandbox
+        try:
+            payload = pi_water_sandbox.launch(sys.modules[__name__], request, session_dir,
+                                              development_store, source_store, persisted,
+                                              production_before, development_before)
+        except Exception as exc:
+            raise RuntimeError(f"Water rehearsal failed in {session_dir}: {exc}") from exc
+        print(json.dumps(payload))
+        return
     report_path = session_dir / "launch.json"
     log_path = session_dir / "application.log"
     trace_path = session_dir / "system-calls.log"
@@ -1995,8 +2021,16 @@ def launch_remote_app(
     auto_close_seconds: float | None,
     launch_timeout_seconds: int,
     remote_session_root: str,
+    water_status: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    if launch_mode not in {"offscreen", "visible"}:
+    if launch_mode == "water":
+        if (not water_status or water_status.get("blockers") != [] or auto_close_seconds is not None
+                or water_status.get("local", {}).get("head") != expected_commit
+                or remote_session_root != DEFAULT_REMOTE_SESSION_ROOT or pi_user != "labcraft"
+                or (production_repo, development_repo, shared_python, workflow_config) !=
+                   (DEFAULT_PRODUCTION_REPO, DEFAULT_DEVELOPMENT_REPO, DEFAULT_SHARED_PYTHON, DEFAULT_WORKFLOW_CONFIG)):
+            raise WorkflowError("Water requires the exact validated LC-001 binding and fixed paths.")
+    elif launch_mode not in {"offscreen", "visible"}:
         raise WorkflowError(f"Unsupported launch mode: {launch_mode}")
     operator_text = str(operator or "").strip()
     if not operator_text:
@@ -2042,6 +2076,8 @@ def launch_remote_app(
         "timeout_seconds": launch_timeout_seconds,
         "remote_session_root": remote_session_root,
     }
+    if launch_mode == "water":
+        request["water_status"] = water_status
     encoded = base64.urlsafe_b64encode(
         json.dumps(request, sort_keys=True).encode("utf-8")
     ).decode("ascii")
@@ -2051,11 +2087,11 @@ def launch_remote_app(
     ]
     if identity_file is not None:
         command.extend(["-i", str(identity_file)])
-    command.extend([target, "python3", "-", encoded])
+    command.extend([target, "python3", *(["-I", "-B"] if launch_mode == "water" else []), "-", encoded])
     completed = _run(
         command,
         input_text=REMOTE_LAUNCH,
-        timeout_seconds=launch_timeout_seconds + 45,
+        timeout_seconds=launch_timeout_seconds + (180 if launch_mode == "water" else 45),
     )
     try:
         payload = json.loads(completed.stdout)
@@ -2063,6 +2099,18 @@ def launch_remote_app(
         raise WorkflowError("Pi returned malformed development-launch JSON.") from exc
     if not isinstance(payload, dict) or payload.get("status") != "passed":
         raise WorkflowError("Pi development launch did not return passing evidence.")
+    if launch_mode == "water":
+        try:
+            if __package__:
+                from .pi_water_sandbox import verify
+            else:
+                from pi_water_sandbox import verify
+            if (payload["launch_mode"] != "water" or payload["exit_code"] != 0
+                    or payload["forbidden_hardware_matches"] != [] or payload["development_data_changed_paths"] != []):
+                raise ValueError("Unexpected Water launch result")
+            verify(payload["water"], expected_commit, water_status["pi"]["development_machine_data"]["selected"])
+        except (ValueError, KeyError, TypeError, RuntimeError) as exc:
+            raise WorkflowError("Water evidence did not match the request.") from exc
     return payload
 
 
@@ -2301,7 +2349,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--workflow-config", default=DEFAULT_WORKFLOW_CONFIG)
     parser.add_argument("--operator", default=getpass.getuser())
     parser.add_argument(
-        "--launch-mode", choices=("offscreen", "visible"), default="offscreen"
+        "--launch-mode", choices=("offscreen", "visible", "water"), default="offscreen"
     )
     parser.add_argument("--auto-close-seconds", type=float)
     parser.add_argument("--launch-timeout-seconds", type=int, default=180)
@@ -2351,7 +2399,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Operator: {args.operator}")
         if args.action == "launch":
             print(f"Launch mode: {args.launch_mode}")
-            print(f"Auto-close seconds: {args.auto_close_seconds or '(manual close)'}")
+            if args.launch_mode == "water":
+                print("Scripted offscreen rehearsal, exits after both controls. No physical device access.")
+            else:
+                print(f"Auto-close seconds: {args.auto_close_seconds or '(manual close)'}")
             print(f"Launch timeout seconds: {args.launch_timeout_seconds}")
             print(f"Remote session root: {args.remote_session_root}")
         print("No SSH call or report write was performed.")
@@ -2541,7 +2592,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print_summary(report, report_path)
                 return 2
 
-            pre_invariant = canonical_sha256(launch_invariant_payload(remote))
+            water = args.launch_mode == "water"
+            invariant = dict if water else launch_invariant_payload
+            pre_invariant = canonical_sha256(invariant(remote))
             try:
                 runtime_result = configure_remote_runtime(
                     mode="validate",
@@ -2569,7 +2622,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     workflow_config=args.workflow_config,
                 )
                 validation_invariant = canonical_sha256(
-                    launch_invariant_payload(validation_remote)
+                    invariant(validation_remote)
                 )
                 if validation_invariant != pre_invariant:
                     raise WorkflowError(
@@ -2591,6 +2644,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     auto_close_seconds=args.auto_close_seconds,
                     launch_timeout_seconds=args.launch_timeout_seconds,
                     remote_session_root=args.remote_session_root,
+                    water_status=build_report(action="status", local=local, remote=validation_remote) if water else None,
                 )
                 post_remote = collect_remote_state(
                     pi_host=args.pi_host,
@@ -2603,7 +2657,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     workflow_config=args.workflow_config,
                 )
                 post_invariant = canonical_sha256(
-                    launch_invariant_payload(post_remote)
+                    invariant(post_remote)
                 )
                 if post_invariant != pre_invariant:
                     raise WorkflowError("Protected Pi invariants changed during launch.")

@@ -772,6 +772,12 @@ the cleanup actions; do not kill unrelated Pi processes or bypass a failed
 postflight. Install `bubblewrap` and `strace` through the documented Pi setup if
 the offscreen lane reports either prerequisite missing.
 
+For a [Water rehearsal](docs/hil_10g_pi_water.md) on LC-001 use
+`-Action Launch -LaunchMode Water -LaunchTimeoutSeconds 360` after
+Status, Sync and Validate. It exercises a simulated printer and scripted
+operator checks offscreen against a private copy of the configured store.
+Review the external evidence and run Status again. Live D04 stays closed.
+
 ### SAFE development-firmware round trip
 
 After the exact feature commit has been built, committed, pushed, and synced to

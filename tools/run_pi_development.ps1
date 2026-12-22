@@ -14,7 +14,7 @@ param(
   [string]$DevelopmentMachineDataRoot = "",
   [string]$WorkflowConfig = "/home/labcraft/.config/LabCraft/development_workflow.json",
   [string]$Operator = $env:USERNAME,
-  [ValidateSet("Offscreen", "Visible")]
+  [ValidateSet("Offscreen", "Visible", "Water")]
   [string]$LaunchMode = "Offscreen",
   [double]$AutoCloseSeconds = 0,
   [ValidateRange(10, 1800)]

@@ -1689,6 +1689,17 @@ journal and rack hold for recovery. The simulated operator responses
 cannot admit a Pi run. Rehearse with hardware disabled on an isolated
 Pi copy before considering physical admission.
 
+### HIL-10G Water rehearsal
+
+[Water mode](hil_10g_pi_water.md) adds an offscreen simulation to the
+no-hardware Launch wrapper. It reuses validation and the checkout,
+environment and process checks. The private development copy must match
+the complete selected inventory. The original store permits no changes,
+including session files. The Pi supervisor saves separate
+`labcraft.water_rehearsal` version 1 evidence with the normal replay
+and a required simulated worker loss. Scripted decisions cannot approve
+hardware. No firmware-state transition or actual recovery occurs.
+
 ### Dry regulator rehearsal boundary
 
 The [HIL-9A profiles](../tools/qualification/hil/README.md#dry-regulator-rehearsals)

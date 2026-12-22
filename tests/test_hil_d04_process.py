@@ -84,6 +84,13 @@ class ProcessTrial(d04_attended.Attended):
 
 @pytest.mark.parametrize("interrupt", [False, True])
 def test_bound_worker(configured, image, tmp_path, interrupt):
+    exercise_worker(configured, image, tmp_path, interrupt, answer)
+
+
+def exercise_worker(configured, image, tmp_path, interrupt, confirm):
+    """Run only against a disposable development store and the in-memory peer."""
+    from pathlib import Path
+
     folder = tmp_path / "evidence"
     folder.mkdir()
     ctx = multiprocessing.get_context("spawn")
@@ -98,7 +105,7 @@ def test_bound_worker(configured, image, tmp_path, interrupt):
         assert geometry.machine_uuid == selected["machine_uuid"] and geometry.store_id == selected["store_id"]
         trial = ProcessTrial(geometry, clock=monotonic)
         trial.grant["development"] = ready["identity"]
-        trial.supervisor = supervisor = channel.Supervisor(process, parent, answer)
+        trial.supervisor = supervisor = channel.Supervisor(process, parent, confirm)
         bench = Bench(image, geometry)
         bench.contact_owner = contact
         bench.safe_to_reset = lambda: supervisor.completed and process.exitcode == 0
@@ -109,7 +116,7 @@ def test_bound_worker(configured, image, tmp_path, interrupt):
             row, = db.execute("SELECT parent,worker,state FROM inhibited_work_v1")
             assert row[:2] == (os.getpid(), process.pid) and row[0] != row[1]
             assert not db.execute("SELECT * FROM dfu_permits").fetchall()
-        markers = list(tmp_path.glob("development/machines/*/metadata/rack-transfer.pending"))
+        markers = list(Path(selected["path"]).glob("machines/*/metadata/rack-transfer.pending"))
         if interrupt:
             assert process.exitcode == 29 and len(markers) == 1 and row[2] == "claimed", report
             assert journal["state"] == "recovery-required" and report["status"] == "failed"
@@ -122,6 +129,7 @@ def test_bound_worker(configured, image, tmp_path, interrupt):
             assert process.exitcode == 0 and not report["admitted"]
             archive(trial, journal, tmp_path)
             hil.hil_require_idle(trial.folder)
+        return journal, row
     finally:
         parent.close()
         process.join(5)

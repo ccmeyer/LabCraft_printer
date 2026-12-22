@@ -106,6 +106,10 @@ and a [separate worker](d04_channel.py). Run the development and process
 tests with disposable stores only. A lost worker must leave the session
 blocked, with no successful receipt or automatic restoration.
 
+[HIL-10G](../../../docs/hil_10g_pi_water.md) reuses this rehearsal
+inside the no-hardware Pi development wrapper. Only the fixed Water
+mode can set up its disposable store. Live D04 remains disabled.
+
 ## Dry regulator rehearsals
 
 HIL-9A tests the application with a simulated serial peer on Windows.
