@@ -177,12 +177,16 @@ use **Home** once safe and wait for fresh position readings. Confirm the
 evaporation plate is docked before deliberately starting or resuming the array.
 The app does not automatically open the gripper, park, home or retry.
 
-The full-height `Pause` button in the Connection group pauses command transport
-immediately and opens explicit actions. During an active print array, prefer
-`Finish Current Well and Stop`;
-it resumes only through the frozen current-well boundary, clears confirmed
-look-ahead work, parks, and leaves the experiment resumable. `Keep Paused` is
-the safe default.
+The full-height `Pause` button in the Connection group requests a pause
+and holds new array commands. A completed well can still be saved while
+paused. Ordinary `Resume` waits for fresh unpaused controller status and
+the reader to finish processing pending data before releasing the next
+well or final park. If the app cannot confirm that Pause was sent, the
+printer may still be running. Check the connection and retry Pause.
+
+During an active print array, `Finish Current Well and Stop` resumes only
+through the frozen current-well boundary, clears confirmed look-ahead work,
+parks and leaves the experiment resumable. `Keep Paused` is the safe default.
 
 When Resume finds an interrupted coordinated XY command already terminal at
 its exact retained endpoint, firmware retires that command without waiting for
@@ -913,6 +917,8 @@ $candidate = git rev-parse HEAD
 history lookup on Windows. It provides no Pi command or physical grant.
 [HIL-9U](docs/hil_9u_array_fixture.md) extends the offline rehearsal to
 Print Array startup and parking with the proposed water fixture.
+[HIL-9W](docs/hil_9w_array_integration.md) integrates the Pause and
+positioning fixes and tests the complete four-well sequence offline.
 
 For Windows-only D01–D03 simulations, see the
 [dry regulator rehearsals](tools/qualification/hil/README.md#dry-regulator-rehearsals).

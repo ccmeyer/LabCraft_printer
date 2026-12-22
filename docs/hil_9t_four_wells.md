@@ -3,8 +3,8 @@
 **Status.** Windows simulation only. No Pi action, instrumented image
 change, new operator permission, parent pin or physical qualification.
 The [batching assessment](hil_9s_tracked_resources.md) still applies.
-The app can transmit the next well while paused. Resolve this before a
-powered tracked array.
+The original rehearsal exposed transmission of the next well during
+Pause. [HIL-9W](hil_9w_array_integration.md) integrates the fix.
 
 ## Run the rehearsal
 
@@ -65,11 +65,10 @@ applied. Real imaging remains G07.
 
 ## Pause handoff for reliability
 
-Reproduce `test_completion_arrives_during_pause` with the command above.
-The expected failure is reached only after the simulator has observed
-both early writes and the independent checker has refused them. The
-in-flight case, where Resume precedes completion, passes but leaves the
-between-well check open.
+At `75659975`, `test_completion_arrives_during_pause` reproduced both
+early writes and required independent replay to refuse them. The
+following trace and handoff describe that original failure. HIL-9W
+requires both the in-flight and between-well cases to pass.
 
 | Step | Observed on the fake serial port |
 | --- | --- |
@@ -97,7 +96,7 @@ back for independent HIL verification. Do not change the HIL expectation.
 
 ## Next boundary
 
-Verify the fix against this trace, then review the real fixture, route,
+After the offline verification in HIL-9W, review the real fixture, route,
 status traffic and safe command inventory before proposing D04. Use an
 approved surrogate only if it passes normal preflight. Leave acceptance
 of D05 paths, F03/F04 and any physical operation separate. To roll back

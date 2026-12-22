@@ -2,8 +2,8 @@
 
 **Offline only. Hold powered arrays.** This change adds a Windows model
 check and command rehearsal. It provides no printer entry point, Pi
-permission, pin or qualification credit. Two app issues need correction
-before a tracked run. See [handoff](#reliability-handoff) below.
+permission, pin or qualification credit. [HIL-9W](hil_9w_array_integration.md)
+integrates the two app fixes from the [original handoff](#reliability-handoff).
 
 ## Fixture choice
 
@@ -123,8 +123,8 @@ physical location that happens to be named `pause`.
 > Exercise the normal path and both short-circuits offline, including a
 > partial approach. Leave Pause and receipt protections intact.
 
-The three expected failures in `test_refused_approach_blocks_launch`
-document this issue. The fourth expected failure is HIL-9T's Pause
-reproducer. Verify both fixes independently before powered testing.
+At `8411b8be`, three expected failures documented this issue alongside
+the HIL-9T Pause reproducer. HIL-9V independently verified both fixes.
+HIL-9W converts all four into required regressions.
 Revert the HIL-9U commit including its same-build Production artifact to
 remove the offline changes. There is no printer-side rollback.

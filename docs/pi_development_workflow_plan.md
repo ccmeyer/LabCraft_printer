@@ -1620,8 +1620,9 @@ checkpoints, Pause/Resume, queued status, history and v5 resource evidence.
 Keep D04, F03 and F04 outside the live wrappers. Simulated D05 observations
 cannot qualify a real task lifetime or a powered array.
 [HIL-9U](hil_9u_array_fixture.md) records the proposed loaded water
-fixture and two app issues to resolve before powered printing. The
-command and route checks are Windows simulations only.
+fixture. [HIL-9W](hil_9w_array_integration.md) integrates both application
+fixes and exercises the command and route checks in Windows simulations
+only. The rehearsal starts with the head already assigned to the gripper.
 
 ### Dry regulator rehearsal boundary
 

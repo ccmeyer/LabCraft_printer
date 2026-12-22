@@ -18,7 +18,12 @@ from test_regulator_motion_recovery import _outcome, _terminal, machine
 
 @pytest.fixture
 def launch(experiment_model_factory, machine):
-    model, em, _, stock, _ = _prepared_execution(experiment_model_factory)
+    return build_launch(experiment_model_factory, machine, replicates=2)
+
+
+def build_launch(experiment_model_factory, machine, *, replicates):
+    """Share the same calibrated launch setup with the four-well HIL rehearsal."""
+    model, em, _, stock, _ = _prepared_execution(experiment_model_factory, replicates=replicates)
     em.ensure_execution_resume_checkpoint()
     _apply(em, stock, 10.0, pw_us=1300, pressure_psi=0.6)
     head = _make_printer_head(stock_id=stock.stock_id)

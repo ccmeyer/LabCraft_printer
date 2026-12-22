@@ -9,6 +9,7 @@ import pytest
 
 from Controller import Controller
 from DispenseResult import DispenseResult
+from test_execution_dispense_recovery import _open
 from tools.qualification.hil.array_fixture import preview
 from tools.qualification.hil.array_observer import snapshot
 from test_controller_print_guards import _endpoint_guard, _make_controller, _make_printer_head
@@ -145,29 +146,49 @@ def test_launch_and_park(setup, profile, bounds, origin, slope):
     assert not c.error_occurred_signal.calls
 
 
-@pytest.mark.parametrize("refusal", ["missing", "approach", "descent"])
-def test_refused_approach_blocks_launch(setup, refusal):
+@pytest.mark.parametrize("refusal", ["missing", "invalid", "safe_z", "approach", "seat", "lower", "descent"])
+def test_refused_approach_blocks_launch(setup, refusal, experiment_model_factory):
     c = setup
+    location = c.model.location_model.get_location_dict
+    route = [
+        ("safe_z", "Z", (500,)),
+        ("approach", "XY", (1000, 1500)),
+        ("seat", "XY", (6000, 1500)),
+        ("lower", "Z", (5000,)),
+        ("descent", "Z", (10000,)),
+    ]
     if refusal == "missing":
-        c.model.location_model.get_location_dict.return_value = None
-    elif refusal == "approach":
-        c.axes.XY.side_effect = lambda x, y, **kw: (x, y) != (1000, 1500)
-    else:
-        # Refuse only the final approach, then let any wrongly queued follow-up through.
-        c.axes.Z.side_effect = lambda z, **kw: z != 10000 or c.axes.Z.call_count != 3
+        location.return_value = None
+    elif refusal == "invalid":
+        location.return_value = {"X": 6000, "Y": 1500}
+
+    # Refuse exactly one queue request. Later requests would succeed, so a
+    # second move after a refusal cannot be hidden by the same failure.
+    stop = next((i for i, (name, _, _) in enumerate(route, 1) if name == refusal), 0)
+
+    def accept(*args, **kwargs):
+        return len(c.axes.mock_calls) != stop
+
+    c.axes.XY.side_effect = c.axes.Z.side_effect = accept
     c.print_array(evap_plate_dock_confirmed=True)
     assert any(title == "Move Error" for title, _ in c.error_occurred_signal.calls)
-    if c.print_droplets.called:
-        c.enable_print_profile.assert_called_once()
-        c.print_droplets.assert_called_once()
-        assert c.print_droplets.call_args.kwargs["kwargs"]["well_id"] == "A1"
-        assert callable(c.commands[0].dispense_writer)
-        c.machine.pump_send_queue.assert_called_once()
-        pytest.xfail("Print Array continues to the first tracked dispense after a refused approach")
+    assert [(axis, args) for axis, args, _ in c.axes.mock_calls] == [
+        (axis, args) for _, axis, args in route[:stop]]
+    assert location.call_count == (2 if refusal == "descent" else 1)
     c.enable_print_profile.assert_not_called()
+    c.print_droplets.assert_not_called()
     c.machine.pump_send_queue.assert_not_called()
-    assert c.model.location_model.get_location_dict.call_count <= (2 if refusal == "descent" else 1)
-    assert c.get_loaded_array_control_state()["remaining_droplets"] == 40
+    c.machine.wait_ms.assert_not_called()
+    assert c.get_array_run_state() == "idle"
+    state = c.get_loaded_array_control_state()
+    assert state["remaining_droplets"] == 40
+    em = c.model.experiment_model
+    saved = snapshot(em).decode()
+    _, checkpoint, wells = saved
+    assert not checkpoint.intents and not checkpoint.reviews and checkpoint.last_dispense is None
+    assert all(w["reagents"][state["stock_id"]]["added_droplets"] == 0 for w in wells.values())
+    _, reopened = _open(experiment_model_factory, em)
+    assert snapshot(reopened).decode() == saved
 
 
 @pytest.mark.parametrize(("change", "message"), [

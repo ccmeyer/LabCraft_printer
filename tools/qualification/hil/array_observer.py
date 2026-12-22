@@ -107,10 +107,11 @@ def run_offline(peer, history, wait_for_lookup):
     for index in range(4):
         seq = peer.acknowledge()
         if index == 1:
+            # The device can ACK the second well while the Pi history lookup
+            # is busy. Waiting before the ACK can spuriously trigger a retry.
+            wait_for_lookup()
             peer.pause_and_resume(seq)
         peer.finish(index, seq)
-        if index == 0:
-            wait_for_lookup()
     reopened = peer.reopen()
     history.start("repeat")
     wait_for_lookup()

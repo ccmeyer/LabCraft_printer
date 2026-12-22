@@ -44,15 +44,14 @@ microseconds. Empty intervals have a count of zero and null statistics.
 
 ## Four-well rehearsal
 
-[HIL-9T](../../../docs/hil_9t_four_wells.md) uses a fake serial peer,
-the application queue and disposable experiments. Review the documented
-Pause race before any powered tracked campaign. The new resource reader
-is offline only.
-
-[HIL-9U](../../../docs/hil_9u_array_fixture.md) checks the proposed
-Water - droplet settings, saved bindings, plate entry, mapped wells and
-parking against a disposable app model. It reproduces a separate launch
-failure after a rejected approach. Keep powered arrays on hold.
+[HIL-9W](../../../docs/hil_9w_array_integration.md) integrates the
+[Pause](../../../docs/hil_9t_four_wells.md) and
+[positioning](../../../docs/hil_9u_array_fixture.md) corrections. The
+Windows rehearsal uses mock transport and disposable experiments. It
+covers the loaded-head approach, four tracked wells, history traffic,
+Pause at completion and final parking. A separate simulated refusal
+checks each approach move. The resource reader is offline only. Rack
+transfer and powered operation remain outside this rehearsal.
 
 ## Dry regulator rehearsals
 

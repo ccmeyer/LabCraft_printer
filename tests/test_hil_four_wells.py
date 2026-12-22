@@ -152,26 +152,47 @@ def test_inflight_pause(array):
     assert len(report["wells"]) == 4 and not report["between_wells"]
 
 
-def test_completion_arrives_during_pause(array):
+@pytest.mark.parametrize("burst", [True, False], ids=["split-burst", "separate-reads"])
+def test_completion_arrives_during_pause(array, burst):
     array.begin()
     array.finish(0, array.acknowledge())
     seq = array.acknowledge()
     assert array.ctrl.pause_commands()
     array.finish(1, seq, paused=True)
     assert array.ctrl.model.machine_model.paused
-    paused_at = next(i for i, event in enumerate(array.trace.events)
-                     if event.kind == "write" and event.value[0][2] == mfr.CMD_MAP["PAUSE"])
-    early = [e.value[0][2] for e in array.trace.events[paused_at+1:] if e.kind == "write"]
-    if early:
-        with pytest.raises(array_replay.PauseViolation):
-            array_replay.printing(array.recipe, array.trace.events, obs.snapshot(array.em))
-        assert early == [mfr.CMD_MAP["ABSOLUTE_XY"], mfr.CMD_MAP["DISPENSE"]]
-        pytest.xfail("Controller transmits well three after the paused completion of well two")
+    events = array.trace.events
+    assert [e.value[0][2] for e in events if e.kind == "write"][-1] == mfr.CMD_MAP["PAUSE"]
+    assert array.credits == [("A1", array.sid, 10), ("B1", array.sid, 10)]
+    saved = obs.snapshot(array.em)
+    assert not saved.decode()[1].intents
+
     assert array.ctrl.resume_commands()
-    array.feed(_status(_outcome(seq=seq), 0, completed=seq, receipt_field=b""))
+    array.board.pump_send_queue()
+    assert len(array.sends) == 2
+    release = [_status(_outcome(seq=seq), chunk, completed=seq, position=array.recipe.targets[1][1],
+                       receipt_field=b"") for chunk in (0, 1)]
+    if burst:
+        assert array.feed(b"".join(release)) > 0
+        array.board.pump_send_queue()
+        assert len(array.sends) == 2 and obs.snapshot(array.em) == saved
+        assert array.feed() == 0
+    else:
+        for frame in release:
+            assert array.feed(frame) == 0
     array.board.pump_send_queue()
     reopened = repeat(array, first=2)
-    assert array_replay.printing(array.recipe, array.trace.events, reopened)["between_wells"]
+    report = array_replay.printing(array.recipe, events, reopened)
+    assert report["between_wells"] and report["sent"] == [6, 6]
+    assert array.credits == [(name, array.sid, 10) for name in ("A1", "B1", "C1", "D1")]
+
+    # Reintroduce the original early C1 move at the Resume boundary. The
+    # independent replay must still reject it even with valid later receipts.
+    resume = next(i for i, e in enumerate(events)
+                  if e.kind == "write" and e.value[0][2] == mfr.CMD_MAP["RESUME"])
+    c1 = next(e for e in events[resume + 1:] if e.kind == "write")
+    early = replace(events[resume], value=(c1.value[0], *events[resume].value[1:]))
+    with pytest.raises(array_replay.PauseViolation):
+        array_replay.printing(array.recipe, events[:resume] + [early] + events[resume:], reopened)
 
 
 def workload(sent=(6, 6)):
@@ -209,6 +230,10 @@ def test_history_array(image, array, qtbot, tmp_path):
     timer.start(5)
 
     def wait():
+        if len(array.credits) == 1:
+            # B1 is already on the wire. Its ACKs must be delivered before
+            # the history callback is allowed to occupy the event loop.
+            assert len(array.sends) == 2 and not array.board._pending_acks
         qtbot.waitUntil(lambda: probe.pending is None, timeout=20000)
         assert all(e.kind != "error" for e in array.trace.events)
 
