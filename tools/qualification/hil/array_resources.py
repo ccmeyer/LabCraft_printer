@@ -5,6 +5,31 @@ from . import exit_evidence as v5, peaks, replay
 from .batch import require
 
 
+def coverage(resources, boot):
+    """Inventory observations, without guessing which code paths ran.
+
+    Each row is one task name on a boot, with a sample per generation.
+    The recorder does not identify separate incarnations of a task.
+    """
+    sessions = resources["record"]["sessions"]
+    rows = {}
+    for name, allocated in peaks.STACK_WORDS.items():
+        samples = [row["stack_words"].get(name) for row in sessions]
+        minimum = min(v for v in samples if v is not None)
+        rows[name] = dict(allocated_words=allocated, free_words=samples,
+                          peak_used_words=allocated - minimum,
+                          minimum_free_percent=100 * minimum / allocated,
+                          coverage="presence only")
+    rows["FlashMon"] = dict(coverage="unseen")
+    return dict(image=v5.BUILD[0], boot=boot, runs=[s["run_id"] for s in sessions],
+                free_heap_bytes=[s["heap_bytes"] for s in sessions],
+                minimum_heap_bytes=[s["minimum_heap_bytes"] for s in sessions],
+                scan_us=[s["scan_us"] for s in sessions], tasks=rows,
+                open_paths=["task lifetime and active path attribution", "XYZ and regulator homes",
+                            "timer and gripper", "startup faults and concurrent recovery", "imaging"],
+                qualified=False)
+
+
 def resources(data, *, image, boot, runs, sent):
     """Use independent SAFE and app identifiers. No run or admission path.
 

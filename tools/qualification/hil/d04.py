@@ -1,0 +1,204 @@
+"""Offline D04 water round trip. Pure projection and byte checks, no device API."""
+
+from dataclasses import dataclass
+
+from .array_fixture import Preview, WATER_COUNTS, leg, preview, project, water_settings
+from .array_observer import Recipe, finish_history, snapshot
+from .batch import require
+
+PLATE = "shallow-384_well_plate"
+WELLS = ("A1", "B1", "C1", "D1")
+OPEN = ("OPEN_GRIPPER", 0, 0, 0)
+CLOSE = ("CLOSE_GRIPPER", 0, 0, 0)
+
+
+@dataclass(frozen=True)
+class Route:
+    recipe: Recipe
+    frontier: int
+    plate: Preview
+    home: tuple
+    seat: tuple
+    withdrawn: tuple
+    pickup: tuple
+    printing: tuple
+    returning: tuple
+
+    @property
+    def commands(self):
+        return self.pickup + self.printing + self.returning
+
+    def endpoints(self):
+        """Expected position at each fully retired sequence, including the idle entry."""
+        x, y, z = self.home
+        yield self.home
+        for code, a, b, _ in self.commands:
+            if code == "ABSOLUTE_XY":
+                x, y = a, b
+            elif code == "ABSOLUTE_Z":
+                z = b
+            yield x, y, z
+
+    @property
+    def boundaries(self):
+        start = len(self.pickup)
+        return {0: ("ready", self.home), start: ("loaded", self.plate.origin),
+                start + len(self.printing): ("parked", self.plate.parking[-1]),
+                len(self.commands): ("returned", self.withdrawn)}
+
+
+def _xyz(point):
+    return tuple(point[k] for k in "XYZ")
+
+
+def plan(controller, profile, bounds, generation, hello):
+    """Freeze the disposable model's slot, travel and saved plan before pickup."""
+    from Controller import PLATE_DOCK_SAFE_Z, PLATE_DOCK_X_OFFSET
+
+    model = controller.model
+    model.require_array_projection()
+    water_settings(controller, profile)
+    rack, mm = model.rack_model, model.machine_model
+    slot = rack.slots[0]
+    head = slot.printer_head
+    require(slot.confirmed and not slot.locked and head is not None and not head.is_calibration_chip()
+            and rack.expected_slot_printer_heads[0] is head and rack.expected_gripper_printer_head is None
+            and head.get_reagent_name() == "Water" and head.get_printing_mode() == "droplet"
+            and rack.gripper_printer_head is None and not controller.rack_recovery_required(),
+            "Expected confirmed slot 1 Water head and empty gripper")
+    require(model.well_plate.get_current_plate_name() == PLATE, "Expected shallow 384-well plate")
+    home = _xyz(bounds.validate_endpoint(controller.expected_position))
+    boundary = controller._array_recovery_boundary()
+    require(str(controller.expected_location).lower() == "home" and mm.motors_are_homed()
+            and home == _xyz(mm.get_current_position_dict()) and mm.motors_are_enabled()
+            and boundary is not None and not controller._rack_in_use(), "Expected idle Home")
+    (session, frontier), _epoch = boundary
+    require(generation and all(type(n) is int and 0 < n < 2**32 for n in (session, hello))
+            and type(frontier) is int and 0 <= frontier < 2**32, "Missing D04 identity")
+    seat = _xyz(bounds.validate_endpoint(rack.get_slot_coordinates(0)))
+    x, y, z = seat
+    outer, inner = (x + 9000, y, z), (x + 3000, y, z)
+    position = home
+
+    def move(point):
+        nonlocal position
+        position, steps = leg(controller, bounds, position, point)
+        return tuple(("ABSOLUTE_XY", *values, 30000) if axes == "XY" else
+                     ("ABSOLUTE_Z", 1, *values, 30000) for axes, values in steps)
+
+    pickup = (OPEN, *move(outer), *move(seat))
+    require(position == seat, "Review rounded slot position")
+    pickup += (CLOSE, *move(inner))
+    plate = project(controller, head, bounds, position)
+    require(tuple(n for n, _ in plate.mapped) == WELLS, "Expected A1 through D1 in order")
+    recipe = Recipe(snapshot(model.experiment_model), plate.mapped, plate.stock, session, generation, hello)
+    printing = [CLOSE]
+    for point in plate.approach:
+        printing.extend(move(point))
+    printing.append(("ENABLE_PRINT_PROFILE", 1, 0, 0))
+    for i, (_, point) in enumerate(plate.targets):
+        printing.extend(move(point))
+        require(position == plate.mapped[i][1], "Changed well projection")
+        if not i:
+            printing.append(("WAIT", 200, 0, 0))
+        printing.append(("DISPENSE", 10, 20, session))
+    printing.append(("DISABLE_PRINT_PROFILE", 0, 0, 0))
+    for point in plate.parking:
+        printing.extend(move(point))
+    px, py, _ = plate.parking[-1]
+    returning = (*move((px, py, PLATE_DOCK_SAFE_Z)),
+                 *move((px + PLATE_DOCK_X_OFFSET, py, PLATE_DOCK_SAFE_Z)),
+                 *move(inner), *move(seat))
+    require(position == seat, "Review return seat")
+    returning += (OPEN, *move(outer), CLOSE)
+    require(frontier + len(pickup) + len(printing) + len(returning) < 2**32, "Review sequence wrap")
+    return Route(recipe, frontier, plate, home, seat, position, pickup, tuple(printing), returning)
+
+
+def observe_boundary(route, controller, profile, bounds, name):
+    """Require final app state as well as wire evidence at each handoff."""
+    model = controller.model
+    rack = model.rack_model
+    loaded = name in ("loaded", "parked")
+    slot = rack.slots[0]
+    head = rack.gripper_printer_head if loaded else slot.printer_head
+    require(head and head.printer_head_id == route.plate.head and head.get_stock_id() == route.plate.stock
+            and rack.expected_gripper_printer_head is rack.gripper_printer_head
+            and rack.expected_slot_printer_heads[0] is slot.printer_head
+            and head.get_reagent_name() == "Water" and slot.locked == loaded
+            and (slot.printer_head if loaded else rack.gripper_printer_head) is None
+            and rack.gripper_slot_number == (0 if loaded else None)
+            and _xyz(rack.get_slot_coordinates(0)) == route.seat and not controller.rack_recovery_required()
+            and not controller._rack_in_use() and controller.machine.check_if_all_completed()
+            and controller.get_array_run_state() == "idle" and model.well_plate.get_current_plate_name() == PLATE,
+            "Unverified head, rack or queue at handoff")
+    if name == "loaded":
+        require(preview(controller, profile, bounds) == route.plate, "Changed plate, route or calibration")
+    position = _xyz(controller.expected_position)
+    require(position == _xyz(model.machine_model.get_current_position_dict()), "Handoff position mismatch")
+    return name, position, snapshot(model.experiment_model)
+
+
+def water_status(row):
+    """D04 uses positive regulation on both channels throughout this trace."""
+    require(tuple(row.get(k) for k in ("Tar_print", "Tar_refuel", "Print_width", "Refuel_width", "Disp_freq"))
+            == (*WATER_COUNTS, 1300, 3000, 20), "Changed Water telemetry")
+    require(all(1200 <= row.get(k, 0) < 6007 for k in ("Pressure_P", "Pressure_R")),
+            "Pressure outside non-vacuum envelope")
+
+
+class Guard:
+    """One-way check of predicted writes. Call before committing each simulated TX."""
+
+    def __init__(self, route, first):
+        require(first == route.frontier, "Unexpected idle sequence")
+        self.route = route
+        self.first = first
+        self.index = 0
+        self.control = 0
+        self.open = False
+        self.pause_at = [i + 1 for i, op in enumerate(route.commands) if op[0] == "DISPENSE"][1]
+
+    def boundary(self, name, position):
+        require(not self.open and self.route.boundaries.get(self.index) == (name, position),
+                "Unexpected handoff or endpoint")
+        self.open = name != "returned"
+
+    def check(self, frame):
+        import Machine_FreeRTOS as mcu
+
+        require(self.open, "No verified handoff")
+        if self.index == self.pause_at and self.control < 2:
+            code = ("PAUSE", "RESUME")[self.control]
+            require(frame == mcu.build_frame(mcu.CMD_MAP[code], 0, p1=0, p2=0, p3=0),
+                    "Expected B1 Pause then Resume")
+            self.control += 1
+            return
+        code, a, b, c = self.route.commands[self.index]
+        expected = mcu.build_frame(mcu.CMD_MAP[code], self.first + self.index + 1, p1=a, p2=b, p3=c)
+        require(frame == expected, f"Unexpected frame at {self.index + 1}, expected {code}")
+        self.index += 1
+        self.open = self.index not in self.route.boundaries
+
+
+def run_offline(peer, history, wait):
+    """One synthetic round trip, kept separate from the replay assertions.
+
+    The mock link starts the busy lookup at the first dispense write and
+    delivers the Pause request after B1 acceptance, before its retirement.
+    No automatic retry, recovery, Home or return after a failed step.
+    """
+    history.start("idle")
+    peer.status()
+    wait()
+    peer.handoff("ready")
+    peer.pickup()
+    peer.drain(wait)
+    peer.handoff("loaded")
+    peer.start_array()
+    peer.drain(wait, pause_after=2)
+    peer.handoff("parked")
+    peer.return_head()
+    peer.drain(wait)
+    peer.handoff("returned")
+    finish_history(history, wait)

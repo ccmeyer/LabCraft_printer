@@ -113,10 +113,14 @@ def run_offline(peer, history, wait_for_lookup):
             peer.pause_and_resume(seq)
         peer.finish(index, seq)
     reopened = peer.reopen()
+    finish_history(history, wait_for_lookup)
+    return reopened
+
+
+def finish_history(history, wait_for_lookup):
     history.start("repeat")
     wait_for_lookup()
     history.start("cancel")
     history.cancel()
     history.start("refresh")
     wait_for_lookup()
-    return reopened

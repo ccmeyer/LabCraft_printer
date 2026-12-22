@@ -35,7 +35,13 @@ class Preview:
         return len({xyz[2] for _, xyz in self.targets}) == 1
 
 
-def _settings(controller, profile):
+# Water - droplet as sent by Machine.convert_to_raw_pressure. The
+# reported model converts integer counts back to four decimal places.
+WATER_COUNTS = (2162, 1900)
+WATER_REPORTED = tuple(round((v - 1638) / 13107 * 15, 4) for v in WATER_COUNTS)
+
+
+def water_settings(controller, profile):
     mm = controller.model.machine_model
     require((profile["id"], profile["material"], profile["mode"]) ==
             ("water_droplet", "water", "droplet"), "Expected the Water - droplet preset")
@@ -43,12 +49,17 @@ def _settings(controller, profile):
                  profile["print_pulse_width"], profile["refuel_pulse_width"])
     targets = (mm.get_target_print_pressure(), mm.get_target_refuel_pressure(),
                mm.get_print_pulse_width(), mm.get_refuel_pulse_width())
-    require(requested == targets == (0.6, 0.3, 1300, 3000)
+    require(requested == (0.6, 0.3, 1300, 3000)
+            and targets in (requested, (*WATER_REPORTED, 1300, 3000))
             and mm.get_dispense_frequency_hz() == mm.get_reported_dispense_frequency_hz() == 20,
             "Review changed Water - droplet settings or requested rate")
     require(mm.regulating_print_pressure and mm.regulating_refuel_pressure
             and isfinite(mm.get_current_print_pressure())
             and isfinite(mm.get_current_refuel_pressure()), "Missing regulator observations")
+
+
+def _settings(controller, profile):
+    water_settings(controller, profile)
     imaging = controller.get_print_array_imaging_calibration_preflight()
     require(imaging["ok"] and imaging["record"], "Applied imaging calibration required")
     check = controller.get_print_array_refuel_check_preflight()
@@ -56,29 +67,36 @@ def _settings(controller, profile):
     return imaging["record"]
 
 
-def _route(controller, bounds, origin, approach, targets):
-    """Predict Controller's absolute XY/Z order from the last accepted endpoint."""
+def leg(controller, bounds, origin, point):
+    """Predict one absolute move and check each intermediate endpoint."""
     from MotionPositionContract import canonicalize_position
 
     position = dict(zip("XYZ", origin))
+    requested = bounds.validate_endpoint(dict(zip("XYZ", point)))
+    end = canonicalize_position(position, requested)["canonical_position"]
+    moves = []
+    # Up before XY, down after XY. Include wells for which the application
+    # normally trusts the calibrated plate.
+    for axes in (("Z", "XY") if end["Z"] < position["Z"] else ("XY", "Z")):
+        if all(position[k] == end[k] for k in axes):
+            continue
+        next_point = dict(position, **{k: end[k] for k in axes})
+        bounds.validate_endpoint(next_point)
+        require(not controller.check_collision(position, next_point),
+                "Review route against configured bounds and obstacles")
+        moves.append((axes, tuple(end[k] for k in axes)))
+        position = next_point
+    return tuple(end[k] for k in "XYZ"), tuple(moves)
+
+
+def _route(controller, bounds, origin, approach, targets):
     moves, mapped = [], []
     route = [(None, p) for p in approach] + list(targets) + [(None, p) for p in reversed(approach[-2:])]
     for well, point in route:
-        requested = dict(zip("XYZ", point))
-        end = canonicalize_position(position, requested)["canonical_position"]
-        bounds.validate_endpoint(end)
+        origin, steps = leg(controller, bounds, origin, point)
+        moves.extend(steps)
         if well:
-            mapped.append((well, tuple(end[axis] for axis in "XYZ")))
-        # Up before XY, down after XY. Check each leg, including well
-        # moves for which the app normally trusts the calibrated plate.
-        for axes in (("Z", "XY") if end["Z"] < position["Z"] else ("XY", "Z")):
-            if all(position[k] == end[k] for k in axes):
-                continue
-            next_point = dict(position, **{k: end[k] for k in axes})
-            require(not controller.check_collision(position, next_point),
-                    "Review route against configured bounds and obstacles")
-            moves.append((axes, tuple(end[k] for k in axes)))
-            position = next_point
+            mapped.append((well, origin))
     require(len({p[:2] for _, p in mapped}) == 4, "Wells overlap after coordinate rounding")
     return tuple(mapped), tuple(moves)
 
@@ -90,9 +108,6 @@ def preview(controller, profile, bounds):
     This deliberately doesn't prepare a pass or populate the Controller's
     pending print authorization. The normal app must still check everything.
     """
-    from Controller import (ARRAY_GENTLE_ACCEL_ENABLED, ARRAY_PAUSE_DEPARTURE_SETTLE_MS,
-                            ARRAY_ROW_START_OVERSHOOT_STEPS, PLATE_DOCK_SAFE_Z, PLATE_DOCK_X_OFFSET)
-
     model = controller.model
     em = model.experiment_model
     model.require_array_projection()
@@ -104,6 +119,25 @@ def preview(controller, profile, bounds):
             and controller.get_loaded_array_control_state()["state"] == "not_started",
             "Expected a fresh tracked array")
     record = _settings(controller, profile)
+    # A seated, balance or unknown origin needs its own route review.
+    location = str(controller.expected_location).strip().lower()
+    require(location == "home" or location.startswith("slot-"), "Review alternate entry route")
+    origin = bounds.validate_endpoint(controller.expected_position)
+    require(bounds.validate_endpoint(model.machine_model.get_current_position_dict()) == origin, "Origin mismatch")
+    result = project(controller, head, bounds, tuple(origin[k] for k in "XYZ"))
+    require((result.stock, result.head, result.calibration) ==
+            (record["stock_id"], record["printer_head_id"], record["record_id"]),
+            "Stock, head or calibration binding changed")
+    return result
+
+
+def project(controller, head, bounds, origin):
+    """Predict the geometry without claiming the head is loaded or preflights passed."""
+    from Controller import (ARRAY_GENTLE_ACCEL_ENABLED, ARRAY_PAUSE_DEPARTURE_SETTLE_MS,
+                            ARRAY_ROW_START_OVERSHOOT_STEPS, PLATE_DOCK_SAFE_Z, PLATE_DOCK_X_OFFSET)
+
+    model = controller.model
+    em = model.experiment_model
     stock = head.get_stock_id()
     require(model.well_plate.check_calibration_applied(), "Missing plate calibration")
     require(not getattr(controller, "_array_gentle_accel_enabled", ARRAY_GENTLE_ACCEL_ENABLED)
@@ -124,16 +158,8 @@ def preview(controller, profile, bounds):
             "Runtime projection differs from the fresh saved plan")
     binding = next(s for s in plan.stocks if s.stock_id == stock)
     require(binding.printing_mode == "droplet" and binding.printer_head_id
-            and binding.printer_head_id == head.printer_head_id == record["printer_head_id"]
-            and binding.calibration_record_key and binding.calibration_record_key == record["record_id"]
-            and record["stock_id"] == stock, "Stock, head or calibration binding changed")
-
-    # Review the non-seated Home/rack route. A seated, balance or unknown
-    # origin needs its own route comparison, never a synthetic Home label.
-    location = str(controller.expected_location).strip().lower()
-    require(location == "home" or location.startswith("slot-"), "Review alternate entry route")
-    origin = point(controller.expected_position)
-    require(point(model.machine_model.get_current_position_dict()) == origin, "Origin mismatch")
+            and binding.printer_head_id == head.printer_head_id and binding.calibration_record_key,
+            "Stock, head or calibration binding changed")
     x, y, z = pause = point(model.location_model.get_location_dict("pause"))
     approach = (point(dict(X=origin[0], Y=origin[1], Z=PLATE_DOCK_SAFE_Z)),
                 point(dict(X=x + PLATE_DOCK_X_OFFSET, Y=y, Z=PLATE_DOCK_SAFE_Z)),

@@ -12,7 +12,7 @@ class PauseViolation(ValueError):
     """The app transmitted more work between Pause and Resume."""
 
 
-def _traffic(events, recipe):
+def _traffic(events, recipe, *, report_split=False):
     """Replay the real bounded reads, including a suffix awaiting the next read."""
     import Machine_FreeRTOS as mcu
 
@@ -46,12 +46,15 @@ def _traffic(events, recipe):
             frame, saved, generation, count, processed, buffered, backlog = value
             require((generation, count, processed, buffered, backlog) ==
                     (recipe.generation, received, delivered, len(decoder.data), unread), "Wrong reader snapshot")
-            require(not (unread or decoder.data or queue) and last_rx and at-last_rx < 2_500_000_000,
-                    "Transmission during backlog or silence")
-            yield at, kind, (frame, saved)
+            require(not queue and last_rx and at-last_rx < 2_500_000_000, "Transmission during backlog or silence")
+            if unread or decoder.data:
+                require(report_split and unread and decoder.data, "Transmission during backlog or silence")
+                yield at, "split_write", (frame, saved, len(decoder.data) + unread)
+            else:
+                yield at, kind, (frame, saved)
         else:
-            require(kind != "frame", "Unverified frame")
-            if kind in ("saving", "credit", "saved"):
+            require(kind not in ("frame", "split_write"), "Unverified frame")
+            if kind in ("saving", "credit", "saved", "handoff"):
                 require(not (unread or decoder.data or queue), "Credit with unread evidence")
             yield at, kind, value
     require(not (queue or unread or decoder.data), "Undelivered array evidence")
@@ -104,10 +107,15 @@ def _status(payload, session):
 
 def printing(recipe, events, reopened):
     """Check dispatch, pause and disk continuity independently of the history worker."""
+    _validate(recipe)
+    return _printing(recipe, _traffic(events, recipe), reopened)
+
+
+def _printing(recipe, traffic, reopened, *, commands=None):
+    """Shared receipt, ACK, checkpoint and Pause checks for verified traffic."""
     import Machine_FreeRTOS as mcu
 
-    _validate(recipe)
-    writes = deque()
+    writes = deque(commands or ())
     ack = deque()
     outcomes, deliveries, ack_times, arrivals = [], [], [], []
     chunks = [0, 0]
@@ -115,7 +123,8 @@ def printing(recipe, events, reopened):
     pending = save = credit = pause = resumed = confirmed = None
     frontier = last_chunk = None
     released = False
-    for at, kind, value in _traffic(events, recipe):
+    last_receipt = None
+    for at, kind, value in traffic:
         if kind == "write":
             frame, saved = value
             require(type(frame) is bytes and len(frame) >= 10, "Truncated command")
@@ -132,10 +141,13 @@ def printing(recipe, events, reopened):
                 continue
             if pause and not released:
                 raise PauseViolation("Next array command transmitted during Pause")
-            require(frontier is not None and not pending and len(outcomes) < 4, "Premature or extra dispatch")
+            require(frontier is not None and not pending, "Premature dispatch")
             index = len(outcomes)
-            name, position = recipe.targets[index]
-            if not writes:
+            if commands is not None:
+                require(writes, "Extra route command")
+            elif not writes:
+                require(index < 4, "Extra dispatch")
+                _, position = recipe.targets[index]
                 writes.append(("ABSOLUTE_XY", position[0], position[1], 30000))
                 if not index:
                     writes.append(("WAIT", 200, 0, 0))
@@ -146,6 +158,8 @@ def printing(recipe, events, reopened):
                     "Wrong command, order, sequence, endpoint or settings")
             ack.append((frontier, at))
             if op == "DISPENSE":
+                require(index < 4, "Extra dispense")
+                name, position = recipe.targets[index]
                 plan, doc, wells = saved.decode()
                 old_plan, old, baseline = prior.decode()
                 require(plan == old_plan and doc.session_id == old.session_id and wells == baseline
@@ -188,6 +202,14 @@ def printing(recipe, events, reopened):
                 require(not confirmed or resumed, "Pause released without Resume")
                 if resumed and rx >= resumed:
                     released = True
+            if raw and commands is not None and not pending and len(outcomes) == 2 and pause:
+                # Until the next accepted command the firmware can repeat
+                # B1's terminal receipt, including on the unpaused status.
+                require(frontier == outcomes[-1]["sequence"] and counters == (frontier,) * 4
+                        and raw == last_receipt and not ack and
+                        (tuple(status[k] for k in "XYZ") == recipe.targets[1][1] if chunk
+                         else status.get("cmd_depth") == 0), "Changed B1 receipt during Resume")
+                continue
             if raw:
                 require(pending and not ack and counters == (frontier,) * 4 and pending["tx"] <= rx
                         and (chunk or status.get("cmd_depth") == 0),
@@ -214,6 +236,7 @@ def printing(recipe, events, reopened):
             outcomes.append(dict(well=pending["name"], sequence=frontier, tx=pending["tx"],
                                  retired=pending["retired"], saved=at, save_ns=at-save,
                                  receipt_count=len(pending["receipts"])))
+            last_receipt = pending["receipts"][-1]
             pending, save, credit, prior = None, None, None, after
         else:
             require(kind in ("beat", "lookup", "result", "cancel", "error", "stale"), "Unknown event")

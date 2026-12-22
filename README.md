@@ -927,7 +927,9 @@ positioning fixes and tests the complete four-well sequence offline.
 in rack position 1 and checks pickup, printing, park and return.
 [HIL-9Y](docs/hil_9y_rack_integration.md) integrates the rack correction
 and checks that interrupted transfers stay blocked until review.
-Powered work still requires agreement on physical recovery.
+[HIL-9Z](docs/hil_9z_water_round_trip.md) combines simulated slot 1 pickup,
+four wells, history traffic, park, return and D05 resource review. If
+clearance is uncertain, stop for Conary. Physical qualification stays open.
 
 For Windows-only D01–D03 simulations, see the
 [dry regulator rehearsals](tools/qualification/hil/README.md#dry-regulator-rehearsals).

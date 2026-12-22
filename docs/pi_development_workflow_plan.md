@@ -1626,8 +1626,12 @@ only. That rehearsal starts with the head already assigned to the gripper.
 [HIL-9X](hil_9x_rack_array.md) exercises pickup from position 1, printing,
 park and return in Windows simulation. [HIL-9Y](hil_9y_rack_integration.md)
 integrates the rack correction and verifies interruption handling offline.
-Keep powered work on hold pending agreement on physical recovery of a
-possibly engaged head. See [Review Rack](rack_transfer_recovery.md).
+[HIL-9Z](hil_9z_water_round_trip.md) rehearses the loaded Water route
+on a shallow 384-well plate with history traffic and synthetic D05 scans.
+Keep motion blocked and stop for Conary if clearance is uncertain. See
+[Review Rack](rack_transfer_recovery.md). No Pi action or hardware
+admission has been added. Verify the saved development binding, physical
+orientation, clearances and loaded recovery before powered work.
 
 ### Dry regulator rehearsal boundary
 

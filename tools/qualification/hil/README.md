@@ -55,7 +55,10 @@ checks each approach move. The resource reader is offline only.
 [HIL-9X](../../../docs/hil_9x_rack_array.md) adds simulated slot 1 pickup
 and return around the four wells. [HIL-9Y](../../../docs/hil_9y_rack_integration.md)
 makes all 39 cases mandatory and checks that recovery preserves the
-saved wells. Keep powered rack tests on hold pending physical review.
+saved wells. [HIL-9Z](../../../docs/hil_9z_water_round_trip.md) joins
+the mock rack transactions, reader, four wells, history and D05 inventory.
+The offline projection and replay add no Pi action. Stop for Conary if
+head possession or clearance is uncertain.
 
 ## Dry regulator rehearsals
 
