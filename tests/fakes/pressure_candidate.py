@@ -37,15 +37,27 @@ def _simulate(case, folder):
         return json.loads((folder / "dry.json").read_bytes())["events"]
     events = simulation.run_peer(candidate._trial(case).plan, folder)
     if case == "C04":
-        # The in-memory peer has no pulse timers. Spread dispense status
-        # samples over the fixture's 400-pulse train.
-        samples = [e for e in events if e["kind"] == "status" and e["case"] == "dispense"]
-        for index, e in enumerate(samples, 1):
-            e["at_ns"] += 13_000_000_000 * index // len(samples)
-        for e in events[events.index(samples[-1])+1:]:
-            e["at_ns"] += 13_000_000_000
-        return events
+        return model_sustained(events)
     return model_startup_reset(events)
+
+
+def model_sustained(events):
+    """Give the instant UART peer a 13 s simulated 200-pair dispense."""
+    first = next(i for i, e in enumerate(events) if e["case"] == "dispense" and e.get("drop_total") == 75)
+    pressure = events[first]
+    position = next(e for e in events[first:] if "P" in e)
+    frames = []
+    seq = pressure["Current_command"]
+    for pair in range(1, 200):
+        frame = dict(pressure if pair % 2 else position, at_ns=pressure["at_ns"] + pair * 65_000_000,
+                     Last_retired=seq-1, Last_completed=seq-1)
+        if "drop_total" in frame:
+            frame.update(drop_total=pair, drop_remain=200-pair)
+        frames.append(frame)
+    for e in events[first+1:]:
+        e["at_ns"] += 13_000_000_000
+    events[first:first+1] = frames
+    return reindex(events)
 
 
 def model_startup_reset(events):
@@ -66,6 +78,10 @@ def model_startup_reset(events):
     for e in events[first:]:
         e["at_ns"] += 1600 * 10**6
     events[first:first] = frames
+    return reindex(events)
+
+
+def reindex(events):
     rx = 0
     for e in events:
         if not e["kind"].startswith("tx"):

@@ -1,4 +1,4 @@
-"""Standalone v4 application qualifications with simulated SSH, DFU, UART and GPIO."""
+"""Standalone application qualifications with simulated SSH, DFU, UART and GPIO."""
 from contextlib import closing
 from copy import deepcopy
 import json
@@ -105,10 +105,10 @@ def app(rig, pilot, qapp, monkeypatch):
                 return 2
         else:
             events = rig.events = exercise(folder, trial.case.action, permit=permit)
-            if bound["plan"]["profile"] == "c03":
-                from tests.fakes.pressure_candidate import model_startup_reset
-                model_startup_reset(events)
-                events[-1]["at_ns"] += 550_000_000
+            from tests.fakes.pressure_candidate import model_startup_reset, model_sustained
+            model = model_startup_reset if bound["plan"]["profile"] == "c03" else model_sustained
+            model(events)
+            events[-1]["at_ns"] += 550_000_000
         rig.ids.append(events[0]["seq"])
         record = dict(status="passed", binding=deepcopy(bound), suite=bound["suite"], session=session,
                       events=events, host_checks=trial.confirm(events))
@@ -154,7 +154,27 @@ def test_single_app_and_timed_replay(app, pilot, tmp_path, monkeypatch):
         result = receipt["assessment"]["exit"]
         assert result["session"] == app.events[0]["session"]
         assert (result["sequence"], result["prior"], result["restored"]) == (13, 1638, 2075)
+    if scope == "c04":
+        assert app.plan["recorder"] == 5 and app.plan["pairs"] == 200
+        assert "exit" not in receipt["assessment"]
+        assert receipt["assessment"]["mcu_per_host"] == 1.0
+        windows = receipt["assessment"]["peak_windows"]
+        assert {k: len(v["ending_pulses"]) for k, v in windows.items()} == {
+            "adjacent": 1, "print": 2, "refuel": 2,
+        }
     check_timed_wrapper(app, pilot, tmp_path, monkeypatch, None, code, remote)
+
+
+@pytest.mark.parametrize("rig", ["c04"], indirect=True)
+@pytest.mark.parametrize("fault", ["v4-log", "exit-boot", "exit-active", "missing-timer", "wrong-starts",
+                                    "wrong-window", "missing-arm"])
+def test_c04_requires_complete_sustained_recording(app, pilot, fault):
+    app.fault = fault
+    code, remote = app.execute()
+    item, = remote["attended_c04"]["items"]
+    assert code and item["status"] == "failed" and "receipt_sha256" not in item
+    assert app.workers == ["item-1"] and pilot.dispatched == [pilot.corrected, pilot.release]
+    assert remote["final_evidence_verified"] and remote["bench_exit"]["result"]["restored"]
 
 
 @pytest.mark.parametrize("rig", ["c03"], indirect=True)
@@ -335,13 +355,19 @@ def test_d12_requires_exact_reviewed_closed_c04(app, pilot, monkeypatch):
                      state=firmware.file_sha256(pilot.state), receipt=item["receipt_sha256"], replay="8"*64)
         monkeypatch.setattr(local, "C04_PARENT", None)
         monkeypatch.setattr(local, "D12_PARENT", "d"*40)
-        candidate = dict(app.plan["candidate"], commit="e"*40)
+        candidate = dict(commit="e"*40, sha256=local.V4_IMAGE, build_stamp=local.V4_STAMP)
 
         def authorize(record):
             db.execute("UPDATE sessions SET report=? WHERE id=?", (json.dumps(record), app.key))
             monkeypatch.setattr(local, "C04_REVIEW", dict(prior, report=digest(record)))
             return local.app_plan(candidate, "d12")
 
+        with pytest.raises(ValueError, match="predecessor build"):
+            verify_predecessor(db, "next", boot, authorize(report))
+        # Recreate the historical C04 header for this v4-only D12 fixture.
+        report["attended_c04"]["parent"]["plan"].update(
+            candidate=dict(candidate, commit=pilot.commit), prior=local.C03_REVIEW,
+            source=local.V4_SOURCE, recorder=4)
         plan = authorize(report)
         verify_predecessor(db, "next", boot, plan)
         with pytest.raises(ValueError):
@@ -374,7 +400,7 @@ def test_v4_requires_its_own_pin_and_review(monkeypatch):
     image = dict(commit="d"*40, sha256=contract.V4_IMAGE, build_stamp=contract.V4_STAMP)
     for key in ("C01_PARENT", "C02_PARENT", "C03_PARENT", "C04_PARENT", "D12_PARENT", "INHIBITED_PARENT"):
         monkeypatch.setattr(contract, key, None)
-    monkeypatch.setattr(contract, "C03_REVIEW", None)
+    monkeypatch.setattr(contract, "C04_PRIOR", None)
     for scope in contract.APP_CASES:
         plan = contract.app_plan(image, scope)
         assert not plan["admitted"] and plan["reset"]["count"] == 0
@@ -405,28 +431,29 @@ def test_only_expected_app_diagnostics(scope):
 
 @pytest.mark.parametrize("rig", ["c03"], indirect=True)
 def test_c04_requires_reviewed_closed_c03(app, pilot, monkeypatch):
+    from tools.qualification.hil import candidate as replay_v5
+
+    def historical_clock_failure(*args):
+        raise ValueError("App and recorder shutdown clocks disagree")
+
+    monkeypatch.setattr(replay_v5, "_app_clock", historical_clock_failure)
     code, remote = app.execute()
-    assert code == 0
+    assert code and remote["final_evidence_verified"]
     parent = remote["attended_c03"]["parent"]
     boot = parent["pi_boot"]
     with closing(sqlite3.connect(":memory:")) as db:
         with closing(sqlite3.connect(app.root / "sessions.sqlite")) as source:
             source.backup(db)
         report = json.loads(db.execute("SELECT report FROM sessions WHERE id=?", (app.key,)).fetchone()[0])
-        prior = dict(commit=pilot.commit, image=local.V4_IMAGE, session=app.key, grant=parent["grant"],
-                     state=firmware.file_sha256(pilot.state), report=digest(report), replay="8"*64)
+        result = report["attended_c03"]
+        item, = result["items"]
+        prior = dict(commit=pilot.commit, image=local.C01_IMAGE, session=app.key, grant=parent["grant"],
+                     state=firmware.file_sha256(pilot.state), report=digest(report), replay="8"*64,
+                     service=digest(result), app=item["app_sha256"])
         monkeypatch.setattr(local, "C03_PARENT", None)
         monkeypatch.setattr(local, "C04_PARENT", "d"*40)
-        monkeypatch.setattr(local, "C03_REVIEW", prior)
-        candidate = dict(commit="e"*40, sha256=local.V4_IMAGE, build_stamp=local.V4_STAMP)
-        with pytest.raises(ValueError, match="predecessor build"):
-            verify_predecessor(db, "next", boot, local.app_plan(candidate, "c04"))
-        # Model the historical v4 header in the private database for the legacy C04 gate.
-        report["attended_c03"]["parent"]["plan"].update(
-            candidate=dict(candidate, commit=pilot.commit), prior=local.C02_REVIEW,
-            source=local.V4_SOURCE, recorder=4)
-        prior.update(report=digest(report))
-        db.execute("UPDATE sessions SET report=? WHERE id=?", (json.dumps(report), app.key))
+        monkeypatch.setattr(local, "C04_PRIOR", prior)
+        candidate = dict(app.plan["candidate"], commit="e"*40)
         plan = local.app_plan(candidate, "c04")
         verify_predecessor(db, "next", boot, plan)
         for field, value in (("state", "recovery-required"), ("close_requested", 1), ("binding", "stale"),
@@ -436,12 +463,13 @@ def test_c04_requires_reviewed_closed_c03(app, pilot, monkeypatch):
             with pytest.raises(ValueError):
                 verify_predecessor(db, "next", boot, plan)
             db.execute("ROLLBACK TO trial")
-        for mutation in (dict(status="failed"), dict(review=["unresolved"]), dict(rejected_samples={})):
+        for mutation in (dict(status="passed"), dict(receipt_sha256="0"*64), dict(rejected_samples={}), dict(app_sha256="0"*64)):
             bad = deepcopy(report)
             bad["attended_c03"]["items"][0].update(mutation)
             db.execute("UPDATE sessions SET report=? WHERE id=?", (json.dumps(bad), app.key))
             # Even a matching digest cannot approve an incomplete predecessor.
-            monkeypatch.setattr(local, "C03_REVIEW", dict(prior, report=digest(bad)))
+            monkeypatch.setattr(local, "C04_PRIOR", dict(prior, report=digest(bad),
+                                                         service=digest(bad["attended_c03"])))
             with pytest.raises(ValueError):
                 verify_predecessor(db, "next", boot, local.app_plan(candidate, "c04"))
 

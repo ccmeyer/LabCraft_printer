@@ -1477,10 +1477,10 @@ checks image identity, numbered rows and observation times through CLOSED.
 
 [HIL-9F](hil_9f_candidate.md) reserves the exact HIL-9E diagnostic
 image in the contract used by the Windows supervisor and Pi worker.
-[HIL-9G](hil_9g_c01.md), [HIL-9I](hil_9i_c02.md) and [HIL-9K](hil_9k_c03.md)
-connect the shared v5 decoder to C01, C02 and C03 under mutually exclusive
+[HIL-9G](hil_9g_c01.md), [HIL-9I](hil_9i_c02.md), [HIL-9K](hil_9k_c03.md)
+and [HIL-9M](hil_9m_c04.md) use one v5 decoder for C01–C04 with exclusive
 pins. Keep all pins empty on integration. The generic pilot, normal round trip,
-recovery release, inhibited pair, C04 and D12 cannot use this image.
+recovery release, inhibited pair and D12 cannot use this image.
 The [offline case reader](../tools/qualification/hil/README.md#pressure-v5-qualification-replay)
 cannot grant admission.
 
@@ -1681,8 +1681,8 @@ describe the limits of serial observations. D03 remains separate.
 
 ### Standalone Pressure apps on LC-001
 
-[HIL-9K](hil_9k_c03.md) moves C03 to v5. C04 retains the historical v4
-prerequisite below. Completing C03 on v5 does not open C04.
+[HIL-9K](hil_9k_c03.md) and [HIL-9M](hil_9m_c04.md) use the same
+v5 candidate for C03 and C04. Each requires its own predecessor review.
 
 HIL-8H reuses the monitored installation, watchdog check and verified
 release from C01 and C02. The operator grant must match one action. Keep
@@ -1693,16 +1693,14 @@ cannot admit a machine run.
 | Case | Timed choice | Required predecessor | Only permitted work |
 | --- | --- | --- | --- |
 | C03 | `--c03-candidate` | [Owner-reviewed v5 C02](hil_9k_c03.md#c02-decision) | Home both, exercise independent targets, stop and restart, enter dry refuel vacuum once, return to ambient and +0.5 psi, then stop. Zero dispense starts. |
-| C04 | `--c04-candidate` | [Reviewed C03 pass and verified restoration](#c03-review-for-c04) | Home both, preset 1.0/0.5 psi, enable, set 1,300/3,000 µs and request 200 dry pairs at 20 Hz once. |
+| C04 | `--c04-candidate` | [Owner-reviewed v5 C03](hil_9m_c04.md#c03-decision) | Home both, preset 1.0/0.5 psi, enable, set 1,300/3,000 µs and request 200 dry pairs at 20 Hz once. |
 
 1. Start from a clean integration commit with all pins empty. Stage only
-   the [reviewed v5 image for C03](hil_9k_c03.md) or the historical
-   [v4 image for C04](hil_8e7g_c02.md#reviewed-c01) on a separate
-   untagged bench branch. Check the [five previews](../README.md#multi-candidate-safe-pilot)
-   locally. All must refuse execution. C04 also needs the independently
-   reviewed C03 journal, grant, commit, image, released state, session and
-   replay digests recorded in `C03_REVIEW` before its separate stage.
-   Keep the v4 record separate from `C03_PRIOR`. After explicit approval
+   the [reviewed v5 image](hil_9f_candidate.md) on a separate untagged
+   bench branch. Check the [five previews](../README.md#multi-candidate-safe-pilot)
+   and the inhibited pair locally. All must refuse execution.
+   Keep the v5 predecessor records `C03_PRIOR` and `C04_PRIOR` separate
+   from the historic v4 records used by D12. After explicit approval
    of the exact stage only, set its full commit ID in `C03_PARENT` or
    `C04_PARENT` as the only changed line on a bench-only child.
 2. With separate publication and checkout approval, push only the bench
@@ -1715,6 +1713,8 @@ cannot admit a machine run.
    and both owner-accepted timing flags. Require the exact report and
    reconstructed receipt in [the decision record](hil_9k_c03.md#c02-decision).
    The historical v4 C02 exception with an absent receipt cannot qualify.
+   For C04, require the [exact C03 failure](hil_9m_c04.md#c03-decision)
+   with no receipt, the verified app evidence and restored baseline.
 3. Obtain a fresh operator name and the exact grant for that case only.
    Confirm sole Octopus on USB 3-1, unchanged wiring, both sensors and
    CP2102 connected, no heads or reagent, gripper empty, ambient pressure,
@@ -1745,10 +1745,14 @@ cannot admit a machine run.
    operator's observations. Review the [app checks](../tools/qualification/hil/README.md#standalone-pressure-v4-simulation)
    and any timing flags. Every rejected app sample fails. For C03 require
    the [complete monitored EXIT](hil_9k_c03.md#evidence-for-a-later-attended-run).
-   Review C03 before preparing C04. On interruption use the [original transaction](#pi-session-ownership-expiry-and-reconnect).
+   For C04 check [all 400 completions](hil_9m_c04.md#c04-scope) and the
+   three empty EXIT summaries. On interruption use the [original transaction](#pi-session-ownership-expiry-and-reconnect).
    Unverified restoration blocks application use.
 
 #### C03 review for C04
+
+See the [current v5 decision](hil_9m_c04.md#c03-decision). The following
+record applies only to the earlier v4 campaign.
 
 On 21 December 2026, Conary attended LC-001 session
 `f9d6187b-47bf-4ce4-8649-67cf1365c1f0` on bench commit

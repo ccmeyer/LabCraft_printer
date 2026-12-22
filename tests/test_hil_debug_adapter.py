@@ -66,14 +66,14 @@ def test_probe_cannot_block_or_fall_back(monkeypatch, error):
 
 @pytest.mark.parametrize("fault", [None, "staged", "denied", "busy", "changed", "wrong-group",
                                    "wrong-checkout", "wrong-image", "wrong-parent", "conflict"])
-@pytest.mark.parametrize("scope", ["INHIBITED", "C01", "C02", "C03"])
+@pytest.mark.parametrize("scope", ["INHIBITED", "C01", "C02", "C03", "C04"])
 def test_inhibited_lock_trial_rehearses_reader_without_open(monkeypatch, capsys, fault, scope):
     env = {"__name__": "offline"}
     exec(firmware.REMOTE_FIRMWARE_ROUNDTRIP, env)
     events = []
     parent = "b" * 40 if fault != "staged" else None
     stage = parent or COMMIT
-    family = "C01" if scope in ("C02", "C03") else scope
+    family = "C01" if scope in ("C02", "C03", "C04") else scope
     artifact = "firmware/artifacts/LabCraft_firmware.bin"
 
     def git(repo, action, *args):
@@ -124,7 +124,8 @@ def test_inhibited_lock_trial_rehearses_reader_without_open(monkeypatch, capsys,
     env[family + "_IMAGE"] = env["sha_bytes"](b"image")
     if family == "C01":
         env["C02_PRIOR_BUILD"] = env["EXIT_REVIEW_BUILD"] = env["C01_IMAGE"], env["C01_STAMP"]
-        if scope == "C03":
+        if scope in ("C03", "C04"):
+            env["C04_PRIOR"] = dict(env["C04_PRIOR"], image=env["C01_IMAGE"])
             env["C03_PRIOR"] = dict(env["C03_PRIOR"], image=env["C01_IMAGE"])
     env.update(Path=PurePosixPath,
                git_text=git, git_bytes=read, hil_control_root=lambda: None, hil_machine_lock=lambda root: nullcontext(),

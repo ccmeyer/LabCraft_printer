@@ -71,7 +71,56 @@ def _close(item, policy, start):
     return finish["run"]
 
 
-def _restore(events, case, record):
+# Maximum relative rate correction for LC-001 C03/C04 cross-clock comparisons.
+# A comparison policy, not a claim about oscillator accuracy.
+MAX_RATE_ERROR = 0.0125
+
+
+def _app_clock(events, middle, case):
+    """Find one HELLO origin and one rate for both shutdown and EXIT."""
+    shutdown = middle["shutdown"]
+    opened = (shutdown["ports"][0]["open_us"] - shutdown["origin_us"]) & v5.MASK
+    closed = (shutdown["ports"][1]["close_us"] - shutdown["origin_us"]) & v5.MASK
+    bye, = [e for e in events if e["kind"] == "tx_GOODBYE"]
+    require(events[0]["kind"] == "tx_HELLO" and events[1]["kind"] == "HELLO_ACK"
+            and events[-1]["kind"] == "BYE_DONE", "Missing app clock boundary")
+    record = middle["vacuum_exit"]
+    if record:
+        tx, = [e for e in events if e["kind"] == "tx" and e["seq"] == record["sequence"]]
+        retired = next((e for e in events if e["kind"] == "status"
+                        and e["Last_retired"] == record["sequence"]), None)
+        require(retired, "Missing EXIT retirement")
+
+    def window(rate):
+        # Convert only recorder offsets to host ns. Keep the original 2 ms
+        # uncertainty and require the same origin for every comparison.
+        lo = max(events[0]["at_ns"], bye["at_ns"] - round(opened * 1000 / rate) - 2_000_000)
+        hi = min(events[1]["at_ns"], events[-1]["at_ns"] - round(closed * 1000 / rate) + 2_000_000)
+        if record:
+            end = record["request_ms"] + record["published_ms"]
+            lo = max(lo, tx["at_ns"] - round(record["request_ms"] * 1e6 / rate) - 2_000_000)
+            hi = min(hi, retired["at_ns"] - round(end * 1e6 / rate) + 2_000_000)
+        return lo, hi
+
+    rate = 1.0
+    lo, hi = window(rate)
+    if lo > hi and case in ("C03", "C04"):
+        # Independently estimate the rate from the same first-to-last status
+        # span. Never fit it to a late vent, pressure reading or retirement.
+        status = [e["at_ns"] for e in events if e["kind"] == "status"]
+        gaps = middle["intervals"]["statusGap"]
+        require(len(status) == gaps["n"] + 1 and len(status) >= 2, "Unmatched status clock inventory")
+        host_ns = status[-1] - status[0]
+        require(host_ns >= 10_000_000_000, "Insufficient status span for clock comparison")
+        # The firmware exports the truncated integer mean in microseconds.
+        rate = gaps["n"] * (gaps["mean_us"] + 0.5) * 1000 / host_ns
+        require(abs(rate - 1) <= MAX_RATE_ERROR, "App and recorder clock rates disagree")
+        lo, hi = window(rate)
+    require(lo <= hi, "App and recorder shutdown or EXIT clocks disagree")
+    return rate, lo, hi
+
+
+def _restore(events, case, record, clock):
     """Check causality across clocks without treating a host ACK as an MCU timestamp."""
     rows = [e for e in events if e["case"] == "restore"]
     tx, = [e for e in rows if e["kind"] == "tx" and e["command"][0] == "REFUEL_VACUUM_EXIT"]
@@ -83,20 +132,13 @@ def _restore(events, case, record):
         require(all(e["Refuel_width"] == 3000 for e in events
                     if "cmd_depth" in e and e["case"] in ("enable-both", "vacuum", "restore", "stop")),
                 "Saved width changed during direct recovery")
-    # HELLO starts the MCU session between its host TX and ACK. At least
-    # one such origin must fit both the request TX and first retirement.
-    retired = [e for e in rows if e["kind"] == "status" and e["Last_retired"] == seq]
-    require(retired, "Missing EXIT retirement")
-    origin_min = max(events[0]["at_ns"], tx["at_ns"] - (record["request_ms"] + 2) * 10**6)
-    origin_max = min(events[1]["at_ns"], retired[0]["at_ns"] -
-                     (record["request_ms"] + record["published_ms"] - 2) * 10**6)
-    require(origin_min <= origin_max, "EXIT cannot fit between TX and retirement")
-    # The status stream cannot date an individual sensor conversion. Use
-    # the existing 85 ms observation budget to check for contradictions
-    # away from phase boundaries. Do not assume that an ACK starts EXIT.
-    require(events[1]["kind"] == "HELLO_ACK", "Missing HELLO clock boundary")
-    request_min = origin_min + (record["request_ms"] - 2) * 10**6
-    request_max = origin_max + (record["request_ms"] + 2) * 10**6
+    rate, origin_min, origin_max = clock
+    # The 85 ms status observation budget is on the Pi, not the MCU.
+    request = record["request_ms"]
+    def latest(offset):
+        return origin_max + round((request + offset) * 1e6 / rate) + 2_000_000 + 85_000_000
+
+    earliest_switch = origin_min + round((request + record["switch_ms"]) * 1e6 / rate) - 2_000_000
     motion = record["motion"]
     previous = motion["from_steps"]
     moved = endpoint = False
@@ -118,21 +160,21 @@ def _restore(events, case, record):
                 "Premature or mismatched EXIT")
         pressure = "cmd_depth" in e
         running.add(pressure)
-        require(e["at_ns"] <= request_max + (record["published_ms"] + 85) * 10**6,
+        require(e["at_ns"] <= latest(record["published_ms"]),
                 "Status reports EXIT running after recorded publication")
         if pressure:
             continue
         require(e["print_active"] == 1, "Inactive print peer during refuel reset")
         if not e["refuel_active"]:
-            require(e["at_ns"] >= request_min + record["switch_ms"] * 10**6
+            require(e["at_ns"] >= earliest_switch
                     and 500 <= e["R"] <= previous, "Unexpected reset timing or travel")
-            if e["at_ns"] > request_max + (motion["terminal_ms"] + 85) * 10**6:
+            if e["at_ns"] > latest(motion["terminal_ms"]):
                 require(e["R"] == 500, "Wrong observed settling position")
                 endpoint = True
             moved |= e["R"] < previous
             previous = e["R"]
         else:
-            require(e["at_ns"] <= request_max + (record["switch_ms"] + 85) * 10**6,
+            require(e["at_ns"] <= latest(record["switch_ms"]),
                     "Unexpected regulation during monitored reset")
     require(moved and endpoint, "Missing reset travel or settled position before retirement")
     require(running == {True, False}, "No independent EXIT activity on both status streams")
@@ -161,21 +203,13 @@ def _application(case, events, measured, drain):
 
 def assess_app_capture(case, events, measured, drain, spec, plan, checks):
     """Match a decoded v5 capture to the verified app stream in both replay and qualification."""
-    # The shutdown vent opens after GOODBYE and closes before BYE_DONE.
-    # Bound the unknown MCU clock origin by the host handshake.
-    middle = measured["sessions"][1]
-    shutdown = middle["shutdown"]
-    first_open = (shutdown["ports"][0]["open_us"] - shutdown["origin_us"]) & v5.MASK
-    last_close = (shutdown["ports"][1]["close_us"] - shutdown["origin_us"]) & v5.MASK
-    bye, = [e for e in events if e["kind"] == "tx_GOODBYE"]
-    require(bye["at_ns"] - events[1]["at_ns"] <= (first_open + 2000) * 1000
-            and last_close * 1000 <= events[-1]["at_ns"] - events[0]["at_ns"] + 2_000_000,
-            "App and recorder shutdown clocks disagree")
     result = replay.assess(spec, plan, events, checks, measured, synthetic=False, drain_s=drain)
     require(result["status"] != "failed", result.get("error", "App assessment failed"))
+    clock = _app_clock(events, measured["sessions"][1], case)
+    result["mcu_per_host"] = clock[0]
     if case in v5.EXIT:
         record = measured["sessions"][1]["vacuum_exit"]
-        _restore(events, case, record)
+        _restore(events, case, record, clock)
         result["exit"] = record
     return result
 

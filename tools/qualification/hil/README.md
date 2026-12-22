@@ -486,6 +486,10 @@ separate [C01 bench workflow](../../../docs/pi_development_workflow_plan.md#c01-
 C01 checks six empty EXIT summaries and C02 checks three. Neither
 exercises a vacuum exit. [HIL-9K](../../../docs/hil_9k_c03.md) requires
 an empty summary in each C03 SAFE and a complete EXIT in the app generation.
+[HIL-9M](../../../docs/hil_9m_c04.md) requires three empty EXIT summaries,
+200 starts per port and 400 timer completions for C04. C03 and C04 use
+[one clock comparison](../../../docs/hil_9m_c04.md#comparing-the-two-clocks)
+for shutdown and any EXIT. The host gap and pulse limits stay unchanged.
 The supervised check and offline replay share the same pressure, shutdown
 and EXIT assessment. Only the bench workflow verifies the operator grant,
 predecessor, session ownership and release.

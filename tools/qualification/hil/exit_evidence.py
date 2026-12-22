@@ -110,11 +110,12 @@ def decode_qualification(data, build, boot, runs, *, c02):
     return _decode(data, build, "C02" if c02 else "C01", boot, runs, None)
 
 
-def decode_startup(data, build, boot, runs, regulator_session):
-    """The bound C03 plan supplies the build, SAFE boot and independent HELLO session."""
-    require(type(data) is bytes and build == contract.EXIT_REVIEW_BUILD and contract.c03_image_ready(),
-            "Wrong C03 Pressure v5 build")
-    return _decode(data, build, "C03", boot, runs, regulator_session)
+def decode_app(data, build, boot, runs, case, regulator_session):
+    """The bound app plan supplies the case, build, SAFE boot and UART identities."""
+    ready = {"C03": contract.c03_image_ready, "C04": contract.c04_image_ready}
+    require(type(data) is bytes and build == contract.EXIT_REVIEW_BUILD and case in ready and ready[case](),
+            "Wrong app Pressure v5 build")
+    return _decode(data, build, case, boot, runs, regulator_session)
 
 
 def _decode(data, build, case, boot, runs, regulator_session):

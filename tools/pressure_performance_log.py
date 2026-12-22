@@ -350,9 +350,9 @@ def _decode(path, runs, *, open_air, export_points, app_pairs, recorder_version,
                 sent = sent_a + sent_b
                 floor = sum(n for n, _ in critical.values()) + accepted + sum(rejects) + 2 * sent
                 passive = not train and not app_work
-                # The C02 FULL homes the regulators. Stepper::move records arm decisions
-                # for their backoff moves. Neither SAFE generation can arm a regulator.
-                if ((passive and critical["arm"][0]) or ((train or exit_record) and not critical["arm"][0])):
+                # C02 FULL and C04 both home the regulators. Stepper::move records
+                # backoff arm decisions. Neither SAFE generation can arm a regulator.
+                if ((passive and critical["arm"][0]) or ((pairs or exit_record) and not critical["arm"][0])):
                     raise ValueError("Unexpected regulator arm inventory")
                 if (not floor <= updates <= 0xffffffff or gaps["statusTx"]["n"] != sent
                         or gaps["statusGap"]["n"] > max(0, sent - 1)):

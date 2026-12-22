@@ -21,7 +21,7 @@ def trial_for(plan):
 
 
 def verify_predecessor(db, session, boot, plan):
-    """Only the named C02 and C04 exceptions apply. Never change the journal."""
+    """Only the named predecessor decision applies. Never change the journal."""
     trial_for(plan)
     prior = plan["prior"]
     row = db.execute("""SELECT id,binding,boot,state,close_requested,report FROM sessions
@@ -36,13 +36,12 @@ def verify_predecessor(db, session, boot, plan):
     result = report[key]
     parent = result["parent"]
     item, = result["items"]
-    expected = "failed" if c02 or c04 else "passed"
     image, stamp = contract.app_build(plan["profile"])
     require(report["transaction_id"] == parent["session"] == prior["session"]
             and report["action"] == key.replace("_", "-") and parent["grant"] == prior["grant"]
             and parent["pi_boot"] == boot and report["attendance"]["status"] == "live"
-            and report["status"] == result["status"] == expected
-            and item["status"] == ("review" if c04 or c02 else expected)
+            and report["status"] == result["status"] == "failed"
+            and item["status"] == ("review" if c04 or c02 else "failed")
             and report["postflight"]["processes"] == [] and "reset" not in result
             and parent["plan"]["candidate"] == dict(commit=prior["commit"], sha256=image, build_stamp=stamp),
             "Changed predecessor build, verdict or closing evidence")
@@ -64,9 +63,18 @@ def verify_predecessor(db, session, boot, plan):
                 "C03 requires the exact owner-reviewed v5 C02 timing exception")
         proof.verify_c02_review(report, prior["state"])
     else:
-        require(item["receipt_sha256"] and not item["review"] and "rejected_samples" not in item
-                and parent["plan"]["profile"] == "c03" and parent["plan"]["prior"] == contract.C02_REVIEW,
-                "C04 requires the reviewed C03 pass")
+        # No C03 pass receipt exists. Only this archived report, app and
+        # release can use the decision documented in docs/hil_9m_c04.md.
+        require(digest(result) == prior["service"] and parent["plan"]["profile"] == "c03"
+                and parent["plan"]["prior"] == contract.C03_PRIOR
+                and parent["baseline"] == contract.C03_PRIOR["state"] == report["firmware_state_before"]["sha256"]
+                and result["error"] == "App and recorder shutdown clocks disagree"
+                and "receipt_sha256" not in item and "rejected_samples" not in item
+                and item["app_sha256"] == prior["app"], "C04 requires the exact reviewed v5 C03 failure")
+        saved = proof.unseal(item["app"], prior["app"])
+        require(saved["status"] == "passed" and saved["session"] == prior["session"]
+                and digest(saved["host_checks"]) == digest(attended.monitored(
+                    contract.APP_CASES["c03"]).confirm(saved["events"])), "Changed C03 app checks")
         proof.verify_baseline(report["c03_close"], prior["state"])
 
 
@@ -128,23 +136,21 @@ def verify_item(parent, item, expected, start):
     observer, data = proof.verify_observer(item, profile=plan["profile"])
     candidate = plan["candidate"]
     build = (candidate["sha256"], candidate["build_stamp"])
-    startup = plan["profile"] == "c03"
-    if startup:
-        from . import exit_evidence
-        measured = exit_evidence.decode_startup(data, build, start["boot"], runs, events[0]["session"])
-        measured["capture_bytes"] = len(data)
-    elif plan["profile"] == "d12":
+    case = plan["profile"].upper()
+    if case == "D12":
         measured = recorder.verify(data, runs, app_pairs=0, recorder_version=plan["recorder"], recorder_build=build)
-        measured["capture_bytes"] = len(data)
+        origin = observer["ready"]
     else:
-        measured = recorder.verify_app(data, runs, trial.case.action, recorder_version=plan["recorder"],
-                                       recorder_build=build)
-    origin = item["started"] if startup else observer["ready"]
+        from . import exit_evidence
+        session = events[0]["session"] if case == "C03" else None
+        measured = exit_evidence.decode_app(data, build, start["boot"], runs, case, session)
+        origin = item["started"]
+    measured["capture_bytes"] = len(data)
     require(sum(row["elapsed_ms"] for row in measured["sessions"]) + item["drain_s"] * 1000
             <= (observer["closed"] - origin) * 1000, "App capture exceeds reader lifetime")
-    if startup:
+    if case != "D12":
         from .candidate import assess_app_capture
-        result = assess_app_capture("C03", events, measured, item["drain_s"], trial.case, trial.plan, checks)
+        result = assess_app_capture(case, events, measured, item["drain_s"], trial.case, trial.plan, checks)
     else:
         result = replay.assess(trial.case, trial.plan, events, checks, measured, synthetic=False, drain_s=item["drain_s"])
     require(result["status"] != "failed", result.get("error", "App assertion failed"))

@@ -436,7 +436,7 @@ def inhibited_observer_preflight(commit, checkout):
     if not pins:
         check_inhibited_stage(development, commit, git_text, image=image)
     else:
-        # C01 through C03 use identical bytes. Only an exclusive pin selects the workflow.
+        # C01 through C04 use identical bytes. Only an exclusive pin selects the workflow.
         scope = pins[0]
         expected = app_build(apps[0])[0] if apps else INHIBITED_IMAGE if scope == "pair" else C01_IMAGE
         if len(pins) != 1 or image != expected:

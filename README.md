@@ -884,7 +884,8 @@ the separate C01 and C02 campaigns. See the [offline commands](tools/qualificati
 [HIL-9I](docs/hil_9i_c02.md) binds the open-air C02 to the verified
 v5 C01 run and its restoration. [HIL-9K](docs/hil_9k_c03.md) binds C03
 startup and dry vacuum to the owner-reviewed v5 C02 receipt and release.
-C04 and D12 retain their historical v4 prerequisites.
+[HIL-9M](docs/hil_9m_c04.md) binds the sustained C04 to the exact reviewed
+v5 C03 journal and restored baseline. D12 retains its historical v4 prerequisite.
 
 From the clean image-only bench branch, preview the committed bytes locally with
 
@@ -906,7 +907,7 @@ and restoration. It excludes D03. Preview the fixed sequence locally with
 `--d12-candidate`. The proposed 5 psi maximum requires fixture review.
 
 HIL-8H adds the [separate C03 and C04 app qualifications](docs/pi_development_workflow_plan.md#standalone-pressure-v4-apps-on-lc-001).
-Preview C03 startup and check that C04 and D12 stay closed on v5.
+Preview C03 startup and C04 sustained dispensing. D12 stays closed on v5.
 
 ```powershell
 .\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host offline.invalid --run-id ([guid]::NewGuid().ToString()) --c03-candidate $candidate --dry-run
@@ -914,7 +915,7 @@ Preview C03 startup and check that C04 and D12 stay closed on v5.
 .\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host offline.invalid --run-id ([guid]::NewGuid().ToString()) --d12-candidate $candidate --dry-run
 ```
 
-On the unpinned v5 stage, only C01, C02 and C03 should show `reviewed_image: true`.
+On the unpinned v5 stage, only C01 through C04 should show `reviewed_image: true`.
 All five should show `admitted: false`. Production on integration remains
 ineligible. A separately approved bench child may pin exactly one case.
 The other v5 cases must refuse that child as an image-only stage.
@@ -5247,9 +5248,10 @@ vacuum exit. The current build checks the v5 header, rejection,
 shutdown, EXIT, peak and end markers and excludes
 them from other profiles. Only the reviewed v5 build can proceed to
 [C01](docs/pi_development_workflow_plan.md#c01-on-lc-001),
-[C02](docs/pi_development_workflow_plan.md#c02-on-lc-001) or
-[C03](docs/hil_9k_c03.md). Each needs a separate pin and operator grant.
-C02 and C03 check the preceding journal on the same Pi boot.
+[C02](docs/pi_development_workflow_plan.md#c02-on-lc-001),
+[C03](docs/hil_9k_c03.md) or [C04](docs/hil_9m_c04.md).
+Each needs a separate pin and operator grant.
+C02 through C04 check the preceding journal on the same Pi boot.
 
 The ignored output is `firmware/artifacts/pressure/LabCraft_firmware_pressure.bin`. For the M1B.3A variant use
 

@@ -28,7 +28,7 @@ def test_only_reviewed_v5_can_use_c02_parent(monkeypatch):
     assert contract.pressure_profile("attended-c02", image["sha256"])["recorder_version"] == 5
     for scope in contract.APP_CASES:
         preview = contract.app_plan(image, scope)
-        assert preview["reviewed_image"] is (scope == "c03")
+        assert preview["reviewed_image"] is (scope in ("c03", "c04"))
         assert not preview["admitted"]
     for changed in (dict(image, sha256=contract.V4_IMAGE), dict(image, build_stamp=contract.V4_STAMP)):
         assert not contract.c02_preview(changed)["reviewed_image"]

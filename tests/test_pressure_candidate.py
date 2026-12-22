@@ -78,6 +78,7 @@ def test_digest_protects_ordinary_roundtrip_and_release(monkeypatch):
     monkeypatch.setattr(contract, "C01_PARENT", None)
     monkeypatch.setattr(contract, "C02_PARENT", None)
     monkeypatch.setattr(contract, "C03_PARENT", None)
+    monkeypatch.setattr(contract, "C04_PARENT", None)
     image_hash = contract.EXIT_REVIEW_BUILD[0]
     assert contract.reserved_pair_image(image_hash)
     assert "v5" in contract.reserved_message(image_hash)
@@ -198,6 +199,57 @@ def test_source_binding_rejects_divergence(image, tmp_path, monkeypatch, changed
     monkeypatch.setattr(candidate.subprocess, "run", git)
     with pytest.raises(ValueError, match="source|Changed firmware"):
         candidate.local_image()
+
+
+def _clocks(rate=1.008):
+    # Twenty seconds of matching status messages. The app and MCU use
+    # distinct time origins and the recorder timer wraps during the run.
+    start = 50_000_000_000
+    origin = 0xff000000
+    events = [dict(kind="tx_HELLO", at_ns=start), dict(kind="HELLO_ACK", at_ns=start+10_000_000)]
+    events += [dict(kind="status", at_ns=start+i*50_000_000, Last_retired=0) for i in range(1, 402)]
+    events.extend([dict(kind="tx_GOODBYE", at_ns=start+21_000_000_000),
+                   dict(kind="BYE_DONE", at_ns=start+21_510_000_000)])
+    timer = lambda us: (origin + round(us*rate)) & v5.MASK
+    shutdown = dict(origin_us=origin, ports=[dict(open_us=timer(21_001_000)), dict(close_us=timer(21_501_000))])
+    return events, dict(shutdown=shutdown, vacuum_exit=None,
+                        intervals=dict(statusGap=dict(n=400, mean_us=int(50000*rate))))
+
+
+@pytest.mark.parametrize("rate", [1, 1.008, 1.0096, 0.991])
+def test_one_independent_rate_for_vent_and_exit(rate):
+    events, middle = _clocks(rate)
+    original = deepcopy(events)
+    actual, lo, hi = candidate._app_clock(events, middle, "C04")
+    assert lo <= hi and actual == pytest.approx(rate, abs=0.00002)
+    assert events == original
+    events.insert(202, dict(kind="tx", seq=13, at_ns=events[0]["at_ns"]+10_000_000_000))
+    for e in events[203:]:
+        if e["kind"] == "status" and e["at_ns"] >= events[0]["at_ns"] + 12_050_000_000:
+            e["Last_retired"] = 13
+    middle["vacuum_exit"] = dict(sequence=13, request_ms=round(10002*rate), published_ms=round(2000*rate))
+    assert candidate._app_clock(events, middle, "C03")[0] == actual
+    middle["vacuum_exit"]["published_ms"] += 120
+    with pytest.raises(ValueError, match="clocks disagree"):
+        candidate._app_clock(events, middle, "C03")
+
+
+@pytest.mark.parametrize("fault", ["rate", "wrong-span", "short", "missing", "early", "late", "other"])
+def test_cross_clock_comparison_cannot_fit_arbitrary_evidence(fault):
+    events, middle = _clocks(1.025 if fault == "rate" else 1.008)
+    if fault == "wrong-span":
+        middle["intervals"]["statusGap"]["mean_us"] = 50000
+    elif fault == "short":
+        del events[100:-2]
+        middle["intervals"]["statusGap"]["n"] = 97
+    elif fault == "missing":
+        del events[10]
+    elif fault == "early":
+        middle["shutdown"]["ports"][0]["open_us"] -= 40_000
+    elif fault == "late":
+        middle["shutdown"]["ports"][1]["close_us"] += 40_000
+    with pytest.raises(ValueError, match="clock|status span"):
+        candidate._app_clock(events, middle, "D03" if fault == "other" else "C04")
 
 
 def test_offline_cli(image, collect, tmp_path, monkeypatch, capsys):

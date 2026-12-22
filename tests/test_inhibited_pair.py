@@ -63,7 +63,7 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
     pin_name = "INHIBITED_PARENT" if scope == "inhibited_pair" else scope.upper() + "_PARENT"
     key = str(uuid4())
     clock = [100.]
-    if c01 or c02 or scope == "c03":
+    if c01 or c02 or scope in ("c03", "c04"):
         pilot.corrected += b"[Perf] %u begin v=5 id=%lu\0[Perf] %u exit id=%lu\0"
         pilot.images[pilot.commit] = pilot.candidate = pilot.corrected
     digest = hashlib.sha256(pilot.corrected).hexdigest()
@@ -79,7 +79,7 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
     # A simulated bench has one parent regardless of the checkout running pytest.
     pins = dict(C01_PARENT=None, C02_PARENT=None, C03_PARENT=None, C04_PARENT=None, D12_PARENT=None, INHIBITED_PARENT=None)
     pins[pin_name] = parent
-    if c01 or c02 or scope == "c03":
+    if c01 or c02 or scope in ("c03", "c04"):
         pins.update(C01_IMAGE=digest, C01_STAMP=stamp, EXIT_REVIEW_BUILD=(digest, stamp),
                     C02_PRIOR_BUILD=(digest, stamp),
                     INHIBITED_RELEASE_STAMP=contract.pilot_build_stamp(pilot.release))
@@ -88,14 +88,13 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
                     INHIBITED_RELEASE_STAMP=contract.pilot_build_stamp(pilot.release))
     else:
         pins.update(INHIBITED_IMAGE=digest, INHIBITED_STAMP=stamp)
-    if scope == "c03":
+    if c01 or c02 or scope in ("c03", "c04"):
+        pins["C04_PRIOR"] = dict(contract.C04_PRIOR, state=baseline, image=digest)
         pins["C03_PRIOR"] = dict(contract.C03_PRIOR, state=baseline, image=digest)
     elif app:
         pins["C02_REVIEW"] = dict(contract.C02_REVIEW, state=baseline, image=digest)
         if scope == "d12":
             pins["C04_REVIEW"] = dict(contract.C04_REVIEW, state=baseline, image=digest)
-        if scope == "c04":
-            pins["C03_REVIEW"] = dict(pins["C02_REVIEW"], session=str(uuid4()), commit="b"*40)
     if c02:
         pins["C02_PRIOR"] = dict(contract.C02_PRIOR, state=baseline)
     for name, value in dict(**pins, INHIBITED_TAG_COMMIT="e"*40, INHIBITED_RELEASE=release,
@@ -247,9 +246,9 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
         def wait(self, timeout):
             active.clear()
             if len(state.ids) == (3 if c02 or app else 6):
-                if scope == "c03" and state.fault not in ("v3-log", "v4-log"):
+                if scope in ("c03", "c04") and state.fault not in ("v3-log", "v4-log"):
                     from tests.fakes.pressure_candidate import app_capture
-                    text = app_capture("C03", state.events, state.ids, boot=state.boot).decode()
+                    text = app_capture(scope.upper(), state.events, state.ids, boot=state.boot).decode()
                     faults = {
                         "exit-boot": (f"boot={state.boot} count=1", "boot=123 count=1"),
                         "exit-active": ("count=0\n", "count=1\n"),
@@ -260,6 +259,15 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
                         "exit-travel": ("target=500 end=500", "target=500 end=501"),
                         "exit-waits": ("low=1 waits=50", "low=1 waits=49"),
                     }
+                    if scope == "c04":
+                        faults = {
+                            "exit-boot": (f"boot={state.boot} count=0", "boot=123 count=0"),
+                            "exit-active": ("count=0\n", "count=1\n"),
+                            "missing-timer": ("done=400", "done=399"),
+                            "wrong-starts": ("starts=200", "starts=199"),
+                            "wrong-window": ("port=1 slot=5", "port=1 slot=4"),
+                            "missing-arm": ("arm n=2 us=3,3,3", "arm n=0 us=0,0,0"),
+                        }
                     if state.fault in faults:
                         old, new = faults[state.fault]
                         assert old in text
@@ -685,6 +693,7 @@ def test_retired_pair_never_becomes_a_general_candidate(monkeypatch, pilot):
 
 def test_pair_image_does_not_extend_standalone_permissions(monkeypatch):
     monkeypatch.setattr(contract, "C03_PARENT", None)
+    monkeypatch.setattr(contract, "C04_PARENT", None)
     image = contract.INHIBITED_IMAGE
     stamp = contract.INHIBITED_STAMP
     candidate = dict(commit="f"*40, build_stamp=stamp, sha256=image)
