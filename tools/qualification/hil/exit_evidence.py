@@ -112,7 +112,8 @@ def decode_qualification(data, build, boot, runs, *, c02):
 
 def decode_app(data, build, boot, runs, case, regulator_session):
     """The bound app plan supplies the case, build, SAFE boot and UART identities."""
-    ready = {"C03": contract.c03_image_ready, "C04": contract.c04_image_ready}
+    ready = {"C03": contract.c03_image_ready, "C04": contract.c04_image_ready,
+             "D01+D02": contract.d12_image_ready}
     require(type(data) is bytes and build == contract.EXIT_REVIEW_BUILD and case in ready and ready[case](),
             "Wrong app Pressure v5 build")
     return _decode(data, build, case, boot, runs, regulator_session)

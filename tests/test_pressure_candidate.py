@@ -79,6 +79,7 @@ def test_digest_protects_ordinary_roundtrip_and_release(monkeypatch):
     monkeypatch.setattr(contract, "C02_PARENT", None)
     monkeypatch.setattr(contract, "C03_PARENT", None)
     monkeypatch.setattr(contract, "C04_PARENT", None)
+    monkeypatch.setattr(contract, "D12_PARENT", None)
     image_hash = contract.EXIT_REVIEW_BUILD[0]
     assert contract.reserved_pair_image(image_hash)
     assert "v5" in contract.reserved_message(image_hash)
@@ -222,6 +223,7 @@ def test_one_independent_rate_for_vent_and_exit(rate):
     original = deepcopy(events)
     actual, lo, hi = candidate._app_clock(events, middle, "C04")
     assert lo <= hi and actual == pytest.approx(rate, abs=0.00002)
+    assert candidate._app_clock(events, middle, "D01+D02")[0] == actual
     assert events == original
     events.insert(202, dict(kind="tx", seq=13, at_ns=events[0]["at_ns"]+10_000_000_000))
     for e in events[203:]:

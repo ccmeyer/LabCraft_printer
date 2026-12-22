@@ -35,6 +35,16 @@ def exercise_d12(folder, permit, rig):
     from tools.qualification import app_pressure
     from tests.fakes.dry_regulators import ClockTrace, DryBoard
 
+    class AlternatingClock(ClockTrace):
+        def record(self, kind, **fields):
+            super().record(kind, **fields)
+            if kind == "status" and self.events[-1]["case"] == "working-R":
+                # 67 ms between messages, 134 ms for either status chunk.
+                self.now += 47_000_000
+                if fault == "stale-hold" and len(self.events) > 150:
+                    self.now += 50_000_000
+                self.events[-1]["at_ns"] = self.now
+
     class Board(DryBoard):
         def pairs(self, count):
             if self.seq in (5, 27):
@@ -59,11 +69,11 @@ def exercise_d12(folder, permit, rig):
                 self.feedback = [2512, 2200]
                 return first + super().pairs(2)
             if self.seq == 8:
-                count += 375  # 15 s on the synthetic status clock.
+                count += 113  # More than 15 s of paired status after settling.
             return super().pairs(count)
 
     board = Board()
-    trace = ClockTrace()
+    trace = AlternatingClock()
     model = Model(profile=suite.UART_PROFILE, config_root=folder / "config",
                   experiments_root=folder / "experiments", calibration_memory_root=folder / "memory")
     machine = app_pressure.DryMachine(model, trace, permit.write, serial_factory=lambda *a, **kw: board,
@@ -74,6 +84,7 @@ def exercise_d12(folder, permit, rig):
     controller = Controller(machine, model, profile=suite.UART_PROFILE)
     app_pressure.run_dry(machine, controller, trace, permit)
     assert not board.is_open
+    trace.events[-1]["at_ns"] += 550_000_000  # Model vent completion.
     return trace.events
 
 
@@ -149,6 +160,11 @@ def test_single_app_and_timed_replay(app, pilot, tmp_path, monkeypatch):
     assert receipt["assessment"]["observed"]["perf"]["starts"] == ((200, 200) if scope == "c04" else (0, 0))
     assert len(receipt["checks"]) == {"c03": 11, "c04": 6, "d12": 26}[scope]
     assert [g["visits"] for g in receipt["assessment"]["recorder"]["generations"]] == [12, 12, 12]
+    if scope == "d12":
+        assert app.plan["recorder"] == 5 and app.plan["pairs"] == 0
+        assert app.plan["items"][0]["hil"]["check_revision"] == 2
+        assert "5 psi setpoints with transient margin" in app.plan["fixture"]
+        assert receipt["assessment"]["mcu_per_host"] == 1.0 and "exit" not in receipt["assessment"]
     if scope == "c03":
         assert app.plan["recorder"] == 5
         result = receipt["assessment"]["exit"]
@@ -269,6 +285,7 @@ def test_exclusive_grant_and_replay(app, pilot):
     ("active-home", 4, False, "Regulation active"),
     ("wrong-way", 7, False, "wrong-way"),
     ("hold-drift", 8, False, "Lost regulation"),
+    ("stale-hold", 8, False, "Stale working hold"),
     ("missed", 21, False, "before confirmed"),
     ("stale-pause", 21, False, "late dry control"),
     ("moving", 21, True, "not stationary"),
@@ -288,6 +305,16 @@ def test_d12_stops_before_next_write(app, pilot, problem, last, paused, error):
 
 
 @pytest.mark.parametrize("rig", ["d12"], indirect=True)
+@pytest.mark.parametrize("fault", ["exit-boot", "exit-active", "missing-arm", "v4-log"])
+def test_d12_requires_v5_homing_with_no_exit(app, pilot, fault):
+    app.fault = fault
+    code, remote = app.execute()
+    item, = remote["attended_d12"]["items"]
+    assert code and item["status"] == "failed" and "receipt_sha256" not in item
+    assert remote["final_evidence_verified"] and pilot.dispatched == [pilot.corrected, pilot.release]
+
+
+@pytest.mark.parametrize("rig", ["d12"], indirect=True)
 def test_d12_replays_controls_hold_and_d01_boundary(app, pilot):
     from dataclasses import replace
     from tools.qualification.hil import dry_session
@@ -296,7 +323,13 @@ def test_d12_replays_controls_hold_and_d01_boundary(app, pilot):
     trial = dry_session.trial()
     rows = {row["name"]: row["details"] for row in trial.confirm(app.events)}
     assert rows["working-R"]["hold_ms"] >= 15000
+    assert rows["working-R"]["max_stream_gap_ns"] == {"pressure": 134_000_000, "position": 134_000_000}
     assert rows["working-R"]["hold_span_counts"] == [0, 0]
+    stale = deepcopy(app.events)
+    hold = [e for e in stale if e["kind"] == "status" and e["case"] == "working-R"]
+    hold[70]["at_ns"] += 37_000_000
+    with pytest.raises(ValueError, match="Stale working hold status"):
+        trial.confirm(stale)
     assert rows["rise-R"]["pause_ms"] > 0
     assert rows["rise-R"]["settled_us"] > rows["rise-R"]["lag_five_counts_us"] > 0
     assert rows["high-P"]["overshoot_counts"] == 0
@@ -350,24 +383,21 @@ def test_d12_requires_exact_reviewed_closed_c04(app, pilot, monkeypatch):
         row = db.execute("SELECT report FROM sessions WHERE id=?", (app.key,)).fetchone()
         report = json.loads(row[0])
         item, = report["attended_c04"]["items"]
-        item["review"] = ["pulseP peak 115001 us exceeds 110000 us"]
-        prior = dict(commit=pilot.commit, image=local.V4_IMAGE, session=app.key, grant=parent["grant"],
+        prior = dict(commit=pilot.commit, image=local.C01_IMAGE, session=app.key, grant=parent["grant"],
                      state=firmware.file_sha256(pilot.state), receipt=item["receipt_sha256"], replay="8"*64)
         monkeypatch.setattr(local, "C04_PARENT", None)
         monkeypatch.setattr(local, "D12_PARENT", "d"*40)
-        candidate = dict(commit="e"*40, sha256=local.V4_IMAGE, build_stamp=local.V4_STAMP)
+        candidate = dict(commit="e"*40, sha256=local.C01_IMAGE, build_stamp=local.C01_STAMP)
 
         def authorize(record):
             db.execute("UPDATE sessions SET report=? WHERE id=?", (json.dumps(record), app.key))
-            monkeypatch.setattr(local, "C04_REVIEW", dict(prior, report=digest(record)))
+            monkeypatch.setattr(local, "D12_PRIOR", dict(prior, report=digest(record),
+                                                        service=digest(record["attended_c04"])))
             return local.app_plan(candidate, "d12")
 
-        with pytest.raises(ValueError, match="predecessor build"):
+        with pytest.raises(ValueError, match="v5 C04 timing"):
             verify_predecessor(db, "next", boot, authorize(report))
-        # Recreate the historical C04 header for this v4-only D12 fixture.
-        report["attended_c04"]["parent"]["plan"].update(
-            candidate=dict(candidate, commit=pilot.commit), prior=local.C03_REVIEW,
-            source=local.V4_SOURCE, recorder=4)
+        item["review"] = ["host_status_gap peak 88500.52 us exceeds 85000 us"]
         plan = authorize(report)
         verify_predecessor(db, "next", boot, plan)
         with pytest.raises(ValueError):
@@ -396,7 +426,24 @@ print(json.dumps(runner._app_identity('d12')))
     assert json.loads(result.stdout)["plan_sha256"] == contract.APP_PLAN_SHA256["d12"]
 
 
-def test_v4_requires_its_own_pin_and_review(monkeypatch):
+def test_d12_requires_the_v5_review_and_the_exact_image(monkeypatch):
+    for key in ("C01", "C02", "C03", "C04", "INHIBITED"):
+        monkeypatch.setattr(contract, key + "_PARENT", None)
+    monkeypatch.setattr(contract, "D12_PARENT", "b"*40)
+    image = dict(commit="d"*40, sha256=contract.C01_IMAGE, build_stamp=contract.C01_STAMP)
+    plan = contract.app_plan(image, "d12")
+    assert plan["admitted"] and plan["reviewed_image"] and plan["recorder"] == 5
+    assert plan["prior"] == contract.D12_PRIOR
+    assert plan["attempts"] == plan["observers"] == 1 and plan["resets"] == plan["pairs"] == 0
+    for wrong in (dict(sha256=contract.V4_IMAGE, build_stamp=contract.V4_STAMP), dict(build_stamp="other")):
+        old = contract.app_plan(dict(image, **wrong), "d12")
+        assert not old["admitted"] and not old["reviewed_image"]
+    for bad in (None, contract.C04_REVIEW, dict(contract.D12_PRIOR, service=""), dict(contract.D12_PRIOR, receipt="")):
+        monkeypatch.setattr(contract, "D12_PRIOR", bad)
+        assert not contract.app_plan(image, "d12")["admitted"]
+
+
+def test_v4_cannot_qualify_any_v5_app(monkeypatch):
     image = dict(commit="d"*40, sha256=contract.V4_IMAGE, build_stamp=contract.V4_STAMP)
     for key in ("C01_PARENT", "C02_PARENT", "C03_PARENT", "C04_PARENT", "D12_PARENT", "INHIBITED_PARENT"):
         monkeypatch.setattr(contract, key, None)

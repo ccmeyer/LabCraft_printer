@@ -6,6 +6,7 @@ from .. import app_pressure_report as app
 from ..app_mcu_report import STATUS_FIELDS, evidence_bytes
 from . import attended, cases, dry, replay
 from .batch import require
+from .dry_cadence import STATUS_SLOT_NS, WorkingHoldCadence
 
 
 def check_dry_regulators(run):
@@ -61,7 +62,8 @@ class DryTrial(attended.Trial):
 def trial():
     require(__debug__, "Disabled dry qualification checks")
     action = contract.APP_CASES["d12"]
-    case = DryCase("dry-regulators", "head-free dry regulators", dry.plan, check_dry_regulators, action, revision=2)
+    case = DryCase("dry-regulators", "head-free dry regulators", dry.plan, check_dry_regulators, action,
+                   revision=2, check_revision=2)
     plan = case.plan()
     require(action == "attended-dry-regulators" and plan.fixture == case.fixture
             and dry.plan_digest(plan) == contract.APP_PLAN_SHA256["d12"]
@@ -88,6 +90,7 @@ class StageMonitor:
         self.positions, self.samples = [], []
         self.low = self.high = None
         self.pause_at = self.resume_at = None
+        self.cadence = WorkingHoldCadence() if self.stage.hold_s else None
 
     def observe(self, e, session):
         kind, now = e["kind"], e["at_ns"]
@@ -162,9 +165,9 @@ class StageMonitor:
         elif self.ready is None and not _retired(e, self.seq):
             return
         bucket = self.samples if pressure else self.positions
-        if self.ready is not None and self.stage.hold_s:
-            require(_retired(e, self.seq) and 0 < now - bucket[-1]["at_ns"] <= 85_000_000,
-                    "Interrupted or stale pressure hold")
+        if self.cadence is not None:
+            require(_retired(e, self.seq), "Interrupted pressure hold")
+            self.cadence.observe(e)
         bucket.append(e)
         if self.phase in ("seeking", "paused"):
             return
@@ -181,7 +184,7 @@ class StageMonitor:
                 self.ready = now
 
     def check_control(self, name, now):
-        require(name == self.control_due() and all(0 <= now - rows[-1]["at_ns"] <= 85_000_000
+        require(name == self.control_due() and all(0 <= now - rows[-1]["at_ns"] <= STATUS_SLOT_NS
                                                   for rows in (self.positions, self.samples)),
                 "Unverified or late dry control")
 
@@ -257,6 +260,7 @@ class StageMonitor:
                           overshoot_counts=overshoot, final_error=target - pressure[-1][key])
         if self.stage.hold_s:
             result["hold_ms"] = self._held() // 10**6
+            result["max_stream_gap_ns"] = dict(self.cadence.max_gap_ns)
             held = [e for e in self.samples if e["at_ns"] >= self.ready]
             result["hold_span_counts"] = [max(e[k] for e in held) - min(e[k] for e in held)
                                           for k in ("Pressure_P", "Pressure_R")]

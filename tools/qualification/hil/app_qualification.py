@@ -3,10 +3,10 @@ import base64
 import hashlib
 import json
 
-from tools import hil_pilot_contract as contract, pressure_performance_log as recorder
+from tools import hil_pilot_contract as contract
 from .. import app_pressure_report as reference
 from ..app_mcu_report import evidence_bytes
-from . import attended, inhibited_evidence as proof, replay
+from . import attended, inhibited_evidence as proof
 from .batch import digest, require
 
 
@@ -48,10 +48,13 @@ def verify_predecessor(db, session, boot, plan):
     contract.verify_peak_restoration(report, contract.INHIBITED_RELEASE, prior["state"])
     proof.verify_installation_option(report["stages"][0], prior["session"], boot)
     if c04:
-        require(parent["plan"]["profile"] == "c04" and parent["plan"]["prior"] == contract.C03_REVIEW
-                and item["receipt_sha256"] == prior["receipt"] and "rejected_samples" not in item
-                and item["review"] == ["pulseP peak 115001 us exceeds 110000 us"],
-                "D12 requires the exact owner-reviewed C04 timing exception")
+        require(digest(result) == prior["service"] and parent["plan"]["profile"] == "c04"
+                and parent["plan"]["prior"] == contract.C04_PRIOR
+                and parent["baseline"] == contract.C04_PRIOR["state"] == report["firmware_state_before"]["sha256"]
+                and result["error"] == "Pressure timing review required"
+                and item.get("receipt_sha256") == prior["receipt"] and "rejected_samples" not in item
+                and item["review"] == ["host_status_gap peak 88500.52 us exceeds 85000 us"],
+                "D12 requires the exact owner-reviewed v5 C04 timing exception")
         proof.verify_baseline(report["c04_close"], prior["state"])
     elif c02:
         require(digest(result) == prior["service"] and parent["plan"]["profile"] == contract.C02_SUITE
@@ -136,24 +139,15 @@ def verify_item(parent, item, expected, start):
     observer, data = proof.verify_observer(item, profile=plan["profile"])
     candidate = plan["candidate"]
     build = (candidate["sha256"], candidate["build_stamp"])
-    case = plan["profile"].upper()
-    if case == "D12":
-        measured = recorder.verify(data, runs, app_pairs=0, recorder_version=plan["recorder"], recorder_build=build)
-        origin = observer["ready"]
-    else:
-        from . import exit_evidence
-        session = events[0]["session"] if case == "C03" else None
-        measured = exit_evidence.decode_app(data, build, start["boot"], runs, case, session)
-        origin = item["started"]
+    from . import exit_evidence
+    from .candidate import assess_app_capture
+    case = "D01+D02" if plan["profile"] == "d12" else plan["profile"].upper()
+    session = events[0]["session"] if case == "C03" else None
+    measured = exit_evidence.decode_app(data, build, start["boot"], runs, case, session)
     measured["capture_bytes"] = len(data)
     require(sum(row["elapsed_ms"] for row in measured["sessions"]) + item["drain_s"] * 1000
-            <= (observer["closed"] - origin) * 1000, "App capture exceeds reader lifetime")
-    if case != "D12":
-        from .candidate import assess_app_capture
-        result = assess_app_capture(case, events, measured, item["drain_s"], trial.case, trial.plan, checks)
-    else:
-        result = replay.assess(trial.case, trial.plan, events, checks, measured, synthetic=False, drain_s=item["drain_s"])
-    require(result["status"] != "failed", result.get("error", "App assertion failed"))
+            <= (observer["closed"] - item["started"]) * 1000, "App capture exceeds reader lifetime")
+    result = assess_app_capture(case, events, measured, item["drain_s"], trial.case, trial.plan, checks)
     return dict(claim=expected, boot=start["boot"], runs=runs, witness=finish, checks=checks,
                 reader=data.splitlines()[0].decode(), observer=observer["id"], log=measured["sha256"],
                 app=item["app_sha256"], capture=digest([observer, item["started"], item["drain_s"]]),

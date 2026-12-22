@@ -4,6 +4,7 @@ from .. import app_pressure_report as app
 from ..app_mcu_report import STATUS_FIELDS, evidence_bytes
 from . import dry, dry_exit
 from .batch import require
+from .dry_cadence import STATUS_SLOT_NS, WorkingHoldCadence
 from .evidence import _load
 from .replay import app_observations
 
@@ -73,10 +74,17 @@ def hold_samples(step, frames, seq, *, stationary=True):
     require(min(len(pressure), len(position)) >= 3, "Insufficient dwell samples")
     # The synthetic peer settles immediately after the last ACK/resume.
     # No sliding restart after a bad sample, no credit for pre-settlement time.
+    working = step.name == "working-R"
+    if working:
+        cadence = WorkingHoldCadence()
+        for row in frames:
+            if row["kind"] == "status":
+                cadence.observe(row)
     for chunk in (pressure, position):
         require(all(all(e[k] == seq for k in STATUS_FIELDS[1:5]) for e in chunk), "Stale dwell sequence")
-        require(all(0 < b["at_ns"] - a["at_ns"] <= 85_000_000 for a, b in zip(chunk, chunk[1:])),
-                "Dwell sample gap")
+        if not working:
+            require(all(0 < b["at_ns"] - a["at_ns"] <= STATUS_SLOT_NS for a, b in zip(chunk, chunk[1:])),
+                    "Dwell sample gap")
     require(all(app.empty(e) and (e["Tar_print"], e["Tar_refuel"]) == step.targets
                 and abs(e["Pressure_P"] - step.targets[0]) <= 44
                 and abs(e["Pressure_R"] - step.targets[1]) <= (120 if step.name == "vacuum" else 44)
@@ -206,7 +214,7 @@ def analyze(recipe, events, exit_record=None):
 
 def replay(profile, folder):
     report = dict(profile=profile, source=dry.SOURCE, authority="offline only",
-                  check_revision=4 if profile == "D03" else 2,
+                  check_revision=4 if profile == "D03" else 3 if profile in ("D02", "D01+D02") else 2,
                   inputs={}, status="failed", physical_qualification=False)
     try:
         recipe = dry.plan(profile)

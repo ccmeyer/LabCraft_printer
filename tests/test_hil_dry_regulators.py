@@ -9,6 +9,39 @@ import pytest
 from tools.qualification.hil import attended, dry, dry_checks, dry_exit, simulation
 
 
+@pytest.mark.parametrize("first_pressure", [True, False])
+def test_working_hold_uses_two_alternating_slots(first_pressure):
+    from tools.qualification.hil.dry_cadence import WorkingHoldCadence
+    hold = WorkingHoldCadence()
+    # Include two observed long host intervals. Their same-stream gaps
+    # remain inside two slots. A peak on the combined stream stays visible.
+    for i, ns in enumerate((0, 88_500_520, 134_000_000, 221_945_335, 304_000_000)):
+        key = "cmd_depth" if first_pressure != bool(i % 2) else "P"
+        hold.observe({"at_ns": ns, key: 0})
+    assert max(hold.max_gap_ns.values()) == 170_000_000
+    assert min(hold.max_gap_ns.values()) == 133_444_815
+
+
+@pytest.mark.parametrize("fault", ["missing", "pair", "late", "equal", "backwards", "both", "neither"])
+def test_working_hold_refuses_gaps_or_invalid_order(fault):
+    from tools.qualification.hil.dry_cadence import WorkingHoldCadence
+    hold = WorkingHoldCadence()
+    hold.observe(dict(at_ns=0, P=1))
+    hold.observe(dict(at_ns=67_000_000, cmd_depth=0))
+    row = dict(at_ns=134_000_000, P=1)
+    if fault == "missing":
+        row = dict(at_ns=201_000_000, cmd_depth=0)
+    elif fault == "both":
+        row["cmd_depth"] = 0
+    elif fault == "neither":
+        del row["P"]
+    else:
+        row["at_ns"] = {"pair": 268_000_000, "late": 170_000_001,
+                        "equal": 67_000_000, "backwards": 1}[fault]
+    with pytest.raises(ValueError, match="working hold status"):
+        hold.observe(row)
+
+
 @pytest.fixture(scope="module")
 def runs(qapp, tmp_path_factory):
     folders = {}

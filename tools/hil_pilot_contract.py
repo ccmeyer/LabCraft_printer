@@ -137,7 +137,7 @@ def pressure_profile(action, image, *, production_service=False):
             or (action == "attended-c02" and image == C01_IMAGE and c02_image_ready())
             or (action == "attended-c03" and image == C01_IMAGE and c03_image_ready())
             or (action == "attended-c04" and image == C01_IMAGE and c04_image_ready())
-            or (action == "attended-d12" and image == V4_IMAGE and v4_image_ready())):
+            or (action == "attended-d12" and image == C01_IMAGE and d12_image_ready())):
         version = 3 if image == INHIBITED_IMAGE else C01_RECORDER if image == C01_IMAGE else V4_RECORDER
         return dict(cp2102_capture=True, recorder_version=version,
                     candidate_waits_for_idle_status=True)
@@ -237,7 +237,7 @@ APP_OBSERVER_S = 1150
 D12_WORKER_S = 450  # 375 s of stages plus connection, shutdown and process overhead.
 D12_OBSERVER_S = 1260
 APP_CONFIRMATIONS = {
-    "d12": "I authorize a read-only watchdog option check and one attended dry D01 and D02 session up to 5 psi on LC-001",
+    "d12": "I authorize a read-only watchdog option check and one attended dry D01 and D02 session with setpoints up to 5 psi on LC-001",
     "c03": "I authorize a read-only watchdog option check and one attended C03 startup and dry refuel vacuum to -1 psi on LC-001",
     "c04": "I authorize a read-only watchdog option check and one attended 200-pair open-air C04 at 20 Hz on LC-001",
 }
@@ -310,7 +310,7 @@ INHIBITED_STAMP = "Dec 20 2026 19:05:21"
 RETIRED_INHIBITED_IMAGE = "fe1853709d5446168c7cc971f924eb096fccabffb8320e418ab81f6a2f3bf450"
 # HIL-8E.1 review artifact. Deny standalone use even if someone stages the bytes.
 POWERED_REVIEW_IMAGE = "98add47a9cb75a89155df721acc362e3ee2f2c4a71beb5ed35c8f34c196103a0"
-# Both supervisors import the same C01 through C04 build identity. A digest
+# Both supervisors import the same C01 through C04 and D12 build identity. A digest
 # reservation denies use even when a generic pilot only asks for a stamp.
 EXIT_REVIEW_SOURCE = "3b7358cb12d4db85c6889f532e533aa055850aa9"
 EXIT_REVIEW_BUILD = ("fdec9d56d483e17f7916ed31874b69fed0072e0ebe898b3b78354057d548e58a",
@@ -327,7 +327,7 @@ INHIBITED_PARENT = None
 C01_SOURCE = EXIT_REVIEW_SOURCE
 C01_IMAGE, C01_STAMP = EXIT_REVIEW_BUILD
 C01_RECORDER = 5
-# D12 and the offline pair model retain their original v4 evidence.
+# The offline pair model and archived reviews retain their original v4 evidence.
 V4_SOURCE = "8f375cf7e407f2e8422144cf2a7c4d9d9b00b081"
 V4_IMAGE, V4_STAMP = SHUTDOWN_REVIEW_BUILD
 V4_RECORDER = 4
@@ -360,7 +360,7 @@ C02_REVIEW = dict(session="f9e0b777-533b-4983-a8b1-a42f603a8378",
                   state="e3ff90342fa7b322b9b8844a36452c27e9a7fd8c1350e3366b76edf7867d09f2",
                   replay="fbddb65d622e4405a318f6c2951195c3017c00a6c8bab26508c85ad9ad34f8db")
 # HIL-9L functional evidence accepted for this failed v5 journal only.
-# The C03_REVIEW below remains the historical v4 predecessor for D12.
+# The v4 C03_REVIEW and C04_REVIEW below are historical only.
 C04_PRIOR = dict(session="ec2e30a4-6aeb-4796-bf2d-0ed3a2ed5a2f",
                  commit="ad18449af9571c9a83e283478cfdb7e47d9f56d9",
                  image="fdec9d56d483e17f7916ed31874b69fed0072e0ebe898b3b78354057d548e58a",
@@ -388,6 +388,16 @@ C04_REVIEW = dict(session="c9205329-fb01-495c-98f8-9c4363cb8515",
                   state="be57c495c2e5e9d8e1cdb50269996a466e2593ca4255e3ffce7f3a5d7354c58f",
                   receipt="ae5fd583ed85ed56d05cfa336641ae4143a6d14d5eb8e3b290a4ee2dcbade022",
                   replay="4205a9110d25db1b48e0e3c39124be1bc301f9c35b787e8dc60c4d2858e96a8c")
+# HIL-9N. Only this closed v5 C04 with its timing review and original receipt.
+D12_PRIOR = dict(session="29aba26c-a0ea-4213-b6f4-8eba7a4f30e6",
+                 commit="7dfdb11291897fa1f2971f2fbf0ea6ed081af04d",
+                 image="fdec9d56d483e17f7916ed31874b69fed0072e0ebe898b3b78354057d548e58a",
+                 grant="0c48fc0fcc6c366d92eb3927a45f70fa5466b270a7b83a49fb1c05ff403f1203",
+                 report="fb821c39ceac0ab2679b67d254544d030683258013fa503193a1a0bab87be6b2",
+                 receipt="18fcb932be5bf212021a4a66508633c2476d7d63ef6bfe3974575eb5e297593c",
+                 state="feb7e3a20291fc09ea845cf18080f48a51b947af7170dc420ee8923391a2e1e4",
+                 replay="eec4089905940077c87401d82d613d908c23ba66f0522a23a2baa981843bf992",
+                 service="cb40c0ee3dfc93cdece939c717a7092d044e8da44d40985a25b8e1ef9c9ceb6b")
 # Never release the previous C01/C02 build to standalone pilots.
 RETIRED_C01_IMAGE = "3a57e9dea37aa0069d9163b4e644e7a6093f3bf7f0792c657468c3d57f29ef4e"
 # Bind powered review independently of future changes to the passive build.
@@ -436,13 +446,18 @@ def c04_image_ready():
             and C04_PRIOR.get("image") == C01_IMAGE)
 
 
+def d12_image_ready():
+    return (c04_image_ready() and isinstance(D12_PRIOR, dict)
+            and D12_PRIOR.get("image") == C01_IMAGE)
+
+
 def v4_image_ready():
     return V4_RECORDER == 4 and (V4_IMAGE, V4_STAMP) == SHUTDOWN_REVIEW_BUILD
 
 
 def reserved_message(digest):
     if digest == EXIT_REVIEW_BUILD[0]:
-        return "Pressure v5 is reserved for C01 through C04 qualification"
+        return "Pressure v5 is reserved for C01 through C04 and D12 qualification"
     if digest == V4_IMAGE:
         return "Pressure image reserved for separately reviewed v4 qualification"
     if digest == RETIRED_C01_IMAGE:
@@ -606,14 +621,6 @@ def inhibited_plan(candidate, *, c01=False):
                 sequence=sequence)
 
 
-def _v4_app_base(candidate):
-    plan = inhibited_plan(candidate, c01=True)
-    build = candidate["sha256"], candidate["build_stamp"]
-    plan.update(admitted=False, parent=None, recorder=V4_RECORDER, source=V4_SOURCE,
-                reviewed_image=v4_image_ready() and build == SHUTDOWN_REVIEW_BUILD)
-    return plan
-
-
 def c02_preview(candidate):
     """One fixed powered fixture with the same install and release policy as C01."""
     plan = inhibited_plan(candidate, c01=True)
@@ -639,25 +646,28 @@ def app_parent(scope):
 
 
 def app_prior(scope):
-    return {"c03": C03_PRIOR, "c04": C04_PRIOR, "d12": C04_REVIEW}[scope]
+    return {"c03": C03_PRIOR, "c04": C04_PRIOR, "d12": D12_PRIOR}[scope]
 
 
 def app_build(scope):
     if scope not in APP_CASES:
         raise ValueError("Unknown app qualification")
-    return EXIT_REVIEW_BUILD if scope in ("c03", "c04") else SHUTDOWN_REVIEW_BUILD
+    return EXIT_REVIEW_BUILD
+
+
+def app_image_ready(scope):
+    ready = {"c03": c03_image_ready, "c04": c04_image_ready, "d12": d12_image_ready}
+    return scope in ready and ready[scope]()
 
 
 def app_ready(scope):
-    ready = {"c03": c03_image_ready, "c04": c04_image_ready, "d12": v4_image_ready}
-    if scope not in APP_CASES or not ready[scope]():
+    if not app_image_ready(scope):
         return False
     prior = app_prior(scope)
-    extra = {"c03": ("service", "receipt"), "c04": ("service", "app"), "d12": ("receipt",)}[scope]
+    extra = "app" if scope == "c04" else "receipt"
     return bool(isinstance(prior, dict) and prior.get("image") == app_build(scope)[0]
-                and (scope != "d12" or prior["image"] == C02_REVIEW["image"])
                 and all(isinstance(prior.get(k), str) and re.fullmatch("[0-9a-f]{64}", prior[k])
-                        for k in ("report", "state", "grant", "replay", *extra))
+                        for k in ("report", "state", "grant", "replay", "service", extra))
                 and re.fullmatch("[0-9a-f]{40}", prior.get("commit", ""))
                 and re.fullmatch("[0-9a-f-]{36}", prior.get("session", ""))
                 and all(v is None for v in (INHIBITED_PARENT, C01_PARENT, C02_PARENT))
@@ -668,12 +678,8 @@ def app_ready(scope):
 def app_plan(candidate, scope):
     """One fixed application, no reset or second command sequence."""
     startup = scope == "c03"
-    if scope in ("c03", "c04"):
-        plan = inhibited_plan(candidate, c01=True)
-        ready = c03_image_ready if startup else c04_image_ready
-        plan["reviewed_image"] = plan["reviewed_image"] and ready()
-    else:
-        plan = _v4_app_base(candidate)
+    plan = inhibited_plan(candidate, c01=True)
+    plan["reviewed_image"] = plan["reviewed_image"] and app_image_ready(scope)
     action = APP_CASES[scope]
     prior = app_prior(scope)
     name = action.removeprefix("attended-")
@@ -693,10 +699,11 @@ def app_plan(candidate, scope):
                           "app connect and home both regulators", work, "stop, shutdown and vent",
                           "same-boot SAFE witness and drain", "restore release + SAFE + independent status"])
     if scope == "d12":
-        identity.update(revision=2, check="check_dry_regulators")
+        identity.update(revision=2, check="check_dry_regulators", check_revision=2)
         plan.update(pairs=0, observer_s=D12_OBSERVER_S,
                     fixture=("Both regulators powered, free to home, initially ambient, switches released, "
-                             "both dry paths rated for 0-5 psi and safe to vent, no heads or reagent, "
+                             "both dry paths approved for 5 psi setpoints with transient margin, "
+                             "confirmed pressure stop limits and safe venting, no heads or reagent, "
                              "empty gripper, unchanged wiring, sensors and CP2102, clear travel, "
                              "safe reset, no viewers, attended with E-stop"),
                     sequence=["verify owner-reviewed C04 and restoration", "watchdog option reads", "idle SAFE",
@@ -928,7 +935,7 @@ def pilot_images(commits, read_image, release, *, single_candidate=False, pressu
     for commit in commits:
         data = read_image(commit)
         digest = hashlib.sha256(data).hexdigest()
-        if b"begin v=5 id=" in data and not ((c01 or c02 or app_scope in ("c03", "c04")) and digest == C01_IMAGE):
+        if b"begin v=5 id=" in data and not ((c01 or c02 or app_scope in APP_CASES) and digest == C01_IMAGE):
             raise ValueError(reserved_message(EXIT_REVIEW_BUILD[0]))
         if pressure_trains is not None:
             check_pressure_profile(data, pressure_trains, reduced_home, staged_home)

@@ -71,7 +71,7 @@ def _close(item, policy, start):
     return finish["run"]
 
 
-# Maximum relative rate correction for LC-001 C03/C04 cross-clock comparisons.
+# Maximum relative rate correction for LC-001 monitored application clock comparisons.
 # A comparison policy, not a claim about oscillator accuracy.
 MAX_RATE_ERROR = 0.0125
 
@@ -104,7 +104,7 @@ def _app_clock(events, middle, case):
 
     rate = 1.0
     lo, hi = window(rate)
-    if lo > hi and case in ("C03", "C04"):
+    if lo > hi and case in SCOPES:
         # Independently estimate the rate from the same first-to-last status
         # span. Never fit it to a late vent, pressure reading or retirement.
         status = [e["at_ns"] for e in events if e["kind"] == "status"]

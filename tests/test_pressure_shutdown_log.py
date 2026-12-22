@@ -187,7 +187,7 @@ def test_v4_stays_outside_both_v5_pins(monkeypatch):
     assert not contract.pressure_profile("attended-c02", BUILD[0])["cp2102_capture"]
     assert not contract.pressure_profile("attended-c03", BUILD[0])["cp2102_capture"]
     assert not contract.pressure_profile("attended-c04", BUILD[0])["cp2102_capture"]
-    assert contract.pressure_profile("attended-d12", BUILD[0])["recorder_version"] == 4
+    assert not contract.pressure_profile("attended-d12", BUILD[0])["cp2102_capture"]
     for other in (dict(image, build_stamp="Dec 21 2026 08:36:45"), dict(image, sha256=contract.SHUTDOWN_PREVIEW_IMAGE),
                   dict(sha256=contract.RETIRED_C01_IMAGE, build_stamp="Dec 21 2026 08:36:45")):
         assert not contract.inhibited_plan(other, c01=True)["reviewed_image"]

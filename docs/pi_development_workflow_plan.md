@@ -1477,10 +1477,11 @@ checks image identity, numbered rows and observation times through CLOSED.
 
 [HIL-9F](hil_9f_candidate.md) reserves the exact HIL-9E diagnostic
 image in the contract used by the Windows supervisor and Pi worker.
-[HIL-9G](hil_9g_c01.md), [HIL-9I](hil_9i_c02.md), [HIL-9K](hil_9k_c03.md)
-and [HIL-9M](hil_9m_c04.md) use one v5 decoder for C01–C04 with exclusive
-pins. Keep all pins empty on integration. The generic pilot, normal round trip,
-recovery release, inhibited pair and D12 cannot use this image.
+[HIL-9G](hil_9g_c01.md), [HIL-9I](hil_9i_c02.md), [HIL-9K](hil_9k_c03.md),
+[HIL-9M](hil_9m_c04.md) and [HIL-9O](hil_9o_d12.md) use one v5 decoder for
+C01–C04 and D12 with exclusive pins. Keep all pins empty on integration.
+The generic pilot, normal round trip, recovery release and inhibited pair
+cannot use this image.
 The [offline case reader](../tools/qualification/hil/README.md#pressure-v5-qualification-replay)
 cannot grant admission.
 
@@ -1626,7 +1627,7 @@ no Pi action and cannot be appended to D12 or credited from C03.
 
 ### Combined D01 and D02 on LC-001
 
-HIL-9B prepares a single attended dry session called D12. Admission on
+[HIL-9O](hil_9o_d12.md) moves the HIL-9B dry session D12 to v5. Admission on
 integration stays closed. D01 verifies syringe motion and D02 uses its final
 home as the reference for positive pressure. They share a grant, one
 candidate installation, one application connection, one recorder and one
@@ -1635,8 +1636,8 @@ vacuum or automatic next session.
 
 | Step | Required evidence before continuing |
 | --- | --- |
-| Review | Confirm that both dry paths, sensors, travel and venting are suitable for the proposed 0–5 psi range. Agree which independent observations will be taken and record any exclusions against D01 and D02 in the [matrix](m9_qualification_matrix.csv). |
-| Stage | Use the unchanged [Pressure v4 build](hil_8e7g_c02.md#reviewed-c01) over a clean integration revision with unchanged firmware and app sources. On a separate untagged bench branch change only the binary. Run [all five local previews](../README.md#multi-candidate-safe-pilot) before pinning. They must all refuse execution. Only after approval of that exact parent may a one-line bench child set `D12_PARENT`. Check the other pins remain empty. |
+| Review | Before pinning, confirm that both complete dry paths, sensors, travel and venting allow a 5 psi setpoint with transient margin. Hold if 5 psi is a hard ceiling or ratings are unknown. Record limits, stop criteria, independent pressure and motion observations, uncertainty and exclusions against D01 and D02 in the [matrix](m9_qualification_matrix.csv). |
+| Stage | For local review use the unchanged [Pressure v5 build](hil_9f_candidate.md) over clean integration with unchanged firmware and app sources. On a separate untagged bench branch change only the binary. Run the [five local previews](../README.md#multi-candidate-safe-pilot) and the inhibited pair before pinning. They must all refuse execution. Only after approval of that exact parent may a one-line bench child set `D12_PARENT`. Check the other pins remain empty. |
 | Preflight | With separate permission to publish only the bench branch and use the shared development checkout, follow the [standalone checks](#standalone-pressure-v4-apps-on-lc-001) for Status, read-only predecessor, Sync, Validate and the host-only lock and CP2102 trial. Keep the drives inhibited. Check normal access was restored. |
 | Attend | Obtain a fresh operator name, physical confirmation and the exact D12 grant below. Use the timed runner with `--d12-candidate` at the approved tip, unique session ID, external evidence folder, confirmed Pi connection, operator, confirmation, expiry and `--execute`. The PowerShell action is `Attended-D12`. |
 | Install | Verify the original C04 journal and released state again under the bench lock. Require attendance and at least 1,220 seconds of work budget before installation. Read the watchdog option twice. A refusal can still require release recovery. Require verified installation and idle SAFE before any application work. |
@@ -1655,7 +1656,7 @@ leave commands running. Use the E-stop immediately for unexpected operation
 or failure to stop.
 
 The operator sentence for a future run is
-`I authorize a read-only watchdog option check and one attended dry D01 and D02 session up to 5 psi on LC-001`.
+`I authorize a read-only watchdog option check and one attended dry D01 and D02 session with setpoints up to 5 psi on LC-001`.
 
 The session limit is 45 minutes including ten minutes reserved for recovery.
 The 26 stages budget 375 seconds inside a 450-second worker. Allow 380
@@ -1664,15 +1665,13 @@ The exclusive reader limit is 1,260 seconds. A missed Pause window stops
 the sequence. On interruption use the [original transaction](#pi-session-ownership-expiry-and-reconnect).
 Unverified restoration blocks application use.
 
-**C04 prerequisite.** The owner accepted the functional evidence from
-`c9205329-fb01-495c-98f8-9c4363cb8515` at `eff75a54` and deferred regulator
-optimization. All 200 pairs completed with one 115.001 ms interval above
-the 110 ms review threshold. Conary reported no unexpected motion, sound,
-pressure behavior or intervention. Preserve the failed journal, review
-flag and receipt. [C04_REVIEW](../tools/hil_pilot_contract.py) binds that
-specific evidence, grant, replay, release state and v4 identity. D12
-requires this immediate closed predecessor on the same Pi boot. A reboot,
-later session or changed state requires review before proceeding.
+**C04 prerequisite.** The owner accepted functional evidence from v5 C04
+`29aba26c-a0ea-4213-b6f4-8eba7a4f30e6` at `7dfdb112`. All 200 pairs
+completed. Keep the failed journal, receipt, 88.501 and 87.945 ms status
+gaps and deferred review. No separate post-run observation was recorded.
+[D12_PRIOR](hil_9o_d12.md#reviewed-predecessor) binds that exact run and
+restoration. Require it as the immediate closed predecessor on the same Pi
+boot. A reboot, later session or changed state requires review.
 
 The [D12 evidence notes](../tools/qualification/hil/README.md#monitored-d01-and-d02)
 describe the limits of serial observations. D03 remains separate.
@@ -1699,8 +1698,8 @@ cannot admit a machine run.
    the [reviewed v5 image](hil_9f_candidate.md) on a separate untagged
    bench branch. Check the [five previews](../README.md#multi-candidate-safe-pilot)
    and the inhibited pair locally. All must refuse execution.
-   Keep the v5 predecessor records `C03_PRIOR` and `C04_PRIOR` separate
-   from the historic v4 records used by D12. After explicit approval
+   Keep the v5 predecessor records `C03_PRIOR`, `C04_PRIOR` and
+   `D12_PRIOR` separate from historic v4 records. After explicit approval
    of the exact stage only, set its full commit ID in `C03_PARENT` or
    `C04_PARENT` as the only changed line on a bench-only child.
 2. With separate publication and checkout approval, push only the bench

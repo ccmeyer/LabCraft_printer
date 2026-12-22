@@ -885,7 +885,8 @@ the separate C01 and C02 campaigns. See the [offline commands](tools/qualificati
 v5 C01 run and its restoration. [HIL-9K](docs/hil_9k_c03.md) binds C03
 startup and dry vacuum to the owner-reviewed v5 C02 receipt and release.
 [HIL-9M](docs/hil_9m_c04.md) binds the sustained C04 to the exact reviewed
-v5 C03 journal and restored baseline. D12 retains its historical v4 prerequisite.
+v5 C03 journal and restored baseline. [HIL-9O](docs/hil_9o_d12.md) binds
+one combined D01+D02 session to the reviewed v5 C04 and its restoration.
 
 From the clean image-only bench branch, preview the committed bytes locally with
 
@@ -901,13 +902,13 @@ They use a synthetic peer and have no Pi action. [HIL-9C](tools/qualification/hi
 rehearses a proposed return to ambient during D03. Even successful
 simulations stay on review pending firmware and hardware evidence.
 
-HIL-9B prepares [one monitored D01+D02 session](docs/pi_development_workflow_plan.md#combined-d01-and-d02-on-lc-001)
-on the historical v4 image. D12 shares the installation, connection, authorization
-and restoration. It excludes D03. Preview the fixed sequence locally with
-`--d12-candidate`. The proposed 5 psi maximum requires fixture review.
+[One monitored D01+D02 session](docs/pi_development_workflow_plan.md#combined-d01-and-d02-on-lc-001)
+shares the installation, connection, authorization and restoration. Preview
+D12 with `--d12-candidate`. D03 stays separate. The 5 psi setpoint requires
+fixture review including transient margin and agreed stop limits.
 
 HIL-8H adds the [separate C03 and C04 app qualifications](docs/pi_development_workflow_plan.md#standalone-pressure-v4-apps-on-lc-001).
-Preview C03 startup and C04 sustained dispensing. D12 stays closed on v5.
+Preview C03 startup, C04 sustained dispensing and D12 below.
 
 ```powershell
 .\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host offline.invalid --run-id ([guid]::NewGuid().ToString()) --c03-candidate $candidate --dry-run
@@ -915,7 +916,7 @@ Preview C03 startup and C04 sustained dispensing. D12 stays closed on v5.
 .\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host offline.invalid --run-id ([guid]::NewGuid().ToString()) --d12-candidate $candidate --dry-run
 ```
 
-On the unpinned v5 stage, only C01 through C04 should show `reviewed_image: true`.
+On the unpinned v5 stage, C01 through C04 and D12 should show `reviewed_image: true`.
 All five should show `admitted: false`. Production on integration remains
 ineligible. A separately approved bench child may pin exactly one case.
 The other v5 cases must refuse that child as an image-only stage.
@@ -5249,9 +5250,9 @@ shutdown, EXIT, peak and end markers and excludes
 them from other profiles. Only the reviewed v5 build can proceed to
 [C01](docs/pi_development_workflow_plan.md#c01-on-lc-001),
 [C02](docs/pi_development_workflow_plan.md#c02-on-lc-001),
-[C03](docs/hil_9k_c03.md) or [C04](docs/hil_9m_c04.md).
+[C03](docs/hil_9k_c03.md), [C04](docs/hil_9m_c04.md) or [D12](docs/hil_9o_d12.md).
 Each needs a separate pin and operator grant.
-C02 through C04 check the preceding journal on the same Pi boot.
+C02 through C04 and D12 check the preceding journal on the same Pi boot.
 
 The ignored output is `firmware/artifacts/pressure/LabCraft_firmware_pressure.bin`. For the M1B.3A variant use
 

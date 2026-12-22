@@ -137,7 +137,7 @@ independent observations and the fixture.
 
 The [D12 procedure](../../../docs/pi_development_workflow_plan.md#combined-d01-and-d02-on-lc-001)
 uses the fixed D01+D02 recipe and controller calls above. It has its own
-single-use permit and Pressure v4 evidence. The simulation CLI cannot issue
+single-use permit and [Pressure v5 evidence](../../../docs/hil_9o_d12.md). The simulation CLI cannot issue
 the permit. The shared digest includes stage order, deadlines, exact UART
 commands, hold length and placement of both immediate controls. The actual
 application session and its fresh evidence must match the approved grant.
@@ -146,8 +146,11 @@ application session and its fresh evidence must match the approved grant.
 advancing. It verifies both status chunks and checks the correction again
 inside the write lock. The newest pressure and position reports must each
 be at most 85 ms old before Pause or Resume. A missed window ends the
-attempt. During the working hold, a gap above 85 ms in either stream,
-interrupted regulation or drift outside the 44-count band fails the hold.
+attempt. During the working hold, [the shared check](dry_cadence.py)
+requires strictly alternating, increasing timestamps. Each stream gets
+two 85 ms slots. A missing half, same-stream gap over 170 ms, interrupted
+regulation or drift outside the 44-count band fails the hold. Gaps above
+85 ms between successive messages still trigger review.
 The host clock starts the hold after three settled pairs following retirement.
 These are host observations. The firmware's own freshness limits still apply.
 
@@ -487,7 +490,9 @@ C01 checks six empty EXIT summaries and C02 checks three. Neither
 exercises a vacuum exit. [HIL-9K](../../../docs/hil_9k_c03.md) requires
 an empty summary in each C03 SAFE and a complete EXIT in the app generation.
 [HIL-9M](../../../docs/hil_9m_c04.md) requires three empty EXIT summaries,
-200 starts per port and 400 timer completions for C04. C03 and C04 use
+200 starts per port and 400 timer completions for C04. D12 requires
+three empty EXIT summaries, zero pulse starts and regulator arm attempts
+only in the application generation. C03, C04 and D12 use
 [one clock comparison](../../../docs/hil_9m_c04.md#comparing-the-two-clocks)
 for shutdown and any EXIT. The host gap and pulse limits stay unchanged.
 The supervised check and offline replay share the same pressure, shutdown
