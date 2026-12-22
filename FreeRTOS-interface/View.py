@@ -3056,7 +3056,8 @@ class MainWindow(QMainWindow):
                 if self.controller.pause_commands() is False:
                     self.popup_message(
                         "Pause Unavailable",
-                        "The pause command could not be sent. The machine state was not changed.",
+                        "The app could not confirm that Pause was sent. The machine may still be "
+                        "running. Check the connection and try Pause again before continuing.",
                     )
                     return
 

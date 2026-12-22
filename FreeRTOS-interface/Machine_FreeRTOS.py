@@ -5,6 +5,7 @@ import secrets
 import uuid
 from functools import wraps
 from dataclasses import dataclass
+from typing import Callable
 from PySide6 import QtCore, QtWidgets, QtGui
 from PySide6.QtCore import QObject, Signal, Slot, QTimer, QThread, QMutex, QMutexLocker
 from PySide6.QtWidgets import QApplication
@@ -4895,6 +4896,15 @@ class CommandQueue(QObject):
         return canceled
 
 @dataclass
+class _OperatorPause:
+    """Local dispatch hold, independent of gripper and queue-recovery gates."""
+    resume_ns: int | None = None
+    drain_before_status: bool = False
+    released_ns: int | None = None
+    continue_array: Callable[[], None] | None = None
+
+
+@dataclass
 class _DispenseReview:
     """Live proof for one already-held checkpoint. Never reconstructed from disk."""
     command: Command
@@ -5047,6 +5057,7 @@ class Machine(QObject):
         self._pause_after_ack_timeout_ms = 1000
         self._pause_after_confirm_timeout_ms = 2500
         self._pending_pause_after_requests = {}
+        self._operator_pause = None
         self._pending_clear_request = None
 
         self._connection_attempts = 0
@@ -7306,6 +7317,7 @@ class Machine(QObject):
             self.regulator_recovery_changed.emit(state)
 
     def _invalidate_regulator_session(self):
+        self._operator_pause = None
         if self._dispense_review:
             self._dispense_review = None
             self.dispense_recovery_changed.emit()
@@ -7400,6 +7412,7 @@ class Machine(QObject):
                 or self._transport_fault_report or self._pending_clear_request
                 or self._waiting_for_post_clear_status or self._pending_dispense
                 or self._command_queue_blocked_reason or self._tx_paused or self._sequence_pause
+                or self._operator_pause
                 or self.command_queue.queue or self._idle_dispense_frontier != self.command_queue.command_number
                 or time.monotonic_ns() - self._idle_dispense_at_ns >= self._mcu_response_timeout_ms * 1_000_000
                 or not self._reader_dispatch_ready(require_empty_buffer=True)):
@@ -8221,6 +8234,7 @@ class Machine(QObject):
             if type(accepted) is int and 0 <= accepted <= 0xFFFFFFFF:
                 self._session_accepted = max(self._session_accepted, accepted)
             observed_monotonic_ns = int(time.monotonic_ns())
+            self._observe_operator_resume(data, observed_monotonic_ns)
             sample = self._status_sample_from_dict(data, observed_monotonic_ns)
             self._status_sample_count = int(getattr(self, "_status_sample_count", 0)) + 1
             self.status_history.append(sample)
@@ -8455,8 +8469,22 @@ class Machine(QObject):
                     or (pending and pending is not command)):
                 return False
             self._pending_dispense = command
+        if command.command_type == "PAUSE":
+            # Install before the write and any synchronous signal callbacks.
+            # A write/flush error cannot prove the MCU didn't receive Pause.
+            previous = self._operator_pause
+            self._operator_pause = _OperatorPause(
+                continue_array=previous.continue_array if previous else None)
+        pause = self._operator_pause
+        if pause and command.command_type == "RESUME":
+            pause.resume_ns = pause.released_ns = None
         try:
             self._write_frame(command.frame)
+            if pause and command.command_type == "RESUME":
+                pause.resume_ns = time.monotonic_ns()
+                # A frame already split across reads will get the timestamp
+                # of its last byte. Wait for a fresh status after that burst.
+                pause.drain_before_status = not self._reader_dispatch_ready(require_empty_buffer=True)
             self.command_sent.emit({"command": command.get_command()})
             print(f"Sent command: {command.get_command()}")
             return True
@@ -9146,6 +9174,49 @@ class Machine(QObject):
                 and state["processed_count"] == state["frame_count"]
                 and age is not None and age < self._mcu_response_timeout_ms)
 
+    def defer_array_until_resumed(self, continuation):
+        """Hold only the next planning step. Receipt settlement must keep running."""
+        if not self._operator_pause:
+            return False
+        self._operator_pause.continue_array = continuation
+        return True
+
+    def _observe_operator_resume(self, data, now_ns):
+        pause = self._operator_pause
+        if not pause or pause.resume_ns is None or pause.drain_before_status:
+            return
+        # Both chunks carry these fields. Only session-validated status
+        # received after Resume can release work, never a delayed Qt callback.
+        received = data.get("__host_rx_monotonic_ns")
+        if received is None and not isinstance(self.reader, SerialReader):
+            received = now_ns  # Direct status delivery in simulated compositions.
+        pause.released_ns = None
+        if pause.continue_array and self._last_verified_dispense:
+            # A stale frontier cannot authorize planning past the credited well.
+            seq = self._last_verified_dispense.command_number
+            if any(type(data.get(k)) is not int or data[k] < seq
+                   for k in ("Current_command", "Last_completed", "Last_retired")):
+                return
+        if (received is not None and pause.resume_ns < received <= now_ns
+                and data.get("Transport_paused") == 0 and data.get("Pause_watermark_reached") == 0
+                and data.get("Last_accepted") == self._session_accepted):
+            pause.released_ns = received
+
+    def _operator_resume_ready(self, pause):
+        if pause.resume_ns is None:
+            return False
+        state = self.reader.receive_snapshot() if isinstance(self.reader, SerialReader) else None
+        if not self._reader_dispatch_ready(require_empty_buffer=True, snapshot=state):
+            return False
+        now = time.monotonic_ns()
+        if pause.drain_before_status:
+            pause.resume_ns = now
+            pause.drain_before_status = False
+            return False
+        return (pause.released_ns is not None
+                and now - pause.released_ns < self._mcu_response_timeout_ms * 1_000_000
+                and (not state or (state["last_rejection_ns"] or 0) < pause.released_ns))
+
     def pump_send_queue(self):
         """
         Fill the transport window with locally queued commands.
@@ -9174,11 +9245,22 @@ class Machine(QObject):
         if not self._reader_dispatch_ready():
             return
         if getattr(self, "_queue_gap_repair", None):
+            # Resume requires gap repair to finish. Its window is bounded
+            # by the previous sends and cannot include a new well.
             self._pump_queue_gap_repair()
             return
+        pause = self._operator_pause
+        if pause:
+            if not self._operator_resume_ready(pause):
+                return
+            self._operator_pause = None
+            if pause.continue_array:
+                # Queuing the next well pumps again, with all guards in force.
+                pause.continue_array()
+                return
 
         while True:
-            if self._disconnect_in_progress or not self._transport_ready:
+            if self._disconnect_in_progress or not self._transport_ready or self._operator_pause:
                 return
             if not self._reader_dispatch_ready():
                 return
@@ -9264,6 +9346,7 @@ class Machine(QObject):
 
         # Optionally pause TX for safety while waiting
         self._tx_paused = True
+        self._operator_pause = None
 
         # SerialReader exclusively owns RX while connected. In particular, do
         # not flush here: CLEAR_ACK may arrive while its read is in progress.

@@ -5506,6 +5506,8 @@ class Controller(QObject):
         if self.get_array_run_state() != "running":
             return False
         context = getattr(self, "_array_context", None) or {}
+        if context.get("paused_completed_seq32") and self.model.machine_model.paused:
+            return self.request_paused_array_soft_stop()
         try:
             self._update_current_array_barrier()
         except Exception:
@@ -5620,7 +5622,7 @@ class Controller(QObject):
             except Exception:
                 pass
             frozen_barrier = self._coerce_positive_seq32(
-                context.get("current_barrier_seq32")
+                context.get("current_barrier_seq32") or context.get("paused_completed_seq32")
             )
             if frozen_barrier is None:
                 return False
@@ -6535,6 +6537,11 @@ class Controller(QObject):
             context["soft_stop_recovery_reason"] = "paused_after_queue_clear"
             return
 
+        if context.pop("paused_completed_seq32", None):
+            # Between wells the tracked transport has just proved empty and
+            # unpaused via CLEAR status. A second Resume inside that reader
+            # callback would be refused. Only the park remains to be queued.
+            context["soft_stop_transport_was_paused"] = False
         self._continue_soft_stop_parking_after_clear(context)
 
     def _continue_soft_stop_parking_after_clear(self, context):
@@ -11848,7 +11855,7 @@ class Controller(QObject):
 
     def _fill_array_lookahead(self):
         context = getattr(self, "_array_context", None) or {}
-        if context.get("finalize_reason") is not None:
+        if context.get("finalize_reason") is not None or context.get("paused_completed_seq32"):
             return False
 
         queued_wells = context.setdefault("queued_wells", [])
@@ -11900,7 +11907,7 @@ class Controller(QObject):
             # A late result belongs to the previous plate, even for identical stock and well IDs.
             return
         context = getattr(self, "_array_context", None) or {}
-        self._pop_completed_array_well(well_id)
+        completed = self._pop_completed_array_well(well_id)
         progress_saved = self._record_array_progress(
             well_id=well_id,
             stock_id=stock_id,
@@ -11921,6 +11928,23 @@ class Controller(QObject):
             context["expected_volume"] -= int(target_droplets or 0) * float(context["droplet_volume"]) / 1000.0
 
         stock_id = context.get("stock_id", stock_id)
+        if completed and self.get_array_run_state() == "running":
+            # Credit is final. Defer only planning (including the next durable
+            # intent or final park), keeping Stop After Well on this boundary.
+            def continue_array():
+                if (context is self._array_context and self.get_array_run_state() == "running"
+                        and context.get("finalize_reason") is None
+                        and context.get("plate_generation") == getattr(self.model, "_plate_generation", None)):
+                    context.pop("paused_completed_seq32", None)
+                    self._advance_after_array_well(context, stock_id)
+
+            defer = getattr(self.machine, "defer_array_until_resumed", None)
+            if callable(defer) and defer(continue_array) is True:
+                context["paused_completed_seq32"] = completed["dispense_seq32"]
+                return
+        self._advance_after_array_well(context, stock_id)
+
+    def _advance_after_array_well(self, context, stock_id):
         remaining_wells = self._get_array_remaining_wells(stock_id)
         if not remaining_wells and not context.get("queued_wells"):
             if (
