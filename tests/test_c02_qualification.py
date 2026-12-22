@@ -20,7 +20,7 @@ from tools.qualification.hil.batch import digest
 
 
 def test_only_reviewed_v5_can_use_c02_parent(monkeypatch):
-    for key in ("C01", "INHIBITED", "C03", "C04", "D12"):
+    for key in ("C01", "INHIBITED", "C03", "C04", "D12", "D03"):
         monkeypatch.setattr(contract, key + "_PARENT", None)
     monkeypatch.setattr(contract, "C02_PARENT", "2"*40)
     image = dict(sha256=contract.C01_IMAGE, build_stamp=contract.C01_STAMP)

@@ -31,8 +31,8 @@ def verify_predecessor(db, session, boot, plan):
     report = json.loads(row[5])
     require(digest(report) == prior["report"], "Changed predecessor journal")
     c02 = plan["profile"] == "c03"
-    c04 = plan["profile"] == "d12"
-    key = "attended_c04" if c04 else "attended_c02" if c02 else "attended_c03"
+    reviewed = {"d12": ("c04", "88500.52"), "d03": ("d12", "125230.871")}.get(plan["profile"])
+    key = "attended_" + (reviewed[0] if reviewed else "c02" if c02 else "c03")
     result = report[key]
     parent = result["parent"]
     item, = result["items"]
@@ -41,21 +41,23 @@ def verify_predecessor(db, session, boot, plan):
             and report["action"] == key.replace("_", "-") and parent["grant"] == prior["grant"]
             and parent["pi_boot"] == boot and report["attendance"]["status"] == "live"
             and report["status"] == result["status"] == "failed"
-            and item["status"] == ("review" if c04 or c02 else "failed")
+            and item["status"] == ("review" if reviewed or c02 else "failed")
             and report["postflight"]["processes"] == [] and "reset" not in result
             and parent["plan"]["candidate"] == dict(commit=prior["commit"], sha256=image, build_stamp=stamp),
             "Changed predecessor build, verdict or closing evidence")
     contract.verify_peak_restoration(report, contract.INHIBITED_RELEASE, prior["state"])
     proof.verify_installation_option(report["stages"][0], prior["session"], boot)
-    if c04:
-        require(digest(result) == prior["service"] and parent["plan"]["profile"] == "c04"
-                and parent["plan"]["prior"] == contract.C04_PRIOR
-                and parent["baseline"] == contract.C04_PRIOR["state"] == report["firmware_state_before"]["sha256"]
+    if reviewed:
+        profile, peak = reviewed
+        baseline = contract.app_prior(profile)
+        require(digest(result) == prior["service"] and parent["plan"]["profile"] == profile
+                and parent["plan"]["prior"] == baseline
+                and parent["baseline"] == baseline["state"] == report["firmware_state_before"]["sha256"]
                 and result["error"] == "Pressure timing review required"
                 and item.get("receipt_sha256") == prior["receipt"] and "rejected_samples" not in item
-                and item["review"] == ["host_status_gap peak 88500.52 us exceeds 85000 us"],
-                "D12 requires the exact owner-reviewed v5 C04 timing exception")
-        proof.verify_baseline(report["c04_close"], prior["state"])
+                and item["review"] == [f"host_status_gap peak {peak} us exceeds 85000 us"],
+                f"{plan['profile'].upper()} requires the exact owner-reviewed v5 {profile.upper()} timing exception")
+        proof.verify_baseline(report[profile + "_close"], prior["state"])
     elif c02:
         require(digest(result) == prior["service"] and parent["plan"]["profile"] == contract.C02_SUITE
                 and parent["plan"]["prior"] == contract.C02_PRIOR
@@ -142,7 +144,7 @@ def verify_item(parent, item, expected, start):
     from . import exit_evidence
     from .candidate import assess_app_capture
     case = "D01+D02" if plan["profile"] == "d12" else plan["profile"].upper()
-    session = events[0]["session"] if case == "C03" else None
+    session = events[0]["session"] if case in exit_evidence.EXIT else None
     measured = exit_evidence.decode_app(data, build, start["boot"], runs, case, session)
     measured["capture_bytes"] = len(data)
     require(sum(row["elapsed_ms"] for row in measured["sessions"]) + item["drain_s"] * 1000

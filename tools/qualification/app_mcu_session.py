@@ -141,6 +141,9 @@ def collect(permit, session, folder):
                 if bound["action"] == contract.APP_CASES["d12"]:
                     from .app_pressure import DryMachine, run_dry as run_pressure
                     machine_type = DryMachine
+                elif bound["action"] == contract.APP_CASES["d03"]:
+                    from .app_pressure import VacuumMachine, run_vacuum as run_pressure
+                    machine_type = VacuumMachine
                 else:
                     from .app_pressure import PressureMachine, run_pressure
                     machine_type = partial(PressureMachine, action=bound["action"])

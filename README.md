@@ -904,16 +904,17 @@ simulations stay on review pending firmware and hardware evidence.
 
 [One monitored D01+D02 session](docs/pi_development_workflow_plan.md#combined-d01-and-d02-on-lc-001)
 shares the installation, connection, authorization and restoration. Preview
-D12 with `--d12-candidate`. D03 stays separate. [HIL-9P](docs/hil_9o_d12.md#hil-9p-setpoints) tests
+D12 with `--d12-candidate`. D03 has its own [monitored vacuum hold](docs/hil_9q_d03.md). [HIL-9P](docs/hil_9o_d12.md#hil-9p-setpoints) tests
 up to 4.5 psi on each port. Review fixture margin and stop limits first.
 
 HIL-8H adds the [separate C03 and C04 app qualifications](docs/pi_development_workflow_plan.md#standalone-pressure-v4-apps-on-lc-001).
-Preview C03 startup, C04 sustained dispensing and D12 below.
+Preview C03 startup, C04 sustained dispensing, D12 dry regulators or D03 dry recovery below.
 
 ```powershell
 .\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host offline.invalid --run-id ([guid]::NewGuid().ToString()) --c03-candidate $candidate --dry-run
 .\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host offline.invalid --run-id ([guid]::NewGuid().ToString()) --c04-candidate $candidate --dry-run
 .\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host offline.invalid --run-id ([guid]::NewGuid().ToString()) --d12-candidate $candidate --dry-run
+.\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host offline.invalid --run-id ([guid]::NewGuid().ToString()) --d03-candidate $candidate --dry-run
 ```
 
 On the unpinned v5 stage, C01 through C04 and D12 should show `reviewed_image: true`.

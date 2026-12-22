@@ -1,4 +1,4 @@
-"""Dry recipes with no standalone permits. Only D01+D02 has a monitored adapter."""
+"""Dry recipes with no standalone permits. D01+D02 and D03 have monitored adapters."""
 
 from dataclasses import dataclass
 from hashlib import sha256

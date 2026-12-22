@@ -77,7 +77,8 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
     state.diagnostics = C02_DIAGNOSTICS if c02 else b""
     parent = "c"*40
     # A simulated bench has one parent regardless of the checkout running pytest.
-    pins = dict(C01_PARENT=None, C02_PARENT=None, C03_PARENT=None, C04_PARENT=None, D12_PARENT=None, INHIBITED_PARENT=None)
+    pins = dict(C01_PARENT=None, C02_PARENT=None, C03_PARENT=None, C04_PARENT=None, D12_PARENT=None, D03_PARENT=None,
+                INHIBITED_PARENT=None)
     pins[pin_name] = parent
     if c01 or c02 or app:
         pins.update(C01_IMAGE=digest, C01_STAMP=stamp, EXIT_REVIEW_BUILD=(digest, stamp),
@@ -88,6 +89,7 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
     if c01 or c02 or app:
         pins["C04_PRIOR"] = dict(contract.C04_PRIOR, state=baseline, image=digest)
         pins["C03_PRIOR"] = dict(contract.C03_PRIOR, state=baseline, image=digest)
+        pins["D03_PRIOR"] = dict(contract.D03_PRIOR, state=baseline, image=digest)
         pins["D12_PRIOR"] = dict(contract.D12_PRIOR, state=baseline, image=digest)
     if c02:
         pins["C02_PRIOR"] = dict(contract.C02_PRIOR, state=baseline)
@@ -254,6 +256,10 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
                         "exit-travel": ("target=500 end=500", "target=500 end=501"),
                         "exit-waits": ("low=1 waits=50", "low=1 waits=49"),
                     }
+                    if scope == "d03":
+                        faults.update({"exit-session": (f"session={state.events[0]['session']} seq=9", "session=0 seq=9"),
+                                       "exit-sequence": ("seq=9 ms=", "seq=13 ms="),
+                                       "exit-ambient": ("prior=764", "prior=1638")})
                     if scope in ("c04", "d12"):
                         faults = {
                             "exit-boot": (f"boot={state.boot} count=0", "boot=123 count=0"),
@@ -298,7 +304,7 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
                 else:
                     text = diagnostic_log(state.ids, passive=not c02).replace("begin v=2", "begin v=3")
                 if (c01 or c02 or app) and state.fault != "reader-too-short":
-                    clock[0] += 180 if scope == "d12" else 50 if app else 10
+                    clock[0] += 240 if scope == "d03" else 180 if scope == "d12" else 50 if app else 10
                     with closing(sqlite3.connect(root / "sessions.sqlite")) as db, db:
                         db.execute("UPDATE inhibited_contact_v1 SET contact=? WHERE session=?", (clock[0], key))
                 if state.fault in ("review", "vent-review"):
@@ -689,6 +695,8 @@ def test_retired_pair_never_becomes_a_general_candidate(monkeypatch, pilot):
 def test_pair_image_does_not_extend_standalone_permissions(monkeypatch):
     monkeypatch.setattr(contract, "C03_PARENT", None)
     monkeypatch.setattr(contract, "C04_PARENT", None)
+    monkeypatch.setattr(contract, "D12_PARENT", None)
+    monkeypatch.setattr(contract, "D03_PARENT", None)
     image = contract.INHIBITED_IMAGE
     stamp = contract.INHIBITED_STAMP
     candidate = dict(commit="f"*40, build_stamp=stamp, sha256=image)
@@ -720,7 +728,7 @@ def test_source_and_image_pins_checked_locally(monkeypatch, change, c01):
         monkeypatch.setattr(contract, "EXIT_REVIEW_BUILD", (hashlib.sha256(image).hexdigest(), contract.C01_STAMP))
     # Simulate the complete policy of the chosen passive checkout, even when
     # pytest itself runs on a bench with a separately approved powered pin.
-    for scope in ("INHIBITED", "C01", "C02", "C03", "C04", "D12"):
+    for scope in ("INHIBITED", "C01", "C02", "C03", "C04", "D12", "D03"):
         monkeypatch.setattr(contract, scope + "_PARENT", parent if scope == prefix else None)
     monkeypatch.setattr(contract, prefix + "_IMAGE", hashlib.sha256(image).hexdigest())
     monkeypatch.setattr(contract, "INHIBITED_RELEASE", hashlib.sha256(release).hexdigest())

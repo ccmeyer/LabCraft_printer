@@ -105,15 +105,15 @@ def run(app, model, recipe, folder):
                          black_box_log_dir=folder)
     machine.plan = iter(stage.expected for stage in recipe.stages)
     controller = Controller(machine, model, profile=suite.UART_PROFILE)
-    dialog = None
+    recovery = pressure.RecoveryDialog()
 
     def wait(ready, deadline):
         while time.monotonic() < deadline:
             app.processEvents()
             if trace.case != "close":
                 require(not trace.error, trace.error)
-            if trace.case != "close" and dialog is not None and dialog._phase == "blocked":
-                raise ValueError(dialog.status_label.text())
+            if trace.case != "close" and recovery.dialog is not None:
+                recovery.ready(trace.case)
             if trace.frames == board.frames:
                 if trace.case == "restore" and trace.exit_record:
                     outcome = trace.exit_record["outcome"]
@@ -124,23 +124,10 @@ def run(app, model, recipe, folder):
         raise TimeoutError("Synthetic peer stalled at " + trace.case)
 
     def dispatch(stage):
-        nonlocal dialog
         name = stage.expected.name
-        if recipe.name != "D03":
-            return dry.issue_positive(controller, name)
-        if stage.operation == "preset":
-            return (controller.set_absolute_print_pressure(0.75)
-                    and controller.set_absolute_refuel_pressure(0.5)
-                    and controller.set_refuel_pulse_width(3000))
-        if stage.operation == "pull_back":
-            from CalibrationClasses.View import PrinterHeadRecoveryDialog
-            dialog = PrinterHeadRecoveryDialog(None, model, controller)
-            dialog.open()
-            return
-        if stage.operation == "restore_close":
-            return dialog.accept()
-        return {"home_regulators": controller.home_regulators,
-                "toggle_regulation": controller.toggle_regulation}[stage.operation]()
+        if recipe.name == "D03":
+            return recovery.dispatch(controller, name)
+        return dry.issue_positive(controller, name)
 
     def exercise():
         machine.connect_board(suite.PORT)
@@ -159,11 +146,8 @@ def run(app, model, recipe, folder):
                     machine.control = name
                     require(send() and machine.control is None, "Missing " + name)
                     wait(lambda: name == "PAUSE" or not machine.command_queue.queue, machine.deadline)
-            if stage.operation == "pull_back":
-                wait(lambda: dialog._phase == "active", machine.deadline)
-            if stage.operation == "restore_close":
-                wait(lambda: not dialog.isVisible(), machine.deadline)
-                require(dialog.result() == dialog.DialogCode.Accepted, "Restore/Close refused")
+            if stage.operation in ("pull_back", "restore_close"):
+                wait(lambda: recovery.ready(stage.expected.name), machine.deadline)
             if stage.hold_s:
                 # Wait for both chunks to settle before starting a virtual dwell.
                 dry_checks.settled(stage, trace.events[start:], machine.sent)
@@ -187,9 +171,7 @@ def run(app, model, recipe, folder):
         try:
             exercise()
         finally:
-            if dialog is not None:
-                dialog.hide()
-                dialog.deleteLater()
+            recovery.dispose()
             try:
                 if machine.ser is not None and not machine.closing:
                     trace.case = "close"

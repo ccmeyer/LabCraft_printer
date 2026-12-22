@@ -18,18 +18,12 @@ from tools.qualification.hil import app_qualification, inhibited
 
 
 def diagnostics(scope):
-    p, r, start_r, start_p = C02_DIAGNOSTICS.splitlines(keepends=True)
-    if scope == "d12":
-        return b"".join([p, r, r, p, start_p, start_r, start_p, start_r])
-    lines = [p, r, start_p, start_r]
-    if scope == "c03":
-        lines.extend([start_p, start_r, r, start_r,
-                      b"LC-DIAG [PReg] Vacuum mode active target=764 prep=20000\n",
-                      start_r, b"LC-DIAG [PReg] Vacuum mode exited restore=2075\n"])
-    return b"".join(lines)
+    from tests.fakes.pressure_candidate import _diagnostics
+    return _diagnostics("D01+D02" if scope == "d12" else scope.upper())
 
 
-def exercise_d12(folder, permit, rig):
+def exercise_dry(folder, permit, rig):
+    vacuum = permit.binding["plan"]["profile"] == "d03"
     fault = rig.fault
     from test_app_mcu_suite import Controller, Model, suite
     from tools.qualification import app_pressure
@@ -38,15 +32,38 @@ def exercise_d12(folder, permit, rig):
     class AlternatingClock(ClockTrace):
         def record(self, kind, **fields):
             super().record(kind, **fields)
-            if kind == "status" and self.events[-1]["case"] == "working-R":
+            if kind == "status" and self.events[-1]["case"] == ("vacuum" if vacuum else "working-R"):
                 # 67 ms between messages, 134 ms for either status chunk.
                 self.now += 47_000_000
                 if fault == "stale-hold" and len(self.events) > 150:
                     self.now += 50_000_000
-                self.events[-1]["at_ns"] = self.now
+                row = self.events[-1]
+                row["at_ns"] = self.now
+                if vacuum and 220 < len(self.events) < 224:
+                    if fault == "vacuum-floor" and "Pressure_R" in row:
+                        row["Pressure_R"] = 240
+                    if fault == "print-limit" and "Pressure_P" in row:
+                        row["Pressure_P"] = 6007
+                    if fault == "vacuum-drift" and "Pressure_R" in row:
+                        row["Pressure_R"] += 121
+                    if fault == "inactive" and "P" in row:
+                        row["refuel_active"] = 0
+                    if fault == "lost-width" and "Refuel_width" in row:
+                        row["Refuel_width"] = 2000
+                    if fault == "stale-seq":
+                        row["Last_retired"] = 6
+            if kind == "status" and fault == "width-pending" and self.events[-1]["case"] == "restore":
+                # Let Qt call the continuation while the independent trace lacks retirement.
+                self.events[-1]["Last_retired"] = 7
 
     class Board(DryBoard):
         def pairs(self, count):
+            if vacuum:
+                if self.seq in (2, 3, 5, 10):
+                    return b""
+                if self.seq == 7:
+                    count += 453
+                return super().pairs(count)
             if self.seq in (5, 27):
                 # Paired enable/disable commands are acknowledged in one burst.
                 return b""
@@ -76,13 +93,15 @@ def exercise_d12(folder, permit, rig):
     trace = AlternatingClock()
     model = Model(profile=suite.UART_PROFILE, config_root=folder / "config",
                   experiments_root=folder / "experiments", calibration_memory_root=folder / "memory")
-    machine = app_pressure.DryMachine(model, trace, permit.write, serial_factory=lambda *a, **kw: board,
-                                      black_box_log_dir=folder)
+    cls = app_pressure.VacuumMachine if vacuum else app_pressure.DryMachine
+    machine = cls(model, trace, permit.write, serial_factory=lambda *a, **kw: board, black_box_log_dir=folder)
+    board.trace = trace
     rig.events = trace.events
     machine._control_clock = lambda: trace.now + (90_000_000 if fault == (
         "stale-resume" if board.paused else "stale-pause") else 0)
     controller = Controller(machine, model, profile=suite.UART_PROFILE)
-    app_pressure.run_dry(machine, controller, trace, permit)
+    run = app_pressure.run_vacuum if vacuum else app_pressure.run_dry
+    run(machine, controller, trace, permit)
     assert not board.is_open
     trace.events[-1]["at_ns"] += 550_000_000  # Model vent completion.
     return trace.events
@@ -108,9 +127,9 @@ def app(rig, pilot, qapp, monkeypatch):
             with pytest.raises(ValueError, match="Lost contact"):
                 permit.write(lambda: pytest.fail("write after contact loss"))
             return 2
-        if bound["plan"]["profile"] == "d12":
+        if bound["plan"]["profile"] in ("d12", "d03"):
             try:
-                events = exercise_d12(folder, permit, rig)
+                events = exercise_dry(folder, permit, rig)
             except (ValueError, TimeoutError) as exc:
                 rig.worker_error = str(exc)
                 return 2
@@ -146,7 +165,7 @@ def app(rig, pilot, qapp, monkeypatch):
     return rig
 
 
-@pytest.mark.parametrize("rig", ["c03", "c04", "d12"], indirect=True)
+@pytest.mark.parametrize("rig", ["c03", "c04", "d12", "d03"], indirect=True)
 def test_single_app_and_timed_replay(app, pilot, tmp_path, monkeypatch):
     code, remote = app.execute()
     scope = app.plan["profile"]
@@ -158,7 +177,7 @@ def test_single_app_and_timed_replay(app, pilot, tmp_path, monkeypatch):
     final = firmware.file_sha256(pilot.state)
     receipt, = evidence.replay(remote, app.plan, app.key, remote["operator"], final)
     assert receipt["assessment"]["observed"]["perf"]["starts"] == ((200, 200) if scope == "c04" else (0, 0))
-    assert len(receipt["checks"]) == {"c03": 11, "c04": 6, "d12": 26}[scope]
+    assert len(receipt["checks"]) == {"c03": 11, "c04": 6, "d12": 26, "d03": 6}[scope]
     assert [g["visits"] for g in receipt["assessment"]["recorder"]["generations"]] == [12, 12, 12]
     if scope == "d12":
         assert app.plan["recorder"] == 5 and app.plan["pairs"] == 0
@@ -168,6 +187,13 @@ def test_single_app_and_timed_replay(app, pilot, tmp_path, monkeypatch):
         assert [e["command"] for e in app.events if e["kind"] == "tx" and e["case"].startswith("high-")] == [
             ["ABSOLUTE_PRESSURE_P", 5570, 0, 0], ["ABSOLUTE_PRESSURE_R", 5570, 0, 0]]
         assert receipt["assessment"]["mcu_per_host"] == 1.0 and "exit" not in receipt["assessment"]
+    if scope == "d03":
+        record = receipt["assessment"]["exit"]
+        assert (record["sequence"], record["prior"], record["restored"]) == (9, 764, 2075)
+        assert record["session"] == app.events[0]["session"]
+        assert receipt["assessment"]["dwell"]["hold_ms"] >= 60000
+        assert app.plan["pairs"] == 0 and app.plan["items"][0]["controls"] == []
+        assert [e["seq"] for e in app.events if e["kind"] == "tx"] == list(range(1, 12))
     if scope == "c03":
         assert app.plan["recorder"] == 5
         result = receipt["assessment"]["exit"]
@@ -196,23 +222,23 @@ def test_c04_requires_complete_sustained_recording(app, pilot, fault):
     assert remote["final_evidence_verified"] and remote["bench_exit"]["result"]["restored"]
 
 
-@pytest.mark.parametrize("rig", ["c03"], indirect=True)
+@pytest.mark.parametrize("rig", ["c03", "d03"], indirect=True)
 @pytest.mark.parametrize("fault", [
     "v4-log", "exit-boot", "exit-active", "exit-session", "exit-sequence", "exit-ambient",
     "exit-retirement", "exit-travel", "exit-waits",
 ])
-def test_startup_requires_complete_bound_exit(app, pilot, fault):
+def test_vacuum_requires_complete_bound_exit(app, pilot, fault):
     app.fault = fault
     code, remote = app.execute()
     assert code != 0 and remote["status"] == "failed"
-    item, = remote["attended_c03"]["items"]
+    item, = remote["attended_" + app.plan["profile"]]["items"]
     assert item["status"] == "failed" and not item.get("receipt_sha256")
     assert app.workers == ["item-1"] and not app.pulses
     assert pilot.dispatched == [pilot.corrected, pilot.release]
     assert remote["final_evidence_verified"] and remote["bench_exit"]["result"]["restored"]
 
 
-@pytest.mark.parametrize("rig", ["c03", "c04", "d12"], indirect=True)
+@pytest.mark.parametrize("rig", ["c03", "c04", "d12", "d03"], indirect=True)
 @pytest.mark.parametrize("fault", [
     "missing-prior", "no-reader", "lost-contact", "changed-recipe", "reset-in-witness", "proof-replaced",
     "extra-diag", "review", "truncate", "v3-log", "reader-too-short", "release-failure",
@@ -238,7 +264,7 @@ def test_interruption_never_repeats_or_advances(app, pilot, fault):
             assert app.starts == ["candidate-1"]
 
 
-@pytest.mark.parametrize("rig", ["c03", "c04", "d12"], indirect=True)
+@pytest.mark.parametrize("rig", ["c03", "c04", "d12", "d03"], indirect=True)
 def test_exclusive_grant_and_replay(app, pilot):
     code, remote = app.execute()
     assert code == 0
@@ -247,6 +273,14 @@ def test_exclusive_grant_and_replay(app, pilot):
     other = "c03" if scope == "c04" else "c04"
     via_pi = pilot.worker["session_grant"]
     assert via_pi(request) == contract.candidate_grant(request, 1)
+    if scope == "d03":
+        assert "at -1 psi for 60 seconds" in request["attended_confirmation"]
+        stale = deepcopy(request)
+        stale["d03"]["plan"]["items"][0]["hold_s"] = 15
+        with pytest.raises(ValueError):
+            via_pi(stale)
+        with pytest.raises(ValueError):
+            via_pi(dict(request, attended_confirmation=contract.APP_CONFIRMATIONS["d12"]))
     if scope == "d12":
         grant = request["attended_confirmation"]
         assert "setpoints up to 4.5 psi" in grant
@@ -317,6 +351,27 @@ def test_d12_stops_before_next_write(app, pilot, problem, last, paused, error):
     assert remote["status"] == "failed" and len(remote["attended_d12"]["items"]) == 1
 
 
+@pytest.mark.parametrize("rig", ["d03"], indirect=True)
+@pytest.mark.parametrize("problem, last, error", [
+    ("stale-hold", 7, "Stale working hold"),
+    ("vacuum-floor", 7, "outside fixture bounds"),
+    ("print-limit", 7, "outside fixture bounds"),
+    ("vacuum-drift", 7, "Pressure outside hold band"),
+    ("inactive", 7, "Regulation interrupted"),
+    ("lost-width", 7, "Lost saved refuel width"),
+    ("stale-seq", 7, "Stale dwell sequence"),
+    ("width-pending", 8, "Exit preceded width completion"),
+])
+def test_d03_stops_before_restore_or_exit(app, pilot, problem, last, error):
+    app.fault = problem
+    code, remote = app.execute()
+    assert code != 0 and error in app.worker_error
+    assert [e["seq"] for e in app.events if e["kind"] == "tx"] == list(range(1, last + 1))
+    assert app.workers == ["item-1"] and not app.pulses
+    assert pilot.dispatched == [pilot.corrected, pilot.release] and remote["final_evidence_verified"]
+    assert remote["status"] == "failed" and len(remote["attended_d03"]["items"]) == 1
+
+
 @pytest.mark.parametrize("rig", ["d12"], indirect=True)
 @pytest.mark.parametrize("fault", ["exit-boot", "exit-active", "missing-arm", "v4-log"])
 def test_d12_requires_v5_homing_with_no_exit(app, pilot, fault):
@@ -383,34 +438,36 @@ def test_d12_replays_controls_hold_and_d01_boundary(app, pilot):
             trial.confirm(events)
 
 
-@pytest.mark.parametrize("rig", ["c04"], indirect=True)
-def test_d12_requires_exact_reviewed_closed_c04(app, pilot, monkeypatch):
+@pytest.mark.parametrize("rig, target, peak", [("c04", "d12", "88500.52"), ("d12", "d03", "125230.871")], indirect=["rig"])
+def test_dry_requires_exact_reviewed_predecessor(app, pilot, monkeypatch, target, peak):
     app.fault = "review"
     code, remote = app.execute()
+    previous = app.plan["profile"]
+    key = "attended_" + previous
     assert code != 0 and remote["final_evidence_verified"]
-    parent = remote["attended_c04"]["parent"]
+    parent = remote[key]["parent"]
     boot = parent["pi_boot"]
     with closing(sqlite3.connect(":memory:")) as db:
         with closing(sqlite3.connect(app.root / "sessions.sqlite")) as source:
             source.backup(db)
         row = db.execute("SELECT report FROM sessions WHERE id=?", (app.key,)).fetchone()
         report = json.loads(row[0])
-        item, = report["attended_c04"]["items"]
+        item, = report[key]["items"]
         prior = dict(commit=pilot.commit, image=local.C01_IMAGE, session=app.key, grant=parent["grant"],
                      state=firmware.file_sha256(pilot.state), receipt=item["receipt_sha256"], replay="8"*64)
-        monkeypatch.setattr(local, "C04_PARENT", None)
-        monkeypatch.setattr(local, "D12_PARENT", "d"*40)
+        monkeypatch.setattr(local, previous.upper() + "_PARENT", None)
+        monkeypatch.setattr(local, target.upper() + "_PARENT", "d"*40)
         candidate = dict(commit="e"*40, sha256=local.C01_IMAGE, build_stamp=local.C01_STAMP)
 
         def authorize(record):
             db.execute("UPDATE sessions SET report=? WHERE id=?", (json.dumps(record), app.key))
-            monkeypatch.setattr(local, "D12_PRIOR", dict(prior, report=digest(record),
-                                                        service=digest(record["attended_c04"])))
-            return local.app_plan(candidate, "d12")
+            monkeypatch.setattr(local, target.upper() + "_PRIOR", dict(prior, report=digest(record),
+                                                        service=digest(record[key])))
+            return local.app_plan(candidate, target)
 
-        with pytest.raises(ValueError, match="v5 C04 timing"):
+        with pytest.raises(ValueError, match="v5 " + previous.upper() + " timing"):
             verify_predecessor(db, "next", boot, authorize(report))
-        item["review"] = ["host_status_gap peak 88500.52 us exceeds 85000 us"]
+        item["review"] = [f"host_status_gap peak {peak} us exceeds 85000 us"]
         plan = authorize(report)
         verify_predecessor(db, "next", boot, plan)
         with pytest.raises(ValueError):
@@ -418,12 +475,13 @@ def test_d12_requires_exact_reviewed_closed_c04(app, pilot, monkeypatch):
         for mutation in (dict(status="passed"), dict(review=[]), dict(review=["another excursion"]),
                          dict(receipt_sha256="0"*64), dict(rejected_samples={})):
             bad = deepcopy(report)
-            bad["attended_c04"]["items"][0].update(mutation)
+            bad[key]["items"][0].update(mutation)
             with pytest.raises(ValueError):
                 verify_predecessor(db, "next", boot, authorize(bad))
 
 
-def test_d12_timed_runner_imports_with_only_script_directory(tmp_path):
+@pytest.mark.parametrize("scope", ["d12", "d03"])
+def test_dry_timed_runner_imports_with_only_script_directory(tmp_path, scope):
     from pathlib import Path
     import sys
 
@@ -432,15 +490,15 @@ def test_d12_timed_runner_imports_with_only_script_directory(tmp_path):
     probe = """import sys, json
 sys.path.insert(0, sys.argv[1])
 import run_timed_safe_pilot as runner
-print(json.dumps(runner._app_identity('d12')))
+print(json.dumps(runner._app_identity(sys.argv[2])))
 """
-    result = subprocess.run([sys.executable, "-I", "-B", "-c", probe, str(script_dir)],
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", probe, str(script_dir), scope],
                             cwd=tmp_path, capture_output=True, check=True, text=True, timeout=30)
-    assert json.loads(result.stdout)["plan_sha256"] == contract.APP_PLAN_SHA256["d12"]
+    assert json.loads(result.stdout)["plan_sha256"] == contract.APP_PLAN_SHA256[scope]
 
 
 def test_d12_requires_the_v5_review_and_the_exact_image(monkeypatch):
-    for key in ("C01", "C02", "C03", "C04", "INHIBITED"):
+    for key in ("C01", "C02", "C03", "C04", "D03", "INHIBITED"):
         monkeypatch.setattr(contract, key + "_PARENT", None)
     monkeypatch.setattr(contract, "D12_PARENT", "b"*40)
     image = dict(commit="d"*40, sha256=contract.C01_IMAGE, build_stamp=contract.C01_STAMP)
@@ -458,7 +516,7 @@ def test_d12_requires_the_v5_review_and_the_exact_image(monkeypatch):
 
 def test_v4_cannot_qualify_any_v5_app(monkeypatch):
     image = dict(commit="d"*40, sha256=contract.V4_IMAGE, build_stamp=contract.V4_STAMP)
-    for key in ("C01_PARENT", "C02_PARENT", "C03_PARENT", "C04_PARENT", "D12_PARENT", "INHIBITED_PARENT"):
+    for key in ("C01_PARENT", "C02_PARENT", "C03_PARENT", "C04_PARENT", "D12_PARENT", "D03_PARENT", "INHIBITED_PARENT"):
         monkeypatch.setattr(contract, key, None)
     monkeypatch.setattr(contract, "C04_PRIOR", None)
     for scope in contract.APP_CASES:
@@ -479,7 +537,7 @@ def test_v4_cannot_qualify_any_v5_app(monkeypatch):
         assert not contract.app_plan(dict(image, **wrong), "c03")["admitted"]
 
 
-@pytest.mark.parametrize("scope", ["c03", "c04", "d12"])
+@pytest.mark.parametrize("scope", ["c03", "c04", "d12", "d03"])
 def test_only_expected_app_diagnostics(scope):
     data = diagnostics(scope)
     evidence.check_app_diagnostics(data, scope)
@@ -534,7 +592,7 @@ def test_c04_requires_reviewed_closed_c03(app, pilot, monkeypatch):
                 verify_predecessor(db, "next", boot, local.app_plan(candidate, "c04"))
 
 
-@pytest.mark.parametrize("rig", ["c03", "c04", "d12"], indirect=True)
+@pytest.mark.parametrize("rig", ["c03", "c04", "d12", "d03"], indirect=True)
 def test_apps_cannot_borrow_a_legacy_or_other_pin(app, pilot, monkeypatch):
     scope = next(s for s in local.APP_CASES if local.app_parent(s))
     image, stamp = local.app_build(scope)

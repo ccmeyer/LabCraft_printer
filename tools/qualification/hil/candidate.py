@@ -7,13 +7,13 @@ from pathlib import Path
 
 from tools import hil_pilot_contract as contract, pressure_performance_log as perf
 from .. import app_pressure_report as app, production_service as service
-from . import attended, cases, dry, dry_checks, dry_exit, exit_evidence as v5
+from . import attended, exit_evidence as v5
 from . import inhibited_evidence as proof, peaks, powered, qualification, replay
 from .batch import digest, require
 
 ROOT = Path(__file__).resolve().parents[3]
 IMAGE = ROOT / "firmware/artifacts/pressure/LabCraft_firmware_pressure.bin"
-SCOPES = {"C03": "c03", "C04": "c04", "D01+D02": "d12"}
+SCOPES = {"C03": "c03", "C04": "c04", "D01+D02": "d12", "D03": "d03"}
 
 
 def local_image():
@@ -51,14 +51,12 @@ def preview(image):
             row.update(fixture="motor power inhibited", checks=list(service.CASES))
         elif case == "C02":
             row.update(fixture="open air", checks=["idle SAFE", "2149 SAFE", "2149 FULL"])
-        elif case == "D03":
-            plan = dry.plan(case)
-            row.update(fixture=plan.fixture, commands=plan.preview()["commands"], plan_sha256=dry.plan_digest(plan),
-                       hold_s=next(s.hold_s for s in plan.stages if s.expected.name == "vacuum"),
-                       pending=["Recovery adapter", "fixture and dwell review", "independent observations"])
         else:
             trial = _trial(case)
             row.update(fixture=trial.plan.fixture, commands=trial.plan.preview()["commands"], hil=trial.identity())
+            if case == "D03":
+                row.update(hold_s=trial.plan.stages[3].hold_s, plan_sha256=trial.identity()["plan_sha256"],
+                           pending=["fixture readiness", "physical observations"])
         batch.append(row)
     return dict(mode="offline", source=contract.EXIT_REVIEW_SOURCE, image=v5.BUILD[0], stamp=v5.BUILD[1],
                 recorder=5, admitted=False, cases=batch)
@@ -127,11 +125,7 @@ def _restore(events, case, record, clock):
     seq = record["sequence"]
     require(tx["seq"] == seq and tx["command"] == ["REFUEL_VACUUM_EXIT", record["restored"], 0, 0],
             "Wrong EXIT sequence or restored target")
-    if case == "D03":
-        dry_exit.check_order(rows, seq)
-        require(all(e["Refuel_width"] == 3000 for e in events
-                    if "cmd_depth" in e and e["case"] in ("enable-both", "vacuum", "restore", "stop")),
-                "Saved width changed during direct recovery")
+    # The D03 app trial checks saved width and retirement before this clock comparison.
     rate, origin_min, origin_max = clock
     # The 85 ms status observation budget is on the Pi, not the MCU.
     request = record["request_ms"]
@@ -180,25 +174,9 @@ def _restore(events, case, record, clock):
     require(running == {True, False}, "No independent EXIT activity on both status streams")
 
 
-def _direct_check(run):
-    require(run.perf.starts == (0, 0) and run.stage("restore").command_sequences == (8, 9),
-            "Wrong direct restore or unexpected dispense")
-
-
 def _application(case, events, measured, drain):
-    if case == "D03":
-        plan = dry.plan(case)
-        spec = cases.Case(case, plan.fixture, dry.plan, _direct_check)
-        checks = app._analyze_steps(events, None, tuple(stage.expected for stage in plan.stages))
-        vacuum = next(stage for stage in plan.stages if stage.expected.name == "vacuum")
-        dwell = dry_checks.measured_hold(vacuum, [e for e in events if e["case"] == "vacuum"], 7)
-    else:
-        trial = _trial(case)
-        spec, plan, checks = trial.case, trial.plan, trial.confirm(events)
-    result = assess_app_capture(case, events, measured, drain, spec, plan, checks)
-    if case == "D03":
-        result.update(dwell=dwell, pending="Fixture, physical response and independent travel evidence")
-    return result
+    trial = _trial(case)
+    return assess_app_capture(case, events, measured, drain, trial.case, trial.plan, trial.confirm(events))
 
 
 def assess_app_capture(case, events, measured, drain, spec, plan, checks):
@@ -211,6 +189,8 @@ def assess_app_capture(case, events, measured, drain, spec, plan, checks):
         record = measured["sessions"][1]["vacuum_exit"]
         _restore(events, case, record, clock)
         result["exit"] = record
+    if case == "D03":
+        result["dwell"] = next(c for c in checks if c["name"] == "vacuum")["details"]["dwell"]
     return result
 
 

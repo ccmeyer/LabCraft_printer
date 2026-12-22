@@ -1,10 +1,10 @@
-"""D01 and D02 on one monitored application connection. No transport or device imports."""
+"""Monitored dry regulator trials. No transport or device imports."""
 from dataclasses import replace
 
 from tools import hil_pilot_contract as contract
 from .. import app_pressure_report as app
 from ..app_mcu_report import STATUS_FIELDS, evidence_bytes
-from . import attended, cases, dry, replay
+from . import attended, cases, dry, dry_checks, dry_exit, replay
 from .batch import require
 from .dry_cadence import STATUS_SLOT_NS, WorkingHoldCadence
 
@@ -16,20 +16,27 @@ def check_dry_regulators(run):
 
 
 class DryCase(cases.Case):
+    profile = "D01+D02"
+
     def plan(self):
-        return replace(self.recipe("D01+D02"), action=self.action)
+        return replace(self.recipe(self.profile), action=self.action)
 
 
-class DryTrial(attended.Trial):
+class BoundDryTrial(attended.Trial):
     def identity(self):
         return dict(super().identity(), plan_sha256=dry.plan_digest(self.plan))
 
     def require_binding(self, binding):
         super().require_binding(binding)
         plan = binding["plan"]
-        require(plan.get("profile") == "d12" and plan["admitted"] is True
-                and evidence_bytes(plan) == evidence_bytes(contract.app_plan(plan["candidate"], "d12"))
-                and plan["items"][0]["hil"] == self.identity(), "Dry case requires the reviewed D12 session")
+        profile = self.profile
+        require(plan.get("profile") == profile and plan["admitted"] is True
+                and evidence_bytes(plan) == evidence_bytes(contract.app_plan(plan["candidate"], profile))
+                and plan["items"][0]["hil"] == self.identity(), "Dry case requires the reviewed " + profile + " session")
+
+
+class DryTrial(BoundDryTrial):
+    profile = "d12"
 
     def confirm(self, events):
         # The queue verifier has no immediate controls. Verify them separately
@@ -71,6 +78,56 @@ def trial():
             and sum(len(s.expected.commands) for s in plan.stages) == 28,
             "Changed dry sequence or budget")
     return DryTrial(case, plan)
+
+
+def check_dry_vacuum(run):
+    require(run.perf.starts == (0, 0) and run.stage("restore").command_sequences == (8, 9)
+            and run.stage("stop").command_sequences == (10, 11), "Wrong direct restore or unexpected dispense")
+
+
+class VacuumCase(DryCase):
+    profile = "D03"
+
+
+def vacuum_status(name, row):
+    if "cmd_depth" in row:
+        # -2 psi is outside the unsigned telemetry scale. Stop on reported
+        # refuel pressure at the v5 vacuum floor (-1.6 psi) or either +5 psi
+        # limit. Print has no vacuum step and retains the ordinary low rail.
+        require(1200 <= row["Pressure_P"] < 6007 and 240 < row["Pressure_R"] < 6007,
+                "D03 reported pressure outside fixture bounds")
+        require(row["drop_total"] == row["drop_remain"] == 0, "Unexpected dispense")
+        if name in ("enable-both", "vacuum", "restore", "stop"):
+            require(row["Refuel_width"] == 3000, "Lost saved refuel width")
+
+
+class VacuumTrial(BoundDryTrial):
+    profile = "d03"
+
+    def confirm(self, events):
+        checks = app._analyze_steps(events, self.case.action, self.steps)
+        replay.app_observations(self.plan, events, checks)
+        for row in events:
+            if row["kind"] == "status":
+                vacuum_status(row["case"], row)
+        dry_exit.check_order([e for e in events if e["case"] == "restore"], 9)
+        vacuum = next(stage for stage in self.plan.stages if stage.expected.name == "vacuum")
+        dwell = dry_checks.measured_hold(vacuum, [e for e in events if e["case"] == "vacuum"], 7)
+        next(c for c in checks if c["name"] == "vacuum")["details"]["dwell"] = dwell
+        return checks
+
+
+def vacuum_trial():
+    action = contract.APP_CASES["d03"]
+    case = VacuumCase("dry-vacuum", "rated dry vacuum fixture", dry.plan, check_dry_vacuum, action)
+    plan = case.plan()
+    require(__debug__ and action == "attended-dry-vacuum" and plan.fixture == case.fixture
+            and dry.plan_digest(plan) == contract.APP_PLAN_SHA256["d03"]
+            and len(plan.stages) == 6 and sum(s.expected.timeout for s in plan.stages) == 213
+            and sum(len(s.expected.commands) for s in plan.stages) == 11
+            and plan.stages[3].hold_s == 60 and not any(s.pause_correction for s in plan.stages),
+            "Changed D03 sequence or budget")
+    return VacuumTrial(case, plan)
 
 
 def _retired(e, seq):

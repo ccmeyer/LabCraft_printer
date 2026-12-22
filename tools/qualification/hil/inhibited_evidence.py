@@ -219,7 +219,7 @@ def verify_observer(item, *, profile=None):
             <= observer["started"] + lifetime, "Invalid CP2102 observer lifetime")
     if profile == contract.C02_SUITE:
         check_c02_diagnostics(diagnostics)
-    elif profile in contract.APP_CASES or profile == "d03":
+    elif profile in contract.APP_CASES:
         check_app_diagnostics(diagnostics, profile)
     else:
         require(not diagnostics, "Unexpected passive CP2102 diagnostics")
@@ -437,7 +437,7 @@ def replay(remote, plan, session, operator, released_state):
     pair = remote[key]
     if app_scope:
         require(remote["action"] == "attended-" + app_scope and pair["flash_count"] == 0
-                and {"attended_c02", "attended_c03", "attended_c04", "attended_d12", "production_service",
+                and {"attended_c02", "attended_c03", "attended_c04", "attended_d12", "attended_d03", "production_service",
                      "attended_startup", "attended_sustained"}.intersection(remote) == {key},
                 "Mixed standalone app session")
     parent = pair["parent"]

@@ -1,11 +1,10 @@
-"""Independent replay of synthetic dry runs. No Qt, device or operator authority."""
+"""Dry replay and monitored vacuum dwell. No Qt, device or operator authority."""
 
 from .. import app_pressure_report as app
 from ..app_mcu_report import STATUS_FIELDS, evidence_bytes
 from . import dry, dry_exit
 from .batch import require
 from .dry_cadence import STATUS_SLOT_NS, WorkingHoldCadence
-from .evidence import _load
 from .replay import app_observations
 
 
@@ -69,6 +68,17 @@ def settled(stage, rows, seq):
     require(app.settled(stage.expected, frames, seq, None), "Unsettled " + stage.expected.name)
 
 
+def _hold_sample(step, row, seq):
+    require(all(row[k] == seq for k in STATUS_FIELDS[1:5]), "Stale dwell sequence")
+    if "cmd_depth" in row:
+        require(app.empty(row) and (row["Tar_print"], row["Tar_refuel"]) == step.targets
+                and abs(row["Pressure_P"] - step.targets[0]) <= 44
+                and abs(row["Pressure_R"] - step.targets[1]) <= (120 if step.name == "vacuum" else 44),
+                "Pressure outside hold band")
+    else:
+        require(row["print_active"] == row["refuel_active"] == 1, "Regulation interrupted during hold")
+
+
 def hold_samples(step, frames, seq, *, stationary=True):
     pressure, position = _chunks(frames)
     require(min(len(pressure), len(position)) >= 3, "Insufficient dwell samples")
@@ -81,16 +91,11 @@ def hold_samples(step, frames, seq, *, stationary=True):
             if row["kind"] == "status":
                 cadence.observe(row)
     for chunk in (pressure, position):
-        require(all(all(e[k] == seq for k in STATUS_FIELDS[1:5]) for e in chunk), "Stale dwell sequence")
+        for row in chunk:
+            _hold_sample(step, row, seq)
         if not working:
             require(all(0 < b["at_ns"] - a["at_ns"] <= STATUS_SLOT_NS for a, b in zip(chunk, chunk[1:])),
                     "Dwell sample gap")
-    require(all(app.empty(e) and (e["Tar_print"], e["Tar_refuel"]) == step.targets
-                and abs(e["Pressure_P"] - step.targets[0]) <= 44
-                and abs(e["Pressure_R"] - step.targets[1]) <= (120 if step.name == "vacuum" else 44)
-                for e in pressure), "Pressure outside hold band")
-    require(all(e["print_active"] == e["refuel_active"] == 1 for e in position),
-            "Regulation interrupted during hold")
     if stationary:
         require(len({(e["P"], e["R"]) for e in position}) == 1, "Unexpected travel during synthetic hold")
     return pressure, position
@@ -103,22 +108,56 @@ def _hold(stage, rows, seq):
     return _hold_summary(stage, rows, pressure, position)
 
 
+class VacuumHold:
+    """Same single, non-restarting dwell on the worker and in measured replay."""
+
+    def __init__(self, stage, seq):
+        from collections import deque
+        self.stage, self.seq = stage, seq
+        self.begin = self.ack = self.ready = None
+        self.recent = (deque(maxlen=3), deque(maxlen=3))
+        self.cadence = WorkingHoldCadence()
+        self.pressure, self.position = [], []
+
+    def observe(self, row):
+        now = row["at_ns"]
+        if row["kind"] == "tx":
+            require(row["seq"] == self.seq and self.begin is None, "Wrong vacuum entry")
+            self.begin = now
+        elif row["kind"] == "accepted":
+            require(row["seq"] == self.seq and self.begin is not None and self.ack is None,
+                    "Unexpected vacuum acknowledgment")
+            self.ack = now
+        elif row["kind"] == "status" and self.ack is not None and now > self.ack:
+            if self.ready is not None:
+                self._sample(row)
+                return
+            self.recent[int("P" in row)].append(row)
+            if min(map(len, self.recent)) < 3:
+                return
+            samples = sorted((*self.recent[0], *self.recent[1]), key=lambda e: e["at_ns"])
+            if app.settled(self.stage.expected, samples, self.seq, None):
+                require(now - self.begin <= (self.stage.expected.timeout - self.stage.hold_s) * 10**9,
+                        "Late settling before dwell")
+                self.ready = now
+                for sample in samples:
+                    self._sample(sample)
+
+    def _sample(self, row):
+        self.cadence.observe(row)
+        _hold_sample(self.stage.expected, row, self.seq)
+        (self.pressure if "cmd_depth" in row else self.position).append(row)
+
+    def finished(self):
+        return (self.ready is not None and min(self.cadence.last.values()) - self.ready >= self.stage.hold_s * 10**9)
+
+
 def measured_hold(stage, rows, seq):
-    """Start once at the first confirmed plateau. Preserve subsequent deviations."""
-    from collections import deque
-    recent = (deque(maxlen=3), deque(maxlen=3))
-    ack, = [e for e in rows if e["kind"] == "accepted"]
-    for e in rows:
-        if e["at_ns"] <= ack["at_ns"] or e["kind"] != "status":
-            continue
-        recent[int("P" in e)].append(e)
-        if min(map(len, recent)) < 3:
-            continue
-        if app.settled(stage.expected, sorted((*recent[0], *recent[1]), key=lambda row: row["at_ns"]), seq, None):
-            begin = min(chunk[0]["at_ns"] for chunk in recent)
-            samples = [row for row in rows if row["at_ns"] >= begin]
-            return _hold_summary(stage, rows, *hold_samples(stage.expected, samples, seq, stationary=False))
-    raise ValueError("No confirmed vacuum plateau")
+    hold = VacuumHold(stage, seq)
+    for row in rows:
+        hold.observe(row)
+    require(hold.ready is not None, "No confirmed vacuum plateau")
+    return _hold_summary(stage, rows, hold.pressure, hold.position)
 
 
 def _hold_summary(stage, rows, pressure, position):
@@ -218,6 +257,7 @@ def replay(profile, folder):
                   inputs={}, status="failed", physical_qualification=False)
     try:
         recipe = dry.plan(profile)
+        from .evidence import _load
         saved = _load(folder / "dry.json", report)
         events = saved.pop("events")
         exit_record = None

@@ -40,10 +40,13 @@ class Trial:
 
 
 def monitored(action):
-    """The D12 worker is exclusive to the monitored owner, never the standalone pressure permit."""
+    """Dry workers are exclusive to the monitored owner, never the standalone pressure permit."""
     if action == "attended-dry-regulators":
         from .dry_session import trial
         return trial()
+    if action == "attended-dry-vacuum":
+        from .dry_session import vacuum_trial
+        return vacuum_trial()
     return select(action)
 
 

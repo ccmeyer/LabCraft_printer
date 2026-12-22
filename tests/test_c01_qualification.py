@@ -280,7 +280,7 @@ def test_c01_pin_never_enables_open_air_apps_or_standalone_service(rig, pilot):
     assert preview["reviewed_image"] and not preview["admitted"]
 
 
-@pytest.mark.parametrize("scope", ["c01", "c02", "c03", "c04", "d12"])
+@pytest.mark.parametrize("scope", ["c01", "c02", "c03", "c04", "d12", "d03"])
 def test_main_policy_is_closed_before_any_connection(scope, monkeypatch, tmp_path):
     monkeypatch.setattr(contract, "C01_PARENT", None)
     monkeypatch.setattr(runner.contract, "C01_PARENT", None)
@@ -290,6 +290,7 @@ def test_main_policy_is_closed_before_any_connection(scope, monkeypatch, tmp_pat
         monkeypatch.setattr(module, "C03_PARENT", None)
         monkeypatch.setattr(module, "C04_PARENT", None)
         monkeypatch.setattr(module, "D12_PARENT", None)
+        monkeypatch.setattr(module, "D03_PARENT", None)
     assert contract.INHIBITED_PARENT is None
     head = firmware._git_text(firmware.REPO_ROOT, "rev-parse", "HEAD")
     monkeypatch.setattr(runner, "execute", lambda *a, **kw: pytest.fail("unexpected bench operation"))
@@ -300,7 +301,7 @@ def test_main_policy_is_closed_before_any_connection(scope, monkeypatch, tmp_pat
     assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize("scope", ["c01", "c02", "c03", "c04", "d12"])
+@pytest.mark.parametrize("scope", ["c01", "c02", "c03", "c04", "d12", "d03"])
 def test_current_checkout_preview_uses_only_the_reviewed_stage(monkeypatch, tmp_path, capsys, scope):
     head = firmware._git_text(firmware.REPO_ROOT, "rev-parse", "HEAD")
     raw = firmware._git_bytes(firmware.REPO_ROOT, f"{head}:{firmware.ARTIFACT_RELATIVE_PATH}")
@@ -310,7 +311,7 @@ def test_current_checkout_preview_uses_only_the_reviewed_stage(monkeypatch, tmp_
     result = runner.main(["--pi-host", "offline.invalid", "--run-id", str(uuid4()),
                           "--output-root", str(tmp_path), f"--{scope}-candidate", head, "--dry-run"])
     pins = dict(c01=contract.C01_PARENT, c02=contract.C02_PARENT, c03=contract.C03_PARENT,
-                c04=contract.C04_PARENT, d12=contract.D12_PARENT)
+                c04=contract.C04_PARENT, d12=contract.D12_PARENT, d03=contract.D03_PARENT)
     parent = pins.pop(scope)
     other = any(pins.values())
     if not dirty and other and digest == contract.C01_IMAGE:
@@ -334,6 +335,9 @@ def test_current_checkout_preview_uses_only_the_reviewed_stage(monkeypatch, tmp_
             assert preview["prior"] == contract.C02_PRIOR and preview["generations_per_boot"] == 3
         if scope == "c03":
             assert preview["prior"] == contract.C03_PRIOR and preview["generations_per_boot"] == 3
+        if scope == "d03":
+            assert preview["prior"] == contract.D03_PRIOR and preview["generations_per_boot"] == 3
+            assert preview["items"][0]["hold_s"] == 60
         if scope == "d12":
             assert preview["prior"] == contract.D12_PRIOR and preview["generations_per_boot"] == 3
         if scope == "c04":
@@ -344,7 +348,7 @@ def test_current_checkout_preview_uses_only_the_reviewed_stage(monkeypatch, tmp_
 
 def test_c01_v5_pin_is_exclusive_even_with_matching_stamp(monkeypatch):
     image = dict(sha256=contract.EXIT_REVIEW_BUILD[0], build_stamp=contract.EXIT_REVIEW_BUILD[1])
-    for key in ("INHIBITED", "C01", "C02", "C03", "C04", "D12"):
+    for key in ("INHIBITED", "C01", "C02", "C03", "C04", "D12", "D03"):
         monkeypatch.setattr(contract, key + "_PARENT", None)
     assert contract.inhibited_plan(image, c01=True)["reviewed_image"]
     assert not contract.inhibited_plan(image, c01=True)["admitted"]
@@ -354,7 +358,7 @@ def test_c01_v5_pin_is_exclusive_even_with_matching_stamp(monkeypatch):
     assert contract.service_image_allowed(image["sha256"], c01=True)
     for changed in (dict(image, sha256=contract.V4_IMAGE), dict(image, build_stamp=contract.V4_STAMP)):
         assert not contract.inhibited_plan(changed, c01=True)["reviewed_image"]
-    for key in ("INHIBITED", "C02", "C03", "C04", "D12"):
+    for key in ("INHIBITED", "C02", "C03", "C04", "D12", "D03"):
         with monkeypatch.context() as patch:
             patch.setattr(contract, key + "_PARENT", "2"*40)
             assert not contract.inhibited_plan(image, c01=True)["admitted"]
@@ -362,8 +366,8 @@ def test_c01_v5_pin_is_exclusive_even_with_matching_stamp(monkeypatch):
             patch.setattr(contract, "C01_PARENT", None)
             args = {} if key == "INHIBITED" else {"c02": True} if key == "C02" else {"app_scope": key.lower()}
             other = contract.qualification_plan(image, **args)
-            assert other["admitted"] is (key in ("C02", "C03", "C04", "D12"))
-            assert other["reviewed_image"] is (key in ("C02", "C03", "C04", "D12"))
+            assert other["admitted"] is (key in ("C02", "C03", "C04", "D12", "D03"))
+            assert other["reviewed_image"] is (key in ("C02", "C03", "C04", "D12", "D03"))
 
 
 @pytest.mark.parametrize("change", ["application", "unrelated", "tagged", "merge"])

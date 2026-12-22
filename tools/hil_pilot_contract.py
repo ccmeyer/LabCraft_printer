@@ -137,7 +137,8 @@ def pressure_profile(action, image, *, production_service=False):
             or (action == "attended-c02" and image == C01_IMAGE and c02_image_ready())
             or (action == "attended-c03" and image == C01_IMAGE and c03_image_ready())
             or (action == "attended-c04" and image == C01_IMAGE and c04_image_ready())
-            or (action == "attended-d12" and image == C01_IMAGE and d12_image_ready())):
+            or (action == "attended-d12" and image == C01_IMAGE and d12_image_ready())
+            or (action == "attended-d03" and image == C01_IMAGE and d03_image_ready())):
         version = 3 if image == INHIBITED_IMAGE else C01_RECORDER if image == C01_IMAGE else V4_RECORDER
         return dict(cp2102_capture=True, recorder_version=version,
                     candidate_waits_for_idle_status=True)
@@ -227,8 +228,10 @@ def app_pressure_preview(action, image):
 
 
 C02_CONFIRMATION = "I authorize a read-only watchdog option check and one attended open-air C02 at 20 Hz on LC-001"
-APP_CASES = {"c03": "attended-startup", "c04": "attended-sustained", "d12": "attended-dry-regulators"}
+APP_CASES = {"c03": "attended-startup", "c04": "attended-sustained", "d12": "attended-dry-regulators",
+             "d03": "attended-dry-vacuum"}
 APP_PLAN_SHA256 = {
+    "d03": "2d79184f6f98b1e245876ee771e5f63a43e0fa94f45f002a6b6bd28b72e93dac",
     "d12": "78558cfbc1802a8d2683395e35ac4bf1b6830ff31c0c0fac79e1440662903cab",
     "c03": "580a74f615e576beb1396fa7fde3c2207e64c97304b27213f2c017cda698f9d2",
     "c04": "d08b6c7ce082e6998cc5243d12750fa3ecedca08178c2b92aecc15ed4ed91ee6",
@@ -237,6 +240,7 @@ APP_OBSERVER_S = 1150
 D12_WORKER_S = 450  # 375 s of stages plus connection, shutdown and process overhead.
 D12_OBSERVER_S = 1260
 APP_CONFIRMATIONS = {
+    "d03": "I authorize a read-only watchdog option check and one attended D03 dry refuel vacuum hold at -1 psi for 60 seconds on LC-001",
     "d12": "I authorize a read-only watchdog option check and one attended dry D01 and D02 session with setpoints up to 4.5 psi on LC-001",
     "c03": "I authorize a read-only watchdog option check and one attended C03 startup and dry refuel vacuum to -1 psi on LC-001",
     "c04": "I authorize a read-only watchdog option check and one attended 200-pair open-air C04 at 20 Hz on LC-001",
@@ -310,7 +314,7 @@ INHIBITED_STAMP = "Dec 20 2026 19:05:21"
 RETIRED_INHIBITED_IMAGE = "fe1853709d5446168c7cc971f924eb096fccabffb8320e418ab81f6a2f3bf450"
 # HIL-8E.1 review artifact. Deny standalone use even if someone stages the bytes.
 POWERED_REVIEW_IMAGE = "98add47a9cb75a89155df721acc362e3ee2f2c4a71beb5ed35c8f34c196103a0"
-# Both supervisors import the same C01 through C04 and D12 build identity. A digest
+# Both supervisors import the same C01 through C04, D12 and D03 build identity. A digest
 # reservation denies use even when a generic pilot only asks for a stamp.
 EXIT_REVIEW_SOURCE = "3b7358cb12d4db85c6889f532e533aa055850aa9"
 EXIT_REVIEW_BUILD = ("fdec9d56d483e17f7916ed31874b69fed0072e0ebe898b3b78354057d548e58a",
@@ -336,6 +340,7 @@ C02_PARENT = None
 C03_PARENT = None
 C04_PARENT = None
 D12_PARENT = None
+D03_PARENT = None
 # HIL-9J owner-reviewed timing flags. This record never replaces the original
 # v4 rejected-sample review used by the historical app chain below.
 C03_PRIOR = dict(session="7d5d5c0f-fc74-4fdf-9486-388fbac4a80d",
@@ -398,6 +403,16 @@ D12_PRIOR = dict(session="29aba26c-a0ea-4213-b6f4-8eba7a4f30e6",
                  state="feb7e3a20291fc09ea845cf18080f48a51b947af7170dc420ee8923391a2e1e4",
                  replay="eec4089905940077c87401d82d613d908c23ba66f0522a23a2baa981843bf992",
                  service="cb40c0ee3dfc93cdece939c717a7092d044e8da44d40985a25b8e1ef9c9ceb6b")
+# HIL-9P closed D12. Owner accepted function with the host arrival flag preserved.
+D03_PRIOR = dict(session="3f1541cb-99fa-4c5a-9fb6-412ada997ce3",
+                 commit="783aa112689d6d57b581f4ab05b331f206a57281",
+                 image="fdec9d56d483e17f7916ed31874b69fed0072e0ebe898b3b78354057d548e58a",
+                 grant="6cc5e9631c3626d01b96ba88bbabd17290d0e88b29bddf7b82efbd50a28ac740",
+                 report="f8517dece2feab63ea0f3924f8f56fde7ce14c231cc24f3266ee028ce0c24619",
+                 receipt="013a088269ab8e6edc16ab4cdfdcc4a5e40be7b4caad546f753b2c666bd78e00",
+                 state="8f6cebe60c89d7eea0d05e881d9cdefcdeafbb99b2280e263b761b9a45f10ae9",
+                 replay="f8833044dd71e3f2dba7338b9bb8c22ba80c23e24045225ed5c5f9e6e97ea255",
+                 service="7c1f5a32bb9d57e5d2e5254c61dfda34aeecd6ff27a631229449432e06451ccc")
 # Never release the previous C01/C02 build to standalone pilots.
 RETIRED_C01_IMAGE = "3a57e9dea37aa0069d9163b4e644e7a6093f3bf7f0792c657468c3d57f29ef4e"
 # Bind powered review independently of future changes to the passive build.
@@ -451,13 +466,18 @@ def d12_image_ready():
             and D12_PRIOR.get("image") == C01_IMAGE)
 
 
+def d03_image_ready():
+    return (d12_image_ready() and isinstance(D03_PRIOR, dict)
+            and D03_PRIOR.get("image") == C01_IMAGE)
+
+
 def v4_image_ready():
     return V4_RECORDER == 4 and (V4_IMAGE, V4_STAMP) == SHUTDOWN_REVIEW_BUILD
 
 
 def reserved_message(digest):
     if digest == EXIT_REVIEW_BUILD[0]:
-        return "Pressure v5 is reserved for C01 through C04 and D12 qualification"
+        return "Pressure v5 is reserved for C01 through C04, D12 and D03 qualification"
     if digest == V4_IMAGE:
         return "Pressure image reserved for separately reviewed v4 qualification"
     if digest == RETIRED_C01_IMAGE:
@@ -642,11 +662,11 @@ def c02_preview(candidate):
 
 
 def app_parent(scope):
-    return {"c03": C03_PARENT, "c04": C04_PARENT, "d12": D12_PARENT}[scope]
+    return {"c03": C03_PARENT, "c04": C04_PARENT, "d12": D12_PARENT, "d03": D03_PARENT}[scope]
 
 
 def app_prior(scope):
-    return {"c03": C03_PRIOR, "c04": C04_PRIOR, "d12": D12_PRIOR}[scope]
+    return {"c03": C03_PRIOR, "c04": C04_PRIOR, "d12": D12_PRIOR, "d03": D03_PRIOR}[scope]
 
 
 def app_build(scope):
@@ -656,7 +676,7 @@ def app_build(scope):
 
 
 def app_image_ready(scope):
-    ready = {"c03": c03_image_ready, "c04": c04_image_ready, "d12": d12_image_ready}
+    ready = {"c03": c03_image_ready, "c04": c04_image_ready, "d12": d12_image_ready, "d03": d03_image_ready}
     return scope in ready and ready[scope]()
 
 
@@ -698,7 +718,23 @@ def app_plan(candidate, scope):
                 sequence=["verify reviewed predecessor and restoration", "watchdog option reads", "idle SAFE",
                           "app connect and home both regulators", work, "stop, shutdown and vent",
                           "same-boot SAFE witness and drain", "restore release + SAFE + independent status"])
-    if scope == "d12":
+    if scope == "d03":
+        identity.update(check="check_dry_vacuum")
+        plan.update(pairs=0,
+                    fixture=("Both regulators powered, free to home, switches released, initially ambient, "
+                             "dry refuel path approved for -1 psi for 60 s and direct return to +0.5 psi, "
+                             "sensor limits -2 to +5 psi, earlier refuel stop at reported -1.6 psi, "
+                             "no heads or reagent, empty gripper, "
+                             "unchanged wiring, sensors and CP2102, clear travel, safe reset and vent, "
+                             "no viewers, attended with E-stop"),
+                    sequence=["verify owner-reviewed D12 and restoration", "watchdog option reads", "idle SAFE",
+                              "home both, preset +0.75/+0.5 psi and 3000 us refuel width, enable",
+                              "Pull Back, hold settled -1 psi refuel with +0.75 psi print for 60 s",
+                              "Restore/Close, retire saved width then direct EXIT to +0.5 psi",
+                              "stop, shutdown and vent", "same-boot SAFE witness and drain",
+                              "restore release + SAFE + independent status"])
+        plan["items"][0].update(commands=11, controls=[], stages=6, stage_budget_s=213, hold_s=60)
+    elif scope == "d12":
         identity.update(revision=3, check="check_dry_regulators", check_revision=2)
         plan.update(pairs=0, observer_s=D12_OBSERVER_S,
                     fixture=("Both regulators powered, free to home, initially ambient, switches released, "
@@ -788,7 +824,7 @@ def idle_session_id(request):
 
 
 def requires_windows_heartbeat(request):
-    return request.get("action") in ("attended-2002", "attended-2104", "attended-c02", "attended-c03", "attended-c04", "attended-d12", "attended-regulators", *APP_PRESSURE) or bool(idle_session_id(request))
+    return request.get("action") in ("attended-2002", "attended-2104", "attended-c02", "attended-c03", "attended-c04", "attended-d12", "attended-d03", "attended-regulators", *APP_PRESSURE) or bool(idle_session_id(request))
 
 
 def candidate_grant(request, max_attempts):

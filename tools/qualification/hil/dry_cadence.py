@@ -1,4 +1,4 @@
-"""D02 working hold status timing. No recorder, file or transport imports."""
+"""D02 and D03 hold status timing. No recorder, file or transport imports."""
 from .batch import require
 
 # Status messages alternate pressure and position. Each stream has two
@@ -7,7 +7,7 @@ STATUS_SLOT_NS = 85_000_000
 
 
 class WorkingHoldCadence:
-    """Check D02 arrival order and both same-stream gaps, online or in replay."""
+    """Check alternating arrival order and both same-stream gaps, online or in replay."""
 
     def __init__(self):
         self.previous = None

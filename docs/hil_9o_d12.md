@@ -81,8 +81,7 @@ interval between two pressure reports. Require strictly increasing times,
 alternation and a maximum of two 85 ms slots per stream. Keep the combined
 85 ms review threshold, the 85 ms age limit on **each** latest report
 before either control, the settled band, retirement and firmware freshness
-checks. No sliding restart of the hold. D03 remains separate and still
-needs a vacuum dwell timing review before any physical adapter.
+checks. No sliding restart of the hold. [D03](hil_9q_d03.md) has a separate monitored dwell and direct return.
 
 [Recorder replay](../tools/qualification/hil/exit_evidence.py) checks
 entry SAFE, the application and closing SAFE on the same boot. Require

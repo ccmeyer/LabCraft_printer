@@ -65,7 +65,7 @@ def test_review_never_admits_or_inherits_prior_results(image):
 
 @pytest.mark.parametrize("kw", [
     {}, dict(production_service=True), dict(c01=True, production_service=True), dict(c02=True),
-    dict(app_scope="c03"), dict(app_scope="c04"), dict(app_scope="d12"), dict(pressure_trains=1),
+    dict(app_scope="c03"), dict(app_scope="c04"), dict(app_scope="d12"), dict(app_scope="d03"), dict(pressure_trains=1),
 ])
 def test_fifth_recorder_is_never_a_generic_candidate(kw):
     image = b"[Perf] %u begin v=5 id=%lu\0" + IMAGE
@@ -80,6 +80,7 @@ def test_digest_protects_ordinary_roundtrip_and_release(monkeypatch):
     monkeypatch.setattr(contract, "C03_PARENT", None)
     monkeypatch.setattr(contract, "C04_PARENT", None)
     monkeypatch.setattr(contract, "D12_PARENT", None)
+    monkeypatch.setattr(contract, "D03_PARENT", None)
     image_hash = contract.EXIT_REVIEW_BUILD[0]
     assert contract.reserved_pair_image(image_hash)
     assert "v5" in contract.reserved_message(image_hash)
@@ -224,6 +225,7 @@ def test_one_independent_rate_for_vent_and_exit(rate):
     actual, lo, hi = candidate._app_clock(events, middle, "C04")
     assert lo <= hi and actual == pytest.approx(rate, abs=0.00002)
     assert candidate._app_clock(events, middle, "D01+D02")[0] == actual
+    assert candidate._app_clock(events, middle, "D03")[0] == actual
     assert events == original
     events.insert(202, dict(kind="tx", seq=13, at_ns=events[0]["at_ns"]+10_000_000_000))
     for e in events[203:]:
@@ -251,7 +253,7 @@ def test_cross_clock_comparison_cannot_fit_arbitrary_evidence(fault):
     elif fault == "late":
         middle["shutdown"]["ports"][1]["close_us"] += 40_000
     with pytest.raises(ValueError, match="clock|status span"):
-        candidate._app_clock(events, middle, "D03" if fault == "other" else "C04")
+        candidate._app_clock(events, middle, "unknown" if fault == "other" else "C04")
 
 
 def test_offline_cli(image, collect, tmp_path, monkeypatch, capsys):

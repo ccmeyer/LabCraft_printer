@@ -90,6 +90,107 @@ class PressureMachine(_StageMachine):
         self.plan = iter(report.steps(action))
 
 
+class RecoveryDialog:
+    """Use the application callbacks for both offscreen simulation and the D03 worker."""
+
+    def __init__(self):
+        self.dialog = None
+
+    def dispatch(self, controller, name):
+        if name == "preset":
+            return (controller.set_absolute_print_pressure(0.75)
+                    and controller.set_absolute_refuel_pressure(0.5)
+                    and controller.set_refuel_pulse_width(3000))
+        if name == "vacuum":
+            from CalibrationClasses.View import PrinterHeadRecoveryDialog
+            self.dialog = PrinterHeadRecoveryDialog(None, controller.model, controller)
+            self.dialog.open()
+            return
+        if name == "restore":
+            if not self.ready("vacuum"):
+                raise ValueError("Pull Back inactive at Restore/Close")
+            return self.dialog.accept()
+        if name not in ("home", "enable-both", "stop"):
+            raise ValueError("Unexpected D03 stage")
+        return issue(controller, name)
+
+    def ready(self, name):
+        dialog = self.dialog
+        if dialog is not None and dialog._phase == "blocked":
+            raise ValueError(dialog.status_label.text())
+        if name == "vacuum":
+            if not dialog.isVisible():
+                raise ValueError("Pull Back closed before Restore/Close")
+            return dialog._phase == "active"
+        if name == "restore":
+            if dialog.isVisible():
+                return False
+            if dialog.result() != dialog.DialogCode.Accepted:
+                raise ValueError("Restore/Close refused")
+        return True
+
+    def dispose(self):
+        if self.dialog is not None:
+            self.dialog.hide()
+            self.dialog.deleteLater()
+
+
+class VacuumMachine(_StageMachine):
+    """One queued D03 trial. No immediate controls or ambient staging."""
+
+    def __init__(self, *args, **kwargs):
+        from .hil.dry_session import vacuum_trial
+        super().__init__(*args, **kwargs)
+        self.trial = vacuum_trial()
+        self.plan = iter(self.trial.steps)
+        self.hold = None
+
+    def arm(self, step):
+        from .hil.dry_checks import VacuumHold
+        super().arm(step)
+        self.hold = VacuumHold(self.trial.plan.stages[3], 7) if step.name == "vacuum" else None
+
+    def _write_frame(self, frame):
+        # Restore/Close issues EXIT inside processEvents. Check retirement
+        # before that callback can send, as well as in independent replay.
+        if frame[2] == mcu.CMD_MAP["REFUEL_VACUUM_EXIT"]:
+            from .hil.dry_exit import width_retired
+            from .hil.dry_session import vacuum_status
+            try:
+                rows = [e for e in self.trace.events if e["case"] == "restore"]
+                ack, = [e for e in rows if e["kind"] == "accepted" and e["seq"] == 8]
+                frames = [e for e in rows if e["kind"] == "status"]
+                for row in frames:
+                    report.check_status(row, self._regulator_session)
+                    vacuum_status("restore", row)
+                width_retired(frames, 8, ack["at_ns"])
+            except Exception as exc:
+                self.trace.fail(exc)
+                raise
+        return super()._write_frame(frame)
+
+    def observe(self, event):
+        from .hil.dry_session import vacuum_status
+        if event["kind"] == "status":
+            vacuum_status(event["case"], event)
+        if self.hold is not None and event["case"] == "vacuum":
+            self.hold.observe(event)
+
+
+def run_vacuum(machine, controller, trace, permit):
+    from .hil.inhibited import ServicePermit
+    if not isinstance(permit, ServicePermit) or not isinstance(machine, VacuumMachine):
+        raise ValueError("Missing monitored D03 worker or permit")
+    trial = machine.trial
+    trial.require_binding(permit.binding)
+    recovery = RecoveryDialog()
+    try:
+        return _run_steps(machine, controller, trace, permit, trial.case.action, trial.steps,
+                          recovery.dispatch, recovery=recovery)
+    finally:
+        recovery.dispose()
+
+
 class DryMachine(_StageMachine):
     """Only the monitored D12 permit may exercise these additional control writes."""
 
@@ -189,7 +290,7 @@ def run_pressure(machine, controller, trace, permit):
     return _run_steps(machine, controller, trace, permit, action, trial.steps, issue)
 
 
-def _run_steps(machine, controller, trace, permit, action, plan, dispatch):
+def _run_steps(machine, controller, trace, permit, action, plan, dispatch, *, recovery=None):
     """The machine independently admits each step and checks every outbound frame."""
     def wait(step, start, deadline):
         monitor = machine.monitor if isinstance(machine, DryMachine) else None
@@ -207,6 +308,8 @@ def _run_steps(machine, controller, trace, permit, action, plan, dispatch):
             while cursor < len(trace.events):
                 e = trace.events[cursor]
                 cursor += 1
+                if recovery is not None:
+                    machine.observe(e)
                 watched = monitor is not None and e["case"] == step.name
                 if watched:
                     monitor.observe(e, machine._regulator_session)
@@ -225,6 +328,8 @@ def _run_steps(machine, controller, trace, permit, action, plan, dispatch):
                 elif e["kind"] == "accepted":
                     acks.append(e["seq"])
                     frames.clear()
+            if recovery is not None:
+                dialog_ready = recovery.ready(step.name)
             first = machine.sent - len(step.commands) + 1
             if not machine.expected and acks != list(range(first, first + len(acks))):
                 raise ValueError("Unexpected pressure acknowledgment")
@@ -234,6 +339,7 @@ def _run_steps(machine, controller, trace, permit, action, plan, dispatch):
                 continue
             if (machine._transport_ready and not machine.expected and not machine.command_queue.queue
                     and len(acks) == len(step.commands) and (monitor is None or monitor.finished())
+                    and (recovery is None or (dialog_ready and (machine.hold is None or machine.hold.finished())))
                     and report.settled(step, frames, machine.sent, action)):
                 report.check_window(step, frames)
                 return

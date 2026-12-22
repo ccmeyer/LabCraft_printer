@@ -1622,8 +1622,9 @@ The installed helper and recorder image are unchanged.
 
 [HIL-9C](../tools/qualification/hil/README.md#d03-vacuum-recovery-replay)
 adds a Windows-only D03 revision. The synthetic EXIT record belongs to
-the offline capture. Pressure v4 does not provide this record. D03 has
-no Pi action and cannot be appended to D12 or credited from C03.
+the offline capture. Pressure v4 does not provide this record. The monitored
+D03 action below requires Pressure v5 and cannot be appended to D12 or
+credited from C03.
 
 ### Combined D01 and D02 on LC-001
 
@@ -1675,6 +1676,38 @@ boot. A reboot, later session or changed state requires review.
 
 The [D12 evidence notes](../tools/qualification/hil/README.md#monitored-d01-and-d02)
 describe the limits of serial observations. D03 remains separate.
+
+### D03 dry vacuum hold on LC-001
+
+[HIL-9Q](hil_9q_d03.md) uses the same reviewed v5 image and single-app
+workflow with one Recovery dialog session. The integration pin stays empty.
+
+1. Verify the exact closed D12 review, receipt, unchanged released state
+   and current Pi boot. A later session, reboot or mismatch requires review.
+   Require owner approval of the binary-only parent before setting
+   `D03_PARENT` in a one-line child on the dedicated bench branch.
+   Keep every other pin empty. Check C01–C04, D12, D03 and inhibited-pair
+   previews before and after pinning. Only the pinned D03 may admit.
+2. With publication and shared checkout permission, use the same inhibited
+   preflight as D12. Verify the immediate predecessor read-only, run Status,
+   Sync, Validate and the host lock and CP2102 trial. Confirm normal access.
+3. Confirm a fresh operator, the physical check above and the
+   [dry fixture limits](hil_9q_d03.md#fixture-and-pressure-limits).
+   Observe both syringes and venting. Stay through restoration. The
+   operator sentence for one run is
+   `I authorize a read-only watchdog option check and one attended D03 dry refuel vacuum hold at -1 psi for 60 seconds on LC-001`.
+4. Use the timed runner with `--d03-candidate` on the approved tip,
+   confirmed Pi connection, unique session ID, external evidence,
+   operator, fresh confirmation, expiry and `--execute`. The corresponding
+   PowerShell action is `Attended-D03`. The 45 minutes include ten minutes
+   reserved for recovery. Verify the predecessor again under lock, two
+   read-only watchdog samples, conditional installation, entry SAFE, D03,
+   same-boot SAFE witness and debug drain. A refusal can require release
+   recovery. Do not repeat, reset between stages or substitute another case.
+5. Require v1.3.1 restoration, SAFE 30/30, restored access, unchanged
+   protected state and independent Status. Retain the journal, timings,
+   app UART and diagnostic bytes, v5 capture, D03 replay, release evidence
+   and operator observations. Preserve timing flags for owner review.
 
 <a id="standalone-pressure-v4-apps-on-lc-001"></a>
 

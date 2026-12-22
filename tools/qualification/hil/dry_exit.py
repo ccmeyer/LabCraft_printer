@@ -113,6 +113,12 @@ def check_observations(slots, request_fence, handoff_id, switch, motion, decisio
                 sample_ids=[s["id"] for s in slots], raw=[s["raw"] for s in slots])
 
 
+def width_retired(frames, seq, accepted, before=None):
+    require(any(accepted < e["at_ns"] and (before is None or e["at_ns"] < before)
+                and all(e[k] == seq for k in STATUS_FIELDS[1:5]) for e in frames),
+            "Exit preceded width completion")
+
+
 def check_order(rows, seq):
     """Check width retirement before the direct EXIT, independently of the observation clock."""
     tx_width, ack_width, tx_exit, ack_exit = [e for e in rows if e["kind"] != "status"]
@@ -122,9 +128,7 @@ def check_order(rows, seq):
             and tx_exit["command"] == ["REFUEL_VACUUM_EXIT", app.REFUEL, 0, 0],
             "Wrong Restore/Close commands")
     frames = [e for e in rows if e["kind"] == "status"]
-    require(any(ack_width["at_ns"] < e["at_ns"] < tx_exit["at_ns"]
-                and all(e[k] == seq - 1 for k in STATUS_FIELDS[1:5]) for e in frames),
-            "Exit preceded width completion")
+    width_retired(frames, seq - 1, ack_width["at_ns"], tx_exit["at_ns"])
     return ack_exit["at_ns"], frames
 
 

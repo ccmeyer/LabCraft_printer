@@ -583,6 +583,7 @@ def main(argv=None):
     candidates.add_argument("--c01-candidate", help="One motor-inhibited C01 suite at the reviewed Pressure v5 bench HEAD")
     candidates.add_argument("--c03-candidate", help="One monitored v5 startup and dry vacuum at the reviewed HEAD")
     candidates.add_argument("--d12-candidate", help="One combined dry D01/D02 app on the reviewed Pressure v5 image")
+    candidates.add_argument("--d03-candidate", help="One dry 60 s Pull Back and direct Restore/Close on Pressure v5")
     candidates.add_argument("--c04-candidate", help="One monitored v5 200-pair command after reviewed C03")
     candidates.add_argument("--c02-candidate", help="One attended open-air C02 at the reviewed Pressure v5 bench HEAD")
     candidates.add_argument("--inhibited-pair-candidate", help="Two motor-inhibited suites on the reviewed Pressure v3 bench HEAD only.")

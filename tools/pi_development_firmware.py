@@ -436,7 +436,7 @@ def inhibited_observer_preflight(commit, checkout):
     if not pins:
         check_inhibited_stage(development, commit, git_text, image=image)
     else:
-        # C01 through C04 and D12 use identical bytes. Only an exclusive pin selects the workflow.
+        # C01 through C04, D12 and D03 use identical bytes. Only an exclusive pin selects the workflow.
         scope = pins[0]
         expected = app_build(apps[0])[0] if apps else INHIBITED_IMAGE if scope == "pair" else C01_IMAGE
         if len(pins) != 1 or image != expected:
@@ -2290,6 +2290,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--app-mcu-id", help="Single-use attended app-to-MCU suite UUID")
     parser.add_argument("--attended-c03-id", help="Single use startup qualification UUID")
     parser.add_argument("--attended-d12-id", help="Single use D01 and D02 dry regulator UUID")
+    parser.add_argument("--attended-d03-id", help="Single use dry D03 vacuum hold UUID")
     parser.add_argument("--attended-c04-id", help="Single use sustained qualification UUID")
     parser.add_argument("--app-state", help="Exact released state of the reviewed predecessor")
     parser.add_argument("--attended-c02-id", help="Single use powered C02 session UUID")

@@ -130,8 +130,7 @@ the sensor producer, actual interrupt timing, a lost link, motor travel,
 pressure or vent flow. A real capture would also need an unambiguous boot,
 recorder generation, image and time mapping. Pressure v4 has no such
 terminal record. [Pressure v5](#offline-pressure-v5) adds the MCU evidence.
-Keep D03 off the bench pending review of the firmware,
-independent observations and the fixture.
+The synthetic record cannot authorize or qualify a physical run.
 
 ## Monitored D01 and D02
 
@@ -173,8 +172,19 @@ while keeping its target and measured pressure in band.
 These reports alone cannot verify physical travel, direction or switch
 and vent edges, unobserved motion between samples, sensor conversion
 identity, the firmware's remaining response budget or stack margins.
-Record independent evidence or leave those requirements open. D03 has
-no attended adapter.
+Record independent evidence or leave those requirements open.
+
+## Monitored D03
+
+[HIL-9Q](../../../docs/hil_9q_d03.md) uses the same dialog and dry recipe
+as simulation. Only the monitored worker may issue the 11 commands.
+Both pressure and position must cover a continuous 60 s after settlement.
+[VacuumHold](dry_checks.py) and [the trial](dry_session.py) verify the
+recorded UART data independently of the dialog. Require sequence 8 width
+completion before direct EXIT 9. The separate v5 recorder binds the
+raw handoff, monitored reset and return to the same boot and session.
+See [the procedure](../../../docs/pi_development_workflow_plan.md#d03-dry-vacuum-hold-on-lc-001)
+for the reviewed predecessor, fixture checks, permission and recovery.
 
 ## Rehearse C01 and C02
 
@@ -494,7 +504,7 @@ an empty summary in each C03 SAFE and a complete EXIT in the app generation.
 [HIL-9M](../../../docs/hil_9m_c04.md) requires three empty EXIT summaries,
 200 starts per port and 400 timer completions for C04. D12 requires
 three empty EXIT summaries, zero pulse starts and regulator arm attempts
-only in the application generation. C03, C04 and D12 use
+only in the application generation. C03, C04, D12 and D03 use
 [one clock comparison](../../../docs/hil_9m_c04.md#comparing-the-two-clocks)
 for shutdown and any EXIT. The host gap and pulse limits stay unchanged.
 The supervised check and offline replay share the same pressure, shutdown

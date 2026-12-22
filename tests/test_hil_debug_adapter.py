@@ -66,14 +66,14 @@ def test_probe_cannot_block_or_fall_back(monkeypatch, error):
 
 @pytest.mark.parametrize("fault", [None, "staged", "denied", "busy", "changed", "wrong-group",
                                    "wrong-checkout", "wrong-image", "wrong-parent", "conflict"])
-@pytest.mark.parametrize("scope", ["INHIBITED", "C01", "C02", "C03", "C04", "D12"])
+@pytest.mark.parametrize("scope", ["INHIBITED", "C01", "C02", "C03", "C04", "D12", "D03"])
 def test_inhibited_lock_trial_rehearses_reader_without_open(monkeypatch, capsys, fault, scope):
     env = {"__name__": "offline"}
     exec(firmware.REMOTE_FIRMWARE_ROUNDTRIP, env)
     events = []
     parent = "b" * 40 if fault != "staged" else None
     stage = parent or COMMIT
-    family = "C01" if scope in ("C02", "C03", "C04", "D12") else scope
+    family = "C01" if scope in ("C02", "C03", "C04", "D12", "D03") else scope
     artifact = "firmware/artifacts/LabCraft_firmware.bin"
 
     def git(repo, action, *args):
@@ -117,14 +117,15 @@ def test_inhibited_lock_trial_rehearses_reader_without_open(monkeypatch, capsys,
             return subprocess.CompletedProcess(cmd, 1, b"", b"Wrong CP2102 observer identity")
         return subprocess.CompletedProcess(cmd, 0, ((HEADER + ("1" if swapped else "")) + "\n").encode(), b"")
 
-    for key in ("INHIBITED", "C01", "C02", "C03", "C04", "D12"):
+    for key in ("INHIBITED", "C01", "C02", "C03", "C04", "D12", "D03"):
         env[key + "_PARENT"] = parent if key == scope else None
     if fault == "conflict":
         env["C01_PARENT" if scope == "C02" else "C02_PARENT"] = parent
     env[family + "_IMAGE"] = env["sha_bytes"](b"image")
     if family == "C01":
         env["C02_PRIOR_BUILD"] = env["EXIT_REVIEW_BUILD"] = env["C01_IMAGE"], env["C01_STAMP"]
-        if scope in ("C03", "C04", "D12"):
+        if scope in ("C03", "C04", "D12", "D03"):
+            env["D03_PRIOR"] = dict(env["D03_PRIOR"], image=env["C01_IMAGE"])
             env["D12_PRIOR"] = dict(env["D12_PRIOR"], image=env["C01_IMAGE"])
             env["C04_PRIOR"] = dict(env["C04_PRIOR"], image=env["C01_IMAGE"])
             env["C03_PRIOR"] = dict(env["C03_PRIOR"], image=env["C01_IMAGE"])
