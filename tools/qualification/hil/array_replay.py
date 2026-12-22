@@ -57,19 +57,26 @@ def _traffic(events, recipe):
     require(not (queue or unread or decoder.data), "Undelivered array evidence")
 
 
-def _validate(recipe):
-    plan, doc, wells = recipe.initial.decode()
-    names = [name for name, _ in recipe.targets]
-    coords = [xyz for _, xyz in recipe.targets]
+def validate_layout(initial, targets, stock):
+    """Share allocation and checkpoint checks without inventing a session or flattening Z."""
+    plan, doc, wells = initial.decode()
+    names = [name for name, _ in targets]
+    coords = [xyz for _, xyz in targets]
     require(len(names) == len(set(names)) == len(set(coords)) == 4 and
-            all(len(p) == 3 and all(type(v) is int for v in p) for p in coords)
-            and len({p[2] for p in coords}) == 1, "Expected four distinct mapped targets at one height")
+            all(len(p) == 3 and all(type(v) is int for v in p) for p in coords),
+            "Expected four distinct mapped targets")
     require(set(names) == {w.well_id for w in plan.wells} and
             all([(d.stock_id, d.target_dispenses) for d in w.dispenses if d.target_dispenses] ==
-                [(recipe.stock, 10)] for w in plan.wells), "Wrong finalized allocations")
+                [(stock, 10)] for w in plan.wells), "Wrong finalized allocations")
     require(not (doc.intents or doc.reviews or doc.last_dispense) and
-            all(wells[n]["reagents"][recipe.stock]["added_droplets"] == 0 for n in names),
+            all(wells[n]["reagents"][stock]["added_droplets"] == 0 for n in names),
             "Expected a fresh four-well experiment")
+    return plan
+
+
+def _validate(recipe):
+    validate_layout(recipe.initial, recipe.targets, recipe.stock)
+    require(len({xyz[2] for _, xyz in recipe.targets}) == 1, "Expected four distinct mapped targets at one height")
     require(recipe.generation and all(type(n) is int and 0 < n < 2**32 for n in (recipe.session, recipe.hello)),
             "Missing array identity")
 

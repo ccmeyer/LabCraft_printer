@@ -1619,6 +1619,9 @@ on the exact Pressure v5 image from HIL-9H. Preserve the original v4
 checkpoints, Pause/Resume, queued status, history and v5 resource evidence.
 Keep D04, F03 and F04 outside the live wrappers. Simulated D05 observations
 cannot qualify a real task lifetime or a powered array.
+[HIL-9U](hil_9u_array_fixture.md) records the proposed loaded water
+fixture and two app issues to resolve before powered printing. The
+command and route checks are Windows simulations only.
 
 ### Dry regulator rehearsal boundary
 

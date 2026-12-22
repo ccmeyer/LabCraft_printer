@@ -49,6 +49,11 @@ the application queue and disposable experiments. Review the documented
 Pause race before any powered tracked campaign. The new resource reader
 is offline only.
 
+[HIL-9U](../../../docs/hil_9u_array_fixture.md) checks the proposed
+Water - droplet settings, saved bindings, plate entry, mapped wells and
+parking against a disposable app model. It reproduces a separate launch
+failure after a rejected approach. Keep powered arrays on hold.
+
 ## Dry regulator rehearsals
 
 HIL-9A tests the application with a simulated serial peer on Windows.

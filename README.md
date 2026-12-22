@@ -898,6 +898,8 @@ $candidate = git rev-parse HEAD
 
 [HIL-9T](docs/hil_9t_four_wells.md) rehearses four tracked wells and
 history lookup on Windows. It provides no Pi command or physical grant.
+[HIL-9U](docs/hil_9u_array_fixture.md) extends the offline rehearsal to
+Print Array startup and parking with the proposed water fixture.
 
 For Windows-only D01–D03 simulations, see the
 [dry regulator rehearsals](tools/qualification/hil/README.md#dry-regulator-rehearsals).
