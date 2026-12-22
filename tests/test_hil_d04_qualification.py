@@ -36,13 +36,13 @@ def contact(owner, observer):
         owner.conn.execute("INSERT INTO inhibited_contact_v1 VALUES (?,?)", (owner.id, owner.clock()))
 
 
-def run(peer, image, clock, qtbot, factory, fault=None):
+def run(peer, image, clock, qtbot, factory, fault=None, *, inspect_stop=None):
     geometry = peer.capture.collector.geometry
     bench = Bench(image, geometry, fault)
     bench.peer = peer
     bench.contact_owner = contact
     peer.fault = fault
-    trial = service.Attended(geometry, clock=lambda: clock.now)
+    trial = service.Attended(geometry, clock=lambda: clock.now, inspect_stop=inspect_stop)
 
     def app(watch):
         worker = peer.transmit.__self__
@@ -142,6 +142,17 @@ def run(peer, image, clock, qtbot, factory, fault=None):
     return trial, bench, trial.run(bench)
 
 
+def archive(trial, journal, tmp_path):
+    route, events, reopened, pressure = trial.recording
+    (tmp_path / "attended.json").write_text(json.dumps(dict(
+        journal=journal, grant=trial.grant, route=route, events=events, reopened=reopened,
+        pressure=pressure, report=trial.analysis), default=encode), encoding="utf8")
+    with closing(sqlite3.connect(trial.folder / "sessions.sqlite")) as db:
+        service.verify_work(db, json.loads(json.dumps(trial.grant)), journal["report"], trial.recording)
+        with closing(sqlite3.connect(tmp_path / "attended.sqlite")) as copy:
+            db.backup(copy)
+
+
 @pytest.mark.parametrize("rack_run", [inputs()[0]], indirect=True)
 def test_attended(peer, image, clock, qtbot, experiment_model_factory, tmp_path):
     trial, bench, journal = run(peer, image, clock, qtbot, experiment_model_factory)
@@ -151,14 +162,8 @@ def test_attended(peer, image, clock, qtbot, experiment_model_factory, tmp_path)
     assert [c[0][0] for c in peer.run.credits] == list(water.d04.WELLS)
     assert trial.analysis["coverage"]["boot"] == 75
     assert [s["stage"] for s in journal["requests"]] == ["candidate", "restore"]
-    route, events, reopened, pressure = trial.recording
-    (tmp_path / "attended.json").write_text(json.dumps(dict(
-        journal=journal, grant=trial.grant, route=route, events=events, reopened=reopened,
-        pressure=pressure, report=trial.analysis), default=encode), encoding="utf8")
+    archive(trial, journal, tmp_path)
     with closing(sqlite3.connect(trial.folder / "sessions.sqlite")) as db:
-        service.verify_work(db, json.loads(json.dumps(trial.grant)), report, trial.recording)
-        with closing(sqlite3.connect(tmp_path / "attended.sqlite")) as copy:
-            db.backup(copy)
         with pytest.raises(ValueError):
             service.verify_work(db, trial.grant, dict(report, service=""), trial.recording)
         with pytest.raises(ValueError):

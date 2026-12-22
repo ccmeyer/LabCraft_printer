@@ -950,6 +950,11 @@ session blocked across a restart until the head and withdrawal are resolved.
 [HIL-10D.2](docs/hil_10d2_rack_integration.md) integrates inspected Home
 and a separately confirmed return when the liquid is unverified. The
 application review cannot release an interrupted HIL session.
+[HIL-10E](docs/hil_10e_water_application.md) exercises the application's
+threaded serial reader with a simulated printer. If a transfer is interrupted,
+stop for Conary. The original owner can rehearse a release-only close after
+a separate inspection confirms an empty gripper, the head back in slot 1
+and safe clearance. The interrupted test remains failed. Live D04 stays closed.
 
 For Windows-only D01–D03 simulations, see the
 [dry regulator rehearsals](tools/qualification/hil/README.md#dry-regulator-rehearsals).

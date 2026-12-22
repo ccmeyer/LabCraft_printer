@@ -7,7 +7,8 @@ import json
 import secrets
 import sqlite3
 
-from . import d04_qualification as water, d04_session, d04_simulation, exit_evidence, inhibited, inhibited_evidence
+from . import d04_inspection, d04_qualification as water, d04_session, d04_simulation
+from . import exit_evidence, inhibited, inhibited_evidence
 from .batch import digest, locked, require
 
 SUITE = "simulated-d04-worker-v1"
@@ -71,9 +72,15 @@ class Worker:
         adapter.watch = self.check
         self.writes = 0
 
+    def _hold(self):
+        require(self.permit.db.execute(
+            "SELECT binding,clearance FROM hil_rack_hold_v1 WHERE session=?",
+            (self.permit.session,)).fetchone() == (self.binding_digest, None), "Lost D04 rack hold")
+
     def check(self):
         self.watch()
         self.permit.check()
+        self._hold()
 
     def transmit(self, frame, write):
         frame = bytes(frame)
@@ -81,9 +88,7 @@ class Worker:
             self.adapter.before_write(frame)
 
             def send():
-                require(self.permit.db.execute(
-                    "SELECT binding,clearance FROM hil_rack_hold_v1 WHERE session=?",
-                    (self.permit.session,)).fetchone() == (self.binding_digest, None), "Lost D04 rack hold")
+                self._hold()
                 if self.adapter.collector.returned:
                     self.adapter.verify_return()
                 require(write(frame) == len(frame), "Incomplete D04 write")
@@ -136,8 +141,10 @@ def verify_work(db, grant, result, recording, *, held=False):
 class Attended(d04_simulation.Rehearsal):
     """A single fake child in a disposable owner. A claimed service alone never proves clearance."""
 
-    def __init__(self, geometry, *, clock):
+    def __init__(self, geometry, *, clock, inspect_stop=None):
         super().__init__(geometry, clock=clock)
+        self.inspect_stop = inspect_stop
+        self.link = None
         self.grant.update(operator="simulated", plan=_plan(), observer=secrets.token_hex(16))
         self.started = False
 
@@ -148,8 +155,13 @@ class Attended(d04_simulation.Rehearsal):
         self.started = True
         uri = (self.folder / "sessions.sqlite").as_uri() + "?mode=rw"
         with closing(sqlite3.connect(uri, uri=True, timeout=.25)) as db:
-            worker = Worker(db, self.grant, result, token, bench.peer.capture, watch)
-            bench.peer.transmit = worker.transmit
+            self.link = bench.peer.link
+            worker = Worker(db, self.grant, result, token, self.link.capture, watch)
+            from .d04_link import ApplicationMachine
+            if isinstance(self.link.board, ApplicationMachine):
+                self.link.board.connect_water(self.link, worker)
+            else:
+                bench.peer.transmit = worker.transmit
             super().service(owner, bench, result, worker.check)
             worker.retired()
         require(bench.safe_to_reset() is True, "Missing D04 clearance")
@@ -160,6 +172,21 @@ class Attended(d04_simulation.Rehearsal):
         result["service"] = digest(receipt)
 
     def clear_for_restore(self, owner, bench, result):
+        if self.started and self.inspect_stop is not None and result.get("stop"):
+            binding = _binding(self.grant, result)
+
+            def check_owner():
+                bench.watch(result["boot"])
+                require(self.link is not None and self.link is bench.peer.link
+                        and _binding(self.grant, result) == binding, "D04 application or grant changed")
+
+            def confirm(prompt):
+                answer = self.inspect_stop(prompt)
+                check_owner()
+                return answer
+
+            check_owner()
+            return d04_inspection.inspect(owner, binding, result, self.link, confirm)
         if super().clear_for_restore(owner, bench, result) is not True:
             return False
         if self.started:

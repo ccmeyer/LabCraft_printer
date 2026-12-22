@@ -3,7 +3,8 @@
 from PySide6.QtCore import QObject, QTimer
 import Machine_FreeRTOS as mcu
 from test_execution_dispense_recovery import _open
-from test_hil_d04 import Peer, _ack, _frame, _outcome, _status, _tlv
+from test_hil_d04 import Peer, _Port, _ack, _frame, _outcome, _status, _tlv
+from tools.qualification.hil.d04_link import ApplicationLink
 from test_hil_four_wells import wait_history
 from test_stream_history_responsiveness import _history, _make_model
 from tools.qualification.hil import array_observer as obs, d04, d04_session as session
@@ -11,12 +12,12 @@ from tools.qualification.hil.batch import require
 
 
 class WaterPeer(Peer):
-    def __init__(self, run, profile, geometry, tmp_path, *, watch=lambda: None, fault=None):
+    def __init__(self, run, profile, geometry, tmp_path, *, watch=lambda: None, fault=None, threaded_port=None):
         model = _make_model(tmp_path)
         stream = _history(model, 0, 96)
         self.trace = obs.Observer()
         self.probe = obs.HistoryProbe(QObject(), model.calibration_memory_store, stream, self.trace)
-        super().__init__(run, profile, run.controller.configuration_safety_guard, self.probe, self.trace, geometry)
+        self.run = run
         self.fault = fault
         self.prompt = []
         self.sent = [0, 0]
@@ -41,7 +42,33 @@ class WaterPeer(Peer):
         run.last = 0
         ctrl.expected_location = None
         ctrl.expected_position = run.position.copy()
-        self.capture = session.Adapter(self.capture, board._next_ctl_seq32, watch)
+        self.port = _Port() if threaded_port is None else threaded_port
+        self.link = ApplicationLink(ctrl, profile, geometry, self.trace, self.probe, watch)
+        self.capture = self.link.capture
+        self.reader = self.link.reader
+        if threaded_port is not None:
+            # The owner opens this stream through the application's real connect path.
+            board.ser = None
+            return
+        board.reader = self.reader
+        board.port = "FAKE_MAIN"
+        board.ser = self.link
+        board._start_ack_wait = mcu.Machine._start_ack_wait.__get__(board)
+        self.link.bind(self.port, lambda frame, write: self.transmit(frame, write))
+
+    def transmit(self, frame, write):
+        self.capture.before_write(frame)
+        return write(frame)
+
+    def feed(self, data):
+        self.port.append_inbound(data)
+        while self.port.in_waiting:
+            batch = self.reader._read_batch()
+            assert batch
+            for signal, frame in batch:
+                signal.emit(frame)
+                require(not self.capture.collector.failure, self.capture.collector.failure)
+            self.board.pump_send_queue()
 
     def sample(self, *, dispense=False, paused=False, executing=False):
         fields = dict(position=tuple(self.run.position[k] for k in "XYZ"),
@@ -78,7 +105,7 @@ class WaterPeer(Peer):
             transfer = self.board._rack_transfer
             transfer.confirm(transfer.prompt, True)
         if self.fault == "pickup" and self.run.transfers:
-            raise ValueError("Lost contact during pickup")
+            raise ValueError("Interrupted app during pickup")
 
     def step(self, name):
         ctrl = self.ctrl
@@ -86,7 +113,8 @@ class WaterPeer(Peer):
         if name == "initial":
             assert not self.run.mm.motors_are_homed() and not self.run.mm.motors_are_enabled()
             hello = self.capture.hello
-            self.board._send_hello()
+            if not self.capture.replies:
+                self.board._send_hello()
             caps = mcu.REQUIRED_TRANSPORT_CAPS | mcu.TRANSPORT_CAP_REGULATOR_MOTION
             if self.fault != "capability":
                 caps |= mcu.TRANSPORT_CAP_DISPENSE_RESULT

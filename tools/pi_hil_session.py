@@ -334,6 +334,13 @@ class PiHilSession:
                     raise RuntimeError("session ID is already bound to another request")
                 raise RuntimeError("session already exists; reconcile its original receipt")
             _require_rack_clear(conn)
+            # A post-stop inspection is valid only for the original owner.
+            # An interrupted or failed restore cannot inherit that clearance.
+            if (conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                             "AND name='hil_rack_inspection_v1'").fetchone()
+                    and conn.execute("SELECT 1 FROM hil_rack_inspection_v1 i LEFT JOIN sessions s "
+                                     "ON s.id=i.session WHERE s.state IS NOT 'closed' LIMIT 1").fetchone()):
+                raise HilMachineBusy("Unfinished inspected rack session requires operator recovery")
             unsettled = conn.execute("SELECT id,recovery FROM sessions WHERE state NOT IN ('closed','reconciled')").fetchall()
             recovery = hil_digest(recovery_binding)
             if unsettled and (not recovery_only or any(row[1] != recovery for row in unsettled)):

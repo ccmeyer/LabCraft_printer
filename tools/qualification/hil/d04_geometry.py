@@ -31,6 +31,13 @@ class Geometry:
 
     def compare(self, controller, route):
         """Check the model used by the app before releasing each simulated phase."""
+        self.check_model(controller)
+        require(route.seat == self.slot and route.plate.plate == PLATE
+                and route.plate.approach[-1] == self.pause and route.plate.targets == self.targets
+                and route.home == (500, 500, 500), "Route differs from inventory")
+
+    def check_model(self, controller):
+        """Revalidate calibration and travel before opening the transport, then at handoffs."""
         from MachineDataVerification import canonical_value_sha256
 
         model = controller.model
@@ -38,15 +45,14 @@ class Geometry:
         locations = model.location_model
         require(rack.get_num_slots() == SLOTS and rack.calibration_applied
                 and tuple(_xyz(rack.calibrations[k]) for k in ("rack_position_Left", "rack_position_Right"))
-                == self.anchors and _xyz(rack.get_slot_coordinates(0)) == route.seat == self.slot,
+                == self.anchors and _xyz(rack.get_slot_coordinates(0)) == self.slot,
                 "Rack calibration differs from inventory")
-        require(plate.check_calibration_applied() and plate.get_current_plate_name() == route.plate.plate == PLATE
+        require(plate.check_calibration_applied() and plate.get_current_plate_name() == PLATE
                 and plate.get_plate_dimensions() == (16, 24)
                 and tuple(_xyz(plate.calibrations[k]) for k in CORNERS) == self.corners
-                and _xyz(locations.get_location_dict("pause")) == route.plate.approach[-1] == self.pause
+                and _xyz(locations.get_location_dict("pause")) == self.pause
                 and all(_xyz(controller._get_normalized_array_well_coordinates(plate.get_well(name))) == point
-                        for name, point in self.targets)
-                and route.plate.targets == self.targets and route.home == (500, 500, 500),
+                        for name, point in self.targets),
                 "Plate or approach differs from inventory")
         require(self.travel == canonical_value_sha256(dict(boundaries=locations.get_boundaries(),
                                                            obstacles=locations.get_obstacles())),

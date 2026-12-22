@@ -145,8 +145,7 @@ class Collector:
             else:
                 self.acks.append(self.route.frontier + self.guard.index)
             self.idle.clear()
-            self.trace.write(frame, self.reader, self.controller.model.experiment_model)
-            snapshot = self.trace.events[-1].value[1]
+            snapshot = self.trace.write(frame, self.reader, self.controller.model.experiment_model)
             if dispense or resume:
                 saves = [e.value for e in self.trace.events if e.kind == "saved"]
                 if resume:

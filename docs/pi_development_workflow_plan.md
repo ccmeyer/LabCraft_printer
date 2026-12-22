@@ -1670,6 +1670,17 @@ the application, even followed by a confirmed return, cannot settle an
 unfinished HIL service. Do not start another session or issue a normal
 disconnect to resolve an uncertain grip. Live D04 remains disabled.
 
+[HIL-10E](hil_10e_water_application.md) rehearses the application UART
+and an interrupted close with a disposable Windows journal. The app must
+stop writing and its reader must exit before a simulated inspection.
+The original owner records each interruption before requesting a decision.
+Only an affirmative response bound to that stop, operator, session and
+release allows a single simulated release restoration. Keep the failed
+result and all rack and well evidence. Missing contact, an unresolved
+grip, loss of the owner or incomplete restoration leaves recovery blocked.
+There is no live prompt or manual journal release. Keep D04 outside the
+Pi launcher and use the trained operator procedure for a physical stop.
+
 ### Dry regulator rehearsal boundary
 
 The [HIL-9A profiles](../tools/qualification/hil/README.md#dry-regulator-rehearsals)

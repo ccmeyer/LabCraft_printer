@@ -57,22 +57,31 @@ def _xyz(point):
     return tuple(point[k] for k in "XYZ")
 
 
-def plan(controller, profile, bounds, generation, hello):
-    """Freeze the disposable model's slot, travel and saved plan before pickup."""
-    from Controller import PLATE_DOCK_SAFE_Z, PLATE_DOCK_X_OFFSET
-
+def check_fixture(controller):
     model = controller.model
     model.require_array_projection()
-    water_settings(controller, profile)
-    rack, mm = model.rack_model, model.machine_model
+    rack = model.rack_model
     slot = rack.slots[0]
     head = slot.printer_head
     require(slot.confirmed and not slot.locked and head is not None and not head.is_calibration_chip()
             and rack.expected_slot_printer_heads[0] is head and rack.expected_gripper_printer_head is None
             and head.get_reagent_name() == "Water" and head.get_printing_mode() == "droplet"
-            and rack.gripper_printer_head is None and not controller.rack_recovery_required(),
+            and rack.gripper_printer_head is None and not controller.rack_recovery_required()
+            and all(s.printer_head is None or s.printer_head.printer_head_id != head.printer_head_id
+                    for s in rack.slots[1:]),
             "Expected confirmed slot 1 Water head and empty gripper")
     require(model.well_plate.get_current_plate_name() == PLATE, "Expected shallow 384-well plate")
+    return head
+
+
+def plan(controller, profile, bounds, generation, hello):
+    """Freeze the disposable model's slot, travel and saved plan before pickup."""
+    from Controller import PLATE_DOCK_SAFE_Z, PLATE_DOCK_X_OFFSET
+
+    head = check_fixture(controller)
+    water_settings(controller, profile)
+    model = controller.model
+    rack, mm = model.rack_model, model.machine_model
     home = _xyz(bounds.validate_endpoint(controller.expected_position))
     boundary = controller._array_recovery_boundary()
     require(str(controller.expected_location).lower() == "home" and mm.motors_are_homed()

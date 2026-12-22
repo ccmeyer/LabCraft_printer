@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic_ns
+from threading import Lock
 
 from .tracked import Snapshot
 
@@ -37,9 +38,12 @@ class Observer:
 
     def __init__(self):
         self.events = []
+        self._lock = Lock()
 
     def record(self, kind, value=None):
-        self.events.append(Event(monotonic_ns(), kind, value))
+        # The UART reader and application thread share the same event clock.
+        with self._lock:
+            self.events.append(Event(monotonic_ns(), kind, value))
 
     def delivery(self, frame):
         self.record("delivery", (frame["__host_rx_generation"], frame["__host_rx_sequence"],
@@ -47,8 +51,10 @@ class Observer:
 
     def write(self, frame, reader, experiment):
         rx = reader.receive_snapshot()
-        self.record("write", (bytes(frame), snapshot(experiment), rx["generation"], rx["frame_count"],
+        saved = snapshot(experiment)
+        self.record("write", (bytes(frame), saved, rx["generation"], rx["frame_count"],
                               rx["processed_count"], rx["buffered_bytes"], rx["read_backlog"]))
+        return saved
 
 
 class HistoryProbe:

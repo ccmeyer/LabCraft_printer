@@ -81,7 +81,7 @@ leaves the simulated session blocked for inspection.
 
 [HIL-10D.1](../../../docs/hil_10d1_loaded_stop.md) reserves the rack hold
 with the work permission. The worker checks the hold inside the write lock.
-Only the verified normal path records clearance. The same release image,
+Automatic clearance requires the verified normal path. The same release image,
 a fresh connection or a successful application Home cannot clear a failed
 HIL session. Run the D04 qualification, rack interruption and Pi session
 tests together when changing this boundary.
@@ -91,6 +91,14 @@ both empty and held recovery cases. The four-well controls distinguish
 a known low volume, a known sufficient volume and contents lost on
 reload. The D04 source check uses the combined HIL application tree.
 It grants no hardware access.
+
+[HIL-10E](../../../docs/hil_10e_water_application.md) shares
+[application I/O](d04_link.py) across the manual and threaded fake
+transports. [Inspection](d04_inspection.py) is an opt-in offline
+interruption path for the original simulated owner. Verify both the
+preserved failure and restoration, and run
+`tests/test_hil_d04_application.py` with the other Water suites.
+There is no default transport, affirmative response or Pi dispatch.
 
 ## Dry regulator rehearsals
 

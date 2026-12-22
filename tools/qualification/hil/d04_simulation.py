@@ -102,9 +102,10 @@ class Rehearsal:
                 try:
                     # End ownership of the fake app before considering any reset.
                     # A rack interruption cannot be resolved by a fresh connection.
-                    bench.quiesce(result["stop"])
                     if attempted:
                         result["clearance"] = "unconfirmed"
+                    bench.quiesce(result["stop"])
+                    if attempted:
                         require(self.clear_for_restore(owner, bench, result) is True,
                                 "Stop for operator inspection before reset")
                         result["clearance"] = "clear"

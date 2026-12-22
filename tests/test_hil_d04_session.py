@@ -77,11 +77,7 @@ class Bench:
         self.calls.append("quiesce")
         peer = getattr(self, "peer", None)
         if peer and reason:
-            peer.capture.collector.stop(reason)
-            peer.board._cancel_pending_acks()
-            peer.board.stop_execution_timer()
-            peer.board._stop_mcu_response_watchdog()
-            peer.port.close()
+            peer.link.quiesce(reason)
 
     def safe_to_reset(self):
         peer = getattr(self, "peer", None)
