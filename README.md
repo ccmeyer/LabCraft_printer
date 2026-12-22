@@ -79,6 +79,10 @@ An idle report behind a command the controller has already acknowledged
 cannot confirm Clear. Wait for confirmed retirement or follow the recovery
 prompt if confirmation times out.
 
+If **Review Rack** is visible, follow the [interrupted rack transfer
+procedure](docs/rack_transfer_recovery.md) before Home, head transfer or
+Print Array. Clearing the command queue cannot establish gripper occupancy.
+
 For an active run, resolve any retained machine fault, reconnect as needed,
 home the machine and wait for a verified idle queue. Return the head to the
 rack and reopen the review. Select **Review interrupted dispense** if offered.

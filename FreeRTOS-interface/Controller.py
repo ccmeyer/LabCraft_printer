@@ -2,6 +2,7 @@ from PySide6.QtCore import QObject, Signal
 from PySide6 import QtCore
 from serial.tools.list_ports import comports
 from Model import Model,PrinterHead,Slot
+from RackTransfer import RackHold, RackTransfer
 from dfu_update_worker import DfuUpdateWorker
 from DispenseResult import MAX_ARRAY_PAIRS
 from HostBlackBoxLog import EvidenceWriter, append_reset_entry
@@ -73,6 +74,7 @@ QUEUE_CLEAR_INTENT_SAFE_STOP_BOUNDARY = "safe_stop_boundary"
 QUEUE_CLEAR_INTENT_ARRAY_TERMINAL = "array_terminal"
 QUEUE_CLEAR_INTENT_XY_RECOVERY = "xy_recovery"
 QUEUE_CLEAR_INTENT_CALIBRATION_CLEANUP = "calibration_cleanup"
+QUEUE_CLEAR_INTENT_RACK = "rack_transfer_interrupted"
 QUEUE_CLEAR_INTENTS = frozenset(
     {
         QUEUE_CLEAR_INTENT_USER_CONFIRMED,
@@ -80,6 +82,7 @@ QUEUE_CLEAR_INTENTS = frozenset(
         QUEUE_CLEAR_INTENT_ARRAY_TERMINAL,
         QUEUE_CLEAR_INTENT_XY_RECOVERY,
         QUEUE_CLEAR_INTENT_CALIBRATION_CLEANUP,
+        QUEUE_CLEAR_INTENT_RACK,
     }
 )
 QUEUE_CLEAR_BOUNDARY_PROOFS = frozenset(
@@ -978,6 +981,7 @@ class Controller(QObject):
     sequence_started       = QtCore.Signal(str)         # seq_id
     sequence_completed     = QtCore.Signal(str)         # seq_id
     sequence_error         = QtCore.Signal(str)         # message
+    rack_transfer_changed  = QtCore.Signal()
 
     def __init__(
         self,
@@ -1003,6 +1007,7 @@ class Controller(QObject):
         self.runtime_context = runtime_context or PRODUCTION_RUNTIME_CONTEXT
         self.saved_target_authorizer = saved_target_authorizer
         self.machine_data_paths = machine_data_paths
+        self._rack_storage()
         self.authorized_machine_context = authorized_machine_context
         self.configuration_transactions = configuration_transactions
         self.configuration_safety_guard = configuration_safety_guard
@@ -1392,6 +1397,9 @@ class Controller(QObject):
     def handle_status_update(self, status_dict):
         """Handle the status update and update the machine model."""
         self.model.update_state(status_dict)
+        rack = getattr(self.machine, "_rack_transfer", None)
+        if isinstance(rack, RackTransfer):
+            rack.observe()
         context = getattr(self, "_array_context", None) or {}
         if self.get_array_run_state() == "stop_requested" and context.get("soft_stop_pending"):
             if context.get("soft_stop_origin") == "immediate_pause":
@@ -4628,6 +4636,8 @@ class Controller(QObject):
             return result
 
     def require_editor_handoff(self):
+        if Controller._rack_in_use(self):
+            raise RuntimeError("Finish the rack transfer or review the interrupted transfer before loading.")
         if (self.get_array_run_state() not in {"idle", "resume_ready"}
                 or self.get_queue_clear_state()["state"] != "idle"
                 or getattr(self, "_soft_stop_clear_uncertain", False)
@@ -4641,6 +4651,8 @@ class Controller(QObject):
             self._set_array_run_state("idle")
 
     def start_new_experiment_session(self, *, base_dir=None):
+        if Controller._rack_in_use(self):
+            raise RuntimeError("Finish the rack transfer or review the interrupted transfer before loading.")
         array_state = self.get_array_run_state()
         queue_clear_state = self.get_queue_clear_state()
         array_runner_idle = (
@@ -4716,6 +4728,12 @@ class Controller(QObject):
         )
 
     def _emit_machine_workflow_interrupted(self, reason, *, notify_user=False):
+        rack = getattr(self.machine, "_rack_transfer", None)
+        if isinstance(rack, RackTransfer) and reason != "machine_paused":
+            rack.abort(str(reason))
+        if (getattr(self, "_seq_state", None) == "countdown"
+                and self._seq_id == "pickup_slot_imager_return"):
+            self.cancel_preprogrammed_sequence()
         # Gripper confirmation and motion errors can run a nested Qt event loop.
         context = getattr(self, "_array_context", None)
         if context and context.get("positioning"):
@@ -4841,6 +4859,11 @@ class Controller(QObject):
             return False, "previous_clear_uncertain"
 
         if intent == QUEUE_CLEAR_INTENT_USER_CONFIRMED:
+            return True, None
+        if intent == QUEUE_CLEAR_INTENT_RACK:
+            if (not self.rack_recovery_required() or self.get_xy_motion_recovery_state() != "idle"
+                    or array_state not in {"idle", "resume_ready"}):
+                return False, "rack_clear_not_required"
             return True, None
         if intent == QUEUE_CLEAR_INTENT_XY_RECOVERY:
             if self.get_xy_motion_recovery_state() != "clear_required":
@@ -6808,7 +6831,7 @@ class Controller(QObject):
         self._remember_motion_endpoint(plan)
         return True
 
-    def set_absolute_X(self, x,manual=False,handler=None, override=False):
+    def set_absolute_X(self, x,manual=False,handler=None, override=False, *, _rack_owner=None):
         """Set absolute X using the firmware-representable endpoint."""
         if self._reject_conflicting_plate_calibration_motion():
             return False
@@ -6819,13 +6842,14 @@ class Controller(QObject):
         if plan is None:
             return False
         canonical = plan["canonical_position"]["X"]
-        if self.machine.set_absolute_X(canonical,manual=manual,handler=handler) is False:
+        if self.machine.set_absolute_X(canonical, manual=manual, handler=handler,
+                                       **self._rack_kwargs(_rack_owner)) is False:
             return False
         self.update_expected_position(x=canonical)
         self._remember_motion_endpoint(plan)
         return True
 
-    def set_absolute_Y(self, y,manual=False,handler=None, override=False):
+    def set_absolute_Y(self, y,manual=False,handler=None, override=False, *, _rack_owner=None):
         """Set absolute Y using the firmware-representable endpoint."""
         if self._reject_conflicting_plate_calibration_motion():
             return False
@@ -6836,13 +6860,14 @@ class Controller(QObject):
         if plan is None:
             return False
         canonical = plan["canonical_position"]["Y"]
-        if self.machine.set_absolute_Y(canonical,manual=manual,handler=handler) is False:
+        if self.machine.set_absolute_Y(canonical, manual=manual, handler=handler,
+                                       **self._rack_kwargs(_rack_owner)) is False:
             return False
         self.update_expected_position(y=canonical)
         self._remember_motion_endpoint(plan)
         return True
     
-    def set_absolute_Z(self, z,manual=False,handler=None, override=False):
+    def set_absolute_Z(self, z,manual=False,handler=None, override=False, *, _rack_owner=None):
         """Set absolute Z using the firmware-representable endpoint."""
         if self._reject_conflicting_plate_calibration_motion():
             return False
@@ -6853,7 +6878,8 @@ class Controller(QObject):
         if plan is None:
             return False
         canonical = plan["canonical_position"]["Z"]
-        if self.machine.set_absolute_Z(canonical,manual=manual,handler=handler) is False:
+        if self.machine.set_absolute_Z(canonical, manual=manual, handler=handler,
+                                       **self._rack_kwargs(_rack_owner)) is False:
             return False
         self.update_expected_position(z=canonical)
         self._remember_motion_endpoint(plan)
@@ -7490,6 +7516,8 @@ class Controller(QObject):
 
     def home_machine(self):
         """Home the machine."""
+        if self._rack_controls_blocked():
+            return False
         if isinstance(getattr(self.machine, "regulator_motion_fault", None), dict):
             self.error_occurred_signal.emit("Home unavailable", "Complete regulator recovery first.")
             return False
@@ -7528,6 +7556,8 @@ class Controller(QObject):
 
     def add_reagent_to_slot(self, slot):
         """Add a reagent to a slot."""
+        if self._rack_controls_blocked():
+            return False
         if slot == 0:
             new_printer_head = PrinterHead('Water',1,'Blue')
         elif slot == 1:
@@ -7540,6 +7570,8 @@ class Controller(QObject):
 
     def confirm_slot(self, slot):
         """Confirm that a reagent is present in a slot."""
+        if self._rack_controls_blocked():
+            return False
         self.model.rack_model.confirm_slot(slot)
 
     def _install_committed_configuration(self, result):
@@ -10584,7 +10616,7 @@ class Controller(QObject):
         )
         return False
 
-    def move_to_location(self, name, direct=True, safe_y=False, x_offset: int = 0,z_offset: int = 0,manual=False,coords=None,override=False,ignore_safe_height=False,on_complete=None):
+    def move_to_location(self, name, direct=True, safe_y=False, x_offset: int = 0,z_offset: int = 0,manual=False,coords=None,override=False,ignore_safe_height=False,on_complete=None, *, _rack_owner=None):
         """Move to the saved location."""
         def move_error(message):
             context = getattr(self, "_array_context", None)
@@ -10678,9 +10710,11 @@ class Controller(QObject):
             (not current_is_slot and target_is_slot)
         )
 
+        owner = {"_rack_owner": _rack_owner} if _rack_owner else {}
+
         def queue_safe_z(safe_z_value):
             print(f'Must move up to safe height before moving to {name} from {current_location}')
-            if self.set_absolute_Z(safe_z_value, manual=manual, override=override) is False:
+            if self.set_absolute_Z(safe_z_value, manual=manual, override=override, **owner) is False:
                 move_error('Failed to move to safe Z height')
                 return False
             return True
@@ -10695,6 +10729,7 @@ class Controller(QObject):
                 point['X'], point['Y'], point['Z'],
                 manual=manual,
                 override=override,
+                **self._rack_kwargs(_rack_owner),
             ) is False:
                 move_error(error_detail)
                 return False
@@ -10749,10 +10784,10 @@ class Controller(QObject):
                     return False
             print(f'Must move up to safe height before moving to {name} from {current_location}')
             print("Must move to safe Y before moving to or from balance")
-            if self.set_absolute_Y(15000, manual=manual, override=override) is False:
+            if self.set_absolute_Y(15000, manual=manual, override=override, **owner) is False:
                 move_error('Failed to move to safe Y height')
                 return False
-            if self.set_absolute_X(balance_safe_x, manual=manual, override=override) is False:
+            if self.set_absolute_X(balance_safe_x, manual=manual, override=override, **owner) is False:
                 move_error('Failed to move to target X for balance route')
                 return False
 
@@ -10778,7 +10813,7 @@ class Controller(QObject):
             manual=manual,
             override=override,
             handler=final_location_handler,
-            kwargs={'name': name}
+            kwargs={'name': name, **owner}
         ) is False:
             move_error('Failed to move to target coordinates')
             return False
@@ -10786,13 +10821,17 @@ class Controller(QObject):
         self.expected_location = name
         return True
         
-    def open_gripper(self,handler=None):
-        """Open the gripper."""
-        return self.machine.open_gripper(handler=handler)
+    @staticmethod
+    def _rack_kwargs(owner):
+        return {"kwargs": {"_rack_owner": owner}} if owner else {}
 
-    def close_gripper(self,handler=None):
+    def open_gripper(self, handler=None, *, _rack_owner=None):
+        """Open the gripper."""
+        return self.machine.open_gripper(handler=handler, **self._rack_kwargs(_rack_owner))
+
+    def close_gripper(self, handler=None, *, _rack_owner=None):
         """Close the gripper."""
-        return self.machine.close_gripper(handler=handler)
+        return self.machine.close_gripper(handler=handler, **self._rack_kwargs(_rack_owner))
 
     def _emit_manual_calibration_chip_failure(self, title, message, on_failed=None):
         self.error_occurred_signal.emit(title, message)
@@ -10996,102 +11035,164 @@ class Controller(QObject):
         # self.wait_command()
         self.print_droplets(10)
     
-    def pick_up_handler(self,slot):
-        """Handle the pick up signal from the rack."""
-        self.model.rack_model.transfer_to_gripper(slot)
+    def _rack_storage(self):
+        storage = getattr(self, "_rack_hold", None)
+        if storage is None:
+            runtime = getattr(self, "runtime_context", None)
+            storage = self._rack_hold = RackHold(
+                getattr(self, "machine_data_paths", None),
+                simulation=bool(runtime and runtime.is_simulation),
+            )
+            self.machine._rack_blocked = storage.token is not None
+        return storage
+
+    def rack_recovery_required(self):
+        return (not isinstance(getattr(self.machine, "_rack_transfer", None), RackTransfer)
+                and self._rack_storage().token is not None)
+
+    def _rack_in_use(self):
+        machine = getattr(self, "machine", None)
+        return (isinstance(getattr(machine, "_rack_transfer", None), RackTransfer)
+                or getattr(machine, "_rack_blocked", False) is True
+                or getattr(self, "_seq_id", None) == "pickup_slot_imager_return")
+
+    def _rack_controls_blocked(self):
+        if self._rack_in_use() or self.rack_recovery_required():
+            self.error_occurred_signal.emit(
+                "Head Transfer Blocked",
+                "Wait for the rack transfer to finish. If interrupted, use Review Rack.",
+            )
+            return True
+        return False
+
+    def review_rack_transfer(self, confirm):
+        """Reconcile to an explicitly verified empty, clear gripper. Never move here."""
+        m, mm, rack = self.machine, self.model.machine_model, self.model.rack_model
+        hold = self._rack_storage()
+        token = hold.token
+        session = getattr(m, "_regulator_session", None)
+        epoch = mm.get_motion_trust_epoch()
+
+        def ready():
+            return (self.rack_recovery_required() and hold.token == token and token
+                    and self.model.rack_model is rack and self.machine is m
+                    and mm.is_connected() and mm.get_motion_trust_epoch() == epoch
+                    and self.get_queue_clear_state()["state"] == "idle"
+                    and m.check_if_all_completed() and not mm.is_busy()
+                    and (hold.simulation or (session == m._regulator_session and m.rack_idle(review=True))))
+
+        if not self.rack_recovery_required():
+            self.error_occurred_signal.emit("Review Rack", "No interrupted rack transfer to review.")
+            return False
+        if not ready():
+            self.error_occurred_signal.emit(
+                "Review Rack", "Check recovery storage, connection and Clear Queue confirmation. "
+                "Wait for a stopped machine and an idle queue. Do not home yet.")
+            return False
+        try:
+            record = json.loads(token)
+            slot = record["slot"] - 1
+            if (type(record["slot"]) is not int or not 0 <= slot < len(rack.slots)
+                    or not isinstance(record["head"], str) or not record.get("id")):
+                raise ValueError("Unknown rack slot.")
+            if confirm(record["slot"], record["head"]) is not True or not ready():
+                return False
+            rack.reconcile_empty_gripper(slot)
+            mm.reset_home_status()
+            mm.home_status_signal.emit()
+            hold.release(token)
+        except (ValueError, TypeError, KeyError, OSError) as exc:
+            self.error_occurred_signal.emit("Rack Review Incomplete", str(exc))
+            return False
+        m._rack_blocked = False
+        self._emit_optional("rack_transfer_changed")
+        return True
+
+    def _stop_rack_prefix(self, op):
+        m = self.machine
+        if (self.get_queue_clear_state()["state"] != "idle" or not self._queue_clear_machine_is_connected()
+                or (not op.simulation and (
+                    m._regulator_session != op.session or not m._transport_ready
+                    or m._disconnect_in_progress or m._transport_fault_report or m._pending_clear_request
+                    or m._clear_unconfirmed or m._command_queue_blocked_reason
+                    or m.regulator_motion_fault or m.get_xy_motion_recovery_state() != "idle"))):
+            return
+        if not getattr(m, "_operator_pause", None):
+            self.pause_commands()
+        self._request_guarded_queue_clear(QUEUE_CLEAR_INTENT_RACK, reason="rack_transfer_interrupted")
 
     def _prepare_manual_head_transfer(self):
-        array_state = self.get_array_run_state()
-        if array_state in {"running", "stop_requested"}:
+        if self.get_array_run_state() in {"running", "stop_requested"}:
             self.error_occurred_signal.emit(
                 'Head Transfer Blocked',
                 'Cannot load or unload a printer head while the print array is still stopping.',
             )
             return False
-
-        queue_clear_state = self.get_queue_clear_state()["state"]
-        if (
-            getattr(self, "_soft_stop_clear_uncertain", False)
-            or queue_clear_state in {"pending", "uncertain"}
-        ):
+        if (getattr(self, "_soft_stop_clear_uncertain", False)
+                or self.get_queue_clear_state()["state"] != "idle"):
             self.error_occurred_signal.emit(
                 'Head Transfer Blocked',
                 'The firmware queue clear is pending or uncertain. Confirm Clear Queue or reset the MCU before loading another printer head.',
             )
             return False
-
-        if self.machine.check_if_all_completed() == False:
-            print('Cannot transfer printer head: Commands are still running')
+        mm = self.model.machine_model
+        if getattr(mm, "paused", False) or getattr(mm, "transport_paused", False):
+            self.error_occurred_signal.emit(
+                "Head Transfer Blocked", "Resume deliberately and wait for idle status before loading or unloading.")
             return False
+        return not self._rack_controls_blocked()
 
-        machine_model = getattr(self.model, "machine_model", None)
-        if bool(getattr(machine_model, "transport_paused", False)) or bool(getattr(machine_model, "paused", False)):
-            try:
-                self.resume_commands()
-            except Exception:
-                self.error_occurred_signal.emit(
-                    'Head Transfer Blocked',
-                    'Cannot resume machine transport before loading or unloading a printer head.',
-                )
-                return False
-        return True
-
-    def pick_up_printer_head(self,slot,manual=False):
-        """Pick up a printer head from the rack."""
-        if manual == True:
-            if not self._prepare_manual_head_transfer():
-                return
-        # is_valid, error_msg = self.model.rack_model.verify_transfer_to_gripper(slot)
-        is_valid, error_msg = self.model.rack_model.verify_transfer_to_gripper(slot, use_expected=True)
-        if is_valid:
-            # update expected rack state NOW (so subsequent queued ops see it)
-            ok, msg = self.model.rack_model.plan_transfer_to_gripper(slot)
+    def _rack_request(self, slot, returning=False, *, sequence=False):
+        mm, m, rack = self.model.machine_model, self.machine, self.model.rack_model
+        if (type(slot) is not int or not 0 <= slot < len(rack.slots)
+                or isinstance(getattr(m, "_rack_transfer", None), RackTransfer) or self.rack_recovery_required()
+                or self.get_queue_clear_state()["state"] != "idle"
+                or getattr(self, "_soft_stop_clear_uncertain", False)
+                or self.get_array_run_state() not in ("idle", "resume_ready")
+                or getattr(self, "_seq_state", "idle") != ("running" if sequence else "idle")
+                or not mm.is_connected() or not mm.motors_are_enabled() or not mm.motors_are_homed()
+                or mm.is_busy() or mm.paused or mm.transport_paused
+                or self._plate_calibration_motion_is_blocked() or not m.check_if_all_completed()
+                or (not self._rack_storage().simulation and not m.rack_idle())):
+            raise ValueError("Check the slot, connection, Home, Pause and queue or rack recovery state.")
+        readiness = self._configuration_capture_readiness()
+        reasons = set(readiness.get("reason_codes", ()))
+        if sequence:
+            reasons.discard("sequence_runner_active")
+        if reasons or (not readiness["ready"] and not sequence):
+            raise ValueError("Wait for verified rack positioning. " + ", ".join(sorted(reasons)))
+        verify = rack.verify_transfer_from_gripper if returning else rack.verify_transfer_to_gripper
+        for expected in (False, True):
+            ok, reason = verify(slot, use_expected=expected)
             if not ok:
-                print(f"Plan pickup failed: {msg}")
-                return
+                raise ValueError(reason)
+        if (rack.slots[slot].printer_head is not rack.expected_slot_printer_heads[slot]
+                or rack.gripper_printer_head is not rack.expected_gripper_printer_head
+                or rack.gripper_slot_number != rack.expected_gripper_slot_number
+                or rack.slots[slot].locked != returning):
+            raise ValueError("Rack inventory and planned transfer disagree.")
+        return RackTransfer(self, slot, returning, sequence)
 
-            self.open_gripper()
-            coords = self.model.rack_model.get_slot_coordinates(slot)
-            name = 'Slot-'+str(slot+1)
-            self.move_to_location(name,x_offset=9000,coords=coords)
+    def _transfer_head(self, slot, returning):
+        if not self._prepare_manual_head_transfer():
+            return False
+        try:
+            op = self._rack_request(slot, returning)
+        except (ValueError, OSError) as exc:
+            self.error_occurred_signal.emit("Head Transfer Blocked", str(exc))
+            return False
+        return op.launch()
 
-            self.move_to_location(name,coords=coords,override=True,ignore_safe_height=True)
-            self.close_gripper(handler=lambda: self.pick_up_handler(slot))
-            self.move_to_location(name,x_offset=3000,coords=coords,override=True,ignore_safe_height=True)
-        else:
-            print(f'Error: {error_msg}')
-            pass
+    def pick_up_printer_head(self, slot, manual=False):
+        return self._transfer_head(slot, False)
 
-    def drop_off_handler(self,slot):
-        """Handle the drop off signal from the rack."""
-        self.model.rack_model.transfer_from_gripper(slot)
-
-    def drop_off_printer_head(self,slot,manual=False):
-        """Drop off a printer head to the rack."""
-        if manual == True:
-            if not self._prepare_manual_head_transfer():
-                return
-        is_valid, error_msg = self.model.rack_model.verify_transfer_from_gripper(slot, use_expected=True)
-        if is_valid:
-            # update expected rack state NOW (so subsequent queued ops see it)
-            ok, msg = self.model.rack_model.plan_transfer_from_gripper(slot)
-            if not ok:
-                print(f"Plan dropoff failed: {msg}")
-                return
-            
-            coords = self.model.rack_model.get_slot_coordinates(slot)
-            name = 'Slot-'+str(slot+1)
-            self.move_to_location(name,x_offset=3000,coords=coords)
-            self.move_to_location(name,coords=coords,override=True,ignore_safe_height=True)
-            self.open_gripper(handler=lambda: self.drop_off_handler(slot))
-            self.move_to_location(name,x_offset=9000,coords=coords,override=True,ignore_safe_height=True)
-            self.close_gripper()
-        else:
-            print(f'Error: {error_msg}')
-            return
+    def drop_off_printer_head(self, slot, manual=False):
+        return self._transfer_head(slot, True)
 
     def swap_printer_head(self, slot_number, new_printer_head):
         """Handle swapping of printer heads."""
+        if self._rack_controls_blocked():
+            return False
         self.model.printer_head_manager.swap_printer_head(slot_number, new_printer_head)
 
     def swap_printer_heads_between_slots(self, slot_number_1, slot_number_2):
@@ -11102,6 +11203,8 @@ class Controller(QObject):
             slot_number_1 (int): The first slot number.
             slot_number_2 (int): The second slot number.
         """
+        if self._rack_controls_blocked():
+            return False
         self.model.rack_model.swap_printer_heads_between_slots(slot_number_1, slot_number_2)
 
     def volume_update_handler(self,droplet_count=None):
@@ -12752,6 +12855,8 @@ class Controller(QObject):
         Iterates through all wells with an assigned reaction and prints the 
         required number of droplets for the currently loaded printer head.
         '''
+        if self._rack_controls_blocked():
+            return
         if (getattr(self, "_array_context", None) or {}).get("positioning"):
             return
         if isinstance(getattr(self.machine, "regulator_motion_fault", None), dict):
@@ -15820,9 +15925,21 @@ class Controller(QObject):
             self.sequence_error.emit("Cannot start: command queue is not empty.")
             return
 
+        if seq_id == "pickup_slot_imager_return":
+            try:
+                slot = params.setdefault("slot", 1)
+                if type(slot) is not int:
+                    raise ValueError("Invalid rack slot.")
+                params["reservation"] = self._rack_request(slot - 1)
+            except (ValueError, OSError) as exc:
+                self.sequence_error.emit(str(exc))
+                return
+
         delay_s = max(0.0, float(delay_s))
         self._seq_id = seq_id
         self._seq_params = dict(params)
+        if seq_id == "pickup_slot_imager_return":
+            self.machine._rack_countdown = True
 
         # Hard-pause TX during countdown so nothing can move early
         self.machine.set_sequence_pause(True)
@@ -15843,6 +15960,8 @@ class Controller(QObject):
         if self._seq_state != "countdown":
             return
         self._seq_timer.stop()
+        if self._seq_id == "pickup_slot_imager_return":
+            self.machine._rack_countdown = False
         self._seq_state = "idle"
         self.sequence_state_changed.emit(self._seq_state)
         self.sequence_countdown_s.emit(0.0)
@@ -15865,7 +15984,8 @@ class Controller(QObject):
             self._abort_sequence("Queue became non-empty during countdown; aborting.")
             return
         
-        self.update_expected_with_current()
+        if self._seq_id != "pickup_slot_imager_return":
+            self.update_expected_with_current()
 
         seq_id = self._seq_id
         builder = self._sequence_builders.get(seq_id)
@@ -15881,6 +16001,10 @@ class Controller(QObject):
         self.machine.set_sequence_pause(True)
 
         try:
+            if seq_id == "pickup_slot_imager_return":
+                # Own both admission and completion, including a synchronous failure.
+                builder()
+                return
             builder()  # enqueue commands using controller/machine methods
         except Exception as e:
             self._abort_sequence(f"Sequence build failed: {e}")
@@ -15902,6 +16026,8 @@ class Controller(QObject):
 
     def _abort_sequence(self, msg: str):
         self._seq_timer.stop()
+        if self._seq_id == "pickup_slot_imager_return":
+            self.machine._rack_countdown = False
         self.machine.set_sequence_pause(False)
         self._seq_state = "idle"
         self.sequence_state_changed.emit(self._seq_state)
@@ -15922,6 +16048,12 @@ class Controller(QObject):
 
     def _on_commands_completed_for_sequence(self):
         """Called whenever the queue drains; if we’re running a sequence, mark it done."""
+        rack = getattr(self.machine, "_rack_transfer", None)
+        if isinstance(rack, RackTransfer) and rack.simulation:
+            rack.observe()
+            return
+        if getattr(self, "_seq_id", None) == "pickup_slot_imager_return":
+            return
         if self._seq_state == "running":
             self._finish_sequence()
 
@@ -15930,17 +16062,15 @@ class Controller(QObject):
     # -------------------------
 
     def _seq_pickup_slot_imager_return(self):
-        """
-        Pick up a head from a slot, move to imager, return to same slot.
-        NOTE: Adjust location names if yours differ.
-        """
-        slot_1based = int(self._seq_params.get("slot", 1))
-        slot = max(1, min(slot_1based, 4)) - 1
-
-        # These calls enqueue many commands:
-        self.pick_up_printer_head(slot)
-        self.move_to_location("camera")      # <-- change if your imager location is named differently
-        self.drop_off_printer_head(slot)
+        slot = self._seq_params["slot"] - 1
+        op = self._rack_request(slot, sequence=True)
+        original = self._seq_params["reservation"]
+        if (op.rack is not original.rack or op.head is not original.head or op.head_id != original.head_id
+                or op.source is not original.source or op.location != original.location
+                or op.epoch != original.epoch or op.session != original.session or op.start != original.start):
+            raise ValueError("Rack request changed during countdown.")
+        self.machine._rack_countdown = False
+        return op.launch()
 
     def _seq_led_on_wait_off(self):
         """

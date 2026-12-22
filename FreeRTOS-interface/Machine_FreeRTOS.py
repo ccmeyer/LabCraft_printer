@@ -3308,6 +3308,12 @@ DIRECT_GANTRY_COMMAND_NAMES = {
 }
 
 DISPENSE_COMMAND_TYPES = frozenset({"DISPENSE", "DISPENSE_PRINT", "DISPENSE_REFUEL"})
+RACK_STEPS = frozenset({"ABSOLUTE_X", "ABSOLUTE_Y", "ABSOLUTE_XY", "ABSOLUTE_Z",
+                       "OPEN_GRIPPER", "CLOSE_GRIPPER"})
+RACK_CONFLICTS = RACK_STEPS | DISPENSE_COMMAND_TYPES | {
+    "HOME_X", "HOME_Y", "HOME_Z", "HOME_XY", "RELATIVE_X", "RELATIVE_Y",
+    "RELATIVE_Z", "RELATIVE_XY", "GRIPPER_OFF",
+}
 
 GANTRY_TERMINAL_COMMAND_TYPES = {
     "RELATIVE_X",
@@ -5036,6 +5042,9 @@ class Machine(QObject):
         self.regulator_motion_fault = None
         self.regulator_recovery_state = "idle"
         self._regulator_session = 0
+        self._rack_transfer = None
+        self._rack_blocked = False
+        self._rack_countdown = False
         self._idle_dispense_frontier = None
         self._idle_dispense_at_ns = 0
         self._pending_dispense = None
@@ -7317,6 +7326,8 @@ class Machine(QObject):
             self.regulator_recovery_changed.emit(state)
 
     def _invalidate_regulator_session(self):
+        if self._rack_transfer:
+            self._rack_transfer.abort("Transport session ended.")
         self._operator_pause = None
         if self._dispense_review:
             self._dispense_review = None
@@ -7403,6 +7414,21 @@ class Machine(QObject):
         required = TRANSPORT_CAP_REGULATOR_MOTION | TRANSPORT_CAP_DISPENSE_RESULT
         return bool(self._transport_ready and self._regulator_session and
                     self._transport_capabilities & required == required)
+
+    def rack_idle(self, *, review=False):
+        """Fresh idle status from this connection. No array receipt capability required."""
+        return (self._transport_ready and self._regulator_session
+                and not self._disconnect_in_progress and not self._awaiting_first_status_after_hello
+                and not self._session_recovery_in_progress and not self._transport_fault_report
+                and not self._pending_clear_request and not self._waiting_for_post_clear_status
+                and not self._clear_unconfirmed and not self._operator_pause
+                and not self._queue_gap_repair and not self._pending_dispense
+                and not self.command_queue.queue
+                and self._idle_dispense_frontier == self.command_queue.command_number
+                and 0 <= time.monotonic_ns() - self._idle_dispense_at_ns < self._mcu_response_timeout_ms * 1_000_000
+                and self._reader_dispatch_ready(require_empty_buffer=True)
+                and (review or (not self._tx_paused and not self._command_queue_blocked_reason
+                                and not self.regulator_motion_fault and self.get_xy_motion_recovery_state() == "idle")))
 
     def array_recovery_boundary(self):
         """Return a session-bound idle frontier, never a proof of delivered pulses."""
@@ -7894,6 +7920,8 @@ class Machine(QObject):
         report = dict(report)
         report["fault_code"] = "regulator_motion_failure"
         self.regulator_motion_fault = report
+        if self._rack_transfer:
+            self._rack_transfer.abort("Regulator fault during rack transfer.")
         self._fault_generation = self.evidence.current["generation"]
         self.homed = False
         self.location = "Unknown"
@@ -7936,6 +7964,8 @@ class Machine(QObject):
         # A CLEAR already on the wire must still lead to rehoming if it succeeds.
         recovery = "clear_pending" if self._pending_clear_request is not None else "clear_required"
         self._set_xy_motion_recovery_state(recovery)
+        if self._rack_transfer:
+            self._rack_transfer.abort("Gantry fault during rack transfer.")
         self._cancel_all_queue_ack_waits()
         self._cancel_pending_pause_after_requests()
         self._clear_queue_gap_repair("gantry_motion_failure")
@@ -8300,7 +8330,7 @@ class Machine(QObject):
                 # Transport synchronization cannot establish a regulator reference.
                 self._tx_paused = True
                 release_after_status = False
-            if self.supports_dispense_results:
+            if self._transport_ready and self._regulator_session:
                 if "cmd_depth" in data:
                     settled = (self._has_reconnect_gantry_status(data) and self._regulator_queue_empty(data)
                                and not data["Transport_paused"] and not self._awaiting_first_status_after_hello)
@@ -8328,6 +8358,10 @@ class Machine(QObject):
     def update_command_numbers(self,current_command,last_completed,last_accepted=None,last_retired=None):
         if self._awaiting_first_status_after_hello or getattr(self, "regulator_motion_fault", None):
             return
+        rack = self._rack_transfer
+        if rack and rack.published and last_retired is not None and last_retired > max(
+                rack.start, last_completed or 0):
+            rack.abort("Rack command cancelled.", stop=True)
         self.command_queue.update_command_status(
             current_command,
             last_completed,
@@ -8356,6 +8390,20 @@ class Machine(QObject):
         _xy_rehome_authorized=False,
     ):
         """Add a command to the queue."""
+        rack = self._rack_transfer
+        # A nested Qt event (including an error dialog) cannot join a staged route.
+        # Strip the host-only owner before constructing the command or its callback.
+        if isinstance(kwargs, dict) and "_rack_owner" in kwargs:
+            kwargs = dict(kwargs)
+            if kwargs.pop("_rack_owner") is not rack or rack is None:
+                return False
+        elif rack or self._rack_countdown:
+            return False
+        if rack and (not rack.building or command_type not in RACK_STEPS):
+            return False
+        if self._rack_blocked and command_type in RACK_CONFLICTS:
+            self.error_occurred.emit("Use Review Rack before moving, operating the gripper or dispensing.")
+            return False
         if command_type in DISPENSE_COMMAND_TYPES and self._dispense_blocked():
             self.error_occurred.emit("Interrupted dispense on hold. Verify machine recovery before dispensing.")
             return False
@@ -8409,7 +8457,8 @@ class Machine(QObject):
             print(message)
             self.error_occurred.emit(message)
             return False
-        command = self.command_queue.add_command(
+        target = rack.staged if rack else self.command_queue
+        command = target.add_command(
             command_type,
             param1,
             param2,
@@ -8418,6 +8467,8 @@ class Machine(QObject):
             kwargs,
             trace_metadata=trace_metadata,
         )
+        if rack:
+            return command
         if recovery_authorized:
             self._xy_rehome_batch_index += 1
         if self._transport_ready and not self._tx_paused and not self._sequence_pause:
@@ -8442,6 +8493,15 @@ class Machine(QObject):
 
     def send_command_to_board(self, command):
         """Send a command to the board."""
+        rack = self._rack_transfer
+        if getattr(command, "rack_aborted", False):
+            return False
+        if rack and command.command_type not in ("PAUSE", "RESUME"):
+            if not rack.published or command not in rack.commands or rack.prompt is not None:
+                return False
+            if not rack.valid():
+                rack.abort("Rack transfer ownership changed.", stop=True)
+                return False
         if self._disconnect_in_progress:
             return False
         if command.command_type != "PAUSE" and (
@@ -8478,6 +8538,8 @@ class Machine(QObject):
         pause = self._operator_pause
         if pause and command.command_type == "RESUME":
             pause.resume_ns = pause.released_ns = None
+        if rack and command in rack.commands:
+            command.rack_attempted = True  # A failed flush cannot disprove transmission.
         try:
             self._write_frame(command.frame)
             if pause and command.command_type == "RESUME":
@@ -8490,6 +8552,9 @@ class Machine(QObject):
             return True
         except Exception as e:
             msg = f"Failed to send command: {e}"
+            if rack and command in rack.commands:
+                rack.abort(msg, stop=True)
+                return False
             print(msg)
             self.error_occurred.emit(msg)
             return False
@@ -8787,6 +8852,8 @@ class Machine(QObject):
         self._record_black_box_event("transport_fault", payload)
         self._tx_paused = True
         self._command_queue_blocked_reason = "transport_fault"
+        if self._rack_transfer:
+            self._rack_transfer.abort("Transport fault during rack transfer.")
         snapshot_result = self._safe_snapshot("transport_fault", payload)
         self._cancel_all_queue_ack_waits()
         self._cancel_pending_pause_after_requests()
@@ -8862,6 +8929,8 @@ class Machine(QObject):
 
         ack_result = str((ack or {}).get("ack_result") or "")
         self._remember_queue_acceptance(seq32, ack or {})
+        if getattr(command, "rack_aborted", False):
+            return
         expected_seq32 = self._coerce_optional_int((ack or {}).get("expected_seq32"))
         repair_state = getattr(self, "_queue_gap_repair", None)
 
@@ -8928,6 +8997,8 @@ class Machine(QObject):
 
     def _on_queue_ack_timeout(self, seq32):
         command = self._find_command_by_number(seq32)
+        if getattr(command, "rack_aborted", False):
+            return
         repair_state = getattr(self, "_queue_gap_repair", None)
         if repair_state:
             cursor_seq32 = int(repair_state["cursor_seq32"])
@@ -9221,6 +9292,10 @@ class Machine(QObject):
         """
         Fill the transport window with locally queued commands.
         """
+        # _reader_callback advances its delivery watermark only after update_status
+        # returns. A drained rack route must wait for that boundary as well.
+        if self._rack_transfer:
+            self._rack_transfer.observe()
         self._settle_buffered_dispense()
         if self._dispense_review:
             self._release_dispense_review()
@@ -9277,6 +9352,10 @@ class Machine(QObject):
                 self._reset_gripper_idle_timer()
 
             if not self.send_command_to_board(command):
+                if self._rack_transfer and command in self._rack_transfer.commands:
+                    self._rack_transfer.abort("Rack command send refused.", stop=True)
+                return
+            if getattr(command, "rack_aborted", False):
                 return
 
             self._mark_command_sent(command)
@@ -9285,6 +9364,8 @@ class Machine(QObject):
 
             if command.command_type in ('OPEN_GRIPPER', 'CLOSE_GRIPPER') and self._gripper_ack_required:
                 self._tx_paused = True
+                if self._rack_transfer:
+                    self._rack_transfer.prompt = command
                 action = 'OPEN' if command.command_type == 'OPEN_GRIPPER' else 'CLOSE'
                 self.require_gripper_confirmation.emit(action)
                 return
@@ -9347,6 +9428,8 @@ class Machine(QObject):
         # Optionally pause TX for safety while waiting
         self._tx_paused = True
         self._operator_pause = None
+        if self._rack_transfer:
+            self._rack_transfer.abort("Clear requested during rack transfer.")
 
         # SerialReader exclusively owns RX while connected. In particular, do
         # not flush here: CLEAR_ACK may arrive while its read is in progress.

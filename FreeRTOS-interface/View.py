@@ -3364,10 +3364,16 @@ class MainWindow(QMainWindow):
             f"Please manually {verb} the gripper now.\n\n"
             f"When done, click Continue to proceed."
         )
-        m.setStandardButtons(QMessageBox.Ok)
-        m.setDefaultButton(QMessageBox.Ok)
+        machine = self.controller.machine
+        transfer = getattr(machine, "_rack_transfer", None)
+        prompt = transfer.prompt if transfer else None
+        m.setStandardButtons(QMessageBox.Ok | QMessageBox.Cancel if prompt else QMessageBox.Ok)
+        m.setDefaultButton(QMessageBox.Cancel if prompt else QMessageBox.Ok)
         m.setModal(True)
-        m.exec()  # blocks until user clicks OK
+        answer = m.exec()
+        if prompt:
+            transfer.confirm(prompt, answer == QMessageBox.Ok)
+            return
 
         # Tell the Machine it can proceed
         self.controller.machine.confirm_gripper_ready()
@@ -9391,7 +9397,11 @@ class PreprogrammedSequencesTab(QtWidgets.QWidget):
             self._switched_to_well_plate = True
             
     def _on_error(self, msg: str):
-        self.main_window.popup_message("Sequence Error", msg)
+        if getattr(self.controller, "rack_recovery_required", lambda: False)() is True:
+            # Clear, fault and disconnect handlers must return immediately.
+            self.countdown_label.setText("Interrupted — Review Rack")
+        else:
+            self.main_window.popup_message("Sequence Error", msg)
         self._refresh_enabled()
 
     def _on_completed(self, seq_id: str):
@@ -10394,6 +10404,9 @@ class RackBox(QGroupBox):
         self.model.experiment_loaded.connect(self.update_all_slots)
         self.controller.array_complete.connect(self.update_all_slots)
         self.controller.update_slots_signal.connect(self.update_all_slots)
+        transfer_signal = getattr(controller, "rack_transfer_changed", None)
+        if transfer_signal is not None:
+            transfer_signal.connect(self.update_all_slots)
         rack_state_signal = getattr(
             self.controller, "rack_calibration_state_changed", None
         )
@@ -10436,6 +10449,9 @@ class RackBox(QGroupBox):
         self.calibrate_button = QPushButton("Calibrate Rack")
         self.calibrate_button.clicked.connect(self.open_rack_calibration_dialog)
         gripper_layout.addWidget(self.calibrate_button)
+        self.review_rack_button = QPushButton("Review Rack")
+        self.review_rack_button.clicked.connect(self.review_rack)
+        gripper_layout.addWidget(self.review_rack_button)
 
          # Add a spacer to separate slots and gripper visually
         spacer = QSpacerItem(20, 0, QSizePolicy.Minimum, QSizePolicy.Expanding)
@@ -10497,8 +10513,28 @@ class RackBox(QGroupBox):
         self.update_unassigned_printer_heads()
         self.update_all_slots()
     
+    def review_rack(self):
+        def confirm(slot, head):
+            result = QMessageBox.warning(
+                self, "Verify interrupted rack transfer",
+                f"Check slot {slot} and head {head or '(unidentified)'}.\n\n"
+                "Confirm only after an approved recovery procedure. The machine must be stopped, "
+                "the gripper empty and clear of the rack, and the correct head back in its original slot. "
+                "If unsure, cancel and contact support.\n\n"
+                "Have you verified these conditions and the clearance for Home? "
+                "This only updates inventory. No motion will be requested.",
+                QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
+            return result == QMessageBox.Yes
+
+        if self.controller.review_rack_transfer(confirm):
+            self.popup_message_signal.emit(
+                "Rack Reviewed", "Check the rack assignments, then Home and reconfirm slots before use.")
+
     def open_rack_calibration_dialog(self):
         """Open the rack calibration dialog."""
+        if getattr(self.controller, "_rack_in_use", lambda: False)():
+            self.popup_message_signal.emit("Rack Unavailable", "Finish the transfer or use Review Rack first.")
+            return False
         if self._rack_calibration_session_token is not None:
             self.main_window.popup_message(
                 "Rack Calibration Active",
@@ -10841,7 +10877,7 @@ class RackBox(QGroupBox):
             )
 
         result = dropper(origin_slot_number, manual=True)
-        if result is False:
+        if result is not True:
             return self._rack_calibration_cleanup_failure(
                 "Failed to queue automatic calibration chip dropoff.",
             )
@@ -10910,16 +10946,17 @@ class RackBox(QGroupBox):
         """Create a callback function that access the printer head loaded at the specified slot and passes the current volume of the 
         of the printer head to the volume dialogue."""
         def volume_dialog_callback():
+            if self.controller._rack_controls_blocked():
+                return
             if slot_number == -1:
-                if self.rack_model.gripper_printer_head:
-                    current_printer_head = self.rack_model.gripper_printer_head
+                current_printer_head = self.rack_model.gripper_printer_head
             else:
                 slot = self.rack_model.slots[slot_number]
                 current_printer_head = slot.printer_head
             if current_printer_head:
                 current_volume = current_printer_head.get_current_volume()
                 new_volume = self.open_volume_dialog(current_volume)
-                if new_volume is not None:
+                if new_volume is not None and not self.controller._rack_controls_blocked():
                     current_printer_head.set_absolute_volume(new_volume)
                     self.update_all_slots()
         return volume_dialog_callback
@@ -11074,6 +11111,12 @@ class RackBox(QGroupBox):
 
     def update_gripper(self):
         """Update the UI when the gripper state changes."""
+        review = getattr(self.controller, "rack_recovery_required", lambda: False)() is True
+        self.review_rack_button.setVisible(review)
+        if review:
+            self.gripper_label.setText("Head or clearance unverified")
+            self.gripper_volume_label.setText("---")
+            return
         if self.rack_model.gripper_printer_head:
             printer_head = self.rack_model.gripper_printer_head
             self.gripper_label.setText(printer_head.get_display_stock_name(new_line=True))

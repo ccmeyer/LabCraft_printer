@@ -3189,17 +3189,17 @@ def _make_pickup_ready_controller(*, initial_state="resume_ready", transport_pau
     return c
 
 
-def test_manual_head_pickup_resumes_paused_transport_before_queueing_rack_moves():
+def test_manual_head_pickup_never_resumes_paused_transport_or_stages_rack_moves():
     c = _make_pickup_ready_controller(transport_paused=True)
 
-    Controller.pick_up_printer_head(c, 0, manual=True)
-
-    assert c.command_events[0] == ("resume_commands",)
-    c.machine.resume_commands.assert_called_once_with()
-    c.model.machine_model.resume_commands.assert_called_once_with()
-    c.machine.open_gripper.assert_called_once_with(handler=None)
-    assert c.move_to_location.call_count == 3
-    c.model.rack_model.transfer_to_gripper.assert_called_once_with(0)
+    assert Controller.pick_up_printer_head(c, 0, manual=True) is False
+    c.machine.resume_commands.assert_not_called()
+    c.model.machine_model.resume_commands.assert_not_called()
+    c.machine.open_gripper.assert_not_called()
+    c.move_to_location.assert_not_called()
+    c.model.rack_model.plan_transfer_to_gripper.assert_not_called()
+    c.model.rack_model.transfer_to_gripper.assert_not_called()
+    assert c.error_occurred_signal.calls[-1][0] == "Head Transfer Blocked"
 
 
 def test_manual_head_pickup_blocks_while_soft_stop_is_still_finishing():
