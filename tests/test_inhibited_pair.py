@@ -694,7 +694,10 @@ def test_source_and_image_pins_checked_locally(monkeypatch, change, c01):
     image = getattr(contract, prefix + "_STAMP").encode("ascii") + b"\0"
     if c01:
         monkeypatch.setattr(contract, "EXIT_REVIEW_BUILD", (hashlib.sha256(image).hexdigest(), contract.C01_STAMP))
-    monkeypatch.setattr(contract, prefix + "_PARENT", parent)
+    # Simulate the complete policy of the chosen passive checkout, even when
+    # pytest itself runs on a bench with a separately approved powered pin.
+    for scope in ("INHIBITED", "C01", "C02", "C03", "C04", "D12"):
+        monkeypatch.setattr(contract, scope + "_PARENT", parent if scope == prefix else None)
     monkeypatch.setattr(contract, prefix + "_IMAGE", hashlib.sha256(image).hexdigest())
     monkeypatch.setattr(contract, "INHIBITED_RELEASE", hashlib.sha256(release).hexdigest())
     if change == "stamp":
