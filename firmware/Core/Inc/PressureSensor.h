@@ -13,6 +13,7 @@
 #include "task.h"
 #include "BoardConfig.h"
 #include "PressureChannel.h"
+#include "RefuelExitGuard.h"
 #include "PressureFreshnessProbe.h"
 
 #include "cmsis_os.h"
@@ -69,6 +70,7 @@ public:
     }
 
     uint8_t numPorts() const { return _numPorts; }
+    RefuelExitGuard& refuelExit() { return _refuelExit; } // caller holds critical section
 
     bool beginDiagnosticFocus(uint8_t port);
     void endDiagnosticFocus();
@@ -101,6 +103,7 @@ private:
     uint8_t _numPorts = LC_PRESSURE_PORTS;
 
     PressureChannel _channels[MAX_PORTS]{};
+    RefuelExitGuard _refuelExit{};
     PressureFreshnessProbe _probe{};
     bool _probeActive = false;
 

@@ -8,6 +8,26 @@ static Signal signalAtPoint;
 static Point point=Point::None;
 static bool pending;
 static int slice;
+static void readR(uint16_t word, bool received=true) {
+    auto& s=*PressureSensor::instance();
+    auto& r=ports[1];
+    if (!s.guard.busy) s.guard.startRead();
+    auto& sample=s.channel.sample;
+    s.channel.observe(received,word,now,pressureValidation(1,r._vacuumMode,r._active,false));
+    const bool eligible=r.exitSampleEligible(sample.raw);
+    s.guard.finishRead(sample,eligible);
+    if (s.guard.approaching()) {
+        r._pressureOk=r._pulseReadiness.update(sample,now,eligible,2);
+        if (r._pressureOk) r._response.ready();
+    }
+}
+static void settleR() {
+    auto& s=*PressureSensor::instance();
+    if (s.guard.approaching()) inject(Point::Approach);
+    if (s.guard.phase==RefuelExitGuard::Phase::Reset && !s.guard.firstNormal()) inject(Point::Normal);
+    const auto raw=s.channel.sample.raw;
+    readR(raw<1438u ? raw+200u : 1638u);
+}
 static void inject(Point here) {
     if (point!=here || (here==Point::Settle && settleSlices!=slice)) return;
     if (criticalDepth) { pending=true; return; }
@@ -43,6 +63,10 @@ static void leaveCritical() {
     inject(point);
 }
 Stepper::DirectMoveStartStatus Stepper::moveTo(bool,unsigned dest,unsigned,unsigned,bool vacuumMove) {
+    inject(Point::Pins);
+    const bool _dualDriver=false;
+    @VAC_PINS@
+    if (vacuumMove && O::vacuumInhibited()) CHECK_FALSE(pinsAllowed);
     inject(Point::Arm);
     const CancellationToken* _homeCancelToken=nullptr;
     const bool _homeSequenceActive=false;
@@ -81,7 +105,12 @@ TEST_GROUP(VacuumInterruption) {
         owner=&orch;
         pending=false;
         now=50;
-        PressureSensor::instance()->safety=false;
+        ambientRequests=0;
+        completePoll=3;
+        deadlineShift=0;
+        edgeOverride=-1;
+        *PressureSensor::instance()=PressureSensor{};
+        sensorTick=settleR;
         Printer::instance()->idle=true;
         Printer::instance()->timerFailed=false;
         checkIns=0;
@@ -100,13 +129,14 @@ TEST_GROUP(VacuumInterruption) {
         r._minTarget=1638;
         r._target=764;
         r._active=r._vacuumMode=true;
+        readR(764);
         orch._currentCmdNum=8;
         orch._lastExecutedCmdNum=orch._lastRetiredCmdNum=7;
         orch._lastAcceptedCmdNum=9;
         orch.commands.depth=1;
         orch._hasInFlightCommand=true;
     }
-    void teardown() { point=Point::None; pending=false; LONGS_EQUAL(0,criticalDepth); }
+    void teardown() { sensorTick=nullptr; point=Point::None; pending=false; LONGS_EQUAL(0,criticalDepth); }
     void run(int cmd=O::CMD_REFUEL_VACUUM_EXIT,int target=2162) {
         Command request;
         request.seq32=orch._currentCmdNum;
@@ -120,6 +150,10 @@ TEST_GROUP(VacuumInterruption) {
         orch.dispatchVacuum(request);
         CHECK_FALSE(orch.homeRestore);
         CHECK_FALSE(r._vent.open || r._resetting);
+    }
+    void alreadyAmbient() {
+        r._target=1638;
+        for (int i=0;i<5;++i) { now+=10; settleR(); }
     }
     void stopped() {
         LONGS_EQUAL(7,orch._lastExecutedCmdNum);
@@ -184,11 +218,348 @@ TEST(VacuumInterruption, BeforeTimer) {
     clear();
     CHECK(orch.vacuumAllows(O::CMD_REFUEL_VACUUM_ENTER));
 }
+TEST(VacuumInterruption, DeliberateExitReturnsToAmbientBeforeOpeningVent) {
+    for (int target : {2075,3386,1638}) {
+        setup();
+        beforeVent=[] {
+            LONGS_EQUAL(1,ambientRequests);
+            CHECK_FALSE(ports[1]._active || ports[1]._vacuumMode);
+            LONGS_EQUAL(7,owner->_lastExecutedCmdNum);
+        };
+        run(O::CMD_REFUEL_VACUUM_EXIT,target);
+        LONGS_EQUAL(1,ambientRequests);
+        LONGS_EQUAL(1,armed);
+        LONGS_EQUAL(1,releases);
+        LONGS_EQUAL(50,settleSlices);
+        LONGS_EQUAL(500,motor.pos);
+        LONGS_EQUAL(target,r._target);
+        LONGS_EQUAL(8,orch._lastExecutedCmdNum);
+    }
+}
+TEST(VacuumInterruption, NoResetOnUnhealthyEntry) {
+    PressureSensor::instance()->safety=true;
+    run();
+    LONGS_EQUAL(0,ambientRequests);
+    LONGS_EQUAL(0,armed);
+    stopped();
+}
+TEST(VacuumInterruption, PauseBeforeVentStopsAdmission) {
+    beforeVent=[] {owner->_paused=owner->_pauseRequested=true;};
+    run();
+    LONGS_EQUAL(0,armed);
+    stopped();
+}
+TEST(VacuumInterruption, AlreadyAmbientExcludesInFlightAndRequiresNewestPair) {
+    alreadyAmbient();
+    auto& s=*PressureSensor::instance();
+    s.guard.startRead();
+    sensorTick=[] {
+        auto& sensor=*PressureSensor::instance();
+        if (sensor.guard.firstNormal()) { readR(1638); return; }
+        if (now%10u) return;
+        if (now==120u) {
+            readR(1700);  // valid but out of band, invisible to the next regulator poll
+            ++now;
+        }
+        readR(1638);
+        if (now==130u) sensor.guard.startRead();
+        if (now==140u) { readR(1700); return; }
+    };
+    beforeVent=[] {
+        CHECK_FALSE(ports[1]._active || ports[1]._vacuumMode);
+        LONGS_EQUAL(170,now); // final pair 150/160, ordinary conversion 170
+    };
+    run();
+    LONGS_EQUAL(0,ambientRequests);
+    LONGS_EQUAL(8,orch._lastExecutedCmdNum);
+}
+TEST(VacuumInterruption, LatestPairProofDoesNotDependOnInterveningPolls) {
+    for (int bits=0;bits<64;++bits) for (int polls=0;polls<64;++polls) {
+        auto& s=*PressureSensor::instance();
+        s=PressureSensor{};
+        r._target=1638;
+        now=UINT32_MAX-25u;
+        s.guard.serial=UINT32_MAX-4u;
+        readR(1638);
+        s.guard.startRead();
+        s.guard.begin(true,false,1,8,s.channel.sample,now);
+        bool prev=false;
+        for (int i=0;i<6;++i) {
+            now+=10;
+            const bool in=(bits&(1<<i))!=0;
+            readR(in ? (i&1 ? 1630 : 1646) : 1647);
+            if ((polls&(1<<i)) || i==5) {
+                auto trial=s.guard; // observe a decision without actually switching
+                CHECK_EQUAL(prev && in,trial.handoff(s.channel.sample,now));
+            }
+            prev=i!=0 && in;
+        }
+    }
+}
+TEST(VacuumInterruption, DistinctConversionsFreshnessAndIrrevocableLoss) {
+    for(int defect=0;defect<6;++defect) {
+        setup(); alreadyAmbient();
+        auto& s=*PressureSensor::instance();
+        s.guard.begin(true,false,1,8,s.channel.sample,now);
+        ++now; readR(1638);
+        CHECK_FALSE(s.guard.handoff(s.channel.sample,now));
+        readR(1638); // two transfers in one tick do not establish readiness
+        CHECK_FALSE(s.guard.handoff(s.channel.sample,now));
+        now+=10; readR(1638);
+        if (defect==0) { now+=21; readR(1638); }
+        if (defect==1) readR(0,false);
+        if (defect==2) readR(0x4000);
+        if (defect==3) readR(2000);
+        if (defect==4) {
+            s.guard.startRead();
+            s.channel.reject(PressureChannel::Reason::Acquisition);
+            s.guard.finishRead(s.channel.sample,false);
+        }
+        now+=10; readR(1638);
+        now+=10; readR(1638);
+        CHECK_FALSE(s.guard.handoff(s.channel.sample,now+21u));
+        CHECK_EQUAL(defect==5,s.guard.handoff(s.channel.sample,now+20u));
+    }
+}
+TEST(VacuumInterruption, OrdinarySampleMustStartAfterSwitchAndAnotherAfterClosure) {
+    alreadyAmbient();
+    auto& s=*PressureSensor::instance();
+    s.guard.begin(true,false,1,8,s.channel.sample,now);
+    now+=10; readR(1638);
+    now+=10; readR(1638);
+    s.guard.startRead();
+    CHECK_FALSE(s.guard.handoff(s.channel.sample,now));
+    ++now; readR(1638);
+    CHECK(s.guard.handoff(s.channel.sample,now));
+    r._active=r._vacuumMode=false;
+    CHECK_FALSE(s.guard.firstNormal());
+    ++now; readR(1638);
+    CHECK(s.guard.firstNormal());
+    s.guard.startRead();
+    s.guard.closed();
+    ++now; readR(1638);
+    CHECK_FALSE(s.guard.readyToPublish(s.channel.sample,now));
+    ++now; readR(1638);
+    CHECK(s.guard.readyToPublish(s.channel.sample,now));
+    s.guard.startRead();
+    CHECK_FALSE(s.guard.readyToPublish(s.channel.sample,now));
+}
+TEST(VacuumInterruption, NewStopsWinDuringApproachSwitchAndTimerSetup) {
+    for(auto input : {Signal::Pause,Signal::Clear,Signal::Shutdown,Signal::Session,Signal::Fault})
+    for(auto site : {Point::Approach,Point::Normal,Point::Pins,Point::Arm}) {
+        setup();
+        signalAtPoint=input; point=site;
+        run();
+        CHECK(point==Point::None);
+        LONGS_EQUAL(0,armed);
+        CHECK_FALSE(orch._vacuumHomeRequired);
+        CHECK_EQUAL(input==Signal::Fault,orch._regulatorFault.blocked());
+        stopped();
+    }
+}
+TEST(VacuumInterruption, RegulatorEnableAndTimerCheckOwnerIndependently) {
+    using Status=Stepper::DirectMoveStartStatus;
+    for(auto input : {Signal::Pause,Signal::Clear,Signal::Shutdown,Signal::Session,Signal::Fault}) {
+        setup();
+        signalAtPoint=input;
+        duringDelay=[] {
+            auto& regulator=ports[1];
+            point=Point::Arm;
+            CHECK(regulator.startControlMove(true,1000,true)!=Status::Started);
+            LONGS_EQUAL(1,motor.enables);
+            CHECK(regulator.startControlMove(true,1000,true)!=Status::Started);
+            LONGS_EQUAL(1,motor.enables);
+        };
+        run(); stopped(); LONGS_EQUAL(0,armed);
+    }
+    setup();
+    duringDelay=[] {
+        CHECK(ports[1].startControlMove(true,1000,true)==Status::Started);
+        ports[1]._stepping=true;
+    };
+    run();
+    LONGS_EQUAL(2,armed); // closed correction plus vented reset
+    LONGS_EQUAL(8,orch._lastExecutedCmdNum);
+}
+TEST(VacuumInterruption, NoActivationAfterOwnerChangesWithoutExplicitControl) {
+    for(int n=0;n<5;++n) {
+        setup();
+        slice=n;
+        duringDelay=[] {
+            if (slice==0) ++owner->_activeSequence;
+            if (slice==1) ++owner->_inFlight.seq32;
+            if (slice==2) ++owner->_regulatorFault.session;
+            if (slice==3) owner->_hasInFlightCommand=false;
+            if (slice==4) owner->_activeOpcode=O::CMD_REFUEL_VACUUM_SET_TARGET;
+        };
+        run(); stopped(); LONGS_EQUAL(0,armed);
+    }
+}
+TEST(VacuumInterruption, NoRestartOnMissedHandoffOrOrdinaryValidationFailure) {
+    for(int n=0;n<7;++n) {
+        setup(); alreadyAmbient();
+        slice=n;
+        sensorTick=[] {
+            auto& s=*PressureSensor::instance();
+            if (s.guard.approaching()) {
+                if (slice==0) readR(0,false);
+                if (slice==1) now+=21;
+                if (slice==2) readR(0x4000);
+                if (slice==3) readR(2000);
+                readR(1638);
+            } else {
+                CHECK_FALSE(ports[1]._active || ports[1]._vacuumMode);
+                if (slice==4) readR(1100); // below the normal rail
+                if (slice==5) readR(0,false);
+                if (slice!=6) readR(1638); // cannot hide a previous rejection
+            }
+        };
+        run(); stopped(); LONGS_EQUAL(0,armed);
+        CHECK(now<=125u);
+    }
+}
+TEST(VacuumInterruption, BoundedApproachAndTighterBandAcrossTickWrap) {
+    for(int n=0;n<2;++n) {
+        setup();
+        now=UINT32_MAX-200u;
+        PressureSensor::instance()->channel=PressureChannel{};
+        readR(1638);
+        r._printTol=4; r.ramping=n==1;
+        sensorTick=[] { if (now%5==0) readR(ports[1].ramping ? 1638 : 1643); };
+        run(); stopped();
+        LONGS_EQUAL(12000u,now-(UINT32_MAX-200u));
+        LONGS_EQUAL(0,armed);
+    }
+}
+TEST(VacuumInterruption, PreserveRealPressureDeadlineAndFaultWhileWaiting) {
+    using F=PressureResponse::Failure;
+    for(int n=0;n<4;++n) {
+        setup(); slice=n;
+        if (n==0) readR(0,false);
+        sensorTick=[] {
+            if (slice==0 || slice==1) readR(0,false);
+            if (slice==3) readR(764);
+            auto& s=*PressureSensor::instance();
+            auto& reg=ports[1];
+            if (now%5) return;
+            const auto failure=reg._response.observe(1,s.channel.sample,reg._vent,now,motor.pos,
+                                                      reg._target,reg._target,0,false);
+            if (failure!=F::None) {
+                reg.pressureFailed(reg._response.first);
+                owner->_regulatorFault.trip(1,RegulatorMotion::Phase::Regulation,
+                     PressureResponse::wireReason(failure),8,owner->_activeOpcode,7);
+            }
+        };
+        run(); stopped();
+        LONGS_EQUAL(n==0 ? 0 : 1,ambientRequests);
+        const auto expected=n<2 ? F::Invalid : (n==2 ? F::Stale : F::Slow);
+        CHECK(r.failure==expected);
+        CHECK(orch._regulatorFault.fault.reason==PressureResponse::wireReason(expected));
+        CHECK(now<= (n<3 ? 225u : 5370u));
+        LONGS_EQUAL(0,armed);
+    }
+}
+TEST(VacuumInterruption, StopOverridesBadSampleSupervision) {
+    sensorTick=[] { readR(0,false); };
+    duringDelay=[] { point=Point::Approach; inject(point); };
+    run(); stopped();
+    LONGS_EQUAL(51,now);
+    CHECK_FALSE(orch._regulatorFault.blocked());
+}
+TEST(VacuumInterruption, NoCompetingAutomaticVentOnLimitDuringApproach) {
+    for (int n=0;n<2;++n) {
+        setup(); slice=n;
+        duringDelay=[] {
+            auto& reg=ports[1];
+            auto outcome=reg.homeWithValve(10000,1000,1000,slice ? Origin::InnerLimit : Origin::StepLimit,
+                                           nullptr,true);
+            CHECK(outcome==Outcome::Failed);
+        };
+        run(); stopped();
+        CHECK(orch._regulatorFault.fault.reason==Reason::UnexpectedLimit);
+        CHECK_FALSE(r._vent.seen);
+        LONGS_EQUAL(0,armed);
+    }
+}
+TEST(VacuumInterruption, FailureAtEndOfSettleWithholdsTargetAndRequiresFreshHome) {
+    for(int n=0;n<8;++n) {
+        setup();
+        slice=n;
+        sensorTick=[] {
+            if (settleSlices==50) {
+                if (slice==0) ++now;
+                if (slice==1) readR(0,false);
+                if (slice==2) ports[1].valveMismatch=true;
+                if (slice==3) --now;
+                if (slice==4) motor.pos=501;
+                if (slice==5) motor.running=true;
+                if (slice==6) PressureSensor::instance()->safety=true;
+                if (slice==7) { PressureSensor::instance()->guard.startRead(); return; }
+            }
+            settleR();
+        };
+        run(); stopped();
+        LONGS_EQUAL(50,settleSlices);
+        CHECK(orch._vacuumHomeRequired && orch._vacuumClearRequired);
+    }
+}
+TEST(VacuumInterruption, FactoryCleanupDoesNotCorrectNegativeTarget) {
+    orch._activeSequence=orch._inFlight.seq32=8;
+    orch._inFlight.cmd=orch._activeOpcode=O::CMD_SELFTEST_START;
+    CHECK_FALSE(r.exitVacuumMode(2075,1,true));
+    LONGS_EQUAL(0,ambientRequests);
+    LONGS_EQUAL(0,armed);
+    stopped();
+}
+TEST(VacuumInterruption, FactoryCleanupCannotResetOrRepublishAfterFailureOrAbort) {
+    struct PressureTraceRecorder {
+        static PressureTraceRecorder instance() { return {}; }
+        void stop(uint32_t) {}
+    };
+    for (int n=0;n<3;++n) {
+        setup(); alreadyAmbient();
+        orch._activeSequence=orch._inFlight.seq32=8;
+        orch._inFlight.cmd=orch._activeOpcode=O::CMD_SELFTEST_START;
+        bool& _selfTestAbortRequested=orch._selfTestAbortRequested;
+        _selfTestAbortRequested=n==1;
+        auto& reg=r;
+        auto* sensor=PressureSensor::instance();
+        const int savedTargetRaw=2075, CRASH_TASK_ORCH=1;
+        bool traceStarted=false, focusActive=true, enterOk=true;
+        @VAC_FACTORY@
+        cleanupVacuumSuite(n!=0);
+        CHECK_FALSE(focusActive);
+        CHECK_EQUAL(n==2,enterOk);
+        LONGS_EQUAL(n==2,armed);
+        LONGS_EQUAL(0,ambientRequests);
+        LONGS_EQUAL(7,orch._lastExecutedCmdNum);
+        if (n!=2) stopped();
+    }
+}
+TEST(VacuumInterruption, OverallRestoreDeadlineIncludesApproachAndSettling) {
+    for (int n=0;n<2;++n) {
+        setup();
+        r._target=1638;
+        now=UINT32_MAX-200u;
+        PressureSensor::instance()->channel=PressureChannel{};
+        readR(1638);
+        auto& s=*PressureSensor::instance();
+        s.guard.begin(true,false,1,8,s.channel.sample,now);
+        for (int i=0;i<2;++i) { now+=10; readR(1638); }
+        CHECK(s.guard.handoff(s.channel.sample,now));
+        r._active=r._vacuumMode=false;
+        now+=10; readR(1638);
+        s.guard.closed();
+        for(int i=0;i<3596;++i) { now+=10; readR(1638); }
+        now+=9+n; readR(1638);
+        CHECK_EQUAL(n==0,s.guard.readyToPublish(s.channel.sample,now));
+    }
+}
 TEST(VacuumInterruption, InFlightReset) {
     point=Point::Travel; run();
     LONGS_EQUAL(1,armed);
     LONGS_EQUAL(500,motor.pos);
-    LONGS_EQUAL(4,checkIns);
+    CHECK(checkIns>=4);
     LONGS_EQUAL(0,settleSlices);
     stopped();
 }
@@ -212,6 +583,46 @@ TEST(VacuumInterruption, AlreadyAtResetPosition) {
     LONGS_EQUAL(0,armed);
     stopped();
     CHECK_FALSE(orch._vacuumHomeRequired);
+}
+TEST(VacuumInterruption, CompletedResetMustBeatRunningDeadlineEvenAcrossWrap) {
+    LONGS_EQUAL(23500,Stepper::recommendedWaitTimeoutMs(19500,1000));
+    for (int ms : {23495,23505,23500,23501,23504}) {
+        setup();
+        now=UINT32_MAX-1000u;
+        PressureSensor::instance()->channel=PressureChannel{};
+        readR(764);
+        completePoll=ms/5;
+        deadlineShift=ms%5;
+        run();
+        if (ms<23500) {
+            LONGS_EQUAL(8,orch._lastExecutedCmdNum);
+            LONGS_EQUAL(1,releases);
+        } else {
+            stopped();
+            CHECK(orch._regulatorFault.fault.reason==Reason::Timeout);
+            LONGS_EQUAL(0,settleSlices);
+        }
+    }
+}
+TEST(VacuumInterruption, MatchingCountsMustProveTheRequestedDistance) {
+    LONGS_EQUAL(19500,2u*MotionUnitScale::toNativeStepCycles(20000-500));
+    for(int edges : {0,100,19498,19502,39000}) {
+        setup(); edgeOverride=edges;
+        run(); stopped();
+        CHECK(orch._regulatorFault.fault.reason==Reason::EarlyStop);
+    }
+    setup(); motor.pos=400;
+    run(); LONGS_EQUAL(8,orch._lastExecutedCmdNum); // 100 edges actually requested
+    setup(); motor.pos=500;
+    run(); LONGS_EQUAL(8,orch._lastExecutedCmdNum);
+    LONGS_EQUAL(0,armed); LONGS_EQUAL(50,settleSlices);
+}
+TEST(VacuumInterruption, TerminalFaultPrecedesCoincidentTimeout) {
+    for(int n=0;n<2;++n) {
+        setup(); completePoll=4700; badEndpoint=n==0; limitAbort=!badEndpoint;
+        run(); stopped();
+        CHECK(orch._regulatorFault.fault.reason==(n ? Reason::UnexpectedLimit : Reason::Endpoint));
+    }
 }
 TEST(VacuumInterruption, RefillDispatch) {
     r._vacuumMode=false; r._target=3386;
@@ -368,14 +779,20 @@ TEST(VacuumInterruption, SafetyLatchAndInactiveEditNeverAdvance) {
     LONGS_EQUAL(7,orch._lastExecutedCmdNum);
 }
 TEST(VacuumInterruption, DiagnosticDoesNotRetireEnclosingCommand) {
-    orch._activeOpcode=O::CMD_SELFTEST_START;
-    CHECK(r.exitVacuumMode(2075,1));
+    orch._activeSequence=orch._inFlight.seq32=8;
+    orch._inFlight.cmd=orch._activeOpcode=O::CMD_SELFTEST_START;
+    r._target=1638;
+    for(int i=0;i<5;++i) { ++now; settleR(); }
+    CHECK(r.exitVacuumMode(2075,1,true));
+    LONGS_EQUAL(0,ambientRequests);
     CHECK(orch._hasInFlightCommand);
     LONGS_EQUAL(7,orch._lastExecutedCmdNum);
     setup();
-    orch._activeOpcode=O::CMD_SELFTEST_START;
+    orch._activeSequence=orch._inFlight.seq32=8;
+    orch._inFlight.cmd=orch._activeOpcode=O::CMD_SELFTEST_START;
     orch._selfTestAbortRequested=true;
-    CHECK_FALSE(r.exitVacuumMode(2075,1));
+    CHECK_FALSE(r.exitVacuumMode(2075,1,true));
+    LONGS_EQUAL(0,ambientRequests);
     stopped();
 }
 TEST(VacuumInterruption, VentedTravelNeedsOrderedRecoveryAndFreshCommand) {

@@ -182,7 +182,7 @@ def analyze(recipe, events, exit_record=None):
 
 def replay(profile, folder):
     report = dict(profile=profile, source=dry.SOURCE, authority="offline only",
-                  check_revision=3 if profile == "D03" else 2,
+                  check_revision=4 if profile == "D03" else 2,
                   inputs={}, status="failed", physical_qualification=False)
     try:
         recipe = dry.plan(profile)

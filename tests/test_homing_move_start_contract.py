@@ -201,10 +201,40 @@ def test_regulator_interlock_guards_queue_waits_and_final_valve_admission():
     assert "clearSafetyFault" not in recovery
 
 
+def test_vacuum_correction_checks_enable_pins_and_timer_admission():
+    regulator = _read("firmware/Core/Src/PressureRegulator.cpp")
+    loop = _function_body(regulator, "void PressureRegulator::controlLoop()",
+                          "uint32_t PressureRegulator::computeRecoveryBoostHz()")
+    assert "_stepper->move(" not in loop and "_stepper->enableMotor(" not in loop
+    assert "const bool approach = _sensorPort == 1u && sensor->refuelExit().approaching();" in loop
+    assert loop.index("approach && vacuumArmInhibitedLocked()") < loop.index("if (inhibit")
+    assert loop.count("startControlMove(") == 1
+    start = _function_body(regulator, "PressureRegulator::startControlMove(",
+                           "bool PressureRegulator::vacuumArmInhibitedLocked()")
+    assert (start.index("if (approach)") < start.index("taskENTER_CRITICAL()")
+            < start.index("const bool permitted = !vacuumArmInhibitedLocked()")
+            < start.index("if (permitted) _stepper->enableMotor()") < start.index("taskEXIT_CRITICAL()")
+            < start.index("if (!permitted) return Stepper::DirectMoveStartStatus::VacuumCanceled")
+            < start.index("return _stepper->move("))
+    assert re.search(r"return _stepper->move\([^;]+, approach\);", start)
+    stepper = _read("firmware/Core/Src/Stepper.cpp")
+    move = _function_body(stepper, "Stepper::move(bool direction", "Stepper::_moveWithInitialRate(")
+    assert "return _moveWithInitialRate(direction, steps, freqHz, accelSteps, 0u, vacuumMove);" in move
+    arm = _function_body(stepper, "Stepper::_moveWithInitialRate(", "if (!armed) {")
+    assert (arm.index("if (vacuumMove) taskENTER_CRITICAL()")
+            < arm.index("pinsAllowed = !vacuumMove || !PressureRegulator::vacuumArmInhibitedLocked()")
+            < arm.index("if (pinsAllowed)") < arm.index("HAL_GPIO_WritePin(_dirPort,")
+            < arm.index("HAL_GPIO_WritePin(_enPort,") < arm.index("if (vacuumMove) taskEXIT_CRITICAL()")
+            < arm.rindex("taskENTER_CRITICAL()")
+            < arm.index("vacuumCanceled = admitted && vacuumMove && (!pinsAllowed || PressureRegulator::vacuumArmInhibitedLocked())")
+            < arm.index("armed = admitted && !vacuumCanceled && HAL_TIM_Base_Start_IT(")
+            < arm.rindex("taskEXIT_CRITICAL()"))
+
+
 def test_pressure_response_checks_precede_drive_and_cover_both_waiters():
     regulator = _read("firmware/Core/Src/PressureRegulator.cpp")
     loop = regulator.split("void PressureRegulator::controlLoop()", 1)[1]
-    assert loop.index("_response.observe(") < loop.index("if (inhibit") < loop.index("_stepper->move(")
+    assert loop.index("_response.observe(") < loop.index("if (inhibit") < loop.index("startControlMove(dir, requestedHz, approach)")
     assert "_response.afterBoundary(controlSample" in loop
     assert "if (_response.awaitingReturn" in regulator and "Failure::RepeatedHome" in regulator
     assert "pressureFailed(evidence)" in loop
@@ -230,7 +260,7 @@ def test_start_without_a_command_supervises_pressure_without_moving_or_claiming_
     assert "const bool waiting = _startup.waiting;" in loop
     assert "!waiting && !safety && inReadyBand" in loop
     assert loop.index("_response.observe(") < loop.index("const bool inhibit = waiting") < loop.index(
-        "if (inhibit") < loop.index("xEventGroupSetBits(") < loop.index("_stepper->move(")
+        "if (inhibit") < loop.index("xEventGroupSetBits(") < loop.index("startControlMove(dir, requestedHz, approach)")
     assert "_active && !_startup.waiting, _vent.open" in source
 
 

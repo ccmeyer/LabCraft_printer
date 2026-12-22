@@ -160,8 +160,9 @@ void PressureSensor::taskLoop() {
         taskENTER_CRITICAL();
         focusEnabled = _diagnosticFocusEnabled;
         focusPort = _diagnosticFocusPort;
-        taskEXIT_CRITICAL();
         port = PressureSensorFocusPolicy::portForRead(port, _numPorts, focusEnabled, focusPort);
+        if (port == 1u) _refuelExit.startRead();
+        taskEXIT_CRITICAL();
         // 1) switch the I²C multiplexer
         setTelemetryPhase(PRESSURE_SENSOR_WDG_PHASE_SELECT_PORT);
 #if LC_PRESSURE_QUALIFICATION == 1
@@ -172,6 +173,7 @@ void PressureSensor::taskLoop() {
 #endif
             taskENTER_CRITICAL();
             _channels[port].reject(RejectReason::Acquisition);
+            if (port == 1u) _refuelExit.finishRead(_channels[port].sample, false);
 #if LC_PRESSURE_QUALIFICATION == 1
             PressureProbe::sensor(port, _channels[port].sample, PressureShutdown::Unobserved,
                                   true, selectStatus, HAL_I2C_GetError(_hi2c));
@@ -205,6 +207,11 @@ void PressureSensor::taskLoop() {
             vacuum && (_faultLatched[port] || Orchestrator::vacuumInterrupted()));
         const bool observation = _channels[port].observe(readStatus == HAL_OK, word, readTick,
                                                           limits, ventOpening);
+        if (port == 1u) {
+          const auto& sample = _channels[port].sample;
+          _refuelExit.finishRead(sample, _refuelExit.approaching() && vacuum &&
+              regulator->exitSampleEligible(sample.raw));
+        }
         if (_probe.measuring && _channels[port].sample.valid) _probe.measurement(port, readTick);
         LC_PROBE_END(Sample);
 #if LC_PRESSURE_QUALIFICATION == 1

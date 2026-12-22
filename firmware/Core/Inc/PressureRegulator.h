@@ -109,8 +109,11 @@ public:
                                 CrashTaskId callerWatchdogTaskId = CRASH_TASK_NONE);
   bool setVacuumTargetSafe(int32_t requested);
   bool exitVacuumMode(int32_t restoreTargetRaw,
-                      CrashTaskId callerWatchdogTaskId = CRASH_TASK_NONE);
+                      CrashTaskId callerWatchdogTaskId = CRASH_TASK_NONE,
+                      bool factoryCleanup = false);
   bool isVacuumModeActive() const { return _vacuumMode; }
+  bool exitSampleEligible(uint16_t raw) const;  // sensor publication lock
+  static bool vacuumArmInhibitedLocked();
   void cancelVacuumMode();
   uint32_t getCurrentArr() const { return _currentArr; }
   uint32_t getTarget() const { return _target; }
@@ -230,8 +233,13 @@ private:
   void prepareStart(bool transportResume);
   void wakeAfterStart();
   bool commitVacuumTarget(int32_t target, bool vacuum, bool restart);
+  bool exitPermittedLocked(PressureSensor& sensor, bool armed = false) const;
+  Stepper::DirectMoveStartStatus startControlMove(bool dir, uint32_t hz, bool approach);
+  bool waitForAmbient(PressureSensor& sensor, CrashTaskId caller);
+  bool exitEndpoint() const;
+  enum class VentedMove : uint8_t { Reset, VacuumPrep, VacuumExit };
   RegulatorMotion::Reason moveAndVerify(int32_t target, uint32_t rate, CrashTaskId caller,
-                                       bool vacuumMove, bool& canceled);
+                                       VentedMove kind, bool& canceled);
   void motionFailed(RegulatorMotion::Phase phase, RegulatorMotion::Reason reason);
   RegulatorMotion::Progress _driveProgress{};
   PressureResponse::Vent _vent{};

@@ -4,7 +4,7 @@ from .. import app_pressure_report as app
 from ..app_mcu_report import STATUS_FIELDS, evidence_bytes
 from .batch import require
 
-SOURCE = "synthetic-d03-exit-v1"
+SOURCE = "synthetic-d03-exit-v2"
 MASK = 0xffffffff
 
 
@@ -68,20 +68,29 @@ def _terminal(proof, session, seq, ack, generation):
             and abs(first["raw"] - right["raw"]) <= 250, "Missing or invalid first ordinary R sample")
 
     _fields(motion, "open_ms", "arm_ms", "terminal_ms", "close_ms", "close_fence",
-            "from_steps", "requested", "emitted", "settle_ticks", target=500, end=500, live=500,
+            "from_steps", "requested", "emitted", "settle_ticks", "timeout_ms",
+            rate_hz=40000, target=500, end=500, live=500,
             vent_open=True, authorized=True, monitored=True, reason="complete", idle=True, limit=False,
             close_command=True, output_closed=True, slices=50, settle_uninterrupted=True)
-    require(switch <= motion["open_ms"] <= motion["arm_ms"] < motion["terminal_ms"] <= motion["close_ms"]
+    require(first["end_ms"] <= motion["open_ms"] <= motion["arm_ms"] < motion["terminal_ms"] <= motion["close_ms"]
             and 0 < motion["requested"] == motion["emitted"] == abs(motion["from_steps"] - 500),
             "Unverified vented reset to 500")
+    # D03 uses the configured R reset rate and one logical unit per STEP
+    # transition. Check the reported budget against Stepper::recommendedWaitTimeoutMs.
+    rate = motion["rate_hz"]
+    travel_ms = (motion["requested"] * 1000 + rate - 1) // rate
+    require(motion["timeout_ms"] == min(30000, 4000 + travel_ms)
+            and motion["terminal_ms"] - motion["arm_ms"] < motion["timeout_ms"],
+            "Wrong reset budget or late terminal observation")
     close = motion["close_ms"]
-    require(first["end_ms"] <= close and 1000 <= motion["settle_ticks"] <= decision - close
+    require(1000 <= motion["settle_ticks"] <= decision - close
             and _plausible(first["id"], motion["close_fence"], close - first["start_ms"])
             and _plausible(motion["close_fence"], post["id"], post["end_ms"] - close)
             and post["id"] == outcome["latest_id"]
             and close < post["start_ms"] <= post["end_ms"] and 0 <= decision - post["end_ms"] <= 20,
             "Missing closure, settling or fresh post-closure sample")
     return dict(switch_ms=switch, reset_ms=motion["terminal_ms"], reset_steps=motion["end"],
+                reset_elapsed_ms=motion["terminal_ms"] - motion["arm_ms"], timeout_ms=motion["timeout_ms"],
                 closed_ms=close, settle_ticks=motion["settle_ticks"], published_ms=decision,
                 sample_ids=[s["id"] for s in slots], raw=[s["raw"] for s in slots])
 

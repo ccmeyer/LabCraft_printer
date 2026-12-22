@@ -7377,7 +7377,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         bool traceExportOk = true;
                         uint32_t traceStartTick = 0u;
 
-                        auto cleanupVacuumSuite = [&]() {
+                        auto cleanupVacuumSuite = [&](bool passed) {
                           if (traceStarted) {
                             PressureTraceRecorder::instance().stop(HAL_GetTick());
                             traceStarted = false;
@@ -7386,14 +7386,14 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             sensor->endDiagnosticFocus();
                             focusActive = false;
                           }
-                          if (enterOk) {
-                            if (!reg.exitVacuumMode(savedTargetRaw, CRASH_TASK_ORCH))
-                              enterOk = false;
-                          } else {
-                            reg.pause();
-                            reg.cancelVacuumMode();
-                            reg.closeValve();
-                          }
+                          // 2298 already returns to ambient in the cycle. Never
+                          // start a corrective return to clean up an aborted run.
+                          if (passed && !_selfTestAbortRequested &&
+                              reg.exitVacuumMode(savedTargetRaw, CRASH_TASK_ORCH, true)) return;
+                          enterOk = false;
+                          reg.pause();
+                          reg.cancelVacuumMode();
+                          reg.closeValve();
                         };
 
                         auto recordVacuumMotorEvent = [&](int32_t motorPosition) {
@@ -7609,7 +7609,8 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                           }
                         }
 
-                        if (enterOk && !_selfTestAbortRequested && !guardState.guardAbs && !guardState.guardDelta) {
+                        if (enterOk && preAtmosphereOk && cyclesCompleted == kVacuumCycleCount &&
+                            !timeoutCount && !_selfTestAbortRequested && !guardState.guardAbs && !guardState.guardDelta) {
                           const PressureWaitResult zeroWait =
                               waitVacuumTarget(kAtmosphereRaw, "refuel_vacuum_post_zero");
                           if (zeroWait.settleMs > settleMaxMs) settleMaxMs = zeroWait.settleMs;
@@ -7654,8 +7655,6 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                         const auto zeroPositionStats =
                             PressureQualificationMath::summarizeInt32Span(zeroPositions, zeroCount);
 
-                        cleanupVacuumSuite();
-
                         const bool traceEmitted = exportPressureTrace && traceCaptured && traceExportOk;
                         const bool shiftPass = enterOk &&
                             preAtmosphereOk &&
@@ -7665,6 +7664,20 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                             (rejectDelta == 0u) &&
                             (refuelFault == 0u) &&
                             (timeoutCount == 0u);
+                        const bool cyclePass = enterOk &&
+                            (cyclesCompleted == kVacuumCycleCount) &&
+                            (negCount == kVacuumCycleCount) &&
+                            (zeroCount == kVacuumCycleCount) &&
+                            (errMax <= kVacuumAcceptTolRaw) &&
+                            (rejectDelta == 0u) &&
+                            (refuelFault == 0u) &&
+                            (guardCount == 0u) &&
+                            !guardState.guardAbs &&
+                            !guardState.guardDelta &&
+                            (timeoutCount == 0u) &&
+                            traceCaptured &&
+                            traceExportOk;
+                        cleanupVacuumSuite(shiftPass && cyclePass);
                         char shiftMetrics[224];
                         snprintf(shiftMetrics,
                                  sizeof(shiftMetrics),
@@ -7684,24 +7697,11 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                                  static_cast<unsigned>(traceEmitted ? 1u : 0u));
                         if (!runOne(2220,
                                     "refuel_vacuum_sensor_shift_factory",
-                                    shiftPass,
+                                    shiftPass && enterOk,
                                     shiftMetrics)) {
                           return finishSelfTestNow();
                         }
 
-                        const bool cyclePass = enterOk &&
-                            (cyclesCompleted == kVacuumCycleCount) &&
-                            (negCount == kVacuumCycleCount) &&
-                            (zeroCount == kVacuumCycleCount) &&
-                            (errMax <= kVacuumAcceptTolRaw) &&
-                            (rejectDelta == 0u) &&
-                            (refuelFault == 0u) &&
-                            (guardCount == 0u) &&
-                            !guardState.guardAbs &&
-                            !guardState.guardDelta &&
-                            (timeoutCount == 0u) &&
-                            traceCaptured &&
-                            traceExportOk;
                         char cycleMetrics[256];
                         snprintf(cycleMetrics,
                                  sizeof(cycleMetrics),
@@ -7723,7 +7723,7 @@ DiagnosticsSummary DiagnosticsRunner::runSelfTest(Orchestrator& orchestrator,
                                  static_cast<unsigned>(traceEmitted ? 1u : 0u));
                         if (!runOne(2221,
                                     "refuel_vacuum_cycle_repeatability_factory",
-                                    cyclePass,
+                                    cyclePass && enterOk,
                                     cycleMetrics)) {
                           return finishSelfTestNow();
                         }

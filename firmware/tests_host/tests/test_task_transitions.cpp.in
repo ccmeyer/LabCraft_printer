@@ -4,6 +4,8 @@
 #include "RegulatorPausePolicy.h"
 #include "HomeInterruptionPolicy.h"
 #include "PressureResponsePolicy.h"
+#include "RefuelExitGuard.h"
+#include "MotionUnitScale.h"
 #include "OrchestratorCompletionPolicy.h"
 #include "CppUTest/TestHarness.h"
 
@@ -12,13 +14,16 @@ using namespace HomeInterruptionPolicy;
 using TaskHandle_t = void*;
 using TickType_t = uint32_t;
 static uint32_t now;
+static int ambientRequests;
+static int completePoll, deadlineShift, edgeOverride;
+static void (*sensorTick)();
 static void (*duringDelay)();
 static void (*duringHome)();
 static void (*beforeVent)();
 enum class Boundary { None, Dequeued, Owned, Admission, Notified, Vent, Timer, Moving, Between, Done };
 static void boundary(Boundary);
 static void homeTimer(CancellationToken*);
-enum class Point { None, Entry, Arm, Travel, Settle, Publish, Start, Release, Finish };
+enum class Point { None, Entry, Approach, Normal, Pins, Arm, Travel, Settle, Publish, Start, Release, Finish };
 static void inject(Point);
 static void leaveCritical();
 static int travel, settleSlices, armed, releases, starts, targetWrites, criticalDepth, checkIns;
@@ -29,6 +34,8 @@ static void vTaskDelay(uint32_t ticks) {
     if (ticks==5) { ++travel; inject(Point::Travel); }
     if (ticks==20) { ++settleSlices; inject(Point::Settle); }
     now += ticks;
+    if (ticks==5 && travel==completePoll) now+=deadlineShift;
+    if (sensorTick) sensorTick();
     auto fn = duringDelay;
     duringDelay = nullptr;
     if (fn) fn();
@@ -39,6 +46,7 @@ static void vTaskDelay(uint32_t ticks) {
 #define vTaskResume(x) do { LONGS_EQUAL(0,criticalDepth); ++starts; } while (0)
 #define vTaskSuspend(x)
 #define xTaskGetCurrentTaskHandle() nullptr
+#define xTaskGetTickCount() now
 #define __HAL_GPIO_EXTI_CLEAR_FLAG(x)
 #define HAL_GPIO_WritePin(...)
 #define _holdWatchdog(...)
@@ -83,9 +91,13 @@ struct Printer {
 struct PressureSensor {
     static PressureSensor* instance() { static PressureSensor s; return &s; }
     bool safety=false;
-    bool isSafetyFaultLatched(int) { inject(Point::Start); return safety; }
+    bool isSafetyFaultLatched(int) { if (!criticalDepth) inject(Point::Start); return safety; }
     void clearSafetyFault(int) { safety=false; }
-    PressureControlSample getControlSample(int) { return {}; }
+    void endDiagnosticFocus() {}
+    PressureChannel channel{};
+    RefuelExitGuard guard{};
+    RefuelExitGuard& refuelExit() { return guard; }
+    PressureControlSample getControlSample(int) { return channel.sample; }
 };
 struct Stepper {
     static Stepper* stepperP() { static Stepper p; return &p; }
@@ -98,25 +110,34 @@ struct Stepper {
         DirectMoveTerminalReason terminalReason=DirectMoveTerminalReason::Completed;
         int targetPosition=0,endPosition=0;
         unsigned requestedEdges=0,emittedEdges=0;
+        int startPosition=0;
     };
     int pos=0, target=0;
     bool running=false;
     bool regulatorDriveIdle() { return !running; }
     bool isLimitAssertedForDiagnostics() { return false; }
-    static unsigned recommendedWaitTimeoutMs(unsigned,unsigned) { return 30000; }
+    static uint32_t recommendedWaitTimeoutMs(uint32_t,uint32_t);
     DirectMoveStartStatus moveTo(bool,unsigned,unsigned,unsigned,bool);
     Snapshot getLastDirectMoveSnapshot() {
-        if (travel<3 || freezeEdges) return {DirectMoveState::Running};
+        if (travel<completePoll || freezeEdges) return {DirectMoveState::Running};
         running=false;
         if (limitAbort) return {DirectMoveState::LimitAborted};
+        const int origin=pos;
+        const unsigned distance=unsigned(std::abs(target-origin));
+        const unsigned edges=edgeOverride>=0 ? unsigned(edgeOverride)
+                                              : 2u*MotionUnitScale::toNativeStepCycles(distance);
         pos=target;
         return {DirectMoveState::Completed,DirectMoveTerminalReason::Completed,target,
-                pos+int(badEndpoint),100,100};
+                pos+int(badEndpoint),edges,edges,origin};
     }
     RegulatorMotion::Reason checkRegulatorProgress(RegulatorMotion::Progress& p,unsigned hz,bool) {
         return p.check(now,running,!(failTimer && travel),freezeEdges ? 0 : travel+1,hz);
     }
-    void enableMotor() {}
+    int enables=0;
+    void enableMotor() { ++enables; }
+    DirectMoveStartStatus move(bool dir,unsigned steps,unsigned hz,unsigned accel,bool guard) {
+        return moveTo(dir,steps,hz,accel,guard);
+    }
     void stop() { running=false; }
     int getPosition() { return pos; }
     struct HomeDiagnosticSnapshot {
@@ -133,6 +154,8 @@ struct Stepper {
     }
 };
 static Stepper motor;
+@VAC_DEADLINE_CONSTANTS@
+@VAC_DEADLINE@
 struct PressureRegulator {
     static PressureRegulator& regP();
     static PressureRegulator& regR();
@@ -140,7 +163,12 @@ struct PressureRegulator {
     bool _vacuumMode=false, _recoveryActive=false, _targetTransitionMonitorActive=false;
     bool _targetTransitionTravelLogged=false, _lastDir=false;
     int _sensorPort=0, _target=1800, _minTarget=0, _integral=0, _I_contrib=0, _lastError=0;
-    int _quiet=0, _pulseReadiness=0, _lastRateHz=0, _innerPin=0, _targetTransitionStartPosition=0;
+    int _quiet=0, _lastRateHz=0, _innerPin=0, _targetTransitionStartPosition=0;
+    PressurePulseReadiness _pulseReadiness{};
+    unsigned _printTol=8;
+    bool _motionHoldActive=false, ramping=false, valveMismatch=false;
+    bool isTargetRamping() const { return ramping; }
+    bool isValveOpen() const { return _vent.open != valveMismatch; }
     int _recoveryTicksRemaining=0, _recoveryCurrentBoostHz=0, _recoveryTicksExtended=0, _recoveryBypassRemaining=0;
     enum { _KPc=1, GAIN=1, _minHz=1, _maxHz=1000, kHomeFastHzDefault=1, kHomeSlowHzDefault=1, kHomeBackoffDefault=1 };
     void* _innerPort=nullptr;
@@ -158,6 +186,7 @@ struct PressureRegulator {
     int controlTargetRaw() { return _target; }
     int _resetPos=500, _vacuumMinTarget=764, _maxTarget=6007;
     void updateRequestedTarget(int t) {
+        if (t==_minTarget && _active && _vacuumMode && !_vent.open) ++ambientRequests;
         if (t!=_minTarget) { inject(Point::Publish); ++targetWrites; }
         _target=t;
     }
@@ -166,11 +195,20 @@ struct PressureRegulator {
     void prepareStart(bool);
     void wakeAfterStart();
     bool commitVacuumTarget(int32_t,bool,bool);
-    RegulatorMotion::Reason moveAndVerify(int32_t,uint32_t,CrashTaskId,bool,bool&);
+    enum class VentedMove : uint8_t { Reset, VacuumPrep, VacuumExit };
+    RegulatorMotion::Reason moveAndVerify(int32_t,uint32_t,CrashTaskId,VentedMove,bool&);
     bool resetSyringe(CrashTaskId,bool);
     bool enterVacuumModeAfterHome(int32_t,uint32_t,uint32_t,CrashTaskId);
     bool setVacuumTargetSafe(int32_t);
-    bool exitVacuumMode(int32_t,CrashTaskId);
+    bool exitVacuumMode(int32_t,CrashTaskId,bool=false);
+    bool exitSampleEligible(uint16_t) const;
+    static constexpr unsigned MAX_STEPS=10000000;
+    Stepper::DirectMoveStartStatus startControlMove(bool,uint32_t,bool);
+    bool exitPermittedLocked(PressureSensor&,bool=false) const;
+    static bool vacuumArmInhibitedLocked();
+    bool waitForAmbient(PressureSensor&,CrashTaskId);
+    bool exitEndpoint() const;
+    bool _isInnerLimitAsserted() const { return false; }
     bool isActive() { return _active; }
     void start(bool clear=true, bool transportResume=false);
     void resumeAfterPause();
@@ -247,6 +285,7 @@ struct Orchestrator {
            CMD_ENABLE_MOTORS,CMD_DISABLE_MOTORS,CMD_R_REG_STOP,CMD_P_REG_STOP,CMD_STOP_FLASH,
            CMD_GRIPPER_OFF,CMD_R_REG_START,CMD_PR_REFUEL,CMD_DISPENSE };
     static Orchestrator* instance();
+    static uint32_t getCurrentCmdNum() { return instance()->_currentCmdNum; }
     @VAC_PREDICATES@
     bool _trackedWakeConsumed=false, _interruptedCommandHome=false, _restartingInterruptedHome=false;
     bool _vacuumClearRequired=false, _vacuumHomeRequired=false, _vacuumTravelStarted=false;

@@ -85,13 +85,14 @@ These examples establish no supported pressure range or hold duration.
 
 ### D03 vacuum recovery replay
 
-HIL-9C exercises the real offscreen dialog with a [synthetic EXIT response](../../../tests/fakes/dry_exit.py).
+[HIL-9D](../../../docs/hil_9d_vacuum_exit.md) exercises the real offscreen dialog with a [synthetic EXIT response](../../../tests/fakes/dry_exit.py).
 It keeps the original six stages, eleven queued commands and 60-second
 settled vacuum hold. Restore/Close waits for the saved width to complete
 before requesting the saved pressure. The peer models a closed-vent
 return to ambient **inside** that final EXIT. There is no additional
-application command. This tests the M9D.2a proposal at `58a73884`.
-Production still switches to ordinary validation directly.
+application command. The first ordinary conversion must pass **before**
+the vent opens. A rejected conversion blocks the reset even if later
+readings recover.
 
 ```powershell
 $d03 = .\env\Scripts\python.exe -B -m tools.qualification.hil simulate-dry D03 | ConvertFrom-Json
@@ -101,10 +102,10 @@ $d03.stages[4].exit
 
 A successful rehearsal has `command_replay` and `simulated_exit` both
 `passed`. Its overall status stays **review** (exit 2). A failed or
-incomplete replay exits 1. D03 plan revision 2 and check revision 3
-require a new `exit` object in `dry.json`. Preserve revision 1 archives
-and replay them with their original revision if needed. Do not supply
-missing observations from another run.
+incomplete replay exits 1. D03 plan revision 3 and check revision 4
+require the v2 synthetic `exit` record in `dry.json`. Use the original
+code for older archives. Revision 2 opened the simulated vent before
+the first ordinary conversion finished. Preserve its original result.
 
 [Replay](dry_exit.py) binds one synthetic record to the app session,
 reader generation, EXIT sequence, saved target and ACK on a shared
@@ -115,7 +116,7 @@ streams. Offsets are milliseconds after that ACK.
 | --- | --- |
 | Approach | Width 3,000 µs and print target 2,293 remain intact. Current and accepted identify EXIT while completed and retired stay at the width command. Refuel targets 1,638 with regulation active. |
 | Mode switch | Two adjacent, fresh and valid raw readings within 1,638 ±8 after the request. Require completed ramp, closed vent, latest ID, no pending read and permission before the 12 s limit. The very next acquisition uses ordinary rails and the 250-count step limit. A reported five-reading average may still include vacuum history. |
-| Vented reset | Confirm vent and motor admission, observed travel, successful monitored completion, nonzero matching edge counts, endpoint and live position 500, idle motor and closure. |
+| Vented reset | Confirm vent and motor admission, observed travel, successful monitored completion, matching nonzero edge counts for the requested distance, endpoint and live position 500, idle motor and closure. For this simulated 19,500-unit displacement at a requested 40,000 units/s, require observation of completion before 4,488 ms. |
 | Restore | Require all 50 completed waits and ≥1,000 ticks, a fresh ordinary acquisition started after closure, intact continuity, zero rejections and no stop or fault. Only then publish 2,075 and retire once. Verify settled feedback on both ports. The regulated syringe may move away from 500. |
 
 The four stored R acquisitions are the qualifying pair, first ordinary
@@ -128,8 +129,8 @@ This is a test fixture for the proposed observations. It cannot verify
 the sensor producer, actual interrupt timing, a lost link, motor travel,
 pressure or vent flow. A real capture would also need an unambiguous boot,
 recorder generation, image and time mapping. Pressure v4 has no such
-terminal record. Keep D03 off the bench pending owner approval, production
-implementation and verification of those observations.
+terminal record. Keep D03 off the bench pending review of the firmware,
+independent observations and the fixture.
 
 ## Monitored D01 and D02
 

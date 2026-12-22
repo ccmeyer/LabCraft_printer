@@ -209,13 +209,16 @@ def restoration(runs):
 def test_d03_returns_to_ambient_inside_exit(runs, restoration):
     rows, session, proof = restoration
     report = dry_checks.replay("D03", runs["D03"])
-    assert report["check_revision"] == 3 and report["simulated_exit"] == "passed"
+    assert report["check_revision"] == 4 and report["simulated_exit"] == "passed"
     assert report["status"] == "review" and not report["physical_qualification"]
-    assert len(report["stages"]) == 6 and dry.preview("D03")["revision"] == 2
+    assert len(report["stages"]) == 6 and dry.preview("D03")["revision"] == 3
     result = report["stages"][4]
     assert result["exit"]["reset_steps"] == 500 and result["end_steps"][1] != 500
     assert result["exit"]["settle_ticks"] == 1000
+    assert result["exit"]["reset_elapsed_ms"] == 1990
+    assert result["exit"]["timeout_ms"] == 4488
     assert len(proof["samples"]) == 4
+    assert proof["samples"][2]["end_ms"] <= proof["motion"]["open_ms"]
     assert dry_exit.verify(rows, 9, session, proof) == result["exit"]
     # An average after the command can still be below the normal raw floor.
     first = next(e for e in rows if e.get("Last_accepted") == 9 and "Pressure_R" in e)
@@ -235,8 +238,10 @@ def test_d03_returns_to_ambient_inside_exit(runs, restoration):
     ("handoff", "switch_ms", 12000), ("handoff", "latest_id", 55),
     (2, "mode", "vacuum"), (2, "start_ms", 539), (2, "id", 56), (2, "raw", 1889),
     (2, "result", "invalid"), (3, "raw", 7001), (3, "start_ms", 2560), (3, "id", 256),
+    ("identity", "source", "synthetic-d03-exit-v1"), ("motion", "open_ms", 545),
     ("motion", "arm_ms", 540), ("motion", "authorized", False), ("motion", "vent_open", False),
     ("motion", "terminal_ms", 550), ("motion", "reason", "stalled"), ("motion", "monitored", False),
+    ("motion", "timeout_ms", 4489), ("motion", "rate_hz", 1000),
     ("motion", "requested", 0), ("motion", "emitted", 19499), ("motion", "target", 501),
     ("motion", "end", 499), ("motion", "live", 501), ("motion", "idle", False),
     ("motion", "limit", True), ("motion", "close_ms", 2549), ("motion", "output_closed", False),
@@ -254,6 +259,29 @@ def test_exit_requires_one_consistent_record(restoration, group, key, bad):
     part[key] = bad
     with pytest.raises(ValueError):
         dry_exit.verify(rows, 9, session, proof)
+
+
+@pytest.mark.parametrize("elapsed", [4487, 4488, 4490])
+def test_reset_completion_must_precede_deadline(restoration, elapsed):
+    _, session, proof = restoration
+    motion = proof["motion"]
+    # Shift the remaining virtual clock and all R start counters together.
+    delta = elapsed - (motion["terminal_ms"] - motion["arm_ms"])
+    for key in ("terminal_ms", "close_ms"):
+        motion[key] += delta
+    motion["close_fence"] += delta // 10
+    post = proof["samples"][-1]
+    post["id"] += delta // 10
+    post["start_ms"] += delta
+    post["end_ms"] += delta
+    proof["outcome"].update(latest_id=post["id"], decision_ms=post["end_ms"])
+    identity = proof["identity"]
+    args = (proof, session, 9, identity["accepted_ns"], identity["reader"])
+    if elapsed < 4488:
+        assert dry_exit._terminal(*args)["reset_elapsed_ms"] == elapsed
+    else:
+        with pytest.raises(ValueError, match="late terminal"):
+            dry_exit._terminal(*args)
 
 
 def test_exit_id_wrap_and_first_normal_step_boundary(restoration):
@@ -307,7 +335,8 @@ def test_d03_replay_refuses_older_or_incomplete_proof(runs, tmp_path):
 
 
 @pytest.mark.parametrize("at,cause", [
-    (100, "pause"), (540, "clear"), (550, "goodbye"), (1000, "pause"),
+    (100, "pause"), (540, "clear"), (550, "goodbye"), (555, "pause"), (560, "clear"),
+    (1000, "pause"),
     (1900, "fault"), (2560, "session"), (3000, "abort"), (3560, "clear"),
 ])
 def test_d03_interruption_withholds_exit_and_cancels_tail(qapp, monkeypatch, tmp_path, at, cause):
@@ -321,6 +350,8 @@ def test_d03_interruption_withholds_exit_and_cancels_tail(qapp, monkeypatch, tmp
     assert outcome["stop"] == cause and outcome["stop_ms"] == at
     assert outcome["retirements"] == 0 and outcome["published"] is None
     assert outcome["fresh_home"] == (at > peer.ARM)
+    assert ("open_ms" in motion) == (at > peer.OPEN)
+    assert ("arm_ms" in motion) == (at > peer.ARM)
     assert ("close_ms" in motion) == (at > peer.CLOSE or (cause == "pause" and at > peer.ARM))
     sent = [e["seq"] for e in record["events"] if e["kind"] == "tx"]
     assert sent == list(range(1, 10))  # No retry or subsequent disable commands.

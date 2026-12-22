@@ -301,6 +301,18 @@ public:
            o->_vacuumClearRequired || o->_vacuumHomeRequired;
   }
   static void noteVacuumTravel() { instance()->_vacuumTravelStarted = true; }
+  static bool ownsExitLocked(uint32_t session, uint32_t sequence, bool factory, bool armed = false) {
+    const auto* o = instance();
+    const auto opcode = factory ? CMD_SELFTEST_START : CMD_REFUEL_VACUUM_EXIT;
+    return o && !vacuumInterrupted() && !o->_autonomousHomeFailureRequested &&
+           !o->_vacuumClearRequired && !o->_vacuumHomeRequired &&
+           (armed || (!o->_pauseRequested && !o->_paused)) && o->_sessionDrain == SessionDrain::None &&
+           !o->_trackedSession && o->_hasInFlightCommand && o->_activeOpcode == opcode && o->_inFlight.cmd == opcode &&
+           o->_currentCmdNum == sequence && o->_activeSequence == sequence &&
+           (o->_inFlight.hasSeq32 ? o->_inFlight.seq32 == sequence : o->_inFlight.seq8 == uint8_t(sequence)) &&
+           o->dispenseSession() == session;
+  }
+  static void serviceExitAcks() { instance()->drainAckQueue(); }
   static void retireVacuumCommandLocked();
   static bool recoveringRegulators() {
     return instance() && instance()->_regulatorFault.state == RegulatorMotion::Latch::State::Recovering;

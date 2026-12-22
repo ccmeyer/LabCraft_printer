@@ -3,7 +3,7 @@
 from tools.qualification.hil.dry_exit import SOURCE
 
 # Times are offsets from the simulated queue ACK. No physical speed is inferred.
-SWITCH, OPEN, ARM, END, CLOSE, COMMIT = 540, 545, 550, 2550, 2560, 3560
+SWITCH, OPEN, ARM, END, CLOSE, COMMIT = 540, 555, 560, 2550, 2560, 3560
 
 
 def exit_reply(board, saved, *, stop=None):
@@ -49,7 +49,9 @@ def exit_reply(board, saved, *, stop=None):
         if t == OPEN:
             motion.update(open_ms=t, vent_open=True)
         if t == ARM:
+            # This synthetic 20,000 to 500 reset has a 4,488 ms observation limit.
             motion.update(arm_ms=t, from_steps=board.pos[1], target=500, authorized=True,
+                          rate_hz=40000, timeout_ms=4488,
                           requested=board.pos[1] - 500)
         if ARM <= t <= END:
             board.pos[1] = motion["from_steps"] - motion["requested"] * (t - ARM) // (END - ARM)

@@ -203,6 +203,12 @@ Only in that build, the receive interrupt marks consecutive collector identity H
 
 ### Vacuum/gripper/valves
 
+- [Deliberate refuel EXIT](../../docs/hil_9d_vacuum_exit.md) uses
+  `RefuelExitGuard` under the sensor publication lock. Each refuel
+  acquisition reserves its ID before mux selection. The regulator checks
+  consecutive ambient readings before the switch and a valid ordinary
+  conversion before venting. The monitored reset and settling precede
+  publication. The v4 recorder still receives the same sample and pin data.
 - [Vacuum interruption and the required home](../../docs/hil_8e3b1_integration.md)
   use `Orchestrator::vacuumAllows` for queue admission and `vacuumInhibited`
   for new motion and pressure. `vacuumInterrupted` retains the checks for

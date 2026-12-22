@@ -6,6 +6,7 @@
  */
 
 #include "PressureRegulator.h"
+#include "MotionUnitScale.h"
 #include "PressureQualification.h"
 #include "PressureLimitTrial.h"
 #include "ExtiDebounce.h"
@@ -919,6 +920,20 @@ HomeInterruptionPolicy::Outcome PressureRegulator::homeWithValve(
       motionFailed(RegulatorMotion::Phase::InitialCheck, RegulatorMotion::Reason::StartRejected);
       return Outcome::Failed;
     }
+    // An unexpected limit during closed-vent correction cannot start a
+    // competing automatic vent/home/restart. Preserve the safety home and
+    // the repeated-limit evidence above.
+    if (_sensorPort == 1u && (origin == HomeInterruptionPolicy::Origin::StepLimit ||
+                              origin == HomeInterruptionPolicy::Origin::InnerLimit)) {
+      taskENTER_CRITICAL();
+      auto* sensor = PressureSensor::instance();
+      const bool interruptedExit = sensor && sensor->refuelExit().approaching();
+      taskEXIT_CRITICAL();
+      if (interruptedExit) {
+        motionFailed(RegulatorMotion::Phase::Regulation, RegulatorMotion::Reason::UnexpectedLimit);
+        return Outcome::Failed;
+      }
+    }
 #if LC_REDUCED_HOME
     taskENTER_CRITICAL();
     const bool measuredHome = reducedHome().phase == ReducedHomeTrial::Phase::Homing &&
@@ -1188,12 +1203,15 @@ void PressureRegulator::motionFailed(RegulatorMotion::Phase phase, RegulatorMoti
 }
 
 RegulatorMotion::Reason PressureRegulator::moveAndVerify(
-    int32_t target, uint32_t rate, CrashTaskId caller, bool vacuumMove, bool& canceled) {
+    int32_t target, uint32_t rate, CrashTaskId caller, VentedMove kind, bool& canceled) {
   using RegulatorMotion::Reason;
+  const bool vacuumMove = kind != VentedMove::Reset;
+  const bool exitReset = kind == VentedMove::VacuumExit;
   canceled = false;
   if (!_stepper || target < 0 || !rate || Orchestrator::regulatorBlocked())
     return Reason::StartRejected;
-  const int64_t delta = int64_t(target) - _stepper->getPosition();
+  const int32_t origin = _stepper->getPosition();
+  const int64_t delta = int64_t(target) - origin;
   const uint32_t steps = static_cast<uint32_t>(delta < 0 ? -delta : delta);
   if (steps == 0u) {
     return RegulatorMotion::stationaryResult(!_stepper->regulatorDriveIdle(),
@@ -1228,15 +1246,41 @@ RegulatorMotion::Reason PressureRegulator::moveAndVerify(
           move.endPosition, _stepper->getPosition(), move.requestedEdges, move.emittedEdges);
       if (reason != Reason::None) return reason;
       if (!_stepper->regulatorDriveIdle()) return Reason::EarlyStop;
-      return _stepper->isLimitAssertedForDiagnostics() ? Reason::UnexpectedLimit : Reason::None;
+      if (_stepper->isLimitAssertedForDiagnostics()) return Reason::UnexpectedLimit;
+      if (exitReset) {
+        // The direct driver counts both edges of each native STEP cycle.
+        // Matching counters alone could describe an entirely different move.
+        const auto request = MotionUnitScale::quantizeDisplacement(origin, delta);
+        if (!request.valid || request.target != target || move.startPosition != origin)
+          return Reason::Endpoint;
+        if (move.requestedEdges != 2u * request.nativeStepCycles) return Reason::EarlyStop;
+        if (HAL_GetTick() - start >= timeout) return Reason::Timeout;
+      }
+      return Reason::None;
     }
     const auto reason = _stepper->checkRegulatorProgress(progress, rate, true);
     if (reason != Reason::None) return reason;
     if (HAL_GetTick() - start >= timeout) return Reason::Timeout;
     if (Orchestrator::regulatorBlocked() || (vacuumMove && Orchestrator::vacuumInterrupted()))
       return Reason::EarlyStop;
+    if (exitReset) {
+      auto& sensor = *PressureSensor::instance();
+      taskENTER_CRITICAL();
+      const auto& exit = sensor.refuelExit();
+      const bool lost = exit.phase != RefuelExitGuard::Phase::Reset ||
+          !exitPermittedLocked(sensor, true) || !_vent.open || !isValveOpen();
+      taskEXIT_CRITICAL();
+      if (lost) return Reason::EarlyStop;
+    }
     vTaskDelay(pregMsToAtLeast1Tick(5u));
   }
+}
+
+bool PressureRegulator::exitEndpoint() const {
+    return !_vent.open && !isValveOpen() && _stepper->regulatorDriveIdle() &&
+        _stepper->getPosition() == static_cast<int32_t>(_resetPos) &&
+        !_stepper->isLimitAssertedForDiagnostics() &&
+        !(_innerPort && _innerPin && _isInnerLimitAsserted());
 }
 
 bool PressureRegulator::resetSyringe(CrashTaskId callerWatchdogTaskId, bool vacuumExit) {
@@ -1244,27 +1288,57 @@ bool PressureRegulator::resetSyringe(CrashTaskId callerWatchdogTaskId, bool vacu
     _holdWatchdog(WatchdogHold::Recovery);
     _recordTelemetryEvent(REG_TEL_EVENT_RESET_BEGIN);
     Printer::instance()->pauseDispense();
-    openValve();
+    if (vacuumExit) {
+      taskENTER_CRITICAL();
+      auto& sensor = *PressureSensor::instance();
+      const bool open = sensor.refuelExit().phase == RefuelExitGuard::Phase::Reset &&
+                        sensor.refuelExit().firstNormal() && exitPermittedLocked(sensor) &&
+                        !_vent.open && !isValveOpen() && _stepper->regulatorDriveIdle();
+      if (open) openValve();
+      taskEXIT_CRITICAL();
+      if (!open) {
+        _resetting = false;
+        _releaseWatchdog(WatchdogHold::Recovery, true);
+        _recordTelemetryEvent(REG_TEL_EVENT_RESET_END_FAIL);
+        return false;
+      }
+    } else {
+      openValve();
+    }
     if (_stepping) {
       _stepper->stop();
       _stepping = false;
       vTaskDelay(pregMsToAtLeast1Tick(10u));
     }
     bool canceled;
-    const auto reason = moveAndVerify(_resetPos, _maxHz ? _maxHz : 500u, callerWatchdogTaskId, vacuumExit, canceled);
+    const auto reason = moveAndVerify(_resetPos, _maxHz ? _maxHz : 500u, callerWatchdogTaskId,
+                                      vacuumExit ? VentedMove::VacuumExit : VentedMove::Reset, canceled);
     if (reason != RegulatorMotion::Reason::None) {
       motionFailed(RegulatorMotion::Phase::SyringeReset, reason);
     }
+    taskENTER_CRITICAL();
     closeValve();
+    if (vacuumExit) PressureSensor::instance()->refuelExit().closed();
+    taskEXIT_CRITICAL();
+    unsigned slices = 0;
+    const TickType_t start = xTaskGetTickCount();
+    const TickType_t slice = pregMsToAtLeast1Tick(20u);
     if (!canceled && reason == RegulatorMotion::Reason::None) {
-      for (unsigned i = 0; i < 50 && !Orchestrator::regulatorBlocked(); ++i) {
-        if (vacuumExit && Orchestrator::vacuumInhibited()) break;
+      for (; slices < 50 && !Orchestrator::regulatorBlocked(); ++slices) {
+        if (vacuumExit) {
+          taskENTER_CRITICAL();
+          const bool settle = exitPermittedLocked(*PressureSensor::instance()) &&
+                              !_vent.open && !isValveOpen();
+          taskEXIT_CRITICAL();
+          if (!settle) break;
+        }
         if (callerWatchdogTaskId != CRASH_TASK_NONE) Watchdog_CheckIn(callerWatchdogTaskId);
-        vTaskDelay(pregMsToAtLeast1Tick(20u));
+        vTaskDelay(slice);
       }
     }
     const bool resetOk = !canceled && reason == RegulatorMotion::Reason::None && !Orchestrator::regulatorBlocked() &&
-                         !(vacuumExit && Orchestrator::vacuumInhibited());
+                         (!vacuumExit || (!Orchestrator::vacuumInhibited() && slices == 50 &&
+                          xTaskGetTickCount() - start >= 50u * slice && exitEndpoint()));
     if (resetOk && !vacuumExit) Printer::instance()->resumeDispense();
     _resetting = false;
     _releaseWatchdog(WatchdogHold::Recovery, true);
@@ -1339,7 +1413,7 @@ bool PressureRegulator::enterVacuumModeAfterHome(int32_t targetRaw,
     _stepper->enableMotor();
     bool canceled;
     const auto reason = moveAndVerify(static_cast<int32_t>(prepPositionSteps), moveHz,
-                                      callerWatchdogTaskId, true, canceled);
+                                      callerWatchdogTaskId, VentedMove::VacuumPrep, canceled);
     if (reason != RegulatorMotion::Reason::None) {
       motionFailed(RegulatorMotion::Phase::VacuumPrep, reason);
     }
@@ -1370,11 +1444,27 @@ bool PressureRegulator::commitVacuumTarget(int32_t target, bool vacuum, bool res
     if (restart && !canStart(false)) return false;
     auto* sensor = PressureSensor::instance();
     auto* printer = Printer::instance();
+    // Wait only for a conversion already being acquired. Recheck everything
+    // under the same lock as the final publish. Never retry the command.
+    const uint32_t start = HAL_GetTick();
     taskENTER_CRITICAL();
+    while (!vacuum && sensor && sensor->refuelExit().monitored() &&
+           sensor->refuelExit().busy && exitPermittedLocked(*sensor) &&
+           HAL_GetTick() - start < PressureControlSample::MaxPulseAgeMs) {
+      taskEXIT_CRITICAL();
+      vTaskDelay(1);
+      taskENTER_CRITICAL();
+    }
     const bool allowed = !Orchestrator::vacuumInhibited() && printer && !printer->timerFaulted() && sensor &&
         !sensor->isSafetyFaultLatched(_sensorPort) &&
-        (restart ? !_active : (_active && _vacuumMode));
+        (restart ? !_active : (_active && _vacuumMode)) &&
+        (vacuum || (exitPermittedLocked(*sensor) &&
+            (sensor->refuelExit().phase == RefuelExitGuard::Phase::Ordinary
+                 ? !_vent.open && !isValveOpen()
+                 : sensor->refuelExit().readyToPublish(sensor->getControlSample(1), HAL_GetTick()) &&
+                   exitEndpoint())));
     if (allowed) {
+      if (!vacuum) sensor->refuelExit().phase = RefuelExitGuard::Phase::Off;
       _vacuumMode = vacuum;
       updateRequestedTarget(target);
       if (restart) {
@@ -1402,24 +1492,139 @@ bool PressureRegulator::setVacuumTargetSafe(int32_t requested) {
     return commitVacuumTarget(requested, true, false);
 }
 
+bool PressureRegulator::exitSampleEligible(uint16_t raw) const {
+    return _active && _vacuumMode && _target == _minTarget && !_vent.open &&
+        !_homing && !_resetting && !_motionHoldActive &&
+        PressureRegulatorMath::pressureReadyForRequestedTarget(
+            raw, _minTarget, _printTol < 8u ? _printTol : 8u, isTargetRamping());
+}
+
+bool PressureRegulator::exitPermittedLocked(PressureSensor& sensor, bool armed) const {
+    const auto& exit = sensor.refuelExit();
+    auto* printer = Printer::instance();
+    return Orchestrator::ownsExitLocked(exit.session, exit.sequence, exit.factory, armed) &&
+        printer && !printer->timerFaulted() && !sensor.isSafetyFaultLatched(1) &&
+        !_homing && !_motionHoldActive &&
+        (!exit.monitored() || exit.healthy(sensor.getControlSample(1), HAL_GetTick()));
+}
+
+// Both the enable pin and the timer need permission. Direction setup and
+// profile calculations between those decisions must remain interruptible.
+Stepper::DirectMoveStartStatus PressureRegulator::startControlMove(bool dir, uint32_t hz, bool approach) {
+    if (approach) {
+      taskENTER_CRITICAL();
+      const bool permitted = !vacuumArmInhibitedLocked();
+      if (permitted) _stepper->enableMotor();
+      taskEXIT_CRITICAL();
+      if (!permitted) return Stepper::DirectMoveStartStatus::VacuumCanceled;
+    } else {
+      _stepper->enableMotor();
+    }
+    return _stepper->move(dir, MAX_STEPS, hz, /*accel*/1, approach);
+}
+
+// Called at the timer arm, after direction setup. ENTER has no EXIT owner.
+bool PressureRegulator::vacuumArmInhibitedLocked() {
+    if (Orchestrator::vacuumInhibited()) return true;
+    auto* sensor = PressureSensor::instance();
+    if (!sensor) return true;
+    const auto& exit = sensor->refuelExit();
+    if (!exit.monitored()) return false;
+    const auto& r = regR();
+    if (!r.exitPermittedLocked(*sensor)) return true;
+    if (exit.approaching())
+      return !r._active || !r._vacuumMode || r._target != r._minTarget ||
+             r._resetting || r._vent.open || r.isValveOpen() ||
+             exit.expired(HAL_GetTick());
+    return exit.phase != RefuelExitGuard::Phase::Reset || !exit.firstNormal() ||
+           !r._resetting || r._active || r._vacuumMode || !r._vent.open || !r.isValveOpen();
+}
+
+bool PressureRegulator::waitForAmbient(PressureSensor& sensor, CrashTaskId caller) {
+    auto& exit = sensor.refuelExit();
+    for (;;) {
+      taskENTER_CRITICAL();
+      const auto sample = sensor.getControlSample(1);
+      const uint32_t now = HAL_GetTick();
+      // A bad conversion bars all further starts on this EXIT. While the
+      // outage persists let the live regulator report its original M4 fault.
+      const bool supervise = !sample.freshAt(now) && !exit.factory &&
+          Orchestrator::ownsExitLocked(exit.session, exit.sequence, false) &&
+          !sensor.isSafetyFaultLatched(1) && Printer::instance() && !Printer::instance()->timerFaulted();
+      const bool keep = (supervise || (_target == _minTarget && exitPermittedLocked(sensor))) &&
+          _active && _vacuumMode && !_homing && !_motionHoldActive && !_resetting && !_vent.open && !isValveOpen() &&
+          !exit.expired(now);
+      const bool ready = keep && !supervise && _pressureOk && !_response.settling && !_response.sensorBlocked() &&
+          _pulseReadiness.tick == sample.tickMs && exitSampleEligible(sample.raw) &&
+          exit.handoff(sample, now);
+      if (ready) {
+        // The R acquisition reservation shares this lock. No transfer can
+        // straddle the validation change. Task suspension and driver stop follow.
+        _active = false;
+        _vacuumMode = false;
+      }
+      taskEXIT_CRITICAL();
+      if (ready || !keep) return ready;
+      if (caller != CRASH_TASK_NONE) Watchdog_CheckIn(caller);
+      Orchestrator::serviceExitAcks();
+      vTaskDelay(1);
+    }
+}
+
 bool PressureRegulator::exitVacuumMode(int32_t restoreTargetRaw,
-                                       CrashTaskId callerWatchdogTaskId) {
+                                       CrashTaskId callerWatchdogTaskId,
+                                       bool factoryCleanup) {
+    auto* sensor = PressureSensor::instance();
+    auto* owner = Orchestrator::instance();
+    if (!sensor || !owner || _sensorPort != 1u) return false;
+    auto& exit = sensor->refuelExit();
+    taskENTER_CRITICAL();
     const bool wasVacuumMode = _vacuumMode;
+    const auto sample = sensor->getControlSample(1);
+    const uint32_t entered = HAL_GetTick();
+    exit.begin(wasVacuumMode, factoryCleanup, owner->dispenseSession(),
+               Orchestrator::getCurrentCmdNum(), sample, entered);
+    const bool available = wasVacuumMode && _active && _taskHandle && _stepper &&
+        !_resetting && !_vent.open && !isValveOpen();
+    const bool eligible = available && exitPermittedLocked(*sensor) &&
+        (_stepping || _stepper->regulatorDriveIdle()) && !_response.sensorBlocked() &&
+        (!factoryCleanup || exitSampleEligible(sample.raw));
+    // Capture the acquisition boundary and publish the internal target as one
+    // decision. setVacuumTargetSafe would retire the enclosing EXIT here.
+    if (eligible && !factoryCleanup && _target != _minTarget) updateRequestedTarget(_minTarget);
+    taskEXIT_CRITICAL();
+    const bool superviseOnly = available && !factoryCleanup && !sample.freshAt(entered);
+    const bool ready = wasVacuumMode
+        ? (eligible || superviseOnly) && waitForAmbient(*sensor, callerWatchdogTaskId)
+        : !factoryCleanup;
     pause();
     _vacuumMode = false;
     updateRequestedTarget(_minTarget);
-    if (Orchestrator::vacuumInhibited()) return false;
 
     if (restoreTargetRaw < _minTarget) restoreTargetRaw = _minTarget;
     if (restoreTargetRaw > _maxTarget) restoreTargetRaw = _maxTarget;
 
-    if (wasVacuumMode) {
-      if (!resetSyringe(callerWatchdogTaskId, true)) return false;
-    } else {
+    bool ok = ready && !Orchestrator::vacuumInhibited();
+    if (ok && wasVacuumMode) {
+      // Before opening the vent, require the next conversion to pass the
+      // ordinary rails and slew check. No sample history is discarded.
+      taskENTER_CRITICAL();
+      while (!exit.firstNormal() && exitPermittedLocked(*sensor)) {
+        taskEXIT_CRITICAL();
+        vTaskDelay(1);
+        taskENTER_CRITICAL();
+      }
+      ok = exit.firstNormal() && exitPermittedLocked(*sensor);
+      taskEXIT_CRITICAL();
+      if (ok) ok = resetSyringe(callerWatchdogTaskId, true);
+    } else if (ok) {
       closeValve();
     }
-
-    if (!commitVacuumTarget(restoreTargetRaw, false, true)) return false;
+    if (ok) ok = commitVacuumTarget(restoreTargetRaw, false, true);
+    taskENTER_CRITICAL();
+    exit.phase = RefuelExitGuard::Phase::Off;
+    taskEXIT_CRITICAL();
+    if (!ok) return false;
     Logger::instance()->log("[PReg] Vacuum mode exited restore=%ld\r\n",
                             (long)restoreTargetRaw);
     return true;
@@ -1723,7 +1928,9 @@ void PressureRegulator::controlLoop() {
     vent.open = vent.open || isValveOpen();
     const auto failure = _response.observe(_sensorPort, controlSample, vent, now, pos,
         _target, controlTarget, _stepping ? (_lastDir ? 1 : -1) : 0, qualified, waiting);
-    const bool inhibit = waiting || safety || _response.sensorBlocked() || !_response.afterBoundary(controlSample, now);
+    const bool approach = _sensorPort == 1u && sensor->refuelExit().approaching();
+    const bool inhibit = waiting || safety || _response.sensorBlocked() || !_response.afterBoundary(controlSample, now) ||
+                         (approach && vacuumArmInhibitedLocked());
     _pressureOk = qualified && !inhibit && failure == PressureResponse::Failure::None;
     if (inhibit || failure != PressureResponse::Failure::None) {
       const auto evidence = _response.first;
@@ -1871,8 +2078,11 @@ void PressureRegulator::controlLoop() {
       _stepping = false;
       _integral = 0;
     } else if (!_stepping) {
-      _stepper->enableMotor();
-      const auto started = _stepper->move(dir, MAX_STEPS, requestedHz, /*accel*/1);
+      const auto started = startControlMove(dir, requestedHz, approach);
+      if (started == Stepper::DirectMoveStartStatus::VacuumCanceled) {
+        vTaskDelay(period);
+        continue;
+      }
       if (started != Stepper::DirectMoveStartStatus::Started) {
         motionFailed(RegulatorMotion::Phase::Regulation,
             started == Stepper::DirectMoveStartStatus::LimitBlocked

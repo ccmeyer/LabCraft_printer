@@ -12,7 +12,7 @@ AMBIENT = (app.AMBIENT, app.AMBIENT)
 HOME = app.steps(app.STARTUP)[0]
 SOURCE = "synthetic-dry-v1"
 DIRECT_EXIT_REVIEW = (
-    "Proposed MCU return to ambient is simulated only. Production behavior awaits owner review. "
+    "The MCU return to ambient in this replay is synthetic. "
     "Pressure v4 cannot establish the raw handoff, reset and settling evidence."
 )
 
@@ -123,7 +123,7 @@ def describe(recipe):
                   sessions=1, controls=[])
     if profile == "D03":
         from .dry_exit import SOURCE as exit_source
-        result.update(revision=2, exit_evidence=exit_source)
+        result.update(revision=3, exit_evidence=exit_source)
         result["observations"].append("one synthetic EXIT record with four raw R acquisitions")
     for row, stage in zip(result["stages"], recipe.stages, strict=True):
         row.update(hold_after_settling_s=stage.hold_s)

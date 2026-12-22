@@ -6,6 +6,7 @@
  */
 
 #include "Stepper.h"
+#include "PressureRegulator.h"
 #include "PressureLimitTrial.h"
 #include "ExtiDebounce.h"
 #include "MotionLimitDebounceTimer.h"
@@ -313,8 +314,9 @@ Stepper::DirectMoveStartStatus Stepper::moveTo(bool sign,
 Stepper::DirectMoveStartStatus Stepper::move(bool direction,
                                              uint32_t steps,
                                              uint32_t freqHz,
-                                             uint32_t accelSteps) {
-  return _moveWithInitialRate(direction, steps, freqHz, accelSteps, 0u);
+                                             uint32_t accelSteps,
+                                             bool vacuumMove) {
+  return _moveWithInitialRate(direction, steps, freqHz, accelSteps, 0u, vacuumMove);
 }
 
 Stepper::DirectMoveStartStatus Stepper::_moveWithInitialRate(
@@ -548,11 +550,15 @@ Stepper::DirectMoveStartStatus Stepper::_moveWithInitialRate(
   }
 
   // ---------- GPIO DIR/EN ----------
-  HAL_GPIO_WritePin(_dirPort,  _dirPin,  hwDir ? GPIO_PIN_SET : GPIO_PIN_RESET);
-  if (_dualDriver) HAL_GPIO_WritePin(_dirPort2, _dirPin2, hwDir ? GPIO_PIN_SET : GPIO_PIN_RESET);
-
-  HAL_GPIO_WritePin(_enPort,   _enPin,   GPIO_PIN_RESET);
-  if (_dualDriver) HAL_GPIO_WritePin(_enPort2, _enPin2, GPIO_PIN_RESET);
+  if (vacuumMove) taskENTER_CRITICAL();
+  const bool pinsAllowed = !vacuumMove || !PressureRegulator::vacuumArmInhibitedLocked();
+  if (pinsAllowed) {
+    HAL_GPIO_WritePin(_dirPort,  _dirPin,  hwDir ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    if (_dualDriver) HAL_GPIO_WritePin(_dirPort2, _dirPin2, hwDir ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(_enPort,   _enPin,   GPIO_PIN_RESET);
+    if (_dualDriver) HAL_GPIO_WritePin(_enPort2, _enPin2, GPIO_PIN_RESET);
+  }
+  if (vacuumMove) taskEXIT_CRITICAL();
 
   // Linear fallback slope (kept for completeness; S-curve below uses _start/_target)
   const uint32_t Aeff = (_accelToggles ? _accelToggles : 1u);
@@ -583,7 +589,7 @@ Stepper::DirectMoveStartStatus Stepper::_moveWithInitialRate(
     const bool admitted = RegulatorMotion::mayArmTimer(
         stopGeneration != _regulatorStopGeneration, canceled, Orchestrator::regulatorBlocked(),
         _homeSequenceActive && Orchestrator::recoveringRegulators());
-    vacuumCanceled = admitted && vacuumMove && Orchestrator::vacuumInhibited();
+    vacuumCanceled = admitted && vacuumMove && (!pinsAllowed || PressureRegulator::vacuumArmInhibitedLocked());
     armed = admitted && !vacuumCanceled && HAL_TIM_Base_Start_IT(_htim) == HAL_OK;
     LC_PROBE_END(Arm);
   }

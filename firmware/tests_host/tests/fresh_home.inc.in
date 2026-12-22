@@ -53,6 +53,8 @@ static void homeTimer(CancellationToken* token) {
     boundary(Boundary::Timer);
     const auto* _homeCancelToken=token;
     const bool _homeSequenceActive=true, vacuumMove=false;
+    const bool _dualDriver=false;
+    @VAC_PINS@
     const unsigned stopGeneration=0,_regulatorStopGeneration=0;
     bool vacuumCanceled=false;
     @VAC_ARM@

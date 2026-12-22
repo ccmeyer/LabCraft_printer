@@ -130,7 +130,8 @@ public:
   DirectMoveStartStatus move(bool direction,
                              uint32_t steps,
                              uint32_t targetHz,
-                             uint32_t accelSteps);
+                             uint32_t accelSteps,
+                             bool vacuumMove = false);
 
   DirectMoveStartStatus moveTo(bool sign,
                                uint32_t newPos,
