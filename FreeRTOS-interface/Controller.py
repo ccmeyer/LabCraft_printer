@@ -11103,7 +11103,7 @@ class Controller(QObject):
             self._emit_optional("rack_transfer_changed")
 
     def return_reviewed_head(self, confirm):
-        """After restart, no saved stock is needed to return a verified head."""
+        """A physical return does not establish the contents of the held head."""
         review = getattr(self, "_rack_return_review", None)
         if not review:
             return False
@@ -11175,7 +11175,7 @@ class Controller(QObject):
             raise ValueError("Wait for verified rack positioning. " + ", ".join(sorted(reasons)))
         if review is not None:
             if (review is not self._rack_return_review or not returning or sequence
-                    or review.head is not None or slot != review.slot):
+                    or not review.return_only or slot != review.slot):
                 raise ValueError("Review the loaded head before returning it.")
             review.check()
             return RackTransfer(self, slot, True, False, review=review)

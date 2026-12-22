@@ -26,19 +26,30 @@ whether a head is present.
 4. With everyone clear, deliberately select **Home**. Wait for verified
    completion. A changed connection, another command, interruption or failed
    Home may require another inspection. Do not repeat an uncertain transfer.
-5. Check the head assignment, remaining volume and other slots. The same
-   loaded head keeps its existing assignment and can be unloaded normally.
-   If no assignment exists after restart, the warning remains. Use **Return
-   to original slot** only after rechecking the held head and empty original
-   slot. This separate action performs a normal return. Wait for withdrawal,
-   reopen the original experiment and verify the assignments before use.
-   No recovery action credits a well or resumes printing.
+5. If the gripper is empty, check the rack before reconfirming slots. If
+   the original load is still known in this session, the head may stay in
+   the gripper with its existing assignment and volume. Check both before
+   use. Normal Unload remains available.
+6. **Contents unverified** means the physical inspection allowed Home but
+   the app cannot establish what liquid remains. This always applies to a
+   loaded recovery after an app restart, even with the same saved plan and
+   head ID. Recheck the head, clear route and empty original slot. Choose
+   **Return to original slot** and confirm the separate move only if sure.
+   Cancel if unsure. Wait for withdrawal. A second interruption requires
+   another inspection and Home. No return starts automatically.
+7. After this return, all slots need confirmation again. Check the actual
+   locations against the original experiment and correct conflicting
+   assignments, including other slots listed for the same ID. Verify the
+   stock and remaining volume before use. A saved droplet size cannot tell
+   you how much is left. No recovery action credits a well or resumes printing.
 
 **Motor controls.** During a rack hold, disabling motors requests only motor
 disable. It does not send the usual additional gripper-off command. Neither
 the button state nor a completed gripper pulse proves grip retention, drive
-isolation or physical clearance. A disconnect, shutdown, or power interruption
-can change grip maintenance. Verify the physical condition again.
+isolation or physical clearance. Normal disconnect requests controller
+shutdown, which can turn the gripper off. Account for a held head before
+routine disconnect, reset or power changes. Never delay an emergency stop.
+Verify physical conditions again after an interruption.
 
 A normal Pause on an admitted route can still be resumed deliberately. A new
 Load or Unload never requests Resume. Cancelling or interrupting the idle
@@ -70,9 +81,13 @@ The record contains a transfer ID, original slot, head identity and transport
 session. It survives interruption. An inspection is single-use and never
 restored from storage. The record remains until an ordinary verified
 transfer or the reviewed Home completes, including the separate verified
-return if an unassigned head is loaded. Missing storage prevents starting
-a transfer. Preserve the
-record and machine folder for support if the record cannot be read, written
+return if a held head's contents are unverified. Only the original live
+transfer can preserve a loaded assignment. The app checks the transfer
+record, machine connection, rack, slot, head, experiment, plan, stock and
+unchanged volume, and checks for another slot with that ID. Reloading a
+plan cannot recreate that evidence. The return does not assign stock or
+estimate volume. Missing storage prevents starting a transfer. Preserve
+the record and machine folder for support if the record cannot be read, written
 or matched. Never edit or delete it to unlock the app. The no-hardware
 simulator uses an in-memory hold. Offline fake serial tests supply a
 disposable, absolute metadata directory.
@@ -95,6 +110,6 @@ correct seating, pickup, park and return to the same slot. Software tests
 do not authorize inducing a jam or manual movement.
 
 For rollback, stop use and resolve outstanding rack uncertainty under the
-review procedure before reverting the application commit. Older builds do
-not enforce this record. Preserve the evidence and keep the machine out of
+review procedure before reverting the application commit. Earlier builds
+may trust a reloaded ID or ignore the record. Preserve the evidence and keep the machine out of
 service if review cannot be completed. No firmware rollback is involved.

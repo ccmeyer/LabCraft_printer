@@ -15,6 +15,9 @@ class RackHold:
         self.simulation = simulation
         self.path = None if simulation or not root else Path(root) / "rack-transfer.pending"
         self.token = self._read() if self.path else None
+        # The disk record proves only that a physical transfer may have begun.
+        # Never reconstruct the contents of the gripper from it.
+        self.live_load = None
 
     def _read(self):
         try:
@@ -94,13 +97,41 @@ class RackHold:
             self.path.unlink()
             self._sync_directory()
         self.token = None
+        self.live_load = None
+
+
+class LiveRackLoad:
+    """Keep the original assignment only while the actual transfer context survives."""
+
+    def __init__(self, transfer, token):
+        self.token = token
+        self.machine = transfer.machine
+        self.session = transfer.session
+        self.rack = transfer.rack
+        self.slot = transfer.source
+        self.head = transfer.head
+        self.stock = self.head.stock_solution
+        self.stock_id = self.head.get_stock_id()
+        self.volume = self.head.current_volume
+        self.experiment = transfer.controller.model.experiment_model
+        self.plan = self.experiment.get_execution_plan_snapshot()
+
+    def matches(self, review):
+        return (self.token == review.token and self.machine is review.machine
+                and self.session == getattr(review.machine, "_regulator_session", None)
+                and self.rack is review.rack and self.slot is review.source
+                and self.experiment is review.controller.model.experiment_model
+                and self.plan is self.experiment.get_execution_plan_snapshot()
+                and self.head is review.head and self.stock is self.head.stock_solution
+                and self.stock_id == self.head.get_stock_id() and self.volume == self.head.current_volume)
 
 
 class RackReview:
     """One inspection, bound to an unchanged idle connection. Never reload consent."""
 
-    def __init__(self, controller):
+    def __init__(self, controller, *, return_only=False):
         self.controller = controller
+        self.return_only = return_only
         self.hold = controller._rack_storage()
         self.token = self.hold.token
         self.hold.verify(self.token)
@@ -141,6 +172,19 @@ class RackReview:
                 getattr(m, "_rack_interruption", 0), self.controller.model.machine_model.get_motion_trust_epoch(),
                 self.rack.gripper_printer_head, self.rack.gripper_slot_number,
                 self.source.printer_head, self.source.locked, dict(self.source.coordinates or {}))
+
+    def conflicting_slots(self):
+        numbers = []
+        for number, slot in enumerate(self.rack.slots, start=1):
+            other = slot.printer_head
+            if slot is not self.source and other is not None and str(
+                    other.printer_head_id or other.get_stock_id()) == self.identity:
+                numbers.append(number)
+        return numbers
+
+    def can_preserve_load(self):
+        live = self.hold.live_load
+        return live is not None and live.matches(self) and not self.conflicting_slots()
 
     def same_inventory(self):
         try:
@@ -242,7 +286,7 @@ class RackTransfer:
         if self.review:
             # A restart may have no experiment loaded. Allow only the inspected
             # physical return, never create a replacement stock or inventory.
-            return self.review.same_inventory() and self.review.head is None and self.returning
+            return self.review.return_only and self.review.same_inventory() and self.returning
         slot = self.rack.slots[self.slot]
         return (getattr(self.head, "printer_head_id", None) == self.head_id
                 and slot.printer_head is (None if self.loaded else self.head)
@@ -308,6 +352,7 @@ class RackTransfer:
                 storage.verify(self.review.token)
             else:
                 storage.reserve(self.slot, self.head, self.session)
+                storage.live_load = LiveRackLoad(self, storage.token)
             self.token = storage.token
             self.published = True
             if not self.simulation:
@@ -409,6 +454,12 @@ class RackTransfer:
             c._finish_sequence()
 
     def finish(self):
+        if self.review:
+            # The operator returned the physical head. Any reconstructed
+            # assignment (even one in a different slot) still needs review.
+            self.rack.reconcile_rack_transfer(self.slot, loaded=False)
+            if self.failed or self.machine._rack_transfer is not self:
+                raise ValueError("Return interrupted during inventory review.")
         self.controller._rack_storage().release(self.token)
 
     def abort(self, reason, *, stop=False):
@@ -500,9 +551,14 @@ class RackHome(RackTransfer):
         c, m, review = self.controller, self.machine, self.review
         storage = c._rack_storage()
         storage.verify(self.token)
-        # Without an assignment keep the marker for a separately confirmed return.
-        needs_return = review.loaded and review.head is None
-        if not needs_return:
+        # Physical clearance establishes permission to Home only. A reconstructed
+        # object with matching ID cannot establish stock, volume or experiment.
+        needs_return = review.loaded and not review.can_preserve_load()
+        if needs_return:
+            storage.live_load = None
+            for slot in self.rack.slots:
+                slot.unconfirm()
+        else:
             self.rack.reconcile_rack_transfer(self.slot, loaded=review.loaded)
             if self.failed or m._rack_transfer is not self:
                 raise ValueError("Home interrupted during inventory review.")
@@ -513,4 +569,4 @@ class RackHome(RackTransfer):
             else:
                 m.home_motor_handler()
         if needs_return:
-            c._rack_return_review = RackReview(c)
+            c._rack_return_review = RackReview(c, return_only=True)

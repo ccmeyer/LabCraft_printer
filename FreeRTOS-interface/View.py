@@ -10544,14 +10544,20 @@ class RackBox(QGroupBox):
         if self.controller.review_rack_transfer(confirm):
             self.popup_message_signal.emit(
                 "Rack checked", "When clear, select Home. The warning stays until Home is verified. "
-                "Check assignments and reconfirm slots before printing. If the loaded head has no "
-                "assignment, return it to its original slot first.")
+                "After a restart or change of assignment, a matching ID cannot verify the contents. "
+                "If prompted, return the head and check assignments and volumes before confirming slots.")
 
     def return_reviewed_head(self):
         def confirm(slot, head):
+            conflicts = self.controller._rack_return_review.conflicting_slots()
+            warning = ""
+            if conflicts:
+                warning = (f"The same ID appears elsewhere in the rack ({', '.join(map(str, conflicts))}). "
+                           "Verify the physical locations and correct assignments before reconfirming. ")
             return QMessageBox.warning(
-                self, "Return unassigned head",
-                f"Return head {head} to slot {slot}? This moves the gantry and operates the gripper. "
+                self, "Return head with unverified contents",
+                f"Return head {head} to slot {slot}? {warning}"
+                "This moves the gantry and operates the gripper. All slots will need confirmation. "
                 "Confirm the head is securely held, the original slot is empty, the route is clear "
                 "and everyone is clear of the machine.",
                 QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel) == QMessageBox.Yes
@@ -11146,7 +11152,7 @@ class RackBox(QGroupBox):
         self.gripper_state.setVisible(not review)
         if review:
             waiting = getattr(self.controller, "_rack_home_review", None) is not None
-            self.gripper_label.setText("Return unassigned head" if returning else
+            self.gripper_label.setText("Contents unverified" if returning else
                                        "Home required" if waiting else "Head or clearance unverified")
             self.gripper_volume_label.setText("---")
             return

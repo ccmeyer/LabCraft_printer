@@ -19,8 +19,9 @@ work, even if several symptoms arrived together.
    **Rehome Regulators** separately when safe. This does not confirm the rack.
 4. If prompted, use **Review Rack** and then **Home**. A gantry fault also
    requiring Home can use the same inspected full Home after its Clear.
-   An unassigned loaded head must be returned deliberately to its verified
-   original slot. Reconfirm the rack and check the saved assignment.
+   If **Contents unverified** appears, deliberately return the loaded head
+   to its verified original slot. This includes a matching ID after restart.
+   Check stock, volume and locations before reconfirming the rack.
 5. Check **Recovery and History** for the original plate before deciding
    whether to continue. Machine recovery never authorizes a dispense count.
 
@@ -28,7 +29,7 @@ work, even if several symptoms arrived together.
 
 | State and scope | What survives restart | Supported exit and limits |
 | --- | --- | --- |
-| [Interrupted rack transfer](rack_transfer_recovery.md), machine | The external machine metadata file `rack-transfer.pending` names a transfer, session, head and slot. An operator decision is valid only in the live session. | Review physical location and clearance again. Verify the full Home. If loaded without an assignment, complete the separate original-slot return. An unreadable, replaced or inconsistent record, missing verified geometry or uncertain grip requires support if the original evidence cannot be restored. |
+| [Interrupted rack transfer](rack_transfer_recovery.md), machine | The external machine metadata file `rack-transfer.pending` names a transfer, session, head and slot. Neither the original liquid nor the operator decision can be recovered from that file. | Review physical location and clearance again. Verify the full Home. A loaded head without its original live assignment requires a separate original-slot return. An unreadable, replaced or inconsistent record, missing verified geometry or uncertain grip requires support if the original evidence cannot be restored. |
 | [Regulator interlock](../README.md#when-a-regulator-stops), controller | The MCU can report an existing fault to a newly launched app. Its retained RAM can survive controller reset. Retention through total power loss is not guaranteed. | Inspect the fault, confirm Clear and then Rehome Regulators with compatible firmware. Sensor and motion checks must pass. Full Home follows. Persistent failure, incompatible recovery firmware or an unresolved physical cause requires service. |
 | Gantry failure, failed Home, interrupted vacuum, controller and connection | A new host process has no valid Home. A live controller can still require cancellation or a fresh reference after reconnect. The host XY recovery state itself is not a disk record. | Confirm Clear as prompted, then successful full Home. Interrupted vented travel needs a fresh refuel reference even after Clear. The full Home includes both regulators. No automatic pressure or print restart. Check [firmware command admission](../firmware/Core/Src/Orchestrator.cpp) and [host interlocks](../FreeRTOS-interface/Machine_FreeRTOS.py). |
 | Pause, uncertain Clear, command timeouts, interrupted parking, application session | Host queue controls are in memory. Pending device work, faults, an active plate or a rack record may remain. A reset report is diagnostic history. | Deliberate Resume only for a still-valid Pause. Resolve a failed Clear by a new confirmed Clear or synchronized reconnect as directed. Re-establish position before moving. No blind replay of the queued tail. |

@@ -84,10 +84,11 @@ blocks](docs/persistent_recovery_audit.md).
 
 If **Review Rack** is visible, follow the [interrupted rack transfer
 procedure](docs/rack_transfer_recovery.md). Confirm clearance and head
-location before a deliberate Home. An inspected loaded head can remain in
-the gripper. If its assignment is absent after restart, return the verified
-head to the original empty slot before loading the experiment. Clearing
-the queue cannot establish gripper occupancy.
+location before a deliberate Home. After an interrupted transfer and an
+app restart, even a matching head ID cannot establish the remaining liquid.
+If the gripper is loaded and **Contents unverified** appears, confirm a
+separate return to the original empty slot. Verify assignments and volumes
+before reconfirming slots. Clearing the queue cannot establish gripper occupancy.
 
 For an active run, resolve any retained machine fault, reconnect as needed,
 home the machine and wait for a verified idle queue. Return the head to the
