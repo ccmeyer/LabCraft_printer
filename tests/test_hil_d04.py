@@ -10,7 +10,7 @@ import Machine_FreeRTOS as mfr
 from hil_rack import machine, rack_run
 from test_execution_dispense_recovery import _open
 from test_hil_array_fixture import bounds, profile
-from test_hil_four_wells import image, workload
+from test_hil_four_wells import image, wait_history, workload
 from test_recovery_reader_boundaries import _Port, _ack, _frame, _status, _tlv
 from test_regulator_motion_recovery import _outcome
 from test_stream_history_responsiveness import _history, _make_model
@@ -19,8 +19,8 @@ from tools.qualification.hil import array_observer as obs, d04, d04_replay
 from tools.qualification.hil.d04_capture import Collector
 
 
-def telemetry(seq, position, *, dispense=False, paused=False):
-    fields = dict(position=position, completed=seq, paused=paused)
+def telemetry(seq, position, *, dispense=False, paused=False, executing=False):
+    fields = dict(position=position, completed=seq-int(executing), paused=paused)
     if not dispense:
         fields["receipt_field"] = b""
     raw = _status(_outcome(seq=seq), 0, **fields)
@@ -148,9 +148,11 @@ def rehearse(run, profile, bounds, tmp_path, qtbot, experiment_model_factory, *,
     timer.timeout.connect(lambda: trace.record("beat"))
     timer.start(5)
 
+    run.history_pairs = 0
+
     def wait():
         assert not run.board._pending_acks
-        qtbot.waitUntil(lambda: probe.pending is None, timeout=20000)
+        run.history_pairs += wait_history(qtbot, probe, lambda: peer.status(executing=bool(run.queue)))
         assert not any(e.kind == "error" for e in trace.events)
 
     try:
@@ -165,7 +167,7 @@ def rehearse(run, profile, bounds, tmp_path, qtbot, experiment_model_factory, *,
             probe.cancel()
 
 
-def test_journey(journey, image, tmp_path):
+def test_journey(journey, image, tmp_path, rack_run):
     route, events, reopened = journey
     result = d04_replay.assess(route, events, reopened)
     run = result["printing"]
@@ -175,7 +177,7 @@ def test_journey(journey, image, tmp_path):
     assert reopened.decode()[0].state.value == "completed"
     assert result["resources"] is None and result["history"]["busy"]["validations"] == 96
     assert not result["admitted"] and not result["physical_qualification"]
-    assert run["sent"] == [39, 39]
+    assert run["sent"] == [39 + rack_run.history_pairs] * 2
     pressure = dict(image, data=workload(run["sent"]))
     checked = d04_replay.assess(route, events, reopened, pressure=pressure)
     assert checked["printing"] == run

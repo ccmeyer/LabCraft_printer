@@ -18,7 +18,7 @@ def check_completion(last, parked):
             and not (after.intents or after.reviews or after.last_dispense), "Changed progress at park")
 
 
-def _checked(route, events, reopened):
+def _checked(route, traffic, reopened):
     """Match handoffs to both independent status chunks and actual disk state."""
     import Machine_FreeRTOS as mcu
 
@@ -30,7 +30,7 @@ def _checked(route, events, reopened):
     returned = False
     credits = 0
     split = depth = None
-    for at, kind, value in replay._traffic(events, route.recipe, report_split=True):
+    for at, kind, value in traffic:
         if kind == "split_write":
             # The queue can refill during a partial XYZ frame. Only accept
             # already planned motion, grip or profile work. Verify the suffix
@@ -113,8 +113,14 @@ def _checked(route, events, reopened):
 
 def assess(route, events, reopened, *, pressure=None):
     """The route must come from an independent pre-pickup projection."""
-    recipe = route.recipe
     events = tuple(events)
+    traffic = replay._traffic(events, route.recipe, report_split=True)
+    return _assess(route, events, reopened, traffic, pressure)
+
+
+def _assess(route, events, reopened, traffic, pressure=None):
+    """Shared checks after framing a standalone route or an entire session."""
+    recipe = route.recipe
     plan = replay.validate_layout(recipe.initial, recipe.targets, recipe.stock)
     require(plan.plate.name == route.plate.plate == PLATE and recipe.targets == route.plate.mapped
             and tuple(n for n, _ in recipe.targets) == WELLS and recipe.stock == route.plate.stock
@@ -126,7 +132,7 @@ def assess(route, events, reopened, *, pressure=None):
     # The ordinary plate-only replay ends immediately after D1 credit.
     # The full replay additionally checks the clean completed plan at park,
     # its survival through return and the independently reopened experiment.
-    run = replay._printing(recipe, _checked(route, events, reopened), saved[-1], commands=route.commands)
+    run = replay._printing(recipe, _checked(route, traffic, reopened), saved[-1], commands=route.commands)
     jobs = replay.history(events, run["wells"])
     times = {e.value[0]: e.at for e in events if e.kind == "handoff"}
     run.update(pickup_ns=times["loaded"] - times["ready"], array_ns=times["parked"] - times["loaded"],

@@ -933,6 +933,8 @@ clearance is uncertain, stop for Conary. Physical qualification stays open.
 [HIL-10A](docs/hil_10a_water_geometry.md) verified LC-001's saved rack
 and shallow plate calibration and replayed that route on Windows.
 The collector has no live device connection.
+[HIL-10B](docs/hil_10b_water_session.md) rehearses one connection from
+Home through printing and shutdown, with simulated release recovery.
 
 For Windows-only D01–D03 simulations, see the
 [dry regulator rehearsals](tools/qualification/hil/README.md#dry-regulator-rehearsals).

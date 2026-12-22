@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 from hashlib import sha256
-from time import sleep
+from time import monotonic_ns, sleep
 
 import pytest
 from PySide6.QtCore import QObject, QTimer
@@ -195,8 +195,8 @@ def test_completion_arrives_during_pause(array, burst):
         array_replay.printing(array.recipe, events[:resume] + [early] + events[resume:], reopened)
 
 
-def workload(sent=(6, 6)):
-    raw = capture("D01+D02", sent=sent, duration_ms=16000)
+def workload(sent=(6, 6), *, ids=IDS):
+    raw = capture("D01+D02", sent=sent, ids=ids, duration_ms=16000)
     parts = raw.split(b"[Perf] 0 begin v=5 ")
     app = parts[2]
     app = app.replace(b"starts=0", b"starts=40").replace(b"admission n=0", b"admission n=80")
@@ -221,6 +221,23 @@ def test_stack(image):
     assert result["record"]["sessions"][1]["intervals"]["phase"]["n"] == 76
 
 
+def wait_history(qtbot, probe, sample):
+    """The simulated board keeps reporting while the isolated worker is busy."""
+    previous = count = 0
+
+    def complete():
+        nonlocal previous, count
+        now = monotonic_ns()
+        if now - previous >= 200_000_000:
+            sample()
+            previous = now
+            count += 1
+        return probe.pending is None
+
+    qtbot.waitUntil(complete, timeout=20000)
+    return count
+
+
 def test_history_array(image, array, qtbot, tmp_path):
     model = _make_model(tmp_path)
     stream = _history(model, 0, 96)
@@ -229,12 +246,24 @@ def test_history_array(image, array, qtbot, tmp_path):
     timer.timeout.connect(lambda: array.trace.record("beat"))
     timer.start(5)
 
+    pairs = 7
+
+    def sample():
+        if not array.sends:
+            return array.idle()
+        seq = int.from_bytes(array.sends[-1][0][6:10], "little")
+        completed = seq - int(len(array.credits) == 1)
+        for chunk in (0, 1):
+            array.feed(_status(_outcome(seq=seq), chunk, completed=completed, receipt_field=b"",
+                               position=array.recipe.targets[len(array.sends)-1][1]))
+
     def wait():
+        nonlocal pairs
         if len(array.credits) == 1:
             # B1 is already on the wire. Its ACKs must be delivered before
             # the history callback is allowed to occupy the event loop.
             assert len(array.sends) == 2 and not array.board._pending_acks
-        qtbot.waitUntil(lambda: probe.pending is None, timeout=20000)
+        pairs += wait_history(qtbot, probe, sample)
         assert all(e.kind != "error" for e in array.trace.events)
 
     try:
@@ -246,11 +275,11 @@ def test_history_array(image, array, qtbot, tmp_path):
     events = array.trace.events
     ordinary = array_replay.assess(array.recipe, events, reopened)
     assert not ordinary["admitted"] and ordinary["resources"] is None
-    assert ordinary["printing"]["sent"] == [7, 7]
+    assert ordinary["printing"]["sent"] == [pairs, pairs]
     assert [w["well"] for w in ordinary["printing"]["wells"]] == ["A1", "B1", "C1", "D1"]
     assert all(w["receipt_count"] == 2 for w in ordinary["printing"]["wells"])
     assert ordinary["history"]["refresh"]["validations"] == 96
-    instrumented = array_replay.assess(array.recipe, events, reopened, pressure=dict(image, data=workload((7, 7))))
+    instrumented = array_replay.assess(array.recipe, events, reopened, pressure=dict(image, data=workload((pairs, pairs))))
     assert instrumented["printing"] == ordinary["printing"]
     assert len(instrumented["resources"]["observed"]) == 18
     assert ordinary["open_checks"] == ["Pause at the completed well boundary"]

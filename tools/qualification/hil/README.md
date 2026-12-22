@@ -66,6 +66,12 @@ peer uses [d04_capture](d04_capture.py) before writes, at delivery and at
 each handoff. A failed collection stays closed. It cannot stop a machine.
 Run the synthetic tests without a Pi or machine-data directory.
 
+[HIL-10B](../../../docs/hil_10b_water_session.md) wraps that route
+in [startup and shutdown checks](d04_session.py) with a temporary
+[session journal](d04_simulation.py). Include all status chunks when
+checking the recorder. Stop for inspection if the head could be engaged.
+The Windows fixture issues no live permissions.
+
 ## Dry regulator rehearsals
 
 HIL-9A tests the application with a simulated serial peer on Windows.

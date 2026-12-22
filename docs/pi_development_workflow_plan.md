@@ -1640,6 +1640,13 @@ Refresh the binding and keep physical checks open. Rehearse the full
 startup, shutdown and recovery sequence offline before considering a
 single attended D04 session with D05 observations.
 
+[HIL-10B](hil_10b_water_session.md) exercises one simulated owner and
+one continuous app connection. The first Open precedes the confirmation
+prompt. Require confirmed withdrawal and clearance before reset. A
+missing shutdown reply fails the run even when the app reports a
+disconnect. Physical operation and installed recovery remain outside
+this Windows rehearsal.
+
 ### Dry regulator rehearsal boundary
 
 The [HIL-9A profiles](../tools/qualification/hil/README.md#dry-regulator-rehearsals)
