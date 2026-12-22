@@ -3,6 +3,7 @@
 import json
 import secrets
 
+from . import d04_fixture
 from .batch import digest, locked, require
 
 CHECKS = {
@@ -15,11 +16,13 @@ CHECKS = {
 
 def prompt_for(grant, stage, nonce):
     return dict(session=grant["session"], operator=grant["operator"], authority=digest(grant),
+                **({"reviewer": grant["reviewer"]} if "reviewer" in grant else {}),
                 fixture=grant["development"], stage=stage, checks=list(CHECKS[stage]), nonce=nonce)
 
 
 def _expected(prompt):
     return dict(challenge=digest(prompt), operator=prompt["operator"],
+                **({"reviewer": prompt["reviewer"]} if "reviewer" in prompt else {}),
                 checks=dict.fromkeys(prompt["checks"], True))
 
 
@@ -85,6 +88,23 @@ class Confirmations:
                     "D04 operator confirmation refused")
             if stage == "fixture":
                 require(self.identity == digest(self.app.identity()), "D04 prepared plan changed")
+            elif stage in ("open", "loaded"):
+                c = adapter.collector
+                head = adapter.head
+                rack = adapter.rack
+                current = rack.gripper_printer_head if stage == "loaded" else adapter.slot.printer_head
+                require(rack is c.controller.model.rack_model and rack.slots[0] is adapter.slot
+                        and head is current and head.printer_head_id == prompt["fixture"]["head"]
+                        and head.get_current_volume() == prompt["fixture"]["water"]["load_ul"]
+                        and head.get_target_droplet_volume() == prompt["fixture"]["water"]["drop_nl"],
+                        "Water assignment or volume changed during review")
+                require(d04_fixture.nominal(c.controller.model.experiment_model, head, c.profile)
+                        == prompt["fixture"]["water"], "Water calibration changed during review")
+                if stage == "loaded":
+                    from .d04 import observe_boundary
+                    receipt = observe_boundary(c.route, c.controller, c.profile, c.bounds, "loaded")
+                    require(receipt == ("loaded", c.route.plate.origin, c.route.recipe.initial),
+                            "Changed loaded position or saved progress during review")
             elif stage == "withdrawn":
                 adapter.verify_return()
             with locked(self.db):

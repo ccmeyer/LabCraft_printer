@@ -84,7 +84,7 @@ def ready():
     return workflow.build_report(action="status", local=_local(), remote=remote)
 
 
-@pytest.mark.parametrize("fault", [None, "commit", "decision", "live", "evidence", "autoclose", "root"])
+@pytest.mark.parametrize("fault", [None, "commit", "decision", "live", "evidence", "autoclose", "root", "reviewer"])
 def test_water_ssh(monkeypatch, fault):
     import base64
     from types import SimpleNamespace
@@ -105,6 +105,9 @@ def test_water_ssh(monkeypatch, fault):
                        interrupted=str(uuid4()), recovery="recovery-required", lookups=5,
                        credits=[[name, 10] for name in ("A1", "B1", "C1", "D1")],
                        copy_sha256=target["development_tree_evidence"]["tree_sha256"])
+        if fault == "reviewer":
+            assert request["water_reviewer"] == "Test operator"
+            receipt["reviewer"] = "other"
         if fault == "commit":
             receipt["commit"] = "b" * 40
         if fault == "decision":
@@ -122,6 +125,7 @@ def test_water_ssh(monkeypatch, fault):
                 production_repo=workflow.DEFAULT_PRODUCTION_REPO, development_repo=workflow.DEFAULT_DEVELOPMENT_REPO,
                 shared_python=workflow.DEFAULT_SHARED_PYTHON, workflow_config=workflow.DEFAULT_WORKFLOW_CONFIG,
                 operator="test", expected_commit=head, expected_production_head="b" * 40,
+                water_reviewer="Test operator" if fault == "reviewer" else None,
                 expected_production_branch="test", launch_timeout_seconds=300, water_status=status,
                 remote_session_root="/elsewhere" if fault == "root" else workflow.DEFAULT_REMOTE_SESSION_ROOT,
                 auto_close_seconds=1 if fault == "autoclose" else None)
@@ -215,3 +219,31 @@ def test_remote_recheck_and_cleanup(tmp_path, monkeypatch, fault):
     assert report["status"] == "failed" and report["after"] == report["before"]
     with hil.hil_machine_lock(control):
         hil.hil_require_idle(control)
+
+
+@pytest.mark.parametrize("fault", [None, "missing", "foreign", "redirect", "empty"])
+def test_local_water_display(monkeypatch, fault):
+    from unittest.mock import Mock
+    from tools import pi_water_sandbox as sandbox
+    w = Mock()
+    w.desktop_environment.return_value = {} if fault == "missing" else {"WAYLAND_DISPLAY": "wayland-0"}
+    monkeypatch.setattr(os, "getuid", lambda: 1000, raising=False)
+    monkeypatch.setattr(Path, "is_socket", lambda path: True)
+    monkeypatch.setattr(Path, "stat", lambda path: Mock(st_uid=1001 if fault == "foreign" else 1000))
+    if fault == "redirect":
+        w.reject_link_ancestors.side_effect = RuntimeError("unsafe")
+    if fault:
+        with pytest.raises(RuntimeError):
+            sandbox.panel_environment(w, "" if fault == "empty" else "Test operator")
+    else:
+        env = sandbox.panel_environment(w, "Test operator")
+        assert env["QT_QPA_PLATFORM"] == "wayland" and "DISPLAY" not in env
+        assert env["WAYLAND_DISPLAY"].endswith("wayland-0")
+        assert sandbox.panel_environment(w, None) == {}
+
+
+@pytest.mark.parametrize("mode,reviewer", [("offscreen", "user"), ("water", "simulated"), ("water", " ")])
+def test_reject_incompatible_panel(mode, reviewer, monkeypatch):
+    monkeypatch.setattr(workflow, "collect_remote_state", lambda **kw: pytest.fail("unexpected SSH"))
+    assert workflow.main(["--action", "launch", "--launch-mode", mode, "--water-reviewer", reviewer,
+                          "--pi-host", "pi-test"]) == 1

@@ -1,4 +1,4 @@
-"""Offscreen Water rehearsal. This script runs inside the fixed development sandbox."""
+"""Simulated Water rehearsal. This script runs inside the fixed development sandbox."""
 
 from contextlib import closing
 from hashlib import sha256
@@ -90,11 +90,25 @@ def rehearse(status, output):
 
     qt = QApplication.instance() or QApplication([])
     qt.setQuitOnLastWindowClosed(False)
+    reviewer = status.get("water_reviewer")
+    if reviewer is not None:
+        from tools.qualification.hil.d04_operator import Panel
+        if not qt.platformName().startswith("wayland"):
+            raise RuntimeError("Missing Pi operator screen")
+        confirm = Panel(reviewer)
+        # Only the parent displays prompts. Do not expose the display to the
+        # spawned Qt worker or the separate scripted worker-loss control.
+        os.environ.pop("WAYLAND_DISPLAY", None)
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    else:
+        confirm = review
     exit_evidence.BUILD = sha256(IMAGE).hexdigest(), pilot_build_stamp(IMAGE)
     run = output / "route"
     run.mkdir()
-    journal, (owner, worker, state) = exercise_worker(status, {"image": IMAGE}, run, False, review)
+    journal, (owner, worker, state) = exercise_worker(status, {"image": IMAGE}, run, False, confirm)
     recording = json.loads((run / "attended.json").read_bytes(), object_hook=d04_channel._decode)
+    if recording["grant"].get("reviewer") != reviewer:
+        raise ValueError("Wrong Water reviewer")
     events = recording["events"]
     credits = [[row["value"][0], row["value"][2]] for row in events if row["kind"] == "credit"]
     lookups = sum(row["kind"] == "lookup" for row in events)
@@ -109,16 +123,17 @@ def rehearse(status, output):
     stopped, (_, lost, _) = exercise_worker(status, {"image": IMAGE}, crash, True, review)
     if stopped["state"] != "recovery-required" or stopped["session_id"] == journal["session_id"]:
         raise ValueError("Missing independent interrupted session")
-    return dict(owner=owner, worker=worker, interrupted_worker=lost, decisions=stages, credits=credits,
+    return dict(owner=owner, worker=worker, interrupted_worker=lost, decisions=stages, credits=credits, reviewer=reviewer,
                 lookups=lookups, completed=journal["session_id"], interrupted=stopped["session_id"],
                 recovery=stopped["state"], physical_qualification=False)
 
 
 def main():
     # No command-line paths. Both the copy and the crash marker die with the namespace.
-    if sys.platform != "linux" or os.environ.get("QT_QPA_PLATFORM") != "offscreen":
-        raise RuntimeError("Expected offscreen sandbox")
     status = json.loads(sys.stdin.buffer.read())
+    platform = "wayland" if status.get("water_reviewer") is not None else "offscreen"
+    if sys.platform != "linux" or os.environ.get("QT_QPA_PLATFORM") != platform:
+        raise RuntimeError("Expected a matching Water sandbox display")
     selected = status["pi"]["development_machine_data"]["selected"]
     destination = Path(selected["path"])
     source = Path("/tmp/water-input")

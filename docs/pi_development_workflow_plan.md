@@ -1700,6 +1700,16 @@ including session files. The Pi supervisor saves separate
 and a required simulated worker loss. Scripted decisions cannot approve
 hardware. No firmware-state transition or actual recovery occurs.
 
+### HIL-10H operator preparation
+
+The [Water run sheet](hil_10h_water_run_sheet.md) specifies the
+experiment-only nominal record and the four checkpoints. Water mode
+accepts an optional named `-WaterReviewer` on the local Wayland desktop.
+The name is bound to the simulated review and its evidence. It supplies
+no attended authority. Stop, timeout, stale contact and uncertain
+withdrawal leave the failed simulated session blocked. The separate
+worker-loss control remains scripted. Physical D04 stays closed.
+
 ### Dry regulator rehearsal boundary
 
 The [HIL-9A profiles](../tools/qualification/hil/README.md#dry-regulator-rehearsals)

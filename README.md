@@ -777,6 +777,10 @@ For a [Water rehearsal](docs/hil_10g_pi_water.md) on LC-001 use
 Status, Sync and Validate. It exercises a simulated printer and scripted
 operator checks offscreen against a private copy of the configured store.
 Review the external evidence and run Status again. Live D04 stays closed.
+For the [HIL-10H Water run sheet](docs/hil_10h_water_run_sheet.md), add
+`-WaterReviewer $Reviewer` to show the four simulation checkpoints on the
+Pi's local Wayland screen. The D04-only fixture uses 200 µL and an
+operator-reported nominal 10 nL. No imaging measurement is claimed.
 
 ### SAFE development-firmware round trip
 

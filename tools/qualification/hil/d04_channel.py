@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+from time import monotonic
 
 from . import array_fixture, array_observer, d04, d04_confirmations
 from .batch import digest, locked, require
@@ -41,9 +42,16 @@ def receive(pipe, kind, timeout=30, *, limit=65536):
     return value
 
 
-def ask(pipe, prompt):
+def ask(pipe, prompt, *, service=None):
+    deadline = monotonic() + 30
     send(pipe, "question", prompt)
-    return receive(pipe, "answer")
+    while not pipe.poll(.05):
+        require(monotonic() < deadline, "D04 decision timed out")
+        if service is not None:
+            service()
+    reply = receive(pipe, "answer", 0)
+    require(monotonic() < deadline, "D04 decision timed out")
+    return reply
 
 
 def complete(pipe, worker, result, recording, sent):
@@ -70,16 +78,19 @@ class Supervisor:
         self.process, self.pipe, self.confirm = process, pipe, confirm
         self.completed = False
 
+    def contact(self, owner, watch):
+        watch()
+        now = owner.clock()
+        require(now < self.deadline, "D04 child timeout")
+        with locked(owner.conn):
+            changed = owner.conn.execute("""UPDATE inhibited_contact_v1 SET contact=?
+                WHERE session=? AND contact IS NOT NULL AND ?-contact BETWEEN 0 AND 2.999999""",
+                (now, owner.id, now))
+            require(changed.rowcount == 1, "D04 contact expired")
+
     def wait(self, owner, watch):
         while True:
-            watch()
-            now = owner.clock()
-            require(now < self.deadline, "D04 child timeout")
-            with locked(owner.conn):
-                changed = owner.conn.execute("""UPDATE inhibited_contact_v1 SET contact=?
-                    WHERE session=? AND contact IS NOT NULL AND ?-contact BETWEEN 0 AND 2.999999""",
-                    (now, owner.id, now))
-                require(changed.rowcount == 1, "D04 contact expired")
+            self.contact(owner, watch)
             if self.pipe.poll(.1):
                 return
             require(self.process.is_alive(), "D04 worker lost")
@@ -102,9 +113,26 @@ class Supervisor:
                     and digest(json.loads(row[1])) == digest(prompt)
                     == digest(d04_confirmations.prompt_for(grant, stage, prompt["nonce"])),
                     "Changed D04 worker or confirmation")
-            reply = self.confirm(prompt)
-            watch()
+            if "reviewer" in grant:
+                def monitor():
+                    self.contact(owner, watch)
+                    require(self.process.is_alive() and not self.pipe.poll(0),
+                            "Lost or unexpected worker activity during review")
+                try:
+                    reply = self.confirm.review(prompt, monitor)
+                    monitor()
+                except BaseException:
+                    if self.process.is_alive():
+                        try:
+                            send(self.pipe, "answer", None)
+                        except OSError:
+                            pass
+                    raise
+            else:
+                reply = self.confirm(prompt)
+                watch()
             send(self.pipe, "answer", reply)
+            require(reply is not None, "Operator stopped the Water review")
 
         self.wait(owner, watch)
         raw = self.pipe.recv_bytes(16 * 1024 * 1024)

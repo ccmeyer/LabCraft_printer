@@ -1545,6 +1545,8 @@ def load_json_evidence(path, *, expected_schema, expected_commit, expected_store
 def main():
     request = json.loads(base64.urlsafe_b64decode(sys.argv[1]).decode("utf-8"))
     mode = request["launch_mode"]
+    if "water_reviewer" in request and mode != "water":
+        raise RuntimeError("A Water review cannot use another launch mode")
     if mode not in {"offscreen", "visible", "water"}:
         raise RuntimeError(f"Unsupported launch mode: {mode}")
     timeout_seconds = int(request["timeout_seconds"])
@@ -2022,7 +2024,12 @@ def launch_remote_app(
     launch_timeout_seconds: int,
     remote_session_root: str,
     water_status: Mapping[str, Any] | None = None,
+    water_reviewer: str | None = None,
 ) -> dict[str, Any]:
+    if water_reviewer is not None and (launch_mode != "water" or not water_reviewer.isprintable()
+            or not water_reviewer.strip() or water_reviewer.strip() != water_reviewer
+            or water_reviewer.casefold() == "simulated"):
+        raise WorkflowError("Water review requires a named reviewer and Water mode.")
     if launch_mode == "water":
         if (not water_status or water_status.get("blockers") != [] or auto_close_seconds is not None
                 or water_status.get("local", {}).get("head") != expected_commit
@@ -2078,6 +2085,8 @@ def launch_remote_app(
     }
     if launch_mode == "water":
         request["water_status"] = water_status
+        if water_reviewer is not None:
+            request["water_reviewer"] = water_reviewer
     encoded = base64.urlsafe_b64encode(
         json.dumps(request, sort_keys=True).encode("utf-8")
     ).decode("ascii")
@@ -2108,7 +2117,8 @@ def launch_remote_app(
             if (payload["launch_mode"] != "water" or payload["exit_code"] != 0
                     or payload["forbidden_hardware_matches"] != [] or payload["development_data_changed_paths"] != []):
                 raise ValueError("Unexpected Water launch result")
-            verify(payload["water"], expected_commit, water_status["pi"]["development_machine_data"]["selected"])
+            verify(payload["water"], expected_commit, water_status["pi"]["development_machine_data"]["selected"],
+                   reviewer=water_reviewer)
         except (ValueError, KeyError, TypeError, RuntimeError) as exc:
             raise WorkflowError("Water evidence did not match the request.") from exc
     return payload
@@ -2351,6 +2361,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--launch-mode", choices=("offscreen", "visible", "water"), default="offscreen"
     )
+    parser.add_argument("--water-reviewer", help="Show the Water observation panel on the Pi. Simulation only.")
     parser.add_argument("--auto-close-seconds", type=float)
     parser.add_argument("--launch-timeout-seconds", type=int, default=180)
     parser.add_argument("--remote-session-root", default=DEFAULT_REMOTE_SESSION_ROOT)
@@ -2361,6 +2372,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.water_reviewer is not None and (args.action != "launch" or args.launch_mode != "water"
+            or not args.water_reviewer.strip() or args.water_reviewer.strip() != args.water_reviewer
+            or not args.water_reviewer.isprintable() or args.water_reviewer.casefold() == "simulated"):
+        print("Water review requires Launch, Water mode and a named reviewer.", file=sys.stderr)
+        return 1
     identity = args.ssh_identity_file
     if identity is not None:
         identity = identity.expanduser()
@@ -2400,7 +2416,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.action == "launch":
             print(f"Launch mode: {args.launch_mode}")
             if args.launch_mode == "water":
-                print("Scripted offscreen rehearsal, exits after both controls. No physical device access.")
+                if args.water_reviewer is not None:
+                    print(f"Pi screen review with {args.water_reviewer}. Simulated printer only.")
+                else:
+                    print("Scripted offscreen rehearsal, exits after both controls. No physical device access.")
             else:
                 print(f"Auto-close seconds: {args.auto_close_seconds or '(manual close)'}")
             print(f"Launch timeout seconds: {args.launch_timeout_seconds}")
@@ -2645,6 +2664,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     launch_timeout_seconds=args.launch_timeout_seconds,
                     remote_session_root=args.remote_session_root,
                     water_status=build_report(action="status", local=local, remote=validation_remote) if water else None,
+                    water_reviewer=args.water_reviewer,
                 )
                 post_remote = collect_remote_state(
                     pi_host=args.pi_host,

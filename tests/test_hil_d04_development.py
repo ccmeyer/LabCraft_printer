@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from hil_rack import RackRun
-from test_execution_two_stock_workflow import _apply
+from tools.qualification.hil import d04_fixture
 from test_hil_d04_application import ThreadPeer, ThreadPort, answer
 from test_hil_d04_qualification import Bench, archive, clock, contact, image, inputs
 import test_machine_data_transactions as transactions
@@ -54,32 +54,11 @@ def configured(tmp_path, monkeypatch, request):
 
 
 def prepare(app):
-    m = app.model
-    em = m.experiment_model
-    folder = m.experiments_root / "d04"
-    folder.mkdir()
-    em.experiment_dir_path = str(folder)
-    em.update_all_paths()
-    em.factors = []
-    em.add_additive("Water", [1.0], "x", 10.0, forced_stock_conc=1.0)
-    em.set_metadata(randomize_assignments=False, start_row=0, start_col=0, replicates=4,
-                    target_reaction_volume_nL=100., final_reaction_volume_nL=100.,
-                    printed_volume_tolerance_nL=0., fill_reagent_name="Diluent", fill_droplet_volume_nL=10.)
-    assert em.optimize_stock_solutions()["best"]
-    em.generate_experiment()
-    em.save_experiment()
-    m.load_experiment_from_model(load_progress=False, finalize_execution_plan=True)
-    stock, = em.get_execution_plan_snapshot().stocks
-    em.ensure_execution_resume_checkpoint()
-    assert _apply(em, stock, 10., pw_us=1300, pressure_psi=0.6)["applied_imaging_calibration_recorded"]
-    m.load_authoritative_execution_runtime()
-    m.require_array_projection()
-    m.rack_model.confirm_slot(0)
-    head = m.rack_model.slots[0].printer_head
-    assert head.get_current_volume() is None
+    head = d04_fixture.build(app)
+    app.model.rack_model.confirm_slot(0)
     with pytest.raises(ValueError, match="Water load"):
         app.identity()
-    head.set_absolute_volume(20.)
+    head.set_absolute_volume(d04_fixture.LOAD_UL)
     return app.identity()
 
 
@@ -110,7 +89,7 @@ class Journey:
         return [e.value for e in self.peer.trace.events if e.kind == "saved"]
 
 
-@pytest.mark.parametrize("fault", [None, "fixture", "open", "loaded", "withdrawn", "lost", "changed"])
+@pytest.mark.parametrize("fault", [None, "fixture", "open", "loaded", "withdrawn", "lost", "changed", "volume", "head"])
 def test_development_session(configured, image, clock, qtbot, tmp_path, experiment_model_factory, fault):
     port = ThreadPort()
     folder = tmp_path / "session"
@@ -142,6 +121,10 @@ def test_development_session(configured, image, clock, qtbot, tmp_path, experime
                 return reply
             if stage == "open" and fault == "lost":
                 clock.now += 3
+            if stage == "loaded" and fault == "volume":
+                run.head.set_absolute_volume(7.)
+            if stage == "open" and fault == "head":
+                run.head.printer_head_id = "replacement"
             if stage == "loaded" and fault == "changed":
                 app.controller.saved_target_authorizer = object()
             return answer(prompt)
@@ -155,7 +138,7 @@ def test_development_session(configured, image, clock, qtbot, tmp_path, experime
         if fault:
             if fault == "changed":
                 app.controller.saved_target_authorizer = app.context.saved_target_authorizer
-            stage = {"lost": "open", "changed": "loaded"}.get(fault, fault)
+            stage = {"lost": "open", "changed": "loaded", "head": "open", "volume": "loaded"}.get(fault, fault)
             assert report["status"] == "failed" and journal["state"] == "recovery-required", report
             assert prompts[-1] == (stage, len(port.writes))
             assert len(port.writes) == {"fixture": 0, "open": 12, "loaded": 17, "withdrawn": 48}[stage]

@@ -1,5 +1,8 @@
 # HIL-10G offscreen Water rehearsal
 
+> This page records the original 20 µL control. The [HIL-10H run sheet](hil_10h_water_run_sheet.md)
+> covers the current 200 µL nominal fixture and optional Pi screen review.
+
 Use this mode to check the Windows-to-Pi launch and Qt process handling
 with the configured LC-001 development data. Everything that would touch
 a device is simulated. This mode cannot run an attended D04 campaign,

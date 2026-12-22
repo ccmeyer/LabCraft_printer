@@ -110,6 +110,12 @@ blocked, with no successful receipt or automatic restoration.
 inside the no-hardware Pi development wrapper. Only the fixed Water
 mode can set up its disposable store. Live D04 remains disabled.
 
+[HIL-10H](../../../docs/hil_10h_water_run_sheet.md) prepares the
+[operator-reported calibration](d04_fixture.py) and [Pi observation
+panel](d04_operator.py). Run `tests/test_hil_d04_operator.py` and
+`tests/test_pi_water.py` with the isolated wrapper. The panel only
+supports rehearsal. A name never substitutes for a hardware grant.
+
 ## Dry regulator rehearsals
 
 HIL-9A tests the application with a simulated serial peer on Windows.

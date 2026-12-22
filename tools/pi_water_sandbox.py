@@ -62,7 +62,24 @@ def forbidden(path):
         return sorted({match.group().lower() for line in stream for match in pattern.finditer(line)})
 
 
-def verify(result, head, selected):
+def panel_environment(w, reviewer):
+    if reviewer is None:
+        return {}
+    check(isinstance(reviewer, str) and reviewer.strip() == reviewer and reviewer.isprintable()
+          and reviewer and reviewer.casefold() != "simulated", "Missing Water reviewer")
+    desktop = w.desktop_environment()
+    name = desktop.get("WAYLAND_DISPLAY", "")
+    check(re.fullmatch(r"wayland-\d+", name), "Water review needs an active local Wayland display")
+    socket = Path("/run/user") / str(os.getuid()) / name
+    w.reject_link_ancestors(socket)
+    check(socket.is_socket() and socket.stat().st_uid == os.getuid(), "Wrong Water review display")
+    # The Wayland socket is visible through the read-only host mount.
+    # Do not bind the desktop runtime directory, share networking or fall back to X11.
+    return dict(WAYLAND_DISPLAY=str(socket), QT_QPA_PLATFORM="wayland", QT_QUICK_BACKEND="software")
+
+
+def verify(result, head, selected, *, reviewer=None):
+    check(result.get("reviewer") == reviewer, "Wrong Water reviewer")
     check(result["commit"] == head and result["store"] == selected["store_id"]
           and result["machine"] == selected["machine_uuid"]
           and result["copy_sha256"] == selected["development_tree_evidence"]["tree_sha256"]
@@ -80,7 +97,10 @@ def launch(w, request, directory, root, source, config, production_before, devel
 
     state = WORK / "firmware-state.json"
     head = request["expected_commit"]
-    status = request["water_status"]
+    status = dict(request["water_status"])
+    reviewer = request.get("water_reviewer")
+    display = panel_environment(w, reviewer)
+    status["water_reviewer"] = reviewer
     evidence = directory / "water.json"
     log, trace = directory / "application.log", directory / "system-calls.log"
     output = directory / "simulation"
@@ -114,6 +134,7 @@ def launch(w, request, directory, root, source, config, production_before, devel
             env = dict(PATH="/usr/bin:/bin", HOME="/home/labcraft", LANG="C.UTF-8", QT_QPA_PLATFORM="offscreen",
                        XDG_CONFIG_HOME="/tmp/config", XDG_CACHE_HOME="/tmp/cache", XDG_DATA_HOME="/tmp/data",
                        XDG_RUNTIME_DIR="/tmp/runtime", TMPDIR="/tmp", OPENBLAS_NUM_THREADS="1")
+            env.update(display)
             with log.open("xb") as stream:
                 process = subprocess.Popen(command(root, output, trace), cwd=DEV, stdin=subprocess.PIPE,
                                            env=env, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
@@ -127,7 +148,7 @@ def launch(w, request, directory, root, source, config, production_before, devel
             check(process.returncode == 0 and not report["forbidden_hardware_matches"],
                   "Worker failure or device access")
             result = json.loads((output / "result.json").read_bytes())
-            verify(result, head, selected)
+            verify(result, head, selected, reviewer=reviewer)
             report["water"] = result
             report["sha256"] = {str(p.relative_to(directory)): w.file_sha256(p) for p in (
                 log, trace, output / "result.json", output / "route/attended.json", output / "route/attended.sqlite")}

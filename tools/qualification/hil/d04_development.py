@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import re
 
-from . import array_fixture, d04, d04_geometry
+from . import array_fixture, d04, d04_fixture, d04_geometry
 from .batch import digest, require
 
 REPO = Path(__file__).resolve().parents[3]
@@ -130,8 +130,7 @@ class Development:
         c = self.controller
         self.geometry.check_model(c)
         head = d04.check_fixture(c)
-        require(head.get_current_volume() == 20 and head.target_droplet_volume == 10,
-                "Expected the simulated 20 uL Water load and 10 nL calibration")
+        require(head.get_current_volume() == d04_fixture.LOAD_UL, "Confirm the 200 uL Water load")
         em = self.model.experiment_model
         path = Path(em.experiment_dir_path)
         require(path.resolve(strict=True) == path and path.parent == self.folder / "experiments",
@@ -142,7 +141,8 @@ class Development:
         return dict(commit=self.commit, store=self.store.store_id, machine=self.geometry.machine_uuid,
                     geometry=digest(asdict(self.geometry)), configuration=digest(self.signatures),
                     profile=digest(self.profile), plan=plate.plan_id, revision=plate.revision,
-                    stock=plate.stock, head=plate.head, calibration=plate.calibration)
+                    stock=plate.stock, head=plate.head, calibration=plate.calibration,
+                    water=d04_fixture.nominal(em, head, self.profile))
 
     def close(self):
         self.closed = True

@@ -16,6 +16,7 @@ param(
   [string]$Operator = $env:USERNAME,
   [ValidateSet("Offscreen", "Visible", "Water")]
   [string]$LaunchMode = "Offscreen",
+  [string]$WaterReviewer,
   [double]$AutoCloseSeconds = 0,
   [ValidateRange(10, 1800)]
   [int]$LaunchTimeoutSeconds = 180,
@@ -70,6 +71,10 @@ if (-not [string]::IsNullOrWhiteSpace($DevelopmentMachineDataRoot)) {
     "--development-machine-data-root",
     $DevelopmentMachineDataRoot
   )
+}
+if ($PSBoundParameters.ContainsKey("WaterReviewer")) {
+  if ([string]::IsNullOrWhiteSpace($WaterReviewer)) { throw "Water review requires a name." }
+  $arguments += @("--water-reviewer", $WaterReviewer)
 }
 if ($AutoCloseSeconds -gt 0) {
   $arguments += @("--auto-close-seconds", $AutoCloseSeconds)

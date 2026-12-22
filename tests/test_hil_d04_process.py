@@ -53,7 +53,14 @@ def run_child(pipe, status, folder, image_build, interrupt):
                 if interrupt and prompt["stage"] == "open":
                     assert run.pending.exists() and len(port.writes) == 12
                     os._exit(29)
-                return channel.ask(pipe, prompt)
+                def service():
+                    worker.check()
+                    qt.processEvents()
+                    if prompt["stage"] != "fixture":
+                        # The fake peer is otherwise silent until the next test action.
+                        peer.sample()
+                        peer.capture.check()
+                return channel.ask(pipe, prompt, service=service if "reviewer" in grant else None)
 
             def reopen():
                 em = ExperimentModel(prof=UART_PROFILE)
@@ -87,7 +94,7 @@ def test_bound_worker(configured, image, tmp_path, interrupt):
     exercise_worker(configured, image, tmp_path, interrupt, answer)
 
 
-def exercise_worker(configured, image, tmp_path, interrupt, confirm):
+def exercise_worker(configured, image, tmp_path, interrupt, confirm, *, expect_stop=False):
     """Run only against a disposable development store and the in-memory peer."""
     from pathlib import Path
 
@@ -105,6 +112,8 @@ def exercise_worker(configured, image, tmp_path, interrupt, confirm):
         assert geometry.machine_uuid == selected["machine_uuid"] and geometry.store_id == selected["store_id"]
         trial = ProcessTrial(geometry, clock=monotonic)
         trial.grant["development"] = ready["identity"]
+        if hasattr(confirm, "review"):
+            trial.grant["reviewer"] = confirm.reviewer
         trial.supervisor = supervisor = channel.Supervisor(process, parent, confirm)
         bench = Bench(image, geometry)
         bench.contact_owner = contact
@@ -117,7 +126,12 @@ def exercise_worker(configured, image, tmp_path, interrupt, confirm):
             assert row[:2] == (os.getpid(), process.pid) and row[0] != row[1]
             assert not db.execute("SELECT * FROM dfu_permits").fetchall()
         markers = list(Path(selected["path"]).glob("machines/*/metadata/rack-transfer.pending"))
-        if interrupt:
+        if expect_stop:
+            assert not interrupt and row[2] == "claimed" and journal["report"]["status"] == "failed"
+            assert "restore" not in bench.calls and "service" not in report
+            with pytest.raises(hil.HilMachineBusy):
+                hil.hil_require_idle(trial.folder)
+        elif interrupt:
             assert process.exitcode == 29 and len(markers) == 1 and row[2] == "claimed", report
             assert journal["state"] == "recovery-required" and report["status"] == "failed"
             assert "restore" not in bench.calls and "service" not in report
