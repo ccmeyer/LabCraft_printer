@@ -41,16 +41,21 @@ WATER_COUNTS = (2162, 1900)
 WATER_REPORTED = tuple(round((v - 1638) / 13107 * 15, 4) for v in WATER_COUNTS)
 
 
-def water_settings(controller, profile):
-    mm = controller.model.machine_model
+def water_preset(profile):
     require((profile["id"], profile["material"], profile["mode"]) ==
             ("water_droplet", "water", "droplet"), "Expected the Water - droplet preset")
     requested = (profile["print_pressure"], profile["refuel_pressure"],
                  profile["print_pulse_width"], profile["refuel_pulse_width"])
+    require(requested == (0.6, 0.3, 1300, 3000), "Review changed Water - droplet settings or requested rate")
+    return requested
+
+
+def water_settings(controller, profile):
+    mm = controller.model.machine_model
+    requested = water_preset(profile)
     targets = (mm.get_target_print_pressure(), mm.get_target_refuel_pressure(),
                mm.get_print_pulse_width(), mm.get_refuel_pulse_width())
-    require(requested == (0.6, 0.3, 1300, 3000)
-            and targets in (requested, (*WATER_REPORTED, 1300, 3000))
+    require(targets in (requested, (*WATER_REPORTED, 1300, 3000))
             and mm.get_dispense_frequency_hz() == mm.get_reported_dispense_frequency_hz() == 20,
             "Review changed Water - droplet settings or requested rate")
     require(mm.regulating_print_pressure and mm.regulating_refuel_pressure

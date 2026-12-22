@@ -181,6 +181,7 @@ class Adapter:
         self.rack = self.slot = self.head = None
         self.replies = deque()
         self.closed = self.confirmed = self.uncertain = False
+        self.confirm_stage = None
 
     def check(self):
         require(not self.closed and self.collector.failure is None, "D04 session stopped")
@@ -265,6 +266,8 @@ class Adapter:
     def handoff(self, name):
         self.check()
         self.collector.handoff(name)
+        if name == "loaded" and self.confirm_stage is not None:
+            self.confirm_stage("loaded")
         if name == "ready":
             self.uncertain = True
             self.rack = self.collector.controller.model.rack_model
@@ -277,6 +280,8 @@ class Adapter:
         require(self.uncertain and not self.confirmed and prompt == "OPEN" and self.collector.guard.index == 1
                 and not self.collector.acks and self.board._gripper_ack_required,
                 "Unverified first Open")
+        if self.confirm_stage is not None:
+            self.confirm_stage("open")
         self.trace.record("confirmed", prompt)
         self.confirmed = True
 
@@ -299,6 +304,8 @@ class Adapter:
             self._idle()
             require(self.uncertain and self.confirmed and clear is True, "Uncertain head or clearance")
             self.verify_return()
+            if self.confirm_stage is not None:
+                self.confirm_stage("withdrawn")
             capture = self.collector
             route = capture.route
             receipt = d04.observe_boundary(route, capture.controller, capture.profile, capture.bounds, "returned")

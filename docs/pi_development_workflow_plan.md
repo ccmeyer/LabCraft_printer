@@ -1681,6 +1681,14 @@ grip, loss of the owner or incomplete restoration leaves recovery blocked.
 There is no live prompt or manual journal release. Keep D04 outside the
 Pi launcher and use the trained operator procedure for a physical stop.
 
+[HIL-10F](hil_10f_development_water.md) exercises the saved-target
+authorizer and persistent rack marker with a disposable development
+store on Windows. A simulated session owner checks the worker and
+recording before closing. Losing the worker at first Open leaves the
+journal and rack hold for recovery. The simulated operator responses
+cannot admit a Pi run. Rehearse with hardware disabled on an isolated
+Pi copy before considering physical admission.
+
 ### Dry regulator rehearsal boundary
 
 The [HIL-9A profiles](../tools/qualification/hil/README.md#dry-regulator-rehearsals)

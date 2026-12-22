@@ -1,0 +1,132 @@
+"""Use real process IDs, an isolated Qt worker, a fake port and a disposable development store."""
+
+from contextlib import closing
+import multiprocessing
+import os
+import sqlite3
+from time import monotonic, sleep
+from types import SimpleNamespace
+
+import pytest
+
+from test_hil_d04_application import ThreadPeer, ThreadPort, answer
+from test_hil_d04_development import Journey, configured, prepare
+from test_hil_d04_qualification import Bench, archive, contact, image
+from tools import pi_hil_session as hil
+from tools.qualification.hil import d04_attended, d04_channel as channel, d04_development
+from tools.qualification.hil import d04_geometry, d04_simulation, exit_evidence, inhibited
+
+
+class Events:
+    def waitUntil(self, predicate, *, timeout):
+        from PySide6.QtWidgets import QApplication
+        until = monotonic() + timeout / 1000
+        while not predicate():
+            if monotonic() > until:
+                raise TimeoutError("Qt delivery")
+            QApplication.processEvents()
+            sleep(.002)
+
+
+def run_child(pipe, status, folder, image_build, interrupt):
+    from PySide6.QtWidgets import QApplication
+    from Model import ExperimentModel
+    from tools.qualification.hil.d04_link import UART_PROFILE
+
+    qt = QApplication.instance() or QApplication([])
+    exit_evidence.BUILD = image_build
+    # Only the Pi boot and time source are simulated. The OS identifies the parent.
+    inhibited.hil = SimpleNamespace(hil_clock=monotonic, hil_boot_id=lambda: "mock-host")
+    port = ThreadPort()
+    with pipe, d04_development.bootstrap(status, folder, serial_factory=lambda *a, **kw: port) as app:
+        identity = prepare(app)
+        run = Journey(app)
+        peer = run.peer = ThreadPeer(run, app.profile, app.geometry, folder, threaded_port=port)
+        peer.qtbot = Events()
+        channel.send(pipe, "ready", dict(identity=identity, geometry=app.geometry))
+        request = channel.receive(pipe, "claim")
+        grant, result = request["grant"], request["result"]
+        with closing(sqlite3.connect(request["uri"], uri=True, timeout=.25)) as db:
+            worker = d04_attended.Worker(db, grant, result, request["token"], peer.capture, lambda: None)
+
+            def confirm(prompt):
+                if interrupt and prompt["stage"] == "open":
+                    assert run.pending.exists() and len(port.writes) == 12
+                    os._exit(29)
+                return channel.ask(pipe, prompt)
+
+            def reopen():
+                em = ExperimentModel(prof=UART_PROFILE)
+                em.experiment_dir_path = str(app.folder / "experiments" / "reopen")
+                em.update_all_paths()
+                return SimpleNamespace(experiment_model=em)
+
+            try:
+                worker.connect(peer, grant, result, app, confirm)
+                recording = peer.exercise(peer.qtbot, reopen)
+                assert not port.is_open and not run.pending.exists()
+                channel.complete(pipe, worker, result, recording, peer.sent)
+            except BaseException as exc:
+                if port.writes:
+                    peer.link.quiesce(exc)
+                raise
+    qt.processEvents()
+
+
+class ProcessTrial(d04_attended.Attended):
+    def collect(self, owner, bench, result, watch, token):
+        peer = self.supervisor
+        recording = peer.collect(owner, self.grant, result, token, watch)
+        bench.peer = SimpleNamespace(capture=peer, sent=peer.sent)
+        bench.app = lambda watch: recording
+        d04_simulation.Rehearsal.service(self, owner, bench, result, watch)
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_bound_worker(configured, image, tmp_path, interrupt):
+    folder = tmp_path / "evidence"
+    folder.mkdir()
+    ctx = multiprocessing.get_context("spawn")
+    parent, child = ctx.Pipe()
+    process = ctx.Process(target=run_child, args=(child, configured, folder, exit_evidence.BUILD, interrupt))
+    process.start()
+    child.close()
+    try:
+        ready = channel.receive(parent, "ready", timeout=60)
+        geometry = d04_geometry.Geometry(**channel.freeze(ready["geometry"]))
+        selected = configured["pi"]["development_machine_data"]["selected"]
+        assert geometry.machine_uuid == selected["machine_uuid"] and geometry.store_id == selected["store_id"]
+        trial = ProcessTrial(geometry, clock=monotonic)
+        trial.grant["development"] = ready["identity"]
+        trial.supervisor = supervisor = channel.Supervisor(process, parent, answer)
+        bench = Bench(image, geometry)
+        bench.contact_owner = contact
+        bench.safe_to_reset = lambda: supervisor.completed and process.exitcode == 0
+        bench.quiesce = lambda reason: process.join(5)
+        journal = trial.run(bench)
+        report = journal["report"]
+        with closing(sqlite3.connect(trial.folder / "sessions.sqlite")) as db:
+            row, = db.execute("SELECT parent,worker,state FROM inhibited_work_v1")
+            assert row[:2] == (os.getpid(), process.pid) and row[0] != row[1]
+            assert not db.execute("SELECT * FROM dfu_permits").fetchall()
+        markers = list(tmp_path.glob("development/machines/*/metadata/rack-transfer.pending"))
+        if interrupt:
+            assert process.exitcode == 29 and len(markers) == 1 and row[2] == "claimed", report
+            assert journal["state"] == "recovery-required" and report["status"] == "failed"
+            assert "restore" not in bench.calls and "service" not in report
+            with pytest.raises(hil.HilMachineBusy):
+                hil.hil_require_idle(trial.folder)
+        else:
+            assert journal["state"] == "closed" and report["status"] == "passed", report["stop"]
+            assert report["recovery"]["verified"] and row[2] == "complete" and not markers
+            assert process.exitcode == 0 and not report["admitted"]
+            archive(trial, journal, tmp_path)
+            hil.hil_require_idle(trial.folder)
+    finally:
+        parent.close()
+        process.join(5)
+        if process.is_alive():
+            process.terminate()
+            process.join(5)
+        assert not process.is_alive()
+        process.close()

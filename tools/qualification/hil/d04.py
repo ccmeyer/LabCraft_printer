@@ -76,12 +76,10 @@ def check_fixture(controller):
 
 def plan(controller, profile, bounds, generation, hello):
     """Freeze the disposable model's slot, travel and saved plan before pickup."""
-    from Controller import PLATE_DOCK_SAFE_Z, PLATE_DOCK_X_OFFSET
-
     head = check_fixture(controller)
     water_settings(controller, profile)
     model = controller.model
-    rack, mm = model.rack_model, model.machine_model
+    mm = model.machine_model
     home = _xyz(bounds.validate_endpoint(controller.expected_position))
     boundary = controller._array_recovery_boundary()
     require(str(controller.expected_location).lower() == "home" and mm.motors_are_homed()
@@ -90,6 +88,17 @@ def plan(controller, profile, bounds, generation, hello):
     (session, frontier), _epoch = boundary
     require(generation and all(type(n) is int and 0 < n < 2**32 for n in (session, hello))
             and type(frontier) is int and 0 <= frontier < 2**32, "Missing D04 identity")
+    plate, seat, position, pickup, printing, returning = project_path(controller, head, bounds, home, session)
+    require(frontier + len(pickup) + len(printing) + len(returning) < 2**32, "Review sequence wrap")
+    recipe = Recipe(snapshot(model.experiment_model), plate.mapped, plate.stock, session, generation, hello)
+    return Route(recipe, frontier, plate, home, seat, position, pickup, printing, returning)
+
+
+def project_path(controller, head, bounds, home, session=None):
+    """Review endpoint rounding before a connection. Only plan() binds commands to a session."""
+    from Controller import PLATE_DOCK_SAFE_Z, PLATE_DOCK_X_OFFSET
+
+    rack = controller.model.rack_model
     seat = _xyz(bounds.validate_endpoint(rack.get_slot_coordinates(0)))
     x, y, z = seat
     outer, inner = (x + 9000, y, z), (x + 3000, y, z)
@@ -108,7 +117,6 @@ def plan(controller, profile, bounds, generation, hello):
     pickup += (CLOSE, *move(inner))
     plate = project(controller, head, bounds, position)
     require(tuple(n for n, _ in plate.mapped) == WELLS, "Expected A1 through D1 in order")
-    recipe = Recipe(snapshot(model.experiment_model), plate.mapped, plate.stock, session, generation, hello)
     printing = [CLOSE]
     for point in plate.approach:
         printing.extend(move(point))
@@ -128,8 +136,7 @@ def plan(controller, profile, bounds, generation, hello):
                  *move(inner), *move(seat))
     require(position == seated, "Different pickup and return seats after rounding")
     returning += (OPEN, *move(outer), CLOSE)
-    require(frontier + len(pickup) + len(printing) + len(returning) < 2**32, "Review sequence wrap")
-    return Route(recipe, frontier, plate, home, seat, position, pickup, tuple(printing), returning)
+    return plate, seat, position, pickup, tuple(printing), returning
 
 
 def observe_boundary(route, controller, profile, bounds, name):

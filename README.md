@@ -955,6 +955,9 @@ threaded serial reader with a simulated printer. If a transfer is interrupted,
 stop for Conary. The original owner can rehearse a release-only close after
 a separate inspection confirms an empty gripper, the head back in slot 1
 and safe clearance. The interrupted test remains failed. Live D04 stays closed.
+[HIL-10F](docs/hil_10f_development_water.md) runs the Water route in a
+separate Qt worker with an isolated development store and four scripted
+observations in one session. Losing the worker leaves recovery blocked.
 
 For Windows-only D01–D03 simulations, see the
 [dry regulator rehearsals](tools/qualification/hil/README.md#dry-regulator-rehearsals).

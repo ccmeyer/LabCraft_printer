@@ -100,6 +100,12 @@ preserved failure and restoration, and run
 `tests/test_hil_d04_application.py` with the other Water suites.
 There is no default transport, affirmative response or Pi dispatch.
 
+[HIL-10F](../../../docs/hil_10f_development_water.md) combines
+[development bootstrap](d04_development.py), [scripted observations](d04_confirmations.py)
+and a [separate worker](d04_channel.py). Run the development and process
+tests with disposable stores only. A lost worker must leave the session
+blocked, with no successful receipt or automatic restoration.
+
 ## Dry regulator rehearsals
 
 HIL-9A tests the application with a simulated serial peer on Windows.

@@ -34,10 +34,11 @@ class WaterPeer(Peer):
         board.command_queue.clear_queue(reset_counter=True)
         board._transport_ready = board.homed = False
         board._gripper_ack_required = True
-        board.machine_connected_signal.connect(lambda ok: ctrl.update_machine_connection_status(ok))
-        board.homing_completed.connect(lambda: ctrl.home_complete_handler())
+        if getattr(ctrl, "authorized_machine_context", None) is None:
+            board.machine_connected_signal.connect(lambda ok: ctrl.update_machine_connection_status(ok))
+            board.homing_completed.connect(lambda: ctrl.home_complete_handler())
+            board.disconnect_complete_signal.connect(lambda: run.mm.disconnect_machine())
         board.require_gripper_confirmation.connect(self.prompt.append)
-        board.disconnect_complete_signal.connect(lambda: run.mm.disconnect_machine())
         run.position = dict.fromkeys("XYZ", 0)
         run.last = 0
         ctrl.expected_location = None

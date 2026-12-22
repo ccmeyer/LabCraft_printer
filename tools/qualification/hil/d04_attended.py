@@ -7,7 +7,7 @@ import json
 import secrets
 import sqlite3
 
-from . import d04_inspection, d04_qualification as water, d04_session, d04_simulation
+from . import d04_confirmations, d04_inspection, d04_qualification as water, d04_session, d04_simulation
 from . import exit_evidence, inhibited, inhibited_evidence
 from .batch import digest, locked, require
 
@@ -71,6 +71,7 @@ class Worker:
         self.watch = watch
         adapter.watch = self.check
         self.writes = 0
+        self.confirmations = None
 
     def _hold(self):
         require(self.permit.db.execute(
@@ -85,6 +86,9 @@ class Worker:
     def transmit(self, frame, write):
         frame = bytes(frame)
         try:
+            if self.confirmations is not None:
+                require(not self.confirmations.busy, "Command during D04 confirmation")
+                self.confirmations.app.check()
             self.adapter.before_write(frame)
 
             def send():
@@ -100,6 +104,19 @@ class Worker:
             self.adapter.collector.stop(exc)
             raise
 
+    def connect(self, peer, grant, result, development, ask):
+        from .d04_link import ApplicationMachine
+        link = peer.link
+        require(development is getattr(link.board, "development", None)
+                and ("development" in grant) == (development is not None),
+                "Wrong D04 application composition")
+        if development is not None:
+            self.confirmations = d04_confirmations.Confirmations(self, grant, result, development, ask)
+        if isinstance(link.board, ApplicationMachine):
+            link.board.connect_water(link, self)
+        else:
+            peer.transmit = self.transmit
+
     def retired(self):
         self.check()
         c = self.adapter
@@ -107,6 +124,9 @@ class Worker:
         require(self.writes and c.closed and c.confirmed and c.collector.returned and not c.uncertain
                 and not c.collector.failure and not c.collector.controller.rack_recovery_required(),
                 "Unverified D04 retirement")
+        if self.confirmations is not None:
+            self.confirmations.app.check()
+            self.confirmations.retire()
 
 
 def _recording_digest(recording):
@@ -117,8 +137,11 @@ def _recording_digest(recording):
 
 
 def _receipt(binding, result, recording):
-    return dict(status="passed", worker=digest(binding), closing=digest(result["closing"]),
-                recording=_recording_digest(recording))
+    receipt = dict(status="passed", worker=digest(binding), closing=digest(result["closing"]),
+                   recording=_recording_digest(recording))
+    if "confirmations" in result:
+        receipt["confirmations"] = result["confirmations"]
+    return receipt
 
 
 def verify_work(db, grant, result, recording, *, held=False):
@@ -130,6 +153,8 @@ def verify_work(db, grant, result, recording, *, held=False):
             == (binding["approval"], binding["pi_boot"]), "Changed D04 owner")
     require(row[:2] == ("item-1", binding["claim"]["request"]) and row[3] == "complete"
             and digest(json.loads(row[2])) == digest(binding), "D04 service incomplete or changed")
+    if "development" in grant:
+        d04_confirmations.verify(db, grant, result, recording[0])
     receipt = _receipt(binding, result, recording)
     require(json.loads(row[4]) == receipt and result["service"] == digest(receipt),
             "Changed D04 service receipt or recording")
@@ -141,8 +166,12 @@ def verify_work(db, grant, result, recording, *, held=False):
 class Attended(d04_simulation.Rehearsal):
     """A single fake child in a disposable owner. A claimed service alone never proves clearance."""
 
-    def __init__(self, geometry, *, clock, inspect_stop=None):
+    def __init__(self, geometry, *, clock, inspect_stop=None, development=None, ask=None):
         super().__init__(geometry, clock=clock)
+        self.development, self.ask = development, ask
+        if development is not None:
+            require(development.geometry == geometry and callable(ask), "Missing D04 operator or store")
+            self.grant["development"] = development.identity()
         self.inspect_stop = inspect_stop
         self.link = None
         self.grant.update(operator="simulated", plan=_plan(), observer=secrets.token_hex(16))
@@ -153,23 +182,24 @@ class Attended(d04_simulation.Rehearsal):
         bench.contact_owner(owner, self.grant["observer"])
         binding, token = _reserve(owner, self.grant, result)
         self.started = True
-        uri = (self.folder / "sessions.sqlite").as_uri() + "?mode=rw"
-        with closing(sqlite3.connect(uri, uri=True, timeout=.25)) as db:
-            self.link = bench.peer.link
-            worker = Worker(db, self.grant, result, token, self.link.capture, watch)
-            from .d04_link import ApplicationMachine
-            if isinstance(self.link.board, ApplicationMachine):
-                self.link.board.connect_water(self.link, worker)
-            else:
-                bench.peer.transmit = worker.transmit
-            super().service(owner, bench, result, worker.check)
-            worker.retired()
+        self.collect(owner, bench, result, watch, token)
         require(bench.safe_to_reset() is True, "Missing D04 clearance")
         d04_session.assess(*self.recording)
+        if "development" in self.grant:
+            d04_confirmations.verify(owner.conn, self.grant, result, self.recording[0])
         watch()
         receipt = _receipt(binding, result, self.recording)
         inhibited.seal(owner, binding, receipt)
         result["service"] = digest(receipt)
+
+    def collect(self, owner, bench, result, watch, token):
+        uri = (self.folder / "sessions.sqlite").as_uri() + "?mode=rw"
+        with closing(sqlite3.connect(uri, uri=True, timeout=.25)) as db:
+            self.link = bench.peer.link
+            worker = Worker(db, self.grant, result, token, self.link.capture, watch)
+            worker.connect(bench.peer, self.grant, result, self.development, self.ask)
+            super().service(owner, bench, result, worker.check)
+            worker.retired()
 
     def clear_for_restore(self, owner, bench, result):
         if self.started and self.inspect_stop is not None and result.get("stop"):
