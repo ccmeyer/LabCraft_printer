@@ -1663,6 +1663,13 @@ DFU and verified close. Stop for Conary if clearance is uncertain. Preserve
 the original journal. No manual clearing or physical recovery is provided
 by this milestone.
 
+[HIL-10D.2](hil_10d2_rack_integration.md) binds the local D04 preview
+to application source `0c3fad46`, including the HIL updater and R1.1.
+Keep the v5 firmware and D03 evidence checks intact. A verified Home in
+the application, even followed by a confirmed return, cannot settle an
+unfinished HIL service. Do not start another session or issue a normal
+disconnect to resolve an uncertain grip. Live D04 remains disabled.
+
 ### Dry regulator rehearsal boundary
 
 The [HIL-9A profiles](../tools/qualification/hil/README.md#dry-regulator-rehearsals)

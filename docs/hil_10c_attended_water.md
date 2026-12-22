@@ -1,5 +1,9 @@
 # HIL-10C · D04 in the attended workflow
 
+> Historical baseline. [HIL-10D.2](hil_10d2_rack_integration.md) supersedes
+> the application source and empty-only Review Rack rule below. For the
+> current procedure see [rack recovery](rack_transfer_recovery.md).
+
 **Local preview and simulated execution only.** The goal is one attended
 Water session with the D05 observations collected during the same run.
 The timed pilot refuses D04 execution. The shared Pi checkout, installed

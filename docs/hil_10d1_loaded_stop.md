@@ -1,5 +1,8 @@
 # HIL-10D.1 · An interrupted Water session
 
+> [HIL-10D.2](hil_10d2_rack_integration.md) integrates the application
+> that was tested separately here. The HIL hold still applies.
+
 **D04 remains a Windows rehearsal.** The normal path still uses one
 simulated installation, pickup, A1–D1 with Pause during B1, park, return
 to slot 1, withdrawal, shutdown and restoration. D05 observations share

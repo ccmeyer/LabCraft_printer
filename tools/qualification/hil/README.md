@@ -86,6 +86,12 @@ a fresh connection or a successful application Home cannot clear a failed
 HIL session. Run the D04 qualification, rack interruption and Pi session
 tests together when changing this boundary.
 
+[HIL-10D.2](../../../docs/hil_10d2_rack_integration.md) requires
+both empty and held recovery cases. The four-well controls distinguish
+a known low volume, a known sufficient volume and contents lost on
+reload. The D04 source check uses the combined HIL application tree.
+It grants no hardware access.
+
 ## Dry regulator rehearsals
 
 HIL-9A tests the application with a simulated serial peer on Windows.

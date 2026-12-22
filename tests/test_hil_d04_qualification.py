@@ -267,6 +267,7 @@ def test_fixed_preview():
     candidate = dict(commit="f"*40, sha256=image, build_stamp=stamp)
     plan = water.preview(candidate)
     assert plan["reviewed_image"] and not plan["admitted"] and plan["prior"] == water.PRIOR
+    assert plan["app_source"] == water.APP_SOURCE and plan["parent"] is None
     assert plan["downloads"] == 2 and plan["reset"]["count"] == 0 and plan["pairs"] == 40
     item, = plan["items"]
     assert item["seconds"] + plan["install_s"] + plan["reserve_s"] <= plan["maximum_s"]
@@ -277,20 +278,27 @@ def test_fixed_preview():
     assert not water.preview(dict(candidate, sha256="e"*64))["reviewed_image"]
 
 
-@pytest.mark.parametrize("changed", [None, "parent", "merge-base", "delta", "app", "firmware", "tag"])
+@pytest.mark.parametrize("changed", [None, "parent", "merge-base", "v5-base", "delta", "app", "firmware", "tag"])
 def test_stage(changed):
     def git(repo, cmd, *args):
         if cmd == "rev-list":
             return "head base" + (" other" if changed == "parent" else "")
         if cmd == "merge-base":
-            return "old" if changed == "merge-base" else args[0]
+            if args == (water.APP_SOURCE, "base"):
+                return "old" if changed == "merge-base" else water.APP_SOURCE
+            assert args == (contract.EXIT_REVIEW_SOURCE, water.APP_SOURCE)
+            return "old" if changed == "v5-base" else contract.EXIT_REVIEW_SOURCE
         if cmd == "tag":
             return "v0" if changed == "tag" else ""
         assert cmd == "diff"
         if "--no-renames" in args:
             return "tools" if changed == "delta" else "firmware/artifacts/LabCraft_firmware.bin"
-        key = "app" if "FreeRTOS-interface" in args else "firmware"
-        return "changed" if changed == key else ""
+        if "FreeRTOS-interface" in args:
+            assert args == ("--name-only", water.APP_SOURCE, "head", "--", "FreeRTOS-interface")
+            return "changed" if changed == "app" else ""
+        assert args == ("--name-only", contract.EXIT_REVIEW_SOURCE, "head", "--",
+                        "firmware", ":(exclude)firmware/artifacts/LabCraft_firmware.bin")
+        return "changed" if changed == "firmware" else ""
 
     if changed:
         with pytest.raises(ValueError, match="Different D04"):

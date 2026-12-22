@@ -6,7 +6,8 @@ from tools import hil_pilot_contract as contract
 from . import app_qualification, d04, d04_session
 from .batch import digest, require
 
-APP_SOURCE = "67896318405b47b44a722b4527a6a9b15637c9a3"
+# Reviewed HIL integration including R1, R2, R1.1 and the guarded updater.
+APP_SOURCE = "0c3fad46b47ff96b5c9c7f2777e7a353e72d7158"
 PRIOR = dict(
     session="519712df-2bef-40a2-a16d-97c8c975bcb7",
     image="fdec9d56d483e17f7916ed31874b69fed0072e0ebe898b3b78354057d548e58a",

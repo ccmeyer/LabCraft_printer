@@ -1,5 +1,9 @@
 # HIL-9Y · Rack pickup and return integration
 
+> Historical application behavior. [HIL-10D.2](hil_10d2_rack_integration.md)
+> now requires verified Home after inspection. Use the current
+> [operator procedure](rack_transfer_recovery.md).
+
 The HIL branch takes the application change from `ed58cf10` as
 `b22a9356`. The [39 rack cases](hil_9x_rack_array.md) are mandatory.
 They run with a temporary metadata directory and a fake serial port.

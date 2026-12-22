@@ -5,10 +5,9 @@ from types import SimpleNamespace
 import pytest
 
 import Machine_FreeRTOS as mfr
-import RackTransfer
 from Model import PrinterHead, StockSolution
 from View import RackBox
-from hil_rack import SEAT, machine, rack_run
+from hil_rack import PARK, SEAT, machine, rack_run
 from test_execution_dispense_recovery import _open
 from tools.qualification.hil.array_observer import snapshot
 
@@ -122,17 +121,10 @@ def test_cannot_print_after_failed_pickup(rack_run, failure, monkeypatch):
     assert not any(k == "CLOSE_GRIPPER" and pos != SEAT for k, pos in run.grips)
 
 
-@pytest.mark.parametrize("direction", ["pickup", "return"])
-@pytest.mark.parametrize("order", ["before_clear", "after_ack", "cancelled"])
-# Keep the current HIL application under test until the reviewed Home changes land.
-@pytest.mark.parametrize("choice", ["empty", "loaded"] if hasattr(RackTransfer, "RackHome") else ["legacy-empty"])
-def test_clear_cannot_prove_withdrawal(rack_run, direction, order, choice, experiment_model_factory):
-    run = rack_run
+def inspected_home_after_clear(run, direction, order, choice):
+    """Simulate inspection once the gripper is physically clear for Home."""
     c = run.controller
-    reviewed_home = choice != "legacy-empty"
-    assert hasattr(type(c), "return_reviewed_head") == reviewed_home
-    if reviewed_home:
-        run.board.homing_completed.connect(c.home_complete_handler)
+    run.board.homing_completed.connect(c.home_complete_handler)
     handoff = at_handoff(run, direction)
     saved = snapshot(run.experiment)
     sent = [cmd for cmd in run.queue if cmd.status == "Sent"]
@@ -171,25 +163,36 @@ def test_clear_cannot_prove_withdrawal(rack_run, direction, order, choice, exper
     def confirm(slot, head):
         decisions.append((slot, head))
         assert (slot, head) == (1, run.head.printer_head_id)
-        return choice if reviewed_home else True
+        return choice
 
     assert c.review_rack_transfer(confirm)
     assert decisions == [(1, run.head.printer_head_id)]
     assert not run.queue and len(run.sent) == index and not run.mm.motors_are_homed()
-    if reviewed_home:
-        assert c.rack_recovery_required() and run.pending.read_bytes() == pending
-        assert c.home_machine()
-        home = ["HOME_Z", "HOME_XY", "HOME_PR_BOTH"]
-        assert [cmd.command_type for cmd in run.queue] == home
-        for _ in home:
-            run.retire()
-            assert run.pending.read_bytes() == pending
-        run.report()
-        assert run.mm.motors_are_homed() and run.sent[index:] == home
-        run.report()
+    assert c.rack_recovery_required() and run.pending.read_bytes() == pending
+    assert snapshot(run.experiment) == saved
+    assert c.home_machine()
+    home = ["HOME_Z", "HOME_XY", "HOME_PR_BOTH"]
+    assert [cmd.command_type for cmd in run.queue] == home
+    for _ in home:
+        run.retire()
+        assert run.pending.read_bytes() == pending
+    run.report()
+    assert run.mm.motors_are_homed() and run.sent[index:] == home
+    run.report()
     assert not c.rack_recovery_required() and not run.pending.exists()
     run.inventory(choice == "loaded")
     assert run.head.stock_solution is stock and run.head.current_volume == volume
+    assert snapshot(run.experiment) == saved and not run.queue
+    return saved
+
+
+@pytest.mark.parametrize("direction", ["pickup", "return"])
+@pytest.mark.parametrize("order", ["before_clear", "after_ack", "cancelled"])
+@pytest.mark.parametrize("choice", ["empty", "loaded"])
+def test_clear_cannot_prove_withdrawal(rack_run, direction, order, choice, experiment_model_factory):
+    run = rack_run
+    saved = inspected_home_after_clear(run, direction, order, choice)
+    index = len(run.sent)
     if choice == "loaded":
         # A separate, deliberate return must reach the seat before release.
         run.click()
@@ -200,11 +203,41 @@ def test_clear_cannot_prove_withdrawal(rack_run, direction, order, choice, exper
         assert not run.rack.slots[0].confirmed
         run.click()
         run.board.pump_send_queue()
-        assert not run.queue and len(run.sent) == index + (3 if reviewed_home else 0)
+        assert not run.queue and len(run.sent) == index
     assert snapshot(run.experiment) == saved
     _, reopened = _open(experiment_model_factory, run.experiment)
     assert snapshot(reopened).decode() == saved.decode()
     assert len(run.credits) == (4 if direction == "return" else 0)
+
+
+@pytest.mark.parametrize("start, wells, remaining", [(7., ["A1"], 6.9), (20., ["A1", "B1", "C1", "D1"], 19.6)])
+def test_live_loaded_review_preserves_refill_policy(rack_run, experiment_model_factory, start, wells, remaining):
+    run = rack_run
+    c = run.controller
+    run.head.set_absolute_volume(start)
+    run.head.set_calibration_data(1., 0., 10., object(), object(), 1300)
+    inspected_home_after_clear(run, "pickup", "before_clear", "loaded")
+    assert run.head.current_volume == start and not run.dispatches and not run.credits
+
+    c.print_array(evap_plate_dock_confirmed=True)
+    run.drain()
+    assert [credit[0] for credit, _ in run.credits] == wells
+    assert len(run.dispatches) == len(run.receipts) == len(wells) and run.position == PARK
+    if start == 7.:
+        assert c.get_array_run_state() == "resume_ready"
+        assert c._record_print_array_audit_event.call_args.args[0] == "print_array_refill_required"
+    else:
+        assert c.get_array_run_state() == "idle"
+
+    saved = snapshot(run.experiment)
+    run.click()
+    run.drain()
+    run.inventory(False)
+    assert run.grips[-2] == ("OPEN_GRIPPER", SEAT) and not run.pending.exists()
+    assert run.head.current_volume == pytest.approx(remaining)
+    assert snapshot(run.experiment) == saved
+    _, reopened = _open(experiment_model_factory, run.experiment)
+    assert snapshot(reopened).decode() == saved.decode()
 
 
 def test_delayed_handoff_cannot_credit_replacement(rack_run):

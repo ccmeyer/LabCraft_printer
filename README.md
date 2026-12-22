@@ -947,6 +947,9 @@ and exercises the attended permission checks with a simulated printer.
 D05 observations share that session. D04 execution remains disabled.
 [HIL-10D.1](docs/hil_10d1_loaded_stop.md) keeps an interrupted Water
 session blocked across a restart until the head and withdrawal are resolved.
+[HIL-10D.2](docs/hil_10d2_rack_integration.md) integrates inspected Home
+and a separately confirmed return when the liquid is unverified. The
+application review cannot release an interrupted HIL session.
 
 For Windows-only D01–D03 simulations, see the
 [dry regulator rehearsals](tools/qualification/hil/README.md#dry-regulator-rehearsals).
