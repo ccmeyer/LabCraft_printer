@@ -113,14 +113,8 @@ def run(app, model, recipe, folder):
     def dispatch(stage):
         nonlocal dialog
         name = stage.expected.name
-        if stage.operation == "set_pressure":
-            label, port = name.split("-")
-            working = 1.0 if port == "P" else 0.5
-            psi = {"working": working, "low": 0.30, "return": working, "trim": working + 0.01,
-                   "undo": working, "rise": 2.0, "high": 5.0, "reverse": 2.0, "recover": working,
-                   "ambient": 0.0}[label]
-            setter = controller.set_absolute_print_pressure if port == "P" else controller.set_absolute_refuel_pressure
-            return setter(psi)
+        if recipe.name != "D03":
+            return dry.issue_positive(controller, name)
         if stage.operation == "preset":
             return (controller.set_absolute_print_pressure(0.75)
                     and controller.set_absolute_refuel_pressure(0.5)
@@ -133,8 +127,6 @@ def run(app, model, recipe, folder):
         if stage.operation == "restore_close":
             return dialog.accept()
         return {"home_regulators": controller.home_regulators,
-                "reset_print_syringe": controller.reset_print_syringe,
-                "reset_refuel_syringe": controller.reset_refuel_syringe,
                 "toggle_regulation": controller.toggle_regulation}[stage.operation]()
 
     def exercise():

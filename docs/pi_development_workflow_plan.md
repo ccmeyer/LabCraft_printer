@@ -1605,7 +1605,60 @@ The previous v3 campaigns remain failed.
 The [HIL-9A profiles](../tools/qualification/hil/README.md#dry-regulator-rehearsals)
 are Windows simulations only. Their synthetic traces, including the shared
 D01+D02 connection, cannot serve as Pi evidence, prerequisites or authority.
-No change to the installed helper, recorder image or attended actions is needed.
+The installed helper and recorder image are unchanged.
+
+### Combined D01 and D02 on LC-001
+
+HIL-9B prepares a single attended dry session called D12. Admission on
+integration stays closed. D01 verifies syringe motion and D02 uses its final
+home as the reference for positive pressure. They share a grant, one
+candidate installation, one application connection, one recorder and one
+restoration. There is no inter-test board reset, second attempt, dispense,
+vacuum or automatic next session.
+
+| Step | Required evidence before continuing |
+| --- | --- |
+| Review | Confirm that both dry paths, sensors, travel and venting are suitable for the proposed 0–5 psi range. Agree which independent observations will be taken and record any exclusions against D01 and D02 in the [matrix](m9_qualification_matrix.csv). |
+| Stage | Use the unchanged [Pressure v4 build](hil_8e7g_c02.md#reviewed-c01) over a clean integration revision with unchanged firmware and app sources. On a separate untagged bench branch change only the binary. Run [all five local previews](../README.md#multi-candidate-safe-pilot) before pinning. They must all refuse execution. Only after approval of that exact parent may a one-line bench child set `D12_PARENT`. Check the other pins remain empty. |
+| Preflight | With separate permission to publish only the bench branch and use the shared development checkout, follow the [standalone checks](#standalone-pressure-v4-apps-on-lc-001) for Status, read-only predecessor, Sync, Validate and the host-only lock and CP2102 trial. Keep the drives inhibited. Check normal access was restored. |
+| Attend | Obtain a fresh operator name, physical confirmation and the exact D12 grant below. Use the timed runner with `--d12-candidate` at the approved tip, unique session ID, external evidence folder, confirmed Pi connection, operator, confirmation, expiry and `--execute`. The PowerShell action is `Attended-D12`. |
+| Install | Verify the original C04 journal and released state again under the bench lock. Require attendance and at least 1,220 seconds of work budget before installation. Read the watchdog option twice. A refusal can still require release recovery. Require verified installation and idle SAFE before any application work. |
+| D01 | Home both to 250. Reset print to 500 with refuel fixed at 250. Reset refuel to 500 with print fixed at 500. Home both to 250 again. Confirm ambient and regulation off. A syringe reset is a queued absolute move. |
+| D02 | Enable both without motion. Hold 1.0/0.5 psi for at least 15 s after settling. For print and then refuel, exercise 0.30, working, +0.01 trim, undo, 2, 5, 2 and working psi. Pause once during the upward refuel correction to 2 psi. Require the same pending sequence and three stationary paired observations with both drives inactive before Resume. Return each port to ambient and disable both. |
+| Close | Confirm normal GOODBYE, the same-boot SAFE witness, drained debug capture and independent replay. Require v1.3.1 restoration, SAFE 30/30, normal device access, unchanged protected state and final independent Status. Retain the original journal, `timing.json`, `roundtrip.json`, `d12.json`, app events, diagnostics and operator observations. Resolve timing flags by review. No rejected pressure samples are accepted. |
+
+**Physical check.** Confirm one Octopus on USB 3-1, unchanged BOOT, RESET
+and UART wiring, sensors and CP2102 connected, released switches, ambient
+pressure, empty gripper, no heads or reagent and clear travel for both
+syringes. Confirm the approved dry path on each port, including safe
+venting and reset with the drives powered. Close Chromium, apps, updaters
+and viewers. Enable both regulator drives only when safe after preflight.
+Stay clear through restoration with the E-stop in reach. A lost link can
+leave commands running. Use the E-stop immediately for unexpected operation
+or failure to stop.
+
+The operator sentence for a future run is
+`I authorize a read-only watchdog option check and one attended dry D01 and D02 session up to 5 psi on LC-001`.
+
+The session limit is 45 minutes including ten minutes reserved for recovery.
+The 26 stages budget 375 seconds inside a 450-second worker. Allow 380
+more seconds for the witness and collection and 390 for installation.
+The exclusive reader limit is 1,260 seconds. A missed Pause window stops
+the sequence. On interruption use the [original transaction](#pi-session-ownership-expiry-and-reconnect).
+Unverified restoration blocks application use.
+
+**C04 prerequisite.** The owner accepted the functional evidence from
+`c9205329-fb01-495c-98f8-9c4363cb8515` at `eff75a54` and deferred regulator
+optimization. All 200 pairs completed with one 115.001 ms interval above
+the 110 ms review threshold. Conary reported no unexpected motion, sound,
+pressure behavior or intervention. Preserve the failed journal, review
+flag and receipt. [C04_REVIEW](../tools/hil_pilot_contract.py) binds that
+specific evidence, grant, replay, release state and v4 identity. D12
+requires this immediate closed predecessor on the same Pi boot. A reboot,
+later session or changed state requires review before proceeding.
+
+The [D12 evidence notes](../tools/qualification/hil/README.md#monitored-d01-and-d02)
+describe the limits of serial observations. D03 remains separate.
 
 ### Standalone Pressure v4 apps on LC-001
 
@@ -1622,7 +1675,7 @@ cannot admit a machine run.
 
 1. Start from a clean integration commit with all pins empty. Stage only
    the [reviewed v4 image](hil_8e7g_c02.md#reviewed-c01) on a separate
-   untagged bench branch. Check the [four previews](../README.md#multi-candidate-safe-pilot)
+   untagged bench branch. Check the [five previews](../README.md#multi-candidate-safe-pilot)
    locally. All must refuse execution. C04 also needs the independently
    reviewed C03 journal, grant, commit, image, released state, session and
    replay digests recorded in `C03_REVIEW` before its separate stage.

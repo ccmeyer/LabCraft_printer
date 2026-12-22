@@ -138,8 +138,12 @@ def collect(permit, session, folder):
             machine_type = RecoveryMachine if regulators else ObservedMachine
             if app_pressure:
                 from functools import partial
-                from .app_pressure import PressureMachine, run_pressure
-                machine_type = partial(PressureMachine, action=bound["action"])
+                if bound["action"] == contract.APP_CASES["d12"]:
+                    from .app_pressure import DryMachine, run_dry as run_pressure
+                    machine_type = DryMachine
+                else:
+                    from .app_pressure import PressureMachine, run_pressure
+                    machine_type = partial(PressureMachine, action=bound["action"])
             machine = machine_type(model, trace, permit.write, serial_factory=serial_factory, black_box_log_dir=folder)
             controller = Controller(machine, model, profile=UART_PROFILE, runtime_context=DEVELOPMENT_HARDWARE_RUNTIME_CONTEXT,
                                     machine_data_paths=context.paths, authorized_machine_context=context)

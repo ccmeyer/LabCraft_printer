@@ -134,7 +134,7 @@ def pressure_profile(action, image, *, production_service=False):
     recorder version alone nor an unrelated pilot carrying it opts into this.
     """
     if ((action == "safe-pilot" and production_service and image in (INHIBITED_IMAGE, C01_IMAGE))
-            or (action in ("attended-c02", "attended-c03", "attended-c04")
+            or (action in ("attended-c02", "attended-c03", "attended-c04", "attended-d12")
                 and image == C01_IMAGE and c02_image_ready())):
         return dict(cp2102_capture=True, recorder_version=C01_RECORDER if image == C01_IMAGE else 3,
                     candidate_waits_for_idle_status=True)
@@ -224,13 +224,17 @@ def app_pressure_preview(action, image):
 
 
 C02_CONFIRMATION = "I authorize a read-only watchdog option check and one attended open-air C02 at 20 Hz on LC-001"
-APP_CASES = {"c03": "attended-startup", "c04": "attended-sustained"}
+APP_CASES = {"c03": "attended-startup", "c04": "attended-sustained", "d12": "attended-dry-regulators"}
 APP_PLAN_SHA256 = {
+    "d12": "a05b26bafe27921138f0bc71be86c8e81682f59ba668620d56cf52f95da8fdfe",
     "c03": "580a74f615e576beb1396fa7fde3c2207e64c97304b27213f2c017cda698f9d2",
     "c04": "d08b6c7ce082e6998cc5243d12750fa3ecedca08178c2b92aecc15ed4ed91ee6",
 }
 APP_OBSERVER_S = 1150
+D12_WORKER_S = 450  # 375 s of stages plus connection, shutdown and process overhead.
+D12_OBSERVER_S = 1260
 APP_CONFIRMATIONS = {
+    "d12": "I authorize a read-only watchdog option check and one attended dry D01 and D02 session up to 5 psi on LC-001",
     "c03": "I authorize a read-only watchdog option check and one attended C03 startup and dry refuel vacuum to -1 psi on LC-001",
     "c04": "I authorize a read-only watchdog option check and one attended 200-pair open-air C04 at 20 Hz on LC-001",
 }
@@ -319,6 +323,7 @@ C01_PARENT = None
 C02_PARENT = None
 C03_PARENT = None
 C04_PARENT = None
+D12_PARENT = None
 # Owner decision in docs/hil_8e7g_c02.md. This is a specific failed journal
 # with a verified restoration, never a generic "failed but restored" rule.
 C02_REVIEW = dict(session="f9e0b777-533b-4983-a8b1-a42f603a8378",
@@ -336,6 +341,15 @@ C03_REVIEW = dict(session="f9d6187b-47bf-4ce4-8649-67cf1365c1f0",
                   report="0f1a0694f38692f15e25bf718019b41f19171a88e410acd71c900d7b8b72581c",
                   state="020001a495f635be333028fceaaa13174d37e32560a5280b2f6ca9563126945b",
                   replay="291ea29f9b5187fa70e0878577f11cec33203c0575662ecdb29d8ad3508d1352")
+# C04 functional evidence accepted by owner, with one timing review retained.
+C04_REVIEW = dict(session="c9205329-fb01-495c-98f8-9c4363cb8515",
+                  commit="eff75a549f166afdd56c272aa9e23fb8a5471438",
+                  image="ebd9c4cb7843f95cfdb830293a56b75007e95c509adffe3018a8456fbbaee397",
+                  grant="b920e9f8149df756c58fd378b1a6d8dce409f3d61429707288e3bf8a6fa3e4d6",
+                  report="ecb763b1f85019563efc64884fe59bd3cd590d867dc707f2a6852016733e507d",
+                  state="be57c495c2e5e9d8e1cdb50269996a466e2593ca4255e3ffce7f3a5d7354c58f",
+                  receipt="ae5fd583ed85ed56d05cfa336641ae4143a6d14d5eb8e3b290a4ee2dcbade022",
+                  replay="4205a9110d25db1b48e0e3c39124be1bc301f9c35b787e8dc60c4d2858e96a8c")
 # Never release the previous C01/C02 build to standalone pilots.
 RETIRED_C01_IMAGE = "3a57e9dea37aa0069d9163b4e644e7a6093f3bf7f0792c657468c3d57f29ef4e"
 # Bind powered review independently of future changes to the passive build.
@@ -404,7 +418,7 @@ def check_inhibited_source(repo, commit, git_text, git_bytes, *, c01=False, c02=
             raise ValueError("Unreviewed or conflicting app qualification")
         parent = app_parent(app_scope)
     else:
-        if C03_PARENT is not None or C04_PARENT is not None:
+        if any(app_parent(key) is not None for key in APP_CASES):
             raise ValueError("Exclusive app qualification pin")
         parent = C02_PARENT if c02 else C01_PARENT if c01 else INHIBITED_PARENT
     policy = "tools/hil_pilot_contract.py"
@@ -508,7 +522,7 @@ def inhibited_plan(candidate, *, c01=False):
                 watchdog=dict(arm_result="armed", enabled=1, live_n=4, req_n=4, raw_sr=0,
                               sticky_ct=0, recovery_boot=0, late_task="none"),
                 source=C01_SOURCE if c01 else INHIBITED_SOURCE, parent=parent, reviewed_image=reviewed,
-                admitted=bool(reviewed and C03_PARENT is None and C04_PARENT is None and isinstance(parent, str) and re.fullmatch("[a-f0-9]{40}", parent)
+                admitted=bool(reviewed and all(app_parent(key) is None for key in APP_CASES) and isinstance(parent, str) and re.fullmatch("[a-f0-9]{40}", parent)
                               and (not c01 or (C02_PARENT is None and INHIBITED_PARENT is None))),
                 machine=LC001_MACHINE_UUID, usb="3-1", port=LC001_UART, bench=LC001_WIRED_POLICY,
                 fixture=("motor power inhibited throughout, unchanged wiring, both sensors and CP2102, "
@@ -528,7 +542,7 @@ def c02_preview(candidate):
     plan["reviewed_image"] = plan["reviewed_image"] and c02_image_ready()
     plan.update(profile=C02_SUITE, parent=C02_PARENT, prior=dict(C02_PRIOR),
                 admitted=bool(plan["reviewed_image"] and C01_PARENT is None and INHIBITED_PARENT is None
-                              and C03_PARENT is None and C04_PARENT is None
+                              and all(app_parent(key) is None for key in APP_CASES)
                               and isinstance(C02_PARENT, str) and re.fullmatch("[a-f0-9]{40}", C02_PARENT)),
                 requires="Owner-reviewed C01 pass and verified restoration on this image",
                 fixture=("Both regulators powered, free to home, switches released, ambient, both outlets open "
@@ -543,11 +557,11 @@ def c02_preview(candidate):
 
 
 def app_parent(scope):
-    return {"c03": C03_PARENT, "c04": C04_PARENT}[scope]
+    return {"c03": C03_PARENT, "c04": C04_PARENT, "d12": D12_PARENT}[scope]
 
 
 def app_prior(scope):
-    return {"c03": C02_REVIEW, "c04": C03_REVIEW}[scope]
+    return {"c03": C02_REVIEW, "c04": C03_REVIEW, "d12": C04_REVIEW}[scope]
 
 
 def app_ready(scope):
@@ -559,8 +573,9 @@ def app_ready(scope):
                         for k in ("report", "state", "grant", "replay"))
                 and re.fullmatch("[0-9a-f]{40}", prior.get("commit", ""))
                 and re.fullmatch("[0-9a-f-]{36}", prior.get("session", ""))
-                and all(v is None for v in (INHIBITED_PARENT, C01_PARENT, C02_PARENT,
-                        C04_PARENT if scope == "c03" else C03_PARENT))
+                and all(v is None for v in (INHIBITED_PARENT, C01_PARENT, C02_PARENT))
+                and all(app_parent(key) is None for key in APP_CASES if key != scope)
+                and (scope != "d12" or re.fullmatch("[0-9a-f]{64}", prior.get("receipt", "")))
                 and isinstance(app_parent(scope), str) and re.fullmatch("[0-9a-f]{40}", app_parent(scope)))
 
 
@@ -586,6 +601,21 @@ def app_plan(candidate, scope):
                 sequence=["verify reviewed predecessor and restoration", "watchdog option reads", "idle SAFE",
                           "app connect and home both regulators", work, "stop, shutdown and vent",
                           "same-boot SAFE witness and drain", "restore release + SAFE + independent status"])
+    if scope == "d12":
+        identity.update(revision=2, check="check_dry_regulators")
+        plan.update(pairs=0, observer_s=D12_OBSERVER_S,
+                    fixture=("Both regulators powered, free to home, initially ambient, switches released, "
+                             "both dry paths rated for 0-5 psi and safe to vent, no heads or reagent, "
+                             "empty gripper, unchanged wiring, sensors and CP2102, clear travel, "
+                             "safe reset, no viewers, attended with E-stop"),
+                    sequence=["verify owner-reviewed C04 and restoration", "watchdog option reads", "idle SAFE",
+                              "D01 dual home, reset print, reset refuel, dual home at ambient",
+                              "D02 enable, hold 1.0/0.5 psi for 15 s, exercise 0.30 to 5 psi and trims",
+                              "pause during refuel correction to 2 psi, resume once, complete progression",
+                              "return to ambient, disable, shutdown and vent", "same-boot SAFE witness and drain",
+                              "restore release + SAFE + independent status"])
+        plan["items"][0].update(seconds=D12_WORKER_S + 380, worker_s=D12_WORKER_S, commands=28,
+                                controls=["PAUSE", "RESUME"], stages=26, stage_budget_s=375)
     return plan
 
 
@@ -660,7 +690,7 @@ def idle_session_id(request):
 
 
 def requires_windows_heartbeat(request):
-    return request.get("action") in ("attended-2002", "attended-2104", "attended-c02", "attended-c03", "attended-c04", "attended-regulators", *APP_PRESSURE) or bool(idle_session_id(request))
+    return request.get("action") in ("attended-2002", "attended-2104", "attended-c02", "attended-c03", "attended-c04", "attended-d12", "attended-regulators", *APP_PRESSURE) or bool(idle_session_id(request))
 
 
 def candidate_grant(request, max_attempts):

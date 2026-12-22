@@ -1,4 +1,4 @@
-"""Bind two reviewed Python recipes to existing pressure actions. No transport."""
+"""Bind reviewed pressure actions to their Python recipes. No transport."""
 
 from dataclasses import dataclass
 from hashlib import sha256
@@ -37,6 +37,14 @@ class Trial:
         checks = reference.analyze(events, self.case.action)
         replay.app_observations(self.plan, events, checks)
         return checks
+
+
+def monitored(action):
+    """The D12 worker is exclusive to the monitored owner, never the standalone pressure permit."""
+    if action == "attended-dry-regulators":
+        from .dry_session import trial
+        return trial()
+    return select(action)
 
 
 def select(action):

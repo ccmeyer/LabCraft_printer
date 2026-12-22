@@ -15,13 +15,13 @@ def trial_for(plan):
     require(scope in contract.APP_CASES and plan["admitted"] is True
             and digest(plan) == digest(contract.app_plan(plan["candidate"], scope)),
             "Unapproved app qualification")
-    trial = attended.select(contract.APP_CASES[scope])
+    trial = attended.monitored(contract.APP_CASES[scope])
     require(digest(trial.identity()) == digest(plan["items"][0]["hil"]), "Changed app recipe or check")
     return trial
 
 
 def verify_predecessor(db, session, boot, plan):
-    """Only the exact reviewed C02 may have a failed verdict. Never change the journal."""
+    """Only the named C02 and C04 exceptions apply. Never change the journal."""
     trial_for(plan)
     prior = plan["prior"]
     row = db.execute("""SELECT id,binding,boot,state,close_requested,report FROM sessions
@@ -31,22 +31,30 @@ def verify_predecessor(db, session, boot, plan):
     report = json.loads(row[5])
     require(digest(report) == prior["report"], "Changed predecessor journal")
     c02 = plan["profile"] == "c03"
-    key = "attended_c02" if c02 else "attended_c03"
+    c04 = plan["profile"] == "d12"
+    key = "attended_c04" if c04 else "attended_c02" if c02 else "attended_c03"
     result = report[key]
     parent = result["parent"]
     item, = result["items"]
-    expected = "failed" if c02 else "passed"
+    expected = "failed" if c02 or c04 else "passed"
     require(report["transaction_id"] == parent["session"] == prior["session"]
             and report["action"] == key.replace("_", "-") and parent["grant"] == prior["grant"]
             and parent["pi_boot"] == boot and report["attendance"]["status"] == "live"
-            and report["status"] == result["status"] == item["status"] == expected
+            and report["status"] == result["status"] == expected
+            and item["status"] == ("review" if c04 else expected)
             and report["postflight"]["processes"] == [] and "reset" not in result
             and parent["plan"]["candidate"] == dict(commit=prior["commit"], sha256=contract.C01_IMAGE,
                                                     build_stamp=contract.C01_STAMP),
             "Changed predecessor build, verdict or closing evidence")
     contract.verify_peak_restoration(report, contract.INHIBITED_RELEASE, prior["state"])
     proof.verify_installation_option(report["stages"][0], prior["session"], boot)
-    if c02:
+    if c04:
+        require(parent["plan"]["profile"] == "c04" and parent["plan"]["prior"] == contract.C03_REVIEW
+                and item["receipt_sha256"] == prior["receipt"] and "rejected_samples" not in item
+                and item["review"] == ["pulseP peak 115001 us exceeds 110000 us"],
+                "D12 requires the exact owner-reviewed C04 timing exception")
+        proof.verify_baseline(report["c04_close"], prior["state"])
+    elif c02:
         require("receipt_sha256" not in item and "rejected_samples" in item
                 and parent["plan"]["profile"] == contract.C02_SUITE,
                 "C02 owner decision does not match the original failure")
@@ -117,8 +125,13 @@ def verify_item(parent, item, expected, start):
     runs = [start["run"], events[0]["seq"], finish["run"]]
     observer, data = proof.verify_observer(item, profile=plan["profile"])
     candidate = plan["candidate"]
-    measured = recorder.verify_app(data, runs, trial.case.action, recorder_version=plan["recorder"],
-                                   recorder_build=(candidate["sha256"], candidate["build_stamp"]))
+    build = (candidate["sha256"], candidate["build_stamp"])
+    if plan["profile"] == "d12":
+        measured = recorder.verify(data, runs, app_pairs=0, recorder_version=plan["recorder"], recorder_build=build)
+        measured["capture_bytes"] = len(data)
+    else:
+        measured = recorder.verify_app(data, runs, trial.case.action, recorder_version=plan["recorder"],
+                                       recorder_build=build)
     require(sum(row["elapsed_ms"] for row in measured["sessions"]) + item["drain_s"] * 1000
             <= (observer["closed"] - observer["ready"]) * 1000, "App capture exceeds reader lifetime")
     result = replay.assess(trial.case, trial.plan, events, checks, measured, synthetic=False, drain_s=item["drain_s"])

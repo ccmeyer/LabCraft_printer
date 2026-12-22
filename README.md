@@ -893,15 +893,21 @@ For Windows-only D01–D03 simulations, see the
 [dry regulator rehearsals](tools/qualification/hil/README.md#dry-regulator-rehearsals).
 They use a synthetic peer and have no Pi action.
 
+HIL-9B prepares [one monitored D01+D02 session](docs/pi_development_workflow_plan.md#combined-d01-and-d02-on-lc-001)
+on the same v4 image. D12 shares the installation, connection, authorization
+and restoration. It excludes D03. Preview the fixed sequence locally with
+`--d12-candidate`. The proposed 5 psi maximum requires fixture review.
+
 HIL-8H adds the [separate C03 and C04 app qualifications](docs/pi_development_workflow_plan.md#standalone-pressure-v4-apps-on-lc-001).
 Use these additional local previews on the same unpinned v4 stage.
 
 ```powershell
 .\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host offline.invalid --run-id ([guid]::NewGuid().ToString()) --c03-candidate $candidate --dry-run
 .\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host offline.invalid --run-id ([guid]::NewGuid().ToString()) --c04-candidate $candidate --dry-run
+.\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host offline.invalid --run-id ([guid]::NewGuid().ToString()) --d12-candidate $candidate --dry-run
 ```
 
-All four previews should recognize the image-only stage and show
+All five previews should recognize the image-only stage and show
 `admitted: false`. Production on integration remains ineligible.
 Only one separately approved bench pin may be present. After pinning,
 the other previews must refuse the policy commit.

@@ -183,8 +183,13 @@ def _check_starts(lines, ports):
 
 
 def check_app_diagnostics(data, scope):
-    """The app enables print before refuel. C03 then restarts and enters vacuum."""
+    """Check ordered app starts and any case-specific home, restart or vacuum records."""
     lines = data.split(b"\n")
+    if scope == "d12":
+        require(len(lines) == 9 and lines[-1] == b"" and set(lines[:2]) == set(lines[2:4]) == _C02_HOMES
+                and lines[4:6] == lines[6:8], "Expected two dual homes and one matching regulator restart")
+        _check_starts(lines[4:6], (b"0", b"1"))
+        return
     require(len(lines) == (12 if scope == "c03" else 5) and lines[-1] == b"", "Incomplete app diagnostics")
     home_a, home_b, start_p, start_r = lines[:4]
     require({home_a, home_b} == _C02_HOMES, "Unexpected app home diagnostics")
@@ -205,8 +210,10 @@ def verify_observer(item, *, profile=None):
             and observer["holder"] == dict(adapter=data.splitlines()[0].decode(), sole_reader=observer["pid"])
             and 0 <= observer["ready"] - observer["started"] < 15, "Missing CP2102 holder evidence")
     require(0 < len(data) <= 1048576, "Invalid CP2102 recording size")
+    lifetime = (contract.D12_OBSERVER_S if profile == "d12" else
+                contract.APP_OBSERVER_S if profile in contract.APP_CASES else 1000)
     require(observer["started"] <= observer["ready"] <= item["started"] < observer["closed"]
-            <= observer["started"] + (contract.APP_OBSERVER_S if profile in contract.APP_CASES else 1000), "Invalid CP2102 observer lifetime")
+            <= observer["started"] + lifetime, "Invalid CP2102 observer lifetime")
     if profile == contract.C02_SUITE:
         check_c02_diagnostics(diagnostics)
     elif profile in contract.APP_CASES:
@@ -394,7 +401,7 @@ def replay(remote, plan, session, operator, released_state):
     pair = remote[key]
     if app_scope:
         require(remote["action"] == "attended-" + app_scope and pair["flash_count"] == 0
-                and {"attended_c02", "attended_c03", "attended_c04", "production_service",
+                and {"attended_c02", "attended_c03", "attended_c04", "attended_d12", "production_service",
                      "attended_startup", "attended_sustained"}.intersection(remote) == {key},
                 "Mixed standalone app session")
     parent = pair["parent"]

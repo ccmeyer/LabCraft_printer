@@ -182,7 +182,7 @@ def execute(args, parent, *, started, started_utc, run=invoke):
     pilot_step = "attended-2019" if envelope else "attended-2002" if motion else "attended-2104" if open_air else "safe-pilot"
     if app_scope:
         candidate, measurement, pilot_step = qualified_app, "attended_" + app_scope, "attended-" + app_scope
-        if pressure_trials.select(contract.APP_CASES[app_scope]).identity() != args.inhibited_plan["items"][0]["hil"]:
+        if pressure_trials.monitored(contract.APP_CASES[app_scope]).identity() != args.inhibited_plan["items"][0]["hil"]:
             raise ValueError("Unexpected app recipe or assertion revision")
     if c02:
         candidate, measurement, pilot_step = c02, "attended_c02", "attended-c02"
@@ -574,6 +574,7 @@ def main(argv=None):
     candidates.add_argument("--sustained-candidate", help="One app dispense of 200 open-air pairs")
     candidates.add_argument("--c01-candidate", help="One motor-inhibited C01 suite at the reviewed bench HEAD")
     candidates.add_argument("--c03-candidate", help="One monitored v4 startup and dry vacuum at the reviewed HEAD")
+    candidates.add_argument("--d12-candidate", help="One combined dry D01/D02 app on the reviewed Pressure v4 image")
     candidates.add_argument("--c04-candidate", help="One monitored v4 200-pair command after reviewed C03")
     candidates.add_argument("--c02-candidate", help="One attended open-air C02 at the separately reviewed bench HEAD")
     candidates.add_argument("--inhibited-pair-candidate", help="Two motor-inhibited suites on the reviewed Pressure v3 bench HEAD only.")
@@ -630,7 +631,7 @@ def main(argv=None):
             if (c01 or c02 or app_scope) and firmware._git_text(firmware.REPO_ROOT, "status", "--porcelain=v1", "--untracked-files=all"):
                 raise ValueError("Review the clean committed qualification image only")
             args.inhibited_plan = contract.qualification_plan(image, c01=c01, c02=c02, app_scope=app_scope)
-            if app_scope and pressure_trials.select(contract.APP_CASES[app_scope]).identity() != args.inhibited_plan["items"][0]["hil"]:
+            if app_scope and pressure_trials.monitored(contract.APP_CASES[app_scope]).identity() != args.inhibited_plan["items"][0]["hil"]:
                 raise ValueError("Changed pressure app or assertion revision")
             if args.inhibited_plan["reviewed_image"]:
                 release = firmware._git_bytes(firmware.REPO_ROOT, f"{RELEASE_TAG}:{firmware.ARTIFACT_RELATIVE_PATH}")

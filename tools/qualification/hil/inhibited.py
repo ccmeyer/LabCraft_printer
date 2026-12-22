@@ -23,7 +23,7 @@ class CleanupUnverified(RuntimeError):
 
 
 @contextmanager
-def observe(folder, python, clock, session, *, app=False):
+def observe(folder, python, clock, session, *, app=False, dry=False):
     """Use the same read-only, exclusive reader and wire format as a standalone run."""
     log = folder / "pressure-performance.log"
     errors = folder / "debug-reader.stderr"
@@ -37,7 +37,8 @@ if f'CP2102 {node} {device}' != sys.argv[2]:
 bound_input = True
 """ + performance.READER
     with log.open("xb") as output, errors.open("xb") as diag:
-        proc = subprocess.Popen([*debug.observer_command(python, program), str(contract.APP_OBSERVER_S) if app else "1000", header],
+        lifetime = contract.D12_OBSERVER_S if dry else contract.APP_OBSERVER_S if app else 1000
+        proc = subprocess.Popen([*debug.observer_command(python, program), str(lifetime), header],
                                 cwd=folder, stdin=subprocess.PIPE, stdout=output, stderr=diag,
                                 start_new_session=True)
         try:
@@ -292,7 +293,8 @@ def exercise(owner, request, folder, result, *, released, install, continuity, c
         needed = remaining(pair, "install" if index == 1 else "reset-only")
         live(owner.conn, owner.id, grant, owner.boot, owner.clock(), needed)
         continuity(index == 1)
-        with observe(target, request["shared_python"], owner.clock, owner.id, app=app) as (proc, reader):
+        with observe(target, request["shared_python"], owner.clock, owner.id, app=app,
+                     dry=plan["profile"] == "d12") as (proc, reader):
             def check(before=False, seconds=0):
                 state = continuity(before)
                 live(owner.conn, owner.id, grant, owner.boot, owner.clock(), seconds)

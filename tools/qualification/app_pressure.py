@@ -90,6 +90,71 @@ class PressureMachine(_StageMachine):
         self.plan = iter(report.steps(action))
 
 
+class DryMachine(_StageMachine):
+    """Only the monitored D12 permit may exercise these additional control writes."""
+
+    def __init__(self, *args, **kwargs):
+        from .hil.dry_session import trial
+        super().__init__(*args, **kwargs)
+        dry = trial()
+        self.plan = iter(dry.steps)
+        self.stages = {s.expected.name: s for s in dry.plan.stages}
+        self.monitor = self.control = None
+
+    def arm(self, step):
+        from .hil.dry_session import StageMonitor
+        super().arm(step)
+        previous = self.monitor.endpoint() if self.monitor else None
+        self.monitor = StageMonitor(self.stages[step.name], self.sent + len(step.commands), previous)
+
+    _control_clock = staticmethod(time.monotonic_ns)
+
+    def send_control(self, controller, name):
+        if self.control or self.monitor.control_due() != name:
+            raise ValueError("Unconfirmed dry control")
+        self.control = name
+        try:
+            send = {"PAUSE": controller.pause_commands, "RESUME": controller.resume_commands}[name]
+            if not send() or self.control is not None or self.trace.error:
+                raise ValueError(self.trace.error or "Controller refused " + name)
+        finally:
+            self.control = None
+
+    def _write_frame(self, frame):
+        if self.control is None:
+            return super()._write_frame(frame)
+        name, self.control = self.control, None
+        if (self.closing or self.expected or self.trace.error or not self._transport_ready
+                or time.monotonic() >= self.deadline or self.monitor.control_due() != name
+                or frame != mcu.build_frame(mcu.CMD_MAP[name], 0, p1=0, p2=0, p3=0)):
+            raise ValueError("Unexpected dry control frame")
+
+        def write():
+            # Recheck after waiting for the service lock, before touching UART.
+            if time.monotonic() >= self.deadline:
+                raise TimeoutError("Late dry control")
+            self.monitor.check_control(name, self._control_clock())
+            mcu.Machine._write_frame(self, frame)
+
+        try:
+            self.guarded_write(write)
+        except Exception as exc:
+            # The controller converts a failed immediate write to False.
+            self.trace.fail(exc)
+            raise
+        self.trace.record("tx_" + name, seq=0)
+
+
+def run_dry(machine, controller, trace, permit):
+    from .hil import dry, dry_session
+    from .hil.inhibited import ServicePermit
+    if not isinstance(permit, ServicePermit) or not isinstance(machine, DryMachine):
+        raise ValueError("Missing monitored D12 worker or permit")
+    trial = dry_session.trial()
+    trial.require_binding(permit.binding)
+    return _run_steps(machine, controller, trace, permit, trial.case.action, trial.steps, dry.issue_positive)
+
+
 def issue(controller, name):
     if name == "home":
         return controller.home_regulators()
@@ -127,6 +192,7 @@ def run_pressure(machine, controller, trace, permit):
 def _run_steps(machine, controller, trace, permit, action, plan, dispatch):
     """The machine independently admits each step and checks every outbound frame."""
     def wait(step, start, deadline):
+        monitor = machine.monitor if isinstance(machine, DryMachine) else None
         cursor = start
         frames, acks = [], []
         progress_started = False
@@ -141,8 +207,12 @@ def _run_steps(machine, controller, trace, permit, action, plan, dispatch):
             while cursor < len(trace.events):
                 e = trace.events[cursor]
                 cursor += 1
+                watched = monitor is not None and e["case"] == step.name
+                if watched:
+                    monitor.observe(e, machine._regulator_session)
                 if e["kind"] == "status":
-                    report.check_status(e, machine._regulator_session)
+                    if not watched:
+                        report.check_status(e, machine._regulator_session)
                     last_rx = time.monotonic()
                     if e["case"] != step.name:
                         continue
@@ -158,8 +228,13 @@ def _run_steps(machine, controller, trace, permit, action, plan, dispatch):
             first = machine.sent - len(step.commands) + 1
             if not machine.expected and acks != list(range(first, first + len(acks))):
                 raise ValueError("Unexpected pressure acknowledgment")
+            if monitor is not None and (control := monitor.control_due()):
+                permit.check()
+                machine.send_control(controller, control)
+                continue
             if (machine._transport_ready and not machine.expected and not machine.command_queue.queue
-                    and len(acks) == len(step.commands) and report.settled(step, frames, machine.sent, action)):
+                    and len(acks) == len(step.commands) and (monitor is None or monitor.finished())
+                    and report.settled(step, frames, machine.sent, action)):
                 report.check_window(step, frames)
                 return
             # Once armed, losing transport readiness must never disable the

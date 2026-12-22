@@ -73,7 +73,7 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
     state.diagnostics = C02_DIAGNOSTICS if c02 else b""
     parent = "c"*40
     # A simulated bench has one parent regardless of the checkout running pytest.
-    pins = dict(C01_PARENT=None, C02_PARENT=None, C03_PARENT=None, C04_PARENT=None, INHIBITED_PARENT=None)
+    pins = dict(C01_PARENT=None, C02_PARENT=None, C03_PARENT=None, C04_PARENT=None, D12_PARENT=None, INHIBITED_PARENT=None)
     pins[pin_name] = parent
     if c01 or c02 or app:
         pins.update(C01_IMAGE=digest, C01_STAMP=stamp, SHUTDOWN_REVIEW_BUILD=(digest, stamp),
@@ -83,6 +83,8 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
         pins.update(INHIBITED_IMAGE=digest, INHIBITED_STAMP=stamp)
     if app:
         pins["C02_REVIEW"] = dict(contract.C02_REVIEW, state=baseline, image=digest)
+        if scope == "d12":
+            pins["C04_REVIEW"] = dict(contract.C04_REVIEW, state=baseline, image=digest)
         if scope == "c04":
             pins["C03_REVIEW"] = dict(pins["C02_REVIEW"], session=str(uuid4()), commit="b"*40)
     if c02:
@@ -215,7 +217,7 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
         def __init__(self, command, *, cwd, stdin, stdout, stderr, start_new_session):
             assert start_new_session and "os.O_RDONLY" in command[-3] and "ssh" not in command
             assert "sudo" not in command[-3] and "fuser" not in command[-3]
-            assert command[-2:] == ["1150" if app else "1000", "CP2102 /dev/ttyUSB0 55"]
+            assert command[-2:] == ["1260" if scope == "d12" else "1150" if app else "1000", "CP2102 /dev/ttyUSB0 55"]
             compile(command[-3], "<reader>", "exec")
             self.returncode = None
             self.stdout = stdout
@@ -239,7 +241,7 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
                 if app:
                     from tests.fakes.pressure_log import app_fixture
                     from tests.fakes.pressure_shutdown import app_windows
-                    raw, _ = app_fixture(state.ids, state.events, startup=scope == "c03")
+                    raw, _ = app_fixture(state.ids, state.events, startup=scope != "c04")
                     text = app_windows(raw.encode()).decode() if state.fault != "v3-log" else raw
                 elif (c01 or c02) and state.fault != "v3-log":
                     spike = state.fault in ("vent-spike", "vent-review", "reject", "reject-overlap", "reject-mismatch")

@@ -1,4 +1,4 @@
-"""Dry regulator recipes for the offline peer only. No live actions or permits."""
+"""Dry recipes with no standalone permits. Only D01+D02 has a monitored adapter."""
 
 from dataclasses import dataclass
 from hashlib import sha256
@@ -62,6 +62,25 @@ def _positive():
     yield DryStage("toggle_regulation", app.Step("stop", app.OFF, False, AMBIENT))
 
 
+def issue_positive(controller, name):
+    """Fixed D01/D02 controller calls, independent of the expected raw frame bytes."""
+    if name in ("home", "rehome"):
+        return controller.home_regulators()
+    if name == "reset-P":
+        return controller.reset_print_syringe()
+    if name == "reset-R":
+        return controller.reset_refuel_syringe()
+    if name in ("enable", "stop"):
+        return controller.toggle_regulation()
+    label, port = name.split("-")
+    setter = {"P": controller.set_absolute_print_pressure, "R": controller.set_absolute_refuel_pressure}[port]
+    working = 1.0 if port == "P" else 0.5
+    psi = {"working": working, "low": 0.30, "return": working, "trim": working + 0.01,
+           "undo": working, "rise": 2.0, "high": 5.0, "reverse": 2.0, "recover": working,
+           "ambient": 0.0}[label]
+    return setter(psi)
+
+
 def _pull_back():
     saved = (app.PRESET, app.REFUEL)
     vacuum = (app.PRESET, app.VACUUM)
@@ -93,7 +112,11 @@ def plan(profile):
 
 
 def preview(profile):
-    recipe = plan(profile)
+    return describe(plan(profile))
+
+
+def describe(recipe):
+    profile = recipe.name
     result = recipe.preview()
     result.update(source=SOURCE, authority="offline only", provisional=True,
                   revision=2 if "D02" in profile else 1,
@@ -107,5 +130,9 @@ def preview(profile):
     return result
 
 
+def plan_digest(recipe):
+    return sha256(evidence_bytes(describe(recipe))).hexdigest()
+
+
 def identity(profile):
-    return dict(source=SOURCE, profile=profile, plan_sha256=sha256(evidence_bytes(preview(profile))).hexdigest())
+    return dict(source=SOURCE, profile=profile, plan_sha256=plan_digest(plan(profile)))

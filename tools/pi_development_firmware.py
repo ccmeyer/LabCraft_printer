@@ -1165,7 +1165,7 @@ def execute_firmware(request, owner):
                                  "sys.exit(service_child(sys.argv[2],os.environ.pop('LABCRAFT_INHIBITED_PERMIT')))")
                     proc = run(["/usr/bin/setpriv", "--no-new-privs", "--", request["shared_python"],
                                 "-I", "-B", "-c", entry, str(development), owner.id],
-                               env=env, cwd=target, owned_group=True, timeout=340 if app_scope else 400 if powered else 180)
+                               env=env, cwd=target, owned_group=True, timeout=D12_WORKER_S if app_scope == "d12" else 340 if app_scope else 400 if powered else 180)
                     (target / "collector.log").write_text(proc.stdout + proc.stderr, encoding="utf-8")
                     if proc.returncode:
                         raise ValueError(f"{scope} collector stopped")
@@ -2287,6 +2287,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--comparison-id", help="Stable UUID for the three LC-001 legacy roundtrips")
     parser.add_argument("--app-mcu-id", help="Single-use attended app-to-MCU suite UUID")
     parser.add_argument("--attended-c03-id", help="Single use startup qualification UUID")
+    parser.add_argument("--attended-d12-id", help="Single use D01 and D02 dry regulator UUID")
     parser.add_argument("--attended-c04-id", help="Single use sustained qualification UUID")
     parser.add_argument("--app-state", help="Exact released state of the reviewed predecessor")
     parser.add_argument("--attended-c02-id", help="Single use powered C02 session UUID")

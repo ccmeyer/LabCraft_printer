@@ -90,12 +90,43 @@ or interruption fails the hold. Fixed positions during a synthetic hold
 are a property of this fake. Physical regulation can require corrections.
 These examples establish no supported pressure range or hold duration.
 
-Before an attended design, reconcile M9D.1 targets, fixture ratings and
-observation requirements. Verify independent travel, switch edges, vents,
-pressure, uninterrupted sensor conversions and task margins where required.
-A combined physical session still needs its own reviewed stop, ownership,
-time budget, observation and restoration checks. Keep sustained vacuum on
-a separate suitable fixture. Existing live actions remain unchanged.
+## Monitored D01 and D02
+
+The [D12 procedure](../../../docs/pi_development_workflow_plan.md#combined-d01-and-d02-on-lc-001)
+uses the fixed D01+D02 recipe and controller calls above. It has its own
+single-use permit and Pressure v4 evidence. The simulation CLI cannot issue
+the permit. The shared digest includes stage order, deadlines, exact UART
+commands, hold length and placement of both immediate controls. The actual
+application session and its fresh evidence must match the approved grant.
+
+[The stage monitor](dry_session.py) checks incoming observations before
+advancing. It verifies both status chunks and checks the correction again
+inside the write lock. The newest pressure and position reports must each
+be at most 85 ms old before Pause or Resume. A missed window ends the
+attempt. During the working hold, a gap above 85 ms in either stream,
+interrupted regulation or drift outside the 44-count band fails the hold.
+The host clock starts the hold after three settled pairs following retirement.
+These are host observations. The firmware's own freshness limits still apply.
+
+Replay checks all 28 queued frames and both sequence-zero controls against
+the full event history. It requires two dual-home diagnostic groups,
+matching regulator handles on enable and resume, zero dispense starts and
+the three recorder generations for entry SAFE, application and closing
+SAFE. The original timing screens and rejection checks still apply.
+
+Stage details include reported endpoints and sampled travel. Per target,
+read initial and final pressure error, overshoot, time to the first five
+counts in the commanded direction and time to the first confirmed settled
+plateau. Times run from host TX and include any pause. A missing five-count
+change is recorded as null. The trim need not cause motion. Hold span is
+peak-to-peak in reported counts. Active feedback may move the steady peer
+while keeping its target and measured pressure in band.
+
+These reports alone cannot verify physical travel, direction or switch
+and vent edges, unobserved motion between samples, sensor conversion
+identity, the firmware's remaining response budget or stack margins.
+Record independent evidence or leave those requirements open. D03 has
+no attended adapter.
 
 ## Rehearse C01 and C02
 
