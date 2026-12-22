@@ -136,6 +136,14 @@ def verified_comparison(initial, final, pilot, run_id, wrapper_s):
             "outside_wrapper_s": elapsed - wrapper_s}
 
 
+def _app_identity(scope):
+    # Direct script invocation starts with tools/ on sys.path. The monitored
+    # plan needs the same repository package as postflight replay, even in preview.
+    if str(firmware.REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(firmware.REPO_ROOT))
+    return pressure_trials.monitored(contract.APP_CASES[scope]).identity()
+
+
 def _qualification_app(args):
     selected = [(case, getattr(args, case + "_candidate", None)) for case in contract.APP_CASES
                 if getattr(args, case + "_candidate", None) is not None]
@@ -182,7 +190,7 @@ def execute(args, parent, *, started, started_utc, run=invoke):
     pilot_step = "attended-2019" if envelope else "attended-2002" if motion else "attended-2104" if open_air else "safe-pilot"
     if app_scope:
         candidate, measurement, pilot_step = qualified_app, "attended_" + app_scope, "attended-" + app_scope
-        if pressure_trials.monitored(contract.APP_CASES[app_scope]).identity() != args.inhibited_plan["items"][0]["hil"]:
+        if _app_identity(app_scope) != args.inhibited_plan["items"][0]["hil"]:
             raise ValueError("Unexpected app recipe or assertion revision")
     if c02:
         candidate, measurement, pilot_step = c02, "attended_c02", "attended-c02"
@@ -631,7 +639,7 @@ def main(argv=None):
             if (c01 or c02 or app_scope) and firmware._git_text(firmware.REPO_ROOT, "status", "--porcelain=v1", "--untracked-files=all"):
                 raise ValueError("Review the clean committed qualification image only")
             args.inhibited_plan = contract.qualification_plan(image, c01=c01, c02=c02, app_scope=app_scope)
-            if app_scope and pressure_trials.monitored(contract.APP_CASES[app_scope]).identity() != args.inhibited_plan["items"][0]["hil"]:
+            if app_scope and _app_identity(app_scope) != args.inhibited_plan["items"][0]["hil"]:
                 raise ValueError("Changed pressure app or assertion revision")
             if args.inhibited_plan["reviewed_image"]:
                 release = firmware._git_bytes(firmware.REPO_ROOT, f"{RELEASE_TAG}:{firmware.ARTIFACT_RELATIVE_PATH}")

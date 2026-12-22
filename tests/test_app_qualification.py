@@ -329,6 +329,22 @@ def test_d12_requires_exact_reviewed_closed_c04(app, pilot, monkeypatch):
                 verify_predecessor(db, "next", boot, authorize(bad))
 
 
+def test_d12_timed_runner_imports_with_only_script_directory(tmp_path):
+    from pathlib import Path
+    import sys
+
+    # Isolate the script from pytest's extra repository and app search paths.
+    script_dir = Path(__file__).resolve().parents[1] / "tools"
+    probe = """import sys, json
+sys.path.insert(0, sys.argv[1])
+import run_timed_safe_pilot as runner
+print(json.dumps(runner._app_identity('d12')))
+"""
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", probe, str(script_dir)],
+                            cwd=tmp_path, capture_output=True, check=True, text=True, timeout=30)
+    assert json.loads(result.stdout)["plan_sha256"] == contract.APP_PLAN_SHA256["d12"]
+
+
 def test_v4_requires_its_own_pin_and_review(monkeypatch):
     image = dict(commit="d"*40, sha256=contract.C01_IMAGE, build_stamp=contract.C01_STAMP)
     for key in ("C01_PARENT", "C02_PARENT", "C03_PARENT", "C04_PARENT", "D12_PARENT", "INHIBITED_PARENT"):
