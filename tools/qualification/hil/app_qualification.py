@@ -43,8 +43,8 @@ def verify_predecessor(db, session, boot, plan):
             and report["status"] == result["status"] == expected
             and item["status"] == ("review" if c04 else expected)
             and report["postflight"]["processes"] == [] and "reset" not in result
-            and parent["plan"]["candidate"] == dict(commit=prior["commit"], sha256=contract.C02_IMAGE,
-                                                    build_stamp=contract.C02_STAMP),
+            and parent["plan"]["candidate"] == dict(commit=prior["commit"], sha256=contract.V4_IMAGE,
+                                                    build_stamp=contract.V4_STAMP),
             "Changed predecessor build, verdict or closing evidence")
     contract.verify_peak_restoration(report, contract.INHIBITED_RELEASE, prior["state"])
     proof.verify_installation_option(report["stages"][0], prior["session"], boot)
@@ -85,7 +85,7 @@ def check_binding(binding, session):
     trial = trial_for(plan)
     trial.require_binding(binding)
     require(binding["claim"]["step"] == "item-1" and binding["claim"]["session"] == session
-            and binding["commit"] == plan["candidate"]["commit"] and binding["image"] == contract.C02_IMAGE
+            and binding["commit"] == plan["candidate"]["commit"] and binding["image"] == contract.V4_IMAGE
             and binding["checkout"] == contract.PRINT_CHECKOUT and binding["release"] == contract.INHIBITED_RELEASE
             and binding["machine_uuid"] == contract.LC001_MACHINE_UUID and binding["safe_run"],
             "Unbound Pressure v4 child")

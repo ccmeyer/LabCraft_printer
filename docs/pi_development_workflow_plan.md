@@ -1469,22 +1469,20 @@ cannot bind the recorder bytes and cannot become a pass. See the
 the saved digest and matching first-rejection record for replay.
 
 [Pressure v4](hil_8e7e_recorder.md) adds shutdown context on the
-independent logger. The preview build remains offline. Only the final
-reviewed image can use the separate C01 and C02 procedures below.
-Both exclude standalone use and restoration with v4. The decoder checks
-image identity, numbered rows and observation times through CLOSED.
-A rejected reading still fails.
+independent logger. The preview build remains offline. The final v4
+image remains bound to the historical app prerequisites. The decoder
+checks image identity, numbered rows and observation times through CLOSED.
 
 ### Pressure v5 preparation
 
 [HIL-9F](hil_9f_candidate.md) reserves the exact HIL-9E diagnostic
 image in the contract used by the Windows supervisor and Pi worker.
-[HIL-9G](hil_9g_c01.md) connects the shared v5 decoder to C01 only.
-Keep all pins empty on integration. The generic pilot, normal round trip,
-recovery release, inhibited pair and powered campaigns cannot use this
-image. The [offline case reader](../tools/qualification/hil/README.md#pressure-v5-qualification-replay)
-cannot grant admission. The C02 and later powered procedures below still
-refer to the earlier v4 campaigns.
+[HIL-9G](hil_9g_c01.md) and [HIL-9I](hil_9i_c02.md) connect the shared
+v5 decoder to C01 and C02 under mutually exclusive pins. Keep all pins
+empty on integration. The generic pilot, normal round trip, recovery
+release, inhibited pair and app campaigns cannot use this image.
+The [offline case reader](../tools/qualification/hil/README.md#pressure-v5-qualification-replay)
+cannot grant admission.
 
 ### C01 on LC-001
 
@@ -1554,15 +1552,15 @@ A C01 pin cannot admit C02. An earlier paired run cannot qualify this build.
 
 ### C02 on LC-001
 
-[HIL-8E.7g](hil_8e7g_c02.md) prepares the [ten-pair sequence](hil_8e6_c02.md)
-on the exact Pressure v4 image used by the verified passive run.
-The previous v3 campaigns remain failed.
+[HIL-9I](hil_9i_c02.md) uses the [ten-pair sequence](hil_8e6_c02.md)
+on the exact Pressure v5 image from HIL-9H. Preserve the original v4
+[journal and review](hil_8e7g_c02.md#c02-qualification-decision).
 
-1. Review C01 transaction `34f3a1ee-c54e-445c-b31f-0b3cc9242a07` and its
-   verified v1.3.1 restoration at revision 756. Check both
+1. Review C01 transaction `9c2beff2-4d58-450c-8a7e-6490db9ce8fd` and its
+   verified v1.3.1 restoration at revision 772. Check both
    [offline previews](../README.md#multi-candidate-safe-pilot) on the clean,
    untagged image-only stage. Match the C02 prerequisite to the complete
-   [reviewed record](hil_8e7g_c02.md#reviewed-c01). Both must be closed. Only
+   [reviewed record](hil_9i_c02.md#reviewed-c01). Both must be closed. Only
    after explicit approval of this stage may a bench-only child set
    `C02_PARENT` to the full stage ID in `tools/hil_pilot_contract.py`.
    Require exactly that one-line change, both passive pins empty and
@@ -1591,7 +1589,7 @@ The previous v3 campaigns remain failed.
    The 45-minute maximum includes ten minutes reserved for recovery.
    Allow at least 960 seconds of work time before installation. The
    grant covers two read-only watchdog samples, a conditional Pressure
-   v4 install, idle SAFE, one 2149 SAFE probe and one 2149 FULL with
+   v5 install, idle SAFE, one 2149 SAFE probe and one 2149 FULL with
    both homes and ten dry print/refuel pairs at requested 20 Hz,
    1.0/0.5 psi and 1300/3000 µs. It includes debug capture and automatic
    v1.3.1 restoration with SAFE checks. Even an option refusal may
@@ -1603,8 +1601,10 @@ The previous v3 campaigns remain failed.
    [C02 diagnostic check](hil_8e7a_diagnostics.md) expects both released
    home reports followed by regulator starts on ports 1 and 0. Treat
    missing, extra or malformed lines as a failure. Preserve the raw files.
-   Check three v4 generations and all 36 visits using the
-   [shutdown checks](hil_8e7g_c02.md#assessing-the-run).
+   Check three v5 generations and all 36 visits using the
+   [shutdown checks](hil_8e7g_c02.md#assessing-the-run). All three EXIT
+   summaries must match the candidate boot and have count zero. Only
+   FULL should show regulator arm decisions and dispense starts.
    Record a single verified [shutdown venting spike](hil_8e7g_c02.md#c02-shutdown-venting-note)
    in the C02 receipt under `details.vent_spike`. Retain its actual gap.
    All other rejections still fail. Independent timing flags still block a pass.

@@ -63,8 +63,8 @@ of the earlier failure.
 ## C02 shutdown venting note
 
 A single print reading rejected during shutdown can now be a note in
-`details.vent_spike`. This rule applies only to the ten-pair Pressure v4
-C02 with a complete trace. The MCU still rejects the reading. The raw
+`details.vent_spike`. This rule applies only to ten-pair C02 with a complete
+trace on the reviewed v4 or [v5](hil_9i_c02.md) image. The MCU still rejects the reading. The raw
 decoder still reports every rejection. The C02 verifier checks the
 following evidence before it can issue a passing receipt.
 

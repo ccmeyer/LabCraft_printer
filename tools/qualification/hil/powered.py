@@ -29,9 +29,9 @@ def configure(plan, profile):
                 expected_reset="pin", option="two matching WDG_SW=1 samples",
                 observers=2, generations_per_boot=3, standalone=False)
     if profile == batch.POWERED_V2:
-        require(contract.c02_image_ready(), "Changed C01/C02 recorder identity")
-        plan.update(image=contract.C02_IMAGE, stamp=contract.C02_STAMP, recorder=4,
-                    reviewed_source=contract.C02_SOURCE)
+        require(contract.v4_image_ready(), "Changed C01/C02 recorder identity")
+        plan.update(image=contract.V4_IMAGE, stamp=contract.V4_STAMP, recorder=4,
+                    reviewed_source=contract.V4_SOURCE)
     return plan
 
 

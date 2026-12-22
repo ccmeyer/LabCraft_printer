@@ -63,7 +63,7 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
     pin_name = "INHIBITED_PARENT" if scope == "inhibited_pair" else scope.upper() + "_PARENT"
     key = str(uuid4())
     clock = [100.]
-    if c01:
+    if c01 or c02:
         pilot.corrected += b"[Perf] %u begin v=5 id=%lu\0[Perf] %u exit id=%lu\0"
         pilot.images[pilot.commit] = pilot.candidate = pilot.corrected
     digest = hashlib.sha256(pilot.corrected).hexdigest()
@@ -79,12 +79,12 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
     # A simulated bench has one parent regardless of the checkout running pytest.
     pins = dict(C01_PARENT=None, C02_PARENT=None, C03_PARENT=None, C04_PARENT=None, D12_PARENT=None, INHIBITED_PARENT=None)
     pins[pin_name] = parent
-    if c01:
+    if c01 or c02:
         pins.update(C01_IMAGE=digest, C01_STAMP=stamp, EXIT_REVIEW_BUILD=(digest, stamp),
-                    INHIBITED_RELEASE_STAMP=contract.pilot_build_stamp(pilot.release))
-    elif c02 or app:
-        pins.update(C02_IMAGE=digest, C02_STAMP=stamp, SHUTDOWN_REVIEW_BUILD=(digest, stamp),
                     C02_PRIOR_BUILD=(digest, stamp),
+                    INHIBITED_RELEASE_STAMP=contract.pilot_build_stamp(pilot.release))
+    elif app:
+        pins.update(V4_IMAGE=digest, V4_STAMP=stamp, SHUTDOWN_REVIEW_BUILD=(digest, stamp),
                     INHIBITED_RELEASE_STAMP=contract.pilot_build_stamp(pilot.release))
     else:
         pins.update(INHIBITED_IMAGE=digest, INHIBITED_STAMP=stamp)
@@ -252,12 +252,14 @@ def rig(pilot, bench, monkeypatch, tmp_path, request):
                     text = app_windows(raw.encode()).decode() if state.fault != "v3-log" else raw
                 elif (c01 or c02) and state.fault != "v3-log":
                     spike = state.fault in ("vent-spike", "vent-review", "reject", "reject-overlap", "reject-mismatch")
-                    if c01 and state.fault != "v4-log":
-                        text = capture("C01", ids=state.ids, boot=state.boot, spike=spike).decode()
+                    if state.fault != "v4-log":
+                        text = capture("C02" if c02 else "C01", ids=state.ids, boot=state.boot, spike=spike).decode()
                         if state.fault == "exit-boot":
                             text = text.replace(f"boot={state.boot} count=0", "boot=123 count=0", 1)
                         if state.fault == "exit-active":
                             text = text.replace("count=0\n", "count=1\n", 1)
+                        if state.fault == "missing-arm":
+                            text = text.replace("arm n=2 us=3,3,3", "arm n=0 us=0,0,0")
                         if state.fault == "arm":
                             text = text.replace("arm n=0 us=0,0,0", "arm n=1 us=3,3,3", 1)
                     else:

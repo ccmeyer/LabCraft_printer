@@ -25,8 +25,8 @@ def verify_predecessor(db, session, boot):
     parent = service["parent"]
     require(digest(service) == prior["service"] and parent["session"] == prior["session"]
             and parent["grant"] == prior["grant"] and parent["pi_boot"] == boot
-            and parent["plan"]["candidate"] == dict(commit=prior["commit"], sha256=contract.C02_IMAGE,
-                                                    build_stamp=contract.C02_STAMP)
+            and parent["plan"]["candidate"] == dict(commit=prior["commit"], sha256=contract.C01_IMAGE,
+                                                    build_stamp=contract.C01_STAMP)
             and report["status"] == service["status"] == "passed" and report["attendance"]["status"] == "live"
             and report["postflight"]["processes"] == [], "Changed or failed C01 evidence")
     contract.verify_peak_restoration(report, contract.INHIBITED_RELEASE, prior["state"])
@@ -44,13 +44,13 @@ class Session(attended_pressure.PressureSession):
         self.permit = inhibited.ServicePermit(db, session, token)
         binding = self.permit.binding
         require(binding["suite"] == contract.C02_SUITE and binding["claim"]["step"] == "item-1"
-                and binding["claim"]["session"] == session and binding["image"] == contract.C02_IMAGE
+                and binding["claim"]["session"] == session and binding["image"] == contract.C01_IMAGE
                 and Path(binding["folder"]) == Path.cwd(), "Wrong C02 child or working directory")
         plan = binding["plan"]
         require(plan["admitted"] and digest(plan) == digest(contract.c02_preview(plan["candidate"])),
                 "C02 plan or pin changed")
         self.entry = binding["entry"]
-        self.stamp = contract.C02_STAMP
+        self.stamp = contract.C01_STAMP
         self.prior_run = self.entry["run"]
         self.probe = self.probe_run = self.full_run = None
         self.confirmed = False
@@ -140,13 +140,13 @@ def verify_item(parent, item, expected, start):
             and bound["suite"] == contract.C02_SUITE and digest(bound["plan"]) == digest(plan)
             and digest(bound["entry"]) == digest(start) and digest(bound["claim"]) == digest(expected)
             and bound["approval"] == parent["grant"] and bound["observer"] == item["observer"]["id"]
-            and bound["image"] == contract.C02_IMAGE and bound["state_sha256"] == parent["state"]
+            and bound["image"] == contract.C01_IMAGE and bound["state_sha256"] == parent["state"]
             and bound["pi_boot"] == parent["pi_boot"] and bound["machine_uuid"] == plan["machine"]
             and item["drain_s"] >= contract.PERF_DRAIN_S and not {"witness", "service"}.intersection(item),
             "Unbound C02 session or missing reader drain")
     runs = [start["run"], work["probe"]["run_id"], work["train"]["run_id"]]
     require(len(set(runs)) == 3 and all(type(r) is int and 0 < r < 2**32 for r in runs), "Reused C02 run")
-    details = qualification.check_open_air(work, start, runs, stamp=contract.C02_STAMP)
+    details = qualification.check_open_air(work, start, runs, stamp=contract.C01_STAMP)
     require(work["trace_sha256"] == details["trace_sha256"], "Changed C02 trace export")
     observer, data = proof.verify_observer(item, profile=plan["profile"])
     reader = dict(drain_ms=item["drain_s"] * 1000, elapsed_ms=(observer["closed"] - observer["ready"]) * 1000)
@@ -158,7 +158,7 @@ def verify_item(parent, item, expected, start):
         return result
 
     try:
-        capture = proof.verify_recorder(plan, data, runs)
+        capture = proof.verify_recorder(plan, data, runs, boot=start["boot"])
     except perf.RejectedSamples as exc:
         # The raw decoder stays strict. Only the matched C02 trace can
         # distinguish a single vent rebound from a dispensing failure.

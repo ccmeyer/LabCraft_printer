@@ -231,19 +231,12 @@ def verify_recorder(plan, data, runs, *, boot=None):
     candidate = plan["candidate"]
     build = (candidate["sha256"], candidate["build_stamp"])
     powered = plan["profile"] == contract.C02_SUITE
-    if not powered and build == contract.EXIT_REVIEW_BUILD:
-        from . import exit_evidence
-        require(contract.c01_image_ready() and plan["profile"] == "c01-passive-v1"
-                and plan["source"] == contract.C01_SOURCE and plan["recorder"] == contract.C01_RECORDER,
-                "Changed C01 recorder or source")
-        return exit_evidence.passive(data, build, boot, runs)
-    # A v4 C01 may still be replayed as the historical C02 predecessor.
-    require(build == (contract.C02_IMAGE, contract.C02_STAMP) and plan["source"] == contract.C02_SOURCE
-            and plan["recorder"] == contract.C02_RECORDER == 4
-            and (contract.c02_image_ready() if powered else plan["profile"] == "c01-passive-v1"),
-            "Changed qualification recorder or build")
-    return perf.verify(data, runs, recorder_version=plan["recorder"], recorder_build=build,
-                       open_air=powered, export_points=powered)
+    from . import exit_evidence
+    require((contract.c02_image_ready() if powered else
+             plan["profile"] == "c01-passive-v1" and contract.c01_image_ready())
+            and build == contract.EXIT_REVIEW_BUILD and plan["source"] == contract.C01_SOURCE
+            and plan["recorder"] == contract.C01_RECORDER, "Changed qualification recorder or build")
+    return exit_evidence.decode_qualification(data, build, boot, runs, c02=powered)
 
 
 def recorder_costs(measured, data, drain_s):
@@ -378,7 +371,7 @@ def verify_single_close(remote, released_state, *, c02, app_scope=None, predeces
     """Validate the exact release against the candidate's final same-boot witness."""
     service_result = remote["attended_" + app_scope if app_scope else "attended_c02" if c02 else "production_service"]
     parent = service_result["parent"]
-    image = contract.C02_IMAGE if c02 or app_scope or predecessor else contract.C01_IMAGE
+    image = contract.V4_IMAGE if app_scope else contract.C01_IMAGE
     if not (c02 or app_scope or predecessor):
         _check_c01_install(remote, parent["plan"])
     require(service_result["status"] == "passed" and "reset" not in service_result

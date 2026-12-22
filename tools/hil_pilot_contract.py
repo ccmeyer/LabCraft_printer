@@ -134,9 +134,10 @@ def pressure_profile(action, image, *, production_service=False):
     recorder version alone nor an unrelated pilot carrying it opts into this.
     """
     if ((action == "safe-pilot" and production_service and image in (INHIBITED_IMAGE, C01_IMAGE))
-            or (action in ("attended-c02", "attended-c03", "attended-c04", "attended-d12")
-                and image == C02_IMAGE and c02_image_ready())):
-        version = 3 if image == INHIBITED_IMAGE else C01_RECORDER if image == C01_IMAGE else C02_RECORDER
+            or (action == "attended-c02" and image == C01_IMAGE and c02_image_ready())
+            or (action in ("attended-c03", "attended-c04", "attended-d12")
+                and image == V4_IMAGE and v4_image_ready())):
+        version = 3 if image == INHIBITED_IMAGE else C01_RECORDER if image == C01_IMAGE else V4_RECORDER
         return dict(cp2102_capture=True, recorder_version=version,
                     candidate_waits_for_idle_status=True)
     pressure = (action in APP_PRESSURE or action == "attended-2104"
@@ -308,7 +309,7 @@ INHIBITED_STAMP = "Dec 20 2026 19:05:21"
 RETIRED_INHIBITED_IMAGE = "fe1853709d5446168c7cc971f924eb096fccabffb8320e418ab81f6a2f3bf450"
 # HIL-8E.1 review artifact. Deny standalone use even if someone stages the bytes.
 POWERED_REVIEW_IMAGE = "98add47a9cb75a89155df721acc362e3ee2f2c4a71beb5ed35c8f34c196103a0"
-# Both supervisors import the same C01 build identity. A digest
+# Both supervisors import the same C01 and C02 build identity. A digest
 # reservation denies use even when a generic pilot only asks for a stamp.
 EXIT_REVIEW_SOURCE = "3b7358cb12d4db85c6889f532e533aa055850aa9"
 EXIT_REVIEW_BUILD = ("fdec9d56d483e17f7916ed31874b69fed0072e0ebe898b3b78354057d548e58a",
@@ -325,10 +326,10 @@ INHIBITED_PARENT = None
 C01_SOURCE = EXIT_REVIEW_SOURCE
 C01_IMAGE, C01_STAMP = EXIT_REVIEW_BUILD
 C01_RECORDER = 5
-# The powered campaigns still depend on the historical v4 C01 journal.
-C02_SOURCE = "8f375cf7e407f2e8422144cf2a7c4d9d9b00b081"
-C02_IMAGE, C02_STAMP = SHUTDOWN_REVIEW_BUILD
-C02_RECORDER = 4
+# The later app campaigns and offline pair model retain their original v4 evidence.
+V4_SOURCE = "8f375cf7e407f2e8422144cf2a7c4d9d9b00b081"
+V4_IMAGE, V4_STAMP = SHUTDOWN_REVIEW_BUILD
+V4_RECORDER = 4
 C01_PARENT = None
 C02_PARENT = None
 C03_PARENT = None
@@ -363,15 +364,15 @@ C04_REVIEW = dict(session="c9205329-fb01-495c-98f8-9c4363cb8515",
 # Never release the previous C01/C02 build to standalone pilots.
 RETIRED_C01_IMAGE = "3a57e9dea37aa0069d9163b4e644e7a6093f3bf7f0792c657468c3d57f29ef4e"
 # Bind powered review independently of future changes to the passive build.
-# HIL-8E.7f, closed session and restored v1.3.1 revision 756. See docs/hil_8e7g_c02.md.
-C02_PRIOR_BUILD = ("ebd9c4cb7843f95cfdb830293a56b75007e95c509adffe3018a8456fbbaee397",
-                   "Dec 21 2026 12:40:07")
-C02_PRIOR = dict(session="34f3a1ee-c54e-445c-b31f-0b3cc9242a07",
-                 commit="d166e1a8738a33b9348b87a919d7ac6427bb6f30",
-                 grant="dc70340d5e928520bf352b62bfc10b095a8ad95e5a1acc8d74c6dbdd7200bc59",
-                 service="0b71074ce83cee6dff0e2159450cb632334ec059193c42441ba88252b1aff1dc",
-                 state="ce8baa0de859c8d622c856f41106e19147d7a8b33a2aa87c25414303bdd30cad",
-                 report="14cee1a6e8315f2c8e5ff95523b514c0315a1611c413afc6822861735b696a30")
+# HIL-9H closed C01 and restored v1.3.1 revision 772. See docs/hil_9i_c02.md.
+C02_PRIOR_BUILD = ("fdec9d56d483e17f7916ed31874b69fed0072e0ebe898b3b78354057d548e58a",
+                   "Dec 21 2026 18:37:59")
+C02_PRIOR = dict(session="9c2beff2-4d58-450c-8a7e-6490db9ce8fd",
+                 commit="e1ea3f022604720b77ed89e2a16164f1814f3ec9",
+                 grant="11eeb8fda368e56cc0d2a4c27a5ca47ad1fcefeaa9fce135fbbd6d098e91aaa1",
+                 service="3069b1d9bbb4385fb7a9b1c87490bbea90ffb3bf8b8186acadb3dba21dfcf99f",
+                 state="10b72269278c00511a317e86a2b699ab7a4ed5ad8aebe00f6e629f8054bef354",
+                 report="f85f8177754cad78a41b855a006ce00bd1967974f752dccbb43dad95cdc0964e")
 C02_SUITE = "c02-open-air"
 C01_CONFIRMATION = ("I authorize a read-only watchdog option check and one passive C01 Production suite "
                     "with motor power inhibited on LC-001")
@@ -384,7 +385,7 @@ INHIBITED_RELEASE = "ff40b46ff1a3273d6996bfafda04fea0f5971feac3563eef0468a900fc0
 
 def monitored_images():
     """Images with an existing lock, observer and watchdog workflow. Grants are separate."""
-    return INHIBITED_IMAGE, C01_IMAGE, C02_IMAGE
+    return INHIBITED_IMAGE, C01_IMAGE, V4_IMAGE
 
 
 def reserved_pair_image(digest):
@@ -394,14 +395,18 @@ def reserved_pair_image(digest):
 
 
 def c02_image_ready():
-    """Only the v4 image from the reviewed C01 can use the powered decoder."""
-    return C02_RECORDER == 4 and (C02_IMAGE, C02_STAMP) == C02_PRIOR_BUILD == SHUTDOWN_REVIEW_BUILD
+    """A future C01 build needs its own powered review."""
+    return c01_image_ready() and EXIT_REVIEW_BUILD == C02_PRIOR_BUILD
+
+
+def v4_image_ready():
+    return V4_RECORDER == 4 and (V4_IMAGE, V4_STAMP) == SHUTDOWN_REVIEW_BUILD
 
 
 def reserved_message(digest):
     if digest == EXIT_REVIEW_BUILD[0]:
-        return "Pressure v5 is reserved for motor-inhibited C01 qualification"
-    if digest == C02_IMAGE:
+        return "Pressure v5 is reserved for C01 or C02 qualification"
+    if digest == V4_IMAGE:
         return "Pressure image reserved for separately reviewed v4 qualification"
     if digest == RETIRED_C01_IMAGE:
         return "Retired Pressure v3 image reserved for historical qualification"
@@ -410,15 +415,15 @@ def reserved_message(digest):
     return "Image reserved for the inhibited pair"
 
 
-def check_inhibited_stage(repo, stage, git_text, *, c01=False, powered=False):
+def check_inhibited_stage(repo, stage, git_text, *, c01=False, c02=False, app=False):
     """Stage exactly one Pressure image over the reviewed HIL implementation."""
     artifact = "firmware/artifacts/LabCraft_firmware.bin"
-    source = C01_SOURCE if c01 else C02_SOURCE if powered else INHIBITED_SOURCE
+    source = C01_SOURCE if c01 or c02 else V4_SOURCE if app else INHIBITED_SOURCE
     parents = git_text(repo, "rev-list", "--parents", "-1", stage).split()
     if (len(parents) != 2 or parents[0] != stage
             or git_text(repo, "diff", "--no-renames", "--name-only", parents[1], stage) != artifact
-            or (c01 and powered)
-            or ((c01 or powered) and (
+            or sum((c01, c02, app)) > 1
+            or ((c01 or c02 or app) and (
                 git_text(repo, "merge-base", source, parents[1]) != source
                 or git_text(repo, "diff", "--name-only", source, stage, "--", "FreeRTOS-interface")
                 or git_text(repo, "tag", "--points-at", stage)))
@@ -446,7 +451,7 @@ def check_inhibited_source(repo, commit, git_text, git_bytes, *, c01=False, c02=
             or git_text(repo, "rev-list", "--parents", "-1", commit).split() != [commit, parent]
             or git_text(repo, "diff", "--no-renames", "--name-only", parent, commit) != policy):
         raise ValueError("Different inhibited source, parent or bench files")
-    check_inhibited_stage(repo, parent, git_text, c01=c01, powered=c02 or bool(app_scope))
+    check_inhibited_stage(repo, parent, git_text, c01=c01, c02=c02, app=bool(app_scope))
     if (c01 or c02 or app_scope) and git_text(repo, "tag", "--points-at", commit):
         raise ValueError("Qualification requires an untagged bench commit")
     base = git_bytes(repo, f"{parent}:{policy}")
@@ -562,17 +567,18 @@ def inhibited_plan(candidate, *, c01=False):
                 sequence=sequence)
 
 
-def _powered_base(candidate):
+def _v4_app_base(candidate):
     plan = inhibited_plan(candidate, c01=True)
     build = candidate["sha256"], candidate["build_stamp"]
-    plan.update(admitted=False, parent=None, recorder=C02_RECORDER, source=C02_SOURCE,
-                reviewed_image=c02_image_ready() and build == C02_PRIOR_BUILD)
+    plan.update(admitted=False, parent=None, recorder=V4_RECORDER, source=V4_SOURCE,
+                reviewed_image=v4_image_ready() and build == SHUTDOWN_REVIEW_BUILD)
     return plan
 
 
 def c02_preview(candidate):
     """One fixed powered fixture with the same install and release policy as C01."""
-    plan = _powered_base(candidate)
+    plan = inhibited_plan(candidate, c01=True)
+    plan["reviewed_image"] = plan["reviewed_image"] and c02_image_ready()
     plan.update(profile=C02_SUITE, parent=C02_PARENT, prior=dict(C02_PRIOR),
                 admitted=bool(plan["reviewed_image"] and C01_PARENT is None and INHIBITED_PARENT is None
                               and all(app_parent(key) is None for key in APP_CASES)
@@ -598,10 +604,10 @@ def app_prior(scope):
 
 
 def app_ready(scope):
-    if scope not in APP_CASES or not c02_image_ready():
+    if scope not in APP_CASES or not v4_image_ready():
         return False
     prior = app_prior(scope)
-    return bool(isinstance(prior, dict) and prior.get("image") == C02_IMAGE == C02_REVIEW["image"]
+    return bool(isinstance(prior, dict) and prior.get("image") == V4_IMAGE == C02_REVIEW["image"]
                 and all(isinstance(prior.get(k), str) and re.fullmatch("[0-9a-f]{64}", prior[k])
                         for k in ("report", "state", "grant", "replay"))
                 and re.fullmatch("[0-9a-f]{40}", prior.get("commit", ""))
@@ -614,7 +620,7 @@ def app_ready(scope):
 
 def app_plan(candidate, scope):
     """One fixed application, no reset or second command sequence."""
-    plan = _powered_base(candidate)
+    plan = _v4_app_base(candidate)
     startup = scope == "c03"
     action = APP_CASES[scope]
     prior = app_prior(scope)
@@ -806,7 +812,7 @@ def service_image_allowed(digest, *, inhibited_pair=False, c01=False):
 def check_pressure_profile(data, count, reduced_home=False, staged_home=None):
     pressure_confirmation(count, reduced_home, staged_home)
     digest = hashlib.sha256(data).hexdigest()
-    if digest == C02_IMAGE:
+    if digest == V4_IMAGE:
         raise ValueError(reserved_message(digest))
     if digest == EXIT_REVIEW_BUILD[0] or b"begin v=5 id=" in data:
         raise ValueError(reserved_message(EXIT_REVIEW_BUILD[0]))
@@ -870,7 +876,7 @@ def pilot_images(commits, read_image, release, *, single_candidate=False, pressu
     for commit in commits:
         data = read_image(commit)
         digest = hashlib.sha256(data).hexdigest()
-        if b"begin v=5 id=" in data and not (c01 and digest == C01_IMAGE):
+        if b"begin v=5 id=" in data and not ((c01 or c02) and digest == C01_IMAGE):
             raise ValueError(reserved_message(EXIT_REVIEW_BUILD[0]))
         if pressure_trains is not None:
             check_pressure_profile(data, pressure_trains, reduced_home, staged_home)

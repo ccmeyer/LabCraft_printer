@@ -481,9 +481,10 @@ The CLI has no transport, firmware installation or live approval mode.
 
 [HIL-9G](../../../docs/hil_9g_c01.md) uses the same decoder in the
 separate [C01 bench workflow](../../../docs/pi_development_workflow_plan.md#c01-on-lc-001).
-The operator and approval checks live in that workflow. C01 checks an
-empty EXIT summary on each of six generations. Powered EXIT behavior
-remains unqualified.
+[HIL-9I](../../../docs/hil_9i_c02.md) uses it for a separately authorized
+[C02](../../../docs/pi_development_workflow_plan.md#c02-on-lc-001) on the same image.
+C01 checks six empty EXIT summaries and C02 checks three. Neither
+exercises a vacuum exit. Operator and approval checks live in the bench workflows.
 
 ## Offline Pressure v5
 

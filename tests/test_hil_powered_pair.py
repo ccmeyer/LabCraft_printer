@@ -30,7 +30,7 @@ def pair(request):
 def test_v4_pair_is_offline_and_cannot_mix_predecessors(monkeypatch):
     bound = batch.grant(batch.POWERED_V2, str(uuid4()), 0)
     plan = bound["plan"]
-    assert plan["recorder"] == 4 and plan["reviewed_source"] == contract.C02_SOURCE
+    assert plan["recorder"] == 4 and plan["reviewed_source"] == contract.V4_SOURCE
     assert (plan["image"], plan["stamp"]) == contract.SHUTDOWN_REVIEW_BUILD
     assert not plan["admitted"] and not plan["standalone"] and plan["authority"] == "offline only"
     assert plan["items"] == batch.preview(batch.POWERED)["items"]
@@ -42,7 +42,7 @@ def test_v4_pair_is_offline_and_cannot_mix_predecessors(monkeypatch):
                  dict(stamp=powered.STAMP), dict(image=contract.POWERED_REVIEW_IMAGE)):
         with pytest.raises(ValueError, match="Changed session plan"):
             batch.validate(dict(bound, plan=dict(plan, **edit)))
-    monkeypatch.setattr(contract, "C02_PRIOR_BUILD", ("0"*64, plan["stamp"]))
+    monkeypatch.setattr(contract, "SHUTDOWN_REVIEW_BUILD", ("0"*64, plan["stamp"]))
     with pytest.raises(ValueError, match="identity"):
         batch.preview(batch.POWERED_V2)
 

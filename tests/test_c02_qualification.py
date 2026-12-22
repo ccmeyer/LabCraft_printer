@@ -18,6 +18,25 @@ from tools.qualification.hil import c02
 from tools.qualification.hil.batch import digest
 
 
+def test_only_reviewed_v5_can_use_c02_parent(monkeypatch):
+    for key in ("C01", "INHIBITED", "C03", "C04", "D12"):
+        monkeypatch.setattr(contract, key + "_PARENT", None)
+    monkeypatch.setattr(contract, "C02_PARENT", "2"*40)
+    image = dict(sha256=contract.C01_IMAGE, build_stamp=contract.C01_STAMP)
+    assert contract.c02_preview(image)["admitted"]
+    assert contract.pressure_profile("attended-c02", image["sha256"])["recorder_version"] == 5
+    for scope in contract.APP_CASES:
+        assert not contract.app_plan(image, scope)["reviewed_image"]
+    for changed in (dict(image, sha256=contract.V4_IMAGE), dict(image, build_stamp=contract.V4_STAMP)):
+        assert not contract.c02_preview(changed)["reviewed_image"]
+    for key, changed in (("C02_PRIOR_BUILD", contract.SHUTDOWN_REVIEW_BUILD),
+                         ("C01_SOURCE", contract.V4_SOURCE), ("C01_RECORDER", 4)):
+        with monkeypatch.context() as patch:
+            patch.setattr(contract, key, changed)
+            assert not contract.c02_preview(image)["admitted"]
+            assert not contract.pressure_profile("attended-c02", image["sha256"])["cp2102_capture"]
+
+
 @pytest.fixture
 def powered(rig, monkeypatch):
     rig.wire = []
@@ -36,7 +55,7 @@ def powered(rig, monkeypatch):
         for pulse in raw["results"][4:]:
             metrics = pulse["metrics"]
             metrics["start_us"] = pulse_stamp(metrics["start_us"])
-        raw["results"][0]["metrics"]["build_epoch"] = contract.C02_STAMP
+        raw["results"][0]["metrics"]["build_epoch"] = contract.C01_STAMP
         raw["results"][1]["metrics"]["sticky_ct"] = 10
 
         def write(frame):
@@ -190,7 +209,8 @@ def test_c02_checks_every_pulse_against_recorder_clock(powered, pilot):
     pulses = [row["metrics"] for row in work["train"]["results"][4:]]
     trace = dict(run_id=last, generation=3, pulses=pulses)
     runs = [work["binding"]["entry"]["run"], work["probe"]["run_id"], last]
-    capture = evidence.verify_recorder(parent["plan"], base64.b64decode(item["observer"]["log"]), runs)
+    capture = evidence.verify_recorder(parent["plan"], base64.b64decode(item["observer"]["log"]), runs,
+                                       boot=work["binding"]["entry"]["boot"])
     train = capture["sessions"][-1]
     peaks.compare_trace(train, trace)
     # Leave the five peak records unchanged. The final pulse now lies
@@ -213,7 +233,7 @@ def test_c02_one_probe_one_train_release(powered, pilot):
     receipt, = evidence.replay(remote, powered.plan, powered.key, remote["operator"], final)
     assert receipt["starts"] == [10, 10] and receipt["details"]["completed_timers"] == 20
     assert receipt["generations"] == 3 and receipt["details"]["span_us"] > 0
-    assert receipt["recorder"]["version"] == powered.plan["recorder"] == 4
+    assert receipt["recorder"]["version"] == powered.plan["recorder"] == 5
     assert [row["visits"] for row in receipt["recorder"]["generations"]] == [12, 12, 12]
     assert [row["run"] for row in receipt["recorder"]["generations"]] == receipt["runs"]
     assert "vent_spike" not in receipt["details"]
@@ -249,7 +269,8 @@ def test_c02_records_filtered_vent_spike_and_replays_after_restoration(powered, 
     ("wrong-image", 2), ("uncertain-write", 2), ("restart", 2), ("watchdog", 2), ("revoked", 2),
     ("trace", 3), ("truncate", 3), ("review", 3), ("release-failure", 3),
     ("reject", 3), ("reject-mismatch", 3), ("reject-overlap", 3), ("vent-review", 3),
-    ("wrong-window", 3), ("v3-log", 3), ("reader-too-short", 3),
+    ("wrong-window", 3), ("v3-log", 3), ("v4-log", 3), ("reader-too-short", 3),
+    ("exit-boot", 3), ("exit-active", 3), ("arm", 3), ("missing-arm", 3),
 ])
 def test_c02_fail_closed_restores_without_retry(powered, pilot, fault, writes):
     powered.fault = fault
@@ -272,7 +293,7 @@ def test_c02_fail_closed_restores_without_retry(powered, pilot, fault, writes):
             assert "receipt_sha256" not in item and item["status"] == "failed"
             rejected = item["rejected_samples"]
             assert rejected["sha256"] == hashlib.sha256(base64.b64decode(item["observer"]["log"])).hexdigest()
-            assert rejected["recorder"]["version"] == 4 and len(rejected["recorder"]["generations"]) == 3
+            assert rejected["recorder"]["version"] == 5 and len(rejected["recorder"]["generations"]) == 3
             assert rejected["trace_sha256"] == evidence.unseal(item["pressure"], item["pressure_sha256"])["trace_sha256"]
             row, = rejected["sessions"]
             assert row["generation"] == 3 and row["rejects"] == [1, 0]
@@ -284,7 +305,9 @@ def test_c02_fail_closed_restores_without_retry(powered, pilot, fault, writes):
             assert "Disagreement between overlapping peak windows" in remote["attended_c02"]["error"]
         if fault == "reject-mismatch":
             assert "Peak windows differ" in remote["attended_c02"]["error"]
-        if fault in ("v3-log", "wrong-window"):
+        if fault in ("arm", "missing-arm"):
+            assert "arm inventory" in remote["attended_c02"]["error"]
+        if fault in ("v3-log", "v4-log", "exit-boot", "exit-active", "wrong-window"):
             assert "invalid pressure summary" in remote["attended_c02"]["error"]
         if fault == "reader-too-short":
             assert "outlast reader" in remote["attended_c02"]["error"]
@@ -305,6 +328,7 @@ def test_active_grant_is_exclusive_and_exact(powered, pilot):
             with pytest.raises(ValueError):
                 check(dict(req, **change))
     for change in (dict(attempts=2), dict(pairs=11), dict(requested_hz=21), dict(prior=None), dict(recorder=3),
+                   dict(recorder=4), dict(source=contract.V4_SOURCE),
                    dict(reset=dict(count=1)), dict(watchdog_option=None), dict(observers=True)):
         changed = deepcopy(req)
         changed["c02"]["plan"].update(change)
@@ -317,7 +341,7 @@ def test_active_grant_is_exclusive_and_exact(powered, pilot):
         with pytest.raises(ValueError):
             contract.pilot_images([pilot.commit], lambda _: pilot.corrected, pilot.release,
                                   single_candidate=True, c02=True, **other)
-    assert not contract.service_image_allowed(contract.C02_IMAGE, c01=True)
+    assert not contract.service_image_allowed(contract.C01_IMAGE, c01=True)
     with pytest.raises(ValueError):
         contract.check_pressure_profile(pilot.corrected, 1)
 
@@ -334,7 +358,7 @@ def c01_checkout(pilot, monkeypatch):
 @pytest.mark.parametrize("rig", ["c02"], indirect=True)
 @pytest.mark.parametrize("extra", ["C01_PARENT", "INHIBITED_PARENT"])
 def test_simulated_c02_isolates_checkout_pins_and_refuses_mixed_policy(rig, pilot, monkeypatch, extra):
-    image = dict(commit=pilot.commit, sha256=contract.C02_IMAGE, build_stamp=contract.C02_STAMP)
+    image = dict(commit=pilot.commit, sha256=contract.C01_IMAGE, build_stamp=contract.C01_STAMP)
     previews = (contract.c02_preview, local.c02_preview, pilot.worker["c02_preview"])
     assert all(preview(image)["admitted"] for preview in previews)
     for module in (contract, local):
@@ -363,15 +387,14 @@ def test_c02_prior_requires_the_actual_last_closed_c01(rig, pilot, monkeypatch):
     saved = json.loads(db.execute("SELECT report FROM sessions WHERE id=?", (rig.key,)).fetchone()[0])
     prior["report"] = digest(saved)
     monkeypatch.setattr(local, "C02_PRIOR", prior)
-    # Even the exact journal from a new C01 cannot satisfy an older image review.
-    with pytest.raises(ValueError, match="Changed or failed C01"):
-        c02.verify_predecessor(db, "next", boot)
-    # Isolate predecessor custody checks with a matching synthetic build.
-    monkeypatch.setattr(local, "C02_IMAGE", local.C01_IMAGE)
-    monkeypatch.setattr(local, "C02_STAMP", local.C01_STAMP)
-    monkeypatch.setattr(local, "C02_PRIOR_BUILD", local.EXIT_REVIEW_BUILD)
-    monkeypatch.setattr(local, "SHUTDOWN_REVIEW_BUILD", local.EXIT_REVIEW_BUILD)
+    # The C01 predecessor stays verifiable after the independent C02 pin replaces it.
+    monkeypatch.setattr(local, "C01_PARENT", None)
+    monkeypatch.setattr(local, "C02_PARENT", "e"*40)
     c02.verify_predecessor(db, "next", boot)
+    with monkeypatch.context() as patch:
+        patch.setattr(local, "C02_PRIOR_BUILD", local.SHUTDOWN_REVIEW_BUILD)
+        with pytest.raises(ValueError, match="No reviewed C01"):
+            c02.verify_predecessor(db, "next", boot)
     for field in prior:
         with monkeypatch.context() as patch:
             patch.setattr(local, "C02_PRIOR", dict(prior, **{field: "stale"}))

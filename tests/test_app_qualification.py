@@ -306,7 +306,7 @@ def test_d12_requires_exact_reviewed_closed_c04(app, pilot, monkeypatch):
         report = json.loads(row[0])
         item, = report["attended_c04"]["items"]
         item["review"] = ["pulseP peak 115001 us exceeds 110000 us"]
-        prior = dict(commit=pilot.commit, image=local.C02_IMAGE, session=app.key, grant=parent["grant"],
+        prior = dict(commit=pilot.commit, image=local.V4_IMAGE, session=app.key, grant=parent["grant"],
                      state=firmware.file_sha256(pilot.state), receipt=item["receipt_sha256"], replay="8"*64)
         monkeypatch.setattr(local, "C04_PARENT", None)
         monkeypatch.setattr(local, "D12_PARENT", "d"*40)
@@ -346,7 +346,7 @@ print(json.dumps(runner._app_identity('d12')))
 
 
 def test_v4_requires_its_own_pin_and_review(monkeypatch):
-    image = dict(commit="d"*40, sha256=contract.C02_IMAGE, build_stamp=contract.C02_STAMP)
+    image = dict(commit="d"*40, sha256=contract.V4_IMAGE, build_stamp=contract.V4_STAMP)
     for key in ("C01_PARENT", "C02_PARENT", "C03_PARENT", "C04_PARENT", "D12_PARENT", "INHIBITED_PARENT"):
         monkeypatch.setattr(contract, key, None)
     monkeypatch.setattr(contract, "C03_REVIEW", None)
@@ -387,7 +387,7 @@ def test_c04_requires_reviewed_closed_c03(app, pilot, monkeypatch):
         with closing(sqlite3.connect(app.root / "sessions.sqlite")) as source:
             source.backup(db)
         report = json.loads(db.execute("SELECT report FROM sessions WHERE id=?", (app.key,)).fetchone()[0])
-        prior = dict(commit=pilot.commit, image=local.C02_IMAGE, session=app.key, grant=parent["grant"],
+        prior = dict(commit=pilot.commit, image=local.V4_IMAGE, session=app.key, grant=parent["grant"],
                      state=firmware.file_sha256(pilot.state), report=digest(report), replay="8"*64)
         monkeypatch.setattr(local, "C03_PARENT", None)
         monkeypatch.setattr(local, "C04_PARENT", "d"*40)
@@ -415,7 +415,7 @@ def test_c04_requires_reviewed_closed_c03(app, pilot, monkeypatch):
 @pytest.mark.parametrize("rig", ["c03", "c04", "d12"], indirect=True)
 def test_apps_cannot_borrow_a_legacy_or_other_pin(app, pilot, monkeypatch):
     scope = next(s for s in local.APP_CASES if local.app_parent(s))
-    candidate = dict(commit=pilot.commit, sha256=local.C02_IMAGE, build_stamp=local.C02_STAMP)
+    candidate = dict(commit=pilot.commit, sha256=local.V4_IMAGE, build_stamp=local.V4_STAMP)
     plan = local.app_plan(candidate, scope)
     assert plan["admitted"]
     assert local.pilot_images([pilot.commit], lambda _: pilot.corrected, pilot.release,

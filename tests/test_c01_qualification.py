@@ -136,7 +136,7 @@ def test_c01_replay_requires_bound_close_and_exact_suite(rig, pilot):
         remote = deepcopy(original)
         result = remote["production_service"]
         if change == "wrong-build":
-            remote["stages"][0]["live_build_stamp"] = local.C02_STAMP
+            remote["stages"][0]["live_build_stamp"] = local.V4_STAMP
         elif change == "powered":
             remote["attended_c02"] = {}
         elif change == "wrong-boot":
@@ -277,13 +277,15 @@ def test_c01_pin_never_enables_open_air_apps_or_standalone_service(rig, pilot):
         with pytest.raises(ValueError):
             contract.app_pressure_preview(action, image)
     preview = contract.c02_preview(dict(commit=pilot.commit, sha256=image, build_stamp=contract.C01_STAMP))
-    assert not preview["reviewed_image"] and not preview["admitted"]
+    assert preview["reviewed_image"] and not preview["admitted"]
 
 
 @pytest.mark.parametrize("scope", ["c01", "c02"])
 def test_main_policy_is_closed_before_any_connection(scope, monkeypatch, tmp_path):
     monkeypatch.setattr(contract, "C01_PARENT", None)
     monkeypatch.setattr(runner.contract, "C01_PARENT", None)
+    monkeypatch.setattr(contract, "C02_PARENT", None)
+    monkeypatch.setattr(runner.contract, "C02_PARENT", None)
     assert contract.INHIBITED_PARENT is None
     head = firmware._git_text(firmware.REPO_ROOT, "rev-parse", "HEAD")
     monkeypatch.setattr(runner, "execute", lambda *a, **kw: pytest.fail("unexpected bench operation"))
@@ -294,14 +296,19 @@ def test_main_policy_is_closed_before_any_connection(scope, monkeypatch, tmp_pat
     assert not list(tmp_path.iterdir())
 
 
-def test_current_checkout_c01_preview_uses_only_the_reviewed_stage(monkeypatch, tmp_path, capsys):
+@pytest.mark.parametrize("scope", ["c01", "c02"])
+def test_current_checkout_preview_uses_only_the_reviewed_stage(monkeypatch, tmp_path, capsys, scope):
     head = firmware._git_text(firmware.REPO_ROOT, "rev-parse", "HEAD")
     raw = firmware._git_bytes(firmware.REPO_ROOT, f"{head}:{firmware.ARTIFACT_RELATIVE_PATH}")
     digest = hashlib.sha256(raw).hexdigest()
     monkeypatch.setattr(runner, "execute", lambda *a, **kw: pytest.fail("unexpected bench operation"))
     dirty = firmware._git_text(firmware.REPO_ROOT, "status", "--porcelain=v1", "--untracked-files=all")
     result = runner.main(["--pi-host", "offline.invalid", "--run-id", str(uuid4()),
-                          "--output-root", str(tmp_path), "--c01-candidate", head, "--dry-run"])
+                          "--output-root", str(tmp_path), f"--{scope}-candidate", head, "--dry-run"])
+    parent, other = (contract.C01_PARENT, contract.C02_PARENT) if scope == "c01" else (contract.C02_PARENT, contract.C01_PARENT)
+    if not dirty and other and digest == contract.C01_IMAGE:
+        assert result == 1 and "Different inhibited source" in capsys.readouterr().err
+        return
     if dirty:
         assert result == 1 and "clean committed" in capsys.readouterr().err
         return
@@ -309,12 +316,15 @@ def test_current_checkout_c01_preview_uses_only_the_reviewed_stage(monkeypatch, 
     preview = json.loads(capsys.readouterr().out)
     assert preview["candidate"]["sha256"] == digest
     assert preview["reviewed_image"] is (digest == contract.EXIT_REVIEW_BUILD[0])
-    assert preview["admitted"] is (preview["reviewed_image"] and contract.C01_PARENT is not None)
+    assert preview["admitted"] is (preview["reviewed_image"] and parent is not None)
     if preview["reviewed_image"]:
         assert b"[Perf] %u begin v=5 id=" in raw and b"[Perf] %u exit id=" in raw
         assert preview["candidate"]["build_stamp"] == contract.EXIT_REVIEW_BUILD[1]
         assert preview["recorder"] == 5 and preview["source"] == contract.EXIT_REVIEW_SOURCE
-        assert preview["pairs"] == preview["reset"]["count"] == 0
+        assert preview["reset"]["count"] == 0
+        assert preview["pairs"] == (10 if scope == "c02" else 0)
+        if scope == "c02":
+            assert preview["prior"] == contract.C02_PRIOR and preview["generations_per_boot"] == 3
         assert len(preview["items"]) == preview["max_attempts"] == preview["observers"] == 1
     assert not list(tmp_path.iterdir())
 
@@ -329,7 +339,7 @@ def test_c01_v5_pin_is_exclusive_even_with_matching_stamp(monkeypatch):
     plan = contract.inhibited_plan(image, c01=True)
     assert plan["admitted"] and plan["recorder"] == 5 and plan["source"] == contract.EXIT_REVIEW_SOURCE
     assert contract.service_image_allowed(image["sha256"], c01=True)
-    for changed in (dict(image, sha256=contract.C02_IMAGE), dict(image, build_stamp=contract.C02_STAMP)):
+    for changed in (dict(image, sha256=contract.V4_IMAGE), dict(image, build_stamp=contract.V4_STAMP)):
         assert not contract.inhibited_plan(changed, c01=True)["reviewed_image"]
     for key in ("INHIBITED", "C02", "C03", "C04", "D12"):
         with monkeypatch.context() as patch:
@@ -339,7 +349,8 @@ def test_c01_v5_pin_is_exclusive_even_with_matching_stamp(monkeypatch):
             patch.setattr(contract, "C01_PARENT", None)
             args = {} if key == "INHIBITED" else {"c02": True} if key == "C02" else {"app_scope": key.lower()}
             other = contract.qualification_plan(image, **args)
-            assert not other["admitted"] and not other["reviewed_image"]
+            assert other["admitted"] is (key == "C02")
+            assert other["reviewed_image"] is (key == "C02")
 
 
 @pytest.mark.parametrize("change", ["application", "unrelated", "tagged", "merge"])

@@ -430,20 +430,19 @@ def inhibited_observer_preflight(commit, checkout):
     image = sha_bytes(git_bytes(development, commit + ":firmware/artifacts/LabCraft_firmware.bin"))
     if image not in monitored_images():
         raise ValueError("Unexpected CP2102 preflight image")
-    c01 = image == C01_IMAGE
-    powered = image == C02_IMAGE
     apps = [scope for scope in APP_CASES if app_parent(scope) is not None]
-    parent = C01_PARENT if c01 else C02_PARENT if powered else INHIBITED_PARENT
-    if apps:
-        if len(apps) != 1 or not powered:
-            raise ValueError("Conflicting CP2102 trial")
-        check_inhibited_source(development, commit, git_text, git_bytes, app_scope=apps[0])
-    elif parent is None:
-        if any(pin is not None for pin in (C01_PARENT, C02_PARENT, INHIBITED_PARENT)):
-            raise ValueError("Conflicting CP2102 trial")
-        check_inhibited_stage(development, commit, git_text, c01=c01, powered=powered)
+    pins = [scope for scope, pin in (("c01", C01_PARENT), ("c02", C02_PARENT),
+                                     ("pair", INHIBITED_PARENT)) if pin is not None] + apps
+    if not pins:
+        check_inhibited_stage(development, commit, git_text, c01=image == C01_IMAGE, app=image == V4_IMAGE)
     else:
-        check_inhibited_source(development, commit, git_text, git_bytes, c01=c01, c02=powered)
+        # C01 and C02 use identical bytes. Only an exclusive pin selects the workflow.
+        scope = pins[0]
+        expected = V4_IMAGE if apps else INHIBITED_IMAGE if scope == "pair" else C01_IMAGE
+        if len(pins) != 1 or image != expected:
+            raise ValueError("Conflicting CP2102 trial")
+        check_inhibited_source(development, commit, git_text, git_bytes, c01=scope == "c01",
+                               c02=scope == "c02", app_scope=scope if apps else None)
     return dict(commit=commit, adapter=probe_debug_adapter(PRINT_PYTHON))
 
 

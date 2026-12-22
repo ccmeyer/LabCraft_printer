@@ -881,8 +881,9 @@ the separate C01 and C02 campaigns. See the [offline commands](tools/qualificati
 [HIL-9G](docs/hil_9g_c01.md) prepares one motor-inhibited C01 on the
 [HIL-9F candidate](docs/hil_9f_candidate.md). All six cases still support
 [offline preview and replay](tools/qualification/hil/README.md#pressure-v5-qualification-replay).
-The powered procedures retain their separate v4 prerequisites. No
-previous review transfers to v5.
+[HIL-9I](docs/hil_9i_c02.md) binds the open-air C02 to the verified
+v5 C01 run and its restoration. Later app campaigns retain their v4
+prerequisites.
 
 From the clean image-only bench branch, preview the committed bytes locally with
 
@@ -899,12 +900,12 @@ rehearses a proposed return to ambient during D03. Even successful
 simulations stay on review pending firmware and hardware evidence.
 
 HIL-9B prepares [one monitored D01+D02 session](docs/pi_development_workflow_plan.md#combined-d01-and-d02-on-lc-001)
-on the same v4 image. D12 shares the installation, connection, authorization
+on the historical v4 image. D12 shares the installation, connection, authorization
 and restoration. It excludes D03. Preview the fixed sequence locally with
 `--d12-candidate`. The proposed 5 psi maximum requires fixture review.
 
 HIL-8H adds the [separate C03 and C04 app qualifications](docs/pi_development_workflow_plan.md#standalone-pressure-v4-apps-on-lc-001).
-Use these additional previews to check that powered sessions stay closed on v5.
+Use these additional previews to check that C03, C04 and D12 stay closed on v5.
 
 ```powershell
 .\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host offline.invalid --run-id ([guid]::NewGuid().ToString()) --c03-candidate $candidate --dry-run
@@ -912,10 +913,10 @@ Use these additional previews to check that powered sessions stay closed on v5.
 .\env\Scripts\python.exe tools\run_timed_safe_pilot.py --pi-host offline.invalid --run-id ([guid]::NewGuid().ToString()) --d12-candidate $candidate --dry-run
 ```
 
-On the unpinned v5 stage, only C01 should show `reviewed_image: true`.
+On the unpinned v5 stage, only C01 and C02 should show `reviewed_image: true`.
 All five should show `admitted: false`. Production on integration remains
-ineligible. Only a separately approved bench child may pin C01. The
-powered previews must remain closed even after that pin.
+ineligible. A separately approved bench child may pin exactly one case.
+The other case must refuse that child as an image-only stage.
 See the [C01 procedure](docs/pi_development_workflow_plan.md#c01-on-lc-001)
 before requesting any access. [HIL-8E.5a](docs/hil_8e5a_restoration.md)
 checks candidate history through the last SAFE and verifies v1.3.1
@@ -927,7 +928,7 @@ corrected the startup diagnostic check. [HIL-8E.7c](docs/hil_8e7c_c02.md)
 bound the v3 repeat to the passive C01 restoration at revision 748.
 That repeat failed on a rejected pressure sample. The
 [C02 procedure](docs/pi_development_workflow_plan.md#c02-on-lc-001)
-requires a reviewed v4 C01 predecessor and a fresh attended grant.
+requires the reviewed v5 C01 predecessor and a fresh attended grant.
 The [shutdown venting rule](docs/hil_8e7g_c02.md#c02-shutdown-venting-note)
 records a single verified print rebound as a note. The v4 capture passes
 offline under this rule. The spike investigation is closed. The original
@@ -5244,9 +5245,9 @@ short window of readings around the shutdown vent commands.
 vacuum exit. The current build checks the v5 header, rejection,
 shutdown, EXIT, peak and end markers and excludes
 them from other profiles. Only the reviewed v5 build can proceed to
-[C01](docs/pi_development_workflow_plan.md#c01-on-lc-001) with a separate
-pin and operator grant. The [C02](docs/pi_development_workflow_plan.md#c02-on-lc-001)
-prerequisite still refers to the earlier v4 session.
+[C01](docs/pi_development_workflow_plan.md#c01-on-lc-001) or
+[C02](docs/pi_development_workflow_plan.md#c02-on-lc-001). Each needs a separate
+pin and operator grant. C02 checks the preceding C01 journal on the same Pi boot.
 
 The ignored output is `firmware/artifacts/pressure/LabCraft_firmware_pressure.bin`. For the M1B.3A variant use
 

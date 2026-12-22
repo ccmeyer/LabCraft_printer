@@ -104,10 +104,10 @@ def review(data, *, image, case, boot, runs, regulator_session=None):
     return dict(**result, case=case, boot=boot, status="review", physical_qualification=False)
 
 
-def passive(data, build, boot, runs):
+def decode_qualification(data, build, boot, runs, *, c02):
     """The supervisor supplies the verified installation and UART identities."""
-    require(type(data) is bytes and build == contract.EXIT_REVIEW_BUILD, "Wrong passive Pressure v5 build")
-    return _decode(data, build, "C01", boot, runs, None)
+    require(type(data) is bytes and build == contract.EXIT_REVIEW_BUILD, "Wrong qualification Pressure v5 build")
+    return _decode(data, build, "C02" if c02 else "C01", boot, runs, None)
 
 
 def _decode(data, build, case, boot, runs, regulator_session):
