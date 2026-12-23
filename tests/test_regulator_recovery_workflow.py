@@ -87,7 +87,8 @@ def test_operator_regulator_recovery(recovery_app, current, regulator, reason, f
         components.model.machine_model.handle_home_complete()
 
     def confirm(action):
-        assert button.text() == action
+        driver.app.processEvents()
+        assert button.isVisible() and button.isEnabled() and button.text() == action
         before = list(writes)
         driver.click_with_message_boxes(button, [("Regulator recovery", QMessageBox.No)])
         assert writes == before
@@ -95,6 +96,7 @@ def test_operator_regulator_recovery(recovery_app, current, regulator, reason, f
         assert len(writes) == len(before) + 1
         return writes[-1]
 
+    assert view.regulator_recovery_bar.isHidden()
     feed(status(FAULT))
     assert board.regulator_motion_fault["current_session"] is current
     banner = view.regulator_recovery_label
@@ -104,6 +106,8 @@ def test_operator_regulator_recovery(recovery_app, current, regulator, reason, f
 
     feed(_ack(mfr.CLEAR_ACK, receipt))
     assert board.regulator_recovery_state == "clear_pending"
+    driver.app.processEvents()
+    assert not button.isVisible()
     assert not board.request_regulator_recovery()
     feed(status(CLEARED, receipt + 1))
     assert board.regulator_recovery_state == "clear_pending"
@@ -115,6 +119,8 @@ def test_operator_regulator_recovery(recovery_app, current, regulator, reason, f
     feed(status(HOMING, receipt, attempt))
     feed(status(IDLE, receipt, attempt + 1))
     assert board.regulator_recovery_state == "homing" and banner.isVisible()
+    driver.app.processEvents()
+    assert not button.isVisible()
     assert not board.resume_commands() and not board.print_droplets(1)
     if timeout:
         # Withhold the matching completion through the deadline, then deliver it late.
@@ -126,6 +132,7 @@ def test_operator_regulator_recovery(recovery_app, current, regulator, reason, f
     driver.app.processEvents()
     if timeout:
         assert banner.isVisible() and board.regulator_recovery_state == "unavailable"
+        assert not button.isVisible()
         assert board.regulator_motion_fault and not board.request_regulator_recovery()
         assert not board.resume_commands() and not board.print_droplets(1)
     else:

@@ -23,7 +23,8 @@ class RegulatorRecoveryBar(QtWidgets.QToolBar):
         self.button = QtWidgets.QPushButton(self)
         self.button.clicked.connect(self._confirm)
         self.addWidget(self.label)
-        self.addWidget(self.button)
+        # The toolbar reapplies the action's visibility when it lays out its widgets.
+        self._button_action = self.addWidget(self.button)
         self.hide()
 
     @QtCore.Slot(str)
@@ -50,7 +51,7 @@ class RegulatorRecoveryBar(QtWidgets.QToolBar):
             f"{report['failure_reason'].capitalize()}. {instructions[state]}"
         )
         self.button.setText("Clear Queue" if state == "clear_required" else "Rehome Regulators")
-        self.button.setVisible(state in ("clear_required", "home_required"))
+        self._button_action.setVisible(state in ("clear_required", "home_required"))
         self.show()
 
     def _confirm(self):
