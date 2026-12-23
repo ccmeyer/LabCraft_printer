@@ -134,7 +134,7 @@ The native formatter matched the nine D03 fixture lines including
 counter and clock wrap. All six synthetic layouts decoded against the
 actual image. The previous and current parsers produced identical
 results on 15 archived v4 generations, including the C02 rejection.
-See the [replay guide](../tools/qualification/hil/README.md#offline-pressure-v5)
+See the [replay guide](../tools/qualification/hil/recordings.md#offline-pressure-v5)
 and external workstation folder `LabCraft-verification/HIL-9E-20261221-182900`.
 Only the Production binary is tracked. Roll back by reverting this
 milestone with that binary. There was no deployment.

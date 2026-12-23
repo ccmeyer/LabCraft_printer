@@ -7,7 +7,7 @@ Follow it before editing `VERSION`, `CHANGELOG.md`, `releases/latest.json`, or
 
 ## Core Rules
 
-- Never move, delete, or retarget an existing release tag.
+- Never move, delete, or retarget a published release tag. See [recovery notes](#recovery-notes) for an unpublished local tag.
 - Do not advertise a release tag in `releases/latest.json` until that tag exists
   or will be pushed before the branch that advertises it.
 - Keep `stable` for deployed stable app releases only.
@@ -23,8 +23,50 @@ Follow it before editing `VERSION`, `CHANGELOG.md`, `releases/latest.json`, or
 - Run `.\env\Scripts\python.exe tools\validate_release_metadata.py` before
   tagging any release metadata commit. After creating tags, run it again with
   `--check-tags` before pushing.
-- Run the focused updater tests for metadata/updater-only releases and the full
-  Python suite before tagging a new release candidate or promoting stable.
+- Run focused updater tests during release preparation. Complete the
+  [release inventory](#release-test-coverage) before tagging or promotion.
+
+## Release test coverage
+
+Before tagging a release candidate or shipping to users, account for the
+complete test inventory on the candidate. Use the same inventory for a
+stable promotion or hotfix. During development use the [focused test table](../AGENTS.md#choose-tests-by-consequence).
+Record the revision, configuration, results and any skipped or blocked checks
+in the existing release evidence. Reuse prior evidence only where the tested
+inputs, environment and claim still match. A required missing result remains
+open. Explain any inapplicable groups.
+
+1. Run the default Python suite and the opt-in groups below. Check collection,
+   failures and skips. Include the [optimizer fixtures](application.md#optimizer-qualification)
+   via `LABCRAFT_OPTIMIZER_FIXTURE_ROOT` for real-file coverage.
+2. Run the [SIL suites](sil_virtual_workflow_operator_runbook.md#choosing-a-manual-lane),
+   including applicable matrices and explorations outside pytest. Check relevant
+   target-Pi workflows and compare performance on equivalent hosts.
+3. Include firmware host and target checks, exact artifacts and applicable
+   [machine qualifications](qualification.md). Use the [Pi procedures](pi_development.md)
+   for authorized operations. The release checklist confers no hardware access.
+4. Exercise installation, updates, [rollback and data recovery](machine_data_update_and_rollback_runbook.md).
+   Verify metadata, bundles and tags using the steps for this release below.
+
+From the Windows checkout run each group separately so failures and omissions
+remain visible. Use the actual [verified external dataset](windows_worktrees.md#historical-recording-replays)
+for the final command. Keep the explicit `tests` target. Allow at least
+15 minutes for a full-suite process.
+
+```powershell
+.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','-rs')
+.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests','--run-analysis-pipeline','-m','analysis_pipeline')
+.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests','--run-sil-lifecycle','-m','sil_lifecycle')
+.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests','--run-sil-regression','-m','sil_regression')
+.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests','--run-sil-stress','-m','sil_stress')
+.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests','-m','historical_replay',
+  '--historical-fixture-root','C:\LabCraft-test-data\historical-v1')
+```
+
+The default run alone omits these five opt-in groups. The command lists in
+release manifests record what was actually run. Use the complete evidence
+when making a release decision.
+
 
 ## Release Metadata Contract
 
@@ -254,10 +296,9 @@ new RC such as `v1.2.0-rc.7`.
    release manifest channel: release_candidate
    ```
 
-6. Validate before tagging.
+6. Complete the [release inventory](#release-test-coverage) and validate metadata.
 
    ```powershell
-   .\env\Scripts\python.exe -m pytest -q
    .\env\Scripts\python.exe tools\validate_release_metadata.py
    git diff --check
    Get-ChildItem releases\*.json | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json | Out-Null }
@@ -316,7 +357,7 @@ for example to advertise a newer release candidate or RC series.
    }
    ```
 
-4. Run focused validation.
+4. Run the focused checks below and complete the [release inventory](#release-test-coverage).
 
    ```powershell
    .\env\Scripts\python.exe -m pytest -q tests/test_update_and_restart.py tests/test_app_update_request.py tests/test_update_window.py
@@ -382,12 +423,7 @@ updater fixes.
    Get-ChildItem releases\*.json | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json | Out-Null }
    ```
 
-5. Run the full Python suite before advancing `stable` if the hotfix touches
-   shared app behavior.
-
-   ```powershell
-   .\env\Scripts\python.exe -m pytest -q
-   ```
+5. Complete the [release inventory](#release-test-coverage) for this hotfix.
 
 6. Commit, tag, and push.
 
@@ -443,10 +479,9 @@ example `v1.2.0`.
    releases/v1.2.0.json rollback_version: previous stable, for example v1.1.18
    ```
 
-3. Run full validation.
+3. Complete the [release inventory](#release-test-coverage) and validate metadata.
 
    ```powershell
-   .\env\Scripts\python.exe -m pytest -q
    .\env\Scripts\python.exe tools\validate_release_metadata.py
    git diff --check
    Get-ChildItem releases\*.json | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json | Out-Null }
@@ -626,15 +661,8 @@ After creating release tags locally and before pushing them:
 .\env\Scripts\python.exe tools\validate_release_metadata.py --check-tags
 ```
 
-Use the full Python suite before tagging RCs, final releases, or stable releases
-that include app behavior changes:
-
-```powershell
-.\env\Scripts\python.exe -m pytest -q
-```
-
-If firmware files are changed, read `firmware/AGENTS.md` and run the firmware
-validation command required there before tagging.
+Check the [complete release inventory](#release-test-coverage) before tagging.
+Keep a record of which revision each result covers.
 
 Manual metadata sanity checks:
 

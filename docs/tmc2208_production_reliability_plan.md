@@ -190,7 +190,7 @@ Route a latched home fault through [Orchestrator.cpp](../firmware/Core/Src/Orche
 
 **Implemented and tested locally.** [The motion policy](../firmware/Core/Inc/RegulatorMotionPolicy.h) checks timer and interrupt enablement and advancing STEP counts. The provisional stall window is the greater of 100 ms and four rounded-up step periods. Deliberate pauses, direction changes and print quiet intervals start a fresh window when stepping restarts. Reset and vacuum positioning require an accepted move, successful termination, matching step counts and endpoint, an idle drive and a released home input. A stationary request must already be idle with that input released. Regulator homing requires stable release after the existing final backoff. Travel allowances are unchanged.
 
-The controller latches the first failure and blocks commands, new pulses and resume. The app stops the array even during a pending soft stop. Only confirmed prior work in the current session can receive completion credit. The interrupted well remains uncertain. The [operator procedure](../README.md#when-a-regulator-stops) requires separate confirmations for queue clear and regulator homing. Recovery never restarts printing. The full machine home remains invalid.
+The controller latches the first failure and blocks commands, new pulses and resume. The app stops the array even during a pending soft stop. Only confirmed prior work in the current session can receive completion credit. The interrupted well remains uncertain. The [operator procedure](print_recovery.md#when-a-regulator-stops) requires separate confirmations for queue clear and regulator homing. Recovery never restarts printing. The full machine home remains invalid.
 
 **Negotiated protocol v1.** The owner authorized the firmware and app parsing changes for this milestone. Existing framing, checksums and normal queued commands are unchanged.
 
@@ -226,7 +226,7 @@ The comparison delay exceeds twice the observed five-count lag on each channel. 
 
 An invalid sample or one older than 20 ms immediately inhibits pressure-driven stepping and dispensing on that channel. Three fresh conversions allow transient recovery. Persistent bad readings latch after 150 ms. Only a fresh, in-range downward step from above 1,725 to at least 1,550 during the first 100 ms of a commanded and asserted vent can exceed the normal slew check. Communication, status bits, rails, upward spikes, overpressure and diagnostic range checks remain active. After vent closure, activation or a target change, require at least two distinct fresh in-band conversions newer than that boundary. A second automatic limit home before recovery is a fault.
 
-**Operator and evidence.** Use the [3B recovery procedure](../README.md#when-a-regulator-stops). The owner authorized ten additional reasons in byte 4 (zero-based) of the existing 31-byte v1 status. The app shows the first observation in the fault message, recovery bar and interrupted array audit. Commands and operator confirmations are unchanged.
+**Operator and evidence.** Use the [3B recovery procedure](print_recovery.md#when-a-regulator-stops). The owner authorized ten additional reasons in byte 4 (zero-based) of the existing 31-byte v1 status. The app shows the first observation in the fault message, recovery bar and interrupted array audit. Commands and operator confirmations are unchanged.
 
 | Reason | Controller observation |
 | --- | --- |
@@ -730,7 +730,7 @@ handlers, retry policy, heartbeat monitoring and 2.5 s timeout are unchanged.
   52 callbacks past the silence timeout without losing the link or allowing
   premature dispatch. These are Windows results. The checksum lookup table
   matches the original bitwise calculation and existing wire vectors.
-- Use [the receive diagnostics](../README.md#mcu-receive-diagnostics) to compare read
+- Use [the receive diagnostics](application.md#mcu-receive-diagnostics) to compare read
   timing, rejected bytes, validated traffic, callback backlog and UI heartbeat.
   Snapshot counters describe the current reader generation. A read delay can
   include OS scheduling. These observations alone cannot identify a reset.
@@ -977,7 +977,7 @@ the incident ID, matching reader interval and app session. A missing or
 mismatched capture leaves an explicit gap. The export carries the app
 version, verified launch identity when available, UI and reader timing,
 calibration references and reported valve starts and completions. Missing
-receipts remain unknown. See the [support bundle guide](../README.md#reading-a-reset-or-connection-loss-bundle)
+receipts remain unknown. See the [support bundle guide](application.md#reading-a-reset-or-connection-loss-bundle)
 for interpretation, privacy limits, storage caps and pending writes.
 
 **Windows verification.** All 452 distinct selected cases passed with no

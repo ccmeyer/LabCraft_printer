@@ -11,7 +11,7 @@ hardware run, firmware probe, protocol change or release approval is involved.
 
 ## Coverage
 
-The [audit command](../tools/qualification/hil/README.md#diagnostic-coverage)
+The [audit command](../tools/qualification/hil/coverage.md#diagnostic-coverage)
 checks the [100-row inventory](hil_1_inventory.csv) against the compiled-profile
 guards in the source registry, current SAFE sets and active manifest consumers.
 It found 61 shared and 39 Developer-only descriptors. The 25 active manifests

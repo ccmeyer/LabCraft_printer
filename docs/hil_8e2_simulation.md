@@ -1,6 +1,6 @@
 # HIL-8E.2 | Powered pair in simulation
 
-**Offline only.** The [HIL simulator](../tools/qualification/hil/README.md#two-test-sessions-in-simulation)
+**Offline only.** The [HIL simulator](../tools/qualification/hil/rehearsals.md#two-test-sessions-in-simulation)
 now accepts `powered-v1`. It exercises the proposed C03 then C04 session.
 A pass verifies the host decisions against simulated inputs. The Pi has no
 powered pair command, grant or reset permission. Use separate attended

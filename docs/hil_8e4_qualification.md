@@ -34,7 +34,7 @@ bench checkout with the original, verified release.
 ## What one grant covers
 
 Use the [C01 procedure](pi_development_workflow_plan.md#c01-on-lc-001)
-and [offline previews](../README.md#multi-candidate-safe-pilot). The
+and [offline previews](pi_profiles.md#multi-candidate-safe-pilot). The
 [timed runner](../tools/run_timed_safe_pilot.py) passes the original
 released-state digest and fresh confirmation through the
 [Windows wrapper](../tools/run_pi_development_firmware.ps1). The

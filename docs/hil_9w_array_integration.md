@@ -79,7 +79,7 @@ The tests use synthetic machine status and disposable files. They cannot
 verify actual travel, grip, liquid delivery, memory usage on the device
 or electrical timing. D04/D05 require separate physical evidence. See the
 [batching assessment](hil_9s_tracked_resources.md) and
-[operator recovery notes](../README.md#print-array-pause-and-queue-clear-safety).
+[operator recovery notes](print_recovery.md#print-array-pause-and-queue-clear-safety).
 
 To undo the entire local integration, revert the HIL-9W rehearsal commit
 including its matching Production artifact, then `397d854e` and

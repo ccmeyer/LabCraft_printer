@@ -64,7 +64,7 @@ completed idle status. Clear and repeated idle at the old sequence
 remain insufficient. No extra command is generated to prove recovery.
 
 The [main window and experiment editor](../FreeRTOS-interface/View.py)
-describe three states. See [operator instructions](../README.md#review-an-interrupted-plate).
+describe three states. See [operator instructions](print_recovery.md#review-an-interrupted-plate).
 
 | State | Available action |
 | --- | --- |

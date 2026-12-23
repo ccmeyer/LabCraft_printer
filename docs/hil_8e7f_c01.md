@@ -13,7 +13,7 @@ have SHA-256 `ebd9c4cb7843f95cfdb830293a56b75007e95c509adffe3018a8456fbbaee397`
 and stamp `Dec 21 2026 12:40:07`. Rebuilding can change this identity.
 The integration branch retains Production and has no parent pin. The
 bench stage changes only `firmware/artifacts/LabCraft_firmware.bin`.
-Require both [dry runs](../README.md#multi-candidate-safe-pilot) and
+Require both [dry runs](pi_profiles.md#multi-candidate-safe-pilot) and
 follow the [C01 procedure](pi_development_workflow_plan.md#c01-on-lc-001)
 for approvals, preflight, attendance and recovery.
 

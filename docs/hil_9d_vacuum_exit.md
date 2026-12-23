@@ -120,7 +120,7 @@ There is no device rollback.
 
 ## Evidence boundary
 
-[The D03 simulation](../tools/qualification/hil/README.md#d03-vacuum-recovery-replay)
+[The D03 simulation](../tools/qualification/hil/rehearsals.md#d03-vacuum-recovery-replay)
 checks command order and interprets a synthetic record. The existing
 five-sample UART average hides the handoff and Pressure v4 cannot recover
 it. One bounded, session-bound terminal record per EXIT could capture the

@@ -860,7 +860,7 @@ the missing proof. Keep that plate on hold and preserve the entire folder
 and incident records. Never edit the checkpoint or replay the allocation.
 The new rule cannot establish the history of files released by older apps.
 
-See the [operator states](../README.md#review-an-interrupted-plate) and
+See the [operator states](print_recovery.md#review-an-interrupted-plate) and
 [M9B.3 evidence](m9b3_review.md). Exit and plate replacement default to
 Cancel while verification is pending. A normal disconnect keeps the
 original experiment open. Browsing a detached editor draft does not

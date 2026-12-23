@@ -93,7 +93,7 @@ v1–v3 results matched the preceding investigation byte for byte.
 
 Local verification records, binaries exported from the ELF files and
 the synthetic examples are under `LabCraft-verification/HIL-8E7e-148a24ff`
-in the Windows user profile. See the [replay guide](../tools/qualification/hil/README.md#offline-pressure-v4)
+in the Windows user profile. See the [replay guide](../tools/qualification/hil/recordings.md#offline-pressure-v4)
 for the offline checks.
 
 ## Remaining decision

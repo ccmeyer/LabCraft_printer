@@ -2,10 +2,19 @@
 
 ## Operating model
 
-All LabCraft SIL execution is operator-initiated. No scheduler, background
-service, CI job, or calendar cadence starts these workflows. Select a lane
-after reviewing the changed areas, run it explicitly, and retain the emitted
-command and evidence.
+Run workflows explicitly for the task. No scheduler or background process
+starts them. An agent working on a local change can run the affected host
+scenario without another question. Use the [root guidance](../AGENTS.md)
+for shared Pi access and [release coverage](release_process.md#release-test-coverage)
+before shipping. Retain the emitted command and evidence.
+
+| Reference | Use it for |
+| --- | --- |
+| [Interactive app](simulation.md#interactive-hardware-isolated-simulator) | Explore a user path in the real Qt interface. |
+| [Scenario reference](sil_scenarios.md) | Reuse registry entries, fixtures, actions, matrices and seeded exploration. |
+| [Calibration workflows](sil_calibration.md) | Verify storage, reload and dialogs. |
+| [Baselines and probes](sil_performance.md) | Compare equivalent environments and separate warnings from validated limits. |
+| [Pi workflows](sil_pi.md) | Exercise the simulated application on an authorized target. |
 
 The workflow runner constructs the real application with `SimulatedMachine`
 and drives normal Qt controls through QTest. It does not validate firmware,
@@ -36,7 +45,7 @@ an explicit non-dry-run selector starts children.
 | General execution or durability changes | `host_regression` | `host_stress` for sustained effects |
 | Rack, revision history, responsiveness, resource growth, or scalability | `host_stress` | retained visible 384×10 evidence or a separately justified visible run |
 | Pi transport, process isolation, bundle, replay, or Pi-specific environment | `pi_primary` | separately authorized `pi_stress` only for sustained Pi characterization |
-| Release candidate affecting several areas | standard, lifecycle, matrix, exploration, regression, stress | separately authorized `pi_primary`; final default pytest suite |
+| Release to users | standard, lifecycle, matrix, exploration, regression, stress | include applicable Pi workflows and [all release checks](release_process.md#release-test-coverage) |
 
 Changed-source recommendations are advisory and never execute tests:
 
@@ -512,7 +521,8 @@ overlap guard to accommodate an in-repository basetemp.
 
 ## Raspberry Pi safety
 
-Pi execution requires separate authorization for the named host and workload.
+Pi execution requires authorization covering the named host and workload.
+Reuse current authorization when it covers this operation.
 Before access, confirm a clean checkout at the intended branch/commit and run a
 wrapper dry run. The wrapper never updates code, installs packages, changes Pi
 configuration, or cleans artifacts.

@@ -22,7 +22,7 @@ cannot show whether the hardware was asked to start.
 | Stop during that required home | Check before each new worker and signal cancellation to any active worker. A completion event alone cannot establish the reference. Explicit Resume can restart a paused home. Clear or disconnect cancels it. |
 | A real regulator fault | Preserve the fault and its separate recovery procedure. |
 
-See [operator guidance](../README.md#pausing-printer-head-recovery) and
+See [operator guidance](print_recovery.md#pausing-printer-head-recovery) and
 the [firmware map](../firmware/docs/repo_map.md#vacuumgrippervalves).
 The receive interrupt sets flags. The workers check their cancellation
 tokens before opening the vent and before starting the timer. The

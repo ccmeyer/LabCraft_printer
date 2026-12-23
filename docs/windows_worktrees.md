@@ -59,8 +59,9 @@ Setup uses `LABCRAFT_PYTHON313` when supplied to the Codex process. Set it to an
 existing absolute Windows x64 CPython 3.13 executable for a custom installation.
 Otherwise setup uses `%LOCALAPPDATA%\Python\pythoncore-3.13-64\python.exe`.
 It does not install Python or search unrelated interpreters. A missing or
-incompatible interpreter is a blocker. Firmware tasks must additionally run
-setup with `-IncludeFirmware`, as required by `firmware/AGENTS.md`.
+incompatible interpreter is a blocker for environment setup. Use `-IncludeFirmware`
+for firmware implementation and local build validation as described in the
+[firmware guide](../firmware/AGENTS.md#required-local-validation).
 
 The generated TOML is intentional shared project configuration. Each worktree's
 installed `env`, transient build outputs, logs, and test evidence remain
@@ -99,7 +100,9 @@ worktree audits: clean tracked Git status alone does not prove output isolation.
 
 Use distinct fresh SIL sessions for interactive simulation. Keep acceptance
 benchmarks and timing qualifications separate from competing heavy work.
-Allow at least 15 minutes per full-suite process.
+Allow at least 15 minutes per full-suite process. The default run omits opt-in
+groups. See [release coverage](release_process.md#release-test-coverage) for
+the complete inventory.
 
 ## Historical recording replays
 
@@ -152,6 +155,9 @@ datasets must be preserved and replaced by a newly staged external dataset.
 Do not synthesize geometry from expected tail-start labels or lower the gates.
 
 ## Firmware and shared resources
+
+For a [firmware milestone](../AGENTS.md#choose-tests-by-consequence) that
+requires a target build, use the combined command from the worktree root.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File firmware/scripts/run_fw_checks.ps1 -Config Debug

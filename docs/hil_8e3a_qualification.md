@@ -32,7 +32,7 @@ not been merged here. Repeat these checks after integration.
 
 ## What the rehearsal checks
 
-Use the [local commands](../tools/qualification/hil/README.md#rehearse-c01-and-c02).
+Use the [local commands](../tools/qualification/hil/rehearsals.md#rehearse-c01-and-c02).
 The [fixture](../tests/fakes/diagnostic_qualification.py) produces observations.
 The [verifier](../tools/qualification/hil/qualification.py) derives the plan
 independently from the saved inputs. It uses a synthetic image identity,

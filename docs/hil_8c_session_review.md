@@ -6,7 +6,7 @@ separate attended pressure campaign for each action. No new live grant,
 combined workflow or reset authorization is available.
 
 The [HIL-8A design](hil_8a_sessions.md) defines the intended handoff.
-Use the [simulation commands](../tools/qualification/hil/README.md#two-test-sessions-in-simulation)
+Use the [simulation commands](../tools/qualification/hil/rehearsals.md#two-test-sessions-in-simulation)
 for local work. The [live procedure](pi_development_workflow_plan.md)
 continues to govern the printer. The [original checks](hil_8a_session_checks.csv)
 keep their IDs. The findings here apply to the synthetic owner only.

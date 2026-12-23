@@ -16,7 +16,7 @@ are complete on this branch.
 | Firmware, including tracked image | Unchanged from HIL, tree `ef5d7cd7105f96ca181198572cec37927a9c8505` |
 | Tools | Unchanged from HIL, tree `9799d39682f57843d5a7dfeb104815fdd98b15ca` |
 
-Git combined the [operator instructions](../README.md#review-an-interrupted-plate)
+Git combined the [operator instructions](print_recovery.md#review-an-interrupted-plate)
 and the HIL instructions without conflict. The only HIL adjustment in the
 merge was the prepared [release-test update](../tests/test_hil_recovery_boundaries.py).
 It was applied once with Git whitespace cleanup. The saved packet still

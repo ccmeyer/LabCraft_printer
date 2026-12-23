@@ -8,7 +8,7 @@ existing limits. No Pi contact or printer operation occurred.
 
 ## What changed
 
-Use the [v5 preview and replay commands](../tools/qualification/hil/README.md#pressure-v5-qualification-replay)
+Use the [v5 preview and replay commands](../tools/qualification/hil/recordings.md#pressure-v5-qualification-replay)
 to check one candidate against [the batch order](hil_9e_exit_evidence.md#proposed-order).
 The [Windows and Pi contract](../tools/hil_pilot_contract.py) reserves
 SHA-256 `fdec9d56d483e17f7916ed31874b69fed0072e0ebe898b3b78354057d548e58a`.

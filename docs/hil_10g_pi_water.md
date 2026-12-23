@@ -12,7 +12,7 @@ collect hardware evidence, or change firmware. No head or plate is needed.
 
 Use a clean Windows worktree at the exact approved, published rehearsal
 commit. Reserve the shared Pi development checkout. Close other LabCraft
-apps and updater jobs. Follow the [development workflow](../README.md#development-app-against-machine-data)
+apps and updater jobs. Follow the [development workflow](pi_development.md#development-app-against-machine-data)
 with the same host, identity, operator and a fresh external output root
 for each action. Run Status, Sync and Validate in order and check the
 reports. Require the configured LC-001 store and verified released

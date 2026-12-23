@@ -60,7 +60,7 @@ The [existing sustained case](../tools/qualification/app_pressure_report.py#L49)
 Preserve three separate comparisons for M9.
 
 1. Keep the short attended 2149 run with the 2104 result as a reference for individual starts, completion, freshness and spacing. Its normal status traffic is paused.
-2. Keep startup and the sustained app command for status and throughput under load. A host deadline cannot enforce local cancellation after loss of communication. Preserve the distinction from the [attended firmware lease](pi_development_workflow_plan.md#L1337).
+2. Keep startup and the sustained app command for status and throughput under load. A host deadline cannot enforce local cancellation after loss of communication. Preserve the distinction from the [attended firmware lease](pi_development_workflow_plan.md#attended-app-pressure-checks).
 3. Exercise the real tracked array and resume paths with synthetic records first. Correlate run, reader generation, MCU session, command, well, stock and calibration. Compare requested count, starts and verified completions per valve, phase, terminal reason and the saved checkpoint. Reject missing, delayed, contradictory, duplicate-credit and wrong-session outcomes. Preserve uncertainty across reconnects. Use the [M5 verification boundary](tmc2208_production_reliability_plan.md#L673) for attended follow-up. Electrical completion alone cannot establish delivered volume.
 
 ### Diagnostic transport

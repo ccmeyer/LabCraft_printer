@@ -1,5 +1,9 @@
 # Data Analysis Tools
 
+Use the [Windows worktree environment](../../docs/windows_worktrees.md) from the repository root.
+For a local edit run the relevant tests below. For shipment include the full
+[release inventory](../../docs/release_process.md#release-test-coverage).
+
 ## Intended concentration grouping and manual exclusions
 
 The **Grouping & Exclusions...** button in the analysis window controls both

@@ -92,7 +92,7 @@ The pin reading alone cannot establish physical valve movement or cause.
 **Investigation closed.** Record the isolated reading as a shutdown
 venting note. Retain the original result. No further spike investigation,
 regulator change or repeat solely for this observation is planned.
-[C03 and C04 preparation](../tools/qualification/hil/README.md#c03-and-c04-with-pressure-v4)
+[C03 and C04 preparation](../tools/qualification/hil/rehearsals.md#c03-and-c04-with-pressure-v4)
 uses the verified v4 build in simulation.
 
 The archived v4 run completed all 20 timers. Print pressure fell from
@@ -126,7 +126,7 @@ The original journal remains failed. No pass receipt was issued.
 | HIL-8F and HIL-8G `replay.json` SHA-256 | `fbddb65d622e4405a318f6c2951195c3017c00a6c8bab26508c85ad9ad34f8db` |
 
 This decision grants no machine access and covers no other build,
-session or rejected app sample. Keep [C03 and C04](../tools/qualification/hil/README.md#standalone-pressure-v4-simulation)
+session or rejected app sample. Keep [C03 and C04](../tools/qualification/hil/rehearsals.md#standalone-pressure-v4-simulation)
 separate. Require C03 review before C04. Withdrawing the rule also
 withdraws this decision. Retain the historical record.
 

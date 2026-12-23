@@ -79,7 +79,7 @@ single 45-minute session including the ten-minute recovery reserve.
   target 2075, four fresh conversions, reset to position 500, edge counts,
   50 settling waits and successful retirement. The two status streams
   must corroborate timing, peer activity, movement and settled position.
-- Reuse the [offline assessment](../tools/qualification/hil/README.md#pressure-v5-qualification-replay)
+- Reuse the [offline assessment](../tools/qualification/hil/recordings.md#pressure-v5-qualification-replay)
   for the EXIT and shutdown clocks. Check all 36 shutdown visits, reader
   lifetime, recorder costs, zero starts and zero rejected samples. Save
   any timing flags for owner review. Recorded motion and commanded edges
