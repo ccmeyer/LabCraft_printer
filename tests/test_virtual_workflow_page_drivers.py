@@ -6,6 +6,7 @@ import pytest
 from PySide6 import QtCore, QtGui, QtTest, QtWidgets
 import shiboken6
 
+from tests.fakes.fake_qt import workflow_context as _context
 from tools.virtual_workflows.page_drivers import (
     _click_button_with_bounded_retry,
     _qt_dialog_is_visible,
@@ -133,23 +134,6 @@ def test_calibration_result_selection_opens_its_exact_result_set(qapp):
     assert result_sets.currentData() == "set-older"
     assert selected["result"] == "visible-after-set-selection"
     window.close()
-
-
-def _context(qapp, view):
-    return SimpleNamespace(
-        app=qapp,
-        view=view,
-        deadline=SimpleNamespace(
-            remaining_seconds=lambda timeout=None: timeout or 10.0,
-            elapsed_seconds=lambda: 0.0,
-        ),
-        pump_events=qapp.processEvents,
-        dialogs=[],
-        action_results=[],
-        closed=False,
-        application_session_id=None,
-        record_event=lambda *args, **kwargs: None,
-    )
 
 
 def test_qtest_driver_clicks_only_visible_enabled_controls(qapp):

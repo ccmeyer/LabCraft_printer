@@ -1308,10 +1308,13 @@ def test_rack_review_invalidated_during_prompt(rig):
 
 def test_no_hardware_application_roundtrip(qapp, tmp_path, monkeypatch):
     import ApplicationComposition as composition
+    import View
     from hardware.profile import CURRENT_PROFILE
     from simulation import (SIMULATED_PORT, SimulationConfig, SimulationTimingPolicy,
                             make_simulated_machine_factory)
     from test_safe_application_construction import _wait_until
+    from tests.fakes.fake_qt import workflow_context
+    from tools.virtual_workflows.page_drivers import MachineControlsDriver
 
     monkeypatch.setattr("View.MainWindow.popup_message", lambda *args: None)
     dependencies = composition.simulation_dependencies(
@@ -1324,11 +1327,15 @@ def test_no_hardware_application_roundtrip(qapp, tmp_path, monkeypatch):
     errors = []
     c.error_occurred_signal.connect(lambda title, text: errors.append((title, text)))
     try:
+        components.view.show()
+        qapp.processEvents()
+        context = workflow_context(qapp, components.view)
+        context.model, context.machine = model, m
+        controls = MachineControlsDriver(context)
         assert c.connect_machine(SIMULATED_PORT)
         _wait_until(qapp, model.machine_model.is_connected)
-        c.toggle_motors()
-        c.home_machine()
-        _wait_until(qapp, m.check_if_all_completed)
+        controls.enable_motors()
+        controls.home_motors()
         rack = model.rack_model
         head = PrinterHead(StockSolution("water", "Water", 1, "x"))
         rack.update_slot_with_printer_head(0, head)
@@ -1343,7 +1350,6 @@ def test_no_hardware_application_roundtrip(qapp, tmp_path, monkeypatch):
         assert rack.slots[0].printer_head is head
         assert m.ser is None and not c.rack_recovery_required()
         c._rack_storage().reserve(0, head, None)
-        import View
         box = components.view.rack_box
         box.update_gripper()
         assert not box.review_rack_button.isHidden()
@@ -1363,12 +1369,16 @@ def test_no_hardware_application_roundtrip(qapp, tmp_path, monkeypatch):
         View.QtCore.QTimer.singleShot(0, lambda: choose("Securely held"))
         box.review_rack_button.click()
         assert box.gripper_label.text() == "Home required" and m.check_if_all_completed()
-        assert c.home_machine(), errors
-        _wait_until(qapp, m.check_if_all_completed)
+        controls.home_motors()
         assert c.rack_recovery_required() and rack.gripper_printer_head is None, errors
-        assert not box.return_reviewed_button.isHidden()
-        assert c.return_reviewed_head(lambda *args: True), errors
+        before = m.command_queue.command_number
+        title = "Return head with unverified contents"
+        controls.click_with_message_boxes(box.return_reviewed_button, [(title, View.QMessageBox.Cancel)])
+        assert c.rack_recovery_required() and m.command_queue.command_number == before
+        controls.click_with_message_boxes(box.return_reviewed_button, [(title, View.QMessageBox.Yes)])
         _wait_until(qapp, m.check_if_all_completed)
+        returned = {cmd.command_type for cmd in m.command_queue.completed if cmd.command_number > before}
+        assert "OPEN_GRIPPER" in returned and returned.isdisjoint(fw.DISPENSE_COMMAND_TYPES)
         assert not c.rack_recovery_required() and rack.gripper_printer_head is None, errors
         assert not rack.slots[0].confirmed
         assert box.review_rack_button.isHidden()

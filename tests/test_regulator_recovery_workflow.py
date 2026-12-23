@@ -10,7 +10,7 @@ import Machine_FreeRTOS as mfr
 from hardware.profile import CURRENT_PROFILE
 from test_recovery_reader_boundaries import _ack, _connect_fake_reader
 from test_serial_reader import _frame, _tlv
-from test_virtual_workflow_page_drivers import _context
+from tests.fakes.fake_qt import workflow_context
 from tools.virtual_workflows.page_drivers import MachineControlsDriver
 from View import MainWindow
 
@@ -37,7 +37,7 @@ def recovery_app(qapp, tmp_path, monkeypatch):
         board._transport_capabilities = mfr.REQUIRED_TRANSPORT_CAPS | mfr.TRANSPORT_CAP_REGULATOR_MOTION
         board._regulator_session = SESSION
         components.model.machine_model.connect_machine()
-        yield components, feed, MachineControlsDriver(_context(qapp, components.view))
+        yield components, feed, MachineControlsDriver(workflow_context(qapp, components.view))
     finally:
         board._cancel_pending_acks()
         board._regulator_timer.stop()
