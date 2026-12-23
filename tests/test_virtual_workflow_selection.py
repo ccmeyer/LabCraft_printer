@@ -335,10 +335,12 @@ def test_design_sizing_suggests_editor_and_uploaded_row_workflows():
     }
 
 
-def test_calibration_results_suggest_post_completion_diagnostics():
-    result = recommend_changed_paths(
-        ["FreeRTOS-interface/CalibrationClasses/CharacterizationResults.py"]
-    )
+@pytest.mark.parametrize(
+    "source",
+    ["CalibrationClasses/CharacterizationResults.py", "CalibrationCandidate.py"],
+)
+def test_calibration_results_suggest_post_completion_diagnostics(source):
+    result = recommend_changed_paths([f"FreeRTOS-interface/{source}"])
     assert any(
         row["capability_id"] == "calibration.post_completion_diagnostics"
         and "print_array_smoke_24_v1" in row["scenario_ids"]

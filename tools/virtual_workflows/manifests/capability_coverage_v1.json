@@ -95,7 +95,13 @@
       "required_verification_layers": ["contract", "host_sil"],
       "active_scenario_ids": ["print_array_smoke_24_v1"],
       "required_assertion_ids": ["calibration.post_completion_diagnostics_available"],
-      "related_source_areas": ["FreeRTOS-interface/View.py", "FreeRTOS-interface/CalibrationClasses/View.py", "FreeRTOS-interface/CalibrationClasses/CharacterizationResults.py", "FreeRTOS-interface/Model.py"],
+      "related_source_areas": [
+        "FreeRTOS-interface/View.py",
+        "FreeRTOS-interface/CalibrationClasses/View.py",
+        "FreeRTOS-interface/CalibrationClasses/CharacterizationResults.py",
+        "FreeRTOS-interface/CalibrationCandidate.py",
+        "FreeRTOS-interface/Model.py"
+      ],
       "limitations": ["The host SIL uses a synthetic full calibration; trajectory-aware Recheck dispatch remains focused Qt integration coverage and no physical camera, pressure, or droplet behavior is claimed."],
       "max_evidence_age_days": 2
     },
