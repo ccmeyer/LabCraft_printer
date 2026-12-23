@@ -14,7 +14,44 @@ CHECKS = {
 }
 
 
+def setup_prompt(request, nonce):
+    """The physical fixture is known before the disposable application plan exists."""
+    fixture = dict(head=d04_fixture.SLOT_HEAD, water=dict(
+        load_ul=d04_fixture.LOAD_UL, drop_nl=d04_fixture.DROP_NL, basis=d04_fixture.PHASE))
+    return dict(session=request["windows_transaction_id"], operator=request["operator"],
+                reviewer=request["operator"], authority=digest(request), fixture=fixture,
+                stage="fixture", checks=list(CHECKS["fixture"]), nonce=nonce)
+
+
+def review_setup(request, reviewer, monitor):
+    prompt = setup_prompt(request, secrets.token_hex(16))
+    answer = reviewer.review(prompt, monitor)
+    monitor()
+    if answer is None:
+        return None
+    require(prompt == setup_prompt(request, prompt["nonce"]) and digest(answer) == digest(_expected(prompt)),
+            "Invalid Water fixture observation")
+    return dict(nonce=prompt["nonce"], answer=answer)
+
+
+def verify_setup(grant):
+    """Match the actual prepared head and load before reserving the rack."""
+    setup = grant["setup"]
+    prompt = setup_prompt(grant["request"], setup["nonce"])
+    actual = grant["development"]
+    fixture = prompt["fixture"]
+    require(setup["nonce"] and digest(setup["answer"]) == digest(_expected(prompt))
+            and prompt["session"] == grant["session"] and prompt["operator"] == grant["reviewer"]
+            and actual["head"] == fixture["head"]
+            and all(actual["water"][k] == v for k, v in fixture["water"].items()),
+            "Different Water setup or operator decision")
+    return prompt
+
+
 def prompt_for(grant, stage, nonce):
+    if stage == "fixture" and "setup" in grant:
+        require(nonce == grant["setup"]["nonce"], "Different fixture question")
+        return verify_setup(grant)
     return dict(session=grant["session"], operator=grant["operator"], authority=digest(grant),
                 **({"reviewer": grant["reviewer"]} if "reviewer" in grant else {}),
                 fixture=grant["development"], stage=stage, checks=list(CHECKS[stage]), nonce=nonce)
@@ -94,7 +131,9 @@ class Confirmations:
             require(not self.busy and next(self.stages, None) == stage, "Unexpected D04 operator prompt")
             self.busy = True
             self.worker.check()
-            prompt = prompt_for(self.grant, stage, secrets.token_hex(16))
+            nonce = (self.grant["setup"]["nonce"] if stage == "fixture" and "setup" in self.grant
+                     else secrets.token_hex(16))
+            prompt = prompt_for(self.grant, stage, nonce)
             key = (prompt["session"], stage, json.dumps(prompt, sort_keys=True))
             with locked(self.db):
                 self.worker.permit.check()

@@ -992,8 +992,10 @@ binary-only Water stage and adds UART, predecessor and recovery checks
 for a separately approved bench trial. [HIL-10P](docs/hil_10p_water_pilot.md)
 connects the timed supervisor and Windows replay for a single D04 session
 including D05 observations. The local stage leaves admission closed.
-[HIL-10R.1](docs/hil_10p_water_pilot.md#after-the-hil-10r-refusal) preserves
-the closed pre-installation failure and rechecks D03 before a fresh session.
+[HIL-10R.4](docs/hil_10p_water_pilot.md#after-the-hil-10r-refusal) verifies
+both failed attempts and the inspected restoration. Watch the Pi from launch.
+The two-minute fixture prompt comes before installation. The three later
+prompts still allow 29 seconds each.
 
 For Windows-only D01–D03 simulations, see the
 [dry regulator rehearsals](tools/qualification/hil/README.md#dry-regulator-rehearsals).

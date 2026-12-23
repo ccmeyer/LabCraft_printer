@@ -15,7 +15,9 @@ def check_previous(db, session, boot):
     """Match the exact owner-reviewed D03 exception without creating a pass receipt."""
     require(contract.d03_image_ready() and PRIOR["image"] == contract.EXIT_REVIEW_BUILD[0],
             "Unreviewed D03 image")
-    app_qualification.check_predecessor_report(db, session, boot, dict(profile="d04", prior=PRIOR),
+    # D03 ended on its original release. Water starts on the verified recovery.
+    dry = dict(PRIOR, state=PRIOR["d03_state"])
+    app_qualification.check_predecessor_report(db, session, boot, dict(profile="d04", prior=dry),
                                                contract.EXIT_REVIEW_BUILD)
 
 

@@ -13,6 +13,9 @@ from tools.qualification.hil import inhibited
 
 @pytest.mark.parametrize("case", [None, "boot", "reboot", "modified", "revoked", "later", "absent"])
 def test_final_d03_required_before_water(monkeypatch, case):
+    # Isolate the original dry report from the recovery chain exercised below.
+    monkeypatch.setattr(contract, "water_prior_row", lambda db, boot: db.execute(
+        "SELECT * FROM sessions ORDER BY rowid DESC LIMIT 1").fetchone())
     report = dict(attended_d03=dict(parent=dict(pi_boot="boot")))
     monkeypatch.setattr(contract, "D04_PRIOR", dict(session="d03", grant="grant", report=hil.hil_digest(report)))
     with closing(sqlite3.connect(":memory:")) as db:
@@ -32,15 +35,61 @@ def test_final_d03_required_before_water(monkeypatch, case):
             assert contract.water_predecessor(db, "boot") == hil.hil_digest(report)
 
 
+def _recovered(db, monkeypatch):
+    inspection = dict(session="timeout", recovery="restore")
+    records = (("restore", "closed", {"fixture_inspection": inspection}), ("timeout", "reconciled", {}))
+    monkeypatch.setattr(contract, "D04_RECOVERY",
+                        tuple((key, state, key, hil.hil_digest(report)) for key, state, report in records))
+    for key, state, report in reversed(records):
+        db.execute("INSERT INTO sessions VALUES (?,?,'boot',?,0,?,'release')", (key, key, state, json.dumps(report)))
+    db.executescript("""
+        ALTER TABLE hil_rack_hold_v1 ADD COLUMN clearance;
+        ALTER TABLE inhibited_work_v1 ADD COLUMN state;
+        ALTER TABLE inhibited_work_v1 ADD COLUMN receipt;
+        ALTER TABLE requests ADD COLUMN id;
+        ALTER TABLE requests ADD COLUMN kind;
+        ALTER TABLE requests ADD COLUMN state;
+        CREATE TABLE d04_fixture_inspection_v1(session,recovery,receipt);
+        CREATE TABLE d04_confirmation_v1(session,stage,decision);
+        INSERT INTO d04_confirmation_v1 VALUES('timeout','fixture',NULL);
+        INSERT INTO inhibited_work_v1 VALUES('timeout','interrupted',NULL);
+        INSERT INTO requests VALUES('timeout','candidate-1','candidate','complete');
+        INSERT INTO requests VALUES('restore','close','restore','complete');
+    """)
+    db.execute("INSERT INTO d04_fixture_inspection_v1 VALUES('timeout','restore',?)", (json.dumps(inspection),))
+    db.execute("INSERT INTO hil_rack_hold_v1 VALUES('timeout',?)", (hil.hil_digest(inspection),))
+
+
+def _cancel(db, fault):
+    release = dict(sha256="verified", role="released")
+    item = dict(session="cancel", pi_boot="boot", status="failed", setup_cancelled="owner", item={}, clearance="clear")
+    report = dict(transaction_id="cancel", windows_transaction_id="cancel", action="attended-d04", status="failed",
+                  attended_d04=item, stages=[], firmware_state_before=release, firmware_state_after=release,
+                  unchanged_release_sha256="verified", bench_exit=dict(result=dict(
+                      restored=True, released_state_sha256="verified")))
+    if fault == "changed":
+        report.pop("unchanged_release_sha256")
+    if fault == "touched":
+        report["stages"].append("install")
+    if fault == "unbound":
+        item.pop("setup_cancelled")
+    db.execute("INSERT INTO sessions VALUES ('cancel','owner','boot','closed',0,?,'release')", (json.dumps(report),))
+    db.execute("INSERT INTO inhibited_contact_v1 VALUES('cancel')")
+    if fault == "hold":
+        db.execute("INSERT INTO hil_rack_hold_v1 VALUES('cancel',NULL)")
+
+
 @pytest.mark.parametrize("fault", [
-    None, "binding", "boot", "state", "close_requested", "report", "recovery", "missing", "attendance",
+    None, "cancel", "changed", "unbound", "hold", "touched", "unresolved", "missing-restore", "altered",
+    "inspection", "clearance", "answer", "receipt", "request", "binding", "boot", "state", "close_requested", "report", "recovery", "missing", "attendance",
     "requests", "dfu_permits", "lc001_readbacks", "lc001_watchdog_v1", "inhibited_work_v1",
     "hil_rack_hold_v1", "hil_rack_inspection_v1", "other", "between", "later", "changed-d03", "no-d03",
 ])
 def test_water_refusal_is_read_only_and_exact(monkeypatch, fault):
     d03 = dict(attended_d03=dict(parent=dict(pi_boot="boot")))
     refusal = dict(status="failed", stages=[])
-    monkeypatch.setattr(contract, "D04_PRIOR", dict(session="dry", grant="dry-key", report=hil.hil_digest(d03)))
+    monkeypatch.setattr(contract, "D04_PRIOR", dict(session="dry", grant="dry-key", state="verified",
+                                                     report=hil.hil_digest(d03)))
     monkeypatch.setattr(contract, "D04_REFUSAL", dict(session="spent", grant="key", boot="boot",
                                                      recovery="release", report=hil.hil_digest(refusal)))
     with closing(sqlite3.connect(":memory:")) as db:
@@ -67,8 +116,24 @@ def test_water_refusal_is_read_only_and_exact(monkeypatch, fault):
                 db.execute(f"INSERT INTO {table} VALUES ('spent')")
             db.execute(f"INSERT INTO {table} VALUES ('dry')")
 
+        _recovered(db, monkeypatch)
+        if fault in ("cancel", "changed", "unbound", "hold", "touched"):
+            _cancel(db, fault)
+        changes = {
+            "unresolved": "UPDATE sessions SET state='recovery-required' WHERE id='timeout'",
+            "missing-restore": "DELETE FROM sessions WHERE id='restore'",
+            "altered": "UPDATE sessions SET report='{}' WHERE id='restore'",
+            "inspection": "DELETE FROM d04_fixture_inspection_v1",
+            "clearance": "UPDATE hil_rack_hold_v1 SET clearance=NULL",
+            "answer": "UPDATE d04_confirmation_v1 SET decision='yes'",
+            "receipt": "UPDATE inhibited_work_v1 SET receipt='work'",
+            "request": "DELETE FROM requests WHERE session='restore'",
+        }
+        if fault in changes:
+            db.execute(changes[fault])
+        reject = fault not in (None, "cancel")
         db.execute("PRAGMA query_only=ON")
-        if fault:
+        if reject:
             with pytest.raises(ValueError):
                 contract.water_predecessor(db, "boot")
         else:
@@ -77,7 +142,7 @@ def test_water_refusal_is_read_only_and_exact(monkeypatch, fault):
         db.execute("PRAGMA query_only=OFF")
         add("new", "fresh", {}, state="open")
         db.execute("PRAGMA query_only=ON")
-        if fault:
+        if reject:
             from tools.qualification.hil import app_qualification
             with pytest.raises(ValueError):
                 app_qualification.check_predecessor_report(

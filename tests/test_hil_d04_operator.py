@@ -47,6 +47,40 @@ def test_reviewed_route(configured, image, tmp_path, qapp):
     assert not recording["report"]["physical_qualification"]
 
 
+def test_live_setup_times_out_before_installation(qapp, monkeypatch):
+    from tools.qualification.hil import d04_operator
+    request = dict(operator="Test operator", windows_transaction_id="fixture-session")
+    panel = Panel(request["operator"])
+    panel.operator = panel.reviewer
+    now = [0]
+    monkeypatch.setattr(d04_operator, "monotonic", lambda: now[0])
+    ticks = []
+
+    def monitor():
+        if active():
+            now[0] += 60
+            ticks.append(now[0])
+
+    assert d04_confirmations.review_setup(request, panel, monitor) is None
+    assert ticks == [60, 120] and panel.stopped and not panel.index
+
+
+def test_setup_is_bound_to_physical_assignment_and_request():
+    request = dict(operator="Test operator", windows_transaction_id="one")
+    class Reviewer:
+        def review(self, question, monitor):
+            return d04_confirmations._expected(question)
+    setup = d04_confirmations.review_setup(request, Reviewer(), lambda: None)
+    fixture = prompt()["fixture"]
+    grant = dict(request=request, session="one", reviewer=request["operator"], development=fixture, setup=setup)
+    assert d04_confirmations.verify_setup(grant)["stage"] == "fixture"
+    for changed in (dict(session="two"), dict(request=dict(request, operator="different")),
+                    dict(setup=dict(setup, nonce="different")), dict(development=dict(fixture, head="other")),
+                    dict(development=dict(fixture, water=dict(fixture["water"], load_ul=100)))):
+        with pytest.raises(ValueError):
+            d04_confirmations.verify_setup(dict(grant, **changed))
+
+
 def prompt():
     fixture = dict(head=d04_fixture.SLOT_HEAD, water=dict(load_ul=200, drop_nl=10, basis=d04_fixture.PHASE))
     return d04_confirmations.prompt_for(dict(session="session-1", operator="simulated",

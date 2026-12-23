@@ -107,7 +107,10 @@ class Panel:
         mode = "SIMULATION ONLY" if self.operator == "simulated" else "ATTENDED WATER"
         label(f"{mode}    ·    LC-001    ·    {self.reviewer}    ·    {self.session[:8]}")
         label(title).setStyleSheet("font-weight: bold; font-size: 18px")
+        setup = self.operator != "simulated" and prompt.get("stage") == "fixture"
         label(detail)
+        if setup:
+            label("Before flashing. After confirmation stay here for the first gripper opening.")
         boxes = {}
         for key in prompt["checks"]:
             box = boxes[key] = QCheckBox(OBSERVATIONS[key])
@@ -133,13 +136,16 @@ class Panel:
 
         failure = []
         timer = QTimer(dialog)
-        # The existing worker response limit is 30 seconds. Leave time for delivery.
-        until = monotonic() + 29
+        # Only the initial live dialog precedes installation and the worker deadline.
+        until = monotonic() + (120 if setup else 29)
 
         def poll():
             try:
                 monitor()
                 seconds = ceil(until - monotonic())
+                if setup and seconds <= 0:
+                    dialog.reject()
+                    return
                 require(seconds > 0, "Review timed out")
                 remaining.setText(f"{seconds} s left to respond")
             except BaseException as exc:
@@ -158,7 +164,10 @@ class Panel:
         if not accepted:
             return None
         monitor()
-        require(monotonic() < until and digest(prompt) == challenge
+        now = monotonic()
+        if setup and now >= until:
+            return None
+        require(now < until and digest(prompt) == challenge
                 and all(box.isChecked() for box in boxes.values()), "Incomplete or expired review")
         return dict(operator=self.operator, reviewer=self.reviewer, challenge=challenge,
                     checks={key: box.isChecked() for key, box in boxes.items()})

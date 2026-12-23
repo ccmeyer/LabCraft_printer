@@ -50,8 +50,9 @@ machine with drives inhibited. Publication, shared checkout use, helper
 replacement and temporary restrictions require approval.
 
 For this unpinned Water stage, the host-only lock trial checks the exact
-revision on both hosts, CP2102 inventory, last closed D03 journal on the
-same boot, command UART, and restored access with the D03 release digest.
+revision on both hosts, CP2102 inventory, the [reviewed D03 and Water
+history](hil_10p_water_pilot.md#after-the-hil-10r-refusal) on the same boot,
+command UART and restored access with the recovered release digest.
 A refused inventory still attempts verified exit. Preserve the failed
 result and stop on an unresolved exit. The entry check for an eventual
 physical session still requires full replay of the reviewed D03 exception.

@@ -522,7 +522,8 @@ D04_PRIOR = dict(
     grant="ed605d94079421eb4653acbfd4d1bb10fdeee37c5c132cad80714413c2164c67",
     receipt="cdd7877ae0ff09118d91f3a1f34d5beb17c2519fc009e84ae92e4b18c39b3b33",
     replay="1a5d86ce670752824608d73bb7467a2617dcccb79a74520237a9da7516f079e3",
-    state="eb02c85bd52cb1d7ade59b0c725603397b80baf4a7289eec87293542a7733807",
+    d03_state="eb02c85bd52cb1d7ade59b0c725603397b80baf4a7289eec87293542a7733807",
+    state="65eabcf43cce24c46ad179c432ae0a503bbd4a0a202e6f7ef8d7ff2fe9c5181c",
     service="8f36fb6fd0882e57c6475ce4b12113b842d32dd9d42d164e3d27036608a204d4",
 )
 
@@ -595,15 +596,22 @@ D04_REFUSAL = dict(
 )
 
 
+def _water_digest(value):
+    raw = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    return hashlib.sha256(raw).hexdigest()
+
+
 def _water_refusal(db, row, boot):
     pin = D04_REFUSAL
-    report = json.loads(row[5])
-    raw = json.dumps(report, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
     if (boot != pin["boot"] or row[:5] != (pin["session"], pin["grant"], boot, "closed", 0)
-            or hashlib.sha256(raw).hexdigest() != pin["report"]
+            or _water_digest(json.loads(row[5])) != pin["report"]
             or db.execute("SELECT recovery FROM sessions WHERE id=?", (row[0],)).fetchone() != (pin["recovery"],)):
         raise ValueError("Changed D04 pre-installation refusal")
 
+    _water_no_work(db, row[0])
+
+
+def _water_no_work(db, session):
     # The only side record was attendance. Check the live database separately
     # from the sealed report, including rack tables if subsequently created.
     tables = {name for name, in db.execute("""SELECT m.name FROM sqlite_master m
@@ -615,21 +623,95 @@ def _water_refusal(db, row, boot):
     for table in tables:
         if not re.fullmatch(r"[a-zA-Z0-9_]+", table):
             raise ValueError("Unexpected D04 journal table")
-        count, = db.execute(f'SELECT count(*) FROM "{table}" WHERE session=?', (row[0],)).fetchone()
+        count, = db.execute(f'SELECT count(*) FROM "{table}" WHERE session=?', (session,)).fetchone()
         if count != int(table == "inhibited_contact_v1"):
             raise ValueError("Unexpected work in D04 refusal journal")
 
 
+# Both reports are sealed. The interrupted test stays failed and the
+# separate release-only session is the source of today's released state.
+D04_RECOVERY = (
+    ("0dd92a58-91a0-4c4c-840e-cf93c5fcac60", "closed",
+     "0ecf9cec68dc11c2d2a839d1b2e41737d942163fbd12942b7268426aeeb6d1c1",
+     "991b6315f0b105c02fe72c37126000af4eec03fe813378f720e2ca401673f897"),
+    ("9c1fffcc-8024-4b91-ab23-aa970294b206", "reconciled",
+     "80c4be81d7d4ddf5ef2e7e7360f9ca4797fc5aa80b6b3389017f295694b08649",
+     "3c04e167ef631ea536cd640314ecc6cdcc8a0ca0285121b8e1a472818263d707"),
+)
+
+
+def _water_recovery(db, rows, boot):
+    row = next(rows, None)
+    while row and row[0] != D04_RECOVERY[0][0]:
+        _water_cancelled(db, row, boot)
+        row = next(rows, None)
+    inspection = None
+    for session, state, grant, expected in D04_RECOVERY:
+        if (not row or row[:5] != (session, grant, boot, state, 0)
+                or db.execute("SELECT recovery FROM sessions WHERE id=?", (session,)).fetchone()
+                != (D04_REFUSAL["recovery"],)):
+            raise ValueError("Missing reviewed D04 recovery")
+        report = json.loads(row[5])
+        if _water_digest(report) != expected:
+            raise ValueError("Changed D04 recovery journal")
+        if state == "closed":
+            inspection = report["fixture_inspection"]
+            row = next(rows, None)
+    release, stopped = (item[0] for item in D04_RECOVERY)
+    saved = db.execute("SELECT receipt FROM d04_fixture_inspection_v1 WHERE session=? AND recovery=?",
+                       (stopped, release)).fetchone()
+    if (not saved or _water_digest(json.loads(saved[0])) != _water_digest(inspection)
+            or db.execute("SELECT clearance FROM hil_rack_hold_v1 WHERE session=?", (stopped,)).fetchall()
+            != [(_water_digest(inspection),)]
+            or db.execute("SELECT stage,decision FROM d04_confirmation_v1 WHERE session=?", (stopped,)).fetchall()
+            != [("fixture", None)]
+            or db.execute("SELECT state,receipt FROM inhibited_work_v1 WHERE session=?", (stopped,)).fetchall()
+            != [("interrupted", None)]
+            or db.execute("SELECT id,kind,state FROM requests WHERE session=?", (stopped,)).fetchall()
+            != [("candidate-1", "candidate", "complete")]
+            or db.execute("SELECT id,kind,state FROM requests WHERE session=?", (release,)).fetchall()
+            != [("close", "restore", "complete")]):
+        raise ValueError("Changed D04 interruption or release evidence")
+
+
+def _water_cancelled(db, row, boot):
+    """Only an unanswered initial setup with independently verified zero work."""
+    session, binding = row[:2]
+    if row[2:5] != (boot, "closed", 0) or not binding or not row[5]:
+        raise ValueError("Unexpected D04 session")
+    report = json.loads(row[5])
+    item = report.get("attended_d04", {})
+    baseline = report.get("firmware_state_before", {})
+    state = D04_PRIOR["state"]
+    if (item.get("setup_cancelled") != binding
+            or report.get("action") != "attended-d04" or report.get("status") != "failed"
+            or report.get("transaction_id") != session or report.get("windows_transaction_id") != session
+            or item.get("session") != session or item.get("pi_boot") != boot or item.get("status") != "failed"
+            or item.get("clearance") != "clear" or item.get("item") != {} or "work_grant" in item
+            or report.get("stages") != [] or report.get("firmware_state_transitions")
+            or baseline != report.get("firmware_state_after") or baseline.get("role") != "released"
+            or baseline.get("sha256") != state or report.get("unchanged_release_sha256") != state
+            or report.get("bench_exit", {}).get("result") != dict(restored=True, released_state_sha256=state)
+            or db.execute("SELECT recovery FROM sessions WHERE id=?", (session,)).fetchone()
+            != (D04_REFUSAL["recovery"],)):
+        raise ValueError("Unverified D04 setup cancellation")
+    _water_no_work(db, session)
+
+
 def water_prior_row(db, boot, session=None):
-    """Only D03 or D03 followed by the single sealed refusal may precede Water."""
-    rows = db.execute("""SELECT id,binding,boot,state,close_requested,report FROM sessions
-                         ORDER BY rowid DESC LIMIT 3""").fetchall()
-    if rows and rows[0][0] == session:
-        if rows.pop(0)[2:5] != (boot, "open", 0):
+    """Check the exact history and any clean pre-install cancellations, newest first."""
+    rows = iter(db.execute("""SELECT id,binding,boot,state,close_requested,report FROM sessions
+                              ORDER BY rowid DESC"""))
+    if session is not None:
+        current = next(rows, None)
+        if not current or current[0] != session or current[2:5] != (boot, "open", 0):
             raise ValueError("Invalid current Water session")
-    if rows and rows[0][0] == D04_REFUSAL["session"]:
-        _water_refusal(db, rows.pop(0), boot)
-    return rows[0] if rows else None
+    _water_recovery(db, rows, boot)
+    refusal = next(rows, None)
+    if not refusal or refusal[0] != D04_REFUSAL["session"]:
+        raise ValueError("Missing D04 pre-installation refusal")
+    _water_refusal(db, refusal, boot)
+    return next(rows, None)
 
 
 def water_predecessor(db, boot):
@@ -639,8 +721,7 @@ def water_predecessor(db, boot):
     if not row or row[:5] != (prior["session"], prior["grant"], boot, "closed", 0):
         raise ValueError("Missing D03 on this Pi boot")
     report = json.loads(row[5])
-    raw = json.dumps(report, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-    if (hashlib.sha256(raw).hexdigest() != prior["report"]
+    if (_water_digest(report) != prior["report"]
             or report["attended_d03"]["parent"]["pi_boot"] != boot):
         raise ValueError("Changed D03 report or Pi boot")
     return prior["report"]
@@ -861,7 +942,8 @@ def water_plan(candidate):
                 fixture="Attended, empty gripper, normal Water head in slot 1 with 200 uL and nominal "
                         "10 nL per drop, empty shallow 384, confirm A1 orientation and clear travel, "
                         "both sensors and CP2102, E-stop in reach",
-                sequence=["watchdog samples, one conditional v5 installation, idle SAFE",
+                sequence=["confirm Water fixture on the Pi before installation",
+                          "watchdog samples, one conditional v5 installation, idle SAFE",
                           "one app connection, Home, regulate, confirm first Open, pick up from slot 1",
                           "tracked A1 to D1 with Pause and Resume during B1, collect D05 observations",
                           "park, return to slot 1, confirm clearance, retire app, closing SAFE",

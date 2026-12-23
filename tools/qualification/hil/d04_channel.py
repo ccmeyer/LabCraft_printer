@@ -168,7 +168,11 @@ class Supervisor:
                     require(self.process.is_alive() and not self.pipe.poll(0),
                             "Lost or unexpected worker activity during review")
                 try:
-                    reply = self.confirm.review(prompt, monitor)
+                    # Deliver the original checked response to the exact same question.
+                    if stage == "fixture" and self.monitored:
+                        reply = grant["setup"]["answer"]
+                    else:
+                        reply = self.confirm.review(prompt, monitor)
                     monitor()
                 except BaseException:
                     if self.process.is_alive():

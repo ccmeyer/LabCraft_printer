@@ -106,6 +106,7 @@ def binding(grant, result):
     geometry, fixture = grant["geometry"], grant["development"]
     context = grant["context"]
     approval = digest(contract.candidate_grant(request, 1))
+    d04_confirmations.verify_setup(grant)
     require(grant["source"] == result["source"] == SUITE and result["binding"] == digest(grant)
             and result["session"] == grant["session"] == request["windows_transaction_id"]
             and grant["operator"] == grant["reviewer"] == request["operator"]
@@ -311,7 +312,7 @@ def replay(request, result, recording, image):
                 decisions=result["confirmations"], review=resources["review"], analysis=analysis)
 
 
-def _work(owner, request, folder, bench, result, reader, watch):
+def _work(owner, request, folder, bench, result, reader, watch, setup):
     target = folder / "water"
     target.mkdir()
     supervisor, ready = prepare_worker(owner, request, bench.status, bench.context, target, result["state"],
@@ -320,7 +321,7 @@ def _work(owner, request, folder, bench, result, reader, watch):
         require(callable(supervisor.port_idle) and supervisor.confirm.reviewer == request["operator"]
                 and supervisor.port_idle() is True, "Wrong Water panel or occupied UART")
         grant = dict(source=SUITE, session=owner.id, request=request, pi_boot=owner.boot,
-                     geometry=ready["geometry"], development=ready["identity"], folder=str(target),
+                     setup=setup, geometry=ready["geometry"], development=ready["identity"], folder=str(target),
                      context=bench.context, plan=request["d04"]["plan"], stop_review=True,
                      state=result["state"], installation=digest(result["candidate"]),
                      observer=reader["id"], operator=request["operator"], reviewer=request["operator"])
@@ -367,7 +368,7 @@ def exercise(owner, request, folder, bench, result):
     image = bench.image
     exit_evidence.check_image(image)
     require(bench.released.sha256 == plan["prior"]["state"]
-            and folder.resolve(strict=True) == folder, "Wrong D03 baseline or output folder")
+            and folder.resolve(strict=True) == folder, "Wrong Water baseline or output folder")
     baseline = _release_bytes(bench.released)
     previous = proof.verify_baseline(baseline, bench.released.sha256)
     inhibited.initialize_work(owner)
@@ -380,7 +381,12 @@ def exercise(owner, request, folder, bench, result):
 
     needed = plan["install_s"] + plan["items"][0]["seconds"] + batch.RESTORE
     live(needed)
-    require(bench.continuity(True) == bench.released.sha256, "Lost D03 predecessor")
+    require(bench.continuity(True) == bench.released.sha256, "Lost Water baseline")
+    # No observer, installation, work permit or rack hold while waiting for the operator.
+    setup = d04_confirmations.review_setup(request, bench.reviewer, lambda: live(needed))
+    if setup is None:
+        result["setup_cancelled"] = approval
+        raise ValueError("Water fixture not confirmed before installation")
     with inhibited.observe(folder, request["shared_python"], owner.clock, owner.id, water=True) as (proc, reader):
         item.update(observer=reader, started=owner.clock())
         live(needed)
@@ -415,7 +421,7 @@ def exercise(owner, request, folder, bench, result):
 
         watch()
         live(plan["items"][0]["seconds"] + batch.RESTORE)
-        b, recording = _work(owner, request, folder, bench, result, reader, watch)
+        b, recording = _work(owner, request, folder, bench, result, reader, watch, setup)
         saved = folder / "recording.json"
         with saved.open("xb") as stream:
             stream.write(d04_attended.recording_bytes(recording))

@@ -37,14 +37,19 @@ commit and stopped before the watchdog check. The HIL-10R.1 launcher and
 post-stop inspection verify each identity separately against the approved
 release and require the same artifact digest. Recovery still uses the commit.
 
-The only permitted intervening record is closed session
-`8f29ac81-1848-4491-bee9-dd404ad211ac` on the original Pi boot. Both
-preflight and entry check its grant, recovery binding, entire failed report
-and absence of work beyond attendance. The original D03 must immediately
-precede it. Entry still replays the D03 timing disposition. A changed
-record, reboot, conflicting work or another intervening session requires
-review. Preserve the original records. A new attempt requires a new ID,
-approved revision, successful preflight and fresh attended grant.
+The original D03 precedes the closed refusal `8f29ac81`. The second attempt
+`9c1fffcc` timed out at the fixture dialog after installation and before
+connection. The separate inspected recovery `0dd92a58` restored v1.3.1
+and verified SAFE. Both attempts remain failed. Preflight and entry check
+this exact sequence on the same Pi boot, including the failed reports,
+inspection and recovery. Entry replays D03 against its original state.
+The next attempt starts from the recovered release.
+
+HIL-10R.4 also recognizes a closed cancellation at the initial dialog only
+with an unchanged verified release, returned access and no work beyond
+attendance. Other intervening work, changed evidence or a reboot requires
+review. A new attempt needs a new ID, an approved revision, successful
+preflight and a fresh attended grant.
 
 ## Attended procedure
 
@@ -61,14 +66,20 @@ Use the E-stop for unexpected operation, breached limits or failure to stop.
 
 Use the timed supervisor with `--d04-candidate` set to the approved child,
 a new run ID, an external output root, operator, original confirmation
-and UTC expiry. The workflow checks the watchdog option twice, conditionally
-installs the reviewed recorder once, verifies entry SAFE and uses one
-application connection. A refused installation may require release recovery.
+and UTC expiry. **Watch the Pi screen from launch.** The initial fixture
+dialog allows two minutes. Stop, close or let it expire to cancel before
+watchdog checks, installation or rack reservation. No retry runs automatically.
 
-The four local observations have 29 seconds each. Check the fixture before
-connection, first Open before pickup, secure possession clear of the rack
-before printing, and return to slot 1 with an empty withdrawn gripper before
-shutdown. Confirm only what is visible. No repeated grant or separate D05
+After confirmation, stay at the Pi. The workflow checks the watchdog option
+twice, conditionally installs the recorder once and verifies entry SAFE.
+The worker must match the confirmed setup to the prepared Water assignment
+and hold the rack before connecting. A refused installation can still
+require release recovery.
+
+The three remaining observations have 29 seconds each. Confirm first Open
+before pickup, secure possession clear of the rack before printing, and
+return to slot 1 with an empty withdrawn gripper before shutdown.
+Confirm only what is visible. No repeated grant or separate D05
 installation is required. The Water profile uses 0.6/0.3 psi and 1300/3000 µs
 at requested 20 Hz. A1, B1, C1 and D1 each receive ten commanded pairs.
 Check Pause during B1, one Resume and four distinct saved credits. The

@@ -1766,10 +1766,12 @@ cannot authorize Water. D05 runs during D04 without another installation.
 
 At startup and after an interrupted transfer, validate the release tag
 in the plan and its resolved commit in the recovery journal against the
-same pinned v1.3.1 artifact. Both the lock trial and entry can recognize
-[the single HIL-10R refusal](hil_10p_water_pilot.md#after-the-hil-10r-refusal)
-between D03 and the new attempt. Keep the failed record and its spent ID.
-Any other intervening session or evidence of device work blocks admission.
+same pinned v1.3.1 artifact. The lock trial and entry verify the
+[reviewed Water history](hil_10p_water_pilot.md#after-the-hil-10r-refusal)
+from D03 through the separate release restoration. Preserve both failed
+attempts and their spent IDs. Confirm the fixture on the Pi before flashing.
+A closed cancellation at that first prompt requires verified unchanged
+release, returned access and no work beyond attendance before another attempt.
 
 ### Dry regulator rehearsal boundary
 

@@ -113,6 +113,8 @@ class Reviewer:
     def review(self, prompt, monitor):
         monitor()
         self.questions.append(prompt["stage"])
+        if self.fault == "cancel" and prompt["stage"] == "fixture":
+            return None
         if self.fault in ("stop", "unclear") and prompt["stage"] == "loaded":
             return None
         return self.inspect(prompt, monitor)
@@ -357,7 +359,7 @@ def test_public_request_closed():
         water.authority(dict(action="attended-d04", d04={}))
 
 
-@pytest.mark.parametrize("fault", [None, "prior", "source", "receipt", "device", "option",
+@pytest.mark.parametrize("fault", [None, "prior", "cancel", "source", "receipt", "device", "option",
                                    "busy", "bad-debug", "stop", "unclear", "changed-install", "rejected-stream"])
 def test_water_owner(tmp_path, configured, image, monkeypatch, fault):
     bench = Bench(tmp_path, configured, image["image"], monkeypatch, fault)
@@ -391,15 +393,22 @@ def test_water_owner(tmp_path, configured, image, monkeypatch, fault):
                 owner.serve(lambda remaining: next(commands), dispatch, close)
         else:
             owner.serve(lambda remaining: next(commands), dispatch, close)
-        if fault == "prior":
+        if fault in ("prior", "cancel"):
             assert bench.calls == ["prior"]
+            if fault == "cancel":
+                assert bench.reviewer.questions == ["fixture"]
+                assert result["setup_cancelled"] == owner.inhibited_grant
+                assert result["item"] == {} and result["clearance"] == "clear"
+                for table in ("requests", "inhibited_work_v1", "hil_rack_hold_v1"):
+                    if owner.conn.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
+                        assert not owner.conn.execute(f"SELECT 1 FROM {table} WHERE session=?", (owner.id,)).fetchone()
             return
         if fault in ("option", "source", "receipt"):
             assert bench.calls == ["prior", "observer", "install", "restore"]
         if fault == "busy":
             assert bench.calls == ["prior", "observer", "install", "idle", "restore"]
         if fault == "device":
-            assert bench.calls.count("idle") == 2 and not bench.reviewer.questions
+            assert bench.calls.count("idle") == 2 and bench.reviewer.questions == ["fixture"]
         if fault in ("stop", "unclear", "changed-install"):
             peer = json.loads((tmp_path / "water/peer.json").read_text())
             assert peer["closed"] and peer["drops"] == 0 and result["status"] == "failed"
@@ -419,7 +428,7 @@ def test_water_owner(tmp_path, configured, image, monkeypatch, fault):
             return
         assert bench.calls[-1] == "restore" and bench.calls.count("install") == bench.calls.count("restore") == 1
         if fault in ("option", "source", "receipt", "busy", "device"):
-            assert not bench.reviewer.questions
+            assert bench.reviewer.questions == ["fixture"]
             return
         state = firmware_state.load_state(bench.state)
         if not fault:
