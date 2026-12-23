@@ -1,97 +1,41 @@
-# FreeRTOS Interface - Agent Instructions
+# Qt application and machine control
 
-## Scope
+Use the [root test selection and session rules](../AGENTS.md). Trace the
+parts of the path affected by the change, from a user action through the
+controller, model, communications and relevant firmware handler. Explain a
+boundary when it affects the result. Keep behavior in its existing owner.
 
-These rules specialize the repository root instructions for the Qt application,
-MVC layers, machine communication, configuration/calibration storage, and
-hardware dependency composition under `FreeRTOS-interface/`.
+## Application workflows
 
-## Required call-path analysis
+- For a user workflow, look for an existing [Qt action](../tools/virtual_workflows/actions.py),
+  [page driver](../tools/virtual_workflows/page_drivers.py) or [SIL scenario](../docs/sil_virtual_workflow_operator_runbook.md).
+  Use real user controls to prove UI behavior. A controller-only test cannot
+  prove that the button, dialog or event wiring works.
+- Share the intended steps and observable outcomes where semantics match.
+  “Stop After Well” and a controller pause during an active well have different
+  completion boundaries. Check the expected saved credits on resume. Never
+  replay an uncertain well, infer liquid volume from counts or edit checkpoints.
+- For hardware effects, inspect dispatch, queue, timing and cancellation.
+  Identify safe input bounds and the state after rejection, interruption or
+  disconnect. Check that a rejected command cannot still be dispatched.
 
-Before editing, locate and state the applicable path:
+## Runtime and data
 
-`UI -> Controller -> Model -> machine communications -> firmware handler`
-
-If a layer is intentionally skipped, explain why. Provide a plan of at most
-eight steps and list expected files before editing. Avoid broad MVC refactors;
-make the smallest behavior-preserving change that satisfies the task.
-
-## Runtime and machine-data boundaries
-
-- Production and development machine-data roots are explicit external inputs.
-  Never choose a store from the current checkout, working directory, missing
-  file fallback, or legacy `local/` path.
-- Development must validate the external store marker, machine identity, active
-  pointer, and authorized root. Never fall back to, seed from, or write through
-  production machine data during a development launch.
-- No-hardware is the default development composition. It must use simulated
-  dependencies and must not probe or instantiate serial, GPIO, DFU, camera,
-  balance, or other physical factories.
-- Hardware-capable development requires the explicit enable flag, both current
-  confirmation contracts, and a short-lived external authorization bound to
-  operator, exact commit, development store, current firmware-state bytes, and
-  artifact hashes.
-- Revalidate authorization and firmware compatibility at application bootstrap.
-  Never infer readiness from environment variables or Git alone.
-- Updater, rollback, release switching, and in-app firmware/DFU remain blocked
-  in every development composition.
-
-## Configuration, calibration, and history
-
-- Do not directly overwrite canonical location, plate, obstacle, settings, or
-  calibration JSON from UI/controller/model code.
-- Route configuration changes through the guarded transaction/archive service
-  so validation, backup, atomic replacement, history events, target
-  verification, and recovery remain coherent.
-- Large or out-of-envelope changes must use the configured review/verification
-  workflow. Do not add silent auto-approval or a generic hardcoded threshold
-  that bypasses target-specific policy.
-- Plate calibration changes must preserve all coordinates and record reviewable
-  before/after target evidence.
-- Preserve immutable migration/activation evidence. Runtime configuration
-  history is additive; do not rewrite old events to repair current state.
-
-## Hardware-affecting changes
-
-For motion, homing, pressure, pump, valve, dispensing, timing, camera, balance,
-limit-switch, or real-hardware factory changes:
-
-- Trace the complete MVC-to-firmware path and identify queue/timing boundaries.
-- Define safe input bounds, rejection behavior, interruption behavior, and the
-  machine state after rejection or cancellation.
-- Add explicit verification steps and a rollback plan before implementation.
-- Prefer SIL and no-hardware tests first. SAFE HIL does not authorize actuation.
-- Do not run attended hardware behavior unless the user grants fresh scope and
-  confirms the physical prerequisites for that campaign.
-
-## Application validation
-
-- Run focused unit/integration tests for every changed layer and failure path.
-- Use SIL/no-hardware application construction for UI and orchestration changes
-  before considering a hardware-capable launch.
-- Tests must prove development data isolation, updater/DFU blocking, hardware
-  factory exclusion in no-hardware mode, and authorization rejection when the
-  relevant behavior changes.
-- Use the root full-suite policy for final integration/release gates.
-- Do not launch the Pi production app directly for development; use the
-  repository wrappers and external evidence workflow.
-
-## Code review rules
-
-Flag direct canonical JSON writes, hidden machine-data fallbacks, no-hardware
-physical imports/probes, development updater/DFU access, authorization bypass,
-firmware inference from Git, and motion/pressure commands that can be queued
-after a rejection. The safe path is explicit roots, guarded transactions,
-simulated default composition, current authorization/state revalidation, and
-bounded fail-closed control flow.
-
-## Definition of done
-
-- The call path and affected layers are documented.
-- Focused tests cover success, rejection, cancellation, and persistence as
-  applicable.
-- No-hardware behavior remains physically isolated unless explicitly changed
-  under attended authority.
-- Configuration/history and machine-data invariants remain valid.
-- The handoff includes risks, operator-visible effects, validation, and
-  rollback.
+- Use explicit external data roots. Validate the development store marker,
+  identity, active pointer and authorized root. Never infer the store from the
+  working directory, seed or fall back to production, or revive legacy `local/`.
+- Use guarded transactions for configuration, location, plate, obstacle,
+  settings and calibration changes. Preserve backups, validation, atomic
+  replacement, target verification, recovery and additive history. Preserve
+  every plate coordinate and before/after evidence. Apply configured review
+  bounds. Do not rewrite migration records or canonical JSON directly.
+- Simulation uses isolated dependencies and session data. Never import, probe
+  or instantiate physical serial, GPIO, camera, balance or DFU dependencies
+  through a simulated path. Keep hardware access in the guarded composition.
+- A hardware-capable launch needs explicit enablement, both confirmations and
+  short-lived authorization bound to operator, commit, store, firmware state
+  and artifacts. Revalidate at bootstrap. Updates, rollback, release switching
+  and in-app flashing stay blocked in all development modes.
+- When changing these boundaries, test the affected refusal and isolation
+  properties as well as the permitted path. Use [Pi development](../docs/pi_development.md)
+  for a shared target.
