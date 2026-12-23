@@ -60,27 +60,17 @@ def _recovered(db, monkeypatch):
     db.execute("INSERT INTO hil_rack_hold_v1 VALUES('timeout',?)", (hil.hil_digest(inspection),))
 
 
-def _cancel(db, fault):
-    release = dict(sha256="verified", role="released")
-    item = dict(session="cancel", pi_boot="boot", status="failed", setup_cancelled="owner", item={}, clearance="clear")
-    report = dict(transaction_id="cancel", windows_transaction_id="cancel", action="attended-d04", status="failed",
-                  attended_d04=item, stages=[], firmware_state_before=release, firmware_state_after=release,
-                  unchanged_release_sha256="verified", bench_exit=dict(result=dict(
-                      restored=True, released_state_sha256="verified")))
-    if fault == "changed":
-        report.pop("unchanged_release_sha256")
-    if fault == "touched":
-        report["stages"].append("install")
-    if fault == "unbound":
-        item.pop("setup_cancelled")
-    db.execute("INSERT INTO sessions VALUES ('cancel','owner','boot','closed',0,?,'release')", (json.dumps(report),))
+def _host_exit(db, monkeypatch):
+    records = (("exit", "closed", {"access_restored": True}), ("cancel", "reconciled", {"stages": []}))
+    monkeypatch.setattr(contract, "D04_HOST_EXIT",
+                        tuple((key, state, key, hil.hil_digest(report)) for key, state, report in records))
+    for key, state, report in reversed(records):
+        db.execute("INSERT INTO sessions VALUES (?,?,'boot',?,0,?,'release')", (key, key, state, json.dumps(report)))
     db.execute("INSERT INTO inhibited_contact_v1 VALUES('cancel')")
-    if fault == "hold":
-        db.execute("INSERT INTO hil_rack_hold_v1 VALUES('cancel',NULL)")
 
 
 @pytest.mark.parametrize("fault", [
-    None, "cancel", "changed", "unbound", "hold", "touched", "unresolved", "missing-restore", "altered",
+    None, "unrecovered", "missing-exit", "changed", "unbound", "hold", "touched", "unresolved", "missing-restore", "altered",
     "inspection", "clearance", "answer", "receipt", "request", "binding", "boot", "state", "close_requested", "report", "recovery", "missing", "attendance",
     "requests", "dfu_permits", "lc001_readbacks", "lc001_watchdog_v1", "inhibited_work_v1",
     "hil_rack_hold_v1", "hil_rack_inspection_v1", "other", "between", "later", "changed-d03", "no-d03",
@@ -117,9 +107,14 @@ def test_water_refusal_is_read_only_and_exact(monkeypatch, fault):
             db.execute(f"INSERT INTO {table} VALUES ('dry')")
 
         _recovered(db, monkeypatch)
-        if fault in ("cancel", "changed", "unbound", "hold", "touched"):
-            _cancel(db, fault)
+        _host_exit(db, monkeypatch)
         changes = {
+            "unrecovered": "UPDATE sessions SET state='recovery-required' WHERE id='cancel'",
+            "missing-exit": "DELETE FROM sessions WHERE id='exit'",
+            "changed": "UPDATE sessions SET report='{}' WHERE id='exit'",
+            "unbound": "UPDATE sessions SET binding='other' WHERE id='cancel'",
+            "hold": "INSERT INTO hil_rack_hold_v1 VALUES('cancel',NULL)",
+            "touched": "INSERT INTO requests VALUES('exit','close','restore','complete')",
             "unresolved": "UPDATE sessions SET state='recovery-required' WHERE id='timeout'",
             "missing-restore": "DELETE FROM sessions WHERE id='restore'",
             "altered": "UPDATE sessions SET report='{}' WHERE id='restore'",
@@ -131,7 +126,7 @@ def test_water_refusal_is_read_only_and_exact(monkeypatch, fault):
         }
         if fault in changes:
             db.execute(changes[fault])
-        reject = fault not in (None, "cancel")
+        reject = fault is not None
         db.execute("PRAGMA query_only=ON")
         if reject:
             with pytest.raises(ValueError):

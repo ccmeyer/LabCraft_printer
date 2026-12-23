@@ -241,7 +241,7 @@ APP_OBSERVER_S = 1150
 D12_WORKER_S = 450  # 375 s of stages plus connection, shutdown and process overhead.
 D12_OBSERVER_S = 1260
 APP_CONFIRMATIONS = {
-    "d04": "I authorize a read-only watchdog option check and one attended D04 Water pickup, 40-pair print with Pause and Resume, and return to slot 1 on LC-001",
+    "d04": "I confirm the D04 Water setup is ready and I am at the Pi screen. I authorize a read-only watchdog option check and one attended D04 Water pickup, 40-pair print with Pause and Resume, and return to slot 1 on LC-001",
     "d03": "I authorize a read-only watchdog option check and one attended D03 dry refuel vacuum hold at -1 psi for 60 seconds on LC-001",
     "d12": "I authorize a read-only watchdog option check and one attended dry D01 and D02 session with setpoints up to 4.5 psi on LC-001",
     "c03": "I authorize a read-only watchdog option check and one attended C03 startup and dry refuel vacuum to -1 psi on LC-001",
@@ -611,8 +611,8 @@ def _water_refusal(db, row, boot):
     _water_no_work(db, row[0])
 
 
-def _water_no_work(db, session):
-    # The only side record was attendance. Check the live database separately
+def _water_no_work(db, session, *, attendance=True):
+    # Only attended cancellations have a contact row. Check the database separately
     # from the sealed report, including rack tables if subsequently created.
     tables = {name for name, in db.execute("""SELECT m.name FROM sqlite_master m
               JOIN pragma_table_info(m.name) p WHERE m.type='table' AND p.name='session'""")}
@@ -624,7 +624,7 @@ def _water_no_work(db, session):
         if not re.fullmatch(r"[a-zA-Z0-9_]+", table):
             raise ValueError("Unexpected D04 journal table")
         count, = db.execute(f'SELECT count(*) FROM "{table}" WHERE session=?', (session,)).fetchone()
-        if count != int(table == "inhibited_contact_v1"):
+        if count != int(attendance and table == "inhibited_contact_v1"):
             raise ValueError("Unexpected work in D04 refusal journal")
 
 
@@ -640,13 +640,21 @@ D04_RECOVERY = (
 )
 
 
+# Exact no-flash cancellation followed by verified host access restoration.
+D04_HOST_EXIT = (
+    ("26efcf4f-ccab-5a3f-8afc-61e8511c36f1", "closed",
+     "a95f67ac2b8324a27de7f7a5fc96f33390a48b281eed0529fb9acc154d63c211",
+     "e7442552cd5bcba20d979e09e708b013c22061d13b57ce1d9af8a5b9c9498f09"),
+    ("965ec53e-fb75-44fc-a491-cdfeaaf5b43d", "reconciled",
+     "b56a13331d2bf3beeca2decf2e5084c83b3f2ebefa7b0392ade631964dfadda7",
+     "a44a9afd8e8e9363b1d7bf0038be4a613112b5ca36f3ae58dfbaf606cb87eaab"),
+)
+
+
 def _water_recovery(db, rows, boot):
-    row = next(rows, None)
-    while row and row[0] != D04_RECOVERY[0][0]:
-        _water_cancelled(db, row, boot)
-        row = next(rows, None)
     inspection = None
-    for session, state, grant, expected in D04_RECOVERY:
+    for session, state, grant, expected in D04_HOST_EXIT + D04_RECOVERY:
+        row = next(rows, None)
         if (not row or row[:5] != (session, grant, boot, state, 0)
                 or db.execute("SELECT recovery FROM sessions WHERE id=?", (session,)).fetchone()
                 != (D04_REFUSAL["recovery"],)):
@@ -654,9 +662,10 @@ def _water_recovery(db, rows, boot):
         report = json.loads(row[5])
         if _water_digest(report) != expected:
             raise ValueError("Changed D04 recovery journal")
-        if state == "closed":
+        if session == D04_RECOVERY[0][0]:
             inspection = report["fixture_inspection"]
-            row = next(rows, None)
+    _water_no_work(db, D04_HOST_EXIT[0][0], attendance=False)
+    _water_no_work(db, D04_HOST_EXIT[1][0])
     release, stopped = (item[0] for item in D04_RECOVERY)
     saved = db.execute("SELECT receipt FROM d04_fixture_inspection_v1 WHERE session=? AND recovery=?",
                        (stopped, release)).fetchone()
@@ -674,32 +683,8 @@ def _water_recovery(db, rows, boot):
         raise ValueError("Changed D04 interruption or release evidence")
 
 
-def _water_cancelled(db, row, boot):
-    """Only an unanswered initial setup with independently verified zero work."""
-    session, binding = row[:2]
-    if row[2:5] != (boot, "closed", 0) or not binding or not row[5]:
-        raise ValueError("Unexpected D04 session")
-    report = json.loads(row[5])
-    item = report.get("attended_d04", {})
-    baseline = report.get("firmware_state_before", {})
-    state = D04_PRIOR["state"]
-    if (item.get("setup_cancelled") != binding
-            or report.get("action") != "attended-d04" or report.get("status") != "failed"
-            or report.get("transaction_id") != session or report.get("windows_transaction_id") != session
-            or item.get("session") != session or item.get("pi_boot") != boot or item.get("status") != "failed"
-            or item.get("clearance") != "clear" or item.get("item") != {} or "work_grant" in item
-            or report.get("stages") != [] or report.get("firmware_state_transitions")
-            or baseline != report.get("firmware_state_after") or baseline.get("role") != "released"
-            or baseline.get("sha256") != state or report.get("unchanged_release_sha256") != state
-            or report.get("bench_exit", {}).get("result") != dict(restored=True, released_state_sha256=state)
-            or db.execute("SELECT recovery FROM sessions WHERE id=?", (session,)).fetchone()
-            != (D04_REFUSAL["recovery"],)):
-        raise ValueError("Unverified D04 setup cancellation")
-    _water_no_work(db, session)
-
-
 def water_prior_row(db, boot, session=None):
-    """Check the exact history and any clean pre-install cancellations, newest first."""
+    """Check the exact reviewed Water history, newest first."""
     rows = iter(db.execute("""SELECT id,binding,boot,state,close_requested,report FROM sessions
                               ORDER BY rowid DESC"""))
     if session is not None:
@@ -942,7 +927,7 @@ def water_plan(candidate):
                 fixture="Attended, empty gripper, normal Water head in slot 1 with 200 uL and nominal "
                         "10 nL per drop, empty shallow 384, confirm A1 orientation and clear travel, "
                         "both sensors and CP2102, E-stop in reach",
-                sequence=["confirm Water fixture on the Pi before installation",
+                sequence=["confirm Water readiness in chat and watch the Pi for first Open",
                           "watchdog samples, one conditional v5 installation, idle SAFE",
                           "one app connection, Home, regulate, confirm first Open, pick up from slot 1",
                           "tracked A1 to D1 with Pause and Resume during B1, collect D05 observations",

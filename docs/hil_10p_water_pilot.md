@@ -28,7 +28,7 @@ test gives no authority to operate the machine.
    readiness and exact grant below. One 45-minute window includes a ten-minute
    recovery reserve. The timed supervisor rechecks host custody before starting.
 
-> I authorize a read-only watchdog option check and one attended D04 Water pickup, 40-pair print with Pause and Resume, and return to slot 1 on LC-001
+> I confirm the D04 Water setup is ready and I am at the Pi screen. I authorize a read-only watchdog option check and one attended D04 Water pickup, 40-pair print with Pause and Resume, and return to slot 1 on LC-001
 
 ## After the HIL-10R refusal
 
@@ -45,11 +45,13 @@ this exact sequence on the same Pi boot, including the failed reports,
 inspection and recovery. Entry replays D03 against its original state.
 The next attempt starts from the recovered release.
 
-HIL-10R.4 also recognizes a closed cancellation at the initial dialog only
-with an unchanged verified release, returned access and no work beyond
-attendance. Other intervening work, changed evidence or a reboot requires
-review. A new attempt needs a new ID, an approved revision, successful
-preflight and a fresh attended grant.
+The third attempt `965ec53e` expired at the pre-installation dialog. No
+device request or rack reservation occurred. A busy mount prevented normal
+exit. The host-only recovery `26efcf4f` verified unchanged v1.3.1 and
+restored access. HIL-10R.7 checks this cancellation and recovery as well.
+Other intervening work, changed evidence or a reboot requires review.
+A new attempt needs a new ID, an approved revision, successful preflight
+and a fresh attended grant.
 
 ## Attended procedure
 
@@ -66,17 +68,18 @@ Use the E-stop for unexpected operation, breached limits or failure to stop.
 
 Use the timed supervisor with `--d04-candidate` set to the approved child,
 a new run ID, an external output root, operator, original confirmation
-and UTC expiry. **Watch the Pi screen from launch.** The initial fixture
-dialog allows two minutes. Stop, close or let it expire to cancel before
-watchdog checks, installation or rack reservation. No retry runs automatically.
+and UTC expiry. **Send the combined chat grant only when ready at the Pi
+and watch the screen immediately.** There is no separate setup dialog or
+second launch confirmation. The first prompt follows the first gripper
+opening. No retry runs automatically.
 
-After confirmation, stay at the Pi. The workflow checks the watchdog option
+The workflow records setup from the grant, checks the watchdog option
 twice, conditionally installs the recorder once and verifies entry SAFE.
 The worker must match the confirmed setup to the prepared Water assignment
 and hold the rack before connecting. A refused installation can still
 require release recovery.
 
-The three remaining observations have 29 seconds each. Confirm first Open
+The three Pi observations have 29 seconds each. Confirm first Open
 before pickup, secure possession clear of the rack before printing, and
 return to slot 1 with an empty withdrawn gripper before shutdown.
 Confirm only what is visible. No repeated grant or separate D05
@@ -95,7 +98,12 @@ Neither inspection nor successful restoration changes the print verdict.
 
 The [Pi owner](../tools/qualification/hil/d04_monitored.py) records bounded
 reads, callbacks, command writes, receipts, saved progress, history and all
-four decisions. After verified return and application shutdown, it checks
+four decisions. The first records chat readiness. The other three are
+live Pi observations. Qt and the application parser run in a separate
+process so they can release libraries on the protected mount. The owner
+closes the display channel and waits for process exit on success or error
+before the standard lock cleanup. Keep all existing verification and hold
+rules if cleanup fails. After verified return and application shutdown, it checks
 a closing SAFE and the CP2102 recording, then the outer pilot restores
 v1.3.1 and verifies SAFE. The report carries the original stream and the
 redacted request. A complete stream rejected at clearance is retained as
@@ -117,4 +125,4 @@ physical capture, delivered volume or pressure accuracy.
 
 For local rollback keep the evidence, leave the bench revision unpinned
 and revert the integration commit together with its Production artifact
-to `7aa014fe`. There is no installed change in this milestone.
+to `3bfe8faa` for HIL-10R.7. No installed helper change is required.

@@ -1,5 +1,7 @@
 """Closed pilot composition. No hardware, desktop session, real port, root helper or SSH."""
+import builtins
 from functools import partial
+import multiprocessing
 import json
 import stat
 import sys
@@ -122,14 +124,57 @@ def simulated_worker(pipe, status, target, installation, *, node, build, fault):
     child(pipe, status, target, installation, build, fault)
 
 
+def offscreen(pipe, name, session, fault):
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication, QLabel
+    from test_hil_d04_operator import observe, active
+    from tools.qualification.hil.d04_operator import Panel
+
+    class Scripted(Panel):
+        def _observe(self, prompt, monitor, title, detail):
+            def click():
+                dialog = active()
+                if "stage" not in prompt or (fault == "unclear" and prompt["stage"] == "loaded"):
+                    dialog.reject()
+                else:
+                    assert prompt["stage"] == ("open", "loaded", "withdrawn")[self.index]
+                    assert any(f"{self.index+1} of 3" in l.text() for l in dialog.findChildren(QLabel))
+                    observe(dialog).click()
+            QTimer.singleShot(100, click)
+            return super()._observe(prompt, monitor, title, detail)
+
+    qt = QApplication([])
+    qt.setQuitOnLastWindowClosed(False)
+    with pipe:
+        launch._serve_panel(pipe, Scripted.attending(name, session))
+
+
+def closed_screen(pipe, name, session):
+    with pipe:
+        launch.d04_channel.send(pipe, "ready", [name, session])
+
+
+def test_display_loss_and_owner_abandonment_release_child():
+    before = {c.pid for c in multiprocessing.active_children()}
+    with launch._desktop("Tester", "one", closed_screen) as panel:
+        panel.process.join(5)
+        with pytest.raises(ValueError, match="desktop lost"):
+            panel.check()
+    with pytest.raises(RuntimeError, match="pre-install stop"):
+        with launch._desktop("Tester", "two", offscreen, None) as panel:
+            panel.check()
+            raise RuntimeError("pre-install stop")
+    assert {c.pid for c in multiprocessing.active_children()} <= before
+
+
 @pytest.mark.parametrize("fault", [None, "bad-debug", "unclear", "postflight"])
 def test_launch(tmp_path, configured, image, monkeypatch, fault):
     bench = Bench(tmp_path, configured, image["image"], monkeypatch, fault)
     request = bench.request
     request["d04"]["status"] = configured
-    request["attended_confirmation"] = "sentinel test string"
     monkeypatch.setattr(launch, "check_status", lambda *args: bench.context)
-    monkeypatch.setattr(launch, "_panel", lambda *args: (None, bench.reviewer))
+    monkeypatch.setattr(launch, "_panel", lambda owner, *args:
+                        launch._desktop(request["operator"], owner.id, offscreen, fault))
     monkeypatch.setattr(launch, "_worker", partial(simulated_worker, build=exit_evidence.BUILD, fault=fault))
     with owner_for(bench) as owner:
         def check(r, action):
@@ -142,13 +187,24 @@ def test_launch(tmp_path, configured, image, monkeypatch, fault):
         commands = iter([0, None])
 
         def dispatch(index):
+            before = {c.pid for c in multiprocessing.active_children()}
             assert index == 0
             args = {}, bench.image, bench.released, bench.continuity, bench.install, bench.collect
-            if fault in ("bad-debug", "unclear"):
-                with pytest.raises(ValueError):
+            original = builtins.__import__
+
+            def guard(name, *a, **kw):
+                if name.split(".")[0] in {"Machine_FreeRTOS", "PySide6", "cv2", "pandas", "numpy"}:
+                    pytest.fail(f"Mount-dependent library imported by Water owner: {name}")
+                return original(name, *a, **kw)
+
+            with monkeypatch.context() as imports:
+                imports.setattr(builtins, "__import__", guard)
+                if fault in ("bad-debug", "unclear"):
+                    with pytest.raises(ValueError):
+                        pilot.dispatch(*args)
+                else:
                     pilot.dispatch(*args)
-            else:
-                pilot.dispatch(*args)
+            assert {c.pid for c in multiprocessing.active_children()} <= before
             with pytest.raises(ValueError, match="Spent"):
                 pilot.dispatch(*args)
 
@@ -181,6 +237,7 @@ def test_launch(tmp_path, configured, image, monkeypatch, fault):
         assert saved["status"] == ("failed" if fault else "passed") and saved["recovery"]["verified"]
         assert saved["grant_sha256"] == owner.inhibited_grant and len(saved["uart"]) == 6
         assert request["attended_confirmation"] not in json.dumps(saved)
+        assert json.loads(saved["decisions"][0][2])["source"] == "chat-readiness"
         assert (pilot.receipt is None) == bool(fault)
         if not fault:
             check_windows(saved, request, owner, bench, state)

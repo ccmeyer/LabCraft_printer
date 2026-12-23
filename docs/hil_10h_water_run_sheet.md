@@ -18,6 +18,10 @@ screen. A screen review cannot grant permission to run a physical test.
 
 ### What to confirm at the Pi
 
+For the [attended D04 pilot](hil_10p_water_pilot.md#attended-procedure),
+confirm item 1 with the grant in chat, then watch the Pi immediately for
+items 2–4. The simulation still practices all four items on screen.
+
 Use one session. Each observation applies to the current step only. All
 boxes start unchecked. Closing the dialog, Stop review, lost contact or
 timeout prevents continuation. Stop review stops the test workflow. It

@@ -3,6 +3,7 @@
 import json
 import secrets
 
+from tools import hil_pilot_contract as contract
 from . import d04_fixture
 from .batch import digest, locked, require
 
@@ -16,22 +17,19 @@ CHECKS = {
 
 def setup_prompt(request, nonce):
     """The physical fixture is known before the disposable application plan exists."""
+    require(request.get("attended_confirmation") == contract.APP_CONFIRMATIONS["d04"],
+            "Missing Water readiness and grant")
     fixture = dict(head=d04_fixture.SLOT_HEAD, water=dict(
         load_ul=d04_fixture.LOAD_UL, drop_nl=d04_fixture.DROP_NL, basis=d04_fixture.PHASE))
     return dict(session=request["windows_transaction_id"], operator=request["operator"],
                 reviewer=request["operator"], authority=digest(request), fixture=fixture,
-                stage="fixture", checks=list(CHECKS["fixture"]), nonce=nonce)
+                stage="fixture", source="chat-readiness", checks=list(CHECKS["fixture"]), nonce=nonce)
 
 
-def review_setup(request, reviewer, monitor):
+def chat_setup(request):
+    """Record the explicit combined grant without inventing Pi checkbox clicks."""
     prompt = setup_prompt(request, secrets.token_hex(16))
-    answer = reviewer.review(prompt, monitor)
-    monitor()
-    if answer is None:
-        return None
-    require(prompt == setup_prompt(request, prompt["nonce"]) and digest(answer) == digest(_expected(prompt)),
-            "Invalid Water fixture observation")
-    return dict(nonce=prompt["nonce"], answer=answer)
+    return dict(nonce=prompt["nonce"], answer=_expected(prompt))
 
 
 def verify_setup(grant):
@@ -58,6 +56,9 @@ def prompt_for(grant, stage, nonce):
 
 
 def _expected(prompt):
+    if prompt.get("source") == "chat-readiness":
+        return dict(challenge=digest(prompt), source="chat-readiness", operator=prompt["operator"],
+                    authority=prompt["authority"])
     return dict(challenge=digest(prompt), operator=prompt["operator"],
                 **({"reviewer": prompt["reviewer"]} if "reviewer" in prompt else {}),
                 checks=dict.fromkeys(prompt["checks"], True))

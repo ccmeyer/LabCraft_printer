@@ -168,7 +168,7 @@ class Supervisor:
                     require(self.process.is_alive() and not self.pipe.poll(0),
                             "Lost or unexpected worker activity during review")
                 try:
-                    # Deliver the original checked response to the exact same question.
+                    # Bind the chat readiness record to the prepared assignment.
                     if stage == "fixture" and self.monitored:
                         reply = grant["setup"]["answer"]
                     else:

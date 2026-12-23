@@ -417,8 +417,8 @@ def review_application(route, events, reopened):
     return result
 
 
-def assess(route, events, reopened, pressure):
-    result = review_application(route, events, reopened)
+def assess(route, events, reopened, pressure, *, review=None):
+    result = (review or review_application)(route, events, reopened)
     require(len(pressure["runs"]) == 3 and pressure["runs"][1] == route.recipe.hello, "Wrong recorder HELLO")
     resources = array_resources.resources(**pressure, sent=result["session_sent"])
     result.update(resources=resources, coverage=array_resources.coverage(resources, pressure["boot"]))

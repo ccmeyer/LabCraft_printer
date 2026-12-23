@@ -48,11 +48,9 @@ class Panel:
         self.operator = "simulated"
 
     @classmethod
-    def for_owner(cls, owner, request):
-        from .d04_monitored import approved
-        approved(owner, request)
-        panel = cls(request["operator"])
-        panel.operator, panel.session = panel.reviewer, owner.id
+    def attending(cls, operator, session):
+        panel = cls(operator)
+        panel.operator, panel.session = panel.reviewer, session
         return panel
 
     def inspect(self, prompt, monitor):
@@ -69,16 +67,17 @@ class Panel:
         require(not self.stopped, "Water review has stopped")
         self.stopped = True
         stage = prompt["stage"]
+        stages = tuple(STAGES) if self.operator == "simulated" else ("open", "loaded", "withdrawn")
         fixture = prompt["fixture"]
         water = fixture["water"]
         require(prompt["operator"] == self.operator and prompt["reviewer"] == self.reviewer
-                and self.session in (None, prompt["session"]) and self.index < len(STAGES)
-                and stage == tuple(STAGES)[self.index] and prompt["checks"] == list(CHECKS[stage])
+                and self.session in (None, prompt["session"]) and self.index < len(stages)
+                and stage == stages[self.index] and prompt["checks"] == list(CHECKS[stage])
                 and fixture["head"] == SLOT_HEAD and water["load_ul"] == LOAD_UL
                 and water["drop_nl"] == DROP_NL and water["basis"] == PHASE,
                 "Unexpected operator, stage or Water assignment")
         self.session = prompt["session"]
-        response = self._observe(prompt, monitor, f"{self.index + 1} of 4    {STAGES[stage]}",
+        response = self._observe(prompt, monitor, f"{self.index + 1} of {len(stages)}    {STAGES[stage]}",
                                  f"{SLOT_HEAD}    ·    {LOAD_UL} µL initial    ·    {DROP_NL} nL nominal    ·    A1–D1")
         if response is not None:
             self.index += 1
@@ -107,10 +106,7 @@ class Panel:
         mode = "SIMULATION ONLY" if self.operator == "simulated" else "ATTENDED WATER"
         label(f"{mode}    ·    LC-001    ·    {self.reviewer}    ·    {self.session[:8]}")
         label(title).setStyleSheet("font-weight: bold; font-size: 18px")
-        setup = self.operator != "simulated" and prompt.get("stage") == "fixture"
         label(detail)
-        if setup:
-            label("Before flashing. After confirmation stay here for the first gripper opening.")
         boxes = {}
         for key in prompt["checks"]:
             box = boxes[key] = QCheckBox(OBSERVATIONS[key])
@@ -136,16 +132,12 @@ class Panel:
 
         failure = []
         timer = QTimer(dialog)
-        # Only the initial live dialog precedes installation and the worker deadline.
-        until = monotonic() + (120 if setup else 29)
+        until = monotonic() + 29
 
         def poll():
             try:
                 monitor()
                 seconds = ceil(until - monotonic())
-                if setup and seconds <= 0:
-                    dialog.reject()
-                    return
                 require(seconds > 0, "Review timed out")
                 remaining.setText(f"{seconds} s left to respond")
             except BaseException as exc:
@@ -165,8 +157,6 @@ class Panel:
             return None
         monitor()
         now = monotonic()
-        if setup and now >= until:
-            return None
         require(now < until and digest(prompt) == challenge
                 and all(box.isChecked() for box in boxes.values()), "Incomplete or expired review")
         return dict(operator=self.operator, reviewer=self.reviewer, challenge=challenge,

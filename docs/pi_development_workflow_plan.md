@@ -1768,10 +1768,11 @@ At startup and after an interrupted transfer, validate the release tag
 in the plan and its resolved commit in the recovery journal against the
 same pinned v1.3.1 artifact. The lock trial and entry verify the
 [reviewed Water history](hil_10p_water_pilot.md#after-the-hil-10r-refusal)
-from D03 through the separate release restoration. Preserve both failed
-attempts and their spent IDs. Confirm the fixture on the Pi before flashing.
-A closed cancellation at that first prompt requires verified unchanged
-release, returned access and no work beyond attendance before another attempt.
+from D03 through both recoveries. Preserve the three failed attempts
+and spent IDs. Confirm setup and attendance in the same chat grant after
+preflight. Watch the Pi immediately for first Open, pickup and return.
+The display and application workers must exit before releasing the
+protected checkout. Verify returned access with the usual lock checks.
 
 ### Dry regulator rehearsal boundary
 

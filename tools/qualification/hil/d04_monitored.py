@@ -182,7 +182,7 @@ def retire_worker(supervisor):
 
 
 def child(pipe, status, folder, installation, *, serial_factory, history):
-    """Run in the owned Qt worker. The operator screen and CP2102 stay with the parent."""
+    """Run in the owned Qt worker. The owner supervises the separate display and CP2102."""
     from PySide6.QtWidgets import QApplication
     from . import array_observer, d04_channel, d04_development, d04_fixture, d04_feedback
 
@@ -255,7 +255,7 @@ def _release_bytes(state):
 def _clear(owner, b, supervisor, recording, result):
     """Retirement is independent of subsequent recording quality or timing review."""
     supervisor.verify_return()
-    d04_session.review_application(*recording)
+    supervisor.confirm.review_application(*recording)
     require(supervisor.port_idle() is True, "Water UART still held")
     receipt = d04_attended._recording_digest(recording)
     with locked(owner.conn):
@@ -279,7 +279,7 @@ def decode_recording(raw):
     return d04_channel.recording(*json.loads(raw, object_hook=d04_channel._decode))
 
 
-def replay(request, result, recording, image):
+def replay(request, result, recording, image, *, review=None):
     """Recompute the observer, SAFE continuity, delivery and pressure evidence from bytes."""
     grant = result["work_grant"]
     b = binding(grant, result)
@@ -304,7 +304,8 @@ def replay(request, result, recording, image):
             and finish["recovery_boot"] == start["recovery_boot"]
             and observer["id"] == result["observer"] and item["drain_s"] >= contract.PERF_DRAIN_S,
             "Incomplete Water recorder or SAFE continuity")
-    analysis = d04_session.assess(*recording, dict(image=image, data=data, runs=runs, boot=start["boot"]))
+    analysis = d04_session.assess(*recording, dict(image=image, data=data, runs=runs, boot=start["boot"]),
+                                  review=review)
     resources = analysis["resources"]
     require(sum(row["elapsed_ms"] for row in resources["record"]["sessions"]) + item["drain_s"] * 1000
             <= 1000 * (observer["closed"] - item["started"]), "Water recording exceeds observer lifetime")
@@ -382,11 +383,7 @@ def exercise(owner, request, folder, bench, result):
     needed = plan["install_s"] + plan["items"][0]["seconds"] + batch.RESTORE
     live(needed)
     require(bench.continuity(True) == bench.released.sha256, "Lost Water baseline")
-    # No observer, installation, work permit or rack hold while waiting for the operator.
-    setup = d04_confirmations.review_setup(request, bench.reviewer, lambda: live(needed))
-    if setup is None:
-        result["setup_cancelled"] = approval
-        raise ValueError("Water fixture not confirmed before installation")
+    setup = d04_confirmations.chat_setup(request)
     with inhibited.observe(folder, request["shared_python"], owner.clock, owner.id, water=True) as (proc, reader):
         item.update(observer=reader, started=owner.clock())
         live(needed)
@@ -442,7 +439,7 @@ def exercise(owner, request, folder, bench, result):
         watch()
     live()
     require(bench.continuity(False) == state, "Water custody lost after recorder drain")
-    receipt = replay(request, result, recording, image)
+    receipt = replay(request, result, recording, image, review=bench.reviewer.review_application)
     inhibited.seal(owner, b, receipt)
     result.update(status="review" if receipt["review"] else "passed", service=digest(receipt))
     return receipt

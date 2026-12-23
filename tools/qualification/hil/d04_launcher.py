@@ -1,12 +1,14 @@
 """Pi composition for one Water item. No CLI, hardware grant or simulation fallback."""
+from contextlib import contextmanager
 from functools import partial
+import multiprocessing
 import os
 from pathlib import Path
 import stat
 import sys
 
 from tools import hil_pilot_contract as contract, pi_water_sandbox as sandbox
-from . import d04_monitored as water, d05_history
+from . import d04_channel, d04_monitored as water, d05_history
 from .batch import digest, require
 
 
@@ -97,6 +99,79 @@ def _worker(pipe, status, target, installation, *, node):
                     history=d05_history.prepare(target.parent))
 
 
+def _display(pipe, name, session, folder, screen):
+    # Keep Qt, its platform plugins and the application parser out of the
+    # process that must unmount the protected checkout containing the venv.
+    with pipe:
+        os.environ.update(XDG_RUNTIME_DIR=str(screen.parent), WAYLAND_DISPLAY=str(screen), QT_QPA_PLATFORM="wayland",
+                          XDG_CACHE_HOME=str(folder / "cache"), XDG_CONFIG_HOME=str(folder / "config"),
+                          XDG_DATA_HOME=str(folder / "data"), OPENBLAS_NUM_THREADS="1")
+        from PySide6.QtWidgets import QApplication
+        from .d04_operator import Panel
+        qt = QApplication([])
+        qt.setQuitOnLastWindowClosed(False)
+        require(qt.platformName().startswith("wayland"), "Missing Water display")
+        _serve_panel(pipe, Panel.attending(name, session))
+
+
+def _serve_panel(pipe, panel):
+    def connected():
+        require(not pipe.poll(), "Lost Water owner or overlapping request")
+
+    d04_channel.send(pipe, "ready", [panel.reviewer, panel.session])
+    while True:
+        try:
+            prompt = d04_channel.receive(pipe, "question", None, limit=16 * 1024 * 1024)
+        except EOFError:
+            return
+        if "recording" in prompt:
+            recording = d04_channel.recording(*prompt["recording"])
+            analysis = water.d04_session.review_application(*recording)
+            reply = dict(recording=water.d04_attended._recording_digest(recording), analysis=analysis)
+        elif "stage" in prompt:
+            reply = panel.review(prompt, connected)
+        else:
+            reply = panel.inspect(prompt, connected)
+        d04_channel.send(pipe, "answer", reply)
+
+
+class Desktop:
+    """Independent of the device worker. No grant, serial handle or SQLite connection."""
+
+    def __init__(self, process, pipe, reviewer):
+        self.process, self.pipe, self.reviewer = process, pipe, reviewer
+
+    def check(self):
+        require(self.process.is_alive() and not self.pipe.poll(), "Water desktop lost or unexpected response")
+
+    def review(self, prompt, monitor):
+        return d04_channel.ask(self.pipe, prompt, service=monitor)
+
+    inspect = review
+
+    def review_application(self, *recording):
+        reply = d04_channel.ask(self.pipe, dict(recording=recording))
+        require(reply["recording"] == water.d04_attended._recording_digest(recording),
+                "Different Water replay input")
+        return reply["analysis"]
+
+
+@contextmanager
+def _desktop(name, session, target, *args):
+    ctx = multiprocessing.get_context("spawn")
+    parent, child = ctx.Pipe()
+    process = ctx.Process(target=target, args=(child, name, session, *args))
+    desktop = Desktop(process, parent, name)
+    try:
+        process.start()
+        child.close()
+        require(d04_channel.receive(parent, "ready", 30) == [name, session], "Wrong Water desktop")
+        yield desktop
+    finally:
+        child.close()
+        water.retire_worker(desktop)
+
+
 def _panel(owner, request, folder):
     water.approved(owner, request)
     require(sys.platform == "linux" and sys.executable == contract.PRINT_PYTHON
@@ -110,20 +185,9 @@ def _panel(owner, request, folder):
             and screen.name.removeprefix("wayland-").isdigit(), "Wrong Water desktop")
     for key in ("DISPLAY", "QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH"):
         os.environ.pop(key, None)
-    os.environ.update(XDG_RUNTIME_DIR=str(runtime), WAYLAND_DISPLAY=str(screen), QT_QPA_PLATFORM="wayland",
-                      XDG_CACHE_HOME=str(folder / "cache"), XDG_CONFIG_HOME=str(folder / "config"),
-                      XDG_DATA_HOME=str(folder / "data"), OPENBLAS_NUM_THREADS="1")
-    from PySide6.QtWidgets import QApplication
-    from .d04_operator import Panel
-    require(QApplication.instance() is None, "Unexpected application in pilot")
-    qt = QApplication([])
-    qt.setQuitOnLastWindowClosed(False)
-    require(qt.platformName().startswith("wayland"), "Missing Water display")
-    # Retain the parent application through postflight. The spawned worker
-    # must never display a second prompt or inherit a display selection.
-    os.environ.pop("WAYLAND_DISPLAY")
-    os.environ["QT_QPA_PLATFORM"] = "offscreen"
-    return qt, Panel.for_owner(owner, request)
+    os.environ.pop("WAYLAND_DISPLAY", None)
+    os.environ.update(QT_QPA_PLATFORM="offscreen", OPENBLAS_NUM_THREADS="1")
+    return _desktop(request["operator"], owner.id, _display, folder, screen)
 
 
 class Pilot:
@@ -140,12 +204,16 @@ class Pilot:
         require(not self.started, "Spent Water launcher")
         self.started = True
         context = check_status(self.request, config, released, self.folder)
-        self.qt, panel = _panel(self.owner, self.request, self.folder)
-        self.idle()
-        entry = partial(_worker, node=self.idle.observations[0]["node"])
-        bench = water.PilotBench(image, released, context, self.request["d04"]["status"], panel,
-                                 continuity, install, collect, self.idle, entry)
-        self.receipt = water.exercise(self.owner, self.request, self.folder, bench, self.result)
+        with _panel(self.owner, self.request, self.folder) as panel:
+            def ready():
+                panel.check()
+                return self.idle()
+
+            ready()
+            entry = partial(_worker, node=self.idle.observations[0]["node"])
+            bench = water.PilotBench(image, released, context, self.request["d04"]["status"], panel,
+                                     continuity, install, collect, ready, entry)
+            self.receipt = water.exercise(self.owner, self.request, self.folder, bench, self.result)
 
     def before_restore(self):
         require(self.result.get("clearance", "clear") == "clear", "Missing Water return")

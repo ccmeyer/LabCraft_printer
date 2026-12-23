@@ -47,30 +47,21 @@ def test_reviewed_route(configured, image, tmp_path, qapp):
     assert not recording["report"]["physical_qualification"]
 
 
-def test_live_setup_times_out_before_installation(qapp, monkeypatch):
-    from tools.qualification.hil import d04_operator
-    request = dict(operator="Test operator", windows_transaction_id="fixture-session")
-    panel = Panel(request["operator"])
-    panel.operator = panel.reviewer
-    now = [0]
-    monkeypatch.setattr(d04_operator, "monotonic", lambda: now[0])
-    ticks = []
-
-    def monitor():
-        if active():
-            now[0] += 60
-            ticks.append(now[0])
-
-    assert d04_confirmations.review_setup(request, panel, monitor) is None
-    assert ticks == [60, 120] and panel.stopped and not panel.index
+@pytest.mark.parametrize("answer", [None, "", "I am ready", "other grant"])
+def test_missing_chat_readiness_blocks_setup(answer):
+    with pytest.raises(ValueError, match="readiness"):
+        d04_confirmations.chat_setup(dict(operator="Test operator", windows_transaction_id="one",
+                                          attended_confirmation=answer))
 
 
 def test_setup_is_bound_to_physical_assignment_and_request():
-    request = dict(operator="Test operator", windows_transaction_id="one")
-    class Reviewer:
-        def review(self, question, monitor):
-            return d04_confirmations._expected(question)
-    setup = d04_confirmations.review_setup(request, Reviewer(), lambda: None)
+    from tools import hil_pilot_contract as contract
+    request = dict(operator="Test operator", windows_transaction_id="one",
+                   attended_confirmation=contract.APP_CONFIRMATIONS["d04"])
+    setup = d04_confirmations.chat_setup(request)
+    assert setup["answer"]["source"] == "chat-readiness" and "checks" not in setup["answer"]
+    with pytest.raises(ValueError, match="readiness"):
+        d04_confirmations.chat_setup(dict(request, attended_confirmation=request["attended_confirmation"].split(". ")[-1]))
     fixture = prompt()["fixture"]
     grant = dict(request=request, session="one", reviewer=request["operator"], development=fixture, setup=setup)
     assert d04_confirmations.verify_setup(grant)["stage"] == "fixture"
