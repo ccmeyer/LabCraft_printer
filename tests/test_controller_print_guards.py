@@ -527,6 +527,41 @@ def test_loaded_array_control_state_is_scoped_to_loaded_reagent(
     assert state["remaining_droplets"] == expected_remaining
 
 
+def test_loaded_array_counts_only_assigned_wells_and_bounds_remaining_by_target():
+    wells = [
+        FakeWell("A1", 8, target=0),
+        FakeWell("A2", -1, target=4),
+        FakeWell("A3", 9, target=6),
+        FakeWell("A4", 2, target=3),
+    ]
+    c = _make_controller(well_plate=FakeWellPlate(wells), printer_head=_make_printer_head())
+
+    assert c.get_loaded_array_control_state() == {
+        "state": "in_progress",
+        "stock_id": "stock-a",
+        "target_well_count": 3,
+        "completed_well_count": 1,
+        "target_droplets": 13,
+        "remaining_droplets": 8,
+        "error": None,
+    }
+    assert not any(well.record_calls for well in wells)
+
+
+def test_unreadable_loaded_stock_progress_cannot_start_a_print():
+    well = FakeWell("A1", 3)
+    well.get_remaining_droplets = Mock(side_effect=ValueError("missing progress"))
+    c = _make_controller(well_plate=FakeWellPlate([well]), printer_head=_make_printer_head())
+
+    progress = c.get_loaded_array_control_state()
+    assert progress["state"] == "unavailable"
+    assert progress["error"] == "missing progress"
+    well.get_remaining_droplets.assert_called_once_with("stock-a")
+    c.print_array()
+    c.print_droplets.assert_not_called()
+    assert not c.command_events and c._array_context is None
+
+
 @pytest.mark.parametrize(
     "well",
     [
