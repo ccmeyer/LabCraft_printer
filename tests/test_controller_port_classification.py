@@ -130,6 +130,7 @@ def test_classify_port_refreshes_from_comports_when_not_cached(monkeypatch):
         ({"description": "OHAUS scale"}, "balance"),
         ({"manufacturer": "STMICROELECTRONICS"}, "mcu"),
         ({"product": "CP2102"}, "mcu"),
+        ({"vid": 0x0483}, "mcu"),
         ({"vid": "10C4", "pid": "EA60"}, "mcu"),
         ({"vid": "0x067B", "pid": "23A3"}, "balance"),
         ({"vid": 0x067B, "pid": 0x23A3, "product": "CP2102"}, "mcu"),
