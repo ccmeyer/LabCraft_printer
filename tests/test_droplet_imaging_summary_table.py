@@ -2,7 +2,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtWidgets import QDialogButtonBox
 
 from tests.calibration_test_utils import SignalStub, ensure_calibration_import_stubs
 
@@ -3078,7 +3079,9 @@ def test_close_with_applied_calibration_does_not_prompt(monkeypatch, qapp, tmp_p
     dialog.deleteLater()
 
 
-def test_results_history_dialog_is_browse_only_and_defaults_to_all_rows(monkeypatch, qapp, tmp_path):
+def test_results_history_dialog_is_browse_only_and_defaults_to_all_rows(
+    monkeypatch, qapp, qtbot, tmp_path
+):
     runs = [
         _make_run(
             "run_old",
@@ -3098,16 +3101,45 @@ def test_results_history_dialog_is_browse_only_and_defaults_to_all_rows(monkeypa
     ]
     dialog, _manager = _build_dialog(monkeypatch, qapp, tmp_path, runs)
 
-    history = dialog.open_characterization_history_dialog()
+    dialog.summary_history_button.click()
     qapp.processEvents()
+    history = dialog.summary_history_dialog
 
+    assert history.isVisible()
     assert history.history_result_set_combo.currentData() == "all"
     assert history.history_table_proxy_model.rowCount() == 3
     assert history.history_table_model.column_index("timestamp_display") >= 0
     assert history.history_showing_label.text() == "Showing 3 of 3 results"
     assert not hasattr(history, "load_selected_button")
 
-    history.close()
+    table = history.history_table
+    proxy = history.history_table_proxy_model
+    old_index = next(
+        index
+        for index in range(proxy.rowCount())
+        if proxy.index(index, 0).data(calibration_view.SUMMARY_RAW_ROW_ROLE)["mean_nL"] == 8.0
+    )
+    table.selectRow(old_index)
+    selected = table.currentIndex().data(calibration_view.SUMMARY_RAW_ROW_ROLE)
+    header = table.horizontalHeader()
+    column = history.history_table_model.column_index("mean_nL")
+    center = header.sectionViewportPosition(column) + header.sectionSize(column) // 2
+    qtbot.mouseClick(
+        header.viewport(), Qt.LeftButton, pos=QPoint(center, header.height() // 2)
+    )
+    assert table.currentIndex().row() == 0
+    after_sort = table.currentIndex().data(calibration_view.SUMMARY_RAW_ROW_ROLE)
+    assert after_sort["row_identity_key"] == selected["row_identity_key"]
+
+    history.history_valid_only_checkbox.click()
+    assert history.history_showing_label.text() == "Showing 2 of 3 results"
+    (remaining,) = table.selectionModel().selectedRows()
+    after_filter = remaining.data(calibration_view.SUMMARY_RAW_ROW_ROLE)
+    assert after_filter["row_identity_key"] == selected["row_identity_key"]
+    assert dialog.summary_result_set_combo.currentData() == "latest"
+
+    history.findChild(QDialogButtonBox).button(QDialogButtonBox.Close).click()
+    assert not history.isVisible()
     dialog.deleteLater()
 
 
