@@ -42,6 +42,8 @@ import matplotlib.pyplot as plt
 from enum import Enum
 import CalibrationClasses
 from CalibrationMemoryStore import CalibrationMemoryStore
+import DesignSize
+from DesignSize import DesignSizeEstimate, DesignSizeLimitError
 from ExperimentAuditLog import (
     ExperimentAuditLog,
     build_calibration_volume_warning_audit_intent,
@@ -404,45 +406,6 @@ class AdditionalConditionSpec:
     label: str
     targets: Dict[Tuple[str, Optional[str]], float]
     replicates: int = 1
-
-
-@dataclass(frozen=True)
-class DesignSizeEstimate:
-    """Allocation-free summary of the reaction space for the current design."""
-
-    mode: str
-    factor_level_counts: Tuple[Tuple[str, int], ...]
-    unreduced_factorial_count: int
-    base_reaction_count: int
-    replicate_count: int
-    additional_condition_count: int
-    total_runs: int
-    subset_intermediate_rows: int = 0
-
-    @property
-    def base_reactions(self) -> int:
-        return self.base_reaction_count
-
-    @property
-    def additional_condition_runs(self) -> int:
-        return self.additional_condition_count
-
-
-class DesignSizeLimitError(ValueError):
-    """Raised before an unsafe or invalid reaction design is materialized."""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        estimate: DesignSizeEstimate | None = None,
-        code: str = "design_too_large",
-        limit: int | None = None,
-    ):
-        super().__init__(message)
-        self.estimate = estimate
-        self.code = str(code)
-        self.limit = limit
 
 
 # --------------------------
@@ -7446,163 +7409,33 @@ class ExperimentModel(QObject):
         except Exception:
             return False
 
-    @staticmethod
-    def _factorial_count(level_counts: Iterable[int], *, configured: bool) -> int:
-        counts = [int(count) for count in level_counts]
-        if not configured:
-            return 0
-        if not counts:
-            # A configured all-zero choice group contributes one empty base row.
-            return 1
-        if any(count <= 0 for count in counts):
-            return 0
-        return int(math.prod(counts))
-
-    @staticmethod
-    def _subset_intermediate_row_count(dimension_count: int, reduction: int) -> int:
-        if dimension_count <= 0 or reduction <= 1:
-            return 0
-        # pyDOE3 constructs every complementary orthogonal array, plus an r x r
-        # Latin square, before returning the first requested design.
-        return int(max(reduction ** dimension_count, reduction ** 2))
-
-    @staticmethod
-    def _subset_partition_size(level_count: int, partition: int, reduction: int) -> int:
-        if partition < 0 or partition >= level_count:
-            return 0
-        return 1 + ((level_count - 1 - partition) // reduction)
-
-    @classmethod
-    def _estimate_subset_base_reactions(
-        cls,
-        level_counts: List[int],
-        reduction: int,
-        *,
-        unreduced_count: int,
-        intermediate_rows: int,
-    ) -> int:
-        if not level_counts:
-            return 1
-        if unreduced_count <= 0:
-            return 0
-        if (
-            unreduced_count > cls.MAX_SUBSET_SOURCE_COMBINATIONS
-            or intermediate_rows > cls.MAX_SUBSET_INTERMEDIATE_ROWS
-        ):
-            # This estimate will only be used in a rejection message. Avoid even
-            # enumerating the small orthogonal-array index space until validated.
-            return int(math.ceil(unreduced_count / reduction))
-
-        if len(level_counts) == 1:
-            return cls._subset_partition_size(level_counts[0], 0, reduction)
-
-        # For the first GSD returned by pyDOE3, the first d-1 partition indices
-        # vary freely and the final index is their sum modulo the reduction.
-        # Counting partition sizes yields the exact row count without building
-        # factor combinations or reaction dictionaries.
-        def _count_partition_rows(
-            factor_index: int,
-            partition_sum: int,
-            partial_count: int,
-        ) -> int:
-            if factor_index == len(level_counts) - 1:
-                final_partition = partition_sum % reduction
-                return partial_count * cls._subset_partition_size(
-                    level_counts[-1], final_partition, reduction
-                )
-
-            subtotal = 0
-            for partition in range(reduction):
-                partition_size = cls._subset_partition_size(
-                    level_counts[factor_index], partition, reduction
-                )
-                if partition_size:
-                    subtotal += _count_partition_rows(
-                        factor_index + 1,
-                        partition_sum + partition,
-                        partial_count * partition_size,
-                    )
-            return subtotal
-
-        return int(_count_partition_rows(0, 0, 1))
+    def _design_size_limits(self) -> DesignSize.DesignSizeLimits:
+        return DesignSize.DesignSizeLimits(
+            max_generated_reactions=self.MAX_GENERATED_REACTIONS,
+            max_subset_source_combinations=self.MAX_SUBSET_SOURCE_COMBINATIONS,
+            max_subset_intermediate_rows=self.MAX_SUBSET_INTERMEDIATE_ROWS,
+        )
 
     def estimate_design_size(self) -> DesignSizeEstimate:
         """Estimate the complete run count without enumerating reaction rows."""
-        replicate_count = self._metadata_replicate_count()
-        additional_count = 0
-        for condition in self.additional_conditions:
+        uploaded = self._uploaded_reactions
+        reduction = 1
+        if uploaded is None and self.factors and self.metadata.get("use_subset_design", False):
             try:
-                condition_replicates = int(condition.replicates)
+                reduction = int(self.metadata.get("reduction_factor", 1))
             except Exception:
-                condition_replicates = 1
-            additional_count += max(1, condition_replicates)
+                reduction = 1
 
-        if self._uploaded_reactions is not None:
-            base_count = len(self._uploaded_reactions)
-            factor_counts = self._manual_factor_level_counts(for_subset=False)
-            return DesignSizeEstimate(
-                mode="uploaded",
-                factor_level_counts=factor_counts,
-                unreduced_factorial_count=int(base_count),
-                base_reaction_count=int(base_count),
-                replicate_count=int(replicate_count),
-                additional_condition_count=int(additional_count),
-                total_runs=int(base_count * replicate_count + additional_count),
-            )
-
-        if not self.factors:
-            return DesignSizeEstimate(
-                mode="empty",
-                factor_level_counts=(),
-                unreduced_factorial_count=0,
-                base_reaction_count=0,
-                replicate_count=int(replicate_count),
-                additional_condition_count=int(additional_count),
-                total_runs=int(additional_count),
-            )
-
-        use_subset = bool(self.metadata.get("use_subset_design", False))
-        try:
-            reduction = int(self.metadata.get("reduction_factor", 1))
-        except Exception:
-            reduction = 1
-
-        if use_subset and reduction > 1:
-            factor_counts = self._manual_factor_level_counts(for_subset=True)
-            level_counts = [count for _name, count in factor_counts]
-            unreduced_count = self._factorial_count(level_counts, configured=True)
-            intermediate_rows = self._subset_intermediate_row_count(
-                len(level_counts), reduction
-            )
-            base_count = self._estimate_subset_base_reactions(
-                level_counts,
-                reduction,
-                unreduced_count=unreduced_count,
-                intermediate_rows=intermediate_rows,
-            )
-            return DesignSizeEstimate(
-                mode="subset",
-                factor_level_counts=factor_counts,
-                unreduced_factorial_count=int(unreduced_count),
-                base_reaction_count=int(base_count),
-                replicate_count=int(replicate_count),
-                additional_condition_count=int(additional_count),
-                total_runs=int(base_count * replicate_count + additional_count),
-                subset_intermediate_rows=int(intermediate_rows),
-            )
-
-        factor_counts = self._manual_factor_level_counts(for_subset=False)
-        base_count = self._factorial_count(
-            (count for _name, count in factor_counts), configured=True
-        )
-        return DesignSizeEstimate(
-            mode="full_factorial",
-            factor_level_counts=factor_counts,
-            unreduced_factorial_count=int(base_count),
-            base_reaction_count=int(base_count),
-            replicate_count=int(replicate_count),
-            additional_condition_count=int(additional_count),
-            total_runs=int(base_count * replicate_count + additional_count),
+        return DesignSize.estimate_design_size(
+            factor_level_counts=self._manual_factor_level_counts(for_subset=reduction > 1),
+            has_factors=bool(self.factors),
+            uploaded_row_count=len(uploaded) if uploaded is not None else None,
+            reduction=reduction,
+            replicate_count=self._metadata_replicate_count(),
+            additional_replicates=(
+                getattr(condition, "replicates", 1) for condition in self.additional_conditions
+            ),
+            limits=self._design_size_limits(),
         )
 
     def validate_design_size(
@@ -7611,58 +7444,11 @@ class ExperimentModel(QObject):
         *,
         reject_empty: bool = True,
     ) -> DesignSizeEstimate:
-        estimate = estimate or self.estimate_design_size()
-        if (
-            estimate.mode == "subset"
-            and estimate.unreduced_factorial_count > self.MAX_SUBSET_SOURCE_COMBINATIONS
-        ):
-            raise DesignSizeLimitError(
-                "This subset design starts from "
-                f"{estimate.unreduced_factorial_count:,} source combinations. "
-                f"The safe limit is {self.MAX_SUBSET_SOURCE_COMBINATIONS:,}. "
-                "Use an explicit row-based CSV for a large reduced design. No reactions were generated.",
-                estimate=estimate,
-                code="subset_source_too_large",
-                limit=self.MAX_SUBSET_SOURCE_COMBINATIONS,
-            )
-        if (
-            estimate.mode == "subset"
-            and estimate.subset_intermediate_rows > self.MAX_SUBSET_INTERMEDIATE_ROWS
-        ):
-            raise DesignSizeLimitError(
-                "This subset design would require approximately "
-                f"{estimate.subset_intermediate_rows:,} intermediate rows. "
-                f"The safe limit is {self.MAX_SUBSET_INTERMEDIATE_ROWS:,}. "
-                "Use an explicit row-based CSV instead. No reactions were generated.",
-                estimate=estimate,
-                code="subset_intermediate_too_large",
-                limit=self.MAX_SUBSET_INTERMEDIATE_ROWS,
-            )
-        if estimate.total_runs > self.MAX_GENERATED_REACTIONS:
-            raise DesignSizeLimitError(
-                f"This design would generate {estimate.total_runs:,} reactions. "
-                f"The model limit is {self.MAX_GENERATED_REACTIONS:,}. "
-                "No reactions were generated.",
-                estimate=estimate,
-                code="design_too_large",
-                limit=self.MAX_GENERATED_REACTIONS,
-            )
-        if estimate.base_reaction_count > self.MAX_GENERATED_REACTIONS:
-            raise DesignSizeLimitError(
-                f"This design would enumerate {estimate.base_reaction_count:,} base reactions. "
-                f"The model limit is {self.MAX_GENERATED_REACTIONS:,}. "
-                "No reactions were generated.",
-                estimate=estimate,
-                code="design_too_large",
-                limit=self.MAX_GENERATED_REACTIONS,
-            )
-        if reject_empty and (estimate.mode == "empty" or estimate.total_runs <= 0):
-            raise DesignSizeLimitError(
-                "Add at least one reagent or import a reaction design.",
-                estimate=estimate,
-                code="empty_design",
-            )
-        return estimate
+        return DesignSize.validate_design_size(
+            estimate or self.estimate_design_size(),
+            limits=self._design_size_limits(),
+            reject_empty=reject_empty,
+        )
 
     def _enumerate_reactions(self) -> List[Dict]:
         """

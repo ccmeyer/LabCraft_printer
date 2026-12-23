@@ -1,13 +1,17 @@
 import math
+import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
 import pytest
 
+import DesignSize
 from Model import (
     AdditionalConditionSpec,
     CURRENT_PROFILE,
+    DesignSizeEstimate,
     DesignSizeLimitError,
     ExperimentModel,
 )
@@ -26,6 +30,37 @@ def _sample_uploaded_design():
 
 def _make_model() -> ExperimentModel:
     return ExperimentModel(prof=CURRENT_PROFILE)
+
+
+def test_design_size_is_standalone_and_model_reexports_its_types(tmp_path):
+    assert DesignSizeEstimate is DesignSize.DesignSizeEstimate
+    assert DesignSizeLimitError is DesignSize.DesignSizeLimitError
+
+    # Put just the sizing module on the isolated interpreter's search path.
+    (tmp_path / "DesignSize.py").write_bytes(Path(DesignSize.__file__).read_bytes())
+    probe = """
+import sys
+sys.path.insert(0, ".")
+import DesignSize
+
+limits = DesignSize.DesignSizeLimits(20, 36, 16)
+estimate = DesignSize.estimate_design_size(
+    factor_level_counts=(("A", 6), ("B", 6)),
+    has_factors=True,
+    uploaded_row_count=None,
+    reduction=4,
+    replicate_count=2,
+    additional_replicates=(),
+    limits=limits,
+)
+assert DesignSize.validate_design_size(estimate, limits=limits).total_runs == 20
+"""
+    subprocess.run(
+        [sys.executable, "-I", "-S", "-B", "-c", probe],
+        cwd=tmp_path,
+        check=True,
+        timeout=30,
+    )
 
 
 def test_empty_design_estimates_zero_and_never_generates_fill_only_reaction():
@@ -69,6 +104,7 @@ def test_manual_estimate_includes_choice_levels_replicates_and_additional_condit
     assert estimate.replicate_count == 2
     assert estimate.additional_condition_count == 3
     assert estimate.total_runs == 15
+    assert len(list(model._iter_reaction_run_specs())) == estimate.total_runs
 
 
 def test_subset_estimate_counts_gsd_rows_without_materializing_reactions():
@@ -87,6 +123,42 @@ def test_subset_estimate_counts_gsd_rows_without_materializing_reactions():
     assert estimate.replicate_count == 2
     assert estimate.total_runs == 36
     assert estimate.subset_intermediate_rows == 64
+
+
+@pytest.mark.parametrize("reduction, expected_base", [(1, 36), (4, 10)])
+def test_estimate_matches_generated_rows_for_uneven_partitions(reduction, expected_base):
+    model = _make_model()
+    for name in ("A", "B"):
+        model.add_additive(name, list(range(6)), "arb", 10.0, forced_stock_conc=50.0)
+    model.set_metadata(
+        use_subset_design=True,
+        reduction_factor=reduction,
+        replicates=2,
+        target_reaction_volume_nL=500.0,
+        final_reaction_volume_nL=500.0,
+    )
+    estimate = model.estimate_design_size()
+
+    # With reduction 4, matching partitions give 2*2 + 2*2 + 1*1 + 1*1 rows.
+    assert estimate.base_reaction_count == expected_base
+    assert model.optimize_stock_solutions(allow_two=False)["best"]
+    model.generate_experiment()
+    assert len(model.get_reactions_dataframe()) == estimate.total_runs == 2 * expected_base
+
+
+def test_zero_uploaded_rows_still_count_as_an_upload():
+    model = _make_model()
+    model.set_uploaded_design_from_dataframe(pd.DataFrame({"Signal (mM)": []}))
+    model.set_metadata(use_subset_design=True, reduction_factor=4)
+
+    estimate = model.validate_design_size(reject_empty=False)
+    assert estimate.mode == "uploaded"
+    assert estimate.total_runs == estimate.base_reaction_count == 0
+    with pytest.raises(DesignSizeLimitError) as exc_info:
+        model.validate_design_size(estimate)
+    assert exc_info.value.code == "empty_design"
+    assert exc_info.value.estimate is estimate
+    assert exc_info.value.limit is None
 
 
 def test_sample_csv_is_estimated_from_its_103_explicit_rows_not_factorial_levels():
@@ -202,6 +274,7 @@ def test_model_limit_accepts_10000_and_rejects_10001_before_product(monkeypatch)
         over_limit._enumerate_reactions()
     assert exc_info.value.code == "design_too_large"
     assert exc_info.value.estimate.total_runs == 10_001
+    assert exc_info.value.limit == 10_000
 
 
 def test_large_base_space_is_rejected_even_when_base_replicates_are_zero():
@@ -251,6 +324,8 @@ def test_subset_source_and_intermediate_limits_are_checked_before_gsd(monkeypatc
     with pytest.raises(DesignSizeLimitError) as source_exc:
         source_too_large._enumerate_reactions()
     assert source_exc.value.code == "subset_source_too_large"
+    assert source_exc.value.limit == 10_000
+    assert source_exc.value.estimate.unreduced_factorial_count == 10_100
 
     intermediate_too_large = _make_model()
     for name in ("A", "B", "C", "D"):
@@ -259,7 +334,26 @@ def test_subset_source_and_intermediate_limits_are_checked_before_gsd(monkeypatc
     with pytest.raises(DesignSizeLimitError) as intermediate_exc:
         intermediate_too_large._enumerate_reactions()
     assert intermediate_exc.value.code == "subset_intermediate_too_large"
+    assert intermediate_exc.value.limit == 10_000
+    assert intermediate_exc.value.estimate.subset_intermediate_rows == 11**4
     assert calls == []
+
+
+def test_actual_subset_rows_are_checked_against_the_configured_limit(monkeypatch):
+    model = _make_model()
+    model.MAX_GENERATED_REACTIONS = 4
+    for name in ("A", "B"):
+        model.add_additive(name, [0.0, 1.0], "arb", 10.0)
+    model.set_metadata(use_subset_design=True, reduction_factor=2, replicates=2)
+    assert model.validate_design_size().total_runs == 4
+
+    monkeypatch.setattr("pyDOE3.gsd", lambda *_: [[0, 0], [1, 1], [1, 0]])
+    with pytest.raises(DesignSizeLimitError) as exc_info:
+        model._enumerate_reactions()
+    assert exc_info.value.code == "design_too_large"
+    assert exc_info.value.limit == 4
+    assert exc_info.value.estimate.base_reaction_count == 3
+    assert exc_info.value.estimate.total_runs == 6
 
 
 def test_gsd_failure_is_controlled_and_never_falls_back_to_factorial(monkeypatch):
