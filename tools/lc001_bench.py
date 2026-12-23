@@ -210,8 +210,6 @@ def release_proof(reservation=None, *, original_view=False):
                     "-I", "-B", HELPER, "release-proof", reservation).stdout.strip()
     # Read user-controlled receipts and import project validators only after dropping root.
     checker = """import hashlib,json,pathlib,sys
-from contextlib import closing
-import sqlite3
 from pathlib import Path
 sys.path.insert(0,'/home/labcraft/LabCraft_printer-dev/tools')
 from firmware_safe_hil import load_and_validate_safe_report
@@ -228,14 +226,9 @@ for key in ('artifact','safe_evidence','flash_evidence'):
         raise ValueError('Release evidence changed: '+key)
 load_and_validate_safe_report(Path(row['safe_evidence_path']))
 db=root/'hil-control/sessions.sqlite'
-if sys.argv[1] and db.is_file():
-    with closing(sqlite3.connect(db.as_uri()+'?mode=ro',uri=True)) as conn:
-        pending=conn.execute("SELECT id,state FROM sessions WHERE state NOT IN ('closed','reconciled')").fetchall()
-        for key,status in pending:
-            unused=not conn.execute("SELECT 1 FROM requests WHERE session=?",(key,)).fetchone()
-            if key==sys.argv[1] and (status=='closing' or (status=='open' and unused)):
-                continue
-            raise ValueError('HIL session or recovery is outstanding')
+if sys.argv[1]:
+    from pi_hil_session import hil_require_bench_release
+    hil_require_bench_release(db, sys.argv[1], row['flash_transaction_id'])
 print(state.sha256)"""
     return call(*credentials(True), "/usr/bin/python3", "-I", "-B", "-c", checker, reservation or "").stdout.strip()
 

@@ -207,7 +207,7 @@ def check_app_diagnostics(data, scope):
 
 # D04 includes one installation, the Water route, a closing SAFE and
 # recorder drain. The observer never extends the owner's work deadline.
-WATER_OBSERVER_S = 390 + 900 + 340 + 30
+WATER_OBSERVER_S = contract.D04_OBSERVER_S
 
 
 def check_water_diagnostics(data):

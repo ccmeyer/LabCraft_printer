@@ -356,7 +356,7 @@ def exercise(owner, request, folder, bench, result):
                   clearance="clear", item=item, admitted=False)
     owner.attendance_phase = "item-1"
     def live(seconds=0):
-        inhibited.live(owner.conn, owner.id, approval, owner.boot, owner.clock(), seconds)
+        inhibited.live(owner.conn, owner.id, approval, owner.boot, owner.clock, seconds)
 
     needed = plan["install_s"] + plan["items"][0]["seconds"] + batch.RESTORE
     live(needed)

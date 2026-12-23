@@ -266,8 +266,7 @@ def owner_for(bench):
     root.mkdir()
     with hil.PiHilSession.open(root, bench.session, grant, boot=BOOT, clock=monotonic,
             duration=2700, reserve=600, recovery_binding={"release": batch.RELEASE}) as owner:
-        assert owner.inhibited_grant is None
-        owner.inhibited_grant = digest(grant)  # Test journal only. No public D04 admission.
+        assert owner.inhibited_grant == digest(grant)  # No synthetic override of the owner.
         bench.owner = owner
         with owner.conn:
             owner.conn.execute("CREATE TABLE inhibited_contact_v1(session TEXT PRIMARY KEY, contact REAL)")

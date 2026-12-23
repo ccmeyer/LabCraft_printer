@@ -505,6 +505,102 @@ def check_inhibited_stage(repo, stage, git_text, *, image):
         raise ValueError("Different inhibited source or bench files")
 
 
+# Water is reviewed separately from all powered or dry profiles. The host-only
+# trial is allowed to inspect an unpinned stage. It cannot issue a candidate.
+D04_APP_SOURCE = "4853f71f07e84a2fc2e1500a20bdf30f336cdc4e"
+D04_HELPER_SHA256 = "8840ee2820ea075bfeb957250986cfdec4c115409367fd5f70d8ff0adec32f8f"
+D04_OBSERVER_S = 390 + 900 + 340 + 30
+D04_PRIOR = dict(
+    session="519712df-2bef-40a2-a16d-97c8c975bcb7",
+    image="fdec9d56d483e17f7916ed31874b69fed0072e0ebe898b3b78354057d548e58a",
+    commit="bb7f59ed8f640d695dc639c5444bf3adc994c685",
+    report="398d47ca4a77ad14010e76b22236d2c83b52003a1a4992d5e062b9492c30958d",
+    grant="ed605d94079421eb4653acbfd4d1bb10fdeee37c5c132cad80714413c2164c67",
+    receipt="cdd7877ae0ff09118d91f3a1f34d5beb17c2519fc009e84ae92e4b18c39b3b33",
+    replay="1a5d86ce670752824608d73bb7467a2617dcccb79a74520237a9da7516f079e3",
+    state="eb02c85bd52cb1d7ade59b0c725603397b80baf4a7289eec87293542a7733807",
+    service="8f36fb6fd0882e57c6475ce4b12113b842d32dd9d42d164e3d27036608a204d4",
+)
+
+
+def check_water_source(repo, stage, git_text):
+    """One binary-only stage. The application and v5 firmware have different bases."""
+    artifact = "firmware/artifacts/LabCraft_firmware.bin"
+    parents = git_text(repo, "rev-list", "--parents", "-1", stage).split()
+    if (len(parents) != 2 or parents[0] != stage
+            or git_text(repo, "diff", "--no-renames", "--name-only", parents[1], stage) != artifact
+            or git_text(repo, "merge-base", D04_APP_SOURCE, parents[1]) != D04_APP_SOURCE
+            or git_text(repo, "merge-base", EXIT_REVIEW_SOURCE, D04_APP_SOURCE) != EXIT_REVIEW_SOURCE
+            or git_text(repo, "diff", "--name-only", D04_APP_SOURCE, stage, "--", "FreeRTOS-interface")
+            or git_text(repo, "diff", "--name-only", EXIT_REVIEW_SOURCE, stage, "--",
+                        "firmware", ":(exclude)" + artifact)
+            or git_text(repo, "tag", "--points-at", stage)):
+        raise ValueError("Different D04 app, firmware or stage")
+    return parents[1]
+
+
+def water_stage_review(repo, stage, git_text, git_bytes):
+    """Same evidence on Windows and in the isolated Pi inventory worker."""
+    if (not re.fullmatch("[0-9a-f]{40}", stage) or not d03_image_ready()
+            or any(pin is not None for pin in (INHIBITED_PARENT, C01_PARENT, C02_PARENT))
+            or any(app_parent(key) is not None for key in APP_CASES)):
+        raise ValueError("Expected an exclusive unpinned Water stage")
+    base = check_water_source(repo, stage, git_text)
+    image = git_bytes(repo, stage + ":firmware/artifacts/LabCraft_firmware.bin")
+    helper = hashlib.sha256(git_bytes(repo, stage + ":tools/lc001_bench.py")).hexdigest()
+    if ((hashlib.sha256(image).hexdigest(), pilot_build_stamp(image)) != EXIT_REVIEW_BUILD
+            or helper != D04_HELPER_SHA256):
+        raise ValueError("Different Water image or bench helper")
+    return dict(stage=stage, base=base, app=D04_APP_SOURCE, firmware=EXIT_REVIEW_SOURCE,
+                recorder=EXIT_REVIEW_BUILD[0], helper=helper, admitted=False)
+
+
+def water_lock_review(repo, commit, image, git_text, git_bytes):
+    # The older v5 stages must match the original application. Never fall back
+    # to a dry stage if a Water application or its helper cannot be verified.
+    if image == EXIT_REVIEW_BUILD[0] and git_text(
+            repo, "diff", "--name-only", EXIT_REVIEW_SOURCE, commit, "--", "FreeRTOS-interface"):
+        return water_stage_review(repo, commit, git_text, git_bytes)
+    return None
+
+
+def check_water_uart(result, reservation, boot, previous=None):
+    node = result.get("node")
+    if (result.get("idle") is not True or not boot or result.get("boot_id") != boot
+            or not reservation or result.get("reservation") != reservation or result.get("port") != LC001_UART
+            or type(node) is not list or len(node) != 3 or not all(type(n) is int and n > 0 for n in node)
+            or (previous is not None and node != previous)):
+        raise ValueError("Wrong UART holder evidence")
+    return node.copy()
+
+
+def water_predecessor(db, boot):
+    """Preflight checks the last sealed D03 report. Entry still replays it in full."""
+    row = db.execute("""SELECT id,binding,boot,state,close_requested,report FROM sessions
+                        ORDER BY rowid DESC LIMIT 1""").fetchone()
+    prior = D04_PRIOR
+    if not row or row[:5] != (prior["session"], prior["grant"], boot, "closed", 0):
+        raise ValueError("Missing D03 on this Pi boot")
+    report = json.loads(row[5])
+    raw = json.dumps(report, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    if (hashlib.sha256(raw).hexdigest() != prior["report"]
+            or report["attended_d03"]["parent"]["pi_boot"] != boot):
+        raise ValueError("Changed D03 report or Pi boot")
+    return prior["report"]
+
+
+def check_water_trial(trial, review, reservation):
+    entry = trial["entry"]["result"]
+    boot = entry["boot_id"]
+    if (trial["inhibited_observer"].get("water_stage") != review
+            or trial["contention"]["result"]["boot_id"] != boot
+            or trial.get("water_prior") != D04_PRIOR["report"]
+            or trial["exit"]["result"]["released_state_sha256"] != D04_PRIOR["state"]
+            or trial["exit"]["result"]["restored"] is not True):
+        raise ValueError("Changed Water lock trial")
+    check_water_uart(trial["water_uart"]["result"], reservation, boot)
+
+
 def check_inhibited_source(repo, commit, git_text, git_bytes, *, c01=False, c02=False, app_scope=None):
     """Both ends verify the staged revision plus one reviewed parent pin."""
     if c01 and (C02_PARENT is not None or INHIBITED_PARENT is not None):
@@ -826,7 +922,7 @@ def idle_session_id(request):
 
 
 def requires_windows_heartbeat(request):
-    return request.get("action") in ("attended-2002", "attended-2104", "attended-c02", "attended-c03", "attended-c04", "attended-d12", "attended-d03", "attended-regulators", *APP_PRESSURE) or bool(idle_session_id(request))
+    return request.get("action") in ("attended-2002", "attended-2104", "attended-c02", "attended-c03", "attended-c04", "attended-d12", "attended-d03", "attended-d04", "attended-regulators", *APP_PRESSURE) or bool(idle_session_id(request))
 
 
 def candidate_grant(request, max_attempts):

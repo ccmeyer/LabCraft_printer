@@ -987,7 +987,9 @@ same route with the Pi session journal, recorder checks and release
 verification offline. A failed print stays failed after recovery.
 [HIL-10N](docs/hil_10n_water_launcher.md) connects the Pi launcher and
 rehearses the four Water wells and synthetic history searches using the
-simulated reader. Physical D04 and D05 remain closed.
+simulated reader. [HIL-10O](docs/hil_10o_water_stage.md) verifies a
+binary-only Water stage and adds UART, predecessor and recovery checks
+for a separately approved bench trial. Physical D04 and D05 remain closed.
 
 For Windows-only D01–D03 simulations, see the
 [dry regulator rehearsals](tools/qualification/hil/README.md#dry-regulator-rehearsals).

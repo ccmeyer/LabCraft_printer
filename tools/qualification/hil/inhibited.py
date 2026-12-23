@@ -93,9 +93,14 @@ bound_input = True
 def live(db, session, approval, boot, now, needed=0):
     state = db.execute("""SELECT s.binding,s.boot,s.state,s.close_requested,s.expires,h.contact
         FROM sessions s JOIN inhibited_contact_v1 h ON h.session=s.id WHERE s.id=?""", (session,)).fetchone()
+    # An unlocked worker may read a heartbeat committed while the query ran.
+    # Check its age and the work deadline at the same instant after that read.
+    if callable(now):
+        now = now()
     require(state and state[:4] == (approval, boot, "open", 0) and state[5] is not None and 0 <= now - state[5] < 3
             and now < state[4] - batch.RECOVERY and now + needed <= state[4] - batch.RECOVERY,
             "Lost contact, closing, expired or changed qualification session")
+    return now
 
 
 def remaining(bound, step):
@@ -186,11 +191,11 @@ class ServicePermit:
     def check(self):
         row = self.db.execute("""SELECT deadline,binding FROM inhibited_work_v1
             WHERE session=? AND token=? AND parent=? AND worker=? AND state='claimed'""", self.key).fetchone()
-        now = hil.hil_clock()
-        require(row and now < row[0] and self.key[2:] == (os.getppid(), os.getpid())
+        require(row and self.key[2:] == (os.getppid(), os.getpid())
                 and json.loads(row[1]) == self.binding, "Worker changed, expired or revoked")
         require(self.binding["pi_boot"] == hil.hil_boot_id(), "Changed Pi boot")
-        live(self.db, self.session, self.binding["approval"], self.binding["pi_boot"], now)
+        now = live(self.db, self.session, self.binding["approval"], self.binding["pi_boot"], hil.hil_clock)
+        require(now < row[0], "Worker changed, expired or revoked")
 
     def write(self, operation):
         with locked(self.db):

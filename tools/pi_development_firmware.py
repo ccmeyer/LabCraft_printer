@@ -422,12 +422,21 @@ def bench_control(request, action):
     return json.loads(result.stdout)
 
 
+def water_prior_inventory(boot):
+    db = hil_control_root() / "sessions.sqlite"
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+        return water_predecessor(conn, boot)
+
+
 def inhibited_observer_preflight(commit, checkout):
     development = Path(PRINT_CHECKOUT)
     if (not re.fullmatch("[0-9a-f]{40}", commit)
             or checkout != {"head": commit, "branch": None, "status": []}):
         raise ValueError("CP2102 preflight requires the clean detached bench revision")
     image = sha_bytes(git_bytes(development, commit + ":firmware/artifacts/LabCraft_firmware.bin"))
+    water = water_lock_review(development, commit, image, git_text, git_bytes)
+    if water:
+        return dict(commit=commit, adapter=probe_debug_adapter(PRINT_PYTHON), water_stage=water)
     if image not in monitored_images():
         raise ValueError("Unexpected CP2102 preflight image")
     apps = [scope for scope in APP_CASES if app_parent(scope) is not None]
@@ -2018,7 +2027,16 @@ def main():
                         commit = request["inhibited_observer_commit"]
                         try:
                             result["inhibited_observer"] = inhibited_observer_preflight(commit, result[PRINT_CHECKOUT])
-                        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                            water = result["inhibited_observer"].get("water_stage")
+                            if water:
+                                if water["helper"] != request["bench_sha256"]:
+                                    raise ValueError("Unreviewed Water bench helper")
+                                result["water_prior"] = water_prior_inventory(result["entry"]["result"]["boot_id"])
+                                result["water_uart"] = bench_control(request, "uart-idle")
+                                check_water_uart(result["water_uart"]["result"], request["windows_transaction_id"],
+                                                 result["entry"]["result"]["boot_id"])
+                        except (OSError, ValueError, RuntimeError, KeyError, TypeError, sqlite3.Error,
+                                subprocess.SubprocessError) as exc:
                             # Preserve the refusal alongside the independent exit receipt.
                             result["inhibited_observer"] = dict(commit=commit, error=str(exc))
                 finally:
@@ -2604,13 +2622,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.action == "pilot-lock-status":
         try:
             inventory = {"action": args.action}
+            water = None
             if args.bench_mode:
                 inventory.update(bench_mode=True, bench_sha256=_sha256_bytes(_git_bytes(REPO_ROOT, "HEAD:tools/lc001_bench.py")),
                                  windows_transaction_id=str(uuid4()))
-                if _sha256_bytes(_git_bytes(REPO_ROOT, "HEAD:" + ARTIFACT_RELATIVE_PATH)) in pilot_contract.monitored_images():
+                image = _sha256_bytes(_git_bytes(REPO_ROOT, "HEAD:" + ARTIFACT_RELATIVE_PATH))
+                if image in pilot_contract.monitored_images():
                     commit = _git_text(REPO_ROOT, "rev-parse", "HEAD")
                     if _git_text(REPO_ROOT, "status", "--porcelain=v1", "--untracked-files=all"):
                         raise FirmwareWorkflowError("Inhibited lock trial requires a clean checkout")
+                    water = pilot_contract.water_lock_review(REPO_ROOT, commit, image, _git_text, _git_bytes)
                     inventory["inhibited_observer_commit"] = commit
             result = run_remote_roundtrip(pi_host=args.pi_host, pi_user=args.pi_user, identity_file=identity,
                                           request=inventory, timeout_seconds=100)
@@ -2618,6 +2639,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(json.dumps(result, indent=2))
                 if "inhibited_observer_commit" in inventory:
                     debug_adapter.verify_debug_probe(result, inventory["inhibited_observer_commit"])
+                    if water:
+                        pilot_contract.check_water_trial(result, water, inventory["windows_transaction_id"])
                 return 0 if result["exit"]["result"]["restored"] else 2
             rows = {}
             for path in pilot_contract.PILOT_GUARD_FILES:

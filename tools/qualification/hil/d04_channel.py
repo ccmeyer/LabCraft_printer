@@ -111,13 +111,14 @@ class Supervisor:
 
     def contact(self, owner, watch):
         watch()
-        now = owner.clock()
-        require(now < self.deadline, "D04 child timeout")
         if self.monitored:
             # Only the external attendance monitor may renew a Pi lease.
             from . import inhibited
-            inhibited.live(owner.conn, owner.id, owner.inhibited_grant, owner.boot, now)
+            now = inhibited.live(owner.conn, owner.id, owner.inhibited_grant, owner.boot, owner.clock)
+            require(now < self.deadline, "D04 child timeout")
             return
+        now = owner.clock()
+        require(now < self.deadline, "D04 child timeout")
         with locked(owner.conn):
             changed = owner.conn.execute("""UPDATE inhibited_contact_v1 SET contact=?
                 WHERE session=? AND contact IS NOT NULL AND ?-contact BETWEEN 0 AND 2.999999""",

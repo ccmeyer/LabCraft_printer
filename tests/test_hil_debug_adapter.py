@@ -153,6 +153,127 @@ def test_inhibited_lock_trial_rehearses_reader_without_open(monkeypatch, capsys,
     assert events[:3] == ["idle", "enter", "status"] and events[-1] == "leave"
 
 
+@pytest.mark.parametrize("fault", [None, "artifact", "helper", "source", "firmware", "tag", "extra",
+                                   "conflict", "checkout", "request", "reservation", "node", "boot", "busy"])
+def test_water_trial(monkeypatch, capsys, fault):
+    """Exercise the actual embedded inventory code. No subprocess or device open."""
+    env = {"__name__": "offline"}
+    exec(firmware.REMOTE_FIRMWARE_ROUNDTRIP, env)
+    image = b"v5 Dec 21 2026 18:37:59\x00"
+    helper_bytes = b"fixture"
+    helper_hash = env["sha_bytes"](helper_bytes)
+    image_hash = env["sha_bytes"](image)
+    artifact = "firmware/artifacts/LabCraft_firmware.bin"
+    events = []
+
+    def git(repo, cmd, *args):
+        if cmd == "diff":
+            if "--no-renames" in args:
+                return "extra" if fault == "extra" else artifact
+            if args[1] == env["EXIT_REVIEW_SOURCE"] and args[-1] == "FreeRTOS-interface":
+                return "FreeRTOS-interface/Controller.py"
+            return "changed" if fault == ("source" if args[-1] == "FreeRTOS-interface" else "firmware") else ""
+        if cmd == "rev-list":
+            return COMMIT + " " + "b"*40
+        if cmd == "merge-base":
+            return args[0]
+        assert cmd == "tag"
+        return "release" if fault == "tag" else ""
+
+    def read(repo, path):
+        if path == COMMIT + ":" + artifact:
+            return b"bad" if fault == "artifact" else image
+        assert path == COMMIT + ":tools/lc001_bench.py"
+        return b"changed" if fault == "helper" else helper_bytes
+
+    def control(request, action):
+        events.append(action)
+        if action == "uart-idle":
+            if fault == "busy":
+                raise RuntimeError("UART busy")
+            return dict(result=dict(idle=True, boot_id="new" if fault == "boot" else "boot",
+                                    reservation="other" if fault == "reservation" else "lease",
+                                    node=[1, True if fault == "node" else 2, 3], port="/dev/ttyAMA0"))
+        assert action in ("enter", "status", "leave")
+        return dict(result=dict(boot_id="boot", restored=action == "leave",
+                                released_state_sha256=env["D04_PRIOR"]["state"]))
+
+    env.update(git_text=git, git_bytes=read, hil_control_root=lambda: None, hil_machine_lock=lambda root: nullcontext(),
+               hil_require_idle=lambda root: events.append("idle"), bench_control=control,
+               worktree_state=lambda path: dict(head="x"*40 if fault == "checkout" else COMMIT, branch=None, status=[]),
+               water_prior_inventory=lambda boot: env["D04_PRIOR"]["report"],
+               probe_debug_adapter=lambda python: events.append("inventory") or HEADER,
+               Path=PurePosixPath, D04_HELPER_SHA256=helper_hash, d03_image_ready=lambda: True,
+               C01_IMAGE=image_hash, EXIT_REVIEW_BUILD=(image_hash, "Dec 21 2026 18:37:59"),
+               D03_PARENT="b"*40 if fault == "conflict" else None)
+    req = dict(action="pilot-lock-status", bench_mode=True, inhibited_observer_commit=COMMIT,
+               bench_sha256="changed" if fault == "request" else helper_hash, windows_transaction_id="lease")
+    monkeypatch.setattr(sys, "argv", ["-", base64.urlsafe_b64encode(json.dumps(req).encode()).decode()])
+    env["main"]()
+    result = json.loads(capsys.readouterr().out)
+    assert events[:3] == ["idle", "enter", "status"] and events[-1] == "leave"
+    if fault:
+        with pytest.raises(ValueError, match="refused"):
+            debug.verify_debug_probe(result, COMMIT)
+        if fault in ("artifact", "helper", "source", "firmware", "tag", "extra", "conflict", "checkout"):
+            assert events[3:] == ["leave"]
+        return
+    assert events[3:] == ["inventory", "uart-idle", "leave"]
+    assert debug.verify_debug_probe(result, COMMIT) == HEADER
+    expected = dict(stage=COMMIT, base="b"*40, recorder=image_hash, helper=helper_hash,
+                    app=env["D04_APP_SOURCE"], firmware=env["EXIT_REVIEW_SOURCE"], admitted=False)
+    firmware.pilot_contract.check_water_trial(result, expected, "lease")
+    for row, key, value in [(result["inhibited_observer"]["water_stage"], "admitted", True),
+                            (result["water_uart"]["result"], "reservation", "wrong"),
+                            (result["contention"]["result"], "boot_id", "new"),
+                            (result, "water_prior", "stale"),
+                            (result["exit"]["result"], "released_state_sha256", "changed"),
+                            (result["exit"]["result"], "restored", False)]:
+        old = row[key]
+        row[key] = value
+        with pytest.raises(ValueError):
+            firmware.pilot_contract.check_water_trial(result, expected, "lease")
+        row[key] = old
+
+
+@pytest.mark.parametrize("fault", [None, "prior", "helper", "uart", "role", "exit", "stage"])
+def test_windows_water_lock_evidence(tmp_path, monkeypatch, capsys, fault):
+    contract = firmware.pilot_contract
+    review = dict(stage=COMMIT, helper=firmware._sha256_bytes(b"helper"), admitted=False)
+    monkeypatch.setattr(firmware, "_git_bytes", lambda repo, path: b"helper" if path.endswith(".py") else b"test")
+    monkeypatch.setattr(firmware, "_git_text", lambda repo, cmd, *args: COMMIT if cmd == "rev-parse" else "")
+    monkeypatch.setattr(contract, "monitored_images", lambda: (firmware._sha256_bytes(b"test"),))
+    monkeypatch.setattr(contract, "water_lock_review", lambda *args: review)
+
+    def transport(*, request, **kwargs):
+        assert request["inhibited_observer_commit"] == COMMIT and request["bench_sha256"] == review["helper"]
+        data = dict(entry=dict(result=dict(boot_id="boot")), contention=dict(result=dict(boot_id="boot")),
+                    exit=dict(result=dict(restored=True, released_state_sha256=contract.D04_PRIOR["state"])),
+                    inhibited_observer=dict(commit=COMMIT, adapter=HEADER, water_stage=review.copy()),
+                    water_prior=contract.D04_PRIOR["report"],
+                    water_uart=dict(result=dict(boot_id="boot", reservation=request["windows_transaction_id"],
+                                                port=contract.LC001_UART, idle=True, node=[1, 2, 3])))
+        if fault == "prior":
+            del data["water_prior"]
+        elif fault == "helper":
+            data["inhibited_observer"]["water_stage"]["helper"] = "wrong"
+        elif fault == "uart":
+            data["water_uart"]["result"]["idle"] = False
+        elif fault == "role":
+            data["exit"]["result"]["released_state_sha256"] = "wrong"
+        elif fault == "exit":
+            data["exit"]["result"]["restored"] = False
+        elif fault == "stage":
+            del data["inhibited_observer"]["water_stage"]
+        return data
+
+    monkeypatch.setattr(firmware, "run_remote_roundtrip", transport)
+    rc = firmware.main(["--action", "pilot-lock-status", "--pi-host", "offline.invalid",
+                        "--bench-mode", "--operator", "test", "--output-root", str(tmp_path)])
+    assert rc == int(fault is not None)
+    assert ("failed" in capsys.readouterr().err) == bool(fault)
+
+
 @pytest.mark.parametrize("case", ["other", "pair", "missing", "error", "dirty"])
 @pytest.mark.parametrize("scope", ["INHIBITED", "C01", "V4"])
 def test_windows_lock_trial_requests_and_requires_proof(monkeypatch, tmp_path, case, scope):

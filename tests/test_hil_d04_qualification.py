@@ -252,7 +252,9 @@ def test_no_live_route(monkeypatch, tmp_path, capsys):
         runner.main(argv + ["--dry-run", "--d03-candidate", head])
     assert runner.main(argv[:-1] + ["other", "--dry-run"]) == 1
     assert "exact HEAD" in capsys.readouterr().err
-    monkeypatch.setattr(runner.firmware, "_git_text", lambda repo, *args: head if args[0] == "rev-parse" else "")
+    git_text = runner.firmware._git_text
+    monkeypatch.setattr(runner.firmware, "_git_text", lambda repo, *args:
+                        "" if args[0] == "status" else git_text(repo, *args))
     assert runner.main(argv + ["--dry-run"]) == 0
     plan = json.loads(capsys.readouterr().out)
     assert plan["admitted"] is False and plan["profile"] == "d04" and plan["parent"] is None
@@ -272,6 +274,9 @@ def test_fixed_preview():
     candidate = dict(commit="f"*40, sha256=image, build_stamp=stamp)
     plan = water.preview(candidate)
     assert plan["reviewed_image"] and not plan["admitted"] and plan["prior"] == water.PRIOR
+    assert plan["helper_sha256"] == contract.D04_HELPER_SHA256
+    assert plan["observer_s"] == contract.D04_OBSERVER_S
+    assert contract.requires_windows_heartbeat(dict(action="attended-d04"))
     assert plan["app_source"] == water.APP_SOURCE and plan["parent"] is None
     assert plan["downloads"] == 2 and plan["reset"]["count"] == 0 and plan["pairs"] == 40
     item, = plan["items"]

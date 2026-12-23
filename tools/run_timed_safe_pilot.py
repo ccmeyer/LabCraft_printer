@@ -663,7 +663,8 @@ def main(argv=None):
                     contract.check_inhibited_source(firmware.REPO_ROOT, head, firmware._git_text, firmware._git_bytes,
                                                     c01=c01, c02=c02, app_scope=app_scope)
                 elif water:
-                    d04_qualification.check_stage(firmware.REPO_ROOT, head, firmware._git_text)
+                    args.inhibited_plan["stage_review"] = contract.water_stage_review(
+                        firmware.REPO_ROOT, head, firmware._git_text, firmware._git_bytes)
                 else:
                     contract.check_inhibited_stage(firmware.REPO_ROOT, head, firmware._git_text, image=image["sha256"])
             if args.dry_run:

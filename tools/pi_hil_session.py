@@ -205,6 +205,24 @@ def _require_rack_clear(db):
         raise HilMachineBusy("Rack clearance unresolved. Stop for operator inspection before reset or recovery.")
 
 
+def hil_require_bench_release(db, reservation, transaction):
+    """Recheck the durable rack hold even during the owner's closing window."""
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.execute("BEGIN")
+        _require_rack_clear(conn)
+        rack = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='hil_rack_hold_v1'").fetchone()
+        for key, state in conn.execute("SELECT id,state FROM sessions WHERE state NOT IN ('closed','reconciled')"):
+            if key != reservation:
+                raise HilMachineBusy("Other HIL session or recovery is outstanding")
+            requests = conn.execute("SELECT kind,state FROM requests WHERE session=?", (key,)).fetchall()
+            held = rack and conn.execute("SELECT 1 FROM hil_rack_hold_v1 WHERE session=?", (key,)).fetchone()
+            if state == "open" and not requests and not held:
+                continue
+            if state == "closing" and (not held or (transaction == key and ("restore", "complete") in requests)):
+                continue
+            raise HilMachineBusy("HIL session or rack recovery is outstanding")
+
+
 def hil_require_idle(root):
     db = root / "sessions.sqlite"
     if db.exists():
@@ -359,7 +377,7 @@ class PiHilSession:
             owner = cls(conn, session_id, boot, clock, expires, reserve)
             owner.recovery_only = recovery_only
             owner.previous_sessions = [row[0] for row in unsettled]
-            owner.inhibited_grant = (hil_digest(grant) if {"inhibited_pair", "c01", "c02", "c03", "c04", "d12", "d03"} & grant.get("request", {}).keys()
+            owner.inhibited_grant = (hil_digest(grant) if {"inhibited_pair", "c01", "c02", "c03", "c04", "d12", "d03", "d04"} & grant.get("request", {}).keys()
                                      else None)
             owner.candidates = grant["candidates"]
             owner.max_attempts = grant["max_attempts"]

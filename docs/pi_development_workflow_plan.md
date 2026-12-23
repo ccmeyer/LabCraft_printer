@@ -1746,6 +1746,16 @@ rehearsal. It replays the four wells and five history phases, then verifies
 a separate interruption. The simulation requires no installed helper update.
 Physical admission stays closed.
 
+### HIL-10O Water preflight
+
+The [Water stage review](hil_10o_water_stage.md) applies to an unpinned
+v5 stage over the reviewed application. The existing host-only lock trial
+requires matching source and helper evidence, the last D03 report on this
+boot, an idle reserved UART, the debug inventory and verified exit with the
+D03 released state. The helper now requires a readable session journal and
+resolved rack holds before returning normal access. Preserve any outstanding
+hold. The rehearsal and physical admission are still separate.
+
 ### Dry regulator rehearsal boundary
 
 The [HIL-9A profiles](../tools/qualification/hil/README.md#dry-regulator-rehearsals)

@@ -141,6 +141,10 @@ the operator panel, the locked UART and postflight. The separately runnable
 Pi rehearsal uses simulated feedback and a private D05 history store.
 Physical D04 stays closed.
 
+[HIL-10O](../../../docs/hil_10o_water_stage.md) shares the unpinned
+Water stage checks across both hosts. Review the image, application,
+helper and last D03 evidence together. Execution stays closed.
+
 ## Dry regulator rehearsals
 
 HIL-9A tests the application with a simulated serial peer on Windows.

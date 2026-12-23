@@ -57,13 +57,9 @@ class IdleUART:
     def __call__(self):
         water.approved(self.owner, self.request)
         result = self.control(self.request, "uart-idle")["result"]
-        node = result["node"]
-        require(result["idle"] is True and result["boot_id"] == self.owner.boot
-                and result["reservation"] == self.owner.id and result["port"] == contract.LC001_UART
-                and type(node) is list and len(node) == 3 and all(type(n) is int and n > 0 for n in node)
-                and (not self.observations or node == self.observations[0]["node"]),
-                "Wrong UART holder evidence")
-        self.observations.append(dict(node=node.copy(), at=self.owner.clock(), boot=self.owner.boot))
+        previous = self.observations[0]["node"] if self.observations else None
+        node = contract.check_water_uart(result, self.owner.id, self.owner.boot, previous)
+        self.observations.append(dict(node=node, at=self.owner.clock(), boot=self.owner.boot))
         return True
 
 
