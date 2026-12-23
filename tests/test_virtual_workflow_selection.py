@@ -311,6 +311,16 @@ def test_changed_source_recommendations_match_exact_and_directory_paths():
     )
 
 
+@pytest.mark.parametrize("filename", ["rack_box.py", "RackTransfer.py"])
+def test_rack_changes_suggest_the_virtual_head_exchange(filename):
+    result = recommend_changed_paths([f"FreeRTOS-interface/{filename}"])
+    assert result["execution_authorized"] is False
+    assert any(
+        row["scenario_id"] == "print_array_multi_stock_24x2_v1"
+        for row in result["scenarios"]
+    )
+
+
 def test_changed_source_recommendations_reject_paths_outside_repo():
     with pytest.raises(SelectionError, match="outside the repository"):
         recommend_changed_paths([REPO_ROOT.parent / "outside-selection.py"])

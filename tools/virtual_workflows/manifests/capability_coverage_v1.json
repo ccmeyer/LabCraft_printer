@@ -263,7 +263,7 @@
       "required_verification_layers": ["host_sil"],
       "active_scenario_ids": ["print_array_multi_stock_24x2_v1"],
       "required_assertion_ids": ["execution.multi_stock_head_exchange", "execution.stock_pass_boundaries_valid", "execution.stock_head_settings_match", "execution.event_history_bounded"],
-      "related_source_areas": ["tools/virtual_workflows/journeys.py", "tests/system/test_virtual_workflow_multi_stock_composed.py"],
+      "related_source_areas": ["FreeRTOS-interface/rack_box.py", "FreeRTOS-interface/RackTransfer.py", "tools/virtual_workflows/journeys.py", "tests/system/test_virtual_workflow_multi_stock_composed.py"],
       "limitations": ["Coverage uses normal Qt rack controls and the in-process simulator; it does not validate physical head handling, pressure response, or droplet output."],
       "max_evidence_age_days": 2
     },
