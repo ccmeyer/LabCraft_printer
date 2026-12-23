@@ -1780,13 +1780,19 @@ def test_refresh_prefers_exact_selection_before_matching_fingerprint(
     assert selected["row_identity_key"] == second["row_identity_key"]
 
     if legacy_only:
-        rows = [{**measurement, "source_step_index": 0}]
+        dialog._apply_summary_sort(dialog.summary_table_model.column_index("mean_nL"), Qt.AscendingOrder)
+        rows = [
+            {**measurement, "source_step_index": 0, "mean_nL": 9.0},
+            {**measurement, "source_step_index": 1},
+        ]
     dialog.populate_summary_table()
     qapp.processEvents()
 
     _, refreshed = dialog._selected_summary_row()
     if legacy_only:
-        assert refreshed["source_step_index"] == 0
+        assert [row["mean_nL"] for row in _visible_summary_rows(dialog)] == [9.0, 10.0]
+        assert refreshed["mean_nL"] == selected["mean_nL"]
+        assert refreshed["source_step_index"] == 1
         assert refreshed["row_identity_key"] != selected["row_identity_key"]
     else:
         assert refreshed["row_identity_key"] == selected["row_identity_key"]
