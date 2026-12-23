@@ -18,7 +18,7 @@ def check_completion(last, parked):
             and not (after.intents or after.reviews or after.last_dispense), "Changed progress at park")
 
 
-def _checked(route, traffic, reopened):
+def _checked(route, traffic, reopened, active):
     """Match handoffs to both independent status chunks and actual disk state."""
     import Machine_FreeRTOS as mcu
 
@@ -50,9 +50,13 @@ def _checked(route, traffic, reopened):
             frame, saved = value
             guard.check(frame)
             if frame[2] == mcu.CMD_MAP["RESUME"]:
-                require(credits == 2, "Resume before B1 saved")
+                guard.resume(at, saved, credits)
+                if credits == 2:
+                    require(last == saved, "Changed B1 checkpoint before Resume")
             elif frame[2] != mcu.CMD_MAP["PAUSE"]:
                 outstanding += 1
+                if guard.index == guard.pause_at:
+                    guard.pending_b1 = saved
             if parked:
                 require(saved == parked, "Progress changed during return")
             fresh.clear()
@@ -72,13 +76,15 @@ def _checked(route, traffic, reopened):
                 depth = counters if not (chunk or receipt or row["Transport_paused"]) else None
                 if guard is None:
                     guard = Guard(route, counters[0])
-                if chunk:
-                    require(row.get("print_active") == row.get("refuel_active") == 1,
-                            "Regulation inactive")
-                else:
+                guard.observe(row, rx)
+                if not chunk:
                     water_status(row)
                 terminal = guard.first + guard.index
                 require(all(guard.first <= n <= terminal for n in counters), "Counter outside observed route")
+                if (guard.index and route.commands[guard.index - 1][0] == "DISPENSE"
+                        and not outstanding and not receipt and not row["Transport_paused"]
+                        and counters == (terminal, terminal-1, terminal, terminal-1)):
+                    active.append((terminal, rx, at))
                 if chunk and len(set(counters)) == 1:
                     require(tuple(row[k] for k in "XYZ") == endpoints[counters[0] - guard.first],
                             "Wrong retired position")
@@ -132,8 +138,9 @@ def _assess(route, events, reopened, traffic, pressure=None):
     # The ordinary plate-only replay ends immediately after D1 credit.
     # The full replay additionally checks the clean completed plan at park,
     # its survival through return and the independently reopened experiment.
-    run = replay._printing(recipe, _checked(route, traffic, reopened), saved[-1], commands=route.commands)
-    jobs = replay.history(events, run["wells"])
+    active = []
+    run = replay._printing(recipe, _checked(route, traffic, reopened, active), saved[-1], commands=route.commands)
+    jobs = replay.history(events, run["wells"], active=active)
     times = {e.value[0]: e.at for e in events if e.kind == "handoff"}
     run.update(pickup_ns=times["loaded"] - times["ready"], array_ns=times["parked"] - times["loaded"],
                return_ns=times["returned"] - times["parked"], total_ns=times["returned"] - times["ready"],

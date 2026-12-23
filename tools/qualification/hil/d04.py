@@ -180,8 +180,64 @@ class Guard:
         self.first = first
         self.index = 0
         self.control = 0
+        self.samples = {}
+        self.pending_b1 = None
+        self.awaiting_position = False
+        self.regulation_held = False
+        self.endpoints = tuple(route.endpoints())
         self.open = False
         self.pause_at = [i + 1 for i, op in enumerate(route.commands) if op[0] == "DISPENSE"][1]
+
+    def observe(self, row, rx):
+        """Track both status halves at B1, separately from queue acceptance."""
+        paused = row["Transport_paused"]
+        depth = "cmd_depth" in row
+        require(not paused or self.index == self.pause_at and self.control in (1, 2),
+                "Pause outside B1")
+        if not depth:
+            active = row.get("print_active"), row.get("refuel_active")
+            # Orchestrator pauses both regulators at the dispense boundary.
+            require(active == (1, 1) or paused and active == (0, 0), "Regulation inactive")
+            if active == (0, 0):
+                self.regulation_held = True
+            elif not paused and self.control == 2 and self.regulation_held:
+                seq = self.first + self.pause_at
+                require(row["Current_command"] == row["Last_accepted"] == seq
+                        and tuple(row[k] for k in "XYZ") == self.route.plate.mapped[1][1],
+                        "Wrong B1 restart position")
+                self.regulation_held = False
+        seq = self.first + self.index
+        if not depth and all(row[k] == seq for k in
+                             ("Current_command", "Last_completed", "Last_accepted", "Last_retired")):
+            require(tuple(row[k] for k in "XYZ") == self.endpoints[self.index], "Wrong retired position")
+            if "Dispense_result" in row:
+                self.awaiting_position = False
+        if self.index != self.pause_at or self.control == 2:
+            return
+        if (paused != self.control or row["Current_command"] != seq
+                or row["Last_accepted"] != seq or row.get("cmd_depth", 0)):
+            self.samples.clear()
+            return
+        if not depth:
+            require(tuple(row[k] for k in "XYZ") == self.route.plate.mapped[1][1], "Wrong B1 position")
+        retired = row["Last_retired"]
+        if retired != seq - 1 or row["Last_completed"] != retired or "Dispense_result" in row:
+            self.samples.clear()
+            return
+        if paused and not depth and active != (0, 0):
+            self.samples.clear()
+            return
+        self.samples[depth] = rx
+
+    def in_flight(self, now):
+        return len(self.samples) == 2 and all(0 <= now - t < 2_500_000_000 for t in self.samples.values())
+
+    def resume(self, now, saved, count):
+        if count == 1:
+            require(self.in_flight(now) and self.pending_b1 is not None and saved == self.pending_b1,
+                    "Unverified pending B1 at Resume")
+        else:
+            require(count == 2, "Resume before B1 saved")
 
     def boundary(self, name, position):
         require(not self.open and self.route.boundaries.get(self.index) == (name, position),
@@ -196,9 +252,14 @@ class Guard:
             code = ("PAUSE", "RESUME")[self.control]
             require(frame == mcu.build_frame(mcu.CMD_MAP[code], 0, p1=0, p2=0, p3=0),
                     "Expected B1 Pause then Resume")
+            if not self.control:
+                self.samples.clear()
             self.control += 1
             return
+        require(not self.regulation_held, "Next command before regulator restart")
+        require(not self.awaiting_position, "Next command before verified dispense endpoint")
         code, a, b, c = self.route.commands[self.index]
+        self.awaiting_position = code == "DISPENSE"
         expected = mcu.build_frame(mcu.CMD_MAP[code], self.first + self.index + 1, p1=a, p2=b, p3=c)
         require(frame == expected, f"Unexpected frame at {self.index + 1}, expected {code}")
         self.index += 1

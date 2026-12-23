@@ -1,0 +1,143 @@
+"""One status-driven Water run through the guarded app, independent serial peer and journal."""
+from contextlib import closing
+import sqlite3
+from time import monotonic
+from types import SimpleNamespace
+
+import pytest
+from PySide6.QtCore import QObject
+
+import Machine_FreeRTOS as mcu
+from test_hil_d04_development import configured, prepare, image, clock, Bench, archive, contact, answer
+from test_stream_history_responsiveness import _make_model, _history
+from tools.qualification.hil import array_observer as obs, d04_attended, d04_development, d04_simulation
+from tools.qualification.hil.d04_feedback import WaterRun
+from hil_water_port import WaterPort
+
+
+def feedback_peer(app, tmp_path):
+    history = _make_model(tmp_path)
+    trace = obs.Observer()
+    probe = obs.HistoryProbe(QObject(), history.calibration_memory_store, _history(history, 0, 96), trace)
+    return WaterRun(app, trace, probe)
+
+
+@pytest.mark.parametrize("fault", [None, "race", "early", "partial", "open", "loaded", "position", "session",
+                                   "pressure", "lost", "withdrawn", "bye"])
+def test_feedback(configured, image, clock, qtbot, tmp_path, fault):
+    port = WaterPort(fault)
+    folder = tmp_path / "app"
+    folder.mkdir()
+    with d04_development.bootstrap(configured, folder, serial_factory=lambda *a, **kw: port) as app:
+        prepare(app)
+        child = feedback_peer(app, tmp_path)
+        pending = app.context.paths.metadata_root / "rack-transfer.pending"
+        bench = Bench(image, app.geometry)
+        bench.peer = SimpleNamespace(capture=child.capture, sent=port.sent, link=child.link,
+                                     run=SimpleNamespace(pending=pending))
+        bench.contact_owner = contact
+        prompts = []
+
+        def ask(prompt, service):
+            stage = prompt["stage"]
+            prompts.append(stage)
+            until = monotonic() + .08
+            while monotonic() < until:
+                service()
+                qtbot.wait(3)
+            if fault == "lost" and stage == "loaded":
+                bench.contact = False
+            if stage != fault:
+                return answer(prompt)
+
+        class Trial(d04_attended.Attended):
+            def collect(self, owner, bench, result, watch, token):
+                with closing(sqlite3.connect(self.folder / "sessions.sqlite")) as db:
+                    worker = d04_attended.Worker(db, self.grant, result, token, child.capture, watch)
+                    bench.app = lambda watch: child.run(worker, self.grant, result, ask)
+                    d04_simulation.Rehearsal.service(self, owner, bench, result, worker.check)
+                    worker.retired()
+
+        trial = Trial(app.geometry, clock=lambda: clock.now, development=app, ask=ask)
+        journal = trial.run(bench)
+        report = journal["report"]
+        codes = [f[2] for f in port.writes]
+        details = (report["stop"], child.collector.failure, prompts, len(codes), port.sent, codes[-6:])
+        assert not port.is_open and not child.link.reader.isRunning(), details
+        if fault in (None, "early"):
+            assert report["status"] == "passed", details
+            assert trial.analysis["printing"]["between_wells"] == (fault in ("race", "early"))
+            assert prompts == ["fixture", "open", "loaded", "withdrawn"]
+            assert port.dispenses == 4 and port.drops == 40 and not pending.exists()
+            assert codes.count(mcu.CMD_MAP["PAUSE"]) == codes.count(mcu.CMD_MAP["RESUME"]) == 1
+            assert codes[-1] == mcu.GOODBYE and report["recovery"]["verified"]
+            archive(trial, journal, tmp_path)
+            return
+        assert report["status"] == "failed" and journal["state"] == "recovery-required", details
+        assert "restore" not in bench.calls and "service" not in report, details
+        if fault == "race":
+            # Both regulators stopped before Resume. The first unpaused
+            # depth arrives before XYZ and cannot authorize C1 motion.
+            assert "Next command before regulator restart" in child.collector.failure, details
+            assert codes[-1] == mcu.CMD_MAP["RESUME"] and port.dispenses == 2, details
+            assert [e.value[0] for e in child.trace.events if e.kind == "credit"] == ["A1", "B1"]
+        elif fault == "bye":
+            assert codes[-1] == mcu.GOODBYE and port.drops == 40, details
+        else:
+            assert not {mcu.GOODBYE, mcu.CMD_MAP["GRIPPER_OFF"]}.intersection(codes), details
+            assert mcu.CMD_MAP["RESUME"] not in codes or fault == "withdrawn", details
+            expected = {"withdrawn": 4, "pressure": 2, "position": 2, "session": 2}
+            assert port.dispenses == expected.get(fault, 0), details
+            assert pending.exists() == (fault in ("open", "partial")), details
+
+
+def _pending_guard():
+    from tools.qualification.hil.d04 import Guard
+
+    route = SimpleNamespace(frontier=20, commands=(("DISPENSE",), ("DISPENSE",)),
+                            endpoints=lambda: ((0, 0, 0), (10, 20, 30), (100, 200, 300)),
+                            plate=SimpleNamespace(mapped=(None, ("B1", (100, 200, 300)))))
+    guard = Guard(route, route.frontier)
+    guard.index, guard.control, guard.pending_b1 = 2, 1, b"original"
+    return guard
+
+
+@pytest.mark.parametrize("fault", ["valid", "missing-depth", "missing-xyz", "stale", "future",
+                                   "changed", "active", "backlog", "retired", "unpaused", "receipt"])
+def test_resume_unfinished_b1(fault):
+    guard = _pending_guard()
+    row = dict(Current_command=22, Last_completed=21, Last_retired=21, Last_accepted=22,
+               Transport_paused=1)
+    if fault != "missing-depth":
+        guard.observe(dict(row, cmd_depth=int(fault == "backlog")), 1)
+    if fault == "receipt":
+        row["Dispense_result"] = {"seq": 22}
+    if fault == "retired":
+        row.update(Last_completed=22, Last_retired=22)
+    if fault == "unpaused":
+        row["Transport_paused"] = 0
+    if fault != "missing-xyz":
+        active = int(fault in ("active", "unpaused"))
+        guard.observe(dict(row, X=100, Y=200, Z=300, print_active=active, refuel_active=active), 2)
+    if fault == "valid":
+        guard.resume(3, b"original", 1)
+        return
+    now = {"stale": 2_500_000_001, "future": 1}.get(fault, 3)
+    with pytest.raises(ValueError, match="Unverified pending"):
+        guard.resume(now, b"other" if fault == "changed" else b"original", 1)
+
+
+def test_missing_regulator_feedback_blocks_next_move():
+    guard = _pending_guard()
+    guard.open = True
+    row = dict(Current_command=22, Last_completed=22, Last_retired=22, Last_accepted=22,
+               Transport_paused=1, X=100, Y=200, Z=300, print_active=0, refuel_active=0)
+    guard.observe(row, 1)
+    guard.control = 2
+    guard.observe(dict(row, Transport_paused=0, cmd_depth=0), 2)
+    with pytest.raises(ValueError, match="before regulator restart"):
+        guard.check(b"")
+    with pytest.raises(ValueError, match="Wrong B1 restart position"):
+        guard.observe(dict(row, Transport_paused=0, X=101, print_active=1, refuel_active=1), 3)
+    guard.observe(dict(row, Transport_paused=0, print_active=1, refuel_active=1), 4)
+    assert not guard.regulation_held

@@ -139,7 +139,9 @@ def test_collector_latches_failure_before_pickup(rack_run, fault, profile):
         if fault == "command":
             action = lambda: collector.before_write(first[:-1])
         elif fault == "paused":
-            peer.status(paused=True)
+            # Unexpected Pause now stops on delivery, before a write is attempted.
+            with pytest.raises(ValueError, match="Pause outside B1"):
+                peer.status(paused=True)
             action = lambda: collector.before_write(first)
         elif fault == "ack":
             from test_recovery_reader_boundaries import _ack

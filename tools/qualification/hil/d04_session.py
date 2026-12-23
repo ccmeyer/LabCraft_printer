@@ -46,7 +46,7 @@ def check_control(row, code, seq):
 
 
 def issue(controller, name):
-    """Application requests for the mock peer, independent of expected wire encodings."""
+    """Application requests shared by the scripted peer and the status-driven runner."""
     if name in ("motors", "disable"):
         controller.toggle_motors()
     elif name == "home":
@@ -133,6 +133,21 @@ class StageMonitor:
             return
         self.rows.append(row)
         self.last[second] = rx
+
+    def ready(self, at):
+        """A partial window or pressure transient is not a settled step."""
+        self.check_time(at)
+        step = self.steps[0]
+        if self.commands or self.pending or len(self.last) != 2:
+            return False
+        if any(not 0 <= at - rx < 2_500_000_000 for rx in self.last.values()):
+            return False
+        n = 6 if step.name == "enable" else 3
+        pressure = [r for r in self.rows if "cmd_depth" in r]
+        targets = step.targets if step.active else AMBIENT
+        return (min(len(pressure), len(self.rows) - len(pressure)) >= n
+                and all(abs(value - target) <= 44 for row in pressure[-n:]
+                        for value, target in zip((row["Pressure_P"], row["Pressure_R"]), targets)))
 
     def settle(self, name, at):
         self.check_time(at)

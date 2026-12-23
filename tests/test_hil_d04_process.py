@@ -28,7 +28,7 @@ class Events:
             sleep(.002)
 
 
-def run_child(pipe, status, folder, image_build, interrupt):
+def run_child(pipe, status, folder, image_build, interrupt, feedback):
     from PySide6.QtWidgets import QApplication
     from Model import ExperimentModel
     from tools.qualification.hil.d04_link import UART_PROFILE
@@ -37,22 +37,34 @@ def run_child(pipe, status, folder, image_build, interrupt):
     exit_evidence.BUILD = image_build
     # Only the Pi boot and time source are simulated. The OS identifies the parent.
     inhibited.hil = SimpleNamespace(hil_clock=monotonic, hil_boot_id=lambda: "mock-host")
-    port = ThreadPort()
+    if feedback:
+        from hil_water_port import WaterPort
+        from test_hil_d04_feedback import feedback_peer
+        port = WaterPort()
+    else:
+        port = ThreadPort()
     with pipe, d04_development.bootstrap(status, folder, serial_factory=lambda *a, **kw: port) as app:
         identity = prepare(app)
-        run = Journey(app)
-        peer = run.peer = ThreadPeer(run, app.profile, app.geometry, folder, threaded_port=port)
-        peer.qtbot = Events()
+        pending = app.context.paths.metadata_root / "rack-transfer.pending"
+        if feedback:
+            peer = feedback_peer(app, folder)
+        else:
+            run = Journey(app)
+            peer = run.peer = ThreadPeer(run, app.profile, app.geometry, folder, threaded_port=port)
+            peer.qtbot = Events()
         channel.send(pipe, "ready", dict(identity=identity, geometry=app.geometry))
         request = channel.receive(pipe, "claim")
         grant, result = request["grant"], request["result"]
         with closing(sqlite3.connect(request["uri"], uri=True, timeout=.25)) as db:
             worker = d04_attended.Worker(db, grant, result, request["token"], peer.capture, lambda: None)
 
-            def confirm(prompt):
+            def confirm(prompt, pump=None):
                 if interrupt and prompt["stage"] == "open":
-                    assert run.pending.exists() and len(port.writes) == 12
+                    assert pending.exists() and len(port.writes) == 12
                     os._exit(29)
+                if feedback:
+                    return channel.ask(pipe, prompt, service=pump)
+
                 def service():
                     worker.check()
                     qt.processEvents()
@@ -69,10 +81,13 @@ def run_child(pipe, status, folder, image_build, interrupt):
                 return SimpleNamespace(experiment_model=em)
 
             try:
-                worker.connect(peer, grant, result, app, confirm)
-                recording = peer.exercise(peer.qtbot, reopen)
-                assert not port.is_open and not run.pending.exists()
-                channel.complete(pipe, worker, result, recording, peer.sent)
+                if feedback:
+                    recording = peer.run(worker, grant, result, confirm)
+                else:
+                    worker.connect(peer, grant, result, app, confirm)
+                    recording = peer.exercise(peer.qtbot, reopen)
+                assert not port.is_open and not pending.exists()
+                channel.complete(pipe, worker, result, recording, port.sent if feedback else peer.sent)
             except BaseException as exc:
                 if port.writes:
                     peer.link.quiesce(exc)
@@ -94,7 +109,12 @@ def test_bound_worker(configured, image, tmp_path, interrupt):
     exercise_worker(configured, image, tmp_path, interrupt, answer)
 
 
-def exercise_worker(configured, image, tmp_path, interrupt, confirm, *, expect_stop=False):
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_feedback_worker(configured, image, tmp_path, interrupt):
+    exercise_worker(configured, image, tmp_path, interrupt, answer, feedback=True)
+
+
+def exercise_worker(configured, image, tmp_path, interrupt, confirm, *, expect_stop=False, feedback=False):
     """Run only against a disposable development store and the in-memory peer."""
     from pathlib import Path
 
@@ -102,7 +122,7 @@ def exercise_worker(configured, image, tmp_path, interrupt, confirm, *, expect_s
     folder.mkdir()
     ctx = multiprocessing.get_context("spawn")
     parent, child = ctx.Pipe()
-    process = ctx.Process(target=run_child, args=(child, configured, folder, exit_evidence.BUILD, interrupt))
+    process = ctx.Process(target=run_child, args=(child, configured, folder, exit_evidence.BUILD, interrupt, feedback))
     process.start()
     child.close()
     try:

@@ -116,6 +116,12 @@ panel](d04_operator.py). Run `tests/test_hil_d04_operator.py` and
 `tests/test_pi_water.py` with the isolated wrapper. The panel only
 supports rehearsal. A name never substitutes for a hardware grant.
 
+[HIL-10J](../../../docs/hil_10j_water_feedback.md) drives the
+[Water sequence](d04_feedback.py) from reader feedback. Run
+`tests/test_hil_d04_feedback.py` and `tests/test_hil_d04_process.py`
+with the other offline Water suites. The depth-first Resume case
+requires an application correction before physical admission.
+
 ## Dry regulator rehearsals
 
 HIL-9A tests the application with a simulated serial peer on Windows.

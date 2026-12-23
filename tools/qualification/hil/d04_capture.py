@@ -74,7 +74,9 @@ class Collector:
             depth = "cmd_depth" in frame
             if depth:
                 d04.water_status(frame)
-            else:
+            if self.guard is not None:
+                self.guard.observe(frame, frame["__host_rx_monotonic_ns"])
+            elif not depth:
                 require(frame.get("print_active") == frame.get("refuel_active") == 1,
                         "Regulation inactive")
             counters = tuple(frame[k] for k in ("Current_command", "Last_completed",
@@ -128,7 +130,11 @@ class Collector:
                 require(not self.controller.rack_recovery_required(), "Unresolved rack transfer")
                 if self.geometry is not None:
                     self.geometry.compare(self.controller, self.route)
+            next_well = self.guard.index == self.guard.pause_at and self.guard.control == 2
             self.guard.check(frame)
+            if next_well:
+                require(sum(e.kind == "saved" for e in self.trace.events) == 2,
+                        "C1 before durable B1 credit")
             code = frame[2]
             dispense = code == mcu.CMD_MAP["DISPENSE"]
             pause = code == mcu.CMD_MAP["PAUSE"]
@@ -136,7 +142,7 @@ class Collector:
             require(resume == self.paused, "Missing Pause or release status")
             rx = self.reader.receive_snapshot()
             require(rx["processed_count"] == rx["frame_count"] and not rx["decoding"]
-                    and not rx["delivery_failed"] and not rx["stopped"]
+                    and not rx["delivery_failed"] and not rx["stopped"] and rx["last_rejection_ns"] is None
                     and 0 <= monotonic_ns() - rx["monotonic_ns"] < 2_500_000_000, "Reader unavailable")
             if dispense or pause or resume:
                 require(not (rx["buffered_bytes"] or rx["read_backlog"]), "Pending reader bytes")
@@ -149,9 +155,13 @@ class Collector:
             if dispense or resume:
                 saves = [e.value for e in self.trace.events if e.kind == "saved"]
                 if resume:
-                    require(len(saves) == 2 and saves[-1] == snapshot, "B1 must be saved before Resume")
+                    self.guard.resume(monotonic_ns(), snapshot, len(saves))
+                    if len(saves) == 2:
+                        require(saves[-1] == snapshot, "Changed B1 checkpoint before Resume")
                 else:
                     self._intent(snapshot, saves)
+                    if self.guard.index == self.guard.pause_at:
+                        self.guard.pending_b1 = snapshot
 
     def _intent(self, snapshot, saves):
         plan, doc, progress = snapshot.decode()

@@ -191,7 +191,8 @@ def _printing(recipe, traffic, reopened, *, commands=None):
             arrivals.append(rx)
             if frontier is None:
                 frontier = counters[0]
-                require(counters == (frontier,) * 4 and status.get("cmd_depth") == 0 and raw is None,
+                require(counters == (frontier,) * 4 and (status.get("cmd_depth") == 0 or commands is not None and chunk)
+                        and raw is None,
                         "Missing idle entry")
             if status["Transport_paused"]:
                 require(pause and not resumed and rx >= pause and counters[0] == counters[2] == frontier
@@ -202,13 +203,13 @@ def _printing(recipe, traffic, reopened, *, commands=None):
                 require(not confirmed or resumed, "Pause released without Resume")
                 if resumed and rx >= resumed:
                     released = True
-            if raw and commands is not None and not pending and len(outcomes) == 2 and pause:
-                # Until the next accepted command the firmware can repeat
-                # B1's terminal receipt, including on the unpaused status.
+            if raw and commands is not None and not pending and outcomes:
+                # A depth-only terminal status can be credited before the matching
+                # XYZ arrives. The D04 guard holds the next command for that proof.
                 require(frontier == outcomes[-1]["sequence"] and counters == (frontier,) * 4
                         and raw == last_receipt and not ack and
-                        (tuple(status[k] for k in "XYZ") == recipe.targets[1][1] if chunk
-                         else status.get("cmd_depth") == 0), "Changed B1 receipt during Resume")
+                        (tuple(status[k] for k in "XYZ") == recipe.targets[len(outcomes)-1][1] if chunk
+                         else status.get("cmd_depth") == 0), f"Changed {outcomes[-1]['well']} receipt")
                 continue
             if raw:
                 require(pending and not ack and counters == (frontier,) * 4 and pending["tx"] <= rx
@@ -228,7 +229,8 @@ def _printing(recipe, traffic, reopened, *, commands=None):
             require(save and not credit, "Missing save or duplicate credit")
             credit = value
         elif kind == "saved":
-            require(save and credit and pending and pending["endpoint"], "Missing credit, endpoint or save")
+            require(save and credit and pending and (pending["endpoint"] or commands is not None),
+                    "Missing credit, endpoint or save")
             after = value
             run = Dispatch(pending["before"], after, tuple(pending["receipts"]), (credit,), 0).replay()
             require(run.observed.added == 10 and run.observed.completion_credits == 1,
@@ -253,7 +255,7 @@ def _printing(recipe, traffic, reopened, *, commands=None):
                 status_ns=[b-a for a, b in zip(arrivals, arrivals[1:])])
 
 
-def history(events, wells):
+def history(events, wells, *, active=()):
     """Keep missed overlap separate from a failed print. No synthetic Pi deadlines."""
     names = deque(("idle", "busy", "repeat", "cancel", "refresh"))
     jobs, pending = {}, None
@@ -281,8 +283,12 @@ def history(events, wells):
             if name == "idle":
                 require(e.at < wells[0]["tx"], "Missing idle lookup")
             if name == "busy":
-                require(any(start <= w["tx"] <= w["retired"] <= e.at and w["tx"] < done for w in wells)
-                        and any(start < t.at < done and t.kind == "delivery" for t in events),
+                # A job can finish before retirement. In that case require a
+                # decoded, in-flight well status during the worker itself.
+                overlaps = any(start <= w["tx"] <= w["retired"] <= e.at and w["tx"] < done for w in wells)
+                observed = any(start <= w["tx"] <= rx <= at < min(w["retired"], done)
+                               and seq == w["sequence"] for w in wells for seq, rx, at in active)
+                require((overlaps or observed) and any(start < t.at < done and t.kind == "delivery" for t in events),
                         "Missing history overlap with active printing")
             jobs[name] = dict(**metrics, duration_ns=e.at-start, publication_ns=e.at-done, heartbeat_gap_ns=max(
                 b-a for a, b in zip(ticks, ticks[1:])))

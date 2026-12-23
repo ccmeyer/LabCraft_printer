@@ -12,7 +12,7 @@ screen. A screen review cannot grant permission to run a physical test.
 | Calibration | Owner-reported nominal 10 nL per drop, scoped to the D04 experiment. No imaging measurement or delivery accuracy claim. |
 | Plate | Empty shallow 384-well plate in its saved LC-001 orientation. Check the physical A1 corner against the calibrated dock. |
 | Recipe | Water – droplet. Print at 0.6 psi and 1300 µs, refuel at 0.3 psi and 3000 µs, requested 20 Hz. |
-| Array | Ten pairs at each of A1, B1, C1 and D1. Pause after B1 acceptance, verify its saved completion while paused, resume once, finish C1 and D1, park and return to slot 1. |
+| Array | Ten pairs at each of A1, B1, C1 and D1. Pause during B1, verify its [pending or completed state](hil_10j_water_feedback.md), resume once and verify B1 credit and regulator activity before continuing to C1 and D1. Park and return to slot 1. |
 | Expected allocation | 100 nL nominal per well, 400 nL (0.4 µL) total. The calculation excludes handling losses. Verify the actual load again for any future run. |
 | D05 | Record five history lookups alongside the array. Review pressure recorder evidence and task coverage separately. Simulated traffic and stack data have no hardware credit. |
 

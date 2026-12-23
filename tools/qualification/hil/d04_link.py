@@ -4,6 +4,7 @@ No serial factory default, Pi entry point, fallback connection or cleanup comman
 """
 from functools import wraps
 from threading import get_ident
+from time import monotonic_ns
 
 from PySide6.QtCore import QObject, Slot
 import Machine_FreeRTOS as mcu
@@ -169,6 +170,23 @@ class ApplicationMachine(mcu.Machine):
                          black_box_log_dir=black_box_log_dir)
         self._factory = serial_factory
         self._link = self._worker = None
+        self.status_dispatch = False
+
+    def _reader_dispatch_ready(self, *, require_empty_buffer=False, snapshot=None):
+        if self.status_dispatch and not require_empty_buffer and snapshot is None:
+            # Keep disk and claim checks away from the next 50 ms status.
+            # Defer queued work before send begins, never retry a write.
+            if self.reader is None or self._link is None:
+                return False
+            rx = self.reader.receive_snapshot()
+            guard = self._link.capture.collector.guard
+            if guard and guard.awaiting_position and guard.control != 1:
+                return False
+            if (self._pending_acks or rx["kind"] != "status" or rx["monotonic_ns"] is None
+                    or not 0 <= monotonic_ns() - rx["monotonic_ns"] < 20_000_000):
+                return False
+            require_empty_buffer = True
+        return super()._reader_dispatch_ready(require_empty_buffer=require_empty_buffer, snapshot=snapshot)
 
     def connect_water(self, link, worker):
         from .d04_attended import Worker
