@@ -2,7 +2,7 @@
 
 Use the symbols below to trace the changed behavior. For test selection start
 with the [root decision table](../AGENTS.md#choose-tests-by-consequence).
-See the [application inventory and work assignments](application_restructuring.md)
+See the [application module boundaries and inventory](application_restructuring.md)
 before splitting a shared file.
 
 ## Startup
@@ -22,9 +22,11 @@ before splitting a shared file.
 
 ## Trace a user action
 
-| Action | UI entry point in [View.py](../FreeRTOS-interface/View.py) or linked widget | [Controller.py](../FreeRTOS-interface/Controller.py) and machine behavior |
+| Action | UI entry point in [View.py](../FreeRTOS-interface/View.py) or linked widget | [Controller.py](../FreeRTOS-interface/Controller.py), model and machine behavior |
 | --- | --- | --- |
 | Connect | `request_machine_connect_change` emits `connect_machine_requested` | `connect_machine` selects the connection for the active composition. |
+| Check design size | Follow the experiment editor or CSV import into `ExperimentModel.estimate_design_size` and `validate_design_size`. | [Model.py](../FreeRTOS-interface/Model.py) reads the design. [DesignSize.py](../FreeRTOS-interface/DesignSize.py) counts runs and checks limits before generation. The model checks actual rows too. |
+| Review experiment history | `MainWindow.show_experiment_audit` opens or reuses the [audit timeline](../FreeRTOS-interface/audit_timeline.py). | The model appends notes through `record_experiment_audit_event`. [ExperimentAuditReader.py](../FreeRTOS-interface/ExperimentAuditReader.py) reads events and builds Markdown. |
 | Home | `request_homing` and `home_requested` | `home_machine` checks rack, regulator and motion recovery. `home_motors` handles `HOME_Z`, `HOME_XY` and `HOME_PR_BOTH`. Command submission alone cannot establish a new position. |
 | Recover a regulator | The [recovery bar](../FreeRTOS-interface/regulator_recovery_bar.py) shows the fault and asks before each action. | `confirm_regulator_recovery` rechecks the snapshot. The machine owns the fault, queue-clear receipt and homing result. |
 | Return an interrupted load | [RackBox](../FreeRTOS-interface/rack_box.py) offers Review Rack, then return after verified Home. | `review_rack_transfer` and `return_reviewed_head` use the [transfer record](../FreeRTOS-interface/RackTransfer.py). Check the hold and inventory after cancellation and after return. |
@@ -58,6 +60,8 @@ show that outcome. Add another check only for a different risk.
 | What needs to work? | Where to start |
 | --- | --- |
 | Calculations, state and saved data | Test the rule directly, e.g. [execution plans](../tests/test_execution_plan.py). For writes, use a temporary store and check a failed write or [reopen after migration](../tests/test_legacy_execution_migration.py). |
+| Design counts and refusals | Start with the [size guard tests](../tests/test_experiment_design_size_guard.py). For editor or CSV behavior, use the [two mapped workflows](application_restructuring.md#design-size-and-limits). |
+| Audit Timeline | Run [test_simulated_main_window_audit_workflow](../tests/test_experiment_audit_window.py) directly. It exercises Qt note entry, refresh, export, cancellation, write failure and reopening in a disposable experiment. |
 | One Qt control | Exercise its input or signal and observe the result. See [movement](../tests/test_movement_box.py), [board status](../tests/test_board_status_reset_banner.py), [pause](../tests/test_view_pause_actions.py), [XY recovery](../tests/test_xy_motion_recovery_dialog.py) and [rack calibration](../tests/test_rack_calibration_ui_workflow.py). |
 | Start or resume eligibility | Check [dispatch guards](../tests/test_controller_print_guards.py) and the [actual Qt controls](../tests/test_view_array_controls.py). A completed stock can allow another head. A completed plan blocks all printing. |
 | Operator workflow | Explore the [interactive app](simulation.md#interactive-hardware-isolated-simulator) or repeat a [Qt workflow](sil_virtual_workflow_operator_runbook.md) with the simulated machine. The [two-stock run](../tests/system/test_virtual_workflow_multi_stock_composed.py) uses the actual rack controls. Check interrupted returns, saved holds and inventory in [rack transfers](../tests/test_rack_transfers.py). |

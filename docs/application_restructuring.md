@@ -1,64 +1,56 @@
 # Application restructuring
 
-Separate the audit window from the experiment editor and make design sizing
-testable without constructing a Qt model. Keep both changes independent of
-the reliability release. The [code map](repo_map.md) describes current behavior.
+Use the [code map](repo_map.md) to trace an action before splitting a shared
+file. Start independent changes from the same reviewed commit in separate
+[Windows worktrees](windows_worktrees.md). Give each source file and its
+focused tests one owner. Keep the before and after checks comparable.
 
-## M9 assignments
+## Extracted components
 
-Both workers start from the same reviewed M8 tip in separate
-[Windows worktrees](windows_worktrees.md). Record the actual base SHA at
-assignment. Each worker owns a single source file, its new module and the
-listed tests. Paths below are relative to `FreeRTOS-interface/` unless
-they start with `tests/`. The two changes can land in either order.
-At the M8 code baseline `7904c078`, all 20 audit tests and 43 design tests
-below passed on Windows. Reproduce the relevant behavior in each new
-worktree. These counts describe that run, not a minimum for future changes.
+### Audit timeline
 
-### A. Audit timeline
+[View.py](../FreeRTOS-interface/View.py) still exposes both timeline classes
+and `AUDIT_TIMELINE_ROW_ROLE`. Keep shortcut registration, window creation
+and reuse in `MainWindow`. Patch the constructor where the window is created.
+[audit_timeline.py](../FreeRTOS-interface/audit_timeline.py) owns the table
+model and window. It uses [ExperimentAuditReader.py](../FreeRTOS-interface/ExperimentAuditReader.py)
+for reading and Markdown. The model owns the append-only note operation.
 
-**UI worker.** Move `AuditTimelineTableModel`, `AuditTimelineWindow` and
-`AUDIT_TIMELINE_ROW_ROLE` from [View.py](../FreeRTOS-interface/View.py) into
-`audit_timeline.py`. Keep the existing imports available through `View`.
-Leave window creation, reuse and Ctrl+Shift+A in
-`MainWindow.show_experiment_audit` and its shortcut registration. Keep
-`ExperimentAuditReader`, Markdown generation and the model's append-only
-note operation with their current owners.
+Run [the window tests](../tests/test_experiment_audit_window.py) and
+[note tests](../tests/test_experiment_audit_notes.py) for this path.
+`test_simulated_main_window_audit_workflow` drives the real Qt controls
+with a simulated machine and Qt file dialogs. It checks a single appended
+note, refresh, Markdown content, cancelled and failed writes, and window
+reuse. Select it directly. No registered lifecycle scenario opens the timeline.
 
-- Run `tests/test_experiment_audit_window.py` and
-  `tests/test_experiment_audit_notes.py` before and after. Keep the window
-  patch at its construction site. Check export failure at the actual write.
-- Drive Audit Timeline from the simulated main window. Add a note to a
-  disposable experiment, refresh, and export to a temporary directory.
-  Verify the note appears once, existing rows survive, cancelling or failing
-  export changes no audit data, and reopening reuses the window.
-- Keep the existing audit format and model API. Pass a window dependency
-  explicitly if needed to avoid importing `View` from the new module.
+### Design size and limits
 
-### B. Design size and limits
+[DesignSize.py](../FreeRTOS-interface/DesignSize.py) counts runs and
+validates estimates using explicit limits and the Python standard library.
+[Model.py](../FreeRTOS-interface/Model.py) still exports `DesignSizeEstimate`
+and `DesignSizeLimitError`. Call `ExperimentModel.estimate_design_size` and
+`validate_design_size` for a live design. The model reads factor choices,
+legacy replicate metadata, uploads and additional conditions. It checks
+actual rows during generation. An empty upload and an absent upload differ.
 
-**Model worker.** Extract the counting rules and validation from
-[Model.py](../FreeRTOS-interface/Model.py) to a standard-library-only
-`DesignSize.py`. Move `DesignSizeEstimate` and `DesignSizeLimitError` with
-the rules and re-export the same types. Keep the public
-`ExperimentModel.estimate_design_size` and `validate_design_size` calls.
-The model still reads factor choices, legacy replicate metadata, uploaded
-rows and additional conditions. Pass those values and configured limits
-explicitly. Keep the distinction between zero uploaded rows and no upload.
+- [Size guards](../tests/test_experiment_design_size_guard.py) cover standalone
+  import, estimates versus generated rows, and refusal reasons before or
+  during generation. Check [plate capacity](../tests/test_experiment_design_capacity_guard.py)
+  and [additional conditions](../tests/test_experiment_additional_conditions.py)
+  when those inputs or outcomes change.
+- For user-facing changes, `experiment_editor_create_finalize_v1` exercises
+  [manual creation](../tests/system/test_virtual_workflow_editor_composed.py).
+  `two_stock_csv_import_prepare_reload_v1` exercises
+  [uploaded rows](../tests/system/test_virtual_workflow_resolution_stock_lifecycle.py).
+  Both call the sizing rules. Use direct tests for limit errors.
 
-- Run `tests/test_experiment_design_size_guard.py`,
-  `tests/test_experiment_design_capacity_guard.py` and
-  `tests/test_experiment_additional_conditions.py` before and after. Check
-  small estimates against actual generated rows and import the extracted
-  module without Qt, OpenCV or the optimizer.
-- Preserve uploaded row counts, subset partition counts, zero-replicate
-  limits and error details. Check 10,000 accepted and 10,001 refused with
-  the existing defaults. Reject oversized work before Cartesian product
-  or subset generation. Keep validation of actual rows in the enumerator.
-- Leave plate capacity prompts, optimizer jobs, enumeration, persistence
-  and recovery in place. A change to their behavior would need its own test.
+**Known edge case.** Both the M8 and M9 implementations can raise
+`OverflowError` while estimating a rejection message for an extreme subset
+such as 155 factors of 100 levels at reduction 2. This happens before
+generation. If such inputs become relevant, check for a structured
+`subset_source_too_large` refusal and use integer ceiling division.
 
-### Integration and review
+## Integration and review
 
 The coordinator owns the shared [workflow source map](../tools/virtual_workflows/manifests/capability_coverage_v1.json),
 its selection and manifest tests, shared drivers and documentation. Workers
@@ -72,23 +64,23 @@ consequential path to its owner. Record unrelated cleanup for later.
 Each handoff includes the base and final commits, tests and outcomes,
 elapsed time, changed expectations and unresolved risks. The coordinator
 integrates one reviewed commit group at a time and reruns the affected
-checks together. Preserve independent reverts. No release, firmware, shared
-printer or live data changes belong to these assignments.
+checks together. Preserve independent reverts. Keep this work isolated from
+the reliability release, firmware, shared printers and live data.
 
 ## Remaining responsibilities
 
-M8 snapshot after the Controller extraction. Counts use source lines and
+M9 snapshot after extracting the audit timeline and design sizing. Counts use source lines and
 top-level Python class declarations. This is an ownership inventory of the
 six large application modules. Each class appears once below. Treat sizes
 as orientation, not work estimates.
 
 | Module | Lines | Classes | Next decision |
 | --- | ---: | ---: | --- |
-| [View.py](../FreeRTOS-interface/View.py) | 18,890 | 38 | Move the timeline first. Keep application wiring here. |
+| [View.py](../FreeRTOS-interface/View.py) | 18,615 | 36 | Keep window lifecycle and application wiring here. |
 | [Controller.py](../FreeRTOS-interface/Controller.py) | 16,222 | 5 | Extract independent rules. Keep command and state transitions together. |
-| [Model.py](../FreeRTOS-interface/Model.py) | 26,815 | 31 | Separate count arithmetic first. Preserve data and execution identities. |
+| [Model.py](../FreeRTOS-interface/Model.py) | 26,601 | 29 | Inspect solver inputs while preserving data and execution identities. |
 | [Machine_FreeRTOS.py](../FreeRTOS-interface/Machine_FreeRTOS.py) | 10,466 | 13 | Characterize transport and camera lifetimes before splitting them. |
-| [CalibrationClasses/View.py](../FreeRTOS-interface/CalibrationClasses/View.py) | 18,274 | 15 | Consider result presentation after A. |
+| [CalibrationClasses/View.py](../FreeRTOS-interface/CalibrationClasses/View.py) | 18,274 | 15 | Inspect result presentation and row identity. |
 | [CalibrationClasses/Model.py](../FreeRTOS-interface/CalibrationClasses/Model.py) | 41,509 | 23 | Keep process orchestration separate from storage and analysis work. |
 
 **Move** means existing behavior can follow its dependencies into a module.
@@ -99,7 +91,6 @@ ownership needs a separate design decision and failure-path evidence.
 
 | Responsibility | Classes | Disposition |
 | --- | --- | --- |
-| Audit | `AuditTimelineTableModel`, `AuditTimelineWindow` | Move in A. |
 | Window, controls and connections | `MainWindow`, `ConnectionWidget`, `MotorPositionWidget`, `SimplePositionWidget`, `CommandQueueWidget`, `KeyboardShortcutsDialog`, `ShortcutTableWidget`, `OptionsDialog`, `RefreshingComboBox`, `CustomSpinBox` | Inspect signal wiring, connection guards and shutdown. Move self-contained controls as a group when needed. |
 | Configuration review | `ConfigurationHistoryWindow`, `ConfigurationChangePreviewDialog`, `ControlledCalibrationPromotionDialog`, `LocationVerificationDialog` | Inspect proposal identity, rejection and transaction boundaries. |
 | Calibration and motion | `BaseCalibrationDialog`, `PlateCalibrationDialog`, `RackCalibrationDialog`, `OpticsCalibrationApproachWizardDialog`, `PressurePlotBox`, `SpeedProfilesTab`, `PreprogrammedSequencesTab` | Keep session ownership and movement interlocks. Check cancellation and camera cleanup before a split. |
@@ -128,7 +119,6 @@ the operator sees, and the smoke and two-stock workflows for integration.
 
 | Responsibility | Classes | Disposition |
 | --- | --- | --- |
-| Sizing | `DesignSizeEstimate`, `DesignSizeLimitError` | Move with counting rules in B. |
 | Design and planning | `ExperimentModel`, `FactorSpec`, `OptionSpec`, `AdditionalConditionSpec`, `SingleStockPlan`, `TwoStockPlan`, `_PlanResolutionScore`, `_PlanAccuracyScore`, `_StockAllocationDeadlineReached`, `_StockAllocationWorkLimitReached` | Inspect solver inputs and results separately. Keep deadlines, normalization and actual enumeration with their callers. |
 | Execution | `_AuthoritativeFileIdentity`, `_AuthoritativeRuntimeProjection`, `_SameSessionRackSnapshot`, `_ActiveAuthoritativeExecutionSession`, `_AuthoritativePrintPreflight` | Keep authoritative identity, saved progress, restart and interruption reconciliation together. |
 | Composition, machine and locations | `Model`, `MachineModel`, `LocationModel` | Keep signal routing and verified configuration writes intact. |
@@ -146,7 +136,7 @@ the operator sees, and the smoke and two-stock workflows for integration.
 
 | Responsibility | Classes | Disposition |
 | --- | --- | --- |
-| Results | `CharacterizationSummaryTableModel`, `CharacterizationSummaryProxyModel`, `CharacterizationHistoryDialog` | Inspect next after A. Keep row identity and sort/filter selection. Test with `tests/test_droplet_imaging_summary_table.py` and `tests/system/test_calibration_result_set_rechecks.py`. |
+| Results | `CharacterizationSummaryTableModel`, `CharacterizationSummaryProxyModel`, `CharacterizationHistoryDialog` | Inspect the result table as a unit. Keep row identity and sort/filter selection. Test with `tests/test_droplet_imaging_summary_table.py` and `tests/system/test_calibration_result_set_rechecks.py`. |
 | Prompts and interventions | `PrinterHeadRecoveryDialog`, `ManualRefuelCheckDialog`, `PrinterHeadCleaningDialog`, `CalibrationModePreflightDialog`, `RackCalibrationFixDialog`, `CalibrationVerdictDialog` | Inspect refusal paths and session ownership. Preserve the rack writer inventory. |
 | Imaging, weighing and exports | `DropletImagingDialog`, `RefuelCameraWindow`, `NozzlePositionDatasetCaptureWindow`, `StreamCaptureMassEntryDialog`, `ExperimentalBalanceConnectionGroup`, `_CalibrationRecordExportWorker` | Keep device and worker lifetimes intact. Separate display from applying results before moving controls. |
 
