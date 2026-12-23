@@ -509,7 +509,7 @@ def check_inhibited_stage(repo, stage, git_text, *, image):
 
 # Water is reviewed separately from all powered or dry profiles. The host-only
 # trial is allowed to inspect an unpinned stage. It cannot issue a candidate.
-D04_PARENT = None
+D04_PARENT = "d3cc0b95dfed958428044cdb66d6cd02052d8f75"
 D04_RECIPE = "8d06169ffcbb0e64e0bc5270b6969cb8f120cf4589c16b6a288b5c4595d24466"
 D04_APP_SOURCE = "4853f71f07e84a2fc2e1500a20bdf30f336cdc4e"
 D04_HELPER_SHA256 = "8840ee2820ea075bfeb957250986cfdec4c115409367fd5f70d8ff0adec32f8f"
