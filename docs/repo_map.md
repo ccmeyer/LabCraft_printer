@@ -2,6 +2,8 @@
 
 Use the symbols below to trace the changed behavior. For test selection start
 with the [root decision table](../AGENTS.md#choose-tests-by-consequence).
+See the [application inventory and work assignments](application_restructuring.md)
+before splitting a shared file.
 
 ## Startup
 
@@ -26,7 +28,7 @@ with the [root decision table](../AGENTS.md#choose-tests-by-consequence).
 | Home | `request_homing` and `home_requested` | `home_machine` checks rack, regulator and motion recovery. `home_motors` handles `HOME_Z`, `HOME_XY` and `HOME_PR_BOTH`. Command submission alone cannot establish a new position. |
 | Recover a regulator | The [recovery bar](../FreeRTOS-interface/regulator_recovery_bar.py) shows the fault and asks before each action. | `confirm_regulator_recovery` rechecks the snapshot. The machine owns the fault, queue-clear receipt and homing result. |
 | Return an interrupted load | [RackBox](../FreeRTOS-interface/rack_box.py) offers Review Rack, then return after verified Home. | `review_rack_transfer` and `return_reviewed_head` use the [transfer record](../FreeRTOS-interface/RackTransfer.py). Check the hold and inventory after cancellation and after return. |
-| Print | `start_print_array` checks the current run state and eligibility | `print_array` begins the workflow. Follow each well to its durable result. |
+| Print | `start_print_array` checks the current run state and eligibility | [ArrayControlState](../FreeRTOS-interface/ArrayControlState.py) reads terminal plan status and loaded-stock progress. `print_array` owns dispatch. Follow each well to its durable result. |
 | Stop After Well | On a running array, `start_print_array` calls `request_array_soft_stop` | Trace the soft-stop barrier before the next well. The [Qt driver](../tools/virtual_workflows/page_drivers.py) uses this control. |
 | Pause and resume | `pause_machine` presents the machine controls | `pause_commands` and `resume_commands` may act during a well. [Water feedback](../tools/qualification/hil/d04_feedback.py) exercises this boundary. See [pause and recovery](print_recovery.md#print-array-pause-and-queue-clear-safety). |
 
@@ -57,6 +59,7 @@ show that outcome. Add another check only for a different risk.
 | --- | --- |
 | Calculations, state and saved data | Test the rule directly, e.g. [execution plans](../tests/test_execution_plan.py). For writes, use a temporary store and check a failed write or [reopen after migration](../tests/test_legacy_execution_migration.py). |
 | One Qt control | Exercise its input or signal and observe the result. See [movement](../tests/test_movement_box.py), [board status](../tests/test_board_status_reset_banner.py), [pause](../tests/test_view_pause_actions.py), [XY recovery](../tests/test_xy_motion_recovery_dialog.py) and [rack calibration](../tests/test_rack_calibration_ui_workflow.py). |
+| Start or resume eligibility | Check [dispatch guards](../tests/test_controller_print_guards.py) and the [actual Qt controls](../tests/test_view_array_controls.py). A completed stock can allow another head. A completed plan blocks all printing. |
 | Operator workflow | Explore the [interactive app](simulation.md#interactive-hardware-isolated-simulator) or repeat a [Qt workflow](sil_virtual_workflow_operator_runbook.md) with the simulated machine. The [two-stock run](../tests/system/test_virtual_workflow_multi_stock_composed.py) uses the actual rack controls. Check interrupted returns, saved holds and inventory in [rack transfers](../tests/test_rack_transfers.py). |
 | Commands and replies | For regulator recovery, [drive Qt with a fake serial port](../tests/test_regulator_recovery_workflow.py). Check a declined action, actual bytes, matching replies and the hold on stale or missing replies. Keep extra frame variants in [reader tests](../tests/test_recovery_reader_boundaries.py). This does not exercise MCU execution. |
 | Device behavior | Start with [firmware host tests](../firmware/AGENTS.md) or [recorded HIL evidence](../tools/qualification/hil/README.md). Use the [guarded Pi procedure](pi_development.md) for actual motion, pressure response or stack headroom. |

@@ -47,6 +47,18 @@ proceed directly.
    permission once. Keep working on independent parts. Do not invent a blocker
    from an example, an old milestone or a precaution you chose.
 
+## Extract a component
+
+- Start from the [code map](docs/repo_map.md). For coordinated work use the
+  [application plan](docs/application_restructuring.md). Give each shared file
+  one writer. Each implementer owns the tests for their change.
+- Run the same behavior checks before and after the move. If the baseline
+  fails, isolate that cause first. Keep fixture repairs and product fixes
+  separate from the move. Preserve callers and assert the reason for a refusal.
+- Review a coherent batch once. Focus on concrete regressions, missed behavior
+  and interactions with other changes. Recheck affected paths after fixes.
+  Record unrelated observations without expanding the batch.
+
 ## Choose tests by consequence
 
 Run the smallest check that can expose the mistake. Add another check when the
