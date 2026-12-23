@@ -410,6 +410,7 @@ def test_tracked_manifest_validates_and_describes_current_truth():
         "related_source_areas": [
             "FreeRTOS-interface/View.py",
             "FreeRTOS-interface/CalibrationClasses/View.py",
+            "FreeRTOS-interface/CalibrationClasses/CharacterizationResults.py",
             "FreeRTOS-interface/Model.py",
         ],
         "limitations": [

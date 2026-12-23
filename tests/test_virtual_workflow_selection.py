@@ -335,6 +335,17 @@ def test_design_sizing_suggests_editor_and_uploaded_row_workflows():
     }
 
 
+def test_calibration_results_suggest_post_completion_diagnostics():
+    result = recommend_changed_paths(
+        ["FreeRTOS-interface/CalibrationClasses/CharacterizationResults.py"]
+    )
+    assert any(
+        row["capability_id"] == "calibration.post_completion_diagnostics"
+        and "print_array_smoke_24_v1" in row["scenario_ids"]
+        for row in result["recommendations"]
+    )
+
+
 def test_changed_source_recommendations_reject_paths_outside_repo():
     with pytest.raises(SelectionError, match="outside the repository"):
         recommend_changed_paths([REPO_ROOT.parent / "outside-selection.py"])
