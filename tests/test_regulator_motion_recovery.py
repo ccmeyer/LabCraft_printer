@@ -436,10 +436,7 @@ def test_operator_banner_clear_and_rehome_need_distinct_current_confirmations(ma
     c.error_occurred_signal = Mock()
     c.regulator_recovery_changed = machine.regulator_recovery_changed
     machine.regulator_motion_faulted.connect(c.handle_regulator_motion_fault)
-    class Window(QtWidgets.QMainWindow):
-        _confirm_regulator_recovery = MainWindow._confirm_regulator_recovery
-        _show_regulator_recovery = MainWindow._show_regulator_recovery
-    window = Window()
+    window = QtWidgets.QMainWindow()
     window.controller = c
     window.popup_message = Mock()
     MainWindow._init_regulator_recovery_ui(window)
