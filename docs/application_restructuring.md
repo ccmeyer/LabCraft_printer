@@ -68,12 +68,25 @@ when application or retry behavior changes. The
 the live table during simulated post-completion diagnostics. The history
 dialog has its own Qt coverage in the table tests.
 
-**Known refresh issue.** With two visible rows that have different update
-IDs but the same run, phase, timestamp, pulse width, pressure and volume,
-`populate_summary_table` can select the first row on refresh. This also
-occurs in M9. Reproduce by selecting the second row and refreshing without
-changing the data. A follow-up should prefer an exact `row_identity_key`
-match before considering the legacy fingerprint.
+On refresh, `populate_summary_table` restores the exact visible
+`row_identity_key`. Two updates can have identical measurement values and
+different identities. Only when no exact match remains visible does the
+first visible match by measurement fingerprint win.
+
+### Calibration candidates
+
+[CalibrationCandidate.py](../FreeRTOS-interface/CalibrationCandidate.py) owns
+`TransientCharacterizationCandidate`, immutable summary data, identity
+normalization and registration checks. It uses only the standard library.
+The package and [calibration model](../FreeRTOS-interface/CalibrationClasses/Model.py)
+still expose the same class. `CalibrationManager` owns current head and
+stock context, pending and historical entries, and validation before Apply.
+
+Use [candidate checks](../tests/test_sil_calibration_ui.py) for invalid
+fingerprints, mode limits and independent copies. Check [the adapter](../tests/test_sil_calibration_application.py)
+for saved simulation artifacts. For changes spanning generation, Apply and
+reload, run the [droplet workflow](../tests/system/test_sil_synthetic_calibration_lifecycle.py)
+or the [stream workflow](../tests/system/test_sil_stream_calibration_lifecycle.py).
 
 ### USB port classification
 
@@ -112,7 +125,7 @@ the reliability release, firmware, shared printers and live data.
 
 ## Remaining responsibilities
 
-The M10 inventory counts source lines and top-level Python class declarations
+The M11 inventory counts source lines and top-level Python class declarations
 in the six large application modules. Each class appears once below. Use
 these counts to locate responsibilities. Estimate effort from dependencies
 and the checks needed to verify behavior.
@@ -123,8 +136,8 @@ and the checks needed to verify behavior.
 | [Controller.py](../FreeRTOS-interface/Controller.py) | 16,190 | 5 | Extract independent rules. Keep command and state transitions together. |
 | [Model.py](../FreeRTOS-interface/Model.py) | 26,601 | 29 | Inspect solver inputs while preserving data and execution identities. |
 | [Machine_FreeRTOS.py](../FreeRTOS-interface/Machine_FreeRTOS.py) | 10,466 | 13 | Characterize transport and camera lifetimes before splitting them. |
-| [CalibrationClasses/View.py](../FreeRTOS-interface/CalibrationClasses/View.py) | 17,591 | 12 | Keep selection and application wiring together. Check [refresh behavior](#calibration-results). |
-| [CalibrationClasses/Model.py](../FreeRTOS-interface/CalibrationClasses/Model.py) | 41,509 | 23 | Keep process orchestration separate from storage and analysis work. |
+| [CalibrationClasses/View.py](../FreeRTOS-interface/CalibrationClasses/View.py) | 17,596 | 12 | Keep selection and application wiring together. Check [refresh behavior](#calibration-results). |
+| [CalibrationClasses/Model.py](../FreeRTOS-interface/CalibrationClasses/Model.py) | 41,327 | 22 | Keep process orchestration separate from storage and analysis work. |
 
 **Move** means existing behavior can follow its dependencies into a module.
 **Inspect** means prove the named boundary first. **Keep** means changing
@@ -186,7 +199,6 @@ the operator sees, and the smoke and two-stock workflows for integration.
 
 | Responsibility | Classes | Disposition |
 | --- | --- | --- |
-| Candidate records | `TransientCharacterizationCandidate` | Inspect freeze/thaw, identity checks and fingerprint rejection as a small follow-up. Preserve identical types for existing imports. |
 | History and storage | `CalibrationManager`, `CalibrationProcessRecorder`, `RefuelDatasetCaptureStore`, `NozzlePositionChecklistStore` | Keep publication, persistence, shadow comparison and rollback with the current owners. |
 | Cameras and analysis | `DropletCameraModel`, `RefuelCameraModel`, `ImageAnalysisThread` | Inspect pure image analysis on recorded inputs separately from acquisition and thread shutdown. |
 | Pressure and characterization | `BaseCalibrationProcess`, `PressureCalibrationProcess`, `PressureBandCalibrationProcess`, `PressureSweepCharacterizationProcess`, `PressureTrajectoryCalibrationProcess`, `OnlineStreamCalibrationProcess`, `TrajectoryCalibrationProcess` | Keep shared cancellation, safe stop and state transitions in place. |
