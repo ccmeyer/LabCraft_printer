@@ -299,13 +299,17 @@ class Adapter:
             self.head = self.slot.printer_head
             require(self.collector.route.frontier == sum(len(s.commands) for s in START), "Wrong startup frontier")
 
-    def confirm_open(self, prompt):
+    def confirm_open(self, prompt, *, verify_open=None):
         self.check()
         require(self.uncertain and not self.confirmed and prompt == "OPEN" and self.collector.guard.index == 1
                 and not self.collector.acks and self.board._gripper_ack_required,
                 "Unverified first Open")
         if self.confirm_stage is not None:
             self.confirm_stage("open")
+        # Saving the decision can queue new reports. Observe them while
+        # the transfer is still blocked, before recording the boundary.
+        if verify_open is not None:
+            verify_open()
         self.trace.record("confirmed", prompt)
         self.confirmed = True
 
@@ -334,6 +338,9 @@ class Adapter:
             route = capture.route
             receipt = d04.observe_boundary(route, capture.controller, capture.profile, capture.bounds, "returned")
             require(receipt == ("returned", route.withdrawn, capture.parked), "Changed D04 withdrawal")
+            # Deliver any reports received during the final operator check
+            # against the returned route, before starting the shutdown clock.
+            self._idle()
         except Exception as exc:
             self.collector.stop(exc)
             raise

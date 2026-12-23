@@ -1,7 +1,7 @@
 """One status-driven Water run through the guarded app, independent serial peer and journal."""
 from contextlib import closing
 import sqlite3
-from time import monotonic
+from time import monotonic, sleep
 from types import SimpleNamespace
 
 import pytest
@@ -54,7 +54,7 @@ def assert_resumed_at_b1(child, fault):
 @pytest.mark.parametrize("fault", [None, "race", "early", "partial", "open", "loaded", "position", "session",
                                    "pressure", "lost", "withdrawn", "bye", "moved-port", "expired-open",
                                    "wrong-device", "fixture-replaced"])
-def test_feedback(configured, image, clock, qtbot, tmp_path, fault):
+def test_feedback(configured, image, clock, qtbot, tmp_path, fault, monkeypatch):
     port = WaterPort(fault)
     folder = tmp_path / "app"
     folder.mkdir()
@@ -75,6 +75,26 @@ def test_feedback(configured, image, clock, qtbot, tmp_path, fault):
     with d04_development.bootstrap(configured, folder, serial_factory=factory) as app:
         prepare(app)
         child = feedback_peer(app, tmp_path)
+        queued = []
+        if fault is None:
+            # The reader continues while the UI persists and validates a decision.
+            # Force an actual queued callback at both boundaries without pumping Qt.
+            from tools.qualification.hil.d04_confirmations import Confirmations
+            original = Confirmations.confirm
+
+            def delayed(worker, stage):
+                original(worker, stage)
+                if stage in ("open", "withdrawn"):
+                    until = monotonic() + 1
+                    while monotonic() < until:
+                        rx = child.link.reader.receive_snapshot()
+                        if rx["frame_count"] > rx["processed_count"]:
+                            queued.append(stage)
+                            return
+                        sleep(.002)
+                    pytest.fail("No status arrived during the operator decision")
+
+            monkeypatch.setattr(Confirmations, "confirm", delayed)
         pending = app.context.paths.metadata_root / "rack-transfer.pending"
         bench = Bench(image, app.geometry)
         bench.peer = SimpleNamespace(capture=child.capture, sent=port.sent, link=child.link,
@@ -114,6 +134,8 @@ def test_feedback(configured, image, clock, qtbot, tmp_path, fault):
         assert not port.is_open and not child.link.reader.isRunning(), details
         if fault in (None, "race", "early"):
             assert report["status"] == "passed", details
+            if fault is None:
+                assert queued == ["open", "withdrawn"]
             assert trial.analysis["printing"]["between_wells"] == (fault in ("race", "early"))
             assert prompts == ["fixture", "open", "loaded", "withdrawn"]
             assert port.dispenses == 4 and port.drops == 40 and not pending.exists()

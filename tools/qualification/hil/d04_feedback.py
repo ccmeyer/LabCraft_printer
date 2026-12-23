@@ -115,10 +115,13 @@ class WaterRun:
         transfer = self.board._rack_transfer
         require(transfer and transfer.prompt and c.idle[False][2] == c.route.home, "Missing first Open")
         command = transfer.prompt
-        self.capture.confirm_open(self.prompt)
-        self._wait("Open review", lambda: self._idle(1))
-        require(transfer is self.board._rack_transfer and command is transfer.prompt
-                and c.idle[False][2] == c.route.home, "Open changed during confirmation")
+
+        def verify_open():
+            self._wait("Open review", lambda: self._idle(1))
+            require(transfer is self.board._rack_transfer and command is transfer.prompt
+                    and c.idle[False][2] == c.route.home, "Open changed during confirmation")
+
+        self.capture.confirm_open(self.prompt, verify_open=verify_open)
         transfer.confirm(command, True)
         self._handoff("loaded")
 
