@@ -32,14 +32,23 @@ def authority(request):
             "D04 is closed")
 
 
+def check_release(owner, plan):
+    # The plan names the tag. The Pi journals its resolved commit for recovery.
+    # authority() checks both request fields against these pins before dispatch.
+    require(plan["release"] == batch.RELEASE == ["v1.3.1", contract.INHIBITED_RELEASE]
+            and owner.release == [contract.INHIBITED_TAG_COMMIT, contract.INHIBITED_RELEASE],
+            "Wrong Water release tag, recovery commit or artifact")
+
+
 def approved(owner, request):
     authority(request)
     key = digest(contract.candidate_grant(request, 1))
     plan = request["d04"]["plan"]
     candidate, = request["pilot_candidates"]
+    check_release(owner, plan)
     require(owner.id == request["windows_transaction_id"] and owner.inhibited_grant == key
             and owner.max_attempts == 1 and not owner.recovery_only and not owner.previous_sessions
-            and owner.reserve == batch.RECOVERY and owner.release == plan["release"] == batch.RELEASE
+            and owner.reserve == batch.RECOVERY
             and owner.candidates == [[candidate["commit"], candidate["sha256"]]]
             and candidate == plan["candidate"] and plan["profile"] == "d04"
             and plan["app_source"] == water.APP_SOURCE and plan["prior"] == water.PRIOR

@@ -92,8 +92,7 @@ def _check(owner, binding, result, state, worker_pid):
     now = owner.clock()
     require(len(row) == 1 and row[0][:5] == (binding["approval"], owner.boot, "open", 0, owner.expires)
             and owner.boot == binding["pi_boot"] == inhibited.hil.hil_boot_id()
-            and not owner.recovery_only
-            and owner.release == batch.RELEASE and owner.expires - now >= batch.RESTORE
+            and not owner.recovery_only and owner.expires - now >= batch.RESTORE
             and row[0][5] is not None and 0 <= now - row[0][5] < 3,
             "Lost inspection contact, time or ownership")
     (_, _, _, _, _, _, work, raw, parent, worker, receipt, hold, clearance), = row
@@ -107,9 +106,10 @@ def _check(owner, binding, result, state, worker_pid):
         from . import d04_monitored
         require(binding["suite"] == d04_monitored.SUITE and worker != parent
                 and owner.inhibited_grant == binding["approval"], "Wrong monitored inspection")
+        d04_monitored.check_release(owner, binding["plan"])
         d04_monitored.check_candidate(owner, binding)
         return now
-    require(owner.boot == "mock-host", "Wrong simulation boot")
+    require(owner.boot == "mock-host" and owner.release == batch.RELEASE, "Wrong simulation boot or release")
     requests = db.execute("SELECT id,kind,binding,state,receipt FROM requests WHERE session=?",
                           (session,)).fetchall()
     require(len(requests) == 1 and requests[0][:4] == (

@@ -265,7 +265,7 @@ def owner_for(bench):
     root = bench.root / "owner"
     root.mkdir()
     with hil.PiHilSession.open(root, bench.session, grant, boot=BOOT, clock=monotonic,
-            duration=2700, reserve=600, recovery_binding={"release": batch.RELEASE}) as owner:
+            duration=2700, reserve=600, recovery_binding={"release": [contract.INHIBITED_TAG_COMMIT, contract.INHIBITED_RELEASE]}) as owner:
         assert owner.inhibited_grant == digest(grant)  # No synthetic override of the owner.
         bench.owner = owner
         with owner.conn:

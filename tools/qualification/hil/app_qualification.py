@@ -29,8 +29,11 @@ def verify_predecessor(db, session, boot, plan):
 def check_predecessor_report(db, session, boot, plan, build):
     """Read-only evidence comparison. This does not grant a trial."""
     prior = plan["prior"]
-    row = db.execute("""SELECT id,binding,boot,state,close_requested,report FROM sessions
-                      WHERE id<>? ORDER BY rowid DESC LIMIT 1""", (session,)).fetchone()
+    if plan["profile"] == "d04":
+        row = contract.water_prior_row(db, boot, session)
+    else:
+        row = db.execute("""SELECT id,binding,boot,state,close_requested,report FROM sessions
+                          WHERE id<>? ORDER BY rowid DESC LIMIT 1""", (session,)).fetchone()
     require(row and row[:5] == (prior["session"], prior["grant"], boot, "closed", 0),
             "Missing immediate reviewed app predecessor on this Pi boot")
     report = json.loads(row[5])

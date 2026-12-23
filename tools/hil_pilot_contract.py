@@ -584,10 +584,57 @@ def check_water_uart(result, reservation, boot, previous=None):
     return node.copy()
 
 
+# One reviewed HIL-10R refusal before any installation. The journal digest
+# covers the full failed verdict, empty stages, unchanged release and access.
+D04_REFUSAL = dict(
+    session="8f29ac81-1848-4491-bee9-dd404ad211ac",
+    boot="366b1a07-e671-454e-b267-540efaf224a0",
+    grant="6ed6d26c9f762696bc87a60e37358d49a38c2a678d47e4d9ff5c21fef7facedc",
+    recovery="6837a9009583307bd27817dc1e3c82183839b60b0f3c350652fb16c19856fa36",
+    report="c0515d83b669614a1c7988d844b39892b57f82c8225b6c920f34204c691d4a68",
+)
+
+
+def _water_refusal(db, row, boot):
+    pin = D04_REFUSAL
+    report = json.loads(row[5])
+    raw = json.dumps(report, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    if (boot != pin["boot"] or row[:5] != (pin["session"], pin["grant"], boot, "closed", 0)
+            or hashlib.sha256(raw).hexdigest() != pin["report"]
+            or db.execute("SELECT recovery FROM sessions WHERE id=?", (row[0],)).fetchone() != (pin["recovery"],)):
+        raise ValueError("Changed D04 pre-installation refusal")
+
+    # The only side record was attendance. Check the live database separately
+    # from the sealed report, including rack tables if subsequently created.
+    tables = {name for name, in db.execute("""SELECT m.name FROM sqlite_master m
+              JOIN pragma_table_info(m.name) p WHERE m.type='table' AND p.name='session'""")}
+    required = {"requests", "dfu_permits", "lc001_readbacks", "lc001_watchdog_v1",
+                "inhibited_work_v1", "inhibited_contact_v1"}
+    if not required.issubset(tables):
+        raise ValueError("Incomplete D04 refusal journal")
+    for table in tables:
+        if not re.fullmatch(r"[a-zA-Z0-9_]+", table):
+            raise ValueError("Unexpected D04 journal table")
+        count, = db.execute(f'SELECT count(*) FROM "{table}" WHERE session=?', (row[0],)).fetchone()
+        if count != int(table == "inhibited_contact_v1"):
+            raise ValueError("Unexpected work in D04 refusal journal")
+
+
+def water_prior_row(db, boot, session=None):
+    """Only D03 or D03 followed by the single sealed refusal may precede Water."""
+    rows = db.execute("""SELECT id,binding,boot,state,close_requested,report FROM sessions
+                         ORDER BY rowid DESC LIMIT 3""").fetchall()
+    if rows and rows[0][0] == session:
+        if rows.pop(0)[2:5] != (boot, "open", 0):
+            raise ValueError("Invalid current Water session")
+    if rows and rows[0][0] == D04_REFUSAL["session"]:
+        _water_refusal(db, rows.pop(0), boot)
+    return rows[0] if rows else None
+
+
 def water_predecessor(db, boot):
-    """Preflight checks the last sealed D03 report. Entry still replays it in full."""
-    row = db.execute("""SELECT id,binding,boot,state,close_requested,report FROM sessions
-                        ORDER BY rowid DESC LIMIT 1""").fetchone()
+    """Preflight checks the sealed D03 report. Entry still replays it in full."""
+    row = water_prior_row(db, boot)
     prior = D04_PRIOR
     if not row or row[:5] != (prior["session"], prior["grant"], boot, "closed", 0):
         raise ValueError("Missing D03 on this Pi boot")

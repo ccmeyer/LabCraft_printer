@@ -1764,6 +1764,13 @@ stop rules. Keep the integration pin empty. An approved bench child must
 preserve the entire staged tree except for that one pin. The D03 dry grant
 cannot authorize Water. D05 runs during D04 without another installation.
 
+At startup and after an interrupted transfer, validate the release tag
+in the plan and its resolved commit in the recovery journal against the
+same pinned v1.3.1 artifact. Both the lock trial and entry can recognize
+[the single HIL-10R refusal](hil_10p_water_pilot.md#after-the-hil-10r-refusal)
+between D03 and the new attempt. Keep the failed record and its spent ID.
+Any other intervening session or evidence of device work blocks admission.
+
 ### Dry regulator rehearsal boundary
 
 The [HIL-9A profiles](../tools/qualification/hil/README.md#dry-regulator-rehearsals)

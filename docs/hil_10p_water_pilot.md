@@ -30,6 +30,22 @@ test gives no authority to operate the machine.
 
 > I authorize a read-only watchdog option check and one attended D04 Water pickup, 40-pair print with Pause and Resume, and return to slot 1 on LC-001
 
+## After the HIL-10R refusal
+
+On LC-001 the first Water launcher compared the v1.3.1 tag to the resolved
+commit and stopped before the watchdog check. The HIL-10R.1 launcher and
+post-stop inspection verify each identity separately against the approved
+release and require the same artifact digest. Recovery still uses the commit.
+
+The only permitted intervening record is closed session
+`8f29ac81-1848-4491-bee9-dd404ad211ac` on the original Pi boot. Both
+preflight and entry check its grant, recovery binding, entire failed report
+and absence of work beyond attendance. The original D03 must immediately
+precede it. Entry still replays the D03 timing disposition. A changed
+record, reboot, conflicting work or another intervening session requires
+review. Preserve the original records. A new attempt requires a new ID,
+approved revision, successful preflight and fresh attended grant.
+
 ## Attended procedure
 
 Use the [Water run sheet](hil_10h_water_run_sheet.md#what-to-confirm-at-the-pi)

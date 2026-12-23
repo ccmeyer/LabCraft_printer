@@ -56,6 +56,35 @@ def approved(monkeypatch):
     return request, env
 
 
+def test_embedded_water_owner(approved, tmp_path):
+    """Use the actual Pi grant, recovery binding and journal. Stop at launcher construction."""
+    request, pi = approved
+    actions = []
+
+    def check_launcher(req, owner):
+        expected = [policy.INHIBITED_TAG_COMMIT, policy.INHIBITED_RELEASE]
+        assert owner.release == expected
+        launcher = d04_launcher.Pilot(owner, req, tmp_path, pytest.fail)
+        assert not launcher.started and launcher.owner is owner
+        for wrong in (req["d04"]["plan"]["release"], ["0" * 40, expected[1]], [expected[0], "0" * 64]):
+            owner.release = wrong
+            with pytest.raises(ValueError):
+                d04_launcher.Pilot(owner, req, tmp_path, pytest.fail)
+        owner.release = expected
+        return dict(stages=[], status="failed")  # Deliberate stop before devices.
+
+    pi.update(hil_control_root=lambda: tmp_path, pi_boot_id=lambda: "offline", hil_clock=time.monotonic,
+              watch_attendance=lambda *a, **kw: {}, bench_control=lambda req, action: actions.append(action),
+              execute_firmware=check_launcher)
+    assert pi["firmware_session"](request)["stages"] == []
+    assert actions == ["enter", "leave"]
+    receipt = pi["hil_lookup"](tmp_path, request["windows_transaction_id"])
+    assert receipt["state"] == "closed" and receipt["requests"] == []
+    with pytest.raises(RuntimeError, match="already claimed"):
+        pi["firmware_session"](request)
+    assert actions == ["enter", "leave"]
+
+
 def test_both_ends(approved, monkeypatch):
     request, env = approved
     via_pi = env["session_grant"]
@@ -71,6 +100,8 @@ def test_both_ends(approved, monkeypatch):
         ("d04.status.pi.workflow_config.payload.machine_id", "other"),
         ("d04.status.pi.firmware_state.sha256", "changed"), ("d04.status", None),
         ("d04.plan.items", []), ("d04.plan.pairs", 41), ("d04.released_state", "e" * 64),
+        ("released_tag", policy.INHIBITED_TAG_COMMIT), ("released_tag_commit", "v1.3.1"),
+        ("released_artifact_sha256", "e" * 64), ("d04.plan.release", [policy.INHIBITED_TAG_COMMIT, policy.INHIBITED_RELEASE]),
         ("action", "attended-d03"), ("attended_confirmation", policy.APP_CONFIRMATIONS["d03"]),
         ("attended_d04_id", str(uuid4())), ("d03", {}), ("c01", {}), ("fixture_override", True),
         ("operator", "simulated"), ("operator", ""), ("bench_sha256", "c" * 64),
