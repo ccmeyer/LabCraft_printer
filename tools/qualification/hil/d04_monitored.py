@@ -1,6 +1,6 @@
 """Water adapter for the monitored Pi owner. No CLI, grant, pin or default device factories.
 
-The public request contract refuses D04. Admission belongs to the outer pilot,
+Admission belongs to the pinned outer pilot,
 never to an item, a simulated session or a successful replay.
 """
 import base64
@@ -27,6 +27,7 @@ SUITE = "monitored-water-v1"
 def authority(request):
     # No implicit fall-through from the earlier C/D grants or preview.
     contract.check_inhibited_request(request)
+    water.check_recipe()
     require(contract.monitored_scope(request) == "d04" and request["d04"]["plan"]["admitted"] is True,
             "D04 is closed")
 
@@ -260,8 +261,12 @@ def _clear(owner, b, supervisor, recording, result):
 
 
 def load_recording(path):
+    return decode_recording(path.read_bytes())
+
+
+def decode_recording(raw):
     from . import d04_channel
-    return d04_channel.recording(*json.loads(path.read_bytes(), object_hook=d04_channel._decode))
+    return d04_channel.recording(*json.loads(raw, object_hook=d04_channel._decode))
 
 
 def replay(request, result, recording, image):
@@ -328,8 +333,14 @@ def _work(owner, request, folder, bench, result, reader, watch):
                 result["clearance"] = "clear"
             raise
         watch()
-        d04_confirmations.verify(owner.conn, grant, result, recording[0])
-        _clear(owner, b, supervisor, recording, result)
+        try:
+            result["decisions"] = d04_confirmations.verify(owner.conn, grant, result, recording[0])
+            _clear(owner, b, supervisor, recording, result)
+        except Exception:
+            # Preserve a complete but rejected stream for offline diagnosis.
+            # It cannot clear a hold or stand in for the sealed service.
+            result["rejected_recording"] = base64.b64encode(d04_attended.recording_bytes(recording)).decode("ascii")
+            raise
         return b, recording
     finally:
         retire_worker(supervisor)
@@ -401,7 +412,9 @@ def exercise(owner, request, folder, bench, result):
             stream.write(d04_attended.recording_bytes(recording))
             stream.flush()
             os.fsync(stream.fileno())
-        recording = load_recording(saved)
+        raw = saved.read_bytes()
+        recording = decode_recording(raw)
+        result["recording"] = base64.b64encode(raw).decode("ascii")
         require(d04_attended._recording_digest(recording) == result["retired"], "Changed saved Water recording")
         watch()
         live(batch.RESTORE)

@@ -145,6 +145,14 @@ Physical D04 stays closed.
 Water stage checks across both hosts. Review the image, application,
 helper and last D03 evidence together. Execution stays closed.
 
+[HIL-10P](../../../docs/hil_10p_water_pilot.md) binds the timed request to
+the reviewed stage, original D03 restoration, machine and operator. The
+[Windows verifier](d04_evidence.py) replays the sealed stream and operator
+decisions. A review remains non-passing. Use the
+[offline supervisor tests](../../../tests/test_hil_d04_pilot.py) and
+[launcher tests](../../../tests/test_hil_d04_launcher.py) for development.
+The integration and unpinned stage both refuse physical operation.
+
 ## Dry regulator rehearsals
 
 HIL-9A tests the application with a simulated serial peer on Windows.

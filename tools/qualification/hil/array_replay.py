@@ -55,7 +55,9 @@ def _traffic(events, recipe, *, report_split=False):
         else:
             require(kind not in ("frame", "split_write"), "Unverified frame")
             if kind in ("saving", "credit", "saved", "handoff", "settled", "water", "shutdown", "confirmed"):
-                require(not (unread or decoder.data or queue), "Credit with unread evidence")
+                require(not (unread or decoder.data or queue),
+                        f"Credit with unread evidence at {kind} (unread={unread}, "
+                        f"partial={len(decoder.data)}, queued={len(queue)})")
             yield at, kind, value
     require(not (queue or unread or decoder.data), "Undelivered array evidence")
 

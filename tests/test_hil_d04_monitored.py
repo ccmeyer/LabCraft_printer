@@ -358,7 +358,7 @@ def test_public_request_closed():
 
 
 @pytest.mark.parametrize("fault", [None, "prior", "source", "receipt", "device", "option",
-                                   "busy", "bad-debug", "stop", "unclear", "changed-install"])
+                                   "busy", "bad-debug", "stop", "unclear", "changed-install", "rejected-stream"])
 def test_water_owner(tmp_path, configured, image, monkeypatch, fault):
     bench = Bench(tmp_path, configured, image["image"], monkeypatch, fault)
     result = {}
@@ -366,7 +366,11 @@ def test_water_owner(tmp_path, configured, image, monkeypatch, fault):
     with owner_for(bench) as owner:
         panel = d04_operator.Panel.for_owner(owner, bench.request)
         assert panel.operator == panel.reviewer == NAME and panel.session == owner.id
-        blocked = fault in ("unclear", "changed-install")
+        blocked = fault in ("unclear", "changed-install", "rejected-stream")
+        if fault == "rejected-stream":
+            def refuse(*args):
+                raise ValueError("Credit with unread evidence")
+            monkeypatch.setattr(water.d04_session, "review_application", refuse)
         commands = iter([0, None])
 
         def dispatch(index):
@@ -403,6 +407,11 @@ def test_water_owner(tmp_path, configured, image, monkeypatch, fault):
                 assert peer["writes"] == 0
             else:
                 assert bench.reviewer.questions == ["fixture", "open", "loaded"]
+        if fault == "rejected-stream":
+            assert "retired" not in result and "recording" not in result
+            trace = water.decode_recording(base64.b64decode(result["rejected_recording"], validate=True))
+            assert trace[0].plate.head == result["work_grant"]["development"]["head"]
+            assert len([e for e in trace[1] if e.kind == "credit"]) == 4
         if blocked:
             assert "restore" not in bench.calls and "service" not in result
             assert result["clearance"] == "unconfirmed"

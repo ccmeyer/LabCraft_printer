@@ -167,7 +167,9 @@ class Pilot:
     def evidence(self):
         # Keep the original grant only in memory. Reports contain its digest
         # and the inputs needed for replay excluding the operator sentence.
-        data = dict(self.result, uart=list(self.idle.observations))
+        data = dict(self.result, uart=list(self.idle.observations), flash_count=0)
+        if "entry" in data:
+            data["prior_run_id"] = data["entry"]["run"]
         if "work_grant" in data:
             grant = data["work_grant"]
             public = dict(grant["request"])

@@ -182,4 +182,62 @@ def test_launch(tmp_path, configured, image, monkeypatch, fault):
         assert saved["grant_sha256"] == owner.inhibited_grant and len(saved["uart"]) == 6
         assert request["attended_confirmation"] not in json.dumps(saved)
         assert (pilot.receipt is None) == bool(fault)
+        if not fault:
+            check_windows(saved, request, owner, bench, state)
         owner.finish(saved, verified=True)
+
+
+def check_windows(saved, request, owner, bench, state):
+    from tools.qualification.hil.d04_evidence import replay
+    close, = owner.conn.execute("SELECT receipt FROM requests WHERE session=? AND id='close'", (owner.id,)).fetchone()
+    first = dict(saved["candidate"], source_commit=bench.candidate["commit"])
+    remote = dict(action="attended-d04", transaction_id=owner.id, windows_transaction_id=owner.id,
+                  status="passed", attendance=dict(status="live"), stages=[first, json.loads(close)],
+                  final_evidence_verified=True, final_firmware_role="released", postflight=dict(processes=[]),
+                  firmware_state_before=dict(sha256=bench.released.sha256),
+                  firmware_state_after=dict(role="released", sha256=state.sha256),
+                  bench_exit=dict(result=dict(restored=True, released_state_sha256=state.sha256)),
+                  attended_d04=saved)
+    serialized = json.dumps(remote)
+    args = request["d04"]["plan"], owner.id, request["operator"], state.sha256
+    opts = dict(image=bench.image, confirmation=request["attended_confirmation"], grant_sha256=owner.inhibited_grant)
+    report = json.loads(serialized)
+    verified = replay(report, *args, **opts)
+    assert verified["status"] == "passed" and verified["service"] == saved["service"]
+    assert verified["coverage"]["qualified"] is False and len(verified["runs"]) == 3
+    assert [w["well"] for w in verified["wells"]] == ["A1", "B1", "C1", "D1"]
+    assert set(verified["history"]) == {"idle", "busy", "repeat", "refresh"}
+    assert json.dumps(report) == serialized
+    for bad in [dict(confirmation="changed"), dict(grant_sha256="a" * 64), dict(image=b"bad")]:
+        with pytest.raises(ValueError):
+            replay(report, *args, **(opts | bad))
+    for change in ("uart", "grant", "approvals", "raw", "service", "clearance", "release", "reader", "attendance",
+                   "firmware", "verdict", "mixed"):
+        changed = json.loads(serialized)
+        item = changed["attended_d04"]
+        if change == "uart":
+            item["uart"][2]["node"][0] += 1
+        elif change == "grant":
+            item["work_grant"]["request"]["operator"] = "different"
+        elif change == "approvals":
+            item["decisions"].reverse()
+        elif change == "raw":
+            item["recording"] = "YWJj"
+        elif change == "service":
+            item["service"] = "a" * 64
+        elif change == "clearance":
+            item["clearance"] = "unconfirmed"
+        elif change == "release":
+            item["recovery"]["evidence"]["safe"] = "YWJj"
+        elif change == "reader":
+            item["item"]["observer"]["holder"]["adapter"] = "other"
+        elif change == "attendance":
+            changed["attendance"]["status"] = "lost"
+        elif change == "firmware":
+            changed["stages"][0]["source_commit"] = "different"
+        elif change == "verdict":
+            item["status"] = "review"
+        else:
+            changed["attended_d03"] = {}
+        with pytest.raises(ValueError):
+            replay(changed, *args, **opts)

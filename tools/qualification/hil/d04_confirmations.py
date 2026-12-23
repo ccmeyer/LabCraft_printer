@@ -1,4 +1,4 @@
-"""Simulated operator checkpoints within one claimed D04 session. Never a hardware grant."""
+"""Operator checkpoints within one claimed D04 session. Never a hardware grant."""
 
 import json
 import secrets
@@ -34,6 +34,13 @@ def _operator(grant):
 
 
 def verify(db, grant, result, route):
+    rows = db.execute("""SELECT stage,prompt,decision FROM d04_confirmation_v1
+                         WHERE session=? ORDER BY rowid""", (grant["session"],)).fetchall()
+    verify_rows(rows, grant, result, route)
+    return rows
+
+
+def verify_rows(rows, grant, result, route):
     fixture = grant["development"]
     geometry, plate = grant["geometry"], route.plate
     require(fixture["geometry"] == digest(geometry) and fixture["store"] == geometry["store_id"]
@@ -43,8 +50,6 @@ def verify(db, grant, result, route):
             and digest([route.seat, plate.targets, plate.approach[-1]]) ==
                 digest([geometry["slot"], geometry["targets"], geometry["pause"]]),
             "D04 fixture or plan differs from confirmation")
-    rows = db.execute("""SELECT stage,prompt,decision FROM d04_confirmation_v1
-                         WHERE session=? ORDER BY rowid""", (grant["session"],)).fetchall()
     require([stage for stage, _, _ in rows] == list(CHECKS), "Missing or reordered D04 confirmation")
     seen = set()
     for stage, raw, answer in rows:

@@ -439,7 +439,7 @@ def inhibited_observer_preflight(commit, checkout):
         return dict(commit=commit, adapter=probe_debug_adapter(PRINT_PYTHON), water_stage=water)
     if image not in monitored_images():
         raise ValueError("Unexpected CP2102 preflight image")
-    apps = [scope for scope in APP_CASES if app_parent(scope) is not None]
+    apps = [scope for scope in APP_SCOPES if app_parent(scope) is not None]
     pins = [scope for scope, pin in (("c01", C01_PARENT), ("c02", C02_PARENT),
                                      ("pair", INHIBITED_PARENT)) if pin is not None] + apps
     if not pins:
@@ -467,7 +467,7 @@ def prepare_pilot(request, production, development, session, released_bytes):
             if installed != sha_bytes(expected):
                 raise RuntimeError(f"Deployed lock coverage is unqualified: {relative}")
     scope = monitored_scope(request)
-    app_scope = scope if scope in APP_CASES else None
+    app_scope = scope if scope in APP_SCOPES else None
     if scope:
         check_inhibited_request(request)
         check_inhibited_source(development, commit, git_text, git_bytes, c01="c01" in request,
@@ -612,7 +612,7 @@ def run_stage(request, *, role, artifact, session, permit=None, device_witness=N
                        (role == "production-service-witness" and request.get("production_service_id")))
         inhibited_safe = bool(request.get("inhibited_pair") and role in {
             "inhibited-restart", "inhibited-item-1-witness", "inhibited-item-2-witness"})
-        if "c01" in request or monitored_scope(request) in APP_CASES:
+        if "c01" in request or monitored_scope(request) in APP_SCOPES:
             inhibited_safe = role == "inhibited-item-1-witness"
             if not inhibited_safe:
                 raise ValueError("A single monitored suite permits only its closing SAFE witness")
@@ -753,15 +753,15 @@ def execute_firmware(request, owner):
     operator_print = request["action"] == "attended-print"
     app_pressure = request["action"] in APP_PRESSURE
     scope = monitored_scope(request)
-    water_pilot = None  # D04 is still rejected by the public admission contract.
-    app_scope = scope if scope in APP_CASES else None
+    water_pilot = None
+    app_scope = scope if scope in APP_SCOPES else None
     regulators = request["action"] == "attended-regulators"
     attended = request["action"] in ATTENDED_FIXTURES
     service = bool(request.get("production_service_id"))
     idle = bool(idle_session_id(request))
     pilot = attended or request["action"] == "safe-pilot"
     comparison_leg = request.get("comparison_leg")
-    probe_key = (request["action"].replace("-", "_") if app_pressure or app_scope or scope == "d04" or "c02" in request else
+    probe_key = (request["action"].replace("-", "_") if app_pressure or app_scope or "c02" in request else
                  "attended_regulators" if regulators else "operator_print" if operator_print else "production_service" if service else "app_mcu" if idle else "attended_2019" if envelope else "attended_2002" if motion else "attended_2104" if attended else
                  "pressure_freshness" if request.get("pressure_freshness_id") else
                  "same_image_retest" if comparison_leg == 3 else None)
@@ -1114,6 +1114,7 @@ def execute_firmware(request, owner):
                 from tools.qualification.hil import inhibited
 
                 if scope == "d04":
+                    pair.pop("items")
                     from tools.qualification.hil.d04_launcher import Pilot
                     if index != 0 or water_pilot is not None or not attended or not wired:
                         raise ValueError("Expected one attended Water item")
@@ -1551,6 +1552,8 @@ def execute_firmware(request, owner):
             report["failure"] = "Candidate SAFE, pressure diagnostic or released SAFE did not pass."
         if attended and not stage_success:
             report["failure"] = "Candidate SAFE, attended diagnostic or release restoration failed."
+        if scope == "d04" and report.get(probe_key, {}).get("status") == "review" and bound and restored:
+            report["failure"] = "Water item requires review. Preserve the sealed receipt and timing flags."
         if action in {"roundtrip", "restore-released"} and not restored:
             report["failure"] = "Released firmware could not be restored and SAFE-verified."
         elif action in {"roundtrip", "activate-development"} and not qualified:
@@ -1597,7 +1600,7 @@ def execute_firmware(request, owner):
 
 
 def session_grant(request):
-    for scope in APP_CASES:
+    for scope in APP_SCOPES:
         if (request.get("action") == "attended-" + scope) != (scope in request):
             raise ValueError("App qualification requires its own plan and powered grant")
     if (request.get("action") == "attended-c02") != ("c02" in request):
@@ -2340,6 +2343,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--app-mcu-id", help="Single-use attended app-to-MCU suite UUID")
     parser.add_argument("--attended-c03-id", help="Single use startup qualification UUID")
     parser.add_argument("--attended-d12-id", help="Single use D01 and D02 dry regulator UUID")
+    parser.add_argument("--attended-d04-id", help="Single use Water pickup, print and return UUID")
     parser.add_argument("--attended-d03-id", help="Single use dry D03 vacuum hold UUID")
     parser.add_argument("--attended-c04-id", help="Single use sustained qualification UUID")
     parser.add_argument("--app-state", help="Exact released state of the reviewed predecessor")
@@ -2392,7 +2396,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     c01 = args.c01_state is not None
     c02 = args.action == "attended-c02"
-    app_scope = next((s for s in pilot_contract.APP_CASES if args.action == "attended-" + s), None)
+    app_scope = next((s for s in pilot_contract.APP_SCOPES if args.action == "attended-" + s), None)
     initial_state = (args.app_state if app_scope else args.c02_state if c02 else
                      args.c01_state if c01 else args.inhibited_pair_state)
     if args.operator is None and initial_state is None:
@@ -2838,6 +2842,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             if app_scope == "d04":
                 sys.path.insert(0, str(REPO_ROOT))
                 from tools.qualification.hil.d04_launcher import status_binding
+                from tools.qualification.hil.d04_qualification import check_recipe
+                check_recipe()
                 request["d04"]["status"] = status_binding(
                     workflow.build_report(action="status", local=local, remote=pre_remote))
             pilot_contract.check_inhibited_request(request)
@@ -2882,7 +2888,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 or remote_result.get("windows_transaction_id") != report["transaction_id"]):
             raise FirmwareWorkflowError("Pi reply belongs to a different firmware request.")
         report["remote_roundtrip"] = remote_result
-        if envelope or operator_print:
+        if envelope or operator_print or app_scope == "d04":
             workflow._atomic_json(report_path, report)
         parent = report.get("retest_of")
         stages = remote_result.get("stages") or []
@@ -2920,7 +2926,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             and pre_invariant == post_invariant
             else "failed"
         )
-        if initial_state is not None and report["status"] == "passed":
+        if app_scope == "d04" and (report["status"] == "passed"
+                                   or remote_result.get("attended_d04", {}).get("service")):
+            sys.path.insert(0, str(REPO_ROOT / "FreeRTOS-interface"))
+            from tools.qualification.hil.d04_evidence import replay as replay_water
+            try:
+                if pre_invariant != post_invariant:
+                    raise ValueError("Water preflight changed")
+                report["water_replay"] = replay_water(
+                    remote_result, plan, attended_id, args.operator.strip(), post_remote["firmware_state"]["sha256"],
+                    image=_git_bytes(REPO_ROOT, f"{runner_commit}:{ARTIFACT_RELATIVE_PATH}"),
+                    confirmation=args.attended_confirmation, grant_sha256=report["inhibited_grant_sha256"])
+            except (KeyError, TypeError, ValueError, IndexError, RuntimeError) as exc:
+                raise FirmwareWorkflowError(f"Water replay failed: {exc}") from exc
+        elif initial_state is not None and report["status"] == "passed":
             if (remote_result[args.action.replace("-", "_") if c02 or app_scope else "production_service"]["parent"]["grant"] != report["inhibited_grant_sha256"]
                     or remote_result["attendance"]["status"] != "live"):
                 raise FirmwareWorkflowError("Changed qualification grant or lost attendance")

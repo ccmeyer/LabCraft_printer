@@ -1756,6 +1756,14 @@ D03 released state. The helper now requires a readable session journal and
 resolved rack holds before returning normal access. Preserve any outstanding
 hold. The rehearsal and physical admission are still separate.
 
+### HIL-10P Water pilot
+
+Follow the [single-session procedure](hil_10p_water_pilot.md) for the
+separate Water parent and grant, Pi observations, Windows evidence and
+stop rules. Keep the integration pin empty. An approved bench child must
+preserve the entire staged tree except for that one pin. The D03 dry grant
+cannot authorize Water. D05 runs during D04 without another installation.
+
 ### Dry regulator rehearsal boundary
 
 The [HIL-9A profiles](../tools/qualification/hil/README.md#dry-regulator-rehearsals)

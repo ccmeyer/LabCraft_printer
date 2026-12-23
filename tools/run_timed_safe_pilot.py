@@ -145,7 +145,7 @@ def _app_identity(scope):
 
 
 def _qualification_app(args):
-    selected = [(case, getattr(args, case + "_candidate", None)) for case in contract.APP_CASES
+    selected = [(case, getattr(args, case + "_candidate", None)) for case in contract.APP_SCOPES
                 if getattr(args, case + "_candidate", None) is not None]
     if len(selected) > 1 or (selected and not selected[0][1]):
         raise ValueError("Choose one standalone app qualification")
@@ -153,7 +153,7 @@ def _qualification_app(args):
 
 
 def execute(args, parent, *, started, started_utc, run=invoke):
-    if getattr(args, "d04_candidate", None) is not None:
+    if getattr(args, "d04_candidate", None) is not None and contract.D04_PARENT is None:
         raise ValueError("D04 is preview-only")
     contract.pilot_seconds_left(args.expires_utc)
     common = {"PiHost": args.pi_host, "Operator": args.operator}
@@ -192,7 +192,11 @@ def execute(args, parent, *, started, started_utc, run=invoke):
     pilot_step = "attended-2019" if envelope else "attended-2002" if motion else "attended-2104" if open_air else "safe-pilot"
     if app_scope:
         candidate, measurement, pilot_step = qualified_app, "attended_" + app_scope, "attended-" + app_scope
-        if _app_identity(app_scope) != args.inhibited_plan["items"][0]["hil"]:
+        if app_scope == "d04":
+            sys.path.insert(0, str(firmware.REPO_ROOT))
+            from tools.qualification.hil.d04_qualification import check_recipe
+            check_recipe()
+        elif _app_identity(app_scope) != args.inhibited_plan["items"][0]["hil"]:
             raise ValueError("Unexpected app recipe or assertion revision")
     if c02:
         candidate, measurement, pilot_step = c02, "attended_c02", "attended-c02"
@@ -217,7 +221,9 @@ def execute(args, parent, *, started, started_utc, run=invoke):
             response = run(script, dict(common, Action=action, OutputRoot=str(root / name), **extra))
             (root / (name + ".log")).write_text(response.stdout + response.stderr, encoding="utf-8")
             phase["exit_code"] = response.returncode
-            if response.returncode:
+            # A sealed Water item with review flags returns 2. Continue only to
+            # verify the original receipt and retain that non-passing verdict.
+            if response.returncode and not (name == "attended-d04" and response.returncode == 2):
                 raise ValueError(f"{name} exited {response.returncode}; see {name}.log")
             return response.stdout
         finally:
@@ -239,6 +245,11 @@ def execute(args, parent, *, started, started_utc, run=invoke):
             contract.pilot_seconds_left(args.expires_utc)
             lock = step("lock-check", FIRMWARE, "Pilot-Lock-Status", BenchMode=True)
             trial_record = verify_lock(lock, initial_state)
+            if app_scope == "d04":
+                review = contract.water_lock_review(firmware.REPO_ROOT, pair, args.candidate_image,
+                                                    firmware._git_text, firmware._git_bytes)
+                uart = trial_record["water_uart"]["result"]
+                contract.check_water_trial(trial_record, review, uart["reservation"])
             if pair:
                 record["inhibited_observer"] = firmware.debug_adapter.verify_debug_probe(trial_record, pair)
             contract.pilot_seconds_left(args.expires_utc)
@@ -302,6 +313,27 @@ def execute(args, parent, *, started, started_utc, run=invoke):
             remote = pilot["remote_roundtrip"]
             probe = remote[measurement]
             stages = remote["stages"]
+            if app_scope == "d04":
+                sys.path.insert(0, str(firmware.REPO_ROOT / "FreeRTOS-interface"))
+                from tools.qualification.hil.d04_evidence import replay as replay_water
+                item = replay_water(
+                    remote, args.inhibited_plan, args.run_id, args.operator.strip(), record["final_released_state_sha256"],
+                    image=firmware._git_bytes(firmware.REPO_ROOT, f"{candidate}:{firmware.ARTIFACT_RELATIVE_PATH}"),
+                    confirmation=args.attended_confirmation, grant_sha256=pilot["inhibited_grant_sha256"])
+                code = 2 if item["review"] else 0
+                phase, = [p for p in record["phases"] if p["name"] == pilot_step]
+                if (pilot["transaction_id"] != args.run_id or pilot["action"] != pilot_step
+                        or phase["exit_code"] != code or pilot["status"] != remote["status"]
+                        or pilot["pre_invariant_sha256"] != pilot["post_invariant_sha256"]
+                        or item["reader"] != record["inhibited_observer"] or item != pilot["water_replay"]
+                        or probe["uart"][0]["node"] != uart["node"] or probe["pi_boot"] != uart["boot_id"]
+                        or any(s["safe_validation"]["result_count"] != 30 for s in stages)):
+                    raise ValueError("Water replay differs from preflight or firmware report")
+                record.update(contract.campaign_startup(remote, pilot_step, args.candidate_image))
+                record[measurement] = item
+                record["status"] = item["status"]
+                print(json.dumps({k: item[k] for k in ("status", "review")}, indent=2))
+                return code
             if (pilot["transaction_id"] != args.run_id or remote["transaction_id"] != args.run_id
                     or pilot["status"] != "passed" or remote["status"] != "passed"
                     or not remote["final_evidence_verified"] or remote["final_firmware_role"] != "released"
@@ -585,7 +617,7 @@ def main(argv=None):
     candidates.add_argument("--c01-candidate", help="One motor-inhibited C01 suite at the reviewed Pressure v5 bench HEAD")
     candidates.add_argument("--c03-candidate", help="One monitored v5 startup and dry vacuum at the reviewed HEAD")
     candidates.add_argument("--d12-candidate", help="One combined dry D01/D02 app on the reviewed Pressure v5 image")
-    candidates.add_argument("--d04-candidate", help="Preview only. Water round trip with D05 resource observations")
+    candidates.add_argument("--d04-candidate", help="Single Water round trip with D05 resource observations")
     candidates.add_argument("--d03-candidate", help="One dry 60 s Pull Back and direct Restore/Close on Pressure v5")
     candidates.add_argument("--c04-candidate", help="One monitored v5 200-pair command after reviewed C03")
     candidates.add_argument("--c02-candidate", help="One attended open-air C02 at the reviewed Pressure v5 bench HEAD")
@@ -609,7 +641,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         water = args.d04_candidate is not None
-        if water and not args.dry_run:
+        if water and contract.D04_PARENT is None and not args.dry_run:
             raise ValueError("D04 is preview-only")
         parent = args.output_root.resolve()
         if (str(UUID(args.run_id)) != args.run_id or not args.output_root.is_absolute()
@@ -649,10 +681,12 @@ def main(argv=None):
                 if str(firmware.REPO_ROOT) not in sys.path:
                     sys.path.insert(0, str(firmware.REPO_ROOT))
                 from tools.qualification.hil import d04_qualification
-                args.inhibited_plan = d04_qualification.preview(image)
+                d04_qualification.check_recipe()
+                args.inhibited_plan = (d04_qualification.preview(image) if contract.D04_PARENT is None
+                                       else contract.qualification_plan(image, app_scope=app_scope))
             else:
                 args.inhibited_plan = contract.qualification_plan(image, c01=c01, c02=c02, app_scope=app_scope)
-            if app_scope and _app_identity(app_scope) != args.inhibited_plan["items"][0]["hil"]:
+            if app_scope and not water and _app_identity(app_scope) != args.inhibited_plan["items"][0]["hil"]:
                 raise ValueError("Changed pressure app or assertion revision")
             if args.inhibited_plan["reviewed_image"]:
                 release = firmware._git_bytes(firmware.REPO_ROOT, f"{RELEASE_TAG}:{firmware.ARTIFACT_RELATIVE_PATH}")

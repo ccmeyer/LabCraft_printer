@@ -989,7 +989,9 @@ verification offline. A failed print stays failed after recovery.
 rehearses the four Water wells and synthetic history searches using the
 simulated reader. [HIL-10O](docs/hil_10o_water_stage.md) verifies a
 binary-only Water stage and adds UART, predecessor and recovery checks
-for a separately approved bench trial. Physical D04 and D05 remain closed.
+for a separately approved bench trial. [HIL-10P](docs/hil_10p_water_pilot.md)
+connects the timed supervisor and Windows replay for a single D04 session
+including D05 observations. The local stage leaves admission closed.
 
 For Windows-only D01–D03 simulations, see the
 [dry regulator rehearsals](tools/qualification/hil/README.md#dry-regulator-rehearsals).

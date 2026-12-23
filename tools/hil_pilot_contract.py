@@ -138,7 +138,7 @@ def pressure_profile(action, image, *, production_service=False):
             or (action == "attended-c03" and image == C01_IMAGE and c03_image_ready())
             or (action == "attended-c04" and image == C01_IMAGE and c04_image_ready())
             or (action == "attended-d12" and image == C01_IMAGE and d12_image_ready())
-            or (action == "attended-d03" and image == C01_IMAGE and d03_image_ready())):
+            or (action in ("attended-d03", "attended-d04") and image == C01_IMAGE and d03_image_ready())):
         version = 3 if image == INHIBITED_IMAGE else C01_RECORDER if image == C01_IMAGE else V4_RECORDER
         return dict(cp2102_capture=True, recorder_version=version,
                     candidate_waits_for_idle_status=True)
@@ -230,6 +230,7 @@ def app_pressure_preview(action, image):
 C02_CONFIRMATION = "I authorize a read-only watchdog option check and one attended open-air C02 at 20 Hz on LC-001"
 APP_CASES = {"c03": "attended-startup", "c04": "attended-sustained", "d12": "attended-dry-regulators",
              "d03": "attended-dry-vacuum"}
+APP_SCOPES = (*APP_CASES, "d04")
 APP_PLAN_SHA256 = {
     "d03": "2d79184f6f98b1e245876ee771e5f63a43e0fa94f45f002a6b6bd28b72e93dac",
     "d12": "78558cfbc1802a8d2683395e35ac4bf1b6830ff31c0c0fac79e1440662903cab",
@@ -240,6 +241,7 @@ APP_OBSERVER_S = 1150
 D12_WORKER_S = 450  # 375 s of stages plus connection, shutdown and process overhead.
 D12_OBSERVER_S = 1260
 APP_CONFIRMATIONS = {
+    "d04": "I authorize a read-only watchdog option check and one attended D04 Water pickup, 40-pair print with Pause and Resume, and return to slot 1 on LC-001",
     "d03": "I authorize a read-only watchdog option check and one attended D03 dry refuel vacuum hold at -1 psi for 60 seconds on LC-001",
     "d12": "I authorize a read-only watchdog option check and one attended dry D01 and D02 session with setpoints up to 4.5 psi on LC-001",
     "c03": "I authorize a read-only watchdog option check and one attended C03 startup and dry refuel vacuum to -1 psi on LC-001",
@@ -477,7 +479,7 @@ def v4_image_ready():
 
 def reserved_message(digest):
     if digest == EXIT_REVIEW_BUILD[0]:
-        return "Pressure v5 is reserved for C01 through C04, D12 and D03 qualification"
+        return "Pressure v5 is reserved for C01 through C04, D12, D03 and D04 qualification"
     if digest == V4_IMAGE:
         return "Pressure image reserved for separately reviewed v4 qualification"
     if digest == RETIRED_C01_IMAGE:
@@ -507,6 +509,8 @@ def check_inhibited_stage(repo, stage, git_text, *, image):
 
 # Water is reviewed separately from all powered or dry profiles. The host-only
 # trial is allowed to inspect an unpinned stage. It cannot issue a candidate.
+D04_PARENT = None
+D04_RECIPE = "8d06169ffcbb0e64e0bc5270b6969cb8f120cf4589c16b6a288b5c4595d24466"
 D04_APP_SOURCE = "4853f71f07e84a2fc2e1500a20bdf30f336cdc4e"
 D04_HELPER_SHA256 = "8840ee2820ea075bfeb957250986cfdec4c115409367fd5f70d8ff0adec32f8f"
 D04_OBSERVER_S = 390 + 900 + 340 + 30
@@ -543,6 +547,7 @@ def water_stage_review(repo, stage, git_text, git_bytes):
     """Same evidence on Windows and in the isolated Pi inventory worker."""
     if (not re.fullmatch("[0-9a-f]{40}", stage) or not d03_image_ready()
             or any(pin is not None for pin in (INHIBITED_PARENT, C01_PARENT, C02_PARENT))
+            or D04_PARENT not in (None, stage)
             or any(app_parent(key) is not None for key in APP_CASES)):
         raise ValueError("Expected an exclusive unpinned Water stage")
     base = check_water_source(repo, stage, git_text)
@@ -556,6 +561,11 @@ def water_stage_review(repo, stage, git_text, git_bytes):
 
 
 def water_lock_review(repo, commit, image, git_text, git_bytes):
+    if D04_PARENT is not None:
+        if image != EXIT_REVIEW_BUILD[0]:
+            raise ValueError("Different pinned Water image")
+        check_inhibited_source(repo, commit, git_text, git_bytes, app_scope="d04")
+        return water_stage_review(repo, D04_PARENT, git_text, git_bytes)
     # The older v5 stages must match the original application. Never fall back
     # to a dry stage if a Water application or its helper cannot be verified.
     if image == EXIT_REVIEW_BUILD[0] and git_text(
@@ -612,7 +622,7 @@ def check_inhibited_source(repo, commit, git_text, git_bytes, *, c01=False, c02=
             raise ValueError("Unreviewed or conflicting app qualification")
         parent = app_parent(app_scope)
     else:
-        if any(app_parent(key) is not None for key in APP_CASES):
+        if any(app_parent(key) is not None for key in APP_SCOPES):
             raise ValueError("Exclusive app qualification pin")
         parent = C02_PARENT if c02 else C01_PARENT if c01 else INHIBITED_PARENT
     policy = "tools/hil_pilot_contract.py"
@@ -621,7 +631,10 @@ def check_inhibited_source(repo, commit, git_text, git_bytes, *, c01=False, c02=
             or git_text(repo, "diff", "--no-renames", "--name-only", parent, commit) != policy):
         raise ValueError("Different inhibited source, parent or bench files")
     image = app_build(app_scope)[0] if app_scope else C01_IMAGE if c01 or c02 else INHIBITED_IMAGE
-    check_inhibited_stage(repo, parent, git_text, image=image)
+    if app_scope == "d04":
+        water_stage_review(repo, parent, git_text, git_bytes)
+    else:
+        check_inhibited_stage(repo, parent, git_text, image=image)
     if (c01 or c02 or app_scope) and git_text(repo, "tag", "--points-at", commit):
         raise ValueError("Qualification requires an untagged bench commit")
     base = git_bytes(repo, f"{parent}:{policy}")
@@ -723,7 +736,7 @@ def inhibited_plan(candidate, *, c01=False):
                 watchdog=dict(arm_result="armed", enabled=1, live_n=4, req_n=4, raw_sr=0,
                               sticky_ct=0, recovery_boot=0, late_task="none"),
                 source=C01_SOURCE if c01 else INHIBITED_SOURCE, parent=parent, reviewed_image=reviewed,
-                admitted=bool(reviewed and all(app_parent(key) is None for key in APP_CASES) and isinstance(parent, str) and re.fullmatch("[a-f0-9]{40}", parent)
+                admitted=bool(reviewed and all(app_parent(key) is None for key in APP_SCOPES) and isinstance(parent, str) and re.fullmatch("[a-f0-9]{40}", parent)
                               and (not c01 or (C02_PARENT is None and INHIBITED_PARENT is None))),
                 machine=LC001_MACHINE_UUID, usb="3-1", port=LC001_UART, bench=LC001_WIRED_POLICY,
                 fixture=("motor power inhibited throughout, unchanged wiring, both sensors and CP2102, "
@@ -743,7 +756,7 @@ def c02_preview(candidate):
     plan["reviewed_image"] = plan["reviewed_image"] and c02_image_ready()
     plan.update(profile=C02_SUITE, parent=C02_PARENT, prior=dict(C02_PRIOR),
                 admitted=bool(plan["reviewed_image"] and C01_PARENT is None and INHIBITED_PARENT is None
-                              and all(app_parent(key) is None for key in APP_CASES)
+                              and all(app_parent(key) is None for key in APP_SCOPES)
                               and isinstance(C02_PARENT, str) and re.fullmatch("[a-f0-9]{40}", C02_PARENT)),
                 requires="Owner-reviewed C01 pass and verified restoration on this image",
                 fixture=("Both regulators powered, free to home, switches released, ambient, both outlets open "
@@ -758,21 +771,21 @@ def c02_preview(candidate):
 
 
 def app_parent(scope):
-    return {"c03": C03_PARENT, "c04": C04_PARENT, "d12": D12_PARENT, "d03": D03_PARENT}[scope]
+    return {"c03": C03_PARENT, "c04": C04_PARENT, "d12": D12_PARENT, "d03": D03_PARENT, "d04": D04_PARENT}[scope]
 
 
 def app_prior(scope):
-    return {"c03": C03_PRIOR, "c04": C04_PRIOR, "d12": D12_PRIOR, "d03": D03_PRIOR}[scope]
+    return {"c03": C03_PRIOR, "c04": C04_PRIOR, "d12": D12_PRIOR, "d03": D03_PRIOR, "d04": D04_PRIOR}[scope]
 
 
 def app_build(scope):
-    if scope not in APP_CASES:
+    if scope not in APP_SCOPES:
         raise ValueError("Unknown app qualification")
     return EXIT_REVIEW_BUILD
 
 
 def app_image_ready(scope):
-    ready = {"c03": c03_image_ready, "c04": c04_image_ready, "d12": d12_image_ready, "d03": d03_image_ready}
+    ready = {"c03": c03_image_ready, "c04": c04_image_ready, "d12": d12_image_ready, "d03": d03_image_ready, "d04": d03_image_ready}
     return scope in ready and ready[scope]()
 
 
@@ -787,12 +800,72 @@ def app_ready(scope):
                 and re.fullmatch("[0-9a-f]{40}", prior.get("commit", ""))
                 and re.fullmatch("[0-9a-f-]{36}", prior.get("session", ""))
                 and all(v is None for v in (INHIBITED_PARENT, C01_PARENT, C02_PARENT))
-                and all(app_parent(key) is None for key in APP_CASES if key != scope)
+                and all(app_parent(key) is None for key in APP_SCOPES if key != scope)
                 and isinstance(app_parent(scope), str) and re.fullmatch("[0-9a-f]{40}", app_parent(scope)))
+
+
+def water_plan(candidate):
+    plan = inhibited_plan(candidate, c01=True)
+    item = dict(case="tracked-water-v1", seconds=900, recipe_sha256=D04_RECIPE)
+    plan.update(profile="d04", parent=D04_PARENT, admitted=False, app_source=D04_APP_SOURCE, prior=dict(D04_PRIOR),
+                reviewed_image=plan["reviewed_image"] and d03_image_ready()
+                and candidate["sha256"] == D04_PRIOR["image"], items=[item], pairs=40,
+                observer_s=D04_OBSERVER_S, helper_sha256=D04_HELPER_SHA256,
+                fixture="Attended, empty gripper, normal Water head in slot 1 with 200 uL and nominal "
+                        "10 nL per drop, empty shallow 384, confirm A1 orientation and clear travel, "
+                        "both sensors and CP2102, E-stop in reach",
+                sequence=["watchdog samples, one conditional v5 installation, idle SAFE",
+                          "one app connection, Home, regulate, confirm first Open, pick up from slot 1",
+                          "tracked A1 to D1 with Pause and Resume during B1, collect D05 observations",
+                          "park, return to slot 1, confirm clearance, retire app, closing SAFE",
+                          "hold for inspection if uncertain, otherwise restore release and verify SAFE"])
+    plan["admitted"] = plan["reviewed_image"] and app_ready("d04")
+    return plan
+
+
+def check_water_status(request):
+    """Check the sealed Status subset before a session can start, including on Windows."""
+    try:
+        status = request["d04"]["status"]
+        pi = status["pi"]
+        data = pi["development_machine_data"]
+        selected = data["selected"]
+        config = pi["workflow_config"]["payload"]
+        config_sha = hashlib.sha256(json.dumps(config, ensure_ascii=False, sort_keys=True,
+                                               separators=(",", ":")).encode()).hexdigest()
+        head = request["expected_commit"]
+        operator = request["operator"]
+        valid = (set(status) == {"action", "local", "pi", "blockers"}
+                 and set(pi) == {"development_worktree", "workflow_config", "firmware_state", "development_machine_data"}
+                 and set(pi["workflow_config"]) == {"valid", "payload"}
+                 and set(data) == {"selected", "selection_source"}
+                 and set(selected) == {"machine_uuid", "store_id", "path", "machine_id", "valid",
+                                       "source_machine_data_root"}
+                 and request["bench_sha256"] == D04_HELPER_SHA256 and operator.isprintable()
+                 and operator == operator.strip() and operator.casefold() != "simulated"
+                 and status["action"] == "status" and status["blockers"] == []
+                 and status["local"] == dict(head=head, clean=True, head_reachable_from_upstream=True)
+                 and pi["development_worktree"] == dict(head=head, detached=True, registered=True, clean=True)
+                 and pi["workflow_config"]["valid"] is True and config_sha == request["workflow_config_canonical_sha256"]
+                 and data["selection_source"] == "configured" and selected["valid"] is True
+                 and selected["machine_id"] == config["machine_id"] == "LC-001"
+                 and selected["machine_uuid"] == LC001_MACHINE_UUID
+                 and selected["store_id"] == config["development_store_id"]
+                 and selected["path"] == config["development_machine_data_root"]
+                 and pi["firmware_state"] == dict(valid=True, production_ready=True, role="released",
+                                                   sha256=D04_PRIOR["state"]))
+    except (KeyError, AttributeError, TypeError) as exc:
+        raise ValueError("Incomplete Water Status") from exc
+    if not valid:
+        raise ValueError("Different Water Status, helper or operator")
 
 
 def app_plan(candidate, scope):
     """One fixed application, no reset or second command sequence."""
+    if scope == "d04":
+        if not app_ready(scope):
+            raise ValueError("D04 is preview-only")
+        return water_plan(candidate)
     startup = scope == "c03"
     plan = inhibited_plan(candidate, c01=True)
     plan["reviewed_image"] = plan["reviewed_image"] and app_image_ready(scope)
@@ -851,8 +924,11 @@ def app_plan(candidate, scope):
 
 def monitored_scope(request):
     if "d04" in request or request.get("action") == "attended-d04":
-        raise ValueError("D04 is preview-only")
-    selected = {"c01", "inhibited_pair", "c02", *APP_CASES}.intersection(request)
+        if not app_ready("d04"):
+            raise ValueError("D04 is preview-only")
+        if "d04" not in request or request.get("action") != "attended-d04":
+            raise ValueError("Missing Water action or plan")
+    selected = {"c01", "inhibited_pair", "c02", *APP_SCOPES}.intersection(request)
     if len(selected) > 1:
         raise ValueError("Choose one qualification grant")
     return next(iter(selected), None)
@@ -860,7 +936,7 @@ def monitored_scope(request):
 
 def qualification_plan(candidate, *, c01=False, c02=False, app_scope=None):
     if app_scope is not None:
-        if c01 or c02 or app_scope not in APP_CASES:
+        if c01 or c02 or app_scope not in APP_SCOPES:
             raise ValueError("Choose one app qualification")
         return app_plan(candidate, app_scope)
     if c01 and c02:
@@ -870,7 +946,7 @@ def qualification_plan(candidate, *, c01=False, c02=False, app_scope=None):
 
 def check_inhibited_request(request):
     scope = monitored_scope(request)
-    app = scope in APP_CASES
+    app = scope in APP_SCOPES
     powered = app or scope == "c02"
     action = "attended-" + scope if powered else "safe-pilot"
     key, confirmation = ATTENDED_FIXTURES[action] if powered else (
@@ -895,8 +971,12 @@ def check_inhibited_request(request):
             or not isinstance(candidate["commit"], str) or not re.fullmatch("[0-9a-f]{40}", candidate["commit"])):
         raise ValueError(f"Invalid {scope.upper()} candidate" if powered else "Invalid inhibited candidate")
     plan = qualification_plan(candidate, c01=c01, c02=c02, app_scope=scope if app else None)
+    keys = {"plan", "released_state"}
+    if scope == "d04":
+        keys.add("status")
+        check_water_status(request)
     if (not plan["admitted"]
-            or not isinstance(pair, dict) or set(pair) != {"plan", "released_state"}
+            or not isinstance(pair, dict) or set(pair) != keys
             or not isinstance(pair["released_state"], str) or not re.fullmatch("[0-9a-f]{64}", pair["released_state"])
             or json.dumps(pair["plan"], sort_keys=True) != json.dumps(plan, sort_keys=True)
             or request["retest_of_transaction_id"] is not None or request["action"] != action
@@ -992,7 +1072,7 @@ def stage_recorder_version(stage):
 def service_image_allowed(digest, *, inhibited_pair=False, c01=False):
     if c01:
         return bool(not inhibited_pair and C02_PARENT is None and INHIBITED_PARENT is None
-                    and all(app_parent(key) is None for key in APP_CASES)
+                    and all(app_parent(key) is None for key in APP_SCOPES)
                     and c01_image_ready() and digest == C01_IMAGE and isinstance(C01_PARENT, str)
                     and re.fullmatch("[a-f0-9]{40}", C01_PARENT))
     if inhibited_pair:
@@ -1044,7 +1124,7 @@ def pilot_images(commits, read_image, release, *, single_candidate=False, pressu
                  pressure_trains=None, reduced_home=False, staged_home=None, inhibited_pair=False, c01=False, c02=False, app_scope=None):
     if reserved_pair_image(hashlib.sha256(release).hexdigest()):
         raise ValueError("A reserved bench image cannot be a recovery release")
-    if app_scope is not None and (app_scope not in APP_CASES or c02 or inhibited_pair or c01 or production_service
+    if app_scope is not None and (app_scope not in APP_SCOPES or c02 or inhibited_pair or c01 or production_service
                                   or not single_candidate or pressure_freshness or pressure_trains is not None
                                   or reduced_home or staged_home is not None):
         raise ValueError("A pressure app requires its own exclusive grant")
@@ -1069,7 +1149,7 @@ def pilot_images(commits, read_image, release, *, single_candidate=False, pressu
     for commit in commits:
         data = read_image(commit)
         digest = hashlib.sha256(data).hexdigest()
-        if b"begin v=5 id=" in data and not ((c01 or c02 or app_scope in APP_CASES) and digest == C01_IMAGE):
+        if b"begin v=5 id=" in data and not ((c01 or c02 or app_scope in APP_SCOPES) and digest == C01_IMAGE):
             raise ValueError(reserved_message(EXIT_REVIEW_BUILD[0]))
         if pressure_trains is not None:
             check_pressure_profile(data, pressure_trains, reduced_home, staged_home)
