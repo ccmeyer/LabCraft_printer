@@ -50,6 +50,49 @@ such as 155 factors of 100 levels at reduction 2. This happens before
 generation. If such inputs become relevant, check for a structured
 `subset_source_too_large` refusal and use integer ceiling division.
 
+### Calibration results
+
+[CharacterizationResults.py](../FreeRTOS-interface/CalibrationClasses/CharacterizationResults.py)
+owns the summary table model, sorting and filtering proxy, shared presentation
+helpers and browse-only history dialog. [CalibrationClasses/View.py](../FreeRTOS-interface/CalibrationClasses/View.py)
+still exposes the original names. `DropletImagingDialog` connects updates,
+opens history, loads the selection and applies results.
+
+Start with the [table tests](../tests/test_droplet_imaging_summary_table.py).
+Track a result by identity as sorting and filtering change its visible row.
+Use the [recheck test](../tests/system/test_calibration_result_set_rechecks.py)
+with `--run-sil-lifecycle` for result sets and source relationships. Check
+[selection after a failed save](../tests/test_calibration_application_recovery.py)
+when application or retry behavior changes. The
+[24-well smoke test](../tests/system/test_virtual_workflow_smoke.py) exercises
+the live table during simulated post-completion diagnostics. The history
+dialog has its own Qt coverage in the table tests.
+
+**Known refresh issue.** With two visible rows that have different update
+IDs but the same run, phase, timestamp, pulse width, pressure and volume,
+`populate_summary_table` can select the first row on refresh. This also
+occurs in M9. Reproduce by selecting the second row and refreshing without
+changing the data. A follow-up should prefer an exact `row_identity_key`
+match before considering the legacy fingerprint.
+
+### USB port classification
+
+[PortClassification.py](../FreeRTOS-interface/PortClassification.py) uses
+normalized USB IDs and descriptive metadata to suggest MCU, balance or
+unknown. MCU indicators take precedence on a conflict. Classification alone
+cannot establish the identity of a connected device.
+[Controller.py](../FreeRTOS-interface/Controller.py) owns discovery, cache
+lookup, normalization, connection guards and dispatch. Keep exact device
+identity checks in [serial_ports.py](../FreeRTOS-interface/hardware/serial_ports.py).
+
+Start with [port classification](../tests/test_controller_port_classification.py).
+An unknown port is still eligible for explicit legacy selection. Experimental
+balance connections require a fresh listing that excludes printer ports.
+The simulated printer bypasses USB classification. Check
+[simulation isolation](../tests/test_safe_application_construction.py) when
+changing the connection path and [log port selection](../tests/test_mcu_log_port_selection.py)
+when changing validated identities.
+
 ## Integration and review
 
 The coordinator owns the shared [workflow source map](../tools/virtual_workflows/manifests/capability_coverage_v1.json),
@@ -69,18 +112,18 @@ the reliability release, firmware, shared printers and live data.
 
 ## Remaining responsibilities
 
-M9 snapshot after extracting the audit timeline and design sizing. Counts use source lines and
-top-level Python class declarations. This is an ownership inventory of the
-six large application modules. Each class appears once below. Treat sizes
-as orientation, not work estimates.
+The M10 inventory counts source lines and top-level Python class declarations
+in the six large application modules. Each class appears once below. Use
+these counts to locate responsibilities. Estimate effort from dependencies
+and the checks needed to verify behavior.
 
 | Module | Lines | Classes | Next decision |
 | --- | ---: | ---: | --- |
 | [View.py](../FreeRTOS-interface/View.py) | 18,615 | 36 | Keep window lifecycle and application wiring here. |
-| [Controller.py](../FreeRTOS-interface/Controller.py) | 16,222 | 5 | Extract independent rules. Keep command and state transitions together. |
+| [Controller.py](../FreeRTOS-interface/Controller.py) | 16,190 | 5 | Extract independent rules. Keep command and state transitions together. |
 | [Model.py](../FreeRTOS-interface/Model.py) | 26,601 | 29 | Inspect solver inputs while preserving data and execution identities. |
 | [Machine_FreeRTOS.py](../FreeRTOS-interface/Machine_FreeRTOS.py) | 10,466 | 13 | Characterize transport and camera lifetimes before splitting them. |
-| [CalibrationClasses/View.py](../FreeRTOS-interface/CalibrationClasses/View.py) | 18,274 | 15 | Inspect result presentation and row identity. |
+| [CalibrationClasses/View.py](../FreeRTOS-interface/CalibrationClasses/View.py) | 17,591 | 12 | Keep selection and application wiring together. Check [refresh behavior](#calibration-results). |
 | [CalibrationClasses/Model.py](../FreeRTOS-interface/CalibrationClasses/Model.py) | 41,509 | 23 | Keep process orchestration separate from storage and analysis work. |
 
 **Move** means existing behavior can follow its dependencies into a module.
@@ -99,7 +142,7 @@ ownership needs a separate design decision and failure-path evidence.
 
 ### Controller
 
-The 660 methods of `Controller` span connection and updates, balance,
+The 658 methods of `Controller` span connection and updates, balance,
 pressure, homing, configuration, rack and plate calibration, printing,
 capture and recovery. [ArrayControlState.py](../FreeRTOS-interface/ArrayControlState.py)
 now reads plan termination and loaded-stock progress independently.
@@ -111,7 +154,7 @@ the operator sees, and the smoke and two-stock workflows for integration.
 
 | Responsibility | Classes | Disposition |
 | --- | --- | --- |
-| Application decisions | `Controller` | Inspect USB classification next with `tests/test_controller_port_classification.py`. Keep enumeration, active printer identity, permission checks, command order, pause, resume and credit ownership here. |
+| Application decisions | `Controller` | Use the [USB rules](#usb-port-classification) for classification. Keep enumeration, active printer identity, permission checks, command order, pause, resume and credit ownership here. |
 | Balance and capture diagnostics | `ExperimentalBalancePort`, `DropletCapturePerformanceDiagnostics` | Inspect metadata and reporting separately from live service and capture callbacks. |
 | Update checks | `AppUpdateCheckWorker`, `AppRollbackCheckWorker` | Keep until launch, thread teardown, error and rollback behavior are covered together. |
 
@@ -136,7 +179,6 @@ the operator sees, and the smoke and two-stock workflows for integration.
 
 | Responsibility | Classes | Disposition |
 | --- | --- | --- |
-| Results | `CharacterizationSummaryTableModel`, `CharacterizationSummaryProxyModel`, `CharacterizationHistoryDialog` | Inspect the result table as a unit. Keep row identity and sort/filter selection. Test with `tests/test_droplet_imaging_summary_table.py` and `tests/system/test_calibration_result_set_rechecks.py`. |
 | Prompts and interventions | `PrinterHeadRecoveryDialog`, `ManualRefuelCheckDialog`, `PrinterHeadCleaningDialog`, `CalibrationModePreflightDialog`, `RackCalibrationFixDialog`, `CalibrationVerdictDialog` | Inspect refusal paths and session ownership. Preserve the rack writer inventory. |
 | Imaging, weighing and exports | `DropletImagingDialog`, `RefuelCameraWindow`, `NozzlePositionDatasetCaptureWindow`, `StreamCaptureMassEntryDialog`, `ExperimentalBalanceConnectionGroup`, `_CalibrationRecordExportWorker` | Keep device and worker lifetimes intact. Separate display from applying results before moving controls. |
 
