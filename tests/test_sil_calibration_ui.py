@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+import subprocess
+import sys
+from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from PySide6 import QtCore, QtWidgets
 
 from tests.calibration_test_utils import SignalStub, ensure_calibration_import_stubs
@@ -10,6 +15,8 @@ from tests.calibration_test_utils import SignalStub, ensure_calibration_import_s
 ensure_calibration_import_stubs()
 
 from ApplicationComposition import SIMULATION_RUNTIME_CONTEXT
+import CalibrationCandidate
+import CalibrationClasses
 from CalibrationClasses.Model import (
     CalibrationManager,
     TransientCharacterizationCandidate,
@@ -242,31 +249,109 @@ def test_legacy_synthetic_history_is_visible_but_read_only():
     assert "pulse-response provenance" in validation["message"]
 
 
-def test_transient_surface_rejects_altered_fingerprints():
+def test_candidate_is_standalone_and_reexported_by_model_and_package(tmp_path):
+    assert (
+        CalibrationCandidate.TransientCharacterizationCandidate
+        is TransientCharacterizationCandidate
+        is CalibrationClasses.TransientCharacterizationCandidate
+    )
+    source = Path(CalibrationCandidate.__file__)
+    (tmp_path / source.name).write_bytes(source.read_bytes())
+    probe = "import sys; sys.path.insert(0, '.'); import CalibrationCandidate"
+    subprocess.run(
+        [sys.executable, "-I", "-S", "-B", "-c", probe],
+        cwd=tmp_path,
+        check=True,
+        timeout=30,
+    )
+
+
+def test_candidate_freezes_input_and_registers_an_independent_summary_row():
     manager, _context = _manager()
     result = _result()
     row = result.to_application_summary_row()
-    row["synthetic_result_fingerprint"] = "0" * 64
-    candidate = TransientCharacterizationCandidate(
-        candidate_id=result.result_fingerprint,
-        source_kind="sil_synthetic_calibration",
-        summary_row=row,
-        request_fingerprint=result.request_fingerprint,
-        result_fingerprint=result.result_fingerprint,
-        printer_head_id=result.printer_head_id,
-        stock_id=result.stock_id,
-        factor_name=result.factor_name,
-        option_name=None,
-        is_fill=False,
-        printing_mode="droplet",
+    row["details"] = [{1: ["original"]}]
+    candidate = replace(
+        _candidate(result), summary_row=row, application_record_state=" Pending_Apply "
     )
 
-    try:
+    row["details"][0][1].append("changed")
+    assert candidate.application_record_state == "pending_apply"
+    assert candidate.summary_row["details"][0]["1"] == ("original",)
+    with pytest.raises(TypeError):
+        candidate.summary_row["details"][0]["1"] = ()
+
+    manager.set_transient_characterization_candidate(candidate)
+    displayed = manager.get_characterization_summary_rows()[0]
+    assert displayed["source_row_fingerprint"] == list(result.source_row_fingerprint)
+    assert displayed["details"] == [{"1": ["original"]}]
+    displayed["details"][0]["1"].append("edited")
+    assert candidate.summary_row["details"][0]["1"] == ("original",)
+
+
+@pytest.mark.parametrize(
+    "changes, error, reason",
+    [
+        ({"application_allowed": 1}, TypeError, "application_allowed"),
+        ({"application_block_reason": " "}, ValueError, "application_block_reason"),
+        ({"application_record_state": "unknown"}, ValueError, "application_record_state"),
+    ],
+)
+def test_candidate_rejects_invalid_application_metadata(changes, error, reason):
+    with pytest.raises(error, match=reason):
+        replace(_candidate(), **changes)
+
+
+@pytest.mark.parametrize(
+    "changes, reason",
+    [
+        ({"synthetic_request_fingerprint": "0" * 64}, "request fingerprint"),
+        ({"synthetic_result_fingerprint": "0" * 64}, "result fingerprint"),
+        ({"source_row_fingerprint": []}, "source-row fingerprint is invalid"),
+        ({"pw_us": 1401}, "source-row fingerprint does not match"),
+        ({"printing_mode": "stream"}, "mode identity"),
+        ({"synthetic": False}, "explicitly synthetic"),
+    ],
+)
+def test_transient_surface_rejects_altered_fingerprints(changes, reason):
+    manager, _context = _manager()
+    result = _result()
+    row = result.to_application_summary_row()
+    row.update(changes)
+    candidate = replace(_candidate(result), summary_row=row)
+
+    with pytest.raises(ValueError, match=reason):
         manager.set_transient_characterization_candidate(candidate)
-    except ValueError as exc:
-        assert "result fingerprint" in str(exc)
-    else:
-        raise AssertionError("altered transient fingerprint was accepted")
+    assert manager.get_characterization_summary_rows() == []
+
+
+@pytest.mark.parametrize(
+    "changes, reason",
+    [
+        ({"stock_id": ""}, "missing: stock_id"),
+        ({"candidate_id": "other"}, "ID must equal its result fingerprint"),
+    ],
+)
+def test_registration_rejects_incomplete_or_conflicting_identity(changes, reason):
+    manager, _context = _manager()
+    with pytest.raises(ValueError, match=reason):
+        manager.set_transient_characterization_candidate(replace(_candidate(), **changes))
+    assert manager.get_characterization_summary_rows() == []
+
+
+@pytest.mark.parametrize("result_factory, volume", [(_result, 40.0), (_stream_result, 39.9)])
+def test_candidate_rejects_out_of_mode_volume_even_with_matching_fingerprint(
+    result_factory, volume
+):
+    manager, _context = _manager()
+    result = result_factory()
+    row = result.to_application_summary_row()
+    row["mean_nL"] = row["source_row_fingerprint"][-1] = volume
+    candidate = replace(_candidate(result), summary_row=row)
+
+    with pytest.raises(ValueError, match=f"outside {candidate.printing_mode} bounds"):
+        manager.set_transient_characterization_candidate(candidate)
+    assert manager.get_characterization_summary_rows() == []
 
 
 def test_transient_surface_accepts_mode_switch_against_requested_context():
