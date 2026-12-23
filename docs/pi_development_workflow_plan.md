@@ -1773,6 +1773,33 @@ attempts and their spent IDs. Confirm the fixture on the Pi before flashing.
 A closed cancellation at that first prompt requires verified unchanged
 release, returned access and no work beyond attendance before another attempt.
 
+### LC-001 cancellation with a busy protected directory
+
+The [one-session recovery](../tools/recover_lc001_exit.py) applies only to
+`965ec53e` on `5b459cef`. The initial fixture prompt expired before any
+watchdog read or download. The root helper restored the device modes and
+then stopped at a busy protected mount. Keep drives inhibited, applications
+closed and the original failed record intact. No printer action is needed.
+
+With explicit owner approval, compare the firmware wrapper's read-only
+`-StatusOf` receipt and independent Status. Verify both against the
+original report, release revision 796, unchanged boot and exact reservation.
+Use only the clean published recovery branch. Leave both Pi checkouts
+unchanged. Pipe the verified Git blob over the authenticated SSH connection
+to isolated system Python on stdin as labcraft in the labcraft-hil group.
+Use `--inspect` first. Stop if the release and SAFE files, cancellation,
+mount, holders, saved permissions or journal differ.
+
+Only after successful inspection and with host recovery authorization,
+use those same bytes with `--restore-access` and the complete original UUID.
+The standard recovery owner verifies the existing release again under the
+exclusive lock and makes no firmware requests. The installed helper must
+complete its verified exit. Require a closed `exit-verified` receipt, the
+reconciled original with its failed verdict unchanged, no other owner,
+ordinary access, no remaining reservation or mounts, and independent
+Status. Preserve all evidence. Stop for review on any mismatch. Never
+retry a device command or edit the journal to clear an access problem.
+
 ### Dry regulator rehearsal boundary
 
 The [HIL-9A profiles](../tools/qualification/hil/README.md#dry-regulator-rehearsals)

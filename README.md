@@ -997,6 +997,10 @@ both failed attempts and the inspected restoration. Watch the Pi from launch.
 The two-minute fixture prompt comes before installation. The three later
 prompts still allow 29 seconds each.
 
+The [host-only recovery](docs/pi_development_workflow_plan.md#lc-001-cancellation-with-a-busy-protected-directory)
+on this incident branch is restricted to the cancelled D04 session
+`965ec53e`. It cannot flash a controller or run a test.
+
 For Windows-only D01–D03 simulations, see the
 [dry regulator rehearsals](tools/qualification/hil/README.md#dry-regulator-rehearsals).
 They use a synthetic peer and have no Pi action. [HIL-9C](tools/qualification/hil/README.md#d03-vacuum-recovery-replay)
