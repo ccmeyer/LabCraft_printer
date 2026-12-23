@@ -29,7 +29,7 @@ import firmware_safe_hil
 import hil_debug_adapter as debug_adapter
 import hil_pilot_contract as pilot_contract
 import pi_development_workflow as workflow
-from pi_hil_session import hil_digest
+from pi_hil_session import FIXTURE_CONFIRM, FIXTURE_REPORT, FIXTURE_STOP, hil_digest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -888,6 +888,11 @@ def execute_firmware(request, owner):
         }
         request_path = session / "request.json"
         saved_request = dict(request)
+        if request.get("fixture_recovery"):
+            report["fixture_inspection"] = json.loads(owner.conn.execute(
+                "SELECT receipt FROM d04_fixture_inspection_v1 WHERE recovery=?", (owner.id,)).fetchone()[0])
+            saved_request.pop("attended_confirmation")
+            saved_request["grant_sha256"] = hil_digest(session_grant(request))
         if monitored_scope(request):
             saved_request.pop("attended_confirmation")
             saved_request["grant_sha256"] = hil_digest(candidate_grant(request, 1))
@@ -930,7 +935,9 @@ def execute_firmware(request, owner):
 
         current_state = state_before
         if bench_recovery:
-            if (state_before is None or state_before.role != "recovery-required" or
+            prior_role = "development" if request.get("fixture_recovery") else "recovery-required"
+            if (state_before is None or state_before.role != prior_role or
+                    (request.get("fixture_recovery") and state_before.sha256 != owner.fixture_custody["state"]) or
                     state_before.payload["flash_transaction_id"] != request["recovery_of"] or
                     state_before.payload["previous_known_good_released"]["artifact_sha256"] != request["released_artifact_sha256"]):
                 raise RuntimeError("Recovery does not own the original failed firmware transition")
@@ -1053,7 +1060,9 @@ def execute_firmware(request, owner):
                     water_pilot.before_restore()
                 def check_restore_custody():
                     verify_session_target(workflow_payload, request)
-                    if monitored_scope(request) and (pi_boot_id() != owner.boot or
+                    if request.get("fixture_recovery") and water_recovery_custody(request) != owner.fixture_custody:
+                        raise RuntimeError("Lost Water custody before restoration")
+                    if (monitored_scope(request) or request.get("fixture_recovery")) and (pi_boot_id() != owner.boot or
                             worktree_state(production) != production_state or worktree_state(development) != development_state):
                         raise RuntimeError("Lost Pi or checkout custody before inhibited recovery")
                     if relevant_processes() or sha_file(release_artifact) != request["released_artifact_sha256"]:
@@ -1787,6 +1796,34 @@ def watch_attendance(root, key, fd, phase=lambda: "session", evidence=None, *, i
     return evidence
 
 
+def water_recovery_custody(request):
+    state = Path("/home/labcraft/.local/share/LabCraft/LabCraft Printer/development-workflow/firmware-state.json")
+    if (request.get("firmware_state_path") != str(state) or state.resolve(strict=True) != state
+            or request.get("bench_sha256") != D04_HELPER_SHA256
+            or request.get("development_repo") != PRINT_CHECKOUT
+            or request.get("expected_commit") != "a8c71749dd0548c487498bb8b914746bef2254b0"
+            or request.get("development_artifact_sha256") != D04_PRIOR["image"]
+            or request.get("released_artifact_sha256") != INHIBITED_RELEASE
+            or request.get("released_tag_commit") != INHIBITED_TAG_COMMIT
+            or relevant_processes()):
+        raise RuntimeError("Changed Water recovery target or conflicting process")
+    original = state.parent / "firmware-sessions" / FIXTURE_STOP
+    raw = state.read_bytes()
+    if (sha_bytes(raw) != "ba0427b3c8d4c63c8fe41bc780a682bf149b3c1a5bbf7c6df0e10fd8cf671739"
+            or sha_file(original / "roundtrip.json") != "591469af69a8db6b463642631c505b5fd529d4c1a936272bf052c0561b99c325"):
+        raise RuntimeError("Original Water state or report changed")
+    installed = json.loads(raw)
+    for field in ("artifact", "safe_evidence", "flash_evidence"):
+        path = Path(installed[field + "_path"]).resolve(strict=True)
+        if original not in path.parents or sha_file(path) != installed[field + "_sha256"]:
+            raise RuntimeError("Changed Water installation evidence")
+    status = bench_control(request, "status")["result"]
+    uart = bench_control(request, "uart-idle")["result"]
+    if status["boot_id"] != pi_boot_id() or not uart["idle"] or uart["boot_id"] != status["boot_id"]:
+        raise RuntimeError("Lost Water recovery custody")
+    return dict(boot=status["boot_id"], uart=uart, state=sha_file(state))
+
+
 def firmware_session(request, attendance_fd=None):
     root = hil_control_root()
     key = str(UUID(request["windows_transaction_id"]))
@@ -1796,9 +1833,17 @@ def firmware_session(request, attendance_fd=None):
         return hil_lookup(root, key)
     if request["action"] not in {"roundtrip", "safe-pilot", *ATTENDED_FIXTURES, "activate-development", "restore-released"}:
         raise ValueError("unknown firmware action")
+    fixture = request.get("fixture_recovery") is True
+    if "fixture_recovery" in request and not fixture:
+        raise ValueError("Malformed fixture inspection")
+    if fixture != (request.get("recovery_of") == FIXTURE_STOP) or (fixture and not (
+            request.get("motion_recovery") is True and request.get("attended_confirmation") == FIXTURE_CONFIRM
+            and request.get("fixture_report") == FIXTURE_REPORT and request.get("operator"))):
+        raise ValueError("Expected exact Water timeout and fresh physical inspection")
     if request.get("motion_recovery") and not (
             request["action"] == "restore-released" and request.get("recovery_of") and request.get("bench_mode") is True
-            and request.get("attended_confirmation") in (RECOVER_2019, PRINT_RECOVERY) and request.get("pilot_target_policy") == LC001_WIRED_POLICY
+            and (fixture or request.get("attended_confirmation") in (RECOVER_2019, PRINT_RECOVERY))
+            and request.get("pilot_target_policy") == LC001_WIRED_POLICY
             and request.get("released_tag") == "v1.3.1" and request.get("machine_uuid") == LC001_MACHINE_UUID):
         raise ValueError("Invalid powered-session recovery grant")
     grant = session_grant(request)
@@ -1832,15 +1877,21 @@ def firmware_session(request, attendance_fd=None):
             raise RuntimeError("Previous comparison roundtrip is unverified, revoked or belongs to a different grant")
         previous_state = previous_report["firmware_state_after"]["sha256"]
         duration = min(duration, prior["expires_at_boottime_s"] - hil_clock())
+    custody = water_recovery_custody(request) if fixture else None
     with PiHilSession.open(root, key, grant, boot=pi_boot_id(), clock=hil_clock,
-                           duration=duration, reserve=PILOT_RECOVERY_RESERVE_S if pilot else 400,
+                           duration=duration, reserve=PILOT_RECOVERY_RESERVE_S if pilot or fixture else 400,
+                           fixture_custody=custody,
                            recovery_binding=recovery, recovery_only=request["action"] == "restore-released") as owner:
         owner.previous_comparison_state = previous_state
+        owner.fixture_custody = custody
         if owner.previous_sessions:
             has_gates = owner.conn.execute("SELECT 1 FROM sqlite_master WHERE name='motion_2019_gates'").fetchone()
             powered = [sid for sid in owner.previous_sessions if has_gates and owner.conn.execute(
                 "SELECT 1 FROM motion_2019_gates WHERE session=? AND stage IN ('fixture','print-fixture')", (sid,)).fetchone()]
-            if (powered or request.get("motion_recovery")) and not (
+            if fixture:
+                if powered or owner.previous_sessions != [FIXTURE_STOP]:
+                    raise ValueError("Mixed Water inspection and motion recovery")
+            elif (powered or request.get("motion_recovery")) and not (
                     request.get("motion_recovery") and powered == owner.previous_sessions == [request.get("recovery_of")]):
                 owner.finish({"status": "failed", "error": "Original powered session requires attended recovery"}, verified=True)
                 raise ValueError("Original powered session requires attended recovery")
@@ -1874,7 +1925,11 @@ def firmware_session(request, attendance_fd=None):
                     rows = owner.conn.execute("SELECT request,used,serial,usb_path FROM dfu_permits WHERE session=?",
                                               (old_session,)).fetchall()
                     parent = hil_lookup(root, old_session)
-                    if request.get("motion_recovery"):
+                    if fixture:
+                        if (parent["state"] != "recovery-required" or water_recovery_custody(request) != custody
+                                or parent["report"]["action"] != "attended-d04"):
+                            raise RuntimeError("Water timeout changed before recovery")
+                    elif request.get("motion_recovery"):
                         original = parent.get("report") or {}
                         stages = original.get("stages", [])
                         expected_action = "attended-print" if request.get("attended_confirmation") == PRINT_RECOVERY else "attended-2019"
@@ -2399,6 +2454,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     app_scope = next((s for s in pilot_contract.APP_SCOPES if args.action == "attended-" + s), None)
     initial_state = (args.app_state if app_scope else args.c02_state if c02 else
                      args.c01_state if c01 else args.inhibited_pair_state)
+    explicit_operator = bool(args.operator and args.operator.strip())
     if args.operator is None and initial_state is None:
         args.operator = getpass.getuser()
     envelope = args.action == "attended-2019"
@@ -2471,15 +2527,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                     or args.port != "/dev/ttyAMA0"):
                 raise FirmwareWorkflowError("Attended LC-001 recovery requires release-only authority and the original report")
             pilot_contract.pilot_seconds_left(args.pilot_expires_utc)
-            recovery_parent = json.loads(args.recovery_of.read_bytes())
+            evidence = args.recovery_of.read_bytes()
+            recovery_parent = json.loads(evidence)
+            fixture = recovery_parent["action"] == "attended-d04"
+            if fixture and (not explicit_operator or _sha256_bytes(evidence) != FIXTURE_REPORT
+                            or recovery_parent["transaction_id"] != FIXTURE_STOP
+                            or args.attended_confirmation != FIXTURE_CONFIRM
+                            or args.operator.strip() != recovery_parent["remote_roundtrip"]["operator"]):
+                raise FirmwareWorkflowError("Original Water timeout report and new attended inspection required")
             remote = recovery_parent["remote_roundtrip"]
             if recovery_parent["action"] == "attended-print" and args.attended_confirmation != pilot_contract.PRINT_RECOVERY:
                 raise FirmwareWorkflowError("Fresh unloaded, vented, stationary and inhibited confirmation required")
             if recovery_parent["action"] == "attended-2019" and args.attended_confirmation != pilot_contract.RECOVER_2019:
                 raise FirmwareWorkflowError("Fresh standstill and inhibited-power confirmation required for 2019 recovery")
-            if (recovery_parent["schema_name"] != SCHEMA_NAME or recovery_parent["action"] not in ("safe-pilot", "attended-2019", "attended-print")
+            if (recovery_parent["schema_name"] != SCHEMA_NAME or recovery_parent["action"] not in ("safe-pilot", "attended-2019", "attended-print", "attended-d04")
                     or recovery_parent["pi_target"] != [args.pi_user, args.pi_host] or not remote.get("bench_entry")
-                    or remote["final_firmware_role"] != "recovery-required" or
+                    or remote["final_firmware_role"] != ("development" if fixture else "recovery-required") or
                     str(UUID(recovery_parent["transaction_id"])) != remote["transaction_id"]):
                 raise FirmwareWorkflowError("Original report does not identify a stranded bench pilot on this target")
         if args.bench_mode and ((not pilot and args.action != "pilot-lock-status" and not recovery_parent) or args.pi_user != "labcraft"
@@ -2710,6 +2773,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         with timing.phase("local_inventory"):
             local = workflow.collect_local_state(REPO_ROOT)
             report["local"] = local
+        if recovery_parent and recovery_parent["action"] == "attended-d04" and not (
+                local["branch"] == "codex/hil-10r3-water-recovery" and local["clean"]
+                and local["upstream"] == "origin/" + local["branch"] and local["head_reachable_from_upstream"]
+                and _git_text(REPO_ROOT, "rev-parse", "@{upstream}") == local["head"]):
+            raise FirmwareWorkflowError("Water recovery requires the clean published controller")
         with timing.phase("pi_preflight"):
             pre_remote = workflow.collect_remote_state(
                 pi_host=args.pi_host, pi_user=args.pi_user, identity_file=identity,
@@ -2854,7 +2922,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             original_sha = _sha256_bytes(_git_bytes(REPO_ROOT, f"{runner_commit}:{ARTIFACT_RELATIVE_PATH}"))
             if original_sha != prior["development"]["sha256"] or provenance["released"] != prior["released"]:
                 raise FirmwareWorkflowError("Original runner or pinned recovery release provenance changed")
-            if recovery_parent["action"] in ("attended-2019", "attended-print"):
+            if recovery_parent["action"] == "attended-d04":
+                request.update(fixture_recovery=True, fixture_report=FIXTURE_REPORT)
+            if recovery_parent["action"] in ("attended-2019", "attended-print", "attended-d04"):
                 request.update(motion_recovery=True, pilot_target_policy=pilot_contract.LC001_WIRED_POLICY,
                                attended_confirmation=args.attended_confirmation)
             request.update(recovery_of=report["recovery_of"], bench_mode=True, pilot_expires_utc=args.pilot_expires_utc,
@@ -2919,6 +2989,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         expected_final_role = (
             "development" if args.action == "activate-development" else "released"
         )
+        if request.get("fixture_recovery") and remote_result.get("status") == "passed":
+            release = remote_result["firmware_state_after"]
+            inspection = remote_result["fixture_inspection"]
+            if not (inspection["session"] == FIXTURE_STOP and inspection["recovery"] == report["transaction_id"]
+                    and inspection["operator"] == request["operator"] and remote_result["final_evidence_verified"]
+                    and len(stages) == 1 and stages[0]["role"] == "released-restore"
+                    and stages[0]["artifact_sha256"] == pilot_contract.INHIBITED_RELEASE
+                    and stages[0]["rom_identity"]["predecessor_sha256"] == pilot_contract.D04_PRIOR["image"]
+                    and release["role"] == "released" and remote_result["bench_exit"]["result"]["restored"]
+                    and release["sha256"] == remote_result["bench_exit"]["result"]["released_state_sha256"]
+                    == post_remote["firmware_state"]["sha256"]):
+                raise FirmwareWorkflowError("Water recovery lacks verified release and restored access")
         report["status"] = (
             "passed"
             if remote_result.get("status") == "passed"

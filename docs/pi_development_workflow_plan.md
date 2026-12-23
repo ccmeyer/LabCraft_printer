@@ -2851,6 +2851,45 @@ preflight, authorization/launch/cleanup, released restore/SAFE transition, and
 final status evidence from both Windows and the corresponding Pi external
 session paths.
 
+### D04 Water fixture timeout recovery
+
+After the first unanswered setup prompt on 23 December 2026 the application
+had no permission to open its UART. The Pressure v5 installation had already
+passed entry SAFE. The session is failed and the rack hold remains in force.
+This procedure is limited to the original report and the same Pi boot.
+Do not use it after an Open, pickup, a changed decision, or uncertain clearance.
+
+Keep the same Pi checkout, bench reservation, helper, board and wiring.
+Do not sync a recovery controller onto the Pi. Keep applications, Chromium
+and viewers closed. The original operator must inspect the stationary machine
+and confirm drives inhibited, Water head in slot 1, empty gripper clear of
+the rack, ambient pressure, safe reset and venting. Keep the E-stop accessible
+and attend through release verification. Stop for the owner if uncertain.
+
+Use the clean, separately published recovery controller with the original
+Windows roundtrip report, a new UTC deadline within 45 minutes including
+ten minutes reserved for recovery, and the original operator's fresh name
+and confirmation. The single allowed confirmation is
+
+> I confirm LC-001 is stopped, drives inhibited, Water head in slot 1, gripper empty and clear, pressure ambient, reset and venting safe. I authorize v1.3.1 restoration and SAFE only
+
+```powershell
+.\tools\run_pi_development_firmware.ps1 -Action Restore-Released -BenchMode -Execute -PiHost $pi -SshIdentityFile $identity -RecoveryOf $originalReport -ReleasedTag v1.3.1 -PilotExpiresUtc $expires -Operator $operator -AttendedConfirmation $confirmation -OutputRoot $externalEvidence
+```
+
+Windows binds the exact receipt. The Pi checks its original nine journal
+rows, no later session or extra work, the two retired process IDs, verified
+boot and helper, idle UART and the installed state. In a single transaction
+the owner records the inspection, retires the claim and reserves only
+release recovery. Power loss or a failed restore requires further review.
+No new application connection, candidate, operator answer or print credit
+is created. Wired readback must match the original candidate before the
+release download. Verify the release flash, strict SAFE, journal reconciliation,
+restored access and final Status before any other action. Preserve both
+reports. Do not retry on uncertainty or edit state. To retire the recovery
+controller after verified closure, return to the integration worktree.
+Do not merge the single-session policy into production.
+
 ## Slice 8 - End-to-end qualification and runbook
 
 Status: `planned`

@@ -1115,6 +1115,11 @@ credentials on the actual paths and restores access. It reports entry, contentio
 and exit times. The LC-001 pilot uses this policy and checks the full expected
 firmware image on the wired target before each transfer.
 See the [LC-001 provisioning and recovery procedure](docs/pi_development_workflow_plan.md#lc-001-bench-mode).
+For the interrupted first Water setup prompt only, use the
+[attended release-only recovery](docs/pi_development_workflow_plan.md#d04-water-fixture-timeout-recovery)
+with the original report and a fresh physical inspection. D04 admission is
+closed on this recovery controller.
+
 For an attended, pre-download identity stop on the confirmed LC-001 port, use
 the original report and a fresh recovery-only deadline:
 
