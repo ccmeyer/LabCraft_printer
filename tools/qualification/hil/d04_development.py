@@ -1,4 +1,4 @@
-"""D04 development bootstrap. Only disposable data and an injected simulated transport."""
+"""D04 development bootstrap. Disposable experiment, injected transport and explicit runtime."""
 
 from contextlib import closing, contextmanager
 from dataclasses import asdict
@@ -61,8 +61,11 @@ def _geometry(context, store, status):
 class Development:
     """Keep the configuration lease through retirement. Never infer slot contents from a plan."""
 
-    def __init__(self, context, store, status, folder, serial_factory):
-        from ApplicationComposition import DEVELOPMENT_NO_HARDWARE_RUNTIME_CONTEXT as runtime
+    def __init__(self, context, store, status, folder, serial_factory, installation=None):
+        from ApplicationComposition import DEVELOPMENT_HARDWARE_RUNTIME_CONTEXT, DEVELOPMENT_NO_HARDWARE_RUNTIME_CONTEXT
+        self.installation = installation
+        runtime = (DEVELOPMENT_NO_HARDWARE_RUNTIME_CONTEXT if installation is None
+                   else DEVELOPMENT_HARDWARE_RUNTIME_CONTEXT)
         from Controller import Controller
         from RackTransfer import RackHold
         from MachineDataDevelopment import DEVELOPMENT_STORE_FILENAME
@@ -99,7 +102,8 @@ class Development:
         try:
             self.board = ApplicationMachine(self.model, black_box_log_dir=folder, serial_factory=serial_factory)
             self.board.development = self
-            self.controller = RehearsalController(self.board, self.model, profile=UART_PROFILE, runtime_context=runtime,
+            controller = RehearsalController if installation is None else Controller
+            self.controller = controller(self.board, self.model, profile=UART_PROFILE, runtime_context=runtime,
                 saved_target_authorizer=context.saved_target_authorizer, machine_data_paths=paths,
                 authorized_machine_context=context, configuration_transactions=context.configuration_transactions,
                 configuration_safety_guard=context.configuration_safety_guard)
@@ -120,9 +124,12 @@ class Development:
                 and c.saved_target_authorizer is ctx.saved_target_authorizer
                 and c.configuration_safety_guard is ctx.configuration_safety_guard
                 and c.configuration_transactions is ctx.configuration_transactions
-                and c.runtime_context.is_development and not c.runtime_context.hardware_access_allowed
+                and c.runtime_context.is_development
+                and c.runtime_context.hardware_access_allowed is (self.installation is not None)
                 and not c.runtime_context.updater_access_allowed and self._signatures() == self.signatures,
                 "D04 development binding changed")
+        if self.installation is not None:
+            self.installation.check(self)
 
     def identity(self):
         self.check()
@@ -150,8 +157,12 @@ class Development:
 
 
 @contextmanager
-def bootstrap(status, folder, *, serial_factory):
-    """Open only the configured, already activated store. The caller supplies simulated I/O."""
+def bootstrap(status, folder, *, serial_factory, installation=None):
+    """The default no-hardware rehearsal never inherits a hardware runtime."""
+    if installation is not None:
+        from .d04_monitored import Installation
+        require(type(installation) is Installation, "Unverified D04 installation")
+        installation.checkout(REPO)
     from AppVersion import get_app_version
     from MachineData import resolve_machine_data_base
     from MachineDataBootstrap import BootstrapState, MachineDataBootstrap
@@ -184,6 +195,6 @@ def bootstrap(status, folder, *, serial_factory):
     with closing(start.open_ready()) as context:
         require(context.paths.machine_uuid == selected["machine_uuid"] and context.paths.base.root == root,
                 "Active development machine changed")
-        with closing(Development(context, store, status, folder, serial_factory)) as app:
+        with closing(Development(context, store, status, folder, serial_factory, installation)) as app:
             yield app
             app.check()

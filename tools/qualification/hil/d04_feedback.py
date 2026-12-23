@@ -21,6 +21,7 @@ class WaterRun:
         self.controller, self.board = app.controller, app.board
         self.link = ApplicationLink(self.controller, app.profile, app.geometry, trace, history, app.check)
         self.capture = self.link.capture
+        self.capture.service_delivery = self._deliver
         self.collector = self.capture.collector
         self.history, self.trace = history, trace
         self.prompt = None
@@ -36,6 +37,20 @@ class WaterRun:
         if self.prompt or self.capture.confirmed or action != "OPEN":
             self.collector.stop("Unexpected gripper prompt")
         self.prompt = action
+
+    def _deliver(self):
+        """Finish an arriving report before a boundary, without pumping the send queue."""
+        sleep(.003)
+        QCoreApplication.processEvents()
+        self.capture.check()
+        require(self.link.is_open, "Water reader unavailable")
+        if self.capture.window is None:
+            c = self.collector
+            require(c.returned and len(c.idle) == 2 and not c.paused and not c.acks
+                    and c.idle[False][2] == c.route.withdrawn
+                    and all(seq == c.route.frontier + len(c.route.commands)
+                            and 0 <= monotonic_ns() - at < 2_500_000_000 for seq, at, _ in c.idle.values()),
+                    "Changed D04 withdrawal while delivering status")
 
     def _service(self):
         """Process Qt deliveries, including while the parent awaits an observation."""

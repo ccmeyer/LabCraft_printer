@@ -205,6 +205,23 @@ def check_app_diagnostics(data, scope):
                 "Unexpected C03 restart or vacuum diagnostics" if scope == "c03" else "Unexpected D03 diagnostics")
 
 
+# D04 includes one installation, the Water route, a closing SAFE and
+# recorder drain. The observer never extends the owner's work deadline.
+WATER_OBSERVER_S = 390 + 900 + 340 + 30
+
+
+def check_water_diagnostics(data):
+    """Stepper.cpp homes Z, then X/Y, then P/R. Resume restarts the same tasks."""
+    axes = [(f"LC-DIAG [Home {i}] lim pin={pin} activeHigh=1 initial_raw=released "
+             "initial_stable=released stable_cycles=0 timebase=1").encode("ascii")
+            for i, pin in enumerate((64, 512, 1024))]
+    lines = data.split(b"\n")
+    require(len(lines) == 10 and not lines[-1] and lines[0] == axes[2]
+            and set(lines[1:3]) == set(axes[:2]) and set(lines[3:5]) == _C02_HOMES
+            and lines[5:7] == lines[7:9], "Unexpected Water homes or regulator restart")
+    _check_starts(lines[5:7], (b"0", b"1"))
+
+
 def verify_observer(item, *, profile=None):
     observer = item["observer"]
     data = base64.b64decode(observer["log"], validate=True)
@@ -213,11 +230,13 @@ def verify_observer(item, *, profile=None):
             and observer["holder"] == dict(adapter=data.splitlines()[0].decode(), sole_reader=observer["pid"])
             and 0 <= observer["ready"] - observer["started"] < 15, "Missing CP2102 holder evidence")
     require(0 < len(data) <= 1048576, "Invalid CP2102 recording size")
-    lifetime = (contract.D12_OBSERVER_S if profile == "d12" else
+    lifetime = (WATER_OBSERVER_S if profile == "d04" else contract.D12_OBSERVER_S if profile == "d12" else
                 contract.APP_OBSERVER_S if profile in contract.APP_CASES else 1000)
     require(observer["started"] <= observer["ready"] <= item["started"] < observer["closed"]
             <= observer["started"] + lifetime, "Invalid CP2102 observer lifetime")
-    if profile == contract.C02_SUITE:
+    if profile == "d04":
+        check_water_diagnostics(diagnostics)
+    elif profile == contract.C02_SUITE:
         check_c02_diagnostics(diagnostics)
     elif profile in contract.APP_CASES:
         check_app_diagnostics(diagnostics, profile)

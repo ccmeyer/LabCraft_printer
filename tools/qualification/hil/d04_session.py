@@ -197,6 +197,7 @@ class Adapter:
         self.replies = deque()
         self.closed = self.confirmed = self.uncertain = False
         self.confirm_stage = None
+        self.service_delivery = None
 
     def check(self):
         require(not self.closed and self.collector.failure is None, "D04 session stopped")
@@ -259,12 +260,20 @@ class Adapter:
             raise
 
     def _idle(self):
-        self.check()
-        rx = self.collector.reader.receive_snapshot()
-        require(not self.replies and not self.board._pending_acks and self.board.check_if_all_completed()
-                and rx["processed_count"] == rx["frame_count"] and not rx["buffered_bytes"]
-                and not rx["read_backlog"] and not rx["delivery_failed"] and not rx["stopped"],
-                "Reader or queue busy at session boundary")
+        # A new status may arrive during the final lease and configuration
+        # checks. Only service pending deliveries, never reissue the step.
+        deadline = monotonic_ns() + 2_500_000_000
+        while True:
+            self.check()
+            rx = self.collector.reader.receive_snapshot()
+            require(not self.replies and not self.board._pending_acks and self.board.check_if_all_completed()
+                    and not rx["delivery_failed"] and not rx["stopped"] and rx.get("last_rejection_ns") is None
+                    and monotonic_ns() < deadline, "Reader or queue busy at session boundary")
+            if (rx["processed_count"] == rx["frame_count"] and not rx["buffered_bytes"]
+                    and not rx["read_backlog"] and not rx.get("decoding")):
+                return
+            require(self.service_delivery is not None, "Reader or queue busy at session boundary")
+            self.service_delivery()
 
     def settled(self, name):
         self._idle()
@@ -334,7 +343,7 @@ class Adapter:
         self.uncertain = False
 
 
-def assess(route, events, reopened, pressure):
+def review_application(route, events, reopened):
     """Reframe one continuous reader stream. Never renumber the callback evidence."""
     import Machine_FreeRTOS as mcu
 
@@ -396,9 +405,14 @@ def assess(route, events, reopened, pressure):
     require(closing and not replies and traffic[-1][1] == "frame", "Missing verified shutdown")
     result = d04_replay._assess(route, events, reopened, body)
     total = tuple(map(sum, zip(before.sent, result["printing"]["sent"], active.sent)))
-    require(len(pressure["runs"]) == 3 and pressure["runs"][1] == recipe.hello, "Wrong recorder HELLO")
-    resources = array_resources.resources(**pressure, sent=total)
-    result.update(resources=resources, coverage=array_resources.coverage(resources, pressure["boot"]),
-                  session_sent=total, startup_commands=before.seq,
+    result.update(session_sent=total, startup_commands=before.seq,
                   shutdown_commands=active.seq - route.frontier - len(route.commands))
+    return result
+
+
+def assess(route, events, reopened, pressure):
+    result = review_application(route, events, reopened)
+    require(len(pressure["runs"]) == 3 and pressure["runs"][1] == route.recipe.hello, "Wrong recorder HELLO")
+    resources = array_resources.resources(**pressure, sent=result["session_sent"])
+    result.update(resources=resources, coverage=array_resources.coverage(resources, pressure["boot"]))
     return result

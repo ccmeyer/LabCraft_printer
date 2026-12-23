@@ -1,4 +1,4 @@
-"""Offline D04 parent/child protocol. No production launcher, real port or grant."""
+"""Shared D04 parent/child protocol. No device selection or grant creation."""
 
 from dataclasses import asdict
 from hashlib import sha256
@@ -31,6 +31,13 @@ def freeze(value):
     return value
 
 
+def recording(route, events, reopened):
+    route = freeze(route)
+    route["recipe"] = array_observer.Recipe(**route["recipe"])
+    route["plate"] = array_fixture.Preview(**route["plate"])
+    return d04.Route(**route), [array_observer.Event(**freeze(event)) for event in events], reopened
+
+
 def send(pipe, kind, value):
     pipe.send_bytes(json.dumps([kind, value], default=_encode, allow_nan=False).encode())
 
@@ -55,7 +62,7 @@ def ask(pipe, prompt, *, service=None):
 
 
 def complete(pipe, worker, result, recording, sent):
-    """Attest after the app's disconnect, before the simulated child exits."""
+    """Attest after the app's disconnect, before the owned child exits."""
     worker.retired()
     require(not worker.adapter.collector.reader.isRunning(), "Reader still active")
     route, events, reopened = recording
@@ -93,18 +100,24 @@ def run_water(pipe, worker, peer, grant, result, ask):
 
 
 class Supervisor:
-    """Wait for the exact simulated worker. Retain the hold on any missing witness."""
+    """Wait for the exact owned worker. Retain the hold on any missing witness."""
 
     def __init__(self, process, pipe, confirm, *, port_idle=None):
         self.process, self.pipe, self.confirm = process, pipe, confirm
         self.completed = False
         self.port_idle = port_idle
         self.stopped = None
+        self.monitored = False
 
     def contact(self, owner, watch):
         watch()
         now = owner.clock()
         require(now < self.deadline, "D04 child timeout")
+        if self.monitored:
+            # Only the external attendance monitor may renew a Pi lease.
+            from . import inhibited
+            inhibited.live(owner.conn, owner.id, owner.inhibited_grant, owner.boot, now)
+            return
         with locked(owner.conn):
             changed = owner.conn.execute("""UPDATE inhibited_contact_v1 SET contact=?
                 WHERE session=? AND contact IS NOT NULL AND ?-contact BETWEEN 0 AND 2.999999""",
@@ -119,13 +132,23 @@ class Supervisor:
             require(self.process.is_alive(), "D04 worker lost")
 
     def collect(self, owner, grant, result, token, watch):
-        require(owner.boot == "mock-host" and grant["operator"] == "simulated" and not self.completed
+        if grant["operator"] != "simulated":
+            from . import d04_monitored
+            require(d04_monitored.binding(grant, result)["approval"] == d04_monitored.approved(owner, grant["request"]),
+                    "Unbound Water supervisor")
+            self.monitored = True
+        else:
+            require(owner.boot == "mock-host", "Wrong D04 simulation host")
+        require(not self.completed
                 and self.stopped is None and not hasattr(self, "deadline")
                 and self.process.is_alive() and owner.id == grant["session"]
                 and digest(grant) == result["binding"], "Wrong D04 process or session")
         self.deadline = min(owner.expires - owner.reserve, owner.clock() + grant["plan"]["items"][0]["seconds"])
         db = Path(owner.conn.execute("PRAGMA database_list").fetchone()[2])
-        send(self.pipe, "claim", dict(grant=grant, result=result, token=token, uri=db.as_uri() + "?mode=rw"))
+        child_result = result
+        if self.monitored:
+            child_result = {k: result[k] for k in ("session", "source", "binding", "entry", "boot")}
+        send(self.pipe, "claim", dict(grant=grant, result=child_result, token=token, uri=db.as_uri() + "?mode=rw"))
         decisions = []
         for stage in d04_confirmations.CHECKS:
             self.wait(owner, watch)
@@ -181,15 +204,11 @@ class Supervisor:
         require(row == (self.process.pid, sha256(raw).hexdigest()), "Changed child recording")
         packet = json.loads(raw, object_hook=_decode)
         result["confirmations"] = packet["confirmations"]
-        route = freeze(packet["route"])
-        route["recipe"] = array_observer.Recipe(**route["recipe"])
-        route["plate"] = array_fixture.Preview(**route["plate"])
-        route = d04.Route(**route)
+        route, events, reopened = recording(packet["route"], packet["events"], packet["reopened"])
         d04_confirmations.verify(owner.conn, grant, result, route)
-        events = [array_observer.Event(**freeze(event)) for event in packet["events"]]
         self.hello, self.sent = route.recipe.hello, packet["sent"]
         self.completed = True
-        return route, events, packet["reopened"]
+        return route, events, reopened
 
     def review_stop(self, owner, watch, prompt):
         def monitor():

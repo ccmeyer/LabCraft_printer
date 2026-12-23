@@ -34,7 +34,7 @@ def stopped(worker, link, prompt):
         worker.check()
         rows = _decisions(db, permit.session)
         require(rows[-1] == (prompt["stage"], json.dumps(prompt, sort_keys=True), None)
-                and prompt["authority"] == permit.binding["approval"] and permit.key[2] != permit.key[3],
+                and prompt["authority"] == worker.confirmations.authority and permit.key[2] != permit.key[3],
                 "Wrong D04 stop request")
         record = dict(session=permit.session, binding=worker.binding_digest, parent=os.getppid(),
                       worker=os.getpid(), question=digest(prompt), decisions=digest(rows),
@@ -91,7 +91,7 @@ def _check(owner, binding, result, state, worker_pid):
                         JOIN hil_rack_hold_v1 r ON r.session=s.id WHERE s.id=?""", (session,)).fetchall()
     now = owner.clock()
     require(len(row) == 1 and row[0][:5] == (binding["approval"], owner.boot, "open", 0, owner.expires)
-            and owner.boot == binding["pi_boot"] == "mock-host" == inhibited.hil.hil_boot_id()
+            and owner.boot == binding["pi_boot"] == inhibited.hil.hil_boot_id()
             and not owner.recovery_only
             and owner.release == batch.RELEASE and owner.expires - now >= batch.RESTORE
             and row[0][5] is not None and 0 <= now - row[0][5] < 3,
@@ -99,10 +99,17 @@ def _check(owner, binding, result, state, worker_pid):
     (_, _, _, _, _, _, work, raw, parent, worker, receipt, hold, clearance), = row
     require(work == state and parent == os.getpid() and worker == worker_pid and receipt is None
             and hold == digest(binding) == digest(json.loads(raw)) and clearance is None
-            and binding["operator"] == "simulated" and binding["claim"]["session"] == session
+            and binding["claim"]["session"] == session
             and result["stop"] and result["status"] == "failed" and result["admitted"] is False
             and result["clearance"] == "unconfirmed" and "service" not in result,
             "D04 interruption is not eligible for inspection")
+    if binding["operator"] != "simulated":
+        from . import d04_monitored
+        require(binding["suite"] == d04_monitored.SUITE and worker != parent
+                and owner.inhibited_grant == binding["approval"], "Wrong monitored inspection")
+        d04_monitored.check_candidate(owner, binding)
+        return now
+    require(owner.boot == "mock-host", "Wrong simulation boot")
     requests = db.execute("SELECT id,kind,binding,state,receipt FROM requests WHERE session=?",
                           (session,)).fetchall()
     require(len(requests) == 1 and requests[0][:4] == (

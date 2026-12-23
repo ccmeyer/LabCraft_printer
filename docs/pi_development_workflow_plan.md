@@ -1729,6 +1729,16 @@ print remains failed. A crash, missing evidence or uncertain clearance
 keeps the hold. The installed helper, Pi Water launcher and D04 hardware
 admission are unchanged. Never use a rehearsal receipt on LC-001.
 
+### HIL-10M monitored Water adapter
+
+The [offline integration](hil_10m_monitored_water.md) uses the existing
+session owner, one candidate, a single D04 worker with concurrent D05
+observations, and the owner's final close. A verified inspection can
+allow release recovery after a deliberate stop. Uncertain clearance
+keeps restoration blocked. A bad recording with a verified return
+prevents print credit and still permits release recovery. Physical
+admission remains closed. The Pi launcher and helper are unchanged.
+
 ### Dry regulator rehearsal boundary
 
 The [HIL-9A profiles](../tools/qualification/hil/README.md#dry-regulator-rehearsals)

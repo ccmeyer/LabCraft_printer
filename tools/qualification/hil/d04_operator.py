@@ -35,7 +35,7 @@ OBSERVATIONS = {
 
 
 class Panel:
-    """One reviewer, one simulation. The supervisor validates each challenge before display."""
+    """One reviewer and one session. Default to the simulated panel."""
 
     def __init__(self, reviewer):
         require(isinstance(reviewer, str) and reviewer.strip() and reviewer.isprintable()
@@ -45,11 +45,20 @@ class Panel:
         self.index = 0
         self.stopped = False
         self.inspected = False
+        self.operator = "simulated"
+
+    @classmethod
+    def for_owner(cls, owner, request):
+        from .d04_monitored import approved
+        approved(owner, request)
+        panel = cls(request["operator"])
+        panel.operator, panel.session = panel.reviewer, owner.id
+        return panel
 
     def inspect(self, prompt, monitor):
         """Separate post-stop observation. Cannot resume the four-step route."""
         require(self.stopped and not self.inspected and self.session == prompt["session"]
-                and self.reviewer == prompt["reviewer"] and prompt["operator"] == "simulated"
+                and self.reviewer == prompt["reviewer"] and prompt["operator"] == self.operator
                 and prompt["checks"] == list(CONDITIONS) and prompt["stop_record"] and prompt["worker"],
                 "Unexpected D04 inspection")
         self.inspected = True
@@ -62,7 +71,7 @@ class Panel:
         stage = prompt["stage"]
         fixture = prompt["fixture"]
         water = fixture["water"]
-        require(prompt["operator"] == "simulated" and prompt["reviewer"] == self.reviewer
+        require(prompt["operator"] == self.operator and prompt["reviewer"] == self.reviewer
                 and self.session in (None, prompt["session"]) and self.index < len(STAGES)
                 and stage == tuple(STAGES)[self.index] and prompt["checks"] == list(CHECKS[stage])
                 and fixture["head"] == SLOT_HEAD and water["load_ul"] == LOAD_UL
@@ -80,7 +89,8 @@ class Panel:
         challenge = digest(prompt)
         monitor()
         dialog = QDialog()
-        dialog.setWindowTitle("LC-001   /   Water rehearsal")
+        dialog.setWindowTitle("LC-001   /   Water rehearsal" if self.operator == "simulated"
+                              else "LC-001   /   Attended Water")
         dialog.setObjectName("waterReview")
         dialog.setMinimumWidth(520)
         layout = QVBoxLayout(dialog)
@@ -94,7 +104,8 @@ class Panel:
             layout.addWidget(item)
             return item
 
-        label(f"SIMULATION ONLY    ·    LC-001    ·    {self.reviewer}    ·    {self.session[:8]}")
+        mode = "SIMULATION ONLY" if self.operator == "simulated" else "ATTENDED WATER"
+        label(f"{mode}    ·    LC-001    ·    {self.reviewer}    ·    {self.session[:8]}")
         label(title).setStyleSheet("font-weight: bold; font-size: 18px")
         label(detail)
         boxes = {}
@@ -149,5 +160,5 @@ class Panel:
         monitor()
         require(monotonic() < until and digest(prompt) == challenge
                 and all(box.isChecked() for box in boxes.values()), "Incomplete or expired review")
-        return dict(operator="simulated", reviewer=self.reviewer, challenge=challenge,
+        return dict(operator=self.operator, reviewer=self.reviewer, challenge=challenge,
                     checks={key: box.isChecked() for key, box in boxes.items()})

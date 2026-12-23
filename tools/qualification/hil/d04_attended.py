@@ -50,13 +50,18 @@ def _reserve(owner, grant, result):
                 and digest(json.loads(row[3])) == digest(dict(boot=result["boot"], entry=result["entry"]))
                 and not db.execute("SELECT 1 FROM inhibited_work_v1 WHERE session=?", (owner.id,)).fetchone(),
                 "Missing D04 installation or spent permission")
-        # Commit the recovery hold and work permission together, before a child
-        # can claim it. A lost owner must leave the same stop as a lost child.
-        db.execute("""CREATE TABLE IF NOT EXISTS hil_rack_hold_v1 (
-            session TEXT PRIMARY KEY, binding TEXT NOT NULL, clearance TEXT)""")
-        db.execute("INSERT INTO hil_rack_hold_v1(session,binding) VALUES(?,?)", (owner.id, digest(binding)))
-        inhibited.issue_work(owner, binding, token, now + seconds)
+        hold(owner, binding, token, now + seconds)
     return binding, token
+
+
+def hold(owner, binding, token, deadline):
+    """Reserve rack and worker atomically before any UART open."""
+    db = owner.conn
+    require(db.in_transaction, "Rack hold requires a reservation transaction")
+    db.execute("""CREATE TABLE IF NOT EXISTS hil_rack_hold_v1 (
+        session TEXT PRIMARY KEY, binding TEXT NOT NULL, clearance TEXT)""")
+    db.execute("INSERT INTO hil_rack_hold_v1(session,binding) VALUES(?,?)", (owner.id, digest(binding)))
+    inhibited.issue_work(owner, binding, token, deadline)
 
 
 class Worker:
@@ -64,7 +69,12 @@ class Worker:
 
     def __init__(self, db, grant, result, token, adapter, watch):
         self.permit = inhibited.ServicePermit(db, grant["session"], token)
-        require(digest(self.permit.binding) == digest(_binding(grant, result))
+        self.monitored = grant["source"] != d04_simulation.SOURCE
+        if self.monitored:
+            from .d04_monitored import binding
+        else:
+            binding = _binding
+        require(digest(self.permit.binding) == digest(binding(grant, result))
                 and digest(asdict(adapter.collector.geometry)) == self.permit.binding["geometry"],
                 "Changed D04 worker, store or geometry")
         self.binding_digest = digest(self.permit.binding)
@@ -111,6 +121,13 @@ class Worker:
         require(development is getattr(link.board, "development", None)
                 and ("development" in grant) == (development is not None),
                 "Wrong D04 application composition")
+        if self.monitored:
+            from .d04_monitored import check_child
+            require(isinstance(link.board, ApplicationMachine) and link.board.status_dispatch,
+                    "Monitored Water requires reader feedback")
+            check_child(self, development, grant)
+        else:
+            require(getattr(development, "installation", None) is None, "Cannot use a simulated Water permit")
         if development is not None:
             self.confirmations = d04_confirmations.Confirmations(self, grant, result, development, ask)
         if isinstance(link.board, ApplicationMachine):
@@ -130,11 +147,15 @@ class Worker:
             self.confirmations.retire()
 
 
-def _recording_digest(recording):
+def recording_bytes(recording):
     def encode(value):
         return dict(hex=value.hex()) if isinstance(value, bytes) else asdict(value)
     data = json.dumps(recording, default=encode, sort_keys=True, allow_nan=False, separators=(",", ":"))
-    return sha256(data.encode()).hexdigest()
+    return data.encode()
+
+
+def _recording_digest(recording):
+    return sha256(recording_bytes(recording)).hexdigest()
 
 
 def _receipt(binding, result, recording):

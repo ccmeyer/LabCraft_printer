@@ -131,6 +131,11 @@ UART and the original fixture before HELLO. The [connection tests](../../../test
 exercise the separate worker, private stop receipt and one-use inspection.
 A crash or unverified port keeps the rack hold.
 
+[HIL-10M](../../../docs/hil_10m_monitored_water.md) connects one Water
+worker to the monitored owner. The [offline suite](../../../tests/test_hil_d04_monitored.py)
+tests the automatic close path and retained holds with a fake UART and
+synthetic firmware and recorder evidence. The pilot still refuses D04.
+
 ## Dry regulator rehearsals
 
 HIL-9A tests the application with a simulated serial peer on Windows.

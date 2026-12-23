@@ -26,11 +26,18 @@ def _expected(prompt):
                 checks=dict.fromkeys(prompt["checks"], True))
 
 
+def _operator(grant):
+    if grant["operator"] == "simulated":
+        return True
+    from .d04_monitored import SUITE
+    return grant["source"] == SUITE and grant["operator"] == grant["reviewer"] == grant["request"]["operator"]
+
+
 def verify(db, grant, result, route):
     fixture = grant["development"]
     geometry, plate = grant["geometry"], route.plate
     require(fixture["geometry"] == digest(geometry) and fixture["store"] == geometry["store_id"]
-            and fixture["machine"] == geometry["machine_uuid"] and grant["operator"] == "simulated"
+            and fixture["machine"] == geometry["machine_uuid"] and _operator(grant)
             and (plate.plan_id, plate.revision, plate.stock, plate.head, plate.calibration) ==
                 tuple(fixture[k] for k in ("plan", "revision", "stock", "head", "calibration"))
             and digest([route.seat, plate.targets, plate.approach[-1]]) ==
@@ -54,11 +61,12 @@ class Confirmations:
     def __init__(self, worker, grant, result, app, ask):
         self.worker, self.app, self.ask = worker, app, ask
         self.grant, self.result = grant, result
+        self.authority = digest(grant)
         self.db = worker.permit.db
         self.stages = iter(CHECKS)
         self.busy = False
         self.identity = digest(grant["development"])
-        require(callable(ask) and grant["operator"] == "simulated"
+        require(callable(ask) and _operator(grant)
                 and worker.adapter.collector.controller is app.controller
                 and self.identity == digest(app.identity()), "Wrong D04 application or operator channel")
         with locked(self.db):
@@ -72,7 +80,7 @@ class Confirmations:
         rows = self.db.execute("""SELECT stage,prompt,decision FROM d04_confirmation_v1
             WHERE session=? ORDER BY rowid""", (self.worker.permit.session,)).fetchall()
         require(not self.busy and rows == [self.fixture_row]
-                and digest(self.grant) == self.worker.permit.binding["approval"]
+                and digest(self.grant) == self.authority
                 and self.identity == digest(self.app.identity()), "Changed D04 fixture before connection")
 
     def confirm(self, stage):

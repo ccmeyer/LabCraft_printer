@@ -23,7 +23,7 @@ class CleanupUnverified(RuntimeError):
 
 
 @contextmanager
-def observe(folder, python, clock, session, *, app=False, dry=False):
+def observe(folder, python, clock, session, *, app=False, dry=False, water=False):
     """Use the same read-only, exclusive reader and wire format as a standalone run."""
     log = folder / "pressure-performance.log"
     errors = folder / "debug-reader.stderr"
@@ -37,7 +37,8 @@ if f'CP2102 {node} {device}' != sys.argv[2]:
 bound_input = True
 """ + performance.READER
     with log.open("xb") as output, errors.open("xb") as diag:
-        lifetime = contract.D12_OBSERVER_S if dry else contract.APP_OBSERVER_S if app else 1000
+        lifetime = (proof.WATER_OBSERVER_S if water else contract.D12_OBSERVER_S if dry else
+                    contract.APP_OBSERVER_S if app else 1000)
         proc = subprocess.Popen([*debug.observer_command(python, program), str(lifetime), header],
                                 cwd=folder, stdin=subprocess.PIPE, stdout=output, stderr=diag,
                                 start_new_session=True)

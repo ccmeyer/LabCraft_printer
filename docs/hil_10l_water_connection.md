@@ -93,10 +93,9 @@ Run from the isolated Windows worktree.
 
 The [connection tests](../tests/test_hil_d04_connection.py) include
 stops at all three post-connection prompts, an abrupt exit before the first opening, stale evidence, a
-busy or reopened device, cancellation and changed reviewer. The two
-depth-first B1 race controls leave extra time after the paused position
-report for the application to persist its credit. Resume schedules the
-next depth report. Keep the alternating frame and ordering assertions.
+busy or reopened device, cancellation and changed reviewer. [HIL-10M](hil_10m_monitored_water.md)
+pairs paused reports in the two depth-first B1 race controls. Keep the
+alternating frame and ordering assertions.
 
 Physical qualification still needs a reviewed hardware runtime, device
 lock and idle evidence, actual recorder and release integration, and an

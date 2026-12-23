@@ -131,14 +131,14 @@ class WaterPort(WaterSerial):
                   0x33: self.width[1], 0x34: 20, 0x40: active[0], 0x41: active[1]}
         chunk = self.chunk
         self.chunk = 1 - chunk
-        if self.paused and chunk == 1 and self.fault in ("race", "early"):
-            # Leave a deterministic gap for the host to save B1 after XYZ.
-            # Resume schedules the next (depth) half after 12 ms. Keep the
-            # alternating stream and the ordinary 50 ms cadence elsewhere.
-            self.next_sample = monotonic() + .5
         raw = _status(result, chunk, **options)
         tags = mcu.parse_tlvs(raw[3:-2])
         for tag in tags.keys() & values.keys():
             tags[tag] = int(values[tag]).to_bytes(len(tags[tag]), "little")
         self.append_inbound(_frame(raw[2:3] + b"".join(_tlv(k, v) for k, v in tags.items())))
         self.sent[chunk] += 1
+        if self.paused and chunk == 0 and self.fault in ("race", "early"):
+            # End each paused burst on XYZ. A slow disk save can miss the
+            # host's first dispatch window. Every subsequent drained boundary
+            # still leaves depth first after Resume, with no lost/extra halves.
+            self._status()
