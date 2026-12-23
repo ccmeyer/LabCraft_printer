@@ -119,8 +119,12 @@ supports rehearsal. A name never substitutes for a hardware grant.
 [HIL-10J](../../../docs/hil_10j_water_feedback.md) drives the
 [Water sequence](d04_feedback.py) from reader feedback. Run
 `tests/test_hil_d04_feedback.py` and `tests/test_hil_d04_process.py`
-with the other offline Water suites. The depth-first Resume case
-requires an application correction before physical admission.
+with the other offline Water suites.
+
+[HIL-10K](../../../docs/hil_10k_water_resume.md) verifies the corrected
+application with both status orders. Check for fresh unpaused depth and
+regulator activity at the retired B1 command before the first C1 move.
+Keep the independent guard enabled. Physical D04 stays closed.
 
 ## Dry regulator rehearsals
 

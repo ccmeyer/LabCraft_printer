@@ -978,6 +978,9 @@ and safe clearance. The interrupted test remains failed. Live D04 stays closed.
 [HIL-10F](docs/hil_10f_development_water.md) runs the Water route in a
 separate Qt worker with an isolated development store and four scripted
 observations in one session. Losing the worker leaves recovery blocked.
+[HIL-10K](docs/hil_10k_water_resume.md) verifies that the Water array
+waits for fresh queue and regulator reports after Resume before moving
+to the next well. Physical D04 and D05 remain closed.
 
 For Windows-only D01–D03 simulations, see the
 [dry regulator rehearsals](tools/qualification/hil/README.md#dry-regulator-rehearsals).

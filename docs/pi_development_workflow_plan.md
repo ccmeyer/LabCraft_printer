@@ -1710,6 +1710,14 @@ no attended authority. Stop, timeout, stale contact and uncertain
 withdrawal leave the failed simulated session blocked. The separate
 worker-loss control remains scripted. Physical D04 stays closed.
 
+### HIL-10K application review
+
+The [offline Resume review](hil_10k_water_resume.md) binds the D04 source
+check to the application at `4853f71f`. Keep the two fresh reports for the
+same completed dispense, including queue depth and both regulator activity
+fields. The earlier Pi rehearsal is a historical control. The Water launcher
+remains simulation only.
+
 ### Dry regulator rehearsal boundary
 
 The [HIL-9A profiles](../tools/qualification/hil/README.md#dry-regulator-rehearsals)

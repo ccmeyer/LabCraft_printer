@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import pytest
 
 import Machine_FreeRTOS as mfr
+from hil_rack import deliver_status, report_active_position
 from test_array_positioning import build_launch, writes
 from test_execution_dispense_recovery import _open
 from test_regulator_motion_recovery import _outcome, _terminal, machine
@@ -27,6 +28,8 @@ def test_pause_before_next_well_or_park(controller, experiment_model_factory, pa
     stock = controller.get_loaded_array_control_state()["stock_id"]
     board.status_updated.connect(lambda s: board.update_command_numbers(
         s["Current_command"], s["Last_completed"], s["Last_accepted"], s["Last_retired"]))
+    board.reader = mfr.SerialReader(board.ser)
+    deliver_status(board, _terminal(seq=40, completed=40))
     controller.print_array(evap_plate_dock_confirmed=True)
     assert controller.get_array_run_state() == "running"
     wells = []
@@ -54,9 +57,8 @@ def test_pause_before_next_well_or_park(controller, experiment_model_factory, pa
             assert controller.pause_commands()
             prefix = writes(controller)
             assert prefix[-1] == mfr.CMD_MAP["PAUSE"]
-        board.update_status(_terminal(result, seq=seq, completed=seq, Transport_paused=int(hold),
-                                      Pause_watermark_reached=0))
-        board.pump_send_queue()
+        deliver_status(board, _terminal(result, seq=seq, completed=seq, Transport_paused=int(hold),
+                                        Pause_watermark_reached=0))
         if not hold:
             continue
 
@@ -71,8 +73,11 @@ def test_pause_before_next_well_or_park(controller, experiment_model_factory, pa
         board.pump_send_queue()
         assert writes(controller) == prefix + [mfr.CMD_MAP["RESUME"]]
         assert snapshot(em) == saved
-        board.update_status(_terminal(seq=seq, completed=seq, Transport_paused=0, Pause_watermark_reached=0))
-        board.pump_send_queue()
+        deliver_status(board, _terminal(seq=seq, completed=seq, Transport_paused=0, Pause_watermark_reached=0))
+        if pause_at == "B1":
+            assert writes(controller) == prefix + [mfr.CMD_MAP["RESUME"]]
+            assert snapshot(em) == saved and not board.command_queue.queue
+            report_active_position(board, seq, controller.expected_position)
         next_command = "ABSOLUTE_XY" if pause_at == "B1" else "DISABLE_PRINT_PROFILE"
         assert writes(controller)[len(prefix) + 1] == mfr.CMD_MAP[next_command]
 

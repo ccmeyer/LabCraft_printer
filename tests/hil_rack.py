@@ -38,6 +38,21 @@ def rack_run(experiment_model_factory, machine, fake_serial_main, tmp_path, requ
         machine._gripper_idle_timer.stop()
 
 
+def deliver_status(board, status):
+    """Stamp direct simulator reports when a test is exercising reader identity."""
+    if isinstance(board.reader, mfr.SerialReader):
+        board.reader.stamp_frame(status, "status")
+    board.update_status(status)
+    board.pump_send_queue()
+
+
+def report_active_position(board, seq, position):
+    """The second status half has XYZ and regulator activity, without depth."""
+    active = _terminal(seq=seq, completed=seq, print_active=1, refuel_active=1, **position)
+    active.pop("cmd_depth")
+    deliver_status(board, active)
+
+
 class RackRun:
     def __init__(self, controller, serial, *, geometry=None):
         self.controller = c = controller
@@ -159,8 +174,7 @@ class RackRun:
     def report(self, receipt=None, *, completed=None, **fields):
         status = _terminal(receipt, seq=self.last, completed=self.last if completed is None else completed,
                            **self.position, __host_rx_monotonic_ns=time.monotonic_ns(), **fields)
-        self.board.update_status(status)
-        self.board.pump_send_queue()
+        deliver_status(self.board, status)
 
     def retire(self, *, pause=False, duplicate=False):
         cmd = self.queue[0]

@@ -22,6 +22,35 @@ def feedback_peer(app, tmp_path):
     return WaterRun(app, trace, probe)
 
 
+def assert_resumed_at_b1(child, fault):
+    """Inspect the actual deliveries before the first move toward C1."""
+    from tools.qualification.hil import array_replay
+
+    route = child.collector.route
+    traffic = array_replay._traffic(child.trace.events, route.recipe, report_split=True)
+    resume = next(at for at, kind, val in traffic
+                  if kind == "write" and val[0][2] == mcu.CMD_MAP["RESUME"])
+    feedback = []
+    for at, kind, val in traffic:
+        if kind in ("write", "split_write"):
+            assert val[0][2] == mcu.CMD_MAP[route.commands[child.collector.guard.pause_at][0]]
+            break
+        if kind == "frame" and val[0][0] == mcu.CMD_STATUS:
+            row = mcu.parse_tlv_payload(val[0][1:])
+            if val[1] > resume and not row["Transport_paused"]:
+                feedback.append(row)
+    else:
+        pytest.fail("No movement toward C1")
+    if fault in ("race", "early"):
+        assert feedback and "cmd_depth" in feedback[0]  # The message that used to release C1.
+    seq = route.frontier + child.collector.guard.pause_at
+    terminal = [row for row in feedback if row["Current_command"] == row["Last_accepted"]
+                == row["Last_completed"] == row["Last_retired"] == seq]
+    assert any(row.get("cmd_depth") == 0 for row in terminal)
+    assert any(row.get("print_active") == row.get("refuel_active") == 1
+               and tuple(row[k] for k in "XYZ") == route.plate.mapped[1][1] for row in terminal)
+
+
 @pytest.mark.parametrize("fault", [None, "race", "early", "partial", "open", "loaded", "position", "session",
                                    "pressure", "lost", "withdrawn", "bye"])
 def test_feedback(configured, image, clock, qtbot, tmp_path, fault):
@@ -64,24 +93,19 @@ def test_feedback(configured, image, clock, qtbot, tmp_path, fault):
         codes = [f[2] for f in port.writes]
         details = (report["stop"], child.collector.failure, prompts, len(codes), port.sent, codes[-6:])
         assert not port.is_open and not child.link.reader.isRunning(), details
-        if fault in (None, "early"):
+        if fault in (None, "race", "early"):
             assert report["status"] == "passed", details
             assert trial.analysis["printing"]["between_wells"] == (fault in ("race", "early"))
             assert prompts == ["fixture", "open", "loaded", "withdrawn"]
             assert port.dispenses == 4 and port.drops == 40 and not pending.exists()
             assert codes.count(mcu.CMD_MAP["PAUSE"]) == codes.count(mcu.CMD_MAP["RESUME"]) == 1
             assert codes[-1] == mcu.GOODBYE and report["recovery"]["verified"]
+            assert_resumed_at_b1(child, fault)
             archive(trial, journal, tmp_path)
             return
         assert report["status"] == "failed" and journal["state"] == "recovery-required", details
         assert "restore" not in bench.calls and "service" not in report, details
-        if fault == "race":
-            # Both regulators stopped before Resume. The first unpaused
-            # depth arrives before XYZ and cannot authorize C1 motion.
-            assert "Next command before regulator restart" in child.collector.failure, details
-            assert codes[-1] == mcu.CMD_MAP["RESUME"] and port.dispenses == 2, details
-            assert [e.value[0] for e in child.trace.events if e.kind == "credit"] == ["A1", "B1"]
-        elif fault == "bye":
+        if fault == "bye":
             assert codes[-1] == mcu.GOODBYE and port.drops == 40, details
         else:
             assert not {mcu.GOODBYE, mcu.CMD_MAP["GRIPPER_OFF"]}.intersection(codes), details

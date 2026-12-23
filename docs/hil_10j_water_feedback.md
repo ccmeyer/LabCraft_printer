@@ -1,9 +1,10 @@
 # HIL-10J | Water from controller feedback
 
-**Offline only. Physical D04 and D05 remain blocked.** The application can move
-to the next well after Resume and then refuse the dispense, depending on which
-status arrives first. The HIL checks catch this case. Correct the application
-and repeat both delivery orders before considering a bench candidate.
+**Offline only. Physical D04 and D05 remain blocked.** At HIL-10J the
+application could move to the next well after Resume and then refuse the
+dispense, depending on which status arrived first. [HIL-10K](hil_10k_water_resume.md)
+records the correction and independent retest. The original observations
+below describe the earlier application.
 
 ## What the rehearsal covers
 

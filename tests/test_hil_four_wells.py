@@ -3,20 +3,32 @@
 from dataclasses import replace
 from hashlib import sha256
 from time import monotonic_ns, sleep
+from unittest.mock import Mock
 
 import pytest
 from PySide6.QtCore import QObject, QTimer
 
 import Machine_FreeRTOS as mfr
 from Controller import Controller
+from Model import MachineModel
 from test_execution_dispense_recovery import _open
 from test_hil_tracked_array import ArrayTrial
-from test_recovery_reader_boundaries import _Port, _ack, _status, _tlv
+from test_recovery_reader_boundaries import _Port, _ack, _frame, _status as _raw_status, _tlv
 from test_regulator_motion_recovery import _outcome, machine
 from test_stream_history_responsiveness import _history, _make_model
 from tests.fakes.pressure_exit import IDS, IMAGE, capture
 from tools.hil_pilot_contract import pilot_build_stamp
 from tools.qualification.hil import array_observer as obs, array_replay, array_resources, exit_evidence as v5
+
+
+def _status(outcome, chunk, **options):
+    """The array starts with both regulators enabled. Pause suspends both."""
+    raw = _raw_status(outcome, chunk, **options)
+    if not chunk:
+        return raw
+    fields = mfr.parse_tlvs(raw[3:-2])
+    fields[0x40] = fields[0x41] = int(not options.get("paused")).to_bytes(2, "little")
+    return _frame(raw[2:3] + b"".join(_tlv(k, v) for k, v in fields.items()))
 
 
 class FourWells(ArrayTrial):
@@ -39,6 +51,14 @@ class FourWells(ArrayTrial):
         ctrl.expected_position = dict(X=800, Y=2000, Z=300)
         ctrl.set_absolute_coordinates = Controller.set_absolute_coordinates.__get__(ctrl)
         mm = ctrl.model.machine_model
+        mm.regulating_refuel_pressure = True
+        mm.regulation_state_changed = Mock()
+
+        def regulators(row):
+            if "print_active" in row:
+                MachineModel.update_regulation_state(mm, row["print_active"], row["refuel_active"])
+
+        board.status_updated.connect(regulators)
         mm.pause_commands.side_effect = lambda: setattr(mm, "paused", True)
         mm.resume_commands.side_effect = lambda: setattr(mm, "paused", False)
         read = self.port.read
@@ -177,8 +197,11 @@ def test_completion_arrives_during_pause(array, burst):
         assert len(array.sends) == 2 and obs.snapshot(array.em) == saved
         assert array.feed() == 0
     else:
-        for frame in release:
-            assert array.feed(frame) == 0
+        assert array.feed(release[0]) == 0
+        array.board.pump_send_queue()
+        assert len(array.sends) == 2 and obs.snapshot(array.em) == saved
+        assert [e.value[0][2] for e in events if e.kind == "write"][-1] == mfr.CMD_MAP["RESUME"]
+        assert array.feed(release[1]) == 0
     array.board.pump_send_queue()
     reopened = repeat(array, first=2)
     report = array_replay.printing(array.recipe, events, reopened)

@@ -3,7 +3,7 @@
 import pytest
 
 import Machine_FreeRTOS as mfr
-from hil_rack import HOME, PARK, SEAT, machine, rack_run
+from hil_rack import HOME, PARK, SEAT, machine, rack_run, report_active_position
 from test_execution_dispense_recovery import _open
 from test_hil_array_fixture import bounds, profile
 from tools.qualification.hil.array_fixture import preview
@@ -74,6 +74,9 @@ def check_credits(run, plan):
 def test_water_round_trip(rack_run, profile, bounds, experiment_model_factory, pause, predictive):
     run = rack_run
     c = run.controller
+    if pause:
+        run.board.reader = mfr.SerialReader(run.board.ser)
+        run.report()
     # The app tracks remaining volume only with a separate predictive
     # calibration. These disposable placeholders are never used for tuning.
     if predictive:
@@ -118,6 +121,8 @@ def test_water_round_trip(rack_run, profile, bounds, experiment_model_factory, p
             commands.append(("RESUME", 0, 0, 0))
             assert run.wire.writes == list(expected_frames(commands))
             run.report(Transport_paused=0, Pause_watermark_reached=0)
+            assert run.wire.writes == list(expected_frames(commands)) and not run.queue
+            report_active_position(run.board, run.last, run.position)
     run.drain()
     assert run.wire.writes == list(expected_frames(commands))
     assert run.position == c.expected_position == run.mm.get_current_position_dict() == PARK
