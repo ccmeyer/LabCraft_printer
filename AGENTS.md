@@ -19,6 +19,17 @@ system, show that it works and stop when the request is satisfied.
   no environment. For Python use this worktree's [Windows setup](docs/windows_worktrees.md)
   and independent `env`. Keep runtime data and test output out of Git.
 
+## Choose a workflow when useful
+
+Load only the skill that helps with the current decision. For routine edits,
+proceed directly.
+
+- [Implement a feature](.agents/skills/implement-feature/SKILL.md) from a concrete example.
+- [Diagnose a bug](.agents/skills/diagnose-bug/SKILL.md) when the failure is unexplained.
+- [Select validation](.agents/skills/select-validation/SKILL.md) when test scope or a verdict is unclear.
+- [Review code](.agents/skills/review-code/SKILL.md) for defects in a particular change.
+- [Review architecture](.agents/skills/review-architecture/SKILL.md) for recurring costs or competing designs.
+
 ## Make the smallest useful change
 
 1. Trace the affected behavior to its owner. Find an existing action, test,

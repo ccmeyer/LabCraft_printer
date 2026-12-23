@@ -1,0 +1,4 @@
+interface:
+  display_name: "Select validation"
+  short_description: "Choose tests by risk and interpret the results"
+  default_prompt: "Use $select-validation to choose the smallest useful checks for this change and explain what would justify broader testing."

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Diagnose a bug"
+  short_description: "Reproduce a failure and test the most likely cause"
+  default_prompt: "Use $diagnose-bug to isolate this failure, verify the cause and check the fix against the original evidence."

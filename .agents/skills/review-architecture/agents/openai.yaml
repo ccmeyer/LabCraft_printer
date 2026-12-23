@@ -1,0 +1,4 @@
+interface:
+  display_name: "Review architecture"
+  short_description: "Compare designs using the next concrete change"
+  default_prompt: "Use $review-architecture to trace this workflow and compare designs against a second realistic example."

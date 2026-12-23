@@ -1,0 +1,4 @@
+interface:
+  display_name: "Implement a feature"
+  short_description: "Build one observable behavior through existing code"
+  default_prompt: "Use $implement-feature to implement the requested LabCraft behavior and verify it with a focused check."

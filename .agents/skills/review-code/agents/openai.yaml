@@ -1,0 +1,4 @@
+interface:
+  display_name: "Review code"
+  short_description: "Find consequential defects and missing evidence"
+  default_prompt: "Use $review-code to review the current change for regressions, scope and evidence."
