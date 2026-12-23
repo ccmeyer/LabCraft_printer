@@ -436,6 +436,7 @@ def test_tracked_manifest_validates_and_describes_current_truth():
         "related_source_areas": [
             "FreeRTOS-interface/Model.py",
             "FreeRTOS-interface/View.py",
+            "FreeRTOS-interface/ArrayControlState.py",
             "tools/virtual_workflows/page_drivers.py",
         ],
         "limitations": [

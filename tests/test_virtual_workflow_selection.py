@@ -321,6 +321,13 @@ def test_rack_changes_suggest_the_virtual_head_exchange(filename):
     )
 
 
+def test_array_state_suggests_terminal_completion_and_stock_exchange():
+    result = recommend_changed_paths(["FreeRTOS-interface/ArrayControlState.py"])
+    assert {"print_array_smoke_24_v1", "print_array_multi_stock_24x2_v1"} <= {
+        row["scenario_id"] for row in result["scenarios"]
+    }
+
+
 def test_changed_source_recommendations_reject_paths_outside_repo():
     with pytest.raises(SelectionError, match="outside the repository"):
         recommend_changed_paths([REPO_ROOT.parent / "outside-selection.py"])

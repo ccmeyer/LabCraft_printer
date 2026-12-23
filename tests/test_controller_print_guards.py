@@ -558,6 +558,8 @@ def test_unreadable_loaded_stock_progress_cannot_start_a_print():
     assert progress["error"] == "missing progress"
     well.get_remaining_droplets.assert_called_once_with("stock-a")
     c.print_array()
+    assert c.error_occurred_signal.calls == [("Error", "missing progress")]
+    c.close_gripper.assert_not_called()
     c.print_droplets.assert_not_called()
     assert not c.command_events and c._array_context is None
 
