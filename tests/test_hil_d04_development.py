@@ -94,7 +94,7 @@ def test_development_session(configured, image, clock, qtbot, tmp_path, experime
     port = ThreadPort()
     folder = tmp_path / "session"
     folder.mkdir()
-    with development.bootstrap(configured, folder, serial_factory=lambda *a, **kw: port) as app:
+    with development.bootstrap(configured, folder, serial_factory=port.open_fake) as app:
         identity = prepare(app)
         run = Journey(app)
         child = run.peer = ThreadPeer(run, app.profile, app.geometry, tmp_path, threaded_port=port)

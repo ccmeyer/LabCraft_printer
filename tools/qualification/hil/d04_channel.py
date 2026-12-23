@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from time import monotonic
 
-from . import array_fixture, array_observer, d04, d04_confirmations
+from . import array_fixture, array_observer, d04, d04_confirmations, d04_inspection
 from .batch import digest, locked, require
 
 
@@ -71,12 +71,35 @@ def complete(pipe, worker, result, recording, sent):
     pipe.send_bytes(raw)
 
 
+def run_water(pipe, worker, peer, grant, result, ask):
+    """Use reader feedback. Only an explicit operator refusal supports a stop receipt."""
+    refused = None
+
+    def review(prompt, service):
+        nonlocal refused
+        reply = ask(prompt, service)
+        if reply is None:
+            refused = prompt
+        return reply
+
+    try:
+        return peer.run(worker, grant, result, review)
+    except ValueError:
+        if not grant.get("stop_review") or not refused or refused["stage"] == "fixture":
+            raise
+        fingerprint = d04_inspection.stopped(worker, peer.link, refused)
+        send(pipe, "stopped", fingerprint)
+        return None
+
+
 class Supervisor:
     """Wait for the exact simulated worker. Retain the hold on any missing witness."""
 
-    def __init__(self, process, pipe, confirm):
+    def __init__(self, process, pipe, confirm, *, port_idle=None):
         self.process, self.pipe, self.confirm = process, pipe, confirm
         self.completed = False
+        self.port_idle = port_idle
+        self.stopped = None
 
     def contact(self, owner, watch):
         watch()
@@ -97,11 +120,13 @@ class Supervisor:
 
     def collect(self, owner, grant, result, token, watch):
         require(owner.boot == "mock-host" and grant["operator"] == "simulated" and not self.completed
+                and self.stopped is None and not hasattr(self, "deadline")
                 and self.process.is_alive() and owner.id == grant["session"]
                 and digest(grant) == result["binding"], "Wrong D04 process or session")
         self.deadline = min(owner.expires - owner.reserve, owner.clock() + grant["plan"]["items"][0]["seconds"])
         db = Path(owner.conn.execute("PRAGMA database_list").fetchone()[2])
         send(self.pipe, "claim", dict(grant=grant, result=result, token=token, uri=db.as_uri() + "?mode=rw"))
+        decisions = []
         for stage in d04_confirmations.CHECKS:
             self.wait(owner, watch)
             prompt = receive(self.pipe, "question", 0)
@@ -131,7 +156,20 @@ class Supervisor:
             else:
                 reply = self.confirm(prompt)
                 watch()
+            decisions.append((stage, json.dumps(prompt, sort_keys=True),
+                              None if reply is None else json.dumps(reply, sort_keys=True)))
             send(self.pipe, "answer", reply)
+            if reply is None and grant.get("stop_review") and stage != "fixture":
+                # A clean exit alone is insufficient. Require this private
+                # channel's acknowledgement of the committed, fenced claim.
+                self.wait(owner, watch)
+                fingerprint = receive(self.pipe, "stopped", 0)
+                self.process.join(2)
+                require(self.process.exitcode == 0, "D04 worker did not stop cleanly")
+                self.pipe.close()
+                self.stopped = d04_inspection.StoppedWorker(
+                    owner, self.process, self.pipe, fingerprint, digest(prompt), digest(decisions),
+                    grant["reviewer"], self.port_idle)
             require(reply is not None, "Operator stopped the Water review")
 
         self.wait(owner, watch)
@@ -152,6 +190,17 @@ class Supervisor:
         self.hello, self.sent = route.recipe.hello, packet["sent"]
         self.completed = True
         return route, events, packet["reopened"]
+
+    def review_stop(self, owner, watch, prompt):
+        def monitor():
+            self.contact(owner, watch)
+            require(not self.completed and self.stopped.owner is owner
+                    and self.confirm.reviewer == self.stopped.reviewer, "Changed D04 stop reviewer")
+
+        monitor()
+        reply = self.confirm.inspect(prompt, monitor)
+        monitor()
+        return reply
 
     def verify_return(self):
         # The owner independently replays return, closure and all bytes before

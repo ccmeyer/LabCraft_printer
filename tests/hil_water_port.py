@@ -6,7 +6,17 @@ import Machine_FreeRTOS as mcu
 from test_hil_d04 import _Port, _ack, _frame, _outcome, _status, _tlv
 
 
-class WaterPort(_Port):
+class WaterSerial(_Port):
+    """Echo the requested UART settings without opening an OS device."""
+
+    def open_fake(self, port, baud, *, timeout, write_timeout, exclusive):
+        self.name = self.port = port
+        self.baudrate = baud
+        self.timeout, self.write_timeout, self.exclusive = timeout, write_timeout, exclusive
+        return self
+
+
+class WaterPort(WaterSerial):
     def __init__(self, fault=None):
         super().__init__()
         self.fault = fault
@@ -121,6 +131,11 @@ class WaterPort(_Port):
                   0x33: self.width[1], 0x34: 20, 0x40: active[0], 0x41: active[1]}
         chunk = self.chunk
         self.chunk = 1 - chunk
+        if self.paused and chunk == 1 and self.fault in ("race", "early"):
+            # Leave a deterministic gap for the host to save B1 after XYZ.
+            # Resume schedules the next (depth) half after 12 ms. Keep the
+            # alternating stream and the ordinary 50 ms cadence elsewhere.
+            self.next_sample = monotonic() + .5
         raw = _status(result, chunk, **options)
         tags = mcu.parse_tlvs(raw[3:-2])
         for tag in tags.keys() & values.keys():

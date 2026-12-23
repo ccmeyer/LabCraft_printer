@@ -126,6 +126,11 @@ application with both status orders. Check for fresh unpaused depth and
 regulator activity at the retired B1 command before the first C1 move.
 Keep the independent guard enabled. Physical D04 stays closed.
 
+[HIL-10L](../../../docs/hil_10l_water_connection.md) checks the injected
+UART and the original fixture before HELLO. The [connection tests](../../../tests/test_hil_d04_connection.py)
+exercise the separate worker, private stop receipt and one-use inspection.
+A crash or unverified port keeps the rack hold.
+
 ## Dry regulator rehearsals
 
 HIL-9A tests the application with a simulated serial peer on Windows.

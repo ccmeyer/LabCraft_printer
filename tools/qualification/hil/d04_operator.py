@@ -8,6 +8,7 @@ from PySide6.QtWidgets import QCheckBox, QDialog, QHBoxLayout, QLabel, QPushButt
 
 from .batch import digest, require
 from .d04_confirmations import CHECKS
+from .d04_inspection import CONDITIONS
 from .d04_fixture import DROP_NL, LOAD_UL, PHASE, SLOT_HEAD
 
 STAGES = {"fixture": "Check the fixture", "open": "Check the first opening",
@@ -24,6 +25,12 @@ OBSERVATIONS = {
     "head_back_in_slot_1": "Original Water head seated in slot 1",
     "gripper_empty_and_clear": "Gripper empty and fully withdrawn",
     "safe_to_vent": "Clear for shutdown, venting and reset",
+    "stopped": "Printer stopped",
+    "drives_inhibited": "Motor drives inhibited",
+    "gripper_empty": "Gripper empty",
+    "clear_of_rack": "Gripper clear of the rack",
+    "pressure_ambient": "Both pressure readings at ambient",
+    "reset_and_vent_safe": "Reset and venting safe",
 }
 
 
@@ -37,6 +44,17 @@ class Panel:
         self.session = None
         self.index = 0
         self.stopped = False
+        self.inspected = False
+
+    def inspect(self, prompt, monitor):
+        """Separate post-stop observation. Cannot resume the four-step route."""
+        require(self.stopped and not self.inspected and self.session == prompt["session"]
+                and self.reviewer == prompt["reviewer"] and prompt["operator"] == "simulated"
+                and prompt["checks"] == list(CONDITIONS) and prompt["stop_record"] and prompt["worker"],
+                "Unexpected D04 inspection")
+        self.inspected = True
+        return self._observe(prompt, monitor, "Stopped run    ·    Inspect before release recovery",
+                             "Stop for Conary if uncertain. Recovery cannot resume printing or credit this run.")
 
     def review(self, prompt, monitor):
         require(not self.stopped, "Water review has stopped")
@@ -51,6 +69,14 @@ class Panel:
                 and water["drop_nl"] == DROP_NL and water["basis"] == PHASE,
                 "Unexpected operator, stage or Water assignment")
         self.session = prompt["session"]
+        response = self._observe(prompt, monitor, f"{self.index + 1} of 4    {STAGES[stage]}",
+                                 f"{SLOT_HEAD}    ·    {LOAD_UL} µL initial    ·    {DROP_NL} nL nominal    ·    A1–D1")
+        if response is not None:
+            self.index += 1
+            self.stopped = False
+        return response
+
+    def _observe(self, prompt, monitor, title, detail):
         challenge = digest(prompt)
         monitor()
         dialog = QDialog()
@@ -69,10 +95,10 @@ class Panel:
             return item
 
         label(f"SIMULATION ONLY    ·    LC-001    ·    {self.reviewer}    ·    {self.session[:8]}")
-        label(f"{self.index + 1} of 4    {STAGES[stage]}").setStyleSheet("font-weight: bold; font-size: 18px")
-        label(f"{SLOT_HEAD}    ·    {LOAD_UL} µL initial    ·    {DROP_NL} nL nominal    ·    A1–D1")
+        label(title).setStyleSheet("font-weight: bold; font-size: 18px")
+        label(detail)
         boxes = {}
-        for key in CHECKS[stage]:
+        for key in prompt["checks"]:
             box = boxes[key] = QCheckBox(OBSERVATIONS[key])
             box.setObjectName(key)
             box.setMinimumHeight(30)
@@ -123,7 +149,5 @@ class Panel:
         monitor()
         require(monotonic() < until and digest(prompt) == challenge
                 and all(box.isChecked() for box in boxes.values()), "Incomplete or expired review")
-        self.index += 1
-        self.stopped = False
         return dict(operator="simulated", reviewer=self.reviewer, challenge=challenge,
                     checks={key: box.isChecked() for key, box in boxes.items()})

@@ -67,6 +67,14 @@ class Confirmations:
         worker.adapter.confirm_stage = self.confirm
         self.confirm("fixture")
 
+    def check_open(self):
+        """Only the exact committed fixture observation may precede HELLO."""
+        rows = self.db.execute("""SELECT stage,prompt,decision FROM d04_confirmation_v1
+            WHERE session=? ORDER BY rowid""", (self.worker.permit.session,)).fetchall()
+        require(not self.busy and rows == [self.fixture_row]
+                and digest(self.grant) == self.worker.permit.binding["approval"]
+                and self.identity == digest(self.app.identity()), "Changed D04 fixture before connection")
+
     def confirm(self, stage):
         adapter = self.worker.adapter
         try:
@@ -113,6 +121,8 @@ class Confirmations:
                     WHERE session=? AND stage=? AND prompt=? AND decision IS NULL""",
                     (json.dumps(answer, sort_keys=True), *key))
                 require(changed.rowcount == 1, "Changed D04 confirmation")
+            if stage == "fixture":
+                self.fixture_row = (stage, key[2], json.dumps(answer, sort_keys=True))
             self.busy = False
         except BaseException as exc:
             adapter.collector.stop(exc)

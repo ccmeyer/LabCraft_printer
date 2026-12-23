@@ -14,7 +14,8 @@ from tools import pi_hil_session as hil
 from tools.qualification.hil import array_observer as obs, batch, d04_attended as service
 from tools.qualification.hil import d04_geometry, d04_inspection as inspection, d04_link
 from hil_water import WaterPeer
-from test_hil_d04 import _Port, _ack, _tlv
+from hil_water_port import WaterSerial
+from test_hil_d04 import _ack, _tlv
 from test_hil_d04_qualification import (
     Bench, archive, clock, contact, image, inputs, machine, peer, profile, rack_run, run,
 )
@@ -144,7 +145,7 @@ def test_stop_refusals(peer, image, clock, fault):
     blocked(trial)
 
 
-class ThreadPort(_Port):
+class ThreadPort(WaterSerial):
     """The standard manual-pump fixture treats no bytes as EOF. Model a timed read instead."""
     def read(self, size):
         if not self.in_waiting:
@@ -161,7 +162,7 @@ def test_application_reader(rack_run, profile, image, clock, tmp_path, qtbot, fa
 
     def factory(name, baud, **options):
         opened.append((name, baud, options))
-        return port
+        return port.open_fake(name, baud, **options)
 
     c = rack_run.controller
     c.machine = board = d04_link.ApplicationMachine(c.model, black_box_log_dir=tmp_path, serial_factory=factory)
@@ -203,7 +204,7 @@ def test_application_reader(rack_run, profile, image, clock, tmp_path, qtbot, fa
         assert not opened and not port.writes and not link.reader.isRunning()
         blocked(trial)
         return
-    assert opened == [(d04_link.PORT, 115200, dict(exclusive=True, timeout=0.1))], journal["report"]
+    assert opened == [(d04_link.PORT, 115200, dict(exclusive=True, timeout=0.1, write_timeout=.25))], journal["report"]
     assert len(port.writes) == 1 and port.writes[0][2] == mcu.HELLO, journal["report"]
     expected = {"capabilities": "Missing D04 transport", "premature": "Unexpected D04 lifecycle",
                 "lost-hold": "Lost D04 rack hold"}
@@ -241,7 +242,7 @@ class TestThreadedJourney:
     def machine(self, qapp, tmp_path):
         self.port = ThreadPort()
         board = d04_link.ApplicationMachine(SimpleNamespace(), black_box_log_dir=tmp_path,
-                                            serial_factory=lambda *args, **kwargs: self.port)
+                                            serial_factory=self.port.open_fake)
         # RackRun builds a calibrated experiment on a preconnected machine.
         # WaterPeer invalidates it before the session starts.
         board._transport_ready = True

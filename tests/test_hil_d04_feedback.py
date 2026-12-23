@@ -52,12 +52,27 @@ def assert_resumed_at_b1(child, fault):
 
 
 @pytest.mark.parametrize("fault", [None, "race", "early", "partial", "open", "loaded", "position", "session",
-                                   "pressure", "lost", "withdrawn", "bye"])
+                                   "pressure", "lost", "withdrawn", "bye", "moved-port", "expired-open",
+                                   "wrong-device", "fixture-replaced"])
 def test_feedback(configured, image, clock, qtbot, tmp_path, fault):
     port = WaterPort(fault)
     folder = tmp_path / "app"
     folder.mkdir()
-    with d04_development.bootstrap(configured, folder, serial_factory=lambda *a, **kw: port) as app:
+    opened = []
+
+    def factory(*args, **kwargs):
+        db = child.board._worker.permit.db
+        opened.append((db.in_transaction, list(prompts)))
+        port.open_fake(*args, **kwargs)
+        if fault == "expired-open":
+            clock.now += 3
+        if fault == "fixture-replaced":
+            db.execute("UPDATE d04_confirmation_v1 SET decision=NULL")
+        if fault == "wrong-device":
+            port.name = port.port = "/dev/ttyUSB0"
+        return port
+
+    with d04_development.bootstrap(configured, folder, serial_factory=factory) as app:
         prepare(app)
         child = feedback_peer(app, tmp_path)
         pending = app.context.paths.metadata_root / "rack-transfer.pending"
@@ -74,6 +89,9 @@ def test_feedback(configured, image, clock, qtbot, tmp_path, fault):
             while monotonic() < until:
                 service()
                 qtbot.wait(3)
+            if fault == "moved-port" and stage == "loaded":
+                port.exclusive = False
+                assert len(port.writes) == 17
             if fault == "lost" and stage == "loaded":
                 bench.contact = False
             if stage != fault:
@@ -90,6 +108,7 @@ def test_feedback(configured, image, clock, qtbot, tmp_path, fault):
         trial = Trial(app.geometry, clock=lambda: clock.now, development=app, ask=ask)
         journal = trial.run(bench)
         report = journal["report"]
+        assert opened == [(True, ["fixture"])]
         codes = [f[2] for f in port.writes]
         details = (report["stop"], child.collector.failure, prompts, len(codes), port.sent, codes[-6:])
         assert not port.is_open and not child.link.reader.isRunning(), details
@@ -105,6 +124,11 @@ def test_feedback(configured, image, clock, qtbot, tmp_path, fault):
             return
         assert report["status"] == "failed" and journal["state"] == "recovery-required", details
         assert "restore" not in bench.calls and "service" not in report, details
+        if fault in ("wrong-device", "expired-open", "fixture-replaced"):
+            assert not codes and not port.is_open and not child.link.reader.isRunning(), details
+            assert not pending.exists() and prompts == ["fixture"]
+        if fault == "moved-port":
+            assert len(codes) == 17 and "Unexpected D04 serial connection" in str(child.collector.failure), details
         if fault == "bye":
             assert codes[-1] == mcu.GOODBYE and port.drops == 40, details
         else:

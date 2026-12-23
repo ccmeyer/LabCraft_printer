@@ -1718,6 +1718,17 @@ same completed dispense, including queue depth and both regulator activity
 fields. The earlier Pi rehearsal is a historical control. The Water launcher
 remains simulation only.
 
+### HIL-10L connection and interruption
+
+The [Windows connection rehearsal](hil_10l_water_connection.md) uses one
+guarded fake UART. In the opt-in named stop simulation, the original
+worker may retire its claim as `stopped` and send the fingerprint of
+`d04_stop_v1` to the owner. Only a verified stop can advance to
+`interrupted` and a fresh inspection for release-only recovery. The
+print remains failed. A crash, missing evidence or uncertain clearance
+keeps the hold. The installed helper, Pi Water launcher and D04 hardware
+admission are unchanged. Never use a rehearsal receipt on LC-001.
+
 ### Dry regulator rehearsal boundary
 
 The [HIL-9A profiles](../tools/qualification/hil/README.md#dry-regulator-rehearsals)

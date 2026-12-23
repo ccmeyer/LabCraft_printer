@@ -15,6 +15,12 @@ from .batch import require
 from .d04_capture import Collector
 
 
+def _check_port(raw):
+    require(raw.is_open is True and raw.name == raw.port == PORT and raw.baudrate == 115200
+            and raw.exclusive is True and raw.timeout == .1 and raw.write_timeout == .25,
+            "Unexpected D04 serial connection")
+
+
 class ApplicationLink(QObject):
     """One disposable controller, its reader and one guarded serial stream."""
 
@@ -171,6 +177,7 @@ class ApplicationMachine(mcu.Machine):
         self._factory = serial_factory
         self._link = self._worker = None
         self.status_dispatch = False
+        self._open_attempted = False
 
     def _reader_dispatch_ready(self, *, require_empty_buffer=False, snapshot=None):
         if self.status_dispatch and not require_empty_buffer and snapshot is None:
@@ -210,21 +217,49 @@ class ApplicationMachine(mcu.Machine):
 
     def _open_water(self, port, baud, **options):
         link, worker = self._link, self._worker
-        require(link is not None and not link._spent and port == PORT and baud == 115200
-                and options == dict(exclusive=True, timeout=0.1), "Unexpected D04 serial request")
-        worker.check()
+        require(link is not None and not link._spent and not self._open_attempted
+                and port == PORT and baud == 115200 and options == dict(exclusive=True, timeout=.1),
+                "Unexpected D04 serial request")
+        self._open_attempted = True
         geometry = link.capture.collector.geometry
-        require(link.controller.machine is self and self.model is link.controller.model
-                and link.controller.machine_data_paths.machine_uuid == geometry.machine_uuid,
-                "D04 machine identity changed")
-        d04.check_fixture(link.controller)
-        geometry.check_model(link.controller)
-        worker.check()
-        raw = self._factory(port, baud, **options)
+        raw = None
+
+        def check():
+            require(link is self._link and worker is self._worker and link.controller.machine is self
+                    and self.model is link.controller.model and not link.capture.collector.failure
+                    and link.controller.machine_data_paths.machine_uuid == geometry.machine_uuid,
+                    "D04 machine identity changed")
+            if worker.confirmations is not None:
+                worker.confirmations.check_open()
+            else:
+                require(not self.status_dispatch and not hasattr(self, "development"),
+                        "Missing D04 fixture confirmation")
+                d04.check_fixture(link.controller)
+                geometry.check_model(link.controller)
+            worker.check()
+
+        def attach():
+            nonlocal raw
+            check()
+            raw = self._factory(port, baud, **options, write_timeout=.25)
+            _check_port(raw)
+            check()
+            link.bind(raw, transmit)
+
+        def transmit(frame, write):
+            def checked_write(data):
+                require(link._port is raw, "D04 port replaced")
+                _check_port(raw)
+                return write(data)
+            return worker.transmit(frame, checked_write)
+
+        # Commit no new authority. Serialize the sole open with revocation,
+        # rechecking contact and the original fixture before any reader starts.
         try:
-            link.bind(raw, worker.transmit)
+            worker.permit.write(attach)
         except BaseException:
-            raw.close()
+            if raw is not None:
+                raw.close()
             raise
         return link
 

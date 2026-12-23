@@ -14,7 +14,7 @@ from test_hil_d04_development import Journey, configured, prepare
 from test_hil_d04_qualification import Bench, archive, contact, image
 from tools import pi_hil_session as hil
 from tools.qualification.hil import d04_attended, d04_channel as channel, d04_development
-from tools.qualification.hil import d04_geometry, d04_simulation, exit_evidence, inhibited
+from tools.qualification.hil import d04_geometry, exit_evidence, inhibited
 
 
 class Events:
@@ -38,12 +38,13 @@ def run_child(pipe, status, folder, image_build, interrupt, feedback):
     # Only the Pi boot and time source are simulated. The OS identifies the parent.
     inhibited.hil = SimpleNamespace(hil_clock=monotonic, hil_boot_id=lambda: "mock-host")
     if feedback:
+        import Machine_FreeRTOS as mcu
         from hil_water_port import WaterPort
         from test_hil_d04_feedback import feedback_peer
         port = WaterPort()
     else:
         port = ThreadPort()
-    with pipe, d04_development.bootstrap(status, folder, serial_factory=lambda *a, **kw: port) as app:
+    with pipe, d04_development.bootstrap(status, folder, serial_factory=port.open_fake) as app:
         identity = prepare(app)
         pending = app.context.paths.metadata_root / "rack-transfer.pending"
         if feedback:
@@ -82,7 +83,13 @@ def run_child(pipe, status, folder, image_build, interrupt, feedback):
 
             try:
                 if feedback:
-                    recording = peer.run(worker, grant, result, confirm)
+                    recording = channel.run_water(pipe, worker, peer, grant, result, confirm)
+                    if recording is None:
+                        assert not port.is_open and not peer.link.reader.isRunning()
+                        assert worker.writes == len(port.writes)
+                        assert not any(frame[2] in (mcu.GOODBYE, mcu.CMD_MAP["GRIPPER_OFF"])
+                                       for frame in port.writes)
+                        return
                 else:
                     worker.connect(peer, grant, result, app, confirm)
                     recording = peer.exercise(peer.qtbot, reopen)
@@ -95,15 +102,6 @@ def run_child(pipe, status, folder, image_build, interrupt, feedback):
     qt.processEvents()
 
 
-class ProcessTrial(d04_attended.Attended):
-    def collect(self, owner, bench, result, watch, token):
-        peer = self.supervisor
-        recording = peer.collect(owner, self.grant, result, token, watch)
-        bench.peer = SimpleNamespace(capture=peer, sent=peer.sent)
-        bench.app = lambda watch: recording
-        d04_simulation.Rehearsal.service(self, owner, bench, result, watch)
-
-
 @pytest.mark.parametrize("interrupt", [False, True])
 def test_bound_worker(configured, image, tmp_path, interrupt):
     exercise_worker(configured, image, tmp_path, interrupt, answer)
@@ -114,7 +112,8 @@ def test_feedback_worker(configured, image, tmp_path, interrupt):
     exercise_worker(configured, image, tmp_path, interrupt, answer, feedback=True)
 
 
-def exercise_worker(configured, image, tmp_path, interrupt, confirm, *, expect_stop=False, feedback=False):
+def exercise_worker(configured, image, tmp_path, interrupt, confirm, *, expect_stop=False, feedback=False,
+                    port_idle=None, inspected=False):
     """Run only against a disposable development store and the in-memory peer."""
     from pathlib import Path
 
@@ -130,11 +129,8 @@ def exercise_worker(configured, image, tmp_path, interrupt, confirm, *, expect_s
         geometry = d04_geometry.Geometry(**channel.freeze(ready["geometry"]))
         selected = configured["pi"]["development_machine_data"]["selected"]
         assert geometry.machine_uuid == selected["machine_uuid"] and geometry.store_id == selected["store_id"]
-        trial = ProcessTrial(geometry, clock=monotonic)
-        trial.grant["development"] = ready["identity"]
-        if hasattr(confirm, "review"):
-            trial.grant["reviewer"] = confirm.reviewer
-        trial.supervisor = supervisor = channel.Supervisor(process, parent, confirm)
+        supervisor = channel.Supervisor(process, parent, confirm, port_idle=port_idle)
+        trial = d04_attended.Supervised(geometry, clock=monotonic, supervisor=supervisor, development=ready["identity"])
         bench = Bench(image, geometry)
         bench.contact_owner = contact
         bench.safe_to_reset = lambda: supervisor.completed and process.exitcode == 0
@@ -146,7 +142,23 @@ def exercise_worker(configured, image, tmp_path, interrupt, confirm, *, expect_s
             assert row[:2] == (os.getpid(), process.pid) and row[0] != row[1]
             assert not db.execute("SELECT * FROM dfu_permits").fetchall()
         markers = list(Path(selected["path"]).glob("machines/*/metadata/rack-transfer.pending"))
-        if expect_stop:
+        if port_idle is not None and not interrupt:
+            assert process.exitcode == 0 and not supervisor.completed, report
+            assert report["status"] == "failed" and not report["admitted"] and "service" not in report
+            assert "Operator stopped" in report["stop"] and row[2] in ("stopped", "interrupted"), report
+            assert report["recovery"]["verified"] is inspected and ("restore" in bench.calls) is inspected
+            assert ("inspection" in report) is inspected
+            if inspected:
+                assert journal["state"] == "closed" and row[2] == "interrupted"
+                assert [r["stage"] for r in journal["requests"]] == ["candidate", "restore"]
+                hil.hil_require_idle(trial.folder)
+            else:
+                assert journal["state"] == "recovery-required"
+                with pytest.raises(hil.HilMachineBusy):
+                    hil.hil_require_idle(trial.folder)
+            from shutil import copyfile
+            copyfile(trial.folder / "sessions.sqlite", tmp_path / "stopped.sqlite")
+        elif expect_stop:
             assert not interrupt and row[2] == "claimed" and journal["report"]["status"] == "failed"
             assert "restore" not in bench.calls and "service" not in report
             with pytest.raises(hil.HilMachineBusy):

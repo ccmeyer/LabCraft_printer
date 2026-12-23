@@ -6,6 +6,7 @@ from hashlib import sha256
 import json
 import secrets
 import sqlite3
+from types import SimpleNamespace
 
 from . import d04_confirmations, d04_inspection, d04_qualification as water, d04_session, d04_simulation
 from . import exit_evidence, inhibited, inhibited_evidence
@@ -228,3 +229,33 @@ class Attended(d04_simulation.Rehearsal):
                     (result["service"], owner.id, digest(_binding(self.grant, result))))
                 require(changed.rowcount == 1, "Missing D04 rack hold")
         return True
+
+
+class Supervised(Attended):
+    """Replay a spawned Water worker in the same disposable owner and rack hold."""
+
+    def __init__(self, geometry, *, clock, supervisor, development):
+        super().__init__(geometry, clock=clock)
+        self.supervisor = supervisor
+        self.grant["development"] = development
+        if hasattr(supervisor.confirm, "review"):
+            self.grant["reviewer"] = supervisor.confirm.reviewer
+        if supervisor.port_idle is not None:
+            require("reviewer" in self.grant and callable(supervisor.port_idle)
+                    and callable(getattr(supervisor.confirm, "inspect", None)),
+                    "Missing D04 inspection observer")
+            self.grant["stop_review"] = True
+
+    def collect(self, owner, bench, result, watch, token):
+        peer = self.supervisor
+        try:
+            recording = peer.collect(owner, self.grant, result, token, watch)
+        except Exception:
+            if peer.stopped is not None:
+                self.link = peer.stopped
+                bench.peer = SimpleNamespace(link=self.link)
+                self.inspect_stop = lambda prompt: peer.review_stop(owner, watch, prompt)
+            raise
+        bench.peer = SimpleNamespace(capture=peer, sent=peer.sent)
+        bench.app = lambda watch: recording
+        d04_simulation.Rehearsal.service(self, owner, bench, result, watch)
