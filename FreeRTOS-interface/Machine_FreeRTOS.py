@@ -4904,10 +4904,17 @@ class CommandQueue(QObject):
 @dataclass
 class _OperatorPause:
     """Local dispatch hold, independent of gripper and queue-recovery gates."""
+    generation: str | None = None
     resume_ns: int | None = None
     drain_before_status: bool = False
     released_ns: int | None = None
     continue_array: Callable[[], None] | None = None
+    tracked_well: tuple[int, str] | None = None
+    depth_ns: int | None = None
+    active_ns: int | None = None
+
+    def reset_feedback(self):
+        self.released_ns = self.depth_ns = self.active_ns = None
 
 
 @dataclass
@@ -5049,6 +5056,7 @@ class Machine(QObject):
         self._idle_dispense_frontier = None
         self._idle_dispense_at_ns = 0
         self._pending_dispense = None
+        self._completing_dispense = None
         self._last_verified_dispense = None
         self._last_cleared_dispense = None
         self._dispense_review = None
@@ -7694,7 +7702,13 @@ class Machine(QObject):
         elif cmd.dispense_verified:
             # Replay only the four matching counters verified before deferral.
             seq = cmd.command_number
-            self.update_command_numbers(seq, seq, seq, seq)
+            # A nested Qt event during the credit callback can deliver Resume
+            # feedback before the controller registers the continuation.
+            self._completing_dispense = cmd
+            try:
+                self.update_command_numbers(seq, seq, seq, seq)
+            finally:
+                self._completing_dispense = None
 
     def _observe_dispense_result(self, data, motion):
         """Process evidence before fault handling can retire the local queue.
@@ -8544,10 +8558,13 @@ class Machine(QObject):
             # A write/flush error cannot prove the MCU didn't receive Pause.
             previous = self._operator_pause
             self._operator_pause = _OperatorPause(
-                continue_array=previous.continue_array if previous else None)
+                generation=getattr(self.reader, "generation", None),
+                continue_array=previous.continue_array if previous else None,
+                tracked_well=previous.tracked_well if previous else None)
         pause = self._operator_pause
         if pause and command.command_type == "RESUME":
-            pause.resume_ns = pause.released_ns = None
+            pause.resume_ns = None
+            pause.reset_feedback()
         if rack and command in rack.commands:
             command.rack_attempted = True  # A failed flush cannot disprove transmission.
         try:
@@ -9255,11 +9272,32 @@ class Machine(QObject):
                 and state["processed_count"] == state["frame_count"]
                 and age is not None and age < self._mcu_response_timeout_ms)
 
-    def defer_array_until_resumed(self, continuation):
+    def defer_array_until_resumed(self, continuation, *, tracked_well=None):
         """Hold only the next planning step. Receipt settlement must keep running."""
         if not self._operator_pause:
             return False
         self._operator_pause.continue_array = continuation
+        self._operator_pause.tracked_well = tracked_well
+        return True
+
+    def _observe_resumed_well(self, pause, cmd, data, received):
+        """Both alternating reports must independently describe the same retired dispense."""
+        if (pause.generation is None or data.get("__host_rx_generation") != pause.generation
+                or cmd.dispense_reader_generation != pause.generation
+                or data.get("Pause_after_seq32") != 0
+                or (pause.released_ns is not None and received < pause.released_ns)
+                or any(type(data.get(k)) is not int or data[k] != cmd.command_number
+                       for k in ("Current_command", "Last_completed", "Last_retired", "Last_accepted"))):
+            return False
+        if "cmd_depth" in data:
+            if not self._regulator_queue_empty(data) or "print_active" in data or "refuel_active" in data:
+                return False
+            pause.depth_ns = received
+        else:
+            if (not all(type(data.get(k)) is int for k in "XYZ")
+                    or data.get("print_active") != 1 or data.get("refuel_active") != 1):
+                return False
+            pause.active_ns = received
         return True
 
     def _observe_operator_resume(self, data, now_ns):
@@ -9271,17 +9309,25 @@ class Machine(QObject):
         received = data.get("__host_rx_monotonic_ns")
         if received is None and not isinstance(self.reader, SerialReader):
             received = now_ns  # Direct status delivery in simulated compositions.
-        pause.released_ns = None
-        if pause.continue_array and self._last_verified_dispense:
-            # A stale frontier cannot authorize planning past the credited well.
+        if (type(received) is not int or not pause.resume_ns < received <= now_ns
+                or data.get("Transport_paused") != 0 or data.get("Pause_watermark_reached") != 0
+                or data.get("Last_accepted") != self._session_accepted):
+            pause.reset_feedback()
+            return
+        # A terminal frame can arrive before the reader drains and credits
+        # the paused well. Collect its evidence on either side of that credit.
+        if self._pending_dispense or self._completing_dispense or pause.tracked_well:
+            cmd = self._pending_dispense or self._completing_dispense or self._last_verified_dispense
+            if not cmd or not self._observe_resumed_well(pause, cmd, data, received):
+                pause.reset_feedback()
+                return
+        elif pause.continue_array and self._last_verified_dispense:
             seq = self._last_verified_dispense.command_number
             if any(type(data.get(k)) is not int or data[k] < seq
                    for k in ("Current_command", "Last_completed", "Last_retired")):
+                pause.reset_feedback()
                 return
-        if (received is not None and pause.resume_ns < received <= now_ns
-                and data.get("Transport_paused") == 0 and data.get("Pause_watermark_reached") == 0
-                and data.get("Last_accepted") == self._session_accepted):
-            pause.released_ns = received
+        pause.released_ns = received
 
     def _operator_resume_ready(self, pause):
         if pause.resume_ns is None:
@@ -9294,9 +9340,26 @@ class Machine(QObject):
             pause.resume_ns = now
             pause.drain_before_status = False
             return False
-        return (pause.released_ns is not None
-                and now - pause.released_ns < self._mcu_response_timeout_ms * 1_000_000
-                and (not state or (state["last_rejection_ns"] or 0) < pause.released_ns))
+        # Resume itself bypasses the queue. Let a suspended dispense finish
+        # and save its receipt without dropping the hold on its successor.
+        if self._pending_dispense or self._completing_dispense:
+            return False
+        proof = pause.released_ns
+        if pause.tracked_well:
+            cmd = self._last_verified_dispense
+            mm = self.model.machine_model
+            if (not cmd or not cmd.dispense_verified or cmd.dispense_conflict
+                    or (cmd.command_number, cmd.kwargs.get("execution_intent_id")) != pause.tracked_well
+                    or not self.supports_dispense_results or cmd.param3 != self._regulator_session
+                    or cmd.command_number != self._session_accepted
+                    or not state or state["generation"] != pause.generation
+                    or pause.depth_ns is None or pause.active_ns is None
+                    or not getattr(mm, "regulating_print_pressure", False)
+                    or not getattr(mm, "regulating_refuel_pressure", False)):
+                return False
+            proof = min(pause.depth_ns, pause.active_ns)
+        return (proof is not None and 0 <= now - proof < self._mcu_response_timeout_ms * 1_000_000
+                and (not state or (state["last_rejection_ns"] or 0) < proof))
 
     def pump_send_queue(self):
         """

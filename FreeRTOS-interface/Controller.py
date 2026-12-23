@@ -12070,15 +12070,22 @@ class Controller(QObject):
             # intent or final park), keeping Stop After Well on this boundary.
             def continue_array():
                 if (context is self._array_context and self.get_array_run_state() == "running"
+                        and context.get("paused_completed_seq32") == completed["dispense_seq32"]
                         and context.get("finalize_reason") is None
                         and context.get("plate_generation") == getattr(self.model, "_plate_generation", None)):
                     context.pop("paused_completed_seq32", None)
                     self._advance_after_array_well(context, stock_id)
 
             defer = getattr(self.machine, "defer_array_until_resumed", None)
-            if callable(defer) and defer(continue_array) is True:
-                context["paused_completed_seq32"] = completed["dispense_seq32"]
-                return
+            if callable(defer) and getattr(self.machine, "_operator_pause", None):
+                # Decide before planning motion or opening the next intent. A
+                # final park has no next dispense to authorize.
+                tracked_well = None
+                if execution_intent_id and self._get_next_unplanned_array_well(context) is not None:
+                    tracked_well = (completed["dispense_seq32"], execution_intent_id)
+                if defer(continue_array, tracked_well=tracked_well) is True:
+                    context["paused_completed_seq32"] = completed["dispense_seq32"]
+                    return
         self._advance_after_array_well(context, stock_id)
 
     def _advance_after_array_well(self, context, stock_id):

@@ -7,9 +7,11 @@ import Machine_FreeRTOS as mfr
 import View
 from Controller import Controller
 from ExecutionResumeStore import load_execution_resume
+from Model import MachineModel, Model
 from test_command_queue import _deliver_queue_ack
 from test_dispense_receipt_conflict import FULL, SIX, trial
-from test_recovery_reader_boundaries import _ack, _clear, _idle, _status, feed
+from test_execution_dispense_recovery import _open
+from test_recovery_reader_boundaries import _ack, _clear, _frame, _idle, _status, _tlv, feed
 from test_regulator_motion_recovery import _outcome, _terminal, machine
 from test_view_pause_actions import _make_main_window
 
@@ -23,6 +25,7 @@ def array(trial, feed):
     ctrl.expected_position = dict(X=1000, Y=2000, Z=300)
     ctrl.set_absolute_coordinates = Controller.set_absolute_coordinates.__get__(ctrl)
     mm = ctrl.model.machine_model
+    mm.regulating_refuel_pressure = True
     mm.pause_commands.side_effect = lambda: setattr(mm, "paused", True)
     mm.resume_commands.side_effect = lambda: setattr(mm, "paused", False)
     trial.board._write_frame.reset_mock()
@@ -44,8 +47,23 @@ def assert_held(array):
     assert len(array.sends) == 1
 
 
+def feedback(chunk, *, active=(1, 1), paused=False, finished=True, repeat=True, session=123):
+    raw = _status(_outcome(session=session), chunk, completed=42 if finished else 41,
+                  position=(1000, 2000, 300), paused=paused,
+                  receipt_field=None if finished and repeat else b"")
+    if chunk == 0:
+        return raw
+    tags = mfr.parse_tlvs(raw[3:-2])
+    for key, value in zip((0x40, 0x41), active):
+        if value is None:
+            del tags[key]
+        else:
+            tags[key] = value.to_bytes(2, "little")
+    return _frame(raw[2:3] + b"".join(_tlv(k, v) for k, v in tags.items()))
+
+
 def released(chunk=0):
-    return _status(FULL, chunk, receipt_field=b"")
+    return feedback(chunk, repeat=False)
 
 
 def assert_continued(array):
@@ -54,6 +72,220 @@ def assert_continued(array):
     intent, = load_execution_resume(array.em.execution_resume_file_path).intents
     assert intent.command_seq32 == 44 and intent.well_id != "A1"
     assert writes(array)[-2:] == [(mfr.CMD_MAP["ABSOLUTE_XY"], 43), (mfr.CMD_MAP["DISPENSE"], 44)]
+
+
+@pytest.fixture
+def live_array(array):
+    """Run status through the real model, including regulation before completion."""
+    ctrl, board = array.ctrl, array.board
+    mm = ctrl.model.machine_model = MachineModel()
+    mm.machine_connected = mm.motors_enabled = mm.motors_homed = True
+    mm.update_regulation_state(True, True)
+    ctrl.model.droplet_camera_model = Mock()
+    ctrl.model.machine_state_updated = Mock()
+    ctrl.model.update_state = Model.update_state.__get__(ctrl.model)
+    board.status_updated.disconnect()  # Replace the fixture's counters-only delivery.
+    board.status_updated.connect(ctrl.handle_status_update)
+    mm.command_numbers_updated.connect(lambda: board.update_command_numbers(*mm.get_command_numbers()))
+    return array
+
+
+def paused_well(t, feed, *, finished=True):
+    assert t.ctrl.pause_commands()
+    for part in (0, 1):
+        feed(feedback(part, active=(0, 0), paused=True, finished=finished))
+    mm = t.ctrl.model.machine_model
+    assert not mm.regulating_print_pressure and not mm.regulating_refuel_pressure
+    if finished:
+        assert_held(t)
+    else:
+        assert not t.credits
+        intent, = load_execution_resume(t.em.execution_resume_file_path).intents
+        assert (intent.well_id, intent.command_seq32) == ("A1", 42)
+    assert t.ctrl.resume_commands()
+
+
+def assert_no_next(t):
+    assert_held(t)
+    assert writes(t) == [(mfr.CMD_MAP["PAUSE"], 0), (mfr.CMD_MAP["RESUME"], 0)]
+    assert not t.ctrl.error_occurred_signal.calls
+
+
+@pytest.mark.parametrize("first", [0, 1], ids=["depth", "position"])
+@pytest.mark.parametrize("burst", [False, True], ids=["separate", "split"])
+@pytest.mark.parametrize("finished", [True, False], ids=["retired", "suspended"])
+def test_resume_waits_for_matching_active_well_feedback(live_array, feed, first, burst, finished):
+    t = live_array
+    paused_well(t, feed, finished=finished)
+    if not finished:
+        # The suspended command can finish after Resume. No new intent or TX.
+        for part in (0, 1):
+            feed(feedback(part, finished=False))
+        assert len(writes(t)) == 2 and not t.credits
+        assert load_execution_resume(t.em.execution_resume_file_path).intents[0].well_id == "A1"
+    a, b = feedback(first), feedback(1-first)
+    if burst:
+        assert feed(a + b) > 0
+        assert len(writes(t)) == 2
+        if finished:
+            assert_no_next(t)
+        assert feed() == 0
+    else:
+        feed(a)
+        assert_no_next(t)
+        feed(b)
+    assert_continued(t)
+    for chunk in (0, 1):
+        feed(feedback(chunk))
+    assert len(writes(t)) == 4 and not t.ctrl.error_occurred_signal.calls
+    assert_continued(t)
+    _, loaded = _open(t.factory, t.em)
+    saved = load_execution_resume(loaded.execution_resume_file_path)
+    assert loaded.progress_data["A1"]["reagents"][t.sid]["added_droplets"] == 10
+    assert loaded.progress_data["B1"]["reagents"][t.sid]["added_droplets"] == 0
+    assert [(i.well_id, i.command_seq32) for i in saved.intents] == [("B1", 44)]
+
+
+def test_resumed_dispense_retires_once_and_reopens_complete(live_array, feed):
+    t = live_array
+    paused_well(t, feed)
+    feed(feedback(0))
+    assert_no_next(t)
+    feed(feedback(1))
+    assert_continued(t)
+    t.ctrl._enqueue_array_finalize = Mock()
+    for part in (0, 1, 0):
+        feed(_status(_outcome(seq=44), part, completed=44, position=(1100, 2000, 300)))
+    assert t.credits == [("A1", t.sid, 10), ("B1", t.sid, 10)] and len(writes(t)) == 4
+    t.ctrl._enqueue_array_finalize.assert_called_once_with("completed")
+    _, reopened = _open(t.factory, t.em)
+    assert not load_execution_resume(reopened.execution_resume_file_path).intents
+    assert [reopened.progress_data[w]["reagents"][t.sid]["added_droplets"] for w in ("A1", "B1")] == [10, 10]
+
+
+@pytest.mark.parametrize("active", [(0, 0), (0, 1), (1, 0), (1, None), (None, 1), (1, 2)])
+def test_inactive_or_missing_regulator_never_authorizes_a_move(live_array, feed, active):
+    t = live_array
+    paused_well(t, feed)
+    feed(feedback(1, active=active))
+    feed(feedback(0))
+    assert_no_next(t)
+    feed(feedback(1))
+    assert_continued(t)
+
+
+@pytest.mark.parametrize("change", [
+    "prior", "wrong_session", "old_reader", "replacement_reader", "missing_coordinate",
+    "unmatched_frontier", "nonempty", "paused", "different_command", "repaused",
+    "model_inactive", "regulator_fault", "disconnect", "clear", "conflict",
+])
+def test_no_mixed_resume_evidence(live_array, feed, change):
+    t = live_array
+    board, ctrl = t.board, t.ctrl
+    paused_well(t, feed)
+    feed(feedback(0))
+    assert_no_next(t)
+    position = mfr.parse_tlv_payload(feedback(1)[3:-2])
+    stamp = board.reader.stamp_frame
+    if change == "prior":
+        stamp(position, "status", board._operator_pause.resume_ns - 1)
+        board.update_status(position)
+    elif change == "wrong_session":
+        feed(feedback(1, session=124))
+    elif change == "old_reader":
+        mfr.SerialReader(board.ser).stamp_frame(position, "status")
+        board.update_status(position)
+    elif change == "replacement_reader":
+        board.reader = mfr.SerialReader(board.ser)
+        for part in (0, 1):
+            data = mfr.parse_tlv_payload(feedback(part)[3:-2])
+            board.reader.stamp_frame(data, "status")
+            board.update_status(data)
+    elif change in ("missing_coordinate", "unmatched_frontier"):
+        if change == "missing_coordinate":
+            del position["Z"]
+        else:
+            position["Last_retired"] -= 1
+        stamp(position, "status")
+        board.update_status(position)
+    elif change == "nonempty":
+        _idle(board, t.seq, cmd_depth=1)
+        feed(feedback(1))
+    elif change == "paused":
+        feed(feedback(1, paused=True))
+        feed(feedback(1))
+    elif change == "different_command":
+        board._last_verified_dispense.kwargs["execution_intent_id"] = "other-intent"
+        feed(feedback(1))
+    elif change == "repaused":
+        assert ctrl.pause_commands() and ctrl.resume_commands()
+        feed(feedback(1))
+        assert_held(t)
+        feed(feedback(0))
+        assert_continued(t)
+        return
+    elif change == "model_inactive":
+        board.status_updated.connect(lambda _: ctrl.model.machine_model.update_regulation_state(True, False))
+        feed(feedback(1))
+    elif change == "regulator_fault":
+        fault = _terminal(seq=t.seq + 1, completed=t.seq, fault=True)
+        stamp(fault, "status")
+        board.update_status(fault)
+        assert board.regulator_motion_fault
+        feed(feedback(1))
+    elif change == "disconnect":
+        board._block_dispatch_for_disconnect()
+        feed(feedback(1))
+    elif change == "clear":
+        _clear(t, feed)
+        feed(feedback(1))
+    elif change == "conflict":
+        feed(_status(SIX, 1))
+        assert board._transport_fault_report
+    board.pump_send_queue()
+    assert len(t.sends) == 1 and t.credits == [("A1", t.sid, 10)]
+    saved = load_execution_resume(t.em.execution_resume_file_path)
+    if change == "conflict":
+        disputed, = saved.intents
+        assert disputed.well_id == "A1" and not disputed.can_credit
+        assert {r.print_completed for r in disputed.dispense.observations} == {6, 10}
+    else:
+        assert not saved.intents
+    assert not any(code in (mfr.CMD_MAP["ABSOLUTE_XY"], mfr.CMD_MAP["DISPENSE"])
+                   for code, _ in writes(t))
+
+
+@pytest.mark.parametrize("first", [0, 1])
+def test_fresh_second_half_cannot_rejuvenate_expired_resume_feedback(live_array, feed, first, monkeypatch):
+    t = live_array
+    paused_well(t, feed)
+    feed(feedback(first))
+    real_clock = mfr.time.monotonic_ns
+    offset = t.board._mcu_response_timeout_ms * 1_000_000
+    monkeypatch.setattr(mfr.time, "monotonic_ns", lambda: real_clock() + offset)
+    feed(feedback(1 - first))
+    assert_no_next(t)
+    feed(feedback(first))
+    assert_continued(t)
+
+
+def test_resume_status_during_completion_cannot_bypass_next_well_hold(live_array, feed):
+    t = live_array
+    credit = t.ctrl._record_array_progress
+
+    def nested_delivery(**kwargs):
+        result = credit(**kwargs)
+        # A nested dialog can process reader events before the controller
+        # has registered its next-well continuation.
+        assert t.ctrl.pause_commands() and t.ctrl.resume_commands()
+        feed(feedback(0))
+        return result
+
+    t.ctrl._record_array_progress = nested_delivery
+    feed(feedback(0))
+    assert_no_next(t)
+    feed(feedback(1))
+    assert_continued(t)
 
 
 @pytest.mark.parametrize("when", ["before_confirmation", "confirmed", "between_chunks", "after_receipt"])
@@ -116,6 +348,8 @@ def test_failed_controls_and_repause_cannot_release_next_well(array, feed):
     assert_held(array)
     assert ctrl.resume_commands()
     feed(released())
+    assert_held(array)
+    feed(released(1))
     assert_continued(array)
 
 
@@ -144,6 +378,8 @@ def test_resume_cannot_use_a_preexisting_partial_status_or_a_stale_callback(arra
     feed(released() + b"\x00")  # Damaged suffix in the same read.
     assert_held(array)
     feed(released(1))
+    assert_held(array)
+    feed(released())
     assert_continued(array)
 
 
@@ -252,6 +488,8 @@ def test_ui_pause_write_failure_then_completion_in_pause_dialog(array, feed, mon
     assert not mm.paused
     assert_held(array)
     feed(released(1))
+    assert_held(array)
+    feed(released())
     assert_continued(array)
 
 

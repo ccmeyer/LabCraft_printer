@@ -199,6 +199,16 @@ During an active print array, `Finish Current Well and Stop` resumes only
 through the frozen current-well boundary, clears confirmed look-ahead work,
 parks and leaves the experiment resumable. `Keep Paused` is the safe default.
 
+After ordinary `Resume`, a suspended tracked dispense can finish. If a
+well finishes during Pause, the app still saves its verified count once.
+Before moving to the next well or creating its intent, the app waits for
+two fresh reports on the same connection. Both must show the completed
+command with transport unpaused. One confirms an empty queue and the
+other reports XYZ and both regulators active. Either can arrive first.
+Missing or inconsistent feedback keeps the next well on hold. Do not
+retry the print or assume that a Resume request proves pressure recovery.
+The normal Pause, stop and recovery controls remain available.
+
 When Resume finds an interrupted coordinated XY command already terminal at
 its exact retained endpoint, firmware retires that command without waiting for
 one-shot completion bits that may have been consumed during Pause. During an
