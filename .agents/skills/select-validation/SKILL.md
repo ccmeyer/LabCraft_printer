@@ -6,12 +6,13 @@ description: Choose proportionate LabCraft tests for a change, decide whether si
 # Choose evidence for the specific claim
 
 1. Identify what could break and the smallest observable result that would reveal it. Use the [test selection table](../../../AGENTS.md#choose-tests-by-consequence). Distinguish a local iteration, integration of interacting changes and a release to users.
-2. Pick the closest existing check. If execution is requested or part of the implementation, run it. If asked for a plan, provide the command and the condition for expanding it. Stop expanding once the evidence answers the question.
+2. Pick the [closest existing check](../../../docs/repo_map.md#choose-an-existing-test). Run it for implementation or verification. When extracting code, run it before and after the move. If asked for a plan, provide the command and the condition for expanding it. Stop expanding once the evidence answers the question.
 
 | Question | Useful first check |
 | --- | --- |
 | Does a changed check reject corrupt data? | [Replay](../../../tools/qualification/hil/README.md#change-a-test) a known run and a controlled bad input. |
 | Does a user action reach the right state? | Select the relevant [Qt scenario](../../../docs/sil_virtual_workflow_operator_runbook.md#choosing-a-manual-lane). Inspect the actual control and its effect. |
+| Does a button send the right command and wait for the right reply? | Follow the [Qt and fake serial example](../../../tests/test_regulator_recovery_workflow.py). Check what is written, which reply permits progress and what stays blocked. |
 | Does a wrapper refuse unsafe input? | Use the existing fake transport and check for side effects. |
 | Can this candidate ship? | Reconcile the [release inventory](../../../docs/release_process.md#release-test-coverage), including opt-ins, skips and unavailable fixtures. |
 

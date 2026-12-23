@@ -20,10 +20,12 @@ with the [root decision table](../AGENTS.md#choose-tests-by-consequence).
 
 ## Trace a user action
 
-| Action | [View.py](../FreeRTOS-interface/View.py) | [Controller.py](../FreeRTOS-interface/Controller.py) and machine behavior |
+| Action | UI entry point in [View.py](../FreeRTOS-interface/View.py) or linked widget | [Controller.py](../FreeRTOS-interface/Controller.py) and machine behavior |
 | --- | --- | --- |
 | Connect | `request_machine_connect_change` emits `connect_machine_requested` | `connect_machine` selects the connection for the active composition. |
 | Home | `request_homing` and `home_requested` | `home_machine` checks rack, regulator and motion recovery. `home_motors` handles `HOME_Z`, `HOME_XY` and `HOME_PR_BOTH`. Command submission alone cannot establish a new position. |
+| Recover a regulator | The [recovery bar](../FreeRTOS-interface/regulator_recovery_bar.py) shows the fault and asks before each action. | `confirm_regulator_recovery` rechecks the snapshot. The machine owns the fault, queue-clear receipt and homing result. |
+| Return an interrupted load | [RackBox](../FreeRTOS-interface/rack_box.py) offers Review Rack, then return after verified Home. | `review_rack_transfer` and `return_reviewed_head` use the [transfer record](../FreeRTOS-interface/RackTransfer.py). Check the hold and inventory after cancellation and after return. |
 | Print | `start_print_array` checks the current run state and eligibility | `print_array` begins the workflow. Follow each well to its durable result. |
 | Stop After Well | On a running array, `start_print_array` calls `request_array_soft_stop` | Trace the soft-stop barrier before the next well. The [Qt driver](../tools/virtual_workflows/page_drivers.py) uses this control. |
 | Pause and resume | `pause_machine` presents the machine controls | `pause_commands` and `resume_commands` may act during a well. [Water feedback](../tools/qualification/hil/d04_feedback.py) exercises this boundary. See [pause and recovery](print_recovery.md#print-array-pause-and-queue-clear-safety). |
@@ -48,7 +50,29 @@ with the [root decision table](../AGENTS.md#choose-tests-by-consequence).
 
 ## Choose an existing test
 
-Use [Qt workflows](sil_virtual_workflow_operator_runbook.md) for visible
-behavior, [Python HIL](../tools/qualification/hil/README.md) for sequences and
-recorded evidence, [host tests](../firmware/AGENTS.md) for device logic and
-[guarded Pi procedures](pi_development.md) for physical observations.
+Start with the outcome a change could break. Pick the cheapest row that can
+show that outcome. Add another check only for a different risk.
+
+| What needs to work? | Where to start |
+| --- | --- |
+| Calculations, state and saved data | Test the rule directly, e.g. [execution plans](../tests/test_execution_plan.py). For writes, use a temporary store and check a failed write or [reopen after migration](../tests/test_legacy_execution_migration.py). |
+| One Qt control | Exercise its input or signal and observe the result. See [movement](../tests/test_movement_box.py), [board status](../tests/test_board_status_reset_banner.py), [pause](../tests/test_view_pause_actions.py), [XY recovery](../tests/test_xy_motion_recovery_dialog.py) and [rack calibration](../tests/test_rack_calibration_ui_workflow.py). |
+| Operator workflow | Explore the [interactive app](simulation.md#interactive-hardware-isolated-simulator) or repeat a [Qt workflow](sil_virtual_workflow_operator_runbook.md) with the simulated machine. The [two-stock run](../tests/system/test_virtual_workflow_multi_stock_composed.py) uses the actual rack controls. Check interrupted returns, saved holds and inventory in [rack transfers](../tests/test_rack_transfers.py). |
+| Commands and replies | For regulator recovery, [drive Qt with a fake serial port](../tests/test_regulator_recovery_workflow.py). Check a declined action, actual bytes, matching replies and the hold on stale or missing replies. Keep extra frame variants in [reader tests](../tests/test_recovery_reader_boundaries.py). This does not exercise MCU execution. |
+| Device behavior | Start with [firmware host tests](../firmware/AGENTS.md) or [recorded HIL evidence](../tools/qualification/hil/README.md). Use the [guarded Pi procedure](pi_development.md) for actual motion, pressure response or stack headroom. |
+| Release | Reconcile the [release inventory](release_process.md#release-test-coverage) against the exact application and firmware candidate. |
+
+For example, run all four regulator cases offline from the repository root.
+
+```powershell
+.\tools\run_worktree_tests.ps1 -PytestArgs @('-q', 'tests/test_regulator_recovery_workflow.py')
+```
+
+The component owner runs the same behavior checks before and after a move.
+Preserve assertions when changing an import, patch target or source inventory.
+Use [changed-path suggestions](sil_virtual_workflow_operator_runbook.md#choosing-a-manual-lane)
+as leads. A shared file can suggest unrelated workflows, and an empty list
+can still have a direct test above. When a workflow moves, update its
+[source areas](../tools/virtual_workflows/manifests/capability_coverage_v1.json).
+Coordinate edits to shared drivers and fixtures with one owner. Share setup
+once two real workflows need it. Recheck interactions when integrating.
