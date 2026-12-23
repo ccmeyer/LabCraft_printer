@@ -48,6 +48,8 @@ class FakeRackModel:
 
 
 class FakeMainWindow:
+    create_rack_calibration_dialog = View.MainWindow.create_rack_calibration_dialog
+
     def __init__(self, *, yes_no=None, choices=None):
         self.yes_no = list(yes_no or [])
         self.choices = list(choices or [])
