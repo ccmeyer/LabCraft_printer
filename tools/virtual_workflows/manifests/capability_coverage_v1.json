@@ -119,7 +119,7 @@
       "required_verification_layers": ["host_sil"],
       "active_scenario_ids": ["experiment_editor_create_finalize_v1"],
       "required_assertion_ids": ["experiment.editor_create_finalize"],
-      "related_source_areas": ["FreeRTOS-interface/View.py", "FreeRTOS-interface/Controller.py"],
+      "related_source_areas": ["FreeRTOS-interface/View.py", "FreeRTOS-interface/Controller.py", "FreeRTOS-interface/DesignSize.py"],
       "limitations": ["Coverage is limited to the tracked minimal two-well design and does not include prepared rename/refinalize."],
       "max_evidence_age_days": 2
     },
@@ -347,7 +347,7 @@
       "required_verification_layers": ["contract", "host_sil"],
       "active_scenario_ids": ["two_stock_csv_import_prepare_reload_v1"],
       "required_assertion_ids": ["experiment.two_stock_import_preview_reuse_exact"],
-      "related_source_areas": ["tools/virtual_workflows/actions.py", "tools/virtual_workflows/page_drivers.py", "tools/virtual_workflows/assertions.py"],
+      "related_source_areas": ["FreeRTOS-interface/DesignSize.py", "tools/virtual_workflows/actions.py", "tools/virtual_workflows/page_drivers.py", "tools/virtual_workflows/assertions.py"],
       "limitations": ["The compact tracked CSV proves preview, reuse, finalization, and inactive reload; terminal execution is covered by the paired-stock lifecycle."],
       "max_evidence_age_days": 2
     },

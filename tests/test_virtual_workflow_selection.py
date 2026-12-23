@@ -328,6 +328,13 @@ def test_array_state_suggests_terminal_completion_and_stock_exchange():
     }
 
 
+def test_design_sizing_suggests_editor_and_uploaded_row_workflows():
+    result = recommend_changed_paths(["FreeRTOS-interface/DesignSize.py"])
+    assert {"experiment_editor_create_finalize_v1", "two_stock_csv_import_prepare_reload_v1"} <= {
+        row["scenario_id"] for row in result["scenarios"]
+    }
+
+
 def test_changed_source_recommendations_reject_paths_outside_repo():
     with pytest.raises(SelectionError, match="outside the repository"):
         recommend_changed_paths([REPO_ROOT.parent / "outside-selection.py"])
