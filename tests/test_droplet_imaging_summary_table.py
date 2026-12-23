@@ -1743,6 +1743,56 @@ def test_characterization_table_prioritizes_columns_and_compacts_main_time(qapp)
     assert compact.rowCount() == 2
 
 
+@pytest.mark.parametrize("legacy_only", [False, True], ids=["exact-visible", "legacy-only"])
+def test_refresh_prefers_exact_selection_before_matching_fingerprint(
+    monkeypatch, qapp, tmp_path, legacy_only
+):
+    dialog, manager = _build_dialog(monkeypatch, qapp, tmp_path, [])
+    measurement = {
+        "run_id": "run-a",
+        "phase": "sweep",
+        "timestamp": "2026-08-17T10:00:00Z",
+        "pw_us": 1400,
+        "pressure_psi": 0.62,
+        "mean_nL": 10.0,
+        "valid": True,
+    }
+    rows = [
+        {
+            **measurement,
+            "process_run_id": "sweep-a",
+            "update_id": update_id,
+            "update_index": index,
+            "row_ordinal": 0,
+        }
+        for index, update_id in enumerate(("update-a", "update-b"))
+    ]
+    manager.get_characterization_summary_rows = lambda: [dict(row) for row in rows]
+    dialog.populate_summary_table()
+    dialog._select_summary_result_set("all")
+    qapp.processEvents()
+    first, second = _visible_summary_rows(dialog)
+    assert first["row_identity_key"] != second["row_identity_key"]
+    assert dialog._summary_row_fingerprint(first) == dialog._summary_row_fingerprint(second)
+    _select_visible_row(dialog, 1)
+    qapp.processEvents()
+    _, selected = dialog._selected_summary_row()
+    assert selected["row_identity_key"] == second["row_identity_key"]
+
+    if legacy_only:
+        rows = [{**measurement, "source_step_index": 0}]
+    dialog.populate_summary_table()
+    qapp.processEvents()
+
+    _, refreshed = dialog._selected_summary_row()
+    if legacy_only:
+        assert refreshed["source_step_index"] == 0
+        assert refreshed["row_identity_key"] != selected["row_identity_key"]
+    else:
+        assert refreshed["row_identity_key"] == selected["row_identity_key"]
+    dialog.deleteLater()
+
+
 def test_explicit_set_and_selected_candidate_survive_live_refresh(monkeypatch, qapp, tmp_path):
     dialog, manager = _build_dialog(monkeypatch, qapp, tmp_path, [])
 

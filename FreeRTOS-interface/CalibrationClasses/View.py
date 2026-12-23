@@ -15450,21 +15450,26 @@ class DropletImagingDialog(QtWidgets.QDialog):
         if self._summary_sort_column is not None:
             self._apply_summary_sort(self._summary_sort_column, self._summary_sort_order)
         if selected_identity or selected_fingerprint is not None:
+            row_to_select = None
             for proxy_row in range(self.summary_table_proxy_model.rowCount()):
                 proxy_index = self.summary_table_proxy_model.index(proxy_row, 0)
                 source_index = self.summary_table_proxy_model.mapToSource(proxy_index)
                 candidate = self.summary_table_model.raw_row_at(source_index.row()) or {}
-                same_identity = bool(
+                if (
                     selected_identity
                     and str(candidate.get("row_identity_key") or "") == selected_identity
-                )
-                same_fingerprint = bool(
-                    selected_fingerprint is not None
-                    and self._summary_row_fingerprint(candidate) == selected_fingerprint
-                )
-                if same_identity or same_fingerprint:
-                    self.summary_table.selectRow(proxy_row)
+                ):
+                    row_to_select = proxy_row
                     break
+                # Keep the first legacy match in case no exact identity is visible.
+                if (
+                    row_to_select is None
+                    and selected_fingerprint is not None
+                    and self._summary_row_fingerprint(candidate) == selected_fingerprint
+                ):
+                    row_to_select = proxy_row
+            if row_to_select is not None:
+                self.summary_table.selectRow(row_to_select)
         self.refresh_calibration_memory_recommendation()
         if diagnostics_enabled:
             self._record_droplet_capture_performance_marker(
