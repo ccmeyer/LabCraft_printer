@@ -1774,6 +1774,49 @@ preflight. Watch the Pi immediately for first Open, pickup and return.
 The display and application workers must exit before releasing the
 protected checkout. Verify returned access with the usual lock checks.
 
+### D04 Water Y Home recovery
+
+The Y coarse seek failed during D04 session `faf7bfef`. The operator saw
+no Y motion. The controller reported zero limit hits and latched a Home
+failure. Only the chat fixture decision was recorded. No first Open,
+pickup or well credit is verified. The Pi still has the candidate and
+a rack hold. Keep the failed result. This single-use recovery verifies
+the original debug log, experiment progress and audit, and preserves
+the previous inspection. It cannot qualify Y or authorize another Home.
+Do not use it after an Open, pickup, a changed decision, or uncertain clearance.
+
+Keep the same Pi checkout, bench reservation, helper, board and wiring.
+Do not sync a recovery controller onto the Pi. Keep applications, Chromium
+and viewers closed. The original operator must inspect the stationary machine
+and confirm drives inhibited, Water head in slot 1, empty gripper clear of
+the rack, ambient pressure, safe reset and venting. Keep the E-stop accessible
+and attend through release verification. Stop for the owner if uncertain.
+
+Use the clean, separately published recovery controller with the original
+Windows roundtrip report, a new UTC deadline within 45 minutes including
+ten minutes reserved for recovery, and the original operator's fresh name
+and confirmation. The single allowed confirmation is
+
+> I confirm LC-001 is stopped, drives inhibited, Water head in slot 1, gripper empty and clear, pressure ambient, reset and venting safe. I authorize v1.3.1 restoration and SAFE only
+
+```powershell
+.\tools\run_pi_development_firmware.ps1 -Action Restore-Released -BenchMode -Execute -PiHost $pi -SshIdentityFile $identity -RecoveryOf $originalReport -ReleasedTag v1.3.1 -PilotExpiresUtc $expires -Operator $operator -AttendedConfirmation $confirmation -OutputRoot $externalEvidence
+```
+
+Windows binds the exact receipt. The Pi checks its original nine journal
+rows, no later session or extra work, the two retired process IDs, verified
+boot and helper, idle UART and the installed state. In a single transaction
+the owner records the inspection, retires the claim and reserves only
+release recovery. Power loss or a failed restore requires further review.
+No new application connection, candidate, operator answer or print credit
+is created. Wired readback must match the original candidate before the
+release download. Verify the release flash, strict SAFE, journal reconciliation,
+restored access and final Status before any other action. Preserve both
+reports. Do not retry on uncertainty or edit state. To retire the recovery
+controller after verified closure, return to the integration worktree.
+Do not merge the single-session policy into production.
+
+
 ### Dry regulator rehearsal boundary
 
 The [HIL-9A profiles](../tools/qualification/hil/README.md#dry-regulator-rehearsals)

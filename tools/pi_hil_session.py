@@ -198,6 +198,93 @@ def hil_digest(value):
     return hashlib.sha256(raw).hexdigest()
 
 
+# One interrupted Water session. Y Home failed before first Open.
+# Fingerprints cover the original Windows receipt and the nine complete Pi rows.
+FIXTURE_STOP = "faf7bfef-377f-434d-84ee-4654d1432e15"
+FIXTURE_REPORT = "1a05639a99d4d55ca261c56084b0f0ee8e9acec0f24db20dac14e1fa53915379"
+FIXTURE_ROWS = "0523520678da81bafe68f707b394d4c1d1259f3f9e29306af09e56dcd00bc5f6"
+PRIOR_INSPECTION = "0a2c91b67ce58d0e36fb1d99425a1e5825f1c0a71ac6c895bc22968a878ff0d9"
+FIXTURE_CONFIRM = ("I confirm LC-001 is stopped, drives inhibited, Water head in slot 1, gripper empty "
+                   "and clear, pressure ambient, reset and venting safe. I authorize v1.3.1 restoration and SAFE only")
+
+
+def hil_fixture_inspection(conn, grant, boot, recovery, custody):
+    """Commit the inspection and retire the old claim only with the new recovery owner."""
+    req = grant["request"]
+    if (not conn.in_transaction or req.get("recovery_of") != FIXTURE_STOP
+            or req.get("action") != "restore-released" or req.get("bench_mode") is not True
+            or req.get("motion_recovery") is not True or req.get("fixture_recovery") is not True
+            or req.get("attended_confirmation") != FIXTURE_CONFIRM
+            or grant["restore_on_close"] is not True or grant["max_attempts"] != 1):
+        raise HilMachineBusy("Expected attended Water fixture restoration only")
+    tables = ("sessions", "requests", "dfu_permits", "lc001_readbacks", "lc001_watchdog_v1",
+              "inhibited_contact_v1", "inhibited_work_v1", "hil_rack_hold_v1", "d04_confirmation_v1")
+    rows = {}
+    for table in tables:
+        key = "id" if table == "sessions" else "session"
+        matches = conn.execute(f"SELECT * FROM {table} WHERE {key}=?", (FIXTURE_STOP,)).fetchall()
+        if len(matches) != 1:
+            raise HilMachineBusy("Missing or extra Water work")
+        rows[table], = matches
+    if (hil_digest(rows) != FIXTURE_ROWS or rows["sessions"][2] != boot
+            or rows["sessions"][5] != hil_digest(recovery)
+            or conn.execute("SELECT id FROM sessions ORDER BY rowid DESC LIMIT 1").fetchone() != (FIXTURE_STOP,)
+            or conn.execute("SELECT id FROM sessions WHERE state NOT IN ('closed','reconciled')").fetchall() != [(FIXTURE_STOP,)]
+            or rows["d04_confirmation_v1"][1] != "fixture" or not rows["d04_confirmation_v1"][3]
+            or rows["inhibited_work_v1"][8:] != ("claimed", None)
+            or rows["hil_rack_hold_v1"][2] is not None):
+        raise HilMachineBusy("Changed Water Home stop or recovery binding")
+    for name, in conn.execute("SELECT name FROM sqlite_master WHERE type='table'"):
+        if name not in tables:
+            quoted = '"' + name.replace('"', '""') + '"'
+            if (any(r[1].lower() == "session" for r in conn.execute(f"PRAGMA table_info({quoted})"))
+                    and conn.execute(f"SELECT 1 FROM {quoted} WHERE session=?", (FIXTURE_STOP,)).fetchone()):
+                raise HilMachineBusy("Additional Water session activity")
+    report = json.loads(rows["sessions"][-1])
+    water = report["attended_d04"]
+    prompt, answer = map(json.loads, rows["d04_confirmation_v1"][2:])
+    if (prompt.get("source") != "chat-readiness" or prompt["session"] != FIXTURE_STOP
+            or answer != dict(source="chat-readiness", challenge=hil_digest(prompt),
+                              operator=req["operator"], authority=prompt["authority"])
+            or water["work_grant"]["setup"] != dict(answer=answer, nonce=prompt["nonce"])
+            or "recording" in water or "retired" in water):
+        raise HilMachineBusy("Different Water setup or later activity")
+    original = water["work_grant"]["request"]
+    # Every path, printer, release, operator, controller and artifact must still match.
+    same = {k: v for k, v in original.items() if k not in
+            ("action", "attended_d04_id", "d04", "pilot_candidates", "pilot_expires_utc", "windows_transaction_id")}
+    if (any(req.get(k) != value for k, value in same.items()) or "pilot_candidates" in req
+            or "d04" in req or water["stop"] != "" or water["clearance"] != "unconfirmed"
+            or report["final_firmware_role"] != "development" or len(report["stages"]) != 1
+            or report["stages"][0]["status"] != "passed" or report["status"] != "failed"):
+        raise HilMachineBusy("Different installation or interrupted Water request")
+    for pid in rows["inhibited_work_v1"][4:6]:
+        try:
+            os.stat(f"/proc/{pid}")
+        except FileNotFoundError:
+            continue
+        raise HilMachineBusy("Original Water process still present")
+    uart = custody["uart"]
+    if (custody["boot"] != boot or custody["state"] != water["state"]
+            or uart != dict(boot_id=boot, idle=True, node=water["uart"][-1]["node"],
+                            port=original["port"], reservation=FIXTURE_STOP)):
+        raise HilMachineBusy("Changed Water custody, firmware or UART")
+    receipt = dict(session=FIXTURE_STOP, grant=hil_digest(grant), snapshot=FIXTURE_ROWS,
+                   recovery=req["windows_transaction_id"], operator=req["operator"], custody=custody)
+    # The first inspection already exists and belongs to a different, closed recovery.
+    if (not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='d04_fixture_inspection_v1'").fetchone()
+            or hil_digest(conn.execute("SELECT * FROM d04_fixture_inspection_v1").fetchall()) != PRIOR_INSPECTION):
+        raise HilMachineBusy("Missing or changed prior Water inspection")
+    conn.execute("INSERT INTO d04_fixture_inspection_v1 VALUES(?,?,?)",
+                 (FIXTURE_STOP, receipt["recovery"], json.dumps(receipt, sort_keys=True)))
+    retired = conn.execute("""UPDATE inhibited_work_v1 SET state='interrupted'
+        WHERE session=? AND state='claimed' AND receipt IS NULL""", (FIXTURE_STOP,))
+    clear = conn.execute("UPDATE hil_rack_hold_v1 SET clearance=? WHERE session=? AND clearance IS NULL",
+                         (hil_digest(receipt), FIXTURE_STOP))
+    if retired.rowcount != 1 or clear.rowcount != 1:
+        raise HilMachineBusy("Water inspection already spent")
+
+
 def _require_rack_clear(db):
     """An image match alone cannot resolve an interrupted rack transfer."""
     if (db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='hil_rack_hold_v1'").fetchone()
@@ -322,7 +409,7 @@ class PiHilSession:
     @classmethod
     @contextmanager
     def open(cls, root, session_id, grant, *, boot, clock, duration, reserve,
-             recovery_binding, recovery_only=False):
+             recovery_binding, recovery_only=False, fixture_custody=None):
         session_id = str(UUID(session_id))
         if not boot or not 0 < reserve < duration <= 2700:
             raise ValueError("invalid boot witness or session time budget")
@@ -351,6 +438,17 @@ class PiHilSession:
                 if previous[0] != hil_digest(grant):
                     raise RuntimeError("session ID is already bound to another request")
                 raise RuntimeError("session already exists; reconcile its original receipt")
+            if (conn.execute("SELECT 1 FROM sqlite_master WHERE name='d04_fixture_inspection_v1'").fetchone()
+                    and conn.execute("""SELECT 1 FROM d04_fixture_inspection_v1 i
+                        LEFT JOIN sessions s ON s.id=i.session LEFT JOIN sessions r ON r.id=i.recovery
+                        WHERE s.state IS NOT 'reconciled' OR r.state IS NOT 'closed'""").fetchone()):
+                raise HilMachineBusy("Incomplete Water fixture restoration requires review")
+            if fixture_custody is not None:
+                if (not recovery_only or grant["request"]["windows_transaction_id"] != session_id
+                        or grant.get("comparison_id") or reserve < 600):
+                    raise HilMachineBusy("Invalid Water recovery owner")
+                conn.execute("BEGIN IMMEDIATE")
+                hil_fixture_inspection(conn, grant, boot, recovery_binding, fixture_custody)
             _require_rack_clear(conn)
             # A post-stop inspection is valid only for the original owner.
             # An interrupted or failed restore cannot inherit that clearance.

@@ -997,6 +997,10 @@ reply for readiness and the attended grant. Watch the Pi as soon as you
 reply. The three Pi prompts cover first Open, pickup and return. Each
 allows 29 seconds. The display process exits before access cleanup.
 
+This recovery branch closes D04 admission. For the interrupted Y Home
+only, see [attended release recovery](docs/pi_development_workflow_plan.md#d04-water-y-home-recovery).
+Keep motion blocked pending Y inspection.
+
 For Windows-only D01–D03 simulations, see the
 [dry regulator rehearsals](tools/qualification/hil/README.md#dry-regulator-rehearsals).
 They use a synthetic peer and have no Pi action. [HIL-9C](tools/qualification/hil/README.md#d03-vacuum-recovery-replay)
