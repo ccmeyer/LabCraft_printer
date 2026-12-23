@@ -1,9 +1,33 @@
+from pathlib import Path
+import subprocess
+import sys
 from types import SimpleNamespace
+
+import pytest
 
 import Controller as controller_mod
 from ApplicationComposition import ExperimentalFeatures, PRODUCTION_RUNTIME_CONTEXT
 from Controller import Controller
-import pytest
+
+
+def test_usb_port_classification_runs_with_only_the_standard_library(tmp_path):
+    module_path = Path(controller_mod.__file__).with_name("PortClassification.py")
+    (tmp_path / module_path.name).write_bytes(module_path.read_bytes())
+    probe = """
+import sys
+sys.path.insert(0, ".")
+from PortClassification import classify_usb_port
+
+assert classify_usb_port(vid="10c4", pid="ea60", description="Scale") == "mcu"
+assert classify_usb_port(vid="067b", pid="23a3") == "balance"
+assert classify_usb_port(vid=None, pid=None) is None
+"""
+    subprocess.run(
+        [sys.executable, "-I", "-S", "-B", "-c", probe],
+        cwd=tmp_path,
+        check=True,
+        timeout=30,
+    )
 
 
 class Emitter:
@@ -100,19 +124,47 @@ def test_classify_port_refreshes_from_comports_when_not_cached(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "desc,manuf,expected",
+    "metadata,expected",
     [
-        ("prolific usb-to-serial", "", "balance"),
-        ("OHAUS scale", "", "balance"),
-        ("unknown", "STMICROELECTRONICS", "mcu"),
+        ({"description": "prolific usb-to-serial"}, "balance"),
+        ({"description": "OHAUS scale"}, "balance"),
+        ({"manufacturer": "STMICROELECTRONICS"}, "mcu"),
+        ({"product": "CP2102"}, "mcu"),
+        ({"vid": "10C4", "pid": "EA60"}, "mcu"),
+        ({"vid": "0x067B", "pid": "23A3"}, "balance"),
+        ({"vid": 0x067B, "pid": 0x23A3, "product": "CP2102"}, "mcu"),
+        ({"vid": 0x067B, "pid": 0x1234}, None),
+        ({"vid": "invalid", "product": None}, None),
     ],
 )
-def test_classify_port_case_insensitive_heuristics(desc, manuf, expected):
+def test_classify_port_case_insensitive_heuristics(monkeypatch, metadata, expected):
     c = Controller.__new__(Controller)
-    c._port_info = {
-        "COMZ": SimpleNamespace(device="COMZ", vid=None, description=desc, manufacturer=manuf)
-    }
+    c._port_info = {"COMZ": SimpleNamespace(device="COMZ", **metadata)}
+
+    def unexpected_enumeration():
+        pytest.fail("cached metadata should avoid enumeration")
+
+    monkeypatch.setattr(controller_mod, "comports", unexpected_enumeration)
+
     assert Controller._classify_port(c, "COMZ") == expected
+
+
+def test_unknown_metadata_allows_explicit_legacy_connections(monkeypatch):
+    controller = Controller.__new__(Controller)
+    controller.error_occurred_signal = Emitter()
+    controller._port_info = {}
+    machine_calls = []
+    balance_calls = []
+    controller.machine = SimpleNamespace(connect_board=machine_calls.append)
+    controller.balance = SimpleNamespace(connect_balance=balance_calls.append)
+    monkeypatch.setattr(controller_mod, "comports", lambda: [])
+
+    controller.connect_machine("COM_MCU")
+    controller.connect_balance("COM_BAL")
+
+    assert machine_calls == ["COM_MCU"]
+    assert balance_calls == ["COM_BAL"]
+    assert controller.error_occurred_signal.calls == []
 
 
 def test_experimental_listing_filters_mcu_unknown_and_prefers_by_id(monkeypatch):
@@ -121,7 +173,7 @@ def test_experimental_listing_filters_mcu_unknown_and_prefers_by_id(monkeypatch)
             device="/dev/ttyUSB0",
             vid=0x10C4,
             pid=0xEA60,
-            description="CP2102 USB UART",
+            description="USB scale",  # Contradicts the MCU VID/PID.
             manufacturer="Silicon Labs",
             product="CP2102",
             serial_number="mcu",

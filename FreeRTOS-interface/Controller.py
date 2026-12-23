@@ -3,6 +3,7 @@ from PySide6 import QtCore
 from serial.tools.list_ports import comports
 from Model import Model,PrinterHead,Slot
 import ArrayControlState
+from PortClassification import classify_usb_port
 from RackTransfer import RackHold, RackTransfer, RackReview, RackHome
 from dfu_update_worker import DfuUpdateWorker
 from DispenseResult import MAX_ARRAY_PAIRS
@@ -1479,42 +1480,13 @@ class Controller(QObject):
         )
 
     @staticmethod
-    def _port_metadata_text(info) -> str:
-        return " ".join(
-            str(getattr(info, name, "") or "").casefold()
-            for name in ("description", "manufacturer", "product")
-        )
-
-    @classmethod
-    def _is_mcu_port_info(cls, info) -> bool:
-        vid = _normalized_usb_id(getattr(info, "vid", None))
-        pid = _normalized_usb_id(getattr(info, "pid", None))
-        text = cls._port_metadata_text(info)
-        return (
-            (vid == "10c4" and pid == "ea60")
-            or vid == "0483"
-            or "cp210" in text
-            or "stm" in text
-        )
-
-    @classmethod
-    def _is_balance_port_info(cls, info) -> bool:
-        vid = _normalized_usb_id(getattr(info, "vid", None))
-        pid = _normalized_usb_id(getattr(info, "pid", None))
-        if vid == "067b" and pid == "23a3":
-            return True
-        text = cls._port_metadata_text(info)
-        return any(
-            marker in text
-            for marker in (
-                "prolific",
-                "balance",
-                "scale",
-                "ohaus",
-                "sartorius",
-                "mettler",
-                "toledo",
-            )
+    def _classify_port_info(info) -> str | None:
+        return classify_usb_port(
+            vid=_normalized_usb_id(getattr(info, "vid", None)),
+            pid=_normalized_usb_id(getattr(info, "pid", None)),
+            description=getattr(info, "description", ""),
+            manufacturer=getattr(info, "manufacturer", ""),
+            product=getattr(info, "product", ""),
         )
 
     def _validated_machine_serial_paths(self) -> tuple[str, ...]:
@@ -1567,7 +1539,7 @@ class Controller(QObject):
             resolved_device = _resolved_serial_path(system_device)
             if resolved_device in reserved_devices:
                 continue
-            if self._is_mcu_port_info(info) or not self._is_balance_port_info(info):
+            if self._classify_port_info(info) != "balance":
                 continue
             if resolved_device in seen_system_devices:
                 continue
@@ -2271,7 +2243,7 @@ class Controller(QObject):
         self.error_occurred_signal.emit("Experimental Balance Error", detail)
 
     def _classify_port(self, port: str) -> str | None:
-        """Return ``mcu``, ``balance``, or ``None`` from cached USB metadata."""
+        """Return ``mcu``, ``balance``, or ``None`` from cached or refreshed USB metadata."""
         info = self._port_info.get(port)
         if info is None:
             for candidate in comports():
@@ -2280,11 +2252,7 @@ class Controller(QObject):
                     break
         if info is None:
             return None
-        if self._is_mcu_port_info(info):
-            return "mcu"
-        if self._is_balance_port_info(info):
-            return "balance"
-        return None
+        return self._classify_port_info(info)
 
     @QtCore.Slot(str)
     def connect_machine(self, port: str):
