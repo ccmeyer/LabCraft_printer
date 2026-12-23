@@ -75,7 +75,7 @@ def isolated(request):
 def child(pipe, status, target, installation, build, fault):
     from PySide6.QtWidgets import QApplication
     from hil_water_port import WaterPort
-    from test_stream_history_responsiveness import _make_model, _history
+    from tools.qualification.hil import d05_history
 
     qt = QApplication.instance() or QApplication([])
     exit_evidence.BUILD = build
@@ -86,9 +86,7 @@ def child(pipe, status, target, installation, build, fault):
     water.authority = isolated
     water.Installation.checkout = lambda self, repo: isolated(self.request)
     port = WaterPort()
-    (target.parent / "history").mkdir()
-    history = _make_model(target.parent / "history")
-    jobs = (history.calibration_memory_store, _history(history, 0, 96))
+    jobs = d05_history.prepare(target.parent)
 
     def factory(*args, **kwargs):
         if fault == "changed-install":

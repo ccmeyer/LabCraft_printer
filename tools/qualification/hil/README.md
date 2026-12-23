@@ -136,6 +136,11 @@ worker to the monitored owner. The [offline suite](../../../tests/test_hil_d04_m
 tests the automatic close path and retained holds with a fake UART and
 synthetic firmware and recorder evidence. The pilot still refuses D04.
 
+[HIL-10N](../../../docs/hil_10n_water_launcher.md) binds the pilot to Status,
+the operator panel, the locked UART and postflight. The separately runnable
+Pi rehearsal uses simulated feedback and a private D05 history store.
+Physical D04 stays closed.
+
 ## Dry regulator rehearsals
 
 HIL-9A tests the application with a simulated serial peer on Windows.

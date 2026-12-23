@@ -80,6 +80,10 @@ def panel_environment(w, reviewer):
 
 def verify(result, head, selected, *, reviewer=None):
     check(result.get("reviewer") == reviewer, "Wrong Water reviewer")
+    check(result["transport"] == "simulated-reader-v2" and result["simulated_restore"] is True
+          and re.fullmatch("[0-9a-f]{64}", result["recording_sha256"])
+          and result["history_jobs"] == ["idle", "busy", "repeat", "cancel", "refresh"],
+          "Expected the feedback-driven Water rehearsal")
     check(result["commit"] == head and result["store"] == selected["store_id"]
           and result["machine"] == selected["machine_uuid"]
           and result["copy_sha256"] == selected["development_tree_evidence"]["tree_sha256"]
@@ -128,7 +132,7 @@ def launch(w, request, directory, root, source, config, production_before, devel
               and not before["processes"] and before["firmware"] == status["pi"]["firmware_state"]["sha256"]
               and w.load_runtime_config(CONFIG) == config, "Pi changed before Water launch")
         output.mkdir(mode=0o700)
-        report = dict(schema_name="labcraft.water_rehearsal", schema_version=1, status="failed", before=before,
+        report = dict(schema_name="labcraft.water_rehearsal", schema_version=2, status="failed", before=before,
                       started=w.utc_now(), launch_mode="water", operator=request["operator"], cleanup=[])
         try:
             env = dict(PATH="/usr/bin:/bin", HOME="/home/labcraft", LANG="C.UTF-8", QT_QPA_PLATFORM="offscreen",
@@ -149,9 +153,12 @@ def launch(w, request, directory, root, source, config, production_before, devel
                   "Worker failure or device access")
             result = json.loads((output / "result.json").read_bytes())
             verify(result, head, selected, reviewer=reviewer)
+            check(w.file_sha256(output / "route/attended.json") == result["recording_sha256"],
+                  "Water recording changed after replay")
             report["water"] = result
             report["sha256"] = {str(p.relative_to(directory)): w.file_sha256(p) for p in (
-                log, trace, output / "result.json", output / "route/attended.json", output / "route/attended.sqlite")}
+                log, trace, output / "result.json", output / "route/attended.json", output / "route/attended.sqlite",
+                output / "interrupted/interrupted.sqlite")}
         finally:
             report["finished"] = w.utc_now()
             try:

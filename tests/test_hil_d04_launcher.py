@@ -1,0 +1,185 @@
+"""Closed pilot composition. No hardware, desktop session, real port, root helper or SSH."""
+from functools import partial
+import json
+import stat
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from test_hil_d04_development import configured, image
+from test_hil_d04_monitored import Bench, BOOT, child, owner_for
+from test_pi_water import ready
+from tools import firmware_state, hil_pilot_contract as contract, pi_water_sandbox as sandbox
+from tools.qualification.hil import d04_launcher as launch, d04_monitored as water, d05_history, exit_evidence
+
+
+def test_public_pilot_refuses_before_io():
+    with pytest.raises(ValueError, match="preview-only"):
+        launch.Pilot(None, dict(action="attended-d04", d04={}), None, None)
+    with pytest.raises(ValueError, match="preview-only"):
+        launch._serial(SimpleNamespace(request=dict(d04={})), [], contract.LC001_UART, 115200)
+
+
+@pytest.mark.parametrize("fault", [None, "machine", "dirty", "source", "release", "commit", "port", "outside"])
+def test_binding(tmp_path, monkeypatch, fault):
+    status = ready()
+    base = tmp_path.resolve()
+    root, work = base / "development" / "store", base / "development-workflow"
+    folder = work / "firmware-sessions" / "session"
+    root.mkdir(parents=True)
+    folder.mkdir(parents=True)
+    monkeypatch.setattr(sandbox, "BASE", base)
+    monkeypatch.setattr(sandbox, "WORK", work)
+    pi = status["pi"]
+    pi["firmware_state"].update(production_ready=True, valid=True, role="released", sha256="digest")
+    pi["development_worktree"].update(clean=True, detached=True, registered=True)
+    selected = pi["development_machine_data"]["selected"]
+    selected.update(path=str(root), source_machine_data_root=str(base / "machine-data"),
+                    machine_uuid=contract.LC001_MACHINE_UUID)
+    config = pi["workflow_config"]["payload"]
+    config["development_machine_data_root"] = str(root)
+    bound = launch.status_binding(status)
+    request = dict(bench_mode=True, port=contract.LC001_UART, windows_transaction_id="session",
+                   expected_commit=status["local"]["head"], workflow_config=str(sandbox.CONFIG),
+                   firmware_state_path=str(work / "firmware-state.json"), shared_python=str(sandbox.PYTHON),
+                   development_repo=str(sandbox.DEV), machine_uuid=contract.LC001_MACHINE_UUID, d04=dict(status=bound))
+    if fault == "dirty":
+        bound["pi"]["development_worktree"]["clean"] = False
+    if fault == "machine":
+        request["machine_uuid"] = "another"
+    if fault == "source":
+        bound["pi"]["development_machine_data"]["selected"]["source_machine_data_root"] = str(root)
+    if fault == "release":
+        bound["pi"]["firmware_state"]["role"] = "development"
+    if fault == "commit":
+        request["expected_commit"] = "wrong"
+    if fault == "port":
+        request["port"] = "/dev/ttyUSB0"
+    if fault == "outside":
+        folder = base
+    args = request, config, SimpleNamespace(sha256="digest"), folder
+    if fault:
+        with pytest.raises((ValueError, RuntimeError)):
+            launch.check_status(*args)
+    else:
+        context = launch.check_status(*args)
+        assert context["store_id"] == selected["store_id"] and context["data_root"] == str(root)
+
+
+@pytest.mark.parametrize("fault", [None, "port", "boot", "session", "node", "busy", "incomplete"])
+def test_owner_checks_each_inventory(monkeypatch, fault):
+    owner = SimpleNamespace(boot="boot", id="session", clock=lambda: 3)
+    reply = dict(node=[1, 2, 3], boot_id=owner.boot, reservation=owner.id, port=contract.LC001_UART, idle=True)
+    control = Mock(return_value=dict(result=reply))
+    monkeypatch.setattr(water, "approved", lambda *args: True)
+    check = launch.IdleUART(owner, {}, control)
+    assert check()
+    control.assert_called_once_with({}, "uart-idle")
+    if fault:
+        reply.update(dict(port=dict(port="/dev/ttyUSB0"), boot=dict(boot_id="another"),
+                          session=dict(reservation="other"), node=dict(node=[1, 3, 3]), busy=dict(idle=False),
+                          incomplete=dict(node=[1, True, 3]))[fault])
+        with pytest.raises(ValueError):
+            check()
+        assert len(check.observations) == 1
+
+
+@pytest.mark.parametrize("fault", [None, "port", "descriptor", "mode", "replaced", "timeout"])
+def test_exclusive_open(monkeypatch, fault):
+    expected = SimpleNamespace(st_mode=stat.S_IFCHR, st_dev=1, st_ino=2, st_rdev=3)
+    changed = SimpleNamespace(st_mode=stat.S_IFREG if fault == "mode" else stat.S_IFCHR,
+                              st_dev=1, st_ino=2, st_rdev=3 if fault == "mode" else 4)
+    raw = Mock()
+    factory = Mock(return_value=raw)
+    monkeypatch.setitem(sys.modules, "serial", SimpleNamespace(Serial=factory))
+    monkeypatch.setattr(water, "authority", lambda req: None)
+    monkeypatch.setattr(launch, "Path", lambda p: SimpleNamespace(
+        lstat=lambda: changed if fault == "mode" or (fault == "replaced" and factory.called) else expected))
+    monkeypatch.setattr(launch, "os", SimpleNamespace(fstat=lambda fd: changed if fault == "descriptor" else expected))
+
+    def open_once():
+        return launch._serial(SimpleNamespace(request={}), [1, 2, 3],
+                              "other" if fault == "port" else contract.LC001_UART, 115200,
+                              timeout=.1, write_timeout=5 if fault == "timeout" else .25, exclusive=True)
+    if fault:
+        with pytest.raises(ValueError):
+            open_once()
+        assert raw.close.call_count == factory.call_count == int(fault in ("descriptor", "replaced"))
+    else:
+        assert open_once() is raw and not raw.close.called
+
+
+def test_reject_history_reuse(tmp_path):
+    (tmp_path / "history").mkdir()
+    with pytest.raises(FileExistsError):
+        d05_history.prepare(tmp_path)
+
+
+def simulated_worker(pipe, status, target, installation, *, node, build, fault):
+    assert node == [1, 2, 3]
+    child(pipe, status, target, installation, build, fault)
+
+
+@pytest.mark.parametrize("fault", [None, "bad-debug", "unclear", "postflight"])
+def test_launch(tmp_path, configured, image, monkeypatch, fault):
+    bench = Bench(tmp_path, configured, image["image"], monkeypatch, fault)
+    request = bench.request
+    request["d04"]["status"] = configured
+    request["attended_confirmation"] = "sentinel test string"
+    monkeypatch.setattr(launch, "check_status", lambda *args: bench.context)
+    monkeypatch.setattr(launch, "_panel", lambda *args: (None, bench.reviewer))
+    monkeypatch.setattr(launch, "_worker", partial(simulated_worker, build=exit_evidence.BUILD, fault=fault))
+    with owner_for(bench) as owner:
+        def check(r, action):
+            assert r is request and action == "uart-idle"
+            ok = fault != "postflight" or "restore" not in bench.calls
+            return dict(result=dict(node=[1, 2, 3], boot_id=BOOT, reservation=owner.id,
+                                    port=contract.LC001_UART, idle=ok))
+
+        pilot = launch.Pilot(owner, request, tmp_path, check)
+        commands = iter([0, None])
+
+        def dispatch(index):
+            assert index == 0
+            args = {}, bench.image, bench.released, bench.continuity, bench.install, bench.collect
+            if fault in ("bad-debug", "unclear"):
+                with pytest.raises(ValueError):
+                    pilot.dispatch(*args)
+            else:
+                pilot.dispatch(*args)
+            with pytest.raises(ValueError, match="Spent"):
+                pilot.dispatch(*args)
+
+        def restore():
+            pilot.before_restore()
+            return bench.restore()
+
+        def close():
+            owner.execute("close", "restore", owner.release, restore, timeout_s=340)
+
+        if fault == "unclear":
+            from tools.pi_hil_session import HilMachineBusy
+            with pytest.raises(HilMachineBusy):
+                owner.serve(lambda seconds: next(commands), dispatch, close)
+            assert "restore" not in bench.calls and pilot.result["clearance"] == "unconfirmed"
+            owner.finish(pilot.evidence(), verified=False)
+            return
+        owner.serve(lambda seconds: next(commands), dispatch, close)
+        assert bench.calls.count("install") == bench.calls.count("restore") == 1
+        state = firmware_state.load_state(bench.state)
+        if fault == "postflight":
+            with pytest.raises(ValueError, match="UART holder"):
+                pilot.postflight(state)
+            assert "postflight" not in pilot.evidence()
+            owner.finish(pilot.evidence(), verified=False)
+            return
+        pilot.postflight(state)
+        saved = pilot.evidence()
+        assert saved["postflight"] == dict(released=state.sha256, uart_idle=True)
+        assert saved["status"] == ("failed" if fault else "passed") and saved["recovery"]["verified"]
+        assert saved["grant_sha256"] == owner.inhibited_grant and len(saved["uart"]) == 6
+        assert request["attended_confirmation"] not in json.dumps(saved)
+        assert (pilot.receipt is None) == bool(fault)
+        owner.finish(saved, verified=True)

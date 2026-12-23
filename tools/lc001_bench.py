@@ -390,6 +390,26 @@ def leave(reservation):
     return {"restored": True, "released_state_sha256": digest}
 
 
+def uart_idle(reservation):
+    """Observe the reserved command UART only. The debug reader is intentionally active."""
+    require(ACTIVE.is_file() and owner_view()
+            and json.loads(ACTIVE.read_bytes())["reservation"] == reservation, "Missing UART reservation")
+    gid = group_id()
+
+    def identity():
+        verify_node(UART, gid)
+        info = UART.lstat()
+        require(node_policy(info, gid), "UART policy changed")
+        return [info.st_dev, info.st_ino, info.st_rdev]
+
+    before = identity()
+    result = call("fuser", UART, check=False)
+    require(result.returncode == 1 and not (result.stdout + result.stderr).strip(),
+            "Command UART occupied or holder inventory failed")
+    require(identity() == before, "UART changed during holder inventory")
+    return dict(reservation=reservation, boot_id=boot(), port=str(UART), node=before, idle=True)
+
+
 def admin(action, reservation=None):
     import fcntl
     os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
@@ -411,6 +431,8 @@ def admin(action, reservation=None):
             return enter(reservation)
         if action == "status":
             return attest(reservation)
+        if action == "uart-idle":
+            return uart_idle(reservation)
         if action == "leave":
             return leave(reservation)
         raise ValueError("Unknown or inapplicable bench operation")

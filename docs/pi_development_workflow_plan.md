@@ -1739,6 +1739,13 @@ keeps restoration blocked. A bad recording with a verified return
 prevents print credit and still permits release recovery. Physical
 admission remains closed. The Pi launcher and helper are unchanged.
 
+### HIL-10N Water launcher and feedback rehearsal
+
+Use the [HIL-10N procedure](hil_10n_water_launcher.md) for the v2 Water
+rehearsal. It replays the four wells and five history phases, then verifies
+a separate interruption. The simulation requires no installed helper update.
+Physical admission stays closed.
+
 ### Dry regulator rehearsal boundary
 
 The [HIL-9A profiles](../tools/qualification/hil/README.md#dry-regulator-rehearsals)

@@ -81,11 +81,44 @@ def review(prompt):
     return dict(challenge=batch.digest(prompt), operator="simulated", checks=dict.fromkeys(checks, True))
 
 
+def replay(run, journal, owner, worker, reviewer):
+    """Read the archived bytes and work claim back before accepting a simulation."""
+    from tools.pi_hil_session import hil_digest
+    from tools.qualification.hil import d04_attended, d04_channel, d04_confirmations, d04_simulation
+
+    payload = json.loads((run / "attended.json").read_bytes(), object_hook=d04_channel._decode)
+    grant, result = payload["grant"], journal["report"]
+    if (payload["journal"] != journal or journal["state"] != "closed" or result["status"] != "passed"
+            or journal["request_digest"] != hil_digest(grant) or grant.get("reviewer") != reviewer
+            or grant["operator"] != "simulated" or owner != os.getpid() or worker == owner
+            or [(x["stage"], x["state"]) for x in journal["requests"]] !=
+               [("candidate", "complete"), ("restore", "complete")]):
+        raise ValueError("Wrong Water rehearsal owner or restoration")
+    route, events, reopened = d04_channel.recording(payload["route"], payload["events"], payload["reopened"])
+    recording = route, events, reopened, payload["pressure"]
+    with closing(sqlite3.connect((run / "attended.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+        d04_attended.verify_work(db, grant, result, recording)
+        claim, = db.execute("SELECT parent,worker,state FROM inhibited_work_v1")
+        stages = [s for s, in db.execute("SELECT stage FROM d04_confirmation_v1 WHERE decision IS NOT NULL ORDER BY rowid")]
+        if claim != (owner, worker, "complete") or stages != list(d04_confirmations.CHECKS):
+            raise ValueError("Changed Water worker or observations")
+    report = d04_simulation.verify(grant, result, recording)
+    credits = [[row.value[0], row.value[2]] for row in events if row.kind == "credit"]
+    jobs = [row.value for row in events if row.kind == "lookup"]
+    if (hil_digest(report) != hil_digest(payload["report"]) or report["physical_qualification"]
+            or credits != [[well, 10] for well in ("A1", "B1", "C1", "D1")]
+            or jobs != ["idle", "busy", "repeat", "cancel", "refresh"]):
+        raise ValueError("Water replay failed")
+    return dict(decisions=stages, credits=credits, lookups=len(jobs), history_jobs=jobs,
+                recording_sha256=sha256((run / "attended.json").read_bytes()).hexdigest(),
+                transport="simulated-reader-v2", simulated_restore=result["recovery"]["verified"])
+
+
 def rehearse(status, output):
     from PySide6.QtWidgets import QApplication
     from tests.fakes.pressure_exit import IMAGE
     from tools.hil_pilot_contract import pilot_build_stamp
-    from tools.qualification.hil import exit_evidence, d04_channel, d04_confirmations
+    from tools.qualification.hil import exit_evidence
     from test_hil_d04_process import exercise_worker
 
     qt = QApplication.instance() or QApplication([])
@@ -105,26 +138,20 @@ def rehearse(status, output):
     exit_evidence.BUILD = sha256(IMAGE).hexdigest(), pilot_build_stamp(IMAGE)
     run = output / "route"
     run.mkdir()
-    journal, (owner, worker, state) = exercise_worker(status, {"image": IMAGE}, run, False, confirm)
-    recording = json.loads((run / "attended.json").read_bytes(), object_hook=d04_channel._decode)
-    if recording["grant"].get("reviewer") != reviewer:
-        raise ValueError("Wrong Water reviewer")
-    events = recording["events"]
-    credits = [[row["value"][0], row["value"][2]] for row in events if row["kind"] == "credit"]
-    lookups = sum(row["kind"] == "lookup" for row in events)
-    with closing(sqlite3.connect((run / "attended.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
-        stages = [s for s, in db.execute("SELECT stage FROM d04_confirmation_v1 WHERE decision IS NOT NULL ORDER BY rowid")]
-    if (stages != list(d04_confirmations.CHECKS) or credits != [[well, 10] for well in ("A1", "B1", "C1", "D1")]
-            or lookups != 5 or recording["journal"] != journal or recording["report"]["physical_qualification"]
-            or owner != os.getpid() or state != "complete" or worker == owner):
-        raise ValueError("Water replay failed")
+    journal, (owner, worker, _) = exercise_worker(status, {"image": IMAGE}, run, False, confirm, feedback=True)
+    accepted = replay(run, journal, owner, worker, reviewer)
     crash = output / "interrupted"
     crash.mkdir()
-    stopped, (_, lost, _) = exercise_worker(status, {"image": IMAGE}, crash, True, review)
-    if stopped["state"] != "recovery-required" or stopped["session_id"] == journal["session_id"]:
-        raise ValueError("Missing independent interrupted session")
-    return dict(owner=owner, worker=worker, interrupted_worker=lost, decisions=stages, credits=credits, reviewer=reviewer,
-                lookups=lookups, completed=journal["session_id"], interrupted=stopped["session_id"],
+    stopped, (_, lost, _) = exercise_worker(status, {"image": IMAGE}, crash, True, review, feedback=True)
+    with closing(sqlite3.connect((crash / "interrupted.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+        hold, = db.execute("""SELECT w.parent,w.worker,w.state,w.receipt,r.clearance FROM inhibited_work_v1 w
+            JOIN hil_rack_hold_v1 r ON w.session=r.session WHERE w.session=?""", (stopped["session_id"],))
+        if (stopped["state"] != "recovery-required" or stopped["session_id"] == journal["session_id"]
+                or hold != (owner, lost, "claimed", None, None)
+                or db.execute("SELECT kind FROM requests").fetchall() != [("candidate",)]):
+            raise ValueError("Missing independent interrupted session")
+    return dict(**accepted, owner=owner, worker=worker, interrupted_worker=lost, reviewer=reviewer,
+                completed=journal["session_id"], interrupted=stopped["session_id"],
                 recovery=stopped["state"], physical_qualification=False)
 
 

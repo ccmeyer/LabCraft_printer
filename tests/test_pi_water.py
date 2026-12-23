@@ -37,7 +37,10 @@ def test_isolated_water(configured, tmp_path):
     assert summary["recovery"] == "recovery-required" and summary["lookups"] == 5
     assert summary["decisions"] == ["fixture", "open", "loaded", "withdrawn"]
     assert summary["credits"] == [[w, 10] for w in ("A1", "B1", "C1", "D1")]
-    assert not summary["physical_qualification"]
+    assert not summary["physical_qualification"] and summary["simulated_restore"]
+    assert summary["transport"] == "simulated-reader-v2"
+    assert summary["history_jobs"] == ["idle", "busy", "repeat", "cancel", "refresh"]
+    assert (tmp_path / "interrupted/interrupted.sqlite").is_file()
 
 
 def test_copy_is_exact_and_private(tmp_path):
@@ -84,7 +87,7 @@ def ready():
     return workflow.build_report(action="status", local=_local(), remote=remote)
 
 
-@pytest.mark.parametrize("fault", [None, "commit", "decision", "live", "evidence", "autoclose", "root", "reviewer"])
+@pytest.mark.parametrize("fault", [None, "commit", "decision", "live", "evidence", "old", "restore", "history", "autoclose", "root", "reviewer"])
 def test_water_ssh(monkeypatch, fault):
     import base64
     from types import SimpleNamespace
@@ -104,7 +107,15 @@ def test_water_ssh(monkeypatch, fault):
                        decisions=["fixture", "open", "loaded", "withdrawn"], completed=str(uuid4()),
                        interrupted=str(uuid4()), recovery="recovery-required", lookups=5,
                        credits=[[name, 10] for name in ("A1", "B1", "C1", "D1")],
-                       copy_sha256=target["development_tree_evidence"]["tree_sha256"])
+                       copy_sha256=target["development_tree_evidence"]["tree_sha256"],
+                       transport="simulated-reader-v2", simulated_restore=True, recording_sha256="a"*64,
+                       history_jobs=["idle", "busy", "repeat", "cancel", "refresh"])
+        if fault == "old":
+            del receipt["transport"]
+        if fault == "restore":
+            receipt["simulated_restore"] = False
+        if fault == "history":
+            receipt["history_jobs"].pop()
         if fault == "reviewer":
             assert request["water_reviewer"] == "Test operator"
             receipt["reviewer"] = "other"

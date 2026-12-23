@@ -21,6 +21,16 @@ firmware = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(firmware)
 
 
+@pytest.mark.parametrize("payload", [dict(action="attended-d04"), dict(action="safe-pilot", d04={})])
+def test_water_refused_before_ssh(monkeypatch, payload):
+    def unexpected(*args, **kwargs):
+        pytest.fail("Water preview attempted SSH")
+    monkeypatch.setattr(firmware.subprocess, "Popen", unexpected)
+    with pytest.raises(ValueError, match="preview-only"):
+        firmware.run_remote_roundtrip(pi_host="offline.invalid", pi_user="labcraft",
+                                      identity_file=None, request=payload)
+
+
 def _head() -> str:
     return subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT,

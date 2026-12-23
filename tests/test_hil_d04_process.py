@@ -165,6 +165,9 @@ def exercise_worker(configured, image, tmp_path, interrupt, confirm, *, expect_s
                 hil.hil_require_idle(trial.folder)
         elif interrupt:
             assert process.exitcode == 29 and len(markers) == 1 and row[2] == "claimed", report
+            with closing(sqlite3.connect(trial.folder / "sessions.sqlite")) as db:
+                with closing(sqlite3.connect(tmp_path / "interrupted.sqlite")) as copy:
+                    db.backup(copy)
             assert journal["state"] == "recovery-required" and report["status"] == "failed"
             assert "restore" not in bench.calls and "service" not in report
             with pytest.raises(hil.HilMachineBusy):

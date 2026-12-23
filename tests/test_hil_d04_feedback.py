@@ -9,16 +9,16 @@ from PySide6.QtCore import QObject
 
 import Machine_FreeRTOS as mcu
 from test_hil_d04_development import configured, prepare, image, clock, Bench, archive, contact, answer
-from test_stream_history_responsiveness import _make_model, _history
+from tools.qualification.hil import d05_history
 from tools.qualification.hil import array_observer as obs, d04_attended, d04_development, d04_simulation
 from tools.qualification.hil.d04_feedback import WaterRun
 from hil_water_port import WaterPort
 
 
 def feedback_peer(app, tmp_path):
-    history = _make_model(tmp_path)
+    store, stream = d05_history.prepare(tmp_path)
     trace = obs.Observer()
-    probe = obs.HistoryProbe(QObject(), history.calibration_memory_store, _history(history, 0, 96), trace)
+    probe = obs.HistoryProbe(QObject(), store, stream, trace)
     return WaterRun(app, trace, probe)
 
 

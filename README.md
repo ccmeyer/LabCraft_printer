@@ -985,7 +985,9 @@ one guarded connection and a separate inspection after the original
 worker stops. [HIL-10M](docs/hil_10m_monitored_water.md) exercises the
 same route with the Pi session journal, recorder checks and release
 verification offline. A failed print stays failed after recovery.
-Physical D04 and D05 remain closed.
+[HIL-10N](docs/hil_10n_water_launcher.md) connects the Pi launcher and
+rehearses the four Water wells and synthetic history searches using the
+simulated reader. Physical D04 and D05 remain closed.
 
 For Windows-only D01–D03 simulations, see the
 [dry regulator rehearsals](tools/qualification/hil/README.md#dry-regulator-rehearsals).

@@ -15,36 +15,10 @@ from CalibrationRecordingStore import CalibrationRecordingStore
 from test_host_black_box_log import _make_machine
 from test_mcu_reader_liveness import LiveSerial
 from test_serial_reader import _frame
-from test_stream_online_prior_lookup import _make_model, _write_online_stream_summary_run
-
-
-def _history(model, start, end):
-    store = model.calibration_memory_store
-    store.ensure_initialized()
-    path = model.experiment_model.calibration_file_path
-    context = store.context_builder.build(model=model, calibration_file_path=path)
-    recording = CalibrationRecordingStore(Path(path).parent)
-    for index in range(start, end):
-        session = f"session_{index:04d}"
-        _write_online_stream_summary_run(store, run_id=session, context=context,
-                                         learned_flow_start_offset_us=700 + index)
-        summary_path = Path(store.get_run_paths(session)["run_summary_path"])
-        summary = json.loads(summary_path.read_text(encoding="utf-8"))
-        phase = "online_stream_calibration"
-        run = recording.start_run(calibration_session_id=session, process_run_id="process_" + session,
-                                  process_name="OnlineStreamCalibrationProcess", phase_name=phase,
-                                  result_kind="calibration", identity=context)
-        data = summary["process_results"][phase]
-        recording.append_update(run, {"settings": data["latest_settings"], "result": data["latest_result"]})
-        commit = recording.finalize_run(run, outcome="completed")
-        summary["authoritative_refs"] = {
-            "schema_name": "labcraft.calibration_memory.canonical_session_ref", "schema_version": 1,
-            "experiment_dir": str(recording.experiment_dir), "calibration_session_id": session,
-            "process_results": [{"result_id": commit.result.result_id,
-                                 "result_sha256": commit.result.document["result_sha256"]}],
-        }
-        store.write_run_summary(session, summary)
-    return dict(context=context, target_pulse_width_us=1500, target_print_pressure_psi=1.61)
+from test_stream_online_prior_lookup import _make_model
+from tools.qualification.hil.d05_history import (
+    populate as _history, write_online_stream_summary_run as _write_online_stream_summary_run,
+)
 
 
 def _read(model, stream):

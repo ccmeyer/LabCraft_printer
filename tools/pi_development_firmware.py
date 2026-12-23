@@ -744,6 +744,7 @@ def execute_firmware(request, owner):
     operator_print = request["action"] == "attended-print"
     app_pressure = request["action"] in APP_PRESSURE
     scope = monitored_scope(request)
+    water_pilot = None  # D04 is still rejected by the public admission contract.
     app_scope = scope if scope in APP_CASES else None
     regulators = request["action"] == "attended-regulators"
     attended = request["action"] in ATTENDED_FIXTURES
@@ -751,7 +752,7 @@ def execute_firmware(request, owner):
     idle = bool(idle_session_id(request))
     pilot = attended or request["action"] == "safe-pilot"
     comparison_leg = request.get("comparison_leg")
-    probe_key = (request["action"].replace("-", "_") if app_pressure or app_scope or "c02" in request else
+    probe_key = (request["action"].replace("-", "_") if app_pressure or app_scope or scope == "d04" or "c02" in request else
                  "attended_regulators" if regulators else "operator_print" if operator_print else "production_service" if service else "app_mcu" if idle else "attended_2019" if envelope else "attended_2002" if motion else "attended_2104" if attended else
                  "pressure_freshness" if request.get("pressure_freshness_id") else
                  "same_image_retest" if comparison_leg == 3 else None)
@@ -1039,6 +1040,8 @@ def execute_firmware(request, owner):
                                   if wired else "SELECT 1 FROM dfu_permits WHERE session=? AND serial IS NOT NULL")
                 if pilot and not owner.conn.execute(prior_identity, (owner.id,)).fetchone():
                     raise RuntimeError("No verified controller identity for automated recovery")
+                if water_pilot is not None:
+                    water_pilot.before_restore()
                 def check_restore_custody():
                     verify_session_target(workflow_payload, request)
                     if monitored_scope(request) and (pi_boot_id() != owner.boot or
@@ -1089,6 +1092,7 @@ def execute_firmware(request, owner):
                 report["retest_excluded_ms"] = (time.monotonic_ns() - retest_start) / 1e6
 
         def dispatch_inhibited(index):
+            nonlocal water_pilot
             scope = monitored_scope(request)
             powered = scope == "c02"
             name = "inhibited-pair.json" if scope == "inhibited_pair" else scope + ".json"
@@ -1097,10 +1101,15 @@ def execute_firmware(request, owner):
             try:
                 sys.dont_write_bytecode = True
                 sys.path.insert(0, str(development))
-                sys.path.insert(0, str(runner / "FreeRTOS-interface"))
+                sys.path.insert(0, str((development if scope == "d04" else runner) / "FreeRTOS-interface"))
                 from tools.qualification.hil import inhibited
 
-                if app_scope:
+                if scope == "d04":
+                    from tools.qualification.hil.d04_launcher import Pilot
+                    if index != 0 or water_pilot is not None or not attended or not wired:
+                        raise ValueError("Expected one attended Water item")
+                    water_pilot = Pilot(owner, request, session, bench_control)
+                elif app_scope:
                     from tools.qualification.hil.app_qualification import verify_predecessor
                     verify_predecessor(owner.conn, owner.id, owner.boot, request[scope]["plan"])
                 elif powered:
@@ -1145,6 +1154,14 @@ def execute_firmware(request, owner):
                     if result.get("cleanup_unverified"):
                         development_stage["cleanup_unverified"] = True
                     return result
+
+                if scope == "d04":
+                    try:
+                        water_pilot.dispatch(workflow_payload, dev_artifact.read_bytes(), state_before,
+                                             continuity, install, collect)
+                    finally:
+                        pair.update(water_pilot.evidence())
+                    return
 
                 def child(target, token):
                     env = collector_env()
@@ -1493,6 +1510,13 @@ def execute_firmware(request, owner):
                      and sha_file(Path(final["safe_evidence_path"])) == final["safe_evidence_sha256"]
                      and final["flash_evidence_sha256"] == last_stage["log_sha256"]
                      and sha_file(Path(final["flash_evidence_path"])) == final["flash_evidence_sha256"])
+        if scope == "d04" and bound:
+            report["final_evidence_verified"] = False
+            if water_pilot is None or not unchanged or post_processes:
+                raise RuntimeError("Unverified Water postflight")
+            water_pilot.postflight(final_state)
+            report[probe_key].update(water_pilot.evidence())
+            atomic_json(session / "d04.json", report[probe_key])
         report["final_evidence_verified"] = bound
         stage_success = (
             restored and len(report["stages"]) == (2 if single_roundtrip else 4)
@@ -1503,7 +1527,7 @@ def execute_firmware(request, owner):
             else qualified and final_state.role == "development"
         )
         report["status"] = "passed" if stage_success and bound and unchanged and not post_processes else "failed"
-        if ("c01" in request or "c02" in request or app_scope) and bound:
+        if scope != "d04" and ("c01" in request or "c02" in request or app_scope) and bound:
             report[monitored_scope(request) + "_close"] = dict(state=base64.b64encode(state_path.read_bytes()).decode(),
                                         safe=base64.b64encode(Path(final["safe_evidence_path"]).read_bytes()).decode())
             if report["status"] == "passed":
@@ -2039,6 +2063,10 @@ def run_remote_roundtrip(
     timeout_seconds: int = 720,
     attendance_trace: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    if "d04" in request or request.get("action") == "attended-d04":
+        pilot_contract.check_inhibited_request(request)
+        if not pilot_contract.requires_windows_heartbeat(request):
+            raise FirmwareWorkflowError("Water requires continuous attendance")
     target = pi_host if "@" in pi_host else f"{pi_user}@{pi_host}"
     encoded = base64.urlsafe_b64encode(
         json.dumps(dict(request), sort_keys=True).encode("utf-8")
@@ -2059,7 +2087,11 @@ def run_remote_roundtrip(
     if attended:
         source_packet = base64.b64encode(source.encode())
         bootstrap = attended_worker_bootstrap(len(source_packet))
-        command.extend(["python3", "-u", "-c", "'" + bootstrap + "'", encoded])
+        if "d04" in request:
+            command.extend([pilot_contract.PRINT_PYTHON, "-I", "-B"])
+        else:
+            command.append("python3")
+        command.extend(["-u", "-c", "'" + bootstrap + "'", encoded])
     elif request.get("action") == "session-status":
         source = SESSION_SUPPORT + "\nroot = hil_control_root()\nreceipt = hil_lookup(root, sys.argv[1])\n"
         source += "print(json.dumps(receipt))\n"
@@ -2780,6 +2812,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise FirmwareWorkflowError("Inhibited initial state changed after preflight")
             plan = pilot_contract.qualification_plan(report["pilot_candidates"][0], c01=c01, c02=c02, app_scope=app_scope)
             request[app_scope or ("c02" if c02 else "c01" if c01 else "inhibited_pair")] = dict(plan=plan, released_state=initial_state)
+            if app_scope == "d04":
+                sys.path.insert(0, str(REPO_ROOT))
+                from tools.qualification.hil.d04_launcher import status_binding
+                request["d04"]["status"] = status_binding(
+                    workflow.build_report(action="status", local=local, remote=pre_remote))
             pilot_contract.check_inhibited_request(request)
             report["inhibited_grant_sha256"] = hil_digest(pilot_contract.candidate_grant(request, 1))
             workflow._atomic_json(report_path, report)

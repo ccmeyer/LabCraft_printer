@@ -16,6 +16,39 @@ def test_only_dedicated_device_credential_is_admitted(mode, uid, gid, allowed):
     assert bench.node_policy(SimpleNamespace(st_mode=mode, st_uid=uid, st_gid=gid), 991) is allowed
 
 
+@pytest.mark.parametrize("fault", [None, "holder", "error", "incomplete", "replaced", "owner", "mount"])
+def test_command_uart_inventory(tmp_path, monkeypatch, fault):
+    active = tmp_path / "active"
+    active.write_text(json.dumps(dict(reservation="lease")))
+    monkeypatch.setattr(bench, "ACTIVE", active)
+    monkeypatch.setattr(bench, "owner_view", lambda: fault != "mount")
+    monkeypatch.setattr(bench, "boot", lambda: "boot")
+    monkeypatch.setattr(bench, "group_id", lambda: 991)
+    monkeypatch.setattr(bench, "verify_node", lambda path, gid: None)
+    before = SimpleNamespace(st_dev=1, st_ino=11, st_rdev=22, st_mode=stat.S_IFCHR | 0o660, st_uid=0, st_gid=991)
+    uart = SimpleNamespace(lstat=lambda: before)
+    monkeypatch.setattr(bench, "UART", uart)
+    probes = []
+
+    def fuser(program, node, *, check):
+        assert program == "fuser" and node is uart and check is False
+        probes.append(node)
+        if fault == "replaced":
+            before.st_ino += 1
+        return SimpleNamespace(returncode={"holder": 0, "error": 2}.get(fault, 1),
+                               stdout="235" if fault == "holder" else "",
+                               stderr="access denied" if fault == "incomplete" else "")
+
+    monkeypatch.setattr(bench, "call", fuser)
+    if fault:
+        with pytest.raises(RuntimeError):
+            bench.uart_idle("other" if fault == "owner" else "lease")
+    else:
+        assert bench.uart_idle("lease") == dict(boot_id="boot", reservation="lease",
+                                                port=str(uart), node=[1, 11, 22], idle=True)
+    assert len(probes) == int(fault not in ("mount", "owner"))
+
+
 def test_usb_path_is_derived_from_numeric_kernel_fields(tmp_path):
     (tmp_path / "busnum").write_text("3")
     (tmp_path / "devnum").write_text("21")
