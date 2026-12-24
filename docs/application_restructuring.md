@@ -10,13 +10,19 @@ focused tests one owner. Keep the before and after checks comparable.
 Choose one workflow at a time from the [inventory](#remaining-responsibilities).
 Use one owner for changes that share a state transition.
 
-M18 verified the [paired calibration workflows](#two-stock-calibration).
-The next test repair is the [randomized design comparison](sil_virtual_workflow_operator_runbook.md#randomized-calibrationreload-lifecycle).
-Check the two seeded designs together. The calibration matrix also accepts
-a missing checkpoint as clean for active plans. Check that assumption against
-[active-plate recovery](../tests/test_saved_plate_recovery_integrity.py)
-before relying on it. Keep the [384 by 10 pulse-width discrepancy](sil_virtual_workflow_operator_runbook.md#optimizer-360-calibrationreload-host-stress)
-separate from compact cases.
+Use the existing simulations before extracting more of the application.
+M19 exercised the [randomized editor and reload](sil_virtual_workflow_operator_runbook.md#randomized-calibrationreload-lifecycle),
+[calibration matrix](../tests/system/test_virtual_workflow_matrix_execution.py)
+and [progress-lock recovery](../tests/system/test_virtual_workflow_m13_exploration_execution.py).
+Compare the requested design with saved inputs and the exported concentrations
+with the volumes actually planned. A calibrated active plate needs its original
+[checkpoint](../tests/test_saved_plate_recovery_integrity.py) even at zero progress.
+For changes to calibration settings, check the [stress recipe](../tests/system/test_virtual_print_array_384x10_composed.py)
+with the small pass-spec test before scheduling a full 384 × 10 run.
+
+Next, trace a single interrupted array from pause through recovery. Reuse the
+existing UI actions and saved-progress checks. Identify which component owns the
+next dispatch before moving any code.
 
 | Later work | First evidence to collect |
 | --- | --- |

@@ -824,12 +824,12 @@ bundle reload in a fresh application session, and fill-stock `4 -> 5`
 requantization while non-fill remains at 6 drops. Their positive intent counts
 are 36, 48, and 48 respectively.
 
-The final two cases complete the eight-case catalog. The missing-fill
-safeguard first records a valid 9 nL calibration, then drives a real
-`droplet_to_stream` 60 nL Apply whose zero-drop reagent preview would require
-an absent fill stock. It passes only when the real `Apply failed` dialog is
-shown, the authoritative bundle remains byte-identical, and no array start,
-durable intent, or simulator dispense occurs. The two-reagent isolation case
+The missing-fill case records a valid 9 nL calibration, then previews a
+60 nL mode switch. Declining it preserves the experiment byte for byte.
+Accepting it leaves 24 wells with zero drops and a visible shortfall.
+The driver defers the refuel check after the new settings finish applying.
+No array should start and no dispense intent or command should be issued.
+The two-reagent isolation case
 completes reagent 1 at one drop per well before recalibrating reagent 2 from
 one to two drops. It requires 48 unique stock/well intents, exactly 72 total
 commanded droplets, and unchanged reagent-1 identity, assignments, targets,
@@ -897,9 +897,9 @@ screenshot. Use the retained replay command; do not reconstruct a case from
 remembered values.
 
 For `zero_fill_missing_fill_rejected`, inspect
-`metrics.persistence.values.calibration_rejection_evidence` and require every
+`metrics.persistence.values.calibration_shortfall_evidence` and require every
 check to pass, zero values for all dispatch counters, and screenshot
-`calibration_apply_blocked`. For `two_reagent_second_1_to_2_isolated`, inspect
+`calibration_switch_declined`. For `two_reagent_second_1_to_2_isolated`, inspect
 `metrics.persistence.values.two_reagent_isolation`; the support-stock progress
 and linkage checks, primary-only retarget check, exactly-once execution check,
 and 72-droplet total must all pass.
@@ -1014,14 +1014,10 @@ the one-path fault manifest. Visible reports retain the rejection dialog or
 locked-state screenshot; a missing-file screenshot naturally differs across
 replay because it shows the new isolated absolute path.
 
-The immutable Milestone 11A
-`optimizer_360_calibration_reload_execution_v1` scenario remains the complex
-positive control and is not a negative-case fixture. The preexisting
-`print_array_stress_384x10_v1` pulse-width fixture/staging mismatch is also not
-a Milestone 12 product failure. Use direct Milestone 12 matrices, the selected
-optimizer-360 compatibility run, `lifecycle`, and `host_regression` as the
-Milestone 12 gates; do not require or weaken evidence to make the entire
-`host_stress` aggregate green.
+Use `optimizer_360_calibration_reload_execution_v1` as the complex positive
+control for qualification. Use the compact rejection cases and the seed-197
+sequence to check editor locks and completed-stock recalibration locally.
+The 384 × 10 exercise is a separate stress workload.
 
 If pytest cannot access its shared `%TEMP%\pytest-of-<user>` root in a sandbox,
 give focused runs a unique repository-contained `--basetemp` beneath

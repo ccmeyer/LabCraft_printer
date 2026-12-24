@@ -162,9 +162,8 @@ screenshots (`prepared`, `fresh_loaded`, `fresh_activated`, and
 `terminal_reloaded`) for required visible direct/replay representatives at
 seeds 13, 47, 131, and 197. This campaign is supplemental; run its assigned
 Milestone 9-12 deterministic compatibility and the separate immutable
-optimizer-360 control for qualification. Do not run `pi_stress`, claim hardware
-coverage, add refill/resume, or require the known failing 384x10 host-stress
-aggregate.
+optimizer-360 control for qualification. Keep the 384 × 10 workload separate from this campaign.
+These host simulations provide no evidence of physical printer behavior.
 
 For visible Windows evidence, set `QT_QPA_PLATFORM=windows`, add `--visible`,
 and use a realistic bounded speed such as 20x. Run the exact replay command
@@ -197,13 +196,14 @@ runtime activation, and zero durable-intent or simulator dispatch. Retain and
 exactly replay visible representatives rather than reconstructing their
 inputs manually.
 
-Case seven, `zero_fill_missing_fill_rejected`, is a safeguard terminal rather
-than an execution terminal. Inspect
-`metrics.persistence.values.calibration_rejection_evidence`: the visible
-preview must show zero reagent drops, the modal sequence must be
-`Apply calibration as mode switch?` then `Apply failed`, the experiment
-directory must remain byte-identical, and all intent/simulator/completion
-counters must remain zero. Case eight,
+Case seven retains the replay ID `zero_fill_missing_fill_rejected`.
+Inspect `metrics.persistence.values.calibration_shortfall_evidence`.
+Declining the mode switch must leave the saved experiment byte-identical.
+Accepting it must report the 9 nL shortfall, preserve the absence of fill,
+and record a deferred refuel check against the new stream calibration.
+All 24 wells have zero targets and no dispense commands. The plan remains
+active and the recovery check reports `complete` because no drops remain.
+Case eight,
 `two_reagent_second_1_to_2_isolated`, completes reagent 1 before applying the
 reagent-2 `1 -> 2` change. Inspect `dispense_count_evidence` and
 `two_reagent_isolation`; require 48 unique commands, 72 total droplets, and
@@ -230,16 +230,18 @@ qualification.
 
 ## Randomized calibration/reload lifecycle
 
-**Known failure at M18.** The [randomized lifecycle](../tests/system/test_virtual_workflow_randomized_calibration_lifecycle.py)
-with design seed 4321 and the [design matrix](../tests/system/test_virtual_workflow_experiment_design_matrix.py)
-with seed 1234 both fail at design comparison. Well assignment checks pass.
-The reference counts round uncalibrated fill above the printed-volume budget.
-The concentration comparison also treats projected CSV values as requested
-targets. Check requested reaction identities and achieved concentrations
-separately against the [execution rules](execution_plan_v1.md). Re-derive
-both sets of count expectations before changing their reviewed hashes.
-The terminal totals below describe the existing reference case. Neither
-run reached terminal verification.
+Start with the [two-seed comparison](../tests/system/test_virtual_workflow_experiment_design_matrix.py).
+For seeds 1234 and 4321, check the saved targets and replicates before
+comparing each seed's assigned wells. Prepared fill uses whole drops that
+fit within the volume budget. Compute expected CSV concentrations from the
+case's stock counts, drop volumes and any nonprinted liquid. Rounding can
+make them differ from the requested targets. See the [execution rules](execution_plan_v1.md).
+
+For a [fresh reload](../tests/system/test_virtual_workflow_randomized_calibration_lifecycle.py)
+after calibration, check that the original clean checkpoint matches the
+plan ID and revision and contains zero pending intents. Validate recovery
+eligibility against saved progress before dispatch. An active plate with
+a missing checkpoint must stay blocked even if no wells have printed.
 
 Use the singleton `randomized_calibration_reload_execution_v1` scenario when
 a change can affect the join between experiment randomization, stock-specific
@@ -372,11 +374,15 @@ DISPENSE commands/completions, 46,208 droplets, revisions 1-8, three distinct
 application sessions, no dispatch in sessions 1 and 3, and zero overflow,
 discard, duplicate, or starvation evidence.
 
-At the Milestone 11A closeout source, the new child passes in `host_stress`.
-The complete aggregate remains red because the older 384x10 child compares its
-per-stock 1300-1390 us fixture values with the existing fixed 1355 us stress
-staging value. Retain that report as a separate finding; do not change the new
-oracle, production behavior, or timeout to conceal it.
+### 384 × 10 stress recipe
+
+Run the [fast pass check](../tests/system/test_virtual_print_array_384x10_composed.py)
+`test_compact_passes_preserve_reviewed_stress_pulse_and_volume` first.
+The composed workflow stages and verifies 1,355 µs (9.99 nL) for each head.
+The fixture's 1,300–1,390 µs values describe the original heads. Substituting
+them for calibration would round a 5 nL target to zero from head seven onward.
+The opt-in composed run checks all 3,840 stock/well completions. A full
+`host_stress` result also needs the other registered workloads.
 
 ## Milestone 12 safeguard qualification
 
@@ -427,9 +433,12 @@ remain exact.
 Closeout also requires optimizer-360 direct/replay as the immutable complex
 positive control, lifecycle direct/replay, host-regression direct/replay, the
 focused safeguard tests, and the default Python suite. Do not use the full
-360-reaction journey for individual negative guards. Do not treat the known
-384x10 pulse-width mismatch in `host_stress` as a Milestone 12 failure or
-weaken any expected rejection because of it.
+360-reaction journey for individual negative guards. For local changes to editor locks or stock recalibration, pair the
+[standalone guards](../tests/system/test_virtual_workflow_execution_preflight_safeguards.py)
+with [seed 197](../tests/system/test_virtual_workflow_m13_exploration_execution.py).
+The standalone Apply panel uses one isolated completed well. Seed 197
+uses the saved first pass and checks return-to-rack guidance while the
+head is still loaded.
 
 ## Evidence layout and authority
 

@@ -638,10 +638,11 @@ count is `4 * completion_count + 2 * stock_count`: every pass performs one
 read-only preflight identity check and one preparation identity check in
 addition to the four durable write guards per completion. A pass that creates
 a revision or initial checkpoint adds a pre-write guard for each such durable
-transaction; the current 384x10 fixture reaches pass start with all ten stocks
-already calibrated and bound, so all ten preparations are guarded no-ops. The
-final checkpoint retains zero intents and the terminal authoritative bundle
-must validate.
+transaction. The direct 384 × 10 runner starts with ten calibrated and
+bound stocks, so its ten preparations are guarded no-ops. The composed
+runner calibrates each head in turn. Check its nine subsequent cached
+calibration commits separately from progress updates. The final checkpoint
+retains zero intents and the terminal authoritative bundle must validate.
 
 The stress assessment warns when the maximum event-loop service gap or active
 pressure-render interval exceeds 250 ms. It fails when either exceeds 1000 ms
