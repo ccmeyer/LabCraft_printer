@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-  [ValidateSet("Preflight", "Cancel", "Launch", "Operator-Print", "Operator-Pickup", "Operator-Calibration")]
+  [ValidateSet("Preflight", "Cancel", "Launch", "Operator-Print", "Operator-Pickup", "Operator-Calibration", "Operator-Array")]
   [string]$Action = "Preflight",
   [ValidateSet("Hardware", "No-Hardware")]
   [string]$RuntimeMode = "Hardware",
@@ -23,6 +23,7 @@ param(
   [string]$PrintSessionId = "",
   [string]$PickupSessionId = "",
   [string]$CalibrationSessionId = "",
+  [string]$ArraySessionId = "",
   [string]$ExpiresUtc = "",
   [ValidateRange(30, 86400)]
   [int]$LaunchTimeoutSeconds = 1800,
@@ -32,15 +33,16 @@ param(
 
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
-if ($Action -in @("Operator-Print", "Operator-Pickup", "Operator-Calibration")) {
+if ($Action -in @("Operator-Print", "Operator-Pickup", "Operator-Calibration", "Operator-Array")) {
   if ($RuntimeMode -ne "Hardware" -or $QualificationScenario -ne "Normal" -or
       (($Action -eq "Operator-Print") -ne [bool]$PrintSessionId) -or
       (($Action -eq "Operator-Pickup") -ne [bool]$PickupSessionId) -or
       (($Action -eq "Operator-Calibration") -ne [bool]$CalibrationSessionId) -or
+      (($Action -eq "Operator-Array") -ne [bool]$ArraySessionId) -or
       (-not $DryRun -and (-not $Execute -or -not $ExpiresUtc)) -or
       ($Execute -and $DryRun) -or -not $PSBoundParameters.ContainsKey("OutputRoot") -or
       $WorkflowConfig -ne "/home/labcraft/.config/LabCraft/operator-print-fe439433.json" -or $ReleasedTag -ne "v1.3.1") {
-    throw "Water96 requires its matching print, pickup or calibration ID, campaign binding, external evidence, recovery release and dated execution grant."
+    throw "Water96 requires its matching print, pickup, calibration or array ID, campaign binding, external evidence, recovery release and dated execution grant."
   }
   $candidate = (git -C (Join-Path $PSScriptRoot "..") rev-parse HEAD)
   if ($LASTEXITCODE -ne 0) { throw "Cannot identify the candidate revision." }
@@ -53,7 +55,10 @@ if ($Action -in @("Operator-Print", "Operator-Pickup", "Operator-Calibration")) 
     CandidateCommit = @($candidate); BenchMode = $true; AttendedConfirmation = $AttendedConfirmation
     Execute = $Execute.IsPresent; DryRun = $DryRun.IsPresent
   }
-  if ($CalibrationSessionId) {
+  if ($ArraySessionId) {
+    $options.Action = "Attended-Array"
+    $options.AttendedArrayId = $ArraySessionId
+  } elseif ($CalibrationSessionId) {
     $options.Action = "Attended-Calibration"
     $options.AttendedCalibrationId = $CalibrationSessionId
   } elseif ($PickupSessionId) {
@@ -66,7 +71,7 @@ if ($Action -in @("Operator-Print", "Operator-Pickup", "Operator-Calibration")) 
   & (Join-Path $PSScriptRoot "run_pi_development_firmware.ps1") @options
   exit $LASTEXITCODE
 }
-if ($PrintSessionId -or $PickupSessionId -or $CalibrationSessionId -or $ExpiresUtc) { throw "Water96 options require Operator-Print, Operator-Pickup or Operator-Calibration." }
+if ($PrintSessionId -or $PickupSessionId -or $CalibrationSessionId -or $ArraySessionId -or $ExpiresUtc) { throw "Water96 options require Operator-Print, Operator-Pickup, Operator-Calibration or Operator-Array." }
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $python = @(
   (Join-Path $repoRoot "env\Scripts\python.exe"),
