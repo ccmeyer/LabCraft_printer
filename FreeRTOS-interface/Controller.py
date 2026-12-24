@@ -65,6 +65,7 @@ from ConfigurationSafetyPolicy import (
 )
 from MotionPositionContract import (
     MotionPositionContractError,
+    XYZ_HOME_POSITION,
     canonicalize_position,
     canonicalize_relative_position,
 )
@@ -9017,7 +9018,7 @@ class Controller(QObject):
     def home_complete_handler(self):
         """Handle the home complete signal."""
         self.model.machine_model.handle_home_complete()
-        self.update_expected_position(x=500, y=500, z=500)
+        self.expected_position = dict.fromkeys(self._position_axes(), XYZ_HOME_POSITION)
         try:
             self.expected_location = self.model.machine_model.get_current_location()
         except Exception:
@@ -9028,10 +9029,7 @@ class Controller(QObject):
                 reason="homing_completed_compatibility"
             )
         else:
-            self._start_position_reconciliation(
-                reason="homing_completed",
-                expected_position={"X": 500, "Y": 500, "Z": 500},
-            )
+            self._start_position_reconciliation(reason="homing_completed")
 
     def update_expected_position(self, x=None, y=None, z=None):
         """Update the expected position after a move."""

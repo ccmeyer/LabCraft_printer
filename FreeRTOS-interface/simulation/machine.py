@@ -13,6 +13,8 @@ from typing import Any, Callable
 
 from PySide6 import QtCore
 
+from MotionPositionContract import XYZ_HOME_POSITION
+
 from .state import (
     SIMULATED_PORT,
     SimulatedMachineState,
@@ -647,11 +649,11 @@ class SimulatedMachine(QtCore.QObject):
             self.state.regulating_refuel_pressure = False
             self.state.gripper_active = False
         elif command_type == "HOME_Z":
-            self.state.z = self.state.target_z = 500
+            self.state.z = self.state.target_z = XYZ_HOME_POSITION
             self.state.homed = False
         elif command_type == "HOME_XY":
-            self.state.x = self.state.target_x = 500
-            self.state.y = self.state.target_y = 500
+            self.state.x = self.state.target_x = XYZ_HOME_POSITION
+            self.state.y = self.state.target_y = XYZ_HOME_POSITION
             self.state.homed = False
         elif command_type == "HOME_PR_BOTH":
             self.state.p = self.state.target_p = 0

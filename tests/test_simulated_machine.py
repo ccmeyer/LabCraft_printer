@@ -216,6 +216,16 @@ def test_qt_event_loop_remains_live_during_wait(qapp, test_profile):
     assert completed == ["done"]
 
 
+def test_simulated_home_matches_final_axis_backoff(qapp, test_profile):
+    machine = _make_machine(qapp, test_profile)
+    assert machine.home_motors()
+    _wait_until(qapp, machine.check_if_all_completed)
+    state = machine.state
+    assert state.homed
+    assert (state.x, state.y, state.z) == (250, 250, 250)
+    assert (state.target_x, state.target_y, state.target_z) == (250, 250, 250)
+
+
 def test_supported_commands_update_state_and_callbacks(qapp, test_profile):
     machine = _make_machine(qapp, test_profile)
     callbacks = []

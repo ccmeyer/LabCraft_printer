@@ -261,12 +261,12 @@ def test_home_completion_replaces_stale_pre_home_reconciliation():
     controller.home_complete_handler()
 
     record = controller._position_reconciliation
-    assert controller.expected_position == {"X": 500, "Y": 500, "Z": 500}
+    assert controller.expected_position == {"X": 250, "Y": 250, "Z": 250}
     assert controller.expected_location == "Home"
     assert controller._pending_motion_endpoint_evidence is None
     assert record["state"] == "pending"
     assert record["reason"] == "homing_completed"
-    assert record["expected_position"] == {"X": 500, "Y": 500, "Z": 500}
+    assert record["expected_position"] == {"X": 250, "Y": 250, "Z": 250}
     assert record["trust_epoch"] == machine_model.get_motion_trust_epoch()
 
 
@@ -279,16 +279,27 @@ def test_post_home_reconciliation_requires_complete_fresh_xyz_generation():
 
     controller.home_complete_handler()
 
-    assert _advance_axis(controller, machine_model, clock, "X", 500)["state"] == "pending"
-    assert _advance_axis(controller, machine_model, clock, "Y", 500)["state"] == "pending"
+    assert _advance_axis(controller, machine_model, clock, "X", 250)["state"] == "pending"
+    assert _advance_axis(controller, machine_model, clock, "Y", 250)["state"] == "pending"
     readiness = controller._configuration_capture_readiness()
     assert "position_reconciliation_pending" in readiness["reason_codes"]
 
-    settled = _advance_axis(controller, machine_model, clock, "Z", 500)
+    settled = _advance_axis(controller, machine_model, clock, "Z", 250)
 
     assert settled["state"] == "settled"
-    assert settled["reported_position"] == {"X": 500, "Y": 500, "Z": 500}
+    assert settled["reported_position"] == {"X": 250, "Y": 250, "Z": 250}
     assert controller._configuration_capture_readiness()["ready"] is True
+
+
+def test_saved_home_waypoint_does_not_verify_a_home_cycle():
+    clock = [47.0]
+    controller, model = _capture_controller(clock)
+    controller.home_complete_handler()
+    for axis in "XYZ":
+        _advance_axis(controller, model, clock, axis, 500)
+    readiness = controller._configuration_capture_readiness()
+    assert not readiness["ready"]
+    assert "expected_position_mismatch" in readiness["reason_codes"]
 
 
 def test_later_queue_drain_supersedes_older_pending_record():
