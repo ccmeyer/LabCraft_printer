@@ -1,9 +1,12 @@
+import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
 import pytest
 
+import AdditionalConditions
 from Model import AdditionalConditionSpec, CURRENT_PROFILE, ExperimentModel, Model
 
 
@@ -48,6 +51,29 @@ def _configure_auto_signal_design(em, *, targets=(0.0, 1.0), target_volume=500.0
         final_reaction_volume_nL=float(final_volume),
         fill_reagent_name="Water",
         fill_droplet_volume_nL=10.0,
+    )
+
+
+def test_conditions_round_trip_standalone_and_model_reexports_the_same_type(tmp_path):
+    assert AdditionalConditionSpec is AdditionalConditions.AdditionalConditionSpec
+    source = Path(AdditionalConditions.__file__)
+    (tmp_path / source.name).write_bytes(source.read_bytes())
+    probe = """
+import json
+import sys
+
+sys.path.insert(0, ".")
+from AdditionalConditions import AdditionalConditionSpec, normalize_conditions, serialize_conditions
+
+condition = AdditionalConditionSpec("Control", {("Signal", None): 1.0}, replicates=2)
+saved = json.dumps(serialize_conditions([condition]))
+assert normalize_conditions(json.loads(saved)) == [condition]
+"""
+    subprocess.run(
+        [sys.executable, "-I", "-S", "-B", "-c", probe],
+        cwd=tmp_path,
+        check=True,
+        timeout=30,
     )
 
 
@@ -122,15 +148,14 @@ def test_set_additional_conditions_normalizes_values_and_clears_derived_state():
 
 def test_get_additional_conditions_returns_independent_copies():
     em = _make_model()
-    em.set_additional_conditions(
-        [
-            AdditionalConditionSpec(
-                label="Control",
-                replicates=2,
-                targets={("GFP", None): 0.0},
-            )
-        ]
+    supplied = AdditionalConditionSpec(
+        label="Control",
+        replicates=2,
+        targets={("GFP", None): 0.0},
     )
+    em.set_additional_conditions([supplied])
+    supplied.label = "Edited input"
+    supplied.targets.clear()
 
     returned = em.get_additional_conditions()
     returned[0].label = "Mutated"
@@ -184,6 +209,40 @@ def test_additional_conditions_round_trip_through_to_dict_and_from_dict():
         ("GFP", None): 0.0,
         ("PURE mix", None): 1.0,
     }
+
+
+def test_mixed_target_entries_round_trip_without_sharing_the_saved_payload():
+    model = _make_model()
+    model.set_additional_conditions([
+        None,
+        {
+            "targets": [
+                (" Signal ", "", "1.0"),
+                ["Mix", " high ", "2.5"],
+                ["incomplete", "entry"],
+                {"factor": "Signal", "target": 3},
+            ],
+        },
+    ])
+
+    payload = model.to_dict()
+    saved = payload["additional_conditions"]["conditions"]
+    assert saved == [{
+        "label": "Condition 2",
+        "replicates": 1,
+        "targets": [
+            {"factor": "Signal", "option": None, "target": 3.0},
+            {"factor": "Mix", "option": "high", "target": 2.5},
+        ],
+    }]
+    restored = _make_model()
+    restored.from_dict(payload)
+    saved[0]["targets"].clear()
+    expected = [AdditionalConditionSpec(
+        "Condition 2", {("Signal", None): 3.0, ("Mix", "high"): 2.5}
+    )]
+    assert model.get_additional_conditions() == expected
+    assert restored.get_additional_conditions() == expected
 
 
 def test_from_dict_handles_legacy_payload_without_additional_conditions():
