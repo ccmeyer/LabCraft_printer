@@ -700,6 +700,68 @@ Five measurement rows follow the build and boot witnesses. Rows 1050â€“1051
 
 The owner closes by restoring v1.3.1, verifying strict SAFE 30/30 and returning normal host access. The Pi records `pressure-freshness/pressure-report.json`; the Windows roundtrip receipt includes the raw report and its digest. A failed diagnostic remains a failed session even when recovery succeeds. Reconcile an interruption with the existing session lookup/close and recovery procedure. Use the `pressure_freshness_v1` qualification manifest to normalize the raw report offline. LAB-11 covers per-port sample age and freshness-related pulse delays under representative load.
 
+### Attended Water96 pickup and return
+
+Use **Operator-Pickup** for one agent-operated slot 1 transfer on LC-001.
+It uses the same guarded app, Production candidate and release restoration as
+the [attended print](#attended-production-operator-print). Only the admitted
+pickup window drives the existing Qt controls. The grant excludes calibration,
+pressure setup, dispensing and a second attempt. A pickup receipt gives no
+print credit. Never substitute a print grant or reuse a session ID.
+
+For an offline rehearsal, run the [worktree checks](windows_worktrees.md).
+The Qt tests use an isolated simulator. The transport checks use memory-only
+serial, and the owner tests use a fake bench.
+
+```powershell
+.\tools\run_worktree_tests.ps1 -PytestArgs @(
+    '-q', '--run-sil-lifecycle', 'tests/test_water96_pickup.py',
+    'tests/test_pickup_transport.py', 'tests/test_operator_print.py'
+)
+```
+
+Preview locally with a fresh UUID, the selected identity and an absolute
+external evidence directory. Preview never contacts the Pi.
+
+```powershell
+.\tools\run_pi_development_hardware.ps1 -Action Operator-Pickup -PiHost 192.168.0.51 -SshIdentityFile $key -WorkflowConfig /home/labcraft/.config/LabCraft/operator-print-fe439433.json -PickupSessionId $id -ReleasedTag v1.3.1 -OutputRoot $evidence -DryRun
+```
+
+1. Before live use, follow the exact revision, store, geometry, bench lock,
+   artifact and [Pi checks](pi_development.md) below. Use the same operator
+   terminal and time reserve as the print procedure. Obtain fresh permission
+   for this scope including both firmware operations. Only then replace
+   `-DryRun` with `-Execute -ExpiresUtc $expiry -Operator $operator -AttendedConfirmation $confirmation`.
+   The pickup confirmation is `I authorize one attended Water96 setup, slot 1 pickup and return without dispensing on LC-001`.
+2. Start inhibited as for the print. After candidate SAFE, the operator checks
+   the Water head in slot 1, plate, empty gripper, venting and clearance once.
+   **The fixture confirmation starts automatic Connect, Enable Motors and Home.**
+   Follow the terminal prompt for motor power and keep the E-stop in reach.
+   Watch Y travel, switch response and backoff. Stop on an anomaly.
+3. The app waits for Home and prepares Water96. If the observed Home was safe,
+   enter the actual slot 1 volume in the displayed dialog. Accepting the volume
+   starts Confirm and Load. Answer any existing gripper readiness prompt in
+   person. After verified withdrawal, confirm secure grip and a clear, empty
+   slot only after inspecting them. This starts Unload. After the second
+   withdrawal, confirm physical reseating, empty gripper and safe shutdown.
+   The app disconnects and exits. Report any change or intervention immediately.
+4. Verify unloading, standstill, venting, safe Z, motor inhibit and reset
+   clearance after exit. Require verified release restoration, strict SAFE,
+   bench exit and final Status. Inspect `remote_roundtrip.operator_pickup`
+   in the original receipt, including ordered steps, assignment, volume, guard
+   writes and both withdrawals. Use the same read-only `-StatusOf` lookup
+   as for the print. A sampled button or gripper flag cannot establish grip.
+
+**On interruption**, stop the trial. A proven pre-motion refusal permits
+guarded close but fails the trial. No automatic retry. After possible motion,
+keep the original evidence and [rack hold](rack_transfer_recovery.md).
+Shutdown or expiry can remove grip. Never infer physical clearance from
+disconnect. With unresolved position, load or clearance, do not retry, reset,
+restore, start another app or edit either hold. Follow the approved recovery
+procedure. A separate release-only recovery after verified return cannot
+override a pending hold. Revert the pickup changes only after recovery is
+resolved. Keep the original receipts with the revision that wrote them.
+
 ### Attended Production operator print
 
 Use the [Water96 checklist](application_restructuring.md#water96-evidence-m41)
