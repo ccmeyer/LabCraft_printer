@@ -18,12 +18,19 @@ reader directly. It does not open a port or start a hardware factory.
 | Phase | Required evidence |
 | --- | --- |
 | Start | A single fresh HELLO with regulator and tracked dispense capabilities, followed by idle status at zero command counters. |
-| Home | Enable motors, Home Z, XY and both regulators. Check XYZ at 500 on each axis and both regulator backoffs at 250 before setting pressure. |
+| Home | Enable motors, Home Z, XY and both regulators. Check X, Y, Z and both regulator positions at 250 before setting pressure. |
 | Prepare | Preset 0.6/0.3 psi, start both regulators, verify settling and set 1300/3000 µs with 20 Hz reported. Startup uses ten queued commands. |
 | Load | Run the normal slot 1 action. The first Open is sent **before** the confirmation prompt. Model the operator response through the specific pending rack transfer. No approach may follow an unanswered prompt. |
 | Print | Use Print Array, ten pairs each at A1, B1, C1 and D1. Request ordinary Pause after B1 acceptance. Persist B1 while paused and verify Resume before C1. Keep the history and UI checks from [HIL-9Z](hil_9z_water_round_trip.md). |
 | Return | Park, verify four durable credits, return the same head, check final withdrawal and empty gripper. Require separate simulated clearance before proceeding. |
 | Stop | Return print then refuel to ambient, stop both regulators, disable motors and turn off the gripper. These six commands must retire at the expected position with 40 pairs counted. Verify both GOODBYE replies before accepting disconnect. Reopen and compare saved progress. |
+
+The saved `home` location remains (500, 500, 500). Startup never commands
+that waypoint. The [D04 route](../tools/qualification/hil/d04.py) starts
+at the 250-unit backoff. Reject a report of the waypoint before pickup.
+The [bench source check](../tools/hil_pilot_contract.py) still identifies
+the earlier application. A future hardware run needs a separate review
+of the updated source and travel from this starting position.
 
 The app's disconnect callback can run after a timeout. Replay requires
 the matching BYE_ACK and BYE_DONE from the byte stream. A closed port

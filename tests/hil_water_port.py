@@ -3,6 +3,7 @@ from queue import Empty, Queue
 from time import monotonic
 
 import Machine_FreeRTOS as mcu
+from rack_transfer_helpers import final_backoff
 from test_hil_d04 import _Port, _ack, _frame, _outcome, _status, _tlv
 
 
@@ -79,9 +80,9 @@ class WaterPort(WaterSerial):
         self.seq, self.receipt = seq, False
         self.append_inbound(_ack(mcu.CMD_QUEUE_ACK, seq, _tlv(mcu.ACK_TLV_RESULT, b"\x01")))
         if name == "HOME_Z":
-            self.position[2] = 500
+            self.position[2] = final_backoff(value(mcu.Command.TAG_P3))
         elif name == "HOME_XY":
-            self.position[:2] = [500, 500]
+            self.position[:2] = [final_backoff(value(mcu.Command.TAG_P3))] * 2
         elif name == "HOME_PR_BOTH":
             self.syringes = [250, 250]
         elif name == "ABSOLUTE_XY":

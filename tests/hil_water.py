@@ -2,6 +2,7 @@
 
 from PySide6.QtCore import QObject, QTimer
 import Machine_FreeRTOS as mcu
+from rack_transfer_helpers import update_position
 from test_execution_dispense_recovery import _open
 from test_hil_d04 import Peer, _Port, _ack, _frame, _outcome, _status, _tlv
 from tools.qualification.hil.d04_link import ApplicationLink
@@ -130,10 +131,12 @@ class WaterPeer(Peer):
             self.run.last += 1
             self.feed(_ack(mcu.CMD_QUEUE_ACK, self.run.last, _tlv(mcu.ACK_TLV_RESULT, bytes([1]))))
             op = cmd.command_type
-            if op == "HOME_Z":
-                self.run.position["Z"] = 500
-            elif op == "HOME_XY":
-                self.run.position.update(X=500, Y=502 if self.fault == "xy" else 500)
+            if op in ("HOME_Z", "HOME_XY"):
+                update_position(self.run.position, cmd)
+                if op == "HOME_XY" and self.fault == "xy":
+                    self.run.position["Y"] += 2
+                if self.fault == "waypoint":
+                    self.run.position.update(dict.fromkeys("XYZ", 500))
             elif op == "HOME_PR_BOTH":
                 self.syringes = [250, 251 if self.fault == "syringe" else 250]
             elif op.endswith(("_P", "_R")):

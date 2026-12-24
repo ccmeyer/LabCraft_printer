@@ -160,7 +160,7 @@ class StageMonitor:
             require(len(rows) == n, "Incomplete status window")
             for row in rows:
                 if chunk:
-                    xyz = self.returned or (500, 500, 500)
+                    xyz = self.returned or d04.HOME_XYZ
                     if name not in ("initial", "motors"):
                         require(tuple(row[k] for k in "XYZ") == xyz, "Unexpected gantry endpoint")
                     if name == "home":

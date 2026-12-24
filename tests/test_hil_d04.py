@@ -196,7 +196,7 @@ def test_journey(journey, image, tmp_path, rack_run):
     assert run["split_writes"] > 0
     assert run["pickup_ns"] + run["array_ns"] + run["return_ns"] == run["total_ns"]
     assert [(e.value[0], e.value[1]) for e in events if e.kind == "handoff"] == [
-        ("ready", (500, 500, 500)), ("loaded", (8000, 5000, 8000)),
+        ("ready", (250, 250, 250)), ("loaded", (8000, 5000, 8000)),
         ("parked", (6000, 1500, 5000)), ("returned", (14000, 5000, 8000))]
     # Retain the disposable evidence in the isolated pytest directory.
     def encode(value):

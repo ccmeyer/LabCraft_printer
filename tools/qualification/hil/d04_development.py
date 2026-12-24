@@ -142,7 +142,7 @@ class Development:
         path = Path(em.experiment_dir_path)
         require(path.resolve(strict=True) == path and path.parent == self.folder / "experiments",
                 "Unexpected D04 experiment root")
-        plate, *_ = d04.project_path(c, head, c.configuration_safety_guard, (500, 500, 500))
+        plate, *_ = d04.project_path(c, head, c.configuration_safety_guard, d04.HOME_XYZ)
         require(plate.targets == self.geometry.targets and plate.plate == d04.PLATE,
                 "Changed D04 wells before connection")
         return dict(commit=self.commit, store=self.store.store_id, machine=self.geometry.machine_uuid,

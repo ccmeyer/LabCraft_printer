@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import re
 
 from .batch import require
-from .d04 import PLATE, WELLS
+from .d04 import HOME_XYZ, PLATE, WELLS
 
 SLOTS = 5
 SOURCES = ("Locations.json", "Plates.json", "Obstacles.json")
@@ -34,7 +34,7 @@ class Geometry:
         self.check_model(controller)
         require(route.seat == self.slot and route.plate.plate == PLATE
                 and route.plate.approach[-1] == self.pause and route.plate.targets == self.targets
-                and route.home == (500, 500, 500), "Route differs from inventory")
+                and route.home == HOME_XYZ, "Route differs from inventory")
 
     def check_model(self, controller):
         """Revalidate calibration and travel before opening the transport, then at handoffs."""
@@ -115,6 +115,7 @@ def review(inventory, history, status):
     for point in (*locations.values(), *corners.values()):
         _xyz(point)
         bounds.require_endpoint(point)
+    bounds.require_endpoint(dict(zip("XYZ", HOME_XYZ)))
     require(_xyz(locations["home"]) == (500, 500, 500) and anchors["Left"] != anchors["Right"],
             "Review Home or rack anchors")
     rack = RackModel(SLOTS, locations)

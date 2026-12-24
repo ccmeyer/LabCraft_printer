@@ -87,6 +87,15 @@ def test_reject_unbound_geometry(case):
         d04_geometry.review(data, history, status)
 
 
+def test_home_backoff_must_fit_travel_even_when_saved_waypoint_fits():
+    data, history, status = inputs()
+    data["obstacles"]["boundaries"]["min"]["X"] = 300
+    digest = canonical_value_sha256(data["obstacles"])
+    data["hashes"]["Obstacles.json"] = history["hashes"]["Obstacles.json"] = digest
+    with pytest.raises(ValueError, match="X=250"):
+        d04_geometry.review(data, history, status)
+
+
 @pytest.mark.parametrize("rack_run", [inputs()[0]], indirect=True)
 def test_rounded_slot_and_sloped_plate(rack_run, profile, tmp_path, qtbot, experiment_model_factory):
     run = rack_run

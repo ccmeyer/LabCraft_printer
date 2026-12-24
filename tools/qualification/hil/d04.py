@@ -8,6 +8,9 @@ from .batch import require
 
 PLATE = "shallow-384_well_plate"
 WELLS = ("A1", "B1", "C1", "D1")
+# The fixed D04 Home requests 1000 per axis. The final backoff is one quarter.
+# The separate calibrated "home" waypoint is never commanded during startup.
+HOME_XYZ = (250, 250, 250)
 OPEN = ("OPEN_GRIPPER", 0, 0, 0)
 CLOSE = ("CLOSE_GRIPPER", 0, 0, 0)
 
@@ -83,7 +86,7 @@ def plan(controller, profile, bounds, generation, hello):
     home = _xyz(bounds.validate_endpoint(controller.expected_position))
     boundary = controller._array_recovery_boundary()
     require(str(controller.expected_location).lower() == "home" and mm.motors_are_homed()
-            and home == _xyz(mm.get_current_position_dict()) and mm.motors_are_enabled()
+            and home == HOME_XYZ == _xyz(mm.get_current_position_dict()) and mm.motors_are_enabled()
             and boundary is not None and not controller._rack_in_use(), "Expected idle Home")
     (session, frontier), _epoch = boundary
     require(generation and all(type(n) is int and 0 < n < 2**32 for n in (session, hello))

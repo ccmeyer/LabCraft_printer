@@ -208,7 +208,7 @@ def test_owner_refuses_or_recovers(image, fault):
 
 
 @pytest.mark.parametrize("rack_run", [inputs()[0]], indirect=True)
-@pytest.mark.parametrize("fault", ["capability", "xy", "syringe", "pressure", "prompt", "pickup", "reserve", "boot",
+@pytest.mark.parametrize("fault", ["capability", "xy", "waypoint", "syringe", "pressure", "prompt", "pickup", "reserve", "boot",
                                   "paused-close", "unclear", "vent", "bye", "closing", "recorder"])
 def test_interrupted(peer, image, qtbot, experiment_model_factory, fault):
     bench = Bench(image, peer.capture.collector.geometry, fault)
@@ -228,7 +228,9 @@ def test_interrupted(peer, image, qtbot, experiment_model_factory, fault):
         assert "Session closed" in journal["report"]["stop"]
     if fault == "boot":
         assert "Lost recorder" in journal["report"]["stop"]
-    if fault in ("capability", "xy", "syringe", "pressure"):
+    if fault in ("xy", "waypoint"):
+        assert "Unexpected gantry endpoint" in journal["report"]["stop"]
+    if fault in ("capability", "xy", "waypoint", "syringe", "pressure"):
         assert not peer.run.transfers and len(peer.port.writes) < 11
     if fault in ("prompt", "pickup", "reserve", "boot"):
         assert not peer.run.credits
