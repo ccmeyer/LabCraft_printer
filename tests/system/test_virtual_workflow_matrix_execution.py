@@ -92,6 +92,12 @@ def test_matrix_cases_reuse_one_journey_for_positive_and_safe_blocks(tmp_path):
     blocked_case = blocked["metrics"]["persistence"]["values"]["matrix_case"]
     assert blocked_case["case"]["expected_completion_count"] == 0
     outcome = blocked_case["outcome"]
+    for case in (positive_case, late_case, blocked_case):
+        terminal = case["outcome"]
+        assert terminal["checkpoint_present"] and terminal["clean_checkpoint"]
+        assert terminal["checkpoint_plan_id"] == terminal["plan_id"]
+        assert terminal["checkpoint_plan_revision"] == terminal["plan_revision"]
+        assert terminal["checkpoint_intent_count"] == 0
     assert outcome["observed_completion_count"] == 0
     assert outcome["expected_terminal"] == "manual_refuel_cancelled"
     assert outcome["block"]["completion_count_before"] == 0
@@ -186,10 +192,11 @@ def test_grouped_requantization_cases_execute_exact_catalog_counts(
     assert len(evidence["command_join"]["joined_commands"]) == completion_count
     assert evidence["reconciliation"]["passed"] is True
     transitions = evidence["calibration_transitions"]
-    assert [
-        int(row[3])
-        for row in transitions[0]["preview"]["visible_table"]["rows"]
-    ] == preview_counts
+    table = transitions[0]["preview"]["visible_table"]
+    assert len(table["rows"]) == len(set(table["row_labels"])) == 24
+    assert sorted(int(row[3]) for row in table["rows"]) == sorted(
+        preview_counts * (24 // len(preview_counts))
+    )
     assert int(
         transitions[1]["preview"]["visible_table"]["rows"][0][3]
     ) == fill_total

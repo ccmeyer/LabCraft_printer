@@ -4270,6 +4270,10 @@ class CalibrationDialogDriver:
             "preview_rows": table.rowCount(),
             "visible_table": {
                 "headers": headers,
+                "row_labels": [
+                    item.text() if (item := table.verticalHeaderItem(i)) is not None else None
+                    for i in range(table.rowCount())
+                ],
                 "rows": rows,
                 "row_count": table.rowCount(),
                 "column_count": table.columnCount(),

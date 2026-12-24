@@ -1243,7 +1243,7 @@ def dispense_counts_reconciled_assertion(
         prepared_expected = final_counts
         requantized_expected = final_counts
         oracle_schema = int(oracle_payload.get("schema_version", 0) or 0)
-        preview_contracts: dict[str, dict[str, Any]] = {}
+        preview_kinds: dict[str, str] = {}
         if oracle_payload:
             if oracle_payload.get("source") != "calibration_requantization_v1_catalog":
                 raise ValueError("catalog count oracle identity is invalid")
@@ -1289,10 +1289,6 @@ def dispense_counts_reconciled_assertion(
                 requantized_expected = tuple(
                     StockWellCount(stock_id, well_id, requantized_count) for well_id in well_ids
                 )
-                preview_contracts[stock_id] = {
-                    "preview_kind": "target_rows",
-                    "row_groups": (well_ids,),
-                }
                 oracle_evidence = {
                     **oracle_payload,
                     "prepared_count": prepared_count,
@@ -1313,7 +1309,6 @@ def dispense_counts_reconciled_assertion(
                 prepared_rows: list[StockWellCount] = []
                 final_rows: list[StockWellCount] = []
                 grouped_membership: set[tuple[str, str]] = set()
-                row_groups: dict[str, list[tuple[int, tuple[str, ...]]]] = {}
                 for raw_group in oracle_payload.get("count_groups") or ():
                     group = dict(raw_group)
                     stock_id = str(group.get("stock_id") or "").strip()
@@ -1344,9 +1339,6 @@ def dispense_counts_reconciled_assertion(
                         if rule != "nonnegative_clamp":
                             prepared_rows.append(StockWellCount(stock_id, well_id, prepared_count))
                             final_rows.append(StockWellCount(stock_id, well_id, final_count))
-                    preview_row = group.get("preview_row")
-                    if preview_row is not None:
-                        row_groups.setdefault(stock_id, []).append((int(preview_row), group_wells))
                 prepared_expected = normalize_stock_well_counts(prepared_rows, label="grouped prepared oracle")
                 requantized_expected = normalize_stock_well_counts(final_rows, label="grouped final oracle")
                 steps = [dict(item) for item in oracle_payload.get("calibration_steps") or ()]
@@ -1355,15 +1347,9 @@ def dispense_counts_reconciled_assertion(
                 for step in steps:
                     stock_id = str(step.get("stock_id") or "")
                     kind = str(step.get("preview_kind") or "")
-                    contract = {"preview_kind": kind}
-                    if kind == "target_rows":
-                        ordered = sorted(row_groups.get(stock_id, ()))
-                        if [index for index, _wells in ordered] != list(range(len(ordered))):
-                            raise ValueError("grouped preview rows are not contiguous")
-                        contract["row_groups"] = tuple(wells for _index, wells in ordered)
-                    elif kind != "fill_total":
+                    if kind not in {"fill_total", "target_rows"}:
                         raise ValueError("grouped preview kind is invalid")
-                    preview_contracts[stock_id] = contract
+                    preview_kinds[stock_id] = kind
                 oracle_evidence = {
                     **oracle_payload,
                     "prepared_entry_count": len(prepared_expected),
@@ -1405,14 +1391,16 @@ def dispense_counts_reconciled_assertion(
                 raise ValueError(
                     f"calibration transition {index} preview headers differ"
                 )
-            contract = preview_contracts.get(stock_id, {})
-            preview_kind = str(contract.get("preview_kind") or "target_rows")
+            preview_kind = preview_kinds.get(stock_id, "target_rows")
             if preview_kind == "target_rows":
-                # The mixed execution preview renders one row per plan well.
-                # Both ExecutionPlan and normalized stock counts sort by well ID.
-                row_groups = contract.get("row_groups") or tuple(
-                    (row.well_id,) for row in after_stock_counts
-                )
+                # Targets can repeat. Match the actual Qt row headers to the
+                # stock's wells rather than expanding one row per design target.
+                labels = table.get("row_labels") or []
+                if len(labels) != len(after_stock_counts) or set(labels) != {
+                    row.well_id for row in after_stock_counts
+                }:
+                    raise ValueError("preview labels do not identify each stock well once")
+                row_groups = tuple((label,) for label in labels)
                 projected = project_single_stock_preview_counts(
                     preview, stock_id=stock_id, well_ids_by_row=row_groups
                 )
@@ -2059,7 +2047,10 @@ def matrix_case_assertions(
     """Validate one normalized matrix case, including expected safe cancellation."""
 
     from ExecutionCalibrationStore import load_execution_calibrations
-    from ExecutionResumeStore import load_execution_resume
+    from tools.virtual_workflows.authoritative_evidence import (
+        capture_authoritative_bundle,
+        has_clean_resume_checkpoint,
+    )
 
     lifecycle = dict(fixture["lifecycle"])
     case = dict(lifecycle["case"])
@@ -2245,10 +2236,8 @@ def matrix_case_assertions(
         None if parameter_ok else "matrix parameters were not applied exactly",
     )
 
-    resume_path = Path(context.experiment_model.execution_resume_file_path)
-    resume = load_execution_resume(resume_path) if resume_path.is_file() else None
-    resume_state = str(resume.state) if resume is not None else "absent_clean"
-    resume_intents = list(resume.intents) if resume is not None else []
+    snapshot = capture_authoritative_bundle(context)
+    checkpoint_ok = has_clean_resume_checkpoint(snapshot)
     gripper_empty = context.model.rack_model.get_gripper_printer_head() is None
     action_ids = [str(row.get("action_id") or "") for row in action_results]
     block = dict(block_evidence or {})
@@ -2270,8 +2259,7 @@ def matrix_case_assertions(
         and str(plan.state.value) == expected_plan_state
         and context.controller.get_array_run_state() == "idle"
         and context.machine.check_if_all_completed()
-        and resume_state in {"clean", "absent_clean"}
-        and len(resume_intents) == 0
+        and checkpoint_ok
         and gripper_empty
         and not context.errors
         and not context.unexpected_dialogs
@@ -2352,8 +2340,14 @@ def matrix_case_assertions(
         "persisted_manual_refuel_checks": persisted_checks,
         "pass_boundaries": [dict(item) for item in pass_boundaries],
         "queue_drained": bool(context.machine.check_if_all_completed()),
-        "checkpoint_state": resume_state,
-        "checkpoint_intent_count": len(resume_intents),
+        "checkpoint_present": snapshot.resume_present,
+        "checkpoint_state": snapshot.resume_state,
+        "checkpoint_intent_count": snapshot.resume_intent_count,
+        "checkpoint_plan_id": snapshot.resume_plan_id,
+        "checkpoint_plan_revision": snapshot.resume_plan_revision,
+        "plan_id": snapshot.plan_id,
+        "plan_revision": snapshot.plan_revision,
+        "clean_checkpoint": checkpoint_ok,
         "gripper_empty": gripper_empty,
         "array_state": context.controller.get_array_run_state(),
     }

@@ -387,7 +387,7 @@ def test_dispense_count_assertion_reconciles_every_required_layer(monkeypatch):
                 "Target", "Achievable", "Error (%)", "Drops", "Δ/drop",
                 "Printed nL (new)", "Δ printed nL",
             ],
-            # ExecutionPlan orders the preview by well ID (A10 before A2).
+            "row_labels": ["A10", "A2"],
             "rows": [
                 ["2", "2", "0.00%", "4", "1", "4 nL", "+0 nL"],
                 ["1", "1", "0.00%", "3", "1", "3 nL", "+0 nL"],
@@ -454,6 +454,11 @@ def test_dispense_count_assertion_reconciles_every_required_layer(monkeypatch):
     assert rejected.evidence["checks"]["calibration_progress_zero"] is False
 
     transition["after"]["progress_added"][0]["droplets"] = 0
+    table["row_labels"].reverse()
+    assert reconcile().decision == "fail"
+    table["row_labels"] = ["A2", "A2"]
+    assert "each stock well once" in reconcile().evidence["error"]
+    table["row_labels"] = ["A10", "A2"]
     table["rows"].pop()
     table["row_count"] = 1
     missing = reconcile()
@@ -491,8 +496,9 @@ def test_dispense_count_assertion_uses_catalog_owned_requantization_oracle(
                 "Target", "Achievable", "Error (%)", "Drops", "\u0394/drop",
                 "Printed nL (new)", "\u0394 printed nL",
             ],
-            "rows": [["10", "10", "0.00%", "9", "1", "81 nL", "+1 nL"]],
-            "row_count": 1,
+            "row_labels": wells,
+            "rows": [["10", "10", "0.00%", "9", "1", "81 nL", "+1 nL"] for _ in wells],
+            "row_count": len(wells),
             "column_count": 7,
         }
     }
