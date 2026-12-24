@@ -7,50 +7,116 @@ focused tests one owner. Keep the before and after checks comparable.
 
 ## Provisional roadmap
 
-Choose one workflow at a time from the [inventory](#remaining-responsibilities).
-Use one owner for changes that share a state transition.
+**M26 recommendation.** Give agents one place to edit each method involved in
+selecting a calibration result or loading a plate. Start with two parallel
+cleanups. Reassess ownership after the next real change to either workflow.
 
-Use the existing simulations before extracting more of the application.
-M19 exercised the [randomized editor and reload](sil_virtual_workflow_operator_runbook.md#randomized-calibrationreload-lifecycle),
-[calibration matrix](../tests/system/test_virtual_workflow_matrix_execution.py)
-and [progress-lock recovery](../tests/system/test_virtual_workflow_m13_exploration_execution.py).
-Compare the requested design with saved inputs and the exported concentrations
-with the volumes actually planned. A calibrated active plate needs its original
-[checkpoint](../tests/test_saved_plate_recovery_integrity.py) even at zero progress.
-For changes to calibration settings, check the [stress recipe](../tests/system/test_virtual_print_array_384x10_composed.py)
-with the small pass-spec test before scheduling a full 384 × 10 run.
-The [M19 stress result](sil_virtual_workflow_operator_runbook.md#384-by-10-stress-recipe)
-separates verified command completion from the unresolved UI delays at pass start.
+From `e2375e9d` to `de1cfd63` the [six large files](#remaining-responsibilities)
+shrank from 133,730 to 121,924 lines. Across all tracked Python under
+`FreeRTOS-interface`, the file count rose from 97 to 136 and the net change
+was +697 lines. The moves narrowed [some test suggestions](#selecting-checks-after-extraction).
+These counts cannot tell us how fast an agent can make a correct edit.
 
-M20 traced [pause and the next dispense](#pause-and-the-next-dispense).
-M21 followed [an interrupted dispense through reload](#interrupted-dispense-recovery).
-M22 [separated the two UI delays](sil_virtual_workflow_operator_runbook.md#locating-ui-delays-during-a-print-pass).
-M23 [rechecked the stress workload](sil_virtual_workflow_operator_runbook.md#calibration-reads-and-rollback-during-apply)
-after sharing the calibration document within each guide refresh and copying
-the rollback state together. Scheduling lateness met its p99 target.
-M24 [rechecked Apply](sil_virtual_workflow_operator_runbook.md#calibration-preview-and-progress-checks)
-after deferring intermediate previews and reducing progress copies.
-M25 [measured rollback](sil_virtual_workflow_operator_runbook.md#calibration-rollback-snapshot)
-on saved early and late passes. The [model](../FreeRTOS-interface/Model.py)
-reuses immutable plan revisions during one rollback snapshot. Keep nested
-progress, calibration records and session state isolated from stale references.
-The 384 × 10 run met its required checks. Keep the remaining timing and
-memory warnings with the run. Revisit those if they affect normal workflows
-or show a repeatable regression.
+### Proposed M27 assignments
 
-| Later work | First evidence to collect |
-| --- | --- |
-| Execution, inventory and plate | Follow saved credits through [pause](../tests/test_array_pause_dispatch.py), [rack transfers](../tests/test_rack_transfers.py) and [recovery](../tests/test_execution_recovery_workflow.py). Keep the controller in charge of dispatch. |
-| Calibration, motion and imaging | Pick one process. Check [launch refusals](../tests/test_plate_calibration_launch_safety.py), [camera cleanup](../tests/test_droplet_camera_trigger_cleanup.py) or late callbacks as appropriate before separating device ownership. |
-| Transport and command queue | Start with [reader failures](../tests/test_serial_reader_failures.py) and [recovery interlocks](../tests/test_transport_recovery_interlocks.py). Check duplicate and stale replies before splitting command retirement. |
-| Window, connections and updates | Trace [signal lifetime](../tests/test_controller_signal_scoping.py) and [update requests](../tests/test_app_update_request.py). Keep worker teardown with its owner until shutdown and rollback are covered. |
+In those six files, 15 method names have multiple definitions within a class,
+excluding a property and its setter. Python uses the last definition for each
+name. An agent can edit one of the 18 earlier definitions and see no effect.
+Splitting the files along class boundaries would preserve that ambiguity.
 
-At consolidation, check callers before removing compatibility names. Use
-the [release checks](release_process.md#release-test-coverage) for a release.
+**M27A · Calibration results.** In [CalibrationClasses/View.py](../FreeRTOS-interface/CalibrationClasses/View.py),
+remove the ten superseded definitions in `DropletImagingDialog`, including
+the earlier `_bridge_refresh_design_labels`. The first `populate_summary_table`
+inserts individual table items. The active version refreshes the model and
+restores the selection through a sorted, filtered proxy. Keep the intervening
+recheck and history methods.
 
-At each review, compare the tests needed for a real edit, elapsed time,
-reuse of existing workflows and regressions found. Update the next assignments
-here. A smaller file alone does not establish an improvement.
+Check the [selection and Apply rules](#calibration-results). When two rows
+have equal measurements, keep the exact visible identity. When that row
+disappears, use the first visible fingerprint match. Check Load without
+Apply and a failed save followed by retry.
+
+**M27B · Plate assignment.** In [Model.py](../FreeRTOS-interface/Model.py),
+remove eight superseded definitions across the `ExperimentModel` seed, row
+and column getters, `_has_runtime_assignments` and `WellPlate.get_current_plate_name`.
+The first seed getter checks a flag. The active one returns the stored seed.
+The [editor](../FreeRTOS-interface/View.py) normally clears it when randomization
+is off. Preserve how existing files load, including cases where the flag and
+seed disagree. Keep the current assignment checks for empty collections.
+
+Compare seeded automatic placement with explicit well IDs, which bypass
+shuffling. Check plate signals, runtime rebinding and saved counts after reload.
+The focused refresh tests substitute parts of that path, so include the
+actual rebind and reload cases below.
+
+**Both owners** should check for references made during class construction
+before deleting individual methods. Keep any definition captured by a caller.
+Compare the retained signatures, decorators and bodies with the original final
+definitions. Preserve public names, Qt connections and saved data. Run the same
+[checks](#m26-baseline) before and after each change. Commit separately and
+[review together](#integration-and-review).
+
+### What to consider next
+
+1. If another result selection change requires editing dialog and table code,
+   try putting the visible-row lookup on the existing [summary proxy](../FreeRTOS-interface/CalibrationClasses/CharacterizationResults.py).
+   Keep the dialog in charge of signals, Load, Apply and retry. Keep the
+   lookup local if the move still needs the dialog or just forwards calls.
+2. For a recovery change, follow one operator action through [pause](#pause-and-the-next-dispense),
+   [reload](#interrupted-dispense-recovery) or [rack review](rack_transfer_recovery.md).
+   Keep dispatch, saved credits and command retirement with their current
+   owners. Extend the closest check below for a missing observation.
+3. Defer broader splits until an edit needs the boundary. For camera or
+   motion ownership check [launch refusal](../tests/test_plate_calibration_launch_safety.py)
+   and [cleanup](../tests/test_droplet_camera_trigger_cleanup.py). For transport,
+   check [reader failure](../tests/test_serial_reader_failures.py), stale and
+   duplicate replies and [recovery](../tests/test_transport_recovery_interlocks.py).
+   For window or update workers check [signal lifetime](../tests/test_controller_signal_scoping.py),
+   [requests](../tests/test_app_update_request.py), teardown and rollback.
+
+At review, record elapsed time, regressions found and which files, fixtures
+and tests a second change would need. Check callers before removing compatibility
+names. Use the [full release checks](release_process.md#release-test-coverage)
+before releasing to users.
+
+### M26 baseline
+
+Offline checks at `de1cfd63`. Times are individual pytest runs, excluding
+wrapper startup. Use the [worktree runner](windows_worktrees.md). Choose the row
+for the change. The recovery checks are examples for work on that path.
+
+| Behavior | Targets | Observed |
+| --- | --- | --- |
+| A. Selection, Load and Apply | [Summary table tests](../tests/test_droplet_imaging_summary_table.py) | 52 passed in 8.65 s |
+| B. Placement, refresh and reload | [Automatic](../tests/test_experiment_assignment_auto.py), [manual](../tests/test_experiment_assignment_manual.py), [plate signals](../tests/test_plate_format_change_signal_once.py) and five [runtime cases](../tests/test_experiment_model_runtime_refresh.py) | 24 passed in 5.28 s |
+| Recovery reference | [Rack](../tests/test_rack_transfers.py) `test_no_hardware_application_roundtrip` and [regulator](../tests/test_regulator_recovery_workflow.py) | 5 passed in 7.81 s |
+
+Run B from the repository root. Name the five individual cases so a global
+filter cannot drop the other three modules.
+
+```powershell
+$refresh = 'tests/test_experiment_model_runtime_refresh.py'
+.\tools\run_worktree_tests.ps1 -PytestArgs @(
+    '-q',
+    'tests/test_experiment_assignment_auto.py',
+    'tests/test_experiment_assignment_manual.py',
+    'tests/test_plate_format_change_signal_once.py',
+    "${refresh}::test_refresh_runtime_after_plan_change_rebinds_keys_and_emits_well_refresh",
+    "${refresh}::test_apply_droplet_volume_for_option_without_assignments_skips_runtime_rebind",
+    "${refresh}::test_apply_fill_droplet_volume_without_assignments_skips_runtime_rebind",
+    "${refresh}::test_mutable_calibration_without_key_write_still_rebinds_runtime",
+    "${refresh}::test_reloading_after_calibrated_volume_apply_uses_saved_effective_counts"
+)
+```
+
+The rack test seeds a hold, clicks real Qt controls and checks cancellation,
+Home and confirmed return on a simulated queue. It observes a gripper command
+and no dispense on return. The regulator test uses a memory-only serial port
+in an established session. It checks outgoing Clear and Rehome frames
+and how the app handles stale or missing completions. If feedback is missing, inspect
+the [reader diagnostics](application.md#mcu-receive-diagnostics)
+and existing [qualification evidence](../tools/qualification/hil/README.md)
+first. Neither offline path establishes physical motion or MCU execution.
 
 ### Selecting checks after extraction
 
@@ -70,6 +136,36 @@ extracted modules, counting repeats across edits. These are suggestions.
 Actual time depends on the cases selected, setup and test duration. A shared
 file edited alongside a focused module can bring the broad list back.
 Inspect what changed in the shared code before expanding scope.
+
+At `de1cfd63`, the same single-path check found 20 of 39 added modules
+with a registered scenario. `View.py` suggested 15 and `Model.py` 11.
+`RackTransfer.py` suggested only the two-stock run and
+`regulator_recovery_bar.py` suggested none. Neither result points to the
+[direct recovery checks](#m26-baseline). Register a workflow only for
+behavior it exercises.
+
+### Earlier integration evidence
+
+M19 covered [editor reload](sil_virtual_workflow_operator_runbook.md#randomized-calibrationreload-lifecycle),
+[calibration](../tests/system/test_virtual_workflow_matrix_execution.py)
+and [progress locks](../tests/system/test_virtual_workflow_m13_exploration_execution.py).
+Compare designs with saved inputs and exported concentrations with planned
+volumes. A calibrated active plate needs the original
+[checkpoint](../tests/test_saved_plate_recovery_integrity.py) even at zero progress.
+For calibration settings, try the small [pass specification](../tests/system/test_virtual_print_array_384x10_composed.py)
+before scheduling a [384 × 10 run](sil_virtual_workflow_operator_runbook.md#384-by-10-stress-recipe).
+
+M20 and M21 traced [pause](#pause-and-the-next-dispense) and
+[interrupted dispense recovery](#interrupted-dispense-recovery).
+M22–M25 separated [UI delays](sil_virtual_workflow_operator_runbook.md#locating-ui-delays-during-a-print-pass),
+[guide reads](sil_virtual_workflow_operator_runbook.md#calibration-reads-and-rollback-during-apply),
+[Apply previews](sil_virtual_workflow_operator_runbook.md#calibration-preview-and-progress-checks)
+and [rollback](sil_virtual_workflow_operator_runbook.md#calibration-rollback-snapshot).
+The rollback snapshot reuses immutable plan revisions.
+Keep restored progress, calibration records and session state isolated from
+stale references. The final simulated run met all 16 required checks. Retain
+timing and memory warnings with the run. Revisit them for operator impact or
+a repeatable regression.
 
 ## Extracted components
 
