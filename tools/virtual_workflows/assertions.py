@@ -1408,8 +1408,10 @@ def dispense_counts_reconciled_assertion(
             contract = preview_contracts.get(stock_id, {})
             preview_kind = str(contract.get("preview_kind") or "target_rows")
             if preview_kind == "target_rows":
-                row_groups = contract.get("row_groups") or (
-                    tuple(row.well_id for row in after_stock_counts),
+                # The mixed execution preview renders one row per plan well.
+                # Both ExecutionPlan and normalized stock counts sort by well ID.
+                row_groups = contract.get("row_groups") or tuple(
+                    (row.well_id,) for row in after_stock_counts
                 )
                 projected = project_single_stock_preview_counts(
                     preview, stock_id=stock_id, well_ids_by_row=row_groups

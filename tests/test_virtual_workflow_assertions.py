@@ -339,17 +339,22 @@ def test_completed_terminal_reload_requires_exact_read_only_fresh_session():
 
 
 def test_dispense_count_assertion_reconciles_every_required_layer(monkeypatch):
-    count = {"stock_id": "stock-a", "well_id": "A1", "droplets": 3}
+    counts = [
+        {"stock_id": "stock-a", "well_id": "A2", "droplets": 3},
+        {"stock_id": "stock-a", "well_id": "A10", "droplets": 4},
+    ]
 
-    def snapshot(revision, state, added):
+    def snapshot(revision, state):
         return {
             "plan_id": "plan-1",
             "plan_revision": revision,
             "plan_state": state,
-            "plan_targets": [count],
-            "progress_targets": [count],
-            "progress_added": [{**count, "droplets": added}],
-            "runtime_targets": [count],
+            "plan_targets": counts,
+            "progress_targets": counts,
+            "progress_added": counts if state == "completed" else [
+                {**row, "droplets": 0} for row in counts
+            ],
+            "runtime_targets": counts,
             "runtime_captured": True,
         }
 
@@ -359,27 +364,36 @@ def test_dispense_count_assertion_reconciles_every_required_layer(monkeypatch):
                 "Target", "Achievable", "Error (%)", "Drops", "Δ/drop",
                 "Printed nL (new)", "Δ printed nL",
             ],
-            "rows": [["1", "1", "0.00%", "3", "1", "3 nL", "+0 nL"]],
-            "row_count": 1,
+            # ExecutionPlan orders the preview by well ID (A10 before A2).
+            "rows": [
+                ["2", "2", "0.00%", "4", "1", "4 nL", "+0 nL"],
+                ["1", "1", "0.00%", "3", "1", "3 nL", "+0 nL"],
+            ],
+            "row_count": 2,
             "column_count": 7,
         }
     }
     transition = {
         "stock_id": "stock-a",
         "preview": preview,
-        "before": snapshot(1, "prepared", 0),
-        "after": snapshot(2, "active", 0),
+        "before": snapshot(1, "prepared"),
+        "after": snapshot(2, "active"),
     }
     lifecycle = {
-        "begins": [{
-            "intent_id": "intent-1", "stock_id": "stock-a", "well_id": "A1",
-            "commanded_droplets": 3,
-        }],
-        "attachments": [{"intent_id": "intent-1", "command_seq32": 7}],
-        "simulator_dispenses": [{
-            "command_seq32": 7, "command_type": "DISPENSE",
-            "commanded_droplets": 3, "manual": False, "status": "Completed",
-        }],
+        "begins": [
+            {"intent_id": row["well_id"], "stock_id": row["stock_id"],
+             "well_id": row["well_id"], "commanded_droplets": row["droplets"]}
+            for row in counts
+        ],
+        "attachments": [
+            {"intent_id": row["well_id"], "command_seq32": seq}
+            for seq, row in enumerate(counts, 7)
+        ],
+        "simulator_dispenses": [
+            {"command_seq32": seq, "command_type": "DISPENSE",
+             "commanded_droplets": row["droplets"], "manual": False, "status": "Completed"}
+            for seq, row in enumerate(counts, 7)
+        ],
         "simulator_dispense_limit": 10_000,
         "simulator_dispense_overflow_count": 0,
     }
@@ -388,28 +402,40 @@ def test_dispense_count_assertion_reconciles_every_required_layer(monkeypatch):
     monkeypatch.setattr(
         assertions,
         "capture_count_snapshot",
-        lambda _context, include_runtime=False: snapshot(3, "completed", 3),
-    )
-    result = dispense_counts_reconciled_assertion(
-        SimpleNamespace(),
-        prepared_snapshot=snapshot(1, "prepared", 0),
-        calibration_transitions=[transition],
-        observer={"restored": True, "lifecycle": lifecycle},
+        lambda _context, include_runtime=False: snapshot(3, "completed"),
     )
 
+    def reconcile():
+        return dispense_counts_reconciled_assertion(
+            SimpleNamespace(),
+            prepared_snapshot=snapshot(1, "prepared"),
+            calibration_transitions=[transition],
+            observer={"restored": True, "lifecycle": lifecycle},
+        )
+
+    result = reconcile()
     assert result.decision == "pass", result.evidence
     assert all(result.evidence["checks"].values())
     assert all(result.evidence["reconciliation"]["checks"].values())
 
+    table = preview["visible_table"]
+    table["rows"].reverse()
+    swapped = reconcile()
+    assert swapped.decision == "fail"
+    assert swapped.evidence["reconciliation"]["checks"]["calibration_preview"] is False
+    table["rows"].reverse()
+
     transition["after"]["progress_added"][0]["droplets"] = 1
-    rejected = dispense_counts_reconciled_assertion(
-        SimpleNamespace(),
-        prepared_snapshot=snapshot(1, "prepared", 0),
-        calibration_transitions=[transition],
-        observer={"restored": True, "lifecycle": lifecycle},
-    )
+    rejected = reconcile()
     assert rejected.decision == "fail"
     assert rejected.evidence["checks"]["calibration_progress_zero"] is False
+
+    transition["after"]["progress_added"][0]["droplets"] = 0
+    table["rows"].pop()
+    table["row_count"] = 1
+    missing = reconcile()
+    assert missing.decision == "fail"
+    assert "wrong cardinality" in missing.evidence["error"]
 
 
 def test_dispense_count_assertion_uses_catalog_owned_requantization_oracle(
