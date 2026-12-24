@@ -5061,6 +5061,7 @@ class Machine(QObject):
         self._pause_after_confirm_timeout_ms = 2500
         self._pending_pause_after_requests = {}
         self._operator_pause = None
+        self._deferred_array_stop = None
         self._pending_clear_request = None
 
         self._connection_attempts = 0
@@ -7323,6 +7324,7 @@ class Machine(QObject):
         if self._rack_transfer:
             self._rack_transfer.abort("Transport session ended.")
         self._operator_pause = None
+        self._deferred_array_stop = None
         if self._dispense_review:
             self._dispense_review = None
             self.dispense_recovery_changed.emit()
@@ -8235,6 +8237,8 @@ class Machine(QObject):
         Update the status of the machine with the received data.
         """
         if isinstance(data, dict):
+            # Only the latest status can authorize the next soft-stop step.
+            self._deferred_array_stop = None
             # Even a late result proves reader liveness. It cannot release a
             # fault or reconcile the command queue without matching evidence.
             self._mark_mcu_rx("status", data.get("__host_rx_monotonic_ns"))
@@ -8258,7 +8262,8 @@ class Machine(QObject):
             self._status_sample_count = int(getattr(self, "_status_sample_count", 0)) + 1
             self.status_history.append(sample)
             self._latest_status_sample = dict(sample)
-            self._update_pause_after_requests_from_status(sample)
+            if self._pending_pause_after_requests and self._current_pause_report(data):
+                self._update_pause_after_requests_from_status(sample)
             fault_report = None
             release_after_status = False
             awaiting_reconnect = getattr(self, "_awaiting_first_status_after_hello", False)
@@ -9263,6 +9268,29 @@ class Machine(QObject):
         self._operator_pause.tracked_well = tracked_well
         return True
 
+    def _current_pause_report(self, status):
+        if "__host_rx_generation" not in status:
+            return True
+        # Both status chunks carry these fields. The model retains older
+        # values for absent fields, which cannot confirm a new boundary.
+        received = status.get("__host_rx_monotonic_ns")
+        return (status.get("Transport_paused") in (0, 1)
+                and status.get("Pause_watermark_reached") in (0, 1)
+                and "Pause_after_seq32" in status and received is not None
+                and all(received >= request["created_monotonic_ns"]
+                        for request in self._pending_pause_after_requests.values()))
+
+    def defer_array_stop_until_drained(self, status, continuation):
+        """Only a complete pause report may trigger CLEAR or Resume after RX."""
+        if "__host_rx_generation" not in status:
+            return False
+        if not self._current_pause_report(status):
+            return True
+        if not status["Transport_paused"]:
+            return False
+        self._deferred_array_stop = (status, continuation)
+        return True
+
     def _observe_operator_resume(self, data, now_ns):
         pause = self._operator_pause
         if not pause:
@@ -9342,6 +9370,21 @@ class Machine(QObject):
             # Resume requires gap repair to finish. Its window is bounded
             # by the previous sends and cannot include a new well.
             self._pump_queue_gap_repair()
+            return
+        if self._deferred_array_stop:
+            if self._completing_dispense or not isinstance(self.reader, SerialReader):
+                return
+            state = self.reader.receive_snapshot()
+            if not self._reader_dispatch_ready(require_empty_buffer=True, snapshot=state):
+                return
+            status, advance = self._deferred_array_stop
+            self._deferred_array_stop = None
+            received = status["__host_rx_monotonic_ns"]
+            if (status["__host_rx_generation"] == self.reader.generation
+                    and (state["last_rejection_ns"] is None or state["last_rejection_ns"] < received)
+                    and 0 <= time.monotonic_ns() - received < self._mcu_response_timeout_ms * 1_000_000
+                    and not (self._pending_dispense and status.get("Pause_watermark_reached"))):
+                advance()
             return
         pause = self._operator_pause
         if pause:
@@ -9449,6 +9492,7 @@ class Machine(QObject):
         self._rack_interruption += 1
         self._tx_paused = True
         self._operator_pause = None
+        self._deferred_array_stop = None
         if self._rack_transfer:
             self._rack_transfer.abort("Clear requested during rack transfer.")
 
