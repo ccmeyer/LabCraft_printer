@@ -75,6 +75,14 @@ separate and must not be committed or copied into another worktree.
 .\tools\run_worktree_tests.ps1 -PytestArgs @('-q','--run-sil-lifecycle','tests/system/test_virtual_workflow_smoke.py')
 ```
 
+Two offline checks read historical Git objects. In a single-branch clone,
+the [legacy updater tests](../tests/test_legacy_bridge_software_qualification.py)
+need tags `v1.2.0-rc.6`, `v1.2.0` and `v1.3.0-rc.1`. The
+[Water pilot tests](../tests/test_hil_d04_pilot.py) read the image at
+`bb7f59ed8f640d695dc639c5444bf3adc994c685` from `codex/hil-9q-d03-bench`.
+If an object is missing, obtain that history from the same repository and
+rerun the affected module. No checkout, firmware build or device access is needed.
+
 The runner verifies this worktree's environment, clears inherited Python/pytest
 and machine/hardware authority settings, uses offscreen Qt, and selects the
 known pytest-qt plugin. Each invocation receives a fresh external OS temporary
