@@ -66,10 +66,11 @@ assertion failures back to the test.
 | Calculations, state and saved data | Test the rule directly, e.g. [execution plans](../tests/test_execution_plan.py). For writes, use a temporary store and check a failed write or [reopen after migration](../tests/test_legacy_execution_migration.py). |
 | Design counts and refusals | Start with the [size guard tests](../tests/test_experiment_design_size_guard.py). For editor or CSV behavior, use the [two mapped workflows](application_restructuring.md#design-size-and-limits). |
 | Reaction wells | Check [drag, exclusions and cancel](../tests/test_experiment_design_well_selection_ui.py), then [editor integration](application_restructuring.md#reaction-well-selection) if the accepted layout changes. |
-| Experiment import | Start with [table parsing and printing modes](application_restructuring.md#experiment-import). Use the two-stock CSV workflow for plan reuse. |
+| Experiment import | Check [table parsing](application_restructuring.md#experiment-import), [wizard interruptions](application_restructuring.md#import-wizard-and-shared-jobs) or [stock plan reuse](application_restructuring.md#stock-planning-inputs) according to the change. |
 | Workflow guide and operator prompts | Check [current stock progress, manual refuel and recovery](application_restructuring.md#workflow-guide-and-interventions). Use the mixed run for the guide through final head return. |
 | Experiment dialogs | Use [direct Qt tests](application_restructuring.md#experiment-dialogs) for extra conditions, reaction previews and stock preparation. Check [additional conditions through recalculation](application_restructuring.md#additional-conditions) when generated rows change. |
 | Configuration confirmation | Check [preview choices and guarded writes](application_restructuring.md#configuration-review) separately. |
+| Nozzle checklist | Check [session counts, manifest and failed writes](application_restructuring.md#nozzle-position-checklist) with temporary data. |
 | Calibration verdicts and cleaning | Use [prompt tests and the simulated cleaning workflow](application_restructuring.md#calibration-prompts) for operator choices and interrupted moves. |
 | Stocks and reactions | Check [identity, printing mode and progress](application_restructuring.md#stocks-and-reactions) before selecting a simulated print. |
 | Stream weighing | Use [balance and mass entry tests](application_restructuring.md#stream-weighing) for connection, cancellation and manual entry. |

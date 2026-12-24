@@ -7,14 +7,14 @@ focused tests one owner. Keep the before and after checks comparable.
 
 ## Provisional roadmap
 
-M15 separated configuration review, additional conditions and calibration prompts.
+M16 separated the import wizard, shared optimization UI, stock planning inputs
+and nozzle checklist storage.
 Choose the next batch after reviewing the previous one. The [inventory](#remaining-responsibilities)
 describes what each owner must preserve. Reorder work when a missing test,
 a shared writer or a user-facing bug changes the cost or value of a move.
 
 | Batch | View specialist | Model specialist | Third specialist | Evidence that determines scope |
 | --- | --- | --- | --- | --- |
-| M16 | Check the import wizard's read-only guard and shared optimization job helpers before moving it. | Separate stock planning inputs from enumeration and deadlines. Preserve the input fingerprint. | Evaluate one calibration store at a time, starting with the nozzle checklist. | [Rejected and successful imports](../tests/test_import_apply_transaction.py), [plan reuse](../tests/test_experiment_forced_stock_preview.py), [checklist persistence](../tests/test_nozzle_position_checklist_store.py). |
 | M17 | Separate editor presentation from job ownership and locks. | Isolate scoring with identical inputs, tie breaks and results. | Controller decisions that can be evaluated without dispatch. | [Stale job handling](../tests/test_optimization_jobs.py), [stock selection](../tests/test_experiment_forced_stock_preview.py) and [print refusals](../tests/test_controller_print_guards.py). |
 
 After M17 choose one workflow at a time. Assign a single owner when two
@@ -57,6 +57,17 @@ For the editor and optimizer together, run
 [test_optimization_jobs.py](../tests/test_optimization_jobs.py). It clicks
 Additional Conditions and Recalculate Stocks, then compares generated rows
 with their preview targets.
+
+### Nozzle position checklist
+
+[NozzlePositionChecklist.py](../FreeRTOS-interface/CalibrationClasses/NozzlePositionChecklist.py)
+owns the manifest, images and capture log. It shares
+[JsonEncoding.py](../FreeRTOS-interface/CalibrationClasses/JsonEncoding.py)
+with calibration recording. Check [session isolation and write failures](../tests/test_nozzle_position_checklist_store.py)
+and [manifest validity](../tests/test_nozzle_position_checklist_manifest.py)
+using temporary capture data. Each session starts with fresh counts.
+Append the rejection before updating the count so an error before writing
+leaves the image eligible for retry.
 
 ### Calibration prompts
 
@@ -101,6 +112,35 @@ Start with [table inputs and errors](../tests/test_experiment_import.py).
 Check [transaction outcomes](../tests/test_import_apply_transaction.py) for
 changes to application state. The [two-stock CSV scenario](../tests/system/test_virtual_workflow_resolution_stock_lifecycle.py)
 checks both preview labels and reuse of the validated plan.
+
+### Import wizard and shared jobs
+
+[experiment_import_wizard.py](../FreeRTOS-interface/experiment_import_wizard.py)
+previews uploaded tables. [experiment_design_inputs.py](../FreeRTOS-interface/experiment_design_inputs.py)
+shares volume and read-only checks with the editor. [optimization_ui.py](../FreeRTOS-interface/optimization_ui.py)
+handles progress, cancellation and delivery of background results. The editor
+applies the import.
+
+Use [job tests](../tests/test_optimization_jobs.py) for interruptions during
+a preview. If inputs change, the design locks or a head loads, keep the
+previous report and disable Apply. Cancellation should close the wizard
+without publishing the result. For shared job changes, check
+[manual creation](../tests/system/test_virtual_workflow_editor_composed.py)
+as well as [CSV import](#experiment-import).
+
+### Stock planning inputs
+
+[StockPlanningInputs.py](../FreeRTOS-interface/StockPlanningInputs.py)
+normalizes targets and builds the versioned document for plan reuse.
+Keep mutable factor and option types in `Model`. Their module names affect
+the separate check for stale background results. `ExperimentModel` owns
+policy, cancellation, search and installation.
+
+Check [fingerprints](../tests/test_experiment_forced_stock_preview.py) and
+[an edited design](../tests/system/test_virtual_workflow_editor_refinalize_composed.py).
+When [applying an import](../tests/test_import_apply_transaction.py), reuse
+the approved plan if its inputs match. Changing the volume tolerance after
+preview should trigger recalculation.
 
 ### Experiment dialogs
 
@@ -289,19 +329,19 @@ the reliability release, firmware, shared printers and live data.
 
 ## Remaining responsibilities
 
-The M15 inventory counts source lines and top-level Python class declarations
+The M16 inventory counts source lines and top-level Python class declarations
 in the six large application modules. Each class appears once below. Use
 these counts to locate responsibilities. Estimate effort from dependencies
 and the checks needed to verify behavior.
 
 | Module | Lines | Classes | Next decision |
 | --- | ---: | ---: | --- |
-| [View.py](../FreeRTOS-interface/View.py) | 16,064 | 27 | Keep window lifecycle and application wiring here. |
+| [View.py](../FreeRTOS-interface/View.py) | 14,965 | 23 | Keep window lifecycle and application wiring here. |
 | [Controller.py](../FreeRTOS-interface/Controller.py) | 15,469 | 4 | Extract independent rules. Keep command and state transitions together. |
-| [Model.py](../FreeRTOS-interface/Model.py) | 25,722 | 23 | Inspect solver inputs while preserving data and execution identities. |
+| [Model.py](../FreeRTOS-interface/Model.py) | 25,610 | 23 | Check scoring and tie breaks separately from search and deadlines. |
 | [Machine_FreeRTOS.py](../FreeRTOS-interface/Machine_FreeRTOS.py) | 10,466 | 13 | Characterize transport and camera lifetimes before splitting them. |
 | [CalibrationClasses/View.py](../FreeRTOS-interface/CalibrationClasses/View.py) | 15,216 | 5 | Keep selection and application wiring together. Check [refresh behavior](#calibration-results). |
-| [CalibrationClasses/Model.py](../FreeRTOS-interface/CalibrationClasses/Model.py) | 41,327 | 22 | Keep process orchestration separate from storage and analysis work. |
+| [CalibrationClasses/Model.py](../FreeRTOS-interface/CalibrationClasses/Model.py) | 40,954 | 21 | Keep process orchestration separate from storage and analysis work. |
 
 **Move** means existing behavior can follow its dependencies into a module.
 **Inspect** means prove the named boundary first. **Keep** means changing
@@ -315,7 +355,7 @@ ownership needs a separate design decision and failure-path evidence.
 | Configuration review | `ConfigurationHistoryWindow` | Keep history and restore with the current writer. Check [proposal identity and rejection](#configuration-review). |
 | Calibration and motion | `BaseCalibrationDialog`, `PlateCalibrationDialog`, `RackCalibrationDialog`, `OpticsCalibrationApproachWizardDialog`, `PressurePlotBox`, `SpeedProfilesTab`, `PreprogrammedSequencesTab` | Keep session ownership and movement interlocks. Check cancellation and camera cleanup before a split. |
 | Plate | `WellPlateWidget` | Keep the tracked calibration write site with the plate widget. |
-| Experiment editing and optimization | `ExperimentDesignDialog`, `ExperimentImportWizard`, `EditableCopyNameDialog`, `_AsyncOptimizationUi`, `_OptimizationProgress`, `_DesignEditGuard`, `_BusyUiContext`, `_NoElideTableItemDelegate` | Keep asynchronous jobs, edit locks and save/reload together until cancellation and stale results are covered. |
+| Experiment editing and optimization | `ExperimentDesignDialog`, `EditableCopyNameDialog`, `_DesignEditGuard`, `_BusyUiContext` | Keep job lifetime, edit locks and save/reload in the editor when separating presentation. |
 
 ### Controller
 
@@ -363,7 +403,7 @@ the operator sees, and the smoke and two-stock workflows for integration.
 
 | Responsibility | Classes | Disposition |
 | --- | --- | --- |
-| History and storage | `CalibrationManager`, `CalibrationProcessRecorder`, `RefuelDatasetCaptureStore`, `NozzlePositionChecklistStore` | Keep publication, persistence, shadow comparison and rollback with the current owners. |
+| History and storage | `CalibrationManager`, `CalibrationProcessRecorder`, `RefuelDatasetCaptureStore` | Keep publication, persistence, shadow comparison and rollback with the current owners. |
 | Cameras and analysis | `DropletCameraModel`, `RefuelCameraModel`, `ImageAnalysisThread` | Inspect pure image analysis on recorded inputs separately from acquisition and thread shutdown. |
 | Pressure and characterization | `BaseCalibrationProcess`, `PressureCalibrationProcess`, `PressureBandCalibrationProcess`, `PressureSweepCharacterizationProcess`, `PressureTrajectoryCalibrationProcess`, `OnlineStreamCalibrationProcess`, `TrajectoryCalibrationProcess` | Keep shared cancellation, safe stop and state transitions in place. |
 | Head setup and imaging workflows | `HeadPrimeCalibrationProcess`, `NozzleFocusCalibrationProcess`, `NozzlePositionCalibrationProcess`, `PreBreakupDatasetAcquisitionProcess`, `PreBreakupMorphologyCalibrationProcess`, `DropletSearchCalibrationProcess`, `DropletEmergenceCalibrationProcess`, `DropletTimecourseProcess` | Inspect one process at a time. Changes to image processing can use stored frames. Physical claims still require appropriate equipment. |
