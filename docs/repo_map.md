@@ -66,6 +66,8 @@ assertion failures back to the test.
 | Calculations, state and saved data | Test the rule directly, e.g. [execution plans](../tests/test_execution_plan.py). For writes, use a temporary store and check a failed write or [reopen after migration](../tests/test_legacy_execution_migration.py). |
 | Design counts and refusals | Start with the [size guard tests](../tests/test_experiment_design_size_guard.py). For editor or CSV behavior, use the [two mapped workflows](application_restructuring.md#design-size-and-limits). |
 | Reaction wells | Check [drag, exclusions and cancel](../tests/test_experiment_design_well_selection_ui.py), then [editor integration](application_restructuring.md#reaction-well-selection) if the accepted layout changes. |
+| Experiment import | Start with [table parsing and printing modes](application_restructuring.md#experiment-import). Use the two-stock CSV workflow for plan reuse. |
+| Workflow guide and operator prompts | Check [current stock progress, manual refuel and recovery](application_restructuring.md#workflow-guide-and-interventions). Use the mixed run for the guide through final head return. |
 | Experiment dialogs | Use [direct Qt tests](application_restructuring.md#experiment-dialogs) for extra conditions, reaction previews and stock preparation. |
 | Stocks and reactions | Check [identity, printing mode and progress](application_restructuring.md#stocks-and-reactions) before selecting a simulated print. |
 | Stream weighing | Use [balance and mass entry tests](application_restructuring.md#stream-weighing) for connection, cancellation and manual entry. |
