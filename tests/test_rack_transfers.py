@@ -125,6 +125,87 @@ def test_healthy(rig, calibrated):
     assert not t.c.error_occurred_signal.calls
 
 
+@pytest.mark.parametrize("returning", [False, True], ids=["load", "unload"])
+@pytest.mark.parametrize("during_preparation", [False, True], ids=["at_click", "before_publish"])
+def test_partial_reader_frame_refuses_only_this_click(rig, returning, during_preparation, capsys, monkeypatch):
+    from RackTransfer import RackTransfer
+    from test_recovery_reader_boundaries import _connect_fake_reader, _status
+
+    t = rig
+    if returning:
+        t.waiting_return()
+    deliver = _connect_fake_reader(t.b)
+    t.s = t.b.ser
+    result = _outcome(seq=t.last)
+    depth, position = (_status(result, chunk, receipt_field=b"", completed=t.last,
+                               position=tuple(t.pos[axis] for axis in "XYZ")) for chunk in (0, 1))
+    if during_preparation:
+        assert deliver(depth) == 0 and t.b.rack_idle()
+        prepare = RackTransfer.prepare
+
+        def split_before_publish(transfer):
+            prepare(transfer)
+            t.s.append_inbound(position[:17])
+            assert not t.b.reader._read_batch()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(RackTransfer, "prepare", split_before_publish)
+            t.click()
+    else:
+        assert deliver(depth + position[:17]) == 17
+        t.click()
+    assert not t.mm.is_busy() and not t.b.rack_idle()
+    assert not t.s.writes and not t.b.command_queue.queue
+    assert t.b._rack_transfer is None and not t.c.rack_recovery_required()
+    assert (t.r.gripper_printer_head is t.head) == returning
+    assert t.r.expected_gripper_printer_head is t.r.gripper_printer_head
+    title, reason = t.c.error_occurred_signal.calls[-1]
+    assert title == "Head Transfer Blocked" and "partial" in reason.lower()
+    log = capsys.readouterr().out
+    assert ("Unload" if returning else "Load") in log and "slot 1" in log
+    assert "17" in log and reason in log
+
+    assert deliver(position[17:]) == 0
+    assert t.b.rack_idle()
+    t.b.pump_send_queue()
+    assert not t.s.writes and not t.b.command_queue.queue
+    t.click()
+    assert t.s.writes, t.c.error_occurred_signal.calls
+    t.drain()
+    assert (t.r.gripper_printer_head is t.head) != returning
+
+
+@pytest.mark.parametrize("block", ["busy", "stale"])
+def test_rack_refusal_distinguishes_machine_and_status(rig, block, capsys):
+    t = rig
+    if block == "busy":
+        t.mm.machine_free = False
+    else:
+        t.b._idle_dispense_at_ns = time.monotonic_ns() - t.b._mcu_response_timeout_ms * 1_000_000
+    t.click()
+    assert not t.s.writes and not t.b.command_queue.queue
+    assert not t.c.rack_recovery_required()
+    title, reason = t.c.error_occurred_signal.calls[-1]
+    assert title == "Head Transfer Blocked" and block in reason.lower()
+    assert reason in capsys.readouterr().out
+    t.status(t.last)
+    assert not t.s.writes and not t.b.command_queue.queue
+    t.click()
+    assert t.s.writes
+    t.drain()
+    assert t.r.gripper_printer_head is t.head
+
+
+def test_failed_log_write_does_not_hide_refusal(rig, monkeypatch):
+    import Controller as controller
+
+    monkeypatch.setattr(controller, "print", Mock(side_effect=OSError("full")), raising=False)
+    rig.mm.machine_free = False
+    rig.click()
+    assert not rig.s.writes and not rig.b.command_queue.queue
+    assert "busy" in rig.c.error_occurred_signal.calls[-1][1]
+
+
 def test_sequence_healthy(rig):
     t = rig
     t.sequence()
@@ -251,7 +332,7 @@ def test_clear_at_handoff(rig, direction, order):
 
 
 @pytest.mark.parametrize('state', ['pending', 'uncertain'])
-def test_entry_at_clear(rig, state):
+def test_entry_at_clear(rig, state, capsys):
     t = rig
     assert t.c.clear_command_queue(confirmed=True)
     t.b._on_clear_ack()
@@ -263,6 +344,7 @@ def test_entry_at_clear(rig, state):
     t.click()
     assert len(t.s.writes) == prior and not t.b.command_queue.queue
     assert t.c.error_occurred_signal.calls[-1][0] == 'Head Transfer Blocked'
+    assert t.c.error_occurred_signal.calls[-1][1] in capsys.readouterr().out
     t.sequence()
     assert len(t.s.writes) == prior
 

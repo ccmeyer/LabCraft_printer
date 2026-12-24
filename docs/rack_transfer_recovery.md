@@ -6,6 +6,18 @@ both. The displayed slot assignment is the last inventory information.
 The controller can report completion of a gripper command without detecting
 whether a head is present.
 
+## When Load or Unload is refused before motion
+
+**Head Transfer Blocked** reports the first failed check. For a manual
+request refused before the route enters the queue, the operator session's
+`app.log` records the action, slot and reason. A partial update can occur
+between two reads of a valid printer message even when the last report
+showed idle. The app discards that request. After a fresh complete update,
+check the rack and clearance again before deliberately selecting **Load**
+or **Unload**. If updates stay stale or the printer stays busy, investigate
+the connection or active work. If movement began or **Review Rack** is
+visible, follow the interruption procedure below.
+
 ## Operator procedure
 
 1. Stop and keep clear of the machine. Follow the existing machine fault and

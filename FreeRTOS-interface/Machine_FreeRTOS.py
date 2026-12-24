@@ -7407,18 +7407,35 @@ class Machine(QObject):
 
     def rack_idle(self, *, review=False):
         """Fresh idle status from this connection. No array receipt capability required."""
-        return (self._transport_ready and self._regulator_session
-                and not self._disconnect_in_progress and not self._awaiting_first_status_after_hello
-                and not self._session_recovery_in_progress and not self._transport_fault_report
-                and not self._pending_clear_request and not self._waiting_for_post_clear_status
-                and not self._clear_unconfirmed and not self._operator_pause
-                and not self._queue_gap_repair and not self._pending_dispense
-                and not self.command_queue.queue
-                and self._idle_dispense_frontier == self.command_queue.command_number
-                and 0 <= time.monotonic_ns() - self._idle_dispense_at_ns < self._mcu_response_timeout_ms * 1_000_000
-                and self._reader_dispatch_ready(require_empty_buffer=True)
-                and (review or (not self._tx_paused and not self._command_queue_blocked_reason
-                                and not self.regulator_motion_fault and self.get_xy_motion_recovery_state() == "idle")))
+        return self.rack_idle_blocker(review=review) is None
+
+    def rack_idle_blocker(self, *, review=False):
+        """Describe the first failed check without sampling the receiver a second time."""
+        if not self._transport_ready or not self._regulator_session or self._disconnect_in_progress:
+            return "The printer connection is not ready."
+        if self._awaiting_first_status_after_hello or self._session_recovery_in_progress:
+            return "Wait for the printer to confirm its status after connecting."
+        if self._transport_fault_report:
+            return "A communication fault needs attention."
+        if self._pending_clear_request or self._waiting_for_post_clear_status or self._clear_unconfirmed:
+            return "The printer has not confirmed Clear Queue."
+        if self._operator_pause:
+            return "The printer is paused or has not confirmed Resume."
+        if self._queue_gap_repair or self._pending_dispense or self.command_queue.queue:
+            return "The command queue or a dispense is still pending."
+        if self._idle_dispense_frontier != self.command_queue.command_number:
+            return "The printer has not confirmed idle after the last command."
+        age = time.monotonic_ns() - self._idle_dispense_at_ns
+        if not 0 <= age < self._mcu_response_timeout_ms * 1_000_000:
+            return "The idle report is stale. Wait for a fresh printer update."
+        reason = self._reader_dispatch_blocker(require_empty_buffer=True)
+        if reason is not None or review:
+            return reason
+        if self._tx_paused or self._command_queue_blocked_reason:
+            return "The command queue is paused or blocked."
+        if self.regulator_motion_fault or self.get_xy_motion_recovery_state() != "idle":
+            return "Regulator or gantry recovery is still required."
+        return None
 
     def array_recovery_boundary(self):
         """Return a session-bound idle frontier, never a proof of delivered pulses."""
@@ -9248,11 +9265,14 @@ class Machine(QObject):
         return True
 
     def _reader_dispatch_ready(self, *, require_empty_buffer=False, snapshot=None):
+        return self._reader_dispatch_blocker(require_empty_buffer=require_empty_buffer, snapshot=snapshot) is None
+
+    def _reader_dispatch_blocker(self, *, require_empty_buffer=False, snapshot=None):
         reader = getattr(self, "reader", None)
         if not isinstance(reader, SerialReader):
-            return True
+            return None
         if reader.ser is not self.ser:
-            return False
+            return "The status reader belongs to a different printer connection."
         # Read the age and delivery watermark from the same generation snapshot.
         if snapshot is None:
             observation = self._mcu_response_observation()
@@ -9262,11 +9282,22 @@ class Machine(QObject):
             state = snapshot
             age = ((time.monotonic_ns() - state["monotonic_ns"]) / 1_000_000
                    if state["monotonic_ns"] is not None else None)
-        return (state is not None and not state["decoding"]
-                and not state["stopped"] and not state["delivery_failed"]
-                and (not require_empty_buffer or not (state["buffered_bytes"] or state["read_backlog"]))
-                and state["processed_count"] == state["frame_count"]
-                and age is not None and age < self._mcu_response_timeout_ms)
+        if state is None:
+            return "No printer status is available."
+        if state["decoding"]:
+            return "The app is decoding a printer update. Wait for it to finish."
+        if state["stopped"] or state["delivery_failed"]:
+            return "The app stopped receiving printer updates."
+        if require_empty_buffer and state["buffered_bytes"]:
+            return (f"The app has a partial printer update ({state['buffered_bytes']} bytes). "
+                    "Wait for the full update, then try again.")
+        if require_empty_buffer and state["read_backlog"]:
+            return "The app is still reading printer updates. Wait for it to finish."
+        if state["processed_count"] != state["frame_count"]:
+            return "The app is still processing printer updates. Wait for it to finish."
+        if not (age is not None and age < self._mcu_response_timeout_ms):
+            return "The app has no recent printer update."
+        return None
 
     @property
     def operator_pause_held(self):

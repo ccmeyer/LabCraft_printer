@@ -342,9 +342,13 @@ class RackTransfer:
             self.require(self.commands and not self.failed, "command preparation")
             if not self.simulation:
                 mm = c.model.machine_model
-                self.require(not self.queue.queue and self.queue.command_number == self.start
-                             and m.rack_idle(review=self.homing) and not mm.paused and not mm.transport_paused
-                             and not mm.is_busy() and (self.homing or mm.get_current_position_dict_capital() == self.origin[0]),
+                if self.queue.queue or self.queue.command_number != self.start:
+                    raise ValueError("The command queue changed while preparing the transfer.")
+                reason = m.rack_idle_blocker(review=self.homing)
+                if reason is not None:
+                    raise ValueError(reason)
+                self.require(not mm.paused and not mm.transport_paused and not mm.is_busy()
+                             and (self.homing or mm.get_current_position_dict_capital() == self.origin[0]),
                              "queue and position verification")
             self.building = False
             for cmd in self.commands:
@@ -504,6 +508,8 @@ class RackTransfer:
             c._emit_optional("rack_transfer_changed")
         if self.sequence:
             c._abort_sequence(reason)
+        elif not self.published and not self.homing:
+            c._refuse_head_transfer(self.slot, self.returning, reason)
         elif stop or not self.published:
             # Clear and disconnect run inside the transport. Never delay either
             # behind a modal error. The rack itself retains the review warning.

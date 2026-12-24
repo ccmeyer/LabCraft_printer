@@ -10116,14 +10116,16 @@ class Controller(QObject):
                 or getattr(machine, "_rack_blocked", False) is True
                 or getattr(self, "_seq_id", None) == "pickup_slot_imager_return")
 
-    def _rack_controls_blocked(self):
+    def _rack_busy_reason(self):
         if self._rack_in_use() or self.rack_recovery_required():
-            self.error_occurred_signal.emit(
-                "Head Transfer Blocked",
-                "Wait for the rack transfer to finish. If interrupted, use Review Rack.",
-            )
-            return True
-        return False
+            return "Wait for the rack transfer to finish. If interrupted, use Review Rack."
+        return None
+
+    def _rack_controls_blocked(self):
+        reason = self._rack_busy_reason()
+        if reason:
+            self.error_occurred_signal.emit("Head Transfer Blocked", reason)
+        return bool(reason)
 
     def review_rack_transfer(self, confirm):
         """Inspect only. Approval permits one subsequent, deliberate Home."""
@@ -10186,41 +10188,50 @@ class Controller(QObject):
             self.pause_commands()
         self._request_guarded_queue_clear(QUEUE_CLEAR_INTENT_RACK, reason="rack_transfer_interrupted")
 
-    def _prepare_manual_head_transfer(self):
+    def _manual_head_transfer_blocker(self):
         if self.get_array_run_state() in {"running", "stop_requested"}:
-            self.error_occurred_signal.emit(
-                'Head Transfer Blocked',
-                'Cannot load or unload a printer head while the print array is still stopping.',
-            )
-            return False
+            return "Cannot load or unload a printer head while the print array is still stopping."
         if (getattr(self, "_soft_stop_clear_uncertain", False)
                 or self.get_queue_clear_state()["state"] != "idle"):
-            self.error_occurred_signal.emit(
-                'Head Transfer Blocked',
-                'The firmware queue clear is pending or uncertain. Confirm Clear Queue or reset the MCU before loading another printer head.',
-            )
-            return False
+            return ("The firmware queue clear is pending or uncertain. "
+                    "Confirm Clear Queue or reset the MCU before loading another printer head.")
         mm = self.model.machine_model
         if getattr(mm, "paused", False) or getattr(mm, "transport_paused", False):
-            self.error_occurred_signal.emit(
-                "Head Transfer Blocked", "Resume deliberately and wait for idle status before loading or unloading.")
-            return False
-        return not self._rack_controls_blocked()
+            return "Resume deliberately and wait for idle status before loading or unloading."
+        return self._rack_busy_reason()
 
     def _rack_request(self, slot, returning=False, *, sequence=False, review=None):
         mm, m, rack = self.model.machine_model, self.machine, self.model.rack_model
-        if (type(slot) is not int or not 0 <= slot < len(rack.slots)
-                or isinstance(getattr(m, "_rack_transfer", None), RackTransfer)
-                or (self.rack_recovery_required() and review is None)
-                or self.get_queue_clear_state()["state"] != "idle"
-                or getattr(self, "_soft_stop_clear_uncertain", False)
-                or self.get_array_run_state() not in ("idle", "resume_ready")
-                or getattr(self, "_seq_state", "idle") != ("running" if sequence else "idle")
-                or not mm.is_connected() or not mm.motors_are_enabled() or not mm.motors_are_homed()
-                or mm.is_busy() or mm.paused or mm.transport_paused
-                or self._plate_calibration_motion_is_blocked() or not m.check_if_all_completed()
-                or (not self._rack_storage().simulation and not m.rack_idle())):
-            raise ValueError("Check the slot, connection, Home, Pause and queue or rack recovery state.")
+        if type(slot) is not int or not 0 <= slot < len(rack.slots):
+            raise ValueError("Select a valid rack slot.")
+        if isinstance(getattr(m, "_rack_transfer", None), RackTransfer):
+            raise ValueError("Another rack transfer is active.")
+        if self.rack_recovery_required() and review is None:
+            raise ValueError("Use Review Rack before another transfer.")
+        if self.get_queue_clear_state()["state"] != "idle" or getattr(self, "_soft_stop_clear_uncertain", False):
+            raise ValueError("Clear Queue is pending or unconfirmed.")
+        if self.get_array_run_state() not in ("idle", "resume_ready"):
+            raise ValueError("Array printing is active or still stopping.")
+        if getattr(self, "_seq_state", "idle") != ("running" if sequence else "idle"):
+            raise ValueError("Check the current sequence before a rack transfer.")
+        if not mm.is_connected():
+            raise ValueError("The printer is disconnected.")
+        if not mm.motors_are_enabled():
+            raise ValueError("The motors are disabled.")
+        if not mm.motors_are_homed():
+            raise ValueError("The printer has not confirmed Home.")
+        if mm.is_busy():
+            raise ValueError("The printer is busy. Wait for idle status.")
+        if mm.paused or mm.transport_paused:
+            raise ValueError("The printer is paused.")
+        if self._plate_calibration_motion_is_blocked():
+            raise ValueError("A calibration session is blocking rack movement.")
+        if not m.check_if_all_completed():
+            raise ValueError("The app still has commands in its queue.")
+        if not self._rack_storage().simulation:
+            reason = m.rack_idle_blocker()
+            if reason is not None:
+                raise ValueError(reason)
         readiness = self._configuration_capture_readiness()
         reasons = set(readiness.get("reason_codes", ()))
         if sequence:
@@ -10245,14 +10256,24 @@ class Controller(QObject):
             raise ValueError("Rack inventory and planned transfer disagree.")
         return RackTransfer(self, slot, returning, sequence)
 
+    def _refuse_head_transfer(self, slot, returning, reason):
+        action = "Unload" if returning else "Load"
+        number = slot + 1 if type(slot) is int else "invalid"
+        try:
+            print(f"Rack {action} blocked (slot {number}). {reason}", flush=True)
+        except OSError:
+            pass  # The operator still needs the refusal if the log is unavailable.
+        self.error_occurred_signal.emit("Head Transfer Blocked", reason)
+        return False
+
     def _transfer_head(self, slot, returning):
-        if not self._prepare_manual_head_transfer():
-            return False
+        reason = self._manual_head_transfer_blocker()
+        if reason:
+            return self._refuse_head_transfer(slot, returning, reason)
         try:
             op = self._rack_request(slot, returning)
         except (ValueError, OSError) as exc:
-            self.error_occurred_signal.emit("Head Transfer Blocked", str(exc))
-            return False
+            return self._refuse_head_transfer(slot, returning, str(exc))
         return op.launch()
 
     def pick_up_printer_head(self, slot, manual=False):
