@@ -545,26 +545,64 @@ The run **failed** responsiveness. All ten checkpoints were clean and all
 had one saved credit. All ten calibration records matched their heads,
 1,355 µs pulse and 9.99 nL volume. There was no queue starvation.
 
-| Observation | M23 | M24 |
-| --- | ---: | ---: |
-| Median of ten Apply actions | 1,201 ms | 985 ms |
-| Longest Qt gap | 1,433 ms | 1,168 ms |
-| Qt gaps over one second | 8 | 3 |
-| Scheduling lateness at p99 | 113 ms | 112 ms |
-| Longest active pressure display interval | 1,228 ms | 382 ms |
-| Total time in Apply actions | 12.0 s | 10.1 s |
-| Total time waiting for well completions | 441.95 s | 462.15 s |
-| Elapsed time | 478.3 s | 497.9 s |
+| Observation | M23 | M24 | M25 |
+| --- | ---: | ---: | ---: |
+| Median of ten Apply actions | 1,201 ms | 985 ms | 877 ms |
+| Longest Qt gap | 1,433 ms | 1,168 ms | 870 ms |
+| Qt gaps over one second | 8 | 3 | 0 |
+| Scheduling lateness at p99 | 113 ms | 112 ms | 115 ms |
+| Longest active pressure display interval | 1,228 ms | 382 ms | 323 ms |
+| Total time in Apply actions | 12.0 s | 10.1 s | 8.6 s |
+| Total time waiting for well completions | 441.95 s | 462.15 s | 445.94 s |
+| Elapsed time | 478.3 s | 497.9 s | 479.0 s |
 
-Every Apply action was faster than its counterpart. The longer overall run
+Every M24 Apply action was faster than its M23 counterpart. The M24 run
 spent 20.2 s more in `array.wait_for_completions`. One run per version
-does not establish the cause. The three remaining Qt gaps were 1,012,
+does not establish the cause. The three long Qt gaps in M24 were 1,012,
 1,073 and 1,168 ms during Apply on passes seven, nine and ten. Each stack
 sample showed the rollback copy in `_calibration_publication`. A sample
 shows what was running at that instant. Time it separately. The longest gap outside
 Apply was 529 ms. The pressure display delay from M23 did not recur.
 The extra failure screenshot again caused an artifact mismatch and the
 resource assertion remained incomplete.
+
+### Calibration rollback snapshot
+
+For changes to the snapshot, start with the
+[failure after installation](../tests/test_execution_two_stock_workflow.py)
+and [predecessor checks](../tests/test_saved_plate_recovery_integrity.py).
+Only the immutable [plan revisions](../FreeRTOS-interface/ExecutionPlan.py)
+can be shared. Revisit this assumption if any plan field becomes mutable.
+After rollback, the model and session must share the restored bundle.
+An old reference must not be able to change restored progress or calibrations.
+
+M25 replayed Apply on disposable copies of saved 384-well plates, five runs
+per version and fixture. At one saved calibration the original snapshot
+copied four plan objects and 15,360 dispense objects. At seven it copied
+ten plans and 38,400 dispense objects. The median snapshot fell from
+48.8 to 5.6 ms and from 200.2 to 12.6 ms respectively. Late model Apply
+fell from 456 to 268 ms. These replays exclude the Qt dialog.
+
+Leave live checkpoint files closed while monitoring on Windows. Follow the
+runner log and inspect saved state after exit. In M25 an external progress
+check read the resume file around the time `persistence.save_resume`
+raised `PermissionError`. Run `a9461799-6eeb-41e8-be92-37013362d2cc`
+stopped with 1,502 credits and an uncertain checkpoint. The trace cannot
+establish which process caused the error. Preserve that result separately.
+
+The fresh M25 run at `13291313` used the M24 workload and settings
+(run ID `840ee285-a6cc-4ebe-82d4-c86fdd1ca321`). All 16 required assertions passed.
+The runner returned **warning** for 17 Qt gaps and four pressure display
+intervals over 250 ms, plus a 197 MiB increase in resident memory
+(401 to 598 MiB). No gap exceeded one second. Each of the ten Apply actions
+was faster than its M24 counterpart. Of the 18.9 s reduction in elapsed
+time, Apply accounted for 1.55 s and waiting for well completions for
+16.21 s. Compare like actions before attributing a change to the snapshot.
+
+All 3,840 distinct simulated DISPENSE commands completed once. Each
+stock/well pair had one saved credit. All ten checkpoints were clean
+and all ten calibration records matched the expected head, pulse and
+volume. No queue starvation occurred.
 
 ## Milestone 12 safeguard qualification
 

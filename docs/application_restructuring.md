@@ -30,10 +30,13 @@ after sharing the calibration document within each guide refresh and copying
 the rollback state together. Scheduling lateness met its p99 target.
 M24 [rechecked Apply](sil_virtual_workflow_operator_runbook.md#calibration-preview-and-progress-checks)
 after deferring intermediate previews and reducing progress copies.
-For the remaining pauses, time the rollback snapshot on a saved late pass.
-Check which objects grow across passes before changing what gets copied.
-Preserve the shared plan, isolation from stale references and retry behavior.
-Use a full stress run only after the focused replay shows a useful change.
+M25 [measured rollback](sil_virtual_workflow_operator_runbook.md#calibration-rollback-snapshot)
+on saved early and late passes. The [model](../FreeRTOS-interface/Model.py)
+reuses immutable plan revisions during one rollback snapshot. Keep nested
+progress, calibration records and session state isolated from stale references.
+The 384 × 10 run met its required checks. Keep the remaining timing and
+memory warnings with the run. Revisit those if they affect normal workflows
+or show a repeatable regression.
 
 | Later work | First evidence to collect |
 | --- | --- |
@@ -475,7 +478,7 @@ and the checks needed to verify behavior.
 | --- | ---: | ---: | --- |
 | [View.py](../FreeRTOS-interface/View.py) | 14,608 | 23 | Keep window lifecycle and application wiring here. |
 | [Controller.py](../FreeRTOS-interface/Controller.py) | 15,295 | 4 | Extract independent rules. Keep command and state transitions together. |
-| [Model.py](../FreeRTOS-interface/Model.py) | 25,407 | 22 | Keep enumeration and deadlines together until search termination is covered. |
+| [Model.py](../FreeRTOS-interface/Model.py) | 25,417 | 22 | Keep enumeration and deadlines together until search termination is covered. |
 | [Machine_FreeRTOS.py](../FreeRTOS-interface/Machine_FreeRTOS.py) | 10,407 | 12 | Characterize transport and camera lifetimes before splitting them. |
 | [CalibrationClasses/View.py](../FreeRTOS-interface/CalibrationClasses/View.py) | 15,243 | 5 | Keep selection and application wiring together. Check [refresh behavior](#calibration-results). |
 | [CalibrationClasses/Model.py](../FreeRTOS-interface/CalibrationClasses/Model.py) | 40,954 | 21 | Keep process orchestration separate from storage and analysis work. |
