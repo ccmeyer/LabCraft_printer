@@ -11,6 +11,8 @@ from typing import Any, Callable, Mapping, Sequence
 from PySide6 import QtCore, QtTest, QtWidgets
 import shiboken6
 
+from tools.virtual_workflows import array_status
+
 
 def _qt_dialog_is_visible(dialog: Any) -> bool:
     """Return false once Qt has deleted a retained Python dialog wrapper."""
@@ -3471,22 +3473,7 @@ class ArrayDriver(_QTestSurfaceDriver):
 
         if pump_events:
             self.context.pump_events()
-        button = self.control
-        loaded_array_getter = getattr(
-            self.context.controller,
-            "get_loaded_array_control_state",
-            None,
-        )
-        loaded_array = (
-            loaded_array_getter() if callable(loaded_array_getter) else {}
-        )
-        evidence = {
-            "text": str(button.text()),
-            "enabled": bool(button.isEnabled()),
-            "visible": bool(button.isVisible()),
-            "array_state": str(self.context.controller.get_array_run_state()),
-            "loaded_array": dict(loaded_array or {}),
-        }
+        evidence = array_status.read_control(self.context)
         if (
             expected_text is not None
             and evidence["text"] != str(expected_text)
@@ -3500,6 +3487,10 @@ class ArrayDriver(_QTestSurfaceDriver):
                 f"(enabled={evidence['enabled']})"
             )
         return evidence
+
+    def inspect_status(self) -> dict[str, Any]:
+        """Read print progress and pause feedback without advancing the event loop."""
+        return array_status.snapshot(self.context)
 
     def click_start(self) -> None:
         self.click(self.control)
