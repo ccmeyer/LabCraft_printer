@@ -12,7 +12,7 @@ def _require(condition, message):
         raise ValueError(message)
 
 
-def verify_saved(directory, plan_id, head_id, volume_ul, *, selected=None):
+def verify_saved(directory, plan_id, head_id, volume_ul, *, selected=None, require_sweep=False):
     """Reopen the application's execution files in the UI and in the independent owner."""
     from AuthoritativeExecutionLoad import inspect_authoritative_execution
 
@@ -37,6 +37,11 @@ def verify_saved(directory, plan_id, head_id, volume_ul, *, selected=None):
              and record.printer_head_id == head_id == stock.printer_head_id
              and record.stock_id == stock.stock_id and record.effective_volume_nL == stock.effective_volume_nL,
              "Missing Water measurement for this head")
+    if require_sweep:
+        _require(record.phase == "sweep" and record.run_id and record.pressure_psi and record.pw_us
+                 and bundle.resume.state == "clean" and not bundle.resume.last_dispense
+                 and all(w["reagents"][stock.stock_id]["added_droplets"] == 0
+                         for w in bundle.progress_wells.values()), "Expected a fresh Water96 sweep before print")
     if selected is not None:
         _require(all(getattr(record, field) == selected.get(field) for field in (
             "pw_us", "pressure_psi", "run_id", "phase", "result_id", "result_sha256")),
