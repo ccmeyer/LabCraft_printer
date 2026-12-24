@@ -2359,6 +2359,12 @@ def matrix_case_assertions(
             and manual_indexes[-1] < start_indexes[-1]
         )
     elif expected_terminal == "shortfall_refuel_deferred":
+        stock_id = block.get("stock_id")
+        stream_record = records_by_mode.get((stock_id, "stream"), {})
+        active_record_id = next(
+            (stock.calibration_record_key for stock in plan.stocks if stock.stock_id == stock_id),
+            None,
+        )
         outcome_ok = (
             common_ok
             and block.get("terminal") == "shortfall_refuel_deferred"
@@ -2366,6 +2372,10 @@ def matrix_case_assertions(
             and "array.start_via_ui" not in action_ids
             and len(persisted_checks) == 1
             and blocked_check.get("status") == "deferred"
+            and blocked_check.get("printing_mode") == "stream"
+            and bool(active_record_id)
+            and active_record_id == stream_record.get("record_id")
+            == blocked_check.get("calibration_record_id")
             and blocked_check.get("source") == "sil_simulated_manual_refuel_check"
             and blocked_check.get("trial_count") == blocked_check.get("trial_droplet_count") == 0
             and bool(blocked_check.get("applied_calibration_fingerprint"))

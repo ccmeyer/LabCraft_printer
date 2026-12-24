@@ -89,6 +89,7 @@ def test_execution_preflight_real_operator_surface_is_exact_and_quiescent(
         assert ui["control_enabled"] is False
         if case_id == "progressed_stock_recalibration_rejected":
             assert ui["stock_id"] == case.identity_keys["stock_ids"]["compact_a"]
+            assert ui["isolated_state_unchanged"] is True
     boundary = values["safeguard_boundary"]
     assert boundary["failed_checks"] == []
     assert all(boundary["checks"].values())

@@ -140,7 +140,9 @@ def test_optimizer_360_fresh_rotation_and_all_calibrations_are_exact(qapp, tmp_p
         lifecycle = runtime.observations["optimizer_360_calibration_lifecycle"]
         rotation = lifecycle["clean_session_rotation"]
         assert len(rotation["application_sessions"]) == 2
-        assert rotation["loaded"]["resume_present"] is False
+        assert rotation["loaded"]["resume_present"] is True
+        assert rotation["checks"]["clean_resume_preserved"]
+        assert rotation["checks"]["activated_clean_resume_reference_exact"]
         assert rotation["activated"]["resume_present"] is True
         assert rotation["activated"]["total_added_droplets"] == 0
         remaining = lifecycle["remaining_calibrations"]

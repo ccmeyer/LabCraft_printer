@@ -1799,6 +1799,7 @@ def capture_execution_preflight_boundary(
 
 def _drive_completed_stock_apply(context, case, ui):
     """Exercise the production Apply slot when progress invalidates an open preview."""
+    from copy import deepcopy
     from types import SimpleNamespace
 
     from PySide6 import QtWidgets
@@ -1807,6 +1808,16 @@ def _drive_completed_stock_apply(context, case, ui):
 
     experiment, stock = completed_stock_context(context.experiment_model, case)
     head = SimpleNamespace(get_stock_id=lambda: stock.stock_id, printer_head_id=stock.printer_head_id)
+
+    def isolated_state():
+        # Exploration uses the main model captured by the outer boundary.
+        # The standalone panel uses a separate model with one completed well.
+        if experiment is context.experiment_model:
+            return None
+        return deepcopy((
+            experiment.get_execution_plan_snapshot(),
+            experiment._calibration_execution_context(),
+        ))
 
     # Isolate the Apply controls from the camera and acquisition workflow.
     class ApplyPanel(QtWidgets.QDialog):
@@ -1833,7 +1844,12 @@ def _drive_completed_stock_apply(context, case, ui):
         lambda: DropletImagingDialog._apply_previewed_droplet_volume(panel)
     )
     try:
+        before = isolated_state()
         panel.bridge_apply_btn.click()
+        if before is not None:
+            ui["isolated_state_unchanged"] = before == isolated_state()
+            if not ui["isolated_state_unchanged"]:
+                raise RuntimeError("Blocked Apply changed the isolated plan, progress or checkpoint")
         ui["control_enabled"] = panel.bridge_apply_btn.isEnabled()
         if ui["control_enabled"] or ui.get("stock_id") != stock.stock_id:
             raise RuntimeError("Apply did not block the completed stock")
