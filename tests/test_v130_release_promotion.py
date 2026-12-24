@@ -11,6 +11,7 @@ from MachineDataMigration import load_migration_receipt
 from MachineDataUpdate import MachineDataUpdateError
 from tools import update_and_restart as updater
 from tests import test_legacy_bridge_software_qualification as legacy
+from tests.update_git_helpers import write_origin_bundle
 from tests.test_machine_data_update_preservation import _active_context
 from tests.machine_data_migration_helpers import machine_data_paths, write_candidate
 from tests.test_update_and_restart import FakeGitRunner, _write_version
@@ -52,7 +53,7 @@ def test_immutable_clients_resolve_final_stable_or_existing_rc_bridge(tmp_path, 
     legacy._git(author, "commit", "-m", "Owned final stable qualification target")
     final_commit = legacy._git(author, "rev-parse", "HEAD")
     legacy._git(author, "tag", "-a", stable_version, "-m", "Owned synthetic final tag")
-    legacy._publish_origin(author)
+    write_origin_bundle(author, "main")
     write_candidate(machine / "local", custom_camera=True,
                     cohort="v1.2.0-rc.6" if source_version == "v1.2.0" else source_version)
     before = _inventory(machine / "local")

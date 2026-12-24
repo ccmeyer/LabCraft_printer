@@ -9,7 +9,7 @@ import pytest
 
 from tools import update_and_restart as updater
 from tools import create_update_bundle
-from tests.test_update_and_restart import _git, _write_origin_bundle
+from tests.update_git_helpers import git as _git, write_origin_bundle
 
 
 POLICY_PATH = "FreeRTOS-interface/execution_data_compatibility.json"
@@ -60,7 +60,7 @@ def _repositories(tmp_path, *, target_policy=None):
     _git(source, "config", "user.name", "Compatibility Test")
     target = _release(source, "v9.0.1", "v9.0.0", target_policy)
     current = _release(source, "v9.0.2", "v9.0.1", POLICY)
-    remote = _write_origin_bundle(source)
+    remote = write_origin_bundle(source)
     _git(source, "remote", "add", "origin", str(remote))
     _git(tmp_path, "clone", "--branch", "stable", str(remote), str(deployed))
     config = updater.UpdaterConfig(repo_root=deployed, no_relaunch=True,
@@ -361,7 +361,7 @@ def test_rc_bundle_protected_install_and_current_version_recovery(tmp_path, incr
     source, repo, _, current, config = _repositories(tmp_path)
     version = "v9.1.0-rc.1"
     target = _release(source, version, None, POLICY, schema=schema, channel="release_candidate")
-    _write_origin_bundle(source)
+    write_origin_bundle(source)
     bundle = create_update_bundle.create_update_bundle(create_update_bundle.BundleConfig(
         repo_root=source, output_dir=tmp_path / "rc-bundle", release=version,
         since=current if incremental else None))

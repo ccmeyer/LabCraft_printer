@@ -14,6 +14,7 @@ import pytest
 import tools
 from tools import create_update_bundle
 import tools.update_and_restart as updater
+from tests.update_git_helpers import git as _git, write_origin_bundle
 
 OFFLINE_SHA = "0123456789abcdef0123456789abcdef01234567"
 OTHER_OFFLINE_SHA = "fedcba9876543210fedcba9876543210fedcba98"
@@ -2910,24 +2911,6 @@ def test_latest_result_json_written_for_failed_result(tmp_path):
     assert "local developer changes" in payload["message"]
 
 
-def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["git", *args],
-        cwd=str(repo),
-        shell=False,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-
-
-def _write_origin_bundle(repo: Path) -> Path:
-    """Publish the test branch and annotated tags for real Git clone and fetch."""
-    remote = repo.parent / "origin.bundle"
-    _git(repo, "bundle", "create", str(remote), "stable", "--tags")
-    return remote
-
-
 @pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
 def test_real_git_offline_bundle_check_and_update(tmp_path):
     support = tmp_path / "support"
@@ -2942,7 +2925,7 @@ def test_real_git_offline_bundle_check_and_update(tmp_path):
     _git(support, "add", "README.md")
     _git(support, "commit", "-m", "initial")
     _git(support, "branch", "-M", "stable")
-    remote = _write_origin_bundle(support)
+    remote = write_origin_bundle(support)
     _git(support, "remote", "add", "origin", str(remote))
 
     _git(tmp_path, "clone", "--branch", "stable", str(remote), str(deployed))
@@ -2950,7 +2933,7 @@ def test_real_git_offline_bundle_check_and_update(tmp_path):
 
     (support / "README.md").write_text("initial\nupdated\n", encoding="utf-8")
     _git(support, "commit", "-am", "update app")
-    _write_origin_bundle(support)
+    write_origin_bundle(support)
 
     bundle_result = create_update_bundle.create_update_bundle(
         create_update_bundle.BundleConfig(repo_root=support, branch="stable", output_dir=output_dir),
@@ -2992,7 +2975,7 @@ def test_real_git_release_offline_bundle_check_and_update(tmp_path):
     _git(support, "add", "README.md")
     _git(support, "commit", "-m", "initial")
     _git(support, "branch", "-M", "stable")
-    remote = _write_origin_bundle(support)
+    remote = write_origin_bundle(support)
     _git(support, "remote", "add", "origin", str(remote))
 
     _git(tmp_path, "clone", "--branch", "stable", str(remote), str(deployed))
@@ -3018,7 +3001,7 @@ def test_real_git_release_offline_bundle_check_and_update(tmp_path):
     _git(support, "commit", "-m", "release v1.1.2")
     release_sha = _git(support, "rev-parse", "HEAD").stdout.strip()
     _git(support, "tag", "-a", "v1.1.2", "-m", "LabCraft v1.1.2")
-    _write_origin_bundle(support)
+    write_origin_bundle(support)
 
     bundle_result = create_update_bundle.create_update_bundle(
         create_update_bundle.BundleConfig(repo_root=support, branch="stable", output_dir=output_dir, release="v1.1.2"),
@@ -3101,7 +3084,7 @@ def test_real_git_online_rollback_resets_to_manifest_rollback_version(tmp_path):
     _git(support, "commit", "-m", "release v1.1.2")
     release_sha = _git(support, "rev-parse", "HEAD").stdout.strip()
     _git(support, "tag", "-a", "v1.1.2", "-m", "LabCraft v1.1.2")
-    remote = _write_origin_bundle(support)
+    remote = write_origin_bundle(support)
 
     _git(tmp_path, "clone", "--branch", "stable", str(remote), str(deployed))
     assert _git(deployed, "rev-parse", "HEAD").stdout.strip() == release_sha

@@ -14,6 +14,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.update_git_helpers import write_origin_bundle
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CURRENT_UPDATER = REPO_ROOT / "tools" / "update_and_restart.py"
@@ -95,13 +97,6 @@ def _historical_updater(tag: str) -> str:
     ).stdout
 
 
-def _publish_origin(author: Path) -> Path:
-    """Provide a real Git fetch source without a local server process."""
-    origin = author.parent / "origin.bundle"
-    _git(author, "bundle", "create", str(origin), "main", "--tags")
-    return origin
-
-
 def _build_world(tmp_path: Path, source_version: str) -> tuple[Path, str, bytes, bytes]:
     author = tmp_path / "author"
     machine = tmp_path / "machine"
@@ -124,7 +119,7 @@ def _build_world(tmp_path: Path, source_version: str) -> tuple[Path, str, bytes,
     _git(author, "add", ".")
     _git(author, "commit", "-m", f"synthetic source {source_version}")
 
-    origin = _publish_origin(author)
+    origin = write_origin_bundle(author, "main")
     _run(["git", "clone", "-b", "main", str(origin), str(machine)], cwd=tmp_path)
 
     (tools_dir / "update_and_restart.py").write_bytes(CURRENT_UPDATER.read_bytes())
@@ -156,7 +151,7 @@ def _build_world(tmp_path: Path, source_version: str) -> tuple[Path, str, bytes,
     _git(author, "add", ".")
     _git(author, "commit", "-m", "synthetic post-bridge rc12")
     _git(author, "tag", "-a", FUTURE_VERSION, "-m", "Synthetic future rc12")
-    _publish_origin(author)
+    write_origin_bundle(author, "main")
 
     bundle = b"synthetic legacy offline bundle\x00\r\n"
     nested = b'{"bundle":"preserve-only"}\r\n'
