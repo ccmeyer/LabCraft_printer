@@ -115,12 +115,15 @@ def test_display_completion_holds_duplicate_and_shutdown_interlocks(qapp, real_e
     assert not service.busy and editor._optimization_ui is None
 
 
-@pytest.mark.parametrize("reuse", [True, False])
-def test_import_apply_publishes_complete_worker_state(qapp, real_editor, monkeypatch, reuse):
+@pytest.mark.parametrize("plan", ["current", "missing", "changed_input"])
+def test_import_apply_publishes_complete_worker_state(qapp, real_editor, monkeypatch, plan):
     case = load_case("groups_import")
     payload = import_payload(qapp, case, True)
-    if not reuse:
+    if plan == "missing":
         payload.pop("stock_allocation_reuse_payload")
+    elif plan == "changed_input":
+        # Keep the wizard's approved plan but change one input before applying it.
+        payload["printed_volume_tolerance_nL"] += 1
     editor = new_editor(load_case("manual_groups"), True)
     done, threads, published = [], [], []
     editor.optimization_finished.connect(lambda *args: done.append(args))
@@ -141,11 +144,14 @@ def test_import_apply_publishes_complete_worker_state(qapp, real_editor, monkeyp
         assert input_fingerprint(editor.model.capture_optimization_inputs()) == original_inputs
         wait_for(qapp, lambda: done)
         assert len(done) == 1 and done[0][0], done
+        assert bool(done[0][1].get("stock_allocation_reused")) == (plan == "current")
         assert threads and all(t != main for t in threads)
         assert published == [(main, True, 144)]
         expected = ExperimentModel()
         expected.restore_optimization_inputs(editor.model.capture_optimization_inputs())
         reused = prepare(expected, payload, editor.model.metadata)
+        if plan == "changed_input":
+            assert reused["reason"] == "stock_input_fingerprint_mismatch"
         if not reused.get("reused"):
             expected.optimize_stock_solutions(quantum=.1, max_refine=60, two_max_refine=40, allow_two=True)
         expected.generate_experiment()
