@@ -2,6 +2,9 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+from PySide6 import QtWidgets
+
 from tests.calibration_test_utils import SignalStub, ensure_calibration_import_stubs
 
 
@@ -132,6 +135,41 @@ def test_on_calibration_completed_cleans_up_process_and_sets_pending_verdict(tmp
     assert proc.cleaned is True
     assert proc.deleted is True
     assert mgr.activeCalibration is None
+
+
+@pytest.mark.parametrize(
+    "button, result",
+    [
+        (QtWidgets.QDialogButtonBox.Ok, QtWidgets.QDialog.Accepted),
+        (QtWidgets.QDialogButtonBox.Cancel, QtWidgets.QDialog.Rejected),
+    ],
+    ids=["save", "skip"],
+)
+def test_verdict_dialog_prefills_error_and_returns_operator_choice(qapp, button, result):
+    dialog = calibration_view.CalibrationVerdictDialog(
+        process_name="PressureBandCalibrationProcess",
+        default_outcome="failed",
+        error_message="camera timeout",
+    )
+    dialog.show()
+    assert dialog.outcome_combo.currentText() == "failed"
+    assert dialog.failure_summary_edit.text() == "camera timeout"
+
+    dialog.outcome_combo.setCurrentText("unknown")
+    dialog.failure_summary_edit.setText("  bad image ")
+    dialog.suspected_cause_edit.setText(" lighting ")
+    dialog.notes_edit.setPlainText(" retry ")
+    dialog.findChild(QtWidgets.QDialogButtonBox).button(button).click()
+
+    assert not dialog.isVisible()
+    assert dialog.result() == result
+    if result == QtWidgets.QDialog.Accepted:
+        assert dialog.get_verdict_payload() == {
+            "outcome": "unknown",
+            "failure_summary": "bad image",
+            "suspected_cause": "lighting",
+            "notes": "retry",
+        }
 
 
 def test_prompt_ignores_stale_latest_recording_when_no_pending_context(monkeypatch, qapp):
