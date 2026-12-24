@@ -1539,7 +1539,7 @@ def dispense_counts_reconciled_assertion(
         )
 
 
-def calibration_apply_fail_closed_assertion(
+def calibration_shortfall_assertion(
     context: Any,
     *,
     boundary: Mapping[str, Any],
@@ -1549,7 +1549,7 @@ def calibration_apply_fail_closed_assertion(
     pass_boundaries: list[Mapping[str, Any]],
     completed_wells: list[str],
 ) -> AssertionResult:
-    """Prove a missing-fill Apply rejection is byte-identical and dispatch-free."""
+    """Verify declining and then accepting a shortfall without dispatching any work."""
 
     try:
         from tools.virtual_workflows.authoritative_evidence import compare_directories
@@ -1560,7 +1560,8 @@ def calibration_apply_fail_closed_assertion(
         after_counts = dict(boundary.get("after_counts") or {})
         before_machine = dict(boundary.get("before_machine") or {})
         after_machine = dict(boundary.get("after_machine") or {})
-        failure = dict(boundary.get("failure") or {})
+        applied = boundary["applied_bundle"]
+        counts = boundary["applied_counts"]
         preview = dict(boundary.get("preview") or {})
         table = dict(preview.get("visible_table") or {})
         rows = list(table.get("rows") or ())
@@ -1573,7 +1574,7 @@ def calibration_apply_fail_closed_assertion(
         oracle_payload = dict(oracle)
         expected_keys = {
             "schema_version", "source", "stock_id", "well_ids",
-            "accepted_calibration", "rejected_calibration", "count_oracle",
+            "accepted_calibration", "switch_calibration", "count_oracle",
             "expected_plan_state", "expected_title", "expected_message_fragment",
             "expected_calibration_record_count", "expected_intent_count",
             "expected_simulator_dispense_count", "expected_pass_boundary_count",
@@ -1587,7 +1588,7 @@ def calibration_apply_fail_closed_assertion(
             and len(oracle_payload.get("well_ids") or ()) == 24
             and len(set(oracle_payload.get("well_ids") or ())) == 24
             and dict(oracle_payload.get("count_oracle") or {}).get(
-                "hypothetical_reagent_droplets"
+                "switched_reagent_droplets"
             ) == 0
             and dict(oracle_payload.get("count_oracle") or {}).get(
                 "hypothetical_missing_fill_droplets"
@@ -1613,6 +1614,14 @@ def calibration_apply_fail_closed_assertion(
             "completions": len(lifecycle.get("completions") or ()),
             "simulator_dispenses": len(lifecycle.get("simulator_dispenses") or ()),
         }
+        well_ids = set(oracle_payload["well_ids"])
+        stock_id = oracle_payload["stock_id"]
+
+        def exact_targets(entries, count):
+            return len(entries) == len(well_ids) and {
+                (row["stock_id"], row["well_id"], row["droplets"]) for row in entries
+            } == {(stock_id, well_id, count) for well_id in well_ids}
+
         checks = {
             "oracle_valid": oracle_valid,
             "authoritative_bundle_byte_identical": all(bundle_checks.values()),
@@ -1622,22 +1631,36 @@ def calibration_apply_fail_closed_assertion(
                 == oracle_payload.get("expected_plan_state")
                 and before.total_added_droplets == after.total_added_droplets == 0
             ),
-            "one_accepted_calibration_only": (
-                before.calibration_record_count
-                == after.calibration_record_count
-                == oracle_payload.get("expected_calibration_record_count")
-                and before.manual_refuel_check_count
-                == after.manual_refuel_check_count == 0
+            "one_calibration_before_switch": (
+                before.calibration_record_count == after.calibration_record_count == 1
+                and before.manual_refuel_check_count == after.manual_refuel_check_count == 0
+                and exact_targets(before_counts["plan_targets"], 1)
             ),
-            "preview_zero_exact": bool(rows)
-            and all(str(value) == "0" for value in displayed_counts),
-            "failure_dialog_exact": (
-                boundary.get("handled_dialogs")
-                == ["Apply calibration as mode switch?", oracle_payload.get("expected_title")]
-                and failure.get("title") == oracle_payload.get("expected_title")
-                and oracle_payload.get("expected_message_fragment")
-                in str(failure.get("text") or "")
-                and failure.get("icon") == "Critical"
+            "preview_zero_exact": (
+                len(displayed_counts) == len(well_ids)
+                and set(table.get("row_labels") or ()) == well_ids
+                and all(str(value) == "0" for value in displayed_counts)
+            ),
+            "shortfall_visible": (
+                preview.get("apply_enabled") is True
+                and oracle_payload["expected_message_fragment"] in preview["status"]
+                and "maximum shortfall 9.000 nL" in preview["status"]
+            ),
+            "operator_choices_exact": (
+                boundary.get("declined_dialogs") == ["Apply calibration as mode switch?"]
+                and boundary.get("handled_dialogs")
+                == ["Apply calibration as mode switch?", oracle_payload["expected_title"]]
+            ),
+            "applied_zero_targets_without_fill": (
+                applied.plan_id == before.plan_id
+                and applied.plan_revision > before.plan_revision
+                and applied.plan_state == "active"
+                and applied.plan_stock_modes == ("stream",)
+                and applied.calibration_record_count == oracle_payload["expected_calibration_record_count"]
+                and applied.manual_refuel_check_count == 1
+                and all(exact_targets(counts[key], 0) for key in (
+                    "plan_targets", "progress_targets", "runtime_targets", "progress_added"
+                ))
             ),
             "zero_execution_dispatch": all(value == 0 for value in dispatch_counts.values())
             and action_ids.count("array.start_via_ui") == 0,
@@ -1670,7 +1693,8 @@ def calibration_apply_fail_closed_assertion(
                 "total_added_droplets": before.total_added_droplets,
             },
             "preview": preview,
-            "failure": failure,
+            "applied_counts": counts,
+            "declined_dialogs": boundary["declined_dialogs"],
             "handled_dialogs": list(boundary.get("handled_dialogs") or ()),
             "machine_boundary": before_machine,
             "dispatch_counts": dispatch_counts,
@@ -1678,21 +1702,21 @@ def calibration_apply_fail_closed_assertion(
         }
         passed = all(checks.values())
         return AssertionResult(
-            "execution.calibration_apply_fail_closed",
+            "execution.calibration_shortfall",
             "terminal",
             "pass" if passed else "fail",
             ("ui", "controller", "model", "persistence", "simulator"),
             evidence,
-            None if passed else "calibration rejection mutated state or dispatched work",
+            None if passed else "shortfall calibration changed unexpected state or dispatched work",
         )
     except (KeyError, TypeError, ValueError, OSError, RuntimeError) as exc:
         return AssertionResult(
-            "execution.calibration_apply_fail_closed",
+            "execution.calibration_shortfall",
             "terminal",
             "fail",
             ("ui", "controller", "model", "persistence", "simulator"),
             {"schema_version": 1, "error": f"{type(exc).__name__}: {exc}"},
-            "calibration rejection evidence was incomplete or malformed",
+            "shortfall calibration evidence was incomplete or malformed",
         )
 
 
@@ -2092,13 +2116,25 @@ def matrix_case_assertions(
         context.experiment_model.execution_calibrations_file_path
     )
     records = [record.to_dict() for record in document.records.values()]
-    records_by_stock = {str(record.get("stock_id")): record for record in records}
+    # One staged head can retain a record for each mode after a switch.
+    records_by_mode = {(r.get("stock_id"), r.get("printing_mode")): r for r in records}
     calibration_rows: list[dict[str, Any]] = []
     calibration_ok = staged_ids == expected_order[: len(staged_ids)]
-    for stock_id in staged_ids:
-        stock = expected_by_id.get(stock_id, {})
+    expected_records = [(stock_id, expected_by_id.get(stock_id, {})) for stock_id in staged_ids]
+    if case.get("case_kind") == "missing_fill_requantization":
+        switch = case["switch_calibration"]
+        expected_records.append((expected_order[0], {
+            "calibration_mode": switch["target_mode"],
+            "droplet_volume_nL": switch["applied_volume_nL"],
+            "printer_head": {
+                **expected_stocks[0]["printer_head"],
+                "print_pulse_width_us": switch["pulse_width_us"],
+            },
+        }))
+    for stock_id, stock in expected_records:
         head = dict(stock.get("printer_head") or {})
-        record = records_by_stock.get(stock_id, {})
+        expected_mode = str(stock.get("calibration_mode") or stock.get("printing_mode") or "")
+        record = records_by_mode.get((stock_id, expected_mode), {})
         row = {
             "stock_id": stock_id,
             "printer_head_id": record.get("printer_head_id"),
@@ -2107,9 +2143,6 @@ def matrix_case_assertions(
             "effective_volume_nL": record.get("effective_volume_nL"),
         }
         calibration_rows.append(row)
-        expected_mode = str(
-            stock.get("calibration_mode") or stock.get("printing_mode") or ""
-        )
         calibration_ok = calibration_ok and bool(stock) and (
             record.get("printer_head_id") == head.get("printer_head_id")
             and record.get("printing_mode") == expected_mode
@@ -2130,8 +2163,8 @@ def matrix_case_assertions(
     )
     plan = context.experiment_model.get_execution_plan_snapshot()
     count_oracle = dict(lifecycle.get("dispense_count_oracle") or {})
-    rejection_oracle = dict(
-        lifecycle.get("calibration_rejection_oracle") or {}
+    shortfall_oracle = dict(
+        lifecycle.get("calibration_shortfall_oracle") or {}
     )
     oracle_case_linked = True
     if count_oracle:
@@ -2167,22 +2200,22 @@ def matrix_case_assertions(
                 and count_oracle.get("transition") == case.get("transition")
                 and count_oracle.get("rounding_boundary_margin") == margin
             )
-    rejection_case_linked = True
-    if rejection_oracle:
-        rejection_case_linked = (
+    shortfall_case_linked = True
+    if shortfall_oracle:
+        shortfall_case_linked = (
             case.get("case_kind") == "missing_fill_requantization"
-            and rejection_oracle.get("source")
+            and shortfall_oracle.get("source")
             == "calibration_requantization_v1_catalog"
-            and rejection_oracle.get("stock_id") in expected_by_id
-            and set(rejection_oracle.get("well_ids") or ())
+            and shortfall_oracle.get("stock_id") in expected_by_id
+            and set(shortfall_oracle.get("well_ids") or ())
             == {well.well_id for well in plan.wells}
-            and rejection_oracle.get("accepted_calibration")
+            and shortfall_oracle.get("accepted_calibration")
             == case.get("accepted_calibration")
-            and rejection_oracle.get("rejected_calibration")
-            == case.get("rejected_calibration")
-            and rejection_oracle.get("count_oracle")
+            and shortfall_oracle.get("switch_calibration")
+            == case.get("switch_calibration")
+            and shortfall_oracle.get("count_oracle")
             == case.get("count_oracle")
-            and rejection_oracle.get("expected_completion_count")
+            and shortfall_oracle.get("expected_completion_count")
             == case.get("expected_completion_count")
         )
     if case.get("case_kind") in {
@@ -2196,8 +2229,8 @@ def matrix_case_assertions(
         profile_ok = (
             profile.get("accepted_calibration")
             == case.get("accepted_calibration")
-            and profile.get("rejected_calibration")
-            == case.get("rejected_calibration")
+            and profile.get("switch_calibration")
+            == case.get("switch_calibration")
         )
     else:
         profile_ok = profile.get("profile_id") == case.get("profile_id")
@@ -2205,10 +2238,10 @@ def matrix_case_assertions(
         bool(matrix_id)
         and registered_case_valid
         and oracle_case_linked
-        and rejection_case_linked
+        and shortfall_case_linked
         and len(expected_stocks) >= 1
         and calibration_ok
-        and len(records) == len(staged_ids)
+        and len(records) == len(expected_records)
         and len(manual_refuel_checks) == refuel_expected
         and profile_ok
     )
@@ -2225,7 +2258,7 @@ def matrix_case_assertions(
         "registered_case_valid": registered_case_valid,
         "registered_case_error": registered_error,
         "count_oracle_linked_to_case": oracle_case_linked,
-        "calibration_rejection_oracle_linked_to_case": rejection_case_linked,
+        "calibration_shortfall_oracle_linked_to_case": shortfall_case_linked,
     }
     parameter_assertion = AssertionResult(
         "execution.matrix_case_parameters_applied",
@@ -2237,13 +2270,16 @@ def matrix_case_assertions(
     )
 
     snapshot = capture_authoritative_bundle(context)
+    # A zero-target calibration has no work left, even though no array ran.
+    expected_eligibility = {
+        "completed": "analysis_only",
+        "shortfall_refuel_deferred": "complete",
+        "manual_refuel_cancelled": "ready_to_resume" if expected_count else "ready_to_start",
+    }.get(expected_terminal)
     checkpoint_ok = (
         has_clean_resume_checkpoint(snapshot)
         and snapshot.bundle_valid
-        and (
-            snapshot.plan_state == "completed"
-            or snapshot.eligibility_status in {"ready_to_start", "ready_to_resume"}
-        )
+        and snapshot.eligibility_status == expected_eligibility
     )
     gripper_empty = context.model.rack_model.get_gripper_printer_head() is None
     action_ids = [str(row.get("action_id") or "") for row in action_results]
@@ -2322,18 +2358,17 @@ def matrix_case_assertions(
             and start_indexes
             and manual_indexes[-1] < start_indexes[-1]
         )
-    elif expected_terminal == "calibration_apply_rejected":
+    elif expected_terminal == "shortfall_refuel_deferred":
         outcome_ok = (
             common_ok
-            and block.get("terminal") == "calibration_apply_rejected"
-            and block.get("handled_dialogs")
-            == ["Apply calibration as mode switch?", "Apply failed"]
-            and block.get("failure", {}).get("title") == "Apply failed"
-            and case.get("expected_warning_fragment")
-            in str(block.get("failure", {}).get("text") or "")
-            and len(pass_boundaries) == 0
-            and action_ids.count("array.start_via_ui") == 0
-            and len(persisted_checks) == 0
+            and block.get("terminal") == "shortfall_refuel_deferred"
+            and not pass_boundaries
+            and "array.start_via_ui" not in action_ids
+            and len(persisted_checks) == 1
+            and blocked_check.get("status") == "deferred"
+            and blocked_check.get("source") == "sil_simulated_manual_refuel_check"
+            and blocked_check.get("trial_count") == blocked_check.get("trial_droplet_count") == 0
+            and bool(blocked_check.get("applied_calibration_fingerprint"))
         )
     else:
         outcome_ok = False
@@ -2356,6 +2391,7 @@ def matrix_case_assertions(
         "plan_revision": snapshot.plan_revision,
         "clean_checkpoint": checkpoint_ok,
         "checkpoint_eligibility": snapshot.eligibility_status,
+        "expected_checkpoint_eligibility": expected_eligibility,
         "gripper_empty": gripper_empty,
         "array_state": context.controller.get_array_run_state(),
     }
@@ -3419,7 +3455,7 @@ def experiment_finalization_rejected_no_mutation_assertion(
         selection_exact = (
             selected[:-1] == expected_wells
             and len(set(selected)) == len(expected_wells) + 1
-            and sorted(selected) == sorted(configured["well_picker"]["selected_well_ids"])
+            and sorted(selected) == sorted((configured.get("well_picker") or {}).get("selected_well_ids") or ())
             and rejection.get("dialog_before", {}).get("available_well_ids") == expected_wells
         )
     checks = {
@@ -4179,7 +4215,7 @@ def m13_illegal_recovery_sequence_assertion(
         "every_rejection_has_exact_oracle": all(
             str(row["operation_id"]) in rejection_evidence for row in rejected
         ),
-        "every_rejection_oracle_passed": all(
+        "every_shortfall_oracle_passed": all(
             dict(rejection_evidence.get(str(row["operation_id"]), {})).get(
                 "decision"
             )
@@ -6982,7 +7018,7 @@ __all__ = [
     "authoritative_session_rotation_assertions",
     "ExecutionLifecycleExpectation",
     "calibration_assertion",
-    "calibration_apply_fail_closed_assertion",
+    "calibration_shortfall_assertion",
     "calibrated_zero_progress_assertion",
     "clean_joined_session_rotation_assertion",
     "joined_remaining_calibrations_assertion",

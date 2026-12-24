@@ -27,7 +27,7 @@ from tools.virtual_workflows.assertions import (
     calibration_assertion,
     cleanup_assertion,
     completed_terminal_reload_assertion,
-    calibration_apply_fail_closed_assertion,
+    calibration_shortfall_assertion,
     calibrated_zero_progress_assertion,
     clean_joined_session_rotation_assertion,
     joined_remaining_calibrations_assertion,
@@ -1351,12 +1351,12 @@ def _multi_passes(runtime: JourneyRuntime) -> tuple[StockPassSpec, ...]:
         matrix_blocked = bool(
             matrix_manual and matrix_manual.get("status") != "passed"
         )
-        calibration_rejected = matrix_terminal == "calibration_apply_rejected"
+        shortfall_case = matrix_terminal == "shortfall_refuel_deferred"
         if blocked_seen:
             break
         is_last_configured = index == stock_count - 1
         will_complete_case = (
-            is_last_configured and not matrix_blocked and not calibration_rejected
+            is_last_configured and not matrix_blocked and not shortfall_case
         )
         # The composed stress recipe calibrates every head at 9.99 nL. Using
         # fixture pulses here would leave stocks 7–10 with zero dispenses.
@@ -1392,7 +1392,7 @@ def _multi_passes(runtime: JourneyRuntime) -> tuple[StockPassSpec, ...]:
                 ),
                 expected_plan_state=("completed" if will_complete_case else "active"),
                 ready_milestone=(
-                    None if calibration_rejected else
+                    None if shortfall_case else
                     f"pass_{index + 1}_ready" if matrix_case else
                     ("ready" if index == 0 else None) if compact
                     else ("stock_1_ready" if index == 0 else "stock_2_staged")
@@ -1400,7 +1400,7 @@ def _multi_passes(runtime: JourneyRuntime) -> tuple[StockPassSpec, ...]:
                 printing_milestone=(
                     (
                         None
-                        if matrix_blocked or calibration_rejected
+                        if matrix_blocked or shortfall_case
                         else f"pass_{index + 1}_printing"
                     )
                     if matrix_case else
@@ -1409,7 +1409,7 @@ def _multi_passes(runtime: JourneyRuntime) -> tuple[StockPassSpec, ...]:
                 ),
                 completed_milestone=(
                     (
-                        None if matrix_blocked or calibration_rejected else
+                        None if matrix_blocked or shortfall_case else
                         "completed" if will_complete_case else f"pass_{index + 1}_completed"
                     ) if matrix_case else
                     ("mid_array" if index == stock_count // 2 - 1 else
@@ -1491,39 +1491,31 @@ def _multi_passes(runtime: JourneyRuntime) -> tuple[StockPassSpec, ...]:
                     )
                 ),
                 expected_start_outcome=(
-                    "calibration_apply_rejected"
-                    if calibration_rejected
+                    "shortfall_refuel_deferred"
+                    if shortfall_case
                     else "manual_refuel_cancelled"
                     if matrix_blocked
                     else "running"
                 ),
-                validate_pass_boundary=not matrix_blocked and not calibration_rejected,
-                rejected_calibration_mode=(
-                    str((stock.get("rejected_calibration") or {}).get("target_mode"))
-                    if calibration_rejected else None
+                validate_pass_boundary=not matrix_blocked and not shortfall_case,
+                switch_calibration_mode=(
+                    str((stock.get("switch_calibration") or {}).get("target_mode"))
+                    if shortfall_case else None
                 ),
-                rejected_calibration_pulse_width_us=(
-                    int((stock.get("rejected_calibration") or {}).get("pulse_width_us"))
-                    if calibration_rejected else None
+                switch_calibration_pulse_width_us=(
+                    int((stock.get("switch_calibration") or {}).get("pulse_width_us"))
+                    if shortfall_case else None
                 ),
-                rejected_calibration_profile_id=(
-                    str((stock.get("rejected_calibration") or {}).get("synthetic_profile_id"))
-                    if calibration_rejected else None
-                ),
-                rejected_calibration_title=(
-                    str((stock.get("rejected_calibration") or {}).get("expected_title"))
-                    if calibration_rejected else None
-                ),
-                rejected_calibration_message_fragment=(
-                    str((stock.get("rejected_calibration") or {}).get("expected_message_fragment"))
-                    if calibration_rejected else None
+                switch_calibration_profile_id=(
+                    str((stock.get("switch_calibration") or {}).get("synthetic_profile_id"))
+                    if shortfall_case else None
                 ),
                 capture_isolation_boundary=bool(
                     stock.get("isolation_calibration")
                 ),
             )
         )
-        blocked_seen = blocked_seen or matrix_blocked or calibration_rejected
+        blocked_seen = blocked_seen or matrix_blocked or shortfall_case
     if mixed_mode:
         result[0] = replace(
             result[0],
@@ -4400,18 +4392,18 @@ def _add_requantization_boundary_assertions(
     observer: Mapping[str, Any],
 ) -> None:
     fixture = runtime.fixture
-    rejection_oracle = dict(
-        fixture.get("lifecycle", {}).get("calibration_rejection_oracle") or {}
+    shortfall_oracle = dict(
+        fixture.get("lifecycle", {}).get("calibration_shortfall_oracle") or {}
     )
-    if rejection_oracle:
+    if shortfall_oracle:
         runtime.add_assertion(
-            calibration_apply_fail_closed_assertion(
+            calibration_shortfall_assertion(
                 runtime.context,
                 boundary=runtime.observations.get(
-                    "calibration_rejection_boundary", {}
+                    "calibration_shortfall_boundary", {}
                 ),
                 observer=observer,
-                oracle=rejection_oracle,
+                oracle=shortfall_oracle,
                 action_results=runtime.context.action_results,
                 pass_boundaries=runtime.observations["pass_boundaries"],
                 completed_wells=runtime.observations["completed_wells"],
@@ -5617,11 +5609,11 @@ def _multi_payload(
                 ),
                 **(
                     {
-                        "calibration_rejection_evidence": evidence.get(
-                            "execution.calibration_apply_fail_closed", {}
+                        "calibration_shortfall_evidence": evidence.get(
+                            "execution.calibration_shortfall", {}
                         )
                     }
-                    if "execution.calibration_apply_fail_closed" in evidence
+                    if "execution.calibration_shortfall" in evidence
                     else {}
                 ),
                 **(
@@ -7508,8 +7500,8 @@ def _run_parameterized_calibration_matrix_case(
                 required_screenshots.add(name)
     if case.expected_terminal == "manual_refuel_cancelled":
         required_screenshots.add("manual_refuel_blocked")
-    if expected_terminal == "calibration_apply_rejected":
-        required_screenshots.add("calibration_apply_blocked")
+    if expected_terminal == "shortfall_refuel_deferred":
+        required_screenshots.add("calibration_switch_declined")
     if requires_terminal_reload:
         required_screenshots.add("terminal_reloaded")
     if expected_terminal == "completed":
@@ -7522,10 +7514,10 @@ def _run_parameterized_calibration_matrix_case(
             ),
             *MATRIX_CASE_REQUIRED_ASSERTIONS[2:],
         )
-    elif expected_terminal == "calibration_apply_rejected":
+    elif expected_terminal == "shortfall_refuel_deferred":
         required_assertions = (
             *MATRIX_CASE_REQUIRED_ASSERTIONS[:2],
-            "execution.calibration_apply_fail_closed",
+            "execution.calibration_shortfall",
             *MATRIX_CASE_REQUIRED_ASSERTIONS[2:],
         )
     else:

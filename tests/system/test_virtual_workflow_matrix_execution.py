@@ -218,7 +218,7 @@ def test_grouped_requantization_cases_execute_exact_catalog_counts(
 
 
 @pytest.mark.sil_lifecycle
-def test_missing_fill_requantization_apply_is_fail_closed(tmp_path):
+def test_missing_fill_decline_then_apply_reports_shortfall_without_dispatch(tmp_path):
     report = _run_case(
         tmp_path,
         "zero_fill_missing_fill_rejected",
@@ -226,7 +226,7 @@ def test_missing_fill_requantization_apply_is_fail_closed(tmp_path):
     )
     assert report["classification"]["status"] == "pass"
     values = report["metrics"]["persistence"]["values"]
-    evidence = values["calibration_rejection_evidence"]
+    evidence = values["calibration_shortfall_evidence"]
     assert evidence["checks"]["authoritative_bundle_byte_identical"] is True
     assert evidence["checks"]["zero_execution_dispatch"] is True
     assert evidence["dispatch_counts"] == {
@@ -237,12 +237,16 @@ def test_missing_fill_requantization_apply_is_fail_closed(tmp_path):
     }
     assert evidence["handled_dialogs"] == [
         "Apply calibration as mode switch?",
-        "Apply failed",
+        "Manual Refuel Check Required",
     ]
-    assert evidence["failure"]["icon"] == "Critical"
-    assert "calibration_apply_blocked" in report["artifacts"]["screenshots"]
+    assert evidence["declined_dialogs"] == ["Apply calibration as mode switch?"]
+    assert evidence["checks"]["applied_zero_targets_without_fill"]
+    assert evidence["checks"]["shortfall_visible"]
+    assert "calibration_switch_declined" in report["artifacts"]["screenshots"]
     outcome = values["matrix_case"]["outcome"]
-    assert outcome["expected_terminal"] == "calibration_apply_rejected"
+    assert outcome["expected_terminal"] == "shortfall_refuel_deferred"
+    assert outcome["clean_checkpoint"]
+    assert [row["status"] for row in outcome["persisted_manual_refuel_checks"]] == ["deferred"]
     assert outcome["observed_completion_count"] == 0
 
 

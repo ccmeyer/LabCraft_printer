@@ -4336,6 +4336,15 @@ class CalibrationDialogDriver:
                 )
                 active.reject()
                 return
+            if expected_step_title == "Manual Refuel Check Required" and standard_button == QtWidgets.QMessageBox.No:
+                # Apply queues the new print settings. The simulator can record
+                # a deferral only once those commands have completed.
+                try:
+                    self.wait_until(self._printing_queue_empty, "post-Apply settings")
+                except RuntimeError as exc:
+                    state["error"] = exc
+                    active.reject()
+                    return
             state["handled"].append(active.windowTitle())
             if standard_button is None:
                 active.accept()

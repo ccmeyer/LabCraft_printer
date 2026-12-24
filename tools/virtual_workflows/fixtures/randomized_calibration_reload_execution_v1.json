@@ -10,7 +10,7 @@
     "reaction_multiset_sha256": "b189fe1ed4b975953600c7d299fd320be366eda827ceb39f28cf3a3bbc22b696",
     "assignment_sha256": "e264b345bddb83c2aeb12bf6421d83a81d21c8b9f31ff6698780164a1bee82ef",
     "editor_fixture_sha256": "fc2bdf34fa5a7d8a9e851ace7a099aa8e05c61c2d0cd075b620d69937f8bfc45",
-    "requantization_catalog_sha256": "d826a9e54c2e6190acfd5afdb0b2475de2be62557647aafa378890ca826c55af",
+    "requantization_catalog_sha256": "1277c205f89cfe0ea55396d5cbcc0c5236dba541f75af27530d1ef9ab3701140",
     "mixed_mode_catalog_sha256": "d2439c2e47cb9825ad5a5024e014fd4429ff6b28dcafa54809c92fa674cff884"
   },
   "editor": {

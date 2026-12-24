@@ -88,13 +88,13 @@ def test_milestone_11_joined_contract_is_frozen_with_complete_registration():
     from tools.virtual_workflows.registry import registered_scenario_ids
 
     assert JOINED_INTERACTION_CASE.sha256() == (
-        "4a9e3d83ba9ba2c4c893e4abf371462e7ed1fc0766d85c2fe496956368861e43"
+        "ad1319d498d99b5fb81cf972f07bce9ade4dc868c7c8d3cb0eeb76ef0b5337a2"
     )
     assert JOINED_INTERACTION_CASE.count_oracle_sha256() == (
-        "468d78216fd52f326898c5b5625f6ae591995c642118a72ddb1cdf0cb5790814"
+        "b4132f9888660c06dba9e538a3fb239e34dc2cb72b2abb8b2f01c193311134ac"
     )
     assert joined_fixture_sha256() == (
-            "76c8ce11c8df4adbb155d9ea37cf7ec2516d54970971405d930290a9809577f1"
+        "c9ae720c095ab1608e8ec48591c3753cda280e29fd72df7a9a541621d81438df"
     )
     assert JOINED_INTERACTION_CASE_ID in registered_scenario_ids()
     registry = get_registered_scenario(JOINED_INTERACTION_CASE_ID)
@@ -259,6 +259,8 @@ def test_96_well_regression_uses_the_shared_composed_one_stock_contract():
 
 
 def test_384x10_stress_uses_shared_multi_stock_composition():
+    from tools.virtual_workflows import journeys
+
     fixture = load_virtual_print_array_fixture(scenario_id=STRESS_WORKLOAD_ID)
     registry = get_registered_scenario(STRESS_WORKLOAD_ID)
     stress = get_journey_definition(STRESS_WORKLOAD_ID)
@@ -272,6 +274,7 @@ def test_384x10_stress_uses_shared_multi_stock_composition():
     assert stress.required_assertion_ids == STRESS_REQUIRED_ASSERTIONS
     assert stress.required_screenshots == STRESS_REQUIRED_SCREENSHOTS
     assert stress.midpoint_completion_count == 1920
+    assert journeys.STRESS_FIXED_CALIBRATION_PULSE_WIDTH_US == 1355
     assert tuple(
         stock["printer_head"]["print_pulse_width_us"] for stock in fixture["stocks"]
     ) == tuple(range(1300, 1400, 10))

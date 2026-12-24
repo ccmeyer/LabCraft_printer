@@ -25,10 +25,10 @@ from tools.virtual_workflows.registry import registered_scenario_ids
 
 
 EXPECTED_CASE_SHA256 = (
-    "fdfdffc5157decf3a97154662c7befb5b7658f3eb9e5e4ede04e522f6a6add3a"
+    "ad1319d498d99b5fb81cf972f07bce9ade4dc868c7c8d3cb0eeb76ef0b5337a2"
 )
 EXPECTED_FIXTURE_SHA256 = (
-    "51d2db910a37ac78edd3ce05014b6841cea21f0e9d779950f526f267cd4b57dd"
+    "c9ae720c095ab1608e8ec48591c3753cda280e29fd72df7a9a541621d81438df"
 )
 EXPECTED_COUNT_ORACLE_SHA256 = (
     "b4132f9888660c06dba9e538a3fb239e34dc2cb72b2abb8b2f01c193311134ac"

@@ -926,7 +926,8 @@ def _rejected_finalization_fixture():
         "terminal": "capacity_rejected",
         "configured": {
             "declared_well_ids": ["B1", "B2", "B3", "B4"],
-            "selected_well_ids": ["B1", "B2", "B3", "B4"],
+            "selected_well_ids": ["B1", "B2", "B3", "B4", "B5"],
+            "well_picker": {"selected_well_ids": ["B1", "B2", "B3", "B4", "B5"]},
             "excluded_well_ids": [],
             "random_seed": None,
             "reagent_count": 1,
@@ -947,6 +948,7 @@ def _rejected_finalization_fixture():
             },
             "status": "",
             "dialog_before": {
+                "available_well_ids": ["B1", "B2", "B3", "B4"],
                 "visible": True,
                 "result": 0,
                 "apply_requested": False,
@@ -975,6 +977,8 @@ def _rejected_finalization_fixture():
     (
         "directory",
         "artifact",
+        "staging",
+        "available_wells",
         "warning",
         "dispatch",
         "accepted",
@@ -1000,6 +1004,10 @@ def test_rejected_finalization_assertion_fails_closed_on_evidence_drift(
         rejection["after"]["execution_artifacts"]["progress.json"][
             "sha256"
         ] = "mutated-draft-progress"
+    elif mutation == "staging":
+        changed["configured"]["well_picker"]["selected_well_ids"].pop()
+    elif mutation == "available_wells":
+        rejection["dialog_before"]["available_well_ids"][0] = "B5"
     elif mutation == "warning":
         rejection["warning"]["title"] = "Wrong"
     elif mutation == "dispatch":

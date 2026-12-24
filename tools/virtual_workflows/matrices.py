@@ -879,7 +879,7 @@ COMPOSITE_REQUANTIZATION_CASES: tuple[CompositeRequantizationCase, ...] = (
         (5.4,),
         "droplet",
         9.0,
-        12.0,
+        11.5,
         (
             RequantizationCalibrationStep(
                 REQUANTIZATION_STOCK_ID, "droplet", 1300, 9.0,
@@ -892,7 +892,7 @@ COMPOSITE_REQUANTIZATION_CASES: tuple[CompositeRequantizationCase, ...] = (
         ),
         (
             _group(REQUANTIZATION_STOCK_ID, REQUANTIZATION_WELL_IDS, 6, 6, (1, 2), preview_row=0),
-            _group(REQUANTIZATION_FILL_STOCK_ID, REQUANTIZATION_WELL_IDS, 4, 5, (1, 3)),
+            _group(REQUANTIZATION_FILL_STOCK_ID, REQUANTIZATION_WELL_IDS, 4, 5, (7, 18)),
         ),
         False,
         expected_completion_count=48,
@@ -902,7 +902,7 @@ COMPOSITE_REQUANTIZATION_CASES: tuple[CompositeRequantizationCase, ...] = (
 
 @dataclass(frozen=True)
 class MissingFillRequantizationCase:
-    """A real calibration Apply that must reject an absent required fill."""
+    """Decline a shortfall once, then apply it without creating a fill stock."""
 
     case_id: str
     prepared_volume_nL: float
@@ -911,74 +911,74 @@ class MissingFillRequantizationCase:
     accepted_pulse_width_us: int
     accepted_volume_nL: float
     accepted_profile_id: str
-    rejected_mode: str
-    rejected_pulse_width_us: int
-    rejected_volume_nL: float
-    rejected_profile_id: str
+    switched_mode: str
+    switched_pulse_width_us: int
+    switched_volume_nL: float
+    switched_profile_id: str
     expected_prepared_droplets: int
-    expected_hypothetical_reagent_droplets: int
+    expected_switched_reagent_droplets: int
     expected_missing_fill_droplets: int
     reagent_margin_numerator: int
     reagent_margin_denominator: int
     fill_margin_numerator: int
     fill_margin_denominator: int
     expected_warning_fragment: str
-    expected_terminal: str = "calibration_apply_rejected"
+    expected_terminal: str = "shortfall_refuel_deferred"
     expected_completion_count: int = 0
 
     def __post_init__(self) -> None:
         if not self.case_id.strip():
             raise MatrixValidationError("missing-fill case ID is empty")
-        if self.expected_terminal != "calibration_apply_rejected":
+        if self.expected_terminal != "shortfall_refuel_deferred":
             raise MatrixValidationError("missing-fill terminal outcome drifted")
         if self.expected_completion_count != 0:
             raise MatrixValidationError("missing-fill completion count must be zero")
-        if (self.accepted_mode, self.rejected_mode) != ("droplet", "stream"):
+        if (self.accepted_mode, self.switched_mode) != ("droplet", "stream"):
             raise MatrixValidationError("missing-fill mode transition drifted")
         if (
             self.accepted_profile_id != "nominal_droplet"
-            or self.rejected_profile_id != "droplet_to_stream"
+            or self.switched_profile_id != "droplet_to_stream"
         ):
             raise MatrixValidationError("missing-fill calibration profiles drifted")
         response = PulseAwareSyntheticEjectionModelV1()
         accepted = _fraction(self.accepted_volume_nL, "accepted volume")
-        rejected = _fraction(self.rejected_volume_nL, "rejected volume")
+        switched = _fraction(self.switched_volume_nL, "switched volume")
         prepared = _fraction(self.prepared_volume_nL, "prepared volume")
         printed = _fraction(self.design_printed_volume_nL, "printed volume")
         if accepted != Fraction(str(response.predict_volume_nl(
             self.accepted_mode, self.accepted_pulse_width_us
         ))):
             raise MatrixValidationError("missing-fill accepted response drifted")
-        if rejected != Fraction(str(response.predict_volume_nl(
-            self.rejected_mode, self.rejected_pulse_width_us
+        if switched != Fraction(str(response.predict_volume_nl(
+            self.switched_mode, self.switched_pulse_width_us
         ))):
-            raise MatrixValidationError("missing-fill rejected response drifted")
+            raise MatrixValidationError("missing-fill switched response drifted")
         if prepared != accepted or printed != prepared:
             raise MatrixValidationError("missing-fill prepared design drifted")
         prepared_count, prepared_margin = _nearest_integer(printed / prepared)
-        rejected_count, rejected_margin = _nearest_integer(printed / rejected)
-        remaining = max(Fraction(0), printed - rejected_count * rejected)
+        switched_count, switched_margin = _nearest_integer(printed / switched)
+        remaining = max(Fraction(0), printed - switched_count * switched)
         fill_count, fill_margin = _nearest_integer(remaining / accepted)
         observed = (
             self.expected_prepared_droplets,
-            self.expected_hypothetical_reagent_droplets,
+            self.expected_switched_reagent_droplets,
             self.expected_missing_fill_droplets,
         )
-        if observed != (prepared_count, rejected_count, fill_count):
+        if observed != (prepared_count, switched_count, fill_count):
             raise MatrixValidationError("missing-fill count oracle drifted")
-        if rejected_count >= prepared_count or fill_count <= 0:
+        if switched_count >= prepared_count or fill_count <= 0:
             raise MatrixValidationError("missing-fill transition direction drifted")
         if Fraction(
             self.reagent_margin_numerator, self.reagent_margin_denominator
-        ) != rejected_margin:
+        ) != switched_margin:
             raise MatrixValidationError("missing-fill reagent margin drifted")
         if Fraction(
             self.fill_margin_numerator, self.fill_margin_denominator
         ) != fill_margin:
             raise MatrixValidationError("missing-fill fill margin drifted")
-        if min(prepared_margin, rejected_margin, fill_margin) < Fraction(1, 3):
+        if min(prepared_margin, switched_margin, fill_margin) < Fraction(1, 3):
             raise MatrixValidationError("missing-fill rounding margin is too small")
-        if "would require a fill stock that is absent" not in self.expected_warning_fragment:
+        if self.expected_warning_fragment != "No fill stock is present.":
             raise MatrixValidationError("missing-fill warning contract drifted")
 
     def normalized(self) -> dict[str, Any]:
@@ -996,16 +996,16 @@ class MissingFillRequantizationCase:
                 "applied_volume_nL": self.accepted_volume_nL,
                 "synthetic_profile_id": self.accepted_profile_id,
             },
-            "rejected_calibration": {
-                "target_mode": self.rejected_mode,
-                "pulse_width_us": self.rejected_pulse_width_us,
-                "applied_volume_nL": self.rejected_volume_nL,
-                "synthetic_profile_id": self.rejected_profile_id,
+            "switch_calibration": {
+                "target_mode": self.switched_mode,
+                "pulse_width_us": self.switched_pulse_width_us,
+                "applied_volume_nL": self.switched_volume_nL,
+                "synthetic_profile_id": self.switched_profile_id,
             },
             "count_oracle": {
                 "prepared_reagent_droplets": self.expected_prepared_droplets,
-                "hypothetical_reagent_droplets": (
-                    self.expected_hypothetical_reagent_droplets
+                "switched_reagent_droplets": (
+                    self.expected_switched_reagent_droplets
                 ),
                 "hypothetical_missing_fill_droplets": (
                     self.expected_missing_fill_droplets
@@ -1116,6 +1116,7 @@ class TwoReagentIsolationCase:
 
 
 MISSING_FILL_REQUANTIZATION_CASE = MissingFillRequantizationCase(
+    # Preserve the replay selector. The operator declines the first mode switch.
     "zero_fill_missing_fill_rejected",
     9.0,
     9.0,
@@ -1134,7 +1135,7 @@ MISSING_FILL_REQUANTIZATION_CASE = MissingFillRequantizationCase(
     20,
     1,
     2,
-    "would require a fill stock that is absent from the finalized execution plan.",
+    "No fill stock is present.",
 )
 
 TWO_REAGENT_ISOLATION_CASE = TwoReagentIsolationCase(
@@ -1644,13 +1645,11 @@ def _build_requantization_case_fixture(
                 "print_pulse_width_us": case.accepted_pulse_width_us,
                 "print_pressure_psi": 1.2,
             },
-            "rejected_calibration": {
-                "target_mode": case.rejected_mode,
-                "pulse_width_us": case.rejected_pulse_width_us,
-                "applied_volume_nL": case.rejected_volume_nL,
-                "synthetic_profile_id": case.rejected_profile_id,
-                "expected_title": "Apply failed",
-                "expected_message_fragment": case.expected_warning_fragment,
+            "switch_calibration": {
+                "target_mode": case.switched_mode,
+                "pulse_width_us": case.switched_pulse_width_us,
+                "applied_volume_nL": case.switched_volume_nL,
+                "synthetic_profile_id": case.switched_profile_id,
             },
         }
         fixture["fixture_id"] = (
@@ -1664,37 +1663,37 @@ def _build_requantization_case_fixture(
             "array_passes": 0,
             "completion_count": 0,
         }
-        rejection = case.normalized()
+        shortfall = case.normalized()
         fixture["lifecycle"] = {
             "kind": "parameterized_calibration_matrix_case",
             "matrix_id": CALIBRATION_REQUANTIZATION_MATRIX_ID,
             "catalog_sha256": catalog_sha256(
                 CALIBRATION_REQUANTIZATION_MATRIX_ID
             ),
-            "case": rejection,
-            "case_sha256": _sha256_json(rejection),
+            "case": shortfall,
+            "case_sha256": _sha256_json(shortfall),
             "profile": {
-                "profile_id": "missing_fill_rejection_v1",
-                "accepted_calibration": rejection["accepted_calibration"],
-                "rejected_calibration": rejection["rejected_calibration"],
+                "profile_id": "missing_fill_shortfall_v2",
+                "accepted_calibration": shortfall["accepted_calibration"],
+                "switch_calibration": shortfall["switch_calibration"],
             },
             "manual_refuel_checks": {},
             "design": {
                 "printed_volume_nL": case.design_printed_volume_nL,
                 "final_volume_nL": case.design_printed_volume_nL,
             },
-            "calibration_rejection_oracle": {
+            "calibration_shortfall_oracle": {
                 "schema_version": 1,
                 "source": "calibration_requantization_v1_catalog",
                 "stock_id": REQUANTIZATION_STOCK_ID,
                 "well_ids": list(REQUANTIZATION_WELL_IDS),
-                "accepted_calibration": rejection["accepted_calibration"],
-                "rejected_calibration": rejection["rejected_calibration"],
-                "count_oracle": rejection["count_oracle"],
+                "accepted_calibration": shortfall["accepted_calibration"],
+                "switch_calibration": shortfall["switch_calibration"],
+                "count_oracle": shortfall["count_oracle"],
                 "expected_plan_state": "active",
-                "expected_title": "Apply failed",
+                "expected_title": "Manual Refuel Check Required",
                 "expected_message_fragment": case.expected_warning_fragment,
-                "expected_calibration_record_count": 1,
+                "expected_calibration_record_count": 2,
                 "expected_intent_count": 0,
                 "expected_simulator_dispense_count": 0,
                 "expected_pass_boundary_count": 0,

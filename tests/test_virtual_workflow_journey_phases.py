@@ -409,7 +409,7 @@ def test_manual_refuel_cancelled_requires_a_nonpassing_stream_check():
         StockPassSpec(**values)
 
 
-def test_calibration_rejection_has_no_array_start_or_terminal_actions():
+def test_calibration_shortfall_has_no_array_start_or_terminal_actions():
     spec = StockPassSpec(
         stock_id="stock-a",
         printer_head_id="head-a",
@@ -423,12 +423,10 @@ def test_calibration_rejection_has_no_array_start_or_terminal_actions():
         ready_milestone=None,
         printing_milestone=None,
         completed_milestone=None,
-        expected_start_outcome="calibration_apply_rejected",
-        rejected_calibration_mode="stream",
-        rejected_calibration_pulse_width_us=2500,
-        rejected_calibration_profile_id="droplet_to_stream",
-        rejected_calibration_title="Apply failed",
-        rejected_calibration_message_fragment="missing fill",
+        expected_start_outcome="shortfall_refuel_deferred",
+        switch_calibration_mode="stream",
+        switch_calibration_pulse_width_us=2500,
+        switch_calibration_profile_id="droplet_to_stream",
         return_head=True,
     )
 
@@ -436,7 +434,7 @@ def test_calibration_rejection_has_no_array_start_or_terminal_actions():
         row["action_id"] for row in normalized_stock_pass_steps((spec,))
     ]
     assert action_ids.count("calibration.generate_via_ui") == 2
-    assert action_ids.count("calibration.apply_via_ui") == 2
+    assert action_ids.count("calibration.apply_via_ui") == 3
     assert "array.start_via_ui" not in action_ids
     assert "array.wait_for_completions" not in action_ids
     assert "validation.stock_pass_boundary" not in action_ids

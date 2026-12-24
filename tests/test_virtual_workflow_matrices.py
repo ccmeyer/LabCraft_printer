@@ -59,16 +59,16 @@ EXPECTED_REPRESENTATIVE_PLAN_SHA256 = (
     "543bec9aa811508fcba2bb84e0549054ddbffc6d10bc85ec2ed88353f971ab9f"
 )
 EXPECTED_REQUANTIZATION_CATALOG_SHA256 = (
-    "d826a9e54c2e6190acfd5afdb0b2475de2be62557647aafa378890ca826c55af"
+    "1277c205f89cfe0ea55396d5cbcc0c5236dba541f75af27530d1ef9ab3701140"
 )
 EXPECTED_REQUANTIZATION_PLAN_SHA256 = (
-    "4f86d140b330646182aed7dcda285ec5d636d6ad875131f33ae2c4b1754410e7"
+    "fc08cb693de4c0abe7676458a11dc4a76bd7c0f4060ceca12a89fafd8a38f92b"
 )
 EXPECTED_EXPERIMENT_DESIGN_PREFIX_CATALOG_SHA256 = (
-    "49ea5a8bc930035ab239098c3095437acfd8b63764e4b55caeade66f06ae1f9c"
+    "9ebb11eff4dd92c47f99df4ca33cad7fb4fcc2c60b64eadb3d34be32cd8da556"
 )
 EXPECTED_EXPERIMENT_DESIGN_CONTROL_PLAN_SHA256 = (
-    "8b700e6acf83afc220246f0cf7e0b59b8dd1f8abff108e6b665ad9de34443d7e"
+    "ffb394b77263ea220bf71574619295b3ed684f6ffd0a0cd2f89a956ff30c86df"
 )
 EXPECTED_EDITOR_SAFEGUARD_CATALOG_SHA256 = (
     "9a69a51764590e2a43d42c9ec7c0b29907e4741da16776fc3487f1c66925e947"
@@ -85,16 +85,16 @@ EXPECTED_REQUANTIZATION_CASE_SHA256 = {
     "droplet_volume_decrease_10_to_11": "028cc1b70dd6023a40596b0fef21704bddfde8fa95c72406ad8a8b3cfbf5c35d",
     "droplet_multi_target_10_to_9_and_1_to_1": "98912b757f51b31d8246e1c52b78e5b163d4f3ae76ca380b87380318bf485e62",
     "stream_to_droplet_40_to_10_8": "dd066433aa0888bc24bf70479e9ebf3651a428dbb35dc526c0e8441056a846e1",
-    "fill_volume_decrease_4_to_5": "793b4f28bbb8ea691d8ed3b595d8a0ee4f100e08bf111b5701f16500ec8a0467",
-    "zero_fill_missing_fill_rejected": "8a3336f8cd834276ea24538cae41e96642b4defbc381f9206cc92db002f623b4",
+    "fill_volume_decrease_4_to_5": "ef8b008ea18a0e1dd3781d6a65859fa77aae68e408732ea867fdb89ef0fb5d68",
+    "zero_fill_missing_fill_rejected": "47b9d78dadb5243ceb42996ddd71e0ab1480ffbcce873d2e03d7deedd689fd80",
     "two_reagent_second_1_to_2_isolated": "c8d294ebc31d2cef6c81c933ad10023d89a7f96f2ada93ec1681e286cd3f7f54",
 }
 EXPECTED_GROUPED_PLAN_SHA256 = {
-    "droplet_multi_target_10_to_9_and_1_to_1": "9a10fa11b46ee3355815e80f900ea120c65fadafd2879718c91f2be4570ea4b9",
-    "stream_to_droplet_40_to_10_8": "d2577b4f6c25cf12d0e2d280624dcccdb19fd03cae9b2d0feb97f5d9d1c70725",
-    "fill_volume_decrease_4_to_5": "8ad43c8533415291a41bbdce46b943339ce7aa8680c905dea8516f6ae5a30e24",
-    "zero_fill_missing_fill_rejected": "b20a262896745b70e0755afd69a27996bec76289c1e3e0d473c284e2106bcf59",
-    "two_reagent_second_1_to_2_isolated": "06264aa348474ab6e81e8f8bb78637655c6b6b83f6d78a74201754bc9990766c",
+    "droplet_multi_target_10_to_9_and_1_to_1": "77881f2f8f007f9f02f71f1a9f8f7b05e2fd86bc78701386232cb529c33d3f38",
+    "stream_to_droplet_40_to_10_8": "d353a91a2d3ba5d805c9188e9058677fe19d400990bd864b8f42c652df6cce4a",
+    "fill_volume_decrease_4_to_5": "c1a35a39325c8561bc8ef56d1104936dc31f33269d3d6e78afba6addef6bbd7f",
+    "zero_fill_missing_fill_rejected": "0bea9376e751628d4839bdd223ef4f3beb3e830c68f39e562c3f71ce4be24666",
+    "two_reagent_second_1_to_2_isolated": "a03a96e1683be271f326eeaaeb411577339a7b523642f6b9f5b495a2d4b6ee27",
 }
 
 
@@ -223,8 +223,8 @@ def test_requantization_catalog_freezes_exact_boundary_oracles_and_hashes():
     missing_fill = REQUANTIZATION_CASES[6]
     isolation = REQUANTIZATION_CASES[7]
     assert isinstance(missing_fill, MissingFillRequantizationCase)
-    assert missing_fill.expected_terminal == "calibration_apply_rejected"
-    assert missing_fill.expected_hypothetical_reagent_droplets == 0
+    assert missing_fill.expected_terminal == "shortfall_refuel_deferred"
+    assert missing_fill.expected_switched_reagent_droplets == 0
     assert missing_fill.expected_missing_fill_droplets == 1
     assert isinstance(isolation, TwoReagentIsolationCase)
     assert isolation.stock_ids == TWO_REAGENT_STOCK_IDS
@@ -233,7 +233,7 @@ def test_requantization_catalog_freezes_exact_boundary_oracles_and_hashes():
     missing_fixture = build_case_fixture(
         CALIBRATION_REQUANTIZATION_MATRIX_ID, missing_fill.case_id
     )[0]
-    assert missing_fixture["lifecycle"]["calibration_rejection_oracle"][
+    assert missing_fixture["lifecycle"]["calibration_shortfall_oracle"][
         "expected_intent_count"
     ] == 0
     isolation_fixture = build_case_fixture(
@@ -371,7 +371,7 @@ def test_missing_fill_requantization_rejects_oracle_and_profile_drift():
     with pytest.raises(MatrixValidationError, match="reagent margin drifted"):
         replace(case, reagent_margin_numerator=1, reagent_margin_denominator=3)
     with pytest.raises(MatrixValidationError, match="profiles drifted"):
-        replace(case, rejected_profile_id="nominal_stream")
+        replace(case, switched_profile_id="nominal_stream")
     with pytest.raises(MatrixValidationError, match="warning contract drifted"):
         replace(case, expected_warning_fragment="different warning")
 
