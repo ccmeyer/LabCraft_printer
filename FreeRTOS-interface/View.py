@@ -5943,7 +5943,7 @@ class WellPlateWidget(QtWidgets.QGroupBox):
 
         stock_id = progress["stock_id"]
         try:
-            stock = self.model.stock_solutions.get_formatted_from_stock_id(stock_id)
+            stock = self.model.stock_solutions.get_formatted_from_stock_id(stock_id, distinguish=True)
         except KeyError:
             stock = stock_id
         completed = progress["completed_well_count"]

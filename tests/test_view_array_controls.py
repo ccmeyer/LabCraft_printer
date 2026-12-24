@@ -332,22 +332,26 @@ def test_completed_execution_view_blocks_plate_calibration_dispatch():
 
 
 @pytest.mark.parametrize(
-    ("completed", "target", "droplets", "wells_left", "drops_left"),
+    ("completed", "target", "droplets", "wells_left", "drops_left", "loaded", "label"),
     [
-        (72, 96, 240, "24 wells remaining", "240 droplets remaining"),
-        (0, 1, 1, "1 well remaining", "1 droplet remaining"),  # Partial first well.
+        (72, 96, 240, "24 wells remaining", "240 droplets remaining", "Water_0.00_--", "Water"),
+        (0, 1, 1, "1 well remaining", "1 droplet remaining", "Dye_100.20_mM", "Dye - 100.20 mM"),
     ],
 )
-def test_resume_previews_loaded_stock_progress(qapp, completed, target, droplets, wells_left, drops_left):
+def test_resume_previews_loaded_stock_progress(
+    qapp, completed, target, droplets, wells_left, drops_left, loaded, label
+):
     widget = _make_widget(array_state="resume_ready", has_head=True)
     widget.main_window = MainWindow.__new__(MainWindow)
     QMainWindow.__init__(widget.main_window)
     widget.model.stock_solutions = StockSolutionManager()
     widget.model.stock_solutions.add_stock_solution("Water", 0, "--")
-    stock_id, = widget.model.stock_solutions.get_stock_solution_names()
+    # Both stocks would normally display as "Dye - 100 mM".
+    widget.model.stock_solutions.add_stock_solution("Dye", 100.10, "mM")
+    widget.model.stock_solutions.add_stock_solution("Dye", 100.20, "mM")
     widget.controller.get_loaded_array_control_state = lambda: {
         "state": "in_progress",
-        "stock_id": stock_id,
+        "stock_id": loaded,
         "completed_well_count": completed,
         "target_well_count": target,
         "target_droplets": target * 10,
@@ -357,7 +361,7 @@ def test_resume_previews_loaded_stock_progress(qapp, completed, target, droplets
     def confirm(dialog):
         assert dialog.windowTitle() == "Resume Print Array"
         text = dialog.text()
-        assert "Water" in text and stock_id not in text
+        assert label in text and loaded not in text
         assert f"{completed} of {target}" in text
         assert wells_left in text and drops_left in text
         bar = dialog.findChild(QProgressBar)

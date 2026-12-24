@@ -181,9 +181,16 @@ class StockSolutionManager(QObject):
     def get_stock_solution_names(self):
         return list(self.stock_solutions.keys())
 
-    def get_formatted_from_stock_id(self,stock_id):
+    def get_formatted_from_stock_id(self, stock_id, *, distinguish=False):
         stock = self.get_stock_by_id(stock_id)
-        return stock.get_stock_name()
+        label = stock.get_stock_name()
+        # Three significant figures can hide the difference between loaded stocks.
+        if distinguish and any(
+            other is not stock and other.get_stock_name() == label
+            for other in self.stock_solutions.values()
+        ):
+            return f"{stock.get_reagent_name()} - {stock.get_stock_concentration()} {stock.units}"
+        return label
 
     def get_stock_solution_names_formated(self):
         return [stock.get_stock_name() for stock_id,stock in self.stock_solutions.items()]
