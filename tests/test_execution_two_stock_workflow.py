@@ -417,6 +417,40 @@ def test_constrained_publication_rolls_back(experiment_model_factory, monkeypatc
     _reload(experiment_model_factory, em)
 
 
+def test_calibration_rollback_preserves_shared_state_without_reusing_stale_records(
+        experiment_model_factory, monkeypatch):
+    em = _configure_calibratable_two_stock_execution(experiment_model_factory())
+    em.ensure_execution_resume_checkpoint()
+    first, second = [s for s in em.get_execution_plan_snapshot().stocks if s.factor_name == "Signal"]
+    _apply(em, first, 12.0)
+
+    def active_records():
+        bundle = em.get_authoritative_execution_bundle()
+        assert em._active_authoritative_execution_session.bundle is bundle
+        assert em.get_execution_plan_snapshot() is bundle.plan
+        return bundle.calibrations.records
+
+    previous = active_records()
+    install = em._install_authoritative_calibration_bundle
+
+    def fail_after_install(*args, **kwargs):
+        install(*args, **kwargs)
+        raise OSError("interrupted after install")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(em, "_install_authoritative_calibration_bundle", fail_after_install)
+        with pytest.raises(RuntimeError, match="interrupted after install"):
+            _apply(em, second, 11.0)
+
+    restored = active_records()
+    assert restored == previous
+    previous.clear()  # A stale reference must not edit the rollback snapshot.
+    assert len(restored) == 1
+    _apply(em, second, 11.0)
+    assert len(active_records()) == 2
+    assert len(restored) == 1
+
+
 @pytest.mark.parametrize("change", ["target", "added", "stock", "completed"])
 def test_calibration_compares_live_counts_without_rebuilding_progress(experiment_model_factory, monkeypatch, change):
     em = _configure_calibratable_two_stock_execution(experiment_model_factory())

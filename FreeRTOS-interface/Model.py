@@ -17237,7 +17237,9 @@ class ExperimentModel(QObject):
         names = ("_execution_plan_snapshot", "_execution_plan_source",
                  "_authoritative_execution_bundle", "_active_authoritative_execution_session",
                  "_authoritative_runtime_active", "_last_authoritative_calibration_transition")
-        execution_state = {name: copy.deepcopy(getattr(self, name, None)) for name in names}
+        # The session and model share the bundle and plan. Copy them together
+        # so rollback restores those aliases without retaining live objects.
+        execution_state = copy.deepcopy({name: getattr(self, name, None) for name in names})
         paths = [self.execution_plan_file_path, self.execution_calibrations_file_path,
                  self.progress_file_path, self.execution_resume_file_path,
                  self.key_file_path, self.concentration_key_file_path,
