@@ -603,6 +603,35 @@ def test_online_stream_toggle_starts_and_stops_via_controller(monkeypatch, qapp)
     dialog.deleteLater()
 
 
+def _click_preflight(qapp, start_button, choice, *, profile_name=None):
+    results = []
+
+    def respond():
+        dialog = qapp.activeModalWidget()
+        try:
+            assert isinstance(dialog, CalibrationModePreflightDialog)
+            if profile_name is not None:
+                dialog.findChild(QtWidgets.QComboBox).setCurrentText(profile_name)
+            buttons = {button.text(): button for button in dialog.findChildren(QtWidgets.QPushButton)}
+            buttons[choice].click()
+            assert not dialog.isVisible()
+            results.append(dialog.result())
+        finally:
+            if dialog is not None and dialog.isVisible():
+                dialog.reject()
+
+    timer = QtCore.QTimer()
+    timer.setSingleShot(True)
+    timer.timeout.connect(respond)
+    timer.start(0)
+    try:
+        start_button.click()
+    finally:
+        timer.stop()
+    expected = QtWidgets.QDialog.Rejected if choice == "Cancel" else QtWidgets.QDialog.Accepted
+    assert results == [expected]
+
+
 def test_stream_preflight_ok_starts_without_dialog(monkeypatch, qapp):
     dialog, _manager, controller = _build_dialog(
         monkeypatch,
@@ -688,31 +717,27 @@ def test_head_mode_mismatch_without_profiles_keeps_non_profile_choices(qapp):
 
 
 def test_stream_preflight_applies_matching_profile_then_starts(monkeypatch, qapp):
+    alternate = {**_PRINT_PROFILES[1], "id": "alternate", "name": "Alternate", "print_pressure": 0.9}
     dialog, _manager, controller = _build_dialog(
         monkeypatch,
         qapp,
         printing_mode="stream",
         print_pulse_width=1300,
         preflight_enabled=True,
+        print_profiles=[_PRINT_PROFILES[1], alternate],
     )
 
-    def choose_profile(self, preflight):
-        return (
-            CalibrationModePreflightDialog.ACTION_APPLY_PROFILE,
-            preflight["matching_profiles"][0],
-        )
-
-    monkeypatch.setattr(
-        DropletImagingDialog,
-        "_run_calibration_mode_preflight_dialog",
-        choose_profile,
+    _click_preflight(
+        qapp,
+        dialog.calibrate_online_stream_button,
+        "Apply Selected Profile and Continue",
+        profile_name=alternate["name"],
     )
-
-    dialog.calibrate_online_stream_button.click()
     qapp.processEvents()
     qapp.processEvents()
 
-    assert controller.apply_print_profile_calls == [_PRINT_PROFILES[1]]
+    assert controller.apply_print_profile_calls == [alternate]
+    assert dialog.model.machine_model.print_pressure == alternate["print_pressure"]
     assert dialog.model.machine_model.get_print_pulse_width() == 2500
     assert controller.start_online_stream_calls == 1
     assert dialog.calibrate_online_stream_button.text() == "Stop Calibration"
@@ -734,14 +759,6 @@ def test_droplet_head_can_apply_stream_profile_and_start_after_confirmation(
     dialog.calibration_tabs.setCurrentWidget(dialog.stream_tab)
     pending = {}
     errors = []
-    monkeypatch.setattr(
-        DropletImagingDialog,
-        "_run_calibration_mode_preflight_dialog",
-        lambda self, preflight: (
-            CalibrationModePreflightDialog.ACTION_APPLY_PROFILE,
-            preflight["matching_profiles"][0],
-        ),
-    )
 
     def apply_profile_later(profile, callback=None):
         controller.apply_print_profile_calls.append(dict(profile))
@@ -755,7 +772,11 @@ def test_droplet_head_can_apply_stream_profile_and_start_after_confirmation(
         lambda preflight: errors.append(dict(preflight)),
     )
 
-    dialog.calibrate_all_stream_button.click()
+    _click_preflight(
+        qapp,
+        dialog.calibrate_all_stream_button,
+        "Apply Selected Stream Profile and Calibrate in Stream Mode",
+    )
     qapp.processEvents()
     assert dialog.calibrate_all_stream_button.text() == "Applying..."
     assert controller.start_stream_calibration_sequence_calls == 0
@@ -1151,16 +1172,9 @@ def test_stream_pulse_width_only_waits_for_reported_value(monkeypatch, qapp):
         printing_mode="stream",
         print_pulse_width=1300,
         preflight_enabled=True,
+        print_profiles=[],
     )
     pending = {}
-    monkeypatch.setattr(
-        DropletImagingDialog,
-        "_run_calibration_mode_preflight_dialog",
-        lambda self, preflight: (
-            CalibrationModePreflightDialog.ACTION_SET_PULSE_WIDTH,
-            None,
-        ),
-    )
 
     def set_pulse_width_later(pulse_width, *, manual=False, handler=None):
         controller.set_print_pulse_width_calls.append(
@@ -1171,7 +1185,7 @@ def test_stream_pulse_width_only_waits_for_reported_value(monkeypatch, qapp):
 
     monkeypatch.setattr(controller, "set_print_pulse_width", set_pulse_width_later)
 
-    dialog.calibrate_all_stream_button.click()
+    _click_preflight(qapp, dialog.calibrate_all_stream_button, "Set Pulse Width Only and Continue")
     pending["callback"]()
     qapp.processEvents()
     assert controller.start_stream_calibration_sequence_calls == 0
@@ -1309,6 +1323,27 @@ def test_droplet_preflight_profile_apply_updates_pressure_scan_start(monkeypatch
     dialog.deleteLater()
 
 
+def test_stream_preflight_cancel_keeps_settings_and_does_not_start(monkeypatch, qapp):
+    dialog, _manager, controller = _build_dialog(
+        monkeypatch,
+        qapp,
+        printing_mode="stream",
+        print_pulse_width=1300,
+        preflight_enabled=True,
+    )
+
+    _click_preflight(qapp, dialog.calibrate_online_stream_button, "Cancel")
+    qapp.processEvents()
+
+    assert controller.start_online_stream_calls == 0
+    assert controller.apply_print_profile_calls == []
+    assert controller.set_print_pulse_width_calls == []
+    assert dialog.model.machine_model.get_print_pulse_width() == 1300
+    assert dialog._pending_calibration_mode_confirmation is None
+    assert dialog.calibrate_online_stream_button.text() == "Calibrate Stream Volume"
+    dialog.deleteLater()
+
+
 def test_stream_preflight_review_settings_does_not_start(monkeypatch, qapp):
     dialog, _manager, controller = _build_dialog(
         monkeypatch,
@@ -1317,13 +1352,8 @@ def test_stream_preflight_review_settings_does_not_start(monkeypatch, qapp):
         print_pulse_width=1300,
         preflight_enabled=True,
     )
-    monkeypatch.setattr(
-        DropletImagingDialog,
-        "_run_calibration_mode_preflight_dialog",
-        lambda self, preflight: (CalibrationModePreflightDialog.ACTION_REVIEW_SETTINGS, None),
-    )
 
-    dialog.calibrate_online_stream_button.click()
+    _click_preflight(qapp, dialog.calibrate_online_stream_button, "Review Settings")
     qapp.processEvents()
 
     assert controller.start_online_stream_calls == 0
@@ -1343,13 +1373,8 @@ def test_stream_preflight_continue_anyway_starts_without_profile(monkeypatch, qa
         print_pulse_width=1300,
         preflight_enabled=True,
     )
-    monkeypatch.setattr(
-        DropletImagingDialog,
-        "_run_calibration_mode_preflight_dialog",
-        lambda self, preflight: (CalibrationModePreflightDialog.ACTION_CONTINUE_ANYWAY, None),
-    )
 
-    dialog.calibrate_online_stream_button.click()
+    _click_preflight(qapp, dialog.calibrate_online_stream_button, "Continue Anyway")
     qapp.processEvents()
 
     assert controller.apply_print_profile_calls == []
@@ -1369,13 +1394,8 @@ def test_droplet_preflight_head_mismatch_switches_to_stream_tab(monkeypatch, qap
         preflight_enabled=True,
     )
     dialog.calibration_tabs.setCurrentWidget(dialog.droplet_tab)
-    monkeypatch.setattr(
-        DropletImagingDialog,
-        "_run_calibration_mode_preflight_dialog",
-        lambda self, preflight: (CalibrationModePreflightDialog.ACTION_SWITCH_TAB, None),
-    )
 
-    dialog.calibrate_all_button.click()
+    _click_preflight(qapp, dialog.calibrate_all_button, "Switch to Stream Tab")
     qapp.processEvents()
 
     assert controller.start_droplet_calibration_sequence_calls == 0
