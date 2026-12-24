@@ -322,13 +322,7 @@ class NozzlePositionChecklistStore:
         if rid in self._rejected_ids:
             return None
 
-        self._rejected_ids.add(rid)
-        if rid in self._capture_by_id:
-            self._capture_by_id[rid]["rejected"] = True
-            self._capture_by_id[rid]["rejected_at"] = (
-                datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-            )
-
+        rejected_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         evt = {
             "type": "reject",
             "timestamp_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
@@ -337,6 +331,10 @@ class NozzlePositionChecklistStore:
             "reason": str(reason or ""),
         }
         self._append_record(evt)
+        self._rejected_ids.add(rid)
+        if rid in self._capture_by_id:
+            self._capture_by_id[rid]["rejected"] = True
+            self._capture_by_id[rid]["rejected_at"] = rejected_at
         return evt
 
     def get_row_status(self, row_key: str):
