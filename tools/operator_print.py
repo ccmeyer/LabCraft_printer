@@ -17,6 +17,7 @@ from tools.operator_print_status import recent_observation
 
 
 SESSION_ENV = "LABCRAFT_OPERATOR_PRINT_SESSION"
+SCOPE_ENV = "LABCRAFT_WATER96_ACTION"
 WATER_TRACE = "water96.jsonl"
 CHECKOUT = Path(contract.PRINT_CHECKOUT)
 RELEASE_STORE = Path("/home/labcraft/.local/share/LabCraft/LabCraft Printer/machine-data")
@@ -44,16 +45,20 @@ def geometry(root, released=RELEASE_STORE):
     return result
 
 
-def register(db, session, token, pid, authorization):
+def register(db, session, token, pid, authorization, action="attended-print"):
     with db:
         db.execute("""CREATE TABLE IF NOT EXISTS operator_print_apps (
             session TEXT PRIMARY KEY, token TEXT NOT NULL, owner INTEGER NOT NULL,
             child INTEGER NOT NULL, authorization TEXT NOT NULL, claimed INTEGER NOT NULL DEFAULT 0)""")
         db.execute("INSERT INTO operator_print_apps(session,token,owner,child,authorization) VALUES(?,?,?,?,?)",
-                   (session, hil.hil_digest(token), os.getpid(), pid, digest(authorization)))
+                   (session, hil.hil_digest([action, token]), os.getpid(), pid, digest(authorization)))
+        if action == "attended-pickup":
+            db.execute("""CREATE TABLE IF NOT EXISTS operator_pickup_v1 (
+                session TEXT PRIMARY KEY, steps TEXT NOT NULL)""")
+            db.execute("INSERT INTO operator_pickup_v1 VALUES(?, '[]')", (session,))
 
 
-def claim(db, session, token, pid, parent, authorization):
+def claim(db, session, token, pid, parent, authorization, action="attended-print"):
     # Do not consume another child's permit. Serialize claim with close/revocation.
     with db:
         db.execute("BEGIN IMMEDIATE")
@@ -61,11 +66,50 @@ def claim(db, session, token, pid, parent, authorization):
         changed = db.execute("""UPDATE operator_print_apps SET claimed=1 WHERE session=? AND token=?
             AND owner=? AND child=? AND authorization=? AND claimed=0 AND EXISTS (
               SELECT 1 FROM sessions WHERE id=? AND state='open' AND close_requested=0
-                AND boot=? AND expires>? )""", (session, hil.hil_digest(token), parent, pid,
+                AND boot=? AND expires>? )""", (session, hil.hil_digest([action, token]), parent, pid,
                 digest(authorization), session, hil.hil_boot_id(), now + 600))
         if changed.rowcount != 1:
             raise hil.HilMachineBusy("Operator app permit missing, expired or spent")
         return db.execute("SELECT expires FROM sessions WHERE id=?", (session,)).fetchone()[0] - 600
+
+
+def pickup_steps(db, session):
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='operator_pickup_v1'").fetchone():
+        row = db.execute("SELECT steps FROM operator_pickup_v1 WHERE session=?", (session,)).fetchone()
+        if row:
+            return json.loads(row[0])
+    return []
+
+
+def record_pickup(db, session, stage, guard, **fields):
+    """Commit the shared HIL hold before clicking Load. Only a proven boundary clears it."""
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        now = hil.hil_clock()
+        row = db.execute("""SELECT s.binding FROM sessions s JOIN operator_print_apps a ON s.id=a.session
+            WHERE s.id=? AND a.claimed=1 AND a.child=? AND a.owner=? AND s.boot=? AND s.state='open'
+            AND (? OR (s.close_requested=0 AND s.expires>?))""",
+            (session, os.getpid(), os.getppid(), hil.hil_boot_id(), stage == "failed", now + 600)).fetchone()
+        if not row:
+            raise hil.HilMachineBusy("Pickup session expired, revoked or no longer owned")
+        steps = pickup_steps(db, session)
+        steps.append(dict(stage=stage, boottime_s=now, guard=guard, **fields))
+        if stage != "failed":  # Expiry permits only a diagnostic. Never advance or release a hold.
+            contract.check_pickup(steps, complete=False)
+        if stage == "pickup_requested":
+            hil._require_rack_clear(db)
+            db.execute("""CREATE TABLE IF NOT EXISTS hil_rack_hold_v1 (
+                session TEXT PRIMARY KEY, binding TEXT NOT NULL, clearance TEXT)""")
+            db.execute("INSERT INTO hil_rack_hold_v1(session,binding) VALUES(?,?)", (session, row[0]))
+        elif stage in ("returned", "refused"):
+            cleared = db.execute("""UPDATE hil_rack_hold_v1 SET clearance=?
+                WHERE session=? AND binding=? AND clearance IS NULL""", (hil.hil_digest(steps), session, row[0]))
+            if cleared.rowcount != 1:
+                raise hil.HilMachineBusy("Pickup clearance does not match the original hold")
+        saved = db.execute("UPDATE operator_pickup_v1 SET steps=? WHERE session=?",
+                           (json.dumps(steps, allow_nan=False), session))
+        if saved.rowcount != 1:
+            raise hil.HilMachineBusy("Missing pickup registration")
 
 
 def admit_app(checkout):
@@ -86,6 +130,9 @@ def admit_app(checkout):
         if parent <= 1 or ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGUSR1, 0, 0, 0) != 0:
             raise ValueError("Local session owner unavailable")
         session = os.environ.pop(SESSION_ENV)
+        action = os.environ.pop(SCOPE_ENV)
+        if action not in contract.WATER96_ACTIONS:
+            raise ValueError("Unknown Water96 action")
         auth = Path(os.environ["LABCRAFT_DEVELOPMENT_HARDWARE_AUTHORIZATION"])
         root = Path(os.environ["LABCRAFT_MACHINE_DATA_ROOT"])
         launch = development_launch_from_environment(root, os.environ)
@@ -105,13 +152,18 @@ def admit_app(checkout):
             raise ValueError("Expected a one-use owner pipe")
         db_path = hil.hil_control_root() / "sessions.sqlite"
         with closing(sqlite3.connect(db_path.as_uri() + "?mode=rw", uri=True)) as db:
-            cutoff = claim(db, session, token[:-1].decode("ascii"), os.getpid(), parent, auth)
+            cutoff = claim(db, session, token[:-1].decode("ascii"), os.getpid(), parent, auth, action)
 
         def must_stop():
             return stop or hil.hil_clock() >= cutoff
 
         # The owner selected this new folder and registered the authorization above.
         must_stop.trace_path = auth.parent / WATER_TRACE
+        if action == "attended-pickup":
+            def record(stage, guard, **fields):
+                with closing(sqlite3.connect(db_path.as_uri() + "?mode=rw", uri=True, timeout=.25)) as db:
+                    record_pickup(db, session, stage, guard, **fields)
+            must_stop.record_pickup = record
         return must_stop
     except Exception as exc:
         raise hil.HilMachineBusy(f"Operator app refused: {exc}") from exc
@@ -138,6 +190,9 @@ def group_exists(pid):
 
 def watch_app_session(app, components, must_stop):
     from PySide6.QtCore import QTimer
+    pickup = getattr(must_stop, "record_pickup", None)
+    if pickup:
+        components.machine.restrict_to_pickup(must_stop)
     timer = QTimer(app)
     def check():
         if must_stop():
@@ -156,9 +211,21 @@ def watch_app_session(app, components, must_stop):
         from tools.virtual_workflows.array_status import snapshot
 
         setup = install_water96(components.view)
-        trace = must_stop.trace_path
-        partial = trace.with_suffix(".partial")
-        capture = attach_capture(components.controller, partial)
+        last_step = None
+        if pickup:
+            from tools.qualification.hil.water96_pickup import install_pickup
+
+            def record(stage, **fields):
+                nonlocal last_step
+                if stage != "complete":
+                    pickup(stage, components.machine.pickup_evidence(), **fields)
+                last_step = stage
+
+            install_pickup(app, components, setup, must_stop, record)
+        else:
+            trace = must_stop.trace_path
+            partial = trace.with_suffix(".partial")
+            capture = attach_capture(components.controller, partial)
 
         # Sample only the admitted window. Observations are separate from evidence
         # of deposition, the authority timer and the lossless dispense trace.
@@ -172,6 +239,8 @@ def watch_app_session(app, components, must_stop):
             next_sample = now + 1.0
             try:
                 row = dict(snapshot(components), setup=setup.text(), observed_at_s=time.time())
+                if pickup:
+                    row.update(pickup_step=last_step, guard=components.machine.pickup_evidence())
                 # Retain the most recent refusal even if the operator leaves the
                 # app open long enough for its original log line to age out.
                 refusal = getattr(components.controller, "last_rack_refusal", None)
@@ -189,6 +258,18 @@ def watch_app_session(app, components, must_stop):
 
         def finish_capture():
             timer.stop()
+            if pickup:
+                # Seal the final command counts only as this window exits. A
+                # killed child or failed commit cannot supply a successful run.
+                try:
+                    guard = components.machine.pickup_evidence()
+                    if last_step == "complete" and not must_stop() and not guard.get("failure"):
+                        pickup("complete", guard)
+                    elif last_step not in ("refused", "failed"):
+                        pickup("failed", guard, reason=guard.get("failure") or "App closed before verified pickup completion")
+                except Exception as exc:
+                    print(f"Pickup evidence incomplete: {exc}", flush=True)
+                return
             capture.close()
             if capture.error:
                 print(f"Water96 trace incomplete ({capture.error})", file=sys.stderr, flush=True)
@@ -247,8 +328,10 @@ def launch(owner, request, config, state, folder):
     from tools import firmware_state
     root = Path(config["development_machine_data_root"])
     repo = Path(request["development_repo"])
-    if (repo != CHECKOUT or config["development_store_id"] != PRINT_STORE or
-            request["attended_confirmation"] != contract.ATTENDED_PRINT or owner.closing()):
+    action = request["action"]
+    pickup = action == "attended-pickup"
+    if (repo != CHECKOUT or config["development_store_id"] != PRINT_STORE or action not in contract.WATER96_ACTIONS
+            or request["attended_confirmation"] != contract.ATTENDED_FIXTURES[action][1] or owner.closing()):
         raise ValueError("Unexpected operator app grant")
     trace = folder / WATER_TRACE
     if any(path.exists() or path.is_symlink() for path in (trace, trace.with_suffix(".partial"))):
@@ -270,6 +353,7 @@ def launch(owner, request, config, state, folder):
                "--clear-envelope-confirmation", CLEAR_ENVELOPE_CONFIRMATION]
     env = dict(os.environ, **desktop_environment(), PYTHONDONTWRITEBYTECODE="1")
     env[SESSION_ENV] = owner.id
+    env[SCOPE_ENV] = action
     env.pop("LABCRAFT_DFU_PERMIT", None)
     log_path = folder / "app.log"
     with log_path.open("xb") as log:
@@ -277,7 +361,7 @@ def launch(owner, request, config, state, folder):
                                  stderr=subprocess.STDOUT, start_new_session=True)
         try:
             token = secrets.token_hex(32)
-            register(owner.conn, owner.id, token, child.pid, auth)
+            register(owner.conn, owner.id, token, child.pid, auth, action)
             with child.stdin:
                 child.stdin.write(token.encode("ascii") + b"\n")
             while child.poll() is None:
@@ -298,6 +382,14 @@ def launch(owner, request, config, state, folder):
                 stop_group(child)
             except OSError as exc:
                 raise AppCleanupUnverified("Unable to verify app group exit") from exc
+    if pickup:
+        steps = pickup_steps(owner.conn, owner.id)
+        if steps and steps[-1]["stage"] in ("refused", "failed"):
+            raise ValueError(f"Pickup stopped: {steps[-1]['reason']}")
+        contract.check_pickup(steps)
+        hil._require_rack_clear(owner.conn)
+        return dict(status="passed", pid=child.pid, log_path=str(log_path), log_sha256=digest(log_path),
+                    store_id=PRINT_STORE, fixture_sha256=settings, steps=steps)
     # Reopen the completed experiment only after the owned process group has exited.
     from tools.qualification.hil.water96_replay import replay_water96
     if not trace.is_file() or trace.with_suffix(".partial").exists():

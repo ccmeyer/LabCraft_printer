@@ -31,6 +31,29 @@ def print_candidate(pilot, bench, monkeypatch):
             "--attended-print-id", str(uuid4()), "--pilot-machine-uuid", pilot.uuid, "--bench-mode"]
 
 
+def pickup_args(print_candidate):
+    return [arg.replace("attended-print", "attended-pickup") for arg in print_candidate]
+
+
+def test_pickup_preview_and_separate_grant_before_ssh(pilot, print_candidate, monkeypatch, capsys):
+    monkeypatch.setattr(firmware.workflow, "collect_remote_state", lambda **kw: pytest.fail("unexpected SSH"))
+    args = ["--pi-host", "offline.invalid", "--output-root", str(pilot.root), "--released-tag", pilot.tag,
+            *pickup_args(print_candidate)]
+    capsys.readouterr()
+    assert firmware.main([*args, "--dry-run"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["action"] == "attended-pickup" and "without dispensing" in " ".join(plan["sequence"])
+    assert plan["release_sha256"] == contract.INHIBITED_RELEASE
+    expiry = (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()
+    execution = ["--execute", "--pilot-expires-utc", expiry, "--attended-confirmation", contract.ATTENDED_PICKUP]
+    for mismatched in ([*args, "--attended-print-id", str(uuid4())],
+                       ["--attended-print-id" if a == "--attended-pickup-id" else a for a in args]):
+        assert firmware.main([*mismatched, "--dry-run"]) == 1
+        assert firmware.main([*mismatched, *execution]) == 1
+    for grant in (contract.ATTENDED_PRINT, ""):
+        assert firmware.main([*args, "--execute", "--pilot-expires-utc", expiry, "--attended-confirmation", grant]) == 1
+
+
 @pytest.mark.parametrize("fault", [None, "commit", "fixture", "candidate", "release"])
 def test_water96_preview_and_execution_refuse_mismatches_before_ssh(
     pilot, print_candidate, monkeypatch, capsys, fault,
@@ -61,9 +84,34 @@ def test_water96_preview_and_execution_refuse_mismatches_before_ssh(
                           "--attended-confirmation", contract.ATTENDED_PRINT]) == 1
 
 
-@pytest.mark.parametrize("fault", [None, "store", "geometry", "fixture", "app", "recovery"])
+def pickup_events():
+    assignment = dict(plan_id="Water96", head_id="Water", slot=1, volume_ul=20.0)
+    writes = dict.fromkeys(contract.PICKUP_HOME, 1)
+    settled = []
+    for stage in contract.PICKUP_STEPS:
+        if stage == "held":
+            writes.update(ABSOLUTE_X=2, OPEN_GRIPPER=1, CLOSE_GRIPPER=1)
+            settled.append("load")
+        if stage == "returned":
+            writes.update(ABSOLUTE_X=4, OPEN_GRIPPER=2, CLOSE_GRIPPER=2)
+            settled.append("unload")
+        if stage == "complete":
+            writes["GOODBYE"] = 1
+        yield stage, dict(failure=None, writes=writes.copy(), settled=settled.copy()), (
+            assignment if stage in contract.PICKUP_STEPS[1:5] else {})
+
+
+@pytest.mark.parametrize("fault", [None, "store", "geometry", "fixture", "app", "recovery",
+                                   "pickup", "pickup-refused", "pickup-crash", "pickup-revoked", "pickup-expired",
+                                   "pickup-recovery", "pickup-pending"])
 def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candidate, monkeypatch, capsys, fault):
     session = print_candidate[print_candidate.index("--attended-print-id") + 1]
+    pickup = (fault or "").startswith("pickup")
+    fixture = "pickup-fixture" if pickup else "print-fixture"
+    if pickup:
+        print_candidate = pickup_args(print_candidate)
+        if fault == "pickup-pending":
+            (pilot.root / "store/machines" / pilot.uuid / "metadata/rack-transfer.pending").touch()
     for key, value in {
         "PRINT_BINDING": str(pilot.config), "PRINT_CHECKOUT": str(pilot.dev),
         "PRINT_PYTHON": sys.executable, "LC001_UART": str(pilot.port),
@@ -85,36 +133,86 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
         gates.append(stage)
         service_motion.open_gate(db, session, run, stage, 120)
         nonce, = db.execute("SELECT nonce FROM motion_2019_gates WHERE session=? AND stage=?", (session, stage)).fetchone()
-        service_motion.answer_gate(db, session, run, stage, nonce, stage != f"print-{fault}")
+        service_motion.answer_gate(db, session, run, stage, nonce, stage != f"print-{(fault or '').removeprefix('pickup-')}")
         return service_motion.gate_receipt(db, session, stage)
     monkeypatch.setattr(service_motion, "wait_for_operator", gate)
     def app(owner, request, config, state, folder):
         assert state.role == "development" and state.payload["flash_transaction_id"] == owner.id == session
-        assert gates == ["print-fixture"] and folder.is_dir() and pilot.dispatched == [pilot.candidate]
+        assert gates == [fixture] and folder.is_dir() and pilot.dispatched == [pilot.candidate]
         with pytest.raises(control.HilMachineBusy), control.hil_machine_lock(pilot.root / "control", shared=True):
             pytest.fail("second writer entered")
         if fault == "app":
             (folder / "app.log").write_text("Rack Load blocked (slot 1). Partial printer update.\n")
             raise ValueError("app crashed")
+        if pickup:
+            child = os.getpid()
+            printing.register(owner.conn, session, "token", child, pilot.config, request["action"])
+            with monkeypatch.context() as patch:
+                patch.setattr(os, "getppid", lambda: child)
+                with pytest.raises(control.HilMachineBusy):
+                    printing.claim(owner.conn, session, "token", child, child, pilot.config, "attended-print")
+                printing.claim(owner.conn, session, "token", child, child, pilot.config, "attended-pickup")
+                for stage, guard, fields in pickup_events():
+                    if stage == "returned" and fault in ("pickup-expired", "pickup-revoked"):
+                        if fault == "pickup-expired":
+                            patch.setattr(control, "hil_clock", lambda: owner.expires - owner.reserve)
+                        else:
+                            control.hil_request_close(pilot.root / "control", session)
+                        with pytest.raises(control.HilMachineBusy, match="expired"):
+                            printing.record_pickup(owner.conn, session, stage, guard, **fields)
+                        printing.record_pickup(owner.conn, session, "failed", guard, reason=fault)
+                        raise ValueError(fault)
+                    printing.record_pickup(owner.conn, session, stage, guard, **fields)
+                    if stage == "pickup_requested":
+                        with pytest.raises(control.HilMachineBusy, match="clearance"):
+                            control._require_rack_clear(owner.conn)
+                        if fault == "pickup-refused":
+                            printing.record_pickup(owner.conn, session, "refused", guard, reason="Partial frame")
+                            raise ValueError("Refused before motion")
+                    if stage == "held" and fault == "pickup-crash":
+                        raise ValueError("app crashed after pickup")
         return {"status": "passed"}
     monkeypatch.setattr(printing, "launch", app)
     expiry = (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()
-    code, receipt, result = pilot.attempt(*print_candidate, "--attended-confirmation", contract.ATTENDED_PRINT,
+    grant = contract.ATTENDED_PICKUP if pickup else contract.ATTENDED_PRINT
+    code, receipt, result = pilot.attempt(*print_candidate, "--attended-confirmation", grant,
         "--execute", "--pilot-expires-utc", expiry)
     remote = result["remote_roundtrip"]
-    assert (code == 0) == (fault is None), remote
+    assert (code == 0) == (fault in (None, "pickup")), remote.get("failure", result)
+    if fault == "pickup-pending":
+        assert "rack clearance" in remote["failure"] and not gates and not pilot.dispatched
+        return
     if fault in {"geometry", "store"}:
         assert ("geometry changed" if fault == "geometry" else "print store differs") in remote["failure"]
         assert not pilot.dispatched and not gates
         return
-    assert gates == ["print-fixture", "print-recovery"]
+    if pickup:
+        assert "operator_print" not in remote
+        trial = remote["operator_pickup"]
+        with pytest.raises(ValueError, match="grant"):
+            pilot.worker["session_grant"]({**pilot.last_request, "attended_confirmation": contract.ATTENDED_PRINT})
+        with pytest.raises(ValueError, match="session grant"):
+            pilot.worker["session_grant"]({**pilot.last_request, "attended_pickup_id": str(uuid4())})
+        if fault in ("pickup-crash", "pickup-expired", "pickup-revoked"):
+            assert gates == [fixture] and "leave" not in bench[0] and pilot.dispatched == [pilot.candidate]
+            expected = "held" if fault == "pickup-crash" else "failed"
+            assert trial["steps"][-1]["stage"] == expected and "rack" in remote["failure"].lower()
+            assert control.hil_lookup(pilot.root / "control", session)["state"] == "recovery-required"
+            with pytest.raises(control.HilMachineBusy, match="clearance"):
+                control.hil_require_idle(pilot.root / "control")
+            return
+        if fault == "pickup-refused":
+            assert trial["steps"][-1]["reason"] == "Partial frame" and trial["status"] == "failed"
+        else:
+            contract.check_pickup(trial["steps"])
+    assert gates == [fixture, "print-recovery"]
     if fault == "app":
         assert remote["operator_print"]["error"] == "app crashed"
         assert "Partial printer update" in remote["operator_print"]["observation"]["last_rack_refusal"]
         output = capsys.readouterr().out
         assert "Load Water96" in output and "Partial printer update" in output
         assert "app crashed" in output and "Final firmware role: released" in output
-    if fault == "recovery":
+    if fault in ("recovery", "pickup-recovery"):
         assert pilot.dispatched == [pilot.candidate] and "leave" not in bench[0]
         assert control.hil_lookup(pilot.root / "control", session)["state"] == "recovery-required"
     else:
@@ -129,7 +227,7 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
                 pilot.worker["session_grant"]({**pilot.last_request, **change})
     with pytest.raises(RuntimeError, match="already claimed"):
         pilot.dispatch(request=pilot.last_request)
-    if fault == "recovery":
+    if fault in ("recovery", "pickup-recovery"):
         monkeypatch.setattr(firmware, "_git_text", lambda *unused: pilot.commit)
         def blob(repo, ref):
             name = ref.split(":", 1)[1]
@@ -140,10 +238,32 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
         assert firmware.main(["--pi-host", "offline.invalid", "--released-tag", "v1.3.1", *args,
                               "--attended-confirmation", contract.RECOVER_2019]) == 1
         assert pilot.dispatched == [pilot.candidate]
-        code, _, restored = pilot.attempt(*args, "--attended-confirmation", contract.PRINT_RECOVERY)
+        clearance = contract.PICKUP_RECOVERY if pickup else contract.PRINT_RECOVERY
+        code, _, restored = pilot.attempt(*args, "--attended-confirmation", clearance)
         assert code == 0, restored.get("remote_roundtrip", {}).get("failure", restored)
         assert pilot.dispatched == [pilot.candidate, pilot.release]
         assert restored["remote_roundtrip"]["final_evidence_verified"]
+
+
+@pytest.mark.parametrize("change", ["wrong-head", "missing-held", "early-unload", "short-write", "no-goodbye",
+                                     "DISPENSE", "DISPENSE_PRINT", "DISPENSE_REFUEL"])
+def test_pickup_only_requires_return_and_guarded_writes(change):
+    steps = [dict(stage=stage, guard=guard, **fields) for stage, guard, fields in pickup_events()]
+    guard = steps[-1]["guard"]
+    if change == "wrong-head":
+        steps[-2]["head_id"] = "replaced"
+    elif change == "missing-held":
+        steps.pop(3)
+    elif change == "early-unload":
+        steps[3]["guard"]["settled"].append("unload")
+    elif change == "short-write":
+        guard["failure"] = "partial"
+    elif change == "no-goodbye":
+        del guard["writes"]["GOODBYE"]
+    else:
+        guard["writes"][change] = 1
+    with pytest.raises(ValueError, match="[Pp]ickup"):
+        contract.check_pickup(steps)
 
 
 @pytest.mark.parametrize("fault", ["pid", "parent", "auth", "token", "closed", "expires", "boot", "revoked", None])
@@ -176,7 +296,7 @@ def test_regular_login_cannot_use_print_environment_to_open_the_app(monkeypatch)
     assert App.main() == App.EXIT_RECOVERY_REQUIRED
 
 
-@pytest.mark.parametrize("fault", [None, "stale", "incomplete", "changed", "close-error"])
+@pytest.mark.parametrize("fault", [None, "stale", "incomplete", "changed", "close-error", "pickup", "pickup-final-fault"])
 def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path, monkeypatch, qapp, fault):
     from PySide6.QtCore import QObject, QTimer, Signal
     from tools import firmware_state
@@ -237,6 +357,20 @@ def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path
         return {"connected": True}
 
     components = SimpleNamespace(controller=object(), view=object())
+    pickup = fault in ("pickup", "pickup-final-fault")
+    if pickup:
+        def start(app, context, setup, must_stop, record):
+            assert observed == ["admitted", "restricted", "installed"]
+            assert context is components and setup.text() == "Load Water96" and not must_stop()
+            for stage, guard, fields in pickup_events():
+                components.machine.pickup_evidence = lambda: guard
+                record(stage, **fields)
+            if fault == "pickup-final-fault":
+                guard["failure"] = "shutdown fault"
+            observed.append("returned")
+
+        components.machine = SimpleNamespace(restrict_to_pickup=lambda stop: observed.append("restricted"))
+        monkeypatch.setitem(sys.modules, "tools.qualification.hil.water96_pickup", SimpleNamespace(install_pickup=start))
     monkeypatch.setattr(water96_design, "install_water96", install)
     monkeypatch.setattr(array_status, "snapshot", snapshot)
     monkeypatch.setattr(pass_capture, "attach_capture", attach)
@@ -294,12 +428,24 @@ def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path
             return self.returncode
     monkeypatch.setattr(printing.subprocess, "Popen", Child)
     with closing(sqlite3.connect(tmp_path / "sessions.sqlite")) as db:
-        db.execute("CREATE TABLE sessions(id TEXT,state TEXT,close_requested INT,boot TEXT,expires REAL)")
-        db.execute("INSERT INTO sessions VALUES(?, 'open', 0, 'boot', 2000)", (session,))
+        db.execute("CREATE TABLE sessions(id TEXT,state TEXT,close_requested INT,boot TEXT,expires REAL,binding TEXT)")
+        db.execute("INSERT INTO sessions VALUES(?, 'open', 0, 'boot', 2000, 'bound')", (session,))
         owner = SimpleNamespace(id=session, conn=db, release=["c" * 40, "d" * 64], closing=lambda: False)
-        req = dict(development_repo=str(launcher.REPO_ROOT), expected_commit=commit, operator="operator",
+        req = dict(action="attended-print", development_repo=str(launcher.REPO_ROOT), expected_commit=commit, operator="operator",
                    shared_python=sys.executable, attended_confirmation=contract.ATTENDED_PRINT)
         config = dict(development_store_id=store.store_id, development_machine_data_root=str(root))
+        if pickup:
+            req.update(action="attended-pickup", attended_confirmation=contract.ATTENDED_PICKUP)
+            if fault == "pickup-final-fault":
+                with pytest.raises(ValueError, match="shutdown fault"):
+                    printing.launch(owner, req, config, state, folder)
+                assert printing.pickup_steps(db, session)[-1]["guard"]["failure"] == "shutdown fault"
+                return
+            result = printing.launch(owner, req, config, state, folder)
+            assert result["status"] == "passed" and "water96" not in result and not trace.exists()
+            assert observed == ["admitted", "restricted", "installed", "returned", "sampled", "group exited"]
+            contract.check_pickup(result["steps"])
+            return
         if fault:
             reasons = {"stale": "fresh session trace", "incomplete": "incomplete trace",
                        "close-error": "trace did not close", "changed": "differs"}
@@ -315,7 +461,8 @@ def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path
     assert result["water96"]["credits"] == 96
 
 
-def test_operator_status_reads_only_matching_open_session(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("action", ["attended-print", "attended-pickup"])
+def test_operator_status_reads_only_matching_open_session(tmp_path, monkeypatch, capsys, action):
     """Exercise the actual SSH payload against an offline journal and an incomplete log."""
     import subprocess
 
@@ -335,7 +482,7 @@ def test_operator_status_reads_only_matching_open_session(tmp_path, monkeypatch,
                     b'Rack Load blocked (slot 1). Busy.\nWater96 status {"truncated":')
     original = tmp_path / "roundtrip.json"
     receipt = dict(schema_name=firmware.SCHEMA_NAME, pi_target=["labcraft", "offline.invalid"],
-                   transaction_id=session, action="attended-print", motion_grant_sha256=digest)
+                   transaction_id=session, action=action, motion_grant_sha256=digest)
     original.write_text(json.dumps(receipt))
     before = db_path.read_bytes(), log.read_bytes(), original.read_bytes()
     run = subprocess.run
