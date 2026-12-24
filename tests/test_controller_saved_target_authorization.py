@@ -359,6 +359,7 @@ def test_plate_array_denial_precedes_overshoot_and_well_commands():
         get_coordinates=lambda: {"X": 100, "Y": 200, "Z": 300},
     )
     controller = Controller.__new__(Controller)
+    controller.machine = SimpleNamespace(supports_dispense_results=True)
     controller._array_context = {"stock_id": "stock-1"}
     controller._get_next_unplanned_array_well = lambda _context: well
     controller._complete_array_finalize = lambda reason: finalized.append(reason)
