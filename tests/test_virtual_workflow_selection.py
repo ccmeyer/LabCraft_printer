@@ -355,6 +355,10 @@ def test_runtime_models_suggest_stock_exchange_and_their_specific_workflow(modul
     [
         ("experiment_task_list.py", {"print_array_multi_stock_24x2_v1", "print_array_mixed_mode_24x2_v1"}),
         ("ExperimentImport.py", {IMPORT_CASE_ID}),
+        ("experiment_import_wizard.py", {IMPORT_CASE_ID}),
+        ("optimization_ui.py", {IMPORT_CASE_ID, "experiment_editor_create_finalize_v1"}),
+        ("experiment_design_inputs.py", {IMPORT_CASE_ID, "experiment_editor_prestart_rename_refinalize_v1"}),
+        ("StockPlanningInputs.py", {IMPORT_CASE_ID, "experiment_editor_prestart_rename_refinalize_v1"}),
         ("PrintingModes.py", {IMPORT_CASE_ID, "print_array_mixed_mode_24x2_v1"}),
         ("CalibrationClasses/ManualRefuelCheck.py", {"print_array_mixed_mode_24x2_v1"}),
     ],
