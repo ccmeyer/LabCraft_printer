@@ -401,7 +401,7 @@ def test_final_credit_waits_to_park_until_verified_resume(array, feed):
     assert len(array.sends) == 2
 
 
-@pytest.mark.parametrize("interrupt", ["clear", "disconnect", "fault", "conflict", "replaced"])
+@pytest.mark.parametrize("interrupt", ["clear", "disconnect", "fault", "conflict"])
 def test_held_continuation_cannot_outlive_its_array(array, feed, interrupt):
     board, ctrl = array.board, array.ctrl
     assert ctrl.pause_commands()
@@ -424,13 +424,33 @@ def test_held_continuation_cannot_outlive_its_array(array, feed, interrupt):
     elif interrupt == "conflict":
         feed(_status(SIX, 0))
         assert board._transport_fault_report
-    else:
-        ctrl._array_context = dict(ctrl._array_context)
     feed(released(1))
     board.pump_send_queue()
     assert len(array.sends) == 1
     assert all(code not in (mfr.CMD_MAP["ABSOLUTE_XY"], mfr.CMD_MAP["DISPENSE"])
                for code, _ in writes(array))
+
+
+@pytest.mark.parametrize("change", ["array", "plate", "finalizing", "well"])
+def test_valid_resume_cannot_advance_a_stale_array(live_array, feed, change):
+    t = live_array
+    paused_well(t, feed)
+    ctrl = t.ctrl
+    if change == "array":
+        ctrl._array_context = dict(ctrl._array_context)
+    elif change == "plate":
+        ctrl.model._plate_generation = object()
+    elif change == "finalizing":
+        ctrl._array_context["finalize_reason"] = "completed"
+    else:
+        ctrl._array_context["paused_completed_seq32"] = t.seq + 1
+
+    # Deliver both reports so the machine actually releases the continuation.
+    feed(feedback(0))
+    feed(feedback(1))
+    t.board.pump_send_queue()
+    assert t.board._operator_pause is None
+    assert_no_next(t)
 
 
 @pytest.mark.parametrize("source", ["dialog", "button"])
