@@ -1299,6 +1299,20 @@ def test_opt_in_is_controller_cached_across_group_instances(qapp):
     assert second.stream_opt_in_checkbox.isChecked()
 
 
+def test_group_restores_unchecked_opt_in_if_connection_drops_before_click(qapp):
+    controller = _UiController((_port(),), cached_snapshot=_snapshot("streaming"))
+    group = ExperimentalBalanceConnectionGroup(controller)
+    assert group.stream_opt_in_checkbox.isEnabled()
+
+    # The controller sees the disconnect before the UI gets the signal.
+    controller.cached_snapshot = _snapshot("disconnected")
+    group.stream_opt_in_checkbox.click()
+
+    assert not group.stream_opt_in_checkbox.isChecked()
+    assert not controller.experimental_balance_stream_opt_in
+    assert controller.measurement_calls == []
+
+
 def test_group_shows_progress_candidate_and_explicit_controls(qapp):
     controller = _UiController(
         (_port(),),
@@ -1321,6 +1335,28 @@ def test_group_shows_progress_candidate_and_explicit_controls(qapp):
     assert not group.cancel_reading_button.isHidden()
     assert group.retry_reading_button.isHidden()
     assert group.measurement_progress_label.text().startswith("2.2 s | 8")
+    group.cancel_reading_button.click()
+    assert controller.measurement_calls == ["cancel"]
+
+    group.update_stream_capture_state(
+        {
+            "status": "awaiting_starting_balance_mass",
+            "balance_request_status": "cancelling",
+        }
+    )
+    assert not group.cancel_reading_button.isEnabled()
+    group.cancel_reading_button.click()
+    assert controller.measurement_calls == ["cancel"]
+
+    group.update_stream_capture_state(
+        {
+            "status": "awaiting_starting_balance_mass",
+            "balance_request_status": "cancelled",
+        }
+    )
+    assert not group.retry_reading_button.isHidden()
+    group.retry_reading_button.click()
+    assert controller.measurement_calls == ["cancel", "retry"]
 
     group.update_stream_capture_state(
         {
@@ -1333,6 +1369,8 @@ def test_group_shows_progress_candidate_and_explicit_controls(qapp):
     assert not group.confirm_starting_mass_button.isHidden()
     assert not group.retry_reading_button.isHidden()
     assert not group.manual_starting_mass_button.isHidden()
+    group.confirm_starting_mass_button.click()
+    assert controller.measurement_calls == ["cancel", "retry", "confirm"]
 
 
 def test_group_shows_baseline_choice_and_explicit_starting_sample_action(qapp):
