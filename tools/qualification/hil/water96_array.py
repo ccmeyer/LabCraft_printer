@@ -1,0 +1,179 @@
+"""One Water96 print using the admitted window's Start and immediate Pause controls."""
+
+import time
+
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QMessageBox
+
+from recovery_dialogs import PauseActionDialog
+from .water96_pickup import _require, _RESULT_TIMEOUT_S
+from .water96_replay import verified_complete, verified_pause
+
+
+class Water96Array:
+    def __init__(self, session):
+        self.s = session
+        self.start = session.view.well_plate_widget.start_print_array_button
+        self.pause = session.view.connection_widget.pause_machine_button
+        self.dock = self.dock_check()  # The operator sees this check at pickup.
+        self.expected = []
+        self.pause_phase = None
+        self.active = None
+        self.paused_credits = None
+
+    def dock_check(self):
+        dock = self.s.controller.get_evap_plate_dock_check_context(request_kind="start")
+        reasons = set(dock["reasons"])
+        _require(dock["required"] and "first_experiment_print" in reasons
+                 and reasons <= {"first_experiment_print", "after_board_reset"},
+                 "Unexpected evaporation plate dock check")
+        return dock["title"], dock["message"], reasons
+
+    def check(self):
+        s = self.s
+        s.inventory(True)
+        state = s.controller.get_array_run_state()
+        _require(state in ("idle", "running") and not s.model.pause_watermark_reached
+                 and not s.model.pause_after_seq32, "Print interrupted or stop requested")
+        if self.pause_phase:
+            _require(state == "running", "Array stopped during Pause")
+            if self.pause_phase == "held":
+                _require(s.model.paused and s.model.transport_paused, "Lost Water96 Pause")
+            if self.pause_phase == "resuming":
+                _require(not s.model.paused, "Unexpected Pause during Resume")
+        else:
+            _require(not s.model.paused and not s.model.transport_paused, "Unexpected print Pause")
+        if self.active:
+            current = s.experiment.get_execution_plan_snapshot()
+            if current is not s.plan:
+                # Start reopens the same validated plan. Only a complete saved
+                # pass can subsequently replace it with a terminal revision.
+                if state == "running":
+                    _require(current == self.active, "Water96 active plan changed")
+                else:
+                    _require(current == verified_complete(s.experiment, self.active),
+                             "Water96 completion changed")
+                s.plan = current
+
+    def dialog(self, box):
+        """Only the exact questions raised inside the current button click."""
+        if not self.expected or not isinstance(box, QMessageBox) or box.parent() is not self.s.view:
+            return False
+        question = self.expected[0]
+        if isinstance(box, PauseActionDialog) and box is self.s.view._pause_action_dialog:
+            if box.windowTitle() != "Print Array Paused Immediately" or question not in ("pause", "resume"):
+                return False
+            button = box.keep_paused_button if question == "pause" else box.resume_button
+        elif (question == (box.windowTitle(), box.text())
+              and box.standardButtons() == (QMessageBox.Yes | QMessageBox.No)):
+            button = box.button(QMessageBox.Yes)
+        else:
+            return False
+
+        deadline = time.monotonic() + _RESULT_TIMEOUT_S
+
+        def answer():
+            if self.s.array is not self or not box.isVisible():
+                return  # The operator dismissed the dialog.
+            try:
+                self.s.check()
+                _require(self.s.app.activeModalWidget() is box and button and button.isEnabled()
+                         and button.isVisible(), "Print confirmation unavailable")
+                if question == "resume":
+                    _require(time.monotonic() < deadline, "Resume feedback unavailable")
+                    _require(self.progress() == self.paused_credits, "Paused Water96 progress changed")
+                    if not self.held():
+                        # Keep processing serial callbacks in this modal; click at most once.
+                        QTimer.singleShot(20, answer)
+                        return
+                elif question == self.dock[:2]:
+                    _require(self.dock_check() == self.dock, "Evaporation plate dock check changed")
+                self.expected.pop(0)
+                button.click()
+            except Exception as exc:
+                self.s.problem = str(exc)
+                box.reject()
+
+        QTimer.singleShot(0, answer)
+        return True
+
+    def held(self):
+        s = self.s
+        return (s.model.paused and s.model.transport_paused
+                and (s.simulation or (s.machine.operator_pause_held and s.machine.pickup_array_paused()))
+                and s.controller.get_array_pause_action_state()["can_resume_entire_array"])
+
+    def progress(self):
+        progress = self.s.controller.get_loaded_array_control_state()
+        _require(progress["stock_id"] == self.active.stocks[0].stock_id
+                 and progress["target_well_count"] == 96, "Water96 targets unavailable")
+        return progress["completed_well_count"]
+
+    def midpoint(self):
+        _require(self.s.controller.get_array_run_state() == "running", "Water96 stopped before Pause")
+        return self.progress() >= 48
+
+    def pause_once(self):
+        s = self.s
+        s.check()
+        _require(self.progress() < 96, "Missed Water96 Pause")
+        self.pause_phase = "requested"
+        self.expected = ["pause"]
+        s.click(self.pause, "Pause", "pause")
+        _require(not self.expected and s.model.paused, "Water96 Pause declined")
+        yield from s.wait(self.held, "confirmed Water96 Pause")
+        self.pause_phase = "held"
+        # Leave the held state visible and let an in-flight receipt settle.
+        s.view.statusBar().showMessage("Water96 paused. Checking saved well credits before Resume.")
+        until = time.monotonic() + 1
+        yield from s.wait(lambda: time.monotonic() >= until and self.held(), "settled Water96 Pause")
+        saved, count = verified_pause(s.experiment, self.active)
+        _require(self.progress() == count and 48 <= count < 96, "Paused credits disagree")
+        # Each read can leave serial callbacks pending on the GUI thread.
+        yield
+        yield from s.wait(self.held, "Water96 credit check")
+        _require(verified_pause(s.experiment, self.active) == (saved, count), "Paused Water96 progress changed")
+        self.paused_credits = count
+        yield
+        yield from s.wait(self.held, "Water96 Resume readiness")
+        self.expected = ["resume"]
+        s.click(self.pause, "Paused\nActions…", "resume")
+        _require(not self.expected and not s.model.paused, "Water96 Resume declined")
+        self.pause_phase = "resuming"
+        yield from s.wait(lambda: not s.model.transport_paused
+                          and (s.simulation or not s.machine.operator_pause_held), "Water96 Resume feedback")
+        self.pause_phase = None
+        s.view.statusBar().clearMessage()
+        return count
+
+    def run(self, evidence):
+        s = self.s
+        pressure = s.view.pressure_box.pressure_regulation_button
+        _require(self.dock_check() == self.dock, "Evaporation plate dock check changed")
+        if not s.simulation:
+            s.machine.begin_pickup_array(s.plan)
+        s.click(pressure, "Regulate Pressure")
+        yield from s.wait(lambda: s.model.regulating_print_pressure and s.model.regulating_refuel_pressure
+                          and s.withdrawn(True), "array pressure regulation")
+        self.active = s.plan
+        _require(self.progress() == 0 and s.controller.get_print_array_imaging_calibration_preflight()["ok"]
+                 and s.controller.get_print_array_refuel_check_preflight()["ok"],
+                 "Water96 print preflight needs review")
+        self.expected = [("Start Print Array", "Are you sure you want to start the print array?"), self.dock[:2]]
+        s.click(self.start, "Start Array")
+        _require(not self.expected, "Water96 Start declined")
+        yield from s.wait(self.midpoint, "first 48 Water96 credits")
+        count = yield from self.pause_once()
+        yield from s.wait(lambda: s.controller.get_array_run_state() == "idle" and s.withdrawn(True),
+                          "Water96 array completion")
+        _require(s.plan.state.value == "completed" and self.progress() == 96, "Incomplete Water96 array")
+        s.click(pressure, "Deregulate Pressure")
+        yield from s.wait(lambda: not s.model.regulating_print_pressure and not s.model.regulating_refuel_pressure
+                          and s.withdrawn(True), "array pressure shutdown")
+        _require(s.plan == verified_complete(s.experiment, self.active), "Saved Water96 completion changed")
+        if not s.simulation:
+            yield
+            yield from s.wait(lambda: s.withdrawn(True), "post-print idle")
+            s.machine.end_pickup_array()
+            yield from s.wait(s.must_stop.verify_array, "saved Water96 trace")
+        s.record("printed", **evidence, paused_credits=count)
