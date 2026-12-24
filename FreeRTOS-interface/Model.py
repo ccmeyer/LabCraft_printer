@@ -61,6 +61,7 @@ from ExperimentAuditLog import (
 from ExecutionRecalibration import RecalibrationApproval
 from ExecutionPlan import (
     CalibrationBoundary,
+    ExecutionPlan,
     ExecutionPlanState,
     ProgressExecutionReference,
     load_execution_plan,
@@ -17238,9 +17239,18 @@ class ExperimentModel(QObject):
         names = ("_execution_plan_snapshot", "_execution_plan_source",
                  "_authoritative_execution_bundle", "_active_authoritative_execution_session",
                  "_authoritative_runtime_active", "_last_authoritative_calibration_transition")
-        # The session and model share the bundle and plan. Copy them together
-        # so rollback restores those aliases without retaining live objects.
-        execution_state = copy.deepcopy({name: getattr(self, name, None) for name in names})
+        execution = {name: getattr(self, name, None) for name in names}
+        bundle = execution["_authoritative_execution_bundle"]
+        history = bundle.history if bundle is not None else ()
+        # ExecutionPlan revisions contain only frozen records, tuples and scalar values.
+        # Reuse them for this rollback only. Copy all mutable state together so the
+        # restored session and model share a bundle isolated from stale references.
+        memo = {
+            id(plan): plan
+            for plan in (execution["_execution_plan_snapshot"], *history)
+            if type(plan) is ExecutionPlan
+        }
+        execution_state = copy.deepcopy(execution, memo)
         paths = [self.execution_plan_file_path, self.execution_calibrations_file_path,
                  self.progress_file_path, self.execution_resume_file_path,
                  self.key_file_path, self.concentration_key_file_path,

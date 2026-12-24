@@ -431,6 +431,8 @@ def test_calibration_rollback_preserves_shared_state_without_reusing_stale_recor
         return bundle.calibrations.records
 
     previous = active_records()
+    before = em.get_authoritative_execution_bundle()
+    original_plan = before.plan.to_dict()
     install = em._install_authoritative_calibration_bundle
 
     def fail_after_install(*args, **kwargs):
@@ -444,7 +446,17 @@ def test_calibration_rollback_preserves_shared_state_without_reusing_stale_recor
 
     restored = active_records()
     assert restored == previous
-    previous.clear()  # A stale reference must not edit the rollback snapshot.
+    recovered = em.get_authoritative_execution_bundle()
+    assert recovered.plan is before.plan
+    assert recovered.plan.to_dict() == original_plan
+    assert recovered.history[0] is before.history[0]
+
+    # A stale reference must not edit the rollback snapshot.
+    previous.clear()
+    well_id = next(key for key, well in before.progress_wells.items() if well["reagents"])
+    counts = copy.deepcopy(before.progress_wells[well_id]["reagents"])
+    before.progress_wells[well_id]["reagents"].clear()
+    assert recovered.progress_wells[well_id]["reagents"] == counts
     assert len(restored) == 1
     _apply(em, second, 11.0)
     assert len(active_records()) == 2
