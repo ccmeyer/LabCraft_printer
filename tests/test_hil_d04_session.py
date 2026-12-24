@@ -220,47 +220,88 @@ def test_owner_refuses_or_recovers(image, fault):
         hil.hil_require_idle(trial.folder)
 
 
+@pytest.fixture
+def interrupt(image, qtbot, experiment_model_factory):
+    """Run one fault through the normal session and check its recovery boundary."""
+    def check(peer, fault, reason, *, review):
+        bench = Bench(image, peer.capture.collector.geometry, fault)
+        trial, journal = run_session(bench, peer, qtbot, experiment_model_factory)
+        report = journal["report"]
+        assert report["status"] == "failed" and not trial.analysis
+        assert reason in report["stop"]
+        assert bench.calls.count("app") == 1 and not peer.port.is_open
+        if review:
+            assert journal["state"] == "recovery-required"
+            assert "restore" not in bench.calls and report["clearance"] == "unconfirmed"
+            with pytest.raises(hil.HilMachineBusy):
+                hil.hil_require_idle(trial.folder)
+        else:
+            assert journal["state"] == "closed"
+            assert report["recovery"]["verified"] and bench.calls.count("restore") == 1
+        writes = list(peer.port.writes)
+        with pytest.raises(ValueError):
+            peer.capture.before_write(writes[-1])
+        assert peer.port.writes == writes
+        return journal
+
+    return check
+
+
 @pytest.mark.parametrize("rack_run", [inputs()[0]], indirect=True)
-@pytest.mark.parametrize("fault", ["capability", "xy", "waypoint", "syringe", "pressure", "prompt", "pickup", "reserve", "boot",
-                                  "paused-close", "unclear", "vent", "bye", "closing", "recorder"])
-def test_interrupted(peer, image, qtbot, experiment_model_factory, fault):
-    bench = Bench(image, peer.capture.collector.geometry, fault)
-    trial, journal = run_session(bench, peer, qtbot, experiment_model_factory)
-    assert journal["report"]["status"] == "failed" and not trial.analysis
-    assert bench.calls.count("app") == 1 and not peer.port.is_open
-    blocked = fault in ("prompt", "pickup", "reserve", "boot", "unclear", "paused-close")
-    assert journal["state"] == ("recovery-required" if blocked else "closed"), journal["report"]["stop"]
-    if blocked:
-        assert "restore" not in bench.calls
-        assert journal["report"]["clearance"] == "unconfirmed"
-        with pytest.raises(hil.HilMachineBusy):
-            hil.hil_require_idle(trial.folder)
-    else:
-        assert journal["report"]["recovery"]["verified"] and bench.calls.count("restore") == 1
-    if fault in ("reserve", "paused-close"):
-        assert "Session closed" in journal["report"]["stop"]
-    if fault == "boot":
-        assert "Lost recorder" in journal["report"]["stop"]
-    if fault in ("xy", "waypoint"):
-        assert "Unexpected gantry endpoint" in journal["report"]["stop"]
-    if fault in ("capability", "xy", "waypoint", "syringe", "pressure"):
-        assert not peer.run.transfers and len(peer.port.writes) < 11
-    if fault in ("prompt", "pickup", "reserve", "boot"):
+class TestInterrupted:
+    @pytest.mark.parametrize("fault, stage, reason", [
+        ("capability", "initial", "Missing D04 transport capabilities"),
+        ("xy", "home", "Unexpected gantry endpoint"),
+        ("waypoint", "home", "Unexpected gantry endpoint"),
+        ("syringe", "home", "Regulators not homed"),
+        ("pressure", "enable", "pressure outside positive envelope"),
+        ("stale-width", "widths", "Wrong Water timing"),
+    ])
+    def test_startup(self, interrupt, rack_run, profile, tmp_path, fault, stage, reason):
+        # History starts only after startup. An empty store makes this path
+        # independent of D05 preparation, and a lookup here is a regression.
+        store = CalibrationMemoryStore(root_dir=tmp_path / "CalibrationMemory")
+        peer = WaterPeer(rack_run, profile, d04_geometry.review(*inputs()), tmp_path, history=(store, None))
+        interrupt(peer, fault, reason, review=False)
+        assert peer.stage == stage
+        assert not any(e.kind == "lookup" for e in peer.trace.events)
+        assert not any(frame[2] == mcu.CMD_MAP["OPEN_GRIPPER"] for frame in peer.port.writes)
+        assert not rack_run.transfers and not rack_run.pending.exists() and not rack_run.credits
+
+    @pytest.mark.parametrize("fault, reason", [
+        ("prompt", "No operator confirmation"),
+        ("pickup", "Interrupted app during pickup"),
+        ("reserve", "Session closed"),
+        ("boot", "Lost recorder"),
+    ])
+    def test_pickup(self, interrupt, peer, fault, reason):
+        interrupt(peer, fault, reason, review=True)
         assert not peer.run.credits
-    if fault == "paused-close":
+        if fault == "prompt":
+            commands = [frame[2] for frame in peer.port.writes]
+            opened = mcu.CMD_MAP["OPEN_GRIPPER"]
+            assert commands.count(opened) == 1 and commands[-1] == opened
+            assert peer.run.pending.exists()
+        if fault == "pickup":
+            assert len(peer.run.transfers) == 1 and peer.run.pending.exists()
+
+    def test_paused_close(self, interrupt, peer):
+        journal = interrupt(peer, "paused-close", "Session closed", review=True)
         assert journal["close_requested"] and [c[0][0] for c in peer.run.credits] == ["A1", "B1"]
         assert not any(frame[2] == mcu.CMD_MAP["RESUME"] for frame in peer.port.writes)
-    if fault == "prompt":
-        assert len(peer.port.writes) == 12 and peer.run.pending.exists()
-    if fault == "pickup":
-        assert len(peer.run.transfers) == 1 and peer.run.pending.exists()
-    if fault in ("unclear", "vent", "bye", "closing", "recorder"):
-        assert len(peer.run.credits) == 4
-    if fault == "bye":
-        assert not peer.capture.closed and "BYE_DONE" in journal["report"]["stop"]
-    if fault == "recorder":
-        assert "Array status delivery differs" in journal["report"]["stop"]
-    writes = list(peer.port.writes)
-    with pytest.raises(ValueError):
-        peer.capture.before_write(writes[-1])
-    assert peer.port.writes == writes
+
+    def test_unclear_after_return(self, interrupt, peer):
+        interrupt(peer, "unclear", "Uncertain head or clearance", review=True)
+        assert [c[0][0] for c in peer.run.credits] == ["A1", "B1", "C1", "D1"]
+
+    @pytest.mark.parametrize("fault, reason", [
+        ("vent", "Unsettled pressure"),
+        ("bye", "BYE_DONE"),
+        ("closing", "reset cause"),
+        ("recorder", "Array status delivery differs"),
+    ])
+    def test_shutdown(self, interrupt, peer, fault, reason):
+        interrupt(peer, fault, reason, review=False)
+        assert [c[0][0] for c in peer.run.credits] == ["A1", "B1", "C1", "D1"]
+        if fault == "bye":
+            assert not peer.capture.closed

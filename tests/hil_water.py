@@ -146,7 +146,9 @@ class WaterPeer(Peer):
                 if op.startswith("ABSOLUTE_PRESSURE"):
                     self.target[i] = cmd.param1
                 elif op.startswith("SET_WIDTH"):
-                    self.width[i] = cmd.param1
+                    # Acknowledge the refuel setting but keep reporting its old value.
+                    if not (self.fault == "stale-width" and op == "SET_WIDTH_R"):
+                        self.width[i] = cmd.param1
                 else:
                     self.active[i] = op.startswith("REGULATE")
             self.sample()
