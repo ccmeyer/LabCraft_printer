@@ -751,7 +751,8 @@ def execute_firmware(request, owner):
     envelope = request["action"] == "attended-2019"
     motion = envelope or request["action"] == "attended-2002"
     water96 = request["action"] in WATER96_ACTIONS
-    calibration = request["action"] == "attended-calibration"
+    printing = request["action"] == "attended-array"
+    calibration = printing or request["action"] == "attended-calibration"
     pickup = calibration or request["action"] == "attended-pickup"
     app_pressure = request["action"] in APP_PRESSURE
     scope = monitored_scope(request)
@@ -835,7 +836,7 @@ def execute_firmware(request, owner):
             print_session.geometry(Path(workflow_payload["development_machine_data_root"]))
             print_session.desktop_environment()
         def check_pickup_rack():
-            if pickup or (motion_recovery and request.get("attended_confirmation") in (PICKUP_RECOVERY, CALIBRATION_RECOVERY)):
+            if pickup or (motion_recovery and request.get("attended_confirmation") in (PICKUP_RECOVERY, CALIBRATION_RECOVERY, ARRAY_RECOVERY)):
                 folder = Path(workflow_payload["development_machine_data_root"]) / "machines" / request["machine_uuid"] / "metadata"
                 pending = folder / "rack-transfer.pending"
                 if folder.is_dir() and folder.resolve() == folder:
@@ -1290,7 +1291,9 @@ def execute_firmware(request, owner):
                         result["observation"] = print_session.recent_observation(folder)
                         if pickup:
                             result["steps"] = print_session.pickup_steps(owner.conn, owner.id)
-                    if pickup:
+                    if printing:
+                        check_array_receipt(result)
+                    elif pickup:
                         check_pickup(result["steps"], calibration=calibration)
                         if calibration and not result.get("experiment"):
                             raise ValueError("Missing verified calibration experiment")
@@ -1821,7 +1824,7 @@ def firmware_session(request, attendance_fd=None):
         raise ValueError("unknown firmware action")
     if request.get("motion_recovery") and not (
             request["action"] == "restore-released" and request.get("recovery_of") and request.get("bench_mode") is True
-            and request.get("attended_confirmation") in (RECOVER_2019, PRINT_RECOVERY, PICKUP_RECOVERY, CALIBRATION_RECOVERY)
+            and request.get("attended_confirmation") in (RECOVER_2019, PRINT_RECOVERY, PICKUP_RECOVERY, CALIBRATION_RECOVERY, ARRAY_RECOVERY)
             and request.get("pilot_target_policy") == LC001_WIRED_POLICY
             and request.get("released_tag") == "v1.3.1" and request.get("machine_uuid") == LC001_MACHINE_UUID):
         raise ValueError("Invalid powered-session recovery grant")
@@ -1863,7 +1866,7 @@ def firmware_session(request, attendance_fd=None):
         if owner.previous_sessions:
             has_gates = owner.conn.execute("SELECT 1 FROM sqlite_master WHERE name='motion_2019_gates'").fetchone()
             powered = [sid for sid in owner.previous_sessions if has_gates and owner.conn.execute(
-                "SELECT 1 FROM motion_2019_gates WHERE session=? AND stage IN ('fixture','print-fixture','pickup-fixture','calibration-fixture')", (sid,)).fetchone()]
+                "SELECT 1 FROM motion_2019_gates WHERE session=? AND stage IN ('fixture','print-fixture','pickup-fixture','calibration-fixture','array-fixture')", (sid,)).fetchone()]
             if (powered or request.get("motion_recovery")) and not (
                     request.get("motion_recovery") and powered == owner.previous_sessions == [request.get("recovery_of")]):
                 owner.finish({"status": "failed", "error": "Original powered session requires attended recovery"}, verified=True)
@@ -1903,6 +1906,7 @@ def firmware_session(request, attendance_fd=None):
                         stages = original.get("stages", [])
                         expected_action = {PRINT_RECOVERY: "attended-print", PICKUP_RECOVERY: "attended-pickup",
                                            CALIBRATION_RECOVERY: "attended-calibration",
+                                           ARRAY_RECOVERY: "attended-array",
                                            RECOVER_2019: "attended-2019"}[request["attended_confirmation"]]
                         if (original.get("action") != expected_action or parent["state"] != "recovery-required"
                                 or len(stages) != 2 or stages[0].get("status") != "passed" or stages[0].get("cleanup_unverified")
@@ -2393,6 +2397,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "the local app commit, fixture binding path and firmware images.")
     parser.add_argument("--attended-pickup-id", help="Single-use Water96 slot 1 pickup and return without dispensing.")
     parser.add_argument("--attended-calibration-id", help="One Water96 slot 1 pickup with 200 uL, calibration, return and park. No array.")
+    parser.add_argument("--attended-array-id", help="One Water96 slot 1 pickup with 200 uL, imager calibration, "
+                        "one 96-well array with Pause and Resume, return and park.")
     parser.add_argument("--attended-startup-id", help="Single-use app pressure startup and dry vacuum session")
     parser.add_argument("--attended-sustained-id", help="Single-use app 200-pair open-air session")
     parser.add_argument("--attended-regulators-id", help="Single-use LC-001 retained print limit recovery UUID")
@@ -2442,7 +2448,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     envelope = args.action == "attended-2019"
     motion = envelope or args.action == "attended-2002"
     water96 = args.action in pilot_contract.WATER96_ACTIONS
-    calibration = args.action == "attended-calibration"
+    printing = args.action == "attended-array"
+    calibration = printing or args.action == "attended-calibration"
     pickup = args.action == "attended-pickup"
     water96_key = args.action.replace("attended-", "operator_")
     regulators = args.action == "attended-regulators"
@@ -2520,6 +2527,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise FirmwareWorkflowError("Fresh pickup recovery clearance required")
             if recovery_parent["action"] == "attended-calibration" and args.attended_confirmation != pilot_contract.CALIBRATION_RECOVERY:
                 raise FirmwareWorkflowError("Fresh calibration recovery clearance required")
+            if recovery_parent["action"] == "attended-array" and args.attended_confirmation != pilot_contract.ARRAY_RECOVERY:
+                raise FirmwareWorkflowError("Fresh array recovery clearance required")
             if recovery_parent["action"] == "attended-2019" and args.attended_confirmation != pilot_contract.RECOVER_2019:
                 raise FirmwareWorkflowError("Fresh standstill and inhibited-power confirmation required for 2019 recovery")
             if (recovery_parent["schema_name"] != SCHEMA_NAME or recovery_parent["action"] not in ("safe-pilot", "attended-2019", *pilot_contract.WATER96_ACTIONS)
@@ -2634,7 +2643,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                             "confirm standstill and physically inhibited motor power", "release SAFE"]
             if calibration:
                 sequence = ["candidate SAFE", "confirm 200 uL Water in slot 1, imager and automatic Home",
-                            "observe Home and verify pickup", "imager calibration only, no array",
+                            "observe Home and verify pickup",
+                            "imager calibration and one 96-well array with one Pause and Resume" if printing else "imager calibration only, no array",
                             "verify return then park", "disconnect and confirm unloaded, vented and inhibited", "release SAFE"]
             elif pickup:
                 sequence = ["candidate SAFE", "confirm ready for automatic Home", "observe Home and enter actual Water volume",
@@ -2940,7 +2950,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             observe_until = time.monotonic() + (expiry - datetime.now(timezone.utc)).total_seconds() + 60
         if calibration:
             print("Watch the operator terminal. Confirming 200 uL Water in slot 1 starts Home. Observe Y backoff. "
-                  "Check grip before imager calibration and return before park. No array printing.", flush=True)
+                  "Check grip before imager calibration and return before park. "
+                  + ("One 96-well array with automatic Pause and Resume." if printing else "No array printing."), flush=True)
         elif pickup:
             print("Watch the operator terminal. Confirming the fixture starts automatic Home. Observe Y backoff, "
                   "enter the actual volume and verify pickup and return in person. No dispensing.", flush=True)
@@ -3034,7 +3045,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             if (trial.get("status") != "passed" or trial.get("role") != water96_key.replace("_", "-")
                     or (calibration and not trial.get("experiment"))):
                 raise FirmwareWorkflowError(f"Missing {water96_key} verdict")
-            pilot_contract.check_pickup(trial.get("steps"), calibration=calibration)
+            if printing:
+                pilot_contract.check_array_receipt(trial)
+            else:
+                pilot_contract.check_pickup(trial.get("steps"), calibration=calibration)
         if pilot and report["status"] == "passed":
             pilot_contract.campaign_startup(remote_result, args.action, report["pilot_candidates"][0]["sha256"],
                                             production_service=bool(args.production_service_id))
@@ -3044,7 +3058,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(remote_result["failure"], file=sys.stderr)
         if water96:
             trial = remote_result.get(water96_key) or {}
-            label = "Water96 calibration" if calibration else "Water96 pickup" if pickup else "Water96"
+            label = "Water96 array" if printing else "Water96 calibration" if calibration else "Water96 pickup" if pickup else "Water96"
             print(f"{label} session: {report['status'].upper()}")
             print(f"App result: {trial.get('status', 'not started')}")
             if trial.get("error"):

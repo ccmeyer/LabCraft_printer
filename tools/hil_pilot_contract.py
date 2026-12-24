@@ -38,7 +38,8 @@ ATTENDED_2019 = "I authorize one attended Production 2019 on inhibited LC-001"
 ATTENDED_PRINT = "I authorize one attended printer head calibration and full array on LC-001"
 ATTENDED_PICKUP = "I authorize one attended Water96 setup, slot 1 pickup and return without dispensing on LC-001"
 ATTENDED_CALIBRATION = "I authorize one attended slot 1 Water96 pickup with 200 uL, imager calibration only, return and park without array printing on LC-001"
-WATER96_ACTIONS = ("attended-print", "attended-pickup", "attended-calibration")
+ATTENDED_ARRAY = "I authorize one attended slot 1 Water96 pickup with 200 uL, imager calibration, one 96-well array with Pause and Resume, return and park on LC-001"
+WATER96_ACTIONS = ("attended-print", "attended-pickup", "attended-calibration", "attended-array")
 # Water96 uses the tracked Production build from 2e30cb53. The grant also binds the exact app HEAD.
 PRINT_IMAGE = "ca226aafe54094f5095d28a4edf03cb4d195c02e604c0d8e9c47d669f7822da9"
 PRINT_CHECKOUT = "/home/labcraft/LabCraft_printer-dev"
@@ -47,6 +48,7 @@ PRINT_BINDING = "/home/labcraft/.config/LabCraft/operator-print-fe439433.json"
 PRINT_RECOVERY = "I confirm the head is unloaded, LC-001 is vented and stationary, Z is safe and motor power is inhibited for release recovery"
 PICKUP_RECOVERY = "I confirm the Water head is back in slot 1, the gripper is empty and clear, LC-001 is vented and stationary, Z is safe and motor power is inhibited for release recovery"
 CALIBRATION_RECOVERY = "I confirm calibration has stopped, the Water head is in slot 1, the gripper is empty and clear, LC-001 is vented and stationary, Z is safe and motor power is inhibited for release recovery"
+ARRAY_RECOVERY = "I confirm array printing has stopped, the Water head is in slot 1, the gripper is empty and clear, LC-001 is vented and stationary, Z is safe and motor power is inhibited for release recovery"
 ATTENDED_2002 = "I authorize one attended head-free 2002 on LC-001"
 ATTENDED_2104 = "I authorize one attended open-air 2104 on LC-001"
 LC001_UART = "/dev/ttyAMA0"
@@ -262,6 +264,7 @@ ATTENDED_FIXTURES = {
     "attended-print": ("attended_print_id", ATTENDED_PRINT),
     "attended-pickup": ("attended_pickup_id", ATTENDED_PICKUP),
     "attended-calibration": ("attended_calibration_id", ATTENDED_CALIBRATION),
+    "attended-array": ("attended_array_id", ATTENDED_ARRAY),
     "attended-2002": ("attended_2002_id", ATTENDED_2002),
     "attended-2019": ("attended_2019_id", ATTENDED_2019),
     "attended-2104": ("attended_2104_id", ATTENDED_2104),
@@ -306,6 +309,7 @@ def check_print_binding(request, image, release_commit, release_image):
 
 PICKUP_STEPS = ["homed", "prepared", "pickup_requested", "held", "returned", "complete"]
 CALIBRATION_STEPS = [*PICKUP_STEPS[:4], "calibrated", "returned", "parked", "complete"]
+ARRAY_STEPS = [*CALIBRATION_STEPS[:5], "printed", *CALIBRATION_STEPS[5:]]
 PICKUP_HOME = {"HELLO", "ENABLE_MOTORS", "HOME_Z", "HOME_XY", "HOME_PR_BOTH"}
 PICKUP_RACK = {"OPEN_GRIPPER", "CLOSE_GRIPPER", "ABSOLUTE_X", "ABSOLUTE_Y", "ABSOLUTE_Z", "ABSOLUTE_XY"}
 CALIBRATION_PAIRS = (
@@ -319,6 +323,9 @@ CALIBRATION_COMMANDS = {
     "SET_WIDTH_P", "SET_WIDTH_R", "ABSOLUTE_PRESSURE_P", "ABSOLUTE_PRESSURE_R",
     "CLOSE_GRIPPER", "WAIT", "RELATIVE_X", "RELATIVE_Y", "RELATIVE_Z",
 }.union(*CALIBRATION_PAIRS)
+ARRAY_ONCE = {"PAUSE", "RESUME", "CLOSE_GRIPPER"}.union(*CALIBRATION_PAIRS[1:])
+ARRAY_COMMANDS = ARRAY_ONCE | {"DISPENSE", "WAIT"} | (PICKUP_RACK - {"OPEN_GRIPPER"})
+ARRAY_EVIDENCE = ("credits", "pauses", "resumes", "paused_credits", "total_droplets", "trace_sha256")
 
 
 def _check_imager_measurement(row, capture):
@@ -333,12 +340,14 @@ def _check_imager_measurement(row, capture):
         raise ValueError("Missing physical imager calibration evidence")
 
 
-def check_pickup(steps, *, complete=True, calibration=False):
+def check_pickup(steps, *, complete=True, calibration=False, printing=False):
     """Validate the same ordered observations at the operator window and both supervisors."""
     if not isinstance(steps, list) or not steps or not all(isinstance(row, dict) for row in steps):
         raise ValueError("Missing pickup evidence")
     stages = [row.get("stage") for row in steps]
-    expected = CALIBRATION_STEPS if calibration else PICKUP_STEPS
+    if printing and not calibration:
+        raise ValueError("Water96 array requires imager calibration")
+    expected = ARRAY_STEPS if printing else CALIBRATION_STEPS if calibration else PICKUP_STEPS
     if not complete and stages == PICKUP_STEPS[:3] + ["refused"]:
         if not steps[-1].get("reason"):
             raise ValueError("Missing pickup refusal reason")
@@ -364,7 +373,7 @@ def check_pickup(steps, *, complete=True, calibration=False):
             raise ValueError("Missing or failed pickup command guard")
         writes = guard.get("writes")
         settled = (["load", "unload"] if stage in ("returned", "parked", "complete")
-                   else ["load"] if stage in ("held", "calibrated") else [])
+                   else ["load"] if stage in ("held", "calibrated", "printed") else [])
         required = PICKUP_HOME | ({"OPEN_GRIPPER", "CLOSE_GRIPPER"} if settled else set())
         allowed = PICKUP_HOME | (PICKUP_RACK if settled else set())
         if calibration:
@@ -381,6 +390,8 @@ def check_pickup(steps, *, complete=True, calibration=False):
                 allowed.update(CALIBRATION_COMMANDS)
                 required.add("SET_IMAGE_DROPLETS")
                 required.update(*CALIBRATION_PAIRS)
+            if printing and stage in ("printed", "returned", "parked", "complete"):
+                allowed.update(ARRAY_COMMANDS)
         if stage == "complete":
             required.add("GOODBYE")
             allowed.add("GOODBYE")
@@ -397,6 +408,15 @@ def check_pickup(steps, *, complete=True, calibration=False):
                     raise ValueError("Gripper opened before the return")
                 if any(writes[start] != writes[stop] for start, stop in CALIBRATION_PAIRS):
                     raise ValueError("Unclosed camera, regulator or print profile")
+            if stage == "printed":
+                measured = steps[stages.index("calibrated")]
+                totals = dict(credits=96, pauses=1, resumes=1, total_droplets=96 * measured["drops_per_well"])
+                if (not changed <= ARRAY_COMMANDS or writes.get("DISPENSE") != 96
+                        or any(writes.get(k, 0) != previous.get(k, 0) + 1 for k in ARRAY_ONCE)
+                        or any(type(row.get(k)) is not int or row[k] != n for k, n in totals.items())
+                        or type(row.get("paused_credits")) is not int or not 0 < row["paused_credits"] < 96
+                        or not isinstance(row.get("trace_sha256"), str) or not re.fullmatch("[0-9a-f]{64}", row["trace_sha256"])):
+                    raise ValueError("Unverified Water96 array commands, credits or Pause and Resume")
             if stage == "returned" and not changed <= PICKUP_RACK:
                 raise ValueError("Unexpected calibration command during return")
             if stage == "parked":
@@ -411,6 +431,32 @@ def check_pickup(steps, *, complete=True, calibration=False):
             if stage == "complete" and changed != {"GOODBYE"}:
                 raise ValueError("Expected shutdown after park")
         previous = writes
+
+
+def check_array_receipt(result):
+    """Compare the admitted pass with the replay and experiment reopened after exit."""
+    steps = result.get("steps")
+    check_pickup(steps, calibration=True, printing=True)
+    stages = {row["stage"]: row for row in steps}
+    measured, printed = stages["calibrated"], stages["printed"]
+    replay, experiment = result.get("water96"), result.get("experiment")
+    if (result.get("status") != "passed" or not isinstance(replay, dict) or not isinstance(experiment, dict)
+            or replay.get("status") != "passed" or replay.get("check") != "water96-array-v1"
+            or not isinstance(experiment.get("experiment"), str) or not experiment["experiment"]
+            or replay.get("experiment") != experiment["experiment"]
+            or replay.get("head") != measured["head_id"] or replay.get("measured_nL") != measured["measured_nl"]
+            or any(row.get("plan_id") != measured["plan_id"] or row.get("planned_wells") != 96
+                   or row.get("calibration_records") != [measured["calibration_id"]]
+                   or not isinstance(row.get("sha256"), dict) for row in (experiment, replay))):
+        raise ValueError("Water96 replay differs from the calibrated experiment")
+    for name in ("experiment_design.json", "execution_plan.json", "execution_calibrations.json", "progress.json"):
+        digest = experiment["sha256"].get(name)
+        if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest) or replay["sha256"].get(name) != digest:
+            raise ValueError("Water96 replay differs from the completed files")
+    targets = {f"{r}{c}": measured["drops_per_well"] for r in "ABCDEFGHIJKLMNOP" for c in range(1, 7)}
+    if (replay.get("droplets") != targets or any(type(n) is not int for n in replay["droplets"].values())
+            or any(type(replay.get(k)) is not type(printed[k]) or replay[k] != printed[k] for k in ARRAY_EVIDENCE)):
+        raise ValueError("Water96 replay differs from the admitted print")
 
 
 def fixture_grant(action, request, *, preview=False):
