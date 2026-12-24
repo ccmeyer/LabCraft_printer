@@ -1,8 +1,11 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
+
 import Machine_FreeRTOS as mfr
 from Controller import Controller
+from test_regulator_motion_recovery import machine
 
 
 def test_machine_home_request_invalidates_old_home_until_final_handler(qapp, test_profile):
@@ -12,7 +15,7 @@ def test_machine_home_request_invalidates_old_home_until_final_handler(qapp, tes
     completed = []
     machine.homing_completed.connect(lambda: completed.append(True))
 
-    machine.home_motors()
+    assert machine.home_motors() is True
 
     assert machine.homed is False
     assert machine.location == "Unknown"
@@ -22,6 +25,7 @@ def test_machine_home_request_invalidates_old_home_until_final_handler(qapp, tes
         "HOME_XY",
         "HOME_PR_BOTH",
     ]
+    assert all(command.param3 == 1000 for command in commands)
     assert commands[0].handler is None
     assert commands[1].handler is None
     assert commands[2].handler == machine.home_motor_handler
@@ -32,6 +36,23 @@ def test_machine_home_request_invalidates_old_home_until_final_handler(qapp, tes
     assert machine.homed is True
     assert machine.location == "Home"
     assert completed == [True]
+
+
+@pytest.mark.parametrize("refused", ["HOME_Z", "HOME_XY", "HOME_PR_BOTH"])
+def test_refused_home_leaves_no_partial_motion(machine, refused):
+    machine.homed = True
+    machine.enable_motors()
+    queue = machine.command_queue
+    previous = list(queue.queue), queue.command_number
+    machine._write_frame.reset_mock()
+    enqueue = machine.add_command_to_queue
+    machine.add_command_to_queue = lambda kind, *a, **kw: (
+        False if kind == refused else enqueue(kind, *a, **kw)
+    )
+    assert machine.home_motors() is False
+    assert not machine.homed
+    assert (list(queue.queue), queue.command_number) == previous
+    machine._write_frame.assert_not_called()
 
 
 def test_controller_invalidates_model_before_queuing_home():
