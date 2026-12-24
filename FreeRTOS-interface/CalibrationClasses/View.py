@@ -597,6 +597,8 @@ class PrinterHeadCleaningDialog(QtWidgets.QDialog):
         if self._cleanup_done:
             return
         self._cleanup_done = True
+        # Invalidate both late motion callbacks and UI updates already queued in Qt.
+        self._move_token += 1
         self._completion_observed_token = None
         self._monitor_timer.stop()
         releaser = getattr(

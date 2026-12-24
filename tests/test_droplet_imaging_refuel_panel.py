@@ -553,6 +553,54 @@ def test_head_cleaning_cancel_then_round_trip_restores_exact_position(monkeypatc
     )
 
 
+def test_head_cleaning_late_loading_callback_after_parent_teardown_is_inert(monkeypatch, qapp):
+    dialog, _refuel_model, controller = _build_droplet_dialog(monkeypatch, qapp)
+    controller.move_to_location = Mock(return_value=True)
+    dialog.printer_head_cleaning_button.click()
+    cleaning = dialog._printer_head_cleaning_dialog
+    cleaning.move_to_loading_button.click()
+    complete = controller.move_to_location.call_args.kwargs["on_complete"]
+
+    dialog.deactivate_session()
+    assert dialog._printer_head_cleaning_dialog is None
+    assert not cleaning._monitor_timer.isActive()
+    controller.release_printer_head_cleaning_checkpoint.assert_called_once_with(
+        cleaning.return_checkpoint_id
+    )
+
+    complete()
+    qapp.processEvents()
+    assert cleaning.phase != PrinterHeadCleaningDialog.PHASE_AT_LOADING
+    controller.return_to_printer_head_cleaning_checkpoint.assert_not_called()
+    controller.start_read_camera.assert_called_once_with()
+
+
+def test_head_cleaning_deferred_return_does_not_finish_after_parent_teardown(monkeypatch, qapp):
+    dialog, _refuel_model, controller = _build_droplet_dialog(monkeypatch, qapp)
+    controller.move_to_location = Mock(return_value=True)
+    dialog.printer_head_cleaning_button.click()
+    cleaning = dialog._printer_head_cleaning_dialog
+    cleaning._confirm_clear_to_return = Mock(return_value=True)
+    cleaning.move_to_loading_button.click()
+    controller.move_to_location.call_args.kwargs["on_complete"]()
+    qapp.processEvents()
+    cleaning.return_button.click()
+    assert cleaning.phase == PrinterHeadCleaningDialog.PHASE_RETURNING
+    finished = []
+    cleaning.finished.connect(finished.append)
+
+    # Completion has arrived, but its deferred UI update has not run yet.
+    controller.move_to_location.call_args.kwargs["on_complete"]()
+    dialog.deactivate_session()
+    qapp.processEvents()
+
+    assert finished == [QtWidgets.QDialog.Rejected]
+    controller.release_printer_head_cleaning_checkpoint.assert_called_once_with(
+        cleaning.return_checkpoint_id
+    )
+    controller.start_read_camera.assert_called_once_with()
+
+
 def test_head_cleaning_completion_callback_wins_idle_monitor_race(monkeypatch, qapp):
     dialog, _refuel_model, controller = _build_droplet_dialog(monkeypatch, qapp)
     moves = []
