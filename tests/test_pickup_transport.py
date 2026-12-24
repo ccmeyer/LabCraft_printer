@@ -154,6 +154,22 @@ def test_short_write_is_not_success(pickup):
     assert not t.b.pickup_evidence()["settled"]
 
 
+@pytest.mark.parametrize("stopped", [False, True])
+def test_no_external_hardware_worker_in_pickup_window(pickup, stopped):
+    c = pickup.c
+    if stopped:
+        pickup.b.stop_pickup("cancelled")
+    # Refuse before any worker import, validation or access to a second port.
+    c.is_qualification_running = Mock(side_effect=AssertionError("reached qualification worker setup"))
+    assert c.start_qualification_run({}) is False
+    assert c.start_regulator_calibration_run({}) is False
+    assert c.start_regulator_calibration_batch({}) is False
+    assert c.start_regulator_calibration_sweep({}) is False
+    assert len(c.error_occurred_signal.calls) == 4
+    assert all("pickup" in str(message).lower() for message in c.error_occurred_signal.calls)
+    assert not pickup.s.writes
+
+
 def test_stop_during_withdrawal_keeps_the_hold(pickup):
     t = pickup
     home(t)

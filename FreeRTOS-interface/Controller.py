@@ -520,6 +520,15 @@ class Controller(QObject):
             )
             self.error_occurred_signal.emit("Configuration Recovery Required", message)
             return message
+        # Service workers can open a separate port outside the command queue.
+        # Keep this restriction for the entire lifetime of the admitted app.
+        if (getattr(getattr(self, "machine", None), "pickup_restricted", False) is True
+                and action not in configuration_shutdown_actions
+                and action not in ("machine connection", "serial port enumeration",
+                                   "experimental balance disconnection")):
+            message = f"Water96 pickup does not permit {action}."
+            self.error_occurred_signal.emit("Pickup only", message)
+            return message
         runtime_context = getattr(
             self,
             "runtime_context",
@@ -4275,7 +4284,7 @@ class Controller(QObject):
         self._pending_reset_print_settings_restore = None
         # A benign startup report can reopen HELLO. Pickup has no authority
         # to reapply pulse widths or pressure settings on that connection.
-        if getattr(getattr(self, "machine", None), "_pickup_guard", None) is not None:
+        if getattr(getattr(self, "machine", None), "pickup_restricted", False) is True:
             return False
         commands = [
             ("print_pulse_width_us", self.set_print_pulse_width),

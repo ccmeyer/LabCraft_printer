@@ -4985,6 +4985,10 @@ class Machine(QObject):
 
     _pickup_guard = None
 
+    @property
+    def pickup_restricted(self):
+        return self._pickup_guard is not None
+
     def restrict_to_pickup(self, must_stop):
         """Bind before Connect. Resetting the connection cannot widen the session."""
         if (self._pickup_guard is not None or self._ever_transport_ready or self.ser is not None
