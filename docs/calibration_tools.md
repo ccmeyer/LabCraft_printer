@@ -13,7 +13,7 @@ App workflow:
 1. Connect the machine, enable motors, and confirm saved `home` and `camera` locations are valid.
 2. Open the main-window `Calibrations` tab.
 3. Select `Start Guided Optics Calibration` and confirm the imager area is clear.
-4. The wizard homes the machine, opens the gripper, prompts for micrometer insertion, closes the gripper, prompts for waste-holder removal, moves to camera X/Y at home Z, and then stops at `camera.Z - 1000`.
+4. Wait for Home to finish and the gripper to open. If Home is refused or interrupted, the wizard stops before opening. Insert the micrometer only when prompted. The wizard closes the gripper, prompts for waste-holder removal, moves to camera X/Y at the post-homing height and stops at `camera.Z - 1000`.
 5. If the micrometer is not lined up with the imager entry, choose the manual-alignment branch and jog with the dialog controls. The wizard blocks Z jogging below the guarded approach height and never commands final camera Z.
 6. When the service-mode imager opens to the `Optics` tab, manually jog/focus as needed.
 7. Keep `Division size` at `10.0 um` unless your micrometer differs.

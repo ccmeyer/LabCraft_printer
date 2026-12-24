@@ -3654,6 +3654,7 @@ class OpticsCalibrationApproachWizardDialog(QtWidgets.QDialog):
         self._disconnect_step_size_signal()
 
     def done(self, result):
+        # A close request during motion is ignored. Keep listening until the dialog exits.
         self._cleanup_signal_connections()
         super().done(result)
 
@@ -3662,10 +3663,6 @@ class OpticsCalibrationApproachWizardDialog(QtWidgets.QDialog):
             self._set_status("Motion in progress.", "Pause the machine if needed. Cancel is available between steps.", "red")
             return
         super().reject()
-
-    def closeEvent(self, event):
-        self._cleanup_signal_connections()
-        super().closeEvent(event)
 
 
 class PressurePlotBox(QtWidgets.QGroupBox):

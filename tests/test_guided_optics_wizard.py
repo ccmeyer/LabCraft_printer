@@ -141,9 +141,13 @@ def test_guided_open_requires_this_home_to_complete(machine, outcome):
     machine._clear_unconfirmed = outcome == "refused"
     queue = machine.command_queue
     dialog = OpticsCalibrationApproachWizardDialog(_WizardMainWindow([]), model, controller)
+    dialog.show()
     dialog.primary_button.click()
     steps = [] if outcome == "refused" else ["HOME_Z", "HOME_XY", "HOME_PR_BOTH"]
     assert [c.command_type for c in queue.queue] == steps
+    if steps:
+        # Closing during motion is ignored. The visible dialog must still receive signals.
+        assert not dialog.close() and dialog.isVisible()
     if outcome == "interrupted":
         controller._emit_machine_workflow_interrupted("transport_fault")
     if outcome != "completed":
@@ -156,6 +160,7 @@ def test_guided_open_requires_this_home_to_complete(machine, outcome):
         model.machine_model.handle_home_complete()
     model.machine_model.home_status_signal.emit()
     assert [c.command_type for c in queue.queue] == (["OPEN_GRIPPER"] if outcome == "completed" else [])
+    dialog.done(0)
 
 
 def test_guided_wizard_happy_path_queues_guarded_sequence(qapp):
