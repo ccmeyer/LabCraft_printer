@@ -95,9 +95,15 @@ def _historical_updater(tag: str) -> str:
     ).stdout
 
 
+def _publish_origin(author: Path) -> Path:
+    """Provide a real Git fetch source without a local server process."""
+    origin = author.parent / "origin.bundle"
+    _git(author, "bundle", "create", str(origin), "main", "--tags")
+    return origin
+
+
 def _build_world(tmp_path: Path, source_version: str) -> tuple[Path, str, bytes, bytes]:
     author = tmp_path / "author"
-    origin = tmp_path / "origin.git"
     machine = tmp_path / "machine"
     author.mkdir()
     _git(author, "init", "-b", "main")
@@ -118,8 +124,8 @@ def _build_world(tmp_path: Path, source_version: str) -> tuple[Path, str, bytes,
     _git(author, "add", ".")
     _git(author, "commit", "-m", f"synthetic source {source_version}")
 
-    _run(["git", "clone", "--bare", str(author), str(origin)], cwd=tmp_path)
-    _run(["git", "clone", str(origin), str(machine)], cwd=tmp_path)
+    origin = _publish_origin(author)
+    _run(["git", "clone", "-b", "main", str(origin), str(machine)], cwd=tmp_path)
 
     (tools_dir / "update_and_restart.py").write_bytes(CURRENT_UPDATER.read_bytes())
     (author / "VERSION").write_text(BRIDGE_VERSION + "\n", encoding="utf-8")
@@ -150,7 +156,7 @@ def _build_world(tmp_path: Path, source_version: str) -> tuple[Path, str, bytes,
     _git(author, "add", ".")
     _git(author, "commit", "-m", "synthetic post-bridge rc12")
     _git(author, "tag", "-a", FUTURE_VERSION, "-m", "Synthetic future rc12")
-    _run(["git", "push", str(origin), "main", "--tags"], cwd=author)
+    _publish_origin(author)
 
     bundle = b"synthetic legacy offline bundle\x00\r\n"
     nested = b'{"bundle":"preserve-only"}\r\n'

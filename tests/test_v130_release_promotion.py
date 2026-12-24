@@ -52,7 +52,7 @@ def test_immutable_clients_resolve_final_stable_or_existing_rc_bridge(tmp_path, 
     legacy._git(author, "commit", "-m", "Owned final stable qualification target")
     final_commit = legacy._git(author, "rev-parse", "HEAD")
     legacy._git(author, "tag", "-a", stable_version, "-m", "Owned synthetic final tag")
-    legacy._run(["git", "push", str(tmp_path / "origin.git"), "main", "--tags"], cwd=author)
+    legacy._publish_origin(author)
     write_candidate(machine / "local", custom_camera=True,
                     cohort="v1.2.0-rc.6" if source_version == "v1.2.0" else source_version)
     before = _inventory(machine / "local")
