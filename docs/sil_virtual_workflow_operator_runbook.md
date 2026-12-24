@@ -31,6 +31,46 @@ Listing, dry-run planning, and changed-source recommendations never start a
 workflow. A plan's `execution_authorized: false` means it is descriptive; only
 an explicit non-dry-run selector starts children.
 
+## Reading array status in the running app
+
+[ArrayDriver](../tools/virtual_workflows/page_drivers.py) exercises the
+ordinary Start Array and Pause controls in simulation. Its `inspect_status()`
+and the [admitted operator app](../tools/operator_print.py) can read the
+same [snapshot](../tools/virtual_workflows/array_status.py). Call
+`snapshot(components)` on the Qt thread with the existing
+`ApplicationComponents`. It needs no simulator, event pumping, disk reads
+or additional connection.
+
+[Exercise the controls](../tests/test_virtual_workflow_array_status.py)
+with the existing four-well Water fixture.
+
+```powershell
+.\tools\run_worktree_tests.ps1 -PytestArgs @(
+    '-q', '--run-sil-lifecycle', 'tests/test_virtual_workflow_array_status.py'
+)
+```
+
+Expect one completed well when B1 starts, then two after **Keep Paused**
+and B1 settlement. The controller can still say `running`. Read `paused`
+for the UI, `transport_paused` for the last board report and
+`operator_pause_held` for the local dispatch hold. The hold may outlast
+the Resume click. A transport without a local hold indicator reports
+`null` for that field. Disconnected counters also read `null`.
+`loaded_array` follows the loaded stock and resets to `no_head` after
+return. Use [receipt replay](execution_plan_v1.md#checking-a-complete-pass-offline)
+to verify saved counts.
+
+**Boundary for attended use.** The [workflow harness](../tools/virtual_workflows/harness.py)
+owns a simulated session and its drivers can answer modal prompts. Keep
+those helpers in simulation. For a future attended pilot, use the existing
+session owner and the already admitted Qt window. Start with a single
+pre-agreed Pause during a tracked dispense. Observe settlement and the
+hold before deliberate Resume. Stop automation on stale or conflicting
+state, unexpected dialogs, faults or revocation. Leave the app's recovery
+controls and evidence intact. Keep the [physical checks](application_restructuring.md#water96-evidence-m41)
+with the operator, including travel and plate clearance, grip, actual
+calibration and deposition, head return and safe restoration.
+
 ## Choosing a manual lane
 
 For a local change to pickup, Pause, disconnect or delivery review, start

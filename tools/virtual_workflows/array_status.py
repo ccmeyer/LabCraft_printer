@@ -1,0 +1,41 @@
+"""Read the existing array controls on the Qt thread without pumping events.
+
+No QtTest, simulation runtime or hardware dependencies. The values are the
+app's current view, including the last received counters, never a motion
+permit or proof that a dispense reached its well.
+"""
+
+
+def _button(button):
+    return {"text": str(button.text()), "enabled": bool(button.isEnabled()), "visible": bool(button.isVisible())}
+
+
+def read_control(components):
+    controller = components.controller
+    progress = getattr(controller, "get_loaded_array_control_state", None)
+    return {
+        **_button(components.view.well_plate_widget.start_print_array_button),
+        "array_state": str(controller.get_array_run_state()),
+        "loaded_array": dict(progress() or {}) if callable(progress) else {},
+    }
+
+
+def snapshot(components):
+    """Read an ApplicationComponents or workflow context in one event turn."""
+    model = components.model.machine_model
+    connected = model.is_connected()
+    pause = components.controller.get_array_pause_action_state()
+    return {
+        **read_control(components),
+        "pause_button": _button(components.view.connection_widget.pause_machine_button),
+        "connected": connected,
+        "paused": model.paused,
+        # The app may issue Resume before the board confirms and releases dispatch.
+        "operator_pause_held": getattr(components.machine, "operator_pause_held", None),
+        "transport_paused": model.transport_paused if connected else None,
+        "last_completed_command_num": model.last_completed_command_num if connected else None,
+        "last_retired_command_num": model.last_retired_command_num if connected else None,
+        "command_depth": model.command_depth if connected else None,
+        "soft_stop_phase": pause["soft_stop_phase"],
+        "watermark_uncertain": pause["watermark_uncertain"],
+    }
