@@ -127,6 +127,15 @@ def check_completion(last, parked):
             and not after.last_dispense, "Changed progress at park")
 
 
+def expected_frame(command, sequence=0, p1=0, p2=0, p3=0):
+    """Compare against the Production wire format independently of the app encoder."""
+    from ... import run_selftest
+    from ..gripper_refresh_production import _command_tlvs
+
+    code = {"DISPENSE": 0x22, "PAUSE": 0xF0, "RESUME": run_selftest.CMD_RESUME}[command]
+    return run_selftest.build_control(code, sequence & 0xff, sequence, _command_tlvs(p1, p2, p3))
+
+
 def verify_pass_credits(initial, dispatches, reopened, *, session, frequency_hz, truncated):
     """Check a fresh, single-stock pass against its calibrated plan in dispatch order.
 
@@ -134,7 +143,6 @@ def verify_pass_credits(initial, dispatches, reopened, *, session, frequency_hz,
     progress save. Repeated status receipts belong to that dispatch. This check
     cannot establish transport continuity, motion or physical deposition.
     """
-    import Machine_FreeRTOS as mcu
     from DispenseResult import MAX_ARRAY_PAIRS
 
     require(truncated is False and type(session) is int and 0 < session < 2**32
@@ -165,8 +173,8 @@ def verify_pass_credits(initial, dispatches, reopened, *, session, frequency_hz,
                 and type(intent.command_seq32) is int and sequence < intent.command_seq32 < 2**32,
                 "Unexpected well, session or sequence")
         sequence = intent.command_seq32
-        require(frame == mcu.build_frame(mcu.CMD_MAP["DISPENSE"], sequence,
-                                         p1=target, p2=frequency_hz, p3=session), "Wrong DISPENSE frame")
+        require(frame == expected_frame("DISPENSE", sequence, target, frequency_hz, session),
+                "Wrong DISPENSE frame")
         require(dispatch.receipts and all(type(raw) is bytes for raw in dispatch.receipts),
                 "Missing raw dispense receipt")
         well = dispatch.replay().observed

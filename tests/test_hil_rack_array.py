@@ -1,5 +1,9 @@
 """Water rehearsals through Qt and captured serial, from slot 1 back to slot 1."""
 
+import json
+from pathlib import Path
+import shutil
+
 import pytest
 
 import Machine_FreeRTOS as mfr
@@ -211,7 +215,8 @@ def test_water96_serial_credits(rack_app, qtbot, tmp_path, experiment_model_fact
     from test_array_positioning import launch_for_stock
     from test_execution_two_stock_workflow import _reload
     from test_import_apply_transaction import calibrate_water96, import_water96
-    from tools.qualification.hil.tracked import verify_pass_credits
+    from tools.qualification.hil.pass_capture import attach_capture
+    from tools.qualification.hil.water96_replay import replay_water96
 
     imported = import_water96(rack_app, qtbot, tmp_path)
     source = rack_app[0].model.experiment_model
@@ -223,12 +228,14 @@ def test_water96_serial_credits(rack_app, qtbot, tmp_path, experiment_model_fact
     run.mm.print_pulse_width = 1800
     run.head.target_droplet_volume = stock.effective_volume_nL
     load_water(run)
-    initial = snapshot(experiment)
+    trace = tmp_path / "water96.jsonl"
+    capture = attach_capture(controller, trace)
+    request.addfinalizer(capture.close)
     controller.print_array(evap_plate_dock_confirmed=True)
     assert controller.get_array_run_state() == "running", controller.error_occurred_signal.calls
     while run.queue:
         paused = len(run.credits) == 47 and run.queue[0].command_type == "DISPENSE"
-        run.retire(pause=paused)
+        run.retire(pause=paused, duplicate=run.queue[0].command_type == "DISPENSE")
         if paused:
             assert len(run.credits) == 48 and not run.queue
             expected = run.wire.writes + list(expected_frames([("RESUME", 0, 0, 0)]))
@@ -239,10 +246,90 @@ def test_water96_serial_credits(rack_app, qtbot, tmp_path, experiment_model_fact
     run.click()
     run.drain()
     run.inventory(False)
+    capture.close()
+    assert capture.error is None
     _, reopened = _open(experiment_model_factory, experiment)
-    observed = verify_pass_credits(initial, run.tracked_dispatches(), snapshot(reopened),
-                                   session=123, frequency_hz=20, truncated=False)
-    assert len(observed) == 96 and sum(w.added for w in observed) == 480
+    folder = Path(reopened.experiment_dir_path)
+    result = replay_water96(trace, folder)
+    assert result["pauses"] == result["resumes"] == 1
+    assert result["plan_id"] == reopened.get_execution_plan_snapshot().plan_id
+    assert result["credits"] == result["planned_wells"] == 96 and result["total_droplets"] == 480
+    assert result["droplets"] == {well: count for (well, _, count), _ in run.credits}
+    assert (result["session"], result["frequency_hz"], result["measured_nL"]) == (123, 20, 18)
+
+    # Compare the passive recorder to the independent memory-only peer.
+    rows = [json.loads(line) for line in trace.read_bytes().splitlines()]
+    assert [bytes.fromhex(r["frame"]) for r in rows if r["kind"] == "send"] == [
+        frame for frame, _ in run.dispatches]
+    assert [bytes.fromhex(r["raw"]) for r in rows if r["kind"] == "receipt"] == [
+        raw for raw in run.receipts for _ in range(2)]
+    # Replay only edited copies. Preserve the original trace and experiment for standalone checks.
+    altered = tmp_path / "altered.jsonl"
+
+    def reject(events, message):
+        with altered.open("wb") as stream:
+            for index, event in enumerate(events):
+                stream.write((json.dumps(dict(event, index=index)) + "\n").encode())
+        with pytest.raises(ValueError, match=message):
+            replay_water96(altered, folder)
+
+    start, end = rows[0], rows[-1]
+    send, receipt, credit, completed = (
+        next(row for row in rows if row["kind"] == kind) for kind in ("send", "receipt", "credit", "completed")
+    )
+    control = next(row for row in rows if row["kind"] == "control")
+    reject(rows[:-1], "end of capture")
+    reject([start, completed, control, end], "pause or resume")
+    reject([start, send, receipt, credit, completed, dict(receipt, raw=run.receipts[1].hex()), end],
+           "late receipt")
+    reject([start, send, credit, end], "retirement")
+    reject([start, send, dict(receipt, counters=[0] * 4), credit, end], "retirement")
+    reject([start, send, receipt, credit, credit, end], "retirement")
+    reject([start, send, receipt, credit, dict(receipt, raw=run.receipts[1].hex()), end], "late receipt")
+    reject([start, send, receipt, credit, dict(completed, snapshot=credit["snapshot"]), end],
+           "reopened experiment")
+    reject([start, dict(send, frame=run.dispatches[1][0].hex()), receipt, credit, completed, end],
+           "Wrong DISPENSE frame")
+
+    copy = shutil.copytree(folder, tmp_path / "wrong-head")
+    sidecar = copy / "execution_calibrations.json"
+    data = json.loads(sidecar.read_bytes())
+    data["records"][stock.calibration_record_key]["printer_head_id"] = "another-head"
+    sidecar.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="[Cc]alibration"):
+        replay_water96(trace, copy)
+
+
+def test_offline_frame_check_preserves_full_sequence():
+    from tools.qualification.hil.tracked import expected_frame
+
+    assert expected_frame("DISPENSE", 0x12345678, 7, 23, 0xabcdef01) == mfr.build_frame(
+        mfr.CMD_MAP["DISPENSE"], 0x12345678, p1=7, p2=23, p3=0xabcdef01)
+
+
+def test_interrupted_capture_cannot_confirm_print(rack_run, tmp_path):
+    from tools.qualification.hil.pass_capture import attach_capture
+    from tools.qualification.hil.water96_replay import replay_water96
+
+    run = rack_run
+    load_water(run)
+    trace = tmp_path / "interrupted.jsonl"
+    capture = attach_capture(run.controller, trace)
+    try:
+        run.controller.print_array(evap_plate_dock_confirmed=True)
+        while len(run.dispatches) < 2:
+            run.retire()
+        run.board._block_dispatch_for_disconnect()
+        run.board.pump_send_queue()
+    finally:
+        capture.close()
+    assert capture.error is None and len(run.credits) == 1
+    assert [json.loads(line)["kind"] for line in trace.read_bytes().splitlines()] == [
+        "initial", "send", "receipt", "credit", "send", "end"]
+    before = snapshot(run.experiment)
+    with pytest.raises(ValueError, match="Interrupted"):
+        replay_water96(trace, Path(run.experiment.experiment_dir_path))
+    assert snapshot(run.experiment) == before
 
 
 def active_dispense(array, well):

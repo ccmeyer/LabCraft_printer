@@ -32,6 +32,9 @@ def main():
     for mode in ("preview-session", "simulate-session"):
         modes.add_parser(mode).add_argument("profile", choices=PROFILES)
     modes.add_parser("replay-session").add_argument("folder", type=Path)
+    water = modes.add_parser("replay-water96", help="check recorded Water96 credits against the saved experiment")
+    water.add_argument("trace", type=Path)
+    water.add_argument("experiment", type=Path)
     modes.add_parser("preview-qualification")
     modes.add_parser("simulate-qualification")
     modes.add_parser("replay-qualification").add_argument("folder", type=Path)
@@ -41,6 +44,15 @@ def main():
     v5.add_argument("case", choices=ORDER)
     v5.add_argument("folder", type=Path)
     args = parser.parse_args()
+    if args.mode == "replay-water96":
+        from .water96_replay import replay_water96
+        try:
+            result = replay_water96(args.trace, args.experiment)
+        except ValueError as exc:
+            print(json.dumps(dict(status="failed", error=str(exc))))
+            return 1
+        print(json.dumps(result, indent=2, allow_nan=False))
+        return 0
     if args.mode in ("preview-v5", "replay-v5"):
         from . import candidate
         try:
