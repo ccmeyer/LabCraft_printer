@@ -6,6 +6,7 @@ from PySide6.QtCore import QEvent, QObject, QTimer, Qt
 from PySide6.QtGui import QInputEvent
 from PySide6.QtWidgets import QDialog, QLabel, QMessageBox, QPushButton, QWidget
 
+from ExecutionPlanRevision import build_locked_revision
 from MotionPositionContract import canonicalize_position
 from rack_box import VolumeDialog
 from tools.hil_pilot_contract import LC001_UART
@@ -42,6 +43,7 @@ class _Pickup(QObject):
         self.calibration = calibration
         self.calibration_dialog = self.gripper_prompt = None
         self.calibrating = self.applying_calibration = self.advancing = False
+        self.awaiting_calibration_lock = False
         self.dialog = self.problem = self.plan = self.epoch = None
         self.volume = self.session = None
         self.volume_requested = self.custody = False
@@ -194,6 +196,14 @@ class _Pickup(QObject):
                      and self.model.get_motion_trust_epoch() == self.epoch, "Lost Home")
         if self.plan:
             current = self.experiment.get_execution_plan_snapshot()
+            # A real result-producing sweep durably locks the design before Apply.
+            if self.awaiting_calibration_lock and current is not self.plan:
+                _require(self.calibrating and self.plan is self.original_plan and current
+                         and current == build_locked_revision(self.plan, reason="calibration_started",
+                                                              timestamp_utc=current.locked_at_utc),
+                         "Unexpected calibration lock")
+                self.plan = current
+                self.awaiting_calibration_lock = False
             _require(self.view.model.experiment_model is self.experiment
                      and (current is self.plan or (self.calibrating and self.applying_calibration))
                      and current and current.plan_id == self.original_plan.plan_id

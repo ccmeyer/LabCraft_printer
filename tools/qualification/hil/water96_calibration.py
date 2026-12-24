@@ -251,6 +251,7 @@ def calibrate_head(session):
         before = {dialog._summary_row_fingerprint(dialog.summary_table_model.raw_row_at(i))
                   for i in range(dialog.summary_table_model.rowCount())}
         starting = True
+        session.awaiting_calibration_lock = not session.simulation
         yield from click_in_imager(dialog.calibrate_all_button)
         starting = False
         run_id = None
@@ -266,7 +267,8 @@ def calibrate_head(session):
             # The session starts after the asynchronous gripper preamble and can
             # end before the final refresh. Bind selection to the observed sweep.
             runs = {run for run, pressure in frames}
-            _require(state.get("status_message") == "Droplet calibration sequence completed."
+            _require(not session.awaiting_calibration_lock
+                     and state.get("status_message") == "Droplet calibration sequence completed."
                      and len(runs) == 1, "Droplet characterization incomplete")
             run_id, = runs
         yield from session.wait(session.idle, "imaging completion")

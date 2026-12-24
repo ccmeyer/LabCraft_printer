@@ -235,7 +235,7 @@ def test_attended_pickup_uses_app_controls(rack_app, qtbot, monkeypatch, stop):
 
 
 @pytest.mark.sil_lifecycle
-@pytest.mark.parametrize("fault", [None, "changed head", "unsafe return", "park refused", "stale park"])
+@pytest.mark.parametrize("fault", [None, "changed head", "wrong lock", "unsafe return", "park refused", "stale park"])
 def test_calibration_uses_supplied_volume_and_parks_after_verified_return(rack_app, qtbot, monkeypatch, fault):
     """Isolate the two saved moves and custody decisions from camera processing."""
     from tests.test_execution_two_stock_workflow import _apply
@@ -272,6 +272,12 @@ def test_calibration_uses_supplied_volume_and_parks_after_verified_return(rack_a
         if fault == "changed head":
             session.head.printer_head_id = "other"
             yield
+        # The hardware sweep locks the plan before any results are applied.
+        session.awaiting_calibration_lock = True
+        session.experiment.lock_execution_plan("printing_started" if fault == "wrong lock" else "calibration_started")
+        yield
+        assert session.plan is session.experiment.get_execution_plan_snapshot()
+        assert not session.awaiting_calibration_lock
         session.applying_calibration = True
         _apply(session.experiment, session.plan.stocks[0], 10.0, printer_head=session.head)
         yield
@@ -323,8 +329,10 @@ def test_calibration_uses_supplied_volume_and_parks_after_verified_return(rack_a
             assert actions[-1] == "park" and "Home Position unverified" in stages["failed"]["reason"]
             return
         assert "park" not in actions
-        if fault == "changed head":
+        if fault in ("changed head", "wrong lock"):
             assert "unload" not in actions and "calibrated" not in stages
+            if fault == "wrong lock":
+                assert "Unexpected calibration lock" in stages["failed"]["reason"]
         elif fault == "unsafe return":
             assert "returned" not in stages
         else:
