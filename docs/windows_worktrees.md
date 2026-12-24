@@ -75,13 +75,17 @@ separate and must not be committed or copied into another worktree.
 .\tools\run_worktree_tests.ps1 -PytestArgs @('-q','--run-sil-lifecycle','tests/system/test_virtual_workflow_smoke.py')
 ```
 
-Two offline checks read historical Git objects. In a single-branch clone,
-the [legacy updater tests](../tests/test_legacy_bridge_software_qualification.py)
-need tags `v1.2.0-rc.6`, `v1.2.0` and `v1.3.0-rc.1`. The
-[Water pilot tests](../tests/test_hil_d04_pilot.py) read the image at
-`bb7f59ed8f640d695dc639c5444bf3adc994c685` from `codex/hil-9q-d03-bench`.
-If an object is missing, obtain that history from the same repository and
-rerun the affected module. No checkout, firmware build or device access is needed.
+Some offline checks read historical Git objects that a single-branch clone may
+lack. For a missing object, obtain the original history from the same repository
+and rerun just the affected checks. No checkout, firmware build or device access is needed.
+
+| Check | Historical input |
+| --- | --- |
+| [Legacy updater](../tests/test_legacy_bridge_software_qualification.py) | Tags `v1.2.0-rc.6`, `v1.2.0` and `v1.3.0-rc.1` |
+| [Firmware manifest](../tests/test_pi_development_firmware.py) | Tag `v1.3.0-rc.5` |
+| [Upgrade rehearsal](../tests/test_pi_upgrade_rehearsal.py) | Tags `v1.2.0-rc.6` and `v1.3.0-rc.7` |
+| [Timed previews](../tests/test_passive_startup.py) | Tag `v1.3.1` |
+| [Water pilot](../tests/test_hil_d04_pilot.py) | Image at `bb7f59ed8f640d695dc639c5444bf3adc994c685` from `codex/hil-9q-d03-bench` |
 
 The runner verifies this worktree's environment, clears inherited Python/pytest
 and machine/hardware authority settings, uses offscreen Qt, and selects the
