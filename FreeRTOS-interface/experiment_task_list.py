@@ -552,7 +552,7 @@ class ExperimentTaskListWidget(QGroupBox):
         try:
             result = getter() or {}
         except Exception:
-            return ""
+            return "Printing is blocked because the imaging calibration is unavailable."
         if bool(result.get("ok", True)):
             return ""
         return str(result.get("message") or "")

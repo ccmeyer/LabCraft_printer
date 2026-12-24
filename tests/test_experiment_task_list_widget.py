@@ -493,6 +493,39 @@ def test_active_head_preflight_rechecks_the_file_during_a_guide_snapshot(calibra
     assert widget.next_label.text() == "Next: Calibrate printer head for Reagent A"
 
 
+def test_print_blocks_if_calibration_becomes_unreadable_between_heads(calibrated_guide, monkeypatch):
+    import Model
+    from PrintHeadPreflight import check_imaging_calibration
+
+    widget, experiment, controller = calibrated_guide
+    widget.model.printer_head_manager.printer_heads.reverse()
+    path = Path(experiment.execution_calibrations_file_path)
+    malformed = path.with_suffix(".invalid")
+    malformed.write_text("{", encoding="utf-8")
+    load = Model.load_execution_calibrations
+
+    def read_then_replace(source):
+        document = load(source)
+        if malformed.exists():
+            malformed.replace(path)
+        return document
+
+    loader = Mock(side_effect=read_then_replace)
+    monkeypatch.setattr(Model, "load_execution_calibrations", loader)
+    controller.get_print_array_imaging_calibration_preflight.side_effect = (
+        lambda: check_imaging_calibration(widget.model)
+    )
+    snapshot = widget._build_guide_snapshot()
+    inactive, active = snapshot["head_contexts"]
+    assert not inactive["is_active"] and active["is_active"]
+    assert inactive["applied"] and active["applied"]
+    assert loader.call_count == 2
+    task = active["current_task"]
+    assert task["key"] == "print" and task["state"] == "blocked"
+    assert "calibration is unavailable" in task["blocking"].lower()
+    assert snapshot["blocking_text"] == task["blocking"]
+
+
 def test_guide_does_not_reuse_a_prior_refresh_after_file_changes(calibrated_guide, monkeypatch):
     import Model
     from ExecutionCalibrationStore import ExecutionCalibrationDocument, save_execution_calibrations
