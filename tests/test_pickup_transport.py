@@ -165,3 +165,40 @@ def test_stop_during_withdrawal_keeps_the_hold(pickup):
     assert t.b.pickup_evidence()["settled"] == []
     assert "unexpected dialog" in t.b.pickup_evidence()["failure"]
     assert t.s.writes[-1][2] == mfr.CLEAR_QUEUE
+
+
+def test_captured_round_trip_matches_supervisor_evidence(pickup, monkeypatch):
+    """Feed actual command counts and both settlements to the Pi/Windows check."""
+    from tools.hil_pilot_contract import check_pickup
+
+    t = pickup
+    b = t.b
+    # Trial reports the fake reader's session 123.
+    monkeypatch.setattr(mfr.secrets, "randbits", lambda bits: 123)
+    b.command_queue.clear_queue(reset_counter=True)
+    t.last = 0
+    b._send_hello()
+    b.begin_log_thread = Mock(return_value=True)
+    b._on_hello_ack({"capabilities": mfr.REQUIRED_TRANSPORT_CAPS | mfr.TRANSPORT_CAP_REGULATOR_MOTION})
+    t.status(t.last)
+    assert b.rack_idle()
+    home(t)
+    steps = [dict(stage="homed", guard=b.pickup_evidence())]
+    assignment = dict(plan_id=t.c.model.experiment_model.get_execution_plan_snapshot().plan_id,
+                      head_id=t.head.printer_head_id, slot=1, volume_ul=t.head.get_current_volume())
+    for stage in ("prepared", "pickup_requested", "held", "returned"):
+        if stage in ("held", "returned"):
+            b.pickup_click("load" if stage == "held" else "unload", t.click)
+            t.drain()
+        steps.append(dict(stage=stage, guard=b.pickup_evidence(), **assignment))
+        check_pickup(steps, complete=False)
+    b._start_ack_wait = mfr.Machine._start_ack_wait.__get__(b)
+    b.disconnect_board()
+    for code in (mfr.BYE_ACK, mfr.BYE_DONE):
+        b._on_any_ack(dict(ack_cmd=code, seq32=b._goodbye_seq32))
+    assert b.ser is None
+    steps.append(dict(stage="complete", guard=b.pickup_evidence()))
+    check_pickup(steps)
+    steps[-1]["guard"]["writes"]["DISPENSE_PRINT"] = 1
+    with pytest.raises(ValueError, match="Unverified pickup commands"):
+        check_pickup(steps)
