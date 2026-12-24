@@ -249,8 +249,8 @@
       "required_verification_layers": ["host_sil"],
       "active_scenario_ids": ["authoritative_reload_resume_24_v1"],
       "required_assertion_ids": ["execution.first_session_paused", "execution.first_session_teardown_clean", "execution.authoritative_reload_valid", "execution.authoritative_runtime_rehydrated", "execution.reload_resume_exactly_once", "execution.terminal_bundle_valid"],
-      "related_source_areas": ["FreeRTOS-interface/Model.py", "FreeRTOS-interface/Controller.py"],
-      "limitations": ["The fresh application boundary is a separately constructed MVC/simulator graph within one process-wide QApplication, not an operating-system process restart or physical hardware resume."],
+      "related_source_areas": ["FreeRTOS-interface/ExecutionRecovery.py", "FreeRTOS-interface/Model.py", "FreeRTOS-interface/Controller.py"],
+      "limitations": ["The scenario reloads a clean paused checkpoint into a second application session in one Qt process. Use mock serial tests for partial receipts, disputes and the first command after review."],
       "max_evidence_age_days": 2
     },
     {

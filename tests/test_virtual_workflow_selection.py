@@ -321,6 +321,13 @@ def test_rack_changes_suggest_the_virtual_head_exchange(filename):
     )
 
 
+def test_recovery_suggests_reloading_a_saved_plate_in_a_fresh_app_session():
+    result = recommend_changed_paths(["FreeRTOS-interface/ExecutionRecovery.py"])
+    assert "authoritative_reload_resume_24_v1" in {
+        row["scenario_id"] for row in result["scenarios"]
+    }
+
+
 def test_array_stop_suggests_the_composed_stop_and_resume_workflow():
     result = recommend_changed_paths(["FreeRTOS-interface/ArrayStop.py"])
     assert {row["scenario_id"] for row in result["scenarios"]} == {

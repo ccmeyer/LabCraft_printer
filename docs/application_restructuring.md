@@ -23,10 +23,11 @@ The [M19 stress result](sil_virtual_workflow_operator_runbook.md#384-by-10-stres
 separates verified command completion from the unresolved UI delays at pass start.
 
 M20 traced [pause and the next dispense](#pause-and-the-next-dispense).
-Next, trace one interrupted dispense through [review and reload](print_recovery.md#review-an-interrupted-plate).
-Check that approval alone never starts printing, an unresolved delivery stays
-blocked and a credited well is skipped on resume. Establish those cases
-before separating recovery decisions from the model.
+M21 followed [an interrupted dispense through reload](#interrupted-dispense-recovery).
+For the next investigation, profile one pass start in the existing simulator.
+Compare time spent in preflight, saving and Qt updates against the
+[M19 pauses](sil_virtual_workflow_operator_runbook.md#384-by-10-stress-recipe)
+before deciding which work to move.
 
 | Later work | First evidence to collect |
 | --- | --- |
@@ -62,6 +63,30 @@ file edited alongside a focused module can bring the broad list back.
 Inspect what changed in the shared code before expanding scope.
 
 ## Extracted components
+
+### Interrupted dispense recovery
+
+[AuthoritativeExecutionLoad.py](../FreeRTOS-interface/AuthoritativeExecutionLoad.py)
+validates the files and classifies the checkpoint. [ExecutionRecovery.py](../FreeRTOS-interface/ExecutionRecovery.py)
+uses that decision to explain a hold, check an approval against live counts
+and limit the next request to verified outstanding work. The model rechecks
+file identities and persists progress and the checkpoint. Approval alone
+cannot start printing. Preserve the [operator procedure](print_recovery.md#review-an-interrupted-plate).
+
+Choose the check that can see the failure.
+
+- For a clean stop, the [two-session Qt scenario](../tests/system/test_virtual_workflow_authoritative_reload_composed.py)
+  with `--run-sil-lifecycle` checks saved progress on reload and completion
+  without replay. Both sessions share one process.
+- For an interrupted receipt, the [Qt operator tests](../tests/test_dispense_operator_workflow.py)
+  exercise reconnect, cancel, approval and unresolved evidence on a memory-only
+  serial port. The [restart tests](../tests/test_execution_dispense_recovery.py)
+  interrupt a write between progress and checkpoint replacement.
+- For the next command, [the dispatch test](../tests/test_dispense_receipt_conflict.py)
+  checks the saved intent and outgoing frame after an explicit restart. Six of
+  ten pairs credited at A1 leaves four. Ten credited advances to B1. Reuse the
+  [tracked array setup](../tests/tracked_array_helpers.py) for both application
+  and offline HIL tests.
 
 ### Pause and the next dispense
 
@@ -436,7 +461,7 @@ and the checks needed to verify behavior.
 | --- | ---: | ---: | --- |
 | [View.py](../FreeRTOS-interface/View.py) | 14,608 | 23 | Keep window lifecycle and application wiring here. |
 | [Controller.py](../FreeRTOS-interface/Controller.py) | 15,295 | 4 | Extract independent rules. Keep command and state transitions together. |
-| [Model.py](../FreeRTOS-interface/Model.py) | 25,402 | 21 | Keep enumeration and deadlines together until search termination is covered. |
+| [Model.py](../FreeRTOS-interface/Model.py) | 25,345 | 21 | Keep enumeration and deadlines together until search termination is covered. |
 | [Machine_FreeRTOS.py](../FreeRTOS-interface/Machine_FreeRTOS.py) | 10,407 | 12 | Characterize transport and camera lifetimes before splitting them. |
 | [CalibrationClasses/View.py](../FreeRTOS-interface/CalibrationClasses/View.py) | 15,216 | 5 | Keep selection and application wiring together. Check [refresh behavior](#calibration-results). |
 | [CalibrationClasses/Model.py](../FreeRTOS-interface/CalibrationClasses/Model.py) | 40,954 | 21 | Keep process orchestration separate from storage and analysis work. |
@@ -478,7 +503,7 @@ the operator sees, and the smoke and two-stock workflows for integration.
 | Responsibility | Classes | Disposition |
 | --- | --- | --- |
 | Design and planning | `ExperimentModel`, `FactorSpec`, `OptionSpec`, `SingleStockPlan`, `TwoStockPlan`, `_StockAllocationDeadlineReached`, `_StockAllocationWorkLimitReached` | Inspect solver inputs and results separately. Keep deadlines and actual enumeration with their callers. |
-| Execution | `_AuthoritativeFileIdentity`, `_AuthoritativeRuntimeProjection`, `_SameSessionRackSnapshot`, `_ActiveAuthoritativeExecutionSession`, `_AuthoritativePrintPreflight` | Keep authoritative identity, saved progress, restart and interruption reconciliation together. |
+| Execution | `_AuthoritativeFileIdentity`, `_AuthoritativeRuntimeProjection`, `_SameSessionRackSnapshot`, `_ActiveAuthoritativeExecutionSession`, `_AuthoritativePrintPreflight` | Keep file identities, checkpoint writes and live state updates together. See [interrupted dispense recovery](#interrupted-dispense-recovery) for the decisions. |
 | Composition, machine and locations | `Model`, `MachineModel`, `LocationModel` | Keep signal routing and verified configuration writes intact. |
 | Inventory and plate | `RackModel`, `Slot`, `PrinterHead`, `PrinterHeadManager`, `WellPlate`, `Well` | Preserve stock and reaction references when updating inventory and wells. |
 
