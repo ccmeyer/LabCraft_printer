@@ -52,7 +52,7 @@ class EvidenceWriter:
                 ticket.update(state="failed", error=type(exc).__name__)
 
     def wait(self, timeout=5):
-        """For offline verification only. Fault handlers never wait for disk."""
+        """For teardown and offline verification. Fault handlers never wait for disk."""
         return self._idle.wait(timeout)
 
 
