@@ -32,12 +32,12 @@ new guards. Reconcile any later release edits before selecting the candidate.
 **Plan one attended LC-001 trial on the selected Production candidate.**
 Defer a separate run of the older app. Reuse the [CSV](../tools/qualification/Water96.csv)
 and operator checks from `codex/water96-operator-qualification` (`f74ec3b8`).
-The image SHA-256 prefixes differ across the original trial (`1746e957`),
-the [current launcher pin](../tools/hil_pilot_contract.py) (`d39162bb`)
-and development at `75366e8b` (`ca226aaf`). Keep previous grants and
-results with their original revisions.
-The [operator session](../tools/operator_print.py) still needs candidate
-bindings and Water96 evidence capture before this run.
+M42 aligns the [launcher](../tools/hil_pilot_contract.py) and Pi checks on
+the Production image (`ca226aaf`) and v1.3.1 restoration (`ff40b46f`).
+The original trial (`1746e957`) and earlier launcher (`d39162bb`) used
+different images. Keep grants and results with their original revisions.
+The [attended procedure](pi_development_workflow_plan.md#attended-production-operator-print)
+still needs the exact pushed app, verified Pi state and a fresh session.
 
 | Step | Offline evidence | Attended check still open |
 | --- | --- | --- |
@@ -47,11 +47,11 @@ bindings and Water96 evidence capture before this run.
 | Reconcile | A [separate memory-only run](../tests/test_hil_rack_array.py) matches 96 encoded commands and simulated receipts to pending wells, credits and reopened files. [Changed evidence](../tests/test_hil_tracked_array.py) exercises refusals. | Reopen the one new completed experiment. Match head, stock and calibration to the plan, all 96 saved counts to their targets and the clean checkpoint to that revision. Compare the receipt trace and app log. Keep faults, uncertain deposition and missing, conflicting or truncated evidence open for review. |
 | Close | [Rack tests](../tests/test_rack_transfers.py) cover interrupted handoffs. | After app exit, confirm the head is unloaded, motion has stopped, the machine is vented, Z is safe, motor power is inhibited and reset is safe. [Preserve the hold](rack_transfer_recovery.md) if uncertain. Verify restored release bytes, SAFE 30/30, bench exit and final Status with no related processes. |
 
-The original `water-events.json` format records changes only. Count identical
-receipts once per controller session and sequence. Equal totals cannot locate
-a dispense. For [well-level evidence](execution_plan_v1.md#checking-a-complete-pass-offline),
-join each command to its saved intent, retirement counters, receipt and
-credit. Record observed liquid separately.
+After app exit the [session owner](../tools/operator_print.py) checks
+`water96.jsonl` against the one new completed experiment. Use the same
+[offline replay](execution_plan_v1.md#checking-a-complete-pass-offline)
+to revisit individual wells. The older `water-events.json` lacks the saved
+intents needed for this check. Record observed liquid separately.
 
 **Repeat offline.** The initial 9 nL design gives ten drops per well.
 The import check supplies 10 nL directly and reads back nine (864 total).

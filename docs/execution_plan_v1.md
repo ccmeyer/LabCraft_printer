@@ -846,19 +846,36 @@ Ordinary five-, nine- or ten-pair Water wells
 have [no peak window](hil_9s_tracked_resources.md#why-python-first).
 Neither image measures deposited volume.
 
-Water96 needs a separate capture of each outgoing dispense, pending
-snapshot, raw result, credit callback and post-save snapshot. The Pi keeps the
-latest ordinary receipt until replacement or plan completion. Its black
-box holds 512 mixed events by default and exports at most 128 in an incident.
+The [operator launcher](pi_development_workflow_plan.md#attended-production-operator-print)
+attaches a [passive recorder](../tools/qualification/hil/pass_capture.py)
+for one Water96 print. Ordinary app launches leave it off. The recorder
+copies the pending intent and outgoing dispense, raw terminal results,
+retirement counters, credit and post-save state. A recording failure leaves
+the app in control of printing and invalidates the evidence. The session
+publishes `water96.jsonl` only after the recorder closes successfully.
+If `water96.partial` remains, preserve it with `app.log` for diagnosis.
+
+The Pi keeps the latest ordinary receipt until replacement or plan
+completion. Its black box holds 512 mixed events by default and exports at most 128 in an incident.
 In the [Water96 serial rehearsal](../tests/test_hil_rack_array.py), the
 last 512 events held only 47 of 96 results. The mix varies by run.
 Final progress cannot reconstruct missing evidence.
 
-[verify_pass_credits](../tools/qualification/hil/tracked.py) compares these
-records with a fresh calibrated single-stock plan and the reopened files.
-Identical repeated results count once. Missing, conflicting or truncated
-evidence fails the check. [Offline tests](../tests/test_hil_tracked_array.py)
-exercise the comparison. Check UART continuity and physical observations separately.
+To recheck the result offline, set `$trace` to the session's
+`operator-print/water96.jsonl` and `$experiment` to a copy of the entire
+matching experiment folder, including its revision history. From the checkout root run
+
+```powershell
+.\env\Scripts\python.exe -B -m tools.qualification.hil replay-water96 $trace $experiment
+```
+
+[Replay](../tools/qualification/hil/water96_replay.py) compares the import,
+head and measured calibration with the reopened plan. It [checks each credit](../tools/qualification/hil/tracked.py)
+against the command and saved state. Identical repeated results count once.
+Pause and Resume totals count transmitted commands. Missing, conflicting or
+truncated dispense evidence fails the check. Retain the original trace,
+app log and experiment for review. Replaying a trace sends no commands.
+Check physical pause, liquid delivery and UART continuity separately.
 
 #### Operator recovery
 

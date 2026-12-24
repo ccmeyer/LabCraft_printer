@@ -71,6 +71,7 @@ Stalls and stage deadlines apply in both modes.
 | Did the assertion change? | Replay a saved folder with the new check. Keep the previous finding. |
 | Does a supported Python sequence work? | Preview, then simulate the changed case. Use a targeted refusal test for a new failure mode. |
 | How does an operator action behave? | [Qt app scenarios](../../../docs/sil_virtual_workflow_operator_runbook.md#choosing-a-manual-lane) and the [four-well rehearsal](rehearsals.md#four-well-rehearsal). |
+| Did a Water96 app print save the correct count in every well? | [Replay the trace and experiment](../../../docs/execution_plan_v1.md#checking-a-complete-pass-offline) or [repeat the simulation](../../../docs/application_restructuring.md#water96-evidence-m41). |
 | Do I need real timing, motion or a physical observation? | [Attended cases](#attended-pressure-cases) or the [Water procedure](../../../docs/hil_10p_water_pilot.md) for the specific supported profile. |
 | Am I inspecting an older recording? | [Pressure v5 and v4 replay](recordings.md) and [diagnostic coverage](coverage.md). |
 
