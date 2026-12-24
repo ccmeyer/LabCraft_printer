@@ -2,9 +2,11 @@
 
 import time
 
-from PySide6.QtCore import QEvent, QObject, QTimer
-from PySide6.QtWidgets import QDialog, QLabel, QMessageBox, QPushButton
+from PySide6.QtCore import QEvent, QObject, QTimer, Qt
+from PySide6.QtGui import QInputEvent
+from PySide6.QtWidgets import QDialog, QLabel, QMessageBox, QPushButton, QWidget
 
+from MotionPositionContract import canonicalize_position
 from rack_box import VolumeDialog
 from tools.hil_pilot_contract import LC001_UART
 
@@ -17,17 +19,17 @@ def _require(condition, message):
         raise RuntimeError(message)
 
 
-def install_pickup(app, components, setup, must_stop, record):
+def install_pickup(app, components, setup, must_stop, record, *, calibration=False):
     """The Pi owner installs this only after the attended fixture and Home gate."""
     # The Firmware tab can launch service workers outside this app's transport.
     components.view.speed_profiles_tab.setEnabled(False)
-    session = _Pickup(app, components, setup, must_stop, record)
+    session = _Pickup(app, components, setup, must_stop, record, calibration)
     session.timer.start(100)
     return session
 
 
 class _Pickup(QObject):
-    def __init__(self, app, components, setup, must_stop, record):
+    def __init__(self, app, components, setup, must_stop, record, calibration=False):
         super().__init__(components.view)
         self.app, self.view, self.setup = app, components.view, setup
         self.machine, self.controller = components.machine, components.controller
@@ -37,6 +39,9 @@ class _Pickup(QObject):
         self.experiment = components.model.experiment_model
         self.connect_button = self.view.connection_widget.machine_connect_button
         self.must_stop, self.record = must_stop, record
+        self.calibration = calibration
+        self.calibration_dialog = self.gripper_prompt = None
+        self.calibrating = self.applying_calibration = self.advancing = False
         self.dialog = self.problem = self.plan = self.epoch = None
         self.volume = self.session = None
         self.volume_requested = self.custody = False
@@ -50,9 +55,11 @@ class _Pickup(QObject):
         self.problem = f"{title}. {text}"
 
     def eventFilter(self, widget, event):
+        if self.calibrating and self.block_input(widget, event):
+            return True
         if self.custody and widget is self.view and event.type() == QEvent.Close:
             event.ignore()
-            self.problem = "Close requested with head location unverified"
+            self.problem = "Close requested during the attended transfer"
             return True
         if event.type() == QEvent.Show and isinstance(widget, QDialog) and widget is not self.dialog:
             transfer = getattr(self.machine, "_rack_transfer", None)
@@ -60,13 +67,59 @@ class _Pickup(QObject):
                     and widget.parent() is self.view.rack_box):
                 self.volume_requested = False
                 self.volume_prompt(widget)
-            elif not (transfer and transfer.prompt and isinstance(widget, QMessageBox)
-                      and widget.windowTitle() == "Gripper confirmation required"):
+            elif (isinstance(widget, QMessageBox) and widget.parent() is self.view
+                  and widget.windowTitle() == "Gripper confirmation required"
+                  and ((transfer and transfer.prompt) or (self.calibrating
+                       and getattr(self.machine, "_gripper_ack_required", False)
+                       and getattr(self.machine, "_tx_paused", False)))):
+                self.gripper_prompt = widget
+            elif not (self.calibration_dialog and self.calibration_dialog(widget)):
                 self.problem = f"Unexpected dialog {widget.windowTitle()}"
         return False
 
+    def block_input(self, widget, event):
+        # Programmatic clicks still use the real controls. Exclude unsolicited
+        # input during imaging, including app-wide movement and print shortcuts.
+        if event.type() == QEvent.Shortcut:
+            return event.key().toString() != "Esc"
+        if not isinstance(widget, QWidget) or not isinstance(event, QInputEvent):
+            return False
+        if event.type() in (QEvent.KeyPress, QEvent.KeyRelease, QEvent.ShortcutOverride):
+            if event.key() == Qt.Key_Escape:
+                return False
+        window = widget.window()
+        if window is self.gripper_prompt:
+            return False
+        if (isinstance(window, QMessageBox) and isinstance(widget, QPushButton)
+                and window.standardButton(widget) in (QMessageBox.Cancel, QMessageBox.Abort, QMessageBox.No)):
+            return False
+        if widget is getattr(self.view.connection_widget, "pause_machine_button", None):
+            return False
+        if widget is self.view.coordinates_box.toggle_motor_button and widget.text() == "Disable Motors":
+            return False
+        imager = getattr(getattr(self.view, "pressure_box", None), "_droplet_imager_dialog", None)
+        return not (imager and widget is getattr(imager, "calibrate_all_button", None)
+                    and imager.model.calibration_manager.has_open_droplet_calibration_sequence())
+
     def volume_prompt(self, dialog):
         # Keep the normal Edit Volume action and its model update. Never reuse a preset fill.
+        dialog.accepted.connect(lambda: setattr(self, "volume", dialog.get_volume()))
+        if self.calibration:
+            # Only the calibration fixture explicitly specifies 200 µL.
+            def submit():
+                try:
+                    self.check()
+                    _require(self.app.activeModalWidget() is dialog, "Expected the slot 1 volume dialog")
+                    dialog.volume_spinbox.setValue(200.0)
+                    _require(dialog.get_volume() == 200.0, "Fixture volume unavailable")
+                    update, = [b for b in dialog.findChildren(QPushButton) if b.text() == "Update volume"]
+                    _require(update.isVisible() and update.isEnabled(), "Volume control unavailable")
+                    update.click()
+                except Exception as exc:
+                    self.problem = str(exc)
+                    dialog.reject()
+            QTimer.singleShot(0, submit)
+            return
         dialog.setWindowTitle("Water96 · Home observed")
         dialog.setFixedSize(460, 245)
         message = QLabel("If Y travel, switch response and backoff were normal, enter the actual "
@@ -78,9 +131,11 @@ class _Pickup(QObject):
         cancel.clicked.connect(dialog.reject)
         dialog.layout().addWidget(cancel)
         dialog.volume_spinbox.setValue(0)
-        dialog.accepted.connect(lambda: setattr(self, "volume", dialog.get_volume()))
 
     def tick(self):
+        if self.advancing:
+            return
+        self.advancing = True
         try:
             self.check()
             next(self.steps)
@@ -101,6 +156,10 @@ class _Pickup(QObject):
                     reason += f". Stop unverified. {failure}"
             if self.dialog:
                 self.dialog.reject()
+            try:
+                self.steps.close()
+            except Exception as failure:
+                reason += f". Cleanup unverified. {failure}"
             if not self.custody:
                 self.app.removeEventFilter(self)
             self.view.statusBar().showMessage(
@@ -109,6 +168,8 @@ class _Pickup(QObject):
                 self.record("failed", reason=reason)
             except Exception as failure:
                 print(f"Water96 failure could not be saved. {failure}", flush=True)
+        finally:
+            self.advancing = False
 
     def check(self):
         _require(not self.must_stop() and self.view.isEnabled(), "Session expired or revoked")
@@ -132,8 +193,13 @@ class _Pickup(QObject):
             _require(self.model.motors_are_enabled() and self.model.motors_are_homed()
                      and self.model.get_motion_trust_epoch() == self.epoch, "Lost Home")
         if self.plan:
+            current = self.experiment.get_execution_plan_snapshot()
             _require(self.view.model.experiment_model is self.experiment
-                     and self.experiment.get_execution_plan_snapshot() is self.plan
+                     and (current is self.plan or (self.calibrating and self.applying_calibration))
+                     and current and current.plan_id == self.original_plan.plan_id
+                     and len(current.stocks) == 1
+                     and current.stocks[0].stock_id == self.original_plan.stocks[0].stock_id
+                     and current.stocks[0].printer_head_id in (None, self.head_id)
                      and self.view.model.rack_model is self.rack
                      and self.rack.slots[0] is self.slot
                      and self.head.printer_head_id == self.head_id
@@ -192,6 +258,43 @@ class _Pickup(QObject):
         self.inventory(loaded)
         return True
 
+    def move_to(self, name):
+        """Use the saved location, independently checking the reported endpoint after drain."""
+        label, action = {"camera": ("Camera", "camera"), "home": ("Home Position", "park")}[name]
+        loaded = name == "camera"
+        yield from self.wait(lambda: self.withdrawn(loaded), f"{label} readiness")
+        locations = self.view.model.location_model
+        saved = dict(locations.get_location_dict(name) or {})
+        position = self.model.get_current_position_dict_capital
+        target = canonicalize_position(position(), saved)["canonical_position"]
+        axes = self.model.get_position_telemetry_snapshot()["axes"]
+        before = self.machine.command_queue.command_number
+        self.click(self.view.coordinates_box.location_buttons[name], label, action)
+        _require(self.machine.command_queue.command_number > before, f"{label} move refused")
+        yield from self.wait(lambda: self.withdrawn(loaded), f"arrival at {label}")
+        after = self.model.get_position_telemetry_snapshot()["axes"]
+        _require(locations.get_location_dict(name) == saved and position() == target
+                 and all(after[axis]["generation"] > axes[axis]["generation"] for axis in "XYZ"),
+                 f"{label} unverified after movement")
+
+    def calibrate(self, evidence):
+        from tools.qualification.hil.water96_calibration import calibrate_head
+
+        self.calibrating = True
+        try:
+            measured = yield from calibrate_head(self)
+            self.check()
+            _require(not self.applying_calibration and self.plan is not self.original_plan
+                     and self.plan.stocks[0].printer_head_id == self.head_id
+                     and self.plan.stocks[0].calibration_record_key,
+                     "Calibration not applied to the loaded Water head")
+            yield from self.wait(lambda: self.withdrawn(True), "calibrated return readiness")
+            self.record("calibrated", **evidence, **measured)
+            yield
+            yield from self.wait(lambda: self.withdrawn(True), "verified calibrated pickup")
+        finally:
+            self.calibrating = False
+
     def connect_and_home(self):
         yield from self.wait(self.view.isVisible, "window")
         _require(not self.model.is_connected() and self.rack.gripper_printer_head is None
@@ -221,11 +324,12 @@ class _Pickup(QObject):
         self.view.show_well_plate_tab()
         self.click(self.setup, "Load Water96")
         yield from self.wait(lambda: self.setup.text() != "Loading Water96…", "Water96 import")
-        self.plan = self.experiment.get_execution_plan_snapshot()
+        self.plan = self.original_plan = self.experiment.get_execution_plan_snapshot()
         _require(self.setup.text() == "Water96 loaded" and self.plan and len(self.plan.wells) == 96
                  and len(self.plan.stocks) == 1 and self.plan.stocks[0].factor_name == "Water",
                  "Water96 preparation failed")
-        self.setup.setToolTip("Slot 1 pickup and return only. No calibration or printing.")
+        self.setup.setToolTip("Slot 1 calibration and return. No array printing." if self.calibration else
+                              "Slot 1 pickup and return only. No calibration or printing.")
         self.slot = self.rack.slots[0]
         self.head = self.slot.printer_head
         _require(self.head and not self.slot.confirmed and self.head.printer_head_id
@@ -240,6 +344,8 @@ class _Pickup(QObject):
         label.doubleClicked.emit()
         self.check()
         _require(self.volume and self.volume > 0, "Home observation or volume missing")
+        if self.calibration:
+            _require(self.volume == 200.0, "Expected the 200 µL Water fixture")
         evidence = dict(plan_id=self.plan.plan_id, head_id=self.head_id, slot=1, volume_ul=self.volume)
         self.record("prepared", **evidence)
         self.click(slot_button, "Confirm")
@@ -284,20 +390,31 @@ class _Pickup(QObject):
             return "refused"
 
         yield from self.wait(lambda: self.withdrawn(True), "pickup withdrawal")
+        operation = "calibration and the return" if self.calibration else "the return"
         yield from self.observe("Water96 · Check pickup",
                                 "Is the Water head securely held and clear of the empty slot 1? "
-                                "OK starts the return. Cancel if uncertain.")
+                                f"OK starts {operation}. Cancel if uncertain.")
         yield from self.wait(lambda: self.withdrawn(True), "return readiness")
         self.record("held", **evidence)
         yield
         yield from self.wait(lambda: self.withdrawn(True), "verified pickup before return")
+        if self.calibration:
+            yield from self.calibrate(evidence)
         self.click(slot_button, "Unload", "unload")
         yield from self.wait(lambda: self.withdrawn(False), "return withdrawal")
+        final_check = ("motion stopped and the route to Home Position clear? "
+                       "OK moves there and disconnects the app." if self.calibration else
+                       "motion stopped and shutdown safe? OK disconnects the app.")
         yield from self.observe("Water96 · Check return",
-                                "Is the Water head seated in slot 1, the gripper empty and clear, "
-                                "motion stopped and shutdown safe? OK disconnects the app.")
+                                "Is the Water head seated in slot 1, the gripper empty and clear, " + final_check)
         yield from self.wait(lambda: self.withdrawn(False), "shutdown readiness")
         self.record("returned", **evidence)
+        if self.calibration:
+            yield
+            yield from self.move_to("home")
+            self.record("parked", **evidence)
+            yield
+            yield from self.wait(lambda: self.withdrawn(False), "parked shutdown readiness")
         self.custody = False
         self.connect_button.setEnabled(True)
         self.click(self.connect_button, "Disconnect")
