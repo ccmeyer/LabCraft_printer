@@ -176,6 +176,20 @@ class RackCalibrationFixDialog(QtWidgets.QDialog):
         self.accept()
 
 
+def _bridge_uses_fill(dialog, experiment, reagent):
+    """An assigned stock can share the fill name, e.g. a 1x Water factor."""
+    if reagent != experiment.get_fill_reagent_name():
+        return False
+    resolve = getattr(experiment, "_resolve_applied_imaging_context", None)
+    if callable(resolve):
+        head = dialog._get_loaded_printer_head()
+        context = resolve(printer_head=head) if head is not None else None
+        if context is not None:
+            return context["is_fill"]
+    # Older designs without a bound head identify fill by name.
+    return True
+
+
 def _format_bridge_number(value, decimals=2, *, signed=False, trim=False, suffix=""):
     try:
         number = float(value)
@@ -10719,12 +10733,7 @@ class DropletImagingDialog(QtWidgets.QDialog):
         if em is None or not reagent:
             return None
 
-        try:
-            fill_reagent = em.get_fill_reagent_name()
-        except Exception:
-            fill_reagent = None
-
-        if reagent == fill_reagent:
+        if _bridge_uses_fill(self, em, reagent):
             fill_volume = None
             try:
                 fill_volume = em.metadata.get("fill_droplet_volume_nL")
@@ -10843,7 +10852,7 @@ class DropletImagingDialog(QtWidgets.QDialog):
         if em is None or not reagent:
             return None
         try:
-            if reagent == em.get_fill_reagent_name():
+            if _bridge_uses_fill(self, em, reagent):
                 return self._bridge_fill_droplet_volume_nL(em)
         except Exception:
             pass
@@ -11404,7 +11413,7 @@ class DropletImagingDialog(QtWidgets.QDialog):
                 )
 
         # --- Special case: fill reagent ---
-        if reagent == em.get_fill_reagent_name():
+        if _bridge_uses_fill(self, em, reagent):
             preview = em.preview_fill_requantized(mean_nL)
             if not preview.get("ok"):
                 QtWidgets.QMessageBox.warning(self, "Preview", preview.get("reason", "Preview failed."))
@@ -12805,12 +12814,7 @@ class DropletImagingDialog(QtWidgets.QDialog):
             self._refresh_bridge_preview_from_selection()
             return
 
-        try:
-            fill_reagent = em.get_fill_reagent_name()
-        except Exception:
-            fill_reagent = None
-
-        if reagent == fill_reagent:
+        if _bridge_uses_fill(self, em, reagent):
             try:
                 dv = self._bridge_fill_droplet_volume_nL(em)
                 self.bridge_design_dv_label.setText(f"Design ejection volume (nL): {dv:.3f}  (fill)")
@@ -12924,12 +12928,7 @@ class DropletImagingDialog(QtWidgets.QDialog):
             else ""
         )
 
-        try:
-            fill_reagent = em.get_fill_reagent_name()
-        except Exception:
-            fill_reagent = None
-
-        if reagent == fill_reagent:
+        if _bridge_uses_fill(self, em, reagent):
             try:
                 preview = em.preview_fill_requantized(mean_nL)
             except Exception as exc:

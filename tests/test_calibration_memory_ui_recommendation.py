@@ -304,6 +304,22 @@ def test_design_droplet_volume_getter_is_side_effect_free_for_design_reagent(qap
     assert target == pytest.approx(12.5)
 
 
+@pytest.mark.parametrize("is_fill, expected", [(False, 12.5), (True, 9.0)])
+def test_water_volume_follows_loaded_stock_when_fill_name_matches(qapp, is_fill, expected):
+    dialog, manager = _make_dialog_stub(_make_preview(candidate_found=False), qapp)
+    head = SimpleNamespace(get_reagent_name=lambda: "Water")
+    dialog.model.rack_model = SimpleNamespace(get_gripper_printer_head=lambda: head)
+    dialog._get_loaded_printer_head = DropletImagingDialog._get_loaded_printer_head.__get__(dialog)
+    dialog.model.experiment_model = SimpleNamespace(
+        metadata={"fill_droplet_volume_nL": 9.0},
+        get_fill_reagent_name=lambda: "Water",
+        _resolve_applied_imaging_context=lambda *, printer_head: {"is_fill": is_fill} if printer_head is head else None,
+        find_option_by_reagent_name=lambda name: (("Water", None), SimpleNamespace(droplet_nL=12.5)),
+    )
+    _bind_real_target_volume_helpers(dialog)
+    assert dialog._bridge_get_current_design_droplet_volume_nL() == expected
+
+
 def test_design_droplet_volume_uses_nine_nl_fill_default_when_metadata_missing(qapp):
     dialog, manager = _make_dialog_stub(_make_preview(candidate_found=False), qapp)
     dialog.model.experiment_model = SimpleNamespace(
