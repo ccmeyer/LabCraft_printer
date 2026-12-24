@@ -3602,7 +3602,6 @@ def experiment_design_case_oracle_assertion(
     *,
     case: Mapping[str, Any],
     driver_evidence: Mapping[str, Any],
-    requested_design: Mapping[str, Any] | None = None,
 ) -> tuple[AssertionResult, Any]:
     """Compare a PREPARED authoritative bundle with independent literal truth."""
 
@@ -3659,17 +3658,7 @@ def experiment_design_case_oracle_assertion(
         )
         for row in projection["stock_well_counts"]
     )
-    # The 360-case fixture separately freezes achieved targets. All other
-    # cases specify requested targets and literal counts for projected CSVs.
-    if requested_design is None:
-        requested_design = expected
-        projected = _projected_design_concentrations(case)
-    else:
-        by_id = {row["reaction_id"]: row["targets"] for row in expected["reactions"]}
-        projected = {
-            well: {item["reagent"]: Decimal(item["target"]) for item in by_id[reaction]}
-            for well, reaction in expected_assignments.items()
-        }
+    projected = _projected_design_concentrations(case)
     observed_concentrations = projection["concentration_rows"]
     units = {row["stock_label"]: row["units"] for row in case["reagents"]}
     concentration_checks = {}
@@ -3791,8 +3780,8 @@ def experiment_design_case_oracle_assertion(
         "stock_fields_exact": all(stock_checks.values()),
         "assignments_exact": observed_assignments == expected_assignments,
         "reaction_multiset_hash_exact": observed_reaction_multiset_sha256
-        == requested_design["reaction_multiset_sha256"],
-        "requested_reactions_exact": observed_requests == requested_design["reactions"],
+        == expected["reaction_multiset_sha256"],
+        "requested_reactions_exact": observed_requests == expected["reactions"],
         "assignment_hash_exact": observed_assignment_sha256
         == expected["assignment_sha256"],
         "excluded_state_exact": observed_excluded_wells
@@ -4322,10 +4311,18 @@ def optimizer_360_design_assertion(
 ) -> tuple[AssertionResult, Any]:
     """Join real editor/optimizer output to standalone literal 360 truth."""
 
+    from dataclasses import replace
+
+    # Plan files order well IDs lexically (A1, A10, ...), while the fixture
+    # stores plate order. Keep the original requested reactions in both.
+    design = case.design_case
+    ordered = replace(
+        design.expected,
+        assignments=tuple(sorted(design.expected.assignments, key=lambda row: row.well_id)),
+    )
     base, snapshot = experiment_design_case_oracle_assertion(
         context,
-        case=case.achieved_design_oracle(),
-        requested_design=case.design_case.normalized()["expected"],
+        case=replace(design, expected=ordered).normalized(),
         driver_evidence=driver_evidence,
     )
     counts = capture_count_snapshot(context)
@@ -4342,11 +4339,22 @@ def optimizer_360_design_assertion(
         )
         for name in ("plan_targets", "progress_targets", "runtime_targets")
     }
-    preview_rows = [
-        dict(row)
-        for rows in context.experiment_model.get_target_preview_map().values()
+    # The optimizer preview reports nominal results at 2000 nL. The saved CSV
+    # uses the actual projected volume, which is 1998 nL for 222 drops.
+    previews = context.experiment_model.get_target_preview_map()
+    preview_rows = [row for rows in previews.values() for row in rows]
+    observed_preview = {
+        (reagent, Decimal(str(row["requested_final"]))): round(
+            Decimal(str(row["achieved_final"])), 4
+        )
+        for (reagent, _), rows in previews.items()
         for row in rows
-    ]
+    }
+    expected_preview = {
+        (reagent, Decimal(target)): Decimal(achieved)
+        for reagent, targets in case.optimizer_expectations.achieved_maps().items()
+        for target, achieved in targets.items()
+    }
     approximate_targets = sum(
         1
         for row in preview_rows
@@ -4380,6 +4388,8 @@ def optimizer_360_design_assertion(
             == Decimal(concentration)
             for stock_id, concentration in expected_stocks.items()
         ),
+        "nominal_achievements_exact": observed_preview == expected_preview
+        and len(preview_rows) == len(expected_preview),
         "approximate_targets_exact": approximate_targets
         == case.optimizer_expectations.approximate_targets,
         "unreachable_targets_exact": unreachable_targets

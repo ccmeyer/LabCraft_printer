@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -141,6 +142,60 @@ def test_randomized_cases_freeze_equal_multiset_and_distinct_assignments():
         "R1",
         "R8",
     ]
+
+
+def test_saved_requests_and_projected_concentrations_are_checked_independently(monkeypatch):
+    from tools.virtual_workflows import authoritative_evidence
+    from tools.virtual_workflows.assertions import experiment_design_case_oracle_assertion
+
+    case = get_experiment_design_case("one_stock_feasible").normalized()
+    experiment = case["experiment"]
+    wells = experiment["selected_well_ids"]
+    targets = [0.1, 0.2]
+    design = {
+        "metadata": experiment,
+        "factors": [{"name": "Feasibility A", "kind": "additive", "options": [{"targets": targets}]}],
+    }
+    snapshot = SimpleNamespace(
+        design=design, metadata=experiment, plan_id="plan", plan_revision=1,
+        experiment_dir="fixture", bundle_valid=True, plan_state="prepared",
+        eligibility_status="ready_to_start", runtime_active=False,
+        total_added_droplets=0, resume_present=False,
+    )
+    # A1 has 480 nL preloaded, 10 nL of stock at 5 mM and 9 nL water.
+    # Its request is 0.1 mM but its export is 50 / 499 = 0.1002 mM.
+    csv = {"A1": {"Feasibility A_mM": "0.1002"}, "A2": {"Feasibility A_mM": "0.2"}}
+    projection = {**case["expected"], "key_rows": wells, "concentration_rows": csv}
+    monkeypatch.setattr(authoritative_evidence, "capture_authoritative_bundle", lambda _: snapshot)
+    monkeypatch.setattr(authoritative_evidence, "experiment_design_projection", lambda _: projection)
+    context = SimpleNamespace(model=SimpleNamespace(well_plate=SimpleNamespace(excluded_wells=set())))
+    driver = {
+        "configured": {
+            "declared_well_ids": wells, "selected_well_ids": wells, "excluded_well_ids": [],
+            "well_picker": {
+                "selected_well_ids": wells, "disabled_well_ids": [], "rejected_disabled_well_ids": [],
+            },
+            "exclusion_precondition": {"before": [], "applied": [], "scenario_local": True},
+            "reagent_count": 1,
+        },
+        "generated": {"reaction_count": 2, "stock_row_count": 2},
+        "optimization_attempts": [{"observed_outcome": "generated", "dirty_after": False}],
+    }
+
+    def failures():
+        result, _ = experiment_design_case_oracle_assertion(
+            context, case=case, driver_evidence=driver
+        )
+        return set(result.evidence["failed_checks"])
+
+    assert not failures()
+    targets.reverse()  # Same multiset, different reaction IDs.
+    assert failures() == {"requested_reactions_exact"}
+    targets[:] = [0.1002, 0.2]
+    assert failures() == {"requested_reactions_exact", "reaction_multiset_hash_exact"}
+    targets[0] = 0.1
+    csv["A1"]["Feasibility A_mM"] = "0.1"
+    assert failures() == {"concentrations_exact"}
 
 
 def test_formulation_and_rejection_oracles_are_literal_and_terminal_specific():
