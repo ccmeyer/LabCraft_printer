@@ -85,7 +85,8 @@ assertion failures back to the test.
 | USB device type | Use [synthetic port metadata](../tests/test_controller_port_classification.py) for wrong-device refusals, conflicting IDs and balance discovery. The simulated printer bypasses [USB classification](application_restructuring.md#usb-port-classification). |
 | One Qt control | Exercise its input or signal and observe the result. See [movement](../tests/test_movement_box.py), [board status](../tests/test_board_status_reset_banner.py), [pause](../tests/test_view_pause_actions.py), [XY recovery](../tests/test_xy_motion_recovery_dialog.py) and [rack calibration](../tests/test_rack_calibration_ui_workflow.py). |
 | Start or resume eligibility | Check [dispatch guards](../tests/test_controller_print_guards.py) and the [actual Qt controls](../tests/test_view_array_controls.py). A completed stock can allow another head. A completed plan blocks all printing. |
-| Operator workflow | Explore the [interactive app](simulation.md#interactive-hardware-isolated-simulator) or repeat a [Qt workflow](sil_virtual_workflow_operator_runbook.md) with the simulated machine. The [two-stock run](../tests/system/test_virtual_workflow_multi_stock_composed.py) uses the actual rack controls. For Review Rack, choose [Qt controls, serial writes or saved credits](application_restructuring.md#rack-recovery). |
+| Rack and print recovery | Choose the [focused test for the interruption](#rack-and-print-recovery) before scheduling a larger workflow. |
+| Operator workflow | Explore the [interactive app](simulation.md#interactive-hardware-isolated-simulator) or repeat a [Qt workflow](sil_virtual_workflow_operator_runbook.md) with the simulated machine. The [two-stock run](../tests/system/test_virtual_workflow_multi_stock_composed.py) uses the actual rack controls. |
 | Commands and replies | [Drive gantry or regulator recovery through Qt](application_restructuring.md#gantry-and-regulator-recovery) with the shared memory-only port. Check the bytes, the hold on missing feedback and the final app state. Use [reader tests](../tests/test_recovery_reader_boundaries.py) for additional frame variants. |
 | Device behavior | Start with [firmware host tests](../firmware/AGENTS.md) or [recorded HIL evidence](../tools/qualification/hil/README.md). Use the [guarded Pi procedure](pi_development.md) for actual motion, pressure response or stack headroom. |
 | Release | Reconcile the [release inventory](release_process.md#release-test-coverage) against the exact application and firmware candidate. |
@@ -104,3 +105,20 @@ can still have a direct test above. When a workflow moves, update its
 [source areas](../tools/virtual_workflows/manifests/capability_coverage_v1.json).
 Coordinate edits to shared drivers and fixtures with one owner. Share setup
 once two real workflows need it. Recheck interactions when integrating.
+
+### Rack and print recovery
+
+Choose by operator action and what must be observed. These focused tests
+run through pytest, so the registered scenario selector can miss them.
+The links in the first column give the commands and expected outcomes.
+
+| Behavior under change | Start here | What to vary |
+| --- | --- | --- |
+| [Review Rack after Load](application_restructuring.md#rack-recovery) | [test_no_hardware_application_roundtrip](../tests/test_rack_transfers.py) | Interrupt pickup or supply a saved hold. Choose In slot or Securely held. |
+| [Keep Paused → Resume Entire Array](application_restructuring.md#pause-and-the-next-dispense) | [test_water_pause_in_application](../tests/test_hil_rack_array.py) | Change the tuple of wells to pause during. |
+| [Disconnect → Resume Print](application_restructuring.md#interrupted-dispense-recovery) | [test_water_disconnect_in_application](../tests/test_hil_rack_array.py) | Change the interrupted well after prior credit. Only the simulator can confirm cancellation here. |
+| [Partial or conflicting receipts](application_restructuring.md#interrupted-dispense-recovery) | [Qt review and memory-only serial tests](../tests/test_dispense_operator_workflow.py) | Vary the receipt. Check the first outgoing dispense or prove that printing stays blocked. |
+
+For raw frames and the order of printer feedback, use the
+[serial Water rehearsal](../tools/qualification/hil/rehearsals.md#four-well-rehearsal).
+For physical delivery, motion or timing, use the relevant hardware procedure.

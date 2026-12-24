@@ -33,6 +33,11 @@ an explicit non-dry-run selector starts children.
 
 ## Choosing a manual lane
 
+For a local change to pickup, Pause, disconnect or delivery review, start
+with the [focused Qt and serial tests](repo_map.md#rack-and-print-recovery).
+Use the table when selecting a suite for broader behavior or release checks.
+Changed-path suggestions cover registered scenarios and can omit direct tests.
+
 | Changed behavior | Minimum lane | Add when warranted |
 | --- | --- | --- |
 | Shared Qt driver, application construction, or basic editor/start controls | `standard` | visible standard plus replay |

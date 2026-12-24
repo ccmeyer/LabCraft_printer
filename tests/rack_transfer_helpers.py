@@ -32,6 +32,16 @@ CLOSE = ("CLOSE_GRIPPER", 0, 0, 0)
 PICKUP = [OPEN, xy(14000, 5000), z(8000), xy(5000, 5000), CLOSE, xy(8000, 5000)]
 
 
+def connect_and_home(controls):
+    """Use the same operator actions on first connection and after a disconnect."""
+    controls.connect()
+    controls.enable_motors()
+    controls.home_motors()
+    context = controls.context
+    homed = context.model.machine_model.get_current_position_dict_capital()
+    assert homed == context.controller.expected_position == HOME
+
+
 @pytest.fixture
 def rack_app(qapp, tmp_path, monkeypatch, request):
     """Use a slower session only when a test needs to click during a dispense."""
@@ -54,11 +64,7 @@ def rack_app(qapp, tmp_path, monkeypatch, request):
         errors = []
         context.controller.error_occurred_signal.connect(lambda title, text: errors.append((title, text)))
         controls = MachineControlsDriver(context)
-        controls.connect()
-        controls.enable_motors()
-        controls.home_motors()
-        homed = context.model.machine_model.get_current_position_dict_capital()
-        assert homed == context.controller.expected_position == HOME
+        connect_and_home(controls)
         yield context, controls, errors
     finally:
         assert session.close()

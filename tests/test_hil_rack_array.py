@@ -4,7 +4,7 @@ import pytest
 
 import Machine_FreeRTOS as mfr
 from hil_rack import HOME, PARK, SEAT, machine, rack_run, report_active_position
-from rack_transfer_helpers import CLOSE, OPEN, PICKUP, command_types_since, rack_app, xy, z
+from rack_transfer_helpers import CLOSE, OPEN, PICKUP, command_types_since, connect_and_home, rack_app, xy, z
 from test_execution_dispense_recovery import _open
 from test_hil_array_fixture import bounds, profile
 from tools.qualification.hil.array_fixture import preview
@@ -208,7 +208,7 @@ def test_water_round_trip(rack_run, profile, bounds, experiment_model_factory, p
 
 
 def active_dispense(array, well):
-    """Wait for this well to execute, not just enter the lookahead queue."""
+    """Wait for actual execution of the requested well."""
     queue = array.context.machine.command_queue.queue
 
     def dispensing():
@@ -255,11 +255,13 @@ def configure_water(controls):
 
 @pytest.fixture
 def loaded_water(rack_app, experiment_model_factory):
+    from types import SimpleNamespace
+
     from test_array_positioning import calibrated_array
     from test_execution_two_stock_workflow import _reload
     from tools.virtual_workflows.page_drivers import ArrayDriver, RackDriver
 
-    context, controls, _ = rack_app
+    context, controls, errors = rack_app
     _, source, stock = calibrated_array(experiment_model_factory, replicates=4)
     _reload(lambda: context.model, source)
     rack = RackDriver(context)
@@ -269,7 +271,44 @@ def loaded_water(rack_app, experiment_model_factory):
     rack.confirm_and_load(index)
     assert context.model.rack_model.gripper_printer_head is head
     configure_water(controls)
-    return ArrayDriver(context), rack, index, stock.stock_id
+    positions = []
+    get_position = context.model.machine_model.get_current_position_dict_capital
+
+    def observe(event):
+        if event["event"] == "executing" and event["command_type"] in mfr.DISPENSE_COMMAND_TYPES:
+            positions.append(get_position())
+
+    context.machine.command_lifecycle_changed.connect(observe)
+    return SimpleNamespace(
+        array=ArrayDriver(context), rack=rack, index=index, head=head, stock=stock.stock_id,
+        controls=controls, positions=positions, errors=errors,
+    )
+
+
+def finish_water_in_app(water, experiment_model_factory, expected_wells):
+    """Check this connection's completed commands and the whole plate on disk."""
+    from MotionPositionContract import canonicalize_position
+
+    context = water.array.context
+    machine, controller, model = context.machine, context.controller, context.model
+    water.array.wait_until(lambda: controller.get_array_run_state() == "idle" and machine.check_if_all_completed(),
+                           "finished array and park")
+    done = check_water_progress(model.experiment_model, water.stock)
+    assert not machine.state.print_profile_enabled
+    assert water.positions, "No dispense observed before parking"
+    # The saved park waypoint can lie between native steps. Approach it from D1.
+    park = model.location_model.get_location_dict("pause")
+    target = canonicalize_position(water.positions[-1], dict(park, Z=park["Z"] - 5000))
+    parked = model.machine_model.get_current_position_dict_capital()
+    assert parked == controller.expected_position == target["canonical_position"]
+
+    water.rack.unload(water.index)
+    assert model.rack_model.slots[water.index].printer_head is water.head
+    assert model.rack_model.gripper_printer_head is None
+    assert not water.errors, water.errors
+    assert machine.ser is None
+    check_completed_dispenses(machine, expected_wells)
+    check_after_return(experiment_model_factory, model.experiment_model, done)
 
 
 @pytest.mark.parametrize("rack_app", [3.0], indirect=True, ids=["qt"])
@@ -278,68 +317,42 @@ def loaded_water(rack_app, experiment_model_factory):
     pytest.param(("D1",), id="pause_before_park"),
     pytest.param(("A1", "C1"), id="pause_twice"),
 ])
-def test_water_pause_in_application(rack_app, loaded_water, experiment_model_factory, pauses):
-    from MotionPositionContract import canonicalize_position
-
-    context, _, errors = rack_app
-    machine, controller, model = context.machine, context.controller, context.model
-    array, rack, index, stock = loaded_water
-    experiment = model.experiment_model
-    slot = model.rack_model.slots[index]
-    head = model.rack_model.gripper_printer_head
-    dispense_positions = []
-
-    def observe(event):
-        if event["event"] == "executing" and event["command_type"] in mfr.DISPENSE_COMMAND_TYPES:
-            dispense_positions.append(model.machine_model.get_current_position_dict_capital())
-
-    machine.command_lifecycle_changed.connect(observe)
+def test_water_pause_in_application(loaded_water, experiment_model_factory, pauses):
+    water = loaded_water
+    machine = water.array.context.machine
     before = machine.command_queue.command_number
-    array.start()
+    water.array.start()
     for well in pauses:
-        pause_and_resume(array, well, stock)
-    array.wait_until(lambda: controller.get_array_run_state() == "idle" and machine.check_if_all_completed(),
-                     "finished array and park")
-    done = check_water_progress(experiment, stock)
-    assert len(dispense_positions) == len(WELLS)
-    assert not machine.state.print_profile_enabled
-    # The saved park waypoint can lie between native steps. Approach it from D1.
-    park = model.location_model.get_location_dict("pause")
-    target = canonicalize_position(dispense_positions[-1], dict(park, Z=park["Z"] - 5000))
-    parked = model.machine_model.get_current_position_dict_capital()
-    assert parked == controller.expected_position == target["canonical_position"]
-
-    rack.unload(index)
-    assert slot.printer_head is head and model.rack_model.gripper_printer_head is None
-    assert not errors, errors
-    assert machine.ser is None
+        pause_and_resume(water.array, well, water.stock)
+    finish_water_in_app(water, experiment_model_factory, WELLS)
+    assert len(water.positions) == len(WELLS)
     assert not command_types_since(machine, before, "canceled")
-    check_completed_dispenses(machine, WELLS)
-    check_after_return(experiment_model_factory, experiment, done)
 
 
 @pytest.mark.parametrize("rack_app", [3.0], indirect=True, ids=["qt"])
-def test_water_disconnect_in_application(rack_app, loaded_water, experiment_model_factory):
+@pytest.mark.parametrize("disconnect_at", ["B1", "D1"])
+def test_water_disconnect_in_application(loaded_water, experiment_model_factory, disconnect_at):
     from PySide6.QtWidgets import QMessageBox
 
-    context, controls, errors = rack_app
-    machine, controller, model = context.machine, context.controller, context.model
-    array, rack, index, stock = loaded_water
+    water = loaded_water
+    array, controls = water.array, water.controls
+    machine, controller, model = array.context.machine, array.context.controller, array.context.model
     experiment = model.experiment_model
-    head = model.rack_model.gripper_printer_head
+    cut = WELLS.index(disconnect_at)
+    credited, remaining = WELLS[:cut], WELLS[cut:]
+    assert credited, "This Resume Print case requires a previously completed well"
     array.start()
-    current = active_dispense(array, "B1")
+    current = active_dispense(array, disconnect_at)
     # Disconnect resets the simulator queue. Capture completed work first.
-    check_completed_dispenses(machine, ("A1",))
+    check_completed_dispenses(machine, credited)
     controls.disconnect()
     assert current.status == "Canceled"
     assert controller.get_array_run_state() == "resume_ready"
-    held = check_water_progress(experiment, stock, credited_through="A1")
+    held = check_water_progress(experiment, water.stock, credited_through=credited[-1])
     assert not held.decode()[1].intents
     assert not model.machine_model.motors_are_homed()
-    controls.connect()
-    controls.enable_motors()
-    controls.home_motors()
+
+    connect_and_home(controls)
     configure_water(controls)
     assert snapshot(experiment) == held
     check_completed_dispenses(machine, ())
@@ -353,15 +366,8 @@ def test_water_disconnect_in_application(rack_app, loaded_water, experiment_mode
     assert snapshot(experiment) == held and machine.command_queue.command_number == before
 
     array.resume(confirm_dock=True)
-    array.wait_until(lambda: controller.get_array_run_state() == "idle" and machine.check_if_all_completed(),
-                     "resumed array and park")
-    done = check_water_progress(experiment, stock)
-    assert not machine.state.print_profile_enabled
-    rack.unload(index)
-    check_completed_dispenses(machine, WELLS[1:])
-    assert model.rack_model.slots[index].printer_head is head and model.rack_model.gripper_printer_head is None
-    assert machine.ser is None and not errors, errors
-    check_after_return(experiment_model_factory, experiment, done)
+    finish_water_in_app(water, experiment_model_factory, remaining)
+    assert len(water.positions) == len(WELLS) + 1  # Only the interrupted well started twice.
 
 
 def test_retry_after_missing_dock_confirmation(rack_run, profile, bounds):

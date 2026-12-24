@@ -109,26 +109,39 @@ def app_plate(qtbot, experiment_model_factory, machine, test_profile, monkeypatc
         window.deleteLater()
 
 
-def _reconnect(qtbot, app_plate):
-    trial, ctrl, window, button, ports = app_plate
+def _disconnect(qtbot, app_plate):
+    trial, ctrl, _, button, ports = app_plate
     board = trial.board
-    caps = board._transport_capabilities
     button.click()
     goodbye = board._goodbye_seq32
     assert ports[0].writes[-1][2] == mfr.GOODBYE
     ports[0].append_inbound(_ack(mfr.BYE_ACK, goodbye) + _ack(mfr.BYE_DONE, goodbye))
     qtbot.waitUntil(lambda: board.ser is None and button.isEnabled())
     assert not ctrl.model.machine_model.is_connected() and not ports[0].is_open
-    assert board.reader is None and ctrl.dispense_verification_pending()
-    assert not trial.em.get_execution_resume_eligibility().get("review_dispense")
+    assert board.reader is None
+
+
+def _connect(qtbot, app_plate, caps, *, status=b""):
+    trial, ctrl, _, button, ports = app_plate
     button.click()
     assert len(ports) == 2 and ports[1].writes[0][2] == mfr.HELLO
-    hello = board._next_ctl_seq32 - 1
-    ports[1].append_inbound(_ack(mfr.HELLO_ACK, hello, _tlv(mfr.ACK_TLV_CAPABILITIES, struct.pack("<I", caps))))
+    hello = trial.board._next_ctl_seq32 - 1
+    ack = _ack(mfr.HELLO_ACK, hello, _tlv(mfr.ACK_TLV_CAPABILITIES, struct.pack("<I", caps)))
+    ports[1].append_inbound(ack + status)
     qtbot.waitUntil(ctrl.model.machine_model.is_connected)
+    assert not ctrl.model.machine_model.motors_are_homed()
+
+
+def _reconnect(qtbot, app_plate):
+    """Keep the first synchronized status separate to check that Hello alone cannot release a count."""
+    trial, ctrl, *_ = app_plate
+    caps = trial.board._transport_capabilities
+    _disconnect(qtbot, app_plate)
     assert ctrl.dispense_verification_pending()
     assert not trial.em.get_execution_resume_eligibility().get("review_dispense")
-    assert not ctrl.model.machine_model.motors_are_homed()
+    _connect(qtbot, app_plate, caps)
+    assert ctrl.dispense_verification_pending()
+    assert not trial.em.get_execution_resume_eligibility().get("review_dispense")
 
 
 @pytest.mark.parametrize("mode", ["clean", "malformed", "failed_release", "changed_file"])
@@ -256,17 +269,12 @@ def test_conflicting_second_well_after_reconnect(qtbot, app_plate):
 
 
 def reconnect_unresolved(qtbot, app_plate):
-    trial, ctrl, window, button, ports = app_plate
+    trial, ctrl, window, _, ports = app_plate
     qtbot.waitUntil(lambda: "unresolved" in window.delivery_recovery_label.text())
     assert not ctrl.dispense_verification_pending()
-    button.click()
-    seq = trial.board._goodbye_seq32
-    ports[0].append_inbound(_ack(mfr.BYE_ACK, seq) + _ack(mfr.BYE_DONE, seq))
-    qtbot.waitUntil(lambda: trial.board.ser is None and button.isEnabled())
-    button.click()
+    _disconnect(qtbot, app_plate)
     caps = mfr.REQUIRED_TRANSPORT_CAPS | mfr.TRANSPORT_CAP_REGULATOR_MOTION | mfr.TRANSPORT_CAP_DISPENSE_RESULT
-    ports[1].append_inbound(_ack(mfr.HELLO_ACK, trial.board._next_ctl_seq32 - 1,
-                                 _tlv(mfr.ACK_TLV_CAPABILITIES, struct.pack("<I", caps))) + _idle_frame(456, 0))
+    _connect(qtbot, app_plate, caps, status=_idle_frame(456, 0))
     qtbot.waitUntil(lambda: trial.board.array_recovery_boundary() == (456, 0))
     assert not trial.board._transport_fault_report
     assert "unresolved" in window.delivery_recovery_label.text()
