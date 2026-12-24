@@ -35,14 +35,15 @@ def test_save_experiment_atomic_write_preserves_previous_file_on_replace_failure
 def test_create_progress_file_atomic_write_preserves_previous_file_on_replace_failure(
     experiment_model_factory, monkeypatch
 ):
-    model = experiment_model_factory()
-    em = model.experiment_model
+    from tests.test_progress_snapshot_cache import _pending_completion
 
+    _model, em, *_ = _pending_completion(experiment_model_factory)
     progress_path = Path(em.progress_file_path)
-    baseline = {"A1": {"reaction_id": "R-1", "reagents": {}, "completed": False}}
-    progress_path.write_text(json.dumps(baseline), encoding="utf-8")
+    baseline = progress_path.read_bytes()
 
-    def _boom(*args, **kwargs):
+    def _boom(source, destination):
+        assert Path(destination) == progress_path
+        assert Path(source).read_bytes() != baseline
         raise OSError("simulated replace failure")
 
     monkeypatch.setattr("os.replace", _boom)
@@ -50,7 +51,7 @@ def test_create_progress_file_atomic_write_preserves_previous_file_on_replace_fa
     with pytest.raises(OSError, match="replace failure"):
         em.create_progress_file()
 
-    assert json.loads(progress_path.read_text(encoding="utf-8")) == baseline
+    assert progress_path.read_bytes() == baseline
     tmp_files = list(progress_path.parent.glob("._tmp_*.json"))
     assert tmp_files == []
 
