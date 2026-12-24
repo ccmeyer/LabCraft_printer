@@ -1,13 +1,15 @@
 """Drive the admitted pickup workflow in the isolated Qt app."""
 
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QMainWindow, QMessageBox, QPushButton
 
 from Machine_FreeRTOS import DISPENSE_COMMAND_TYPES
+from MotionPositionContract import canonicalize_position
 from View import MainWindow
 from rack_box import VolumeDialog
 from rack_transfer_helpers import rack_app
@@ -43,7 +45,8 @@ def _guarded_controls(ctx, qtbot, actions, fault):
         control()
 
     def evidence():
-        return dict(failure=None, writes={}, settled=[] if fault == "no withdrawal" else actions[2:])
+        settled = [action for action in actions if action in ("load", "unload")]
+        return dict(failure=None, writes={}, settled=[] if fault == "no withdrawal" else settled)
 
     machine = SimpleNamespace(
         pickup_click=click, pickup_evidence=evidence, stop_pickup=Mock(), _regulator_session=1,
@@ -229,3 +232,161 @@ def test_attended_pickup_uses_app_controls(rack_app, qtbot, monkeypatch, stop):
         assert evidence == dict(plan_id=plan.plan_id, head_id=head.printer_head_id, slot=1, volume_ul=24.25)
     assert commands and not set(commands).intersection(DISPENSE_COMMAND_TYPES)
     assert closed == [True] and not model.machine_model.is_connected()
+
+
+@pytest.mark.sil_lifecycle
+@pytest.mark.parametrize("fault", [None, "changed head", "unsafe return", "park refused", "stale park"])
+def test_calibration_uses_supplied_volume_and_parks_after_verified_return(rack_app, qtbot, monkeypatch, fault):
+    """Isolate the two saved moves and custody decisions from camera processing."""
+    from tests.test_execution_two_stock_workflow import _apply
+
+    ctx, controls, errors = rack_app
+    controls.disconnect()
+    actions, records, prompts, closed, pressed = [], [], [], [], []
+    guarded = _guarded_controls(ctx, qtbot, actions, fault)
+    view, model = ctx.view, ctx.model
+    monkeypatch.setattr(ctx.app, "quit", lambda: closed.append(True))
+    setup = install_water96(view)
+    for button in (view.coordinates_box.home_button, *view.coordinates_box.location_buttons.values()):
+        button.pressed.connect(lambda b=button: pressed.append(b.text()))
+
+    def calibrate_head(session):
+        assert session.calibration and session.volume == session.head.get_current_volume() == 200.0
+        camera = canonicalize_position(session.model.get_current_position_dict_capital(),
+                                       model.location_model.get_location_dict("camera"))["canonical_position"]
+        yield from session.move_to("camera")
+        assert session.model.get_current_position_dict_capital() == camera
+        # No unsolicited mouse or keyboard action, even during a nested Qt event loop.
+        other = QPushButton(view)
+        other.clicked.connect(lambda: pressed.append("unexpected"))
+        other.show()
+        qtbot.mouseClick(other, Qt.LeftButton)
+        qtbot.keyClick(other, Qt.Key_Space)
+        pause = guarded.view.connection_widget.pause_machine_button = QPushButton(view)
+        paused = []
+        pause.clicked.connect(lambda: paused.append(True))
+        pause.show()
+        qtbot.mouseClick(pause, Qt.LeftButton)
+        assert paused == [True]
+        session.tick()
+        if fault == "changed head":
+            session.head.printer_head_id = "other"
+            yield
+        session.applying_calibration = True
+        _apply(session.experiment, session.plan.stocks[0], 10.0, printer_head=session.head)
+        yield
+        session.plan = session.experiment.get_execution_plan_snapshot()
+        session.applying_calibration = False
+        return dict(measured_nl=10.0, drops_per_well=9)
+
+    monkeypatch.setitem(sys.modules, "tools.qualification.hil.water96_calibration",
+                        SimpleNamespace(calibrate_head=calibrate_head))
+
+    def record(stage, **payload):
+        records.append((stage, payload))
+        if stage == "returned" and fault == "park refused":
+            view.coordinates_box.location_buttons["home"].setEnabled(False)
+        if stage == "returned" and fault == "stale park":
+            # Even a matching final XYZ cannot prove this move with old telemetry.
+            read = model.machine_model.get_position_telemetry_snapshot
+            old = read()
+            monkeypatch.setattr(model.machine_model, "get_position_telemetry_snapshot",
+                                lambda **kw: read(**kw) if kw else old)
+        if stage == "parked":
+            assert model.machine_model.get_current_position_dict_capital() == model.location_model.get_location_dict("home")
+            assert model.rack_model.gripper_printer_head is None
+            assert ctx.machine.check_if_all_completed()
+
+    def operator():
+        dialog = ctx.app.activeModalWidget()
+        if isinstance(dialog, QMessageBox) and dialog.objectName() == "water96Observation":
+            prompts.append(dialog.windowTitle())
+            reject = fault == "unsafe return" and len(prompts) == 2
+            dialog.button(QMessageBox.Cancel if reject else QMessageBox.Ok).click()
+
+    timer = QTimer()
+    timer.timeout.connect(operator)
+    timer.start(20)
+    try:
+        water96_pickup.install_pickup(ctx.app, guarded, setup, lambda: False, record, calibration=True)
+        qtbot.waitUntil(lambda: bool(closed) or bool(records and records[-1][0] == "failed"), timeout=10000)
+    finally:
+        timer.stop()
+    assert not errors
+    stages = dict(records)
+    assert stages["prepared"]["volume_ul"] == 200.0
+    assert pressed[:2] == ["Home Motors", "Camera"], records
+    assert "unexpected" not in pressed
+    if fault:
+        assert "failed" in stages and not closed and "parked" not in stages, records
+        if fault == "stale park":
+            assert actions[-1] == "park" and "Home Position unverified" in stages["failed"]["reason"]
+            return
+        assert "park" not in actions
+        if fault == "changed head":
+            assert "unload" not in actions and "calibrated" not in stages
+        elif fault == "unsafe return":
+            assert "returned" not in stages
+        else:
+            assert "returned" in stages
+        return
+    assert "failed" not in stages, stages.get("failed")
+    assert actions == ["enable", "home", "load", "camera", "unload", "park"], records
+    assert pressed == ["Home Motors", "Camera", "Home Position"]
+    assert len(prompts) == 2
+    assert [stage for stage, _ in records] == [
+        "homed", "prepared", "pickup_requested", "held", "calibrated", "returned", "parked", "complete",
+    ]
+    assert stages["calibrated"] == dict(stages["prepared"], measured_nl=10.0, drops_per_well=9)
+    assert stages["returned"] == stages["parked"] == stages["prepared"]
+    assert closed == [True] and not model.machine_model.is_connected()
+
+
+@pytest.mark.sil_lifecycle
+def test_water96_calibration_and_park_through_operator_controls(rack_app, qtbot, monkeypatch):
+    """Exercise both halves together, supplying only the two physical observations in SIL."""
+    from tools.qualification.hil.water96_calibration import verify_saved
+
+    ctx, controls, errors = rack_app
+    controls.disconnect()
+    app, view, model = ctx.app, ctx.view, ctx.model
+    setup = install_water96(view)
+    observations, pressed, records, closed = [], [], [], []
+    monkeypatch.setattr(app, "quit", lambda: closed.append(True))
+    buttons = view.coordinates_box
+    for button in (buttons.home_button, buttons.location_buttons["camera"],
+                   view.pressure_box.calibrate_pressure_button, buttons.location_buttons["home"]):
+        button.pressed.connect(lambda b=button: pressed.append(b.text()))
+
+    def operator():
+        dialog = app.activeModalWidget()
+        if isinstance(dialog, QMessageBox) and dialog.objectName() == "water96Observation":
+            observations.append(model.rack_model.gripper_printer_head)
+            dialog.button(QMessageBox.Ok).click()
+
+    def record(stage, **payload):
+        if stage == "parked":
+            assert ctx.machine.check_if_all_completed()
+            assert model.machine_model.get_current_position_dict_capital() == model.location_model.get_location_dict("home")
+            assert not model.machine_model.regulating_print_pressure and not model.machine_model.regulating_refuel_pressure
+            assert not any(event["command_type"] in DISPENSE_COMMAND_TYPES for event in ctx.machine.command_event_history)
+        records.append((stage, payload))
+
+    timer = QTimer()
+    timer.timeout.connect(operator)
+    timer.start(20)
+    try:
+        session = water96_pickup.install_pickup(app, ctx, setup, lambda: False, record, calibration=True)
+        qtbot.waitUntil(lambda: not session.timer.isActive(), timeout=20000)
+    finally:
+        timer.stop()
+    assert not errors and closed == [True], (records[-1:], errors)
+    assert [stage for stage, _ in records] == [
+        "homed", "prepared", "pickup_requested", "held", "calibrated", "returned", "parked", "complete",
+    ]
+    assert pressed == ["Home Motors", "Camera", "Calibrate Printer head", "Home Position"]
+    assert observations == [model.rack_model.slots[0].printer_head, None] and observations[0] is not None
+    evidence = dict(records)["prepared"]
+    assert evidence["volume_ul"] == 200 and not model.machine_model.is_connected()
+    saved = verify_saved(model.experiment_model.experiment_dir_path, evidence["plan_id"], evidence["head_id"], 200)
+    assert dict(records)["calibrated"] == dict(evidence, **saved, simulated=True, image_sha256=None)
