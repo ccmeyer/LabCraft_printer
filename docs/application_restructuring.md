@@ -11,6 +11,57 @@ Keep one owner for each behavior. Reassess a boundary when the next change
 would require editing more than one owner. Use the [inventory](#remaining-responsibilities)
 to locate the code and [select checks by behavior](#selecting-checks-after-extraction).
 
+### Integration readiness (M31)
+
+**Continue development from M30** (`28b75425`). It includes
+`codex/python-hil-framework` (`2e30cb53`) plus 142 commits. Leave
+`codex/reliability-release-validation` (`9934e9d9`) isolated through
+qualification. Its four changes beyond `codex/tmc2208-production-reliability`
+(`8f6cbb8c`) are already represented in development. Home and Guided Optics
+have the new guards. GPIO cleanup, the 2 KiB stack reservation and its
+resource checks match exactly.
+
+With both local histories available, `git merge-tree --write-tree --name-only 28b75425 9934e9d9`
+found 22 conflicts. Of 82 release paths changed since `4ba2d0f8`, 34
+already match, five resolve to M30 unchanged and 21 merge cleanly with
+documentation changes. Review the remaining 22 by behavior.
+
+| Conflicts | Resolution |
+| --- | --- |
+| Six app files and six tests | Preserve positioning refusal, [Pause](#pause-and-the-next-dispense), [rack recovery](#rack-recovery) and full Home admission. Guided Optics waits for completion before opening the gripper. Regulator Home alone cannot establish simulated XYZ. |
+| Three firmware sources, one host test and the binary | Preserve Pressure v5 diagnostics, watchdog and vacuum exit guards. The 337,968-byte images differ only in five timestamp characters. Verify Production and Pressure builds separately. |
+| Five documents | Reconcile the README, firmware map, qualification matrix, watchdog notes and recovery audit with the 21 clean edits. Keep evidence tied to the original app, image and fixture. |
+
+**Avoid automatic conflict preferences.** In the rehearsal, `-Xours`
+reintroduced a local `_OperatorPause` that shadowed the imported
+[OperatorPause](../FreeRTOS-interface/OperatorPause.py). The [Resume test](../tests/test_array_pause_dispatch.py)
+`test_resume_waits_for_matching_active_well_feedback[retired-separate-depth]`
+failed because the Qt callback called a missing `observe` method. The same
+case passed on M30. Check clean hunks inside conflicted files.
+
+**Keep Water96 separate.** `codex/water96-operator-qualification`
+(`f74ec3b8`) has the same app tree as `9934e9d9`. Merging it would also
+change Pi session handling and replace the firmware image without a
+conflict. Review operator Home, import and confirmation checks individually.
+Leave bench permissions and [app pins](../tools/hil_pilot_contract.py)
+with their original runs.
+
+**After the candidate is frozen**, rehearse from the development tip on
+a disposable branch. Review new release changes first. Resolve by owner
+and compare the whole tree against development. At these tips, retaining
+the M30 conflict files left just the 21 documentation edits.
+
+- Repeat the affected checks. On M30, 414 offline cases passed. The
+  [Water rehearsal](../tests/test_hil_d04_session.py) saved A1 through D1
+  across Pause and Resume. Reporting the 500-unit waypoint in place of the
+  250-unit Home backoff stopped a separate run before pickup. One session
+  and 15 interruption cases took about 91 seconds. Profile repeated setup
+  before extending this fixture.
+- For firmware changes, include affected host and build checks. If a path
+  regresses, discard the trial and isolate the fix. After review, merge
+  the release history into development once. Use the [release inventory](release_process.md#release-test-coverage)
+  on the actual candidate before promotion.
+
 ### Calibration selection and plate assignment
 
 M27 removed 18 earlier definitions of 15 methods in three classes. None
