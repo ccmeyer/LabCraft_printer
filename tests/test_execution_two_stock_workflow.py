@@ -476,3 +476,22 @@ def test_calibration_compares_live_counts_without_rebuilding_progress(experiment
     with pytest.raises(RuntimeError):
         em.validate_calibration_execution_context(preview)
     assert _files(em) == before
+
+
+@pytest.mark.parametrize("field", ["progress", "live_progress"])
+def test_calibration_preview_checks_each_independent_progress_map(experiment_model_factory, field):
+    em = _configure_calibratable_two_stock_execution(experiment_model_factory())
+    em.ensure_execution_resume_checkpoint()
+    before = _files(em)
+    preview = em._calibration_execution_context()
+    well = next(iter(preview[field].values()))
+    next(iter(well["reagents"].values()))["added_droplets"] += 1
+
+    assert preview["progress"] != preview["live_progress"]
+    assert em.calibration_preview_needs_refresh(preview)
+    with pytest.raises(RuntimeError, match="changed after calibration preview"):
+        em.validate_calibration_execution_context(preview)
+    assert _files(em) == before
+    fresh = em._calibration_execution_context()
+    assert fresh["progress"] == fresh["live_progress"]
+    assert not em.calibration_preview_needs_refresh(fresh)

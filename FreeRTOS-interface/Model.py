@@ -9734,7 +9734,7 @@ class ExperimentModel(QObject):
         )
 
 
-    def _calibration_execution_context(self) -> dict | None:
+    def _calibration_execution_context(self, *, for_comparison: bool = False) -> dict | None:
         """Bind a calculation to both durable and live execution progress."""
         plan = self.get_execution_plan_snapshot()
         if plan is None or self.get_execution_plan_source() == "legacy_reconstruction":
@@ -9771,14 +9771,15 @@ class ExperimentModel(QObject):
             raise RuntimeError("Calibration cannot change an execution with pending print commands.")
         return {
             "plan": plan.to_dict(),
-            "progress": copy.deepcopy(persisted),
-            # The comparison above proved equality. Preserve independent copies.
-            "live_progress": copy.deepcopy(persisted),
+            # The fresh decode owns this map. Only a preview handed to a caller
+            # needs a second mutable copy. Read-only comparisons still check both keys.
+            "progress": persisted,
+            "live_progress": persisted if for_comparison else copy.deepcopy(persisted),
             "resume": session.resume.to_dict() if session is not None else None,
         }
 
     def validate_calibration_execution_context(self, expected) -> None:
-        if expected is not None and expected != self._calibration_execution_context():
+        if self.calibration_preview_needs_refresh(expected):
             raise RuntimeError(
                 "Execution progress or plan changed after calibration preview; refresh the preview."
             )
@@ -9791,7 +9792,7 @@ class ExperimentModel(QObject):
 
     def calibration_preview_needs_refresh(self, expected) -> bool:
         """Read-only stale check; integrity and pending-command guards still apply."""
-        return expected is not None and expected != self._calibration_execution_context()
+        return expected is not None and expected != self._calibration_execution_context(for_comparison=True)
 
     def calibration_activation_context(self):
         """Bind an activation confirmation to saved files and any live print evidence."""
