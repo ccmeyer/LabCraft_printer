@@ -8,6 +8,8 @@ import Machine_FreeRTOS as mfr
 from test_machine_reset_report import _benign_startup_report
 from test_rack_transfers import launch, machine, rig
 from test_regulator_motion_recovery import _terminal
+from rack_transfer_helpers import PARK, CAMERA
+from test_droplet_camera_trigger_cleanup import _make_async_camera, _EdgeNoStaleThenFired
 
 
 @pytest.fixture
@@ -27,6 +29,163 @@ def home(t):
     t.drain()
     t.b.pickup_click("home", t.b.home_motors)
     t.drain()
+
+
+@pytest.fixture
+def at_imager(rig, monkeypatch):
+    t = rig
+    b = t.b
+    b.ser, b._transport_ready = None, False
+    t.revoked = False
+    b.droplet_camera = _make_async_camera()
+    b.droplet_camera.capture_with_retry_async = Mock(return_value=True)
+    b.restrict_to_pickup(lambda: t.revoked, calibration=True)
+    b.ser, b._transport_ready = t.s, True
+    monkeypatch.setattr(mfr.secrets, "randbits", lambda bits: 123)
+    b.command_queue.clear_queue(reset_counter=True)
+    t.last = 0
+    b._send_hello()
+    b.begin_log_thread = Mock(return_value=True)
+    b._on_hello_ack({"capabilities": mfr.REQUIRED_TRANSPORT_CAPS | mfr.TRANSPORT_CAP_REGULATOR_MOTION})
+    t.status(t.last)
+    home(t)
+    t.assignment = dict(plan_id=t.c.model.experiment_model.get_execution_plan_snapshot().plan_id,
+                        head_id=t.head.printer_head_id, slot=1, volume_ul=200.0)
+    t.rows = [dict(stage="homed", guard=b.pickup_evidence())]
+    for stage in ("prepared", "pickup_requested"):
+        t.rows.append(dict(stage=stage, guard=b.pickup_evidence(), **t.assignment))
+    b.pickup_click("load", t.click)
+    t.drain()
+    t.rows.append(dict(stage="held", guard=b.pickup_evidence(), **t.assignment))
+    b.pickup_click("camera", lambda: t.c.move_to_location("camera", manual=True))
+    t.drain()
+    assert t.pos == CAMERA
+    b.begin_pickup_calibration()
+    return t
+
+
+@pytest.mark.parametrize("kind,value", [
+    ("DISPENSE", 1), ("DISPENSE_PRINT", 1), ("DISPENSE_REFUEL", 1), ("SET_IMAGE_DROPLETS", 2),
+    ("OPEN_GRIPPER", 0), ("ABSOLUTE_XY", 500), ("RELATIVE_X", 50), ("HOME_XY", 0),
+    ("REFUEL_VACUUM_ENTER", 1), ("SET_WIDTH_P", 50000), ("ABSOLUTE_PRESSURE_P", 20000),
+])
+def test_imager_rejects_unrelated_commands(at_imager, kind, value):
+    b = at_imager.b
+    before = len(at_imager.s.writes)
+    assert b.add_command_to_queue(kind, value, 0, 0) is False
+    assert kind in b.pickup_evidence()["failure"]
+    assert len(at_imager.s.writes) == before
+
+
+def test_early_park_forbidden(at_imager):
+    with pytest.raises(ValueError, match="pickup"):
+        at_imager.b.pickup_click("park", lambda: pytest.fail("parked with a head"))
+
+
+def test_ready_for_imaging_only_during_calibration(at_imager):
+    b, c = at_imager.b, at_imager.c
+    assert c._reject_physical_action("droplet camera capture") is None
+    assert c._reject_physical_action("machine qualification")
+    assert b.capture_droplet_image(capture_request_id=2, capture_context={"kind": "manual"}) is False
+    b.droplet_camera.capture_with_retry_async.assert_not_called()
+    assert b.pickup_evidence()["failure"]
+
+
+def start_capture(t):
+    b = t.b
+    for action in (b.regulate_print_pressure, b.regulate_refuel_pressure, b.enable_print_profile,
+                   b.start_read_camera, lambda: b.set_imaging_droplets(1)):
+        assert action()
+    t.drain()
+    camera = b.droplet_camera
+    camera._buf, camera.k_sigma, camera.min_delta = [], 4.0, 25.0
+    assert b.capture_droplet_image(capture_request_id=3, capture_context={
+        "kind": "calibration_capture", "calibration_process": "PressureSweepCharacterizationProcess"})
+    queued = camera.capture_with_retry_async.call_args.kwargs
+    def trigger():
+        camera._capture_backend.edge_line = _EdgeNoStaleThenFired()
+        camera.capture_non_blocking(request_id=queued["request_id"],
+                                    requested_droplet_count=queued["requested_droplet_count"],
+                                    transport_epoch=queued["transport_epoch"])
+    return trigger
+
+
+def test_revocation_between_camera_attempts_blocks_gpio(at_imager):
+    trigger = start_capture(at_imager)
+    trigger()
+    at_imager.revoked = True
+    with pytest.raises(RuntimeError, match="session closed"):
+        trigger()
+    assert at_imager.b.droplet_camera._trig_line.values == [1, 0]
+    assert at_imager.b.pickup_evidence()["calibration"]["droplets"] == 1
+
+
+def test_cancel_idle_gripper_during_imaging_cannot_resume(at_imager, qapp):
+    import View
+    t = at_imager
+    window = View.QtWidgets.QWidget()
+    window.controller = t.c
+    t.b._on_gripper_idle_timeout()
+    def cancel(action):
+        View.QtCore.QTimer.singleShot(0, lambda: qapp.activeModalWidget().reject())
+        View.MainWindow.on_require_gripper_confirmation(window, action)
+    t.b.require_gripper_confirmation.connect(cancel)
+    t.b.close_gripper()
+    window.deleteLater()
+    assert "declined" in t.b.pickup_evidence()["failure"]
+    assert t.b._gripper_ack_required and t.b.operator_pause_held
+    assert not t.b.resume_commands()
+
+
+def test_stale_camera_request_after_flash_fault(at_imager):
+    trigger = start_capture(at_imager)
+    at_imager.b.on_flash_state_changed({"flash_fault_latched": True})
+    with pytest.raises(RuntimeError, match="flash fault"):
+        trigger()
+    assert at_imager.b.droplet_camera._trig_line.values == []
+
+
+def test_controlled_imaging_then_unload_and_park_without_rehoming(at_imager):
+    from tools.hil_pilot_contract import check_pickup
+
+    t = at_imager
+    b = t.b
+    trigger = start_capture(t)
+    trigger()
+    assert b.stop_read_camera()
+    assert b.disable_print_profile()
+    assert b.deregulate_print_pressure()
+    assert b.deregulate_refuel_pressure()
+    t.drain()
+    b.end_pickup_calibration()
+    # Stand in for the optical measurement only. All counts come from the transport.
+    t.rows.append(dict(stage="calibrated", guard=b.pickup_evidence(), **t.assignment,
+                       measured_nl=9, effective_nl=9, drops_per_well=10, simulated=False,
+                       stock_id=t.head.get_stock_id(), calibration_id="sample",
+                       image_sha256="b" * 64, plan_sha256="c" * 64))
+    b.pickup_click("unload", t.click)
+    t.drain()
+    t.rows.append(dict(stage="returned", guard=b.pickup_evidence(), **t.assignment))
+    assert t.r.gripper_printer_head is None
+    t.c.model.location_model.get_location_dict.side_effect = lambda name: PARK if name == "home" else None
+    before = len(t.s.writes)
+    b.pickup_click("park", lambda: t.c.move_to_location("home", manual=True))
+    t.drain()
+    assert t.pos == PARK
+    assert len(t.s.writes) > before
+    assert all(mfr.CMD_NAME_BY_CODE[f[2]].startswith("absolute_") for f in t.s.writes[before:])
+    evidence = b.pickup_evidence()
+    assert not evidence["failure"] and evidence["settled"] == ["load", "unload"]
+    assert evidence["calibration"] == dict(finished=True, droplets=1, triggers=1)
+    assert set(evidence["writes"]).isdisjoint(mfr.DISPENSE_COMMAND_TYPES)
+    assert all(evidence["writes"][k] == 1 for k in mfr.FULL_HOME_STEPS)
+    t.rows.append(dict(stage="parked", guard=evidence, **t.assignment))
+    b._start_ack_wait = mfr.Machine._start_ack_wait.__get__(b)
+    b.disconnect_board()
+    for code in (mfr.BYE_ACK, mfr.BYE_DONE):
+        b._on_any_ack(dict(ack_cmd=code, seq32=b._goodbye_seq32))
+    t.rows.append(dict(stage="complete", guard=b.pickup_evidence()))
+    check_pickup(t.rows, calibration=True)
 
 
 def test_pickup_wire_and_verified_withdrawals(pickup):
