@@ -47,7 +47,6 @@ import random
 import time
 import shutil
 import math
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from datetime import datetime
 from pathlib import Path
 import cv2
@@ -74,6 +73,7 @@ from experiment_design_inputs import (
 )
 from experiment_import_wizard import ExperimentImportWizard, _NoElideTableItemDelegate
 from optimization_ui import _AsyncOptimizationUi, _OptimizationProgress, _submit_optimization_ui_job
+import experiment_optimization_results as optimization_results
 from experiment_task_list import ExperimentTaskListWidget
 from movement_box import MovementBox
 from stock_prep_dialog import StockPrepDialog
@@ -9299,12 +9299,10 @@ class ExperimentDesignDialog(QDialog):
         self.stock_table_status_lbl.setWordWrap(True)
         self.stock_table_status_lbl.setVisible(False)
 
-        self.stock_table = QTableWidget(0, 9, self.stock_information_region)
+        headers = optimization_results.STOCK_TABLE_HEADERS
+        self.stock_table = QTableWidget(0, len(headers), self.stock_information_region)
         self.stock_table.setMinimumWidth(700)
-        self.stock_table.setHorizontalHeaderLabels([
-            "Factor/Group", "Option", "Stock Conc", "Δ per drop",
-            "Units", "Ejection Vol (nL)", "Max / Rxn (nL)", "Total Drops", "Total Vol (µL)"
-        ])
+        self.stock_table.setHorizontalHeaderLabels(headers)
         self.stock_table.setSelectionMode(QAbstractItemView.NoSelection)
         self.stock_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.stock_table.setToolTip(
@@ -12669,9 +12667,7 @@ class ExperimentDesignDialog(QDialog):
         policy = self._resolution_policy_from_model()
         return self.LEGACY_RESOLUTION_POLICY_INFORMATION if policy.get("inferred") else ""
 
-    def _key_label(self, key: tuple[str, Optional[str]]) -> str:
-        factor_name, option_name = key
-        return factor_name if option_name in (None, "") else f"{factor_name}/{option_name}"
+    _key_label = staticmethod(optimization_results.key_label)
 
     def _update_optimization_status(self, res: dict | None):
         if not res:
@@ -12694,184 +12690,11 @@ class ExperimentDesignDialog(QDialog):
         except Exception:
             preview = {}
 
-        two_stock = [
-            self._key_label(key)
-            for key, plan in getattr(self.model, "plans_per_option", {}).items()
-            if plan.get("n_stocks", 1) == 2
-        ]
-        bounded_search = [
-            self._key_label(key)
-            for key in (res.get("two_stock_search_limited_keys") or [])
-        ]
-        collapsed = [
-            self._key_label(key)
-            for key in (res.get("collapsed_target_keys") or [])
-        ]
-        unreachable = []
-        approximate = []
-        for key, rows in preview.items():
-            if any(not bool(row.get("reachable")) for row in rows):
-                unreachable.append(self._key_label(key))
-            elif any(abs(float(row.get("abs_error", 0.0))) > 1e-12 for row in rows):
-                approximate.append(self._key_label(key))
-
-        parts = ["Reactions and stock solutions updated."]
-        if unreachable:
-            parts.append(
-                "Some targets remain unreachable under the selected stock settings: "
-                + ", ".join(unreachable[:4])
-                + ("..." if len(unreachable) > 4 else "")
-                + "."
-            )
-        if two_stock:
-            parts.append(
-                "Two stock solutions are required for: "
-                + ", ".join(two_stock[:4])
-                + ("..." if len(two_stock) > 4 else "")
-                + "."
-            )
-            parts.append(
-                "Each stock leg requires its own identified printer head. A measured "
-                "calibration can be applied before either leg or the fill stock dispenses."
-            )
-        if bounded_search:
-            parts.append(
-                "Two-stock search was capped for: "
-                + ", ".join(bounded_search[:4])
-                + ("..." if len(bounded_search) > 4 else "")
-                + "."
-            )
-        if collapsed:
-            parts.append(
-                "Requested concentration levels are grouped for: "
-                + ", ".join(collapsed[:4])
-                + ("..." if len(collapsed) > 4 else "")
-                + "."
-            )
-        seed_loss = res.get("optimizer_seed_distinct_level_loss")
-        selected_rank = res.get("optimizer_selected_rank") or {}
-        selected_loss = selected_rank.get(
-            "total_distinct_level_loss", res.get("distinct_level_loss")
+        message, severity, tip = optimization_results.optimization_summary(
+            res, getattr(self.model, "plans_per_option", {}), preview
         )
-        improved_seed = bool(res.get("stock_allocation_improved_seed"))
-        time_to_best_ms = res.get("stock_allocation_time_to_best_ms")
-        time_budget_ms = float(res.get("stock_allocation_time_budget_ms", 75.0))
-        search_limited = bool(res.get("stock_allocation_search_limited"))
-        performance_target_exceeded = bool(
-            res.get("stock_allocation_time_budget_exceeded")
-        )
-        if performance_target_exceeded:
-            elapsed_ms = float(res.get("stock_allocation_elapsed_ms", 0.0))
-            parts.append(
-                "Resolution-first completed deterministically in "
-                f"{elapsed_ms:.1f} ms, above its {time_budget_ms:.0f} ms "
-                "performance target."
-            )
-        if search_limited:
-            allocation_limit_reasons = set(
-                res.get("stock_allocation_limit_reasons") or []
-            )
-            if allocation_limit_reasons == {"time_budget"}:
-                if improved_seed:
-                    parts.append(
-                        f"Resolution-first reduced grouped levels from {int(seed_loss)} "
-                        f"to {int(selected_loss)} before its {time_budget_ms:.0f} ms "
-                        "limit; secondary optimality was not proven."
-                    )
-                else:
-                    parts.append(
-                        f"No better level resolution was found within "
-                        f"{time_budget_ms:.0f} ms; the concentration-first plan was "
-                        "retained."
-                    )
-            elif allocation_limit_reasons == {"work_cap"}:
-                if improved_seed:
-                    parts.append(
-                        f"Resolution-first reduced grouped levels from {int(seed_loss)} "
-                        f"to {int(selected_loss)} before its deterministic work limit; "
-                        "secondary optimality was not proven."
-                    )
-                else:
-                    parts.append(
-                        "Resolution-first reached its deterministic work limit without "
-                        "finding better level resolution; the concentration-first plan "
-                        "was retained."
-                    )
-            elif allocation_limit_reasons == {"state_cap"}:
-                if improved_seed:
-                    parts.append(
-                        f"Resolution-first reduced grouped levels from {int(seed_loss)} "
-                        f"to {int(selected_loss)} before its allocation-state limit; "
-                        "secondary optimality was not proven."
-                    )
-                else:
-                    parts.append(
-                        "Resolution-first reached its allocation-state limit without "
-                        "finding better level resolution; the concentration-first plan "
-                        "was retained."
-                    )
-            elif allocation_limit_reasons == {"work_cap", "state_cap"}:
-                if improved_seed:
-                    parts.append(
-                        f"Resolution-first reduced grouped levels from {int(seed_loss)} "
-                        f"to {int(selected_loss)} before its deterministic work and "
-                        "state limits; secondary optimality was not proven."
-                    )
-                else:
-                    parts.append(
-                        "Resolution-first reached its deterministic work and state "
-                        "limits without finding better level resolution; the "
-                        "concentration-first plan was retained."
-                    )
-            elif allocation_limit_reasons == {"time_budget", "state_cap"}:
-                if improved_seed:
-                    parts.append(
-                        f"Resolution-first reduced grouped levels from {int(seed_loss)} "
-                        f"to {int(selected_loss)} before its time and state limits; "
-                        "secondary optimality was not proven."
-                    )
-                else:
-                    parts.append(
-                        "Resolution-first reached its time and state limits without "
-                        "finding better level resolution; the concentration-first plan "
-                        "was retained."
-                    )
-            else:
-                parts.append(
-                    "Resolution-first stock allocation reached its bounded search limit."
-                )
-        elif improved_seed:
-            if time_to_best_ms is not None and int(selected_loss) < int(seed_loss):
-                parts.append(
-                    f"Resolution-first reduced grouped levels from {int(seed_loss)} "
-                    f"to {int(selected_loss)} in {float(time_to_best_ms):.1f} ms."
-                )
-            elif time_to_best_ms is not None:
-                parts.append(
-                    "Resolution-first improved the stock allocation's secondary rank "
-                    f"in {float(time_to_best_ms):.1f} ms without changing the "
-                    f"{int(seed_loss)} grouped levels."
-                )
-        if res.get("optimizer_strategy_used") == "legacy_fallback":
-            parts.append(
-                "The feasible concentration-first stock allocation was retained after "
-                "resolution-first validation failed."
-            )
-        severity = "warning" if (
-            unreachable
-            or two_stock
-            or bounded_search
-            or collapsed
-            or search_limited
-            or performance_target_exceeded
-            or res.get("optimizer_strategy_used") == "legacy_fallback"
-        ) else "success"
-        self._set_status(" ".join(parts), severity=severity)
-        self._set_tip(
-            "Hover a Targets field to inspect the actual achieved concentrations."
-            if approximate or preview
-            else ""
-        )
+        self._set_status(message, severity=severity)
+        self._set_tip(tip)
 
     def _preflight_design_size(
         self,
@@ -13550,146 +13373,15 @@ class ExperimentDesignDialog(QDialog):
             key = (reagent_name, None) if group_name == self.GROUP_ADDITIVE else (group_name, reagent_name)
             rows = preview.get(key, [])
 
-            if not rows:
-                tgt_edit.setStyleSheet("")
-                tgt_edit.setToolTip("")
-                continue
+            style, tooltip = optimization_results.target_feedback(rows, self.color_dict)
+            tgt_edit.setStyleSheet(style)
+            tgt_edit.setToolTip(tooltip)
 
-            tooltip = self._build_target_preview_tooltip(rows)
-            has_unreachable = any(not bool(r.get("reachable")) for r in rows)
-            has_collapsed = bool(self._collapsed_target_preview_groups(rows))
-
-            if has_unreachable:
-                tgt_edit.setStyleSheet("color: %s;" % self.color_dict.get("dark_red", "#8a0303"))
-                tgt_edit.setToolTip(tooltip)
-            elif has_collapsed:
-                tgt_edit.setStyleSheet("color: %s;" % self.color_dict.get("orange", "#f4743b"))
-                tgt_edit.setToolTip(tooltip)
-            else:
-                tgt_edit.setStyleSheet("")
-                tgt_edit.setToolTip(tooltip)
-
-    @staticmethod
-    def _fmt_target_preview_num(x) -> str:
-        try:
-            xv = float(x)
-        except Exception:
-            return str(x)
-        if abs(xv) <= 1e-12:
-            return "0"
-        ax = abs(xv)
-        if 1e-3 <= ax < 1000:
-            return f"{xv:.3f}".rstrip("0").rstrip(".")
-        return f"{xv:.6g}"
-
-    @staticmethod
-    def _fmt_target_preview_signed(x) -> str:
-        try:
-            xv = float(x)
-        except Exception:
-            return str(x)
-        sign = "+" if xv >= -1e-12 else "-"
-        return f"{sign}{ExperimentDesignDialog._fmt_target_preview_num(abs(xv))}"
-
-    @staticmethod
-    def _target_preview_reason_text(reason: str) -> str:
-        return {
-            "rounds_to_zero_drops": "0 drops; positive targets may not round to zero",
-            "outside_half_step": "outside half-step tolerance",
-            "nonpositive_delta": "no positive per-drop increase",
-        }.get(str(reason or ""), "")
-
-    @classmethod
-    def _collapsed_target_preview_groups(
-        cls,
-        rows: Sequence[Mapping[str, Any]],
-    ) -> list[dict[str, Any]]:
-        requested_rows: dict[float, Mapping[str, Any]] = {}
-        for row in rows or []:
-            try:
-                requested = float(f"{float(row.get('requested_final', 0.0)):.12g}")
-            except Exception:
-                continue
-            requested_rows.setdefault(requested, row)
-
-        achieved_groups: dict[float, list[tuple[float, Mapping[str, Any]]]] = {}
-        for requested, row in requested_rows.items():
-            try:
-                achieved = float(f"{float(row.get('achieved_final', 0.0)):.12g}")
-            except Exception:
-                continue
-            achieved_groups.setdefault(achieved, []).append((requested, row))
-
-        collapsed = []
-        for achieved, entries in sorted(achieved_groups.items()):
-            if len(entries) <= 1:
-                continue
-            ordered = sorted(entries, key=lambda item: item[0])
-            collapsed.append({
-                "achieved_final": achieved,
-                "requested_targets": [requested for requested, _row in ordered],
-                "droplets": [row.get("droplets", 0) for _requested, row in ordered],
-            })
-        return collapsed
-
-    @classmethod
-    def _build_target_preview_tooltip(cls, rows: Sequence[Mapping[str, Any]]) -> str:
-        if not rows:
-            return ""
-
-        first = rows[0]
-        units = str(first.get("units", "") or "").strip()
-        plan_mode = str(first.get("plan_mode", "auto") or "auto")
-        stock_info = first.get("stock_concentration", "")
-        if isinstance(stock_info, tuple):
-            stock_bits = [
-                f"{cls._fmt_target_preview_num(val)} {units}".strip()
-                for val in stock_info
-            ]
-            stock_kind = "2 fixed stocks" if plan_mode == "fixed" else "2 stocks"
-            header = f"Achievable with {stock_kind} {' + '.join(stock_bits)}:"
-        else:
-            stock_text = cls._fmt_target_preview_num(stock_info)
-            stock_label = f"{stock_text} {units}".strip()
-            header = "Achievable with stock:"
-            if plan_mode == "fixed":
-                header = "Achievable with fixed stock:"
-            if stock_label:
-                header = f"{header[:-1]} {stock_label}:"
-
-        lines = [header]
-        collapsed_groups = cls._collapsed_target_preview_groups(rows)
-        if collapsed_groups:
-            lines.append("Collapsed requested levels:")
-            for group in collapsed_groups:
-                requested = ", ".join(
-                    cls._fmt_target_preview_num(value)
-                    for value in group["requested_targets"]
-                )
-                achieved = cls._fmt_target_preview_num(group["achieved_final"])
-                achieved_label = f"{achieved} {units}".strip()
-                lines.append(f"{requested} → {achieved_label}")
-            lines.append("")
-        for row in rows:
-            requested = cls._fmt_target_preview_num(row.get("requested_final", 0.0))
-            achieved = cls._fmt_target_preview_num(row.get("achieved_final", 0.0))
-            drops_value = row.get("droplets", 0)
-            if isinstance(drops_value, tuple):
-                drops = " + ".join(str(int(v)) for v in drops_value)
-                total = sum(int(v) for v in drops_value)
-                drop_word = "drop" if total == 1 else "drops"
-            else:
-                total = int(drops_value or 0)
-                drops = str(total)
-                drop_word = "drop" if total == 1 else "drops"
-            err = cls._fmt_target_preview_signed(row.get("signed_error", 0.0))
-            line = f"{requested} -> {achieved} ({drops} {drop_word}, {err})"
-            if not bool(row.get("reachable")):
-                reason = cls._target_preview_reason_text(str(row.get("reason", "")))
-                if reason:
-                    line = f"{line}; {reason}"
-            lines.append(line)
-        return "\n".join(lines)
+    _fmt_target_preview_num = staticmethod(optimization_results.format_target)
+    _fmt_target_preview_signed = staticmethod(optimization_results.format_signed_error)
+    _target_preview_reason_text = staticmethod(optimization_results.target_reason_text)
+    _collapsed_target_preview_groups = staticmethod(optimization_results.collapsed_target_groups)
+    _build_target_preview_tooltip = staticmethod(optimization_results.target_tooltip)
 
     # -----------------------------
     # Stock table & summary updates
@@ -13705,20 +13397,10 @@ class ExperimentDesignDialog(QDialog):
         self._stock_table_refresh_scheduled = False
         rows = self.model.get_stock_table_rows(include_fill=True)
         self.stock_table.setRowCount(0)
-        for r in rows:
-            rr = self.stock_table.rowCount()
-            self.stock_table.insertRow(rr)
-            self.stock_table.setItem(rr, 0, self._stock_output_item(r.get("factor_name", "")))
-            self.stock_table.setItem(rr, 1, self._stock_output_item(r.get("option_name", "")))
-            self.stock_table.setItem(rr, 2, self._stock_output_item(self._fmt_stock_conc_display(r.get("stock_concentration", ""))))
-            self.stock_table.setItem(rr, 3, self._stock_output_item(self._fmt_num(r.get("delta_per_drop", ""))))
-            self.stock_table.setItem(rr, 4, self._stock_output_item(r.get("units", "")))
-            self.stock_table.setItem(rr, 5, self._stock_output_item(self._fmt_num(r.get("droplet_volume_nL", ""))))
-            # 3) New column: per-reaction max volume (nL)
-            max_nL = r.get("max_per_rxn_nL", "")
-            self.stock_table.setItem(rr, 6, self._stock_output_item(self._fmt_num(max_nL) if max_nL != "" else ""))
-            self.stock_table.setItem(rr, 7, self._stock_output_item(r.get("total_droplets", "")))
-            self.stock_table.setItem(rr, 8, self._stock_output_item(self._fmt_num(r.get("total_volume_uL", ""))))
+        for row_index, row in enumerate(rows):
+            self.stock_table.insertRow(row_index)
+            for column, value in enumerate(optimization_results.stock_row_values(row)):
+                self.stock_table.setItem(row_index, column, self._stock_output_item(value))
 
     def _on_model_stock_updated(self):
         if getattr(self, "_installing_job_result", False):
@@ -14845,36 +14527,8 @@ class ExperimentDesignDialog(QDialog):
         else:
             self._refresh_design_information_style()
 
-    @staticmethod
-    def _fmt_stock_conc_display(x, sig_figs: int = 3) -> str:
-        try:
-            value = Decimal(str(x))
-        except (InvalidOperation, TypeError, ValueError):
-            return str(x)
-
-        if not value.is_finite():
-            return str(x)
-        if value == 0:
-            return "0"
-
-        exponent = value.adjusted() - (int(sig_figs) - 1)
-        quantum = Decimal(f"1e{exponent}")
-        rounded = value.quantize(quantum, rounding=ROUND_HALF_UP)
-        text = format(rounded, "f")
-        if "." in text:
-            text = text.rstrip("0").rstrip(".")
-        return "0" if text in ("-0", "+0") else text
-
-    @staticmethod
-    def _fmt_num(x) -> str:
-        try:
-            xv = float(x)
-            # show as int if very close
-            if abs(xv - round(xv)) < 1e-9:
-                return str(int(round(xv)))
-            return f"{xv:.3f}".rstrip("0").rstrip(".")
-        except Exception:
-            return str(x)
+    _fmt_stock_conc_display = staticmethod(optimization_results.format_stock_concentration)
+    _fmt_num = staticmethod(optimization_results.format_number)
 
     def _confirm_unsaved_changes(self, action_text: str, after_save=None) -> bool:
         if (

@@ -717,6 +717,9 @@ def test_real_editor_async_publication_and_paused_inputs(qapp, real_editor):
     assert not dialog._design_optimization_dirty
     assert dialog.v_spin.isEnabled()
     assert not dialog.model._reactions_df.empty
+    assert dialog.stock_table_status_lbl.isHidden()
+    assert dialog.stock_table.rowCount() == len(dialog.model.get_stock_table_rows(include_fill=True))
+    assert "Achievable with" in dialog._reagent_cell_widget(0, dialog.COL_TARGETS).toolTip()
 
 
 def test_real_editor_publishes_additional_condition_replicates(qapp, real_editor):
@@ -757,6 +760,9 @@ def test_real_editor_cancel_clears_pending_save(qapp, real_editor):
     assert not completed
     assert not dialog.model.plans_per_option
     assert dialog._design_optimization_dirty
+    assert "canceled" in dialog.status_lbl.text()
+    assert not dialog.stock_table_status_lbl.isHidden()
+    assert "out of date" in dialog.stock_table_status_lbl.text()
 
 
 def test_real_editor_rejects_inconsistent_single_stock_counts_before_publication(
@@ -819,6 +825,9 @@ def test_real_editor_rejects_external_changes(qapp, real_editor):
     assert not outcomes[0][0]
     assert "changed" in outcomes[0][1]["reason"]
     assert not dialog.model.plans_per_option
+    assert "changed" in dialog.status_lbl.text()
+    assert not dialog.stock_table_status_lbl.isHidden()
+    assert "out of date" in dialog.stock_table_status_lbl.text()
 
 
 @pytest.mark.parametrize("reuse", [False, True])

@@ -1716,6 +1716,22 @@ def test_optimization_guidance_does_not_replace_success_status(qapp):
     dialog.close()
 
 
+def test_optimization_status_identifies_unreachable_choice_and_grouped_levels(qapp):
+    dialog = _build_real_dialog()
+    dialog.model.plans_per_option = {}
+    dialog.model.get_target_preview_map = lambda: {
+        ("Reporter", "GFP"): [{"reachable": False}],
+        ("Buffer", None): [{"reachable": True}],
+    }
+
+    dialog._update_optimization_status({"best": True, "collapsed_target_keys": [("Buffer", None)]})
+
+    assert dialog.status_heading_lbl.text() == "Warning"
+    assert "unreachable under the selected stock settings: Reporter/GFP." in dialog.status_lbl.text()
+    assert "levels are grouped for: Buffer." in dialog.status_lbl.text()
+    dialog.close()
+
+
 def test_two_stock_status_explains_stock_specific_calibration_requirements(qapp):
     dialog = _build_real_dialog()
     dialog.model.plans_per_option = {("Reagent A", None): {"n_stocks": 2}}
