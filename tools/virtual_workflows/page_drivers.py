@@ -3329,7 +3329,8 @@ class RackDriver(_QTestSurfaceDriver):
             "printer-head volume update",
         )
 
-    def confirm_and_load(self, slot_index: int) -> None:
+    def request_load(self, slot_index: int) -> None:
+        """Confirm if needed and click Load. The caller observes completion or interruption."""
         rack = self.view.rack_box
         button = rack.slot_widgets[int(slot_index)][2]
         if button.text() == "Confirm":
@@ -3340,6 +3341,9 @@ class RackDriver(_QTestSurfaceDriver):
                 f"expected Confirm or Load control; observed {button.text()!r}"
             )
         self.click(button)
+
+    def confirm_and_load(self, slot_index: int) -> None:
+        self.request_load(slot_index)
         self.wait_until(
             lambda: self.context.model.rack_model.get_gripper_printer_head()
             is not None,

@@ -1,4 +1,4 @@
-"""Common slot 1 setup for captured-serial rack tests and array rehearsals."""
+"""Common slot 1 setup for Qt and captured-serial rack rehearsals."""
 
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -14,6 +14,20 @@ SEAT = dict(X=5000, Y=5000, Z=8000)
 PARK = dict(X=6000, Y=1500, Z=5000)
 CAMERA = dict(X=12000, Y=13000, Z=6000)
 SEQUENCE = "pickup_slot_imager_return"
+
+
+def xy(x, y):
+    return ("ABSOLUTE_XY", x, y, 30000)
+
+
+def z(height):
+    return ("ABSOLUTE_Z", 1, height, 30000)
+
+
+# Pickup from modeled Home. Qt shares the order, the wire test checks the parameters too.
+OPEN = ("OPEN_GRIPPER", 0, 0, 0)
+CLOSE = ("CLOSE_GRIPPER", 0, 0, 0)
+PICKUP = [OPEN, xy(14000, 5000), z(8000), xy(5000, 5000), CLOSE, xy(8000, 5000)]
 
 
 def install_rack(controller, *, geometry=None):

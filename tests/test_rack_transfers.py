@@ -13,7 +13,7 @@ from ExecutionResumeStore import load_execution_resume
 from Model import PrinterHead, StockSolution
 from View import RackBox
 from rack_transfer_helpers import (
-    HOME, PARK, SEAT as SLOT, SEQUENCE, install_rack, run_pickup_sequence, update_position, wire_rack_controller,
+    HOME, PARK, PICKUP, SEAT as SLOT, SEQUENCE, install_rack, run_pickup_sequence, update_position, wire_rack_controller,
 )
 from test_regulator_motion_recovery import _terminal, _outcome, machine
 from test_array_positioning import launch
@@ -1262,113 +1262,171 @@ def test_rack_review_invalidated_during_prompt(rig):
     assert record.path.read_bytes() == record.token
 
 
-@pytest.mark.parametrize("choice", ["In slot", "Securely held"])
-def test_no_hardware_application_roundtrip(qapp, tmp_path, monkeypatch, experiment_model_factory, choice):
-    import ApplicationComposition as composition
-    import View
-    from hardware.profile import CURRENT_PROFILE
-    from simulation import (SIMULATED_PORT, SimulationConfig, SimulationTimingPolicy,
-                            make_simulated_machine_factory)
-    from test_execution_recalibration import _started
-    from test_execution_two_stock_workflow import _reload
-    from test_safe_application_construction import _wait_until
-    from tests.fakes.fake_qt import drive_modal, workflow_context
-    from tools.qualification.hil.array_observer import snapshot
-    from tools.virtual_workflows.page_drivers import MachineControlsDriver, RackDriver
+@pytest.fixture
+def rack_app(qapp, tmp_path, monkeypatch):
+    from tests.fakes.fake_qt import workflow_context
+    from tools.sil.session import SimulationSession, SimulationSessionConfigV1
+    from tools.virtual_workflows.page_drivers import MachineControlsDriver
 
+    # Silence informational notices only. Operator decisions use the actual dialogs.
     monkeypatch.setattr("View.MainWindow.popup_message", lambda *args: None)
-    dependencies = composition.simulation_dependencies(
-        tmp_path / "isolated",
-        machine_factory=make_simulated_machine_factory(
-            SimulationConfig(timing=SimulationTimingPolicy(speed_multiplier=1000.0))),
-    )
-    components = composition.build_application_components(CURRENT_PROFILE, dependencies)
-    c, m, model = components.controller, components.machine, components.model
-    errors = []
-    c.error_occurred_signal.connect(lambda title, text: errors.append((title, text)))
+    session = SimulationSession.create(SimulationSessionConfigV1(
+        visible=True, qt_ownership="borrowed", root_policy="retained",
+        session_root=(tmp_path / "rack-recovery").resolve(), artifact_retention="retain",
+        seed=1, speed_multiplier=1000.0,
+    ))
     try:
-        components.view.show()
-        qapp.processEvents()
-        context = workflow_context(qapp, components.view)
-        context.model, context.machine = model, m
+        context = workflow_context(qapp, session.launch())
+        context.model = session.components.model
+        context.machine = session.components.machine
+        context.controller = session.components.controller
+        errors = []
+        context.controller.error_occurred_signal.connect(lambda title, text: errors.append((title, text)))
         controls = MachineControlsDriver(context)
-        assert c.connect_machine(SIMULATED_PORT)
-        _wait_until(qapp, model.machine_model.is_connected)
+        controls.connect()
         controls.enable_motors()
         controls.home_motors()
-        assert model.machine_model.get_current_position_dict_capital() == c.expected_position == HOME
-        # Use a real saved credit so an unintended progress reset would be visible.
-        started, stock, well_id = _started(experiment_model_factory)
-        _, experiment = _reload(lambda: model, started)
-        saved = snapshot(experiment)
+        assert context.model.machine_model.get_current_position_dict_capital() == context.controller.expected_position == HOME
+        yield context, controls, errors
+    finally:
+        assert session.close()
 
-        def credited_droplets():
-            well = model.well_plate.get_well(well_id)
-            return well.get_target_droplets(stock.stock_id) - well.get_remaining_droplets(stock.stock_id)
 
-        credited = credited_droplets()
-        assert credited > 0
+def command_types_since(machine, before, event):
+    return [e["command_type"] for e in machine.command_event_history
+            if e["command_number"] > before and e["event"] == event]
 
-        rack = model.rack_model
-        driver = RackDriver(context)
-        index = driver.find_slot_for_stock(stock.stock_id)
-        slot = rack.slots[index]
-        head = slot.printer_head
-        slot.assign_coordinates(5000, 5000, 8000)
-        model.location_model.get_obstacles = lambda: []
+
+def interrupt_pickup(driver, index):
+    """Fail Close at the seat. The next move may be queued but must never execute."""
+    from simulation import SimulationFaultPlan
+
+    machine = driver.context.machine
+    controller = driver.context.controller
+    pickup = [kind for kind, *_ in PICKUP]
+    close = pickup.index("CLOSE_GRIPPER")
+    before = machine.command_queue.command_number
+    faults = []
+    machine.simulation_faulted.connect(faults.append)
+    assert machine.configure_faults(SimulationFaultPlan(fail_command_numbers={before + close + 1}))
+    driver.request_load(index)
+    driver.wait_until(lambda: faults and machine.check_if_all_completed()
+                      and controller.get_queue_clear_state()["state"] == "idle", "interrupted Load and Clear")
+    assert machine.reset_faults()
+    assert [f["command_type"] for f in faults] == ["CLOSE_GRIPPER"]
+
+    assert command_types_since(machine, before, "queued") == pickup
+    assert command_types_since(machine, before, "executing") == pickup[:close + 1]
+    assert command_types_since(machine, before, "completed") == pickup[:close]
+    assert command_types_since(machine, before, "canceled") == pickup[close:]
+    assert driver.context.model.machine_model.get_current_position_dict_capital() == SLOT
+    assert controller.rack_recovery_required() and driver.view.rack_box.review_rack_button.isVisible()
+
+
+def review_rack(driver, index, head, label):
+    import View
+    from tests.fakes.fake_qt import drive_modal
+
+    def choose(dialog):
+        assert head.printer_head_id in dialog.text() and f"slot {index + 1}" in dialog.text()
+        cancel = dialog.button(View.QMessageBox.Cancel)
+        assert dialog.defaultButton() == cancel
+        options = {None: cancel}
+        for action in ("In slot", "Securely held"):
+            button, = [b for b in dialog.buttons() if b.text().startswith(action)]
+            options[action] = button
+        options[label].click()
+
+    drive_modal(driver.app, lambda: driver.click(driver.view.rack_box.review_rack_button), View.QMessageBox, choose)
+
+
+@pytest.mark.parametrize("choice, interrupt", [
+    pytest.param("In slot", False, id="In slot"),
+    pytest.param("Securely held", False, id="Securely held"),
+    pytest.param("In slot", True, id="interrupted-in-slot"),
+    pytest.param("Securely held", True, id="interrupted-held"),
+])
+def test_no_hardware_application_roundtrip(rack_app, experiment_model_factory, choice, interrupt):
+    import View
+    from test_execution_recalibration import _started
+    from test_execution_two_stock_workflow import _reload
+    from tools.qualification.hil.array_observer import snapshot
+    from tools.virtual_workflows.page_drivers import RackDriver
+
+    context, controls, errors = rack_app
+    c, m, model = context.controller, context.machine, context.model
+    # Use a real saved credit so an unintended progress reset would be visible.
+    started, stock, well_id = _started(experiment_model_factory)
+    _, experiment = _reload(lambda: model, started)
+    saved = snapshot(experiment)
+
+    def credited_droplets():
+        well = model.well_plate.get_well(well_id)
+        return well.get_target_droplets(stock.stock_id) - well.get_remaining_droplets(stock.stock_id)
+
+    credited = credited_droplets()
+    assert credited > 0
+
+    rack = model.rack_model
+    driver = RackDriver(context)
+    index = driver.find_slot_for_stock(stock.stock_id)
+    slot = rack.slots[index]
+    head = slot.printer_head
+    slot.assign_coordinates(SLOT["X"], SLOT["Y"], SLOT["Z"])
+    model.location_model.get_obstacles = lambda: []
+    box = context.view.rack_box
+    queue = m.command_queue
+    if interrupt:
+        interrupt_pickup(driver, index)
+        assert rack.gripper_printer_head is None and slot.printer_head is head
+    else:
+        before = queue.command_number
         driver.confirm_and_load(index)
         assert rack.gripper_printer_head is head, errors
+        assert command_types_since(m, before, "completed") == [kind for kind, *_ in PICKUP]
         driver.unload(index)
-        assert slot.printer_head is head, errors
-        assert m.ser is None and not c.rack_recovery_required()
-
-        # Simulate a hold without evidence of what remains in the gripper.
+        assert slot.printer_head is head and not c.rack_recovery_required(), errors
+        # A restored hold has no evidence of the original contents.
         c._rack_storage().reserve(index, head, None)
-        box = components.view.rack_box
         box.update_gripper()
+    assert m.ser is None and snapshot(experiment) == saved
 
-        def review(label):
-            def choose(dialog):
-                assert head.printer_head_id in dialog.text() and f"slot {index + 1}" in dialog.text()
-                cancel = dialog.button(View.QMessageBox.Cancel)
-                assert dialog.defaultButton() == cancel
-                options = {None: cancel}
-                for action in ("In slot", "Securely held"):
-                    button, = [b for b in dialog.buttons() if b.text().startswith(action)]
-                    options[action] = button
-                options[label].click()
+    before = queue.command_number
+    review_rack(driver, index, head, None)
+    assert c.rack_recovery_required() and not c.home_machine()
+    assert queue.command_number == before
+    review_rack(driver, index, head, choice)
+    assert box.gripper_label.text() == "Home required" and m.check_if_all_completed()
+    assert queue.command_number == before and box.return_reviewed_button.isHidden()
+    controls.home_motors()
+    home = ["HOME_Z", "HOME_XY", "HOME_PR_BOTH"]
+    assert command_types_since(m, before, "sent") == home, errors
+    assert command_types_since(m, before, "completed") == home, errors
+    assert model.machine_model.get_current_position_dict_capital() == c.expected_position == HOME
+    assert snapshot(experiment) == saved
 
-            drive_modal(qapp, lambda: driver.click(box.review_rack_button), View.QMessageBox, choose)
+    before = queue.command_number
+    if choice == "Securely held" and interrupt:
+        assert not c.rack_recovery_required() and rack.gripper_printer_head is head, errors
+        assert box.return_reviewed_button.isHidden()
+        driver.unload(index)
+    elif choice == "Securely held":
+        assert c.rack_recovery_required() and rack.gripper_printer_head is None, errors
+        assert box.gripper_label.text() == "Contents unverified"
+        assert not box.return_reviewed_button.isHidden()
+        title = "Return head with unverified contents"
+        controls.click_with_message_boxes(box.return_reviewed_button, [(title, View.QMessageBox.Cancel)])
+        assert c.rack_recovery_required() and queue.command_number == before
+        controls.click_with_message_boxes(box.return_reviewed_button, [(title, View.QMessageBox.Yes)])
+        driver.wait_until(m.check_if_all_completed, "return after inspection")
 
-        queue = m.command_queue
-        before = queue.command_number
-        review(None)
-        assert c.rack_recovery_required() and not c.home_machine()
-        assert queue.command_number == before
-        review(choice)
-        assert box.gripper_label.text() == "Home required" and m.check_if_all_completed()
-        assert queue.command_number == before and box.return_reviewed_button.isHidden()
-        controls.home_motors()
-        home = [cmd.command_type for cmd in queue.completed if cmd.command_number > before]
-        assert home == ["HOME_Z", "HOME_XY", "HOME_PR_BOTH"], errors
-        assert model.machine_model.get_current_position_dict_capital() == c.expected_position == HOME
-        if choice == "Securely held":
-            assert c.rack_recovery_required() and rack.gripper_printer_head is None, errors
-            assert box.gripper_label.text() == "Contents unverified"
-            assert not box.return_reviewed_button.isHidden()
-            before = queue.command_number
-            title = "Return head with unverified contents"
-            controls.click_with_message_boxes(box.return_reviewed_button, [(title, View.QMessageBox.Cancel)])
-            assert c.rack_recovery_required() and queue.command_number == before
-            controls.click_with_message_boxes(box.return_reviewed_button, [(title, View.QMessageBox.Yes)])
-            _wait_until(qapp, m.check_if_all_completed)
-            returned = {cmd.command_type for cmd in queue.completed if cmd.command_number > before}
-            assert "OPEN_GRIPPER" in returned and returned.isdisjoint(fw.DISPENSE_COMMAND_TYPES)
-
-        assert not c.rack_recovery_required() and rack.gripper_printer_head is None, errors
-        assert slot.printer_head is head and not slot.confirmed
-        assert box.review_rack_button.isHidden() and box.return_reviewed_button.isHidden()
-        assert credited_droplets() == credited
-        assert snapshot(experiment) == saved
-    finally:
-        components.close()
+    if choice == "Securely held":
+        returned = command_types_since(m, before, "completed")
+        assert [kind for kind in returned if kind.endswith("_GRIPPER")] == ["OPEN_GRIPPER", "CLOSE_GRIPPER"]
+    assert fw.DISPENSE_COMMAND_TYPES.isdisjoint(command_types_since(m, 0, "sent"))
+    assert not c.rack_recovery_required() and rack.gripper_printer_head is None, errors
+    assert slot.printer_head is head
+    assert slot.confirmed == (interrupt and choice == "Securely held")
+    assert box.review_rack_button.isHidden() and box.return_reviewed_button.isHidden()
+    assert credited_droplets() == credited
+    assert snapshot(experiment) == saved

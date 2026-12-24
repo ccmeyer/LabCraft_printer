@@ -7,7 +7,9 @@ Simulated grants and receipts never authorize a bench action.
 
 To vary an operator action, start in [test_hil_rack_array.py](../../../tests/test_hil_rack_array.py).
 The real slot callback and Print Array controller use a memory-only serial
-port and disposable progress files. For visible dialogs use the
+port and disposable progress files. For an interrupted Load and the Review
+Rack dialog use the [Qt recovery test](../../../docs/application_restructuring.md#rack-recovery).
+For other app controls see the
 [Qt workflows](../../../docs/sil_virtual_workflow_operator_runbook.md#choosing-a-manual-lane).
 For connection, recorder or restoration failures use the
 [Water session](../../../docs/hil_10b_water_session.md#add-or-run-one-interruption).

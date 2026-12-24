@@ -203,25 +203,42 @@ a repeatable regression.
 ### Rack recovery
 
 Start with [the Qt test](../tests/test_rack_transfers.py) for a change to
-Review Rack. Run both locations together from the repository root.
+Review Rack. Run both choices for each starting state from the repository root.
 
 ```powershell
 .\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests/test_rack_transfers.py::test_no_hardware_application_roundtrip')
 ```
 
-The test loads an isolated experiment with one credited well, uses the
-real Load and Unload controls, then seeds an unresolved transfer.
-Use [drive_modal](../tests/fakes/fake_qt.py) for the inspection dialog and
-[the existing controls](../tools/virtual_workflows/page_drivers.py) for Home
-and Return. Cancel and inspection must leave the queue unchanged. Check the
-completed Home commands only after selecting Home.
+The four cases use the [Qt simulator](../tools/sil/session.py) and an isolated
+experiment with one credited well. To exercise only the interrupted Load cases,
+add `'-k','interrupted'` to the argument list.
+
+- **Interrupted Load** uses [RackDriver.request_load](../tools/virtual_workflows/page_drivers.py)
+  to click Confirm if needed and then Load. The simulator fails Close Gripper
+  at the slot. Check that the queued withdrawal never starts and that the
+  controller requests inspection. Use `confirm_and_load` for successful loads.
+- **Unknown contents** completes Load and Unload, then seeds a recovery record
+  without a verified assignment. This isolates the review decision from restart
+  and storage handling.
+
+Use [drive_modal](../tests/fakes/fake_qt.py) for Review Rack. Cancel and inspection
+must leave the command queue unchanged. Only an explicit Home should send the
+three homing commands.
 
 - **In slot** ends recovery after Home. The slot needs confirmation.
-- **Securely held** with unknown contents leaves recovery active until a
-  separately confirmed return. Cancelling the return must preserve the hold.
+- **Securely held** preserves a verified live assignment for ordinary Unload.
+  Unknown contents require a separate return confirmation. Cancel must
+  preserve that hold.
 
-Both cases check the original head and slot, the live well credit and the
-saved plan, checkpoint and progress. They observe the simulated queue.
+All four cases check that the original head ends up in the right slot, no
+dispense command is sent and the live well credit, saved plan, checkpoint
+and progress are preserved.
+
+Share the [pickup order](../tests/rack_transfer_helpers.py) with the serial
+rehearsal. Inspect queued, executing, completed and canceled operations in the
+simulator. For a failing run, look for `simulator_command_lifecycle` in the
+case's `rack-recovery/artifacts/state/<session>/events.jsonl`. Use the serial
+checks below for encoded parameters and bytes.
 
 Add a check only for evidence the Qt test cannot provide.
 

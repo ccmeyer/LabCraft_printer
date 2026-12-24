@@ -4,24 +4,13 @@ import pytest
 
 import Machine_FreeRTOS as mfr
 from hil_rack import HOME, PARK, SEAT, machine, rack_run, report_active_position
+from rack_transfer_helpers import CLOSE, OPEN, PICKUP, xy, z
 from test_execution_dispense_recovery import _open
 from test_hil_array_fixture import bounds, profile
 from tools.qualification.hil.array_fixture import preview
 from tools.qualification.hil.array_observer import snapshot
 from tools.qualification.hil.tracked import Dispatch
 
-
-def xy(x, y):
-    return ("ABSOLUTE_XY", x, y, 30000)
-
-
-def z(height):
-    return ("ABSOLUTE_Z", 1, height, 30000)
-
-
-OPEN = ("OPEN_GRIPPER", 0, 0, 0)
-CLOSE = ("CLOSE_GRIPPER", 0, 0, 0)
-PICKUP = [OPEN, xy(14000, 5000), z(8000), xy(5000, 5000), CLOSE, xy(8000, 5000)]
 RETURN = [z(500), xy(1000, 1500), xy(8000, 5000), z(8000), xy(5000, 5000),
           OPEN, xy(14000, 5000), CLOSE]
 
