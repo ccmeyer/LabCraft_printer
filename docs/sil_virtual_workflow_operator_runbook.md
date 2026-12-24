@@ -398,6 +398,74 @@ The failure screenshot caused a second artifact mismatch and the resource
 assertion remained incomplete. Preserve the failed verdict when comparing
 with a smaller run at normal speed.
 
+### Locating UI delays during a print pass
+
+M22 found two patterns in the M19 report above. A late heartbeat measures
+how far a Qt timer missed its 10 ms interval. The gap includes those 10 ms.
+
+| Symptom | Evidence from the 384 × 10 run | Where to look |
+| --- | --- | --- |
+| Ten gaps longer than a second | One per calibration Apply action. Apply covered 89–99% of each gap. None overlapped the Start click. The longest gap was 2,014 ms, including a 158 ms cached commit. | Follow the [Apply dialog](../FreeRTOS-interface/CalibrationClasses/View.py) through preview refreshes and the [model's](../FreeRTOS-interface/Model.py) calibration transaction. |
+| Repeated late heartbeats | The [workflow guide](../FreeRTOS-interface/experiment_task_list.py) ran for most of the gap in 342 out of 358 cases where the timer was over 250 ms late. Its 828 snapshots took 144.8 s in total and accounted for 10,703 of 10,922 calibration file opens. | Check how often a snapshot loads and validates the same calibration document across heads. The median snapshot took 14 ms during pass one and 388 ms during pass ten. |
+
+The ten authoritative print preflights together took 62 ms. Keep the file,
+identity and preflight checks. Timing spans can nest. Never add the time
+of a child to its parent's inclusive duration or treat overlap as guaranteed
+time savings.
+
+**Recheck a saved report first.** Use `metrics.responsiveness.values`
+and the [heartbeat definitions](../tools/virtual_workflows/metrics.py).
+Check for dropped samples and phase records. Subtract each stack capture's
+`observed_gap_ms` from `captured_at_monotonic_ns` converted to milliseconds
+to recover the preceding heartbeat time. Match these times against cumulative
+`raw_event_loop_gap_ms` at the **start** of each interval. All 360 captures
+in M19 agreed on the same time origin to 0.01 ms. If there is no reliable
+alignment, report durations separately. Compare aligned intervals with
+`workflow.values.action_results` and `phase_timings.records` on the same clock.
+Group guide spans by start time from one `array.start_via_ui` start to the
+next, ending the last group at teardown. Use
+`persistence.values.authoritative_io.read_opens.by_phase` for read counts.
+
+**Smaller checks on Windows at `51f48b48`.** The existing
+[two-stock journey](../tests/system/test_virtual_workflow_multi_stock_composed.py)
+at 1× completed all 48 stock/well pairs. Apply took 266 and 244 ms.
+On the 384-well fixture at 1× the first Apply took 1,116 ms with a 1,028 ms
+Qt gap. The initial plan lock took 214 ms. Temporary timers recorded five
+calls to `_refresh_bridge_preview_from_selection` (244 ms total) and eight
+to `_calibration_execution_context` (146 ms, partly inside preview). Check
+which preview requests see identical state before combining them. Start
+took 219 ms, including 4.5 ms of authoritative preflight.
+The first two Apply actions at 1,000× took 1,143 and 1,056 ms. The 384-well
+diagnostics deliberately stopped after the first or second Start and recorded
+failed reports. They do not establish a new stress verdict.
+
+**Two isolated comparisons.** These are observations from disposable saved
+simulations, with no changes to the shipping application or timing limits.
+
+- Using the [existing widget fixture](../tests/test_experiment_task_list_widget.py)
+  with a real reloaded model, ten simulated heads and a 1.91 MB calibration
+  file, alternate normal guide snapshots with one validated load per snapshot.
+  Across five pairs, the median fell from 312 ms to 21 ms and the number
+  of opens fell from 20 to one. All ten head contexts
+  and the full snapshot matched. In a separate comparison, each new refresh
+  matched the original behavior for a missing file, malformed JSON and a
+  valid document from another plan. All three changed the guide
+  snapshot. Restoring the file restored the original snapshot.
+  Keep any reuse local to one refresh. Leave controller preflight independent.
+- On copies of an earlier 384-well fixture with seven saved calibrations,
+  apply a calibration to the next unused stock. Sharing one deep-copy memo
+  across the six rollback fields in `_calibration_publication` reduced median
+  time in the six copy calls from 364 ms to 117 ms and total model Apply
+  from 759 ms to 489 ms over three runs per variant. The median cached commit
+  took 131 and 126 ms respectively. This was a model replay, with no Qt dialog.
+  Sixteen [two-stock](../tests/test_execution_two_stock_workflow.py),
+  [four-stock](../tests/test_execution_calibration_volume_budget.py) and
+  [recovery](../tests/test_saved_plate_recovery_integrity.py) rollback and
+  retry cases passed with the temporary change. Check shared object ownership
+  after rollback before adopting it. The first pass also performs the initial
+  plan lock and repeated preview work, so a faster snapshot alone may leave
+  a visible delay.
+
 ## Milestone 12 safeguard qualification
 
 Select the smallest catalog matching the changed boundary:

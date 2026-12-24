@@ -24,10 +24,13 @@ separates verified command completion from the unresolved UI delays at pass star
 
 M20 traced [pause and the next dispense](#pause-and-the-next-dispense).
 M21 followed [an interrupted dispense through reload](#interrupted-dispense-recovery).
-For the next investigation, profile one pass start in the existing simulator.
-Compare time spent in preflight, saving and Qt updates against the
-[M19 pauses](sil_virtual_workflow_operator_runbook.md#384-by-10-stress-recipe)
-before deciding which work to move.
+M22 [separated the two UI delays](sil_virtual_workflow_operator_runbook.md#locating-ui-delays-during-a-print-pass).
+First, reduce repeated reads in one workflow guide refresh. Compare the full
+[guide state](../tests/test_experiment_task_list_widget.py) on unchanged,
+replaced and invalid calibration data. Keep command checks independent.
+Separately, investigate copying shared calibration rollback state once per
+transaction. Test failure, restore and retry before changing that path.
+Recheck the original stress workload after integrating improvements.
 
 | Later work | First evidence to collect |
 | --- | --- |
