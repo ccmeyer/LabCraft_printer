@@ -689,9 +689,11 @@ override Git discovery with one or more explicit repository paths:
   --changed-path tools/virtual_workflows/page_drivers.py
 ```
 
-Recommendations report matching capability status, source-area reasons, and
-ordered active scenarios, but never authorize execution. Deferred capability
-matches remain visible as gaps and cannot be selected. Pi plans additionally
+Recommendations include [direct pytest suggestions](sil_virtual_workflow_operator_runbook.md#find-a-focused-test),
+matching capability status, source-area reasons and ordered active scenarios.
+Use `--focus` for a compact behavior search. Neither form runs tests.
+The full result shows deferred capabilities as gaps. These cannot be
+selected. Pi plans additionally
 require `--target-pi`, `--pi-preflight`, and `--pi-hardware-proof`; those files
 are validated before a plan is emitted. Direct `--scenario` execution remains
 unchanged, and `--dry-run` alone plans the legacy default scenario.

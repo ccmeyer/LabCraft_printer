@@ -311,10 +311,82 @@ def test_changed_source_recommendations_match_exact_and_directory_paths():
     )
 
 
+def test_code_map_suggestions_point_to_existing_modules_and_test_functions():
+    from tools.virtual_workflows.registry import _validate_test_node
+    from tools.virtual_workflows.selection import _test_links
+
+    for behavior, sources, _, node in _test_links(REPO_ROOT):
+        for source in sources:
+            assert (REPO_ROOT / source).is_file(), source
+        if "::" in node:
+            _validate_test_node(node, behavior)
+        else:
+            assert (REPO_ROOT / node).is_file(), node
+
+
+def test_pause_feedback_suggests_the_serial_dispatch_checks():
+    result = recommend_changed_paths([r"FreeRTOS-interface\OperatorPause.py"])
+    assert "tests/test_array_pause_dispatch.py" in {
+        row["pytest"] for row in result["focused_tests"]
+    }
+
+
+def test_focused_view_shows_pause_choices_without_dispatch(capsys, tmp_path):
+    view = "FreeRTOS-interface/View.py"
+    unfiltered = recommend_changed_paths([view])
+    output = tmp_path / "no-output"
+    assert main([
+        "--recommend-changed", "--changed-path", view, "--focus", "PAUSE",
+        "--output-root", str(output),
+    ]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert not output.exists() and result["execution_authorized"] is False
+    assert result["path_scenario_count"] == len(unfiltered["scenarios"])
+    assert "scenarios" not in result and "recommendations" not in result
+    targets = {row["pytest"] for row in result["focused_tests"]}
+    assert {
+        "tests/test_view_pause_actions.py",
+        "tests/test_array_pause_dispatch.py",
+        "tests/test_hil_rack_array.py::test_water_pause_in_application",
+    } <= targets
+    assert "tests/test_hil_rack_array.py::test_water_disconnect_in_application" not in targets
+
+
+def test_focus_distinguishes_actions_in_the_same_test_module():
+    paths = ["FreeRTOS-interface/Controller.py"]
+    result = recommend_changed_paths(paths, focus="water disconnect")
+    assert [row["pytest"] for row in result["focused_tests"]] == [
+        "tests/test_hil_rack_array.py::test_water_disconnect_in_application"
+    ]
+    rack = recommend_changed_paths(paths, focus="rack recovery")
+    targets = {row["pytest"] for row in rack["focused_tests"]}
+    assert "tests/test_rack_transfers.py::test_no_hardware_application_roundtrip" in targets
+    assert "tests/test_hil_rack_array.py::test_water_disconnect_in_application" not in targets
+
+
+def test_unknown_focus_gives_a_hint_without_falling_back_to_path_tests(capsys):
+    path = "FreeRTOS-interface/OperatorPause.py"
+    assert main(["--recommend-changed", "--changed-path", path, "--focus", "xyzzy"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["focused_tests"] == [] and result["hint"]
+    assert result["execution_authorized"] is False
+    with pytest.raises(SelectionError, match="focus"):
+        recommend_changed_paths([path], focus="  ")
+
+
+def test_focus_alone_cannot_start_the_default_workflow():
+    with pytest.raises(SystemExit) as exc:
+        main(["--focus", "pause"])
+    assert exc.value.code == 2
+
+
 @pytest.mark.parametrize("filename", ["rack_box.py", "RackTransfer.py"])
 def test_rack_changes_suggest_the_virtual_head_exchange(filename):
     result = recommend_changed_paths([f"FreeRTOS-interface/{filename}"])
     assert result["execution_authorized"] is False
+    assert "tests/test_rack_transfers.py::test_no_hardware_application_roundtrip" in {
+        row["pytest"] for row in result["focused_tests"]
+    }
     assert any(
         row["scenario_id"] == "print_array_multi_stock_24x2_v1"
         for row in result["scenarios"]
@@ -344,6 +416,9 @@ def test_array_state_suggests_terminal_completion_and_stock_exchange():
 
 def test_well_selection_suggests_creating_and_revising_a_prepared_design():
     result = recommend_changed_paths(["FreeRTOS-interface/well_selection.py"])
+    assert "tests/test_experiment_design_well_selection_ui.py" in {
+        row["pytest"] for row in result["focused_tests"]
+    }
     assert {
         "experiment_editor_create_finalize_v1",
         "experiment_editor_prestart_rename_refinalize_v1",
@@ -561,6 +636,7 @@ import sys
 from tools.run_virtual_workflow import main
 assert main(['--suite', 'standard', '--dry-run']) == 0
 assert main(['--list', 'capabilities']) == 0
+assert main(['--recommend-changed', '--changed-path', 'FreeRTOS-interface/View.py', '--focus', 'pause']) == 0
 forbidden = {
     'App', 'Controller', 'Model', 'View', 'Machine_FreeRTOS', 'PySide6',
     'tools.virtual_workflows.scenarios',

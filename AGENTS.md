@@ -77,8 +77,10 @@ evidence the current layer cannot provide. A path name alone never sets scope.
 
 For example, from the repository root run
 `.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests/test_array_pause_dispatch.py')`.
-Changed-path recommendations are hints. Broad matches need filtering and no
-match still calls for a direct test. Avoid a full run on each local iteration.
+For a shared file, [find tests by behavior](docs/sil_virtual_workflow_operator_runbook.md#find-a-focused-test)
+with `--recommend-changed --focus pause` or another relevant term. Pick the
+smallest check that can expose the mistake. If nothing matches, look for a
+direct test. Avoid a full run on each local iteration.
 
 ## Judge the result
 

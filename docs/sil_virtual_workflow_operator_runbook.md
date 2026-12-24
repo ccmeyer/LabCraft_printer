@@ -36,7 +36,8 @@ an explicit non-dry-run selector starts children.
 For a local change to pickup, Pause, disconnect or delivery review, start
 with the [focused Qt and serial tests](repo_map.md#rack-and-print-recovery).
 Use the table when selecting a suite for broader behavior or release checks.
-Changed-path suggestions cover registered scenarios and can omit direct tests.
+Use the [code map](repo_map.md#choose-an-existing-test) to find a specific
+check when the suggestions are broad or incomplete.
 
 | Changed behavior | Minimum lane | Add when warranted |
 | --- | --- | --- |
@@ -52,12 +53,36 @@ Changed-path suggestions cover registered scenarios and can omit direct tests.
 | Pi transport, process isolation, bundle, replay, or Pi-specific environment | `pi_primary` | separately authorized `pi_stress` only for sustained Pi characterization |
 | Release to users | standard, lifecycle, matrix, exploration, regression, stress | include applicable Pi workflows and [all release checks](release_process.md#release-test-coverage) |
 
-Changed-source recommendations are advisory and never execute tests:
+### Find a focused test
+
+Run from the repository root. These commands only suggest tests.
 
 ```powershell
 .\env\Scripts\python.exe tools\run_virtual_workflow.py `
-  --recommend-changed --changed-path tools\virtual_workflows\page_drivers.py
+  --recommend-changed --changed-path FreeRTOS-interface\OperatorPause.py
+
+.\env\Scripts\python.exe tools\run_virtual_workflow.py `
+  --recommend-changed --changed-path FreeRTOS-interface\View.py --focus pause
 ```
+
+The first command finds the dispatch tests through the module link in the
+[code map](repo_map.md#choose-an-existing-test). Without `--focus`, exact
+module or direct test paths select `focused_tests`. The manifest still supplies
+the full workflow list and gaps. Omit `--changed-path` to use Git changes.
+
+For a shared file, `--focus` searches the whole table by behavior, independent
+of path. All words must occur in the row title, test link label or test name.
+The compact result gives the original path scenario count for context.
+Choose the `pytest` target that would expose the mistake.
+
+- `pause` offers the dialog, serial dispatch and simulated array checks.
+- `"water pause"` narrows this to the simulated array. For one variant run
+  `.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests/test_hil_rack_array.py::test_water_pause_in_application','-k','pause_at_B1')`.
+- `"audit timeline"` finds the Qt workflow that adds a note and reopens the window.
+
+A file can contain many tests. Select one function or case when it answers
+the question. An empty result means the table has no match. Check the
+affected code and tests directly. Release coverage stays unchanged.
 
 ## Planning and execution
 

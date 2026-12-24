@@ -1,9 +1,10 @@
-"""Read-only manifest selection and recommendations for SIL workflows."""
+"""Read-only SIL workflow selection and direct test suggestions from the code map."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -404,13 +405,60 @@ def _paths_overlap(changed: str, source_area: str) -> bool:
     )
 
 
+def _test_links(root: Path) -> Iterable[tuple[str, set[str], str, str]]:
+    """Read the same behavior rows as a developer. Never interpret shell examples."""
+    guide = root / "docs/repo_map.md"
+    if not guide.is_file():
+        return
+    section = guide.read_text(encoding="utf-8").partition("## Choose an existing test\n")[2]
+    for line in section.split("\n## ", 1)[0].splitlines():
+        row = line.strip()
+        if not row.startswith("|"):
+            continue
+        title = row.split("|", 2)[1].strip()
+        behavior = re.sub(r"\[([^]]+)\]\([^)]+\)", r"\1", title)
+        sources = set(re.findall(r"\(\.\./(FreeRTOS-interface/[\w/]+\.py)\)", row))
+        # Only local, direct tests. System tests need separate opt-ins and evidence.
+        for label, path in re.findall(r"\[([^]]+)\]\(\.\./(tests/test_\w+\.py)\)", row):
+            node = f"{path}::{label}" if re.fullmatch(r"test_\w+", label) else path
+            yield behavior, sources, label, node
+
+
+def _focused_tests(
+    root: Path, changed: tuple[str, ...], focus: str | None
+) -> list[dict[str, str]]:
+    """An explicit behavior replaces path matching for direct tests only."""
+
+    def words(text: str) -> set[str]:
+        return set(re.findall(r"[a-z0-9]+", text.lower()))
+
+    terms = words(focus or "")
+    if focus is not None and not terms:
+        raise SelectionError("--focus needs a behavior such as 'pause' or 'well selection'")
+
+    matches = []
+    for behavior, sources, label, node in _test_links(root):
+        path, _, function = node.partition("::")
+        if terms:
+            # A function can share its file with unrelated behaviors.
+            name = function or Path(path).stem
+            if not terms <= words(f"{behavior} {label} {name}"):
+                continue
+        elif sources.isdisjoint(changed) and path not in changed:
+            continue
+        if (root / path).is_file():
+            matches.append({"behavior": behavior, "pytest": node})
+    return matches
+
+
 def recommend_changed_paths(
     changed_paths: Iterable[str | Path],
     *,
+    focus: str | None = None,
     manifest_path: str | Path = MANIFEST_PATH,
     repo_root: str | Path = REPO_ROOT,
 ) -> dict[str, Any]:
-    """Recommend capabilities/scenarios affected by source paths; never run them."""
+    """Suggest direct tests and registered workflows without authorizing a run."""
 
     root = Path(repo_root).resolve()
     changed = tuple(
@@ -451,6 +499,10 @@ def recommend_changed_paths(
         "manifest": _manifest_identity(manifest, path),
         "changed_paths": list(changed),
         "execution_authorized": False,
+        "focused_tests": _focused_tests(root, changed, focus),
+        "focus_hint": (
+            "For shared files use --focus with a behavior from docs/repo_map.md, e.g. pause."
+        ),
         "recommendations": recommendations,
         "scenarios": [
             {

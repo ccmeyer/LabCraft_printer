@@ -73,7 +73,7 @@ def _parser() -> argparse.ArgumentParser:
     selector.add_argument(
         "--recommend-changed",
         action="store_true",
-        help="Recommend affected scenarios without executing them.",
+        help="Suggest direct pytest checks and registered workflows without running them.",
     )
     selector.add_argument(
         "--coverage-from",
@@ -84,6 +84,14 @@ def _parser() -> argparse.ArgumentParser:
         help=(
             "Evaluate one retained aggregate against the capability manifest; "
             "repeat to provide additional explicit evidence."
+        ),
+    )
+    parser.add_argument(
+        "--focus",
+        metavar="BEHAVIOR",
+        help=(
+            "With --recommend-changed, search the code map for direct tests by behavior "
+            "(e.g. 'pause' or 'well selection') and summarize the path workflows."
         ),
     )
     parser.add_argument(
@@ -549,6 +557,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = _parser()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(raw_argv)
+    if args.focus is not None and not args.recommend_changed:
+        parser.error("--focus requires --recommend-changed")
     coverage_mode = bool(args.coverage_from)
     if args.case is not None and args.matrix is None:
         parser.error("--case requires --matrix")
@@ -664,10 +674,23 @@ def main(argv: list[str] | None = None) -> int:
                 if args.changed_path
                 else discover_changed_paths(REPO_ROOT)
             )
-            print(
-                deterministic_json(recommend_changed_paths(changed_paths)),
-                end="",
-            )
+            result = recommend_changed_paths(changed_paths, focus=args.focus)
+            if args.focus is not None:
+                # The compact view counts path matches without claiming they
+                # exercise the requested behavior. The full plan stays intact.
+                result = {
+                    "changed_paths": result["changed_paths"],
+                    "execution_authorized": False,
+                    "focus": args.focus,
+                    "focused_tests": result["focused_tests"],
+                    "path_scenario_count": len(result["scenarios"]),
+                }
+                if not result["focused_tests"]:
+                    result["hint"] = (
+                        "No direct match in docs/repo_map.md. Try fewer words or "
+                        "inspect the affected tests. Omit --focus for all path matches."
+                    )
+            print(deterministic_json(result), end="")
             return 0
     except (ManifestValidationError, SelectionError) as exc:
         parser.error(str(exc))

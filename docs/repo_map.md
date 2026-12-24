@@ -64,30 +64,51 @@ assertion failures back to the test.
 
 | What needs to work? | Where to start |
 | --- | --- |
-| Calculations, state and saved data | Test the rule directly, e.g. [execution plans](../tests/test_execution_plan.py). For writes, use a temporary store and check a failed write or [reopen after migration](../tests/test_legacy_execution_migration.py). |
-| Design counts and refusals | Start with the [size guard tests](../tests/test_experiment_design_size_guard.py). For editor or CSV behavior, use the [two mapped workflows](application_restructuring.md#design-size-and-limits). |
-| Reaction wells | Check [drag, exclusions and cancel](../tests/test_experiment_design_well_selection_ui.py), then [editor integration](application_restructuring.md#reaction-well-selection) if the accepted layout changes. |
-| Two-stock calibration | Check [bounded counts, preview and preserved progress](application_restructuring.md#two-stock-calibration). |
-| Stock optimization | Check [rankings, ties and result presentation](application_restructuring.md#stock-scoring-and-editor-feedback) before choosing an editor or CSV scenario. |
-| Experiment import | Check [table parsing](application_restructuring.md#experiment-import), [wizard interruptions](application_restructuring.md#import-wizard-and-shared-jobs) or [stock plan reuse](application_restructuring.md#stock-planning-inputs) according to the change. |
-| Workflow guide and operator prompts | Check [current stock progress, manual refuel and recovery](application_restructuring.md#workflow-guide-and-interventions). Use the mixed run for the guide through final head return. |
-| Experiment dialogs | Use [direct Qt tests](application_restructuring.md#experiment-dialogs) for extra conditions, reaction previews and stock preparation. Check [additional conditions through recalculation](application_restructuring.md#additional-conditions) when generated rows change. |
-| Configuration confirmation | Check [preview choices and guarded writes](application_restructuring.md#configuration-review) separately. |
-| Nozzle checklist | Check [session counts, manifest and failed writes](application_restructuring.md#nozzle-position-checklist) with temporary data. |
-| Calibration verdicts and cleaning | Use [prompt tests and the simulated cleaning workflow](application_restructuring.md#calibration-prompts) for operator choices and interrupted moves. |
-| Stocks and reactions | Check [identity, printing mode and progress](application_restructuring.md#stocks-and-reactions) before selecting a simulated print. |
-| Stream weighing | Use [balance and mass entry tests](application_restructuring.md#stream-weighing) for connection, cancellation and manual entry. |
-| Capture timing reports | Check [diagnostics snapshots](../tests/test_droplet_capture_performance_diagnostics.py) and [trace cleanup](application_restructuring.md#capture-diagnostics). |
-| Calibration settings | Check [profile and action choices](../tests/test_online_stream_ui_integration.py) and the [two cancellation cases](application_restructuring.md#calibration-settings-check). |
-| Audit Timeline | Run [test_simulated_main_window_audit_workflow](../tests/test_experiment_audit_window.py) directly. It exercises Qt note entry, refresh, export, cancellation, write failure and reopening in a disposable experiment. |
-| Calibration selection | Use [table and history tests](../tests/test_droplet_imaging_summary_table.py) for sorting, filtering and refresh with identical measurements. See [calibration results](application_restructuring.md#calibration-results) for rechecks and retries. |
+| [Execution plans and saved data](../FreeRTOS-interface/ExecutionPlan.py) | Test the rule directly, e.g. [execution plans](../tests/test_execution_plan.py). For writes, use a temporary store and check a failed write or [reopen after migration](../tests/test_legacy_execution_migration.py). |
+| [Design size and refusals](../FreeRTOS-interface/DesignSize.py) | Start with the [size guard tests](../tests/test_experiment_design_size_guard.py). For editor or CSV behavior, use the [two mapped workflows](application_restructuring.md#design-size-and-limits). |
+| [Reaction well selection](../FreeRTOS-interface/well_selection.py) | Check [selection rules](../tests/test_well_selection_model.py) or [drag, exclusions and cancel](../tests/test_experiment_design_well_selection_ui.py), then [editor integration](application_restructuring.md#reaction-well-selection) if the accepted layout changes. |
+| Two-stock calibration | Check [partial progress](../tests/test_execution_two_stock_workflow.py) or [preview and counts](application_restructuring.md#two-stock-calibration). |
+| [Stock optimization](../FreeRTOS-interface/StockPlanScoring.py) | Check [rankings and ties](../tests/test_experiment_forced_stock_preview.py) before choosing an [editor or CSV scenario](application_restructuring.md#stock-scoring-and-editor-feedback). |
+| [Experiment import](../FreeRTOS-interface/ExperimentImport.py) | Check [parsing and errors](../tests/test_experiment_import.py) before the [CSV scenario](application_restructuring.md#experiment-import). |
+| [Printing modes](../FreeRTOS-interface/PrintingModes.py) | Check stream and droplet defaults in [test_import_stock_aliases_and_defaults_survive_skipped_or_invalid_rows](../tests/test_experiment_import.py). |
+| [Import wizard](../FreeRTOS-interface/experiment_import_wizard.py) and [background jobs](../FreeRTOS-interface/optimization_ui.py) | Check [test_import_wizard_retains_previous_report_when_job_invalidated](../tests/test_optimization_jobs.py) during [preview](application_restructuring.md#import-wizard-and-shared-jobs). |
+| [Printed volume input](../FreeRTOS-interface/experiment_design_inputs.py) | Run [test_printed_volume_above_final_volume_is_rejected_and_styled](../tests/test_experiment_design_stock_input_validation.py). |
+| [Stock preview feedback](../FreeRTOS-interface/experiment_optimization_results.py) | Check [target tooltips](../tests/test_experiment_design_target_preview_tooltip.py) for automatic and forced stocks. |
+| [Stock planning inputs](../FreeRTOS-interface/StockPlanningInputs.py) | Check [plan reuse](application_restructuring.md#stock-planning-inputs) when [applying an import](../tests/test_import_apply_transaction.py). |
+| [Workflow guide and operator prompts](../FreeRTOS-interface/experiment_task_list.py) | Use [widget tests](../tests/test_experiment_task_list_widget.py) for [current stock progress, manual refuel and recovery](application_restructuring.md#workflow-guide-and-interventions). Use the mixed run for the guide through final head return. |
+| [Manual refuel](../FreeRTOS-interface/CalibrationClasses/ManualRefuelCheck.py) | Check [trial refusal and operator choices](../tests/test_manual_refuel_check_dialog.py). |
+| [Printer head recovery](../FreeRTOS-interface/CalibrationClasses/PrinterHeadRecovery.py) | Check [interrupted restoration and stale callbacks](../tests/test_printer_head_recovery.py). |
+| [Experiment dialogs](../FreeRTOS-interface/experiment_design_dialogs.py) | Check [additional conditions](../tests/test_experiment_design_additional_conditions_ui.py) or [reaction previews](../tests/test_experiment_reaction_preview_export.py) through Qt. |
+| [Additional conditions](../FreeRTOS-interface/AdditionalConditions.py) | Check [round trips](../tests/test_experiment_additional_conditions.py) and [recalculation](application_restructuring.md#additional-conditions) when generated rows change. |
+| [Stock preparation](../FreeRTOS-interface/stock_prep_dialog.py) | Check [save failure choices](../tests/test_stock_prep_dialog.py) in the [dialog](application_restructuring.md#experiment-dialogs). |
+| [Configuration confirmation](../FreeRTOS-interface/configuration_review_dialogs.py) | Check [preview choices](../tests/test_configuration_change_preview.py) and [guarded writes](../tests/test_configuration_guarded_workflows.py) [separately](application_restructuring.md#configuration-review). |
+| [Nozzle position checklist](../FreeRTOS-interface/CalibrationClasses/NozzlePositionChecklist.py) | Check [session counts and failed writes](../tests/test_nozzle_position_checklist_store.py) and the [manifest](../tests/test_nozzle_position_checklist_manifest.py) with [temporary data](application_restructuring.md#nozzle-position-checklist). |
+| [Calibration JSON encoding](../FreeRTOS-interface/CalibrationClasses/JsonEncoding.py) | Verify saved NumPy values in [test_store_writes_capture_records_with_selected_label_and_unknown_reagent](../tests/test_nozzle_position_checklist_store.py). |
+| [Calibration verdicts](../FreeRTOS-interface/CalibrationClasses/CalibrationVerdict.py) | Check [Save, Skip and stale results](../tests/test_calibration_verdict_dialog.py). |
+| [Printer head cleaning](../FreeRTOS-interface/CalibrationClasses/PrinterHeadCleaning.py) | Run [test_imager_head_cleaning_sil_recovers_from_interrupted_move](../tests/test_sil_normal_ui_convergence.py) or check [dialog cancellation](application_restructuring.md#calibration-prompts). |
+| [Stock solutions](../FreeRTOS-interface/StockSolutions.py) | Check [stock identity](../tests/test_stock_solutions.py) before a [mixed-mode print](application_restructuring.md#stocks-and-reactions). |
+| [Reactions](../FreeRTOS-interface/Reactions.py) | Check [assignments and progress](../tests/test_reaction_collection.py). |
+| [Stream weighing](../FreeRTOS-interface/CalibrationClasses/StreamWeighing.py) | Check [balance connection and manual entry](../tests/test_stream_gravimetric_balance_integration.py) or [capture and reopening](../tests/test_stream_gravimetric_capture.py) for [the imaging dialog](application_restructuring.md#stream-weighing). |
+| [Capture timing reports](../FreeRTOS-interface/CaptureDiagnostics.py) | Check [diagnostics snapshots](../tests/test_droplet_capture_performance_diagnostics.py) and [trace cleanup](application_restructuring.md#capture-diagnostics). |
+| [Calibration settings](../FreeRTOS-interface/CalibrationClasses/CalibrationModePreflight.py) | Check [profile and action choices](../tests/test_online_stream_ui_integration.py) and the [two cancellation cases](application_restructuring.md#calibration-settings-check). |
+| [Audit timeline](../FreeRTOS-interface/audit_timeline.py) | Run [test_simulated_main_window_audit_workflow](../tests/test_experiment_audit_window.py) directly. It exercises Qt note entry, refresh, export, cancellation, write failure and reopening in a disposable experiment. |
+| [Calibration selection](../FreeRTOS-interface/CalibrationClasses/CharacterizationResults.py) | Use [table and history tests](../tests/test_droplet_imaging_summary_table.py) for sorting, filtering and refresh with identical measurements. See [calibration results](application_restructuring.md#calibration-results) for rechecks and retries. |
 | Calibration candidates | [CalibrationCandidate.py](../FreeRTOS-interface/CalibrationCandidate.py) validates synthetic result data. Start with [candidate tests](../tests/test_sil_calibration_ui.py). See [application and reload](application_restructuring.md#calibration-candidates) for saved results. |
-| USB device type | Use [synthetic port metadata](../tests/test_controller_port_classification.py) for wrong-device refusals, conflicting IDs and balance discovery. The simulated printer bypasses [USB classification](application_restructuring.md#usb-port-classification). |
-| One Qt control | Exercise its input or signal and observe the result. See [movement](../tests/test_movement_box.py), [board status](../tests/test_board_status_reset_banner.py), [pause](../tests/test_view_pause_actions.py), [XY recovery](../tests/test_xy_motion_recovery_dialog.py) and [rack calibration](../tests/test_rack_calibration_ui_workflow.py). |
-| Start or resume eligibility | Check [dispatch guards](../tests/test_controller_print_guards.py) and the [actual Qt controls](../tests/test_view_array_controls.py). A completed stock can allow another head. A completed plan blocks all printing. |
+| [USB port classification](../FreeRTOS-interface/PortClassification.py) | Use [synthetic port metadata](../tests/test_controller_port_classification.py) for wrong-device refusals, conflicting IDs and balance discovery. The simulated printer bypasses [USB classification](application_restructuring.md#usb-port-classification). |
+| [Movement controls](../FreeRTOS-interface/movement_box.py) | Check that the [position marker](../tests/test_movement_box.py) follows machine updates. |
+| [Board status](../FreeRTOS-interface/board_status_box.py) | Check [reset and fault displays](../tests/test_board_status_reset_banner.py). |
+| [Pause dialog](../FreeRTOS-interface/recovery_dialogs.py) | Check [button choices](../tests/test_view_pause_actions.py). |
+| [Operator pause feedback and dispatch](../FreeRTOS-interface/OperatorPause.py) | Use [mock serial](../tests/test_array_pause_dispatch.py) for delayed replies and the next outgoing command. |
+| [XY recovery](../FreeRTOS-interface/recovery_dialogs.py) | Check [dialog choices](../tests/test_xy_motion_recovery_dialog.py). |
+| Rack calibration | Exercise the [calibration controls](../tests/test_rack_calibration_ui_workflow.py). |
+| [Start or resume eligibility](../FreeRTOS-interface/ArrayControlState.py) | Check [dispatch guards](../tests/test_controller_print_guards.py) and the [actual Qt controls](../tests/test_view_array_controls.py). A completed stock can allow another head. A completed plan blocks all printing. |
+| [Print head preflight](../FreeRTOS-interface/PrintHeadPreflight.py) | Check [test_print_array_blocks_settings_mismatch_without_override](../tests/test_controller_print_guards.py) and [operator choices](application_restructuring.md#print-head-preflight) as needed. |
+| [Stop After Well](../FreeRTOS-interface/ArrayStop.py) | Check [test_confirmed_soft_stop_clear_retires_only_lookahead_execution_intents](../tests/test_controller_print_guards.py) before the [composed stop workflow](application_restructuring.md#pause-and-the-next-dispense). |
 | Rack and print recovery | Choose the [focused test for the interruption](#rack-and-print-recovery) before scheduling a larger workflow. |
 | Operator workflow | Explore the [interactive app](simulation.md#interactive-hardware-isolated-simulator) or repeat a [Qt workflow](sil_virtual_workflow_operator_runbook.md) with the simulated machine. The [two-stock run](../tests/system/test_virtual_workflow_multi_stock_composed.py) uses the actual rack controls. |
-| Commands and replies | [Drive gantry or regulator recovery through Qt](application_restructuring.md#gantry-and-regulator-recovery) with the shared memory-only port. Check the bytes, the hold on missing feedback and the final app state. Use [reader tests](../tests/test_recovery_reader_boundaries.py) for additional frame variants. |
+| [Gantry recovery](../FreeRTOS-interface/recovery_dialogs.py) | Check [Clear, Home and position feedback](../tests/test_gantry_recovery_workflow.py) through Qt with the [memory-only port](application_restructuring.md#gantry-and-regulator-recovery). |
+| [Regulator recovery](../FreeRTOS-interface/regulator_recovery_bar.py) | Check [operator choices, bytes and final app state](../tests/test_regulator_recovery_workflow.py). |
+| Recovery replies | Use [reader tests](../tests/test_recovery_reader_boundaries.py) for additional frame variants. |
 | Device behavior | Start with [firmware host tests](../firmware/AGENTS.md) or [recorded HIL evidence](../tools/qualification/hil/README.md). Use the [guarded Pi procedure](pi_development.md) for actual motion, pressure response or stack headroom. |
 | Release | Reconcile the [release inventory](release_process.md#release-test-coverage) against the exact application and firmware candidate. |
 
@@ -99,25 +120,29 @@ For example, run all four regulator cases offline from the repository root.
 
 The component owner runs the same behavior checks before and after a move.
 Preserve assertions when changing an import, patch target or source inventory.
-Use [changed-path suggestions](sil_virtual_workflow_operator_runbook.md#choosing-a-manual-lane)
-as leads. A shared file can suggest unrelated workflows, and an empty list
-can still have a direct test above. When a workflow moves, update its
+Use [changed-path suggestions](sil_virtual_workflow_operator_runbook.md#find-a-focused-test)
+as leads. For shared files use `--focus` with the changed behavior.
+The selector reads these tables under **Choose an existing test**.
+Link the application module and its direct `tests/test_*.py` file on the
+same row. To point to one function, use its exact `test_...` name as the
+link label. When a registered workflow moves, update its
 [source areas](../tools/virtual_workflows/manifests/capability_coverage_v1.json).
 Coordinate edits to shared drivers and fixtures with one owner. Share setup
 once two real workflows need it. Recheck interactions when integrating.
 
 ### Rack and print recovery
 
-Choose by operator action and what must be observed. These focused tests
-run through pytest, so the registered scenario selector can miss them.
+Choose by operator action and what must be observed. Use `--focus disconnect`
+for all four disconnect cases or `--focus "water disconnect"` for the simulator alone.
 The links in the first column give the commands and expected outcomes.
 
 | Behavior under change | Start here | What to vary |
 | --- | --- | --- |
-| [Review Rack after Load](application_restructuring.md#rack-recovery) | [test_no_hardware_application_roundtrip](../tests/test_rack_transfers.py) | Interrupt pickup or supply a saved hold. Choose In slot or Securely held. |
+| [Rack recovery after Load (Review Rack)](application_restructuring.md#rack-recovery) | [test_no_hardware_application_roundtrip](../tests/test_rack_transfers.py) | Interrupt [pickup](../FreeRTOS-interface/rack_box.py) or supply a [saved hold](../FreeRTOS-interface/RackTransfer.py). Choose In slot or Securely held. |
 | [Keep Paused → Resume Entire Array](application_restructuring.md#pause-and-the-next-dispense) | [test_water_pause_in_application](../tests/test_hil_rack_array.py) | Change the tuple of wells to pause during. |
-| [Disconnect → Resume Print](application_restructuring.md#interrupted-dispense-recovery) | [test_water_disconnect_in_application](../tests/test_hil_rack_array.py) | Change the interrupted well after prior credit. Only the simulator can confirm cancellation here. |
-| [Partial or conflicting receipts](application_restructuring.md#interrupted-dispense-recovery) | [Qt review and memory-only serial tests](../tests/test_dispense_operator_workflow.py) | Vary the receipt. Check the first outgoing dispense or prove that printing stays blocked. |
+| [Print recovery after disconnect → Resume Print](application_restructuring.md#interrupted-dispense-recovery) | [test_water_disconnect_in_application](../tests/test_hil_rack_array.py) | Change the interrupted well after prior credit. Only the simulator can confirm cancellation here. |
+| [Partial dispense after disconnect](application_restructuring.md#interrupted-dispense-recovery) | [test_review_second_well_after_reconnect](../tests/test_dispense_operator_workflow.py) | Check the first outgoing dispense after [review](../FreeRTOS-interface/ExecutionRecovery.py). |
+| [Conflicting dispense receipts after disconnect](application_restructuring.md#interrupted-dispense-recovery) | [test_conflicting_second_well_after_reconnect](../tests/test_dispense_operator_workflow.py) | Verify that [review](../FreeRTOS-interface/ExecutionRecovery.py) and printing stay blocked. |
 
 For raw frames and the order of printer feedback, use the
 [serial Water rehearsal](../tools/qualification/hil/rehearsals.md#four-well-rehearsal).
