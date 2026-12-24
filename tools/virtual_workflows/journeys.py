@@ -117,7 +117,6 @@ from tools.virtual_workflows.journey_phases import (
     run_post_start_lock_copy,
     run_stock_passes,
     run_stock_calibration_only,
-    run_progressed_paired_calibration_guard,
     normalized_stock_pass_steps,
     run_soft_stop_resume,
     run_soft_stop_boundary,
@@ -630,7 +629,6 @@ RESOLUTION_TERMINAL_REQUIRED_UI_ACTIONS = (
 RESOLUTION_PROGRESS_GUARD_REQUIRED_UI_ACTIONS = (
     RESOLUTION_TERMINAL_REQUIRED_UI_ACTIONS
     - frozenset({"experiment.inspect_completed_via_ui"})
-    | frozenset({"calibration.apply_progressed_stock_via_ui"})
 )
 TWO_STOCK_IMPORT_REQUIRED_UI_ACTIONS = frozenset(
     {
@@ -821,9 +819,8 @@ RESOLUTION_PROGRESS_GUARD_REQUIRED_SCREENSHOTS = frozenset(
         "first_stock_calibrated",
         "fresh_loaded",
         "fresh_activated",
-        "paired_stocks_calibrated",
         "signal_high_pass_complete",
-        "progressed_pair_apply_blocked",
+        "paired_progress_preserved",
     }
 )
 TWO_STOCK_IMPORT_REQUIRED_SCREENSHOTS = frozenset(
@@ -2793,13 +2790,25 @@ def _run_resolution_stock_first_calibration(
     )
 
 
-def _run_resolution_stock_full_lifecycle(
+def _array_dispatch_counts(context: Any) -> dict[str, int]:
+    lifecycle = context.instrumentation.lifecycle_snapshot()
+    return {
+        "begins": len(lifecycle["begins"]),
+        "attachments": len(lifecycle["attachments"]),
+        "completions": len(lifecycle["completions"]),
+        "simulator_dispenses": len(lifecycle["simulator_dispenses"]),
+        "overflow": lifecycle["simulator_dispense_overflow_count"],
+    }
+
+
+def _run_resolution_stock_lifecycle(
     runtime: JourneyRuntime,
     *,
     case: Any,
     lifecycle_key: str,
+    progress_guard: bool = False,
 ) -> None:
-    """Run a compact resolution case through calibration, print, and reload."""
+    """Exercise the stock plan through completion or calibration after a first pass."""
 
     _run_resolution_stock_first_calibration(
         runtime, case=case, lifecycle_key=lifecycle_key
@@ -2848,62 +2857,6 @@ def _run_resolution_stock_full_lifecycle(
     _install_starvation_observer(runtime)
     runtime.run_steps(machine_startup_steps())
 
-    remaining: list[Mapping[str, Any]] = []
-    for calibration in case.calibrations[1:]:
-        remaining.append(
-            run_stock_calibration_only(
-                runtime,
-                CalibrationOnlySpec(
-                    stock_id=calibration.stock_id,
-                    printer_head_id=calibration.printer_head_id,
-                    pulse_width_us=calibration.print_pulse_width_us,
-                    pressure_psi=2.0,
-                    frequency_hz=100,
-                    initial_volume_uL=100.0,
-                    expected_volume_nL=float(calibration.droplet_volume_nL),
-                    staging_slot=(calibration.order - 1) % 4,
-                    apply_success_title=(
-                        "Applied (Fill)"
-                        if calibration.reagent_name == "Water"
-                        else "Applied"
-                    ),
-                    enable_pressure_regulation=calibration.order == 2,
-                    return_head=True,
-                ),
-            )
-        )
-    remaining_result, fully_calibrated = joined_remaining_calibrations_assertion(
-        context,
-        case=case,
-        calibration_evidence=remaining,
-    )
-    runtime.add_assertion(remaining_result)
-    if case.case_id == RESOLUTION_TWO_STOCK_WORKLOAD_ID:
-        paired_result = same_reagent_two_stock_calibration_assertion(
-            context,
-            case=case,
-            first_calibration_evidence=runtime.observations[
-                f"{lifecycle_key}_first_calibration_evidence"
-            ],
-            remaining_calibration_evidence=remaining,
-        )
-        runtime.add_assertion(paired_result)
-        runtime.observations[lifecycle_key]["paired_calibration"] = dict(
-            paired_result.evidence
-        )
-    capture_milestone(
-        context,
-        "all_stocks_calibrated",
-        evidence={
-            "plan_id": fully_calibrated.plan_id,
-            "plan_revision": fully_calibrated.plan_revision,
-            "record_count": fully_calibrated.calibration_record_count,
-        },
-    )
-    runtime.observations[lifecycle_key]["remaining_calibrations"] = dict(
-        remaining_result.evidence
-    )
-
     calibrations_by_stock = {row.stock_id: row for row in case.calibrations}
     pass_specs = tuple(
         PrecalibratedStockPassSpec(
@@ -2934,6 +2887,83 @@ def _run_resolution_stock_full_lifecycle(
         )
         for execution_pass in case.execution_passes
     )
+
+    remaining: list[Mapping[str, Any]] = []
+    for calibration in case.calibrations[1:]:
+        if progress_guard and calibration == case.calibrations[-1]:
+            # Both paths use the same measurements. Only the order of printing changes.
+            run_precalibrated_stock_passes(runtime, pass_specs[:1])
+            before_apply = capture_authoritative_bundle(context)
+            before_dispatch = _array_dispatch_counts(context)
+        remaining.append(
+            run_stock_calibration_only(
+                runtime,
+                CalibrationOnlySpec(
+                    stock_id=calibration.stock_id,
+                    printer_head_id=calibration.printer_head_id,
+                    pulse_width_us=calibration.print_pulse_width_us,
+                    pressure_psi=2.0,
+                    frequency_hz=100,
+                    initial_volume_uL=100.0,
+                    expected_volume_nL=float(calibration.droplet_volume_nL),
+                    staging_slot=(calibration.order - 1) % 4,
+                    apply_success_title=(
+                        "Applied (Fill)"
+                        if calibration.reagent_name == "Water"
+                        else "Applied"
+                    ),
+                    enable_pressure_regulation=calibration.order == 2,
+                    return_head=True,
+                ),
+            )
+        )
+    if case.case_id == RESOLUTION_TWO_STOCK_WORKLOAD_ID:
+        paired_result = same_reagent_two_stock_calibration_assertion(
+            context,
+            case=case,
+            first_calibration_evidence=runtime.observations[
+                f"{lifecycle_key}_first_calibration_evidence"
+            ],
+            remaining_calibration_evidence=remaining,
+        )
+        runtime.add_assertion(paired_result)
+        runtime.observations[lifecycle_key]["paired_calibration"] = dict(
+            paired_result.evidence
+        )
+    if progress_guard:
+        guard = same_reagent_two_stock_progress_guard_assertion(
+            context,
+            case=case,
+            before=before_apply,
+            after=capture_authoritative_bundle(context),
+            transition=remaining[-1]["count_transition"],
+            before_dispatch=before_dispatch,
+            after_dispatch=_array_dispatch_counts(context),
+        )
+        runtime.add_assertion(guard)
+        runtime.observations[lifecycle_key]["progress_guard"] = dict(guard.evidence)
+        capture_milestone(context, "paired_progress_preserved", evidence=guard.evidence["checks"])
+        return
+
+    remaining_result, fully_calibrated = joined_remaining_calibrations_assertion(
+        context,
+        case=case,
+        calibration_evidence=remaining,
+    )
+    runtime.add_assertion(remaining_result)
+    capture_milestone(
+        context,
+        "all_stocks_calibrated",
+        evidence={
+            "plan_id": fully_calibrated.plan_id,
+            "plan_revision": fully_calibrated.plan_revision,
+            "record_count": fully_calibrated.calibration_record_count,
+        },
+    )
+    runtime.observations[lifecycle_key]["remaining_calibrations"] = dict(
+        remaining_result.evidence
+    )
+
     run_precalibrated_stock_passes(runtime, pass_specs)
     terminal_counts = capture_count_snapshot(context)
     capture_milestone(
@@ -2964,7 +2994,7 @@ def _run_resolution_stock_full_lifecycle(
 
 
 def run_resolution_first_single_stock_terminal(runtime: JourneyRuntime) -> None:
-    _run_resolution_stock_full_lifecycle(
+    _run_resolution_stock_lifecycle(
         runtime,
         case=RESOLUTION_SINGLE_CASE,
         lifecycle_key="resolution_stock_lifecycle",
@@ -2972,7 +3002,7 @@ def run_resolution_first_single_stock_terminal(runtime: JourneyRuntime) -> None:
 
 
 def run_same_reagent_two_stock_terminal(runtime: JourneyRuntime) -> None:
-    _run_resolution_stock_full_lifecycle(
+    _run_resolution_stock_lifecycle(
         runtime,
         case=RESOLUTION_TWO_STOCK_CASE,
         lifecycle_key="resolution_stock_lifecycle",
@@ -2980,157 +3010,12 @@ def run_same_reagent_two_stock_terminal(runtime: JourneyRuntime) -> None:
 
 
 def run_same_reagent_two_stock_progress_guard(runtime: JourneyRuntime) -> None:
-    """Print the high leg, then prove the low-leg diagnostic cannot Apply."""
-
-    case = RESOLUTION_TWO_STOCK_CASE
-    lifecycle_key = "resolution_stock_lifecycle"
-    _run_resolution_stock_first_calibration(
-        runtime, case=case, lifecycle_key=lifecycle_key
-    )
-    context = runtime.context
-    calibrated = runtime.observations[f"{lifecycle_key}_calibrated_snapshot"]
-    first_observer = runtime.observations[f"{lifecycle_key}_session_1_observer"]
-    observer_key = "paired_progress_guard_session_2_execution"
-    rotation = run_clean_authoritative_session_rotation_boundary(
+    """Apply the dilute-stock calibration after the concentrated pass has printed."""
+    _run_resolution_stock_lifecycle(
         runtime,
-        experiment_dir=calibrated.experiment_dir,
-        expected_name=case.editor.name,
-        completed_count=lambda: len(runtime.observations.get("completed_wells") or ()),
-        pass_context=lambda: _current_pass_context(runtime),
-        inspect_loaded=lambda: capture_count_snapshot(context),
-        inspect_activated=lambda: capture_count_snapshot(context),
-        observer_key=observer_key,
-    )
-    fresh = clean_joined_session_rotation_assertion(
-        context,
-        case=case,
-        rotation=rotation,
-        first_session_observer=first_observer,
-        second_session_observer=runtime.observations["execution_observer"].snapshot(),
-        oracle_checkpoint_id="high_calibrated",
-    )
-    runtime.add_assertion(fresh)
-    runtime.observations[lifecycle_key]["clean_session_rotation"] = dict(
-        fresh.evidence
-    )
-    runtime.observations.update(
-        {
-            "expected_wells": tuple(case.editor.selected_well_ids),
-            "expected_stock_ids": tuple(row.stock_id for row in case.execution_passes),
-            "completed_wells": [],
-            "array_completions": [],
-            "pass_boundaries": [],
-            "head_staging": [],
-            "returned_head_ids": [],
-            "starvation_events": [],
-            "current_pass": {"index": -1, "starting_count": 0, "stock_id": None},
-        }
-    )
-    _connect_execution_signals(runtime, array_complete=True, machine_errors=True)
-    _install_starvation_observer(runtime)
-    runtime.run_steps(machine_startup_steps())
-
-    low_calibration = next(
-        row
-        for row in case.calibrations
-        if row.reagent_name == "Signal"
-        and row.stock_id != case.calibrations[0].stock_id
-    )
-    remaining = [
-        run_stock_calibration_only(
-            runtime,
-            CalibrationOnlySpec(
-                stock_id=low_calibration.stock_id,
-                printer_head_id=low_calibration.printer_head_id,
-                pulse_width_us=low_calibration.print_pulse_width_us,
-                pressure_psi=2.0,
-                frequency_hz=100,
-                initial_volume_uL=100.0,
-                expected_volume_nL=float(low_calibration.droplet_volume_nL),
-                staging_slot=1,
-                apply_success_title="Applied",
-                enable_pressure_regulation=True,
-                return_head=True,
-            ),
-        )
-    ]
-    paired_result = same_reagent_two_stock_calibration_assertion(
-        context,
-        case=case,
-        first_calibration_evidence=runtime.observations[
-            f"{lifecycle_key}_first_calibration_evidence"
-        ],
-        remaining_calibration_evidence=remaining,
-        require_fill_calibration=False,
-    )
-    runtime.add_assertion(paired_result)
-    runtime.observations[lifecycle_key]["paired_calibration"] = dict(
-        paired_result.evidence
-    )
-    capture_milestone(
-        context,
-        "paired_stocks_calibrated",
-        evidence={
-            "plan_revision": context.experiment_model.get_execution_plan_snapshot().plan_revision
-        },
-    )
-
-    high_pass = case.execution_passes[0]
-    high_calibration = case.calibrations[0]
-    run_precalibrated_stock_passes(
-        runtime,
-        (
-            PrecalibratedStockPassSpec(
-                stock_id=high_pass.stock_id,
-                printer_head_id=high_calibration.printer_head_id,
-                pulse_width_us=high_calibration.print_pulse_width_us,
-                pressure_psi=2.0,
-                frequency_hz=100,
-                initial_volume_uL=100.0,
-                expected_volume_nL=float(high_calibration.droplet_volume_nL),
-                expected_completion_count=high_pass.cumulative_completion,
-                expected_plan_state="active",
-                completed_milestone=high_pass.milestone,
-                staging_slot=0,
-                start_dialog_titles=(
-                    "Start Print Array",
-                    "Evaporation Plate Dock Check",
-                ),
-            ),
-        ),
-    )
-    guard = run_progressed_paired_calibration_guard(
-        runtime,
-        CalibrationOnlySpec(
-            stock_id=low_calibration.stock_id,
-            printer_head_id=low_calibration.printer_head_id,
-            pulse_width_us=low_calibration.print_pulse_width_us,
-            pressure_psi=2.0,
-            frequency_hz=100,
-            initial_volume_uL=100.0,
-            expected_volume_nL=float(low_calibration.droplet_volume_nL),
-            staging_slot=1,
-            enable_pressure_regulation=False,
-        ),
-    )
-    guard_result = same_reagent_two_stock_progress_guard_assertion(
-        context,
-        case=case,
-        guard_evidence=guard,
-    )
-    runtime.add_assertion(guard_result)
-    runtime.observations[lifecycle_key]["progress_guard"] = dict(
-        guard_result.evidence
-    )
-    capture_milestone(
-        context,
-        "progressed_pair_apply_blocked",
-        evidence={
-            "stock_id": low_calibration.stock_id,
-            "eligibility": guard_result.evidence.get("apply_state", {}).get(
-                "eligibility"
-            ),
-        },
+        case=RESOLUTION_TWO_STOCK_CASE,
+        lifecycle_key="resolution_stock_lifecycle",
+        progress_guard=True,
     )
 
 
@@ -7440,7 +7325,6 @@ RESOLUTION_PROGRESS_GUARD_DEFINITION = JourneyDefinition(
     required_action_ids=(
         _RANDOMIZED_CALIBRATION_ACTIONS
         - frozenset({"experiment.inspect_completed_via_ui"})
-        | frozenset({"calibration.apply_progressed_stock_via_ui"})
     ),
     required_ui_action_ids=RESOLUTION_PROGRESS_GUARD_REQUIRED_UI_ACTIONS,
     required_assertion_ids=RESOLUTION_PROGRESS_GUARD_REQUIRED_ASSERTIONS,

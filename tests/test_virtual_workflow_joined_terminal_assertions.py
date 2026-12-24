@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import replace
 
 import pytest
 
@@ -97,15 +98,19 @@ def test_joined_terminal_lifecycle_reconciles_literal_keyed_oracle():
 
 
 def test_joined_terminal_lifecycle_retains_zero_rows_without_dispatching_them():
-    lifecycle, boundaries = _literal_terminal_lifecycle(TWO_STOCK_CASE)
-
-    evidence = _reconcile(lifecycle, boundaries, TWO_STOCK_CASE)
+    # The reviewed terminal plan now has ten positive rows. Include one explicit
+    # zero in this local counterexample without changing the simulation fixture.
+    final = TWO_STOCK_CASE.oracle("all_stocks_calibrated").rows
+    zero = replace(final[0], well_id="A1", target_droplets=0)
+    case = replace(TWO_STOCK_CASE, count_maps=(("all_stocks_calibrated", (*final, zero)),))
+    lifecycle, boundaries = _literal_terminal_lifecycle(case)
+    evidence = _reconcile(lifecycle, boundaries, case)
 
     assert all(evidence["checks"].values())
-    assert len(evidence["expected_counts"]) == 10
-    assert len(evidence["expected_intent_counts"]) == 7
-    assert len(evidence["zero_count_pairs"]) == 3
-    assert len(evidence["intent_counts"]) == 7
+    assert len(evidence["expected_counts"]) == 11
+    assert len(evidence["expected_intent_counts"]) == 10
+    assert len(evidence["zero_count_pairs"]) == 1
+    assert len(evidence["intent_counts"]) == 10
     assert all(row["droplets"] > 0 for row in evidence["expected_intent_counts"])
 
 

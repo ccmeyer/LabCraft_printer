@@ -191,8 +191,8 @@ def _literal_fill_warning_transition():
         ("tampered_preview_warning", "preview_warning_exact"),
         ("wrong_affected_rows", "preview_warning_exact"),
         ("disabled_apply", "apply_remains_enabled"),
-        ("missing_audit", "one_warning_audit_event"),
-        ("duplicate_audit", "one_warning_audit_event"),
+        ("missing_audit", "warning_event_count_exact"),
+        ("duplicate_audit", "warning_event_count_exact"),
         ("wrong_audit_level", "audit_level_and_identity_exact"),
     ),
 )
@@ -224,6 +224,29 @@ def test_two_stock_warning_transition_mutations_fail_closed(mutation, failed_che
     )
 
     assert evidence["checks"][failed_check] is False
+
+
+def test_calibration_without_excess_has_no_warning_but_still_records_revision():
+    transition, warning = _literal_fill_warning_transition()
+    audit = transition["audit_rows_added"].pop()
+    preview = transition["preview"]
+    preview["payload"]["volume_warning"] = None
+    preview["status"] = "Ready"
+
+    def checks():
+        return _calibration_warning_transition_contract(
+            label="fill", transition=transition, expected_warning=None, totals_nL={},
+        )["checks"]
+
+    assert all(checks().values())
+    preview["status"] = "Volume warning: unexpected"
+    assert not checks()["preview_warning_visibility_exact"]
+    preview["payload"]["volume_warning"] = warning
+    assert not checks()["preview_warning_exact"]
+    transition["audit_rows_added"].append(audit)
+    assert not checks()["warning_event_count_exact"]
+    transition["audit_rows_added"].clear()
+    assert not checks()["revision_transition_exact"]
 
 
 def test_literal_two_stock_warning_transition_passes_every_contract_check():

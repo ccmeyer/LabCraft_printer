@@ -92,8 +92,13 @@ def test_registered_same_reagent_progress_guard(qapp, tmp_path):
     ]["progress_guard"]
     fixture, _path = load_auxiliary_fixture(PROGRESS_GUARD_CASE_ID)
     assert guard["progressed_drops"] == fixture["expected"]["printed_droplets"]
-    assert guard["apply_state"]["enabled"] is False
-    assert guard["apply_state"]["eligibility"]["code"] == "affected_stock_progress"
+    assert guard["progressed_stock_id"] == fixture["expected"]["progressed_stock_id"]
+    assert guard["calibrated_stock_id"] == fixture["expected"]["calibrated_stock_id"]
+    assert guard["after_counts"]["plan_revision"] == fixture["expected"]["revision_after_apply"]
+    assert guard["before_counts"]["progress_added"] == guard["after_counts"]["progress_added"]
+    assert guard["before_dispatch"] == guard["after_dispatch"]
+    assert guard["after_dispatch"]["simulator_dispenses"] == fixture["workload"]["completion_count"]
+    assert guard["after_dispatch"]["overflow"] == 0
     assert all(guard["checks"].values())
     assert (
         workflow["completed_stock_well_count"]

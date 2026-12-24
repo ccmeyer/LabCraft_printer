@@ -344,14 +344,14 @@
     },
     {
       "id": "execution.same_reagent_two_stock_progress_guard",
-      "risk": "A calibration applied after either paired stock has printed could rewrite authoritative counts or progress.",
+      "risk": "Calibrating the unprinted companion could change completed allocations, duplicate dispatch or lose progress.",
       "owner_role": "calibration verification maintainers",
       "status": "covered",
       "required_verification_layers": ["contract", "host_sil"],
       "active_scenario_ids": ["same_reagent_two_stock_progress_guard_v1"],
       "required_assertion_ids": ["execution.same_reagent_two_stock_calibration_exact", "execution.same_reagent_two_stock_progress_guard_exact"],
       "related_source_areas": ["tools/virtual_workflows/page_drivers.py", "tools/virtual_workflows/journey_phases.py", "tools/virtual_workflows/assertions.py"],
-      "limitations": ["The guard records a synthetic diagnostic calibration after simulated progress; no physical head or camera behavior is claimed."],
+      "limitations": ["The guard applies a synthetic companion calibration after a completed simulated pass. Partial progress is checked separately."],
       "max_evidence_age_days": 2
     },
     {
@@ -909,12 +909,12 @@
       "suite_ids": ["lifecycle"],
       "supported_platforms": ["windows_sil"],
       "timeout_seconds": 180,
-      "action_ids": ["app.launch_simulated", "app.close_simulated_session", "machine.connect_via_ui", "machine.enable_motors_via_ui", "machine.home_via_ui", "machine.configure_print_settings_via_ui", "editor.open_via_ui", "editor.new_experiment_via_ui", "editor.configure_design_via_ui", "editor.optimize_generate_via_ui", "editor.finish_via_ui", "experiment.load_authoritative_via_ui", "experiment.activate_authoritative_via_ui", "head.bind_identity", "head.set_volume_via_ui", "head.stage_via_ui", "head.return_via_ui", "pressure.enable_regulation_via_ui", "calibration.open_via_ui", "calibration.generate_via_ui", "calibration.select_via_ui", "calibration.apply_via_ui", "calibration.apply_progressed_stock_via_ui", "array.start_via_ui", "array.wait_for_completions", "validation.stock_pass_boundary", "artifact.capture_milestone", "scenario.teardown"],
+      "action_ids": ["app.launch_simulated", "app.close_simulated_session", "machine.connect_via_ui", "machine.enable_motors_via_ui", "machine.home_via_ui", "machine.configure_print_settings_via_ui", "editor.open_via_ui", "editor.new_experiment_via_ui", "editor.configure_design_via_ui", "editor.optimize_generate_via_ui", "editor.finish_via_ui", "experiment.load_authoritative_via_ui", "experiment.activate_authoritative_via_ui", "head.bind_identity", "head.set_volume_via_ui", "head.stage_via_ui", "head.return_via_ui", "pressure.enable_regulation_via_ui", "calibration.open_via_ui", "calibration.generate_via_ui", "calibration.select_via_ui", "calibration.apply_via_ui", "array.start_via_ui", "array.wait_for_completions", "validation.stock_pass_boundary", "artifact.capture_milestone", "scenario.teardown"],
       "assertion_ids": ["sil.host_hardware_disabled", "ui.real_app_constructed", "experiment.editor_create_finalize", "experiment.resolution_first_design_exact", "execution.calibrated_zero_progress_exact", "ui.fresh_application_session_constructed", "execution.first_session_teardown_clean", "execution.authoritative_reload_valid", "execution.authoritative_runtime_rehydrated", "execution.clean_session_rotation_exact", "execution.same_reagent_two_stock_calibration_exact", "execution.same_reagent_two_stock_progress_guard_exact", "artifacts.required_present"],
       "capability_ids": ["sil.hardware_isolation.host", "ui.real_app_construction", "execution.same_reagent_two_stock_progress_guard"],
       "required_artifacts": ["report_json", "summary_text", "event_trace", "action_ledger", "assertion_ledger", "evidence_manifest", "screenshots", "scenario_root"],
       "expected_outcome": "pass",
-      "limitations": ["The progressed boundary uses simulated DISPENSE completion and a synthetic diagnostic calibration result."],
+      "limitations": ["The companion calibration follows a full simulated pass of the concentrated stock."],
       "test_node_ids": ["tests/system/test_virtual_workflow_resolution_stock_lifecycle.py::test_registered_same_reagent_progress_guard"],
       "pi_safety_evidence": []
     },

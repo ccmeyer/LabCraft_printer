@@ -5129,7 +5129,7 @@ def _calibration_warning_transition_contract(
     expected_warning: Mapping[str, Any] | None,
     totals_nL: Mapping[str, float],
 ) -> dict[str, Any]:
-    """Validate one warned Apply against preview, audit, and revision evidence."""
+    """Check that preview and audit agree on whether Apply warrants a warning."""
 
     preview = dict(transition.get("preview") or {})
     preview_payload = dict(preview.get("payload") or {})
@@ -5214,7 +5214,8 @@ def _calibration_warning_transition_contract(
     audit_result_identity = str(
         audit_details.get("run_id") or audit_details.get("result_id") or ""
     )
-    calibration_record_id = audit_details.get("calibration_record_id")
+    expect_warning = expected_warning is not None
+    calibration_record_id = revision_details.get("calibration_record_id")
     revision_transition_exact = (
         before_revision is not None
         and after_revision is not None
@@ -5223,8 +5224,7 @@ def _calibration_warning_transition_contract(
         and revision_row.get("level") == "info"
         and revision_details.get("plan_id") == after_snapshot.get("plan_id")
         and revision_details.get("stock_id") == transition.get("stock_id")
-        and revision_details.get("calibration_record_id")
-        == calibration_record_id
+        and bool(calibration_record_id)
         and optional_revision(revision_details.get("previous_revision"))
         == expected_previous_revision
         and optional_revision(revision_details.get("plan_revision"))
@@ -5232,30 +5232,32 @@ def _calibration_warning_transition_contract(
         and lock_transition_exact
     )
     transition_checks = {
-        "preview_warning_exact": preview_normalized == expected_normalized
-        and expected_warning is not None,
-        "preview_warning_visible": "Volume warning:" in status
-        and f"{max_excess:.3f} nL" in status
-        and all(row_id in status for row_id in affected_ids),
+        "preview_warning_exact": preview_normalized == expected_normalized,
+        "preview_warning_visibility_exact": ("Volume warning:" in status) == expect_warning
+        and (not expect_warning or (
+            f"{max_excess:.3f} nL" in status
+            and all(row_id in status for row_id in affected_ids)
+        )),
         "apply_remains_enabled": preview.get("apply_enabled") is True
         and preview.get("apply_state") == "ready",
         "audit_append_prefix_preserved": transition.get(
             "audit_prefix_preserved"
         )
         is True,
-        "one_warning_audit_event": len(warning_audit_rows) == 1,
+        "warning_event_count_exact": len(warning_audit_rows) == int(expect_warning),
         "audit_warning_exact": _normalized_calibration_volume_warning(
             audit_warning
         )
         == expected_normalized,
-        "audit_level_and_identity_exact": audit_row.get("level") == "warning"
-        and audit_details.get("stock_id") == transition.get("stock_id")
-        and bool(calibration_record_id)
-        and bool(audit_result_identity)
-        and audit_result_identity == source_result_identity
-        and audit_details.get("plan_id") == after_snapshot.get("plan_id")
-        and optional_revision(audit_details.get("plan_revision"))
-        == after_revision,
+        "audit_level_and_identity_exact": not expect_warning or (
+            audit_row.get("level") == "warning"
+            and audit_details.get("stock_id") == transition.get("stock_id")
+            and audit_details.get("calibration_record_id") == calibration_record_id
+            and bool(audit_result_identity)
+            and audit_result_identity == source_result_identity
+            and audit_details.get("plan_id") == after_snapshot.get("plan_id")
+            and optional_revision(audit_details.get("plan_revision")) == after_revision
+        ),
         "revision_transition_exact": revision_transition_exact,
     }
     return {
@@ -5283,7 +5285,6 @@ def same_reagent_two_stock_calibration_assertion(
     case: Any,
     first_calibration_evidence: Mapping[str, Any],
     remaining_calibration_evidence: Sequence[Mapping[str, Any]],
-    require_fill_calibration: bool = True,
 ) -> AssertionResult:
     """Prove paired-leg requantization is atomic and keyed by stock identity."""
 
@@ -5301,16 +5302,12 @@ def same_reagent_two_stock_calibration_assertion(
         ),
         label="paired high-calibrated literal",
     )
-    fill_calibrated = (
-        normalize_stock_well_counts(
-            (
-                StockWellCount(row.stock_id, row.well_id, row.target_droplets)
-                for row in case.oracle("fill_calibrated").rows
-            ),
-            label="paired fill-calibrated literal",
-        )
-        if require_fill_calibration
-        else ()
+    fill_calibrated = normalize_stock_well_counts(
+        (
+            StockWellCount(row.stock_id, row.well_id, row.target_droplets)
+            for row in case.oracle("fill_calibrated").rows
+        ),
+        label="paired fill-calibrated literal",
     )
     final = normalize_stock_well_counts(
         (
@@ -5420,19 +5417,14 @@ def same_reagent_two_stock_calibration_assertion(
             high_after, effective_volumes(first_calibration_evidence, "after")
         ),
         "low": row_volumes(low_after, effective_volumes(low_evidence, "after")),
+        "fill": row_volumes(fill_after, effective_volumes(fill_evidence, "after")),
     }
-    if require_fill_calibration:
-        transition_after_volumes["fill"] = row_volumes(
-            fill_after, effective_volumes(fill_evidence, "after")
-        )
     final_volumes = transition_after_volumes["low"]
     chain_exact = (
         fill_before == high_calibrated
         and fill_after == fill_calibrated
         and low_before == fill_calibrated
         and low_after == final
-        if require_fill_calibration
-        else low_before == high_calibrated and low_after == final
     )
     selected_volume_updates = only_selected_volume_changed(
         first_calibration_evidence,
@@ -5443,11 +5435,20 @@ def same_reagent_two_stock_calibration_assertion(
         low_calibration.stock_id,
         float(low_calibration.droplet_volume_nL),
     )
-    if require_fill_calibration and fill_calibration is not None:
+    if fill_calibration is not None:
         selected_volume_updates = selected_volume_updates and only_selected_volume_changed(
             fill_evidence,
             fill_calibration.stock_id,
             float(fill_calibration.droplet_volume_nL),
+        )
+
+    def preview_matches_plan(label, calibration_evidence, counts):
+        payload = calibration_evidence["count_transition"]["preview"]["payload"]
+        expected = {}
+        for row in counts:
+            expected.setdefault(row.well_id, {})[row.stock_id] = row.droplets
+        return payload.get("target_counts_by_well") == expected and (
+            label == "fill" or payload.get("allocation_policy") == "execution_volume_budget_v1"
         )
 
     def warning_transition_evidence(
@@ -5465,23 +5466,30 @@ def same_reagent_two_stock_calibration_assertion(
             totals_nL=totals,
         )
 
-    warning_specs = [
-        ("high", first_calibration_evidence, high_after),
+    stages = [
+        ("high", first_calibration_evidence, high_calibrated),
+        ("fill", fill_evidence, fill_calibrated),
+        ("low", low_evidence, final),
     ]
-    if require_fill_calibration:
-        warning_specs.append(("fill", fill_evidence, fill_after))
-    warning_specs.append(("low", low_evidence, low_after))
     warning_transitions = [
         warning_transition_evidence(label, calibration_evidence, counts)
-        for label, calibration_evidence, counts in warning_specs
+        for label, calibration_evidence, counts in stages
     ]
-    expected_warning_revisions = (
-        [3, 4, 5] if require_fill_calibration else [3, 4]
-    )
+    expected_revisions = [row.output_revision for row in case.calibrations]
+
+    def added_counts(snapshot):
+        # Reallocation can add a new, unprinted stock/well pair to the plan.
+        rows = normalize_stock_well_counts(snapshot["progress_added"], label="credited drops")
+        return tuple(row for row in rows if row.droplets)
+
     checks = {
         "high_transition_prepared_to_literal": high_before == prepared
         and high_after == high_calibrated,
         "calibration_chain_matches_literal_checkpoints": chain_exact,
+        "preview_counts_match_literal_checkpoints": all(
+            preview_matches_plan(label, evidence, counts)
+            for label, evidence, counts in stages
+        ),
         "only_selected_effective_volume_changes": selected_volume_updates,
         "selected_leg_volumes_exact": math.isclose(
             float(plan_stocks[high_id].effective_volume_nL),
@@ -5495,18 +5503,18 @@ def same_reagent_two_stock_calibration_assertion(
         and plan_stocks[high_id].reagent_name
         == plan_stocks[low_id].reagent_name
         == "Signal",
-        "warning_only_volume_semantics_exact": all(
+        "volume_warning_payloads_exact": all(
             transition["checks"]["preview_warning_exact"]
             for transition in warning_transitions
         ),
-        "preview_warning_visible_and_apply_enabled": all(
-            transition["checks"]["preview_warning_visible"]
+        "warning_visibility_exact_and_apply_enabled": all(
+            transition["checks"]["preview_warning_visibility_exact"]
             and transition["checks"]["apply_remains_enabled"]
             for transition in warning_transitions
         ),
         "warning_audit_events_exact": all(
             transition["checks"]["audit_append_prefix_preserved"]
-            and transition["checks"]["one_warning_audit_event"]
+            and transition["checks"]["warning_event_count_exact"]
             and transition["checks"]["audit_warning_exact"]
             and transition["checks"]["audit_level_and_identity_exact"]
             for transition in warning_transitions
@@ -5515,7 +5523,7 @@ def same_reagent_two_stock_calibration_assertion(
             int(transition["after_plan_revision"])
             for transition in warning_transitions
         ]
-        == expected_warning_revisions
+        == expected_revisions
         and all(
             transition["checks"]["revision_transition_exact"]
             for transition in warning_transitions
@@ -5526,12 +5534,12 @@ def same_reagent_two_stock_calibration_assertion(
             for transition in warning_transitions
             for row in (transition["expected_warning"] or {}).get("affected_rows", ())
         ),
-        "progress_stays_zero": all(
-            int(row.get("droplets", 0)) == 0
-            for row in capture_count_snapshot(context)["progress_added"]
+        "progress_unchanged_during_apply": all(
+            added_counts(step["count_transition"]["before"])
+            == added_counts(step["count_transition"]["after"])
+            for step in (first_calibration_evidence, *remaining)
         ),
-        "expected_calibration_transitions_present": len(remaining)
-        == (2 if require_fill_calibration else 1),
+        "expected_calibration_transitions_present": len(remaining) == 2,
     }
     evidence = {
         "checks": checks,
@@ -5544,7 +5552,6 @@ def same_reagent_two_stock_calibration_assertion(
         "final_volumes_nL": final_volumes,
         "transition_after_volumes_nL": transition_after_volumes,
         "warning_transitions": warning_transitions,
-        "require_fill_calibration": require_fill_calibration,
     }
     return AssertionResult(
         "execution.same_reagent_two_stock_calibration_exact",
@@ -5565,84 +5572,83 @@ def same_reagent_two_stock_progress_guard_assertion(
     context: Any,
     *,
     case: Any,
-    guard_evidence: Mapping[str, Any],
+    before: Any,
+    after: Any,
+    transition: Mapping[str, Any],
+    before_dispatch: Mapping[str, int],
+    after_dispatch: Mapping[str, int],
 ) -> AssertionResult:
-    """Prove diagnostic recording cannot mutate a progressed paired plan."""
+    """An unprinted stock may change. The printed companion and its credits may not."""
 
-    before = guard_evidence["before_bundle"]
-    after = guard_evidence["after_bundle"]
-    before_counts = dict(guard_evidence.get("before_counts") or {})
-    after_counts = dict(guard_evidence.get("after_counts") or {})
-    apply_state = dict(guard_evidence.get("apply_state") or {})
-    eligibility = dict(apply_state.get("eligibility") or {})
-    progress_rows = normalize_stock_well_counts(
-        after_counts.get("progress_added") or (),
-        label="paired guard progress",
-    )
-    progressed_id = case.calibrations[0].stock_id
-    progressed_drops = sum(
-        row.droplets for row in progress_rows if row.stock_id == progressed_id
-    )
-    expected_progressed_drops = int(case.execution_passes[0].expected_droplets)
-    message = str(eligibility.get("message") or apply_state.get("tooltip") or "")
+    high_pass = case.execution_passes[0]
+    high_id = high_pass.stock_id
+    low_id = case.calibrations[-1].stock_id
+    before_counts, after_counts = transition["before"], transition["after"]
+    initial = case.oracle("fill_calibrated").keyed()
+    final = case.oracle("all_stocks_calibrated").keyed()
+    printed = {key: n for key, n in initial.items() if key[0] == high_id and n}
+
+    def counts(snapshot, field):
+        return {
+            (row.stock_id, row.well_id): row.droplets
+            for row in normalize_stock_well_counts(snapshot[field], label=field)
+        }
+
+    def credits(snapshot):
+        return {key: n for key, n in counts(snapshot, "progress_added").items() if n}
+
     checks = {
-        "diagnostic_result_recorded": int(
-            guard_evidence.get("summary_rows_after", 0)
-        )
-        > int(guard_evidence.get("summary_rows_before", 0)),
-        "apply_disabled": apply_state.get("enabled") is False
-        and apply_state.get("state") == "unavailable",
-        "affected_progress_code_exact": eligibility.get("code")
-        == "affected_stock_progress",
-        "progressed_stock_and_drop_count_visible": progressed_id in message
-        and f"{expected_progressed_drops} drops" in message,
-        "exact_high_leg_progress": progressed_drops == expected_progressed_drops,
-        "plan_identity_revision_history_unchanged": (
-            before.plan_id,
-            before.plan_revision,
-            before.plan_state,
-            before.history,
-        )
-        == (after.plan_id, after.plan_revision, after.plan_state, after.history),
-        "audit_unchanged": before.audit_rows == after.audit_rows,
-        "plan_progress_runtime_counts_unchanged": before_counts == after_counts
-        and guard_evidence.get("before_click")
-        == guard_evidence.get("after_click"),
-        "key_and_runtime_mappings_unchanged": before.key_rows == after.key_rows
-        and before.concentration_rows == after.concentration_rows
-        and before.assignments == after.assignments,
-        "array_dispatch_unchanged": guard_evidence.get("before_dispatch")
-        == guard_evidence.get("after_dispatch"),
+        "companion_applied": transition["stock_id"] == low_id
+        and before.calibration_record_count == 2 and after.calibration_record_count == 3,
+        "plan_revision_advanced_once": before.plan_id == after.plan_id
+        and before.plan_state == after.plan_state == "active"
+        and before.plan_revision == 4 and after.plan_revision == 5
+        and after.history[:-1] == before.history,
+        "resume_and_progress_references_current": all(
+            snap.resume_present and snap.resume_state == "clean"
+            and snap.resume_intent_count == 0
+            and snap.resume_plan_id == snap.progress_plan_id == snap.plan_id
+            and snap.resume_plan_revision == snap.progress_plan_revision == snap.plan_revision
+            for snap in (before, after)
+        ),
+        "high_pass_preserved": credits(before_counts) == credits(after_counts) == printed
+        and before.total_added_droplets == after.total_added_droplets == high_pass.expected_droplets
+        and all(final[key] == n for key, n in printed.items()),
+        "targets_reconciled": initial != final and all(
+            counts(before_counts, field) == initial and counts(after_counts, field) == final
+            for field in ("plan_targets", "progress_targets", "runtime_targets")
+        ),
+        "assignments_unchanged": before.assignments == after.assignments
+        and before.runtime_assignments == after.runtime_assignments,
+        "no_additional_dispatch": before_dispatch == after_dispatch == {
+            "begins": high_pass.expected_intents,
+            "attachments": high_pass.expected_intents,
+            "completions": high_pass.expected_intents,
+            "simulator_dispenses": high_pass.expected_intents,
+            "overflow": 0,
+        },
         "queue_drained_idle": context.controller.get_array_run_state() == "idle"
         and context.machine.check_if_all_completed(),
     }
+    failed = [name for name, passed in checks.items() if not passed]
     evidence = {
         "checks": checks,
-        "failed_checks": [name for name, passed in checks.items() if not passed],
-        "apply_state": apply_state,
-        "progressed_stock_id": progressed_id,
-        "progressed_drops": progressed_drops,
+        "failed_checks": failed,
+        "progressed_stock_id": high_id,
+        "progressed_drops": after.total_added_droplets,
+        "calibrated_stock_id": transition["stock_id"],
         "before_counts": before_counts,
         "after_counts": after_counts,
-        "before_dispatch": dict(guard_evidence.get("before_dispatch") or {}),
-        "after_dispatch": dict(guard_evidence.get("after_dispatch") or {}),
-        "diagnostic_summary_rows": {
-            "before": guard_evidence.get("summary_rows_before"),
-            "after": guard_evidence.get("summary_rows_after"),
-        },
+        "before_dispatch": dict(before_dispatch),
+        "after_dispatch": dict(after_dispatch),
     }
     return AssertionResult(
         "execution.same_reagent_two_stock_progress_guard_exact",
-        "progressed_pair_apply_blocked",
-        "pass" if not evidence["failed_checks"] else "fail",
+        "paired_progress_preserved",
+        "fail" if failed else "pass",
         ("ui", "model", "persistence", "simulator"),
         evidence,
-        (
-            None
-            if not evidence["failed_checks"]
-            else "paired progress guard failed: "
-            + ", ".join(evidence["failed_checks"])
-        ),
+        "paired progress guard failed: " + ", ".join(failed) if failed else None,
     )
 
 
@@ -6072,8 +6078,8 @@ def joined_terminal_execution_assertion(
             {
                 "warning_audits_survive_terminal_reload": warning_audit_before
                 == warning_audit_after
-                and len(warning_audit_after) == len(case.calibrations)
-                and warning_audit_revisions == [3, 4, 5]
+                # The first measurement is within budget. Only fill and low exceed it.
+                and warning_audit_revisions == [4, 5]
             }
             if paired_warning_audit_required
             else {}
