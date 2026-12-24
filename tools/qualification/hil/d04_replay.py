@@ -1,21 +1,9 @@
 """Replay a complete simulated Water run, including both rack transactions."""
 
-from dataclasses import replace
-
 from . import array_replay as replay, array_resources
 from .batch import require
 from .d04 import Guard, PLATE, WELLS, water_status
-
-
-def check_completion(last, parked):
-    active, before, progress = last.decode()
-    complete, after, final = parked.decode()
-    require(complete.state.value == "completed" and complete == replace(
-        active, plan_revision=active.plan_revision + 1, state=complete.state,
-        updated_at_utc=complete.updated_at_utc),
-        "Changed or unfinished plan at park")
-    require(progress == final and before.session_id == after.session_id and after.state == "clean"
-            and not (after.intents or after.reviews or after.last_dispense), "Changed progress at park")
+from .tracked import check_completion
 
 
 def _checked(route, traffic, reopened, active):

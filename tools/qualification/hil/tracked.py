@@ -1,8 +1,9 @@
-"""Offline checks for a single tracked array dispatch, before any recalibration."""
+"""Offline checks for tracked dispense evidence and saved array credits."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 
+from .batch import require
 from .comparisons import compare_well
 from .evidence import _unique
 
@@ -108,3 +109,67 @@ class Dispatch:
                 or before.last_dispense != after.last_dispense or before.progress_sha256 != after.progress_sha256
                 or after.state not in {"printing", "uncertain"}):
             raise ValueError("Unresolved dispense lost evidence or advanced")
+
+
+def check_completion(last, parked):
+    active, before, progress = last.decode()
+    complete, after, final = parked.decode()
+    require(complete.state.value == "completed" and complete == replace(
+        active, plan_revision=active.plan_revision + 1, state=complete.state,
+        updated_at_utc=complete.updated_at_utc),
+        "Changed or unfinished plan at park")
+    require(progress == final and before.session_id == after.session_id and after.state == "clean"
+            and not (after.intents or after.reviews or after.last_dispense), "Changed progress at park")
+
+
+def verify_pass_credits(initial, dispatches, reopened, *, session, frequency_hz, truncated):
+    """Check a fresh, single-stock pass against its calibrated plan in dispatch order.
+
+    Each pair holds the actual DISPENSE wire frame and a Dispatch ending at the
+    progress save. Repeated status receipts belong to that dispatch. This check
+    cannot establish transport continuity, motion or physical deposition.
+    """
+    import Machine_FreeRTOS as mcu
+    from DispenseResult import MAX_ARRAY_PAIRS
+
+    require(truncated is False and type(session) is int and 0 < session < 2**32
+            and type(frequency_hz) is int and 0 <= frequency_hz <= 65535,
+            "Missing complete trace or invalid session or rate")
+    plan, prior, progress = initial.decode()
+    targets = {(w.well_id, d.stock_id): d.target_dispenses for w in plan.wells
+               for d in w.dispenses if d.target_dispenses}
+    stocks = {stock for _, stock in targets}
+    require(plan.state.value == "active" and prior.state == "clean" and len(stocks) == 1
+            and not (prior.intents or prior.reviews or prior.last_dispense)
+            and all(progress[w]["reagents"][s]["added_droplets"] == 0 for w, s in targets),
+            "Expected a fresh single-stock pass")
+    stock, = (s for s in plan.stocks if s.stock_id in stocks)
+    require(stock.printing_mode == "droplet" and stock.printer_head_id and stock.calibration_record_key,
+            "Missing calibrated droplet head")
+    observed = []
+    sequence = 0
+    last = initial
+    for frame, dispatch in dispatches:
+        active, before, _ = dispatch.before.decode()
+        require(active == plan and before.session_id == prior.session_id and not before.reviews
+                and before.progress_sha256 == prior.progress_sha256 and before.last_dispense == prior.last_dispense
+                and len(before.intents) == 1, "Discontinuous pass or stale checkpoint")
+        intent, = before.intents
+        target = targets.pop((intent.well_id, intent.stock_id), None)
+        require(target and 1 <= target <= MAX_ARRAY_PAIRS and intent.dispense and intent.dispense.session == session
+                and type(intent.command_seq32) is int and sequence < intent.command_seq32 < 2**32,
+                "Unexpected well, session or sequence")
+        sequence = intent.command_seq32
+        require(frame == mcu.build_frame(mcu.CMD_MAP["DISPENSE"], sequence,
+                                         p1=target, p2=frequency_hz, p3=session), "Wrong DISPENSE frame")
+        require(dispatch.receipts and all(type(raw) is bytes for raw in dispatch.receipts),
+                "Missing raw dispense receipt")
+        well = dispatch.replay().observed
+        last = dispatch.after
+        _, prior, _ = last.decode()
+        require(well.completion_credits == 1 and well.added == target and prior.state == "clean"
+                and not (prior.intents or prior.reviews), "Incomplete or disputed credit")
+        observed.append(well)
+    require(not targets, "Missing dispatch for a planned well")
+    check_completion(last, reopened)
+    return tuple(observed)
