@@ -2921,14 +2921,19 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
     )
 
 
+def _write_origin_bundle(repo: Path) -> Path:
+    """Publish the test branch and annotated tags for real Git clone and fetch."""
+    remote = repo.parent / "origin.bundle"
+    _git(repo, "bundle", "create", str(remote), "stable", "--tags")
+    return remote
+
+
 @pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
 def test_real_git_offline_bundle_check_and_update(tmp_path):
-    remote = tmp_path / "remote.git"
     support = tmp_path / "support"
     deployed = tmp_path / "deployed"
     output_dir = tmp_path / "updates"
 
-    _git(tmp_path, "init", "--bare", str(remote))
     support.mkdir()
     _git(support, "init")
     _git(support, "config", "user.email", "test@example.com")
@@ -2937,21 +2942,22 @@ def test_real_git_offline_bundle_check_and_update(tmp_path):
     _git(support, "add", "README.md")
     _git(support, "commit", "-m", "initial")
     _git(support, "branch", "-M", "stable")
+    remote = _write_origin_bundle(support)
     _git(support, "remote", "add", "origin", str(remote))
-    _git(support, "push", "-u", "origin", "stable")
 
     _git(tmp_path, "clone", "--branch", "stable", str(remote), str(deployed))
     deployed_start = _git(deployed, "rev-parse", "HEAD").stdout.strip()
 
     (support / "README.md").write_text("initial\nupdated\n", encoding="utf-8")
     _git(support, "commit", "-am", "update app")
-    _git(support, "push", "origin", "stable")
+    _write_origin_bundle(support)
 
     bundle_result = create_update_bundle.create_update_bundle(
         create_update_bundle.BundleConfig(repo_root=support, branch="stable", output_dir=output_dir),
     )
     manifest_path = bundle_result.manifest_path
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["head_sha"] == _git(support, "rev-parse", "HEAD").stdout.strip()
 
     check = updater.run_update_check(
         updater.UpdaterConfig(repo_root=deployed, log_path=tmp_path / "check.log", offline_manifest_path=manifest_path),
@@ -2974,12 +2980,10 @@ def test_real_git_offline_bundle_check_and_update(tmp_path):
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
 def test_real_git_release_offline_bundle_check_and_update(tmp_path):
-    remote = tmp_path / "remote.git"
     support = tmp_path / "support"
     deployed = tmp_path / "deployed"
     output_dir = tmp_path / "updates"
 
-    _git(tmp_path, "init", "--bare", str(remote))
     support.mkdir()
     _git(support, "init")
     _git(support, "config", "user.email", "test@example.com")
@@ -2988,8 +2992,8 @@ def test_real_git_release_offline_bundle_check_and_update(tmp_path):
     _git(support, "add", "README.md")
     _git(support, "commit", "-m", "initial")
     _git(support, "branch", "-M", "stable")
+    remote = _write_origin_bundle(support)
     _git(support, "remote", "add", "origin", str(remote))
-    _git(support, "push", "-u", "origin", "stable")
 
     _git(tmp_path, "clone", "--branch", "stable", str(remote), str(deployed))
 
@@ -3014,7 +3018,7 @@ def test_real_git_release_offline_bundle_check_and_update(tmp_path):
     _git(support, "commit", "-m", "release v1.1.2")
     release_sha = _git(support, "rev-parse", "HEAD").stdout.strip()
     _git(support, "tag", "-a", "v1.1.2", "-m", "LabCraft v1.1.2")
-    _git(support, "push", "origin", "stable", "--tags")
+    _write_origin_bundle(support)
 
     bundle_result = create_update_bundle.create_update_bundle(
         create_update_bundle.BundleConfig(repo_root=support, branch="stable", output_dir=output_dir, release="v1.1.2"),
@@ -3045,16 +3049,13 @@ def test_real_git_release_offline_bundle_check_and_update(tmp_path):
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
 def test_real_git_online_rollback_resets_to_manifest_rollback_version(tmp_path):
-    remote = tmp_path / "remote.git"
     support = tmp_path / "support"
     deployed = tmp_path / "deployed"
 
-    _git(tmp_path, "init", "--bare", str(remote))
     support.mkdir()
     _git(support, "init")
     _git(support, "config", "user.email", "test@example.com")
     _git(support, "config", "user.name", "Test User")
-    _git(support, "remote", "add", "origin", str(remote))
 
     releases_dir = support / "releases"
     releases_dir.mkdir()
@@ -3100,7 +3101,7 @@ def test_real_git_online_rollback_resets_to_manifest_rollback_version(tmp_path):
     _git(support, "commit", "-m", "release v1.1.2")
     release_sha = _git(support, "rev-parse", "HEAD").stdout.strip()
     _git(support, "tag", "-a", "v1.1.2", "-m", "LabCraft v1.1.2")
-    _git(support, "push", "-u", "origin", "stable", "--tags")
+    remote = _write_origin_bundle(support)
 
     _git(tmp_path, "clone", "--branch", "stable", str(remote), str(deployed))
     assert _git(deployed, "rev-parse", "HEAD").stdout.strip() == release_sha
