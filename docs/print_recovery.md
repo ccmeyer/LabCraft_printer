@@ -103,6 +103,13 @@ required calibration before choosing to print from the main window. A
 completed or aborted run is history only. **Create Editable Copy** always
 starts a new design for a fresh plate and cannot resume the old one.
 
+When you select **Resume Print**, check the stock and recorded progress in
+**Resume Print Array**. The bar shows completed wells for the loaded stock
+only. A partly printed well still counts as one remaining well. Only its
+outstanding droplets count toward the remaining total. Choose **No** if the
+summary looks wrong. This leaves the queue and progress unchanged. **Yes**
+continues to the usual print checks, including any required dock confirmation.
+
 **Export report…** writes a separate JSON snapshot with revision history,
 counts, pending commands, accepted reviews and calibration changes. Choose
 a new file outside experiment folders on a disk that supports hard links.

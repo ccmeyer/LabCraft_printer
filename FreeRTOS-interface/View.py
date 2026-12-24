@@ -1290,13 +1290,27 @@ class MainWindow(QMainWindow):
                 return option
         return default_option
     
-    def popup_yes_no(self,title, message, parent=None):
+    def popup_yes_no(self, title, message, parent=None, *, progress=None):
         msg = QtWidgets.QMessageBox(parent or self)
         msg.setWindowTitle(title)
+        if progress is not None:
+            msg.setTextFormat(Qt.PlainText)
         msg.setText(message)
         msg.setStandardButtons(QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No)
         transparent_icon = self.make_transparent_icon()
         msg.setWindowIcon(transparent_icon)
+        if progress is not None:
+            completed, target = progress
+            bar = QtWidgets.QProgressBar(msg)
+            bar.setRange(0, target)
+            bar.setValue(completed)
+            bar.setTextVisible(False)
+            bar.setFixedHeight(bar.fontMetrics().lineSpacing())
+            palette = bar.palette()
+            palette.setColor(QtGui.QPalette.Highlight, palette.color(QtGui.QPalette.Link))
+            bar.setPalette(palette)
+            # Use the empty informative-text row above the standard buttons.
+            msg.layout().addWidget(bar, 1, 1)
         result = msg.exec()
         return QtWidgets.QMessageBox.StandardButton(result)
 
@@ -5906,6 +5920,28 @@ class WellPlateWidget(QtWidgets.QGroupBox):
             'dark_blue',
         )
 
+    def _confirm_resume_print_array(self, progress):
+        title = "Resume Print Array"
+        target = progress.get("target_well_count")
+        if not target:  # Older controllers expose only the run state.
+            return self.main_window.popup_yes_no(title, "Are you sure you want to resume the print array?")
+
+        stock_id = progress["stock_id"]
+        try:
+            stock = self.model.stock_solutions.get_formatted_from_stock_id(stock_id)
+        except KeyError:
+            stock = stock_id
+        completed = progress["completed_well_count"]
+        remaining = target - completed
+        droplets = progress["remaining_droplets"]
+        message = (
+            f"Resume printing with {stock}?\n\n"
+            f"{completed} of {target} {'well' if target == 1 else 'wells'} complete\n"
+            f"{remaining} {'well' if remaining == 1 else 'wells'} remaining   ·   "
+            f"{droplets} {'droplet' if droplets == 1 else 'droplets'} remaining"
+        )
+        return self.main_window.popup_yes_no(title, message, progress=(completed, target))
+
     def start_print_array(self):
         read_only_view_getter = getattr(
             self.model, "is_read_only_experiment_view_active", None
@@ -5930,16 +5966,20 @@ class WellPlateWidget(QtWidgets.QGroupBox):
         if bool(self._print_array_terminal_guard().get("blocked")):
             return
 
-        loaded_array_state = self._loaded_array_control_state().get("state")
+        progress = self._loaded_array_control_state()
+        loaded_array_state = progress.get("state")
         if loaded_array_state not in {"not_started", "in_progress"}:
             return
 
         if not self.controller.check_if_all_completed():
             return
         is_resume = loaded_array_state == "in_progress"
-        title = "Resume Print Array" if is_resume else "Start Print Array"
-        message = "Are you sure you want to resume the print array?" if is_resume else "Are you sure you want to start the print array?"
-        response = self.main_window.popup_yes_no(title, message)
+        if is_resume:
+            response = self._confirm_resume_print_array(progress)
+        else:
+            response = self.main_window.popup_yes_no(
+                "Start Print Array", "Are you sure you want to start the print array?"
+            )
         if not self.main_window._is_yes_response(response):
             return
 

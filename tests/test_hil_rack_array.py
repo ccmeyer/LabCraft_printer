@@ -359,6 +359,13 @@ def test_water_disconnect_in_application(loaded_water, experiment_model_factory,
 
     array.inspect_control(expected_text="Resume Print", expected_enabled=True)
     before = machine.command_queue.command_number
+    preview, = array.click_with_message_boxes(array.control, [("Resume Print Array", QMessageBox.No)])
+    assert water.head.get_display_stock_name() in preview["text"]
+    assert f"{cut} of {len(WELLS)} wells complete" in preview["text"]
+    assert f"{len(remaining) * 10} droplets remaining" in preview["text"]
+    assert controller.get_array_run_state() == "resume_ready"
+    assert snapshot(experiment) == held and machine.command_queue.command_number == before
+
     array.click_with_message_boxes(array.control, [
         ("Resume Print Array", QMessageBox.Yes), ("Evaporation Plate Dock Check", QMessageBox.No)
     ])

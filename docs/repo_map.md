@@ -101,7 +101,7 @@ assertion failures back to the test.
 | [Operator pause feedback and dispatch](../FreeRTOS-interface/OperatorPause.py) | Use [mock serial](../tests/test_array_pause_dispatch.py) for delayed replies and the next outgoing command. |
 | [XY recovery](../FreeRTOS-interface/recovery_dialogs.py) | Check [dialog choices](../tests/test_xy_motion_recovery_dialog.py). |
 | Rack calibration | Exercise the [calibration controls](../tests/test_rack_calibration_ui_workflow.py). |
-| [Start or resume eligibility](../FreeRTOS-interface/ArrayControlState.py) | Check [dispatch guards](../tests/test_controller_print_guards.py) and the [actual Qt controls](../tests/test_view_array_controls.py). A completed stock can allow another head. A completed plan blocks all printing. |
+| [Start or resume eligibility](../FreeRTOS-interface/ArrayControlState.py) | Check [dispatch guards](../tests/test_controller_print_guards.py) and the [Qt controls and Resume Print confirmation](../tests/test_view_array_controls.py). A completed stock can allow another head. A completed plan blocks all printing. |
 | [Print head preflight](../FreeRTOS-interface/PrintHeadPreflight.py) | Check [test_print_array_blocks_settings_mismatch_without_override](../tests/test_controller_print_guards.py) and [operator choices](application_restructuring.md#print-head-preflight) as needed. |
 | [Stop After Well](../FreeRTOS-interface/ArrayStop.py) | Check [test_confirmed_soft_stop_clear_retires_only_lookahead_execution_intents](../tests/test_controller_print_guards.py) before the [composed stop workflow](application_restructuring.md#pause-and-the-next-dispense). |
 | Rack and print recovery | Choose the [focused test for the interruption](#rack-and-print-recovery) before scheduling a larger workflow. |

@@ -3,9 +3,11 @@ from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import pytest
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtWidgets import QMainWindow, QMessageBox, QProgressBar
 
+from StockSolutions import StockSolutionManager
 from View import CommandQueueWidget, MainWindow, WellPlateWidget
+from tests.fakes.fake_qt import drive_modal
 
 
 class DummyButton:
@@ -329,15 +331,40 @@ def test_completed_execution_view_blocks_plate_calibration_dispatch():
     widget.controller.move_to_location.assert_not_called()
 
 
-def test_well_plate_widget_resume_prompt_uses_resume_copy():
+@pytest.mark.parametrize(
+    ("completed", "target", "droplets", "wells_left", "drops_left"),
+    [
+        (72, 96, 240, "24 wells remaining", "240 droplets remaining"),
+        (0, 1, 1, "1 well remaining", "1 droplet remaining"),  # Partial first well.
+    ],
+)
+def test_resume_previews_loaded_stock_progress(qapp, completed, target, droplets, wells_left, drops_left):
     widget = _make_widget(array_state="resume_ready", has_head=True)
+    widget.main_window = MainWindow.__new__(MainWindow)
+    QMainWindow.__init__(widget.main_window)
+    widget.model.stock_solutions = StockSolutionManager()
+    widget.model.stock_solutions.add_stock_solution("Water", 0, "--")
+    stock_id, = widget.model.stock_solutions.get_stock_solution_names()
+    widget.controller.get_loaded_array_control_state = lambda: {
+        "state": "in_progress",
+        "stock_id": stock_id,
+        "completed_well_count": completed,
+        "target_well_count": target,
+        "target_droplets": target * 10,
+        "remaining_droplets": droplets,
+    }
 
-    WellPlateWidget.start_print_array(widget)
+    def confirm(dialog):
+        assert dialog.windowTitle() == "Resume Print Array"
+        text = dialog.text()
+        assert "Water" in text and stock_id not in text
+        assert f"{completed} of {target}" in text
+        assert wells_left in text and drops_left in text
+        bar = dialog.findChild(QProgressBar)
+        assert bar.isVisible() and (bar.value(), bar.maximum()) == (completed, target)
+        dialog.button(QMessageBox.Yes).click()
 
-    widget.main_window.popup_yes_no.assert_called_once_with(
-        "Resume Print Array",
-        "Are you sure you want to resume the print array?",
-    )
+    drive_modal(qapp, widget.start_print_array, QMessageBox, confirm)
     widget.controller.print_array.assert_called_once_with()
 
 
