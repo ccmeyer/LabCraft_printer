@@ -14741,9 +14741,13 @@ class ExperimentModel(QObject):
             staged.write_bytes(payload)
             if staged.read_bytes() != payload:
                 raise OSError("Recovery export verification failed.")
-            # Link the complete bytes only if the destination is still absent.
+            # Publish in one operation that refuses an existing destination.
+            # Windows rename has that guarantee even where hard links are denied.
             try:
-                os.link(staged, directory / path.name)
+                if os.name == "nt":
+                    staged.rename(directory / path.name)
+                else:
+                    os.link(staged, directory / path.name)  # POSIX rename would overwrite.
             except FileExistsError as exc:
                 raise FileExistsError("Choose a new name. An existing file cannot be replaced.") from exc
 

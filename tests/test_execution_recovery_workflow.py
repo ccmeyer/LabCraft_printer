@@ -1,5 +1,6 @@
 """M7B recovery with real persistence, synthetic heads and no devices."""
 import json
+import os
 from dataclasses import replace
 from pathlib import Path
 from types import MethodType, SimpleNamespace
@@ -140,7 +141,7 @@ def test_terminal_export_never_changes_original(experiment_model_factory, tmp_pa
     assert json.loads(destination.read_bytes()) == report
     def fail(*args):
         raise OSError("simulated full disk")
-    monkeypatch.setattr("os.link", fail)
+    monkeypatch.setattr(os, "rename" if os.name == "nt" else "link", fail)
     with pytest.raises(OSError, match="full disk"):
         em.export_execution_recovery(tmp_path / "fail.json", report)
     assert not (tmp_path / "fail.json").exists() and not list(tmp_path.glob(".recovery-*"))
