@@ -259,8 +259,7 @@ def test_96_well_regression_uses_the_shared_composed_one_stock_contract():
 
 
 def test_384x10_stress_uses_shared_multi_stock_composition():
-    from tools.virtual_workflows import journeys
-
+    fixture = load_virtual_print_array_fixture(scenario_id=STRESS_WORKLOAD_ID)
     registry = get_registered_scenario(STRESS_WORKLOAD_ID)
     stress = get_journey_definition(STRESS_WORKLOAD_ID)
     multi = get_journey_definition(MULTI_STOCK_WORKLOAD_ID)
@@ -273,7 +272,9 @@ def test_384x10_stress_uses_shared_multi_stock_composition():
     assert stress.required_assertion_ids == STRESS_REQUIRED_ASSERTIONS
     assert stress.required_screenshots == STRESS_REQUIRED_SCREENSHOTS
     assert stress.midpoint_completion_count == 1920
-    assert journeys.STRESS_FIXED_CALIBRATION_PULSE_WIDTH_US == 1355
+    assert tuple(
+        stock["printer_head"]["print_pulse_width_us"] for stock in fixture["stocks"]
+    ) == tuple(range(1300, 1400, 10))
 
 
 def test_prepared_editor_refinalize_composed_contract_is_frozen():
