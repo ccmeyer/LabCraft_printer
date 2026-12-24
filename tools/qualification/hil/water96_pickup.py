@@ -19,6 +19,8 @@ def _require(condition, message):
 
 def install_pickup(app, components, setup, must_stop, record):
     """The Pi owner installs this only after the attended fixture and Home gate."""
+    # The Firmware tab can launch service workers outside this app's transport.
+    components.view.speed_profiles_tab.setEnabled(False)
     session = _Pickup(app, components, setup, must_stop, record)
     session.timer.start(100)
     return session
@@ -245,11 +247,8 @@ class _Pickup(QObject):
         self.inventory(False)
         return slot_button, evidence
 
-    def request_pickup(self, slot_button, evidence):
+    def request_pickup(self, slot_button):
         _require(not getattr(self.controller, "last_rack_refusal", None), "Prior rack refusal")
-        self.custody = True
-        self.connect_button.setEnabled(False)
-        self.record("pickup_requested", **evidence)
         before = self.machine.command_queue.command_number
         guard = None if self.simulation else self.machine.pickup_evidence()
         self.click(slot_button, "Load", "load")
@@ -272,7 +271,15 @@ class _Pickup(QObject):
     def run(self):
         yield from self.connect_and_home()
         slot_button, evidence = yield from self.prepare()
-        if not self.request_pickup(slot_button, evidence):
+        self.custody = True
+        self.connect_button.setEnabled(False)
+        # Journal writes can leave serial callbacks queued on the Qt thread.
+        # Give them a turn and check the machine again before each rack click.
+        self.record("pickup_requested", **evidence)
+        yield
+        yield from self.wait(self.idle, "pickup readiness")
+        self.inventory(False)
+        if not self.request_pickup(slot_button):
             return "refused"
 
         yield from self.wait(lambda: self.withdrawn(True), "pickup withdrawal")
@@ -281,6 +288,8 @@ class _Pickup(QObject):
                                 "OK starts the return. Cancel if uncertain.")
         yield from self.wait(lambda: self.withdrawn(True), "return readiness")
         self.record("held", **evidence)
+        yield
+        yield from self.wait(lambda: self.withdrawn(True), "verified pickup before return")
         self.click(slot_button, "Unload", "unload")
         yield from self.wait(lambda: self.withdrawn(False), "return withdrawal")
         yield from self.observe("Water96 · Check return",
