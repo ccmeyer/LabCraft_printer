@@ -6001,6 +6001,12 @@ class WellPlateWidget(QtWidgets.QGroupBox):
         print_kwargs = {}
         preflight_getter = getattr(self.controller, "get_print_array_imaging_calibration_preflight", None)
         preflight = preflight_getter() if callable(preflight_getter) else {"ok": True, "code": "ok"}
+        qualification_check = getattr(self, "qualification_start_check", None)
+        if qualification_check:
+            blocker = qualification_check(preflight or {})
+            if blocker:
+                self.main_window.popup_message("Cannot Start Print Array", blocker)
+                return
         if not bool((preflight or {}).get("ok")):
             code = str((preflight or {}).get("code") or "")
             message = str((preflight or {}).get("message") or "Applied imaging calibration could not be confirmed.")
