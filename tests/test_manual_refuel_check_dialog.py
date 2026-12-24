@@ -1,8 +1,10 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from ApplicationComposition import DEVELOPMENT_NO_HARDWARE_RUNTIME_CONTEXT
 from CalibrationClasses.View import ManualRefuelCheckDialog
 
 
@@ -242,6 +244,33 @@ def test_manual_refuel_check_busy_queue_blocks_commands(qapp):
     controller.print_droplets.assert_not_called()
     controller.set_relative_refuel_pressure.assert_not_called()
     assert "Commands are still running" in dialog.status_label.text()
+
+
+def test_manual_refuel_check_refused_trial_keeps_outcomes_disabled(qapp):
+    dialog, controller = _make_dialog(qapp)
+    controller.print_droplets.return_value = False
+
+    dialog.run_trial_button.click()
+
+    controller.print_droplets.assert_called_once_with(5, manual=True)
+    assert "Failed to queue" in dialog.status_label.text()
+    assert dialog.trial_count == 0
+    assert dialog.last_trial_droplet_count is None
+    assert not any(button.isEnabled() for button in dialog.outcome_buttons)
+    dialog.stable_button.click()
+    controller.record_manual_refuel_check_outcome.assert_not_called()
+
+
+def test_manual_refuel_check_rejects_simulated_recorder_in_development(qapp):
+    parent = QtWidgets.QWidget()
+    parent.runtime_context = DEVELOPMENT_NO_HARDWARE_RUNTIME_CONTEXT
+    recorder = Mock()
+
+    with pytest.raises(RuntimeError, match="requires canonical simulation runtime"):
+        ManualRefuelCheckDialog(
+            parent, SimpleNamespace(), SimpleNamespace(), simulation_outcome_callback=recorder
+        )
+    recorder.assert_not_called()
 
 
 def test_manual_refuel_check_busy_queue_blocks_outcome_recording(qapp):
