@@ -6550,7 +6550,7 @@ class Controller(QObject):
     def pause_machine(self):
         """Pause the machine."""
         self._emit_machine_workflow_interrupted("machine_paused")
-        self.machine.pause_machine()
+        return self.pause_commands()
 
     def LED_on(self):
         """Turn on the LED."""

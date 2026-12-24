@@ -5,6 +5,7 @@ import pytest
 from PySide6 import QtCore, QtWidgets
 from PySide6.QtWidgets import QMessageBox
 
+import Machine_FreeRTOS as mfr
 import View
 from Controller import Controller
 from Model import MachineModel
@@ -127,7 +128,7 @@ def _make_wizard(responses):
     return dialog, main_window, controller
 
 
-@pytest.mark.parametrize("outcome", ["completed", "refused", "interrupted"])
+@pytest.mark.parametrize("outcome", ["completed", "refused", "interrupted", "pause", "pause_failed"])
 def test_guided_open_requires_this_home_to_complete(machine, outcome):
     model = SimpleNamespace(machine_model=MachineModel(), location_model=_LocationModel())
     model.machine_model.handle_home_complete()  # A previous Home cannot authorize Open.
@@ -150,6 +151,17 @@ def test_guided_open_requires_this_home_to_complete(machine, outcome):
         assert not dialog.close() and dialog.isVisible()
     if outcome == "interrupted":
         controller._emit_machine_workflow_interrupted("transport_fault")
+    if outcome in {"pause", "pause_failed"}:
+        machine._write_frame.reset_mock()  # Ignore the preceding Home commands.
+        if outcome == "pause_failed":
+            machine._write_frame.side_effect = OSError("port unavailable")
+        assert dialog.pause_button.isEnabled()
+        dialog.pause_button.click()
+        machine._write_frame.assert_called_once_with(mfr.build_frame(0xF0, 0, p1=0, p2=0, p3=0))
+        assert model.machine_model.paused is (outcome == "pause")
+        if outcome == "pause_failed":
+            assert "may still be running" in dialog.status_label.text()
+            assert dialog.pause_button.isEnabled()
     if outcome != "completed":
         assert dialog.cancel_button.isEnabled()
     if steps:
@@ -161,6 +173,19 @@ def test_guided_open_requires_this_home_to_complete(machine, outcome):
     model.machine_model.home_status_signal.emit()
     assert [c.command_type for c in queue.queue] == (["OPEN_GRIPPER"] if outcome == "completed" else [])
     dialog.done(0)
+
+
+def test_pause_during_approach_cannot_launch_calibration_on_late_completion(qapp):
+    dialog, _main_window, controller = _make_wizard([])
+    controller.set_absolute_Z = Mock(return_value=True)
+    dialog.queue_guarded_approach()
+    complete = controller.set_absolute_Z.call_args.kwargs["handler"]
+    dialog.pause_button.click()
+    assert controller.events == ["pause"]
+    assert dialog.cancel_button.isEnabled()
+    complete()
+    assert not dialog.primary_button.isEnabled()
+    assert dialog.result() == QtWidgets.QDialog.Rejected
 
 
 def test_guided_wizard_happy_path_queues_guarded_sequence(qapp):

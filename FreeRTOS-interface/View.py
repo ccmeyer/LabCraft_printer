@@ -3480,6 +3480,8 @@ class OpticsCalibrationApproachWizardDialog(QtWidgets.QDialog):
             self.fail_step("Failed to queue gripper open.")
 
     def _after_gripper_opened(self):
+        if self.step_name != "opening_gripper":
+            return
         self._cleanup_recommended = True
         self.step_name = "waiting_micrometer"
         self.primary_button.setText("Micrometer Inserted - Close Gripper")
@@ -3503,6 +3505,8 @@ class OpticsCalibrationApproachWizardDialog(QtWidgets.QDialog):
             self.fail_step("Failed to queue gripper close.")
 
     def _after_gripper_closed(self):
+        if self.step_name != "closing_gripper":
+            return
         self.step_name = "waiting_waste_holder"
         self.primary_button.setText("Waste Holder Removed")
         self._set_motion_active(False)
@@ -3551,6 +3555,8 @@ class OpticsCalibrationApproachWizardDialog(QtWidgets.QDialog):
             self.fail_step("Failed to queue camera X/Y move.")
 
     def _after_camera_xy(self):
+        if self.step_name != "moving_camera_xy":
+            return
         self.step_name = "waiting_entry_alignment"
         self.primary_button.setText("Confirm Entry Alignment")
         self._set_motion_active(False)
@@ -3644,15 +3650,24 @@ class OpticsCalibrationApproachWizardDialog(QtWidgets.QDialog):
             self.fail_step("Failed to queue guarded Z approach.")
 
     def _after_guarded_approach(self):
+        if self.step_name != "guarded_approach":
+            return
         self.step_name = "approach_complete"
         self._cleanup_recommended = True
         self._set_motion_active(False)
         self.accept()
 
     def pause_machine(self):
-        method = getattr(self.controller, "pause_machine", None)
-        if callable(method):
-            method()
+        # A late completion must not advance setup, even if the write fails.
+        self._disconnect_home_signal()
+        self.fail_step("Pause requested. Check the machine before restarting setup.")
+        if self.controller.pause_machine() is False:
+            self._set_status(
+                "Pause could not be confirmed.",
+                "The machine may still be running. Check the connection and try Pause again.",
+                "red",
+            )
+            self.pause_button.setEnabled(True)
 
     def fail_step(self, message):
         self.step_name = "failed"
