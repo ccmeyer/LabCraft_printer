@@ -6,9 +6,9 @@ import pytest
 from PySide6.QtWidgets import QMessageBox
 
 import Machine_FreeRTOS as mfr
-from recovery_helpers import check_command, recovery_app
+from recovery_helpers import check_command, queue_status, recovery_app
 from test_recovery_reader_boundaries import _ack
-from test_serial_reader import _frame, _tlv
+from test_serial_reader import _tlv
 
 
 SESSION, FAULT_ID = 123, 77
@@ -20,11 +20,7 @@ def _status(current, fault, state, receipt=0, attempt=0):
     interrupted, completed, retired = (42, 41, 43) if current else (1, 0, 0)
     motion = struct.pack("<7B6I", 1, state, *fault, current, FAULT_ID, interrupted, completed,
                          SESSION, receipt, attempt)
-    counters = (0, completed, retired, retired, retired, 0)
-    progress = b"".join(_tlv(tag, struct.pack("<I", value))
-                        for tag, value in enumerate(counters, 0x50))
-    return _frame(bytes([mfr.CMD_STATUS]) + progress + _tlv(0x56, b"\x00")
-                  + _tlv(0x57, bytes([state != IDLE])) + _tlv(0x58, motion))
+    return queue_status(retired, completed, paused=state != IDLE, extra=_tlv(0x58, motion))
 
 
 @pytest.mark.parametrize("current, regulator, reason, fault", [

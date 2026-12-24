@@ -48,3 +48,13 @@ def check_command(frame, opcode, *params):
         payload += _tlv(tag, struct.pack("<I", value))
     assert frame == _frame(payload)
     return seq
+
+
+def queue_status(retired, completed, *, paused=False, current=None, extra=b""):
+    """Status chunk 0 with empty queue, current equal to last accepted and no pause watermark."""
+    current = retired if current is None else current
+    counters = (0, completed, current, current, retired, 0)
+    progress = b"".join(_tlv(tag, struct.pack("<I", value))
+                        for tag, value in enumerate(counters, 0x50))
+    return _frame(bytes([mfr.CMD_STATUS]) + progress + _tlv(0x56, b"\x00")
+                  + _tlv(0x57, bytes([paused])) + extra)
