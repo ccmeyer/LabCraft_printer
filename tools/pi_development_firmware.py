@@ -1626,11 +1626,9 @@ def session_grant(request):
         app_pressure_preview(request["action"], request.get("development_artifact_sha256"))
     if request["action"] == "attended-regulators" and request.get("development_artifact_sha256") != M45_RECOVERY_IMAGE:
         raise ValueError("Regulator recovery requires the exact reviewed Pressure image")
-    if request["action"] == "attended-print" and (
-            request.get("development_artifact_sha256") != PRINT_IMAGE
-            or request.get("workflow_config") != PRINT_BINDING
-            or request.get("development_repo") != PRINT_CHECKOUT or request.get("shared_python") != PRINT_PYTHON):
-        raise ValueError("The print grant requires the qualified Production image, app and fixture binding")
+    if request["action"] == "attended-print":
+        check_print_binding(request, request.get("development_artifact_sha256"),
+                            request.get("released_tag_commit"), request.get("released_artifact_sha256"))
     service = request.get("production_service_id")
     if service is not None and (request.get("app_mcu_id") is not None or
             not service_image_allowed(request.get("development_artifact_sha256"), inhibited_pair="inhibited_pair" in request,
@@ -2528,6 +2526,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise FirmwareWorkflowError("SAFE pilot requires the granted machine UUID, wired UART and protected checkout")
             if not args.dry_run or args.pilot_expires_utc:
                 pilot_contract.pilot_seconds_left(args.pilot_expires_utc)
+            if operator_print:
+                head = _git_text(REPO_ROOT, "rev-parse", "HEAD")
+                if args.candidate_commit != [head]:
+                    raise FirmwareWorkflowError("Water96 requires exactly the current app HEAD")
+                preview = collect_local_artifact_provenance(REPO_ROOT, head=head, released_tag=args.released_tag)
+                restore = preview["released"]
+                pilot_contract.check_print_binding(vars(args), preview["development"]["sha256"],
+                                                   restore["tag_commit"], restore["sha256"])
         elif not recovery_parent and (args.candidate_commit or args.pilot_expires_utc or args.pilot_machine_uuid or
                                       (args.action != "activate-development" and args.execute)):
             raise FirmwareWorkflowError("Pilot options require the SAFE pilot action.")
@@ -2580,7 +2586,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sequence = ["candidate SAFE", "confirm powered empty fixture", "SAFE capability probe", "2019 with live long-Z clearance",
                             "confirm standstill and physically inhibited motor power", "release SAFE"]
             if operator_print:
-                sequence = ["candidate SAFE", "print fixture confirmation", "operator calibrates head and prints array in app",
+                sequence = ["candidate SAFE", "print fixture confirmation",
+                            "operator calibrates head and prints Water96 with Pause and Resume in app",
                             "close app and confirm unloaded, vented and inhibited", "release SAFE"]
             if args.action in pilot_contract.APP_PRESSURE:
                 from qualification.hil import attended as pressure_trials
@@ -2593,6 +2600,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.action, plan[0]["sha256"], production_service=bool(args.production_service_id))
             print(json.dumps({"action": args.action, "sequence": sequence,
                               "candidate_waits_for_idle_status": profile["candidate_waits_for_idle_status"],
+                              **({"release_commit": restore["tag_commit"], "release_sha256": restore["sha256"],
+                                  "workflow_config": args.workflow_config} if operator_print else {}),
                               **({"hil_pressure": pressure_preview} if args.action in pilot_contract.APP_PRESSURE else {}),
                               **({"optimized_session": pilot_contract.LC001_OPTIMIZED_SESSION,
                                   "leg_transaction": comparison_key} if comparison_key else {}),
