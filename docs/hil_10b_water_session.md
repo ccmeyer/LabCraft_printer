@@ -74,6 +74,38 @@ operator and postflight evidence. No DFU permission is issued.
   a failed test leaves the test failed. D05 resources are observations
   only. No physical task coverage or margin is certified here.
 
+## Add or run one interruption
+
+For a new failure, change the feedback in [WaterPeer](../tests/hil_water.py)
+and add a case at the corresponding stage in [TestInterrupted](../tests/test_hil_d04_session.py).
+Reuse the normal app commands. For example, `stale-width` acknowledges
+the refuel width command but keeps reporting the old value. The session
+must stop at the width check before Open or pickup. A later failure for
+another reason cannot pass this case.
+
+```powershell
+.\tools\run_worktree_tests.ps1 -PytestArgs @(
+    '-q', 'tests/test_hil_d04_session.py::TestInterrupted::test_startup', '-k', 'stale-width'
+)
+```
+
+Drop the `-k` pair for all startup refusals. Run `test_lifecycle` for a
+successful round trip or the session file for changes to shared behavior.
+Use `review=True` for an uncertain handoff or clearance. It checks the
+recovery hold and forbids restore. Otherwise check one verified restore.
+
+Startup refusals need no history and must fail before the first lookup.
+For later stages the shared `peer` fixture prepares 96 recordings once per
+module. Each case gets a new queue, journal, experiment and writable
+history store. Lookups still validate the original recordings. Use private
+recordings for any test that changes them.
+
+In the M32 Windows pilot, pytest time for the same successful session and
+15 interruptions fell from 96.53 s to 27.30 s. All four completed lookups
+still validated 96 records each. The separate stale-width case took 0.36 s
+including setup and teardown, or 10.48 s for the full worktree command.
+These times describe one local comparison.
+
 ## Reproduce on Windows
 
 Use the [isolated worktree](windows_worktrees.md).
@@ -96,7 +128,7 @@ Machine-specific geometry stays outside Git.
 
 ## Verified results
 
-All 391 Windows cases passed without skips. These include the 22 session
+The original HIL-10B run passed all 391 Windows cases without skips, including the 22 session
 cases and a private repeat using the previous LC-001 snapshot. The two
 archived traces replayed exactly. Each contained one HELLO, 51 queued
 commands, Pause, Resume and GOODBYE. Both captured 106 messages of each

@@ -54,9 +54,9 @@ the M30 conflict files left just the 21 documentation edits.
 - Repeat the affected checks. On M30, 414 offline cases passed. The
   [Water rehearsal](../tests/test_hil_d04_session.py) saved A1 through D1
   across Pause and Resume. Reporting the 500-unit waypoint in place of the
-  250-unit Home backoff stopped a separate run before pickup. One session
-  and 15 interruption cases took about 91 seconds. Profile repeated setup
-  before extending this fixture.
+  250-unit Home backoff stopped a separate run before pickup. For a new
+  interruption, follow the [Water pilot](hil_10b_water_session.md#add-or-run-one-interruption)
+  and select the affected stage.
 - For firmware changes, include affected host and build checks. If a path
   regresses, discard the trial and isolate the fix. After review, merge
   the release history into development once. Use the [release inventory](release_process.md#release-test-coverage)
