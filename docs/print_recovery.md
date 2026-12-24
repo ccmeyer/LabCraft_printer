@@ -112,7 +112,8 @@ continues to the usual print checks, including any required dock confirmation.
 
 **Export report…** writes a separate JSON snapshot with revision history,
 counts, pending commands, accepted reviews and calibration changes. Choose
-a new file outside experiment folders on a disk that supports hard links.
+a new file outside experiment folders. Windows uses a rename that refuses
+an existing destination. Other platforms require a disk that supports hard links.
 Keep the original experiment for recovery. The report cannot be loaded as
 a checkpoint. See the [reconnect procedure](tmc2208_production_reliability_plan.md#6b--reconcile-experiment-progress-after-communication-loss-and-reconnect).
 
@@ -140,7 +141,9 @@ printer may still be running. Check the connection and retry Pause.
 
 During an active print array, `Finish Current Well and Stop` resumes only
 through the frozen current-well boundary, clears confirmed look-ahead work,
-parks and leaves the experiment resumable. `Keep Paused` is the safe default.
+and parks. The app saves a verified well before clearing later commands.
+Resume if work remains. Finishing the last well completes the array.
+`Keep Paused` is the safe default.
 
 After ordinary `Resume`, a suspended tracked dispense can finish. If a
 well finishes during Pause, the app still saves its verified count once.

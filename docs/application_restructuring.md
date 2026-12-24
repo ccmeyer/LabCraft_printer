@@ -11,20 +11,46 @@ Keep one owner for each behavior. Reassess a boundary when the next change
 would require editing more than one owner. Use the [inventory](#remaining-responsibilities)
 to locate the code and [select checks by behavior](#selecting-checks-after-extraction).
 
-### Integration readiness (M31)
+### Development baseline and reliability handoff (M40)
 
-**Continue development from M30** (`28b75425`). It includes
-`codex/python-hil-framework` (`2e30cb53`) plus 142 commits. Leave
-`codex/reliability-release-validation` (`9934e9d9`) isolated through
-qualification. Its four changes beyond `codex/tmc2208-production-reliability`
-(`8f6cbb8c`) are already represented in development. Home and Guided Optics
-have the new guards. GPIO cleanup, the 2 KiB stack reservation and its
-resource checks match exactly.
+Continue this work from `codex/printer-development`. Its starting point
+`9767460c` includes `codex/python-hil-framework` (`2e30cb53`) plus 153 commits.
+Branch independent changes from the same reviewed revision. Use one operator
+example, check the changed behavior, then review the combined result.
+[Select checks by behavior](repo_map.md#choose-an-existing-test). Reserve the
+[release inventory](release_process.md#release-test-coverage) for the actual
+candidate.
 
-With both local histories available, `git merge-tree --write-tree --name-only 28b75425 9934e9d9`
-found 22 conflicts. Of 82 release paths changed since `4ba2d0f8`, 34
-already match, five resolve to M30 unchanged and 21 merge cleanly with
-documentation changes. Review the remaining 22 by behavior.
+Keep `codex/reliability-release-validation` (`9934e9d9`) as an unqualified
+reference. Its four changes beyond `codex/tmc2208-production-reliability`
+(`8f6cbb8c`) are represented in development. GPIO cleanup, the 2 KiB stack
+reservation and its resource checks match. Home and Guided Optics have the
+new guards. Reconcile any later release edits before selecting the candidate.
+
+**Plan one attended Water96 trial on the selected candidate.** Reuse the
+inputs and observation checklist from `codex/water96-operator-qualification`
+(`f74ec3b8`). Leave the old app and image pins, session grants and any
+previous results bound to their original revisions.
+
+| Evidence | What it establishes | What still needs checking |
+| --- | --- | --- |
+| Water96 import | Qt calculated and applied the original `tools/qualification/Water96.csv` on the shallow 384-well plate. The finalized plan had one Water stock at 1 x, A–P in columns 1–6, 90 nL per well, zero tolerance and ten planned drops per well at the 9 nL default. | Apply an actual imager measurement. Use the recalculated targets for the comparison. |
+| [App simulations](sil_virtual_workflow_operator_runbook.md#choosing-a-manual-lane) | The standard 96-well workflow, Pause, reload, recovery and head changes have separate checks. | A simulated run or a saved completion alone cannot establish what went into a well. |
+| [Tracked serial](../tests/test_array_pause_dispatch.py) and [four-well Water](hil_10b_water_session.md) | Check outgoing commands, complete receipts, interruption and credit before continuing. | Keep the Pressure diagnostics campaign distinct from a Production print. |
+| Attended candidate run | Verify the exact app and image, actual Home travel and backoff, pickup, measured calibration, Pause and Resume, deposition, park, return and restoration. | Compare the complete receipt trace to the saved calibrated plan. Flag missing, conflicting or truncated observations. Verify restored firmware, SAFE and final Status. |
+
+The CSV check used the wizard and model finalization in temporary storage.
+The app's fill summary includes a zero-drop row. Count the active stocks in
+the execution plan. Defer the separate operator-led trial while preparing
+the combined run. Retain operator checks for physical observations the app
+cannot collect.
+
+### Integration rehearsal (M31 and M40)
+
+With both local histories available, `git merge-tree --write-tree --name-only 9767460c 9934e9d9`
+reproduced M31's 22 conflicts. Of 82 release paths changed since `4ba2d0f8`,
+34 already match, five resolve to development unchanged and 21 merge cleanly
+with documentation changes. Review the remaining 22 by behavior.
 
 | Conflicts | Resolution |
 | --- | --- |
@@ -39,17 +65,15 @@ reintroduced a local `_OperatorPause` that shadowed the imported
 failed because the Qt callback called a missing `observe` method. The same
 case passed on M30. Check clean hunks inside conflicted files.
 
-**Keep Water96 separate.** `codex/water96-operator-qualification`
-(`f74ec3b8`) has the same app tree as `9934e9d9`. Merging it would also
-change Pi session handling and replace the firmware image without a
-conflict. Review operator Home, import and confirmation checks individually.
-Leave bench permissions and [app pins](../tools/hil_pilot_contract.py)
-with their original runs.
+Water96 has the same app tree as `9934e9d9`. Merging it would also change
+Pi session handling and replace the firmware image without a conflict.
+Review operator Home, import and [app pins](../tools/hil_pilot_contract.py)
+individually. The saved Home waypoint at 500 differs from the final Home
+backoff at 250.
 
-**After the candidate is frozen**, rehearse from the development tip on
-a disposable branch. Review new release changes first. Resolve by owner
-and compare the whole tree against development. At these tips, retaining
-the M30 conflict files left just the 21 documentation edits.
+If release ancestry needs to be joined, rehearse on a disposable branch
+before qualification. Review new release changes first. Resolve by owner
+and compare the whole tree against development.
 
 - Repeat the affected checks. On M30, 414 offline cases passed. The
   [Water rehearsal](../tests/test_hil_d04_session.py) saved A1 through D1
@@ -58,9 +82,8 @@ the M30 conflict files left just the 21 documentation edits.
   interruption, follow the [Water pilot](hil_10b_water_session.md#add-or-run-one-interruption)
   and select the affected stage.
 - For firmware changes, include affected host and build checks. If a path
-  regresses, discard the trial and isolate the fix. After review, merge
-  the release history into development once. Use the [release inventory](release_process.md#release-test-coverage)
-  on the actual candidate before promotion.
+  regresses, discard the trial and isolate the fix. Qualify the actual
+  integrated revision before promotion.
 
 ### Calibration selection and plate assignment
 
@@ -423,8 +446,12 @@ the feedback needed before sending the next well.
 For **Stop After Well** or **Finish Current Well and Stop**, use the
 [two Qt stop paths](../tests/system/test_virtual_workflow_soft_stop_composed.py)
 with `--run-sil-lifecycle`. These clear queued work after the selected well
-and park. The operator then chooses **Resume Print**. Check the credits at
-the selected boundary and after completing all 24 wells. The stop well can vary.
+and park. The operator then chooses **Resume Print** if work remains.
+Check the credits at the selected boundary and after completing all 24 wells.
+For the [serial stop cases](../tests/test_array_pause_dispatch.py), let the
+reader finish processing the same report that can carry both the completed
+dispense and the stop signal. Check one saved credit before Clear. At the
+final well check one park and completion. Incomplete evidence must stay held.
 
 - [ArrayStop.py](../FreeRTOS-interface/ArrayStop.py) selects eligible dispense
   sequences, pause actions and which later intents a confirmed clear cancels.

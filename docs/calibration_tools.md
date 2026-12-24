@@ -22,6 +22,11 @@ App workflow:
 10. Inspect the displayed motion fit metrics and the generated `motion_fit_summary/index.html` report in the session directory.
 11. Select `Apply Result` when both quality gates pass. The measurement gate requires at least 5 valid images and CV at most 2%; the motion gate requires at least 20 fit frames, at least 3 repeat-position groups, 2D RMSE at most 15 px, and P95 residual at most 25 px.
 
+During automatic motion, **Pause Machine** requests a pause and ends guided
+setup. A late completion cannot advance the wizard. If the request fails,
+the machine may still be running. Check the connection and retry Pause.
+Verify the machine state before restarting setup.
+
 `Open Manual Optics Calibration` remains available as an advanced fallback. It opens the same service-mode imager `Optics` tab but performs no automatic homing, gripper, or camera-approach motion.
 
 Accepted calibrations are written to `local/droplet_imager_optics.json`. The top-level `um_per_pixel` value is loaded by droplet and stream volume analysis, and the nested `motion_conversion` value is loaded by droplet-imager stage conversion. Deleting or renaming that file rolls analysis back to the historical fallback of `1.5696 um/pixel` and the preset step-conversion matrix in `FreeRTOS-interface/Presets/step_conv_250813.json`.
