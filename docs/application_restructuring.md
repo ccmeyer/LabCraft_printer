@@ -27,31 +27,59 @@ reference. Its four changes beyond `codex/tmc2208-production-reliability`
 reservation and its resource checks match. Home and Guided Optics have the
 new guards. Reconcile any later release edits before selecting the candidate.
 
-**Plan one attended Water96 trial on the selected candidate.** Reuse the
-inputs and observation checklist from `codex/water96-operator-qualification`
-(`f74ec3b8`). Leave the old app and image pins, session grants and any
-previous results bound to their original revisions.
+#### Water96 evidence (M41)
 
-| Evidence | What it establishes | What still needs checking |
+**Plan one attended LC-001 trial on the selected Production candidate.**
+Defer a separate run of the older app. Reuse the [CSV](../tools/qualification/Water96.csv)
+and operator checks from `codex/water96-operator-qualification` (`f74ec3b8`).
+The image SHA-256 prefixes differ across the original trial (`1746e957`),
+the [current launcher pin](../tools/hil_pilot_contract.py) (`d39162bb`)
+and development at `75366e8b` (`ca226aaf`). Keep previous grants and
+results with their original revisions.
+The [operator session](../tools/operator_print.py) still needs candidate
+bindings and Water96 evidence capture before this run.
+
+| Step | Offline evidence | Attended check still open |
 | --- | --- | --- |
-| Water96 import | Qt calculated and applied the original `tools/qualification/Water96.csv` on the shallow 384-well plate. The finalized plan had one Water stock at 1 x, A–P in columns 1–6, 90 nL per well, zero tolerance and ten planned drops per well at the 9 nL default. | Apply an actual imager measurement. Use the recalculated targets for the comparison. |
-| [App simulations](sil_virtual_workflow_operator_runbook.md#choosing-a-manual-lane) | The standard 96-well workflow, Pause, reload, recovery and head changes have separate checks. | A simulated run or a saved completion alone cannot establish what went into a well. |
-| [Tracked serial](../tests/test_array_pause_dispatch.py) and [four-well Water](hil_10b_water_session.md) | Check outgoing commands, complete receipts, interruption and credit before continuing. | Keep the Pressure diagnostics campaign distinct from a Production print. |
-| Attended candidate run | Verify the exact app and image, actual Home travel and backoff, pickup, measured calibration, Pause and Resume, deposition, park, return and restoration. | Compare the complete receipt trace to the saved calibrated plan. Flag missing, conflicting or truncated observations. Verify restored firmware, SAFE and final Status. |
+| Setup and Home | [Home tests](../tests/test_machine_homing_lifecycle.py) cover refusal and cancellation. [Guided Optics](../tests/test_guided_optics_wizard.py) waits for Home to complete. | Verify the [Pi preflight](pi_development.md), attended grant, app, image readback, SAFE, isolated store and released geometry. Home with the gripper empty. Observe Y travel, switch response and backoff. Stop before pickup on an anomaly. The original procedure excluded a Home retry. |
+| Import and calibrate | [Qt import](../tests/test_import_apply_transaction.py) finalized one 1 x Water stock in droplet mode, one replicate, rows A–P in columns 1–6 of `shallow-384_well_plate`. Printed and final volumes were 90 nL, tolerance 0 nL. | Check the same layout and sole active stock. Verify grip after slot 1 pickup. Use **Calibrate Printer Head** with the imager. Apply the measurement to this head and experiment. Check recalculated counts and available fluid. |
+| Print and pause | [App simulations](sil_virtual_workflow_operator_runbook.md#choosing-a-manual-lane) exercise print, reload, recovery and head changes. [Mock serial](../tests/test_array_pause_dispatch.py) checks the hold, late receipts and next dispatch. | Pause once during the print. Observe the hold, deliberately Resume and check that no credited well repeats. Verify completion, park, deposition and return to slot 1. |
+| Reconcile | [Tracked dispatch](../tests/test_hil_tracked_array.py) compares receipts, credit and saved files. [Four-well Water](hil_10b_water_session.md) rehearses A1–D1. | Reopen the one new completed experiment. Match head, stock and calibration to the plan, all 96 saved counts to their targets and the clean checkpoint to that revision. Compare the receipt trace and app log. Keep faults, uncertain deposition and missing, conflicting or truncated evidence open for review. |
+| Close | [Rack tests](../tests/test_rack_transfers.py) cover interrupted handoffs. | After app exit, confirm the head is unloaded, motion has stopped, the machine is vented, Z is safe, motor power is inhibited and reset is safe. [Preserve the hold](rack_transfer_recovery.md) if uncertain. Verify restored release bytes, SAFE 30/30, bench exit and final Status with no related processes. |
 
-Repeat the import with the [original CSV](../tools/qualification/Water96.csv).
-The check uses Qt, finalizes the plan in temporary storage and applies a
-synthetic 10 nL calibration. It reads back nine drops per well (864 total).
-Count active stocks in the plan because the UI can also list a zero-drop fill row.
+The original `water-events.json` format records changes only. Count identical
+receipts once per controller session and sequence. Equal totals cannot locate
+a dispense. For well-level evidence, join each command to its saved intent,
+retirement counters, receipt and credit. Record observed liquid separately.
+
+Repeat the Qt import in temporary storage. The 9 nL default gives ten drops
+per well. The synthetic 10 nL calibration gives nine (864 total). Use the
+actual measurement on the printer. The UI can also list a zero-drop fill row.
 
 ```powershell
 .\tools\run_worktree_tests.ps1 -PytestArgs @(
-    '-q', '--run-sil-lifecycle', 'tests/test_import_apply_transaction.py::test_water96_import_and_calibration'
+    '-q', '--run-sil-lifecycle', 'tests/test_import_apply_transaction.py', '-k', 'water96'
 )
 ```
 
-Defer the separate operator-led trial while preparing the combined run.
-Retain operator checks for physical observations the app cannot collect.
+**Wider release scope.** Reuse matched results across the [reliability
+matrix](tmc2208_production_reliability_plan.md#qualification-matrix).
+The review at `9934e9d9` (`docs/m9c2_release_scope.csv`) classified 47 of
+the [49 cases](m9_qualification_matrix.csv) as essential (including provisional
+D03), E05 as conditional and C05 as deferred. One run can support several claims. Keep the
+[Pressure diagnostics](hil_9s_tracked_resources.md) and Production results
+separate. Retain the [B08 offline verification](hil_6f2_integration.md).
+
+The paused trial leaves G01's **uninterrupted** loaded baseline open,
+including [independent per-well measurements](m9_qualification_plan.md#acceptance-gates-for-the-matrix)
+with known uncertainty.
+Reconcile the [remaining cases](m9_qualification_plan.md#coverage-of-the-parent-matrix),
+including both regulators' software and extent returns, loaded pressure
+and timing, history under traffic, interrupted delivery, fault recovery,
+recalibration and exports. Record the owner decision at H02. Use the
+[release inventory](release_process.md#release-test-coverage) for the
+matched app and firmware, including upgrade, failed update, data preservation
+and rollback.
 
 #### Offline results and limits
 
