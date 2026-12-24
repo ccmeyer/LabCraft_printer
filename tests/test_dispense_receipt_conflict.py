@@ -196,18 +196,25 @@ def test_first_dispatch_after_review_and_reload(
     credits = []
     ctrl = wire_tracked_array(loaded, machine, stock, credits.append)
     assert not load_execution_resume(em.execution_resume_file_path).intents
+    sends = []
+
+    def capture(frame):
+        if frame[2] == mfr.CMD_MAP["DISPENSE"]:
+            sends.append((bytes(frame), load_execution_resume(em.execution_resume_file_path)))
+
+    machine._write_frame.side_effect = capture
     assert ctrl._start_array_run_context()
     assert ctrl._fill_array_lookahead(), ctrl.error_occurred_signal.calls
 
     assert not credits
-    document = load_execution_resume(em.execution_resume_file_path)
+    # The saved command must already identify the new session when the bytes leave.
+    (frame, document), = sends
     intent, = document.intents
     assert (intent.well_id, intent.commanded_droplets) == (next_well, count)
     assert intent.intent_id != document.reviews[0].intent.intent_id
-    frames = [call.args[0] for call in machine._write_frame.call_args_list
-              if call.args[0][2] == mfr.CMD_MAP["DISPENSE"]]
-    assert frames == [mfr.build_frame(mfr.CMD_MAP["DISPENSE"], intent.command_seq32,
-                                      p1=count, p2=0, p3=456)]
+    assert intent.dispense.session == 456
+    assert frame == mfr.build_frame(mfr.CMD_MAP["DISPENSE"], intent.command_seq32,
+                                    p1=count, p2=0, p3=456)
 
 
 def test_valid_partial_review_is_still_available_once(trial):
