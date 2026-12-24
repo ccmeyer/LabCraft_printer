@@ -823,6 +823,56 @@ For offline rehearsal, add `tests/test_water96_calibration.py` to the
 pickup checks. Simulation uses the normal synthetic result path and cannot
 establish actual optical measurement or authorize physical actions.
 
+### Agent-operated Water96 array
+
+Use **Operator-Array** for one attended LC-001 run from automatic Home through
+slot 1 calibration, a complete Water96 pass, return and Home Position. This
+action has its own session ID and physical grant. The pickup, calibration-only
+and manually operated print actions retain their original scopes.
+
+1. Rehearse offline with the [worktree wrapper](windows_worktrees.md) before
+   the trial. Include `--run-sil-lifecycle`, `tests/test_water96_array.py`,
+   `tests/test_water96_array_transport.py`, `tests/test_water96_array_evidence.py`
+   and `tests/test_operator_print.py`. The simulator checks the controls.
+   Memory-only serial checks cover command binding, interruption and replay.
+   Preview a fresh UUID from the intended revision.
+
+   ```powershell
+   .\tools\run_pi_development_hardware.ps1 -Action Operator-Array -PiHost 192.168.0.51 -SshIdentityFile $key -WorkflowConfig /home/labcraft/.config/LabCraft/operator-print-fe439433.json -ArraySessionId $id -ReleasedTag v1.3.1 -OutputRoot $evidence -DryRun
+   ```
+
+2. Follow the [deployment and bench procedure](#attended-production-operator-print)
+   for the exact published revision, store, geometry, firmware images, operator
+   terminal and recovery. Keep the 45-minute limit and 10-minute recovery
+   reserve. Obtain approval for both flashes and the full physical sequence.
+   The live confirmation is
+   `I authorize one attended slot 1 Water96 pickup with 200 uL, imager calibration, one 96-well array with Pause and Resume, return and park on LC-001`.
+   Replace `-DryRun` with
+   `-Execute -ExpiresUtc $expiry -Operator $operator -AttendedConfirmation $confirmation`.
+3. Use the [calibration fixture and initial power checks](#attended-water96-imager-calibration-and-park).
+   Prepare 200 µL Water in slot 1, an empty shallow 384-well plate and the
+   imager. Keep the E-stop in reach. The fixture prompt starts Home. Check the
+   gripper when prompted. At **Check pickup**, verify grip, empty slot, the
+   evaporation plate seated in its dock and clear travel. Confirmation permits
+   calibration, printing and return with this setup.
+4. The app applies a fresh measurement, checks the 96 targets and uses
+   **Start Array**. It pauses once after at least 48 credits, checks the held
+   state and saved progress, and selects **Resume Entire Array** for that pause
+   only. An operator pause or uncertain progress stops the automation. After the
+   pass the app deregulates pressure, checks the completed experiment and
+   replays the recorded commands and replies before **Unload**. Confirm physical
+   return and clearance to move to **Home Position**. After exit, confirm
+   standstill, venting, safe Z, inhibited power and reset clearance. Verify
+   release restoration, strict SAFE, bench exit and final Status.
+5. Inspect `remote_roundtrip.operator_array`, the app log, `droplet.png`,
+   `water96.jsonl` and the completed experiment. Match calibration, 96 unique
+   credits, pause and resume, return and reported Home Position. Record the
+   whole-drop volume difference. Credits alone cannot establish physical
+   deposition. Follow the [interruption procedure](#attended-water96-pickup-and-return)
+   and [rack recovery](rack_transfer_recovery.md) on failure. Preserve the trace,
+   checkpoint and hold. Never replay an uncertain well or retry motion, reset
+   or restoration with unresolved custody. Roll back only after safe recovery.
+
 ### Attended Production operator print
 
 Use the [Water96 checklist](application_restructuring.md#water96-evidence-m41)
