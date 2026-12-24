@@ -17,16 +17,60 @@ from tools import operator_print as printing, service_motion
 from tools import run_development_app as launcher
 
 
-@pytest.mark.parametrize("fault", [None, "geometry", "fixture", "app", "recovery"])
-def test_print_session_owns_candidate_app_and_release(pilot, bench, monkeypatch, fault):
-    session = str(uuid4())
+@pytest.fixture
+def print_candidate(pilot, bench, monkeypatch):
+    monkeypatch.setattr(firmware, "_git_text", lambda *args: pilot.commit)
+    for key, value in {
+        "PRINT_IMAGE": hashlib.sha256(pilot.candidate).hexdigest(),
+        "INHIBITED_RELEASE": hashlib.sha256(pilot.release).hexdigest(),
+        "INHIBITED_TAG_COMMIT": pilot.provenance(None, head=pilot.commit, released_tag=pilot.tag)["released"]["tag_commit"],
+    }.items():
+        monkeypatch.setattr(contract, key, value)
+        monkeypatch.setitem(pilot.worker, key, value)
+    return ["--action", "attended-print", "--candidate-commit", pilot.commit, "--workflow-config", contract.PRINT_BINDING,
+            "--attended-print-id", str(uuid4()), "--pilot-machine-uuid", pilot.uuid, "--bench-mode"]
+
+
+@pytest.mark.parametrize("fault", [None, "commit", "fixture", "candidate", "release"])
+def test_water96_preview_and_execution_refuse_mismatches_before_ssh(
+    pilot, print_candidate, monkeypatch, capsys, fault,
+):
+    def no_ssh(**kwargs):
+        pytest.fail("Print binding must be checked before Pi access")
+    monkeypatch.setattr(firmware.workflow, "collect_remote_state", no_ssh)
+    args = ["--pi-host", "offline.invalid", "--output-root", str(pilot.root), "--released-tag", pilot.tag,
+            *print_candidate]
+    if fault == "commit":
+        args[args.index("--candidate-commit") + 1] = "f" * 40
+    elif fault == "fixture":
+        args[args.index("--workflow-config") + 1] = firmware.workflow.DEFAULT_WORKFLOW_CONFIG
+    elif fault == "candidate":
+        monkeypatch.setattr(contract, "PRINT_IMAGE", "a" * 64)
+    elif fault == "release":
+        monkeypatch.setattr(contract, "INHIBITED_RELEASE", "a" * 64)
+    capsys.readouterr()
+    result = firmware.main([*args, "--dry-run"])
+    if not fault:
+        plan = json.loads(capsys.readouterr().out)
+        assert result == 0 and plan["candidates"][0]["sha256"] == contract.PRINT_IMAGE
+        assert plan["release"] == "v1.3.1" and plan["release_sha256"] == contract.INHIBITED_RELEASE
+        return
+    assert result == 1
+    expiry = (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()
+    assert firmware.main([*args, "--execute", "--pilot-expires-utc", expiry,
+                          "--attended-confirmation", contract.ATTENDED_PRINT]) == 1
+
+
+@pytest.mark.parametrize("fault", [None, "store", "geometry", "fixture", "app", "recovery"])
+def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candidate, monkeypatch, fault):
+    session = print_candidate[print_candidate.index("--attended-print-id") + 1]
     for key, value in {
         "PRINT_BINDING": str(pilot.config), "PRINT_CHECKOUT": str(pilot.dev),
         "PRINT_PYTHON": sys.executable, "LC001_UART": str(pilot.port),
-        "PRINT_IMAGE": hashlib.sha256(pilot.candidate).hexdigest(),
     }.items():
         monkeypatch.setitem(pilot.worker, key, value)
-    monkeypatch.setattr(printing, "PRINT_STORE", pilot.payload["development_store_id"])
+    if fault != "store":
+        monkeypatch.setattr(printing, "PRINT_STORE", pilot.payload["development_store_id"])
     def geometry(root):
         if fault == "geometry":
             raise ValueError("geometry changed")
@@ -54,12 +98,12 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, monkeypatch,
         return {"status": "passed"}
     monkeypatch.setattr(printing, "launch", app)
     expiry = (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()
-    code, receipt, result = pilot.attempt("--action", "attended-print", "--candidate-commit", pilot.commit,
-        "--attended-print-id", session, "--attended-confirmation", contract.ATTENDED_PRINT,
-        "--pilot-machine-uuid", pilot.uuid, "--execute", "--bench-mode", "--pilot-expires-utc", expiry)
+    code, receipt, result = pilot.attempt(*print_candidate, "--attended-confirmation", contract.ATTENDED_PRINT,
+        "--execute", "--pilot-expires-utc", expiry)
     remote = result["remote_roundtrip"]
     assert (code == 0) == (fault is None), remote
-    if fault == "geometry":
+    if fault in {"geometry", "store"}:
+        assert ("geometry changed" if fault == "geometry" else "print store differs") in remote["failure"]
         assert not pilot.dispatched and not gates
         return
     assert gates == ["print-fixture", "print-recovery"]
@@ -70,6 +114,12 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, monkeypatch,
         assert pilot.dispatched == [pilot.candidate, pilot.release]
         assert remote["final_evidence_verified"] and remote["final_firmware_role"] == "released"
         assert remote["stages"][-1]["safe_validation"]["result_count"] == 30
+    if fault is None:
+        for change in (dict(expected_commit="f" * 40), dict(development_artifact_sha256="a" * 64),
+                       dict(released_artifact_sha256="a" * 64), dict(released_tag_commit="f" * 40),
+                       dict(attended_confirmation=""), dict(workflow_config="unbound")):
+            with pytest.raises(ValueError):
+                pilot.worker["session_grant"]({**pilot.last_request, **change})
     with pytest.raises(RuntimeError, match="already claimed"):
         pilot.dispatch(request=pilot.last_request)
     if fault == "recovery":
