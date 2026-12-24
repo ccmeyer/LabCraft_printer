@@ -42,7 +42,9 @@ same [snapshot](../tools/virtual_workflows/array_status.py). Call
 or additional connection.
 
 [Exercise the controls](../tests/test_virtual_workflow_array_status.py)
-with the existing four-well Water fixture.
+in simulation. The first check prepares Water96 while disconnected,
+reconnects, homes and takes the same simulated head out and back without
+printing. The second checks Pause with the four-well Water fixture.
 
 ```powershell
 .\tools\run_worktree_tests.ps1 -PytestArgs @(
@@ -50,7 +52,23 @@ with the existing four-well Water fixture.
 )
 ```
 
-Expect one completed well when B1 starts, then two after **Keep Paused**
+During preparation, read `plan_well_count` for the current experiment
+(`null` before a plan exists). A prepared Water96 plate has 96 wells while
+`loaded_array.target_well_count` can still be zero with an empty gripper.
+`rack_controls` follows the visible slot order, starting with slot 1 at
+index 0. Check its text and enabled state alongside `gripper_has_head`
+and `review_rack_visible`. These show what the app believes and displays.
+Physical pickup and return still need eyes on the machine. An enabled button
+does not establish clearance. A refusal is a reason to inspect the state
+before doing anything else.
+
+The simulation uses the same **Load Water96** control as the admitted
+operator window. Its Qt drivers stay in simulation. The running printer's
+[session lookup](pi_development_workflow_plan.md#attended-production-operator-print)
+only observes. The attended print requires a completed calibrated array, so
+do not use it to qualify a pickup-only run.
+
+In the pause check, expect one completed well when B1 starts, then two after **Keep Paused**
 and B1 settlement. The controller can still say `running`. Read `paused`
 for the UI, `transport_paused` for the last board report and
 `operator_pause_held` for the local dispatch hold. The hold may outlast

@@ -23,10 +23,18 @@ def read_control(components):
 def snapshot(components):
     """Read an ApplicationComponents or workflow context in one event turn."""
     model = components.model.machine_model
+    plan = components.model.experiment_model.get_execution_plan_snapshot()
+    rack = components.view.rack_box
     connected = model.is_connected()
     pause = components.controller.get_array_pause_action_state()
     return {
         **read_control(components),
+        # The loaded-head counters are zero even for a prepared plate until pickup.
+        # Read the existing widgets only. A status poll must never initiate rack recovery.
+        "plan_well_count": len(plan.wells) if plan is not None else None,
+        "rack_controls": [_button(widgets[2]) for widgets in rack.slot_widgets],
+        "review_rack_visible": bool(rack.review_rack_button.isVisible()),
+        "gripper_has_head": components.model.rack_model.get_gripper_printer_head() is not None,
         "pause_button": _button(components.view.connection_widget.pause_machine_button),
         "connected": connected,
         "motors_enabled": model.motors_are_enabled() if connected else None,
