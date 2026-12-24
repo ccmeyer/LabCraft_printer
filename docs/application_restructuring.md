@@ -27,10 +27,13 @@ M21 followed [an interrupted dispense through reload](#interrupted-dispense-reco
 M22 [separated the two UI delays](sil_virtual_workflow_operator_runbook.md#locating-ui-delays-during-a-print-pass).
 M23 [rechecked the stress workload](sil_virtual_workflow_operator_runbook.md#calibration-reads-and-rollback-during-apply)
 after sharing the calibration document within each guide refresh and copying
-the rollback state together. Scheduling lateness met its p99 target. For the
-remaining Apply pauses, measure repeated preview and execution-context work
-on saved early and late passes. Check which inputs actually changed before combining
-refreshes. Keep the live identity, rollback and retry checks.
+the rollback state together. Scheduling lateness met its p99 target.
+M24 [rechecked Apply](sil_virtual_workflow_operator_runbook.md#calibration-preview-and-progress-checks)
+after deferring intermediate previews and reducing progress copies.
+For the remaining pauses, time the rollback snapshot on a saved late pass.
+Check which objects grow across passes before changing what gets copied.
+Preserve the shared plan, isolation from stale references and retry behavior.
+Use a full stress run only after the focused replay shows a useful change.
 
 | Later work | First evidence to collect |
 | --- | --- |
@@ -403,6 +406,14 @@ On refresh, `populate_summary_table` restores the exact visible
 different identities. Only when no exact match remains visible does the
 first visible match by measurement fingerprint win.
 
+During a calibration save, the selected row can change from a temporary
+result to a history entry. Refresh the table as notifications arrive.
+Calculate the preview from the final selection after synchronizing the head
+mode. On failure, refresh any pending selection before offering a retry.
+Keep the original save error for the retry decision. Test the
+[mode switch and retry](../tests/test_droplet_imaging_summary_table.py)
+alongside [stale progress](../tests/test_execution_two_stock_workflow.py).
+
 ### Calibration candidates
 
 [CalibrationCandidate.py](../FreeRTOS-interface/CalibrationCandidate.py) owns
@@ -464,9 +475,9 @@ and the checks needed to verify behavior.
 | --- | ---: | ---: | --- |
 | [View.py](../FreeRTOS-interface/View.py) | 14,608 | 23 | Keep window lifecycle and application wiring here. |
 | [Controller.py](../FreeRTOS-interface/Controller.py) | 15,295 | 4 | Extract independent rules. Keep command and state transitions together. |
-| [Model.py](../FreeRTOS-interface/Model.py) | 25,406 | 22 | Keep enumeration and deadlines together until search termination is covered. |
+| [Model.py](../FreeRTOS-interface/Model.py) | 25,407 | 22 | Keep enumeration and deadlines together until search termination is covered. |
 | [Machine_FreeRTOS.py](../FreeRTOS-interface/Machine_FreeRTOS.py) | 10,407 | 12 | Characterize transport and camera lifetimes before splitting them. |
-| [CalibrationClasses/View.py](../FreeRTOS-interface/CalibrationClasses/View.py) | 15,216 | 5 | Keep selection and application wiring together. Check [refresh behavior](#calibration-results). |
+| [CalibrationClasses/View.py](../FreeRTOS-interface/CalibrationClasses/View.py) | 15,243 | 5 | Keep selection and application wiring together. Check [refresh behavior](#calibration-results). |
 | [CalibrationClasses/Model.py](../FreeRTOS-interface/CalibrationClasses/Model.py) | 40,954 | 21 | Keep process orchestration separate from storage and analysis work. |
 
 **Move** means existing behavior can follow its dependencies into a module.

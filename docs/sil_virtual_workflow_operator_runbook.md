@@ -517,6 +517,55 @@ on the seven-calibration fixture gave median snapshot times of 374 ms and
 129 ms. Median Apply time fell from 681 ms to 512 ms. Use these comparisons
 for diagnosis. Neither establishes a release verdict.
 
+### Calibration preview and progress checks
+
+The [simulator](../tools/sil/calibration_application.py) clears a temporary
+result and refreshes history during Apply. Both operations update the
+[Qt dialog](../FreeRTOS-interface/CalibrationClasses/View.py). Measure the
+final preview separately from table notifications. A physical session may
+produce a different sequence.
+
+M24 repeated the first Apply on the 384-well fixture at 1×. Over three runs
+per version the median action took 1,173 ms before and 1,050 ms after.
+Preview requests fell from five to one and calculations from three to one.
+The four explicit context validations still ran. These timed diagnostics
+stopped after Start. Only the complete run below gives a stress verdict.
+
+On five copies per version of a saved plate with seven calibrations, median
+time building and checking execution context fell from 73 to 41 ms.
+Model Apply took 534 and 500 ms respectively. The model still checks live
+counts and saved state each time. Only read-only comparisons reuse the
+freshly decoded map for both checks. The two progress maps returned in a
+preview must remain independent.
+
+M24 used the same Windows workload at `9c1d5875`, seed 1, 1,000× and
+the 1,800 s budget (run ID `302b3b5f-35de-4204-8627-91bb20b9dda4`).
+The run **failed** responsiveness. All ten checkpoints were clean and all
+3,840 distinct DISPENSE commands completed once. Each stock/well pair
+had one saved credit. All ten calibration records matched their heads,
+1,355 µs pulse and 9.99 nL volume. There was no queue starvation.
+
+| Observation | M23 | M24 |
+| --- | ---: | ---: |
+| Median of ten Apply actions | 1,201 ms | 985 ms |
+| Longest Qt gap | 1,433 ms | 1,168 ms |
+| Qt gaps over one second | 8 | 3 |
+| Scheduling lateness at p99 | 113 ms | 112 ms |
+| Longest active pressure display interval | 1,228 ms | 382 ms |
+| Total time in Apply actions | 12.0 s | 10.1 s |
+| Total time waiting for well completions | 441.95 s | 462.15 s |
+| Elapsed time | 478.3 s | 497.9 s |
+
+Every Apply action was faster than its counterpart. The longer overall run
+spent 20.2 s more in `array.wait_for_completions`. One run per version
+does not establish the cause. The three remaining Qt gaps were 1,012,
+1,073 and 1,168 ms during Apply on passes seven, nine and ten. Each stack
+sample showed the rollback copy in `_calibration_publication`. A sample
+shows what was running at that instant. Time it separately. The longest gap outside
+Apply was 529 ms. The pressure display delay from M23 did not recur.
+The extra failure screenshot again caused an artifact mismatch and the
+resource assertion remained incomplete.
+
 ## Milestone 12 safeguard qualification
 
 Select the smallest catalog matching the changed boundary:
