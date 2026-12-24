@@ -2352,7 +2352,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--production-service-id", help="Single-use passive Production service UUID")
     parser.add_argument("--pressure-freshness-id", help="Single-use attended LC-001 pressure diagnostic UUID")
     parser.add_argument("--attended-2019-id", help="Single-use Production motion session UUID")
-    parser.add_argument("--attended-print-id", help="Single-use Production operator print session UUID")
+    parser.add_argument("--attended-print-id", help="Single-use Production Water96 session UUID. Dry run checks "
+                        "the local app commit, fixture binding path and firmware images.")
     parser.add_argument("--attended-startup-id", help="Single-use app pressure startup and dry vacuum session")
     parser.add_argument("--attended-sustained-id", help="Single-use app 200-pair open-air session")
     parser.add_argument("--attended-regulators-id", help="Single-use LC-001 retained print limit recovery UUID")

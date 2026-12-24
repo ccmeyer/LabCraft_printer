@@ -24,7 +24,7 @@ else:
 PROMPTS = {
     "regulator-clear": "Retained print limit during regulation. Keep motor power inhibited. Confirm Clear Queue only. This discards pending work and cannot resume printing.",
     "regulator-home": "Clear confirmed. Verify both syringes free to home and vent, sensors connected, switches released, outlets head-free at ambient, gripper empty and workspace clear. With E-stop in reach, enable both drives and confirm Rehome Regulators once. Keep clear through restoration.",
-    "print-fixture": "Verify the familiar head, fluid and plate, calibrated rack and plate positions, clear travel and safe venting. Keep motor power inhibited until the app opens. Enable it yourself when ready to home.",
+    "print-fixture": "For Water96, verify the Water head in slot 1, empty gripper, shallow 384-well plate, calibrated rack and plate positions, clear travel and safe venting. Keep motor power inhibited until the app opens. Enable it yourself when ready to home.",
     "print-recovery": "Verify the app has closed, the head is unloaded, pressure is vented to ambient, axes are stationary, Z is safe, motor power is inhibited and reset is safe.",
     "fixture": "Verify the empty gripper, head-free, plate-free full XYZ travel and that Z is safe if holding torque drops anywhere. Enable motor power only when clear.",
     "long-z": "Verify Z is up and the entire Z travel at X=43000, Y=13000 is clear to 80000 steps.",
