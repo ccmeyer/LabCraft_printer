@@ -3,6 +3,7 @@ from PySide6 import QtCore
 from serial.tools.list_ports import comports
 from Model import Model,PrinterHead,Slot
 import ArrayControlState
+import ArrayStop
 from PrintHeadPreflight import (
     PROMPTABLE_MANUAL_REFUEL_CHECK_CODES,
     check_imaging_calibration,
@@ -4687,37 +4688,9 @@ class Controller(QObject):
 
     def get_array_pause_action_state(self):
         """Describe the safe actions available while the machine is paused."""
-        array_state = self.get_array_run_state()
-        context = getattr(self, "_array_context", None)
-        context = context if isinstance(context, dict) else {}
-        phase = context.get("soft_stop_phase")
-        origin = context.get("soft_stop_origin")
-
-        action = None
-        can_resume_entire_array = False
-        if array_state == "running":
-            action = "finish"
-            can_resume_entire_array = True
-        elif array_state == "stop_requested":
-            if phase == "paused_safe_stop_recovery":
-                action = "retry"
-            elif phase == "paused_finalization":
-                action = "finalize"
-            else:
-                action = "continue"
-
-        return {
-            "array_active": array_state in {"running", "stop_requested"},
-            "array_state": array_state,
-            "safe_stop_action": action,
-            "can_resume_entire_array": bool(can_resume_entire_array),
-            "soft_stop_phase": phase,
-            "soft_stop_origin": origin,
-            "watermark_uncertain": bool(
-                origin == "immediate_pause"
-                and phase == "paused_safe_stop_recovery"
-            ),
-        }
+        return ArrayStop.pause_action_state(
+            self.get_array_run_state(), getattr(self, "_array_context", None)
+        )
 
     def request_paused_array_soft_stop(self):
         """Convert an immediate array pause into a frozen-boundary soft stop."""
@@ -4777,39 +4750,24 @@ class Controller(QObject):
                 self._update_current_array_barrier()
             except Exception:
                 pass
-            frozen_barrier = self._coerce_positive_seq32(
-                context.get("current_barrier_seq32") or context.get("paused_completed_seq32")
-            )
-            if frozen_barrier is None:
-                return False
+
+        frozen_barrier = ArrayStop.paused_barrier(array_state, context)
+        if frozen_barrier is None:
+            return False
+        if array_state == "running" or context.get("soft_stop_origin") != "immediate_pause":
             context["soft_stop_origin"] = "immediate_pause"
             context["soft_stop_frozen_barrier_seq32"] = frozen_barrier
             context["soft_stop_barrier_seq32"] = frozen_barrier
             context["soft_stop_pending"] = True
+        if array_state == "running":
             context["soft_stop_resume_sent"] = False
             context["soft_stop_recovery_reason"] = None
             context["soft_stop_phase_before_pause"] = None
             self._set_array_run_state("stop_requested")
-        elif context.get("soft_stop_origin") != "immediate_pause":
-            # A second immediate pause may interrupt the ordinary Stop After
-            # Well path. Adopt its already-selected barrier, then freeze it so
-            # recovery can never retarget a later well.
-            frozen_barrier = self._coerce_positive_seq32(
-                context.get("soft_stop_barrier_seq32")
-                or context.get("current_barrier_seq32")
-            )
+            # State listeners can run synchronously. Recheck the frozen boundary.
+            frozen_barrier = ArrayStop.positive_seq32(context.get("soft_stop_frozen_barrier_seq32"))
             if frozen_barrier is None:
                 return False
-            context["soft_stop_origin"] = "immediate_pause"
-            context["soft_stop_frozen_barrier_seq32"] = frozen_barrier
-            context["soft_stop_barrier_seq32"] = frozen_barrier
-            context["soft_stop_pending"] = True
-
-        frozen_barrier = self._coerce_positive_seq32(
-            context.get("soft_stop_frozen_barrier_seq32")
-        )
-        if frozen_barrier is None:
-            return False
 
         context["soft_stop_pending"] = True
         context["soft_stop_barrier_seq32"] = frozen_barrier
@@ -4921,7 +4879,7 @@ class Controller(QObject):
         machine_model = getattr(self.model, "machine_model", None)
         transport_paused = bool(getattr(machine_model, "transport_paused", False))
         watermark_reached = bool(getattr(machine_model, "pause_watermark_reached", False))
-        frozen_barrier = self._coerce_positive_seq32(
+        frozen_barrier = ArrayStop.positive_seq32(
             context.get("soft_stop_frozen_barrier_seq32")
         )
         if frozen_barrier is None:
@@ -4950,7 +4908,7 @@ class Controller(QObject):
                     token,
                 )
                 return self._maybe_complete_array_soft_stop_after_catchup()
-            reported_barrier = self._coerce_positive_seq32(
+            reported_barrier = ArrayStop.positive_seq32(
                 getattr(machine_model, "pause_after_seq32", 0)
             )
             if reported_barrier == frozen_barrier:
@@ -4958,7 +4916,7 @@ class Controller(QObject):
             return self._arm_paused_array_frozen_watermark(context, frozen_barrier)
 
         if phase == "arming_watermark_from_pause":
-            reported_barrier = self._coerce_positive_seq32(
+            reported_barrier = ArrayStop.positive_seq32(
                 getattr(machine_model, "pause_after_seq32", 0)
             )
             if transport_paused and reported_barrier == frozen_barrier:
@@ -5386,14 +5344,6 @@ class Controller(QObject):
         self.error_occurred_signal.emit("Safe Stop Needs Attention", message)
         return False
 
-    @staticmethod
-    def _coerce_positive_seq32(value):
-        try:
-            seq32 = int(value or 0)
-        except (TypeError, ValueError):
-            return None
-        return seq32 if seq32 > 0 else None
-
     def _soft_stop_rejected_barriers(self, context):
         rejected = context.setdefault("soft_stop_rejected_barriers", set())
         if isinstance(rejected, set):
@@ -5401,7 +5351,7 @@ class Controller(QObject):
         rejected_set = set()
         try:
             for value in rejected:
-                seq32 = self._coerce_positive_seq32(value)
+                seq32 = ArrayStop.positive_seq32(value)
                 if seq32 is not None:
                     rejected_set.add(seq32)
         except Exception:
@@ -5412,28 +5362,19 @@ class Controller(QObject):
     def _latest_retired_command_number(self):
         machine_model = getattr(getattr(self, "model", None), "machine_model", None)
         value = getattr(machine_model, "last_retired_command_num", 0)
-        return self._coerce_positive_seq32(value) or 0
+        return ArrayStop.positive_seq32(value) or 0
 
     def _select_array_soft_stop_barrier(self, context):
         if not isinstance(context, dict):
             return None
         rejected = self._soft_stop_rejected_barriers(context)
         last_retired = self._latest_retired_command_number()
-        for well_info in list(context.get("queued_wells") or []):
-            if not isinstance(well_info, dict):
-                continue
-            seq32 = self._coerce_positive_seq32(well_info.get("dispense_seq32"))
-            if seq32 is None:
-                continue
-            if seq32 in rejected:
-                continue
-            if last_retired and seq32 <= last_retired:
-                continue
-            return seq32
-        return None
+        return ArrayStop.next_barrier(
+            list(context.get("queued_wells") or []), rejected=rejected, last_retired=last_retired
+        )
 
     def _request_array_pause_after_barrier(self, barrier_seq32):
-        barrier_seq32 = self._coerce_positive_seq32(barrier_seq32)
+        barrier_seq32 = ArrayStop.positive_seq32(barrier_seq32)
         if barrier_seq32 is None:
             return False
         return self.machine.request_pause_after_seq32(
@@ -5448,8 +5389,8 @@ class Controller(QObject):
         payload = dict(payload or {})
         reason = str(payload.get("reason") or "unknown")
         barrier_seq32 = (
-            self._coerce_positive_seq32(payload.get("barrier_seq32"))
-            or self._coerce_positive_seq32(requested_barrier_seq32)
+            ArrayStop.positive_seq32(payload.get("barrier_seq32"))
+            or ArrayStop.positive_seq32(requested_barrier_seq32)
         )
         ack_result = payload.get("ack_result")
 
@@ -5541,21 +5482,7 @@ class Controller(QObject):
             return False
 
         queued_wells = list(context.get("queued_wells") or [])
-        if context.get("soft_stop_origin") == "immediate_pause":
-            frozen_barrier = self._coerce_positive_seq32(
-                context.get("soft_stop_frozen_barrier_seq32")
-            )
-            for well_info in queued_wells:
-                dispense_seq32 = self._coerce_positive_seq32(
-                    well_info.get("dispense_seq32") if isinstance(well_info, dict) else None
-                )
-                if (
-                    frozen_barrier is not None
-                    and dispense_seq32 is not None
-                    and dispense_seq32 <= frozen_barrier
-                ):
-                    return False
-        elif queued_wells:
+        if ArrayStop.waiting_for_credits(context, queued_wells):
             return False
 
         stock_id = context.get("stock_id")
@@ -5657,18 +5584,7 @@ class Controller(QObject):
             self._complete_array_finalize("soft_stop")
             return
 
-        barrier_seq32 = self._coerce_positive_seq32(
-            context.get("soft_stop_barrier_seq32")
-        )
-        cleared_intent_ids = []
-        if barrier_seq32 is not None:
-            for well_info in list(context.get("queued_wells") or []):
-                dispense_seq32 = self._coerce_positive_seq32(
-                    well_info.get("dispense_seq32")
-                )
-                intent_id = well_info.get("execution_intent_id")
-                if dispense_seq32 is not None and dispense_seq32 > barrier_seq32 and intent_id:
-                    cleared_intent_ids.append(intent_id)
+        cleared_intent_ids = ArrayStop.cleared_intent_ids(context)
         if cleared_intent_ids:
             experiment_model = getattr(self.model, "experiment_model", None)
             discard = getattr(experiment_model, "discard_execution_print_intents", None)
@@ -10253,7 +10169,7 @@ class Controller(QObject):
                     or m._clear_unconfirmed or m._command_queue_blocked_reason
                     or m.regulator_motion_fault or m.get_xy_motion_recovery_state() != "idle"))):
             return
-        if not getattr(m, "_operator_pause", None):
+        if getattr(m, "operator_pause_held", False) is not True:
             self.pause_commands()
         self._request_guarded_queue_clear(QUEUE_CLEAR_INTENT_RACK, reason="rack_transfer_interrupted")
 
@@ -11202,7 +11118,7 @@ class Controller(QObject):
                     self._advance_after_array_well(context, stock_id)
 
             defer = getattr(self.machine, "defer_array_until_resumed", None)
-            if callable(defer) and getattr(self.machine, "_operator_pause", None):
+            if callable(defer) and getattr(self.machine, "operator_pause_held", False) is True:
                 # Decide before planning motion or opening the next intent. A
                 # final park has no next dispense to authorize.
                 tracked_well = None
@@ -11879,7 +11795,7 @@ class Controller(QObject):
             or getattr(self.machine, "regulator_motion_fault", None)
             or getattr(self.machine, "_transport_fault_report", None)
             or getattr(self.machine, "_disconnect_in_progress", False)
-            or getattr(self.machine, "_operator_pause", None)
+            or getattr(self.machine, "operator_pause_held", False) is True
         )
 
     def _cancel_array_approach(self, context):

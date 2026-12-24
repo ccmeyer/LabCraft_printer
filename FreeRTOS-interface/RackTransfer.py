@@ -408,7 +408,7 @@ class RackTransfer:
     def confirm(self, cmd, accepted):
         if self.failed or cmd is not self.prompt or self.machine._rack_transfer is not self:
             return
-        if not accepted or not self.valid() or self.machine._operator_pause:
+        if not accepted or not self.valid() or self.machine.operator_pause_held:
             self.abort("Gripper confirmation interrupted.", stop=True)
             return
         self.prompt = None

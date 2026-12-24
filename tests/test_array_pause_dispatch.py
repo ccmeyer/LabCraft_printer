@@ -446,10 +446,11 @@ def test_valid_resume_cannot_advance_a_stale_array(live_array, feed, change):
         ctrl._array_context["paused_completed_seq32"] = t.seq + 1
 
     # Deliver both reports so the machine actually releases the continuation.
+    assert t.board.operator_pause_held
     feed(feedback(0))
     feed(feedback(1))
     t.board.pump_send_queue()
-    assert t.board._operator_pause is None
+    assert not t.board.operator_pause_held
     assert_no_next(t)
 
 

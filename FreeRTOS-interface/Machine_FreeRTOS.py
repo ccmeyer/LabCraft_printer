@@ -5,7 +5,6 @@ import secrets
 import uuid
 from functools import wraps
 from dataclasses import dataclass
-from typing import Callable
 from PySide6 import QtCore, QtWidgets, QtGui
 from PySide6.QtCore import QObject, Signal, Slot, QTimer, QThread, QMutex, QMutexLocker
 from PySide6.QtWidgets import QApplication
@@ -30,6 +29,7 @@ import glob
 import select
 
 from DispenseResult import DispenseResult, MAX_ARRAY_PAIRS
+from OperatorPause import OperatorPause as _OperatorPause, regulator_queue_empty
 from hardware.profile import CURRENT_PROFILE, HardwareProfile
 from hardware.null_devices import NullCamera
 from hardware.serial_ports import (
@@ -4902,22 +4902,6 @@ class CommandQueue(QObject):
         return canceled
 
 @dataclass
-class _OperatorPause:
-    """Local dispatch hold, independent of gripper and queue-recovery gates."""
-    generation: str | None = None
-    resume_ns: int | None = None
-    drain_before_status: bool = False
-    released_ns: int | None = None
-    continue_array: Callable[[], None] | None = None
-    tracked_well: tuple[int, str] | None = None
-    depth_ns: int | None = None
-    active_ns: int | None = None
-
-    def reset_feedback(self):
-        self.released_ns = self.depth_ns = self.active_ns = None
-
-
-@dataclass
 class _DispenseReview:
     """Live proof for one already-held checkpoint. Never reconstructed from disk."""
     command: Command
@@ -7405,18 +7389,7 @@ class Machine(QObject):
         })
         return True
 
-    @staticmethod
-    def _regulator_queue_empty(data):
-        # Only the depth-bearing chunk can prove that all accepted work has
-        # been retired. Never combine fields across packets or connections.
-        retired = data.get("Last_retired")
-        completed = data.get("Last_completed")
-        return (
-            data.get("cmd_depth") == 0 and data.get("Pause_watermark_reached") == 0
-            and data.get("Pause_after_seq32") == 0
-            and type(retired) is int and type(completed) is int and 0 <= completed <= retired
-            and retired == data.get("Current_command") == data.get("Last_accepted")
-        )
+    _regulator_queue_empty = staticmethod(regulator_queue_empty)
 
     @property
     def supports_dispense_results(self):
@@ -9272,6 +9245,11 @@ class Machine(QObject):
                 and state["processed_count"] == state["frame_count"]
                 and age is not None and age < self._mcu_response_timeout_ms)
 
+    @property
+    def operator_pause_held(self):
+        """Planning stays suspended through Resume until the reader confirms release."""
+        return self._operator_pause is not None
+
     def defer_array_until_resumed(self, continuation, *, tracked_well=None):
         """Hold only the next planning step. Receipt settlement must keep running."""
         if not self._operator_pause:
@@ -9280,54 +9258,20 @@ class Machine(QObject):
         self._operator_pause.tracked_well = tracked_well
         return True
 
-    def _observe_resumed_well(self, pause, cmd, data, received):
-        """Both alternating reports must independently describe the same retired dispense."""
-        if (pause.generation is None or data.get("__host_rx_generation") != pause.generation
-                or cmd.dispense_reader_generation != pause.generation
-                or data.get("Pause_after_seq32") != 0
-                or (pause.released_ns is not None and received < pause.released_ns)
-                or any(type(data.get(k)) is not int or data[k] != cmd.command_number
-                       for k in ("Current_command", "Last_completed", "Last_retired", "Last_accepted"))):
-            return False
-        if "cmd_depth" in data:
-            if not self._regulator_queue_empty(data) or "print_active" in data or "refuel_active" in data:
-                return False
-            pause.depth_ns = received
-        else:
-            if (not all(type(data.get(k)) is int for k in "XYZ")
-                    or data.get("print_active") != 1 or data.get("refuel_active") != 1):
-                return False
-            pause.active_ns = received
-        return True
-
     def _observe_operator_resume(self, data, now_ns):
         pause = self._operator_pause
-        if not pause or pause.resume_ns is None or pause.drain_before_status:
+        if not pause:
             return
         # Both chunks carry these fields. Only session-validated status
         # received after Resume can release work, never a delayed Qt callback.
         received = data.get("__host_rx_monotonic_ns")
         if received is None and not isinstance(self.reader, SerialReader):
             received = now_ns  # Direct status delivery in simulated compositions.
-        if (type(received) is not int or not pause.resume_ns < received <= now_ns
-                or data.get("Transport_paused") != 0 or data.get("Pause_watermark_reached") != 0
-                or data.get("Last_accepted") != self._session_accepted):
-            pause.reset_feedback()
-            return
-        # A terminal frame can arrive before the reader drains and credits
-        # the paused well. Collect its evidence on either side of that credit.
-        if self._pending_dispense or self._completing_dispense or pause.tracked_well:
-            cmd = self._pending_dispense or self._completing_dispense or self._last_verified_dispense
-            if not cmd or not self._observe_resumed_well(pause, cmd, data, received):
-                pause.reset_feedback()
-                return
-        elif pause.continue_array and self._last_verified_dispense:
-            seq = self._last_verified_dispense.command_number
-            if any(type(data.get(k)) is not int or data[k] < seq
-                   for k in ("Current_command", "Last_completed", "Last_retired")):
-                pause.reset_feedback()
-                return
-        pause.released_ns = received
+        pause.observe(
+            data, received=received, now_ns=now_ns, accepted=self._session_accepted,
+            pending=self._pending_dispense or self._completing_dispense,
+            verified=self._last_verified_dispense,
+        )
 
     def _operator_resume_ready(self, pause):
         if pause.resume_ns is None:
@@ -9344,7 +9288,6 @@ class Machine(QObject):
         # and save its receipt without dropping the hold on its successor.
         if self._pending_dispense or self._completing_dispense:
             return False
-        proof = pause.released_ns
         if pause.tracked_well:
             cmd = self._last_verified_dispense
             mm = self.model.machine_model
@@ -9352,14 +9295,12 @@ class Machine(QObject):
                     or (cmd.command_number, cmd.kwargs.get("execution_intent_id")) != pause.tracked_well
                     or not self.supports_dispense_results or cmd.param3 != self._regulator_session
                     or cmd.command_number != self._session_accepted
-                    or not state or state["generation"] != pause.generation
-                    or pause.depth_ns is None or pause.active_ns is None
                     or not getattr(mm, "regulating_print_pressure", False)
                     or not getattr(mm, "regulating_refuel_pressure", False)):
                 return False
-            proof = min(pause.depth_ns, pause.active_ns)
-        return (proof is not None and 0 <= now - proof < self._mcu_response_timeout_ms * 1_000_000
-                and (not state or (state["last_rejection_ns"] or 0) < proof))
+        return pause.feedback_is_current(
+            state, now_ns=now, timeout_ms=self._mcu_response_timeout_ms,
+        )
 
     def pump_send_queue(self):
         """
