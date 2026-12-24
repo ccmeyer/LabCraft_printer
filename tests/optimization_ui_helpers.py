@@ -6,6 +6,7 @@ in test_optimization_jobs; these tests isolate input validation and UI rendering
 import copy
 import pytest
 import View
+import experiment_import_wizard
 from OptimizationJobs import OptimizationOutcome
 
 
@@ -42,6 +43,7 @@ def immediate_optimization_jobs(monkeypatch):
             owner.optimization_finished.emit(*result)
         return result
     monkeypatch.setattr(View, "_submit_optimization_ui_job", submit)
+    monkeypatch.setattr(experiment_import_wizard, "_submit_optimization_ui_job", submit)
 
 
 def complete_flow(**kwargs):
