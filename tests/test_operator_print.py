@@ -31,27 +31,34 @@ def print_candidate(pilot, bench, monkeypatch):
             "--attended-print-id", str(uuid4()), "--pilot-machine-uuid", pilot.uuid, "--bench-mode"]
 
 
-def pickup_args(print_candidate):
-    return [arg.replace("attended-print", "attended-pickup") for arg in print_candidate]
+def pickup_args(print_candidate, action="attended-pickup"):
+    return [arg.replace("attended-print", action) for arg in print_candidate]
 
 
-def test_pickup_preview_and_separate_grant_before_ssh(pilot, print_candidate, monkeypatch, capsys):
+@pytest.mark.parametrize("action", ["attended-pickup", "attended-calibration"])
+def test_pickup_preview_and_separate_grant_before_ssh(pilot, print_candidate, monkeypatch, capsys, action):
     monkeypatch.setattr(firmware.workflow, "collect_remote_state", lambda **kw: pytest.fail("unexpected SSH"))
     args = ["--pi-host", "offline.invalid", "--output-root", str(pilot.root), "--released-tag", pilot.tag,
-            *pickup_args(print_candidate)]
+            *pickup_args(print_candidate, action)]
     capsys.readouterr()
     assert firmware.main([*args, "--dry-run"]) == 0
     plan = json.loads(capsys.readouterr().out)
-    assert plan["action"] == "attended-pickup" and "without dispensing" in " ".join(plan["sequence"])
+    assert plan["action"] == action
+    sequence = " ".join(plan["sequence"])
+    if action == "attended-calibration":
+        assert all(text in sequence for text in ("200 uL", "calibration", "park", "no array"))
+    else:
+        assert "without dispensing" in sequence
     assert plan["release_sha256"] == contract.INHIBITED_RELEASE
     expiry = (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()
-    execution = ["--execute", "--pilot-expires-utc", expiry, "--attended-confirmation", contract.ATTENDED_PICKUP]
+    grant = contract.ATTENDED_FIXTURES[action][1]
+    execution = ["--execute", "--pilot-expires-utc", expiry, "--attended-confirmation", grant]
     for mismatched in ([*args, "--attended-print-id", str(uuid4())],
-                       ["--attended-print-id" if a == "--attended-pickup-id" else a for a in args]):
+                       ["--attended-print-id" if a == f"--{action}-id" else a for a in args]):
         assert firmware.main([*mismatched, "--dry-run"]) == 1
         assert firmware.main([*mismatched, *execution]) == 1
-    for grant in (contract.ATTENDED_PRINT, ""):
-        assert firmware.main([*args, "--execute", "--pilot-expires-utc", expiry, "--attended-confirmation", grant]) == 1
+    for wrong in {contract.ATTENDED_PRINT, contract.ATTENDED_PICKUP, contract.ATTENDED_CALIBRATION, ""} - {grant}:
+        assert firmware.main([*args, "--execute", "--pilot-expires-utc", expiry, "--attended-confirmation", wrong]) == 1
 
 
 @pytest.mark.parametrize("fault", [None, "commit", "fixture", "candidate", "release"])
@@ -84,32 +91,54 @@ def test_water96_preview_and_execution_refuse_mismatches_before_ssh(
                           "--attended-confirmation", contract.ATTENDED_PRINT]) == 1
 
 
-def pickup_events():
-    assignment = dict(plan_id="Water96", head_id="Water", slot=1, volume_ul=20.0)
+def saved_calibration():
+    return dict(stock_id="water-stock", calibration_id="measured", measured_nl=10.0, effective_nl=10.0,
+                drops_per_well=9, plan_sha256="a" * 64)
+
+
+def pickup_events(calibration=False):
+    assignment = dict(plan_id="Water96", head_id="Water", slot=1, volume_ul=200.0 if calibration else 20.0)
     writes = dict.fromkeys(contract.PICKUP_HOME, 1)
     settled = []
-    for stage in contract.PICKUP_STEPS:
+    capture = dict(triggers=0, droplets=0, finished=False)
+    stages = contract.CALIBRATION_STEPS if calibration else contract.PICKUP_STEPS
+    for stage in stages:
+        fields = assignment.copy() if stage in stages[1:-1] else {}
         if stage == "held":
             writes.update(ABSOLUTE_X=2, OPEN_GRIPPER=1, CLOSE_GRIPPER=1)
             settled.append("load")
+        if stage == "calibrated":
+            writes.update(START_READ_CAMERA=1, STOP_READ_CAMERA=1, SET_IMAGE_DROPLETS=1,
+                          REGULATE_PRESSURE_P=1, DEREGULATE_PRESSURE_P=1,
+                          REGULATE_PRESSURE_R=1, DEREGULATE_PRESSURE_R=1,
+                          ENABLE_PRINT_PROFILE=1, DISABLE_PRINT_PROFILE=1)
+            capture.update(triggers=5, droplets=4, finished=True)
+            fields.update(saved_calibration(), image_sha256=hashlib.sha256(b"imager frame").hexdigest(), simulated=False)
         if stage == "returned":
             writes.update(ABSOLUTE_X=4, OPEN_GRIPPER=2, CLOSE_GRIPPER=2)
             settled.append("unload")
+        if stage == "parked":
+            writes["ABSOLUTE_X"] += 1
         if stage == "complete":
             writes["GOODBYE"] = 1
-        yield stage, dict(failure=None, writes=writes.copy(), settled=settled.copy()), (
-            assignment if stage in contract.PICKUP_STEPS[1:5] else {})
+        guard = dict(failure=None, writes=writes.copy(), settled=settled.copy())
+        if calibration:
+            guard["calibration"] = capture.copy()
+        yield stage, guard, fields
 
 
 @pytest.mark.parametrize("fault", [None, "store", "geometry", "fixture", "app", "recovery",
                                    "pickup", "pickup-refused", "pickup-crash", "pickup-revoked", "pickup-expired",
-                                   "pickup-recovery", "pickup-pending"])
+                                   "pickup-recovery", "pickup-pending", "calibration", "calibration-recovery",
+                                   "calibration-no-park", "calibration-no-measurement"])
 def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candidate, monkeypatch, capsys, fault):
     session = print_candidate[print_candidate.index("--attended-print-id") + 1]
-    pickup = (fault or "").startswith("pickup")
-    fixture = "pickup-fixture" if pickup else "print-fixture"
+    calibration = (fault or "").startswith("calibration")
+    pickup = calibration or (fault or "").startswith("pickup")
+    action = "attended-calibration" if calibration else "attended-pickup" if pickup else "attended-print"
+    fixture = action.removeprefix("attended-") + "-fixture"
     if pickup:
-        print_candidate = pickup_args(print_candidate)
+        print_candidate = pickup_args(print_candidate, action)
         if fault == "pickup-pending":
             (pilot.root / "store/machines" / pilot.uuid / "metadata/rack-transfer.pending").touch()
     for key, value in {
@@ -133,7 +162,8 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
         gates.append(stage)
         service_motion.open_gate(db, session, run, stage, 120)
         nonce, = db.execute("SELECT nonce FROM motion_2019_gates WHERE session=? AND stage=?", (session, stage)).fetchone()
-        service_motion.answer_gate(db, session, run, stage, nonce, stage != f"print-{(fault or '').removeprefix('pickup-')}")
+        decline = "print-recovery" if (fault or "").endswith("recovery") else "print-fixture" if fault == "fixture" else None
+        service_motion.answer_gate(db, session, run, stage, nonce, stage != decline)
         return service_motion.gate_receipt(db, session, stage)
     monkeypatch.setattr(service_motion, "wait_for_operator", gate)
     def app(owner, request, config, state, folder):
@@ -151,8 +181,11 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
                 patch.setattr(os, "getppid", lambda: child)
                 with pytest.raises(control.HilMachineBusy):
                     printing.claim(owner.conn, session, "token", child, child, pilot.config, "attended-print")
-                printing.claim(owner.conn, session, "token", child, child, pilot.config, "attended-pickup")
-                for stage, guard, fields in pickup_events():
+                if calibration:
+                    with pytest.raises(control.HilMachineBusy):
+                        printing.claim(owner.conn, session, "token", child, child, pilot.config, "attended-pickup")
+                printing.claim(owner.conn, session, "token", child, child, pilot.config, action)
+                for stage, guard, fields in pickup_events(calibration):
                     if stage == "returned" and fault in ("pickup-expired", "pickup-revoked"):
                         if fault == "pickup-expired":
                             patch.setattr(control, "hil_clock", lambda: owner.expires - owner.reserve)
@@ -162,7 +195,14 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
                             printing.record_pickup(owner.conn, session, stage, guard, **fields)
                         printing.record_pickup(owner.conn, session, "failed", guard, reason=fault)
                         raise ValueError(fault)
-                    printing.record_pickup(owner.conn, session, stage, guard, **fields)
+                    if stage == "calibrated" and fault == "calibration-no-measurement":
+                        fields["simulated"] = True
+                    printing.record_pickup(owner.conn, session, stage, guard, calibration=calibration, **fields)
+                    if stage == "returned" and calibration:
+                        with pytest.raises(control.HilMachineBusy, match="clearance"):
+                            control._require_rack_clear(owner.conn)
+                        if fault == "calibration-no-park":
+                            raise ValueError("Park failed")
                     if stage == "pickup_requested":
                         with pytest.raises(control.HilMachineBusy, match="clearance"):
                             control._require_rack_clear(owner.conn)
@@ -171,14 +211,14 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
                             raise ValueError("Refused before motion")
                     if stage == "held" and fault == "pickup-crash":
                         raise ValueError("app crashed after pickup")
-        return {"status": "passed"}
+        return {"status": "passed", "experiment": "Water96"} if calibration else {"status": "passed"}
     monkeypatch.setattr(printing, "launch", app)
     expiry = (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()
-    grant = contract.ATTENDED_PICKUP if pickup else contract.ATTENDED_PRINT
+    key, grant = contract.ATTENDED_FIXTURES[action]
     code, receipt, result = pilot.attempt(*print_candidate, "--attended-confirmation", grant,
         "--execute", "--pilot-expires-utc", expiry)
     remote = result["remote_roundtrip"]
-    assert (code == 0) == (fault in (None, "pickup")), remote.get("failure", result)
+    assert (code == 0) == (fault in (None, "pickup", "calibration")), remote.get("failure", result)
     if fault == "pickup-pending":
         assert "rack clearance" in remote["failure"] and not gates and not pilot.dispatched
         return
@@ -188,14 +228,15 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
         return
     if pickup:
         assert "operator_print" not in remote
-        trial = remote["operator_pickup"]
+        trial = remote["operator_calibration" if calibration else "operator_pickup"]
         with pytest.raises(ValueError, match="grant"):
             pilot.worker["session_grant"]({**pilot.last_request, "attended_confirmation": contract.ATTENDED_PRINT})
         with pytest.raises(ValueError, match="session grant"):
-            pilot.worker["session_grant"]({**pilot.last_request, "attended_pickup_id": str(uuid4())})
-        if fault in ("pickup-crash", "pickup-expired", "pickup-revoked"):
+            pilot.worker["session_grant"]({**pilot.last_request, key: str(uuid4())})
+        if fault in ("pickup-crash", "pickup-expired", "pickup-revoked", "calibration-no-park", "calibration-no-measurement"):
             assert gates == [fixture] and "leave" not in bench[0] and pilot.dispatched == [pilot.candidate]
-            expected = "held" if fault == "pickup-crash" else "failed"
+            expected = {"pickup-crash": "held", "calibration-no-park": "returned",
+                        "calibration-no-measurement": "held"}.get(fault, "failed")
             assert trial["steps"][-1]["stage"] == expected and "rack" in remote["failure"].lower()
             assert control.hil_lookup(pilot.root / "control", session)["state"] == "recovery-required"
             with pytest.raises(control.HilMachineBusy, match="clearance"):
@@ -204,7 +245,7 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
         if fault == "pickup-refused":
             assert trial["steps"][-1]["reason"] == "Partial frame" and trial["status"] == "failed"
         else:
-            contract.check_pickup(trial["steps"])
+            contract.check_pickup(trial["steps"], calibration=calibration)
     assert gates == [fixture, "print-recovery"]
     if fault == "app":
         assert remote["operator_print"]["error"] == "app crashed"
@@ -212,7 +253,7 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
         output = capsys.readouterr().out
         assert "Load Water96" in output and "Partial printer update" in output
         assert "app crashed" in output and "Final firmware role: released" in output
-    if fault in ("recovery", "pickup-recovery"):
+    if fault in ("recovery", "pickup-recovery", "calibration-recovery"):
         assert pilot.dispatched == [pilot.candidate] and "leave" not in bench[0]
         assert control.hil_lookup(pilot.root / "control", session)["state"] == "recovery-required"
     else:
@@ -227,7 +268,7 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
                 pilot.worker["session_grant"]({**pilot.last_request, **change})
     with pytest.raises(RuntimeError, match="already claimed"):
         pilot.dispatch(request=pilot.last_request)
-    if fault in ("recovery", "pickup-recovery"):
+    if fault in ("recovery", "pickup-recovery", "calibration-recovery"):
         monkeypatch.setattr(firmware, "_git_text", lambda *unused: pilot.commit)
         def blob(repo, ref):
             name = ref.split(":", 1)[1]
@@ -238,11 +279,62 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
         assert firmware.main(["--pi-host", "offline.invalid", "--released-tag", "v1.3.1", *args,
                               "--attended-confirmation", contract.RECOVER_2019]) == 1
         assert pilot.dispatched == [pilot.candidate]
-        clearance = contract.PICKUP_RECOVERY if pickup else contract.PRINT_RECOVERY
+        if calibration:
+            assert firmware.main(["--pi-host", "offline.invalid", "--released-tag", "v1.3.1", *args,
+                                  "--attended-confirmation", contract.PICKUP_RECOVERY]) == 1
+        clearance = contract.CALIBRATION_RECOVERY if calibration else contract.PICKUP_RECOVERY if pickup else contract.PRINT_RECOVERY
         code, _, restored = pilot.attempt(*args, "--attended-confirmation", clearance)
         assert code == 0, restored.get("remote_roundtrip", {}).get("failure", restored)
         assert pilot.dispatched == [pilot.candidate, pilot.release]
         assert restored["remote_roundtrip"]["final_evidence_verified"]
+
+
+@pytest.mark.parametrize("change", ["volume", "trigger", "extra-drop", "unfinished", "image", "early-trigger",
+                                     "missing-stop", "profile", "pressure", "late-pressure", "invalid-counter",
+                                     "late-camera", "park-gripper", "no-park", "rehome", "dispense", "after-park"])
+def test_calibration_rejects_changed_or_unconfirmed_evidence(change):
+    steps = [dict(stage=stage, guard=guard, **fields) for stage, guard, fields in pickup_events(True)]
+    with pytest.raises(ValueError, match="pickup"):
+        contract.check_pickup(steps)
+    rows = {row["stage"]: row for row in steps}
+    measured = rows["calibrated"]
+    capture = measured["guard"]["calibration"]
+    writes = rows["parked"]["guard"]["writes"]
+    if change == "volume":
+        rows["prepared"]["volume_ul"] = 20
+    elif change == "trigger":
+        capture["triggers"] = 0
+    elif change == "extra-drop":
+        capture["droplets"] = capture["triggers"] + 1
+    elif change == "unfinished":
+        capture["finished"] = False
+    elif change == "image":
+        del measured["image_sha256"]
+    elif change == "early-trigger":
+        rows["held"]["guard"]["calibration"]["triggers"] = 1
+    elif change in ("missing-stop", "profile", "pressure"):
+        key = {"missing-stop": "START_READ_CAMERA", "profile": "ENABLE_PRINT_PROFILE", "pressure": "REGULATE_PRESSURE_P"}[change]
+        for stage in ("calibrated", "returned", "parked", "complete"):
+            rows[stage]["guard"]["writes"][key] += 1
+    elif change == "invalid-counter":
+        rows["parked"]["guard"]["calibration"]["finished"] = 1
+    elif change == "late-camera":
+        rows["returned"]["guard"]["writes"]["SET_IMAGE_DROPLETS"] += 1
+    elif change == "late-pressure":
+        for stage in ("returned", "parked", "complete"):
+            rows[stage]["guard"]["writes"]["ABSOLUTE_PRESSURE_R"] = 1
+    elif change == "park-gripper":
+        writes["CLOSE_GRIPPER"] += 1
+    elif change == "no-park":
+        writes["ABSOLUTE_X"] -= 1
+    elif change == "rehome":
+        writes["HOME_Z"] += 1
+    elif change == "dispense":
+        measured["guard"]["writes"]["DISPENSE"] = 1
+    else:
+        rows["complete"]["guard"]["writes"]["ABSOLUTE_X"] += 1
+    with pytest.raises(ValueError):
+        contract.check_pickup(steps, calibration=True)
 
 
 @pytest.mark.parametrize("change", ["wrong-head", "missing-held", "early-unload", "short-write", "no-goodbye",
@@ -297,7 +389,8 @@ def test_regular_login_cannot_use_print_environment_to_open_the_app(monkeypatch)
 
 
 @pytest.mark.parametrize("fault", [None, "stale", "incomplete", "changed", "close-error", "pickup", "pickup-final-fault",
-                                   "pickup-close", "pickup-owner", "pickup-boot", "pickup-state", "pickup-missing", "pickup-busy"])
+                                   "pickup-close", "pickup-owner", "pickup-boot", "pickup-state", "pickup-missing", "pickup-busy",
+                                   "calibration", "calibration-image", "calibration-plan", "calibration-close"])
 def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path, monkeypatch, qapp, fault):
     from PySide6.QtCore import QObject, QTimer, Signal
     from tools import firmware_state
@@ -358,26 +451,41 @@ def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path
         return {"connected": True}
 
     components = SimpleNamespace(controller=object(), view=object())
-    pickup = (fault or "").startswith("pickup")
-    revoke = pickup and fault not in ("pickup", "pickup-final-fault")
+    calibration_run = (fault or "").startswith("calibration")
+    pickup = calibration_run or (fault or "").startswith("pickup")
+    revoke = fault == "calibration-close" or ((fault or "").startswith("pickup") and fault not in ("pickup", "pickup-final-fault"))
     if pickup:
-        def start(app, context, setup, must_stop, record):
+        def start(app, context, setup, must_stop, record, *, calibration):
+            assert calibration == calibration_run
             assert observed == ["admitted", "restricted", "installed"]
             assert context is components and setup.text() == "Load Water96" and not must_stop()
-            for stage, guard, fields in pickup_events():
+            for stage, guard, fields in pickup_events(calibration):
                 components.machine.pickup_evidence = lambda: guard
                 record(stage, **fields)
-                if revoke and stage == "pickup_requested":
+                if revoke and stage == ("held" if calibration else "pickup_requested"):
                     return
+                if stage == "calibrated":
+                    directory = root / "development_runtime/experiments/Calibration"
+                    directory.mkdir()
+                    (directory / "execution_plan.json").touch()
+                    (folder / "droplet.png").write_bytes(b"changed" if fault == "calibration-image" else b"imager frame")
             if fault == "pickup-final-fault":
                 guard["failure"] = "shutdown fault"
             observed.append("returned")
 
-        def restrict(stop):
+        def restrict(stop, *, calibration):
+            assert calibration == calibration_run
             components.machine.dispatch_stopped = stop
             observed.append("restricted")
+
+        def verify(directory, plan_id, head_id, volume_ul):
+            assert observed[-1] == "group exited" and directory.name == "Calibration"
+            assert (plan_id, head_id, volume_ul) == ("Water96", "Water", 200.0)
+            return dict(saved_calibration(), drops_per_well=11) if fault == "calibration-plan" else saved_calibration()
+
         components.machine = SimpleNamespace(restrict_to_pickup=restrict)
         monkeypatch.setitem(sys.modules, "tools.qualification.hil.water96_pickup", SimpleNamespace(install_pickup=start))
+        monkeypatch.setitem(sys.modules, "tools.qualification.hil.water96_calibration", SimpleNamespace(verify_saved=verify))
     monkeypatch.setattr(water96_design, "install_water96", install)
     monkeypatch.setattr(array_status, "snapshot", snapshot)
     monkeypatch.setattr(pass_capture, "attach_capture", attach)
@@ -429,8 +537,15 @@ def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path
                         # A gripper prompt could resume before the owner polls and signals this child.
                         stopped = components.machine.dispatch_stopped
                         assert not stopped()
-                        if fault == "pickup-close":
-                            assert control.hil_request_close(tmp_path, session)["close_requested"]
+                        if fault in ("pickup-close", "calibration-close"):
+                            if calibration_run:
+                                from concurrent.futures import ThreadPoolExecutor
+                                with ThreadPoolExecutor(max_workers=1) as camera:
+                                    assert not camera.submit(stopped).result()
+                                    assert control.hil_request_close(tmp_path, session)["close_requested"]
+                                    assert camera.submit(stopped).result()
+                            else:
+                                assert control.hil_request_close(tmp_path, session)["close_requested"]
                         elif fault == "pickup-busy":
                             db.execute("BEGIN EXCLUSIVE")
                         else:
@@ -463,6 +578,12 @@ def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path
         config = dict(development_store_id=store.store_id, development_machine_data_root=str(root))
         if pickup:
             req.update(action="attended-pickup", attended_confirmation=contract.ATTENDED_PICKUP)
+            if calibration_run:
+                req.update(action="attended-calibration", attended_confirmation=contract.ATTENDED_CALIBRATION)
+                if fault in ("calibration-plan", "calibration-image"):
+                    with pytest.raises(ValueError, match="calibration"):
+                        printing.launch(owner, req, config, state, folder)
+                    return
             if revoke:
                 with pytest.raises(ValueError, match="[Pp]ickup"):
                     printing.launch(owner, req, config, state, folder)
@@ -477,7 +598,9 @@ def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path
             result = printing.launch(owner, req, config, state, folder)
             assert result["status"] == "passed" and "water96" not in result and not trace.exists()
             assert observed == ["admitted", "restricted", "installed", "returned", "sampled", "group exited"]
-            contract.check_pickup(result["steps"])
+            contract.check_pickup(result["steps"], calibration=calibration_run)
+            if calibration_run:
+                assert result["experiment"] == "Calibration"
             return
         if fault:
             reasons = {"stale": "fresh session trace", "incomplete": "incomplete trace",
@@ -494,7 +617,7 @@ def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path
     assert result["water96"]["credits"] == 96
 
 
-@pytest.mark.parametrize("action", ["attended-print", "attended-pickup"])
+@pytest.mark.parametrize("action", ["attended-print", "attended-pickup", "attended-calibration"])
 def test_operator_status_reads_only_matching_open_session(tmp_path, monkeypatch, capsys, action):
     """Exercise the actual SSH payload against an offline journal and an incomplete log."""
     import subprocess

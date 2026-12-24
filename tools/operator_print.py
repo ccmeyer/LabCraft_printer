@@ -10,6 +10,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 
 from tools import hil_pilot_contract as contract, pi_hil_session as hil
@@ -52,7 +53,7 @@ def register(db, session, token, pid, authorization, action="attended-print"):
             child INTEGER NOT NULL, authorization TEXT NOT NULL, claimed INTEGER NOT NULL DEFAULT 0)""")
         db.execute("INSERT INTO operator_print_apps(session,token,owner,child,authorization) VALUES(?,?,?,?,?)",
                    (session, hil.hil_digest([action, token]), os.getpid(), pid, digest(authorization)))
-        if action == "attended-pickup":
+        if action in ("attended-pickup", "attended-calibration"):
             db.execute("""CREATE TABLE IF NOT EXISTS operator_pickup_v1 (
                 session TEXT PRIMARY KEY, steps TEXT NOT NULL)""")
             db.execute("INSERT INTO operator_pickup_v1 VALUES(?, '[]')", (session,))
@@ -81,7 +82,7 @@ def pickup_steps(db, session):
     return []
 
 
-def record_pickup(db, session, stage, guard, **fields):
+def record_pickup(db, session, stage, guard, *, calibration=False, **fields):
     """Commit the shared HIL hold before clicking Load. Only a proven boundary clears it."""
     with db:
         db.execute("BEGIN IMMEDIATE")
@@ -95,13 +96,13 @@ def record_pickup(db, session, stage, guard, **fields):
         steps = pickup_steps(db, session)
         steps.append(dict(stage=stage, boottime_s=now, guard=guard, **fields))
         if stage != "failed":  # Expiry permits only a diagnostic. Never advance or release a hold.
-            contract.check_pickup(steps, complete=False)
+            contract.check_pickup(steps, complete=False, calibration=calibration)
         if stage == "pickup_requested":
             hil._require_rack_clear(db)
             db.execute("""CREATE TABLE IF NOT EXISTS hil_rack_hold_v1 (
                 session TEXT PRIMARY KEY, binding TEXT NOT NULL, clearance TEXT)""")
             db.execute("INSERT INTO hil_rack_hold_v1(session,binding) VALUES(?,?)", (session, row[0]))
-        elif stage in ("returned", "refused"):
+        elif stage in ("parked" if calibration else "returned", "refused"):
             cleared = db.execute("""UPDATE hil_rack_hold_v1 SET clearance=?
                 WHERE session=? AND binding=? AND clearance IS NULL""", (hil.hil_digest(steps), session, row[0]))
             if cleared.rowcount != 1:
@@ -152,9 +153,11 @@ def admit_app(checkout):
             raise ValueError("Expected a one-use owner pipe")
         db_path = hil.hil_control_root() / "sessions.sqlite"
         token = token[:-1].decode("ascii")
+        calibration = action == "attended-calibration"
+        pickup = calibration or action == "attended-pickup"
         with closing(sqlite3.connect(db_path.as_uri() + "?mode=rw", uri=True)) as db:
             cutoff = claim(db, session, token, os.getpid(), parent, auth, action)
-            if action == "attended-pickup":
+            if pickup:
                 binding, = db.execute("SELECT binding FROM sessions WHERE id=?", (session,)).fetchone()
 
         def must_stop():
@@ -162,7 +165,7 @@ def admit_app(checkout):
 
         # The owner selected this new folder and registered the authorization above.
         must_stop.trace_path = auth.parent / WATER_TRACE
-        if action == "attended-pickup":
+        if pickup:
             journal = db_path.stat()
             expected = (binding, hil.hil_boot_id(), cutoff + 600, parent, os.getpid(),
                         hil.hil_digest([action, token]), digest(auth))
@@ -170,18 +173,26 @@ def admit_app(checkout):
             def dispatch_guard(app):
                 # A gripper confirmation can resume synchronously before the owner polls CloseOf.
                 # Recheck at dispatch, never block on a writer or poll on status/idle callbacks.
-                reader = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=0)
-                app.aboutToQuit.connect(reader.close)
+                # Camera GPIO retries and Qt dispatch share the live permit. Serialize
+                # only this short read and close, never hold a lock across hardware I/O.
+                reader = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=0, check_same_thread=False)
+                lock = threading.Lock()
+
+                def close_reader():
+                    with lock:
+                        reader.close()
+                app.aboutToQuit.connect(close_reader)
 
                 def revoked():
                     if must_stop():
                         return True
                     try:
-                        row = reader.execute("""SELECT s.binding,s.boot,s.expires,a.owner,a.child,a.token,a.authorization
-                            FROM sessions s JOIN operator_print_apps a ON a.session=s.id
-                            JOIN operator_pickup_v1 p ON p.session=s.id
-                            WHERE s.id=? AND s.state='open' AND s.close_requested=0 AND a.claimed=1""",
-                            (session,)).fetchone()
+                        with lock:
+                            row = reader.execute("""SELECT s.binding,s.boot,s.expires,a.owner,a.child,a.token,a.authorization
+                                FROM sessions s JOIN operator_print_apps a ON a.session=s.id
+                                JOIN operator_pickup_v1 p ON p.session=s.id
+                                WHERE s.id=? AND s.state='open' AND s.close_requested=0 AND a.claimed=1""",
+                                (session,)).fetchone()
                         if row != expected or os.getppid() != parent or not os.path.samestat(journal, db_path.stat()):
                             request_stop()
                     except (OSError, sqlite3.Error):
@@ -191,9 +202,10 @@ def admit_app(checkout):
 
             def record(stage, guard, **fields):
                 with closing(sqlite3.connect(db_path.as_uri() + "?mode=rw", uri=True, timeout=.25)) as db:
-                    record_pickup(db, session, stage, guard, **fields)
+                    record_pickup(db, session, stage, guard, calibration=calibration, **fields)
             must_stop.record_pickup = record
             must_stop.dispatch_guard = dispatch_guard
+            must_stop.calibration = calibration
         return must_stop
     except Exception as exc:
         raise hil.HilMachineBusy(f"Operator app refused: {exc}") from exc
@@ -222,7 +234,7 @@ def watch_app_session(app, components, must_stop):
     from PySide6.QtCore import QTimer
     pickup = getattr(must_stop, "record_pickup", None)
     if pickup:
-        components.machine.restrict_to_pickup(must_stop.dispatch_guard(app))
+        components.machine.restrict_to_pickup(must_stop.dispatch_guard(app), calibration=must_stop.calibration)
     timer = QTimer(app)
     def check():
         if must_stop():
@@ -251,7 +263,7 @@ def watch_app_session(app, components, must_stop):
                     pickup(stage, components.machine.pickup_evidence(), **fields)
                 last_step = stage
 
-            install_pickup(app, components, setup, must_stop, record)
+            install_pickup(app, components, setup, must_stop, record, calibration=must_stop.calibration)
         else:
             trace = must_stop.trace_path
             partial = trace.with_suffix(".partial")
@@ -353,17 +365,38 @@ def completed_experiment(experiments, existing):
     return completed[0]
 
 
+def calibrated_experiment(experiments, existing, steps, image):
+    """Reopen the one new prepared experiment after the admitted window has closed."""
+    from tools.qualification.hil.water96_calibration import verify_saved
+    candidates = [path for path in set(experiments.iterdir()) - existing
+                  if (path / "execution_plan.json").is_file()]
+    if len(candidates) != 1 or candidates[0].resolve() != candidates[0]:
+        raise ValueError("Expected one new calibration experiment")
+    measured = next(row for row in steps if row["stage"] == "calibrated")
+    if (not image.is_file() or image.resolve() != image or image.stat().st_size == 0
+            or digest(image) != measured["image_sha256"]):
+        raise ValueError("Missing or changed imager calibration frame")
+    saved = verify_saved(candidates[0], measured["plan_id"], measured["head_id"], measured["volume_ul"])
+    fields = ("stock_id", "calibration_id", "measured_nl", "effective_nl", "drops_per_well", "plan_sha256")
+    if saved != {key: measured[key] for key in fields}:
+        raise ValueError("Saved calibration differs from the admitted measurement")
+    return candidates[0].name
+
+
 def launch(owner, request, config, state, folder):
     from DevelopmentHardwareAuthorization import create_authorization, ATTENDED_CONFIRMATION, CLEAR_ENVELOPE_CONFIRMATION
     from tools import firmware_state
     root = Path(config["development_machine_data_root"])
     repo = Path(request["development_repo"])
     action = request["action"]
-    pickup = action == "attended-pickup"
+    calibration = action == "attended-calibration"
     if (repo != CHECKOUT or config["development_store_id"] != PRINT_STORE or action not in contract.WATER96_ACTIONS
             or request["attended_confirmation"] != contract.ATTENDED_FIXTURES[action][1] or owner.closing()):
         raise ValueError("Unexpected operator app grant")
     trace = folder / WATER_TRACE
+    image = folder / "droplet.png"
+    if calibration and (image.exists() or image.is_symlink()):
+        raise ValueError("Calibration requires a fresh image")
     if any(path.exists() or path.is_symlink() for path in (trace, trace.with_suffix(".partial"))):
         raise ValueError("Water96 requires a fresh session trace")
     settings = geometry(root)
@@ -412,14 +445,17 @@ def launch(owner, request, config, state, folder):
                 stop_group(child)
             except OSError as exc:
                 raise AppCleanupUnverified("Unable to verify app group exit") from exc
-    if pickup:
+    if calibration or action == "attended-pickup":
         steps = pickup_steps(owner.conn, owner.id)
         if steps and steps[-1]["stage"] in ("refused", "failed"):
             raise ValueError(f"Pickup stopped: {steps[-1]['reason']}")
-        contract.check_pickup(steps)
+        contract.check_pickup(steps, calibration=calibration)
         hil._require_rack_clear(owner.conn)
-        return dict(status="passed", pid=child.pid, log_path=str(log_path), log_sha256=digest(log_path),
-                    store_id=PRINT_STORE, fixture_sha256=settings, steps=steps)
+        result = dict(status="passed", pid=child.pid, log_path=str(log_path), log_sha256=digest(log_path),
+                      store_id=PRINT_STORE, fixture_sha256=settings, steps=steps)
+        if calibration:
+            result["experiment"] = calibrated_experiment(experiments, existing, steps, image)
+        return result
     # Reopen the completed experiment only after the owned process group has exited.
     from tools.qualification.hil.water96_replay import replay_water96
     if not trace.is_file() or trace.with_suffix(".partial").exists():

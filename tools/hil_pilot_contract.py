@@ -37,7 +37,8 @@ RECOVER_2019 = "I confirm LC-001 is stationary with Z supported and motor power 
 ATTENDED_2019 = "I authorize one attended Production 2019 on inhibited LC-001"
 ATTENDED_PRINT = "I authorize one attended printer head calibration and full array on LC-001"
 ATTENDED_PICKUP = "I authorize one attended Water96 setup, slot 1 pickup and return without dispensing on LC-001"
-WATER96_ACTIONS = ("attended-print", "attended-pickup")
+ATTENDED_CALIBRATION = "I authorize one attended slot 1 Water96 pickup with 200 uL, imager calibration only, return and park without array printing on LC-001"
+WATER96_ACTIONS = ("attended-print", "attended-pickup", "attended-calibration")
 # Water96 uses the tracked Production build from 2e30cb53. The grant also binds the exact app HEAD.
 PRINT_IMAGE = "ca226aafe54094f5095d28a4edf03cb4d195c02e604c0d8e9c47d669f7822da9"
 PRINT_CHECKOUT = "/home/labcraft/LabCraft_printer-dev"
@@ -45,6 +46,7 @@ PRINT_PYTHON = "/home/labcraft/LabCraft_printer/env/bin/python"
 PRINT_BINDING = "/home/labcraft/.config/LabCraft/operator-print-fe439433.json"
 PRINT_RECOVERY = "I confirm the head is unloaded, LC-001 is vented and stationary, Z is safe and motor power is inhibited for release recovery"
 PICKUP_RECOVERY = "I confirm the Water head is back in slot 1, the gripper is empty and clear, LC-001 is vented and stationary, Z is safe and motor power is inhibited for release recovery"
+CALIBRATION_RECOVERY = "I confirm calibration has stopped, the Water head is in slot 1, the gripper is empty and clear, LC-001 is vented and stationary, Z is safe and motor power is inhibited for release recovery"
 ATTENDED_2002 = "I authorize one attended head-free 2002 on LC-001"
 ATTENDED_2104 = "I authorize one attended open-air 2104 on LC-001"
 LC001_UART = "/dev/ttyAMA0"
@@ -259,6 +261,7 @@ ATTENDED_FIXTURES = {
     "attended-regulators": ("attended_regulators_id", ATTENDED_REGULATORS),
     "attended-print": ("attended_print_id", ATTENDED_PRINT),
     "attended-pickup": ("attended_pickup_id", ATTENDED_PICKUP),
+    "attended-calibration": ("attended_calibration_id", ATTENDED_CALIBRATION),
     "attended-2002": ("attended_2002_id", ATTENDED_2002),
     "attended-2019": ("attended_2019_id", ATTENDED_2019),
     "attended-2104": ("attended_2104_id", ATTENDED_2104),
@@ -302,39 +305,82 @@ def check_print_binding(request, image, release_commit, release_image):
 
 
 PICKUP_STEPS = ["homed", "prepared", "pickup_requested", "held", "returned", "complete"]
+CALIBRATION_STEPS = [*PICKUP_STEPS[:4], "calibrated", "returned", "parked", "complete"]
 PICKUP_HOME = {"HELLO", "ENABLE_MOTORS", "HOME_Z", "HOME_XY", "HOME_PR_BOTH"}
 PICKUP_RACK = {"OPEN_GRIPPER", "CLOSE_GRIPPER", "ABSOLUTE_X", "ABSOLUTE_Y", "ABSOLUTE_Z", "ABSOLUTE_XY"}
+CALIBRATION_PAIRS = (
+    ("START_READ_CAMERA", "STOP_READ_CAMERA"),
+    ("ENABLE_PRINT_PROFILE", "DISABLE_PRINT_PROFILE"),
+    ("REGULATE_PRESSURE_P", "DEREGULATE_PRESSURE_P"),
+    ("REGULATE_PRESSURE_R", "DEREGULATE_PRESSURE_R"),
+)
+CALIBRATION_COMMANDS = {
+    "SET_WIDTH_F", "SET_DELAY_F", "SET_IMAGE_DROPLETS",
+    "SET_WIDTH_P", "SET_WIDTH_R", "ABSOLUTE_PRESSURE_P", "ABSOLUTE_PRESSURE_R",
+    "CLOSE_GRIPPER", "WAIT", "RELATIVE_X", "RELATIVE_Y", "RELATIVE_Z", "RELATIVE_XY",
+}.union(*CALIBRATION_PAIRS)
 
 
-def check_pickup(steps, *, complete=True):
+def _check_imager_measurement(row, capture):
+    if (capture.get("finished") is not True or not 0 < capture["droplets"] <= capture["triggers"]
+            or row.get("simulated") is not False
+            or not all(isinstance(row.get(k), str) and row[k].strip() for k in ("stock_id", "calibration_id"))
+            or not all(isinstance(row.get(k), str) and re.fullmatch(r"[0-9a-f]{64}", row[k])
+                       for k in ("image_sha256", "plan_sha256"))
+            or not all(type(row.get(k)) in (float, int) and math.isfinite(row[k]) and row[k] > 0
+                       for k in ("measured_nl", "effective_nl"))
+            or type(row.get("drops_per_well")) is not int or row["drops_per_well"] <= 0):
+        raise ValueError("Missing physical imager calibration evidence")
+
+
+def check_pickup(steps, *, complete=True, calibration=False):
     """Validate the same ordered observations at the operator window and both supervisors."""
     if not isinstance(steps, list) or not steps or not all(isinstance(row, dict) for row in steps):
         raise ValueError("Missing pickup evidence")
     stages = [row.get("stage") for row in steps]
+    expected = CALIBRATION_STEPS if calibration else PICKUP_STEPS
     if not complete and stages == PICKUP_STEPS[:3] + ["refused"]:
         if not steps[-1].get("reason"):
             raise ValueError("Missing pickup refusal reason")
-    elif stages != (PICKUP_STEPS if complete else PICKUP_STEPS[:len(stages)]):
+    elif stages != (expected if complete else expected[:len(stages)]):
         raise ValueError("Missing or reordered pickup decision")
     assignment = None
     previous = {}
+    capture = None
     for row in steps:
         stage = row["stage"]
-        if stage in PICKUP_STEPS[1:5]:
+        if stage in expected[1:-1]:
             identity = (row.get("plan_id"), row.get("head_id"), row.get("slot"), row.get("volume_ul"))
             plan, head, slot, volume = identity
             if (not all(isinstance(v, str) and v.strip() for v in (plan, head))
                     or type(slot) is not int or slot != 1 or type(volume) not in (float, int)
-                    or not math.isfinite(volume) or volume <= 0 or (assignment and assignment != identity)):
+                    or not math.isfinite(volume) or volume <= 0 or (calibration and volume != 200)
+                    or (assignment and assignment != identity)):
                 raise ValueError("Pickup assignment or volume changed")
             assignment = identity
         guard = row.get("guard")
-        if not isinstance(guard, dict) or guard.get("failure", True) is not None:
+        if (not isinstance(guard, dict) or guard.get("failure", True) is not None
+                or ("calibration" in guard) != calibration):
             raise ValueError("Missing or failed pickup command guard")
         writes = guard.get("writes")
-        settled = ["load", "unload"] if stage in ("returned", "complete") else ["load"] if stage == "held" else []
+        settled = (["load", "unload"] if stage in ("returned", "parked", "complete")
+                   else ["load"] if stage in ("held", "calibrated") else [])
         required = PICKUP_HOME | ({"OPEN_GRIPPER", "CLOSE_GRIPPER"} if settled else set())
         allowed = PICKUP_HOME | (PICKUP_RACK if settled else set())
+        if calibration:
+            counts = guard["calibration"]
+            if (not isinstance(counts, dict) or type(counts.get("finished")) is not bool
+                    or not all(type(counts.get(k)) is int for k in ("triggers", "droplets"))):
+                raise ValueError("Invalid calibration counters")
+            if stage == "calibrated":
+                _check_imager_measurement(row, counts)
+                capture = counts
+            if counts != (capture or dict(triggers=0, droplets=0, finished=False)):
+                raise ValueError("Calibration capture occurred outside the confirmed grip")
+            if capture:
+                allowed.update(CALIBRATION_COMMANDS)
+                required.add("SET_IMAGE_DROPLETS")
+                required.update(*CALIBRATION_PAIRS)
         if stage == "complete":
             required.add("GOODBYE")
             allowed.add("GOODBYE")
@@ -342,6 +388,18 @@ def check_pickup(steps, *, complete=True):
                 or not all(type(n) is int and n > 0 for n in writes.values())
                 or any(writes.get(k, 0) < n for k, n in previous.items())):
             raise ValueError("Unverified pickup commands or withdrawal")
+        if calibration and previous:
+            changed = {k for k, count in writes.items() if count != previous.get(k)}
+            if changed & PICKUP_HOME:
+                raise ValueError("Unexpected reconnect, enable or repeated Home")
+            if stage == "calibrated" and any(writes[start] != writes[stop] for start, stop in CALIBRATION_PAIRS):
+                raise ValueError("Unclosed camera, regulator or print profile")
+            if stage == "returned" and not changed <= PICKUP_RACK:
+                raise ValueError("Unexpected calibration command during return")
+            if stage == "parked" and (not changed or not changed <= PICKUP_RACK - {"OPEN_GRIPPER", "CLOSE_GRIPPER"}):
+                raise ValueError("Expected only park movement after return")
+            if stage == "complete" and changed != {"GOODBYE"}:
+                raise ValueError("Expected shutdown after park")
         previous = writes
 
 
