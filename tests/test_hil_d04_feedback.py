@@ -1,5 +1,6 @@
 """One status-driven Water run through the guarded app, independent serial peer and journal."""
 from contextlib import closing
+from dataclasses import replace
 import sqlite3
 from time import monotonic, sleep
 from types import SimpleNamespace
@@ -8,6 +9,7 @@ import pytest
 from PySide6.QtCore import QObject
 
 import Machine_FreeRTOS as mcu
+from test_hil_d04 import bounds, journey, machine, profile, rack_run, _ack, _frame, _outcome, _tlv
 from test_hil_d04_development import configured, prepare, image, clock, Bench, archive, contact, answer
 from tools.qualification.hil import d05_history
 from tools.qualification.hil import array_observer as obs, d04_attended, d04_development, d04_simulation
@@ -20,6 +22,53 @@ def feedback_peer(app, tmp_path):
     trace = obs.Observer()
     probe = obs.HistoryProbe(QObject(), store, stream, trace)
     return WaterRun(app, trace, probe)
+
+
+def test_d04_status_during_progress_save(journey):
+    """Split the A1 terminal burst into two reads around the durable save."""
+    from tools.qualification.hil import array_replay, d04_replay
+
+    route, events, reopened = journey
+    i = next(i for i, event in enumerate(events) if event.kind == "saving")
+    first, depth, second, position, saving, credit, saved = events[i-4:i+3]
+    assert [e.kind for e in events[i-4:i+3]] == [
+        "read", "delivery", "read", "delivery", "saving", "credit", "saved"]
+    burst = first.value[0] + second.value[0]
+    end = burst[1] + 4
+    start = events[:i-4] + [replace(first, value=(burst[:end], 0)), depth]
+    at = (credit.at + saved.at) // 2
+    read = obs.Event(at, "read", (burst[end:], 0))
+    delivered = replace(position, at=saved.at, value=(*position.value[:2], at))
+    finish = [saved, delivered] + events[i+3:]
+    trace = start + [saving, credit, read] + finish
+    with pytest.raises(ValueError, match="unread evidence at saved"):
+        first_delivery = replace(depth, value=(route.recipe.generation, 1, depth.value[2]))
+        list(array_replay._traffic([start[-2], first_delivery, saving, credit, read, saved], route.recipe))
+    report = d04_replay.assess(route, trace, reopened)
+    assert [w["receipt_count"] for w in report["printing"]["wells"]] == [1, 2, 2, 2]
+    assert not report["admitted"] and not report["physical_qualification"]
+
+    def reject(changed, reason):
+        with pytest.raises(ValueError, match=reason):
+            list(array_replay._traffic(start + changed, route.recipe, report_split=True))
+
+    reject([replace(read, at=saving.at), saving, credit] + finish, "unread evidence at saving")
+    reject([saving, replace(read, at=credit.at), credit] + finish, "unread evidence at credit")
+    reject([saving, credit, read, saved], "Undelivered array evidence")
+    reject([saving, credit, read, saved] + events[i+3:], "Wrong reader snapshot")
+    late = at + 2_500_000_000
+    reject([saving, credit, read, saved, replace(delivered, at=late, value=(*position.value[:2], late))],
+           "Serial silence")
+    raw = read.value[0]
+    fields = mcu.parse_tlvs(raw[3:-2])
+    fields.pop(mcu.TAG_DISPENSE_RESULT)
+    body = raw[2:3] + b"".join(_tlv(tag, value) for tag, value in fields.items())
+    seq = mcu.parse_tlv_payload(raw[3:-2])["Current_command"]
+    other = _outcome(session=route.recipe.session, seq=seq, requested=9, counts=(9,) * 4)
+    changed = _frame(body + _tlv(mcu.TAG_DISPENSE_RESULT, other))
+    for value in ((raw[:-1], 0), (raw + raw[:1], 0), (raw, 1), (_ack(mcu.CMD_QUEUE_ACK, seq), 0),
+                  (_frame(body), 0), (changed, 0)):
+        reject([saving, credit, replace(read, value=value)] + finish, "unread evidence at saved")
 
 
 def assert_resumed_at_b1(child, fault):
