@@ -7,6 +7,43 @@ focused tests one owner. Keep the before and after checks comparable.
 
 ## Extracted components
 
+### Experiment dialogs
+
+[experiment_design_dialogs.py](../FreeRTOS-interface/experiment_design_dialogs.py)
+owns additional conditions and reaction preview. The editor applies accepted
+conditions and decides whether a design can be reused. [stock_prep_dialog.py](../FreeRTOS-interface/stock_prep_dialog.py)
+owns the stock calculator and its save prompts. `View` still constructs all
+three dialogs. Use the Qt tests for [accept and cancel](../tests/test_experiment_design_additional_conditions_ui.py),
+[current and stale previews](../tests/test_experiment_reaction_preview_export.py)
+and [save failure choices](../tests/test_stock_prep_dialog.py). The standard
+editor creation workflow does not open these dialogs.
+
+### Stocks and reactions
+
+[StockSolutions.py](../FreeRTOS-interface/StockSolutions.py) owns stock
+lookup, printing modes and display formatting. [Reactions.py](../FreeRTOS-interface/Reactions.py)
+owns assignments and per-stock droplet progress. `Model` still exports
+the original names. Check [stock identity](../tests/test_stock_solutions.py)
+and [progress preservation](../tests/test_reaction_collection.py) directly.
+Both modules participate in [stock exchange](../tests/system/test_virtual_workflow_multi_stock_composed.py).
+Use [stop and resume](../tests/system/test_virtual_workflow_soft_stop_composed.py)
+for progress and [mixed mode](../tests/system/test_virtual_workflow_mixed_mode_composed.py)
+for droplet and stream settings. The mixed preview has one row per well in
+execution plan order, sorted by well ID.
+
+**Known edge case.** Adding a duplicate reaction ID preserves the original
+entry. `ReactionCollection.add_reaction` references a missing `reaction.name`
+while formatting the error and raises `AttributeError` instead of `ValueError`.
+
+### Stream weighing
+
+[StreamWeighing.py](../FreeRTOS-interface/CalibrationClasses/StreamWeighing.py)
+owns the optional balance controls and mass entry dialog. The imaging dialog
+owns their lifetime and the controller handles the device. Check [opt-in,
+cancel and manual fallback](../tests/test_stream_gravimetric_balance_integration.py)
+and [capture and reopening](../tests/test_stream_gravimetric_capture.py) in
+Qt. The mixed print workflow does not exercise the balance controls.
+
 ### Reaction well selection
 
 [well_selection.py](../FreeRTOS-interface/well_selection.py) owns the grid,
@@ -157,18 +194,18 @@ the reliability release, firmware, shared printers and live data.
 
 ## Remaining responsibilities
 
-The M12 inventory counts source lines and top-level Python class declarations
+The M13 inventory counts source lines and top-level Python class declarations
 in the six large application modules. Each class appears once below. Use
 these counts to locate responsibilities. Estimate effort from dependencies
 and the checks needed to verify behavior.
 
 | Module | Lines | Classes | Next decision |
 | --- | ---: | ---: | --- |
-| [View.py](../FreeRTOS-interface/View.py) | 18,314 | 34 | Keep window lifecycle and application wiring here. |
+| [View.py](../FreeRTOS-interface/View.py) | 17,548 | 31 | Keep window lifecycle and application wiring here. |
 | [Controller.py](../FreeRTOS-interface/Controller.py) | 15,469 | 4 | Extract independent rules. Keep command and state transitions together. |
-| [Model.py](../FreeRTOS-interface/Model.py) | 26,601 | 29 | Inspect solver inputs while preserving data and execution identities. |
+| [Model.py](../FreeRTOS-interface/Model.py) | 26,202 | 24 | Inspect solver inputs while preserving data and execution identities. |
 | [Machine_FreeRTOS.py](../FreeRTOS-interface/Machine_FreeRTOS.py) | 10,466 | 13 | Characterize transport and camera lifetimes before splitting them. |
-| [CalibrationClasses/View.py](../FreeRTOS-interface/CalibrationClasses/View.py) | 17,418 | 11 | Keep selection and application wiring together. Check [refresh behavior](#calibration-results). |
+| [CalibrationClasses/View.py](../FreeRTOS-interface/CalibrationClasses/View.py) | 16,665 | 9 | Keep selection and application wiring together. Check [refresh behavior](#calibration-results). |
 | [CalibrationClasses/Model.py](../FreeRTOS-interface/CalibrationClasses/Model.py) | 41,327 | 22 | Keep process orchestration separate from storage and analysis work. |
 
 **Move** means existing behavior can follow its dependencies into a module.
@@ -183,7 +220,7 @@ ownership needs a separate design decision and failure-path evidence.
 | Configuration review | `ConfigurationHistoryWindow`, `ConfigurationChangePreviewDialog`, `ControlledCalibrationPromotionDialog`, `LocationVerificationDialog` | Inspect proposal identity, rejection and transaction boundaries. |
 | Calibration and motion | `BaseCalibrationDialog`, `PlateCalibrationDialog`, `RackCalibrationDialog`, `OpticsCalibrationApproachWizardDialog`, `PressurePlotBox`, `SpeedProfilesTab`, `PreprogrammedSequencesTab` | Keep session ownership and movement interlocks. Check cancellation and camera cleanup before a split. |
 | Plate | `WellPlateWidget` | Keep the tracked calibration write site with the plate widget. |
-| Experiment editing and optimization | `ExperimentDesignDialog`, `ExperimentTaskListWidget`, `ExperimentImportWizard`, `AdditionalConditionsDialog`, `StockPrepDialog`, `ReactionPreviewDialog`, `EditableCopyNameDialog`, `_AsyncOptimizationUi`, `_OptimizationProgress`, `_DesignEditGuard`, `_BusyUiContext`, `_NoElideTableItemDelegate` | Keep asynchronous jobs, edit locks and save/reload together until cancellation and stale results are covered. |
+| Experiment editing and optimization | `ExperimentDesignDialog`, `ExperimentTaskListWidget`, `ExperimentImportWizard`, `EditableCopyNameDialog`, `_AsyncOptimizationUi`, `_OptimizationProgress`, `_DesignEditGuard`, `_BusyUiContext`, `_NoElideTableItemDelegate` | Keep asynchronous jobs, edit locks and save/reload together until cancellation and stale results are covered. |
 
 ### Controller
 
@@ -210,7 +247,7 @@ the operator sees, and the smoke and two-stock workflows for integration.
 | Design and planning | `ExperimentModel`, `FactorSpec`, `OptionSpec`, `AdditionalConditionSpec`, `SingleStockPlan`, `TwoStockPlan`, `_PlanResolutionScore`, `_PlanAccuracyScore`, `_StockAllocationDeadlineReached`, `_StockAllocationWorkLimitReached` | Inspect solver inputs and results separately. Keep deadlines, normalization and actual enumeration with their callers. |
 | Execution | `_AuthoritativeFileIdentity`, `_AuthoritativeRuntimeProjection`, `_SameSessionRackSnapshot`, `_ActiveAuthoritativeExecutionSession`, `_AuthoritativePrintPreflight` | Keep authoritative identity, saved progress, restart and interruption reconciliation together. |
 | Composition, machine and locations | `Model`, `MachineModel`, `LocationModel` | Keep signal routing and verified configuration writes intact. |
-| Inventory and plate | `RackModel`, `Slot`, `PrinterHead`, `PrinterHeadManager`, `WellPlate`, `Well`, `Reagent`, `StockSolution`, `StockSolutionManager`, `ReactionCollection`, `ReactionComposition` | Inspect object identity and copy isolation before separating value objects from mutable inventory. |
+| Inventory and plate | `RackModel`, `Slot`, `PrinterHead`, `PrinterHeadManager`, `WellPlate`, `Well` | Preserve stock and reaction references when updating inventory and wells. |
 
 ### Machine and transport
 
@@ -225,7 +262,7 @@ the operator sees, and the smoke and two-stock workflows for integration.
 | Responsibility | Classes | Disposition |
 | --- | --- | --- |
 | Prompts and interventions | `PrinterHeadRecoveryDialog`, `ManualRefuelCheckDialog`, `PrinterHeadCleaningDialog`, `RackCalibrationFixDialog`, `CalibrationVerdictDialog` | Inspect refusal paths and session ownership. Preserve the rack writer inventory. |
-| Imaging, weighing and exports | `DropletImagingDialog`, `RefuelCameraWindow`, `NozzlePositionDatasetCaptureWindow`, `StreamCaptureMassEntryDialog`, `ExperimentalBalanceConnectionGroup`, `_CalibrationRecordExportWorker` | Keep device and worker lifetimes intact. Separate display from applying results before moving controls. |
+| Imaging and exports | `DropletImagingDialog`, `RefuelCameraWindow`, `NozzlePositionDatasetCaptureWindow`, `_CalibrationRecordExportWorker` | Keep device and worker lifetimes intact. Separate display from applying results before moving controls. |
 
 ### Calibration model
 
