@@ -1,5 +1,6 @@
 """Exercise the restricted Qt actions against the real queue and a memory-only port."""
 
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -49,6 +50,7 @@ def at_imager(rig, monkeypatch):
     b._on_hello_ack({"capabilities": mfr.REQUIRED_TRANSPORT_CAPS | mfr.TRANSPORT_CAP_REGULATOR_MOTION})
     t.status(t.last)
     home(t)
+    t.head.current_volume = 200.0
     t.assignment = dict(plan_id=t.c.model.experiment_model.get_execution_plan_snapshot().plan_id,
                         head_id=t.head.printer_head_id, slot=1, volume_ul=200.0)
     t.rows = [dict(stage="homed", guard=b.pickup_evidence())]
@@ -118,6 +120,35 @@ def test_revocation_between_camera_attempts_blocks_gpio(at_imager):
         trigger()
     assert at_imager.b.droplet_camera._trig_line.values == [1, 0]
     assert at_imager.b.pickup_evidence()["calibration"]["droplets"] == 1
+
+
+def test_stop_during_pressure_band_cancels_remaining_imaging(at_imager, tmp_path, monkeypatch):
+    from test_stream_gravimetric_capture import (
+        _make_manager, _start_droplet_calibration_sequence_with_gripper_refresh,
+    )
+
+    t = at_imager
+    trigger = start_capture(t)
+    trigger()
+    _, manager = _make_manager(tmp_path)
+    t.c.model.calibration_manager = manager
+    monkeypatch.setattr(manager, "start_calibration_queue", Mock())
+    _start_droplet_calibration_sequence_with_gripper_refresh(manager)
+    manager.calibration_queue = list(manager.DROPLET_CALIBRATION_SEQUENCE_QUEUE[-2:])
+    # A band already found can complete gracefully and advance the queue.
+    process = SimpleNamespace(requestGracefulStop=Mock(), stop=Mock())
+    manager.activeCalibration = process
+    t.c.cancel_pending_droplet_capture = Mock()
+    t.c.stop_calibration()
+    process.requestGracefulStop.assert_not_called()
+    process.stop.assert_called_once()
+    assert manager.activeCalibration is None and not manager.calibration_queue
+    assert not manager.has_open_droplet_calibration_sequence()
+    t.c.cancel_pending_droplet_capture.assert_called_once_with(
+        "calibration_stop", emit_capture_failed=False, recover=False)
+    with pytest.raises(RuntimeError, match="calibration_stop"):
+        trigger()
+    assert t.b.droplet_camera._trig_line.values == [1, 0]
 
 
 def test_cancel_idle_gripper_during_imaging_cannot_resume(at_imager, qapp):

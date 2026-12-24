@@ -243,6 +243,7 @@ def test_calibration_uses_supplied_volume_and_parks_after_verified_return(rack_a
     ctx, controls, errors = rack_app
     controls.disconnect()
     actions, records, prompts, closed, pressed = [], [], [], [], []
+    cleanup = []
     guarded = _guarded_controls(ctx, qtbot, actions, fault)
     view, model = ctx.view, ctx.model
     monkeypatch.setattr(ctx.app, "quit", lambda: closed.append(True))
@@ -271,7 +272,15 @@ def test_calibration_uses_supplied_volume_and_parks_after_verified_return(rack_a
         session.tick()
         if fault == "changed head":
             session.head.printer_head_id = "other"
-            yield
+            try:
+                yield
+            finally:
+                # Production interruption emits a synchronous, OK-only warning.
+                cleanup.append(records[-1][0])
+                warning = QMessageBox(QMessageBox.Warning, "Calibration Error", "Interrupted", QMessageBox.Ok, view)
+                QTimer.singleShot(0, lambda: qtbot.mouseClick(warning.button(QMessageBox.Ok), Qt.LeftButton))
+                QTimer.singleShot(1000, warning.reject)
+                cleanup.append(warning.exec())
         # The hardware sweep locks the plan before any results are applied.
         session.awaiting_calibration_lock = True
         session.experiment.lock_execution_plan("printing_started" if fault == "wrong lock" else "calibration_started")
@@ -331,6 +340,8 @@ def test_calibration_uses_supplied_volume_and_parks_after_verified_return(rack_a
         assert "park" not in actions
         if fault in ("changed head", "wrong lock"):
             assert "unload" not in actions and "calibrated" not in stages
+            if fault == "changed head":
+                assert cleanup == ["failed", QMessageBox.Ok]
             if fault == "wrong lock":
                 assert "Unexpected calibration lock" in stages["failed"]["reason"]
         elif fault == "unsafe return":

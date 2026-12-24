@@ -92,6 +92,11 @@ class _Pickup(QObject):
         window = widget.window()
         if window is self.gripper_prompt:
             return False
+        if (not self.timer.isActive() and isinstance(window, QMessageBox)
+                and window.windowTitle() == "Calibration Error" and window.icon() == QMessageBox.Warning
+                and window.standardButtons() == QMessageBox.Ok and widget is window.button(QMessageBox.Ok)):
+            # Interrupting the imager can report its error in a nested event loop.
+            return False
         if (isinstance(window, QMessageBox) and isinstance(widget, QPushButton)
                 and window.standardButton(widget) in (QMessageBox.Cancel, QMessageBox.Abort, QMessageBox.No)):
             return False
@@ -158,18 +163,21 @@ class _Pickup(QObject):
                     reason += f". Stop unverified. {failure}"
             if self.dialog:
                 self.dialog.reject()
-            try:
-                self.steps.close()
-            except Exception as failure:
-                reason += f". Cleanup unverified. {failure}"
-            if not self.custody:
-                self.app.removeEventFilter(self)
-            self.view.statusBar().showMessage(
-                f"Water96 automation stopped. Verify motion and clearance. {reason}")
+            # Imager cleanup can itself open a modal warning. Preserve the first
+            # failure and the outstanding hold before entering that event loop.
             try:
                 self.record("failed", reason=reason)
             except Exception as failure:
                 print(f"Water96 failure could not be saved. {failure}", flush=True)
+            try:
+                self.steps.close()
+            except Exception as failure:
+                reason += f". Cleanup unverified. {failure}"
+                print(reason, flush=True)
+            if not self.custody:
+                self.app.removeEventFilter(self)
+            self.view.statusBar().showMessage(
+                f"Water96 automation stopped. Verify motion and clearance. {reason}")
         finally:
             self.advancing = False
 

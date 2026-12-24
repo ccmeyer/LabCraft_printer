@@ -14887,6 +14887,14 @@ class Controller(QObject):
         self.model.calibration_manager.add_all_calibrations_to_queue()
 
     def stop_calibration(self):
+        if getattr(getattr(self, "machine", None), "pickup_restricted", False) is True:
+            # A graceful pressure-band finish can schedule the next process.
+            # Revoke the wire and trigger first, then discard the entire queue.
+            try:
+                self.machine.stop_pickup("calibration_stop")
+            finally:
+                self._on_droplet_calibration_workflow_interrupted({"reason": "calibration_stop"})
+            return
         # Tell the Model to stop the calibration.
         self.cancel_pending_droplet_capture("calibration_stop", emit_capture_failed=True, recover=True)
         self.model.calibration_manager.stop()
