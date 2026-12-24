@@ -2247,7 +2247,12 @@ def _execution_preflight_safeguard_body(runtime: JourneyRuntime) -> None:
     observed = ExpectedSafeguardOutcome(
         outcome_kind=case.expected.outcome_kind,
         classification=case.expected.classification,
-        code=case.expected.code,
+        code=(
+            str(ui["code"])
+            if case.case_id in {
+                "active_execution_edit_rejected", "progressed_stock_recalibration_rejected",
+            } else case.expected.code
+        ),
         message=str(ui["message"]),
         ui_surface=case.expected.ui_surface,
         ui_title=ui.get("title"),
@@ -3481,7 +3486,12 @@ def _m13_run_preflight_rejection(
     observed = ExpectedSafeguardOutcome(
         outcome_kind=case.expected.outcome_kind,
         classification=case.expected.classification,
-        code=case.expected.code,
+        code=(
+            str(ui["code"])
+            if case.case_id in {
+                "active_execution_edit_rejected", "progressed_stock_recalibration_rejected",
+            } else case.expected.code
+        ),
         message=str(ui["message"]),
         ui_surface=case.expected.ui_surface,
         ui_title=ui.get("title"),

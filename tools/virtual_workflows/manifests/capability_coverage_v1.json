@@ -1320,7 +1320,7 @@
         "id": "execution_preflight_safeguards_v1",
         "case_count": 17,
         "case_ids": ["calibration_head_mode_cancelled", "calibration_pulse_profile_cancelled", "start_missing_applied_calibration_cancelled", "start_stale_design_volume_cancelled", "start_pulse_width_mismatch_cancelled", "start_pressure_mismatch_cancelled", "wrong_stock_calibration_binding_rejected", "wrong_printer_head_calibration_binding_rejected", "reordered_stock_rows_keyed_valid", "regenerated_design_stale_calibration_rejected", "inspected_not_activated_start_rejected", "invalid_activation_rejected", "active_execution_edit_rejected", "progressed_stock_recalibration_rejected", "start_while_active_rejected", "resume_at_invalid_boundary_rejected", "head_exchange_at_invalid_boundary_rejected"],
-        "catalog_sha256": "40402ed3ac390b4c642e2328c1ff41d5b9352ad4f602220cb6c95271b767fa75",
+        "catalog_sha256": "2b86197e8530936e8b56b3d786d327443a5c9bef41ecda67a0b63193cfceb7de",
         "required_assertion_ids": ["safeguard_rejection_no_mutation_no_dispatch"],
         "test_node_ids": ["tests/system/test_virtual_workflow_execution_preflight_safeguards.py::test_execution_preflight_real_operator_surface_is_exact_and_quiescent"]
       },
