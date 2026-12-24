@@ -29,6 +29,8 @@ def snapshot(components):
         **read_control(components),
         "pause_button": _button(components.view.connection_widget.pause_machine_button),
         "connected": connected,
+        "motors_enabled": model.motors_are_enabled() if connected else None,
+        "homed": model.motors_are_homed() if connected else None,
         "paused": model.paused,
         # The app may issue Resume before the board confirms and releases dispatch.
         "operator_pause_held": getattr(components.machine, "operator_pause_held", None),

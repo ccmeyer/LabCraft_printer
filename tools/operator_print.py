@@ -13,6 +13,7 @@ import sys
 import time
 
 from tools import hil_pilot_contract as contract, pi_hil_session as hil
+from tools.operator_print_status import recent_observation
 
 
 SESSION_ENV = "LABCRAFT_OPERATOR_PRINT_SESSION"
@@ -151,9 +152,40 @@ def watch_app_session(app, components, must_stop):
     check()
     if timer.isActive():
         from tools.qualification.hil.pass_capture import attach_capture
+        from tools.qualification.hil.water96_design import install_water96
+        from tools.virtual_workflows.array_status import snapshot
+
+        setup = install_water96(components.view)
         trace = must_stop.trace_path
         partial = trace.with_suffix(".partial")
         capture = attach_capture(components.controller, partial)
+
+        # Sample only the admitted window. Observations are separate from evidence
+        # of deposition, the authority timer and the lossless dispense trace.
+        next_sample = 0.0
+
+        def observe():
+            nonlocal next_sample
+            now = time.monotonic()
+            if not timer.isActive() or now < next_sample:
+                return
+            next_sample = now + 1.0
+            try:
+                row = dict(snapshot(components), setup=setup.text(), observed_at_s=time.time())
+                # Retain the most recent refusal even if the operator leaves the
+                # app open long enough for its original log line to age out.
+                refusal = getattr(components.controller, "last_rack_refusal", None)
+                if refusal:
+                    row["last_rack_refusal"] = refusal[:512]
+                line = json.dumps(row, allow_nan=False)
+            except Exception as exc:
+                line = json.dumps(dict(unavailable=type(exc).__name__, observed_at_s=time.time()))
+            try:
+                print("Water96 status " + line, flush=True)
+            except (OSError, ValueError):
+                pass  # Logging cannot interrupt the timer or shutdown.
+
+        timer.timeout.connect(observe)
 
         def finish_capture():
             timer.stop()

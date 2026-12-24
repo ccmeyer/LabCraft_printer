@@ -62,7 +62,7 @@ def test_water96_preview_and_execution_refuse_mismatches_before_ssh(
 
 
 @pytest.mark.parametrize("fault", [None, "store", "geometry", "fixture", "app", "recovery"])
-def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candidate, monkeypatch, fault):
+def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candidate, monkeypatch, capsys, fault):
     session = print_candidate[print_candidate.index("--attended-print-id") + 1]
     for key, value in {
         "PRINT_BINDING": str(pilot.config), "PRINT_CHECKOUT": str(pilot.dev),
@@ -94,6 +94,7 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
         with pytest.raises(control.HilMachineBusy), control.hil_machine_lock(pilot.root / "control", shared=True):
             pytest.fail("second writer entered")
         if fault == "app":
+            (folder / "app.log").write_text("Rack Load blocked (slot 1). Partial printer update.\n")
             raise ValueError("app crashed")
         return {"status": "passed"}
     monkeypatch.setattr(printing, "launch", app)
@@ -107,6 +108,12 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
         assert not pilot.dispatched and not gates
         return
     assert gates == ["print-fixture", "print-recovery"]
+    if fault == "app":
+        assert remote["operator_print"]["error"] == "app crashed"
+        assert "Partial printer update" in remote["operator_print"]["observation"]["last_rack_refusal"]
+        output = capsys.readouterr().out
+        assert "Load Water96" in output and "Partial printer update" in output
+        assert "app crashed" in output and "Final firmware role: released" in output
     if fault == "recovery":
         assert pilot.dispatched == [pilot.candidate] and "leave" not in bench[0]
         assert control.hil_lookup(pilot.root / "control", session)["state"] == "recovery-required"
@@ -173,7 +180,8 @@ def test_regular_login_cannot_use_print_environment_to_open_the_app(monkeypatch)
 def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path, monkeypatch, qapp, fault):
     from PySide6.QtCore import QObject, QTimer, Signal
     from tools import firmware_state
-    from tools.qualification.hil import pass_capture, water96_replay
+    from tools.qualification.hil import pass_capture, water96_design, water96_replay
+    from tools.virtual_workflows import array_status
     from test_machine_data_development import _prepare
     _, root, store = _prepare(tmp_path)
     (root / "development_runtime/experiments").mkdir(parents=True)
@@ -211,14 +219,26 @@ def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path
         return SimpleNamespace(close=close, error="OSError" if fault == "close-error" else None)
 
     def replay(path, directory):
-        assert observed == ["admitted", "attached", "closed", "group exited"]
+        assert observed == ["admitted", "installed", "attached", "sampled", "closed", "group exited"]
         assert path == trace and path.is_file() and directory == root / "development_runtime/experiments/Water96"
         if fault == "incomplete":
             raise ValueError("incomplete trace")
         return dict(experiment, status="passed", credits=96,
                     sha256={"progress.json": "later"} if fault == "changed" else experiment["sha256"])
 
-    components = SimpleNamespace(controller=object())
+    def install(view):
+        assert view is components.view
+        observed.append("installed")
+        return SimpleNamespace(text=lambda: "Load Water96")
+
+    def snapshot(context):
+        assert context is components
+        observed.append("sampled")
+        return {"connected": True}
+
+    components = SimpleNamespace(controller=object(), view=object())
+    monkeypatch.setattr(water96_design, "install_water96", install)
+    monkeypatch.setattr(array_status, "snapshot", snapshot)
     monkeypatch.setattr(pass_capture, "attach_capture", attach)
     monkeypatch.setattr(water96_replay, "replay_water96", replay)
     monkeypatch.setattr(control, "hil_control_root", lambda: tmp_path)
@@ -262,6 +282,8 @@ def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path
                     printing.watch_app_session(app, components, admitted)
                     timer = app.findChild(QTimer)
                     assert timer.isActive()
+                    timer.timeout.emit()
+                    timer.timeout.emit()  # No second sample in a single event turn.
                     app.aboutToQuit.emit()
                     assert not timer.isActive()
                     raise SystemExit(0)
@@ -291,6 +313,52 @@ def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path
         result = printing.launch(owner, req, config, state, folder)
     assert result["pid"] == child_pid and result["trace_path"] == str(trace)
     assert result["water96"]["credits"] == 96
+
+
+def test_operator_status_reads_only_matching_open_session(tmp_path, monkeypatch, capsys):
+    """Exercise the actual SSH payload against an offline journal and an incomplete log."""
+    import subprocess
+
+    session = str(uuid4())
+    digest = "b" * 64
+    root = tmp_path / "hil-control"
+    root.mkdir()
+    db_path = root / "sessions.sqlite"
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute("CREATE TABLE sessions(id, state, report, binding, boot, expires, close_requested)")
+        db.execute("INSERT INTO sessions VALUES(?, 'open', NULL, ?, 'boot', 8000, 0)", (session, digest))
+        db.execute("CREATE TABLE requests(id, kind, state, started, completed, session)")
+    folder = tmp_path / "firmware-sessions" / session / "operator-print"
+    folder.mkdir(parents=True)
+    log = folder / "app.log"
+    log.write_bytes(b"Unrelated app output\n" * 6000 + b'Water96 status {"connected":true}\n'
+                    b'Rack Load blocked (slot 1). Busy.\nWater96 status {"truncated":')
+    original = tmp_path / "roundtrip.json"
+    receipt = dict(schema_name=firmware.SCHEMA_NAME, pi_target=["labcraft", "offline.invalid"],
+                   transaction_id=session, action="attended-print", motion_grant_sha256=digest)
+    original.write_text(json.dumps(receipt))
+    before = db_path.read_bytes(), log.read_bytes(), original.read_bytes()
+    run = subprocess.run
+
+    def ssh(args, *, input, **options):
+        assert args[0] == "ssh" and args[-1] == session
+        source = input.replace("root = hil_control_root()", f"root = Path({str(root)!r})")
+        return run([sys.executable, "-B", "-S", "-", session], input=source, **options)
+
+    monkeypatch.setattr(firmware.subprocess, "run", ssh)
+    capsys.readouterr()
+    command = ["--pi-host", "offline.invalid", "--status-of", str(original)]
+    assert firmware.main(command) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["report"] is None and status["state"] == "open"
+    assert status["observation"] == dict(app={"connected": True}, last_rack_refusal="Rack Load blocked (slot 1). Busy.")
+    assert before == (db_path.read_bytes(), log.read_bytes(), original.read_bytes())
+    log.write_bytes(b'Water96 status {"connected":true,"last_rack_refusal":"Busy."}\n')
+    assert firmware.main(command) == 0
+    assert json.loads(capsys.readouterr().out)["observation"]["last_rack_refusal"] == "Busy."
+    original.write_text(json.dumps(dict(receipt, motion_grant_sha256="a" * 64)))
+    assert firmware.main(command) == 1
+    assert "Busy" not in capsys.readouterr().out
 
 
 def test_expiry_disables_operator_input_and_uses_normal_mcu_shutdown(qapp, monkeypatch):

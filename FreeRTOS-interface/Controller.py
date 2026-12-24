@@ -10259,9 +10259,10 @@ class Controller(QObject):
     def _refuse_head_transfer(self, slot, returning, reason):
         action = "Unload" if returning else "Load"
         number = slot + 1 if type(slot) is int else "invalid"
+        self.last_rack_refusal = f"Rack {action} blocked (slot {number}). {reason}"
         try:
-            print(f"Rack {action} blocked (slot {number}). {reason}", flush=True)
-        except OSError:
+            print(self.last_rack_refusal, flush=True)
+        except (OSError, ValueError):
             pass  # The operator still needs the refusal if the log is unavailable.
         self.error_occurred_signal.emit("Head Transfer Blocked", reason)
         return False

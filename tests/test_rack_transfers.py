@@ -164,6 +164,7 @@ def test_partial_reader_frame_refuses_only_this_click(rig, returning, during_pre
     log = capsys.readouterr().out
     assert ("Unload" if returning else "Load") in log and "slot 1" in log
     assert "17" in log and reason in log
+    assert reason in t.c.last_rack_refusal
 
     assert deliver(position[17:]) == 0
     assert t.b.rack_idle()

@@ -29,7 +29,14 @@ new guards. Reconcile any later release edits before selecting the candidate.
 
 #### Water96 evidence (M41)
 
-**Plan one attended LC-001 trial on the selected Production candidate.**
+**Use one attended LC-001 trial on the selected Production candidate.**
+The M43 attempt at `30442ce9` completed candidate SAFE and restored release
+SAFE (30/30 each). The operator reported a successful Home and a refused
+pickup before motion. No calibrated print completed. The old warning hid
+the specific reason. A partial status frame reproduces that warning offline,
+but the original cause remains unknown. For M44, [Load Water96](../tools/qualification/hil/water96_design.py)
+prepares the design in the admitted app. Use the read-only status lookup
+in the attended procedure for diagnostics.
 Defer a separate run of the older app. Reuse the [CSV](../tools/qualification/Water96.csv)
 and operator checks from `codex/water96-operator-qualification` (`f74ec3b8`).
 M42 aligns the [launcher](../tools/hil_pilot_contract.py) and Pi checks on

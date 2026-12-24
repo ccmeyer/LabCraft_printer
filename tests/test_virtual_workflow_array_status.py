@@ -21,6 +21,7 @@ def test_inspect_status_across_immediate_pause(loaded_water, experiment_model_fa
     app = ApplicationComponents(ctx.model, ctx.machine, ctx.controller, ctx.view)
     ready = array.inspect_status()
     assert ready["text"] == "Start Array" and ready["enabled"] and ready["connected"]
+    assert ready["homed"] and ready["motors_enabled"]
     assert ready["loaded_array"]["stock_id"] == water.stock
     assert ready["loaded_array"]["target_well_count"] == len(WELLS)
 
@@ -58,3 +59,4 @@ def test_inspect_status_across_immediate_pause(loaded_water, experiment_model_fa
     lost = array.inspect_status()
     assert not lost["connected"] and lost["transport_paused"] is None
     assert lost["last_retired_command_num"] is None and lost["command_depth"] is None
+    assert lost["homed"] is None and lost["motors_enabled"] is None

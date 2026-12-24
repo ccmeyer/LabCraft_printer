@@ -1269,6 +1269,8 @@ def execute_firmware(request, owner):
                     except print_session.AppCleanupUnverified:
                         previous["cleanup_unverified"] = True
                         raise
+                    finally:
+                        result["observation"] = print_session.recent_observation(folder)
                     if continuity(0) != before:
                         raise ValueError("Flash permits changed during the operator app session")
                     result.update(flash_count=0, prior_run_id=prior_raw["run_id"], firmware_state_sha256=current_state.sha256)
@@ -2113,6 +2115,15 @@ def run_remote_roundtrip(
         command.extend(["-u", "-c", "'" + bootstrap + "'", encoded])
     elif request.get("action") == "session-status":
         source = SESSION_SUPPORT + "\nroot = hil_control_root()\nreceipt = hil_lookup(root, sys.argv[1])\n"
+        # Only an explicit StatusOf on the original print receipt requests live diagnostics.
+        grant = request.get("print_grant_sha256")
+        if isinstance(grant, str) and re.fullmatch(r"[0-9a-f]{64}", grant):
+            source += Path(__file__).with_name("operator_print_status.py").read_text(encoding="utf-8")
+            source += f"""
+if receipt.get("state") == "open" and receipt.get("request_digest") == "{grant}":
+    folder = root.parent / "firmware-sessions" / receipt["session_id"] / "operator-print"
+    receipt["observation"] = recent_observation(folder)
+"""
         source += "print(json.dumps(receipt))\n"
         command.extend(["python3", "-", str(UUID(request["windows_transaction_id"]))])
     else:
@@ -2372,7 +2383,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output-root", type=Path, default=DEFAULT_OUTPUT_ROOT)
     parser.add_argument("--retest-of", type=Path, help="Previous failed SAFE roundtrip report")
     control = parser.add_mutually_exclusive_group()
-    control.add_argument("--status-of", type=Path, help="Read the Pi receipt for this Windows roundtrip.json")
+    control.add_argument("--status-of", type=Path, help="Read this session's Pi receipt and available Water96 observations without issuing commands")
     control.add_argument("--close-of", type=Path, help="Signal the owner to close this SAFE roundtrip")
     parser.add_argument("--dry-run", action="store_true")
     return parser
@@ -2588,7 +2599,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                             "confirm standstill and physically inhibited motor power", "release SAFE"]
             if operator_print:
                 sequence = ["candidate SAFE", "print fixture confirmation",
-                            "operator calibrates head and prints Water96 with Pause and Resume in app",
+                            "operator connects, enables motors and Homes empty, then selects Well Plate > Load Water96",
+                            "operator checks slot 1 pickup, applies calibration and prints with Pause and Resume",
                             "close app and confirm unloaded, vented and inhibited", "release SAFE"]
             if args.action in pilot_contract.APP_PRESSURE:
                 from qualification.hil import attended as pressure_trials
@@ -2677,6 +2689,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise ValueError("only a SAFE roundtrip or pilot can be closed through this interface")
             operation = "session-close" if args.close_of else "session-status"
             lookup = {"action": operation, "windows_transaction_id": session_id}
+            if args.status_of and original.get("action") == "attended-print":
+                lookup["print_grant_sha256"] = original.get("motion_grant_sha256")
             result = run_remote_roundtrip(pi_host=args.pi_host, pi_user=args.pi_user, identity_file=identity,
                                           request=lookup)
             if result.get("session_id") != session_id:
@@ -2881,6 +2895,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             # Observation may continue briefly after expiry. Only the Pi can grant work.
             expiry = datetime.fromisoformat(args.pilot_expires_utc.replace("Z", "+00:00"))
             observe_until = time.monotonic() + (expiry - datetime.now(timezone.utc)).total_seconds() + 60
+        if operator_print:
+            print("Watch the operator terminal for both physical checks. The Pi app waits for you. "
+                  "After the fixture check and app launch, connect, enable motors and Home empty. "
+                  "Then choose Well Plate > Load Water96. Check slot 1 pickup and apply the measured "
+                  "head calibration before printing. Pause once and Resume.", flush=True)
         with timing.phase("pi_firmware_transaction"):
             try:
                 remote_result = run_remote_roundtrip(**connection, request=request, timeout_seconds=2760 if pilot else 720,
@@ -2967,7 +2986,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         workflow._atomic_json(report_path, report)
         if initial_state is not None and remote_result.get("failure"):
             print(remote_result["failure"], file=sys.stderr)
-        print(f"Firmware {args.action}: {report['status'].upper()}")
+        if operator_print:
+            trial = remote_result.get("operator_print") or {}
+            print(f"Water96 session: {report['status'].upper()}")
+            print(f"App result: {trial.get('status', 'not started')}")
+            if trial.get("error"):
+                print(f"App detail: {trial['error']}")
+            refusal = trial.get("observation", {}).get("last_rack_refusal")
+            if refusal:
+                print(f"Recent rack message: {refusal}")
+            for stage in stages:
+                print(f"{stage['role']} SAFE: {stage['status']}")
+        else:
+            print(f"Firmware {args.action}: {report['status'].upper()}")
         print(f"Final firmware role: {remote_result.get('final_firmware_role')}")
         print(f"Evidence: {report_path}")
         return 0 if report["status"] == "passed" else 2

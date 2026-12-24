@@ -717,7 +717,7 @@ their original sessions.
    .\tools\run_pi_development_hardware.ps1 -Action Operator-Print -PiHost 192.168.0.51 -SshIdentityFile $key -WorkflowConfig /home/labcraft/.config/LabCraft/operator-print-fe439433.json -PrintSessionId $id -ReleasedTag v1.3.1 -OutputRoot $evidence -DryRun
    ```
 
-2. Check the returned commit and image digests. Before requesting the grant, sync and validate that exact pushed commit with the same workflow configuration. Verify the isolated development store, released LC-001 geometry and successful `Pilot-Lock-Status -BenchMode`. Keep the preview UUID for the operator terminal and one submission.
+2. Check the returned commit and image digests. [Check access from the session that will oversee this run](pi_development.md#check-access-from-the-actual-operator-environment). Before requesting the grant, sync and validate that exact pushed commit with the same workflow configuration. Verify the isolated development store, released LC-001 geometry and successful `Pilot-Lock-Status -BenchMode`. Keep the preview UUID for the operator terminal and one submission.
 
 3. Obtain one attended grant for up to 45 minutes, reserving the final 10 for recovery. Start unloaded, vented and inhibited with the E-stop in reach and a safe Z position. Keep the sole Octopus on USB port 3-1 with fixed BOOT/RESET and UART. Open the operator terminal with the command below. Replace `-DryRun` in the preview with `-Execute -ExpiresUtc $expiry -Operator $operator -AttendedConfirmation $confirmation`. Use absolute UTC expiry and the fresh confirmation `I authorize one attended printer head calibration and full array on LC-001`.
 
@@ -725,10 +725,29 @@ their original sessions.
    /home/labcraft/LabCraft_printer/env/bin/python -B /home/labcraft/LabCraft_printer-dev/tools/service_motion.py <session-uuid>
    ```
 
-4. Following candidate SAFE, answer the fixture prompt. In the visible app, connect and Home with the gripper empty. Use the [original CSV](../tools/qualification/Water96.csv), check slot 1 pickup and apply the actual **Calibrate Printer Head** measurement. Print with one deliberate Pause and Resume. Check the physical result. Allow time to park, unload, vent, support Z as needed, inhibit motor power and close the app before the working portion expires.
-5. After the window closes, confirm that the head is unloaded, motion has stopped, the machine is vented, power is inhibited and reset is safe. Verify restored `v1.3.1`, SAFE 30/30, bench exit and final Status. Compare the [recorded evidence](execution_plan_v1.md#checking-a-complete-pass-offline) with the one new completed experiment. Track incomplete evidence and observed deposition separately from restoration.
+4. After candidate SAFE, answer the fixture prompt. **The app waits for the operator.** Connect, enable motors when ready, then Home with the gripper empty. Observe the Y switch and backoff. Stop before pickup on an anomaly.
+5. In the empty session choose **Well Plate → Load Water96**. This development-only action imports the [bundled CSV](../tools/qualification/Water96.csv) into a fresh experiment without motion. A pre-existing Water96 folder stays intact. Wait for **Water96 loaded** and check 1× Water, 90 nL, shallow 384, rows A–P in columns 1–6. If setup fails, leave other designs untouched.
+6. Check the actual head and volume in slot 1. Confirm and **Load**. Verify grip. Follow the [rack procedure](rack_transfer_recovery.md) on refusal or interruption. Use **Calibrate Printer Head** and apply the actual measurement. Check recalculated counts. Print with one deliberate Pause and Resume. Check the physical result. Allow time to park, unload, vent, support Z as needed, inhibit motor power and close the app before the working portion expires.
+7. After the window closes, confirm that the head is unloaded, motion has stopped, the machine is vented, power is inhibited and reset is safe. Verify restored `v1.3.1`, SAFE 30/30, bench exit and final Status. Compare the [recorded evidence](execution_plan_v1.md#checking-a-complete-pass-offline) with the one new completed experiment. Track incomplete evidence and observed deposition separately from restoration.
 
 The app receives a one-use authorization bound to the local owner, child PID, development store and verified firmware. Its launch and bootstrap use the same process ID. A regular desktop launch, updater and standalone DFU remain excluded. A Windows disconnect only interrupts observation. On explicit close or expiry the owner stops its app group and requires physical clearance before a recovery reset. If clearance expires or is declined, retain custody and the original receipt. A fresh release-only recovery grant must confirm unloading, venting, standstill, safe Z and motor inhibit. Retrieve the original receipt using `-StatusOf`.
+
+**Inspect a running trial.** Use the original Windows `roundtrip.json` path
+printed by the launcher. The following lookup requests no new hardware work.
+
+```powershell
+.\tools\run_pi_development_firmware.ps1 -PiHost 192.168.0.51 -SshIdentityFile $key -StatusOf $receipt
+```
+
+For an open trial in the default firmware session directory, `observation`
+can include the latest [app sample](sil_virtual_workflow_operator_runbook.md#reading-array-status-in-the-running-app)
+and a recent rack refusal. Check `app.observed_at_s` (Unix seconds). This is
+a periodic view of the UI and last reported controller state. A missing or
+old sample proves nothing about physical position or liquid. The lookup
+reads only the last 64 KiB of this session's app log. After exit the
+roundtrip report keeps this excerpt in `remote_roundtrip.operator_print.observation`.
+Preserve the original log and trace for details. Check the app verdict and
+each SAFE result separately even if the overall session failed.
 
 ### Attended Production motion 2019
 
