@@ -53,6 +53,29 @@ Count active stocks in the plan because the UI can also list a zero-drop fill ro
 Defer the separate operator-led trial while preparing the combined run.
 Retain operator checks for physical observations the app cannot collect.
 
+#### Offline results and limits
+
+The default suite at `9767460c` took 75 min 37 s on Windows. It recorded
+10,439 passes, 89 failures and 211 skips. After fixes and restoration of
+[historical Git inputs](windows_worktrees.md), 85 of those exact cases passed
+in focused reruns. The full suite was not repeated on the integrated revision.
+The three [shell timing cases](../tests/test_hil_crash_retest.py) still need
+working Git Bash. The [wrapper argument test](../tests/test_timed_safe_pilot.py)
+still needs Windows PowerShell with registry access. The equivalent PowerShell
+7 dry run passed. Keep all four open for candidate validation.
+
+The 289 D04 tests took about 17 minutes. Seven selected Qt workflows took
+about 64 seconds combined. Use these observations to select local checks.
+They do not set acceptance limits.
+
+Three Water failures reported a status queued at the end of a save. A fresh
+simulation reproduced a matching terminal report arriving during persistence.
+Replay at `a4508885` still requires a drained reader at credit and validates
+the queued report before dispatch. The original queued bytes were unavailable.
+Two other cases, launch postflight and bad debug, passed on rerun without a
+confirmed cause for the earlier clearance failures. Preserve the original
+results. If either recurs, retain the worker error and serial trace.
+
 ### Integration rehearsal (M31 and M40)
 
 With both local histories available, `git merge-tree --write-tree --name-only 9767460c 9934e9d9`
