@@ -317,7 +317,7 @@ CALIBRATION_PAIRS = (
 CALIBRATION_COMMANDS = {
     "SET_WIDTH_F", "SET_DELAY_F", "SET_IMAGE_DROPLETS",
     "SET_WIDTH_P", "SET_WIDTH_R", "ABSOLUTE_PRESSURE_P", "ABSOLUTE_PRESSURE_R",
-    "CLOSE_GRIPPER", "WAIT", "RELATIVE_X", "RELATIVE_Y", "RELATIVE_Z", "RELATIVE_XY",
+    "CLOSE_GRIPPER", "WAIT", "RELATIVE_X", "RELATIVE_Y", "RELATIVE_Z",
 }.union(*CALIBRATION_PAIRS)
 
 
@@ -392,8 +392,11 @@ def check_pickup(steps, *, complete=True, calibration=False):
             changed = {k for k, count in writes.items() if count != previous.get(k)}
             if changed & PICKUP_HOME:
                 raise ValueError("Unexpected reconnect, enable or repeated Home")
-            if stage == "calibrated" and any(writes[start] != writes[stop] for start, stop in CALIBRATION_PAIRS):
-                raise ValueError("Unclosed camera, regulator or print profile")
+            if stage == "calibrated":
+                if "OPEN_GRIPPER" in changed:
+                    raise ValueError("Gripper opened before the return")
+                if any(writes[start] != writes[stop] for start, stop in CALIBRATION_PAIRS):
+                    raise ValueError("Unclosed camera, regulator or print profile")
             if stage == "returned" and not changed <= PICKUP_RACK:
                 raise ValueError("Unexpected calibration command during return")
             if stage == "parked":

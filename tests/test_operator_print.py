@@ -292,7 +292,8 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
 
 @pytest.mark.parametrize("change", ["volume", "trigger", "extra-drop", "unfinished", "image", "early-trigger", "wrong-park",
                                      "missing-stop", "profile", "pressure", "late-pressure", "invalid-counter",
-                                     "late-camera", "park-gripper", "no-park", "rehome", "dispense", "after-park"])
+                                     "late-camera", "open-at-imager", "relative-xy", "park-gripper", "no-park",
+                                     "rehome", "dispense", "after-park"])
 def test_calibration_rejects_changed_or_unconfirmed_evidence(change):
     steps = [dict(stage=stage, guard=guard, **fields) for stage, guard, fields in pickup_events(True)]
     with pytest.raises(ValueError, match="pickup"):
@@ -324,6 +325,11 @@ def test_calibration_rejects_changed_or_unconfirmed_evidence(change):
     elif change == "late-pressure":
         for stage in ("returned", "parked", "complete"):
             rows[stage]["guard"]["writes"]["ABSOLUTE_PRESSURE_R"] = 1
+    elif change in ("open-at-imager", "relative-xy"):
+        key = "OPEN_GRIPPER" if change == "open-at-imager" else "RELATIVE_XY"
+        for stage in ("calibrated", "returned", "parked", "complete"):
+            counts = rows[stage]["guard"]["writes"]
+            counts[key] = counts.get(key, 0) + 1
     elif change == "park-gripper":
         writes["CLOSE_GRIPPER"] += 1
     elif change == "no-park":
