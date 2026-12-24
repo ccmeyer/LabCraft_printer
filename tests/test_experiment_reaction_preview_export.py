@@ -324,7 +324,7 @@ def test_preview_button_participates_in_busy_and_lock_states(qapp):
     assert dialog.well_selection_btn.isEnabled() is False
 
 
-def test_manual_assignment_dirty_guard_blocks_preview_action(qapp):
+def test_manual_assignment_dirty_guard_blocks_preview_action(qapp, monkeypatch):
     dialog = _make_preview_action_dialog(_preview_df())
     dialog._manual_assignments_active = lambda: True
     dialog._can_reuse_current_generated_design = lambda: False
@@ -333,3 +333,13 @@ def test_manual_assignment_dirty_guard_blocks_preview_action(qapp):
     assert ExperimentDesignDialog._ensure_reaction_preview_current(dialog) is False
     dialog._run_design_optimization_flow.assert_not_called()
     assert "explicit well assignments" in dialog._last_status
+
+    preview = Mock()
+    monkeypatch.setattr(View, "ReactionPreviewDialog", preview)
+    dialog._last_status = ""
+    dialog._on_preview_reactions()
+
+    assert "current generated design" in dialog._last_status
+    assert "explicit well assignments" in dialog._last_status
+    dialog._run_design_optimization_flow.assert_not_called()
+    preview.assert_not_called()
