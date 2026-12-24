@@ -37,7 +37,7 @@ ones Python used before the cleanup. Follow these paths for the next edit.
    Keep the dialog in charge of signals, Load, Apply and retry. Keep the
    lookup local if the move still needs the dialog or just forwards calls.
 2. For a recovery change, follow one operator action through [pause](#pause-and-the-next-dispense),
-   [reload](#interrupted-dispense-recovery) or [rack review](rack_transfer_recovery.md).
+   [reload](#interrupted-dispense-recovery) or [rack review](#rack-recovery).
    Keep dispatch, saved credits and command retirement with their current
    owners. Extend the closest check below for a missing observation.
 3. Defer broader splits until an edit needs the boundary. For camera or
@@ -88,11 +88,10 @@ $refresh = 'tests/test_experiment_model_runtime_refresh.py'
 )
 ```
 
-The rack test seeds a hold, clicks real Qt controls and checks cancellation,
-Home and confirmed return on a simulated queue. It observes a gripper command
-and no dispense on return. The regulator test uses a memory-only serial port
-in an established session. It checks outgoing Clear and Rehome frames
-and how the app handles stale or missing completions. If feedback is missing, inspect
+The original rack test covered one [recovery choice](#rack-recovery).
+The regulator test uses a memory-only serial port in an established session.
+It checks outgoing Clear and Rehome frames and how the app handles stale
+or missing completions. If feedback is missing, inspect
 the [reader diagnostics](application.md#mcu-receive-diagnostics)
 and existing [qualification evidence](../tools/qualification/hil/README.md)
 first. Neither offline path establishes physical motion or MCU execution.
@@ -153,6 +152,58 @@ timing and memory warnings with the run. Revisit them for operator impact or
 a repeatable regression.
 
 ## Extracted components
+
+### Rack recovery
+
+Start with [the Qt test](../tests/test_rack_transfers.py) for a change to
+Review Rack. Run both locations together from the repository root.
+
+```powershell
+.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests/test_rack_transfers.py::test_no_hardware_application_roundtrip')
+```
+
+The test loads an isolated experiment with one credited well, uses the
+real Load and Unload controls, then seeds an unresolved transfer.
+Use [drive_modal](../tests/fakes/fake_qt.py) for the inspection dialog and
+[the existing controls](../tools/virtual_workflows/page_drivers.py) for Home
+and Return. Cancel and inspection must leave the queue unchanged. Check the
+completed Home commands only after selecting Home.
+
+- **In slot** ends recovery after Home. The slot needs confirmation.
+- **Securely held** with unknown contents leaves recovery active until a
+  separately confirmed return. Cancelling the return must preserve the hold.
+
+Both cases check the original head and slot, the live well credit and the
+saved plan, checkpoint and progress. They observe the simulated queue.
+
+Add a check only for evidence the Qt test cannot provide.
+
+| Question | Existing check |
+| --- | --- |
+| Did a deliberate Home send the right frames and preserve saved work? | [test_clear_cannot_prove_withdrawal](../tests/test_hil_rack_interruptions.py) interrupts pickup or return. It checks writes to a memory-only serial port and zero or four credits after reload. A verified live load can keep its assignment. |
+| What if the same head ID is reloaded with unknown contents? | [test_real_saved_plan_reloaded_head_is_return_only](../tests/test_rack_transfers.py) checks that Print stays blocked, Cancel writes nothing and a separate return preserves the checkpoint. |
+| Are all commands and saved wells correct through a complete pass? | [test_water_round_trip](../tests/test_hil_rack_array.py) compares frames and replays the four saved credits, with and without Pause. |
+
+For a single transfer with a fake serial port use [`rig`](../tests/test_rack_transfers.py).
+Use `rack_run` from [hil_rack.py](../tests/hil_rack.py) for a four-well pass,
+custom geometry or duplicate reports. Both use [the same rack setup](../tests/rack_transfer_helpers.py).
+Connect Home completion once. `Trial` does it at startup and the interruption
+test does it when preparing the inspected Home. The Qt application already
+connects its own signals. See the [operator procedure](rack_transfer_recovery.md)
+for the physical inspection these tests assume.
+
+**M28 pilot.** Keep the choice and its specific outcome in the test.
+Adding **In slot** used one more parameter value and limited the return
+steps to **Securely held**. No new fixture was needed. The stronger Qt
+test, including the saved well check, grew by 30 lines. Consolidating the
+two serial setups removed 15 lines overall and gave their seven common
+signal connections one owner.
+
+On the same worktree the original one-case command took 10.68 s at
+`f9043920`. Both cases together took 11.33 s at `ecc3ee6a`, including
+wrapper startup. The test calls took 1.00 s for **In slot** and 0.77 s
+for **Securely held**. These are single runs. Reuse one test invocation
+for related variants when iterating.
 
 ### Interrupted dispense recovery
 
