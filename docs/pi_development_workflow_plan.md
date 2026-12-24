@@ -752,7 +752,8 @@ external evidence directory. Preview never contacts the Pi.
    writes and both withdrawals. Use the same read-only `-StatusOf` lookup
    as for the print. A sampled button or gripper flag cannot establish grip.
 
-**On interruption**, stop the trial. A proven pre-motion refusal permits
+**On interruption**, stop the trial. An automation stop or Pause request
+does not establish standstill. A proven pre-motion refusal permits
 guarded close but fails the trial. No automatic retry. After possible motion,
 keep the original evidence and [rack hold](rack_transfer_recovery.md).
 Shutdown or expiry can remove grip. Never infer physical clearance from

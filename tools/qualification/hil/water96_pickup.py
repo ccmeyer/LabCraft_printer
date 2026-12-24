@@ -103,7 +103,8 @@ class _Pickup(QObject):
                 self.dialog.reject()
             if not self.custody:
                 self.app.removeEventFilter(self)
-            self.view.statusBar().showMessage(f"Water96 stopped. {reason}")
+            self.view.statusBar().showMessage(
+                f"Water96 automation stopped. Verify motion and clearance. {reason}")
             try:
                 self.record("failed", reason=reason)
             except Exception as failure:

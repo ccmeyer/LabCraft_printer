@@ -183,6 +183,19 @@ def test_stop_during_withdrawal_keeps_the_hold(pickup):
     assert t.s.writes[-1][2] == mfr.CLEAR_QUEUE
 
 
+def test_stopping_automation_with_home_in_flight_requests_pause(pickup):
+    t = pickup
+    t.b.pickup_click("enable", t.b.enable_motors)
+    t.drain()
+    t.b.pickup_click("home", t.b.home_motors)
+    assert [cmd.command_type for cmd in t.b.command_queue.queue] == list(mfr.FULL_HOME_STEPS)
+    assert [frame[2] for frame in t.s.writes[1:]] == [mfr.CMD_MAP[k] for k in mfr.FULL_HOME_STEPS]
+    t.b.stop_pickup("unexpected dialog")
+    assert t.s.writes[-1][2] == mfr.CMD_MAP["PAUSE"]
+    assert t.b.operator_pause_held and not t.b.resume_commands()
+    assert "unexpected dialog" in t.b.pickup_evidence()["failure"]
+
+
 def test_captured_round_trip_matches_supervisor_evidence(pickup, monkeypatch):
     """Feed actual command counts and both settlements to the Pi/Windows check."""
     from tools.hil_pilot_contract import check_pickup

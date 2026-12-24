@@ -5008,6 +5008,12 @@ class Machine(QObject):
             # inside the original confirmation while requesting Pause/Clear.
             transfer.abort(reason)
             transfer.controller._stop_rack_prefix(transfer)
+        elif (self._transport_ready and not self._disconnect_in_progress and not self.operator_pause_held
+              and any(cmd.command_type in FULL_HOME_STEPS for cmd in self.command_queue.queue)):
+            # Home may already be in the MCU queue. Fence later commands too,
+            # but never treat a Pause request as proof of standstill.
+            if not self.pause_commands():
+                raise RuntimeError("Could not request Pause during Home")
 
     def pickup_evidence(self):
         guard = self._pickup_guard
