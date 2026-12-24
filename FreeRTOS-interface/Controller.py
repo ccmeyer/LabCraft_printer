@@ -3,6 +3,12 @@ from PySide6 import QtCore
 from serial.tools.list_ports import comports
 from Model import Model,PrinterHead,Slot
 import ArrayControlState
+from PrintHeadPreflight import (
+    PROMPTABLE_MANUAL_REFUEL_CHECK_CODES,
+    check_imaging_calibration,
+    imaging_override_allowed,
+    check_manual_refuel_readiness,
+)
 from PortClassification import classify_usb_port
 from RackTransfer import RackHold, RackTransfer, RackReview, RackHome
 from dfu_update_worker import DfuUpdateWorker
@@ -102,20 +108,6 @@ APP_UPDATE_QT_PLATFORM_WAYLAND = "wayland;xcb"
 CALIBRATION_MODE_PRINT_PULSE_WIDTH_US = {
     "droplet": 1300,
     "stream": 2500,
-}
-PROMPTABLE_MANUAL_REFUEL_CHECK_CODES = {
-    "missing_refuel_check",
-    "required_refuel_check",
-    "deferred_refuel_check",
-    "failed_refuel_check",
-    "unclear_refuel_check",
-    "bypassed_refuel_check",
-    "stale_refuel_check",
-    "settings_unavailable",
-    "print_pulse_width_mismatch",
-    "refuel_pulse_width_mismatch",
-    "print_pressure_mismatch",
-    "refuel_pressure_mismatch",
 }
 
 
@@ -11601,46 +11593,7 @@ class Controller(QObject):
         if profile_name == "legacy":
             return {"ok": True, "code": "ok", "message": "", "record": None}
 
-        try:
-            printer_head = self.model.rack_model.get_gripper_printer_head()
-        except Exception:
-            printer_head = None
-        if printer_head is None:
-            return {
-                "ok": False,
-                "code": "context_unavailable",
-                "message": "No printer head is loaded.",
-                "record": None,
-            }
-
-        validator = getattr(
-            getattr(self.model, "experiment_model", None),
-            "validate_applied_imaging_calibration_for_print",
-            None,
-        )
-        if not callable(validator):
-            return {
-                "ok": False,
-                "code": "validation_unavailable",
-                "message": "Experiment model cannot confirm the applied imaging calibration.",
-                "record": None,
-            }
-
-        validation = validator(
-            printer_head=printer_head,
-            machine_model=self.model.machine_model,
-        )
-        if not isinstance(validation, dict):
-            return {
-                "ok": False,
-                "code": "validation_unavailable",
-                "message": "Experiment model returned an invalid imaging calibration result.",
-                "record": None,
-            }
-        validation.setdefault("code", "ok" if validation.get("ok") else "validation_failed")
-        validation.setdefault("message", "")
-        validation.setdefault("record", None)
-        return validation
+        return check_imaging_calibration(getattr(self, "model", None))
 
     def get_print_array_refuel_check_preflight(self):
         """Return manual refuel-check readiness for the loaded printer head."""
@@ -11648,46 +11601,7 @@ class Controller(QObject):
         if profile_name == "legacy":
             return {"ok": True, "code": "not_required", "message": "", "record": None}
 
-        try:
-            printer_head = self.model.rack_model.get_gripper_printer_head()
-        except Exception:
-            printer_head = None
-        if printer_head is None:
-            return {
-                "ok": False,
-                "code": "context_unavailable",
-                "message": "No printer head is loaded.",
-                "record": None,
-            }
-
-        validator = getattr(
-            getattr(self.model, "experiment_model", None),
-            "validate_manual_refuel_check_for_print",
-            None,
-        )
-        if not callable(validator):
-            return {
-                "ok": False,
-                "code": "validation_unavailable",
-                "message": "Experiment model cannot confirm the manual refuel check.",
-                "record": None,
-            }
-
-        validation = validator(
-            printer_head=printer_head,
-            machine_model=self.model.machine_model,
-        )
-        if not isinstance(validation, dict):
-            return {
-                "ok": False,
-                "code": "validation_unavailable",
-                "message": "Experiment model returned an invalid manual refuel check result.",
-                "record": None,
-            }
-        validation.setdefault("code", "ok" if validation.get("ok") else "validation_failed")
-        validation.setdefault("message", "")
-        validation.setdefault("record", None)
-        return validation
+        return check_manual_refuel_readiness(getattr(self, "model", None))
 
     def record_manual_refuel_check_outcome(self, status, source, **kwargs):
         """Record an operator manual-refuel-check outcome for the loaded printer head."""
@@ -12226,15 +12140,11 @@ class Controller(QObject):
         validation = self.get_print_array_imaging_calibration_preflight()
         if not bool(validation.get("ok")):
             code = str(validation.get("code") or "")
-            imaging_override_ok = (
-                bool(imaging_calibration_override)
-                and code in {"missing_record", "stale_design_volume"}
-            )
-            settings_override_ok = (
-                bool(settings_mismatch_override)
-                and code in {"pulse_width_mismatch", "pressure_mismatch"}
-            )
-            if not (imaging_override_ok or settings_override_ok):
+            if not imaging_override_allowed(
+                code,
+                imaging_calibration_override=imaging_calibration_override,
+                settings_mismatch_override=settings_mismatch_override,
+            ):
                 message = str(
                     validation.get("message")
                     or "No applied imaging calibration was found for the loaded printer head."
