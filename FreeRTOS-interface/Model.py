@@ -45,6 +45,7 @@ import AdditionalConditions
 from AdditionalConditions import AdditionalConditionSpec
 import DesignSize
 import ExperimentImport
+import StockPlanningInputs
 from DesignSize import DesignSizeEstimate, DesignSizeLimitError
 from ExperimentAuditLog import (
     ExperimentAuditLog,
@@ -1376,11 +1377,7 @@ class ExperimentModel(QObject):
         """Clock hook kept separate so deadline behavior can be tested deterministically."""
         return time.perf_counter()
 
-    def _normalize_target_key(self, value: float) -> float:
-        value = float(value)
-        if abs(value) <= 1e-12:
-            return 0.0
-        return float(f"{value:.12g}")
+    _normalize_target_key = staticmethod(StockPlanningInputs.normalize_target_key)
 
     def _summarize_target_resolution_rows(
         self,
@@ -1843,27 +1840,16 @@ class ExperimentModel(QObject):
         return f"row {int(index) + 1}"
 
     def _additional_targets_by_key(self) -> Dict[Tuple[str, Optional[str]], List[float]]:
-        targets_by_key: Dict[Tuple[str, Optional[str]], Set[float]] = {}
-        for condition in self.additional_conditions:
-            for key, target in (condition.targets or {}).items():
-                targets_by_key.setdefault(key, set()).add(float(target))
-        return {
-            key: sorted(values)
-            for key, values in targets_by_key.items()
-        }
+        return StockPlanningInputs.additional_targets_by_key(self.additional_conditions)
 
     def _effective_targets_for_key(
         self,
         key: Tuple[str, Optional[str]],
         opt: OptionSpec,
     ) -> List[float]:
-        values = {
-            self._normalize_target_key(float(target))
-            for target in (getattr(opt, "targets", []) or [])
-        }
-        for target in self._additional_targets_by_key().get(key, []):
-            values.add(self._normalize_target_key(float(target)))
-        return sorted(values)
+        return StockPlanningInputs.effective_targets(
+            opt, self._additional_targets_by_key().get(key, ())
+        )
 
     def _additional_condition_row_label(self, condition_index: int, replicate: int = 1) -> str:
         label = ""
@@ -3186,14 +3172,10 @@ class ExperimentModel(QObject):
         additional_condition_rows = self._additional_condition_row_targets()
 
         def _effective_targets_for_opt(key: Tuple[str, Optional[str]], opt) -> List[float]:
-            values = {
-                self._normalize_target_key(float(target))
-                for target in (getattr(opt, "targets", []) or [])
-            }
-            for target in additional_targets_by_key.get(key, []):
-                self._optimization_checkpoint()
-                values.add(self._normalize_target_key(float(target)))
-            return sorted(values)
+            return StockPlanningInputs.effective_targets(
+                opt, additional_targets_by_key.get(key, ()),
+                checkpoint=self._optimization_checkpoint,
+            )
 
         def _adj_targets_for_opt(key: Tuple[str, Optional[str]], opt) -> List[float]:
             s = float(getattr(opt, "starting_conc", 0.0) or 0.0)
@@ -7549,112 +7531,18 @@ class ExperimentModel(QObject):
         ExperimentImport.parse_import_max_stock_dataframe
     )
 
-    @staticmethod
-    def _stock_fingerprint_number(value: Any) -> Any:
-        if value is None:
-            return None
-        number = float(value)
-        if not math.isfinite(number):
-            return str(number)
-        return number
-
-    @staticmethod
-    def _canonical_payload_sha256(payload: Mapping[str, Any]) -> str:
-        encoded = json.dumps(
-            payload,
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=True,
-        ).encode("utf-8")
-        return hashlib.sha256(encoded).hexdigest()
+    _stock_fingerprint_number = staticmethod(StockPlanningInputs.stock_fingerprint_number)
+    _canonical_payload_sha256 = staticmethod(StockPlanningInputs.canonical_payload_sha256)
 
     def _stock_allocation_input_document(self) -> Dict[str, Any]:
-        number = self._stock_fingerprint_number
-        factors: List[Dict[str, Any]] = []
-        for factor in self.factors:
-            options = []
-            for option in factor.options:
-                key = (
-                    str(factor.name),
-                    None if factor.kind == "additive" else str(option.name),
-                )
-                options.append({
-                    "key": [key[0], key[1]],
-                    "targets": [
-                        number(target)
-                        for target in self._effective_targets_for_key(key, option)
-                    ],
-                    "units": str(getattr(option, "units", "") or ""),
-                    "droplet_nL": number(getattr(option, "droplet_nL", 0.0)),
-                    "printing_mode": normalize_printing_mode(
-                        getattr(option, "printing_mode", None)
-                    ),
-                    "starting_conc": number(
-                        getattr(option, "starting_conc", 0.0) or 0.0
-                    ),
-                    "forced_stock_conc": number(
-                        getattr(option, "forced_stock_conc", None)
-                    ),
-                    **({"forced_stock_concs": list(fixed_stock_concentrations(option))}
-                       if getattr(option, "forced_stock_concs", None) is not None else {}),
-                    "max_stock_conc": number(
-                        getattr(option, "max_stock_conc", None)
-                    ),
-                })
-            factors.append({
-                "name": str(factor.name),
-                "kind": str(factor.kind),
-                "options": options,
-            })
-
-        def _reaction_document(reaction: Mapping[Any, Any]) -> List[Dict[str, Any]]:
-            # Large uploads allocate many small objects here. Let Qt run
-            # between rows instead of coupling GC pauses with serialization.
-            self._optimization_checkpoint()
-            return [
-                {
-                    "key": [str(key[0]), key[1]],
-                    "target": number(target),
-                }
-                for key, target in sorted(
-                    (reaction or {}).items(), key=lambda item: str(item[0])
-                )
-            ]
-
-        return {
-            "schema": "labcraft.stock_allocation_inputs.v1",
-            "metadata": {
-                "target_reaction_volume_nL": number(
-                    self.metadata.get("target_reaction_volume_nL", 2000.0)
-                ),
-                "printed_volume_tolerance_nL": number(
-                    self.metadata.get("printed_volume_tolerance_nL", 50.0)
-                ),
-                "final_reaction_volume_nL": number(
-                    self.metadata.get(
-                        "final_reaction_volume_nL",
-                        self.metadata.get("target_reaction_volume_nL", 2000.0),
-                    )
-                ),
-                "allow_two_stock_solutions": bool(
-                    self.metadata.get("allow_two_stock_solutions", False)
-                ),
-                "allow_avoidable_target_grouping": bool(
-                    self.get_stock_allocation_resolution_policy()[
-                        "allow_avoidable_target_grouping"
-                    ]
-                ),
-            },
-            "factors": factors,
-            "uploaded_reactions": [
-                _reaction_document(reaction)
-                for reaction in (self._uploaded_reactions or [])
-            ],
-            "additional_condition_rows": [
-                _reaction_document(condition.targets)
-                for condition in self.additional_conditions
-            ],
-        }
+        return StockPlanningInputs.stock_allocation_input_document(
+            factors=self.factors,
+            metadata=self.metadata,
+            uploaded_reactions=self._uploaded_reactions,
+            additional_conditions=self.additional_conditions,
+            get_resolution_policy=self.get_stock_allocation_resolution_policy,
+            checkpoint=self._optimization_checkpoint,
+        )
 
     def stock_allocation_input_fingerprint(self) -> str:
         document = self._stock_allocation_input_document()

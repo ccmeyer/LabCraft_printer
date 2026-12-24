@@ -9,7 +9,9 @@ import pandas as pd
 import pytest
 
 from ExperimentAuditLog import ExperimentAuditLog
+from OptimizationJobs import OptimizationCancelled
 from Model import (
+    AdditionalConditionSpec,
     CURRENT_PROFILE,
     ExperimentModel,
     SingleStockPlan,
@@ -3015,6 +3017,57 @@ def test_import_reuse_still_rejects_exact_row_volume_above_design_limit():
     assert reused['reason'] == 'stock_plan_validation_failed'
     assert 'exact row-volume limit' in reused['detail']
     assert target.plans_per_option == {}
+
+
+def test_stock_planning_v1_fingerprint_preserves_manual_choice_and_condition_inputs():
+    model = ExperimentModel(prof=CURRENT_PROFILE)
+    model.set_metadata(name="manual", allow_two_stock_solutions=True)
+    model.add_additive(
+        "Salt", [1e-13, 2.0, 1.0000000000001], "mM", 9.0,
+        forced_stock_concs=(10.0, 20.0),
+    )
+    model.add_choice_option(
+        "Buffer", "high", [0.5, 1.0], "\u00b5M", 60.0,
+        starting_conc=0.5, max_stock_conc=100.0, printing_mode="stream",
+    )
+    model.set_additional_conditions([
+        AdditionalConditionSpec("test", {("Salt", None): 1.5, ("Buffer", "high"): 2.0}, 3)
+    ])
+
+    document = model._stock_allocation_input_document()
+    salt, buffer = (factor["options"][0] for factor in document["factors"])
+    assert salt["targets"] == [0.0, 1.0, 1.5, 2.0]
+    assert salt["forced_stock_concs"] == [20.0, 10.0]
+    assert buffer["key"] == ["Buffer", "high"]
+    assert buffer["targets"] == [0.5, 1.0, 2.0]
+    assert document["additional_condition_rows"] == [[
+        {"key": ["Buffer", "high"], "target": 2.0},
+        {"key": ["Salt", None], "target": 1.5},
+    ]]
+    # Persisted v1 reuse keys must survive refactoring, including Unicode units.
+    baseline = "2ae82eb2e9c46efe2838d97007d458f9f8ece397fccde6a6139a88151567aba4"
+    assert model.stock_allocation_input_fingerprint() == baseline
+    model.additional_conditions[0].replicates = 7
+    assert model.stock_allocation_input_fingerprint() == baseline
+    model.additional_conditions[0].targets[("Salt", None)] = 1.75
+    assert model.stock_allocation_input_fingerprint() != baseline
+
+
+def test_stock_planning_cancellation_before_first_condition_without_factors(monkeypatch):
+    class UnreadTargets(dict):
+        def items(self):
+            pytest.fail("The cancelled condition was read")
+
+    def cancel():
+        raise OptimizationCancelled()
+
+    model = ExperimentModel(prof=CURRENT_PROFILE)
+    model.additional_conditions = [AdditionalConditionSpec(
+        "Control", UnreadTargets({("Signal", None): 1.0})
+    )]
+    monkeypatch.setattr(model, "_optimization_checkpoint", cancel)
+    with pytest.raises(OptimizationCancelled):
+        model.stock_allocation_input_fingerprint()
 
 
 def test_import_reuse_fingerprint_excludes_layout_and_counts_but_covers_stock_inputs():
