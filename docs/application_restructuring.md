@@ -7,18 +7,21 @@ focused tests one owner. Keep the before and after checks comparable.
 
 ## Provisional roadmap
 
-M16 separated the import wizard, shared optimization UI, stock planning inputs
-and nozzle checklist storage.
-Choose the next batch after reviewing the previous one. The [inventory](#remaining-responsibilities)
-describes what each owner must preserve. Reorder work when a missing test,
-a shared writer or a user-facing bug changes the cost or value of a move.
+M17 separated editor feedback, stock scoring and print-head preflight.
+Choose one workflow at a time from the [inventory](#remaining-responsibilities).
+Use one owner for changes that share a state transition.
 
-| Batch | View specialist | Model specialist | Third specialist | Evidence that determines scope |
-| --- | --- | --- | --- | --- |
-| M17 | Separate editor presentation from job ownership and locks. | Isolate scoring with identical inputs, tie breaks and results. | Controller decisions that can be evaluated without dispatch. | [Stale job handling](../tests/test_optimization_jobs.py), [stock selection](../tests/test_experiment_forced_stock_preview.py) and [print refusals](../tests/test_controller_print_guards.py). |
-
-After M17 choose one workflow at a time. Assign a single owner when two
-changes would touch the same state transition.
+The [two-stock terminal simulation](../tests/system/test_virtual_workflow_resolution_stock_lifecycle.py)
+needs a separate fixture review. Both M16 and M17 passed design checks and
+produced identical plan, progress and runtime counts at the first calibration.
+The [reviewed case](../tools/virtual_workflows/fixtures/same_reagent_two_stock_calibration_terminal_v1.json)
+expects 100 and 400 drops of the dilute stock in A3 and A4. At 10 nL per
+drop both exceed the 240 nL budget. Check each calibration stage against
+the [current volume policy](execution_plan_v1.md) and independently derive
+the pass and terminal totals before updating the fixture. Keep the
+[bounded search tests](../tests/test_execution_calibration_volume_budget.py)
+and [two-stock progress checks](../tests/test_execution_two_stock_workflow.py)
+as separate evidence.
 
 | Later work | First evidence to collect |
 | --- | --- |
@@ -84,6 +87,17 @@ exercises return, exit and interrupted movement with the simulated machine.
 Use [checkpoint tests](../tests/test_controller_saved_target_authorization.py)
 for controller authorization.
 
+### Print head preflight
+
+[PrintHeadPreflight.py](../FreeRTOS-interface/PrintHeadPreflight.py) checks
+the loaded head and defines which failures allow an operator choice.
+[Qt controls](../tests/test_view_array_controls.py) offer the matching prompt.
+The controller rechecks current conditions before dispatch. A calibration
+override cannot authorize a settings mismatch. Verify [refusal before
+motion and dispatch](../tests/test_controller_print_guards.py) directly.
+The [mixed print](../tests/system/test_virtual_workflow_mixed_mode_composed.py)
+exercises imaging and manual refuel readiness through the app.
+
 ### Workflow guide and interventions
 
 [experiment_task_list.py](../FreeRTOS-interface/experiment_task_list.py)
@@ -141,6 +155,24 @@ Check [fingerprints](../tests/test_experiment_forced_stock_preview.py) and
 When [applying an import](../tests/test_import_apply_transaction.py), reuse
 the approved plan if its inputs match. Changing the volume tolerance after
 preview should trigger recalculation.
+
+### Stock scoring and editor feedback
+
+[StockPlanScoring.py](../FreeRTOS-interface/StockPlanScoring.py) ranks
+evaluated candidates. Accuracy refinement uses a tolerance. Resolution
+ranking compares ordered criteria and uses the plan signature to break
+ties. `ExperimentModel` owns feasibility, search order, cancellation and
+work limits. Check [selection and ties](../tests/test_experiment_forced_stock_preview.py)
+and [bounded search](../tests/test_stock_optimizer_performance.py). The
+[single-stock lifecycle and two-stock import](../tests/system/test_virtual_workflow_resolution_stock_lifecycle.py)
+exercise accuracy comparisons and paired candidate ranking respectively.
+
+[experiment_optimization_results.py](../FreeRTOS-interface/experiment_optimization_results.py)
+formats feedback, stock rows and [target tooltips](../tests/test_experiment_design_target_preview_tooltip.py).
+The editor owns Qt updates, edit locks and [job completion](../tests/test_optimization_jobs.py).
+Check [warnings and stock display](../tests/test_experiment_design_reagent_headtype_integration.py)
+directly. For workflow changes use [design revision](../tests/system/test_virtual_workflow_editor_refinalize_composed.py)
+or [CSV import](#experiment-import).
 
 ### Experiment dialogs
 
@@ -329,16 +361,16 @@ the reliability release, firmware, shared printers and live data.
 
 ## Remaining responsibilities
 
-The M16 inventory counts source lines and top-level Python class declarations
+The M17 inventory counts source lines and top-level Python class declarations
 in the six large application modules. Each class appears once below. Use
 these counts to locate responsibilities. Estimate effort from dependencies
 and the checks needed to verify behavior.
 
 | Module | Lines | Classes | Next decision |
 | --- | ---: | ---: | --- |
-| [View.py](../FreeRTOS-interface/View.py) | 14,965 | 23 | Keep window lifecycle and application wiring here. |
-| [Controller.py](../FreeRTOS-interface/Controller.py) | 15,469 | 4 | Extract independent rules. Keep command and state transitions together. |
-| [Model.py](../FreeRTOS-interface/Model.py) | 25,610 | 23 | Check scoring and tie breaks separately from search and deadlines. |
+| [View.py](../FreeRTOS-interface/View.py) | 14,608 | 23 | Keep window lifecycle and application wiring here. |
+| [Controller.py](../FreeRTOS-interface/Controller.py) | 15,379 | 4 | Extract independent rules. Keep command and state transitions together. |
+| [Model.py](../FreeRTOS-interface/Model.py) | 25,398 | 21 | Keep enumeration and deadlines together until search termination is covered. |
 | [Machine_FreeRTOS.py](../FreeRTOS-interface/Machine_FreeRTOS.py) | 10,466 | 13 | Characterize transport and camera lifetimes before splitting them. |
 | [CalibrationClasses/View.py](../FreeRTOS-interface/CalibrationClasses/View.py) | 15,216 | 5 | Keep selection and application wiring together. Check [refresh behavior](#calibration-results). |
 | [CalibrationClasses/Model.py](../FreeRTOS-interface/CalibrationClasses/Model.py) | 40,954 | 21 | Keep process orchestration separate from storage and analysis work. |
@@ -355,7 +387,7 @@ ownership needs a separate design decision and failure-path evidence.
 | Configuration review | `ConfigurationHistoryWindow` | Keep history and restore with the current writer. Check [proposal identity and rejection](#configuration-review). |
 | Calibration and motion | `BaseCalibrationDialog`, `PlateCalibrationDialog`, `RackCalibrationDialog`, `OpticsCalibrationApproachWizardDialog`, `PressurePlotBox`, `SpeedProfilesTab`, `PreprogrammedSequencesTab` | Keep session ownership and movement interlocks. Check cancellation and camera cleanup before a split. |
 | Plate | `WellPlateWidget` | Keep the tracked calibration write site with the plate widget. |
-| Experiment editing and optimization | `ExperimentDesignDialog`, `EditableCopyNameDialog`, `_DesignEditGuard`, `_BusyUiContext` | Keep job lifetime, edit locks and save/reload in the editor when separating presentation. |
+| Experiment editing and optimization | `ExperimentDesignDialog`, `EditableCopyNameDialog`, `_DesignEditGuard`, `_BusyUiContext` | Keep job lifetime, edit locks and save/reload in the editor. |
 
 ### Controller
 
@@ -379,7 +411,7 @@ the operator sees, and the smoke and two-stock workflows for integration.
 
 | Responsibility | Classes | Disposition |
 | --- | --- | --- |
-| Design and planning | `ExperimentModel`, `FactorSpec`, `OptionSpec`, `SingleStockPlan`, `TwoStockPlan`, `_PlanResolutionScore`, `_PlanAccuracyScore`, `_StockAllocationDeadlineReached`, `_StockAllocationWorkLimitReached` | Inspect solver inputs and results separately. Keep deadlines and actual enumeration with their callers. |
+| Design and planning | `ExperimentModel`, `FactorSpec`, `OptionSpec`, `SingleStockPlan`, `TwoStockPlan`, `_StockAllocationDeadlineReached`, `_StockAllocationWorkLimitReached` | Inspect solver inputs and results separately. Keep deadlines and actual enumeration with their callers. |
 | Execution | `_AuthoritativeFileIdentity`, `_AuthoritativeRuntimeProjection`, `_SameSessionRackSnapshot`, `_ActiveAuthoritativeExecutionSession`, `_AuthoritativePrintPreflight` | Keep authoritative identity, saved progress, restart and interruption reconciliation together. |
 | Composition, machine and locations | `Model`, `MachineModel`, `LocationModel` | Keep signal routing and verified configuration writes intact. |
 | Inventory and plate | `RackModel`, `Slot`, `PrinterHead`, `PrinterHeadManager`, `WellPlate`, `Well` | Preserve stock and reaction references when updating inventory and wells. |
