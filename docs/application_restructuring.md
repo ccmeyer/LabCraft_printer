@@ -7,21 +7,16 @@ focused tests one owner. Keep the before and after checks comparable.
 
 ## Provisional roadmap
 
-M17 separated editor feedback, stock scoring and print-head preflight.
 Choose one workflow at a time from the [inventory](#remaining-responsibilities).
 Use one owner for changes that share a state transition.
 
-The [two-stock terminal simulation](../tests/system/test_virtual_workflow_resolution_stock_lifecycle.py)
-needs a separate fixture review. Both M16 and M17 passed design checks and
-produced identical plan, progress and runtime counts at the first calibration.
-The [reviewed case](../tools/virtual_workflows/fixtures/same_reagent_two_stock_calibration_terminal_v1.json)
-expects 100 and 400 drops of the dilute stock in A3 and A4. At 10 nL per
-drop both exceed the 240 nL budget. Check each calibration stage against
-the [current volume policy](execution_plan_v1.md) and independently derive
-the pass and terminal totals before updating the fixture. Keep the
-[bounded search tests](../tests/test_execution_calibration_volume_budget.py)
-and [two-stock progress checks](../tests/test_execution_two_stock_workflow.py)
-as separate evidence.
+M18 verified the [paired calibration workflows](#two-stock-calibration).
+The next test repair is the [randomized design comparison](sil_virtual_workflow_operator_runbook.md#randomized-calibrationreload-lifecycle).
+Check the two seeded designs together. The calibration matrix also accepts
+a missing checkpoint as clean for active plans. Check that assumption against
+[active-plate recovery](../tests/test_saved_plate_recovery_integrity.py)
+before relying on it. Keep the [384 by 10 pulse-width discrepancy](sil_virtual_workflow_operator_runbook.md#optimizer-360-calibrationreload-host-stress)
+separate from compact cases.
 
 | Later work | First evidence to collect |
 | --- | --- |
@@ -36,6 +31,25 @@ the [release checks](release_process.md#release-test-coverage) for a release.
 At each review, compare the tests needed for a real edit, elapsed time,
 reuse of existing workflows and regressions found. Update the next assignments
 here. A smaller file alone does not establish an improvement.
+
+### Selecting checks after extraction
+
+M18 compared single-file recommendations at `86e55f9d` for the 37 Python
+modules added under `FreeRTOS-interface` since `e2375e9d`. For each mapped
+module, compare its path and its original owner separately with the
+[same selector](sil_virtual_workflow_operator_runbook.md#choosing-a-manual-lane).
+
+| Result | Interpretation |
+| --- | --- |
+| 19 modules had registered workflows | Median suggestions fell from 11 to 2. Seventeen lists shrank and two stayed at one. |
+| 13 mapped modules added a relevant scenario | Searching only by the original owner would miss that coverage. |
+| 18 modules had no registered workflow | Use the [direct checks](repo_map.md) or an appropriate separate simulation. |
+
+The 19 comparisons produced 207 suggestions for original owners and 31 for
+extracted modules, counting repeats across edits. These are suggestions.
+Actual time depends on the cases selected, setup and test duration. A shared
+file edited alongside a focused module can bring the broad list back.
+Inspect what changed in the shared code before expanding scope.
 
 ## Extracted components
 
@@ -86,6 +100,21 @@ for cancellation and late callbacks. The same filter in [app simulation](../test
 exercises return, exit and interrupted movement with the simulated machine.
 Use [checkpoint tests](../tests/test_controller_saved_target_authorization.py)
 for controller authorization.
+
+### Two-stock calibration
+
+Use the [independent count check](../tests/test_virtual_workflow_resolution_stock_cases.py)
+for changes to the [paired fixture](../tools/virtual_workflows/fixtures/same_reagent_two_stock_calibration_terminal_v1.json).
+It enumerates feasible integer pairs for the four wells. Uncalibrated fill
+fits the remaining budget. Measured fill rounds to the nearest drop.
+
+The [Qt workflows](../tests/system/test_virtual_workflow_resolution_stock_lifecycle.py)
+reuse the same controls and measurements. The full run checks preview and
+saved counts at each stage, warning records at revisions 4 and 5, and 10
+commands totaling 90 drops through reload. The progress case prints the
+concentrated stock before applying the dilute calibration. The original
+two commands and five credited drops must remain unchanged. For a partial
+pass use [direct execution tests](../tests/test_execution_two_stock_workflow.py).
 
 ### Print head preflight
 

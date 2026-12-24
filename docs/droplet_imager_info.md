@@ -305,11 +305,9 @@ The important boundary is that frame selection happens before analysis. Analysis
 
 Result-producing calibration and applying a result are separate operations:
 
-- A finalized execution may be revised only for the stock currently loaded in the gripper, and only before that stock has dispensed any droplets.
-- This progress rule applies to every stock, including the synthesized fill reagent. Because fill is present in most wells, it is often the first stock to become ineligible once printing starts.
-- For a two-stock reagent, the loaded head identifies the one measured stock leg. Applying its measured volume jointly re-quantizes both legs' target counts while leaving the companion leg's concentration, ejection volume, printing mode, and calibration record unchanged.
-- A two-stock Apply is permitted only while both reagent legs and the fill stock have zero printed progress. If the loaded head changes after Preview, the preview must be regenerated for the newly loaded stock leg.
-- Fill is re-quantized to the nearest count that does not exceed the execution plan's tolerance-inclusive printed-volume limit. Unreachable mappings, increased target-level grouping, ambiguous stock identities, and bounded-search exhaustion fail closed without changing the plan.
+- Apply targets the loaded stock. After a head change, regenerate the preview. A stock with completed wells needs [mid-run recalibration review](execution_plan_v1.md#version-2-extension-for-mid-run-recalibration).
+- For a paired reagent, Apply can adjust both counts until printing starts. Once the companion has printed, its entire allocation stays fixed. The unprinted stock can still be calibrated within the remaining volume. Only the measured stock receives new calibration metadata.
+- Fill already started in a well stays fixed there. Unstarted fill can change. Check [execution calibration](execution_plan_v1.md#execution-calibration-sidecar) for the volume allowance, rounding, warnings and retained history.
 - Fill previews for finalized executions are calculated directly from the immutable execution plan: saved well assignments, stock ejection volumes, and `target_printed_volume_nL`. Previewing a fill result does not regenerate or reinterpret the uploaded design.
 - Completed, aborted, historical/read-only, inactive persisted, runtime-mismatched, or progress-unreadable executions remain fail-closed for Apply.
 

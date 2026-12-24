@@ -230,6 +230,17 @@ qualification.
 
 ## Randomized calibration/reload lifecycle
 
+**Known failure at M18.** The [randomized lifecycle](../tests/system/test_virtual_workflow_randomized_calibration_lifecycle.py)
+with design seed 4321 and the [design matrix](../tests/system/test_virtual_workflow_experiment_design_matrix.py)
+with seed 1234 both fail at design comparison. Well assignment checks pass.
+The reference counts round uncalibrated fill above the printed-volume budget.
+The concentration comparison also treats projected CSV values as requested
+targets. Check requested reaction identities and achieved concentrations
+separately against the [execution rules](execution_plan_v1.md). Re-derive
+both sets of count expectations before changing their reviewed hashes.
+The terminal totals below describe the existing reference case. Neither
+run reached terminal verification.
+
 Use the singleton `randomized_calibration_reload_execution_v1` scenario when
 a change can affect the join between experiment randomization, stock-specific
 calibration, clean application-session reload, execution, or terminal

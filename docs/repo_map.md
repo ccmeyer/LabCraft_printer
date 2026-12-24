@@ -66,6 +66,7 @@ assertion failures back to the test.
 | Calculations, state and saved data | Test the rule directly, e.g. [execution plans](../tests/test_execution_plan.py). For writes, use a temporary store and check a failed write or [reopen after migration](../tests/test_legacy_execution_migration.py). |
 | Design counts and refusals | Start with the [size guard tests](../tests/test_experiment_design_size_guard.py). For editor or CSV behavior, use the [two mapped workflows](application_restructuring.md#design-size-and-limits). |
 | Reaction wells | Check [drag, exclusions and cancel](../tests/test_experiment_design_well_selection_ui.py), then [editor integration](application_restructuring.md#reaction-well-selection) if the accepted layout changes. |
+| Two-stock calibration | Check [bounded counts, preview and preserved progress](application_restructuring.md#two-stock-calibration). |
 | Stock optimization | Check [rankings, ties and result presentation](application_restructuring.md#stock-scoring-and-editor-feedback) before choosing an editor or CSV scenario. |
 | Experiment import | Check [table parsing](application_restructuring.md#experiment-import), [wizard interruptions](application_restructuring.md#import-wizard-and-shared-jobs) or [stock plan reuse](application_restructuring.md#stock-planning-inputs) according to the change. |
 | Workflow guide and operator prompts | Check [current stock progress, manual refuel and recovery](application_restructuring.md#workflow-guide-and-interventions). Use the mixed run for the guide through final head return. |
