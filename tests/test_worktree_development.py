@@ -139,10 +139,11 @@ def test_runner_refuses_missing_worktree_inventory(tmp_path, monkeypatch):
 def test_runner_scrubs_authority_without_mutating_parent(tmp_path):
     source = dict(LABCRAFT_MACHINE_DATA_ROOT="production", LABCRAFT_DEVELOPMENT_HARDWARE="1",
                   LABCRAFT_DEPLOYMENT_MODE="production", PYTEST_ADDOPTS="--basetemp=shared",
-                  PYTHONPATH="other-worktree", PATH="unchanged")
+                  PYTHONPATH="other-worktree", PYTHONIOENCODING="cp1252", PATH="unchanged")
     env = dev.test_environment(tmp_path, source)
     assert env["PATH"] == "unchanged"
     assert env["QT_QPA_PLATFORM"] == "offscreen"
+    assert env["PYTHONIOENCODING"] == "utf-8"
     assert env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] == "1"
     assert not any(k.startswith("LABCRAFT_") for k in env)
     assert "PYTHONPATH" not in env and "PYTEST_ADDOPTS" not in env

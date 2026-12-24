@@ -174,7 +174,9 @@ def test_environment(run_root, environ=None):
         if (name.upper().startswith(("LABCRAFT_MACHINE", "LABCRAFT_DEVELOPMENT", "LABCRAFT_DEPLOYMENT",
                                      "PYTEST_", "PYTHON")) or name in ("QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH")):
             env.pop(name, None)
+    # Redirected pytest output must match the UTF-8 log reader on Windows.
     env.update(QT_QPA_PLATFORM="offscreen", PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1",
+               PYTHONIOENCODING="utf-8",
                PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", MPLCONFIGDIR=str(run_root / "mpl"),
                XDG_CACHE_HOME=str(run_root / "cache"), TEMP=str(run_root / "temp"), TMP=str(run_root / "temp"))
     for directory in ("mpl", "cache", "temp"):
