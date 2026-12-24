@@ -331,7 +331,8 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
 
 @pytest.mark.parametrize("change", ["early", "late", "DISPENSE", "DISPENSE_PRINT", "OPEN_GRIPPER", "START_READ_CAMERA",
                                     "ABSOLUTE_PRESSURE_P", "REGULATE_PRESSURE_R", "PAUSE", "RESUME", "profile",
-                                    "version", "pause-before", "pause-after", "checkpoint", "trace", "file", "head", "well", "count"])
+                                    "version", "pause-before", "pause-early", "pause-after", "checkpoint", "trace",
+                                    "file", "head", "well", "count"])
 def test_array_rejects_unexpected_commands_and_unmatched_replay(change):
     result = array_result()
     result["steps"] = [dict(stage=stage, guard=guard, **fields) for stage, guard, fields in pickup_events(True, True)]
@@ -351,7 +352,8 @@ def test_array_rejects_unexpected_commands_and_unmatched_replay(change):
     elif change == "version":
         replay["check"] = "water96-credits-v1"
     elif change.startswith("pause-"):
-        stages["printed"]["paused_credits"] = replay["paused_credits"] = 0 if change == "pause-before" else 96
+        credits = {"pause-before": 0, "pause-early": 47, "pause-after": 96}[change]
+        stages["printed"]["paused_credits"] = replay["paused_credits"] = credits
     elif change == "checkpoint":
         replay["paused_credits"] += 1
     elif change == "trace":

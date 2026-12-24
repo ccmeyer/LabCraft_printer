@@ -414,7 +414,7 @@ def check_pickup(steps, *, complete=True, calibration=False, printing=False):
                 if (not changed <= ARRAY_COMMANDS or writes.get("DISPENSE") != 96
                         or any(writes.get(k, 0) != previous.get(k, 0) + 1 for k in ARRAY_ONCE)
                         or any(type(row.get(k)) is not int or row[k] != n for k, n in totals.items())
-                        or type(row.get("paused_credits")) is not int or not 0 < row["paused_credits"] < 96
+                        or type(row.get("paused_credits")) is not int or not 48 <= row["paused_credits"] < 96
                         or not isinstance(row.get("trace_sha256"), str) or not re.fullmatch("[0-9a-f]{64}", row["trace_sha256"])):
                     raise ValueError("Unverified Water96 array commands, credits or Pause and Resume")
             if stage == "returned" and not changed <= PICKUP_RACK:

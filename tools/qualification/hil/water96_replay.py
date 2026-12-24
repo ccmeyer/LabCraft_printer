@@ -47,7 +47,7 @@ def _checkpoint(experiment, active_plan, *, completed):
     counts = [progress[w]["reagents"][stock.stock_id]["added_droplets"] for w in _WELLS]
     credited = counts.count(drops)
     require(drops > 0 and counts == [drops] * credited + [0] * (96 - credited)
-            and (credited == 96 if completed else 0 < credited < 96),
+            and (credited == 96 if completed else 48 <= credited < 96),
             "Unexpected Water96 credits")
     if doc.intents:
         require(doc.active_stock_id == stock.stock_id
@@ -205,7 +205,7 @@ def replay_water96(trace, directory, *, measured=None):
                     "Expected one Water96 Pause then Resume")
             _, count, pending = controls[0]
             _, paused, still_pending = controls[1]
-            require(0 < paused < 96 and count + int(pending) == paused + int(still_pending),
+            require(48 <= paused < 96 and count + int(pending) == paused + int(still_pending),
                     "Unexpected Water96 dispatch while paused")
             require(tuple(d.credits[0][0] for _, d in dispatches) == _WELLS,
                     "Unexpected Water96 well order")

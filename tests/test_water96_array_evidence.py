@@ -99,6 +99,12 @@ def test_array_links_fresh_calibration_paused_credit_and_final_trace(
             replay_water96(altered, directory, measured=measured)
 
     pause, resumed = [i for i, row in enumerate(rows) if row["kind"] == "control"]
+    original = rows
+    rows = [row for row in original if row["kind"] != "control"]
+    early = next(i for i, row in enumerate(rows) if row["kind"] == "credit") + 1
+    rows[early:early] = [original[pause], original[resumed]]
+    reject("while paused")
+    rows = original
     rows[pause], rows[resumed] = rows[resumed], rows[pause]
     reject("Pause then Resume")
     rows[pause], rows[resumed] = rows[resumed], rows[pause]
