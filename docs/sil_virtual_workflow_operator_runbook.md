@@ -466,6 +466,57 @@ simulations, with no changes to the shipping application or timing limits.
   plan lock and repeated preview work, so a faster snapshot alone may leave
   a visible delay.
 
+### Calibration reads and rollback during Apply
+
+M23 compared the same 384 × 10 recipe on Windows at `e69a217d` (seed 1,
+1,000×, 1,800 s budget, run ID `8bc20fc1-5a42-40e9-bad3-503f39c07d19`) with M19.
+The run **failed** responsiveness.
+All 3,840 simulated DISPENSE commands completed once. The ten checkpoints
+were clean with no outstanding intent or queue starvation. The saved progress
+showed one credit for each stock/well pair. All ten records matched the
+expected head, 1,355 µs pulse and 9.99 nL volume.
+
+| Observation | M19 | M23 |
+| --- | ---: | ---: |
+| Elapsed time | 657.5 s | 478.3 s |
+| Guide snapshots and total time | 828 in 144.8 s | 755 in 21.7 s |
+| Calibration file opens during guide snapshots, including controller checks | 10,703 | 1,493 |
+| Median guide snapshot during pass ten | 388 ms | 41 ms |
+| Scheduling lateness at p99 (250 ms limit) | 418 ms | 113 ms |
+| Timers over 250 ms late, with guide taking most of the gap | 342 of 358 | 1 of 17 |
+| Qt gaps over one second | 10 | 8 |
+| Longest gap | 2,014 ms | 1,433 ms |
+| Longest active pressure display interval | 723 ms | 1,228 ms |
+
+Seven of the eight long gaps overlapped Apply. The longest covered 1,375 ms
+of Apply on pass nine, including a 141 ms cached commit. In pass seven, a
+1,196 ms gap during well completion overlapped the only pressure display
+interval over one second. The file identity guard took 1,100 ms that time.
+A stack sample showed path resolution. The next slowest of 15,482 guard
+calls took 8 ms. Check for recurrence before changing file validation.
+The extra failure screenshot again caused a secondary artifact mismatch.
+The resource assertion remained incomplete.
+
+For local work, start with the two affected checks.
+
+- [Guide refresh](../tests/test_experiment_task_list_widget.py). Use a new
+  reader for each snapshot. Share a validated document or a read failure
+  across displayed heads and inactive stream checks. Keep the controller's
+  live preflight independent. Test replacement, corruption and restoration.
+  A later fix at `5b4a5870` blocks the displayed Print step when the live
+  imaging check raises mid-refresh. This exception path was tested separately.
+- [Calibration rollback](../tests/test_execution_two_stock_workflow.py).
+  Interrupt publication after installation, check that the restored session
+  and model share their plan and bundle, then retry. A caller holding the old
+  records must be unable to change the restored records.
+
+On the saved ten-head fixture, the full displayed state matched across the
+change. Five refreshes per version gave medians of 332 ms and 19 ms, with
+20 document reads and one respectively. Three model-only replays per version
+on the seven-calibration fixture gave median snapshot times of 374 ms and
+129 ms. Median Apply time fell from 681 ms to 512 ms. Use these comparisons
+for diagnosis. Neither establishes a release verdict.
+
 ## Milestone 12 safeguard qualification
 
 Select the smallest catalog matching the changed boundary:

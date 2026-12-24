@@ -25,12 +25,12 @@ separates verified command completion from the unresolved UI delays at pass star
 M20 traced [pause and the next dispense](#pause-and-the-next-dispense).
 M21 followed [an interrupted dispense through reload](#interrupted-dispense-recovery).
 M22 [separated the two UI delays](sil_virtual_workflow_operator_runbook.md#locating-ui-delays-during-a-print-pass).
-First, reduce repeated reads in one workflow guide refresh. Compare the full
-[guide state](../tests/test_experiment_task_list_widget.py) on unchanged,
-replaced and invalid calibration data. Keep command checks independent.
-Separately, investigate copying shared calibration rollback state once per
-transaction. Test failure, restore and retry before changing that path.
-Recheck the original stress workload after integrating improvements.
+M23 [rechecked the stress workload](sil_virtual_workflow_operator_runbook.md#calibration-reads-and-rollback-during-apply)
+after sharing the calibration document within each guide refresh and copying
+the rollback state together. Scheduling lateness met its p99 target. For the
+remaining Apply pauses, measure repeated preview and execution-context work
+on saved early and late passes. Check which inputs actually changed before combining
+refreshes. Keep the live identity, rollback and retry checks.
 
 | Later work | First evidence to collect |
 | --- | --- |
@@ -464,7 +464,7 @@ and the checks needed to verify behavior.
 | --- | ---: | ---: | --- |
 | [View.py](../FreeRTOS-interface/View.py) | 14,608 | 23 | Keep window lifecycle and application wiring here. |
 | [Controller.py](../FreeRTOS-interface/Controller.py) | 15,295 | 4 | Extract independent rules. Keep command and state transitions together. |
-| [Model.py](../FreeRTOS-interface/Model.py) | 25,345 | 21 | Keep enumeration and deadlines together until search termination is covered. |
+| [Model.py](../FreeRTOS-interface/Model.py) | 25,406 | 22 | Keep enumeration and deadlines together until search termination is covered. |
 | [Machine_FreeRTOS.py](../FreeRTOS-interface/Machine_FreeRTOS.py) | 10,407 | 12 | Characterize transport and camera lifetimes before splitting them. |
 | [CalibrationClasses/View.py](../FreeRTOS-interface/CalibrationClasses/View.py) | 15,216 | 5 | Keep selection and application wiring together. Check [refresh behavior](#calibration-results). |
 | [CalibrationClasses/Model.py](../FreeRTOS-interface/CalibrationClasses/Model.py) | 40,954 | 21 | Keep process orchestration separate from storage and analysis work. |
@@ -507,6 +507,7 @@ the operator sees, and the smoke and two-stock workflows for integration.
 | --- | --- | --- |
 | Design and planning | `ExperimentModel`, `FactorSpec`, `OptionSpec`, `SingleStockPlan`, `TwoStockPlan`, `_StockAllocationDeadlineReached`, `_StockAllocationWorkLimitReached` | Inspect solver inputs and results separately. Keep deadlines and actual enumeration with their callers. |
 | Execution | `_AuthoritativeFileIdentity`, `_AuthoritativeRuntimeProjection`, `_SameSessionRackSnapshot`, `_ActiveAuthoritativeExecutionSession`, `_AuthoritativePrintPreflight` | Keep file identities, checkpoint writes and live state updates together. See [interrupted dispense recovery](#interrupted-dispense-recovery) for the decisions. |
+| Workflow guide | `_GuideCalibrationReader` | Create one per [guide snapshot](../FreeRTOS-interface/experiment_task_list.py). Keep controller and command checks independent. |
 | Composition, machine and locations | `Model`, `MachineModel`, `LocationModel` | Keep signal routing and verified configuration writes intact. |
 | Inventory and plate | `RackModel`, `Slot`, `PrinterHead`, `PrinterHeadManager`, `WellPlate`, `Well` | Preserve stock and reaction references when updating inventory and wells. |
 
