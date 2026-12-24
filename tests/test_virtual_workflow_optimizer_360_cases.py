@@ -12,7 +12,9 @@ from tools.virtual_workflows.experiment_design_cases import (
 )
 from tools.virtual_workflows.joined_interaction_cases import (
     JOINED_INTERACTION_CASE,
+    JoinedInteractionCaseError,
     joined_fixture_sha256,
+    validate_joined_interaction_case,
 )
 from tools.virtual_workflows.optimizer_360_cases import (
     EXPECTED_ASSIGNMENT_SHA256,
@@ -40,10 +42,10 @@ MILESTONE_10_CATALOG_SHA256 = (
     "17c879cbe5963ea5ddcbcb8bf298f781784310534db5d91eebd9cb1e7b42d326"
 )
 MILESTONE_11_CASE_SHA256 = (
-    "77ae121969768739a057a415ea12b076e6404b48332f2ab44d997e99431d0874"
+    "4a9e3d83ba9ba2c4c893e4abf371462e7ed1fc0766d85c2fe496956368861e43"
 )
 MILESTONE_11_FIXTURE_SHA256 = (
-    "579d7cb186347dfc55fbbdcd58c571cb3ce9feff61260436099a928f9a887ef1"
+    "76c8ce11c8df4adbb155d9ea37cf7ec2516d54970971405d930290a9809577f1"
 )
 
 
@@ -68,6 +70,22 @@ def test_case_is_standalone_and_does_not_change_milestone_10_or_11_truth():
     assert planned_catalog_sha256() == MILESTONE_10_CATALOG_SHA256
     assert JOINED_INTERACTION_CASE.sha256() == MILESTONE_11_CASE_SHA256
     assert joined_fixture_sha256() == MILESTONE_11_FIXTURE_SHA256
+
+
+@pytest.mark.parametrize(
+    ("case", "validate", "error"),
+    [
+        (JOINED_INTERACTION_CASE, validate_joined_interaction_case, JoinedInteractionCaseError),
+        (OPTIMIZER_360_CASE, validate_optimizer_360_case, Optimizer360CaseError),
+    ],
+    ids=["randomized", "optimizer_360"],
+)
+@pytest.mark.parametrize("index", [1, 2, 3], ids=["locked", "calibrated", "loaded"])
+def test_active_plan_requires_original_checkpoint_before_activation(case, validate, error, index):
+    checkpoints = list(case.checkpoints)
+    checkpoints[index] = replace(checkpoints[index], resume_reference_revision=None)
+    with pytest.raises(error, match="session/revision/progress-reference chain"):
+        validate(replace(case, checkpoints=tuple(checkpoints)))
 
 
 def test_oracle_module_has_no_production_or_expected_value_algorithm_imports():

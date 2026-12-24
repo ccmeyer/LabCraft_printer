@@ -25,10 +25,10 @@ from tools.virtual_workflows.registry import registered_scenario_ids
 
 
 EXPECTED_CASE_SHA256 = (
-    "77ae121969768739a057a415ea12b076e6404b48332f2ab44d997e99431d0874"
+    "4a9e3d83ba9ba2c4c893e4abf371462e7ed1fc0766d85c2fe496956368861e43"
 )
 EXPECTED_FIXTURE_SHA256 = (
-    "579d7cb186347dfc55fbbdcd58c571cb3ce9feff61260436099a928f9a887ef1"
+    "76c8ce11c8df4adbb155d9ea37cf7ec2516d54970971405d930290a9809577f1"
 )
 EXPECTED_COUNT_ORACLE_SHA256 = (
     "468d78216fd52f326898c5b5625f6ae591995c642118a72ddb1cdf0cb5790814"
@@ -101,11 +101,12 @@ def test_calibration_revision_head_and_fresh_session_identity_joins_are_literal(
         "virtual-head-m11-design-b-v1",
     ]
     assert [row.session for row in case.checkpoints] == [1, 1, 1, 2, 2, 2, 2, 2, 3]
-    loaded, activated = case.checkpoints[3:5]
-    assert loaded.plan_revision == activated.plan_revision == 3
-    assert loaded.resume_reference_revision is None
+    prepared, locked, calibrated, loaded, activated = case.checkpoints[:5]
+    assert prepared.resume_reference_revision is None
+    assert locked.resume_reference_revision == locked.plan_revision == 2
+    for boundary in (calibrated, loaded, activated):
+        assert boundary.resume_reference_revision == boundary.plan_revision == 3
     assert loaded.eligibility == "ready_to_start"
-    assert activated.resume_reference_revision == 3
     assert activated.eligibility == "active"
 
 

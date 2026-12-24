@@ -5606,7 +5606,7 @@
       "phase": "calibration_locked",
       "plan_revision": 2,
       "progress_reference_revision": 2,
-      "resume_reference_revision": null,
+      "resume_reference_revision": 2,
       "eligibility": "calibration_required"
     },
     {
@@ -5615,7 +5615,7 @@
       "phase": "calibrated",
       "plan_revision": 3,
       "progress_reference_revision": 3,
-      "resume_reference_revision": null,
+      "resume_reference_revision": 3,
       "eligibility": "ready_to_start"
     },
     {
@@ -5624,7 +5624,7 @@
       "phase": "calibrated",
       "plan_revision": 3,
       "progress_reference_revision": 3,
-      "resume_reference_revision": null,
+      "resume_reference_revision": 3,
       "eligibility": "ready_to_start"
     },
     {

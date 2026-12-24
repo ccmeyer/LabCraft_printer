@@ -439,9 +439,9 @@ def validate_joined_interaction_case(case: JoinedInteractionCase) -> None:
     )
     if checkpoint_identity != (
         ("prepared", 1, "prepared", 1, 1, None, "calibration_required"),
-        ("locked_for_design_a", 1, "calibration_locked", 2, 2, None, "calibration_required"),
-        ("calibrated_zero_progress", 1, "calibrated", 3, 3, None, "ready_to_start"),
-        ("fresh_loaded", 2, "calibrated", 3, 3, None, "ready_to_start"),
+        ("locked_for_design_a", 1, "calibration_locked", 2, 2, 2, "calibration_required"),
+        ("calibrated_zero_progress", 1, "calibrated", 3, 3, 3, "ready_to_start"),
+        ("fresh_loaded", 2, "calibrated", 3, 3, 3, "ready_to_start"),
         ("fresh_activated", 2, "calibrated", 3, 3, 3, "active"),
         ("water_calibrated", 2, "calibrated", 4, 4, 4, "active"),
         ("all_stocks_calibrated", 2, "calibrated", 5, 5, 5, "active"),

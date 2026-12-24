@@ -66,10 +66,10 @@ OPTIMIZER_360_COUNT_CHECKPOINT_IDS = (
 )
 
 EXPECTED_FIXTURE_SHA256 = (
-    "d7f4de4aafeaf4a66751872d017d89393c263d48b5ffefa1b0e1690efaa10783"
+    "9dc2ddcd26ec8b4b58aaf579880fa46c7048ffdfa3e3ed5d407e728683c1addf"
 )
 EXPECTED_CASE_SHA256 = (
-    "f238d4d90b822fdf52d4170b1f6fc1871b3d73f56df3aad543637f3e5d4078d8"
+    "2b4e29e6209676798c10dcf5907d733526620a1730c3267c5198ab7d6679c41b"
 )
 EXPECTED_REACTION_MULTISET_SHA256 = (
     "5acfa8580c581231275e2b6f17ec757d71df5dcc4696196e1c0f9b2176ee7afd"
@@ -697,9 +697,9 @@ def validate_optimizer_360_case(case: Optimizer360Case) -> None:
     )
     if checkpoint_identity != (
         ("prepared", 1, "prepared", 1, 1, None, "calibration_required"),
-        ("locked_for_range_a", 1, "calibration_locked", 2, 2, None, "calibration_required"),
-        ("range_a_calibrated", 1, "calibrated", 3, 3, None, "ready_to_start"),
-        ("fresh_loaded", 2, "calibrated", 3, 3, None, "ready_to_start"),
+        ("locked_for_range_a", 1, "calibration_locked", 2, 2, 2, "calibration_required"),
+        ("range_a_calibrated", 1, "calibrated", 3, 3, 3, "ready_to_start"),
+        ("fresh_loaded", 2, "calibrated", 3, 3, 3, "ready_to_start"),
         ("fresh_activated", 2, "calibrated", 3, 3, 3, "active"),
         ("range_b_calibrated", 2, "calibrated", 4, 4, 4, "active"),
         ("range_c_calibrated", 2, "calibrated", 5, 5, 5, "active"),

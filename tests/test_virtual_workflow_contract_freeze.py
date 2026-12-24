@@ -88,13 +88,13 @@ def test_milestone_11_joined_contract_is_frozen_with_complete_registration():
     from tools.virtual_workflows.registry import registered_scenario_ids
 
     assert JOINED_INTERACTION_CASE.sha256() == (
-        "77ae121969768739a057a415ea12b076e6404b48332f2ab44d997e99431d0874"
+        "4a9e3d83ba9ba2c4c893e4abf371462e7ed1fc0766d85c2fe496956368861e43"
     )
     assert JOINED_INTERACTION_CASE.count_oracle_sha256() == (
         "468d78216fd52f326898c5b5625f6ae591995c642118a72ddb1cdf0cb5790814"
     )
     assert joined_fixture_sha256() == (
-            "579d7cb186347dfc55fbbdcd58c571cb3ce9feff61260436099a928f9a887ef1"
+            "76c8ce11c8df4adbb155d9ea37cf7ec2516d54970971405d930290a9809577f1"
     )
     assert JOINED_INTERACTION_CASE_ID in registered_scenario_ids()
     registry = get_registered_scenario(JOINED_INTERACTION_CASE_ID)

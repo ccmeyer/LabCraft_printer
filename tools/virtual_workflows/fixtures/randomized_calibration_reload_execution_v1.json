@@ -45,9 +45,9 @@
   ],
   "checkpoints": [
     {"checkpoint_id": "prepared", "session": 1, "phase": "prepared", "plan_revision": 1, "progress_reference_revision": 1, "resume_reference_revision": null, "eligibility": "calibration_required"},
-    {"checkpoint_id": "locked_for_design_a", "session": 1, "phase": "calibration_locked", "plan_revision": 2, "progress_reference_revision": 2, "resume_reference_revision": null, "eligibility": "calibration_required"},
-    {"checkpoint_id": "calibrated_zero_progress", "session": 1, "phase": "calibrated", "plan_revision": 3, "progress_reference_revision": 3, "resume_reference_revision": null, "eligibility": "ready_to_start"},
-    {"checkpoint_id": "fresh_loaded", "session": 2, "phase": "calibrated", "plan_revision": 3, "progress_reference_revision": 3, "resume_reference_revision": null, "eligibility": "ready_to_start"},
+    {"checkpoint_id": "locked_for_design_a", "session": 1, "phase": "calibration_locked", "plan_revision": 2, "progress_reference_revision": 2, "resume_reference_revision": 2, "eligibility": "calibration_required"},
+    {"checkpoint_id": "calibrated_zero_progress", "session": 1, "phase": "calibrated", "plan_revision": 3, "progress_reference_revision": 3, "resume_reference_revision": 3, "eligibility": "ready_to_start"},
+    {"checkpoint_id": "fresh_loaded", "session": 2, "phase": "calibrated", "plan_revision": 3, "progress_reference_revision": 3, "resume_reference_revision": 3, "eligibility": "ready_to_start"},
     {"checkpoint_id": "fresh_activated", "session": 2, "phase": "calibrated", "plan_revision": 3, "progress_reference_revision": 3, "resume_reference_revision": 3, "eligibility": "active"},
     {"checkpoint_id": "water_calibrated", "session": 2, "phase": "calibrated", "plan_revision": 4, "progress_reference_revision": 4, "resume_reference_revision": 4, "eligibility": "active"},
     {"checkpoint_id": "all_stocks_calibrated", "session": 2, "phase": "calibrated", "plan_revision": 5, "progress_reference_revision": 5, "resume_reference_revision": 5, "eligibility": "active"},
