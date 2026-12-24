@@ -1,10 +1,12 @@
 """Read a Water96 trace and its independently retained experiment without opening a port."""
 
+from dataclasses import replace
 from hashlib import sha256
 import json
 from pathlib import Path
 import sys
 
+from .array_observer import snapshot
 from .batch import require
 from .evidence import _unique
 from .tracked import Dispatch, Snapshot, expected_frame, verify_pass_credits
@@ -19,6 +21,57 @@ _FIELDS = {
     "completed": {"snapshot"},
     "end": set(),
 }
+
+
+# The app prints alternating rows from A1 across columns 1–6.
+_WELLS = tuple(f"{row}{col}" for i, row in enumerate("ABCDEFGHIJKLMNOP")
+               for col in (range(6, 0, -1) if i % 2 else range(1, 7)))
+
+
+def _checkpoint(experiment, active_plan, *, completed):
+    saved = snapshot(experiment)
+    plan, doc, progress = saved.decode()
+    require(not doc.reviews and doc.state == ("printing" if doc.intents else "clean"),
+            "Unsettled Water96 checkpoint")
+    expected = active_plan
+    if completed:
+        require(plan.state.value == "completed" and not doc.last_dispense and not doc.intents
+                and doc.state == "clean" and not doc.active_stock_id and not doc.printer_head_id,
+                "Missing Water96 completion")
+        expected = replace(active_plan, plan_revision=active_plan.plan_revision + 1,
+                           state=plan.state, updated_at_utc=plan.updated_at_utc)
+    require(active_plan.state.value == "active" and plan == expected and len(plan.stocks) == 1
+            and set(progress) == set(_WELLS), "Changed Water96 plan")
+    stock, = plan.stocks
+    drops = round(1 / (stock.effective_volume_nL / 90))
+    counts = [progress[w]["reagents"][stock.stock_id]["added_droplets"] for w in _WELLS]
+    credited = counts.count(drops)
+    require(drops > 0 and counts == [drops] * credited + [0] * (96 - credited)
+            and (credited == 96 if completed else 0 < credited < 96),
+            "Unexpected Water96 credits")
+    if doc.intents:
+        require(doc.active_stock_id == stock.stock_id
+                and doc.printer_head_id == stock.printer_head_id
+                and tuple(i.well_id for i in doc.intents) == _WELLS[credited:credited + len(doc.intents)]
+                and all(i.stock_id == stock.stock_id and i.status == "pending"
+                        and i.commanded_droplets == drops and i.baseline_added == 0
+                        and (not i.dispense or (not i.dispense.result and not i.dispense.observations
+                             and i.dispense.printer_head_id == stock.printer_head_id
+                             and i.dispense.calibration_record_key == stock.calibration_record_key
+                             and i.dispense.effective_volume_nL == stock.effective_volume_nL))
+                        for i in doc.intents), "Unexpected queued Water96 dispense")
+    return saved, plan, credited
+
+
+def verified_pause(experiment, active_plan):
+    """Compare two settled snapshots across the pause before allowing Resume."""
+    saved, _, count = _checkpoint(experiment, active_plan, completed=False)
+    return saved, count
+
+
+def verified_complete(experiment, active_plan):
+    """Return the one permitted completed revision after all 96 credits."""
+    return _checkpoint(experiment, active_plan, completed=True)[1]
 
 
 def _snapshot(row):
@@ -55,7 +108,7 @@ def _read_trace(raw):
         elif kind == "control":
             frame = bytes.fromhex(row["frame"])
             require(completed is None and frame in controls, "Unexpected pause or resume frame")
-            observed_controls.append(controls[frame])
+            observed_controls.append((controls[frame], len(dispatches), pending is not None))
         elif kind == "receipt":
             receipt = bytes.fromhex(row["raw"])
             result = DispenseResult.decode(receipt)
@@ -98,7 +151,7 @@ def _experiment(directory):
     require(bundle.valid, "Invalid saved experiment. " + " ".join(issue.message for issue in bundle.issues))
     require(bundle.resume and bundle.plan.state.value == "completed", "Incomplete saved experiment")
     plan = bundle.plan
-    wells = {f"{row}{col}" for row in "ABCDEFGHIJKLMNOP" for col in range(1, 7)}
+    wells = set(_WELLS)
     uploaded = design["uploaded_design"]
     basis = plan.volume_basis
     require((plan.plate.name, plan.plate.rows, plan.plate.columns) == ("shallow-384_well_plate", 16, 24)
@@ -123,7 +176,7 @@ def _experiment(directory):
     return plan, record, reopened, {name: sha256(data).hexdigest() for name, data in files.items()}
 
 
-def replay_water96(trace, directory):
+def replay_water96(trace, directory, *, measured=None):
     """Verify recorded command credits only. No claim about physical delivery or transport continuity."""
     interface = str(Path(__file__).resolve().parents[3] / "FreeRTOS-interface")
     if interface not in sys.path:
@@ -135,15 +188,43 @@ def replay_water96(trace, directory):
         header, dispatches, completed, controls = _read_trace(raw)
         plan, record, reopened, hashes = _experiment(directory)
         require(completed == reopened, "Final capture differs from the reopened experiment")
-        observed = verify_pass_credits(_snapshot(header), dispatches, reopened, session=header["session"],
+        initial = _snapshot(header)
+        if measured is not None:
+            require(sha256(initial.plan).hexdigest() == measured["plan_sha256"]
+                    and plan.plan_id == measured["plan_id"]
+                    and record.record_id == measured["calibration_id"]
+                    and record.stock_id == measured["stock_id"]
+                    and record.printer_head_id == measured["head_id"]
+                    and record.measured_volume_nL == measured["measured_nl"]
+                    and record.effective_volume_nL == measured["effective_nl"]
+                    and record.phase == "sweep" and measured["simulated"] is False,
+                    "Water96 pass does not match the admitted imager calibration")
+            # One in-flight dispense may settle during Pause or after Resume.
+            # In either case the number of transmitted dispenses cannot change.
+            require(len(controls) == 2 and [c[0] for c in controls] == ["PAUSE", "RESUME"],
+                    "Expected one Water96 Pause then Resume")
+            _, count, pending = controls[0]
+            _, paused, still_pending = controls[1]
+            require(0 < paused < 96 and count + int(pending) == paused + int(still_pending),
+                    "Unexpected Water96 dispatch while paused")
+            require(tuple(d.credits[0][0] for _, d in dispatches) == _WELLS,
+                    "Unexpected Water96 well order")
+        observed = verify_pass_credits(initial, dispatches, reopened, session=header["session"],
                                        frequency_hz=header["frequency_hz"], truncated=False)
     except (AttributeError, KeyError, TypeError, OSError, IndexError, StopIteration, ArithmeticError) as exc:
         raise ValueError(f"Invalid Water96 evidence: {exc}") from exc
     counts = {w.well_id: w.added for w in observed}
-    return dict(status="passed", check="water96-credits-v1", experiment=directory.name,
+    names = [c[0] for c in controls]
+    extra = {}
+    if measured is not None:
+        require(len(counts) == 96 and set(counts.values()) == {measured["drops_per_well"]},
+                "Water96 counts differ from the applied drop count")
+        extra["paused_credits"] = paused
+    return dict(status="passed", check="water96-array-v1" if measured is not None else "water96-credits-v1",
+                experiment=directory.name,
                 plan_id=plan.plan_id, planned_wells=len(plan.wells), credits=len(observed),
                 calibration_records=[record.record_id], measured_nL=record.measured_volume_nL,
                 head=record.printer_head_id, droplets=counts, total_droplets=sum(counts.values()),
                 session=header["session"], frequency_hz=header["frequency_hz"],
-                pauses=controls.count("PAUSE"), resumes=controls.count("RESUME"),
+                pauses=names.count("PAUSE"), resumes=names.count("RESUME"), **extra,
                 sha256=hashes, trace_sha256=sha256(raw).hexdigest())

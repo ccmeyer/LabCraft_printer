@@ -1,4 +1,5 @@
 """Single visible app admitted by the LC-001 Pi session owner."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import ctypes
 import hashlib
@@ -53,7 +54,7 @@ def register(db, session, token, pid, authorization, action="attended-print"):
             child INTEGER NOT NULL, authorization TEXT NOT NULL, claimed INTEGER NOT NULL DEFAULT 0)""")
         db.execute("INSERT INTO operator_print_apps(session,token,owner,child,authorization) VALUES(?,?,?,?,?)",
                    (session, hil.hil_digest([action, token]), os.getpid(), pid, digest(authorization)))
-        if action in ("attended-pickup", "attended-calibration"):
+        if action in ("attended-pickup", "attended-calibration", "attended-array"):
             db.execute("""CREATE TABLE IF NOT EXISTS operator_pickup_v1 (
                 session TEXT PRIMARY KEY, steps TEXT NOT NULL)""")
             db.execute("INSERT INTO operator_pickup_v1 VALUES(?, '[]')", (session,))
@@ -82,7 +83,11 @@ def pickup_steps(db, session):
     return []
 
 
-def record_pickup(db, session, stage, guard, *, calibration=False, **fields):
+def _scope(calibration, printing):
+    return dict(calibration=calibration, printing=True) if printing else dict(calibration=calibration)
+
+
+def record_pickup(db, session, stage, guard, *, calibration=False, printing=False, **fields):
     """Commit the shared HIL hold before clicking Load. Only a proven boundary clears it."""
     with db:
         db.execute("BEGIN IMMEDIATE")
@@ -96,7 +101,7 @@ def record_pickup(db, session, stage, guard, *, calibration=False, **fields):
         steps = pickup_steps(db, session)
         steps.append(dict(stage=stage, boottime_s=now, guard=guard, **fields))
         if stage != "failed":  # Expiry permits only a diagnostic. Never advance or release a hold.
-            contract.check_pickup(steps, complete=False, calibration=calibration)
+            contract.check_pickup(steps, complete=False, **_scope(calibration, printing))
         if stage == "pickup_requested":
             hil._require_rack_clear(db)
             db.execute("""CREATE TABLE IF NOT EXISTS hil_rack_hold_v1 (
@@ -153,7 +158,8 @@ def admit_app(checkout):
             raise ValueError("Expected a one-use owner pipe")
         db_path = hil.hil_control_root() / "sessions.sqlite"
         token = token[:-1].decode("ascii")
-        calibration = action == "attended-calibration"
+        printing = action == "attended-array"
+        calibration = printing or action == "attended-calibration"
         pickup = calibration or action == "attended-pickup"
         with closing(sqlite3.connect(db_path.as_uri() + "?mode=rw", uri=True)) as db:
             cutoff = claim(db, session, token, os.getpid(), parent, auth, action)
@@ -202,10 +208,14 @@ def admit_app(checkout):
 
             def record(stage, guard, **fields):
                 with closing(sqlite3.connect(db_path.as_uri() + "?mode=rw", uri=True, timeout=.25)) as db:
-                    record_pickup(db, session, stage, guard, calibration=calibration, **fields)
+                    record_pickup(db, session, stage, guard, calibration=calibration, printing=printing, **fields)
             must_stop.record_pickup = record
             must_stop.dispatch_guard = dispatch_guard
             must_stop.calibration = calibration
+            must_stop.printing = printing
+            if printing:
+                must_stop.experiments = root / "development_runtime/experiments"
+                must_stop.existing = set(must_stop.experiments.iterdir())
         return must_stop
     except Exception as exc:
         raise hil.HilMachineBusy(f"Operator app refused: {exc}") from exc
@@ -230,11 +240,80 @@ def group_exists(pid):
         return False
 
 
+def _publish(capture, trace):
+    """Only a closed, flushed trace may replace the partial file."""
+    capture.close()
+    if capture.error:
+        raise ValueError(f"Water96 trace incomplete ({capture.error})")
+    partial = trace.with_suffix(".partial")
+    if trace.exists() or trace.is_symlink() or partial.is_symlink():
+        raise ValueError("Unexpected Water96 trace path")
+    partial.rename(trace)
+
+
+class _ArrayEvidence:
+    """Hold the head until the committed calibration and completed pass have been replayed."""
+
+    def __init__(self, owner, capture):
+        self.owner = owner
+        self.capture = capture
+        self.trace = owner.trace_path
+        self.image = self.trace.parent / "droplet.png"
+        self.measured = self.replay = None
+
+    def calibrated(self, fields):
+        name = calibrated_experiment(self.owner.experiments, self.owner.existing, fields, self.image,
+                                     require_sweep=True)
+        self.directory = self.owner.experiments / name
+        self.measured = fields.copy()
+
+    def verify_array(self):
+        """Called by the pickup timer after array shutdown. Never replay on the Qt thread."""
+        from tools.qualification.hil.water96_replay import replay_water96
+
+        if self.measured is None:
+            raise ValueError("No verified imager measurement")
+        if self.replay is None:
+            _publish(self.capture, self.trace)
+            worker = ThreadPoolExecutor(max_workers=1)
+            try:
+                self.replay = worker.submit(replay_water96, self.trace, self.directory, measured=self.measured)
+            finally:
+                worker.shutdown(wait=False)
+        if not self.replay.done():
+            return False
+        self.replay.result()
+        return True
+
+    def receipt(self, paused_credits):
+        if self.replay is None or not self.replay.done():
+            raise ValueError("Water96 replay incomplete")
+        evidence = self.replay.result()
+        if (evidence["status"] != "passed" or evidence["check"] != "water96-array-v1"
+                or type(paused_credits) is not int or paused_credits != evidence["paused_credits"]):
+            raise ValueError("Water96 replay differs from the paused checkpoint")
+        _verify_frame(self.image, self.measured)
+        return {key: evidence[key] for key in ("credits", "total_droplets", "pauses", "resumes", "trace_sha256")}
+
+    def recheck(self):
+        """Never clear custody after loss or replacement of the replayed files."""
+        if self.replay is None or not self.replay.done():
+            raise ValueError("Missing Water96 replay before park")
+        evidence = self.replay.result()
+        _verify_frame(self.image, self.measured)
+        files = {self.directory / k: v for k, v in evidence["sha256"].items()}
+        files[self.trace] = evidence["trace_sha256"]
+        if any(path.resolve() != path or digest(path) != expected for path, expected in files.items()):
+            raise ValueError("Water96 evidence changed before park")
+
+
 def watch_app_session(app, components, must_stop):
     from PySide6.QtCore import QTimer
     pickup = getattr(must_stop, "record_pickup", None)
+    printing = getattr(must_stop, "printing", False)
     if pickup:
-        components.machine.restrict_to_pickup(must_stop.dispatch_guard(app), calibration=must_stop.calibration)
+        scope = _scope(must_stop.calibration, printing)
+        components.machine.restrict_to_pickup(must_stop.dispatch_guard(app), **scope)
     timer = QTimer(app)
     def check():
         if must_stop():
@@ -254,20 +333,28 @@ def watch_app_session(app, components, must_stop):
 
         setup = install_water96(components.view)
         last_step = None
+        if not pickup or printing:
+            trace = must_stop.trace_path
+            capture = attach_capture(components.controller, trace.with_suffix(".partial"))
+        if printing:
+            array = _ArrayEvidence(must_stop, capture)
+            must_stop.verify_array = array.verify_array
         if pickup:
             from tools.qualification.hil.water96_pickup import install_pickup
 
             def record(stage, **fields):
                 nonlocal last_step
+                if printing and stage == "calibrated":
+                    array.calibrated(fields)
+                if printing and stage == "printed":
+                    fields.update(array.receipt(fields["paused_credits"]))
+                if printing and stage == "parked":
+                    array.recheck()
                 if stage != "complete":
                     pickup(stage, components.machine.pickup_evidence(), **fields)
                 last_step = stage
 
-            install_pickup(app, components, setup, must_stop, record, calibration=must_stop.calibration)
-        else:
-            trace = must_stop.trace_path
-            partial = trace.with_suffix(".partial")
-            capture = attach_capture(components.controller, partial)
+            install_pickup(app, components, setup, must_stop, record, **scope)
 
         # Sample only the admitted window. Observations are separate from evidence
         # of deposition, the authority timer and the lossless dispense trace.
@@ -298,12 +385,20 @@ def watch_app_session(app, components, must_stop):
 
         timer.timeout.connect(observe)
 
+        finished = False
+
         def finish_capture():
+            nonlocal finished
+            if finished:
+                return
+            finished = True
             timer.stop()
             if pickup:
                 # Seal the final command counts only as this window exits. A
                 # killed child or failed commit cannot supply a successful run.
                 try:
+                    if printing and array.replay is None:
+                        capture.close()  # Retain the interrupted trace under its partial name.
                     guard = components.machine.pickup_evidence()
                     if last_step == "complete" and not must_stop() and not guard.get("failure"):
                         pickup("complete", guard)
@@ -312,14 +407,9 @@ def watch_app_session(app, components, must_stop):
                 except Exception as exc:
                     print(f"Pickup evidence incomplete: {exc}", flush=True)
                 return
-            capture.close()
-            if capture.error:
-                print(f"Water96 trace incomplete ({capture.error})", file=sys.stderr, flush=True)
-                return
-            # Publish only after the writer acknowledges the final flush and close.
             try:
-                partial.rename(trace)
-            except OSError as exc:
+                _publish(capture, trace)
+            except (OSError, ValueError) as exc:
                 print(f"Water96 trace could not be published ({exc})", file=sys.stderr, flush=True)
 
         app.aboutToQuit.connect(finish_capture)
@@ -365,18 +455,22 @@ def completed_experiment(experiments, existing):
     return completed[0]
 
 
-def calibrated_experiment(experiments, existing, steps, image):
-    """Reopen the one new prepared experiment after the admitted window has closed."""
+def _verify_frame(image, measured):
+    if (not image.is_file() or image.resolve() != image or image.stat().st_size == 0
+            or digest(image) != measured["image_sha256"]):
+        raise ValueError("Missing or changed imager calibration frame")
+
+
+def calibrated_experiment(experiments, existing, measured, image, *, require_sweep=False):
+    """Reopen the one new experiment before print or after the calibration-only run."""
     from tools.qualification.hil.water96_calibration import verify_saved
     candidates = [path for path in set(experiments.iterdir()) - existing
                   if (path / "execution_plan.json").is_file()]
     if len(candidates) != 1 or candidates[0].resolve() != candidates[0]:
         raise ValueError("Expected one new calibration experiment")
-    measured = next(row for row in steps if row["stage"] == "calibrated")
-    if (not image.is_file() or image.resolve() != image or image.stat().st_size == 0
-            or digest(image) != measured["image_sha256"]):
-        raise ValueError("Missing or changed imager calibration frame")
-    saved = verify_saved(candidates[0], measured["plan_id"], measured["head_id"], measured["volume_ul"])
+    _verify_frame(image, measured)
+    options = {"require_sweep": True} if require_sweep else {}
+    saved = verify_saved(candidates[0], measured["plan_id"], measured["head_id"], measured["volume_ul"], **options)
     fields = ("stock_id", "calibration_id", "measured_nl", "effective_nl", "drops_per_well", "plan_sha256")
     if saved != {key: measured[key] for key in fields}:
         raise ValueError("Saved calibration differs from the admitted measurement")
@@ -389,7 +483,8 @@ def launch(owner, request, config, state, folder):
     root = Path(config["development_machine_data_root"])
     repo = Path(request["development_repo"])
     action = request["action"]
-    calibration = action == "attended-calibration"
+    printing = action == "attended-array"
+    calibration = printing or action == "attended-calibration"
     if (repo != CHECKOUT or config["development_store_id"] != PRINT_STORE or action not in contract.WATER96_ACTIONS
             or request["attended_confirmation"] != contract.ATTENDED_FIXTURES[action][1] or owner.closing()):
         raise ValueError("Unexpected operator app grant")
@@ -449,18 +544,27 @@ def launch(owner, request, config, state, folder):
         steps = pickup_steps(owner.conn, owner.id)
         if steps and steps[-1]["stage"] in ("refused", "failed"):
             raise ValueError(f"Pickup stopped: {steps[-1]['reason']}")
-        contract.check_pickup(steps, calibration=calibration)
+        contract.check_pickup(steps, **_scope(calibration, printing))
         hil._require_rack_clear(owner.conn)
         result = dict(status="passed", pid=child.pid, log_path=str(log_path), log_sha256=digest(log_path),
                       store_id=PRINT_STORE, fixture_sha256=settings, steps=steps)
-        if calibration:
-            result["experiment"] = calibrated_experiment(experiments, existing, steps, image)
-        return result
+        if not printing:
+            if calibration:
+                measured = next(row for row in steps if row["stage"] == "calibrated")
+                result["experiment"] = calibrated_experiment(experiments, existing, measured, image)
+            return result
     # Reopen the completed experiment only after the owned process group has exited.
     from tools.qualification.hil.water96_replay import replay_water96
     if not trace.is_file() or trace.with_suffix(".partial").exists():
         raise ValueError("Water96 trace did not close cleanly. Check the session app.log and water96.partial.")
     experiment = completed_experiment(experiments, existing)
+    if printing:
+        measured = next(row for row in steps if row["stage"] == "calibrated")
+        _verify_frame(image, measured)
+        evidence = replay_water96(trace, experiments / experiment["experiment"], measured=measured)
+        result.update(experiment=experiment, water96=evidence, trace_path=str(trace))
+        contract.check_array_receipt(result)
+        return result
     evidence = replay_water96(trace, experiments / experiment["experiment"])
     if (evidence["status"] != "passed" or evidence["plan_id"] != experiment["plan_id"]
             or any(evidence["sha256"][name] != value for name, value in experiment["sha256"].items())):
