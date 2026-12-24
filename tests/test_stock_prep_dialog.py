@@ -220,6 +220,7 @@ def _plan_fixture(*, state=ExecutionPlanState.PREPARED, plan_id=None, revision=1
     )
     wells = (
         SimpleNamespace(
+            well_id="A1",
             dispenses=(
                 SimpleNamespace(stock_id=stock_a.stock_id, target_dispenses=10),
                 SimpleNamespace(stock_id=stock_b.stock_id, target_dispenses=5),
@@ -227,6 +228,7 @@ def _plan_fixture(*, state=ExecutionPlanState.PREPARED, plan_id=None, revision=1
             )
         ),
         SimpleNamespace(
+            well_id="A2",
             dispenses=(
                 SimpleNamespace(stock_id=stock_a.stock_id, target_dispenses=4),
                 SimpleNamespace(stock_id=stock_b.stock_id, target_dispenses=2),
