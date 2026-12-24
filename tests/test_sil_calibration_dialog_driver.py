@@ -260,6 +260,7 @@ class _Dialog(QtWidgets.QDialog):
         self.calibrate_all_stream_button.clicked.connect(lambda: self._mark_generated(row))
         self.bridge_status_label = QtWidgets.QLabel("Preview ready")
         self.bridge_table = QtWidgets.QTableWidget(1, 7)
+        self.bridge_table.setVerticalHeaderLabels(["A10"])
         self.bridge_table.setHorizontalHeaderLabels(
             [
                 "Target",
@@ -356,6 +357,7 @@ def test_calibration_dialog_driver_uses_visible_qt_controls(qapp):
     assert preview["calibrate_all_enabled"] is True
     assert preview["payload"]["new_droplet_nL"] == row["mean_nL"]
     assert preview["visible_table"] == {
+        "row_labels": ["A10"],
         "headers": [
             "Target", "Achievable", "Error (%)", "Drops", "Δ/drop",
             "Printed nL (new)", "Δ printed nL",
