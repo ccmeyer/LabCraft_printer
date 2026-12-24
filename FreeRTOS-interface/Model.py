@@ -2117,16 +2117,6 @@ class ExperimentModel(QObject):
         }
         return row
 
-    def get_random_seed(self) -> Optional[int]:
-        """Only return a seed when randomization is enabled."""
-        return self.metadata.get("random_seed", None) if self.metadata.get("randomize_assignments", False) else None
-
-    def get_start_row(self) -> int:
-        return int(self.metadata.get("start_row", 0))
-
-    def get_start_col(self) -> int:
-        return int(self.metadata.get("start_col", 0))
-
     # ------------- Candidate builders -------------
 
     def _enumerate_single_stock_candidates(
@@ -12909,16 +12899,6 @@ class ExperimentModel(QObject):
             rows.append(row)
 
         return pd.DataFrame(rows, columns=columns)
-    
-    def get_random_seed(self):
-        return self.metadata.get("random_seed", None)
-
-    def get_start_row(self) -> int:
-        return int(self.metadata.get("start_row", 0))
-
-    def get_start_col(self) -> int:
-        return int(self.metadata.get("start_col", 0))
-
 
     # ---------- enumerate reactions as stock-droplet lists ----------
     def iter_reaction_stock_droplets(self):
@@ -18417,29 +18397,6 @@ class ExperimentModel(QObject):
         except Exception as e:
             print(f"[ExperimentModel] WARNING: could not materialize uploaded design CSV: {e}")
             return None
-    
-    def _has_runtime_assignments(self) -> bool:
-        """
-        Returns True if we have a live reaction collection to update.
-        Duck-typed to work with your existing object.
-        """
-        rc = getattr(self, "_runtime_reaction_collection", None)
-        if rc is None:
-            return False
-
-        # Common patterns we’ve seen in your codebase:
-        if hasattr(rc, "get_num_reactions") and callable(rc.get_num_reactions):
-            try:
-                return rc.get_num_reactions() > 0
-            except Exception:
-                pass
-        if hasattr(rc, "size"):
-            try:
-                return int(rc.size) > 0
-            except Exception:
-                pass
-        # Fallback: assume if object exists, it’s in use
-        return True
 
     def _ensure_design_ready(self):
         """
@@ -20631,9 +20588,6 @@ class WellPlate(QObject):
 
     def check_calibration_applied(self):
         return self.calibration_applied
-    
-    def get_current_plate_name(self):
-        return self.current_plate_data['name']
 
     def iter_well_ids(self):
         """Yield well IDs in deterministic row-major order."""
