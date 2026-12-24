@@ -7,54 +7,28 @@ focused tests one owner. Keep the before and after checks comparable.
 
 ## Provisional roadmap
 
-**M26 recommendation.** Give agents one place to edit each method involved in
-selecting a calibration result or loading a plate. Start with two parallel
-cleanups. Reassess ownership after the next real change to either workflow.
+Keep one owner for each behavior. Reassess a boundary when the next change
+would require editing more than one owner. Use the [inventory](#remaining-responsibilities)
+to locate the code and [select checks by behavior](#selecting-checks-after-extraction).
 
-From `e2375e9d` to `de1cfd63` the [six large files](#remaining-responsibilities)
-shrank from 133,730 to 121,924 lines. Across all tracked Python under
-`FreeRTOS-interface`, the file count rose from 97 to 136 and the net change
-was +697 lines. The moves narrowed [some test suggestions](#selecting-checks-after-extraction).
-These counts cannot tell us how fast an agent can make a correct edit.
+### Calibration selection and plate assignment
 
-### Proposed M27 assignments
+M27 removed 18 earlier definitions of 15 methods in three classes. None
+was read during class construction. The surviving definitions match the
+ones Python used before the cleanup. Follow these paths for the next edit.
 
-In those six files, 15 method names have multiple definitions within a class,
-excluding a property and its setter. Python uses the last definition for each
-name. An agent can edit one of the 18 earlier definitions and see no effect.
-Splitting the files along class boundaries would preserve that ambiguity.
-
-**M27A · Calibration results.** In [CalibrationClasses/View.py](../FreeRTOS-interface/CalibrationClasses/View.py),
-remove the ten superseded definitions in `DropletImagingDialog`, including
-the earlier `_bridge_refresh_design_labels`. The first `populate_summary_table`
-inserts individual table items. The active version refreshes the model and
-restores the selection through a sorted, filtered proxy. Keep the intervening
-recheck and history methods.
-
-Check the [selection and Apply rules](#calibration-results). When two rows
-have equal measurements, keep the exact visible identity. When that row
-disappears, use the first visible fingerprint match. Check Load without
-Apply and a failed save followed by retry.
-
-**M27B · Plate assignment.** In [Model.py](../FreeRTOS-interface/Model.py),
-remove eight superseded definitions across the `ExperimentModel` seed, row
-and column getters, `_has_runtime_assignments` and `WellPlate.get_current_plate_name`.
-The first seed getter checks a flag. The active one returns the stored seed.
-The [editor](../FreeRTOS-interface/View.py) normally clears it when randomization
-is off. Preserve how existing files load, including cases where the flag and
-seed disagree. Keep the current assignment checks for empty collections.
-
-Compare seeded automatic placement with explicit well IDs, which bypass
-shuffling. Check plate signals, runtime rebinding and saved counts after reload.
-The focused refresh tests substitute parts of that path, so include the
-actual rebind and reload cases below.
-
-**Both owners** should check for references made during class construction
-before deleting individual methods. Keep any definition captured by a caller.
-Compare the retained signatures, decorators and bodies with the original final
-definitions. Preserve public names, Qt connections and saved data. Run the same
-[checks](#m26-baseline) before and after each change. Commit separately and
-[review together](#integration-and-review).
+- **Calibration results.** In [DropletImagingDialog](../FreeRTOS-interface/CalibrationClasses/View.py),
+  `populate_summary_table` refreshes the model and restores the selected
+  result through the sorted, filtered proxy. Check [identity and fallback](#calibration-results)
+  when measurements match, Load without Apply and a failed save followed by retry.
+- **Plate assignment.** In [Model.py](../FreeRTOS-interface/Model.py),
+  `Model.load_experiment_from_model` uses the stored seed for automatic
+  placement. The [editor](../FreeRTOS-interface/View.py) normally clears the
+  seed when randomization is off. `ExperimentModel.get_random_seed` returns
+  a stored seed even when the flag is false. Explicit well IDs bypass shuffling.
+  For changes to `_has_runtime_assignments`, include the
+  [rebind and reload cases](#m26-baseline) since the focused refresh tests
+  substitute parts of that path.
 
 ### What to consider next
 
@@ -91,6 +65,11 @@ for the change. The recovery checks are examples for work on that path.
 | B. Placement, refresh and reload | [Automatic](../tests/test_experiment_assignment_auto.py), [manual](../tests/test_experiment_assignment_manual.py), [plate signals](../tests/test_plate_format_change_signal_once.py) and five [runtime cases](../tests/test_experiment_model_runtime_refresh.py) | 24 passed in 5.28 s |
 | Recovery reference | [Rack](../tests/test_rack_transfers.py) `test_no_hardware_application_roundtrip` and [regulator](../tests/test_regulator_recovery_workflow.py) | 5 passed in 7.81 s |
 
+For M27 each owner ran the corresponding group before and after cleanup.
+Both groups passed. At `abb8654e` all 76 cases passed together in 11.99 s
+with the same 62 Qt deprecation warnings. Recovery was unchanged and those
+five examples were omitted.
+
 Run B from the repository root. Name the five individual cases so a global
 filter cannot drop the other three modules.
 
@@ -119,6 +98,12 @@ and existing [qualification evidence](../tools/qualification/hil/README.md)
 first. Neither offline path establishes physical motion or MCU execution.
 
 ### Selecting checks after extraction
+
+From `e2375e9d` to `de1cfd63` the [six large files](#remaining-responsibilities)
+shrank from 133,730 to 121,924 lines. Across all tracked Python under
+`FreeRTOS-interface`, the file count rose from 97 to 136 and the net change
+was +697 lines. These counts cannot tell us how fast an agent can make a
+correct edit.
 
 M18 compared single-file recommendations at `86e55f9d` for the 37 Python
 modules added under `FreeRTOS-interface` since `e2375e9d`. For each mapped
@@ -574,9 +559,9 @@ and the checks needed to verify behavior.
 | --- | ---: | ---: | --- |
 | [View.py](../FreeRTOS-interface/View.py) | 14,608 | 23 | Keep window lifecycle and application wiring here. |
 | [Controller.py](../FreeRTOS-interface/Controller.py) | 15,295 | 4 | Extract independent rules. Keep command and state transitions together. |
-| [Model.py](../FreeRTOS-interface/Model.py) | 25,417 | 22 | Keep enumeration and deadlines together until search termination is covered. |
+| [Model.py](../FreeRTOS-interface/Model.py) | 25,371 | 22 | Keep enumeration and deadlines together until search termination is covered. |
 | [Machine_FreeRTOS.py](../FreeRTOS-interface/Machine_FreeRTOS.py) | 10,407 | 12 | Characterize transport and camera lifetimes before splitting them. |
-| [CalibrationClasses/View.py](../FreeRTOS-interface/CalibrationClasses/View.py) | 15,243 | 5 | Keep selection and application wiring together. Check [refresh behavior](#calibration-results). |
+| [CalibrationClasses/View.py](../FreeRTOS-interface/CalibrationClasses/View.py) | 14,898 | 5 | Keep selection and application wiring together. Check [refresh behavior](#calibration-results). |
 | [CalibrationClasses/Model.py](../FreeRTOS-interface/CalibrationClasses/Model.py) | 40,954 | 21 | Keep process orchestration separate from storage and analysis work. |
 
 **Move** means existing behavior can follow its dependencies into a module.
