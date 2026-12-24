@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -44,8 +45,13 @@ def test_store_writes_capture_records_with_selected_label_and_unknown_reagent(tm
         "background",
         frame,
         selected_label="Centered nozzle / Centered detection",
-        machine_state={"X": 1, "Y": 2, "Z": 3},
-        camera_settings={"flash_delay_us": 5000},
+        machine_state={"X": np.int64(1), "Y": 2, "Z": 3},
+        camera_settings={
+            "flash_delay_us": 5000,
+            "gain": np.float32(1.25),
+            "roi": np.array([10, 20]),
+            "captured_at": datetime(2026, 1, 2, tzinfo=timezone.utc),
+        },
         reagent_name=store.resolve_reagent_name(),
     )
 
@@ -59,6 +65,13 @@ def test_store_writes_capture_records_with_selected_label_and_unknown_reagent(tm
     payload = json.loads(lines[0])
     assert payload["record_id"] == rec["record_id"]
     assert payload["capture_role"] == "background"
+    assert payload["machine_state"] == {"X": 1, "Y": 2, "Z": 3}
+    assert payload["camera_settings"] == {
+        "flash_delay_us": 5000,
+        "gain": 1.25,
+        "roi": [10, 20],
+        "captured_at": "2026-01-02 00:00:00+00:00",
+    }
 
 
 def test_store_completion_counts_respect_reject_last(tmp_path):
