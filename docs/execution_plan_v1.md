@@ -826,6 +826,31 @@ undisputed result to `printing` with the intent intact. Clear retains the
 cancelled command for comparison. Neither repeated idle reports at that
 sequence nor a local disconnect request permits review.
 
+**Checking a complete pass offline.** After a dual-port HELLO negotiates
+tracked results, the Pi sends `DISPENSE` (0x22) with the command sequence, pair
+count, rate and MCU session. A successful ACK confirms that the command joined
+the queue. Production and Pressure can repeat the
+[20-byte terminal result](../firmware/Core/Inc/DispenseReceipt.h)
+in either status chunk (0x59) while the sequence remains the last accepted.
+It reports valve timer starts, completions, phase and reason. The Pi binds
+the session and sequence to a well through the pending intent and checks
+retirement before credit. Pressure adds timing and sensor diagnostics.
+Ordinary nine- or ten-pair Water wells
+have [no peak window](hil_9s_tracked_resources.md#why-python-first).
+Neither image measures deposited volume.
+
+Water96 needs a separate capture of each outgoing dispense, pending
+snapshot, raw result, credit callback and post-save snapshot. The Pi keeps the
+latest ordinary receipt until replacement or plan completion. Its black
+box holds 512 mixed events by default and exports at most 128 in an incident.
+Final progress cannot reconstruct missing evidence.
+
+[verify_pass_credits](../tools/qualification/hil/tracked.py) compares these
+records with a fresh calibrated single-stock plan and the reopened files.
+Identical repeated results count once. Missing, conflicting or truncated
+evidence fails the check. [Offline tests](../tests/test_hil_tracked_array.py)
+exercise the comparison. Check UART continuity and physical observations separately.
+
 **Operator recovery.** Keep the app and original experiment open during
 machine recovery. One of these transitions must finish before the app can
 offer the interrupted count for review.

@@ -9,8 +9,10 @@ import pytest
 
 import Machine_FreeRTOS as mfr
 from Controller import Controller
+from hil_rack import rack_run
 from tools.qualification.hil import cases
 from tools.qualification.hil.tracked import Dispatch, Snapshot
+from test_hil_array_fixture import bounds, profile
 from test_authoritative_execution_load import _attach_test_rack
 from tracked_array_helpers import prepare_tracked_array, wire_tracked_array
 from test_editable_copy_isolation import _copy, open_editor
@@ -110,6 +112,48 @@ def test_replay_rejects_mixed_or_incomplete_observations(trial):
         with pytest.raises(ValueError, match="calibration"):
             replace(good, before=altered).replay()
     assert good.replay().observed.added == 10
+
+
+def test_verify_pass_credits(rack_run, profile, bounds, experiment_model_factory):
+    """One complete recorded pass, then replay altered copies without printing again."""
+    from test_hil_rack_array import load_water, print_water
+    from tools.qualification.hil.tracked import verify_pass_credits
+
+    run = rack_run
+    load_water(run)
+    initial = snapshot(run.experiment)
+    print_water(run, profile, bounds)
+    _, reopened = _open(experiment_model_factory, run.experiment)
+    final = snapshot(reopened)
+    records = [(frame, Dispatch(before, after, (raw,), (credit,), 0))
+               for (frame, before), raw, (credit, after) in
+               zip(run.dispatches, run.receipts, run.credits, strict=True)]
+
+    def check(rows=records, *, start=initial, end=final, session=123, hz=20, truncated=False):
+        return verify_pass_credits(start, rows, end, session=session, frequency_hz=hz, truncated=truncated)
+
+    frame, first = records[0]
+    repeated = [(frame, replace(first, receipts=first.receipts * 2)), *records[1:]]
+    assert [w.well_id for w in check()] == ["A1", "B1", "C1", "D1"]
+    assert [w.added for w in check(repeated)] == [10] * 4
+    for options in (dict(truncated=True), dict(truncated=None), dict(rows=records[:-1]),
+                    dict(rows=[records[0], *records]), dict(rows=records[::-1]),
+                    dict(start=first.after), dict(end=records[-1][1].after), dict(session=124), dict(hz=21),
+                    dict(rows=[(records[1][0], first), *records[1:]])):
+        with pytest.raises(ValueError):
+            check(**options)
+    seq = first.before.decode()[1].intents[0].command_seq32
+    conflict = _outcome(seq=seq, counts=(6,) * 4, reason=2)
+    for receipts in ((), (None,), (first.receipts[0][:-1],), first.receipts + (conflict,),
+                     (_outcome(seq=seq, session=124),), (records[1][1].receipts[0],)):
+        with pytest.raises(ValueError):
+            check([(frame, replace(first, receipts=receipts)), *records[1:]])
+    frame, second = records[1]
+    stale = json.loads(second.before.resume)
+    del stale["last_dispense"]
+    missing = replace(second.before, resume=json.dumps(stale).encode())
+    with pytest.raises(ValueError, match="stale checkpoint"):
+        check([records[0], (frame, replace(second, before=missing)), *records[2:]])
 
 
 def test_status_without_receipt_waits_for_the_late_result(trial):
