@@ -4,6 +4,7 @@ import re
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from PySide6.QtCore import Qt
@@ -2345,10 +2346,14 @@ def test_stream_capture_pending_mass_entry_restores_after_dialog_reopen(monkeypa
     manager.streamCaptureStateChanged.emit(dict(manager.state))
     qapp.processEvents()
 
-    assert dialog._stream_capture_mass_dialog is not None
+    popup = dialog._stream_capture_mass_dialog
+    assert popup.isVisible()
+    remove_filter = Mock(wraps=qapp.removeEventFilter)
+    monkeypatch.setattr(qapp, "removeEventFilter", remove_filter)
     assert controller.start_read_camera_calls == 1
     assert controller.stop_read_camera_calls == 1
     dialog.close()
+    remove_filter.assert_any_call(popup)
     qapp.processEvents()
     assert manager.get_stream_gravimetric_capture_state()["status"] == "awaiting_mass_entry"
 
@@ -2361,6 +2366,12 @@ def test_stream_capture_pending_mass_entry_restores_after_dialog_reopen(monkeypa
     )
     qapp.processEvents()
 
-    assert reopened._stream_capture_mass_dialog is not None
-    assert reopened._stream_capture_mass_dialog.isVisible() is True
+    restored = reopened._stream_capture_mass_dialog
+    assert restored is not popup
+    assert restored.isVisible()
     assert controller.start_read_camera_calls == 1
+    QTest.keyClick(restored, Qt.Key_1)
+    qapp.processEvents()
+    assert controller.refuel_pressure_steps == [-1.0]
+    reopened.close()
+    remove_filter.assert_any_call(restored)

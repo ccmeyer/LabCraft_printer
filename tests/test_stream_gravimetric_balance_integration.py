@@ -1286,6 +1286,65 @@ def test_ending_mass_read_action_calls_controller_once(monkeypatch, qapp):
     assert calls == ["read"]
 
 
+def test_ending_mass_cancel_then_refused_retry_keeps_manual_entry_available(
+    monkeypatch, qapp
+):
+    dialog, manager, controller = _build_view_dialog(monkeypatch, qapp)
+    calls = []
+    warnings = []
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox,
+        "warning",
+        lambda parent, title, text: warnings.append(text),
+    )
+    controller.start_stream_gravimetric_ending_mass = (
+        lambda: calls.append("read") or (True, "")
+    )
+    controller.cancel_stream_gravimetric_ending_mass = (
+        lambda: calls.append("cancel") or (True, "")
+    )
+    controller.retry_stream_gravimetric_ending_mass = (
+        lambda: calls.append("retry") or (False, "Balance disconnected.")
+    )
+    controller.use_manual_stream_gravimetric_ending_mass = (
+        lambda: calls.append("manual") or (True, "")
+    )
+
+    def update(status, request):
+        manager.state.update(status=status, balance_request_status=request)
+        manager.streamCaptureStateChanged.emit(dict(manager.state))
+        qapp.processEvents()
+
+    update("awaiting_ending_balance_ready", "inactive")
+    popup = dialog._stream_capture_mass_dialog
+    assert popup.read_ending_mass_button.isVisible()
+    popup.read_ending_mass_button.click()
+    assert calls == ["read"]
+
+    update("awaiting_ending_balance_mass", "waiting")
+    assert popup.cancel_ending_mass_button.isVisible()
+    popup.cancel_ending_mass_button.click()
+    update("awaiting_ending_balance_mass", "cancelled")
+    assert popup.retry_ending_mass_button.isVisible()
+    popup.retry_ending_mass_button.click()
+    assert warnings == ["Balance disconnected."]
+    assert not popup.complete_button.isEnabled()
+    assert not popup.ending_mass_spin.isEnabled()
+    assert popup.manual_ending_mass_button.isVisible()
+    popup.manual_ending_mass_button.click()
+    assert calls == ["read", "cancel", "retry", "manual"]
+    assert controller.moves == []
+
+    update("awaiting_mass_entry", "inactive")
+    assert popup.ending_mass_spin.isEnabled()
+    popup.ending_mass_spin.setValue(12.5)
+    popup.complete_button.click()
+    qapp.processEvents()
+    assert manager.state["ending_mass_mg"] == 12.5
+    assert controller.moves == ["camera"]
+    dialog.close()
+
+
 def test_opt_in_is_controller_cached_across_group_instances(qapp):
     controller = _UiController(
         (_port(),),
