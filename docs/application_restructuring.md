@@ -37,7 +37,8 @@ ones Python used before the cleanup. Follow these paths for the next edit.
    Keep the dialog in charge of signals, Load, Apply and retry. Keep the
    lookup local if the move still needs the dialog or just forwards calls.
 2. For a recovery change, follow one operator action through [pause](#pause-and-the-next-dispense),
-   [reload](#interrupted-dispense-recovery) or [rack review](#rack-recovery).
+   [reload](#interrupted-dispense-recovery), [rack review](#rack-recovery)
+   or [gantry and regulator recovery](#gantry-and-regulator-recovery).
    Keep dispatch, saved credits and command retirement with their current
    owners. Extend the closest check below for a missing observation.
 3. Defer broader splits until an edit needs the boundary. For camera or
@@ -88,13 +89,8 @@ $refresh = 'tests/test_experiment_model_runtime_refresh.py'
 )
 ```
 
-The original rack test covered one [recovery choice](#rack-recovery).
-The regulator test uses a memory-only serial port in an established session.
-It checks outgoing Clear and Rehome frames and how the app handles stale
-or missing completions. If feedback is missing, inspect
-the [reader diagnostics](application.md#mcu-receive-diagnostics)
-and existing [qualification evidence](../tools/qualification/hil/README.md)
-first. Neither offline path establishes physical motion or MCU execution.
+For current recovery checks, see [rack review](#rack-recovery) and
+[gantry and regulator recovery](#gantry-and-regulator-recovery).
 
 ### Selecting checks after extraction
 
@@ -204,6 +200,64 @@ On the same worktree the original one-case command took 10.68 s at
 wrapper startup. The test calls took 1.00 s for **In slot** and 0.77 s
 for **Securely held**. These are single runs. Reuse one test invocation
 for related variants when iterating.
+
+### Gantry and regulator recovery
+
+To check the gantry dialog and the commands it sends, run both outcomes
+from the repository root.
+
+```powershell
+.\tools\run_worktree_tests.ps1 -PytestArgs @('-q', 'tests/test_gantry_recovery_workflow.py')
+```
+
+The [gantry test](../tests/test_gantry_recovery_workflow.py) and
+[regulator test](../tests/test_regulator_recovery_workflow.py) share
+[one Qt setup](../tests/recovery_helpers.py). It starts after HELLO with
+the current printer profile, a memory-only port and the production serial
+reader. Feed an idle status before requesting an ordinary command. Keep
+the operator choices and expected bytes in the test. Use
+[reader tests](../tests/test_recovery_reader_boundaries.py) for frame variants.
+The replies are synthetic. Use [hardware evidence](../tools/qualification/hil/README.md)
+for physical motion or MCU execution.
+
+Queue an XY move followed by a Wait. Report both retired and neither
+completed. The dialog must identify the move. Click **Clear Queue**.
+An acknowledgment alone cannot enable Home.
+
+- **Confirmed.** A fresh unpaused status with an empty queue and aligned
+  counters enables **Home Machine**. Clicking it sends `HOME_Z`, `HOME_XY`
+  and `HOME_PR_BOTH`. Ordinary commands stay blocked through the first two
+  completions. After the third, check that nothing replays and a new Wait works.
+- **Unconfirmed.** Withhold confirmation and expire the deadline. The next
+  paused status triggers the timeout check. Even after a late idle update,
+  the app must offer Clear again and keep Home blocked.
+
+**Reading the evidence.** The runner prints the directory containing
+`run.json`, `pytest.log` and `pytest/`. For the offline case look under
+`pytest/test_operator_gantry_recovery_*/logs/` for `*_gantry_motion_failure.json`.
+For a live incident use the local path shown in the dialog. Check the
+snapshot ID, session, reader generation and [recording gaps](application.md#mcu-receive-diagnostics).
+
+- **At failure** compare `trigger.frontiers` and `commands.queued`. With
+  transport paused, no pause watermark and zero depth, current, accepted and
+  retired agree and exceed completed. The host infers the failed move
+  from the first unfinished command. Here sequence 1 failed and 2 retired.
+  Look for a matched `ack` in `black_box_events` to verify a reply.
+- **After failure** check later events. The fault snapshot freezes before
+  cancellation. Inspect `black_box_recorder.recent_events()` while the events
+  are still in memory or use a later snapshot from the same session.
+  Check `clear_status_confirmed` or `clear_status_timeout`
+  against the CLEAR control sequence. Match Home commands by type and
+  sequence, check completion and look for `xy_motion_recovery_completed`
+  tied to the failed move. An empty queue alone can also mean cancellation.
+- **Physical cause** needs separate evidence. A fresh `[Gantry]` message
+  in `mcu_log_history` may give a reason without a sequence. Check its timing.
+  [Retained motion context](../firmware/docs/repo_map.md#retained-gantry-motion-context)
+  in a reset report can be absent or older than the incident.
+
+**M29 pilot.** One run at `ae270bc1` took 10.32 s overall. Pytest accounted
+for 5.71 s, including 0.78 s for the two gantry cases with setup and teardown.
+Run both files in one invocation when changing the shared fixture.
 
 ### Interrupted dispense recovery
 
