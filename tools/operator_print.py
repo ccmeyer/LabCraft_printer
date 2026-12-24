@@ -16,6 +16,7 @@ from tools import hil_pilot_contract as contract, pi_hil_session as hil
 
 
 SESSION_ENV = "LABCRAFT_OPERATOR_PRINT_SESSION"
+WATER_TRACE = "water96.jsonl"
 CHECKOUT = Path(contract.PRINT_CHECKOUT)
 RELEASE_STORE = Path("/home/labcraft/.local/share/LabCraft/LabCraft Printer/machine-data")
 PRINT_STORE = "8cbc071b-990c-48be-a4a4-529184385d59"
@@ -104,7 +105,13 @@ def admit_app(checkout):
         db_path = hil.hil_control_root() / "sessions.sqlite"
         with closing(sqlite3.connect(db_path.as_uri() + "?mode=rw", uri=True)) as db:
             cutoff = claim(db, session, token[:-1].decode("ascii"), os.getpid(), parent, auth)
-        return lambda: stop or hil.hil_clock() >= cutoff
+
+        def must_stop():
+            return stop or hil.hil_clock() >= cutoff
+
+        # The owner selected this new folder and registered the authorization above.
+        must_stop.trace_path = auth.parent / WATER_TRACE
+        return must_stop
     except Exception as exc:
         raise hil.HilMachineBusy(f"Operator app refused: {exc}") from exc
 
@@ -142,6 +149,25 @@ def watch_app_session(app, components, must_stop):
     timer.timeout.connect(check)
     timer.start(200)
     check()
+    if timer.isActive():
+        from tools.qualification.hil.pass_capture import attach_capture
+        trace = must_stop.trace_path
+        partial = trace.with_suffix(".partial")
+        capture = attach_capture(components.controller, partial)
+
+        def finish_capture():
+            timer.stop()
+            capture.close()
+            if capture.error:
+                print(f"Water96 trace incomplete ({capture.error})", file=sys.stderr, flush=True)
+                return
+            # Publish only after the writer acknowledges the final flush and close.
+            try:
+                partial.rename(trace)
+            except OSError as exc:
+                print(f"Water96 trace could not be published ({exc})", file=sys.stderr, flush=True)
+
+        app.aboutToQuit.connect(finish_capture)
 
 
 def stop_group(child):
@@ -192,6 +218,9 @@ def launch(owner, request, config, state, folder):
     if (repo != CHECKOUT or config["development_store_id"] != PRINT_STORE or
             request["attended_confirmation"] != contract.ATTENDED_PRINT or owner.closing()):
         raise ValueError("Unexpected operator app grant")
+    trace = folder / WATER_TRACE
+    if any(path.exists() or path.is_symlink() for path in (trace, trace.with_suffix(".partial"))):
+        raise ValueError("Water96 requires a fresh session trace")
     settings = geometry(root)
     experiments = root / "development_runtime/experiments"
     existing = set(experiments.iterdir())
@@ -237,6 +266,15 @@ def launch(owner, request, config, state, folder):
                 stop_group(child)
             except OSError as exc:
                 raise AppCleanupUnverified("Unable to verify app group exit") from exc
-    return dict(status="passed", experiment=completed_experiment(experiments, existing),
+    # Reopen the completed experiment only after the owned process group has exited.
+    from tools.qualification.hil.water96_replay import replay_water96
+    if not trace.is_file() or trace.with_suffix(".partial").exists():
+        raise ValueError("Water96 trace did not close cleanly. Check the session app.log and water96.partial.")
+    experiment = completed_experiment(experiments, existing)
+    evidence = replay_water96(trace, experiments / experiment["experiment"])
+    if (evidence["status"] != "passed" or evidence["plan_id"] != experiment["plan_id"]
+            or any(evidence["sha256"][name] != value for name, value in experiment["sha256"].items())):
+        raise ValueError("Water96 evidence differs from the completed experiment")
+    return dict(status="passed", experiment=experiment, water96=evidence, trace_path=str(trace),
                 pid=child.pid, log_path=str(log_path), log_sha256=digest(log_path),
                 store_id=PRINT_STORE, fixture_sha256=settings)

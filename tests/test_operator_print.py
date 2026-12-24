@@ -169,8 +169,11 @@ def test_regular_login_cannot_use_print_environment_to_open_the_app(monkeypatch)
     assert App.main() == App.EXIT_RECOVERY_REQUIRED
 
 
-def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path, monkeypatch):
+@pytest.mark.parametrize("fault", [None, "stale", "incomplete", "changed", "close-error"])
+def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path, monkeypatch, qapp, fault):
+    from PySide6.QtCore import QObject, QTimer, Signal
     from tools import firmware_state
+    from tools.qualification.hil import pass_capture, water96_replay
     from test_machine_data_development import _prepare
     _, root, store = _prepare(tmp_path)
     (root / "development_runtime/experiments").mkdir(parents=True)
@@ -186,8 +189,38 @@ def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path
     monkeypatch.setattr(printing, "PRINT_STORE", store.store_id)
     monkeypatch.setattr(printing, "geometry", lambda root: {"Locations.json": "fixture"})
     monkeypatch.setattr(printing, "desktop_environment", lambda: {"QT_QPA_PLATFORM": "offscreen"})
-    monkeypatch.setattr(printing, "completed_experiment", lambda *args: {"planned_wells": 96})
-    monkeypatch.setattr(printing, "stop_group", lambda child: None)
+    experiment = dict(planned_wells=96, experiment="Water96", plan_id="p", sha256={"progress.json": "first"})
+    monkeypatch.setattr(printing, "completed_experiment", lambda *args: experiment)
+    monkeypatch.setattr(printing, "stop_group", lambda child: observed.append("group exited"))
+    trace = folder / "water96.jsonl"
+    if fault == "stale":
+        trace.write_bytes(b"existing")
+
+    class App(QObject):
+        aboutToQuit = Signal()
+
+    def attach(controller, path):
+        assert controller is components.controller and path.parent == folder
+        observed.append("attached")
+
+        def close():
+            # An end row can be readable even when the last flush or close failed.
+            path.write_bytes(b'{"kind":"end"}\n')
+            observed.append("closed")
+
+        return SimpleNamespace(close=close, error="OSError" if fault == "close-error" else None)
+
+    def replay(path, directory):
+        assert observed == ["admitted", "attached", "closed", "group exited"]
+        assert path == trace and path.is_file() and directory == root / "development_runtime/experiments/Water96"
+        if fault == "incomplete":
+            raise ValueError("incomplete trace")
+        return dict(experiment, status="passed", credits=96,
+                    sha256={"progress.json": "later"} if fault == "changed" else experiment["sha256"])
+
+    components = SimpleNamespace(controller=object())
+    monkeypatch.setattr(pass_capture, "attach_capture", attach)
+    monkeypatch.setattr(water96_replay, "replay_water96", replay)
     monkeypatch.setattr(control, "hil_control_root", lambda: tmp_path)
     monkeypatch.setattr(control, "hil_boot_id", lambda: "boot")
     monkeypatch.setattr(control, "hil_clock", lambda: 100.0)
@@ -222,8 +255,15 @@ def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path
                     assert args[-1] == str(launcher.UI_ROOT / "App.py")
                     assert env["LABCRAFT_MACHINE_DATA_ROOT"] == str(root)
                     child.setattr(os, "environ", env)
-                    assert printing.admit_app(launcher.REPO_ROOT)() is False
+                    admitted = printing.admit_app(launcher.REPO_ROOT)
+                    assert admitted() is False
                     observed.append("admitted")
+                    app = App()
+                    printing.watch_app_session(app, components, admitted)
+                    timer = app.findChild(QTimer)
+                    assert timer.isActive()
+                    app.aboutToQuit.emit()
+                    assert not timer.isActive()
                     raise SystemExit(0)
                 child.setattr(os, "execve", enter_app)
                 with pytest.raises(SystemExit) as exit:
@@ -237,9 +277,20 @@ def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path
         owner = SimpleNamespace(id=session, conn=db, release=["c" * 40, "d" * 64], closing=lambda: False)
         req = dict(development_repo=str(launcher.REPO_ROOT), expected_commit=commit, operator="operator",
                    shared_python=sys.executable, attended_confirmation=contract.ATTENDED_PRINT)
-        result = printing.launch(owner, req, dict(development_store_id=store.store_id,
-            development_machine_data_root=str(root)), state, folder)
-    assert observed == ["admitted"] and result["pid"] == child_pid
+        config = dict(development_store_id=store.store_id, development_machine_data_root=str(root))
+        if fault:
+            reasons = {"stale": "fresh session trace", "incomplete": "incomplete trace",
+                       "close-error": "trace did not close", "changed": "differs"}
+            with pytest.raises(ValueError, match=reasons[fault]):
+                printing.launch(owner, req, config, state, folder)
+            if fault == "stale":
+                assert not observed and trace.read_bytes() == b"existing"
+            if fault == "close-error":
+                assert not trace.exists() and (folder / "water96.partial").is_file()
+            return
+        result = printing.launch(owner, req, config, state, folder)
+    assert result["pid"] == child_pid and result["trace_path"] == str(trace)
+    assert result["water96"]["credits"] == 96
 
 
 def test_expiry_disables_operator_input_and_uses_normal_mcu_shutdown(qapp, monkeypatch):
