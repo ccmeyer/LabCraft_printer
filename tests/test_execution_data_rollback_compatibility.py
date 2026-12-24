@@ -9,7 +9,7 @@ import pytest
 
 from tools import update_and_restart as updater
 from tools import create_update_bundle
-from tests.test_update_and_restart import _git
+from tests.test_update_and_restart import _git, _write_origin_bundle
 
 
 POLICY_PATH = "FreeRTOS-interface/execution_data_compatibility.json"
@@ -53,16 +53,15 @@ def _release(repo, version, rollback, policy, *, schema="labcraft_release_v1", c
 
 
 def _repositories(tmp_path, *, target_policy=None):
-    remote, source, deployed = (tmp_path / n for n in ["remote.git", "source", "deployed"])
-    _git(tmp_path, "init", "--bare", str(remote))
+    source, deployed = tmp_path / "source", tmp_path / "deployed"
     source.mkdir()
     _git(source, "init", "-b", "stable")
     _git(source, "config", "user.email", "test@example.com")
     _git(source, "config", "user.name", "Compatibility Test")
-    _git(source, "remote", "add", "origin", str(remote))
     target = _release(source, "v9.0.1", "v9.0.0", target_policy)
     current = _release(source, "v9.0.2", "v9.0.1", POLICY)
-    _git(source, "push", "-u", "origin", "stable", "--tags")
+    remote = _write_origin_bundle(source)
+    _git(source, "remote", "add", "origin", str(remote))
     _git(tmp_path, "clone", "--branch", "stable", str(remote), str(deployed))
     config = updater.UpdaterConfig(repo_root=deployed, no_relaunch=True,
         log_path=tmp_path / "updater.log", rollback=True)
@@ -362,7 +361,7 @@ def test_rc_bundle_protected_install_and_current_version_recovery(tmp_path, incr
     source, repo, _, current, config = _repositories(tmp_path)
     version = "v9.1.0-rc.1"
     target = _release(source, version, None, POLICY, schema=schema, channel="release_candidate")
-    _git(source, "push", "origin", "stable", "--tags")
+    _write_origin_bundle(source)
     bundle = create_update_bundle.create_update_bundle(create_update_bundle.BundleConfig(
         repo_root=source, output_dir=tmp_path / "rc-bundle", release=version,
         since=current if incremental else None))
