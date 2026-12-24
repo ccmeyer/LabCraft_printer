@@ -763,6 +763,66 @@ procedure. A separate release-only recovery after verified return cannot
 override a pending hold. Revert the pickup changes only after recovery is
 resolved. Keep the original receipts with the revision that wrote them.
 
+### Attended Water96 imager calibration and park
+
+**Operator-Calibration** extends the [pickup procedure](#attended-water96-pickup-and-return)
+on LC-001. It permits one slot 1 pickup, one droplet calibration at the imager,
+application to the new Water96 experiment, return and travel to the saved
+**Home Position**. Array printing, direct dispense commands and another homing
+cycle are excluded. Use a fresh UUID and preview from the intended checkout.
+
+```powershell
+.\tools\run_pi_development_hardware.ps1 -Action Operator-Calibration -PiHost 192.168.0.51 -SshIdentityFile $key -WorkflowConfig /home/labcraft/.config/LabCraft/operator-print-fe439433.json -CalibrationSessionId $id -ReleasedTag v1.3.1 -OutputRoot $evidence -DryRun
+```
+
+1. Use the same publication, Status, Sync, Validate, geometry, bench lock,
+   candidate and release checks as the [print procedure](#attended-production-operator-print).
+   Use the same interactive operator terminal, 45-minute maximum and final
+   10-minute recovery reserve. Require explicit approval for both flashes and
+   the calibration scope, including pressure regulation, imager motion and
+   droplet ejection. The live confirmation is
+   `I authorize one attended slot 1 Water96 pickup with 200 uL, imager calibration only, return and park without array printing on LC-001`.
+   Use the preview UUID once. Replace `-DryRun` with
+   `-Execute -ExpiresUtc $expiry -Operator $operator -AttendedConfirmation $confirmation`.
+2. Start with the same inhibited, stationary, vented setup as for pickup.
+   Prepare **200 µL of Water** in slot 1 and the imager to receive droplets.
+   Confirm fixture and power readiness at the terminal after candidate SAFE.
+   This starts automatic Home. Watch Y travel, switch response and backoff.
+   Stop immediately on an anomaly. The app enters the declared starting
+   volume through Edit Volume and operates Confirm and Load automatically.
+   The volume is a fixture input. It does not measure remaining fluid.
+3. Check the gripper in person on first use or after idle. Confirm secure
+   pickup and an empty, clear slot only after withdrawal. This authorizes
+   travel to Camera, calibration and return. The agent verifies the Camera
+   endpoint and sets initial print/refuel targets of 0.6/0.3 psi and pulse
+   widths of 1300/3000 µs. It enables regulation and uses **Calibrate Printer
+   Head** to run the droplet sequence. Starting calibration locks this new
+   experiment's design. Each imager trigger, including a retry, requests
+   zero or one droplet. The calibration adjusts settings during its sweep.
+4. The agent selects a new eligible droplet result, preferring the smallest
+   whole-drop error at 90 nL and then lower variation. It applies the result,
+   checks the saved head and stock assignment, measurement and 96 recalculated
+   targets, closes the imager and turns regulation off before Unload.
+   After withdrawal, verify physical seating, an empty gripper, standstill
+   and a clear route to Home Position. **Confirmation starts the park move.**
+   The app requires fresh position reports at the saved endpoint before
+   disconnect. After exit, verify standstill, ambient pressure, safe Z,
+   inhibited power and clearance for reset. Check the restored release,
+   strict SAFE, bench exit and final Status.
+
+Inspect `remote_roundtrip.operator_calibration`, the recorded app log,
+`droplet.png`, the saved plan and the ordered stages including `calibrated`,
+`returned` and `parked`. Trigger counts describe requests, not measured
+delivery. No well receives print credit. Use the existing `-StatusOf` lookup.
+Follow the [interruption rules](#attended-water96-pickup-and-return) on any
+failure. Preserve the hold through park verification. Do not resume a failed
+calibration, re-home, retry, reset or restore while custody or clearance is
+uncertain. Only revert software after recovery is resolved.
+
+For offline rehearsal, add `tests/test_water96_calibration.py` to the
+pickup checks. Simulation uses the normal synthetic result path and cannot
+establish actual optical measurement or authorize physical actions.
+
 ### Attended Production operator print
 
 Use the [Water96 checklist](application_restructuring.md#water96-evidence-m41)
