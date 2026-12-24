@@ -620,7 +620,7 @@ def test_head_cleaning_completion_callback_wins_idle_monitor_race(monkeypatch, q
         def singleShot(_delay, callback):
             deferred_callbacks.append(callback)
 
-    monkeypatch.setattr("CalibrationClasses.View.QTimer", DeferredSingleShotTimer)
+    monkeypatch.setattr("CalibrationClasses.PrinterHeadCleaning.QTimer", DeferredSingleShotTimer)
 
     moves[0][1]["on_complete"]()
     assert cleaning.phase == PrinterHeadCleaningDialog.PHASE_MOVING_TO_LOADING
