@@ -677,19 +677,34 @@ class Controller(QObject):
             rack.observe()
         context = getattr(self, "_array_context", None) or {}
         if self.get_array_run_state() == "stop_requested" and context.get("soft_stop_pending"):
-            if context.get("soft_stop_origin") == "immediate_pause":
-                self._advance_paused_array_soft_stop_from_status()
+            # The same status can report both the watermark and the first
+            # successful receipt. Credit that well before CLEAR retires it.
+            token = context.get("soft_stop_attempt_token")
+            defer = getattr(self.machine, "defer_array_stop_until_drained", None)
+            if callable(defer) and defer(status_dict, lambda: self._advance_array_stop(context, token)) is True:
                 return
-            soft_stop_phase = context.get("soft_stop_phase", "waiting_watermark")
-            if (
-                soft_stop_phase == "waiting_watermark"
-                and self.model.machine_model.pause_watermark_reached
-                and self.model.machine_model.transport_paused
-            ):
-                context["soft_stop_clear_boundary_proof"] = "watermark_reached"
-                self._begin_soft_stop_clear_and_park()
-            elif soft_stop_phase == "waiting_completion_catchup":
-                self._maybe_complete_array_soft_stop_after_catchup()
+            self._advance_array_stop(context, token)
+
+    def _advance_array_stop(self, context, token):
+        if (context is not self._array_context or self.get_array_run_state() != "stop_requested"
+                or not context.get("soft_stop_pending") or context.get("soft_stop_attempt_token") != token
+                or context.get("plate_generation") != getattr(self.model, "_plate_generation", None)):
+            return
+        if context.get("soft_stop_origin") == "immediate_pause":
+            self._advance_paused_array_soft_stop_from_status()
+            return
+        soft_stop_phase = context.get("soft_stop_phase", "waiting_watermark")
+        if (
+            soft_stop_phase == "waiting_watermark"
+            and self.model.machine_model.pause_watermark_reached
+            and self.model.machine_model.transport_paused
+        ):
+            if context.get("stock_id") and self._paused_array_frozen_well_finished_array(context):
+                return self._finish_paused_array_final_well(context)
+            context["soft_stop_clear_boundary_proof"] = "watermark_reached"
+            self._begin_soft_stop_clear_and_park()
+        elif soft_stop_phase == "waiting_completion_catchup":
+            self._maybe_complete_array_soft_stop_after_catchup()
 
     def handle_error(self, error_message):
         """Handle errors from the machine."""
@@ -4743,7 +4758,6 @@ class Controller(QObject):
         ):
             # The conversion is already in flight. Status is authoritative;
             # repeated button presses must not emit another arm or Resume.
-            self._advance_paused_array_soft_stop_from_status()
             return True
 
         if array_state == "running":
@@ -5610,10 +5624,11 @@ class Controller(QObject):
             context["soft_stop_recovery_reason"] = "paused_after_queue_clear"
             return
 
-        if context.pop("paused_completed_seq32", None):
-            # Between wells the tracked transport has just proved empty and
-            # unpaused via CLEAR status. A second Resume inside that reader
-            # callback would be refused. Only the park remains to be queued.
+        if (context.pop("paused_completed_seq32", None)
+                or (context.get("soft_stop_clear_boundary_proof_consumed")
+                    and self.model.machine_model.transport_paused is False)):
+            # Normal CLEAR confirmation requires empty, unpaused transport.
+            # Only the park remains. Never send Resume in the reader callback.
             context["soft_stop_transport_was_paused"] = False
         self._continue_soft_stop_parking_after_clear(context)
 
@@ -11132,7 +11147,8 @@ class Controller(QObject):
         if not remaining_wells and not context.get("queued_wells"):
             if (
                 self.get_array_run_state() == "stop_requested"
-                and context.get("soft_stop_origin") == "immediate_pause"
+                and (context.get("soft_stop_origin") == "immediate_pause"
+                     or context.get("soft_stop_phase") == "waiting_watermark")
             ):
                 # The watermark status that follows this completion owns the
                 # one transport resume and final park sequence.

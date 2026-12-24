@@ -66,6 +66,13 @@ def released(chunk=0):
     return feedback(chunk, repeat=False)
 
 
+def stop_status(raw, *, barrier=0, reached=False):
+    tags = mfr.parse_tlvs(raw[3:-2])
+    tags[0x55] = barrier.to_bytes(4, "little")
+    tags[0x56] = bytes([reached])
+    return _frame(raw[2:3] + b"".join(_tlv(k, v) for k, v in tags.items()))
+
+
 def assert_continued(array):
     assert array.credits == [("A1", array.sid, 10)]
     assert len(array.sends) == 2
@@ -475,6 +482,139 @@ def test_paused_stop_after_saved_well_uses_retired_boundary(array, feed, source)
     assert ctrl._array_context["soft_stop_phase"] == "parking"
     assert writes(array) == [(mfr.CMD_MAP["PAUSE"], 0), (mfr.CLEAR_QUEUE, clear)]
     assert_held(array)
+
+
+@pytest.mark.parametrize("burst", [False, True])
+def test_stop_after_well_credits_receipt_on_watermark_before_clear(live_array, feed, burst):
+    t = live_array
+    t.ctrl._queue_pause_park_sequence = Mock(return_value=True)
+    assert t.ctrl.request_array_soft_stop()
+    reached = stop_status(_status(FULL, 0, paused=True), reached=True)
+    if burst:
+        assert feed(reached + reached) > 0
+        assert not t.credits and t.board._pending_clear_request is None
+        feed()
+    else:
+        feed(reached)
+    assert_held(t)
+    clear = t.board._pending_clear_request["seq32"]
+    feed(reached)
+    feed(_ack(mfr.CLEAR_ACK, clear))
+    t.ctrl._queue_pause_park_sequence.assert_not_called()
+    feed(released())
+    assert_held(t)
+    t.ctrl._queue_pause_park_sequence.assert_called_once()
+    assert [code for code, _ in writes(t)] == [mfr.PAUSE_AFTER_SEQ32, mfr.CLEAR_QUEUE]
+    _, reopened = _open(t.factory, t.em)
+    assert [reopened.progress_data[w]["reagents"][t.sid]["added_droplets"] for w in ("A1", "B1")] == [10, 0]
+
+
+def test_stop_at_final_watermark_parks_once_as_completed(live_array, feed):
+    t = live_array
+    feed(_status(FULL, 0, position=(1000, 2000, 300)))
+    assert_continued(t)
+    t.ctrl._queue_pause_park_sequence = Mock(return_value=True)
+    assert t.ctrl.request_array_soft_stop()
+    reached = stop_status(_status(_outcome(seq=44), 0, completed=44, paused=True), reached=True)
+    feed(reached)
+    feed(reached)
+    assert t.credits == [("A1", t.sid, 10), ("B1", t.sid, 10)]
+    assert not load_execution_resume(t.em.execution_resume_file_path).intents
+    assert [code for code, _ in writes(t)[2:]] == [mfr.PAUSE_AFTER_SEQ32, mfr.CMD_MAP["RESUME"]]
+    t.ctrl._queue_pause_park_sequence.assert_called_once()
+    t.ctrl._queue_pause_park_sequence.call_args.kwargs["on_complete"]()
+    t.ctrl._complete_array_finalize.assert_called_once_with("completed")
+
+
+def test_stop_cannot_clear_inside_the_well_credit_callback(live_array, feed):
+    t = live_array
+    assert t.ctrl.request_array_soft_stop()
+    credit = t.ctrl._record_array_progress
+    during_credit = []
+
+    def save(**kwargs):
+        t.board.pump_send_queue()  # A nested Qt event while saving progress.
+        during_credit.append(writes(t))
+        return credit(**kwargs)
+
+    t.ctrl._record_array_progress = save
+    feed(stop_status(_status(FULL, 0, paused=True), reached=True))
+    assert during_credit == [writes(t)[:1]]
+    assert_held(t)
+    assert writes(t)[-1][0] == mfr.CLEAR_QUEUE
+
+
+@pytest.mark.parametrize("issue", ["missing", "partial", "conflict"])
+def test_stop_watermark_cannot_approve_unverified_receipt(live_array, feed, issue):
+    t = live_array
+    t.ctrl._queue_pause_park_sequence = Mock(return_value=True)
+    assert t.ctrl.request_array_soft_stop()
+    raw = _status(FULL, 0, paused=True, receipt_field=b"") if issue == "missing" else _status(SIX, 0, paused=True)
+    adverse = stop_status(raw, reached=True)
+    if issue == "conflict":
+        assert feed(stop_status(_status(FULL, 0, paused=True), reached=True) + adverse) > 0
+        assert not t.credits and not t.board._pending_clear_request
+        feed()
+    else:
+        for _ in range(3 if issue == "missing" else 1):
+            feed(adverse)
+    assert t.board._transport_fault_report
+    assert not t.credits and len(t.sends) == 1
+    intent, = load_execution_resume(t.em.execution_resume_file_path).intents
+    assert intent.well_id == "A1" and not intent.can_credit
+    assert [code for code, _ in writes(t)] == [mfr.PAUSE_AFTER_SEQ32]
+    t.ctrl._queue_pause_park_sequence.assert_not_called()
+
+
+def test_paused_stop_resumes_once_after_arm_status(live_array, feed):
+    t = live_array
+    t.ctrl._queue_pause_park_sequence = Mock(return_value=True)
+    assert t.ctrl.pause_commands()
+    paused = feedback(0, paused=True, finished=False)
+    feed(paused)
+    armed = stop_status(paused, barrier=t.seq)
+    earlier = mfr.parse_tlv_payload(armed[3:-2])
+    t.board.reader.stamp_frame(earlier, "status")
+    assert t.ctrl.request_paused_array_soft_stop()
+    t.board.update_status(earlier)  # Read before arming, delivered afterwards.
+    assert len(writes(t)) == 2
+    assert feed(armed + armed) > 0
+    assert t.ctrl.request_paused_array_soft_stop()
+    assert len(writes(t)) == 2
+    feed()
+    feed(armed)
+    assert [code for code, _ in writes(t)] == [
+        mfr.CMD_MAP["PAUSE"], mfr.PAUSE_AFTER_SEQ32, mfr.CMD_MAP["RESUME"]]
+    assert t.ctrl._array_context["soft_stop_phase"] == "resuming_to_watermark"
+    feed(stop_status(_status(FULL, 0, paused=True), reached=True))
+    assert_held(t)
+    clear = t.board._pending_clear_request["seq32"]
+    feed(_ack(mfr.CLEAR_ACK, clear))
+    feed(released())
+    t.ctrl._queue_pause_park_sequence.assert_called_once()
+    assert len(writes(t)) == 4 and writes(t)[-1] == (mfr.CLEAR_QUEUE, clear)
+
+
+@pytest.mark.parametrize("missing", [0x55, 0x56, 0x57], ids=["barrier", "watermark", "paused"])
+def test_paused_stop_does_not_mix_an_arm_report_with_incomplete_feedback(live_array, feed, missing):
+    t = live_array
+    assert t.ctrl.pause_commands()
+    paused = feedback(0, paused=True, finished=False)
+    feed(paused)
+    assert t.ctrl.request_paused_array_soft_stop()
+    armed = stop_status(paused, barrier=t.seq)
+    tags = mfr.parse_tlvs(armed[3:-2])
+    del tags[missing]
+    incomplete = _frame(armed[2:3] + b"".join(_tlv(k, v) for k, v in tags.items()))
+    assert feed(armed + incomplete) > 0
+    feed()
+    t.board.pump_send_queue()
+    assert [code for code, _ in writes(t)] == [mfr.CMD_MAP["PAUSE"], mfr.PAUSE_AFTER_SEQ32]
+    assert t.ctrl._array_context["soft_stop_phase"] == "arming_watermark_from_pause"
+    feed(armed)
+    assert len(writes(t)) == 3 and writes(t)[-1] == (mfr.CMD_MAP["RESUME"], 0)
+    feed(feedback(0, finished=False))
+    assert t.ctrl._array_context["soft_stop_phase"] == "waiting_watermark"
 
 
 def test_ui_pause_write_failure_then_completion_in_pause_dialog(array, feed, monkeypatch):
