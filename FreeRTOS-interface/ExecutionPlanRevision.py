@@ -388,7 +388,8 @@ def build_calibrated_revision(
             raise ValueError("Calibration progress must contain exactly the execution-plan wells.")
         related = {s.stock_id for s in plan.stocks
                    if s.factor_name == stock_lookup[stock_id].factor_name
-                   and s.option_name == stock_lookup[stock_id].option_name}
+                   and s.option_name == stock_lookup[stock_id].option_name
+                   and s.units == stock_lookup[stock_id].units}
         started = set()
         for well in plan.wells:
             old = {d.stock_id: d.target_dispenses for d in well.dispenses}

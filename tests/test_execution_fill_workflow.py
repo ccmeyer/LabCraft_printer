@@ -12,7 +12,7 @@ from test_execution_two_stock_workflow import _apply, _counts, _files, _print, _
 from test_initial_execution_plan_integration import _configure_calibratable_two_stock_execution
 
 
-def _configure(model):
+def _configure(model, *, reagent="Signal"):
     em = model.experiment_model
     em.factors = []
     em.set_metadata(
@@ -22,7 +22,7 @@ def _configure(model):
         printed_volume_tolerance_nL=0.0, fill_reagent_name="Water",
         fill_droplet_volume_nL=10.0,
     )
-    em.add_additive("Signal", [0.4, 0.5], "mM", 10.0, forced_stock_conc=10.0)
+    em.add_additive(reagent, [0.4, 0.5], "mM", 10.0, forced_stock_conc=10.0)
     em.add_additive("Other", [0.1], "mM", 10.0, forced_stock_conc=10.0)
     assert em.optimize_stock_solutions()["best"]
     em.generate_experiment()
@@ -238,18 +238,34 @@ def test_fill_progress_during_apply_retained_without_calibration_writes(experime
     _apply(em, _stock(em, "Signal"), 25.0)
 
 
+def test_water_measurement_for_fill_cannot_be_applied_to_the_additive(experiment_model_factory):
+    em = _configure(experiment_model_factory(), reagent="Water")
+    stocks = em.get_execution_plan_snapshot().stocks
+    fill, = (s for s in stocks if s.units == "--")
+    additive, = (s for s in stocks if s.factor_name == "Water" and s.units == "mM")
+    before = _files(em)
+    wrong_head = SimpleNamespace(printer_head_id="fill-head", get_stock_id=lambda: fill.stock_id)
+    for mismatch in ({"stock_id": fill.stock_id}, {"printer_head": wrong_head}):
+        with pytest.raises(RuntimeError, match="stock identity"):
+            _apply(em, additive, 12.5, **mismatch)
+        assert _files(em) == before
+
+
 @pytest.mark.parametrize("selected_fill", [False, True])
-@pytest.mark.parametrize("stale", [False, True])
+@pytest.mark.parametrize("stale,reagent", [(False, "Signal"), (True, "Signal"), (False, "Water")])
 def test_dialog_single_and_fill_preview_context(
-    experiment_model_factory, monkeypatch, qapp, tmp_path, selected_fill, stale,
+    experiment_model_factory, monkeypatch, qapp, tmp_path, selected_fill, stale, reagent,
 ):
     from test_droplet_imaging_summary_table import _build_dialog, _make_run, _select_visible_row
     from CalibrationClasses.View import DropletImagingDialog
     from PySide6 import QtWidgets
-    em = _configure(experiment_model_factory())
-    selected = _stock(em, "Water" if selected_fill else "Signal")
+    em = _configure(experiment_model_factory(), reagent=reagent)
+    stocks = em.get_execution_plan_snapshot().stocks
+    fill, = (s for s in stocks if s.units == "--")
+    additive, = (s for s in stocks if s.factor_name == reagent and s.units == "mM")
+    selected = fill if selected_fill else additive
     if not selected_fill:
-        _print(em, _stock(em, "Water").stock_id, partial=True)
+        _print(em, fill.stock_id, partial=True)
     volume = 11.0 if selected_fill else 25.0
     runs = [_make_run("fill-workflow", stock=selected.stock_id, sweep_entries=[{
         "timestamp": "2026-09-08T09:00:00Z", "pw_us": 1400, "pressure_psi": 0.8,
@@ -271,6 +287,7 @@ def test_dialog_single_and_fill_preview_context(
         dialog._refresh_bridge_preview_from_selection()
         assert dialog.bridge_apply_btn.isEnabled()
         assert dialog._bridge_preview_payload["execution_context"]
+        assert bool(dialog._bridge_preview_payload.get("is_fill")) == selected_fill
         if stale:
             _print(em, _stock(em, "Other").stock_id, partial=True)
         before, files = em.get_execution_plan_snapshot(), _files(em)
@@ -282,8 +299,12 @@ def test_dialog_single_and_fill_preview_context(
             assert dialog.bridge_apply_btn.isEnabled()
             assert dialog._bridge_preview_payload["execution_context"] == em._calibration_execution_context()
         else:
-            assert _stock(em, selected.factor_name).effective_volume_nL == volume
-            assert em.get_execution_plan_snapshot().plan_revision > before.plan_revision
+            after = em.get_execution_plan_snapshot()
+            assert after.plan_revision > before.plan_revision
+            assert {s.stock_id: s.effective_volume_nL for s in after.stocks} == {
+                s.stock_id: volume if s.stock_id == selected.stock_id else s.effective_volume_nL
+                for s in before.stocks
+            }, (messages, dialog.bridge_status_label.text())
     finally:
         dialog.reject()
         dialog.deleteLater()

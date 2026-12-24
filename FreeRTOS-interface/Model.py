@@ -9081,6 +9081,16 @@ class ExperimentModel(QObject):
         return []
 
 
+    def _is_fill_stock(self, stock):
+        return stock.units == "--" and stock.factor_name == self.get_fill_reagent_name()
+
+    def _calibration_stocks_for_key(self, plan, key, *, is_fill=False):
+        """A same-name fill is distinct from the concentration legs of an additive."""
+        return [
+            stock for stock in plan.stocks
+            if (stock.factor_name, stock.option_name) == key and self._is_fill_stock(stock) == is_fill
+        ]
+
     def get_calibration_application_plan_for_key(
         self,
         key: tuple[str, Optional[str]],
@@ -9101,11 +9111,7 @@ class ExperimentModel(QObject):
             return self.get_plan_for_key(key)
 
         factor_name, option_name = key
-        stocks = [
-            stock
-            for stock in execution_plan.stocks
-            if stock.factor_name == factor_name and stock.option_name == option_name
-        ]
+        stocks = self._calibration_stocks_for_key(execution_plan, key)
         if not stocks:
             return None
 
@@ -10554,11 +10560,7 @@ class ExperimentModel(QObject):
                 execution_plan is not None
                 and self.get_execution_plan_source() != "legacy_reconstruction"
             ):
-                matching = [
-                    stock
-                    for stock in execution_plan.stocks
-                    if stock.factor_name == key[0] and stock.option_name == key[1]
-                ]
+                matching = self._calibration_stocks_for_key(execution_plan, key)
                 if len(matching) != 1:
                     return {
                         "ok": False,
@@ -12495,11 +12497,7 @@ class ExperimentModel(QObject):
                 raise RuntimeError(
                     "A persisted calibration record is required to revise a finalized execution plan."
                 )
-            matching = [
-                stock
-                for stock in execution_plan.stocks
-                if stock.factor_name == factor_name and stock.option_name == option_name
-            ]
+            matching = self._calibration_stocks_for_key(execution_plan, (factor_name, option_name))
             printer_head = applied_calibration.get("printer_head")
             calibrated_stock_id = applied_calibration.get("stock_id")
             if not calibrated_stock_id:
@@ -15436,12 +15434,10 @@ class ExperimentModel(QObject):
             )
 
         selected_stock = stocks[resolved_stock_id]
-        related_stocks = [
-            stock
-            for stock in plan.stocks
-            if stock.factor_name == selected_stock.factor_name
-            and stock.option_name == selected_stock.option_name
-        ]
+        related_stocks = self._calibration_stocks_for_key(
+            plan, (selected_stock.factor_name, selected_stock.option_name),
+            is_fill=self._is_fill_stock(selected_stock),
+        )
         affected_stock_ids = [resolved_stock_id]
         if len(related_stocks) == 2:
             affected_stock_ids = [stock.stock_id for stock in related_stocks]
@@ -17299,6 +17295,10 @@ class ExperimentModel(QObject):
     ) -> dict:
         self._calibration_retry_safe = False
         self.validate_calibration_execution_context(calibration_payload.get("execution_context"))
+        for bound_id in (calibration_payload.get("stock_id"),
+                         self._printer_head_stock_id(calibration_payload.get("printer_head"))):
+            if bound_id and bound_id != stock_id:
+                raise RuntimeError("Calibration stock identity does not match the execution plan.")
         approval = calibration_payload.get("midrun_approval")
         if approval is not None and not isinstance(approval, RecalibrationApproval):
             raise RuntimeError("Mid-run calibration requires explicit review.")
@@ -17327,19 +17327,14 @@ class ExperimentModel(QObject):
             raise RuntimeError(f"Execution plan contains no stock {stock_id!r}.")
         if stock.factor_name != factor_name or stock.option_name != option_name:
             raise RuntimeError("Calibration stock identity does not match the execution plan.")
-        identity_matches = [
-            item
-            for item in plan.stocks
-            if item.factor_name == stock.factor_name
-            and item.option_name == stock.option_name
-        ]
+        stock_is_fill = self._is_fill_stock(stock)
+        identity_matches = self._calibration_stocks_for_key(
+            plan, (stock.factor_name, stock.option_name), is_fill=stock_is_fill
+        )
         if len(identity_matches) not in (1, 2):
             raise RuntimeError(
                 "The calibrated design option must map to one or two execution stocks."
             )
-        stock_is_fill = bool(
-            stock.factor_name == self.get_fill_reagent_name() and stock.units == "--"
-        )
         if stock_is_fill != bool(is_fill):
             raise RuntimeError("Calibration fill identity does not match the execution plan.")
         if approval:

@@ -178,14 +178,15 @@ class RackCalibrationFixDialog(QtWidgets.QDialog):
 
 def _bridge_uses_fill(dialog, experiment, reagent):
     """An assigned stock can share the fill name, e.g. a 1x Water factor."""
-    if reagent != experiment.get_fill_reagent_name():
+    fill_name = getattr(experiment, "get_fill_reagent_name", None)
+    if not callable(fill_name) or reagent != fill_name():
         return False
     resolve = getattr(experiment, "_resolve_applied_imaging_context", None)
     if callable(resolve):
         head = dialog._get_loaded_printer_head()
-        context = resolve(printer_head=head) if head is not None else None
-        if context is not None:
-            return context["is_fill"]
+        if head is not None:
+            context = resolve(printer_head=head)
+            return bool(context and context["is_fill"])
     # Older designs without a bound head identify fill by name.
     return True
 
