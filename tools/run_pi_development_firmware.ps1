@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-  [ValidateSet("Roundtrip", "Safe-Pilot", "Attended-2002", "Attended-2019", "Attended-2104", "Attended-C02", "Attended-C03", "Attended-C04", "Attended-D12", "Attended-D03", "Attended-D04", "Attended-Print", "Attended-Startup", "Attended-Sustained", "Attended-Regulators", "Pilot-Lock-Status", "Restore-Released", "Activate-Development")]
+  [ValidateSet("Roundtrip", "Safe-Pilot", "Attended-2002", "Attended-2019", "Attended-2104", "Attended-C02", "Attended-C03", "Attended-C04", "Attended-D12", "Attended-D03", "Attended-D04", "Attended-Print", "Attended-Home", "Attended-Startup", "Attended-Sustained", "Attended-Regulators", "Pilot-Lock-Status", "Restore-Released", "Activate-Development")]
   [string]$Action = "Roundtrip",
   [Parameter(Mandatory = $true)]
   [string]$PiHost,
@@ -39,6 +39,7 @@ param(
   [string]$PressureFreshnessId = "",
   [string]$Attended2019Id = "",
   [string]$AttendedPrintId = "",
+  [string]$AttendedHomeId = "",
   [string]$AttendedStartupId = "",
   [string]$AttendedSustainedId = "",
   [string]$AttendedRegulatorsId = "",
@@ -55,7 +56,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-if ($Action -in @("Safe-Pilot", "Attended-2002", "Attended-2019", "Attended-2104", "Attended-C02", "Attended-C03", "Attended-C04", "Attended-D12", "Attended-D03", "Attended-D04", "Attended-Print", "Attended-Startup", "Attended-Sustained", "Attended-Regulators") -and -not $PSBoundParameters.ContainsKey("ReleasedTag")) {
+if ($Action -in @("Safe-Pilot", "Attended-2002", "Attended-2019", "Attended-2104", "Attended-C02", "Attended-C03", "Attended-C04", "Attended-D12", "Attended-D03", "Attended-D04", "Attended-Print", "Attended-Home", "Attended-Startup", "Attended-Sustained", "Attended-Regulators") -and -not $PSBoundParameters.ContainsKey("ReleasedTag")) {
   throw "Safe-Pilot requires the explicitly granted recovery release tag."
 }
 $wrapperClock = [Diagnostics.Stopwatch]::StartNew()
@@ -155,6 +156,7 @@ if ($PressureFreshnessId) {
 if ($Attended2019Id) {
   $arguments += @("--attended-2019-id", $Attended2019Id)
 }
+if ($AttendedHomeId) { $arguments += @("--attended-home-id", $AttendedHomeId) }
 if ($AttendedPrintId) { $arguments += @("--attended-print-id", $AttendedPrintId) }
 if ($AttendedStartupId) { $arguments += @("--attended-startup-id", $AttendedStartupId) }
 if ($AttendedSustainedId) { $arguments += @("--attended-sustained-id", $AttendedSustainedId) }

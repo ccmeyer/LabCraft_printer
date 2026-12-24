@@ -119,19 +119,27 @@ def test_regular_login_cannot_use_print_environment_to_open_the_app(monkeypatch)
     assert App.main() == App.EXIT_RECOVERY_REQUIRED
 
 
-def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path, monkeypatch):
+@pytest.mark.parametrize("home", [False, True])
+def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path, monkeypatch, home):
+    from tools import operator_home
     from tools import firmware_state
     from test_machine_data_development import _prepare
     _, root, store = _prepare(tmp_path)
     (root / "development_runtime/experiments").mkdir(parents=True)
-    folder = tmp_path / "session-files"
+    folder = tmp_path / ("operator-home" if home else "session-files")
     folder.mkdir()
     session, commit = str(uuid4()), "b" * 40
     payload = dict(machine_id="LC-001", flash_transaction_id=session, role="development", source_commit=commit,
-                   artifact_sha256=contract.PRINT_IMAGE, safe_evidence_sha256="e" * 64)
+                   artifact_sha256=contract.EXIT_REVIEW_BUILD[0] if home else contract.PRINT_IMAGE, safe_evidence_sha256="e" * 64)
     path = tmp_path / "firmware.json"
     path.write_text(json.dumps(payload))
     state = firmware_state.FirmwareState(path, printing.digest(path), payload)
+    if home:
+        monkeypatch.setattr(printing.contract, "HOME_STORE", store.store_id)
+        monkeypatch.setattr(printing.contract, "HOME_PARENT", "a"*40)
+        monkeypatch.setattr(printing.contract, "check_home_request", lambda request: None)
+        monkeypatch.setattr(operator_home, "fixture", lambda root: {})
+        monkeypatch.setattr(operator_home, "outcome", lambda path, key: {"home": True})
     monkeypatch.setattr(printing, "CHECKOUT", launcher.REPO_ROOT)
     monkeypatch.setattr(printing, "PRINT_STORE", store.store_id)
     monkeypatch.setattr(printing, "geometry", lambda root: {"Locations.json": "fixture"})
@@ -172,7 +180,13 @@ def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path
                     assert args[-1] == str(launcher.UI_ROOT / "App.py")
                     assert env["LABCRAFT_MACHINE_DATA_ROOT"] == str(root)
                     child.setattr(os, "environ", env)
-                    assert printing.admit_app(launcher.REPO_ROOT)() is False
+                    stop = printing.admit_app(launcher.REPO_ROOT)
+                    assert stop() is False
+                    if home:
+                        assert stop.home == (session, folder / "home.jsonl")
+                        stop.home[1].write_text("stand-in for the app trace")
+                    else:
+                        assert not hasattr(stop, "home")
                     observed.append("admitted")
                     raise SystemExit(0)
                 child.setattr(os, "execve", enter_app)
@@ -187,6 +201,8 @@ def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path
         owner = SimpleNamespace(id=session, conn=db, release=["c" * 40, "d" * 64], closing=lambda: False)
         req = dict(development_repo=str(launcher.REPO_ROOT), expected_commit=commit, operator="operator",
                    shared_python=sys.executable, attended_confirmation=contract.ATTENDED_PRINT)
+        if home:
+            req.update(action="attended-home", attended_confirmation=contract.ATTENDED_HOME)
         result = printing.launch(owner, req, dict(development_store_id=store.store_id,
             development_machine_data_root=str(root)), state, folder)
     assert observed == ["admitted"] and result["pid"] == child_pid

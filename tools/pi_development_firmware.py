@@ -120,7 +120,14 @@ def _sha256_bytes(data: bytes) -> str:
 
 
 def local_pilot_images(commits, tag, head, *, single_candidate=False, pressure_freshness=False, production_service=False,
-                       pressure_trains=None, reduced_home=False, staged_home=None, inhibited_pair=False, c01=False, c02=False, app_scope=None):
+                       pressure_trains=None, reduced_home=False, staged_home=None, inhibited_pair=False, c01=False, c02=False, app_scope=None,
+                       operator_home=False):
+    if operator_home:
+        if (not single_candidate or tag != "v1.3.1" or pressure_freshness or production_service or
+                pressure_trains is not None or reduced_home or staged_home or inhibited_pair or c01 or c02 or app_scope):
+            raise ValueError("Home requires an exclusive grant")
+        return pilot_contract.home_images(REPO_ROOT, head, _git_text, _git_bytes, commits,
+                                          _git_bytes(REPO_ROOT, f"{tag}:{ARTIFACT_RELATIVE_PATH}"))
     if inhibited_pair or c01 or c02 or app_scope:
         pilot_contract.check_inhibited_source(REPO_ROOT, head, _git_text, _git_bytes, c01=c01, c02=c02, app_scope=app_scope)
     if (single_candidate or pressure_freshness or production_service) and list(commits) != [head]:
@@ -434,6 +441,10 @@ def inhibited_observer_preflight(commit, checkout):
             or checkout != {"head": commit, "branch": None, "status": []}):
         raise ValueError("CP2102 preflight requires the clean detached bench revision")
     image = sha_bytes(git_bytes(development, commit + ":firmware/artifacts/LabCraft_firmware.bin"))
+    if HOME_PARENT:
+        home_images(development, commit, git_text, git_bytes, [commit],
+                    git_bytes(development, "v1.3.1:firmware/artifacts/LabCraft_firmware.bin"))
+        return dict(commit=commit, adapter=probe_debug_adapter(PRINT_PYTHON))
     water = water_lock_review(development, commit, image, git_text, git_bytes)
     if water:
         return dict(commit=commit, adapter=probe_debug_adapter(PRINT_PYTHON), water_stage=water)
@@ -480,7 +491,11 @@ def prepare_pilot(request, production, development, session, released_bytes):
                 or git_text(development, "diff", "--name-only", revision, commit, "--", *PILOT_SAFE_SOURCES)):
             raise ValueError("Candidate is outside the synced pilot history")
         return git_bytes(development, f'{revision}:{request["artifact_relative_path"]}')
-    if pilot_images(commits, read_candidate, released_bytes,
+    if request["action"] == "attended-home":
+        check_home_request(request)
+        if home_images(development, commit, git_text, git_bytes, commits, released_bytes) != candidates:
+            raise ValueError("Pi Home provenance differs from Windows")
+    elif pilot_images(commits, read_candidate, released_bytes,
                     single_candidate=bool(app_scope or "c02" in request or request.get("pressure_freshness_id") or request.get("attended_2104_id") or
                                           request.get("attended_2002_id") or request.get("attended_2019_id") or request.get("attended_print_id") or
                                           request.get("attended_regulators_id") or request["action"] in APP_PRESSURE or idle_session_id(request)),
@@ -750,7 +765,8 @@ def execute_firmware(request, owner):
     session_id = owner.id
     envelope = request["action"] == "attended-2019"
     motion = envelope or request["action"] == "attended-2002"
-    operator_print = request["action"] == "attended-print"
+    operator_home = request["action"] == "attended-home"
+    operator_print = operator_home or request["action"] == "attended-print"
     app_pressure = request["action"] in APP_PRESSURE
     scope = monitored_scope(request)
     water_pilot = None
@@ -761,7 +777,7 @@ def execute_firmware(request, owner):
     idle = bool(idle_session_id(request))
     pilot = attended or request["action"] == "safe-pilot"
     comparison_leg = request.get("comparison_leg")
-    probe_key = (request["action"].replace("-", "_") if app_pressure or app_scope or "c02" in request else
+    probe_key = (request["action"].replace("-", "_") if operator_home or app_pressure or app_scope or "c02" in request else
                  "attended_regulators" if regulators else "operator_print" if operator_print else "production_service" if service else "app_mcu" if idle else "attended_2019" if envelope else "attended_2002" if motion else "attended_2104" if attended else
                  "pressure_freshness" if request.get("pressure_freshness_id") else
                  "same_image_retest" if comparison_leg == 3 else None)
@@ -827,9 +843,14 @@ def execute_firmware(request, owner):
             sys.dont_write_bytecode = True
             sys.path.insert(0, str(development))
             from tools import operator_print as print_session
-            if workflow_payload["development_store_id"] != print_session.PRINT_STORE:
-                raise ValueError("Operator print store differs from the confirmed fixture")
-            print_session.geometry(Path(workflow_payload["development_machine_data_root"]))
+            if workflow_payload["development_store_id"] != (HOME_STORE if operator_home else print_session.PRINT_STORE):
+                raise ValueError("Operator store differs from the confirmed fixture")
+            if operator_home:
+                from tools import operator_home as home_session
+                home_session.fixture(Path(workflow_payload["development_machine_data_root"]))
+                probe_debug_adapter(request["shared_python"])
+            else:
+                print_session.geometry(Path(workflow_payload["development_machine_data_root"]))
             print_session.desktop_environment()
         if not Path(request["port"]).exists():
             raise RuntimeError("Configured SAFE serial port is unavailable.")
@@ -888,7 +909,7 @@ def execute_firmware(request, owner):
         }
         request_path = session / "request.json"
         saved_request = dict(request)
-        if monitored_scope(request):
+        if monitored_scope(request) or operator_home:
             saved_request.pop("attended_confirmation")
             saved_request["grant_sha256"] = hil_digest(candidate_grant(request, 1))
         atomic_json(request_path, saved_request)
@@ -975,7 +996,7 @@ def execute_firmware(request, owner):
                 raise RuntimeError("Staged image differs from the granted SHA-256")
             token = owner.dfu_permit(request_id, artifact, digest, strict=pilot or bench_recovery, lc001_wired=wired,
                                      motion_predecessor=request["development_artifact_sha256"] if motion_recovery else None)
-            needs_options = monitored_scope(request) is not None and request_id == "candidate-1"
+            needs_options = (operator_home or monitored_scope(request) is not None) and request_id == "candidate-1"
 
             def observation():
                 row = owner.conn.execute("SELECT evidence FROM lc001_watchdog_v1 WHERE session=? AND request=?",
@@ -1053,7 +1074,7 @@ def execute_firmware(request, owner):
                     water_pilot.before_restore()
                 def check_restore_custody():
                     verify_session_target(workflow_payload, request)
-                    if monitored_scope(request) and (pi_boot_id() != owner.boot or
+                    if (operator_home or monitored_scope(request)) and (pi_boot_id() != owner.boot or
                             worktree_state(production) != production_state or worktree_state(development) != development_state):
                         raise RuntimeError("Lost Pi or checkout custody before inhibited recovery")
                     if relevant_processes() or sha_file(release_artifact) != request["released_artifact_sha256"]:
@@ -1258,11 +1279,13 @@ def execute_firmware(request, owner):
                     if worktree_state(development) != {"head": binding[0], "branch": None, "status": []}:
                         raise ValueError("Print application checkout changed after candidate SAFE")
                     pilot_live_stamp(prior_raw, pilot_build_stamp(artifact.read_bytes()))
-                    folder = session / "operator-print"
+                    folder = session / ("operator-home" if operator_home else "operator-print")
                     folder.mkdir(exist_ok=False)
                     result["app_log_path"] = str(folder / "app.log")
                     fixture_offered = True
-                    report["print_fixture"] = service_motion.wait_for_operator(owner.conn, owner.id, prior_raw["run_id"], "print-fixture")
+                    fixture = "home-fixture" if operator_home else "print-fixture"
+                    report["home_fixture" if operator_home else "print_fixture"] = service_motion.wait_for_operator(
+                        owner.conn, owner.id, prior_raw["run_id"], fixture)
                     continuity(60)
                     try:
                         result.update(print_session.launch(owner, request, workflow_payload, current_state, folder))
@@ -1607,7 +1630,9 @@ def session_grant(request):
         raise ValueError("C02 requires its own plan, predecessor and powered grant")
     if reserved_pair_image(request.get("released_artifact_sha256")):
         raise ValueError("A reserved bench image cannot be a recovery release")
-    if monitored_scope(request):
+    if request["action"] == "attended-home":
+        check_home_request(request)
+    elif monitored_scope(request):
         check_inhibited_request(request)
     elif request["action"] != "restore-released":
         digests = [request.get("development_artifact_sha256"),
@@ -1798,7 +1823,7 @@ def firmware_session(request, attendance_fd=None):
         raise ValueError("unknown firmware action")
     if request.get("motion_recovery") and not (
             request["action"] == "restore-released" and request.get("recovery_of") and request.get("bench_mode") is True
-            and request.get("attended_confirmation") in (RECOVER_2019, PRINT_RECOVERY) and request.get("pilot_target_policy") == LC001_WIRED_POLICY
+            and request.get("attended_confirmation") in (RECOVER_2019, PRINT_RECOVERY, HOME_RECOVERY) and request.get("pilot_target_policy") == LC001_WIRED_POLICY
             and request.get("released_tag") == "v1.3.1" and request.get("machine_uuid") == LC001_MACHINE_UUID):
         raise ValueError("Invalid powered-session recovery grant")
     grant = session_grant(request)
@@ -1839,7 +1864,7 @@ def firmware_session(request, attendance_fd=None):
         if owner.previous_sessions:
             has_gates = owner.conn.execute("SELECT 1 FROM sqlite_master WHERE name='motion_2019_gates'").fetchone()
             powered = [sid for sid in owner.previous_sessions if has_gates and owner.conn.execute(
-                "SELECT 1 FROM motion_2019_gates WHERE session=? AND stage IN ('fixture','print-fixture')", (sid,)).fetchone()]
+                "SELECT 1 FROM motion_2019_gates WHERE session=? AND stage IN ('fixture','print-fixture','home-fixture')", (sid,)).fetchone()]
             if (powered or request.get("motion_recovery")) and not (
                     request.get("motion_recovery") and powered == owner.previous_sessions == [request.get("recovery_of")]):
                 owner.finish({"status": "failed", "error": "Original powered session requires attended recovery"}, verified=True)
@@ -1851,7 +1876,7 @@ def firmware_session(request, attendance_fd=None):
                     verify_staged_passive_session(owner.conn, key, request["pilot_candidates"][0], request["staged_home"], pi_boot_id())
                 owner.attendance_phase = "bench-entry"
                 options = {}
-                if monitored_scope(request):
+                if request["action"] == "attended-home" or monitored_scope(request):
                     with owner.conn:
                         owner.conn.execute("CREATE TABLE IF NOT EXISTS inhibited_contact_v1(session TEXT PRIMARY KEY, contact REAL)")
                         owner.conn.execute("INSERT INTO inhibited_contact_v1 VALUES(?,NULL)", (key,))
@@ -1877,7 +1902,8 @@ def firmware_session(request, attendance_fd=None):
                     if request.get("motion_recovery"):
                         original = parent.get("report") or {}
                         stages = original.get("stages", [])
-                        expected_action = "attended-print" if request.get("attended_confirmation") == PRINT_RECOVERY else "attended-2019"
+                        expected_action = {HOME_RECOVERY: "attended-home", PRINT_RECOVERY: "attended-print",
+                                           RECOVER_2019: "attended-2019"}[request["attended_confirmation"]]
                         if (original.get("action") != expected_action or parent["state"] != "recovery-required"
                                 or len(stages) != 2 or stages[0].get("status") != "passed" or stages[0].get("cleanup_unverified")
                                 or stages[0].get("artifact_sha256") != request["development_artifact_sha256"]
@@ -2092,7 +2118,7 @@ def run_remote_roundtrip(
     encoded = base64.urlsafe_b64encode(
         json.dumps(dict(request), sort_keys=True).encode("utf-8")
     ).decode("ascii")
-    observer = request.get("action") in ("attended-2019", "attended-print", "session-status")
+    observer = request.get("action") in ("attended-2019", "attended-print", "attended-home", "session-status")
     command = [
         "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
         "-o", f"ServerAliveInterval={5 if observer else 15}", "-o", f"ServerAliveCountMax={2 if observer else 8}",
@@ -2354,6 +2380,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--production-service-id", help="Single-use passive Production service UUID")
     parser.add_argument("--pressure-freshness-id", help="Single-use attended LC-001 pressure diagnostic UUID")
     parser.add_argument("--attended-2019-id", help="Single-use Production motion session UUID")
+    parser.add_argument("--attended-home-id", help="Single-use operator Home session UUID")
     parser.add_argument("--attended-print-id", help="Single-use Production operator print session UUID")
     parser.add_argument("--attended-startup-id", help="Single-use app pressure startup and dry vacuum session")
     parser.add_argument("--attended-sustained-id", help="Single-use app 200-pair open-air session")
@@ -2403,7 +2430,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.operator = getpass.getuser()
     envelope = args.action == "attended-2019"
     motion = envelope or args.action == "attended-2002"
-    operator_print = args.action == "attended-print"
+    operator_home = args.action == "attended-home"
+    operator_print = operator_home or args.action == "attended-print"
     regulators = args.action == "attended-regulators"
     attended = args.action in pilot_contract.ATTENDED_FIXTURES
     pilot = attended or args.action == "safe-pilot"
@@ -2415,6 +2443,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         recovery_parent = None
         comparison_key = None
+        if operator_home and (not pilot_contract.HOME_PARENT or args.workflow_config != pilot_contract.HOME_BINDING
+                or args.development_repo != pilot_contract.PRINT_CHECKOUT or args.shared_python != pilot_contract.PRINT_PYTHON
+                or args.port != pilot_contract.LC001_UART or initial_state is not None or args.app_mcu_id
+                or args.production_service_id or not args.bench_mode):
+            raise FirmwareWorkflowError("Operator Home requires a reviewed parent pin, LC-001 fixture and separate grant")
         if args.production_service_id is not None and args.app_mcu_id is not None:
             raise FirmwareWorkflowError("Choose one idle session suite")
         idle_id = pilot_contract.idle_session_id(vars(args))
@@ -2473,11 +2506,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             pilot_contract.pilot_seconds_left(args.pilot_expires_utc)
             recovery_parent = json.loads(args.recovery_of.read_bytes())
             remote = recovery_parent["remote_roundtrip"]
+            if recovery_parent["action"] == "attended-home" and args.attended_confirmation != pilot_contract.HOME_RECOVERY:
+                raise FirmwareWorkflowError("Fresh inspected Home recovery confirmation required")
             if recovery_parent["action"] == "attended-print" and args.attended_confirmation != pilot_contract.PRINT_RECOVERY:
                 raise FirmwareWorkflowError("Fresh unloaded, vented, stationary and inhibited confirmation required")
             if recovery_parent["action"] == "attended-2019" and args.attended_confirmation != pilot_contract.RECOVER_2019:
                 raise FirmwareWorkflowError("Fresh standstill and inhibited-power confirmation required for 2019 recovery")
-            if (recovery_parent["schema_name"] != SCHEMA_NAME or recovery_parent["action"] not in ("safe-pilot", "attended-2019", "attended-print")
+            if (recovery_parent["schema_name"] != SCHEMA_NAME or recovery_parent["action"] not in ("safe-pilot", "attended-2019", "attended-print", "attended-home")
                     or recovery_parent["pi_target"] != [args.pi_user, args.pi_host] or not remote.get("bench_entry")
                     or remote["final_firmware_role"] != "recovery-required" or
                     str(UUID(recovery_parent["transaction_id"])) != remote["transaction_id"]):
@@ -2549,7 +2584,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 plan = local_pilot_images(args.candidate_commit, args.released_tag, _git_text(REPO_ROOT, "rev-parse", "HEAD"),
                                           single_candidate=bool(args.pressure_freshness_id or attended or idle_id),
                                           production_service=bool(args.production_service_id),
-                                          inhibited_pair=args.inhibited_pair_state is not None, c01=c01, c02=c02, app_scope=app_scope,
+                                          **({"operator_home": True} if operator_home else {}), inhibited_pair=args.inhibited_pair_state is not None, c01=c01, c02=c02, app_scope=app_scope,
                                           pressure_trains=args.pressure_trains if args.attended_2104_id else None,
                                           reduced_home=args.reduced_home, staged_home=args.staged_home)
                 if regulators and plan[0]["sha256"] != pilot_contract.M45_RECOVERY_IMAGE:
@@ -2579,7 +2614,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             if envelope:
                 sequence = ["candidate SAFE", "confirm powered empty fixture", "SAFE capability probe", "2019 with live long-Z clearance",
                             "confirm standstill and physically inhibited motor power", "release SAFE"]
-            if operator_print:
+            if operator_home:
+                sequence = ["watchdog option read and candidate SAFE", "inhibited Home fixture confirmation",
+                            "visible app: connect, motor enable and one Home", "disconnect and exit",
+                            "inspect and confirm safe restoration", "release SAFE"]
+            elif operator_print:
                 sequence = ["candidate SAFE", "print fixture confirmation", "operator calibrates head and prints array in app",
                             "close app and confirm unloaded, vented and inhibited", "release SAFE"]
             if args.action in pilot_contract.APP_PRESSURE:
@@ -2635,7 +2674,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     commit = _git_text(REPO_ROOT, "rev-parse", "HEAD")
                     if _git_text(REPO_ROOT, "status", "--porcelain=v1", "--untracked-files=all"):
                         raise FirmwareWorkflowError("Inhibited lock trial requires a clean checkout")
-                    water = pilot_contract.water_lock_review(REPO_ROOT, commit, image, _git_text, _git_bytes)
+                    if pilot_contract.HOME_PARENT:
+                        local_pilot_images([commit], "v1.3.1", commit, single_candidate=True, operator_home=True)
+                    else:
+                        water = pilot_contract.water_lock_review(REPO_ROOT, commit, image, _git_text, _git_bytes)
                     inventory["inhibited_observer_commit"] = commit
             result = run_remote_roundtrip(pi_host=args.pi_host, pi_user=args.pi_user, identity_file=identity,
                                           request=inventory, timeout_seconds=100)
@@ -2748,16 +2790,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 REPO_ROOT, head=str(local["head"]), released_tag=args.released_tag
             )
             report["artifact_provenance"] = provenance
-            if (args.action != "restore-released" and initial_state is None
+            if (args.action != "restore-released" and initial_state is None and not operator_home
                     and pilot_contract.reserved_pair_image(provenance["development"]["sha256"])):
                 raise FirmwareWorkflowError(pilot_contract.reserved_message(provenance["development"]["sha256"]))
             if pilot:
+                if operator_home and (pre_remote.get("workflow_config", {}).get("payload") or {}).get("development_store_id") != pilot_contract.HOME_STORE:
+                    raise FirmwareWorkflowError("Unexpected Home development store")
                 if pre_remote["development_machine_data"]["selected"]["machine_uuid"] != args.pilot_machine_uuid:
                     raise FirmwareWorkflowError("Pi machine UUID differs from the operator grant")
                 report["pilot_candidates"] = local_pilot_images(args.candidate_commit, args.released_tag, str(local["head"]),
                     single_candidate=bool(args.pressure_freshness_id or attended or idle_id),
                     production_service=bool(args.production_service_id),
-                    inhibited_pair=args.inhibited_pair_state is not None, c01=c01, c02=c02, app_scope=app_scope,
+                    **({"operator_home": True} if operator_home else {}), inhibited_pair=args.inhibited_pair_state is not None, c01=c01, c02=c02, app_scope=app_scope,
                     pressure_trains=args.pressure_trains if args.attended_2104_id else None, reduced_home=args.reduced_home, staged_home=args.staged_home)
                 report["pilot_expires_utc"] = args.pilot_expires_utc
                 if args.action in pilot_contract.APP_PRESSURE:
@@ -2854,13 +2898,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             original_sha = _sha256_bytes(_git_bytes(REPO_ROOT, f"{runner_commit}:{ARTIFACT_RELATIVE_PATH}"))
             if original_sha != prior["development"]["sha256"] or provenance["released"] != prior["released"]:
                 raise FirmwareWorkflowError("Original runner or pinned recovery release provenance changed")
-            if recovery_parent["action"] in ("attended-2019", "attended-print"):
+            if recovery_parent["action"] in ("attended-2019", "attended-print", "attended-home"):
                 request.update(motion_recovery=True, pilot_target_policy=pilot_contract.LC001_WIRED_POLICY,
                                attended_confirmation=args.attended_confirmation)
             request.update(recovery_of=report["recovery_of"], bench_mode=True, pilot_expires_utc=args.pilot_expires_utc,
                            development_artifact_sha256=original_sha, recovery_controller_commit=local["head"],
                            bench_sha256=_sha256_bytes(_git_bytes(REPO_ROOT, f"{runner_commit}:tools/lc001_bench.py")),
                            recovery_dfu_sha256=_sha256_bytes(_git_bytes(REPO_ROOT, "HEAD:tools/lc001_restore_dfu.py")))
+        if operator_home:
+            pilot_contract.check_home_request(request)
         if pilot_contract.requires_windows_heartbeat(request):
             report["windows_attendance"] = {}
         connection = dict(pi_host=args.pi_host, pi_user=args.pi_user, identity_file=identity)

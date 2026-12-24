@@ -34,6 +34,12 @@ STAGED_IMAGES = {
 STAGED_SETTINGS = {"print": (1.0, 2500, 1300), "refuel": (0.5, 3000, 1000)}
 RECOVER_2019 = "I confirm LC-001 is stationary with Z supported and motor power inhibited for release-only recovery"
 ATTENDED_2019 = "I authorize one attended Production 2019 on inhibited LC-001"
+ATTENDED_HOME = "I authorize one attended operator Home of XYZ and both regulators on unloaded LC-001 with Pressure v5 and a read-only watchdog option check"
+HOME_RECOVERY = "I confirm the Home app is closed, axes stationary, Z safe, LC-001 unloaded, vented and motor power inhibited for release recovery"
+# A separately reviewed policy-only commit may name one exact artifact stage.
+HOME_PARENT = None
+HOME_BINDING = "/home/labcraft/.config/LabCraft/development_workflow.json"
+HOME_STORE = "be5f7305-9046-4d62-8f7a-4e493859fc80"
 ATTENDED_PRINT = "I authorize one attended printer head calibration and full array on LC-001"
 PRINT_IMAGE = "d39162bb1150ceec0331b344221c79e443055f2c987f0cfc43a7f9e88d84daa5"
 PRINT_CHECKOUT = "/home/labcraft/LabCraft_printer-dev"
@@ -134,6 +140,7 @@ def pressure_profile(action, image, *, production_service=False):
     recorder version alone nor an unrelated pilot carrying it opts into this.
     """
     if ((action == "safe-pilot" and production_service and image in (INHIBITED_IMAGE, C01_IMAGE))
+            or (action == "attended-home" and HOME_PARENT and image == EXIT_REVIEW_BUILD[0])
             or (action == "attended-c02" and image == C01_IMAGE and c02_image_ready())
             or (action == "attended-c03" and image == C01_IMAGE and c03_image_ready())
             or (action == "attended-c04" and image == C01_IMAGE and c04_image_ready())
@@ -252,6 +259,7 @@ ATTENDED_FIXTURES = {
     "attended-c02": ("attended_c02_id", C02_CONFIRMATION),
     **{name: (name.replace("-", "_") + "_id", phrase) for name, phrase in APP_PRESSURE.items()},
     "attended-regulators": ("attended_regulators_id", ATTENDED_REGULATORS),
+    "attended-home": ("attended_home_id", ATTENDED_HOME),
     "attended-print": ("attended_print_id", ATTENDED_PRINT),
     "attended-2002": ("attended_2002_id", ATTENDED_2002),
     "attended-2019": ("attended_2019_id", ATTENDED_2019),
@@ -487,6 +495,58 @@ def reserved_message(digest):
     if digest in (SHUTDOWN_REVIEW_BUILD[0], SHUTDOWN_PREVIEW_IMAGE):
         return "Pressure v4 is restricted to offline shutdown review"
     return "Image reserved for the inhibited pair"
+
+
+def home_images(repo, commit, git_text, git_bytes, candidates, released_bytes):
+    """Dedicated operator-only grant. Never admit v5 through the general launcher."""
+    parent = HOME_PARENT
+    policy = "tools/hil_pilot_contract.py"
+    artifact = "firmware/artifacts/LabCraft_firmware.bin"
+    source = "2e30cb53e87b3e362eb0bd137f475f1f882c2fb6"
+    if (not isinstance(parent, str) or not re.fullmatch("[0-9a-f]{40}", parent)
+            or any(p is not None for p in (INHIBITED_PARENT, C01_PARENT, C02_PARENT,
+                                            *(app_parent(k) for k in APP_SCOPES)))
+            or list(candidates) != [commit] or not re.fullmatch("[0-9a-f]{40}", commit)
+            or git_text(repo, "rev-list", "--parents", "-1", commit).split() != [commit, parent]
+            or git_text(repo, "diff", "--no-renames", "--name-only", parent, commit) != policy
+            or git_text(repo, "tag", "--points-at", commit)):
+        raise ValueError("Operator Home requires an exclusive reviewed parent and exact bench HEAD")
+    stage = git_text(repo, "rev-list", "--parents", "-1", parent).split()
+    marker = b"\nHOME_PARENT = None\n"
+    original = git_bytes(repo, f"{parent}:{policy}")
+    if (original.count(marker) != 1 or git_bytes(repo, f"{commit}:{policy}") != original.replace(
+            marker, f'\nHOME_PARENT = "{parent}"\n'.encode())
+            or len(stage) != 2 or stage[0] != parent or git_text(repo, "tag", "--points-at", parent)
+            or git_text(repo, "diff", "--no-renames", "--name-only", stage[1], parent) != artifact
+            or git_text(repo, "merge-base", source, stage[1]) != source
+            or git_text(repo, "diff", "--name-only", source, parent, "--", "FreeRTOS-interface",
+                        "firmware", ":(exclude)" + artifact)):
+        raise ValueError("Unexpected Home policy, app, firmware or stage")
+    data = git_bytes(repo, f"{commit}:{artifact}")
+    if ((hashlib.sha256(data).hexdigest(), pilot_build_stamp(data)) != EXIT_REVIEW_BUILD
+            or hashlib.sha256(released_bytes).hexdigest() != INHIBITED_RELEASE):
+        raise ValueError("Home requires the exact Pressure v5 and released artifacts")
+    return [dict(commit=commit, sha256=EXIT_REVIEW_BUILD[0], build_stamp=EXIT_REVIEW_BUILD[1])]
+
+
+def check_home_request(request):
+    candidate = request["expected_commit"]
+    if (not HOME_PARENT or request["action"] != "attended-home"
+            or not re.fullmatch("[a-f0-9]{40}", candidate)
+            or request["pilot_candidates"] != [dict(commit=candidate, sha256=EXIT_REVIEW_BUILD[0],
+                                                      build_stamp=EXIT_REVIEW_BUILD[1])]
+            or request["development_artifact_sha256"] != EXIT_REVIEW_BUILD[0]
+            or request["released_artifact_sha256"] != INHIBITED_RELEASE
+            or request["workflow_config"] != HOME_BINDING or request["development_repo"] != PRINT_CHECKOUT
+            or request["machine_uuid"] != LC001_MACHINE_UUID or request["pilot_target_policy"] != LC001_WIRED_POLICY
+            or request["released_tag"] != "v1.3.1" or request["released_tag_commit"] != INHIBITED_TAG_COMMIT
+            or request["artifact_relative_path"] != "firmware/artifacts/LabCraft_firmware.bin"
+            or request["shared_python"] != PRINT_PYTHON or request["port"] != LC001_UART
+            or request.get("retest_of_transaction_id") is not None or monitored_scope(request)
+            or not request["operator"].strip() or request.get("attended_confirmation") != ATTENDED_HOME
+            or request.get("attended_home_id") != request["windows_transaction_id"]
+            or request.get("bench_mode") is not True):
+        raise ValueError("Home grant requires the reviewed LC-001 fixture, build and operator")
 
 
 def check_inhibited_stage(repo, stage, git_text, *, image):
@@ -1116,7 +1176,7 @@ def idle_session_id(request):
 
 
 def requires_windows_heartbeat(request):
-    return request.get("action") in ("attended-2002", "attended-2104", "attended-c02", "attended-c03", "attended-c04", "attended-d12", "attended-d03", "attended-d04", "attended-regulators", *APP_PRESSURE) or bool(idle_session_id(request))
+    return request.get("action") in ("attended-home", "attended-2002", "attended-2104", "attended-c02", "attended-c03", "attended-c04", "attended-d12", "attended-d03", "attended-d04", "attended-regulators", *APP_PRESSURE) or bool(idle_session_id(request))
 
 
 def candidate_grant(request, max_attempts):

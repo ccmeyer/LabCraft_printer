@@ -1262,6 +1262,100 @@ Five measurement rows follow the build and boot witnesses. Rows 1050â€“1051
 
 The owner closes by restoring v1.3.1, verifying strict SAFE 30/30 and returning normal host access. The Pi records `pressure-freshness/pressure-report.json`; the Windows roundtrip receipt includes the raw report and its digest. A failed diagnostic remains a failed session even when recovery succeeds. Reconcile an interruption with the existing session lookup/close and recovery procedure. Use the `pressure_freshness_v1` qualification manifest to normalize the raw report offline. LAB-11 covers per-port sample age and freshness-related pulse delays under representative load.
 
+### Attended operator Home on LC-001
+
+This is a one-attempt comparison with the Y coarse Home timeout on `bbea3002`.
+The operator uses the visible development app. No script initiates motion.
+No Water head, experiment, pressure target, pickup, printing, automatic retry
+or D04 qualification credit is part of this session.
+
+**Before requesting attendance**
+
+* The local implementation is closed with `HOME_PARENT = None`. Review the
+  source and obtain permission before publishing a bench branch or accessing
+  LC-001. Stage only the prior Pressure v5 binary from `bbea3002` (358264 bytes,
+  SHA-256 `fdec9d56d483e17f7916ed31874b69fed0072e0ebe898b3b78354057d548e58a`).
+  The reviewed child changes only the Home parent pin to that stage. Both
+  ends check the lineage, unchanged app and firmware sources from `2e30cb53`,
+  exact case, fixture, image and recovery release. General development
+  activation remains blocked for this image. Keep the local Production
+  artifact separate.
+* Require an unloaded, stationary machine with motor power inhibited, safe Z
+  support on loss of torque, gripper empty and clear of the rack, no plate,
+  clear XYZ travel, both syringes free, both sensors connected and outlets
+  head-free and at ambient. Leave shared TMC2208, UART, BOOT/RESET and debug
+  wiring fixed. The Octopus must be the sole STM32 on Pi USB 3-1. Leave
+  controller logic on and the Pi desktop available. Close apps and serial
+  viewers. Keep the E-stop within reach and remain present through recovery.
+* After permission, use the normal development binding on the Pi. Run Status,
+  Sync and Validate for the exact pushed detached head and external LC-001
+  store. Verify released v1.3.1 plus SAFE, no competing process or pending
+  rack transfer, and normal access. Run the non-actuating
+  `Pilot-Lock-Status -BenchMode` check including CP2102 inventory and verified
+  return of access. The lock check temporarily reserves the bench. Verify
+  the development app uses /dev/ttyAMA0 and its debug reader can use the
+  CP2102. Stop on any mismatch. Do not change the machine configuration.
+* Preview from the clean bench worktree with a new UUID, SSH identity and
+  absolute external evidence directory. This must refuse on the unpinned source.
+
+  ```powershell
+  $id = [guid]::NewGuid().ToString()
+  .\tools\run_pi_development_hardware.ps1 -Action Operator-Home -PiHost 192.168.0.78 -SshIdentityFile $key -HomeSessionId $id -ReleasedTag v1.3.1 -OutputRoot $evidence -DryRun
+  ```
+
+**One approved run**
+
+1. Record the operator, physical readiness and fresh grant for this commit
+   and session. Allow up to 45 minutes including the final 10 reserved for
+   recovery. This includes the temporary flash, resets, read-only watchdog
+   option verification, SAFE tests, one operator Home, venting and restoration.
+   The exact grant is `I authorize one attended operator Home of XYZ and both regulators on unloaded LC-001 with Pressure v5 and a read-only watchdog option check`.
+2. Before execution start the attended terminal with the session UUID as in
+   [operator print](#attended-production-operator-print). Keep it visible
+   alongside the Pi desktop. Replace `-DryRun` in the preview with
+   `-Execute -ExpiresUtc $expiry -Operator $operator -AttendedConfirmation $confirmation`
+   using the approved absolute UTC expiry. Keep Windows connected. The Pi
+   owns the session and checks a live heartbeat. Use only one submission.
+3. After candidate SAFE, confirm the unloaded fixture at the first live prompt
+   with power still inhibited. Each live prompt allows 120 seconds. Wait for
+   the **LC-001 operator Home only** window. Follow the normal power procedure
+   on the agreed cue. Use **Connect** once. Wait for **Ready for Enable Motors**,
+   press **Enable Motors** once, wait for **Ready for Home Motors**, then press
+   **Home Motors** once. These are normal app buttons on the Movement tab.
+   Watch the actual Z, X/Y and regulator movements, especially whether Y starts,
+   reaches the switch and backs off. Do not touch a switch. Stop on unexpected
+   behavior using the machine's established emergency procedure. Never wait
+   for a software timeout to intervene.
+4. When motion is over, note the app result and any sound, pause or intervention.
+   Use normal disconnect and close. On a refusal or timeout do not reconnect,
+   jog, repeat Home or start another workflow. Before confirming restoration,
+   verify window closed, axes stationary, Z safe, gripper clear, machine vented
+   and physical motor power inhibited. Decline if uncertain. A missing or
+   negative recovery answer keeps the bench reserved.
+5. Require released v1.3.1 readback, SAFE 30/30, released state, final
+   read-only Status, no related processes and normal access. On link loss
+   consult the original session receipt. Never repeat the submission.
+   If recovery is held, leave both apps closed. After independent inspection
+   use only separately approved release recovery against the original
+   `roundtrip.json` (`Restore-Released`, bench mode, v1.3.1, `-RecoveryOf`,
+   fresh expiry and the exact `HOME_RECOVERY` confirmation). Never edit state.
+
+**Evidence and decision**
+
+Keep the Windows report, Pi session, SAFE reports, app log, and
+`operator-home/home.jsonl` with the physical observation. Check exactly one
+Enable, Home Z, Home XY and Home both regulators in that order, four accepted
+queue acknowledgments, app completion, fresh idle counters through 4, XYZ
+500 each, P/R 250 each in controller units, inactive regulation near ambient,
+a live debug reader and matched shutdown ACK and DONE. Review debug lines
+for timeouts and limit behavior. Missing evidence or unexpected motion stops
+the comparison. Report physical Y movement independently of the controller
+result. A successful run shows this combination can home once. It cannot
+assign a cause to the earlier failure or establish repeatability.
+
+Offline rollback is to retain the evidence and revert the tooling commit
+with its matching Production binary. No live admission is included.
+
 ### Attended Production operator print
 
 Use the operator print campaign on LC-001 to qualify normal head calibration and one full array with the Production image whose SHA-256 begins with `d39162bb`. Windows starts the session through `tools/run_pi_development_hardware.ps1`. The detached Pi owner retains the bench reservation from candidate readback through verified release restoration.

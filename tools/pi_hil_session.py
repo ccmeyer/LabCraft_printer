@@ -377,7 +377,7 @@ class PiHilSession:
             owner = cls(conn, session_id, boot, clock, expires, reserve)
             owner.recovery_only = recovery_only
             owner.previous_sessions = [row[0] for row in unsettled]
-            owner.inhibited_grant = (hil_digest(grant) if {"inhibited_pair", "c01", "c02", "c03", "c04", "d12", "d03", "d04"} & grant.get("request", {}).keys()
+            owner.inhibited_grant = (hil_digest(grant) if {"attended_home_id", "inhibited_pair", "c01", "c02", "c03", "c04", "d12", "d03", "d04"} & grant.get("request", {}).keys()
                                      else None)
             owner.candidates = grant["candidates"]
             owner.max_attempts = grant["max_attempts"]

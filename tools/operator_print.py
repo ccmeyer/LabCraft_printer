@@ -89,9 +89,13 @@ def admit_app(checkout):
         launch = development_launch_from_environment(root, os.environ)
         payload = json.loads(auth.read_bytes())
         state = json.loads(Path(payload["firmware_state_path"]).read_bytes())
+        home = payload.get("firmware_artifact_sha256") == contract.EXIT_REVIEW_BUILD[0]
+        if home and (not contract.HOME_PARENT or auth.parent.name != "operator-home"
+                     or state["source_commit"] != payload["expected_commit"]):
+            raise ValueError("Unreviewed Home app or session")
         git = ["git", "-C", str(checkout)]
-        if (not launch or not launch.hardware_enabled or launch.store.store_id != PRINT_STORE
-                or payload["firmware_role"] != "development" or payload["firmware_artifact_sha256"] != contract.PRINT_IMAGE
+        if (not launch or not launch.hardware_enabled or launch.store.store_id != (contract.HOME_STORE if home else PRINT_STORE)
+                or payload["firmware_role"] != "development" or payload["firmware_artifact_sha256"] != (contract.EXIT_REVIEW_BUILD[0] if home else contract.PRINT_IMAGE)
                 or state["flash_transaction_id"] != session or state["machine_id"] != "LC-001"
                 or subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip() != payload["expected_commit"]
                 or subprocess.check_output([*git, "branch", "--show-current"]).strip()
@@ -104,7 +108,11 @@ def admit_app(checkout):
         db_path = hil.hil_control_root() / "sessions.sqlite"
         with closing(sqlite3.connect(db_path.as_uri() + "?mode=rw", uri=True)) as db:
             cutoff = claim(db, session, token[:-1].decode("ascii"), os.getpid(), parent, auth)
-        return lambda: stop or hil.hil_clock() >= cutoff
+        def expired():
+            return stop or hil.hil_clock() >= cutoff
+        if home:
+            expired.home = (session, auth.parent / "home.jsonl")
+        return expired
     except Exception as exc:
         raise hil.HilMachineBusy(f"Operator app refused: {exc}") from exc
 
@@ -130,8 +138,19 @@ def group_exists(pid):
 
 def watch_app_session(app, components, must_stop):
     from PySide6.QtCore import QTimer
+    if getattr(must_stop, "home", None):
+        from tools.operator_home import HomeTrial
+        session, path = must_stop.home
+        trial = HomeTrial(components.machine, session, path, must_stop)
+        app.aboutToQuit.connect(trial.finish)
+        trial.bind_window(components)
     timer = QTimer(app)
     def check():
+        if getattr(must_stop, "home", None):
+            message = "LC-001 operator Home only | " + trial.instruction()
+            if components.view.windowTitle() != message:
+                components.view.setWindowTitle(message)
+                components.view.statusBar().showMessage(message)
         if must_stop():
             timer.stop()
             components.view.setEnabled(False)
@@ -189,17 +208,24 @@ def launch(owner, request, config, state, folder):
     from tools import firmware_state
     root = Path(config["development_machine_data_root"])
     repo = Path(request["development_repo"])
-    if (repo != CHECKOUT or config["development_store_id"] != PRINT_STORE or
-            request["attended_confirmation"] != contract.ATTENDED_PRINT or owner.closing()):
+    home = request.get("action") == "attended-home"
+    if (repo != CHECKOUT or owner.closing() or request.get("action", "attended-print") not in ("attended-home", "attended-print")
+            or config["development_store_id"] != (contract.HOME_STORE if home else PRINT_STORE)
+            or request["attended_confirmation"] != (contract.ATTENDED_HOME if home else contract.ATTENDED_PRINT)):
         raise ValueError("Unexpected operator app grant")
-    settings = geometry(root)
-    experiments = root / "development_runtime/experiments"
-    existing = set(experiments.iterdir())
+    if home:
+        from tools import operator_home
+        contract.check_home_request(request)
+        settings = operator_home.fixture(root)
+    else:
+        settings = geometry(root)
+        experiments = root / "development_runtime/experiments"
+        existing = set(experiments.iterdir())
     compatibility = firmware_state.require_hardware_compatible(state, machine_id="LC-001",
-        development_commit=request["expected_commit"], development_artifact_sha256=contract.PRINT_IMAGE,
+        development_commit=request["expected_commit"], development_artifact_sha256=contract.EXIT_REVIEW_BUILD[0] if home else contract.PRINT_IMAGE,
         released_artifact_sha256=owner.release[1])
     auth = create_authorization(folder / "authorization.json", operator=request["operator"],
-        expected_commit=request["expected_commit"], development_store_id=PRINT_STORE,
+        expected_commit=request["expected_commit"], development_store_id=config["development_store_id"],
         development_machine_data_root=root, firmware_state_path=state.path,
         firmware_compatibility=dict(compatibility, released_artifact_sha256=owner.release[1]))
     command = ["/usr/bin/setpriv", "--no-new-privs", "--", request["shared_python"], "-B",
@@ -237,6 +263,14 @@ def launch(owner, request, config, state, folder):
                 stop_group(child)
             except OSError as exc:
                 raise AppCleanupUnverified("Unable to verify app group exit") from exc
+    if home:
+        trace = folder / "home.jsonl"
+        observed = operator_home.outcome(trace, owner.id)
+        if operator_home.fixture(root) != settings:
+            raise ValueError("Home fixture changed")
+        return dict(status="passed", controller=observed, trace_path=str(trace), trace_sha256=digest(trace),
+                    pid=child.pid, log_path=str(log_path), log_sha256=digest(log_path),
+                    store_id=contract.HOME_STORE, fixture_sha256=settings)
     return dict(status="passed", experiment=completed_experiment(experiments, existing),
                 pid=child.pid, log_path=str(log_path), log_sha256=digest(log_path),
                 store_id=PRINT_STORE, fixture_sha256=settings)
