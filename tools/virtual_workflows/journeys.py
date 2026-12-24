@@ -217,7 +217,6 @@ MIXED_MODE_WORKLOAD_ID = "print_array_mixed_mode_24x2_v1"
 MIXED_MODE_SCENARIO_NAME = "print_array_mixed_droplet_stream"
 MIXED_MODE_SCENARIO_VERSION = "1"
 STRESS_WORKLOAD_ID = "virtual_print_array_384x10_v1"
-STRESS_FIXED_CALIBRATION_PULSE_WIDTH_US = 1355
 SOFT_STOP_WORKLOAD_ID = "print_array_soft_stop_resume_24_v1"
 SOFT_STOP_SCENARIO_NAME = "print_array_soft_stop_resume"
 SOFT_STOP_SCENARIO_VERSION = "1"
@@ -1359,11 +1358,8 @@ def _multi_passes(runtime: JourneyRuntime) -> tuple[StockPassSpec, ...]:
             is_last_configured and not matrix_blocked and not calibration_rejected
         )
         applied_pulse_width_us = int(head["print_pulse_width_us"])
-        pulse_width_us = (
-            STRESS_FIXED_CALIBRATION_PULSE_WIDTH_US
-            if compact else int(
-                stock.get("staging_print_pulse_width_us", applied_pulse_width_us)
-            )
+        pulse_width_us = int(
+            stock.get("staging_print_pulse_width_us", applied_pulse_width_us)
         )
         stock_id = _stock_id(stock)
         cumulative_completion_count += completion_by_stock.get(

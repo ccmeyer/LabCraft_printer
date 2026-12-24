@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from types import SimpleNamespace
 
 import pytest
 
@@ -56,6 +57,24 @@ def test_composed_384x10_contract_uses_shared_multi_stock_journey():
     assert hashlib.sha256(path.read_bytes()).hexdigest() == FIXTURE_SHA256
     with pytest.raises(ValueError, match="completion count"):
         JourneyRunConfig(scenario_id=STRESS_WORKLOAD_ID, inject_after_completion=3841)
+
+
+def test_compact_passes_pair_each_fixture_head_with_its_synthetic_response():
+    from tools.virtual_workflows.journeys import _multi_passes
+
+    runtime = SimpleNamespace(
+        fixture=load_virtual_print_array_fixture(scenario_id=STRESS_WORKLOAD_ID),
+        definition=get_journey_definition(STRESS_WORKLOAD_ID),
+    )
+    passes = _multi_passes(runtime)
+    for stock, spec in zip(runtime.fixture["stocks"], passes, strict=True):
+        head = stock["printer_head"]
+        pulse = head["print_pulse_width_us"]
+        assert spec.printer_head_id == head["printer_head_id"]
+        assert spec.pulse_width_us == spec.expected_applied_pulse_width_us == pulse
+    assert [spec.expected_volume_nL for spec in passes] == [
+        9.0, 9.18, 9.36, 9.54, 9.72, 9.9, 10.08, 10.26, 10.44, 10.62,
+    ]
 
 
 @pytest.mark.sil_stress
