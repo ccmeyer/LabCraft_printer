@@ -321,6 +321,13 @@ def test_rack_changes_suggest_the_virtual_head_exchange(filename):
     )
 
 
+def test_array_stop_suggests_the_composed_stop_and_resume_workflow():
+    result = recommend_changed_paths(["FreeRTOS-interface/ArrayStop.py"])
+    assert {row["scenario_id"] for row in result["scenarios"]} == {
+        "print_array_soft_stop_resume_24_v1"
+    }
+
+
 def test_array_state_suggests_terminal_completion_and_stock_exchange():
     result = recommend_changed_paths(["FreeRTOS-interface/ArrayControlState.py"])
     assert {"print_array_smoke_24_v1", "print_array_multi_stock_24x2_v1"} <= {

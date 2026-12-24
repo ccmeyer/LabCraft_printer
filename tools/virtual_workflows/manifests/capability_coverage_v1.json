@@ -213,7 +213,7 @@
       "required_verification_layers": ["host_sil"],
       "active_scenario_ids": ["print_array_soft_stop_resume_24_v1"],
       "required_assertion_ids": ["execution.soft_stop_requested", "execution.soft_stop_boundary_valid", "execution.stopped_boundary_quiescent", "execution.resume_exactly_once"],
-      "related_source_areas": ["FreeRTOS-interface/Controller.py", "FreeRTOS-interface/Reactions.py", "tools/virtual_workflows/scenarios.py"],
+      "related_source_areas": ["FreeRTOS-interface/ArrayStop.py", "FreeRTOS-interface/Controller.py", "FreeRTOS-interface/Reactions.py", "tools/virtual_workflows/scenarios.py"],
       "limitations": ["The composed scenario uses the in-process simulator and does not prove firmware or physical motion behavior."],
       "max_evidence_age_days": 2
     },

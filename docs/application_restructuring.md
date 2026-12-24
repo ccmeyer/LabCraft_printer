@@ -22,9 +22,11 @@ with the small pass-spec test before scheduling a full 384 × 10 run.
 The [M19 stress result](sil_virtual_workflow_operator_runbook.md#384-by-10-stress-recipe)
 separates verified command completion from the unresolved UI delays at pass start.
 
-Next, trace a single interrupted array from pause through recovery. Reuse the
-existing UI actions and saved-progress checks. Identify which component owns the
-next dispatch before moving any code.
+M20 traced [pause and the next dispense](#pause-and-the-next-dispense).
+Next, trace one interrupted dispense through [review and reload](print_recovery.md#review-an-interrupted-plate).
+Check that approval alone never starts printing, an unresolved delivery stays
+blocked and a credited well is skipped on resume. Establish those cases
+before separating recovery decisions from the model.
 
 | Later work | First evidence to collect |
 | --- | --- |
@@ -60,6 +62,33 @@ file edited alongside a focused module can bring the broad list back.
 Inspect what changed in the shared code before expanding scope.
 
 ## Extracted components
+
+### Pause and the next dispense
+
+Start with the [two Qt stop paths](../tests/system/test_virtual_workflow_soft_stop_composed.py)
+using `--run-sil-lifecycle`. In the M20 runs, Stop After Well and Pause →
+Finish Current Well and Stop both requested a stop after six completions.
+Each saved the seventh well, dropped one queued intent after confirmed clear,
+stayed at seven while stopped and completed all 24 once after resume. Check
+progress against the selected boundary. The well number can vary.
+
+- [ArrayStop.py](../FreeRTOS-interface/ArrayStop.py) selects eligible dispense
+  sequences, pause actions and which later intents a confirmed clear cancels.
+  An ordinary stop can skip a retired or rejected sequence. Retrying a stop
+  from Pause keeps the same boundary. The controller orders commands, updates
+  run state and records credits. The machine writes to the transport.
+  Use the [print guards](../tests/test_controller_print_guards.py)
+  for failures, including an unconfirmed clear.
+- Ordinary Pause can still settle a receipt. The controller saves the credit
+  and defers planning the next well or park. [OperatorPause.py](../FreeRTOS-interface/OperatorPause.py)
+  checks feedback freshness. For a tracked successor, depth and active
+  regulation reports must agree on the retired dispense. The machine checks
+  the reader, session and receipt before releasing the hold. The controller
+  rechecks array identity, plate generation, well and run state before planning.
+- The Qt simulator uses its own transport. Run [mock serial pause tests](../tests/test_array_pause_dispatch.py)
+  for partial, stale or conflicting feedback and the actual outgoing commands.
+  For a saved restart, use the [recovery workflow](../tests/test_execution_recovery_workflow.py)
+  to check that reload skips credited wells.
 
 ### Configuration review
 
@@ -398,7 +427,7 @@ the reliability release, firmware, shared printers and live data.
 
 ## Remaining responsibilities
 
-The M17 inventory counts source lines and top-level Python class declarations
+The inventory counts source lines and top-level Python class declarations
 in the six large application modules. Each class appears once below. Use
 these counts to locate responsibilities. Estimate effort from dependencies
 and the checks needed to verify behavior.
@@ -406,9 +435,9 @@ and the checks needed to verify behavior.
 | Module | Lines | Classes | Next decision |
 | --- | ---: | ---: | --- |
 | [View.py](../FreeRTOS-interface/View.py) | 14,608 | 23 | Keep window lifecycle and application wiring here. |
-| [Controller.py](../FreeRTOS-interface/Controller.py) | 15,379 | 4 | Extract independent rules. Keep command and state transitions together. |
-| [Model.py](../FreeRTOS-interface/Model.py) | 25,398 | 21 | Keep enumeration and deadlines together until search termination is covered. |
-| [Machine_FreeRTOS.py](../FreeRTOS-interface/Machine_FreeRTOS.py) | 10,466 | 13 | Characterize transport and camera lifetimes before splitting them. |
+| [Controller.py](../FreeRTOS-interface/Controller.py) | 15,295 | 4 | Extract independent rules. Keep command and state transitions together. |
+| [Model.py](../FreeRTOS-interface/Model.py) | 25,402 | 21 | Keep enumeration and deadlines together until search termination is covered. |
+| [Machine_FreeRTOS.py](../FreeRTOS-interface/Machine_FreeRTOS.py) | 10,407 | 12 | Characterize transport and camera lifetimes before splitting them. |
 | [CalibrationClasses/View.py](../FreeRTOS-interface/CalibrationClasses/View.py) | 15,216 | 5 | Keep selection and application wiring together. Check [refresh behavior](#calibration-results). |
 | [CalibrationClasses/Model.py](../FreeRTOS-interface/CalibrationClasses/Model.py) | 40,954 | 21 | Keep process orchestration separate from storage and analysis work. |
 
@@ -428,7 +457,7 @@ ownership needs a separate design decision and failure-path evidence.
 
 ### Controller
 
-The 658 methods of `Controller` span connection and updates, balance,
+The 657 methods of `Controller` span connection and updates, balance,
 pressure, homing, configuration, rack and plate calibration, printing,
 capture and recovery. [ArrayControlState.py](../FreeRTOS-interface/ArrayControlState.py)
 now reads plan termination and loaded-stock progress independently.
@@ -457,7 +486,7 @@ the operator sees, and the smoke and two-stock workflows for integration.
 
 | Responsibility | Classes | Disposition |
 | --- | --- | --- |
-| Session, commands and recovery | `Machine`, `Command`, `CommandQueue`, `_OperatorPause`, `_DispenseReview` | Keep handshake, ACK, retirement, credits, timeout and reconnect transitions together. Require stale and duplicate reply tests before splitting. |
+| Session, commands and recovery | `Machine`, `Command`, `CommandQueue`, `_DispenseReview` | Keep handshake, ACK, retirement, credits, timeout and reconnect transitions together. Require stale and duplicate reply tests before splitting. |
 | Receive and logs | `_SerialFrameBuffer`, `SerialReader`, `LogReader` | Inspect framing separately using split and malformed frames. Preserve reader thread lifetime, ordering, protocol and diagnostics. |
 | Cameras | `DropletCamera`, `RefuelCamera`, `_DropletCaptureBackend`, `_OwnerCaptureBackendAdapter`, `StaleCaptureBackend` | Keep backend ownership, cancellation and cleanup until interrupted captures and stale callbacks are reproducible. |
 
