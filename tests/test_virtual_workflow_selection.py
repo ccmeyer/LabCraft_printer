@@ -328,6 +328,14 @@ def test_array_state_suggests_terminal_completion_and_stock_exchange():
     }
 
 
+def test_well_selection_suggests_creating_and_revising_a_prepared_design():
+    result = recommend_changed_paths(["FreeRTOS-interface/well_selection.py"])
+    assert {
+        "experiment_editor_create_finalize_v1",
+        "experiment_editor_prestart_rename_refinalize_v1",
+    } <= {row["scenario_id"] for row in result["scenarios"]}
+
+
 def test_design_sizing_suggests_editor_and_uploaded_row_workflows():
     result = recommend_changed_paths(["FreeRTOS-interface/DesignSize.py"])
     assert {"experiment_editor_create_finalize_v1", "two_stock_csv_import_prepare_reload_v1"} <= {

@@ -125,7 +125,7 @@
       "required_verification_layers": ["host_sil"],
       "active_scenario_ids": ["experiment_editor_create_finalize_v1"],
       "required_assertion_ids": ["experiment.editor_create_finalize"],
-      "related_source_areas": ["FreeRTOS-interface/View.py", "FreeRTOS-interface/Controller.py", "FreeRTOS-interface/DesignSize.py"],
+      "related_source_areas": ["FreeRTOS-interface/View.py", "FreeRTOS-interface/Controller.py", "FreeRTOS-interface/DesignSize.py", "FreeRTOS-interface/well_selection.py"],
       "limitations": ["Coverage is limited to the tracked minimal two-well design and does not include prepared rename/refinalize."],
       "max_evidence_age_days": 2
     },
@@ -161,7 +161,7 @@
       "required_verification_layers": ["host_sil"],
       "active_scenario_ids": ["experiment_editor_prestart_rename_refinalize_v1"],
       "required_assertion_ids": ["experiment.prepared_design_refinalize", "experiment.refinalized_bundle_valid", "experiment.prepared_reload_ready", "experiment.runtime_assignments_match", "experiment.key_files_consistent"],
-      "related_source_areas": ["FreeRTOS-interface/View.py", "FreeRTOS-interface/Model.py"],
+      "related_source_areas": ["FreeRTOS-interface/View.py", "FreeRTOS-interface/Model.py", "FreeRTOS-interface/well_selection.py"],
       "limitations": ["Coverage exercises replicate, well-selection, volume, reagent-target, reagent-mode, fill-mode, and name changes before any execution progress."],
       "max_evidence_age_days": 2
     },
