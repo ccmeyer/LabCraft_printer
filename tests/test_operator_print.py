@@ -296,7 +296,8 @@ def test_regular_login_cannot_use_print_environment_to_open_the_app(monkeypatch)
     assert App.main() == App.EXIT_RECOVERY_REQUIRED
 
 
-@pytest.mark.parametrize("fault", [None, "stale", "incomplete", "changed", "close-error", "pickup", "pickup-final-fault"])
+@pytest.mark.parametrize("fault", [None, "stale", "incomplete", "changed", "close-error", "pickup", "pickup-final-fault",
+                                   "pickup-close", "pickup-owner", "pickup-boot", "pickup-state", "pickup-missing", "pickup-busy"])
 def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path, monkeypatch, qapp, fault):
     from PySide6.QtCore import QObject, QTimer, Signal
     from tools import firmware_state
@@ -357,7 +358,8 @@ def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path
         return {"connected": True}
 
     components = SimpleNamespace(controller=object(), view=object())
-    pickup = fault in ("pickup", "pickup-final-fault")
+    pickup = (fault or "").startswith("pickup")
+    revoke = pickup and fault not in ("pickup", "pickup-final-fault")
     if pickup:
         def start(app, context, setup, must_stop, record):
             assert observed == ["admitted", "restricted", "installed"]
@@ -365,11 +367,16 @@ def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path
             for stage, guard, fields in pickup_events():
                 components.machine.pickup_evidence = lambda: guard
                 record(stage, **fields)
+                if revoke and stage == "pickup_requested":
+                    return
             if fault == "pickup-final-fault":
                 guard["failure"] = "shutdown fault"
             observed.append("returned")
 
-        components.machine = SimpleNamespace(restrict_to_pickup=lambda stop: observed.append("restricted"))
+        def restrict(stop):
+            components.machine.dispatch_stopped = stop
+            observed.append("restricted")
+        components.machine = SimpleNamespace(restrict_to_pickup=restrict)
         monkeypatch.setitem(sys.modules, "tools.qualification.hil.water96_pickup", SimpleNamespace(install_pickup=start))
     monkeypatch.setattr(water96_design, "install_water96", install)
     monkeypatch.setattr(array_status, "snapshot", snapshot)
@@ -418,6 +425,25 @@ def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path
                     assert timer.isActive()
                     timer.timeout.emit()
                     timer.timeout.emit()  # No second sample in a single event turn.
+                    if revoke:
+                        # A gripper prompt could resume before the owner polls and signals this child.
+                        stopped = components.machine.dispatch_stopped
+                        assert not stopped()
+                        if fault == "pickup-close":
+                            assert control.hil_request_close(tmp_path, session)["close_requested"]
+                        elif fault == "pickup-busy":
+                            db.execute("BEGIN EXCLUSIVE")
+                        else:
+                            with db:
+                                db.execute({
+                                    "pickup-owner": "UPDATE operator_print_apps SET owner=1",
+                                    "pickup-boot": "UPDATE sessions SET boot='other'",
+                                    "pickup-state": "UPDATE sessions SET state='closing'",
+                                    "pickup-missing": "DELETE FROM operator_pickup_v1",
+                                }[fault])
+                        assert stopped()
+                        db.rollback()
+                        assert stopped() and admitted()
                     app.aboutToQuit.emit()
                     assert not timer.isActive()
                     raise SystemExit(0)
@@ -428,14 +454,21 @@ def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path
             return self.returncode
     monkeypatch.setattr(printing.subprocess, "Popen", Child)
     with closing(sqlite3.connect(tmp_path / "sessions.sqlite")) as db:
-        db.execute("CREATE TABLE sessions(id TEXT,state TEXT,close_requested INT,boot TEXT,expires REAL,binding TEXT)")
-        db.execute("INSERT INTO sessions VALUES(?, 'open', 0, 'boot', 2000, 'bound')", (session,))
+        db.execute("CREATE TABLE sessions(id TEXT,state TEXT,close_requested INT,boot TEXT,expires REAL,binding TEXT,report,can_close)")
+        db.execute("CREATE TABLE requests(id,kind,state,started,completed,session)")
+        db.execute("INSERT INTO sessions VALUES(?, 'open', 0, 'boot', 2000, 'bound',NULL,1)", (session,))
         owner = SimpleNamespace(id=session, conn=db, release=["c" * 40, "d" * 64], closing=lambda: False)
         req = dict(action="attended-print", development_repo=str(launcher.REPO_ROOT), expected_commit=commit, operator="operator",
                    shared_python=sys.executable, attended_confirmation=contract.ATTENDED_PRINT)
         config = dict(development_store_id=store.store_id, development_machine_data_root=str(root))
         if pickup:
             req.update(action="attended-pickup", attended_confirmation=contract.ATTENDED_PICKUP)
+            if revoke:
+                with pytest.raises(ValueError, match="[Pp]ickup"):
+                    printing.launch(owner, req, config, state, folder)
+                with pytest.raises(control.HilMachineBusy, match="clearance"):
+                    control._require_rack_clear(db)
+                return
             if fault == "pickup-final-fault":
                 with pytest.raises(ValueError, match="shutdown fault"):
                     printing.launch(owner, req, config, state, folder)

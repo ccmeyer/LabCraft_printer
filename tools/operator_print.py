@@ -151,8 +151,11 @@ def admit_app(checkout):
         if len(token) != 65 or token[-1:] != b"\n":
             raise ValueError("Expected a one-use owner pipe")
         db_path = hil.hil_control_root() / "sessions.sqlite"
+        token = token[:-1].decode("ascii")
         with closing(sqlite3.connect(db_path.as_uri() + "?mode=rw", uri=True)) as db:
-            cutoff = claim(db, session, token[:-1].decode("ascii"), os.getpid(), parent, auth, action)
+            cutoff = claim(db, session, token, os.getpid(), parent, auth, action)
+            if action == "attended-pickup":
+                binding, = db.execute("SELECT binding FROM sessions WHERE id=?", (session,)).fetchone()
 
         def must_stop():
             return stop or hil.hil_clock() >= cutoff
@@ -160,10 +163,37 @@ def admit_app(checkout):
         # The owner selected this new folder and registered the authorization above.
         must_stop.trace_path = auth.parent / WATER_TRACE
         if action == "attended-pickup":
+            journal = db_path.stat()
+            expected = (binding, hil.hil_boot_id(), cutoff + 600, parent, os.getpid(),
+                        hil.hil_digest([action, token]), digest(auth))
+
+            def dispatch_guard(app):
+                # A gripper confirmation can resume synchronously before the owner polls CloseOf.
+                # Recheck at dispatch, never block on a writer or poll on status/idle callbacks.
+                reader = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=0)
+                app.aboutToQuit.connect(reader.close)
+
+                def revoked():
+                    if must_stop():
+                        return True
+                    try:
+                        row = reader.execute("""SELECT s.binding,s.boot,s.expires,a.owner,a.child,a.token,a.authorization
+                            FROM sessions s JOIN operator_print_apps a ON a.session=s.id
+                            JOIN operator_pickup_v1 p ON p.session=s.id
+                            WHERE s.id=? AND s.state='open' AND s.close_requested=0 AND a.claimed=1""",
+                            (session,)).fetchone()
+                        if row != expected or os.getppid() != parent or not os.path.samestat(journal, db_path.stat()):
+                            request_stop()
+                    except (OSError, sqlite3.Error):
+                        request_stop()
+                    return must_stop()
+                return revoked
+
             def record(stage, guard, **fields):
                 with closing(sqlite3.connect(db_path.as_uri() + "?mode=rw", uri=True, timeout=.25)) as db:
                     record_pickup(db, session, stage, guard, **fields)
             must_stop.record_pickup = record
+            must_stop.dispatch_guard = dispatch_guard
         return must_stop
     except Exception as exc:
         raise hil.HilMachineBusy(f"Operator app refused: {exc}") from exc
@@ -192,7 +222,7 @@ def watch_app_session(app, components, must_stop):
     from PySide6.QtCore import QTimer
     pickup = getattr(must_stop, "record_pickup", None)
     if pickup:
-        components.machine.restrict_to_pickup(must_stop)
+        components.machine.restrict_to_pickup(must_stop.dispatch_guard(app))
     timer = QTimer(app)
     def check():
         if must_stop():
