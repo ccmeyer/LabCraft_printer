@@ -17,7 +17,8 @@ MAX_RESET_LOG_BYTES = 2 * 1024 * 1024
 class EvidenceWriter:
     """A bounded, non-waiting handoff. The writer never calls back into Qt."""
 
-    def __init__(self):
+    def __init__(self, *, max_pending=4):
+        self._max_pending = max_pending
         self._jobs = deque()
         self._lock = threading.Lock()
         self._idle = threading.Event()
@@ -25,7 +26,7 @@ class EvidenceWriter:
 
     def submit(self, job, ticket):
         with self._lock:
-            if len(self._jobs) >= 4:
+            if len(self._jobs) >= self._max_pending:
                 raise RuntimeError("Evidence writer backlog full")
             self._jobs.append((job, ticket))
             if self._idle.is_set():

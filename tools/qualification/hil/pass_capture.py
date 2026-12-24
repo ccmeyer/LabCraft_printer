@@ -1,0 +1,107 @@
+"""Passive evidence for one admitted app array, including repeated 0x59 reports."""
+
+import json
+from pathlib import Path
+
+from .array_observer import snapshot
+
+
+def attach_capture(controller, path):
+    """Attach on the app thread. The session owner supplies a new, external path."""
+    board = controller.machine
+    if getattr(board, "_dispense_capture", None) is not None:
+        raise ValueError("Dispense capture already attached")
+    capture = _Capture(controller, Path(path))
+    board._dispense_capture = capture
+    if board.reader is not None:
+        board.reader.keep_dispense_raw = True
+    return capture
+
+
+class _Capture:
+    def __init__(self, controller, path):
+        from HostBlackBoxLog import EvidenceWriter
+
+        self.controller = controller
+        self.error = None
+        self._index = 0
+        self._sent = False
+        self._completed = False
+        # A whole reader burst may be delivered before the writer runs.
+        self._writer = EvidenceWriter(max_pending=64)
+        self._file = path.open("xb")
+
+    def record(self, kind, *args):
+        """Read the immutable checkpoint on Qt's stack, serialize it off-thread."""
+        board = self.controller.machine
+        if kind == "initial":
+            if self._index:
+                raise ValueError("Expected one array pass")
+            fields = dict(version=1, session=board._regulator_session,
+                          frequency_hz=board._get_dispense_rate_hz())
+        elif not self._index:
+            return  # Ignore setup, including untracked calibration pulses.
+        elif kind == "write":
+            from Machine_FreeRTOS import CMD_MAP
+
+            frame, written = args
+            if frame[2] == CMD_MAP["DISPENSE"]:
+                kind = "send"
+                self._sent = True
+            elif not self._completed and frame[2] in (CMD_MAP["PAUSE"], CMD_MAP["RESUME"]):
+                kind = "control"
+            else:
+                return
+            if self._completed or written != len(frame):
+                raise ValueError("Unexpected or incomplete array write")
+            fields = dict(frame=bytes(frame).hex())
+        elif kind == "receipt":
+            if not self._sent:
+                return
+            data, = args
+            if not data["Dispense_result"]:
+                raise ValueError("Ambiguous dispense result")
+            fields = dict(raw=data["__host_dispense_raw"], counters=[
+                data.get(key) for key in ("Current_command", "Last_completed", "Last_accepted", "Last_retired")
+            ])
+        elif kind == "credit":
+            well, stock, count = args
+            fields = dict(well=well, stock=stock, count=count)
+        elif kind == "completed":
+            self._completed = True
+            fields = {}
+        else:
+            raise ValueError("Unknown dispense event")
+
+        row = dict(index=self._index, kind=kind, **fields)
+        saved = None if kind in ("control", "receipt") else snapshot(self.controller.model.experiment_model)
+        self._writer.submit(lambda: self._write(row, saved), {})
+        self._index += 1
+
+    def _write(self, row, saved):
+        try:
+            if saved is not None:
+                row["snapshot"] = {key: getattr(saved, key).decode("utf-8")
+                                   for key in ("plan", "resume", "progress")}
+            self._file.write((json.dumps(row, separators=(",", ":")) + "\n").encode())
+            self._file.flush()
+        except Exception as exc:
+            self.error = type(exc).__name__
+
+    def close(self):
+        """Detach at app exit. Lost evidence must never receive an end marker."""
+        board = self.controller.machine
+        if getattr(board, "_dispense_capture", None) is not self:
+            return
+        board._dispense_capture = None
+        if board.reader is not None:
+            board.reader.keep_dispense_raw = False
+        if not self._writer.wait(timeout=1):
+            self.error = "Evidence writer still busy at shutdown"
+            return
+        try:
+            with self._file:
+                if self.error is None:
+                    self._write(dict(index=self._index, kind="end"), None)
+        except Exception as exc:
+            self.error = type(exc).__name__

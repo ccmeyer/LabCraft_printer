@@ -13,7 +13,7 @@ from PrintHeadPreflight import (
 from PortClassification import classify_usb_port
 from RackTransfer import RackHold, RackTransfer, RackReview, RackHome
 from dfu_update_worker import DfuUpdateWorker
-from DispenseResult import MAX_ARRAY_PAIRS
+from DispenseResult import MAX_ARRAY_PAIRS, observe_dispense
 from HostBlackBoxLog import EvidenceWriter, append_reset_entry
 from ResetDebugBundle import export_reset_debug_bundle
 from AppVersion import get_app_commit, get_app_version as read_app_version
@@ -10452,6 +10452,7 @@ class Controller(QObject):
                 "is unavailable until the saved progress is recovered.",
             )
             return False
+        observe_dispense(self.machine, "credit", well_id, stock_id, target_droplets)
         return True
 
     def _get_array_remaining_wells(self, stock_id):
@@ -11349,6 +11350,7 @@ class Controller(QObject):
                 if callable(completer):
                     terminal_plan = completer(reason="all_frozen_targets_satisfied")
                     if terminal_plan is not None:
+                        observe_dispense(self.machine, "completed")
                         audit_details["terminal_plan_revision"] = terminal_plan.plan_revision
                         audit_details["terminal_plan_state"] = terminal_plan.state.value
             elif reason == "hard_abort":
@@ -12202,6 +12204,7 @@ class Controller(QObject):
         if not self._start_array_run_context():
             print('Cannot print: No remaining droplets for the loaded stock')
             return
+        observe_dispense(self.machine, "initial")
         if bool(evap_plate_dock_confirmed) and persistent_dock_reasons:
             self._clear_evap_plate_dock_check_required()
         self._record_print_array_audit_event(

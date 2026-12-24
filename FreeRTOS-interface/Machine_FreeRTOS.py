@@ -28,7 +28,7 @@ import subprocess
 import glob
 import select
 
-from DispenseResult import DispenseResult, MAX_ARRAY_PAIRS
+from DispenseResult import DispenseResult, MAX_ARRAY_PAIRS, observe_dispense
 from OperatorPause import OperatorPause as _OperatorPause, regulator_queue_empty
 from hardware.profile import CURRENT_PROFILE, HardwareProfile
 from hardware.null_devices import NullCamera
@@ -3836,7 +3836,7 @@ def decode_regulator_motion(raw):
     }
 
 
-def parse_tlv_payload(payload: bytes) -> dict:
+def parse_tlv_payload(payload: bytes, *, keep_dispense_raw=False) -> dict:
     """
     Walk the payload as tag‐len‐value, return a dict name->value.
     Unknown tags are skipped.
@@ -3856,6 +3856,8 @@ def parse_tlv_payload(payload: bytes) -> dict:
         idx += length
 
         if tag == TAG_DISPENSE_RESULT:
+            if keep_dispense_raw:
+                result["__host_dispense_raw"] = raw.hex()
             receipt = DispenseResult.decode(raw)
             result["Dispense_result"] = (
                 receipt.to_dict() if receipt and "Dispense_result" not in result else None
@@ -4058,6 +4060,7 @@ class SerialReader(QThread):
     def __init__(self, ser, parent=None):
         super().__init__(parent)
         self.ser = ser
+        self.keep_dispense_raw = False
         self._stop_requested = False
         # Written by the reader, inspected without waiting for Qt signal delivery.
         # Keep timestamp/kind/count together under a short lock; no I/O under it.
@@ -4339,7 +4342,7 @@ class SerialReader(QThread):
         batch = []
         for payload, received_ns in decoder.feed(chunk, now, closed=not self.ser.is_open):
             if payload[0] == CMD_STATUS:
-                frame = parse_tlv_payload(payload[1:])
+                frame = parse_tlv_payload(payload[1:], keep_dispense_raw=self.keep_dispense_raw)
                 kind, signal = "status", self.status_received
             elif payload[0] == RESET_REPORT:
                 frame = self._parse_reset_report(payload)
@@ -6421,6 +6424,8 @@ class Machine(QObject):
         if self.reader is None:
             self._expected_serial_reader_stop_reason = None
             self.reader = SerialReader(self.ser)
+            if getattr(self, "_dispense_capture", None) is not None:
+                self.reader.keep_dispense_raw = True
             self._begin_evidence_generation(getattr(self.reader, "generation", None) or uuid.uuid4().hex)
             self.reader.status_received.connect(self.update_status)
             self.reader.ackReceived.connect(self._on_any_ack)
@@ -8237,6 +8242,8 @@ class Machine(QObject):
         Update the status of the machine with the received data.
         """
         if isinstance(data, dict):
+            if "Dispense_result" in data:
+                observe_dispense(self, "receipt", data)
             # Only the latest status can authorize the next soft-stop step.
             self._deferred_array_stop = None
             # Even a late result proves reader liveness. It cannot release a
@@ -8494,9 +8501,15 @@ class Machine(QObject):
     def _write_frame(self, frame: bytes):
         if self.ser is None or not getattr(self.ser, "is_open", False):
             raise IOError("Serial port is not open")
-        with QMutexLocker(self._tx_mutex):
-            self.ser.write(frame)
-            self.ser.flush()
+        sent = None
+        try:
+            with QMutexLocker(self._tx_mutex):
+                written = self.ser.write(frame)
+                self.ser.flush()
+                sent = written
+        finally:
+            # Still on the dispatch stack, before any status can advance the intent.
+            observe_dispense(self, "write", frame, sent)
 
     def send_command_to_board(self, command):
         """Send a command to the board."""

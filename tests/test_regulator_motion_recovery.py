@@ -53,7 +53,7 @@ def _terminal(raw=None, *, session=123, seq=42, completed=42, fault=False, **ext
             struct.pack("<7B6I", 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, session, 0, 0)
         )
     if raw is not None:
-        data.update(mfr.parse_tlv_payload(bytes((0x59, len(raw))) + raw))
+        data.update(mfr.parse_tlv_payload(bytes((0x59, len(raw))) + raw, keep_dispense_raw=True))
     return dict(data, **extra)
 
 

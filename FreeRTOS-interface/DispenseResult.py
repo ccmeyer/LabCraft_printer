@@ -8,6 +8,16 @@ import struct
 MAX_ARRAY_PAIRS = 1000
 
 
+def observe_dispense(machine, kind, *args):
+    """Optional operator evidence never controls the command or progress transaction."""
+    observer = getattr(machine, "_dispense_capture", None)
+    if observer is not None and observer.error is None:
+        try:
+            observer.record(kind, *args)
+        except Exception as exc:
+            observer.error = type(exc).__name__
+
+
 @dataclass(frozen=True)
 class DispenseResult:
     session: int
