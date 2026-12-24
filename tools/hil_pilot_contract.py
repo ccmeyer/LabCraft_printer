@@ -408,6 +408,11 @@ def check_pickup(steps, *, complete=True, calibration=False, printing=False):
                     raise ValueError("Gripper opened before the return")
                 if any(writes[start] != writes[stop] for start, stop in CALIBRATION_PAIRS):
                     raise ValueError("Unclosed camera, regulator or print profile")
+            if printing and stage in ("printed", "returned"):
+                if not changed.intersection({"ABSOLUTE_X", "ABSOLUTE_Y", "ABSOLUTE_XY"}):
+                    raise ValueError(f"Missing horizontal travel commands at {stage}")
+                if stage == "returned" and not {"OPEN_GRIPPER", "CLOSE_GRIPPER"} <= changed:
+                    raise ValueError("Missing gripper commands during Water96 return")
             if stage == "printed":
                 measured = steps[stages.index("calibrated")]
                 totals = dict(credits=96, pauses=1, resumes=1, total_droplets=96 * measured["drops_per_well"])

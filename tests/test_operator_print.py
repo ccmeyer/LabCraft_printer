@@ -332,7 +332,8 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
 @pytest.mark.parametrize("change", ["early", "late", "DISPENSE", "DISPENSE_PRINT", "OPEN_GRIPPER", "START_READ_CAMERA",
                                     "ABSOLUTE_PRESSURE_P", "REGULATE_PRESSURE_R", "PAUSE", "RESUME", "profile",
                                     "version", "pause-before", "pause-early", "pause-after", "checkpoint", "trace",
-                                    "file", "head", "well", "count"])
+                                    "file", "head", "well", "count", "no-travel", "return-no-travel",
+                                    "return-no-open", "return-no-close"])
 def test_array_rejects_unexpected_commands_and_unmatched_replay(change):
     result = array_result()
     result["steps"] = [dict(stage=stage, guard=guard, **fields) for stage, guard, fields in pickup_events(True, True)]
@@ -364,6 +365,15 @@ def test_array_rejects_unexpected_commands_and_unmatched_replay(change):
         replay["head"] = "swapped"
     elif change == "well":
         replay["droplets"]["A1"] -= 1
+    elif change == "no-travel":
+        for stage in ("printed", "returned", "parked", "complete"):
+            del stages[stage]["guard"]["writes"]["ABSOLUTE_XY"]
+    elif change.startswith("return-no-"):
+        key = {"return-no-travel": "ABSOLUTE_X", "return-no-open": "OPEN_GRIPPER",
+               "return-no-close": "CLOSE_GRIPPER"}[change]
+        delta = stages["returned"]["guard"]["writes"][key] - stages["printed"]["guard"]["writes"][key]
+        for stage in ("returned", "parked", "complete"):
+            stages[stage]["guard"]["writes"][key] -= delta
     else:
         for stage in ("printed", "returned", "parked", "complete"):
             writes = stages[stage]["guard"]["writes"]
