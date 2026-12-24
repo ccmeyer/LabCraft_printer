@@ -12,7 +12,7 @@ from Model import ExperimentModel
 from OptimizationJobs import input_fingerprint, optimization_job_manager, OptimizationRequest
 from tests.optimizer_qualification_cases import load_case
 from tests.test_optimization_jobs import real_editor, wait_for
-from tests.rack_transfer_helpers import rack_app
+from tests.rack_transfer_helpers import command_types_since, rack_app
 from tests.test_execution_two_stock_workflow import _apply
 from tools.optimizer_realistic_qualification import new_editor, import_payload, close_owner, assert_outputs_equal
 
@@ -170,20 +170,21 @@ def test_import_apply_publishes_complete_worker_state(qapp, real_editor, monkeyp
         close_owner(qapp, editor)
 
 
-@pytest.mark.sil_lifecycle
-def test_water96_import_and_calibration(rack_app, qtbot, tmp_path):
-    """Exercise the operator CSV through Qt and read back both saved plans."""
+WATER_PLATE = "shallow-384_well_plate"
+
+
+def import_water96(rack_app, qtbot, tmp_path):
+    """Apply the operator CSV through Qt and verify the initial plan on disk."""
     context, _, errors = rack_app
     model = context.model.experiment_model
     model.set_metadata(name="Water96", replicates=1, randomize_assignments=False)
     model.initialize_experiment(base_dir=str(tmp_path / "experiments"))
     editor = View.ExperimentDesignDialog(model, context.view)
-    plate = "shallow-384_well_plate"
     source = Path(__file__).resolve().parents[1] / "tools/qualification/Water96.csv"
     try:
         editor.show()
         editor.auto_update_chk.setChecked(False)
-        editor.plate_format_combo.setCurrentText(plate)
+        editor.plate_format_combo.setCurrentText(WATER_PLATE)
         wizard = View.ExperimentImportWizard(
             model, editor, printed_volume_nL=90, printed_volume_tolerance_nL=0,
             final_volume_nL=90, allow_two=False,
@@ -204,25 +205,148 @@ def test_water96_import_and_calibration(rack_app, qtbot, tmp_path):
             editor._apply_uploaded_design_payload(payload)
         assert applied.args[0], applied.args[1]
         model.save_experiment()
-        context.model.load_experiment_from_model(plate_name=plate, finalize_execution_plan=True)
+        context.model.load_experiment_from_model(plate_name=WATER_PLATE, finalize_execution_plan=True)
 
-        wells = {f"{row}{col}" for row in "ABCDEFGHIJKLMNOP" for col in range(1, 7)}
-
-        def check_plan(volume, drops):
-            plan = load_execution_plan(model.execution_plan_file_path)
-            stock, = plan.stocks
-            assert (stock.factor_name, stock.concentration, stock.printing_mode) == ("Water", 1, "droplet")
-            assert stock.effective_volume_nL == volume
-            assert plan.plate.name == plate and plan.volume_basis.target_printed_volume_nL == 90
-            assert len(plan.wells) == 96 and {w.well_id for w in plan.wells} == wells
-            for well in plan.wells:
-                dispense, = well.dispenses
-                assert (dispense.stock_id, dispense.target_dispenses) == (stock.stock_id, drops)
-            return stock
-
-        initial = check_plan(9, 10)
-        _apply(model, initial, 10.0, phase="synthetic_characterization")
-        assert check_plan(10, 9).calibration_record_key
-        assert not errors
+        assert not errors, errors
+        return _water_plan(model, 9, 10).stocks[0]
     finally:
         close_owner(context.app, editor)
+
+
+def _water_plan(experiment, volume, drops):
+    plan = load_execution_plan(experiment.execution_plan_file_path)
+    stock, = plan.stocks
+    assert (stock.factor_name, stock.concentration, stock.printing_mode) == ("Water", 1, "droplet")
+    assert stock.effective_volume_nL == volume
+    assert plan.plate.name == WATER_PLATE and plan.volume_basis.target_printed_volume_nL == 90
+    wells = {f"{row}{col}" for row in "ABCDEFGHIJKLMNOP" for col in range(1, 7)}
+    assert len(plan.wells) == 96 and {w.well_id for w in plan.wells} == wells
+    for well in plan.wells:
+        dispense, = well.dispenses
+        assert (dispense.stock_id, dispense.target_dispenses) == (stock.stock_id, drops)
+    return plan
+
+
+def calibrate_water96(experiment, stock, *, head=None, pulse_width_us=None):
+    """Apply the original 10 nL example or a pulse-based SIL measurement without a dialog."""
+    settings = {} if head is None else {"printer_head": head}
+    volume = 10.0
+    if pulse_width_us is not None:
+        from tools.sil.ejection_response import PulseAwareSyntheticEjectionModelV1
+
+        volume = PulseAwareSyntheticEjectionModelV1().predict_volume_nl("droplet", pulse_width_us)
+        settings.update(pw_us=pulse_width_us, pressure_psi=0.6)
+    _apply(experiment, stock, volume, phase="synthetic_characterization", **settings)
+    plan = _water_plan(experiment, volume, round(90 / volume))
+    assert plan.stocks[0].calibration_record_key
+    return plan
+
+
+@pytest.mark.sil_lifecycle
+def test_water96_import_and_calibration(rack_app, qtbot, tmp_path):
+    initial = import_water96(rack_app, qtbot, tmp_path)
+    context, _, errors = rack_app
+    calibrate_water96(context.model.experiment_model, initial)
+    assert not errors, errors
+
+
+@pytest.mark.sil_lifecycle
+@pytest.mark.parametrize("rack_app", [3.0], indirect=True, ids=["qt"])
+def test_water96_print_pause_and_return(rack_app, qtbot, tmp_path, experiment_model_factory):
+    """Carry the imported plate through the real Qt controls on an isolated simulator."""
+    from Machine_FreeRTOS import DISPENSE_COMMAND_TYPES
+    from MotionPositionContract import canonicalize_position
+    from test_hil_rack_array import check_after_return
+    from tools.qualification.hil.array_observer import snapshot
+    from tools.virtual_workflows.page_drivers import ArrayDriver, CalibrationDialogDriver, RackDriver
+
+    initial = import_water96(rack_app, qtbot, tmp_path)
+    context, controls, errors = rack_app
+    model, machine, controller = context.model, context.machine, context.controller
+    experiment = model.experiment_model
+    rack = RackDriver(context)
+    index = rack.find_slot_for_stock(initial.stock_id)
+    head = model.rack_model.slots[index].printer_head
+    rack.set_slot_volume(index, 20.0)
+    rack.confirm_and_load(index)
+    assert model.rack_model.gripper_printer_head is head
+    controls.configure_print_settings(pulse_width_us=1800, pressure_psi=0.6, frequency_hz=20,
+                                      refuel_pulse_width_us=3000, refuel_pressure_psi=0.3)
+    controls.enable_pressure_regulation(require_refuel=True)
+
+    # The simulator predicts 18 nL at 1800 us. Applying it halves every planned count.
+    calibration = CalibrationDialogDriver(context.app, controls.open_calibration_dialog())
+    result = calibration.generate_from_tab("droplet")
+    calibration.select_result(result["synthetic_result_fingerprint"])
+    calibration.apply_selected()
+    calibration.close()
+    plan = _water_plan(experiment, 18, 5)
+    stock, = plan.stocks
+    assert stock.calibration_record_key and stock.printer_head_id == head.printer_head_id
+    targets = {w.well_id: w.dispenses[0].target_dispenses for w in plan.wells}
+
+    # The simulator's completed-command history is bounded. Observe each dispense as it starts.
+    observed, canceled = [], []
+    get_position = model.machine_model.get_current_position_dict_capital
+
+    def observe(event):
+        if event["event"] == "canceled":
+            canceled.append(event)
+        if event["event"] == "executing" and event["command_type"] in DISPENSE_COMMAND_TYPES:
+            observed.append((machine.command_queue.queue[0], get_position()))
+
+    def check_progress(state, count):
+        saved = snapshot(experiment)
+        current, checkpoint, progress = saved.decode()
+        assert not errors, errors
+        assert current.plan_id == plan.plan_id and current.stocks == plan.stocks
+        assert current.wells == plan.wells
+        assert current.state.value == state and not checkpoint.reviews
+        assert len(observed) == count
+        credited = {}
+        for command, position in observed:
+            well = command.kwargs["well_id"]
+            assert command.status == "Completed" and command.command_type == "DISPENSE"
+            assert command.kwargs["stock_id"] == stock.stock_id
+            assert well not in credited and command.param1 == targets[well]
+            # No whole native step should remain to reach the requested well.
+            target = model.well_plate.get_well(well).get_coordinates()
+            assert canonicalize_position(position, target)["canonical_position"] == position, well
+            credited[well] = command.param1
+        if state == "completed":
+            assert not checkpoint.intents
+        else:
+            assert all(i.well_id not in credited for i in checkpoint.intents)
+        for well in targets:
+            assert progress[well]["reagents"][stock.stock_id]["added_droplets"] == credited.get(well, 0)
+        return saved
+
+    machine.command_lifecycle_changed.connect(observe)
+    array = ArrayDriver(context)
+    array.start()
+    array.wait_until(lambda: errors or len(observed) >= 48, "48th dispense", timeout_seconds=60)
+    assert not errors, errors
+    current = observed[-1][0]
+    assert current.status == "Executing"
+    array.choose_pause_action("Keep Paused")
+    array.wait_until(lambda: current.status == "Completed", "paused dispense settled")
+    assert machine.state.transport_paused and model.machine_model.paused
+    check_progress("active", 48)
+    assert not command_types_since(machine, current.command_number, "executing")
+    array.choose_pause_action("Resume Entire Array")
+    assert not machine.state.transport_paused and not model.machine_model.paused
+
+    array.wait_until(lambda: controller.get_array_run_state() == "idle" and machine.check_if_all_completed(),
+                     "finished array and park", timeout_seconds=60)
+    done = check_progress("completed", 96)
+    assert not machine.state.print_profile_enabled
+    park = model.location_model.get_location_dict("pause")
+    target = canonicalize_position(observed[-1][1], dict(park, Z=park["Z"] - 5000))
+    assert get_position() == controller.expected_position == target["canonical_position"]
+    rack.unload(index)
+    assert model.rack_model.slots[index].printer_head is head
+    assert model.rack_model.gripper_printer_head is None
+    assert not errors, errors
+    assert len(observed) == 96 and not canceled
+    assert machine.ser is None
+    check_after_return(experiment_model_factory, experiment, done)
