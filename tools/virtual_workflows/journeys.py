@@ -6987,15 +6987,27 @@ def _authoritative_reload_summary(
     )
 
 
+def _calibration_totals(lifecycle: Mapping[str, Any]) -> tuple[int | str, int | str]:
+    # A failed action can stop the journey before it records any terminal evidence.
+    terminal = lifecycle.get("terminal") or {}
+    counts = terminal.get("intent_counts")
+    return (
+        len(counts) if counts is not None else "not reached",
+        (terminal.get("terminal") or {}).get("total_added_droplets", "not reached"),
+    )
+
+
 def _randomized_calibration_summary(
     report: Mapping[str, Any], runtime: JourneyRuntime
 ) -> str:
-    terminal = runtime.observations["randomized_calibration_lifecycle"]["terminal"]
+    intents, droplets = _calibration_totals(
+        runtime.observations.get("randomized_calibration_lifecycle") or {}
+    )
     return (
         "Milestone 11 randomized calibration/reload execution lifecycle\n"
         f"Status: {report['classification']['status']}\n"
-        f"Intents: {len(terminal['intent_counts'])} / 24\n"
-        f"Droplets: {terminal['terminal']['total_added_droplets']} / 80\n"
+        f"Intents: {intents} / 24\n"
+        f"Droplets: {droplets} / 80\n"
         f"Application sessions: {len(runtime.harness.application_sessions)}\n"
         f"Seed: {report['run']['seed']}\n"
         "Replay: " + " ".join(report["run"]["replay_command"]) + "\n"
@@ -7023,14 +7035,14 @@ def _optimizer_360_summary(
     report: Mapping[str, Any], runtime: JourneyRuntime
 ) -> str:
     case = OPTIMIZER_360_CASE
-    terminal = runtime.observations["optimizer_360_calibration_lifecycle"][
-        "terminal"
-    ]
+    intents, droplets = _calibration_totals(
+        runtime.observations.get("optimizer_360_calibration_lifecycle") or {}
+    )
     return (
         "Milestone 11A optimizer 360 calibration/reload execution lifecycle\n"
         f"Status: {report['classification']['status']}\n"
-        f"Intents: {len(terminal['intent_counts'])} / {case.terminal.expected_intents}\n"
-        f"Droplets: {terminal['terminal']['total_added_droplets']} / {case.terminal.expected_droplets}\n"
+        f"Intents: {intents} / {case.terminal.expected_intents}\n"
+        f"Droplets: {droplets} / {case.terminal.expected_droplets}\n"
         f"Application sessions: {len(runtime.harness.application_sessions)}\n"
         f"Seed: {report['run']['seed']}\n"
         "Replay: " + " ".join(report["run"]["replay_command"]) + "\n"

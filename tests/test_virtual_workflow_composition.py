@@ -17,6 +17,23 @@ from tools.virtual_workflows.composition import (
 )
 
 
+@pytest.mark.parametrize("scenario", [
+    "randomized_calibration_reload_execution_v1",
+    "optimizer_360_calibration_reload_execution_v1",
+])
+def test_early_calibration_failure_can_still_publish_its_report(scenario):
+    from tools.virtual_workflows.journeys import get_journey_definition
+
+    report = {
+        "classification": {"status": "fail"},
+        "run": {"seed": 1, "replay_command": ["replay", scenario]},
+    }
+    runtime = SimpleNamespace(observations={}, harness=SimpleNamespace(application_sessions=[{}]))
+    summary = get_journey_definition(scenario).summary_builder(report, runtime)
+    assert "Status: fail" in summary
+    assert "not reached" in summary and scenario in summary
+
+
 class _Harness:
     def __init__(self):
         self.context = SimpleNamespace()
