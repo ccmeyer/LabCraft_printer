@@ -2441,7 +2441,8 @@ def test_apply_marks_summary_row_and_persists_across_reopen(monkeypatch, qapp, t
     reopened.deleteLater()
 
 
-def test_cross_mode_apply_confirms_and_switches_design_mode(monkeypatch, qapp, tmp_path):
+@pytest.mark.parametrize("retry", [False, True])
+def test_cross_mode_apply_confirms_and_switches_design_mode(monkeypatch, qapp, tmp_path, retry):
     runs = [
         _make_run(
             "run_stream",
@@ -2465,12 +2466,14 @@ def test_cross_mode_apply_confirms_and_switches_design_mode(monkeypatch, qapp, t
     monkeypatch.setattr(calibration_view.QtWidgets.QMessageBox, "information", lambda *args, **kwargs: info_calls.append(args))
     monkeypatch.setattr(calibration_view.QtWidgets.QMessageBox, "warning", lambda *args, **kwargs: None)
     monkeypatch.setattr(calibration_view.QtWidgets.QMessageBox, "critical", lambda *args, **kwargs: None)
-    monkeypatch.setattr(
-        calibration_view.QtWidgets.QMessageBox,
-        "question",
-        lambda *args, **kwargs: question_calls.append(args) or calibration_view.QtWidgets.QMessageBox.Yes,
-    )
 
+    def confirm(_parent, _title, _message, buttons, *_args):
+        question_calls.append(buttons)
+        if buttons & calibration_view.QtWidgets.QMessageBox.Retry:
+            return calibration_view.QtWidgets.QMessageBox.Retry
+        return calibration_view.QtWidgets.QMessageBox.Yes
+
+    monkeypatch.setattr(calibration_view.QtWidgets.QMessageBox, "question", confirm)
     dialog, _manager = _build_dialog(
         monkeypatch,
         qapp,
@@ -2501,10 +2504,32 @@ def test_cross_mode_apply_confirms_and_switches_design_mode(monkeypatch, qapp, t
     assert dialog.load_selected_button.isEnabled() is False
     assert dialog.recheck_selected_button.isEnabled() is False
 
+    if retry:
+        experiment_model._calibration_retry_safe = True
+        experiment_model.get_execution_plan_snapshot = lambda: object()
+        experiment_model.get_execution_plan_sync_error = lambda: None
+        apply = experiment_model.apply_droplet_volume_for_option
+        attempts = []
+
+        def retry_with_summary_update(*args, **kwargs):
+            attempts.append(dialog._get_loaded_printer_head().get_printing_mode())
+            if len(attempts) == 1:
+                _manager.characterizationSummaryUpdated.emit()
+                raise OSError("injected save failure")
+            result = apply(*args, **kwargs)
+            _manager.characterizationSummaryUpdated.emit()
+            return result
+
+        experiment_model.apply_droplet_volume_for_option = retry_with_summary_update
+
     dialog._apply_previewed_droplet_volume()
     qapp.processEvents()
 
     assert question_calls
+    if retry:
+        assert attempts == ["droplet", "droplet"]
+    assert dialog._bridge_preview_payload["original_printing_mode"] == "stream"
+    assert dialog._bridge_preview_payload["applied_printing_mode"] == "stream"
     key_opt = experiment_model.find_option_by_reagent_name("Water")
     assert key_opt[1].droplet_nL == pytest.approx(72.6)
     assert key_opt[1].printing_mode == "stream"
