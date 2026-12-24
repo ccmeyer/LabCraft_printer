@@ -3316,6 +3316,68 @@ RACK_CONFLICTS = RACK_STEPS | DISPENSE_COMMAND_TYPES | {
     "RELATIVE_Z", "RELATIVE_XY", "GRIPPER_OFF",
 }
 
+
+class _PickupGuard:
+    """Restrict one attended window to commands built by its four button clicks."""
+
+    def __init__(self, must_stop):
+        self.must_stop = must_stop
+        self.remaining = deque(("enable", "home", "load", "unload"))
+        self.active = self.route = None
+        self.frames = {}
+        self.writes = {}
+        self.settled = []
+        self.failure = None
+
+    def refuse(self, reason):
+        self.failure = self.failure or f"Water96 pickup stopped: {reason}"
+        return False
+
+    def live(self):
+        return not self.failure and (not self.must_stop() or self.refuse("session closed"))
+
+    def click(self, action, click):
+        if (not self.live() or self.active or not self.remaining or self.remaining[0] != action
+                or (action == "unload" and self.settled != ["load"])):
+            raise ValueError(self.failure or f"Unexpected pickup action: {action}")
+        self.active = self.remaining.popleft()
+        self.frames.clear()
+        self.route = None
+        try:
+            click()
+        finally:
+            self.active = None
+
+    def admit(self, kind, rack, home_batch):
+        if kind == "DISABLE_MOTORS":
+            return True
+        if not self.live():
+            return False
+        if self.active == "enable":
+            return kind == "ENABLE_MOTORS" and not self.frames
+        if self.active == "home":
+            return (home_batch is not None and len(self.frames) < len(FULL_HOME_STEPS)
+                    and kind == FULL_HOME_STEPS[len(self.frames)])
+        if (self.active in ("load", "unload") and kind in RACK_STEPS and rack
+                and not rack.homing and not rack.review and not rack.sequence and rack.slot == 0
+                and rack.returning == (self.active == "unload") and self.route in (None, rack)):
+            self.route = rack
+            return True
+        return False
+
+    def writing(self, frame):
+        kind = CMD_NAME_BY_CODE.get(frame[2], "unknown").upper()
+        if kind in ("PAUSE", "CLEAR_QUEUE", "DISABLE_MOTORS", "GOODBYE"):
+            # Always permit protective stops, even after revocation.
+            if kind != "GOODBYE" or self.settled != ["load", "unload"]:
+                self.refuse(kind)
+        elif not self.live() or not (frame in self.frames or kind == "HELLO" and not self.active
+                                     and set(self.writes) <= {"HELLO"}):
+            self.refuse(kind)
+            raise ValueError(self.failure)
+        self.writes[kind] = self.writes.get(kind, 0) + 1
+
+
 GANTRY_TERMINAL_COMMAND_TYPES = {
     "RELATIVE_X",
     "RELATIVE_Y",
@@ -4919,11 +4981,34 @@ class _DispenseReview:
 
 
 class Machine(QObject):
-    """
-    Class for the machine object. This class is responsible for 
-    sending and receiving data from the machine and organizing
-    the command queue.
-    """
+    """Send and receive board messages and own the command queue."""
+
+    _pickup_guard = None
+
+    def restrict_to_pickup(self, must_stop):
+        """Bind before Connect. Resetting the connection cannot widen the session."""
+        if (self._pickup_guard is not None or self._ever_transport_ready or self.ser is not None
+                or self._transport_ready or self.command_queue.queue or must_stop()):
+            raise ValueError("Pickup requires a fresh, disconnected app")
+        self._pickup_guard = _PickupGuard(must_stop)
+
+    def pickup_click(self, action, click):
+        self._pickup_guard.click(action, click)
+
+    def stop_pickup(self, reason):
+        """Fence callbacks and any queued suffix before reporting the UI failure."""
+        self._pickup_guard.refuse(reason)
+        transfer = self._rack_transfer
+        if transfer and transfer.published:
+            # The caller reports this failure. Avoid a second modal dialog
+            # inside the original confirmation while requesting Pause/Clear.
+            transfer.abort(reason)
+            transfer.controller._stop_rack_prefix(transfer)
+
+    def pickup_evidence(self):
+        guard = self._pickup_guard
+        return dict(failure=guard.failure, writes=dict(guard.writes), settled=list(guard.settled))
+
     status_updated = Signal(dict)  # Signal to emit status updates
     command_sent = Signal(dict)    # Signal to emit when a command is sent
     error_occurred = Signal(str)   # Signal to emit errors
@@ -5768,6 +5853,8 @@ class Machine(QObject):
         if not entry:
             return
         self._record_black_box_event("ack_timeout", {"key": self._ack_key_for_output(key)})
+        if self._pickup_guard and key[0] in (BYE_ACK, BYE_DONE):
+            self._pickup_guard.refuse("missing " + CMD_NAME_BY_CODE[key[0]].upper())
         try:
             self._invoke_ack_callback(entry["to"])
         finally:
@@ -5839,6 +5926,8 @@ class Machine(QObject):
             pass
 
     def connect_board(self, port):
+        if self._pickup_guard and self._pickup_guard.writes:
+            return self._pickup_guard.refuse("reconnect")
         if self._disconnect_in_progress or self._transport_ready:
             return False
         if getattr(self, "_transport_fault_report", None):
@@ -5978,6 +6067,10 @@ class Machine(QObject):
         if self._disconnect_in_progress:
             return
         self.machine_connected_signal.emit(False)
+        if self._pickup_guard:
+            self._pickup_guard.refuse("missing HELLO_ACK")
+            self._teardown_transport_for_retry()
+            return
         # Retry to connect
         if self._connection_attempts < 3:
             self._connection_attempts += 1
@@ -6200,6 +6293,8 @@ class Machine(QObject):
         self._send_hello()
 
     def reset_mcu_board(self, *, reason="operator_reset"):
+        if self._pickup_guard:
+            return self._pickup_guard.refuse("MCU reset")
         self.evidence.requested(reason)
         reset_board()
         
@@ -6469,13 +6564,18 @@ class Machine(QObject):
             self._record_black_box_event("reset_report", dict(report))
             capture = self._safe_snapshot("reset_report", {"report": dict(report)})
             self.evidence.resets[-1]["snapshot_id"] = capture.get("snapshot_id")
+        guard = self._pickup_guard
+        if guard and (classification != HOST_RESET_CLASSIFICATION_BENIGN_STARTUP
+                      or guard.writes != {"HELLO": 1} or not guard.live()):
+            guard.refuse("unexpected MCU reset")
         if self._disconnect_in_progress:
             # Preserve shutdown ACK waits; a delayed reset must not send HELLO
             # while firmware is still completing GOODBYE.
             self.detach_dispense_review()
             return
         self._reset_session_state_for_recovery()
-        self._begin_recovery_handshake()
+        if not guard or not guard.failure:
+            self._begin_recovery_handshake()
         self.reset_report_received.emit(dict(report))
 
     @Slot(dict)
@@ -8427,6 +8527,9 @@ class Machine(QObject):
                     return False
             elif command_type not in RACK_STEPS:
                 return False
+        guard = self._pickup_guard
+        if guard and not guard.admit(command_type, rack, _home_batch):
+            return guard.refuse(command_type)
         if self._rack_blocked and command_type in RACK_CONFLICTS and not (rack and rack.review):
             self.error_occurred.emit("Use Review Rack before moving, operating the gripper or dispensing.")
             return False
@@ -8498,6 +8601,8 @@ class Machine(QObject):
             kwargs,
             trace_metadata=trace_metadata,
         )
+        if guard:
+            guard.frames[command.frame] = command
         if rack or _home_batch is not None:
             return command
         if recovery_authorized:
@@ -8518,18 +8623,31 @@ class Machine(QObject):
     def _write_frame(self, frame: bytes):
         if self.ser is None or not getattr(self.ser, "is_open", False):
             raise IOError("Serial port is not open")
+        guard = self._pickup_guard
+        if guard:
+            guard.writing(frame)
         sent = None
         try:
             with QMutexLocker(self._tx_mutex):
                 written = self.ser.write(frame)
                 self.ser.flush()
                 sent = written
+                if guard and written != len(frame):
+                    raise IOError("Short Water96 pickup write")
+        except Exception:
+            if guard:
+                guard.refuse("serial write failed")
+            raise
         finally:
             # Still on the dispatch stack, before any status can advance the intent.
             observe_dispense(self, "write", frame, sent)
 
     def send_command_to_board(self, command):
         """Send a command to the board."""
+        guard = self._pickup_guard
+        if (guard and command.command_type not in ("PAUSE", "DISABLE_MOTORS")
+                and (not guard.live() or guard.frames.get(command.frame) is not command)):
+            return guard.refuse(command.command_type)
         rack = self._rack_transfer
         if getattr(command, "rack_aborted", False):
             return False

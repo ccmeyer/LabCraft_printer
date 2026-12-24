@@ -3649,8 +3649,8 @@ class Controller(QObject):
             "mcu_reset_requested",
             notify_user=True,
         )
-        self.machine.reset_mcu_board()
-        self.machine.reset_board()
+        if self.machine.reset_mcu_board() is not False:
+            self.machine.reset_board()
 
     # def update_balance_prediction_models(self,target_volume=40):
     #     pred_model = self.model.calibration_model.get_selected_model_path()
@@ -4273,6 +4273,10 @@ class Controller(QObject):
             return False
 
         self._pending_reset_print_settings_restore = None
+        # A benign startup report can reopen HELLO. Pickup has no authority
+        # to reapply pulse widths or pressure settings on that connection.
+        if getattr(getattr(self, "machine", None), "_pickup_guard", None) is not None:
+            return False
         commands = [
             ("print_pulse_width_us", self.set_print_pulse_width),
             ("refuel_pulse_width_us", self.set_refuel_pulse_width),

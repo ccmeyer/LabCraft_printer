@@ -453,6 +453,12 @@ class RackTransfer:
             self.abort(str(exc))
             return
         self.machine._rack_transfer = None
+        # The gripper callback precedes withdrawal. Only record this leg after
+        # idle, endpoint reconciliation and release of the persistent hold.
+        if not self.simulation:
+            guard = getattr(self.machine, "_pickup_guard", None)
+            if guard and guard.route is self:
+                guard.settled.append("unload" if self.returning else "load")
         if self.review:
             self.machine._rack_blocked = c.rack_recovery_required()
             c._emit_optional("rack_transfer_changed")
