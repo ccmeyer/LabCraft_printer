@@ -8,7 +8,8 @@ from Model import Model, PrinterHead, RackModel, StockSolution
 from View import PreprogrammedSequencesTab
 
 
-HOME = dict(X=500, Y=500, Z=500)
+# Standard homing ends at the final backoff, distinct from the saved Home waypoint.
+HOME = dict.fromkeys("XYZ", 250)
 SEAT = dict(X=5000, Y=5000, Z=8000)
 PARK = dict(X=6000, Y=1500, Z=5000)
 CAMERA = dict(X=12000, Y=13000, Z=6000)
@@ -81,13 +82,18 @@ def run_pickup_sequence(controller):
     PreprogrammedSequencesTab._run_pickup_sequence(tab)
 
 
+def final_backoff(requested):
+    """Mirror StepperLimitPolicy::finalHomeBackoffSteps independently of the app."""
+    return max(1, requested // 4)
+
+
 def update_position(position, command):
     """Apply the endpoint of a retired move to the simulated position."""
     kind = command.command_type
     if kind == "HOME_Z":
-        position["Z"] = HOME["Z"]
+        position["Z"] = final_backoff(command.param3)
     elif kind == "HOME_XY":
-        position.update(X=HOME["X"], Y=HOME["Y"])
+        position["X"] = position["Y"] = final_backoff(command.param3)
     elif kind == "ABSOLUTE_XY":
         position.update(X=command.param1, Y=command.param2)
     elif kind == "ABSOLUTE_Z":

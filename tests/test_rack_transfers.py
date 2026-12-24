@@ -859,6 +859,7 @@ def inspected_home(t):
     t.drain()
     t.status(t.last)
     assert t.mm.motors_are_homed() and len(t.s.writes) == before + 3
+    assert t.mm.get_current_position_dict_capital() == t.c.expected_position == HOME
 
 
 def return_only(t, marker):
@@ -1090,7 +1091,7 @@ def test_held_disable_never_requests_gripper_off(rig):
     assert t.c.error_occurred_signal.calls == errors
 
 
-@pytest.mark.parametrize("event", ["clear", "disconnect", "session", "fault", "mismatch", "cancelled"])
+@pytest.mark.parametrize("event", ["clear", "disconnect", "session", "fault", "mismatch", "waypoint", "cancelled"])
 def test_home_interruption_and_late_completion_cannot_release_or_change_inventory(rig, event):
     t = rig
     marker = interrupted(t)
@@ -1118,7 +1119,10 @@ def test_home_interruption_and_late_completion_cannot_release_or_change_inventor
     else:
         t.step()
         t.step()
-        t.pos["Z"] += 1
+        if event == "waypoint":
+            t.pos = dict.fromkeys("XYZ", 500)
+        else:
+            t.pos["Z"] += 1
         t.status(t.last)
     last.status = "Completed"
     late()
@@ -1292,6 +1296,7 @@ def test_no_hardware_application_roundtrip(qapp, tmp_path, monkeypatch, experime
         _wait_until(qapp, model.machine_model.is_connected)
         controls.enable_motors()
         controls.home_motors()
+        assert model.machine_model.get_current_position_dict_capital() == c.expected_position == HOME
         # Use a real saved credit so an unintended progress reset would be visible.
         started, stock, well_id = _started(experiment_model_factory)
         _, experiment = _reload(lambda: model, started)
@@ -1346,6 +1351,7 @@ def test_no_hardware_application_roundtrip(qapp, tmp_path, monkeypatch, experime
         controls.home_motors()
         home = [cmd.command_type for cmd in queue.completed if cmd.command_number > before]
         assert home == ["HOME_Z", "HOME_XY", "HOME_PR_BOTH"], errors
+        assert model.machine_model.get_current_position_dict_capital() == c.expected_position == HOME
         if choice == "Securely held":
             assert c.rack_recovery_required() and rack.gripper_printer_head is None, errors
             assert box.gripper_label.text() == "Contents unverified"
