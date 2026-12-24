@@ -420,11 +420,12 @@ def test_well_plate_widget_preflight_cancel_does_not_show_dock_prompt():
     widget.controller.print_array.assert_not_called()
 
 
-def test_well_plate_widget_missing_applied_calibration_can_proceed_with_override():
+@pytest.mark.parametrize("code", ["missing_record", "stale_design_volume"])
+def test_well_plate_widget_missing_applied_calibration_can_proceed_with_override(code):
     widget = _make_widget(
         preflight={
             "ok": False,
-            "code": "missing_record",
+            "code": code,
             "message": "No applied imaging calibration was found.",
             "record": None,
         },
@@ -455,11 +456,12 @@ def test_well_plate_widget_settings_mismatch_switches_settings_without_printing(
     widget.controller.print_array.assert_not_called()
 
 
-def test_well_plate_widget_settings_mismatch_can_proceed_with_override():
+@pytest.mark.parametrize("code", ["pulse_width_mismatch", "pressure_mismatch"])
+def test_well_plate_widget_settings_mismatch_can_proceed_with_override(code):
     widget = _make_widget(
         preflight={
             "ok": False,
-            "code": "pressure_mismatch",
+            "code": code,
             "message": "Current print pressure does not match the applied imaging calibration.",
             "record": {"run_id": "run-2", "pw_us": 1450, "pressure_psi": 1.35},
         },
@@ -490,7 +492,13 @@ def test_well_plate_widget_refuel_check_not_required_allows_printing():
         "deferred_refuel_check",
         "failed_refuel_check",
         "unclear_refuel_check",
+        "bypassed_refuel_check",
         "stale_refuel_check",
+        "settings_unavailable",
+        "print_pulse_width_mismatch",
+        "refuel_pulse_width_mismatch",
+        "print_pressure_mismatch",
+        "refuel_pressure_mismatch",
     ],
 )
 def test_well_plate_widget_refuel_check_cancel_blocks_printing(code):

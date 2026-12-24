@@ -58,6 +58,10 @@ from ConfigurationHistoryReader import ConfigurationHistoryReader
 import CalibrationClasses
 from typing import Mapping, Sequence, Optional, Any, List, Dict, Tuple, Set
 from hardware.profile import CURRENT_PROFILE, LEGACY_PROFILE, HardwareProfile
+from PrintHeadPreflight import (
+    IMAGING_CALIBRATION_OVERRIDE_CODES, PROMPTABLE_MANUAL_REFUEL_CHECK_CODES,
+    SETTINGS_MISMATCH_OVERRIDE_CODES,
+)
 from ApplicationComposition import PRODUCTION_RUNTIME_CONTEXT, SIMULATION_RUNTIME_CONTEXT
 from board_status_box import BoardStatusBox
 from configuration_review_dialogs import (
@@ -81,21 +85,6 @@ from recovery_dialogs import (
 
 MassCalibrationDialog = None
 
-
-PROMPTABLE_MANUAL_REFUEL_CHECK_CODES = {
-    "missing_refuel_check",
-    "required_refuel_check",
-    "deferred_refuel_check",
-    "failed_refuel_check",
-    "unclear_refuel_check",
-    "bypassed_refuel_check",
-    "stale_refuel_check",
-    "settings_unavailable",
-    "print_pulse_width_mismatch",
-    "refuel_pulse_width_mismatch",
-    "print_pressure_mismatch",
-    "refuel_pressure_mismatch",
-}
 
 _VOLUME_INPUT_ISSUE_KEY = ("__metadata__", "volumes")
 
@@ -5945,7 +5934,7 @@ class WellPlateWidget(QtWidgets.QGroupBox):
             code = str((preflight or {}).get("code") or "")
             message = str((preflight or {}).get("message") or "Applied imaging calibration could not be confirmed.")
             choice_getter = getattr(self.main_window, "popup_choice", None)
-            if code in {"missing_record", "stale_design_volume"}:
+            if code in IMAGING_CALIBRATION_OVERRIDE_CODES:
                 if callable(choice_getter):
                     choice = choice_getter(
                         "Applied Calibration Missing",
@@ -5968,7 +5957,7 @@ class WellPlateWidget(QtWidgets.QGroupBox):
                 if not proceed:
                     return
                 print_kwargs["imaging_calibration_override"] = True
-            elif code in {"pulse_width_mismatch", "pressure_mismatch"}:
+            elif code in SETTINGS_MISMATCH_OVERRIDE_CODES:
                 if callable(choice_getter):
                     choice = choice_getter(
                         "Print Settings Differ",
