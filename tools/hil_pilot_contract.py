@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import re
 from datetime import datetime, timezone
 from uuid import UUID, uuid5
@@ -35,12 +36,15 @@ STAGED_SETTINGS = {"print": (1.0, 2500, 1300), "refuel": (0.5, 3000, 1000)}
 RECOVER_2019 = "I confirm LC-001 is stationary with Z supported and motor power inhibited for release-only recovery"
 ATTENDED_2019 = "I authorize one attended Production 2019 on inhibited LC-001"
 ATTENDED_PRINT = "I authorize one attended printer head calibration and full array on LC-001"
+ATTENDED_PICKUP = "I authorize one attended Water96 setup, slot 1 pickup and return without dispensing on LC-001"
+WATER96_ACTIONS = ("attended-print", "attended-pickup")
 # Water96 uses the tracked Production build from 2e30cb53. The grant also binds the exact app HEAD.
 PRINT_IMAGE = "ca226aafe54094f5095d28a4edf03cb4d195c02e604c0d8e9c47d669f7822da9"
 PRINT_CHECKOUT = "/home/labcraft/LabCraft_printer-dev"
 PRINT_PYTHON = "/home/labcraft/LabCraft_printer/env/bin/python"
 PRINT_BINDING = "/home/labcraft/.config/LabCraft/operator-print-fe439433.json"
 PRINT_RECOVERY = "I confirm the head is unloaded, LC-001 is vented and stationary, Z is safe and motor power is inhibited for release recovery"
+PICKUP_RECOVERY = "I confirm the Water head is back in slot 1, the gripper is empty and clear, LC-001 is vented and stationary, Z is safe and motor power is inhibited for release recovery"
 ATTENDED_2002 = "I authorize one attended head-free 2002 on LC-001"
 ATTENDED_2104 = "I authorize one attended open-air 2104 on LC-001"
 LC001_UART = "/dev/ttyAMA0"
@@ -254,6 +258,7 @@ ATTENDED_FIXTURES = {
     **{name: (name.replace("-", "_") + "_id", phrase) for name, phrase in APP_PRESSURE.items()},
     "attended-regulators": ("attended_regulators_id", ATTENDED_REGULATORS),
     "attended-print": ("attended_print_id", ATTENDED_PRINT),
+    "attended-pickup": ("attended_pickup_id", ATTENDED_PICKUP),
     "attended-2002": ("attended_2002_id", ATTENDED_2002),
     "attended-2019": ("attended_2019_id", ATTENDED_2019),
     "attended-2104": ("attended_2104_id", ATTENDED_2104),
@@ -294,6 +299,50 @@ def check_print_binding(request, image, release_commit, release_image):
     if (request.get("released_tag") != "v1.3.1" or release_commit != INHIBITED_TAG_COMMIT
             or release_image != INHIBITED_RELEASE):
         raise ValueError("Water96 requires the verified v1.3.1 restoration commit and image")
+
+
+PICKUP_STEPS = ["homed", "prepared", "pickup_requested", "held", "returned", "complete"]
+PICKUP_HOME = {"HELLO", "ENABLE_MOTORS", "HOME_Z", "HOME_XY", "HOME_PR_BOTH"}
+PICKUP_RACK = {"OPEN_GRIPPER", "CLOSE_GRIPPER", "ABSOLUTE_X", "ABSOLUTE_Y", "ABSOLUTE_Z", "ABSOLUTE_XY"}
+
+
+def check_pickup(steps, *, complete=True):
+    """Validate the same ordered observations at the operator window and both supervisors."""
+    if not isinstance(steps, list) or not steps or not all(isinstance(row, dict) for row in steps):
+        raise ValueError("Missing pickup evidence")
+    stages = [row.get("stage") for row in steps]
+    if not complete and stages == PICKUP_STEPS[:3] + ["refused"]:
+        if not steps[-1].get("reason"):
+            raise ValueError("Missing pickup refusal reason")
+    elif stages != (PICKUP_STEPS if complete else PICKUP_STEPS[:len(stages)]):
+        raise ValueError("Missing or reordered pickup decision")
+    assignment = None
+    previous = {}
+    for row in steps:
+        stage = row["stage"]
+        if stage in PICKUP_STEPS[1:5]:
+            identity = (row.get("plan_id"), row.get("head_id"), row.get("slot"), row.get("volume_ul"))
+            plan, head, slot, volume = identity
+            if (not all(isinstance(v, str) and v.strip() for v in (plan, head))
+                    or type(slot) is not int or slot != 1 or type(volume) not in (float, int)
+                    or not math.isfinite(volume) or volume <= 0 or (assignment and assignment != identity)):
+                raise ValueError("Pickup assignment or volume changed")
+            assignment = identity
+        guard = row.get("guard")
+        if not isinstance(guard, dict) or guard.get("failure", True) is not None:
+            raise ValueError("Missing or failed pickup command guard")
+        writes = guard.get("writes")
+        settled = ["load", "unload"] if stage in ("returned", "complete") else ["load"] if stage == "held" else []
+        required = PICKUP_HOME | ({"OPEN_GRIPPER", "CLOSE_GRIPPER"} if settled else set())
+        allowed = PICKUP_HOME | (PICKUP_RACK if settled else set())
+        if stage == "complete":
+            required.add("GOODBYE")
+            allowed.add("GOODBYE")
+        if (guard.get("settled") != settled or not isinstance(writes, dict) or not required <= writes.keys() <= allowed
+                or not all(type(n) is int and n > 0 for n in writes.values())
+                or any(writes.get(k, 0) < n for k, n in previous.items())):
+            raise ValueError("Unverified pickup commands or withdrawal")
+        previous = writes
 
 
 def fixture_grant(action, request, *, preview=False):
