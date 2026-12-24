@@ -1,11 +1,11 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from PySide6.QtCore import QEvent, QPointF, Qt
+from PySide6.QtCore import QEvent, QPointF, Qt, QTimer
 from PySide6.QtGui import QMouseEvent
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QCheckBox, QComboBox, QDialog, QLabel, QPushButton, QSpinBox
 
-import View
 from Model import WellPlate
 from View import ExperimentDesignDialog, WellSelectionDialog, WellSelectionGridWidget
 
@@ -60,6 +60,7 @@ class _ExperimentModelStub:
 
 def _dialog_stub(*, included_wells=None, manual=False, excluded=None, rows=3, cols=3, start_row=0, start_col=0):
     dialog = ExperimentDesignDialog.__new__(ExperimentDesignDialog)
+    QDialog.__init__(dialog)
     dialog.model = _ExperimentModelStub(included_wells=included_wells, manual=manual)
     dialog.main_window = SimpleNamespace(model=SimpleNamespace(well_plate=_plate(rows, cols, excluded=excluded)))
     dialog.plate_format_combo = QComboBox()
@@ -216,48 +217,68 @@ def test_well_selection_dialog_ok_requires_selection(qapp):
     assert dialog.ok_btn.isEnabled() is True
 
 
-def test_printable_wells_accept_updates_model_and_summary(monkeypatch, qapp):
-    dialog = _dialog_stub()
+def _edit_printable_wells(qapp, dialog, edit):
+    result = None
 
-    class FakeWellSelectionDialog:
-        def __init__(self, *args, **kwargs):
-            pass
+    def drive_picker():
+        nonlocal result
+        picker = qapp.activeModalWidget()
+        try:
+            assert isinstance(picker, WellSelectionDialog)
+            edit(picker)
+            assert not picker.isVisible()
+            result = picker.result()
+        finally:
+            if isinstance(picker, QDialog) and picker.isVisible():
+                picker.reject()
 
-        def exec(self):
-            return QDialog.Accepted
-
-        def selected_well_ids(self):
-            return ["A1", "B2"]
-
-    monkeypatch.setattr(View, "WellSelectionDialog", FakeWellSelectionDialog)
-
+    QTimer.singleShot(0, drive_picker)
     ExperimentDesignDialog._on_choose_printable_wells(dialog)
+    return result
+
+
+def test_printable_wells_accept_updates_model_and_summary(qapp):
+    dialog = _dialog_stub(excluded={"A2", "B1"})
+
+    def select_region(picker):
+        left = Qt.MouseButton.LeftButton
+        QTest.mouseClick(picker.clear_btn, left)
+        assert not picker.ok_btn.isEnabled()
+        grid = picker.grid
+        start = grid._cell_rect(0, 0).center()
+        end = grid._cell_rect(1, 1).center()
+        QTest.mousePress(grid, left, pos=start)
+        QTest.mouseMove(grid, end)
+        assert grid.drag_preview_well_ids() == ["A1", "B2"]
+        assert not picker.ok_btn.isEnabled()
+        QTest.mouseRelease(grid, left, pos=end)
+        assert picker.selected_well_ids() == ["A1", "B2"]
+        assert picker.ok_btn.isEnabled()
+        dialog.model.set_well_selection.assert_not_called()
+        QTest.mouseClick(picker.ok_btn, left)
+
+    assert _edit_printable_wells(qapp, dialog, select_region) == QDialog.Accepted
 
     dialog.model.set_well_selection.assert_called_once_with(["A1", "B2"])
     assert "2 reaction well" in dialog.well_selection_summary_lbl.text()
     dialog._update_summary_labels.assert_called_once()
-    dialog._schedule_auto_update.assert_called_once()
+    dialog._schedule_auto_update.assert_called_once_with(dirty_domain="layout")
 
 
-def test_printable_wells_cancel_leaves_selection_unchanged(monkeypatch, qapp):
-    dialog = _dialog_stub(included_wells=["C3"])
+def test_printable_wells_cancel_leaves_selection_unchanged(qapp):
+    dialog = _dialog_stub(included_wells=["C3"], excluded={"B2"})
 
-    class FakeWellSelectionDialog:
-        def __init__(self, *args, **kwargs):
-            pass
+    def cancel_changes(picker):
+        assert picker.selected_well_ids() == ["C3"]
+        QTest.mouseClick(picker.all_btn, Qt.MouseButton.LeftButton)
+        assert picker.selected_well_ids() == ["A1", "A2", "A3", "B1", "B3", "C1", "C2", "C3"]
+        QTest.mouseClick(picker.cancel_btn, Qt.MouseButton.LeftButton)
 
-        def exec(self):
-            return QDialog.Rejected
-
-        def selected_well_ids(self):
-            return ["A1"]
-
-    monkeypatch.setattr(View, "WellSelectionDialog", FakeWellSelectionDialog)
-
-    ExperimentDesignDialog._on_choose_printable_wells(dialog)
+    assert _edit_printable_wells(qapp, dialog, cancel_changes) == QDialog.Rejected
 
     dialog.model.set_well_selection.assert_not_called()
     assert dialog.model.get_auto_assignment_included_wells() == ["C3"]
+    dialog._update_summary_labels.assert_not_called()
     dialog._schedule_auto_update.assert_not_called()
 
 
