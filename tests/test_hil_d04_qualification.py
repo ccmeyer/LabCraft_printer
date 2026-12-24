@@ -17,7 +17,7 @@ import Machine_FreeRTOS as mcu
 from tools import hil_pilot_contract as contract, pi_hil_session as hil
 from tools.qualification.hil import app_qualification, batch, d04_attended as service
 from tools.qualification.hil import d04_qualification as water, inhibited
-from test_hil_d04_session import Bench, encode, image, inputs, machine, peer, profile, rack_run
+from test_hil_d04_session import Bench, encode, image, inputs, machine, peer, profile, rack_run, water_history
 
 
 @pytest.fixture

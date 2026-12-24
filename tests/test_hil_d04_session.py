@@ -1,12 +1,15 @@
 """Simulated D04 lifecycle. All files and transports are disposable."""
 
+from copy import deepcopy
 from dataclasses import asdict, replace
 from hashlib import sha256
 import json
+from shutil import copytree
 
 import pytest
 
 import Machine_FreeRTOS as mcu
+from CalibrationMemoryStore import CalibrationMemoryStore
 from tests.fakes.hil_batch import safe_result
 from tools import pi_hil_session as hil
 from tools.qualification.hil import batch, batch_evidence, d04_simulation, exit_evidence
@@ -16,12 +19,22 @@ from hil_rack import machine, rack_run
 from hil_water import WaterPeer
 from test_hil_d04_geometry import inputs, profile
 from test_hil_four_wells import image, workload
-from tools.qualification.hil import d04_geometry, d04_session
+from tools.qualification.hil import d04_geometry, d04_session, d05_history
+
+
+@pytest.fixture(scope="module")
+def water_history(tmp_path_factory):
+    return d05_history.prepare(tmp_path_factory.mktemp("water-history"))
 
 
 @pytest.fixture
-def peer(rack_run, profile, tmp_path):
-    return WaterPeer(rack_run, profile, d04_geometry.review(*inputs()), tmp_path)
+def peer(rack_run, profile, tmp_path, water_history):
+    # Summaries refer to the original recordings by absolute path. Every scan
+    # validates them again. Refresh publishes only to this case's private copy.
+    source, stream = water_history
+    root = copytree(source.root_dir, tmp_path / "CalibrationMemory")
+    history = CalibrationMemoryStore(root_dir=root), deepcopy(stream)
+    return WaterPeer(rack_run, profile, d04_geometry.review(*inputs()), tmp_path, history=history)
 
 
 class Bench:

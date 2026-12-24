@@ -7,17 +7,19 @@ from test_execution_dispense_recovery import _open
 from test_hil_d04 import Peer, _Port, _ack, _frame, _outcome, _status, _tlv
 from tools.qualification.hil.d04_link import ApplicationLink
 from test_hil_four_wells import wait_history
-from test_stream_history_responsiveness import _history, _make_model
-from tools.qualification.hil import array_observer as obs, d04, d04_session as session
+from tools.qualification.hil import array_observer as obs, d04, d04_session as session, d05_history
 from tools.qualification.hil.batch import require
 
 
 class WaterPeer(Peer):
-    def __init__(self, run, profile, geometry, tmp_path, *, watch=lambda: None, fault=None, threaded_port=None):
-        model = _make_model(tmp_path)
-        stream = _history(model, 0, 96)
+    def __init__(self, run, profile, geometry, tmp_path, *, watch=lambda: None, fault=None, threaded_port=None,
+                 history=None):
+        if history is None:
+            model = d05_history.make_model(tmp_path)
+            history = model.calibration_memory_store, d05_history.populate(model, 0, 96)
+        store, stream = history
         self.trace = obs.Observer()
-        self.probe = obs.HistoryProbe(QObject(), model.calibration_memory_store, stream, self.trace)
+        self.probe = obs.HistoryProbe(QObject(), store, stream, self.trace)
         self.run = run
         self.fault = fault
         self.prompt = []

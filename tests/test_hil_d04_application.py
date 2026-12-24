@@ -17,7 +17,7 @@ from hil_water import WaterPeer
 from hil_water_port import WaterSerial
 from test_hil_d04 import _ack, _tlv
 from test_hil_d04_qualification import (
-    Bench, archive, clock, contact, image, inputs, machine, peer, profile, rack_run, run,
+    Bench, archive, clock, contact, image, inputs, machine, peer, profile, rack_run, run, water_history,
 )
 
 
