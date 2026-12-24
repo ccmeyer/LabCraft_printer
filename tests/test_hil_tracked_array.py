@@ -125,9 +125,7 @@ def test_verify_pass_credits(rack_run, profile, bounds, experiment_model_factory
     print_water(run, profile, bounds)
     _, reopened = _open(experiment_model_factory, run.experiment)
     final = snapshot(reopened)
-    records = [(frame, Dispatch(before, after, (raw,), (credit,), 0))
-               for (frame, before), raw, (credit, after) in
-               zip(run.dispatches, run.receipts, run.credits, strict=True)]
+    records = run.tracked_dispatches()
 
     def check(rows=records, *, start=initial, end=final, session=123, hz=20, truncated=False):
         return verify_pass_credits(start, rows, end, session=session, frequency_hz=hz, truncated=truncated)
@@ -136,7 +134,13 @@ def test_verify_pass_credits(rack_run, profile, bounds, experiment_model_factory
     repeated = [(frame, replace(first, receipts=first.receipts * 2)), *records[1:]]
     assert [w.well_id for w in check()] == ["A1", "B1", "C1", "D1"]
     assert [w.added for w in check(repeated)] == [10] * 4
-    for options in (dict(truncated=True), dict(truncated=None), dict(rows=records[:-1]),
+    def stale_head(saved):
+        checkpoint = dict(json.loads(saved.resume), printer_head_id="wrong-head")
+        return replace(saved, resume=json.dumps(checkpoint).encode())
+
+    for options in (dict(end=stale_head(final)), dict(start=stale_head(initial)),
+                    dict(rows=[(frame, replace(first, after=stale_head(first.after))), *records[1:]]),
+                    dict(truncated=True), dict(truncated=None), dict(rows=records[:-1]),
                     dict(rows=[records[0], *records]), dict(rows=records[::-1]),
                     dict(start=first.after), dict(end=records[-1][1].after), dict(session=124), dict(hz=21),
                     dict(rows=[(records[1][0], first), *records[1:]])):

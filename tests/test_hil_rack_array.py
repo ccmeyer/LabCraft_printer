@@ -1,10 +1,13 @@
-"""The same slot 1 -> four wells -> slot 1 pass through Qt and captured serial."""
+"""Water rehearsals through Qt and captured serial, from slot 1 back to slot 1."""
 
 import pytest
 
 import Machine_FreeRTOS as mfr
 from hil_rack import HOME, PARK, SEAT, machine, rack_run, report_active_position
-from rack_transfer_helpers import CLOSE, OPEN, PICKUP, command_types_since, connect_and_home, rack_app, xy, z
+from rack_transfer_helpers import (
+    CLOSE, OPEN, PICKUP, check_after_return, command_types_since, configure_water,
+    connect_and_home, rack_app, xy, z,
+)
 from test_execution_dispense_recovery import _open
 from test_hil_array_fixture import bounds, profile
 from tools.qualification.hil.array_fixture import preview
@@ -60,12 +63,6 @@ def check_water_progress(experiment, stock, *, credited_through=None):
         assert plan.state.value == "active"
         assert all(i.well_id not in credited for i in checkpoint.intents)
     return saved
-
-
-def check_after_return(experiment_model_factory, experiment, saved):
-    assert snapshot(experiment) == saved
-    _, reopened = _open(experiment_model_factory, experiment)
-    assert snapshot(reopened).decode() == saved.decode()
 
 
 def check_credits(run, plan):
@@ -207,6 +204,47 @@ def test_water_round_trip(rack_run, profile, bounds, experiment_model_factory, p
     check_after_return(experiment_model_factory, run.experiment, saved)
 
 
+@pytest.mark.sil_lifecycle
+def test_water96_serial_credits(rack_app, qtbot, tmp_path, experiment_model_factory, machine, fake_serial_main, request):
+    """Exercise actual command encoding and progress writes against a memory-only peer."""
+    from hil_rack import capture_rack
+    from test_array_positioning import launch_for_stock
+    from test_execution_two_stock_workflow import _reload
+    from test_import_apply_transaction import calibrate_water96, import_water96
+    from tools.qualification.hil.tracked import verify_pass_credits
+
+    imported = import_water96(rack_app, qtbot, tmp_path)
+    source = rack_app[0].model.experiment_model
+    calibrate_water96(source, imported, pulse_width_us=1800)
+    model, experiment = _reload(experiment_model_factory, source)
+    stock, = experiment.get_execution_plan_snapshot().stocks
+    controller = launch_for_stock(model, machine, stock)
+    run = capture_rack(controller, fake_serial_main, tmp_path, request)
+    run.mm.print_pulse_width = 1800
+    run.head.target_droplet_volume = stock.effective_volume_nL
+    load_water(run)
+    initial = snapshot(experiment)
+    controller.print_array(evap_plate_dock_confirmed=True)
+    assert controller.get_array_run_state() == "running", controller.error_occurred_signal.calls
+    while run.queue:
+        paused = len(run.credits) == 47 and run.queue[0].command_type == "DISPENSE"
+        run.retire(pause=paused)
+        if paused:
+            assert len(run.credits) == 48 and not run.queue
+            expected = run.wire.writes + list(expected_frames([("RESUME", 0, 0, 0)]))
+            resume(run, expected, first="queue", final_well=False)
+    run.drain()
+    assert run.sent.count("PAUSE") == run.sent.count("RESUME") == 1
+    assert controller.get_array_run_state() == "idle" and run.position == PARK
+    run.click()
+    run.drain()
+    run.inventory(False)
+    _, reopened = _open(experiment_model_factory, experiment)
+    observed = verify_pass_credits(initial, run.tracked_dispatches(), snapshot(reopened),
+                                   session=123, frequency_hz=20, truncated=False)
+    assert len(observed) == 96 and sum(w.added for w in observed) == 480
+
+
 def active_dispense(array, well):
     """Wait for actual execution of the requested well."""
     queue = array.context.machine.command_queue.queue
@@ -245,12 +283,6 @@ def check_completed_dispenses(machine, wells):
     assert [(cmd.command_type, cmd.kwargs["well_id"], cmd.param1, cmd.param2) for cmd in dispenses] == [
         ("DISPENSE", well, 10, 20) for well in wells
     ]
-
-
-def configure_water(controls):
-    controls.configure_print_settings(pulse_width_us=1300, pressure_psi=0.6, frequency_hz=20,
-                                      refuel_pulse_width_us=3000, refuel_pressure_psi=0.3)
-    controls.enable_pressure_regulation(require_refuel=True)
 
 
 @pytest.fixture

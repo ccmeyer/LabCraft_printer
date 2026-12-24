@@ -111,6 +111,11 @@ class Dispatch:
             raise ValueError("Unresolved dispense lost evidence or advanced")
 
 
+def _clean_checkpoint(doc):
+    return (doc.state == "clean" and doc.active_stock_id is None and doc.printer_head_id is None
+            and not (doc.intents or doc.reviews))
+
+
 def check_completion(last, parked):
     active, before, progress = last.decode()
     complete, after, final = parked.decode()
@@ -118,8 +123,8 @@ def check_completion(last, parked):
         active, plan_revision=active.plan_revision + 1, state=complete.state,
         updated_at_utc=complete.updated_at_utc),
         "Changed or unfinished plan at park")
-    require(progress == final and before.session_id == after.session_id and after.state == "clean"
-            and not (after.intents or after.reviews or after.last_dispense), "Changed progress at park")
+    require(progress == final and before.session_id == after.session_id and _clean_checkpoint(after)
+            and not after.last_dispense, "Changed progress at park")
 
 
 def verify_pass_credits(initial, dispatches, reopened, *, session, frequency_hz, truncated):
@@ -139,8 +144,8 @@ def verify_pass_credits(initial, dispatches, reopened, *, session, frequency_hz,
     targets = {(w.well_id, d.stock_id): d.target_dispenses for w in plan.wells
                for d in w.dispenses if d.target_dispenses}
     stocks = {stock for _, stock in targets}
-    require(plan.state.value == "active" and prior.state == "clean" and len(stocks) == 1
-            and not (prior.intents or prior.reviews or prior.last_dispense)
+    require(plan.state.value == "active" and _clean_checkpoint(prior) and len(stocks) == 1
+            and not prior.last_dispense
             and all(progress[w]["reagents"][s]["added_droplets"] == 0 for w, s in targets),
             "Expected a fresh single-stock pass")
     stock, = (s for s in plan.stocks if s.stock_id in stocks)
@@ -167,8 +172,8 @@ def verify_pass_credits(initial, dispatches, reopened, *, session, frequency_hz,
         well = dispatch.replay().observed
         last = dispatch.after
         _, prior, _ = last.decode()
-        require(well.completion_credits == 1 and well.added == target and prior.state == "clean"
-                and not (prior.intents or prior.reviews), "Incomplete or disputed credit")
+        require(well.completion_credits == 1 and well.added == target and _clean_checkpoint(prior),
+                "Incomplete or disputed credit")
         observed.append(well)
     require(not targets, "Missing dispatch for a planned well")
     check_completion(last, reopened)

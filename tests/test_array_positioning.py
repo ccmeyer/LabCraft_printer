@@ -30,9 +30,14 @@ def calibrated_array(experiment_model_factory, *, replicates):
 
 
 def build_launch(experiment_model_factory, machine, *, replicates):
-    model, em, stock = calibrated_array(experiment_model_factory, replicates=replicates)
+    model, _, stock = calibrated_array(experiment_model_factory, replicates=replicates)
+    return launch_for_stock(model, machine, stock)
+
+
+def launch_for_stock(model, machine, stock):
+    em = model.experiment_model
     head = _make_printer_head(stock_id=stock.stock_id)
-    head.printer_head_id = "head-" + stock.stock_id
+    head.printer_head_id = stock.printer_head_id or "head-" + stock.stock_id
     head.get_printing_mode = lambda: stock.printing_mode
     plate = model.well_plate
     plate.calibrations = {

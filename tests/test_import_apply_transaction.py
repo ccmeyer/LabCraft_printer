@@ -12,7 +12,7 @@ from Model import ExperimentModel
 from OptimizationJobs import input_fingerprint, optimization_job_manager, OptimizationRequest
 from tests.optimizer_qualification_cases import load_case
 from tests.test_optimization_jobs import real_editor, wait_for
-from tests.rack_transfer_helpers import command_types_since, rack_app
+from tests.rack_transfer_helpers import check_after_return, command_types_since, configure_water, rack_app
 from tests.test_execution_two_stock_workflow import _apply
 from tools.optimizer_realistic_qualification import new_editor, import_payload, close_owner, assert_outputs_equal
 
@@ -227,9 +227,9 @@ def _water_plan(experiment, volume, drops):
     return plan
 
 
-def calibrate_water96(experiment, stock, *, head=None, pulse_width_us=None):
+def calibrate_water96(experiment, stock, *, pulse_width_us=None):
     """Apply the original 10 nL example or a pulse-based SIL measurement without a dialog."""
-    settings = {} if head is None else {"printer_head": head}
+    settings = {}
     volume = 10.0
     if pulse_width_us is not None:
         from tools.sil.ejection_response import PulseAwareSyntheticEjectionModelV1
@@ -256,7 +256,6 @@ def test_water96_print_pause_and_return(rack_app, qtbot, tmp_path, experiment_mo
     """Carry the imported plate through the real Qt controls on an isolated simulator."""
     from Machine_FreeRTOS import DISPENSE_COMMAND_TYPES
     from MotionPositionContract import canonicalize_position
-    from test_hil_rack_array import check_after_return
     from tools.qualification.hil.array_observer import snapshot
     from tools.virtual_workflows.page_drivers import ArrayDriver, CalibrationDialogDriver, RackDriver
 
@@ -266,13 +265,12 @@ def test_water96_print_pause_and_return(rack_app, qtbot, tmp_path, experiment_mo
     experiment = model.experiment_model
     rack = RackDriver(context)
     index = rack.find_slot_for_stock(initial.stock_id)
+    assert index == 0  # Operator slot 1
     head = model.rack_model.slots[index].printer_head
     rack.set_slot_volume(index, 20.0)
     rack.confirm_and_load(index)
     assert model.rack_model.gripper_printer_head is head
-    controls.configure_print_settings(pulse_width_us=1800, pressure_psi=0.6, frequency_hz=20,
-                                      refuel_pulse_width_us=3000, refuel_pressure_psi=0.3)
-    controls.enable_pressure_regulation(require_refuel=True)
+    configure_water(controls, pulse_width_us=1800)
 
     # The simulator predicts 18 nL at 1800 us. Applying it halves every planned count.
     calibration = CalibrationDialogDriver(context.app, controls.open_calibration_dialog())

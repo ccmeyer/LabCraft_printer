@@ -70,6 +70,21 @@ def rack_app(qapp, tmp_path, monkeypatch, request):
         assert session.close()
 
 
+def configure_water(controls, *, pulse_width_us=1300):
+    controls.configure_print_settings(pulse_width_us=pulse_width_us, pressure_psi=0.6, frequency_hz=20,
+                                      refuel_pulse_width_us=3000, refuel_pressure_psi=0.3)
+    controls.enable_pressure_regulation(require_refuel=True)
+
+
+def check_after_return(experiment_model_factory, experiment, saved):
+    from test_execution_dispense_recovery import _open
+    from tools.qualification.hil.array_observer import snapshot
+
+    assert snapshot(experiment) == saved
+    _, reopened = _open(experiment_model_factory, experiment)
+    assert snapshot(reopened).decode() == saved.decode()
+
+
 def command_types_since(machine, before, event):
     return [e["command_type"] for e in machine.command_event_history
             if e["command_number"] > before and e["event"] == event]

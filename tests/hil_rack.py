@@ -24,13 +24,15 @@ from tools.qualification.hil.array_observer import snapshot
 @pytest.fixture
 def rack_run(experiment_model_factory, machine, fake_serial_main, tmp_path, request):
     controller = build_launch(experiment_model_factory, machine, replicates=4)
+    return capture_rack(controller, fake_serial_main, tmp_path, request)
+
+
+def capture_rack(controller, fake_serial_main, tmp_path, request):
     # Use real interruption persistence, isolated from the experiment and every machine.
     controller.machine_data_paths.metadata_root = tmp_path / "metadata"
     controller.machine_data_paths.metadata_root.mkdir()
-    try:
-        yield RackRun(controller, fake_serial_main, geometry=deepcopy(getattr(request, "param", None)))
-    finally:
-        machine._gripper_idle_timer.stop()
+    request.addfinalizer(controller.machine._gripper_idle_timer.stop)
+    return RackRun(controller, fake_serial_main, geometry=deepcopy(getattr(request, "param", None)))
 
 
 def deliver_status(board, status):
@@ -114,6 +116,14 @@ class RackRun:
     def sent(self):
         return [mfr.CMD_NAME_BY_CODE[frame[2]].upper() for frame in self.wire.writes]
 
+    def tracked_dispatches(self):
+        """Pair captured commands and terminal replies with the saved credits."""
+        from tools.qualification.hil.tracked import Dispatch
+
+        return [(frame, Dispatch(before, after, (raw,), (credit,), 0))
+                for (frame, before), raw, (credit, after) in
+                zip(self.dispatches, self.receipts, self.credits, strict=True)]
+
     def sequence(self):
         run_pickup_sequence(self.controller)
 
@@ -137,7 +147,8 @@ class RackRun:
         if kind in ("OPEN_GRIPPER", "CLOSE_GRIPPER"):
             self.grips.append((kind, self.position.copy()))
         elif kind == "DISPENSE":
-            receipt = _outcome(seq=self.last)
+            count = cmd.param1
+            receipt = _outcome(seq=self.last, requested=count, counts=(count,) * 4)
             self.receipts.append(receipt)
         for _ in range(2 if duplicate else 1):
             self.report(receipt, Transport_paused=int(pause), Pause_watermark_reached=0)
