@@ -336,6 +336,20 @@ def test_well_selection_suggests_creating_and_revising_a_prepared_design():
     } <= {row["scenario_id"] for row in result["scenarios"]}
 
 
+@pytest.mark.parametrize(
+    ("module", "scenario"),
+    [
+        ("Reactions.py", "print_array_soft_stop_resume_24_v1"),
+        ("StockSolutions.py", "print_array_mixed_mode_24x2_v1"),
+    ],
+)
+def test_runtime_models_suggest_stock_exchange_and_their_specific_workflow(module, scenario):
+    result = recommend_changed_paths([f"FreeRTOS-interface/{module}"])
+    assert {"print_array_multi_stock_24x2_v1", scenario} <= {
+        row["scenario_id"] for row in result["scenarios"]
+    }
+
+
 def test_design_sizing_suggests_editor_and_uploaded_row_workflows():
     result = recommend_changed_paths(["FreeRTOS-interface/DesignSize.py"])
     assert {"experiment_editor_create_finalize_v1", "two_stock_csv_import_prepare_reload_v1"} <= {
