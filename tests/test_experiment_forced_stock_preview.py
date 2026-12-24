@@ -2205,7 +2205,35 @@ def test_bounded_auto_stock_prefers_lowest_error_candidate_under_selected_volume
     assert preview_mean == pytest.approx(expected_key[1])
 
 
-def test_two_stock_accuracy_refinement_prefers_lower_error_pair_at_same_volume(monkeypatch):
+@pytest.mark.parametrize(
+    "errors, concentration, volume, expected",
+    [
+        ([0.9, 0.9], 12, 30, "better"),  # worst error before mean
+        ([1, 0.25], 12, 30, "better"),  # mean before concentration
+        ([1 + 0.5e-12, 0.5], 9, 30, "better"),  # within tolerance, use concentration
+        ([1, 0.5], 10, 19, "better"),  # volume is the last criterion
+        ([1, 0.5], 10, 20 + 0.5e-12, "tie"),
+        ([1 + 2e-12, 0], 9, 10, "worse"),
+    ],
+)
+def test_accuracy_refinement_priority_and_tolerance(errors, concentration, volume, expected):
+    em = _make_model()
+
+    def score(errors, concentration, volume):
+        return em._summarize_plan_accuracy_rows(
+            [{"abs_error": error} for error in errors],
+            concentration_burden=concentration,
+            max_volume_nL=volume,
+        )
+
+    original = score([1, 0.5], 10, 20)
+    candidate = score(errors, concentration, volume)
+    assert em._plan_accuracy_score_is_better(candidate, original) == (expected == "better")
+    assert em._plan_accuracy_score_is_better(original, candidate) == (expected == "worse")
+
+
+@pytest.mark.parametrize("pair", [(15.5, 30.0), (30.0, 15.5)])
+def test_two_stock_accuracy_refinement_prefers_lower_error_pair_at_same_volume(monkeypatch, pair):
     targets = [0.31, 0.91, 1.21]
     droplet_nl = 10.0
     final_volume_nl = 500.0
@@ -2230,9 +2258,13 @@ def test_two_stock_accuracy_refinement_prefers_lower_error_pair_at_same_volume(m
     better_error_two = _build_two_stock_plan(
         em,
         targets,
-        (15.5, 30.0),
+        pair,
         droplet_nl=droplet_nl,
         final_volume_nl=final_volume_nl,
+    )
+    # Both orientations are equally accurate. Keep the first equally good pair.
+    tied_pair = _build_two_stock_plan(
+        em, targets, pair[::-1], droplet_nl=droplet_nl, final_volume_nl=final_volume_nl,
     )
 
     assert single_plan.max_volume_nL > 20.0
@@ -2260,7 +2292,7 @@ def test_two_stock_accuracy_refinement_prefers_lower_error_pair_at_same_volume(m
     monkeypatch.setattr(
         em,
         "_enumerate_two_stock_candidates_with_meta",
-        lambda *args, **kwargs: ([lower_conc_two, better_error_two], False),
+        lambda *args, **kwargs: ([lower_conc_two, better_error_two, tied_pair], False),
     )
 
     result = em.optimize_stock_solutions(quantum=0.1, max_refine=20, two_max_refine=20, allow_two=True)
