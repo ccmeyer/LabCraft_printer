@@ -5,6 +5,7 @@ from pathlib import Path
 from types import MethodType, SimpleNamespace
 
 import pytest
+from PySide6.QtCore import QObject
 from PySide6.QtWidgets import QMessageBox
 
 from View import MainWindow
@@ -340,10 +341,13 @@ def test_print_refused_before_any_motion(experiment_model_factory, tmp_path, fau
         em.load_experiment(str(dest / "experiment_design.json"), str(dest))
         assert em._runtime_well_plate is None
     errors = []
-    controller = SimpleNamespace(
-        machine=SimpleNamespace(), model=model,
-        error_occurred_signal=SimpleNamespace(emit=lambda *args: errors.append(args)))
-    Controller.print_array(controller)
+    controller = Controller.__new__(Controller)
+    QObject.__init__(controller)
+    controller.machine = SimpleNamespace()
+    controller.model = model
+    controller.runtime_context = SimpleNamespace(is_simulation=True)
+    controller.error_occurred_signal.connect(lambda *args: errors.append(args))
+    controller.print_array()
     assert len(errors) == 1
     assert "plate" in errors[0][1]
     if fault == "draft":
