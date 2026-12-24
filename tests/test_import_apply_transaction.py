@@ -3,8 +3,8 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
-from PySide6.QtCore import QThread
-from PySide6.QtWidgets import QDialog
+from PySide6.QtCore import QThread, Qt
+from PySide6.QtWidgets import QDialog, QMessageBox, QPushButton
 import View
 
 from ExecutionPlan import load_execution_plan
@@ -251,18 +251,90 @@ def test_water96_import_and_calibration(rack_app, qtbot, tmp_path):
 
 
 @pytest.mark.sil_lifecycle
+def test_water96_action_preserves_other_work(rack_app, qtbot, tmp_path, monkeypatch):
+    from tools.qualification.hil import water96_design
+
+    context, _, errors = rack_app
+    view = context.view
+    model = context.model.experiment_model
+    root = Path(model.experiments_root)
+    assert root.is_relative_to(tmp_path)
+    notices = []
+    monkeypatch.setattr(view, "popup_message", lambda title, text: notices.append((title, text)))
+    button = water96_design.install_water96(view)
+    view.show_well_plate_tab()
+    qtbot.waitUntil(button.isVisible)
+    assert view.well_plate_widget.design_experiment_button.isVisible()
+    assert button.width() >= button.fontMetrics().horizontalAdvance(button.text())
+
+    bad = tmp_path / "invalid.csv"
+    bad.write_text("Well,Water (x)\nA1,1\n", encoding="utf-8")
+    with monkeypatch.context() as patch:
+        patch.setattr(water96_design, "_SOURCE", bad)
+        button.click()
+        assert "96-well" in notices.pop()[1]
+        assert button.isEnabled()
+
+    button.click()
+    # A different draft appears while the import worker is still calculating.
+    model.unsaved_changes = True
+    model.metadata["name"] = "Unsaved work"
+    qtbot.waitUntil(button.isEnabled)
+    assert "empty session" in notices.pop()[1] and model.metadata["name"] == "Unsaved work"
+    assert model.unsaved_changes and not model.experiment_dir_path
+    model.unsaved_changes = False
+    model.initialize_experiment()
+    original = Path(model.experiment_file_path)
+    saved = original.read_bytes()
+    button.click()
+    assert "empty session" in notices.pop()[1]
+    assert Path(model.experiment_file_path) == original and original.read_bytes() == saved
+    assert not (root / "Water96").exists()
+    assert not errors
+
+
+@pytest.mark.sil_lifecycle
 @pytest.mark.parametrize("rack_app", [3.0], indirect=True, ids=["qt"])
-def test_water96_print_pause_and_return(rack_app, qtbot, tmp_path, experiment_model_factory):
+def test_water96_print_pause_and_return(rack_app, qtbot, tmp_path, experiment_model_factory, monkeypatch):
     """Carry the imported plate through the real Qt controls on an isolated simulator."""
     from Machine_FreeRTOS import DISPENSE_COMMAND_TYPES
     from MotionPositionContract import canonicalize_position
     from tools.qualification.hil.array_observer import snapshot
+    from tools.qualification.hil.water96_design import install_water96
     from tools.virtual_workflows.page_drivers import ArrayDriver, CalibrationDialogDriver, RackDriver
 
-    initial = import_water96(rack_app, qtbot, tmp_path)
     context, controls, errors = rack_app
     model, machine, controller = context.model, context.machine, context.controller
     experiment = model.experiment_model
+    root = Path(experiment.experiments_root)
+    assert root.is_relative_to(tmp_path)
+    existing = root / "Water96"
+    existing.mkdir(parents=True)
+    (existing / "experiment_design.json").write_bytes(b"existing design")
+    view = context.view
+    view.show_well_plate_tab()
+    assert view.findChild(QPushButton, "loadWater96Button") is None
+    notices = []
+    monkeypatch.setattr(view, "popup_message", lambda title, text: notices.append((title, text)))
+    button = install_water96(view)
+    qtbot.waitUntil(button.isVisible)
+    assert button.text() == "Load Water96"
+    before = list(machine.command_event_history)
+    qtbot.mouseClick(button, Qt.LeftButton)
+    qtbot.waitUntil(lambda: button.text() == "Water96 loaded" or bool(notices))
+    assert not notices, notices
+    assert not button.isEnabled()
+    assert model.rack_model.gripper_printer_head is None
+    assert before == list(machine.command_event_history)
+    assert Path(experiment.experiment_dir_path) == root / "Water96-2"
+    assert (existing / "experiment_design.json").read_bytes() == b"existing design"
+    button.click()
+    assert not (root / "Water96-3").exists()
+    initial, = _water_plan(experiment, 9, 10).stocks
+    assert not initial.calibration_record_key
+    assert experiment.metadata["replicates"] == 1
+    assert experiment.metadata["final_reaction_volume_nL"] == 90
+    assert experiment.metadata["printed_volume_tolerance_nL"] == 0
     rack = RackDriver(context)
     index = rack.find_slot_for_stock(initial.stock_id)
     assert index == 0  # Operator slot 1
@@ -271,6 +343,14 @@ def test_water96_print_pause_and_return(rack_app, qtbot, tmp_path, experiment_mo
     rack.confirm_and_load(index)
     assert model.rack_model.gripper_printer_head is head
     configure_water(controls, pulse_width_us=1800)
+
+    array = ArrayDriver(context)
+    notices.clear()
+    array.click_with_message_boxes(array.control, [("Start Print Array", QMessageBox.Yes)])
+    assert notices and "Calibrate Printer Head" in notices[-1][1], notices
+    assert controller.get_array_run_state() == "idle"
+    assert not any(event.get("command_type") == "DISPENSE" for event in machine.command_event_history)
+    monkeypatch.setattr(view, "popup_message", lambda *args: None)
 
     # The simulator predicts 18 nL at 1800 us. Applying it halves every planned count.
     calibration = CalibrationDialogDriver(context.app, controls.open_calibration_dialog())
@@ -320,7 +400,6 @@ def test_water96_print_pause_and_return(rack_app, qtbot, tmp_path, experiment_mo
         return saved
 
     machine.command_lifecycle_changed.connect(observe)
-    array = ArrayDriver(context)
     array.start()
     array.wait_until(lambda: errors or len(observed) >= 48, "48th dispense", timeout_seconds=60)
     assert not errors, errors
