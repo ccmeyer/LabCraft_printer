@@ -1,23 +1,24 @@
-"""HIL-9X. Compare the whole slot 1 -> four wells -> slot 1 wire trace."""
+"""The same slot 1 -> four wells -> slot 1 pass through Qt and captured serial."""
 
 import pytest
 
 import Machine_FreeRTOS as mfr
 from hil_rack import HOME, PARK, SEAT, machine, rack_run, report_active_position
-from rack_transfer_helpers import CLOSE, OPEN, PICKUP, xy, z
+from rack_transfer_helpers import CLOSE, OPEN, PICKUP, command_types_since, rack_app, xy, z
 from test_execution_dispense_recovery import _open
 from test_hil_array_fixture import bounds, profile
 from tools.qualification.hil.array_fixture import preview
 from tools.qualification.hil.array_observer import snapshot
 from tools.qualification.hil.tracked import Dispatch
 
+WELLS = ("A1", "B1", "C1", "D1")
 RETURN = [z(500), xy(1000, 1500), xy(8000, 5000), z(8000), xy(5000, 5000),
           OPEN, xy(14000, 5000), CLOSE]
 
 
 def printing(plan):
     assert plan.origin == (8000, 5000, 8000) and plan.fixed_height
-    assert [name for name, _ in plan.mapped] == ["A1", "B1", "C1", "D1"]
+    assert tuple(name for name, _ in plan.mapped) == WELLS
     yield CLOSE
     yield z(500)
     yield xy(1000, 1500)
@@ -42,6 +43,29 @@ def expected_frames(commands, seq=40):
         if not control:
             seq += 1
         yield mfr.build_frame(mfr.CMD_MAP[kind], 0 if control else seq, p1=a, p2=b, p3=c)
+
+
+def check_water_progress(experiment, stock, *, paused_at=None):
+    """Only settled wells have credit, even if the simulator has queued more."""
+    saved = snapshot(experiment)
+    plan, checkpoint, progress = saved.decode()
+    credited = WELLS if paused_at is None else WELLS[:WELLS.index(paused_at) + 1]
+    assert not checkpoint.reviews
+    assert [progress[w]["reagents"][stock]["added_droplets"] for w in WELLS] == [
+        10 if w in credited else 0 for w in WELLS
+    ]
+    if paused_at is None:
+        assert plan.state.value == "completed" and not checkpoint.intents
+    else:
+        assert plan.state.value == "active"
+        assert all(i.well_id not in credited for i in checkpoint.intents)
+    return saved
+
+
+def check_after_return(experiment_model_factory, experiment, saved):
+    assert snapshot(experiment) == saved
+    _, reopened = _open(experiment_model_factory, experiment)
+    assert snapshot(reopened).decode() == saved.decode()
 
 
 def check_credits(run, plan):
@@ -127,6 +151,7 @@ def print_water(run, profile, bounds, *, pauses=None):
         if hold:
             commands.append(("PAUSE", 0, 0, 0))
             assert run.credits[-1][0][0] == well and not run.queue
+            check_water_progress(run.experiment, plan.stock, paused_at=well)
             assert run.wire.writes == list(expected_frames(commands))
             commands.append(("RESUME", 0, 0, 0))
             resume(run, list(expected_frames(commands)), first=remaining.pop(well),
@@ -138,11 +163,7 @@ def print_water(run, profile, bounds, *, pauses=None):
     assert c.get_array_run_state() == "idle"
     run.inventory(True)
     check_credits(run, plan)
-    saved = snapshot(run.experiment)
-    completed, checkpoint, progress = saved.decode()
-    assert completed.state.value == "completed" and not checkpoint.intents and not checkpoint.reviews
-    assert [progress[name]["reagents"][plan.stock]["added_droplets"] for name, _ in plan.mapped] == [10] * 4
-    return saved
+    return check_water_progress(run.experiment, plan.stock)
 
 
 def return_water(run):
@@ -183,9 +204,95 @@ def test_water_round_trip(rack_run, profile, bounds, experiment_model_factory, p
     return_water(run)
     assert run.head.current_volume == pytest.approx(19.6 if predictive else 20.0)
     assert not run.controller.error_occurred_signal.calls
-    assert snapshot(run.experiment) == saved
-    _, reopened = _open(experiment_model_factory, run.experiment)
-    assert snapshot(reopened).decode() == saved.decode()
+    check_after_return(experiment_model_factory, run.experiment, saved)
+
+
+def pause_and_resume(array, well, stock):
+    """Let only the active dispense settle while the operator keeps the array paused."""
+    machine = array.context.machine
+    model = array.context.model
+    queue = machine.command_queue.queue
+
+    def dispensing():
+        return bool(queue) and (
+            queue[0].status == "Executing"
+            and queue[0].command_type == "DISPENSE"
+            and queue[0].kwargs["well_id"] == well
+        )
+
+    array.wait_until(dispensing, f"dispensing {well}")
+    current = queue[0]
+    array.choose_pause_action("Keep Paused")
+    assert machine.state.transport_paused and model.machine_model.paused
+    array.wait_until(lambda: current.status == "Completed", f"credit for {well}")
+    check_water_progress(model.experiment_model, stock, paused_at=well)
+    # Pending work can be accepted, but no move or park may begin before Resume.
+    assert machine.state.print_profile_enabled
+    assert not command_types_since(machine, current.command_number, "executing")
+    array.choose_pause_action("Resume Entire Array")
+    assert not machine.state.transport_paused and not model.machine_model.paused
+
+
+@pytest.mark.parametrize("rack_app", [3.0], indirect=True, ids=["qt"])
+@pytest.mark.parametrize("pauses", [
+    pytest.param(("B1",), id="pause_at_B1"),
+    pytest.param(("D1",), id="pause_before_park"),
+    pytest.param(("A1", "C1"), id="pause_twice"),
+])
+def test_water_pause_in_application(rack_app, experiment_model_factory, pauses):
+    from MotionPositionContract import canonicalize_position
+    from test_array_positioning import calibrated_array
+    from test_execution_two_stock_workflow import _reload
+    from tools.virtual_workflows.page_drivers import ArrayDriver, RackDriver
+
+    context, controls, errors = rack_app
+    machine, controller = context.machine, context.controller
+    _, source, stock = calibrated_array(experiment_model_factory, replicates=4)
+    model, experiment = _reload(lambda: context.model, source)
+    rack = RackDriver(context)
+    index = rack.find_slot_for_stock(stock.stock_id)
+    slot = model.rack_model.slots[index]
+    head = slot.printer_head
+    rack.set_slot_volume(index, 20.0)
+    rack.confirm_and_load(index)
+    controls.configure_print_settings(pulse_width_us=1300, pressure_psi=0.6, frequency_hz=20,
+                                      refuel_pulse_width_us=3000, refuel_pressure_psi=0.3)
+    controls.enable_pressure_regulation(require_refuel=True)
+
+    dispense_positions = []
+
+    def observe(event):
+        if event["event"] == "executing" and event["command_type"] in mfr.DISPENSE_COMMAND_TYPES:
+            dispense_positions.append(model.machine_model.get_current_position_dict_capital())
+
+    machine.command_lifecycle_changed.connect(observe)
+    array = ArrayDriver(context)
+    before = machine.command_queue.command_number
+    array.start()
+    for well in pauses:
+        pause_and_resume(array, well, stock.stock_id)
+    array.wait_until(lambda: controller.get_array_run_state() == "idle" and machine.check_if_all_completed(),
+                     "finished array and park")
+    done = check_water_progress(experiment, stock.stock_id)
+    assert len(dispense_positions) == len(WELLS)
+    assert not machine.state.print_profile_enabled
+    # The saved park waypoint can lie between native steps. Approach it from D1.
+    park = model.location_model.get_location_dict("pause")
+    target = canonicalize_position(dispense_positions[-1], dict(park, Z=park["Z"] - 5000))
+    parked = model.machine_model.get_current_position_dict_capital()
+    assert parked == controller.expected_position == target["canonical_position"]
+
+    rack.unload(index)
+    assert slot.printer_head is head and model.rack_model.gripper_printer_head is None
+    assert not errors, errors
+    assert machine.ser is None
+    assert not command_types_since(machine, before, "canceled")
+    dispenses = [cmd for cmd in machine.command_queue.completed
+                 if cmd.command_type in mfr.DISPENSE_COMMAND_TYPES]
+    assert [(cmd.command_type, cmd.kwargs["well_id"], cmd.param1, cmd.param2) for cmd in dispenses] == [
+        ("DISPENSE", well, 10, 20) for well in WELLS
+    ]
+    check_after_return(experiment_model_factory, experiment, done)
 
 
 def test_retry_after_missing_dock_confirmation(rack_run, profile, bounds):

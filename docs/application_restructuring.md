@@ -370,12 +370,34 @@ Choose the check that can see the failure.
 
 ### Pause and the next dispense
 
-Start with the [two Qt stop paths](../tests/system/test_virtual_workflow_soft_stop_composed.py)
-using `--run-sil-lifecycle`. In the M20 runs, Stop After Well and Pause →
-Finish Current Well and Stop both requested a stop after six completions.
-Each saved the seventh well, dropped one queued intent after confirmed clear,
-stayed at seven while stopped and completed all 24 once after resume. Check
-progress against the selected boundary. The well number can vary.
+For **Keep Paused → Resume Entire Array**, start with the
+[four-well Qt test](../tests/test_hil_rack_array.py). It opens a prepared
+experiment in the app simulator and uses the real Load, Start Array, Pause
+and Unload controls. Run one case from the repository root.
+
+```powershell
+.\tools\run_worktree_tests.ps1 -PytestArgs @(
+    '-q', 'tests/test_hil_rack_array.py::test_water_pause_in_application', '-k', 'pause_at_B1'
+)
+```
+
+To vary the wells, change the `pauses` tuple. Use
+[ArrayDriver.choose_pause_action](../tools/virtual_workflows/page_drivers.py)
+to choose a different action. Wait for the named dispense to start. While
+paused it can finish, but the next movement must wait for Resume. A Pause
+at D1 holds parking even when all four wells have credit.
+
+The [serial rehearsal](../tools/qualification/hil/rehearsals.md#four-well-rehearsal)
+uses the same experiment, well order, saved progress and reload checks.
+Qt can already have later wells in its queue. Check what actually executed.
+The tracked serial path also verifies the Pause and Resume frames and
+the feedback needed before sending the next well.
+
+For **Stop After Well** or **Finish Current Well and Stop**, use the
+[two Qt stop paths](../tests/system/test_virtual_workflow_soft_stop_composed.py)
+with `--run-sil-lifecycle`. These clear queued work after the selected well
+and park. The operator then chooses **Resume Print**. Check the credits at
+the selected boundary and after completing all 24 wells. The stop well can vary.
 
 - [ArrayStop.py](../FreeRTOS-interface/ArrayStop.py) selects eligible dispense
   sequences, pause actions and which later intents a confirmed clear cancels.
@@ -384,9 +406,10 @@ progress against the selected boundary. The well number can vary.
   run state and records credits. The machine writes to the transport.
   Use the [print guards](../tests/test_controller_print_guards.py)
   for failures, including an unconfirmed clear.
-- Ordinary Pause can still settle a receipt. The controller saves the credit
-  and defers planning the next well or park. [OperatorPause.py](../FreeRTOS-interface/OperatorPause.py)
-  checks feedback freshness. For a tracked successor, depth and active
+- On the tracked serial path, Pause can still settle a receipt. The
+  controller saves the credit and defers planning the next well or park.
+  [OperatorPause.py](../FreeRTOS-interface/OperatorPause.py) checks feedback
+  freshness. For a tracked successor, depth and active
   regulation reports must agree on the retired dispense. The machine checks
   the reader, session and receipt before releasing the hold. The controller
   rechecks array identity, plate generation, well and run state before planning.

@@ -117,16 +117,7 @@ def test_composed_soft_stop_can_begin_with_immediate_pause(
     def request_immediate_pause_safe_stop(driver):
         array_button = driver.control
         before = array_button.text()
-        pause_button = driver.view.connection_widget.pause_machine_button
-        dialogs = driver.click_with_message_boxes(
-            pause_button,
-            [
-                (
-                    "Print Array Paused Immediately",
-                    "Finish Current Well and Stop",
-                )
-            ],
-        )
+        dialogs = driver.choose_pause_action("Finish Current Well and Stop")
         driver.wait_until(
             lambda: (
                 driver.context.controller.get_array_run_state() == "stop_requested"

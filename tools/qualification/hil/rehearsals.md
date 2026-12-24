@@ -14,8 +14,19 @@ For other app controls see the
 For connection, recorder or restoration failures use the
 [Water session](../../../docs/hil_10b_water_session.md#add-or-run-one-interruption).
 
-In `test_water_round_trip`, specify the well to pause during and which
-report arrives first after Resume. One row exercises both volume modes.
+For **Keep Paused** and **Resume Entire Array**, use the
+[Qt test](../../../docs/application_restructuring.md#pause-and-the-next-dispense).
+To compare it with the memory-only serial port, run both versions of the
+same pause in one invocation. Both check saved credit during the hold,
+completion and reload after Unload.
+
+```powershell
+.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','tests/test_hil_rack_array.py','-k','pause_twice')
+```
+
+For frame order and feedback, use `test_water_round_trip`. Specify the well
+to pause during and which report arrives first after Resume. One row
+exercises both volume modes.
 
 ```python
 pytest.param({"A1": "regulators", "C1": "queue"}, id="pause_twice"),
@@ -34,7 +45,7 @@ outcome specific to the new action in the test.
 
 ```powershell
 .\tools\run_worktree_tests.ps1 -PytestArgs @(
-    '-q', 'tests/test_hil_rack_array.py', '-k', 'pause_twice or missing_dock_confirmation'
+    '-q', 'tests/test_hil_rack_array.py', '-k', 'missing_dock_confirmation'
 )
 ```
 

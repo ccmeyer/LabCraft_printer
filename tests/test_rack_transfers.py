@@ -13,7 +13,8 @@ from ExecutionResumeStore import load_execution_resume
 from Model import PrinterHead, StockSolution
 from View import RackBox
 from rack_transfer_helpers import (
-    HOME, PARK, PICKUP, SEAT as SLOT, SEQUENCE, install_rack, run_pickup_sequence, update_position, wire_rack_controller,
+    HOME, PARK, PICKUP, SEAT as SLOT, SEQUENCE, command_types_since, install_rack, rack_app,
+    run_pickup_sequence, update_position, wire_rack_controller,
 )
 from test_regulator_motion_recovery import _terminal, _outcome, machine
 from test_array_positioning import launch
@@ -1260,41 +1261,6 @@ def test_rack_review_invalidated_during_prompt(rig):
     assert not t.c.review_rack_transfer(change_session)
     assert t.c.rack_recovery_required()
     assert record.path.read_bytes() == record.token
-
-
-@pytest.fixture
-def rack_app(qapp, tmp_path, monkeypatch):
-    from tests.fakes.fake_qt import workflow_context
-    from tools.sil.session import SimulationSession, SimulationSessionConfigV1
-    from tools.virtual_workflows.page_drivers import MachineControlsDriver
-
-    # Silence informational notices only. Operator decisions use the actual dialogs.
-    monkeypatch.setattr("View.MainWindow.popup_message", lambda *args: None)
-    session = SimulationSession.create(SimulationSessionConfigV1(
-        visible=True, qt_ownership="borrowed", root_policy="retained",
-        session_root=(tmp_path / "rack-recovery").resolve(), artifact_retention="retain",
-        seed=1, speed_multiplier=1000.0,
-    ))
-    try:
-        context = workflow_context(qapp, session.launch())
-        context.model = session.components.model
-        context.machine = session.components.machine
-        context.controller = session.components.controller
-        errors = []
-        context.controller.error_occurred_signal.connect(lambda title, text: errors.append((title, text)))
-        controls = MachineControlsDriver(context)
-        controls.connect()
-        controls.enable_motors()
-        controls.home_motors()
-        assert context.model.machine_model.get_current_position_dict_capital() == context.controller.expected_position == HOME
-        yield context, controls, errors
-    finally:
-        assert session.close()
-
-
-def command_types_since(machine, before, event):
-    return [e["command_type"] for e in machine.command_event_history
-            if e["command_number"] > before and e["event"] == event]
 
 
 def interrupt_pickup(driver, index):

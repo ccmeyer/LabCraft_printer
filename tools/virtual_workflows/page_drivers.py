@@ -3572,6 +3572,13 @@ class ArrayDriver(_QTestSurfaceDriver):
             "queue_drained": True,
         }
 
+    def choose_pause_action(self, action: str) -> list[dict[str, Any]]:
+        """Open the immediate Pause dialog, including when revisiting a held array."""
+        return self.click_with_message_boxes(
+            self.view.connection_widget.pause_machine_button,
+            [("Print Array Paused Immediately", action)],
+        )
+
     def request_soft_stop(self) -> dict[str, Any]:
         """Click the running array control; trigger timing remains journey policy."""
 

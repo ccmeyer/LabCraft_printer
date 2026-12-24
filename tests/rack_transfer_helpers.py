@@ -3,6 +3,8 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
+
 from Machine_FreeRTOS import Machine
 from Model import Model, PrinterHead, RackModel, StockSolution
 from View import PreprogrammedSequencesTab
@@ -28,6 +30,43 @@ def z(height):
 OPEN = ("OPEN_GRIPPER", 0, 0, 0)
 CLOSE = ("CLOSE_GRIPPER", 0, 0, 0)
 PICKUP = [OPEN, xy(14000, 5000), z(8000), xy(5000, 5000), CLOSE, xy(8000, 5000)]
+
+
+@pytest.fixture
+def rack_app(qapp, tmp_path, monkeypatch, request):
+    """Use a slower session only when a test needs to click during a dispense."""
+    from tests.fakes.fake_qt import workflow_context
+    from tools.sil.session import SimulationSession, SimulationSessionConfigV1
+    from tools.virtual_workflows.page_drivers import MachineControlsDriver
+
+    # Silence informational notices only. Operator decisions use the actual dialogs.
+    monkeypatch.setattr("View.MainWindow.popup_message", lambda *args: None)
+    session = SimulationSession.create(SimulationSessionConfigV1(
+        visible=True, qt_ownership="borrowed", root_policy="retained",
+        session_root=(tmp_path / "rack-recovery").resolve(), artifact_retention="retain",
+        seed=1, speed_multiplier=getattr(request, "param", 1000.0),
+    ))
+    try:
+        context = workflow_context(qapp, session.launch())
+        context.model = session.components.model
+        context.machine = session.components.machine
+        context.controller = session.components.controller
+        errors = []
+        context.controller.error_occurred_signal.connect(lambda title, text: errors.append((title, text)))
+        controls = MachineControlsDriver(context)
+        controls.connect()
+        controls.enable_motors()
+        controls.home_motors()
+        homed = context.model.machine_model.get_current_position_dict_capital()
+        assert homed == context.controller.expected_position == HOME
+        yield context, controls, errors
+    finally:
+        assert session.close()
+
+
+def command_types_since(machine, before, event):
+    return [e["command_type"] for e in machine.command_event_history
+            if e["command_number"] > before and e["event"] == event]
 
 
 def install_rack(controller, *, geometry=None):

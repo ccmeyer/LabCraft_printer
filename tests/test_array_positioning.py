@@ -21,11 +21,16 @@ def launch(experiment_model_factory, machine):
     return build_launch(experiment_model_factory, machine, replicates=2)
 
 
-def build_launch(experiment_model_factory, machine, *, replicates):
-    """Share the same calibrated launch setup with the four-well HIL rehearsal."""
+def calibrated_array(experiment_model_factory, *, replicates):
+    """Use the same disposable experiment in Qt and on the memory-only serial port."""
     model, em, _, stock, _ = _prepared_execution(experiment_model_factory, replicates=replicates)
     em.ensure_execution_resume_checkpoint()
     _apply(em, stock, 10.0, pw_us=1300, pressure_psi=0.6)
+    return model, em, stock
+
+
+def build_launch(experiment_model_factory, machine, *, replicates):
+    model, em, stock = calibrated_array(experiment_model_factory, replicates=replicates)
     head = _make_printer_head(stock_id=stock.stock_id)
     head.printer_head_id = "head-" + stock.stock_id
     head.get_printing_mode = lambda: stock.printing_mode
