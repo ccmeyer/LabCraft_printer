@@ -1,13 +1,14 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from PySide6.QtCore import QEvent, QPointF, Qt, QTimer
+from PySide6.QtCore import QEvent, QPointF, Qt
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QCheckBox, QComboBox, QDialog, QLabel, QPushButton, QSpinBox
 
 from Model import WellPlate
 from View import ExperimentDesignDialog, WellSelectionDialog, WellSelectionGridWidget
+from tests.fakes.fake_qt import drive_modal
 
 
 def _mouse_event(event_type, pos, button, buttons=None):
@@ -218,23 +219,7 @@ def test_well_selection_dialog_ok_requires_selection(qapp):
 
 
 def _edit_printable_wells(qapp, dialog, edit):
-    result = None
-
-    def drive_picker():
-        nonlocal result
-        picker = qapp.activeModalWidget()
-        try:
-            assert isinstance(picker, WellSelectionDialog)
-            edit(picker)
-            assert not picker.isVisible()
-            result = picker.result()
-        finally:
-            if isinstance(picker, QDialog) and picker.isVisible():
-                picker.reject()
-
-    QTimer.singleShot(0, drive_picker)
-    ExperimentDesignDialog._on_choose_printable_wells(dialog)
-    return result
+    return drive_modal(qapp, dialog._on_choose_printable_wells, WellSelectionDialog, edit)
 
 
 def test_printable_wells_accept_updates_model_and_summary(qapp):

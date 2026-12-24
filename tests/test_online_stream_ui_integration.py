@@ -5,6 +5,7 @@ import pytest
 from PySide6 import QtCore, QtWidgets
 
 from tests.calibration_test_utils import SignalStub, ensure_calibration_import_stubs
+from tests.fakes.fake_qt import drive_modal
 
 
 ensure_calibration_import_stubs()
@@ -604,32 +605,15 @@ def test_online_stream_toggle_starts_and_stops_via_controller(monkeypatch, qapp)
 
 
 def _click_preflight(qapp, start_button, choice, *, profile_name=None):
-    results = []
+    def choose(dialog):
+        if profile_name is not None:
+            dialog.findChild(QtWidgets.QComboBox).setCurrentText(profile_name)
+        buttons = {button.text(): button for button in dialog.findChildren(QtWidgets.QPushButton)}
+        buttons[choice].click()
 
-    def respond():
-        dialog = qapp.activeModalWidget()
-        try:
-            assert isinstance(dialog, CalibrationModePreflightDialog)
-            if profile_name is not None:
-                dialog.findChild(QtWidgets.QComboBox).setCurrentText(profile_name)
-            buttons = {button.text(): button for button in dialog.findChildren(QtWidgets.QPushButton)}
-            buttons[choice].click()
-            assert not dialog.isVisible()
-            results.append(dialog.result())
-        finally:
-            if dialog is not None and dialog.isVisible():
-                dialog.reject()
-
-    timer = QtCore.QTimer()
-    timer.setSingleShot(True)
-    timer.timeout.connect(respond)
-    timer.start(0)
-    try:
-        start_button.click()
-    finally:
-        timer.stop()
+    result = drive_modal(qapp, start_button.click, CalibrationModePreflightDialog, choose)
     expected = QtWidgets.QDialog.Rejected if choice == "Cancel" else QtWidgets.QDialog.Accepted
-    assert results == [expected]
+    assert result == expected
 
 
 def test_stream_preflight_ok_starts_without_dialog(monkeypatch, qapp):

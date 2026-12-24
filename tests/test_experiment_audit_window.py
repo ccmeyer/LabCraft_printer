@@ -4,14 +4,14 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QDialogButtonBox, QFileDialog, QInputDialog, QPlainTextEdit
 
 import ApplicationComposition
 import View
 from ExperimentAuditReader import ExperimentAuditReader
 from View import AUDIT_TIMELINE_ROW_ROLE, AuditTimelineTableModel, AuditTimelineWindow, MainWindow
-from tests.fakes.fake_qt import workflow_context
+from tests.fakes.fake_qt import drive_modal, workflow_context
 from tools.sil.session import SimulationSession, SimulationSessionConfigV1
 from tools.virtual_workflows.page_drivers import MainWindowDriver
 
@@ -273,33 +273,7 @@ def test_simulated_main_window_audit_workflow(qapp, tmp_path, monkeypatch):
     previous_dialog_setting = qapp.testAttribute(native_dialogs)
 
     def click_with_dialog(button, dialog_type, interact):
-        handled = False
-        errors = []
-
-        def handle_dialog():
-            nonlocal handled
-            dialog = qapp.activeModalWidget()
-            try:
-                assert isinstance(dialog, dialog_type)
-                interact(dialog)
-                assert not dialog.isVisible()
-                handled = True
-            except Exception as error:
-                errors.append(error)
-                if dialog is not None:
-                    dialog.close()
-
-        timer = QTimer()
-        timer.setSingleShot(True)
-        timer.timeout.connect(handle_dialog)
-        timer.start(0)
-        try:
-            driver.click(button)
-        finally:
-            timer.stop()
-        if errors:
-            raise errors[0]
-        assert handled, f"{button.text()} did not open {dialog_type.__name__}"
+        drive_modal(qapp, lambda: driver.click(button), dialog_type, interact)
 
     try:
         qapp.setAttribute(native_dialogs, True)
