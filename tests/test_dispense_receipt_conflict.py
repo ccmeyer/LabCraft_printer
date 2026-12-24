@@ -12,10 +12,10 @@ from ExecutionRecovery import reconcile_review, review_candidate
 from ExecutionRecoveryDialog import ExecutionRecoveryDialog
 from ExecutionResumeStore import load_execution_resume
 from View import ExperimentDesignDialog
-from test_controller_print_guards import _make_controller, _make_printer_head
-from test_execution_dispense_recovery import _fake_controller, _open
-from test_execution_pass_start_cache import _prepared_execution, _preflight_and_prepare
-from test_execution_two_stock_workflow import _apply
+from tracked_array_helpers import prepare_tracked_array, wire_tracked_array
+from test_execution_dispense_recovery import _fake_controller, _open, _stop
+from test_execution_pass_start_cache import _preflight_and_prepare
+from test_execution_two_stock_workflow import _reload
 from test_regulator_motion_recovery import _outcome, _terminal, machine
 
 
@@ -24,52 +24,14 @@ class ArrayTrial:
 
     def __init__(self, factory, board):
         self.factory, self.board = factory, board
-        model, self.em, _, stock, head = _prepared_execution(factory)
-        self.runtime = model
-        if hasattr(model, "rack_model"):
-            head = next(h for h in model.printer_head_manager.get_all_printer_heads()
-                        if not h.is_calibration_chip() and h.get_stock_id() == stock.stock_id)
-        self.em.ensure_execution_resume_checkpoint()
-        _apply(self.em, stock, 10.0)
-        plan = self.em.get_execution_plan_snapshot()
-        self.stock = next(s for s in plan.stocks if s.stock_id == stock.stock_id)
+        self.runtime, self.stock, _ = prepare_tracked_array(factory)
+        self.em = self.runtime.experiment_model
         self.sid = self.stock.stock_id
-        head.printer_head_id = self.stock.printer_head_id
-        _preflight_and_prepare(self.em, head)
-
-        # Use actual well objects and checkpoint writes. Only positioning, the
-        # head and the transport are synthetic. Observe credit at the well.
         self.credits, self.sends = [], []
-        for i, well in enumerate(model.well_plate.get_all_wells_with_reactions()):
-            well.assign_coordinates(10 + i, 20, 30)
-            record = well.record_stock_print
-
-            def credit(sid, count, *, wid=well.well_id, original=record):
-                self.credits.append((wid, sid, count))
-                original(sid, count)
-
-            well.record_stock_print = credit
-
-        printer = _make_printer_head(stock_id=self.sid)
-        printer.printer_head_id = head.printer_head_id
-        ctrl = self.ctrl = _make_controller(well_plate=model.well_plate, printer_head=printer,
-                                            initial_state="running")
-        ctrl.model.experiment_model = self.em
-        ctrl.machine = board
-        ctrl.print_droplets = Controller.print_droplets.__get__(ctrl)
-        ctrl._record_refuel_ejection_event = Mock()
-        ctrl._complete_array_finalize = Mock()
-        ctrl.model.machine_model.get_current_position_dict = Mock(return_value={})
-        ctrl._stream_capture_manager = Mock(return_value=None)
-        ctrl._record_print_array_audit_event = Mock()
-        ctrl._emit_machine_workflow_interrupted = Mock()
-        ctrl._build_connection_loss_debug_bundle_context = Mock(return_value={})
-        board.transport_faulted.connect(lambda report: ctrl.handle_transport_fault(report))
-        board.model = ctrl.model
-        board._transport_capabilities |= mfr.TRANSPORT_CAP_DISPENSE_RESULT
+        ctrl = self.ctrl = wire_tracked_array(
+            self.runtime, board, self.stock, lambda entry: self.credits.append(entry)
+        )
         board._write_frame.side_effect = self._send
-        board.status_updated.connect(lambda s: board.update_command_numbers(
-            s["Current_command"], s["Last_completed"], s["Last_accepted"], s["Last_retired"]))
         assert ctrl._start_array_run_context()
         assert ctrl._fill_array_lookahead(), ctrl.error_occurred_signal.calls
         frame, = self.sends
@@ -217,6 +179,35 @@ def test_matching_receipts_credit_once_on_retirement(trial):
     saved = load_execution_resume(trial.em.execution_resume_file_path)
     assert saved.last_dispense.can_credit and saved.last_dispense.well_id == "A1"
     assert saved.to_dict()["schema_version"] == 2
+
+
+@pytest.mark.parametrize("credited, next_well, count", [(6, "A1", 4), (10, "B1", 10)])
+def test_first_dispatch_after_review_and_reload(
+        experiment_model_factory, machine, credited, next_well, count):
+    model, stock, head = prepare_tracked_array(experiment_model_factory)
+    _stop(model.experiment_model, "A1", stock, 10, counts=(credited,) * 4)
+    saved, em = _open(experiment_model_factory, model.experiment_model)
+    assert Controller.review_interrupted_dispense(_fake_controller(saved), em, lambda _: True)
+
+    # Only a deliberate new pass may send work. Use a new transport session.
+    loaded, em = _reload(experiment_model_factory, em)
+    _preflight_and_prepare(em, head)
+    machine._regulator_session = 456
+    credits = []
+    ctrl = wire_tracked_array(loaded, machine, stock, credits.append)
+    assert not load_execution_resume(em.execution_resume_file_path).intents
+    assert ctrl._start_array_run_context()
+    assert ctrl._fill_array_lookahead(), ctrl.error_occurred_signal.calls
+
+    assert not credits
+    document = load_execution_resume(em.execution_resume_file_path)
+    intent, = document.intents
+    assert (intent.well_id, intent.commanded_droplets) == (next_well, count)
+    assert intent.intent_id != document.reviews[0].intent.intent_id
+    frames = [call.args[0] for call in machine._write_frame.call_args_list
+              if call.args[0][2] == mfr.CMD_MAP["DISPENSE"]]
+    assert frames == [mfr.build_frame(mfr.CMD_MAP["DISPENSE"], intent.command_seq32,
+                                      p1=count, p2=0, p3=456)]
 
 
 def test_valid_partial_review_is_still_available_once(trial):

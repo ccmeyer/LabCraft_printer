@@ -12,12 +12,11 @@ from Controller import Controller
 from tools.qualification.hil import cases
 from tools.qualification.hil.tracked import Dispatch, Snapshot
 from test_authoritative_execution_load import _attach_test_rack
-from test_controller_print_guards import _make_controller, _make_printer_head
+from tracked_array_helpers import prepare_tracked_array, wire_tracked_array
 from test_editable_copy_isolation import _copy, open_editor
 from test_execution_dispense_recovery import _fake_controller, _open
-from test_execution_pass_start_cache import _prepared_execution, _preflight_and_prepare
 from test_execution_recalibration import _commit, _review
-from test_execution_two_stock_workflow import _apply, _files, _reload
+from test_execution_two_stock_workflow import _files, _reload
 from test_regulator_motion_recovery import _outcome, _terminal, machine
 
 
@@ -31,49 +30,16 @@ class ArrayTrial:
 
     def __init__(self, factory, board, **design_options):
         self.factory, self.board = factory, board
-        model, self.em, _, stock, head = _prepared_execution(factory, **design_options)
+        model, self.stock, _ = prepare_tracked_array(factory, **design_options)
         self.experiment_model_owner = model
-        self.em.ensure_execution_resume_checkpoint()
-        _apply(self.em, stock, 10.0)
-        plan = self.em.get_execution_plan_snapshot()
-        self.stock = next(s for s in plan.stocks if s.stock_id == stock.stock_id)
+        self.em = model.experiment_model
         self.sid = self.stock.stock_id
-        head.printer_head_id = self.stock.printer_head_id
-        _preflight_and_prepare(self.em, head)
-
-        # Use actual well objects and checkpoint writes. Only positioning, the
-        # head and the transport are synthetic. Observe credit at the well.
         self.credits, self.sends, self.receipts = [], [], []
-        for i, well in enumerate(model.well_plate.get_all_wells_with_reactions()):
-            well.assign_coordinates(10 + i, 20, 30)
-            record = well.record_stock_print
-
-            def credit(sid, count, *, wid=well.well_id, original=record):
-                self.credits.append((wid, sid, count))
-                original(sid, count)
-
-            well.record_stock_print = credit
-
-        printer = _make_printer_head(stock_id=self.sid)
-        printer.printer_head_id = head.printer_head_id
-        ctrl = self.ctrl = _make_controller(well_plate=model.well_plate, printer_head=printer,
-                                            initial_state="running")
-        ctrl.model.experiment_model = self.em
-        ctrl.machine = board
-        ctrl.print_droplets = Controller.print_droplets.__get__(ctrl)
-        ctrl._record_refuel_ejection_event = Mock()
-        ctrl._complete_array_finalize = Mock()
-        ctrl.model.machine_model.get_current_position_dict = Mock(return_value={})
-        ctrl._stream_capture_manager = Mock(return_value=None)
-        ctrl._record_print_array_audit_event = Mock()
-        ctrl._emit_machine_workflow_interrupted = Mock()
-        ctrl._build_connection_loss_debug_bundle_context = Mock(return_value={})
-        board.transport_faulted.connect(lambda report: ctrl.handle_transport_fault(report))
-        board.model = ctrl.model
-        board._transport_capabilities |= mfr.TRANSPORT_CAP_DISPENSE_RESULT
+        # FourWells installs its recording list during _start. Resolve it at credit time.
+        ctrl = self.ctrl = wire_tracked_array(
+            model, board, self.stock, lambda entry: self.credits.append(entry)
+        )
         board._write_frame.side_effect = self._send
-        board.status_updated.connect(lambda s: board.update_command_numbers(
-            s["Current_command"], s["Last_completed"], s["Last_accepted"], s["Last_retired"]))
         self._start(ctrl, board)
 
     def _start(self, ctrl, board):
