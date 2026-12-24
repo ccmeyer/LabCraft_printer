@@ -965,13 +965,83 @@ def test_print_array_blocks_when_applied_imaging_calibration_missing():
     c.move_to_location.assert_not_called()
 
 
-def test_print_array_allows_missing_applied_calibration_with_explicit_override():
+@pytest.mark.parametrize(
+    ("code", "imaging_override", "settings_override"),
+    [
+        ("stale_design_volume", False, True),
+        ("pulse_width_mismatch", True, False),
+        ("settings_unavailable", True, True),
+        ("invalid_record", True, True),
+    ],
+)
+def test_print_array_override_cannot_cover_another_imaging_failure(
+    code, imaging_override, settings_override
+):
+    c = _make_controller(
+        well_plate=FakeWellPlate([FakeWell("A1", 5)]),
+        printer_head=_make_printer_head(),
+        imaging_guard_ok=False,
+        imaging_guard_message="Imaging preflight failed.",
+        imaging_guard_code=code,
+    )
+
+    Controller.print_array(
+        c,
+        imaging_calibration_override=imaging_override,
+        settings_mismatch_override=settings_override,
+        manual_refuel_check_bypass=True,
+    )
+
+    assert c.error_occurred_signal.calls == [("Error", "Imaging preflight failed.")]
+    c.model.experiment_model.validate_manual_refuel_check_for_print.assert_not_called()
+    c.close_gripper.assert_not_called()
+    c.move_to_location.assert_not_called()
+    c.print_droplets.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("validator", "reason"),
+    [
+        ("validate_applied_imaging_calibration_for_print", "imaging calibration"),
+        ("validate_manual_refuel_check_for_print", "manual refuel check"),
+    ],
+)
+@pytest.mark.parametrize("missing", [True, False], ids=["missing", "invalid"])
+def test_print_array_missing_or_malformed_validation_cannot_be_overridden(
+    validator, reason, missing
+):
+    c = _make_controller(
+        well_plate=FakeWellPlate([FakeWell("A1", 5)]),
+        printer_head=_make_printer_head(),
+    )
+    if missing:
+        delattr(c.model.experiment_model, validator)
+    else:
+        getattr(c.model.experiment_model, validator).return_value = None
+
+    Controller.print_array(
+        c,
+        imaging_calibration_override=True,
+        settings_mismatch_override=True,
+        manual_refuel_check_bypass=True,
+    )
+
+    message = c.error_occurred_signal.calls[0][1]
+    assert reason in message
+    assert ("cannot confirm" if missing else "invalid") in message
+    c.close_gripper.assert_not_called()
+    c.move_to_location.assert_not_called()
+    c.print_droplets.assert_not_called()
+
+
+@pytest.mark.parametrize("code", ["missing_record", "stale_design_volume"])
+def test_print_array_allows_missing_or_stale_calibration_with_explicit_override(code):
     c = _make_controller(
         well_plate=FakeWellPlate([FakeWell("A1", 5)]),
         printer_head=_make_printer_head(),
         imaging_guard_ok=False,
         imaging_guard_message="No applied imaging calibration was found.",
-        imaging_guard_code="missing_record",
+        imaging_guard_code=code,
     )
 
     Controller.print_array(c, imaging_calibration_override=True)
@@ -998,13 +1068,14 @@ def test_print_array_blocks_settings_mismatch_without_override():
     c.move_to_location.assert_not_called()
 
 
-def test_print_array_allows_settings_mismatch_with_explicit_override():
+@pytest.mark.parametrize("code", ["pressure_mismatch", "pulse_width_mismatch"])
+def test_print_array_allows_settings_mismatch_with_explicit_override(code):
     c = _make_controller(
         well_plate=FakeWellPlate([FakeWell("A1", 5)]),
         printer_head=_make_printer_head(),
         imaging_guard_ok=False,
         imaging_guard_message="Print pressure does not match the applied imaging calibration.",
-        imaging_guard_code="pressure_mismatch",
+        imaging_guard_code=code,
         imaging_guard_record={"run_id": "run-2", "pw_us": 1450, "pressure_psi": 1.35},
     )
 
