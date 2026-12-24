@@ -90,9 +90,9 @@ DESIGN_CASE = ExperimentDesignCase(
         assignments=tuple(ExpectedWellAssignment(*row) for row in ASSIGNMENTS),
         stock_well_counts=(
             ExpectedStockWellCount(CAPACITY_STOCK_ID, "B1", 2),
-            ExpectedStockWellCount(WATER_STOCK_ID, "B1", 9),
+            ExpectedStockWellCount(WATER_STOCK_ID, "B1", 8),
             ExpectedStockWellCount(CAPACITY_STOCK_ID, "B2", 2),
-            ExpectedStockWellCount(WATER_STOCK_ID, "B2", 9),
+            ExpectedStockWellCount(WATER_STOCK_ID, "B2", 8),
             ExpectedStockWellCount(CAPACITY_STOCK_ID, "B3", 1),
             ExpectedStockWellCount(WATER_STOCK_ID, "B3", 10),
             ExpectedStockWellCount(CAPACITY_STOCK_ID, "B4", 1),
@@ -118,6 +118,15 @@ DESIGN_CASE = ExperimentDesignCase(
 _COUNT_ROWS = tuple(
     JoinedStockWellCount(row.stock_id, row.well_id, row.target_droplets)
     for row in DESIGN_CASE.expected.stock_well_counts
+)
+
+
+# At 9 nL per calibrated drop, each well needs 11 drops in total.
+_CALIBRATED_ROWS = tuple(
+    replace(row, target_droplets=9)
+    if row.stock_id == WATER_STOCK_ID and row.well_id in ("B1", "B2")
+    else row
+    for row in _COUNT_ROWS
 )
 
 
@@ -201,13 +210,10 @@ COMPACT_CASE = M13CompactInteractionCase(
             4,
         ),
     ),
-    count_oracles=tuple(
-        JoinedCountOracle(checkpoint, _COUNT_ROWS)
-        for checkpoint in (
-            "prepared",
-            "calibrated_zero_progress",
-            "all_stocks_calibrated",
-        )
+    count_oracles=(
+        JoinedCountOracle("prepared", _COUNT_ROWS),
+        JoinedCountOracle("calibrated_zero_progress", _CALIBRATED_ROWS),
+        JoinedCountOracle("all_stocks_calibrated", _CALIBRATED_ROWS),
     ),
     execution_passes=(
         JoinedExecutionPass(1, CAPACITY_STOCK_ID, 4, 6),
@@ -234,6 +240,15 @@ REFINALIZED_DESIGN_CASE = replace(
     experiment=replace(
         DESIGN_CASE.experiment,
         name="sil-m13-compact-randomized-capacity-refinalized",
+    ),
+    expected=replace(
+        DESIGN_CASE.expected,
+        reactions=(
+            ExpectedDesignReaction("R1", 1, (("Capacity A", "0.9"),)),
+            ExpectedDesignReaction("R2", 1, (("Capacity A", "1.8"),)),
+            ExpectedDesignReaction("R3", 2, (("Capacity A", "0.9"),)),
+            ExpectedDesignReaction("R4", 2, (("Capacity A", "1.8"),)),
+        ),
     ),
     reagents=(
         replace(DESIGN_CASE.reagents[0], targets=("0.9", "1.8")),
@@ -274,10 +289,10 @@ def validate_compact_case(case: M13CompactInteractionCase = COMPACT_CASE) -> Non
         raise ValueError("compact qualification budget drifted")
 
 
-EXPECTED_CASE_SHA256 = "46d6c60efd32bf4671c631f80e75bace7312698eaea40d3fa32ef598a682aa25"
-EXPECTED_DESIGN_CASE_SHA256 = "48a35b0b3dde09f480becab480c0bd814ce723a5ba1d182831a9dd22977f723e"
-EXPECTED_REFINALIZED_CASE_SHA256 = "c44570843ef88c6842948c90a87d2e83aff94de2ed4297f5a62214266a096851"
-EXPECTED_REFINALIZED_DESIGN_CASE_SHA256 = "53eb5d4b71deba808363ed9d0494afc6c2ad5af6e6f303d9e1b1538b0269bb01"
+EXPECTED_CASE_SHA256 = "c84498ea081862ee0fb9023903f457584f96eb12b7bb4883c4167aa71b8c7a16"
+EXPECTED_DESIGN_CASE_SHA256 = "e9b2d88e403f93011f19f0bbb5448c29522b2d0297f5c1f1580a07d2e52ab2a9"
+EXPECTED_REFINALIZED_CASE_SHA256 = "49c08f4da3efd0054315e0d2784b5d05f38e5af06622bc17071e2cce77c8b53a"
+EXPECTED_REFINALIZED_DESIGN_CASE_SHA256 = "1ae038e146d5da17c68206edaecf3fd30bce04a2d2ba4c49417f5ddd4ada3795"
 
 validate_compact_case()
 if COMPACT_CASE.sha256() != EXPECTED_CASE_SHA256:

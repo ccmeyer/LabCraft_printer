@@ -3403,6 +3403,17 @@ def experiment_finalization_rejected_no_mutation_assertion(
     )
     expected_wells = list(experiment["selected_well_ids"])
     expected_generated = expected["terminal"] == "capacity_rejected"
+    # Generation must fit all reactions. The driver excludes the one extra
+    # well immediately before Finalize, leaving only the declared wells.
+    selected = configured.get("selected_well_ids") or []
+    selection_exact = selected == expected_wells
+    if expected_generated:
+        selection_exact = (
+            selected[:-1] == expected_wells
+            and len(set(selected)) == len(expected_wells) + 1
+            and sorted(selected) == sorted(configured["well_picker"]["selected_well_ids"])
+            and rejection.get("dialog_before", {}).get("available_well_ids") == expected_wells
+        )
     checks = {
         "terminal_exact": (
             driver_evidence.get("terminal") == expected["terminal"]
@@ -3411,7 +3422,7 @@ def experiment_finalization_rejected_no_mutation_assertion(
         ),
         "configured_controls_exact": (
             configured.get("declared_well_ids") == expected_wells
-            and configured.get("selected_well_ids") == expected_wells
+            and selection_exact
             and configured.get("excluded_well_ids")
             == list(experiment.get("excluded_well_ids") or [])
             and configured.get("random_seed") == experiment["random_seed"]
@@ -3524,11 +3535,66 @@ def editor_prepared_bundle_assertions(
     return _prepared_bundle_results(snapshot, expected_well_ids=expected_well_ids)
 
 
+def _saved_design_reactions(design: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Read the requested additive grid before well shuffling or rounding."""
+    from itertools import product
+    from tools.virtual_workflows.experiment_design_cases import ExpectedDesignReaction
+
+    factors = design["factors"]
+    if any(f["kind"] != "additive" or len(f["options"]) != 1 for f in factors):
+        raise ValueError("The design matrix expects one additive option per factor")
+    axes = [
+        [
+            (factor["name"], format(Decimal(str(value)).normalize(), "f"))
+            for value in factor["options"][0]["targets"]
+        ]
+        for factor in factors
+    ]
+    rows = []
+    for replicate in range(1, int(design["metadata"]["replicates"]) + 1):
+        for targets in product(*axes):
+            rows.append(
+                ExpectedDesignReaction(f"R{len(rows) + 1}", replicate, targets).normalized()
+            )
+    return rows
+
+
+def _projected_design_concentrations(case: Mapping[str, Any]) -> dict[str, dict[str, Decimal]]:
+    """Predict the four-decimal export from the case's literal stock counts."""
+    experiment = case["experiment"]
+    expected = case["expected"]
+    reagents = {row["stock_label"]: row for row in case["reagents"]}
+    stocks = {row["stock_id"]: row for row in expected["stocks"]}
+    final = Decimal(experiment["final_volume_nL"])
+    nonprinted = max(Decimal(0), final - Decimal(experiment["printed_volume_nL"]))
+    volumes = {row["well_id"]: nonprinted for row in expected["assignments"]}
+    amounts = {
+        well: {name: final * Decimal(row["starting_concentration"]) for name, row in reagents.items()}
+        for well in volumes
+    }
+    for row in expected["stock_well_counts"]:
+        well = row["well_id"]
+        stock = stocks[row["stock_id"]]
+        reagent = stock["reagent_name"]
+        # The design matrix uses the 9 nL droplet-mode water preset.
+        fill = stock["role"] == "fill"
+        drop = Decimal("9" if fill else reagents[reagent]["droplet_volume_nL"])
+        volume = drop * row["target_droplets"]
+        volumes[well] += volume
+        if not fill:
+            amounts[well][reagent] += volume * Decimal(stock["concentration"])
+    return {
+        well: {name: round(amount / volumes[well], 4) for name, amount in row.items()}
+        for well, row in amounts.items()
+    }
+
+
 def experiment_design_case_oracle_assertion(
     context: Any,
     *,
     case: Mapping[str, Any],
     driver_evidence: Mapping[str, Any],
+    requested_design: Mapping[str, Any] | None = None,
 ) -> tuple[AssertionResult, Any]:
     """Compare a PREPARED authoritative bundle with independent literal truth."""
 
@@ -3585,59 +3651,36 @@ def experiment_design_case_oracle_assertion(
         )
         for row in projection["stock_well_counts"]
     )
-    reaction_targets = {
-        str(row["reaction_id"]): {
-            str(item["reagent"]): Decimal(str(item["target"]))
-            for item in row["targets"]
+    # The 360-case fixture separately freezes achieved targets. All other
+    # cases specify requested targets and literal counts for projected CSVs.
+    if requested_design is None:
+        requested_design = expected
+        projected = _projected_design_concentrations(case)
+    else:
+        by_id = {row["reaction_id"]: row["targets"] for row in expected["reactions"]}
+        projected = {
+            well: {item["reagent"]: Decimal(item["target"]) for item in by_id[reaction]}
+            for well, reaction in expected_assignments.items()
         }
-        for row in expected["reactions"]
-    }
     observed_concentrations = projection["concentration_rows"]
-    concentration_checks: dict[str, bool] = {}
-    for well_id, reaction_id in expected_assignments.items():
-        row = dict(observed_concentrations.get(well_id) or {})
-        for reagent, target in reaction_targets[reaction_id].items():
-            total = sum(
-                Decimal(str(value or "0"))
-                for stock_id, value in row.items()
-                if stock_id.startswith(f"{reagent}_")
+    units = {row["stock_label"]: row["units"] for row in case["reagents"]}
+    concentration_checks = {}
+    for well, targets in projected.items():
+        row = observed_concentrations.get(well, {})
+        for name, target in targets.items():
+            value = row.get(f"{name}_{units[name]}")
+            concentration_checks[f"{well}:{name}"] = (
+                value not in (None, "") and Decimal(str(value)) == target
             )
-            concentration_checks[f"{well_id}:{reagent}"] = total == target
-    expected_reaction_rows = {
-        str(row["reaction_id"]): dict(row) for row in expected["reactions"]
-    }
 
-    def canonical_decimal(value: Decimal) -> str:
-        if value == 0:
-            return "0"
-        return format(value.normalize(), "f")
+    observed_requests = _saved_design_reactions(snapshot.design)
+    by_reaction = {row["reaction_id"]: row for row in observed_requests}
+    observed_reaction_multiset = [
+        {"replicate": by_reaction[rid]["replicate"], "targets": by_reaction[rid]["targets"]}
+        for rid in observed_assignments.values()
+        if rid in by_reaction
+    ]
 
-    observed_reaction_multiset: list[dict[str, Any]] = []
-    for well_id, reaction_id in sorted(observed_assignments.items()):
-        expected_reaction = expected_reaction_rows.get(reaction_id)
-        if expected_reaction is None:
-            continue
-        concentration_row = dict(observed_concentrations.get(well_id) or {})
-        observed_reaction_multiset.append(
-            {
-                "replicate": int(expected_reaction["replicate"]),
-                "targets": [
-                    {
-                        "reagent": str(target["reagent"]),
-                        "target": canonical_decimal(
-                            sum(
-                                Decimal(str(value or "0"))
-                                for stock_id, value in concentration_row.items()
-                                if stock_id.startswith(
-                                    f"{target['reagent']}_"
-                                )
-                            )
-                        ),
-                    }
-                    for target in expected_reaction["targets"]
-                ],
-            }
-        )
     def canonical_json(value: Any) -> str:
         return json.dumps(
             value, sort_keys=True, separators=(",", ":"), ensure_ascii=False
@@ -3740,7 +3783,8 @@ def experiment_design_case_oracle_assertion(
         "stock_fields_exact": all(stock_checks.values()),
         "assignments_exact": observed_assignments == expected_assignments,
         "reaction_multiset_hash_exact": observed_reaction_multiset_sha256
-        == expected["reaction_multiset_sha256"],
+        == requested_design["reaction_multiset_sha256"],
+        "requested_reactions_exact": observed_requests == requested_design["reactions"],
         "assignment_hash_exact": observed_assignment_sha256
         == expected["assignment_sha256"],
         "excluded_state_exact": observed_excluded_wells
@@ -3805,6 +3849,10 @@ def experiment_design_case_oracle_assertion(
         "observed": projection,
         "stock_checks": stock_checks,
         "concentration_checks": concentration_checks,
+        "expected_projected_concentrations": {
+            well: {name: str(value) for name, value in row.items()}
+            for well, row in projected.items()
+        },
         "observed_reaction_multiset": observed_reaction_multiset,
         "observed_reaction_multiset_sha256": observed_reaction_multiset_sha256,
         "observed_assignment_sha256": observed_assignment_sha256,
@@ -4269,6 +4317,7 @@ def optimizer_360_design_assertion(
     base, snapshot = experiment_design_case_oracle_assertion(
         context,
         case=case.achieved_design_oracle(),
+        requested_design=case.design_case.normalized()["expected"],
         driver_evidence=driver_evidence,
     )
     counts = capture_count_snapshot(context)

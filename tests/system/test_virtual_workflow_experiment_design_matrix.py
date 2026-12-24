@@ -265,6 +265,10 @@ def test_experiment_design_rejected_case_has_exact_no_mutation_evidence(
     assert rejection["terminal"] == terminal
     assert all(rejection["checks"].values())
     boundary = rejection["rejection"]
+    if generated:
+        declared = ["B1", "B2", "B3", "B4"]
+        assert rejection["configured"]["selected_well_ids"] == [*declared, "A1"]
+        assert boundary["dialog_before"]["available_well_ids"] == declared
     assert boundary["warning"]["title"] == title
     combined = " ".join(
         (boundary["warning"]["text"], boundary["status"])

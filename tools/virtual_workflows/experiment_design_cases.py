@@ -810,10 +810,10 @@ EXPERIMENT_DESIGN_CASES: tuple[ExperimentDesignCase, ...] = (
             ),
             stock_well_counts=_multi_counts(
                 (
-                    ("A1", 2, 3, 6), ("A2", 1, 3, 7),
-                    ("A3", 2, 1, 8), ("A4", 1, 3, 7),
-                    ("A5", 2, 1, 8), ("A6", 2, 3, 6),
-                    ("A7", 1, 1, 9), ("A8", 1, 1, 9),
+                    ("A1", 2, 3, 5), ("A2", 1, 3, 6),
+                    ("A3", 2, 1, 7), ("A4", 1, 3, 6),
+                    ("A5", 2, 1, 7), ("A6", 2, 3, 5),
+                    ("A7", 1, 1, 8), ("A8", 1, 1, 8),
                 )
             ),
         ),
@@ -954,8 +954,8 @@ EXPERIMENT_DESIGN_CASES: tuple[ExperimentDesignCase, ...] = (
             ),
             stock_well_counts=(
                 _count(WELL_STOCK_ID, "A1", 1), _count(FILL_STOCK_ID, "A1", 10),
-                _count(WELL_STOCK_ID, "A3", 2), _count(FILL_STOCK_ID, "A3", 9),
-                _count(WELL_STOCK_ID, "A4", 3), _count(FILL_STOCK_ID, "A4", 8),
+                _count(WELL_STOCK_ID, "A3", 2), _count(FILL_STOCK_ID, "A3", 8),
+                _count(WELL_STOCK_ID, "A4", 3), _count(FILL_STOCK_ID, "A4", 7),
             ),
         ),
         coverage_tags=frozenset(
@@ -998,10 +998,10 @@ EXPERIMENT_DESIGN_CASES: tuple[ExperimentDesignCase, ...] = (
             ),
             stock_well_counts=_multi_counts(
                 (
-                    ("A1", 1, 3, 7), ("A2", 2, 3, 6),
-                    ("A3", 2, 1, 8), ("A4", 1, 1, 9),
-                    ("A5", 1, 3, 7), ("A6", 2, 1, 8),
-                    ("A7", 1, 1, 9), ("A8", 2, 3, 6),
+                    ("A1", 1, 3, 6), ("A2", 2, 3, 5),
+                    ("A3", 2, 1, 7), ("A4", 1, 1, 8),
+                    ("A5", 1, 3, 6), ("A6", 2, 1, 7),
+                    ("A7", 1, 1, 8), ("A8", 2, 3, 5),
                 )
             ),
         ),
@@ -1051,9 +1051,9 @@ EXPERIMENT_DESIGN_CASES: tuple[ExperimentDesignCase, ...] = (
             ),
             stock_well_counts=(
                 _count(CAPACITY_STOCK_ID, "B1", 1), _count(FILL_STOCK_ID, "B1", 10),
-                _count(CAPACITY_STOCK_ID, "B2", 2), _count(FILL_STOCK_ID, "B2", 9),
+                _count(CAPACITY_STOCK_ID, "B2", 2), _count(FILL_STOCK_ID, "B2", 8),
                 _count(CAPACITY_STOCK_ID, "B3", 1), _count(FILL_STOCK_ID, "B3", 10),
-                _count(CAPACITY_STOCK_ID, "B4", 2), _count(FILL_STOCK_ID, "B4", 9),
+                _count(CAPACITY_STOCK_ID, "B4", 2), _count(FILL_STOCK_ID, "B4", 8),
             ),
             capacity_required=4,
             capacity_available=4,

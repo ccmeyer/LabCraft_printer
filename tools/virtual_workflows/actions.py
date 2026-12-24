@@ -3921,6 +3921,11 @@ def drive_editor_create_finalize(
                     "apply_requested": bool(dialog._apply_requested),
                     "dirty": bool(dialog._design_optimization_dirty),
                 }
+                if expected_terminal == "capacity_rejected":
+                    dialog_before["available_well_ids"] = [
+                        well for well in dialog.model.get_auto_assignment_included_wells()
+                        if well not in context.model.well_plate.excluded_wells
+                    ]
                 activations: list[bool] = []
                 warning: dict[str, Any] = {
                     "entered": False,

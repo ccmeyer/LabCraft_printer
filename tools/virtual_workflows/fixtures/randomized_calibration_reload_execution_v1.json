@@ -4,9 +4,9 @@
   "source": {
     "matrix_id": "experiment_design_pairwise_v1",
     "case_id": "multi_reagent_seed_4321",
-    "case_sha256": "5d2e7dff0ea9c2e0bcd1e3b218b39280aca57b745834024226fece850f110f51",
-    "catalog_sha256": "49ea5a8bc930035ab239098c3095437acfd8b63764e4b55caeade66f06ae1f9c",
-    "planned_catalog_sha256": "17c879cbe5963ea5ddcbcb8bf298f781784310534db5d91eebd9cb1e7b42d326",
+    "case_sha256": "94c63041bb70d5a739f252d824d666fd973aa69e7749976ca8f07f38c2b1ac0e",
+    "catalog_sha256": "9ebb11eff4dd92c47f99df4ca33cad7fb4fcc2c60b64eadb3d34be32cd8da556",
+    "planned_catalog_sha256": "735d317c09295feb132577014dea00d5db0ededbc3ba971bb894d6a4ec9c07d1",
     "reaction_multiset_sha256": "b189fe1ed4b975953600c7d299fd320be366eda827ceb39f28cf3a3bbc22b696",
     "assignment_sha256": "e264b345bddb83c2aeb12bf6421d83a81d21c8b9f31ff6698780164a1bee82ef",
     "editor_fixture_sha256": "fc2bdf34fa5a7d8a9e851ace7a099aa8e05c61c2d0cd075b620d69937f8bfc45",
@@ -56,14 +56,14 @@
   ],
   "count_oracles": {
     "prepared": [
-      ["Design A_10.00_x", "A1", 2], ["Design B_10.00_x", "A1", 3], ["Water_1.00_--", "A1", 6],
-      ["Design A_10.00_x", "A2", 1], ["Design B_10.00_x", "A2", 3], ["Water_1.00_--", "A2", 7],
-      ["Design A_10.00_x", "A3", 2], ["Design B_10.00_x", "A3", 1], ["Water_1.00_--", "A3", 8],
-      ["Design A_10.00_x", "A4", 1], ["Design B_10.00_x", "A4", 3], ["Water_1.00_--", "A4", 7],
-      ["Design A_10.00_x", "A5", 2], ["Design B_10.00_x", "A5", 1], ["Water_1.00_--", "A5", 8],
-      ["Design A_10.00_x", "A6", 2], ["Design B_10.00_x", "A6", 3], ["Water_1.00_--", "A6", 6],
-      ["Design A_10.00_x", "A7", 1], ["Design B_10.00_x", "A7", 1], ["Water_1.00_--", "A7", 9],
-      ["Design A_10.00_x", "A8", 1], ["Design B_10.00_x", "A8", 1], ["Water_1.00_--", "A8", 9]
+      ["Design A_10.00_x", "A1", 2], ["Design B_10.00_x", "A1", 3], ["Water_1.00_--", "A1", 5],
+      ["Design A_10.00_x", "A2", 1], ["Design B_10.00_x", "A2", 3], ["Water_1.00_--", "A2", 6],
+      ["Design A_10.00_x", "A3", 2], ["Design B_10.00_x", "A3", 1], ["Water_1.00_--", "A3", 7],
+      ["Design A_10.00_x", "A4", 1], ["Design B_10.00_x", "A4", 3], ["Water_1.00_--", "A4", 6],
+      ["Design A_10.00_x", "A5", 2], ["Design B_10.00_x", "A5", 1], ["Water_1.00_--", "A5", 7],
+      ["Design A_10.00_x", "A6", 2], ["Design B_10.00_x", "A6", 3], ["Water_1.00_--", "A6", 5],
+      ["Design A_10.00_x", "A7", 1], ["Design B_10.00_x", "A7", 1], ["Water_1.00_--", "A7", 8],
+      ["Design A_10.00_x", "A8", 1], ["Design B_10.00_x", "A8", 1], ["Water_1.00_--", "A8", 8]
     ],
     "calibrated_zero_progress": [
       ["Design A_10.00_x", "A1", 1], ["Design B_10.00_x", "A1", 3], ["Water_1.00_--", "A1", 6],

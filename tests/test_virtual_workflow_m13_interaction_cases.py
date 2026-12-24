@@ -51,6 +51,10 @@ def test_compact_calibration_and_qualification_contracts_are_exact():
         ("Capacity A_10.00_x", 1300, "9"),
         ("Water_1.00_--", 1300, "9"),
     ]
+    assert [
+        [row.target_droplets for row in oracle.rows if row.stock_id == "Water_1.00_--"]
+        for oracle in COMPACT_CASE.count_oracles
+    ] == [[8, 8, 10, 10], [9, 9, 10, 10], [9, 9, 10, 10]]
     assert COMPACT_CASE.qualification.action_cap == 80
     assert COMPACT_CASE.qualification.required_screenshots == (
         "prepared",
@@ -64,7 +68,9 @@ def test_compact_calibration_and_qualification_contracts_are_exact():
 def test_refinalization_changes_reagent_input_but_preserves_literal_outcome():
     assert DESIGN_CASE.reagents[0].targets == ("1", "2")
     assert REFINALIZED_DESIGN_CASE.reagents[0].targets == ("0.9", "1.8")
-    assert REFINALIZED_DESIGN_CASE.expected == DESIGN_CASE.expected
+    refinalized = REFINALIZED_DESIGN_CASE.expected
+    assert [row.targets[0][1] for row in refinalized.reactions] == ["0.9", "1.8"] * 2
+    assert refinalized == replace(DESIGN_CASE.expected, reactions=refinalized.reactions)
     assert REFINALIZED_COMPACT_CASE.execution_passes == COMPACT_CASE.execution_passes
     assert REFINALIZED_COMPACT_CASE.terminal == COMPACT_CASE.terminal
 

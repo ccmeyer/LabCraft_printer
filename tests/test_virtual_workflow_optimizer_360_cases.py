@@ -39,13 +39,13 @@ from tools.virtual_workflows.optimizer_360_cases import (
 
 
 MILESTONE_10_CATALOG_SHA256 = (
-    "17c879cbe5963ea5ddcbcb8bf298f781784310534db5d91eebd9cb1e7b42d326"
+    "735d317c09295feb132577014dea00d5db0ededbc3ba971bb894d6a4ec9c07d1"
 )
 MILESTONE_11_CASE_SHA256 = (
-    "4a9e3d83ba9ba2c4c893e4abf371462e7ed1fc0766d85c2fe496956368861e43"
+    "fdfdffc5157decf3a97154662c7befb5b7658f3eb9e5e4ede04e522f6a6add3a"
 )
 MILESTONE_11_FIXTURE_SHA256 = (
-    "76c8ce11c8df4adbb155d9ea37cf7ec2516d54970971405d930290a9809577f1"
+    "51d2db910a37ac78edd3ce05014b6841cea21f0e9d779950f526f267cd4b57dd"
 )
 
 

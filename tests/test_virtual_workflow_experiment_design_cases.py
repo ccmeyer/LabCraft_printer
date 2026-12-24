@@ -45,7 +45,7 @@ EXPECTED_CASE_SHA256 = {
         "b0deaaf5af7b4391d3cc92de2b03b7729ba3ea6abf7b22d122f78b9ef347c033"
     ),
     "multi_reagent_seed_4321": (
-        "5d2e7dff0ea9c2e0bcd1e3b218b39280aca57b745834024226fece850f110f51"
+        "94c63041bb70d5a739f252d824d666fd973aa69e7749976ca8f07f38c2b1ac0e"
     ),
     "one_stock_feasible": (
         "30ee17fcd869f6c3989d39b50d7e484ed8de233e5af6fc1f2c47cfac40230e17"
@@ -54,13 +54,13 @@ EXPECTED_CASE_SHA256 = {
         "be49593fd1cf20fdce550fe350d6eca5b37c275a5c5373e69c616cc89def5c96"
     ),
     "custom_wells_with_exclusions": (
-        "d7226b2e801489066516b46206274706a85749c4a73cfdfa4cc3df289f4391cf"
+        "dcb2864d606edf870ce820476e8fe6e34752eb04e73c0ec0ce5b7371b4d6bb88"
     ),
     "multi_reagent_seed_1234": (
-        "795a80c456f8af02e1b759a95de96994cd8dc6fbb4a8ed640fe0ee2f7b385f29"
+        "a30c30ed1f5b9c40a64ebeed9eec4ed062532a1e9627e69e60d1711860ce9df4"
     ),
     "exact_custom_capacity": (
-        "ddb0b20ba5722ce748fde01e17d589036d0d88b3117ae78130101f7bad7cc551"
+        "e3b5ce872232b7571bd655c5a226012a8737a1d695123b961661b8884e746d8c"
     ),
     "capacity_plus_one_rejected": (
         "16af7c74a8e4d5840e24317b20996a1bc511a1d26641e5e4a5dce10b31fca21a"
@@ -70,13 +70,13 @@ EXPECTED_CASE_SHA256 = {
     ),
 }
 EXPECTED_PLANNED_CATALOG_SHA256 = (
-    "17c879cbe5963ea5ddcbcb8bf298f781784310534db5d91eebd9cb1e7b42d326"
+    "735d317c09295feb132577014dea00d5db0ededbc3ba971bb894d6a4ec9c07d1"
 )
 EXPECTED_TEST_LOCAL_DEFINITION_SHA256 = (
-    "aa58a764c644a69a37d3c7c4aa9ce788d43bb10bee25da606305d3bcb010cbc9"
+    "0893eacc472e736ac5fe71b7b709ca9569ad63bcc3ae944752ceecede9c451cc"
 )
 EXPECTED_TEST_LOCAL_PLAN_SHA256 = (
-    "71f416313e0e915c03e25abb92fffa7f2b80543ef12b3238d3f320894210081c"
+    "bdf4d2ed46dfe69d1e3e39fa3c903cd27408ff43d1d2fddace485d01fd7f9bfb"
 )
 
 
@@ -241,19 +241,19 @@ def test_executable_prefix_and_editor_projection_are_additive_and_exact():
         row.target_droplets
         for row in cases[4].expected.stock_well_counts
         if row.stock_id == "Water_1.00_--"
-    ] == [10, 9, 8]
+    ] == [10, 8, 7]
     assert seed_1234["experiment"]["random_seed"] == 1234
     assert seed_1234["experiment"]["randomize_assignments"] is True
     assert [
         row.target_droplets
         for row in cases[5].expected.stock_well_counts
         if row.stock_id == "Water_1.00_--"
-    ] == [7, 6, 8, 9, 7, 8, 9, 6]
+    ] == [6, 5, 7, 8, 6, 7, 8, 5]
     assert [
         row.target_droplets
         for row in cases[6].expected.stock_well_counts
         if row.stock_id == "Water_1.00_--"
-    ] == [10, 9, 10, 9]
+    ] == [10, 8, 10, 8]
     assert exact_capacity["expected"]["terminal"] == "prepared"
     assert capacity_rejected["expected"] == {
         **cases[7].expected.normalized(),

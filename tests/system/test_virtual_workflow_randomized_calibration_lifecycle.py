@@ -94,7 +94,8 @@ def test_real_randomized_calibration_reload_lifecycle_reconciles_terminal_counts
             row["application_session_id"]
             for row in rotation["application_sessions"]
         }) == 2
-        assert rotation["loaded"]["resume_present"] is False
+        assert rotation["checks"]["clean_resume_preserved"] is True
+        assert rotation["loaded"]["resume_present"] is True
         assert rotation["activated"]["resume_present"] is True
         assert rotation["activated"]["total_added_droplets"] == 0
         remaining = lifecycle["remaining_calibrations"]
