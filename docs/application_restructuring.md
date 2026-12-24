@@ -229,7 +229,7 @@ Add a check only for evidence the Qt test cannot provide.
 | --- | --- |
 | Did a deliberate Home send the right frames and preserve saved work? | [test_clear_cannot_prove_withdrawal](../tests/test_hil_rack_interruptions.py) interrupts pickup or return. It checks writes to a memory-only serial port and zero or four credits after reload. A verified live load can keep its assignment. |
 | What if the same head ID is reloaded with unknown contents? | [test_real_saved_plan_reloaded_head_is_return_only](../tests/test_rack_transfers.py) checks that Print stays blocked, Cancel writes nothing and a separate return preserves the checkpoint. |
-| Are all commands and saved wells correct through a complete pass? | [test_water_round_trip](../tests/test_hil_rack_array.py) compares frames and replays the four saved credits, with and without Pause. |
+| Are all commands and saved wells correct through a complete pass? | [test_water_round_trip](../tests/test_hil_rack_array.py) compares frames and replays the four saved credits. [Vary the pause and feedback order or retry a refused print](../tools/qualification/hil/rehearsals.md#four-well-rehearsal). |
 
 For a single transfer with a fake serial port use [`rig`](../tests/test_rack_transfers.py).
 Use `rack_run` from [hil_rack.py](../tests/hil_rack.py) for a four-well pass,

@@ -5,6 +5,37 @@ Simulated grants and receipts never authorize a bench action.
 
 ## Four-well rehearsal
 
+To vary an operator action, start in [test_hil_rack_array.py](../../../tests/test_hil_rack_array.py).
+The real slot callback and Print Array controller use a memory-only serial
+port and disposable progress files. For visible dialogs use the
+[Qt workflows](../../../docs/sil_virtual_workflow_operator_runbook.md#choosing-a-manual-lane).
+For connection, recorder or restoration failures use the
+[Water session](../../../docs/hil_10b_water_session.md#add-or-run-one-interruption).
+
+In `test_water_round_trip`, specify the well to pause during and which
+report arrives first after Resume. One row exercises both volume modes.
+
+```python
+pytest.param({"A1": "regulators", "C1": "queue"}, id="pause_twice"),
+```
+
+The next well waits for fresh queue depth and regulator activity from
+the same completed dispense. After D1 a fresh unpaused report can release
+parking. The test checks the actual frames, saved credits and reloaded
+experiment. These choices apply only to this offline rehearsal.
+
+For a different sequence, see `test_retry_after_missing_dock_confirmation`.
+It calls `load_water`, requests a print without dock confirmation and checks
+the refusal, unchanged commands and saved work. Then `print_water` confirms
+the dock and prints, and `return_water` verifies the return. Keep the
+outcome specific to the new action in the test.
+
+```powershell
+.\tools\run_worktree_tests.ps1 -PytestArgs @(
+    '-q', 'tests/test_hil_rack_array.py', '-k', 'pause_twice or missing_dock_confirmation'
+)
+```
+
 [HIL-9W](../../../docs/hil_9w_array_integration.md) integrates the
 [Pause](../../../docs/hil_9t_four_wells.md) and
 [positioning](../../../docs/hil_9u_array_fixture.md) corrections. The

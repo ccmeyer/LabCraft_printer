@@ -47,8 +47,7 @@ def printing(plan):
     yield z(5000)
 
 
-def expected_frames(commands):
-    seq = 40
+def expected_frames(commands, seq=40):
     for kind, a, b, c in commands:
         control = kind in ("PAUSE", "RESUME")
         if not control:
@@ -69,19 +68,10 @@ def check_credits(run, plan):
         assert result.observed.added == 10 and result.observed.completion_credits == 1
 
 
-@pytest.mark.parametrize("predictive", [False, True], ids=["imaging_only", "volume_tracking"])
-@pytest.mark.parametrize("pause", [False, True], ids=["normal", "pause_at_B1"])
-def test_water_round_trip(rack_run, profile, bounds, experiment_model_factory, pause, predictive):
-    run = rack_run
-    c = run.controller
-    if pause:
-        run.board.reader = mfr.SerialReader(run.board.ser)
-        run.report()
-    # The app tracks remaining volume only with a separate predictive
-    # calibration. These disposable placeholders are never used for tuning.
-    if predictive:
-        run.head.set_calibration_data(1.0, 0.0, 10.0, object(), object(), 1300)
-    assert run.head.check_calibration_complete() == predictive
+def load_water(run):
+    # Stamp mock status with a single reader generation from pickup to return.
+    run.board.reader = mfr.SerialReader(run.board.ser)
+    run.report()
     initial = snapshot(run.experiment)
     run.inventory(False)
     assert run.rack.slots[0].confirmed and not run.head.is_calibration_chip()
@@ -98,7 +88,38 @@ def test_water_round_trip(rack_run, profile, bounds, experiment_model_factory, p
     assert run.wire.writes == list(expected_frames(PICKUP))
     assert initial == snapshot(run.experiment)
 
-    # Separate UI decisions. A pickup cannot implicitly start a print.
+
+def resume(run, expected, *, first, final_well):
+    """Exercise the two status halves independently at each Resume."""
+    saved = snapshot(run.experiment)
+    assert run.controller.resume_commands()
+    run.board.pump_send_queue()
+    assert run.wire.writes == expected and not run.queue
+    assert snapshot(run.experiment) == saved
+
+    def queue():
+        run.report(Transport_paused=0, Pause_watermark_reached=0)
+
+    def regulators():
+        report_active_position(run.board, run.last, run.position)
+
+    first_report, second_report = {"queue": (queue, regulators), "regulators": (regulators, queue)}[first]
+    first_report()
+    # Parking needs fresh unpaused status. Another well also needs an empty
+    # queue and active regulators, which arrive in separate reports.
+    if final_well:
+        following = run.sent[len(expected):]
+        assert following and following[0] == "DISABLE_PRINT_PROFILE"
+        return
+    assert run.wire.writes == expected and not run.queue
+    assert snapshot(run.experiment) == saved
+    second_report()
+
+
+def print_water(run, profile, bounds, *, pauses=None):
+    """Confirm the dock and print. Map each paused well to the first report after Resume."""
+    remaining = dict(pauses or {})
+    c = run.controller
     plan = preview(c, profile, bounds)
     assert plan.head == run.head.printer_head_id
     c.print_array(evap_plate_dock_confirmed=True)
@@ -106,23 +127,22 @@ def test_water_round_trip(rack_run, profile, bounds, experiment_model_factory, p
     commands = PICKUP.copy()
     for command in printing(plan):
         kind = command[0]
-        hold = pause and kind == "DISPENSE" and len(run.credits) == 1
+        hold = False
         if kind == "DISPENSE":
-            assert tuple(run.position[a] for a in "XYZ") == plan.mapped[len(run.credits)][1]
+            well, target = plan.mapped[len(run.credits)]
+            assert tuple(run.position[a] for a in "XYZ") == target
+            hold = well in remaining
         assert run.experiment.get_execution_plan_snapshot().state.value == "active"
         assert run.retire(pause=hold, duplicate=kind == "DISPENSE") == kind
         commands.append(command)
         if hold:
             commands.append(("PAUSE", 0, 0, 0))
-            assert len(run.credits) == 2 and not run.queue
+            assert run.credits[-1][0][0] == well and not run.queue
             assert run.wire.writes == list(expected_frames(commands))
-            assert c.resume_commands()
-            run.board.pump_send_queue()
             commands.append(("RESUME", 0, 0, 0))
-            assert run.wire.writes == list(expected_frames(commands))
-            run.report(Transport_paused=0, Pause_watermark_reached=0)
-            assert run.wire.writes == list(expected_frames(commands)) and not run.queue
-            report_active_position(run.board, run.last, run.position)
+            resume(run, list(expected_frames(commands)), first=remaining.pop(well),
+                   final_well=well == plan.mapped[-1][0])
+    assert not remaining, f"Requested pauses never reached: {list(remaining)}"
     run.drain()
     assert run.wire.writes == list(expected_frames(commands))
     assert run.position == c.expected_position == run.mm.get_current_position_dict() == PARK
@@ -133,7 +153,12 @@ def test_water_round_trip(rack_run, profile, bounds, experiment_model_factory, p
     completed, checkpoint, progress = saved.decode()
     assert completed.state.value == "completed" and not checkpoint.intents and not checkpoint.reviews
     assert [progress[name]["reagents"][plan.stock]["added_droplets"] for name, _ in plan.mapped] == [10] * 4
+    return saved
 
+
+def return_water(run):
+    c = run.controller
+    before, last = len(run.wire.writes), run.last
     run.click()
     assert run.rack.gripper_printer_head is run.head
     for kind, *_ in RETURN:
@@ -141,18 +166,55 @@ def test_water_round_trip(rack_run, profile, bounds, experiment_model_factory, p
         assert run.pending.is_file()
     run.drain()
     assert not run.pending.exists()
-    assert run.wire.writes == list(expected_frames(commands + RETURN))
+    assert run.wire.writes[before:] == list(expected_frames(RETURN, seq=last))
     assert run.transfers == [(45, SEAT, run.head), (71, SEAT, None)]
     assert run.grips[2:] == [("CLOSE_GRIPPER", dict(SEAT, X=8000)), ("OPEN_GRIPPER", SEAT),
                              ("CLOSE_GRIPPER", dict(SEAT, X=14000))]
     run.inventory(False)
     assert run.position == c.expected_position == run.mm.get_current_position_dict() == dict(SEAT, X=14000)
     assert all(s.printer_head is None for s in run.rack.slots[1:])
+
+
+@pytest.mark.parametrize("predictive", [False, True], ids=["imaging_only", "volume_tracking"])
+@pytest.mark.parametrize("pauses", [
+    pytest.param({}, id="normal"),
+    pytest.param({"B1": "queue"}, id="pause_at_B1"),
+    pytest.param({"D1": "queue"}, id="pause_before_park"),
+    pytest.param({"A1": "regulators", "C1": "queue"}, id="pause_twice"),
+])
+def test_water_round_trip(rack_run, profile, bounds, experiment_model_factory, pauses, predictive):
+    run = rack_run
+    # The app tracks remaining volume only with a separate predictive
+    # calibration. These disposable placeholders are never used for tuning.
+    if predictive:
+        run.head.set_calibration_data(1.0, 0.0, 10.0, object(), object(), 1300)
+    assert run.head.check_calibration_complete() == predictive
+    load_water(run)
+    saved = print_water(run, profile, bounds, pauses=pauses)
+    return_water(run)
     assert run.head.current_volume == pytest.approx(19.6 if predictive else 20.0)
-    assert not c.error_occurred_signal.calls
+    assert not run.controller.error_occurred_signal.calls
     assert snapshot(run.experiment) == saved
     _, reopened = _open(experiment_model_factory, run.experiment)
     assert snapshot(reopened).decode() == saved.decode()
+
+
+def test_retry_after_missing_dock_confirmation(rack_run, profile, bounds):
+    run = rack_run
+    load_water(run)
+    loaded, saved = run.sent, snapshot(run.experiment)
+
+    run.controller.print_array(evap_plate_dock_confirmed=False)
+    assert run.sent == loaded and not run.queue
+    assert not run.credits and snapshot(run.experiment) == saved
+    run.inventory(True)
+    errors = run.controller.error_occurred_signal.calls
+    assert [title for title, _ in errors] == ["Evaporation Plate Dock Check Required"]
+
+    # Only a new request with confirmation may start this pass.
+    completed = print_water(run, profile, bounds)
+    return_water(run)
+    assert len(errors) == 1 and snapshot(run.experiment) == completed
 
 
 def test_queued_imager_control(rack_run):
