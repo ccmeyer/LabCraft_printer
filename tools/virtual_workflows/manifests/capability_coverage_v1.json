@@ -161,7 +161,11 @@
       "required_verification_layers": ["host_sil"],
       "active_scenario_ids": ["experiment_editor_prestart_rename_refinalize_v1"],
       "required_assertion_ids": ["experiment.prepared_design_refinalize", "experiment.refinalized_bundle_valid", "experiment.prepared_reload_ready", "experiment.runtime_assignments_match", "experiment.key_files_consistent"],
-      "related_source_areas": ["FreeRTOS-interface/View.py", "FreeRTOS-interface/Model.py", "FreeRTOS-interface/well_selection.py", "FreeRTOS-interface/experiment_design_inputs.py", "FreeRTOS-interface/StockPlanningInputs.py"],
+      "related_source_areas": [
+        "FreeRTOS-interface/View.py", "FreeRTOS-interface/Model.py", "FreeRTOS-interface/well_selection.py",
+        "FreeRTOS-interface/experiment_design_inputs.py", "FreeRTOS-interface/experiment_optimization_results.py",
+        "FreeRTOS-interface/StockPlanningInputs.py"
+      ],
       "limitations": ["Coverage exercises replicate, well-selection, volume, reagent-target, reagent-mode, fill-mode, and name changes before any execution progress."],
       "max_evidence_age_days": 2
     },
@@ -281,7 +285,12 @@
       "required_verification_layers": ["host_sil"],
       "active_scenario_ids": ["print_array_mixed_mode_24x2_v1"],
       "required_assertion_ids": ["execution.mixed_mode_calibrations_valid", "execution.stream_manual_refuel_passed", "execution.stock_pass_boundaries_valid", "execution.terminal_bundle_valid"],
-      "related_source_areas": ["FreeRTOS-interface/StockSolutions.py", "FreeRTOS-interface/PrintingModes.py", "FreeRTOS-interface/experiment_task_list.py", "FreeRTOS-interface/CalibrationClasses/ManualRefuelCheck.py", "tools/virtual_workflows/journey_phases.py", "tools/virtual_workflows/page_drivers.py", "tests/system/test_virtual_workflow_mixed_mode_composed.py"],
+      "related_source_areas": [
+        "FreeRTOS-interface/StockSolutions.py", "FreeRTOS-interface/PrintingModes.py",
+        "FreeRTOS-interface/experiment_task_list.py", "FreeRTOS-interface/CalibrationClasses/ManualRefuelCheck.py",
+        "FreeRTOS-interface/PrintHeadPreflight.py", "tools/virtual_workflows/journey_phases.py",
+        "tools/virtual_workflows/page_drivers.py", "tests/system/test_virtual_workflow_mixed_mode_composed.py"
+      ],
       "limitations": ["Coverage drives the application-facing simulator and records synthetic operator judgment; it does not validate physical stream flow, refueling, pressure response, or droplet output."],
       "max_evidence_age_days": 2
     },
@@ -317,7 +326,7 @@
       "required_verification_layers": ["contract", "host_sil"],
       "active_scenario_ids": ["resolution_first_single_stock_terminal_v1"],
       "required_assertion_ids": ["experiment.resolution_first_design_exact", "execution.randomized_calibration_terminal_exact"],
-      "related_source_areas": ["tools/virtual_workflows/resolution_stock_cases.py", "tools/virtual_workflows/journeys.py", "tools/virtual_workflows/assertions.py"],
+      "related_source_areas": ["FreeRTOS-interface/StockPlanScoring.py", "tools/virtual_workflows/resolution_stock_cases.py", "tools/virtual_workflows/journeys.py", "tools/virtual_workflows/assertions.py"],
       "limitations": ["The scenario verifies application-side optimization, calibration, persistence, and simulated DISPENSE semantics only."],
       "max_evidence_age_days": 2
     },
@@ -357,6 +366,7 @@
         "FreeRTOS-interface/DesignSize.py", "FreeRTOS-interface/ExperimentImport.py", "FreeRTOS-interface/PrintingModes.py",
         "FreeRTOS-interface/experiment_import_wizard.py", "FreeRTOS-interface/experiment_design_inputs.py",
         "FreeRTOS-interface/optimization_ui.py", "FreeRTOS-interface/StockPlanningInputs.py",
+        "FreeRTOS-interface/experiment_optimization_results.py", "FreeRTOS-interface/StockPlanScoring.py",
         "tools/virtual_workflows/actions.py", "tools/virtual_workflows/page_drivers.py", "tools/virtual_workflows/assertions.py"
       ],
       "limitations": ["The compact tracked CSV proves preview, reuse, finalization, and inactive reload; terminal execution is covered by the paired-stock lifecycle."],
