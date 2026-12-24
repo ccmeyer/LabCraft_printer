@@ -3308,6 +3308,7 @@ DIRECT_GANTRY_COMMAND_NAMES = {
 }
 
 DISPENSE_COMMAND_TYPES = frozenset({"DISPENSE", "DISPENSE_PRINT", "DISPENSE_REFUEL"})
+FULL_HOME_STEPS = ("HOME_Z", "HOME_XY", "HOME_PR_BOTH")
 RACK_STEPS = frozenset({"ABSOLUTE_X", "ABSOLUTE_Y", "ABSOLUTE_XY", "ABSOLUTE_Z",
                        "OPEN_GRIPPER", "CLOSE_GRIPPER"})
 RACK_CONFLICTS = RACK_STEPS | DISPENSE_COMMAND_TYPES | {
@@ -8376,6 +8377,7 @@ class Machine(QObject):
         manual=False,
         trace_metadata=None,
         _xy_rehome_authorized=False,
+        _home_batch=None,
     ):
         """Add a command to the queue."""
         rack = self._rack_transfer
@@ -8418,13 +8420,12 @@ class Machine(QObject):
             return False
         blocked_reason = getattr(self, "_command_queue_blocked_reason", None)
         recovery_state = self.get_xy_motion_recovery_state()
-        recovery_types = ("HOME_Z", "HOME_XY", "HOME_PR_BOTH")
         recovery_authorized = bool(
             _xy_rehome_authorized
             and getattr(self, "_xy_rehome_batch_queuing", False)
             and recovery_state == "home_required"
-            and int(getattr(self, "_xy_rehome_batch_index", 0)) < len(recovery_types)
-            and command_type == recovery_types[int(self._xy_rehome_batch_index)]
+            and int(getattr(self, "_xy_rehome_batch_index", 0)) < len(FULL_HOME_STEPS)
+            and command_type == FULL_HOME_STEPS[int(self._xy_rehome_batch_index)]
         )
         reviewed_xy = (rack and rack.homing and rack.xy_recovery and recovery_state == "home_required"
                        and blocked_reason == "xy_rehome_required")
@@ -8455,6 +8456,10 @@ class Machine(QObject):
             self.error_occurred.emit(message)
             return False
         target = rack.staged if rack else self.command_queue
+        if _home_batch is not None:
+            if rack or command_type not in FULL_HOME_STEPS:
+                return False
+            target = _home_batch
         command = target.add_command(
             command_type,
             param1,
@@ -8464,7 +8469,7 @@ class Machine(QObject):
             kwargs,
             trace_metadata=trace_metadata,
         )
-        if rack:
+        if rack or _home_batch is not None:
             return command
         if recovery_authorized:
             self._xy_rehome_batch_index += 1
@@ -10103,10 +10108,28 @@ class Machine(QObject):
 
         if handler is None:
             handler = self.home_motor_handler
-        self.add_command_to_queue('HOME_Z',10000,1000,1000,handler=None,kwargs=kwargs,manual=manual)
-        self.add_command_to_queue('HOME_XY',10000,1000,1000,handler=None,kwargs=kwargs,manual=manual)
-        self.add_command_to_queue('HOME_PR_BOTH',10000,1000,1000,handler=handler,kwargs=kwargs,manual=manual)
-
+        # Admit the entire Home before the first command can be sent. A refused
+        # axis must neither leave a queued prefix nor run the success handler.
+        queue = self.command_queue
+        staged = CommandQueue()
+        start = queue.command_number
+        staged.command_number = start
+        for step in FULL_HOME_STEPS:
+            if not self.add_command_to_queue(
+                step, 10000, 1000, 1000, handler=handler if step == "HOME_PR_BOTH" else None,
+                kwargs=kwargs, manual=manual, _home_batch=staged,
+            ):
+                return False
+        if (self.command_queue is not queue or queue.command_number != start
+                or tuple(cmd.command_type for cmd in staged.queue) != FULL_HOME_STEPS):
+            return False
+        queue.queue.extend(staged.queue)
+        queue.command_number = staged.command_number
+        queue._empty_completion_emitted = False
+        for command in staged.queue:
+            queue._emit_command_event(command, "queued")
+        if self._transport_ready and not self._tx_paused and not self._sequence_pause:
+            self.pump_send_queue()
         return True
     
     def home_regulators(self,handler=None,kwargs=None,manual=False):

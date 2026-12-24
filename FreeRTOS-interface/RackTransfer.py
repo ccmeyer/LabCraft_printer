@@ -6,6 +6,8 @@ from pathlib import Path
 import stat
 import uuid
 
+from MotionPositionContract import XYZ_HOME_POSITION
+
 
 class RackHold:
     """Create exclusively before any write to the controller. Never guess a data root."""
@@ -535,7 +537,7 @@ class RackHome(RackTransfer):
 
     def prepare(self):
         m = self.machine
-        self.target = dict.fromkeys("XYZ", 500)
+        self.target = dict.fromkeys("XYZ", XYZ_HOME_POSITION)
         if self.simulation:
             self.require(m.home_motors(), "simulated Home")
         else:

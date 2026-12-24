@@ -1,39 +1,22 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
 from PySide6 import QtCore, QtWidgets
 from PySide6.QtWidgets import QMessageBox
 
 import View
+from Controller import Controller
+from Model import MachineModel
 from View import OpticsCalibrationApproachWizardDialog, PressurePlotBox
 from hardware.profile import CURRENT_PROFILE
+from test_regulator_motion_recovery import machine
 from tests.test_pressure_plotbox_buttons import (
     _FakeMachineModel,
     _make_controller,
     _make_main_window,
     _make_model,
 )
-
-
-class _WizardMachineModel(QtCore.QObject):
-    home_status_signal = QtCore.Signal()
-    step_size_changed = QtCore.Signal(int)
-
-    def __init__(self):
-        super().__init__()
-        self.step_size = 500
-        self.current_z = 500
-
-    def get_current_position_dict(self):
-        return {"X": 500, "Y": 500, "Z": self.current_z}
-
-    def increase_step_size(self):
-        self.step_size = 1000
-        self.step_size_changed.emit(self.step_size)
-
-    def decrease_step_size(self):
-        self.step_size = 250
-        self.step_size_changed.emit(self.step_size)
 
 
 class _LocationModel:
@@ -65,8 +48,11 @@ class _WizardMainWindow:
         self.messages.append((title, message))
 
 
-class _WizardController:
+class _WizardController(QtCore.QObject):
+    machine_workflow_interrupted_signal = QtCore.Signal(object)
+
     def __init__(self, machine_model):
+        super().__init__()
         self.machine_model = machine_model
         self.events = []
         self.expected_position = {"X": 500, "Y": 500, "Z": 500}
@@ -78,7 +64,7 @@ class _WizardController:
 
     def home_machine(self):
         self.events.append("home")
-        self.machine_model.home_status_signal.emit()
+        self.machine_model.handle_home_complete()
         return True
 
     def open_gripper(self, handler=None):
@@ -133,12 +119,43 @@ class _WizardController:
 
 
 def _make_wizard(responses):
-    machine = _WizardMachineModel()
+    machine = MachineModel()
     model = SimpleNamespace(machine_model=machine, location_model=_LocationModel())
     controller = _WizardController(machine)
     main_window = _WizardMainWindow(responses)
     dialog = OpticsCalibrationApproachWizardDialog(main_window, model, controller)
     return dialog, main_window, controller
+
+
+@pytest.mark.parametrize("outcome", ["completed", "refused", "interrupted"])
+def test_guided_open_requires_this_home_to_complete(machine, outcome):
+    model = SimpleNamespace(machine_model=MachineModel(), location_model=_LocationModel())
+    model.machine_model.handle_home_complete()  # A previous Home cannot authorize Open.
+    controller = Controller.__new__(Controller)
+    QtCore.QObject.__init__(controller)
+    controller.model = model
+    controller.machine = machine
+    machine.model = model
+    machine._gripper_ack_required = False
+    machine.homing_completed.connect(controller.home_complete_handler)
+    machine._clear_unconfirmed = outcome == "refused"
+    queue = machine.command_queue
+    dialog = OpticsCalibrationApproachWizardDialog(_WizardMainWindow([]), model, controller)
+    dialog.primary_button.click()
+    steps = [] if outcome == "refused" else ["HOME_Z", "HOME_XY", "HOME_PR_BOTH"]
+    assert [c.command_type for c in queue.queue] == steps
+    if outcome == "interrupted":
+        controller._emit_machine_workflow_interrupted("transport_fault")
+    if outcome != "completed":
+        assert dialog.cancel_button.isEnabled()
+    if steps:
+        last = queue.command_number
+        queue.update_command_status(current_executing_command=last, last_completed_command=last)
+    else:
+        machine._clear_unconfirmed = False
+        model.machine_model.handle_home_complete()
+    model.machine_model.home_status_signal.emit()
+    assert [c.command_type for c in queue.queue] == (["OPEN_GRIPPER"] if outcome == "completed" else [])
 
 
 def test_guided_wizard_happy_path_queues_guarded_sequence(qapp):

@@ -216,6 +216,45 @@ def test_qt_event_loop_remains_live_during_wait(qapp, test_profile):
     assert completed == ["done"]
 
 
+def test_simulated_home_matches_final_axis_backoff(qapp, test_profile):
+    machine = _make_machine(qapp, test_profile)
+    assert machine.home_motors()
+    _wait_until(qapp, machine.check_if_all_completed)
+    state = machine.state
+    assert state.homed
+    assert (state.x, state.y, state.z) == (250, 250, 250)
+    assert (state.target_x, state.target_y, state.target_z) == (250, 250, 250)
+
+
+def test_regulator_only_home_does_not_establish_gantry_reference(qapp, test_profile):
+    machine = _make_machine(qapp, test_profile)
+    homed, callbacks = [], []
+    machine.homing_completed.connect(lambda: homed.append(True))
+    assert machine.home_regulators(handler=lambda: callbacks.append("regulators"))
+    _wait_until(qapp, machine.check_if_all_completed)
+    assert callbacks == ["regulators"]
+    assert not machine.state.homed and not homed
+
+    assert machine.home_motors()
+    _wait_until(qapp, machine.check_if_all_completed)
+    assert machine.home_regulators()
+    _wait_until(qapp, machine.check_if_all_completed)
+    assert machine.state.homed and homed == [True]
+
+
+@pytest.mark.parametrize("refused", ["HOME_Z", "HOME_XY", "HOME_PR_BOTH"])
+def test_refused_home_never_starts_or_emits_completion(qapp, test_profile, refused):
+    machine = _make_machine(qapp, test_profile)
+    machine.state.homed = True
+    assert machine.configure_faults(SimulationFaultPlan(reject_command_types={refused}))
+    sent, homed = [], []
+    machine.command_sent.connect(sent.append)
+    machine.homing_completed.connect(lambda: homed.append(True))
+    assert machine.home_motors() is False
+    assert machine.check_if_all_completed()
+    assert not machine.state.homed and not sent and not homed
+
+
 def test_supported_commands_update_state_and_callbacks(qapp, test_profile):
     machine = _make_machine(qapp, test_profile)
     callbacks = []
