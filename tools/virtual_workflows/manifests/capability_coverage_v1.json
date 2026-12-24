@@ -269,7 +269,7 @@
       "required_verification_layers": ["host_sil"],
       "active_scenario_ids": ["print_array_multi_stock_24x2_v1"],
       "required_assertion_ids": ["execution.multi_stock_head_exchange", "execution.stock_pass_boundaries_valid", "execution.stock_head_settings_match", "execution.event_history_bounded"],
-      "related_source_areas": ["FreeRTOS-interface/rack_box.py", "FreeRTOS-interface/RackTransfer.py", "FreeRTOS-interface/ArrayControlState.py", "FreeRTOS-interface/Reactions.py", "FreeRTOS-interface/StockSolutions.py", "tools/virtual_workflows/journeys.py", "tests/system/test_virtual_workflow_multi_stock_composed.py"],
+      "related_source_areas": ["FreeRTOS-interface/rack_box.py", "FreeRTOS-interface/RackTransfer.py", "FreeRTOS-interface/ArrayControlState.py", "FreeRTOS-interface/Reactions.py", "FreeRTOS-interface/StockSolutions.py", "FreeRTOS-interface/experiment_task_list.py", "tools/virtual_workflows/journeys.py", "tests/system/test_virtual_workflow_multi_stock_composed.py"],
       "limitations": ["Coverage uses normal Qt rack controls and the in-process simulator; it does not validate physical head handling, pressure response, or droplet output."],
       "max_evidence_age_days": 2
     },
@@ -281,7 +281,7 @@
       "required_verification_layers": ["host_sil"],
       "active_scenario_ids": ["print_array_mixed_mode_24x2_v1"],
       "required_assertion_ids": ["execution.mixed_mode_calibrations_valid", "execution.stream_manual_refuel_passed", "execution.stock_pass_boundaries_valid", "execution.terminal_bundle_valid"],
-      "related_source_areas": ["FreeRTOS-interface/StockSolutions.py", "tools/virtual_workflows/journey_phases.py", "tools/virtual_workflows/page_drivers.py", "tests/system/test_virtual_workflow_mixed_mode_composed.py"],
+      "related_source_areas": ["FreeRTOS-interface/StockSolutions.py", "FreeRTOS-interface/PrintingModes.py", "FreeRTOS-interface/experiment_task_list.py", "FreeRTOS-interface/CalibrationClasses/ManualRefuelCheck.py", "tools/virtual_workflows/journey_phases.py", "tools/virtual_workflows/page_drivers.py", "tests/system/test_virtual_workflow_mixed_mode_composed.py"],
       "limitations": ["Coverage drives the application-facing simulator and records synthetic operator judgment; it does not validate physical stream flow, refueling, pressure response, or droplet output."],
       "max_evidence_age_days": 2
     },
@@ -353,7 +353,7 @@
       "required_verification_layers": ["contract", "host_sil"],
       "active_scenario_ids": ["two_stock_csv_import_prepare_reload_v1"],
       "required_assertion_ids": ["experiment.two_stock_import_preview_reuse_exact"],
-      "related_source_areas": ["FreeRTOS-interface/DesignSize.py", "tools/virtual_workflows/actions.py", "tools/virtual_workflows/page_drivers.py", "tools/virtual_workflows/assertions.py"],
+      "related_source_areas": ["FreeRTOS-interface/DesignSize.py", "FreeRTOS-interface/ExperimentImport.py", "FreeRTOS-interface/PrintingModes.py", "tools/virtual_workflows/actions.py", "tools/virtual_workflows/page_drivers.py", "tools/virtual_workflows/assertions.py"],
       "limitations": ["The compact tracked CSV proves preview, reuse, finalization, and inactive reload; terminal execution is covered by the paired-stock lifecycle."],
       "max_evidence_age_days": 2
     },
