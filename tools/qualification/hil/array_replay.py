@@ -18,6 +18,7 @@ def _traffic(events, recipe, *, report_split=False):
 
     decoder = mcu._SerialFrameBuffer()
     queue = deque()
+    last_frame = credited = None
     received = delivered = unread = previous = last_rx = 0
     for event in events:
         at, kind, value = event.at, event.kind, event.value
@@ -41,6 +42,7 @@ def _traffic(events, recipe, *, report_split=False):
             require(type(rx) is int and arrival <= rx <= at and rx >= last_rx, "Invalid receive timestamp")
             require(not last_rx or rx-last_rx < 2_500_000_000, "Serial silence")
             last_rx = rx
+            last_frame = payload
             yield at, "frame", (payload, rx)
         elif kind == "write":
             frame, saved, generation, count, processed, buffered, backlog = value
@@ -55,9 +57,18 @@ def _traffic(events, recipe, *, report_split=False):
         else:
             require(kind not in ("frame", "split_write"), "Unverified frame")
             if kind in ("saving", "credit", "saved", "handoff", "settled", "water", "shutdown", "confirmed"):
-                require(not (unread or decoder.data or queue),
+                # D04 can read another terminal status while the UI persists a
+                # drained credit. Leave it queued for normal delivery and route
+                # checks. It cannot authorize the credit or a subsequent write.
+                repeated = False
+                if report_split and kind == "saved" and queue and credited:
+                    receipt = _terminal_receipt(credited, recipe.session)
+                    repeated = receipt and all(_terminal_receipt(frame, recipe.session) == receipt
+                                               for frame, _ in queue)
+                require(not (unread or decoder.data) and (not queue or repeated),
                         f"Credit with unread evidence at {kind} (unread={unread}, "
                         f"partial={len(decoder.data)}, queued={len(queue)})")
+                credited = last_frame if kind == "credit" else None
             yield at, kind, value
     require(not (queue or unread or decoder.data), "Undelivered array evidence")
 
@@ -105,6 +116,18 @@ def _status(payload, session):
     receipt = tags.get(mcu.TAG_DISPENSE_RESULT)
     require(receipt is None or status.get("Dispense_result"), "Malformed receipt")
     return status, int(not first), counters, receipt
+
+
+def _terminal_receipt(payload, session):
+    import Machine_FreeRTOS as mcu
+
+    if payload and payload[0] == mcu.CMD_STATUS:
+        row, _, counters, receipt = _status(payload[1:], session)
+        result = row.get("Dispense_result")
+        if (result and result["session"] == session and result["reason"] == "complete"
+                and counters == (result["sequence"],) * 4 and row.get("cmd_depth", 0) == 0):
+            return receipt
+    return None
 
 
 def printing(recipe, events, reopened):
