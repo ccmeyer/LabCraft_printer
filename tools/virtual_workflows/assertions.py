@@ -2237,7 +2237,14 @@ def matrix_case_assertions(
     )
 
     snapshot = capture_authoritative_bundle(context)
-    checkpoint_ok = has_clean_resume_checkpoint(snapshot)
+    checkpoint_ok = (
+        has_clean_resume_checkpoint(snapshot)
+        and snapshot.bundle_valid
+        and (
+            snapshot.plan_state == "completed"
+            or snapshot.eligibility_status in {"ready_to_start", "ready_to_resume"}
+        )
+    )
     gripper_empty = context.model.rack_model.get_gripper_printer_head() is None
     action_ids = [str(row.get("action_id") or "") for row in action_results]
     block = dict(block_evidence or {})
@@ -2348,6 +2355,7 @@ def matrix_case_assertions(
         "plan_id": snapshot.plan_id,
         "plan_revision": snapshot.plan_revision,
         "clean_checkpoint": checkpoint_ok,
+        "checkpoint_eligibility": snapshot.eligibility_status,
         "gripper_empty": gripper_empty,
         "array_state": context.controller.get_array_run_state(),
     }
