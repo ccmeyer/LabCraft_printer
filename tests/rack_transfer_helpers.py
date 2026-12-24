@@ -1,0 +1,94 @@
+"""Common slot 1 setup for captured-serial rack tests and array rehearsals."""
+
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+from Machine_FreeRTOS import Machine
+from Model import Model, PrinterHead, RackModel, StockSolution
+from View import PreprogrammedSequencesTab
+
+
+HOME = dict(X=500, Y=500, Z=500)
+SEAT = dict(X=5000, Y=5000, Z=8000)
+PARK = dict(X=6000, Y=1500, Z=5000)
+CAMERA = dict(X=12000, Y=13000, Z=6000)
+SEQUENCE = "pickup_slot_imager_return"
+
+
+def install_rack(controller, *, geometry=None):
+    """Keep the calibrated stock and head identity, with the gripper initially empty."""
+    model = controller.model
+    binding = model.rack_model.gripper_printer_head
+    stock = StockSolution(binding.get_stock_id(), "Water", 1.0, "x")
+    stock.printing_mode = binding.get_printing_mode()
+    head = PrinterHead(stock)
+    head.printer_head_id = binding.printer_head_id
+    head.current_volume = 20.0
+
+    if geometry is None:
+        rack = RackModel(3, {
+            "rack_position_Left": dict(SEAT, Y=3000),
+            "rack_position_Right": dict(SEAT, Y=11000),
+        })
+        locations = {"pause": dict(PARK, Z=10000), "camera": CAMERA}
+    else:
+        locations = geometry["locations"]
+        rack = RackModel(5, locations)
+    model.location_model.get_location_dict.side_effect = lambda name: locations.get(name.lower())
+    model.rack_model = rack
+    rack.update_slot_with_printer_head(0, head)
+    rack.confirm_slot(0)
+    if geometry is None:
+        assert rack.get_slot_coordinates(0) == SEAT
+    ui = SimpleNamespace(controller=controller, model=model, rack_model=rack,
+                         update_all_slots=Mock(), popup_message_signal=Mock(),
+                         update_unassigned_printer_heads=Mock())
+    return rack, head, ui
+
+
+def wire_rack_controller(controller, serial):
+    """Route status and completion through the app. Home completion is scenario-specific."""
+    model = controller.model
+    mm = model.machine_model
+    board = controller.machine
+    controller._seq_state = "idle"
+    controller._seq_timer = Mock()
+    controller._sequence_builders = {SEQUENCE: controller._seq_pickup_slot_imager_return}
+    for name in ("sequence_started", "sequence_error", "sequence_completed",
+                 "sequence_state_changed", "sequence_countdown_s"):
+        setattr(controller, name, Mock())
+
+    controller.expected_location = mm.current_location = "Home"
+    controller.expected_position = HOME.copy()
+    mm.update_reported_position(HOME)
+    model.update_state = Model.update_state.__get__(model)
+    model.droplet_camera_model = Mock()
+    model.machine_state_updated = Mock()
+    board.status_updated.connect(lambda status: controller.handle_status_update(status))
+    mm.command_numbers_updated.connect(lambda: controller.update_command_numbers())
+    board.command_queue.commands_completed.connect(lambda: controller._begin_position_reconciliation())
+    board.command_queue.commands_completed.connect(lambda: controller._on_commands_completed_for_sequence())
+    board.gripper_open.connect(mm.open_gripper)
+    board.gripper_closed.connect(mm.close_gripper)
+    board.error_occurred.connect(lambda message: controller.handle_error(message))
+    board.ser = serial
+    board._write_frame = Machine._write_frame.__get__(board)
+
+
+def run_pickup_sequence(controller):
+    tab = SimpleNamespace(controller=controller, delay_spin=SimpleNamespace(value=lambda: 0),
+                          pickup_slot_spin=SimpleNamespace(value=lambda: 1))
+    PreprogrammedSequencesTab._run_pickup_sequence(tab)
+
+
+def update_position(position, command):
+    """Apply the endpoint of a retired move to the simulated position."""
+    kind = command.command_type
+    if kind == "HOME_Z":
+        position["Z"] = HOME["Z"]
+    elif kind == "HOME_XY":
+        position.update(X=HOME["X"], Y=HOME["Y"])
+    elif kind == "ABSOLUTE_XY":
+        position.update(X=command.param1, Y=command.param2)
+    elif kind == "ABSOLUTE_Z":
+        position.update(Z=command.param2)

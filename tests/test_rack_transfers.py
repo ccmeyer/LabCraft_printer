@@ -10,22 +10,13 @@ import pytest
 import Machine_FreeRTOS as fw
 from Controller import Controller
 from ExecutionResumeStore import load_execution_resume
-from Model import Model, PrinterHead, RackModel, StockSolution
-from View import RackBox, PreprogrammedSequencesTab
+from Model import PrinterHead, StockSolution
+from View import RackBox
+from rack_transfer_helpers import (
+    HOME, PARK, SEAT as SLOT, SEQUENCE, install_rack, run_pickup_sequence, update_position, wire_rack_controller,
+)
 from test_regulator_motion_recovery import _terminal, _outcome, machine
 from test_array_positioning import launch
-
-
-SEQUENCE = 'pickup_slot_imager_return'
-SLOT = dict(X=5000, Y=5000, Z=8000)
-PARK = dict(X=6000, Y=1500, Z=5000)
-HOME = dict.fromkeys('XYZ', 500)
-CAM = dict(X=12000, Y=13000, Z=6000)
-
-
-def make_rack():
-    # Three slots, first interpolates exactly to SLOT.
-    return RackModel(3, dict(rack_position_Left=dict(SLOT, Y=3000), rack_position_Right=dict(SLOT, Y=11000)))
 
 
 class Trial:
@@ -33,50 +24,19 @@ class Trial:
 
     def __init__(self, c, wire):
         self.c = c
-        self.mm = mm = c.model.machine_model
+        self.mm = c.model.machine_model
         self.b = b = c.machine
         self.s = wire
-        b.ser = wire
-        b._write_frame = fw.Machine._write_frame.__get__(b)
-        prior = c.model.rack_model.gripper_printer_head
-        self.head = PrinterHead(StockSolution(prior.get_stock_id(), 'Water', 1.0, 'x'))
-        self.head.printer_head_id = prior.printer_head_id
-        self.head.current_volume = 20.0
-        self.head.stock_solution.printing_mode = prior.get_printing_mode()
-        self.r = r = c.model.rack_model = make_rack()
-        r.update_slot_with_printer_head(0, self.head)
-        r.confirm_slot(0)
-        assert r.get_slot_coordinates(0) == SLOT and r.verify_transfer_to_gripper(0)[0]
-        self.ui = NS(controller=c, model=c.model, rack_model=r, update_all_slots=Mock(),
-                     update_unassigned_printer_heads=Mock(), popup_message_signal=Mock())
+        self.r, self.head, self.ui = install_rack(c)
+        assert self.r.verify_transfer_to_gripper(0)[0]
         self.click = RackBox.create_combined_button_callback(self.ui, 0)
-        locations = dict(pause=dict(PARK, Z=10000), camera=CAM)
-        c.model.location_model.get_location_dict.side_effect = lambda name: locations.get(name.lower())
-        c._seq_state = 'idle'
-        c._seq_timer = Mock()
-        c._sequence_builders = {SEQUENCE: c._seq_pickup_slot_imager_return}
-        for key in ('sequence_started', 'sequence_error', 'sequence_completed',
-                    'sequence_state_changed', 'sequence_countdown_s'):
-            setattr(c, key, Mock())
         c.saved_target_authorizer = NS(authorize=lambda req: NS(allowed=True))
         self.positions = []
         self.wells = []
         self.last = 40
         self.pos = dict(HOME)
-        self.mm.current_location = c.expected_location = 'Home'
-        c.expected_position = dict(HOME)
-        mm.update_reported_position(HOME)
-        c.model.update_state = Model.update_state.__get__(c.model)
-        c.model.droplet_camera_model = Mock()
-        c.model.machine_state_updated = Mock()
-        b.status_updated.connect(lambda status:c.handle_status_update(status))
-        mm.command_numbers_updated.connect(lambda: c.update_command_numbers())
-        b.command_queue.commands_completed.connect(lambda: c._begin_position_reconciliation())
-        b.command_queue.commands_completed.connect(lambda: c._on_commands_completed_for_sequence())
-        b.gripper_open.connect(mm.open_gripper)
-        b.gripper_closed.connect(mm.close_gripper)
+        wire_rack_controller(c, wire)
         b.homing_completed.connect(lambda: c.home_complete_handler())
-        b.error_occurred.connect(lambda msg:c.handle_error(msg))
         self.status(40)
         assert c._array_recovery_boundary()
 
@@ -94,8 +54,7 @@ class Trial:
         self.status(40)
 
     def sequence(self):
-        tab = NS(controller=self.c, delay_spin=NS(value=lambda: 0), pickup_slot_spin=NS(value=lambda: 1))
-        PreprogrammedSequencesTab._run_pickup_sequence(tab)
+        run_pickup_sequence(self.c)
 
     def step(self):
         b = self.b
@@ -104,15 +63,8 @@ class Trial:
         assert cmd.status in ("Sent", "Accepted") and cmd.frame in self.s.writes
         raw = None
         kind = cmd.command_type
-        if kind == 'HOME_Z':
-            self.pos['Z'] = 500
-        elif kind == 'HOME_XY':
-            self.pos.update(X=500, Y=500)
-        elif kind == 'ABSOLUTE_XY':
-            self.pos.update(X=cmd.param1, Y=cmd.param2)
-        elif kind == 'ABSOLUTE_Z':
-            self.pos.update(Z=cmd.param2)
-        elif kind == 'DISPENSE':
+        update_position(self.pos, cmd)
+        if kind == 'DISPENSE':
             intent, = load_execution_resume(self.c.model.experiment_model.execution_resume_file_path).intents
             assert intent.command_seq32 == seq and cmd.param1 == 10
             self.wells.append(intent.well_id)
