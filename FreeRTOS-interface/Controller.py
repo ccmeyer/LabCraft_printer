@@ -524,6 +524,9 @@ class Controller(QObject):
         # Keep this restriction for the entire lifetime of the admitted app.
         if (getattr(getattr(self, "machine", None), "pickup_restricted", False) is True
                 and action not in configuration_shutdown_actions
+                and not (action in ("droplet camera start", "droplet camera capture",
+                                    "refuel camera start", "refuel camera capture")
+                         and self.machine.pickup_calibrating)
                 and action not in ("machine connection", "serial port enumeration",
                                    "experimental balance disconnection")):
             message = f"Water96 pickup does not permit {action}."
@@ -14141,11 +14144,28 @@ class Controller(QObject):
 
         return metadata
 
+    @contextmanager
+    def _imager_motion(self):
+        # Only calibration manager callbacks may move the head during imaging.
+        machine = getattr(self, "machine", None)
+        guard = machine._pickup_guard if getattr(machine, "pickup_restricted", False) is True else None
+        if guard:
+            if not self.machine.pickup_calibrating or guard.imager_move:
+                guard.refuse("unexpected imager motion")
+                raise RuntimeError(guard.failure)
+            guard.imager_move = True
+        try:
+            yield
+        finally:
+            if guard:
+                guard.imager_move = False
+
     def handle_move_request(self, move_vector, callback):
         # Perform the move command then call the callback.
         try:
             dX, dY, dZ = move_vector
-            ok = self.set_relative_coordinates(dX, dY, dZ, manual=False, handler=callback)
+            with self._imager_motion():
+                ok = self.set_relative_coordinates(dX, dY, dZ, manual=False, handler=callback)
             if ok is False:
                 self._emit_active_calibration_error(
                     f"Relative move rejected by safety guard: ({dX}, {dY}, {dZ})"
@@ -14162,13 +14182,10 @@ class Controller(QObject):
                 target = {'X': target_position[0], 'Y': target_position[1], 'Z': target_position[2]}
             else:
                 target = target_position.copy()
-            ok = self.set_absolute_coordinates(
-                target['X'],
-                target['Y'],
-                target['Z'],
-                manual=False,
-                handler=callback
-            )
+            with self._imager_motion():
+                ok = self.set_absolute_coordinates(
+                    target['X'], target['Y'], target['Z'], manual=False, handler=callback
+                )
             if ok is False:
                 self._emit_active_calibration_error(
                     f"Absolute move rejected by safety guard: ({target['X']}, {target['Y']}, {target['Z']})"

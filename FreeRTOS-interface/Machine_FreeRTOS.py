@@ -1969,6 +1969,10 @@ class DropletCamera(QObject):
             # Pulse the MCU trigger, then wait for the flash-fired ACK with the
             # line low so delayed flash work cannot trip firmware line-high safety.
             trigger_pulse_s = self._trigger_pulse_duration_s()
+            guard = getattr(self, "_pickup_trigger", None)
+            if guard is not None:
+                # Retries run on the capture thread and can outlive their original grant.
+                guard(request_id, requested_droplet_count, transport_epoch)
             backend.trigger_high()
             trigger_asserted = True
             ejection_triggered = True
@@ -2099,6 +2103,8 @@ class DropletCamera(QObject):
                     backend.trigger_low()
             finally:
                 if ejection_triggered and not ejection_acknowledged:
+                    if guard is not None:
+                        self._pickup_trigger_failed("unacknowledged imager trigger")
                     self._emit_imaging_ejection_event(
                         ImagingEjectionLifecycle.UNCERTAIN,
                         transport_epoch=transport_epoch,
@@ -3318,11 +3324,15 @@ RACK_CONFLICTS = RACK_STEPS | DISPENSE_COMMAND_TYPES | {
 
 
 class _PickupGuard:
-    """Restrict one attended window to commands built by its four button clicks."""
+    """Restrict one attended window to the selected Water96 sequence."""
 
-    def __init__(self, must_stop):
+    def __init__(self, must_stop, calibration=False):
         self.must_stop = must_stop
-        self.remaining = deque(("enable", "home", "load", "unload"))
+        self.remaining = deque(("enable", "home", "load"))
+        self.remaining.extend(("camera", "calibration", "unload", "park") if calibration else ("unload",))
+        self.calibration = dict(triggers=0, droplets=0, finished=False) if calibration else None
+        self.capture = None
+        self.imager_move = False
         self.active = self.route = None
         self.frames = {}
         self.writes = {}
@@ -3338,7 +3348,9 @@ class _PickupGuard:
 
     def click(self, action, click):
         if (not self.live() or self.active or not self.remaining or self.remaining[0] != action
-                or (action == "unload" and self.settled != ["load"])):
+                or action == "calibration"
+                or (action in ("unload", "camera") and self.settled != ["load"])
+                or (action == "park" and self.settled != ["load", "unload"])):
             raise ValueError(self.failure or f"Unexpected pickup action: {action}")
         self.active = self.remaining.popleft()
         self.frames.clear()
@@ -3348,7 +3360,10 @@ class _PickupGuard:
         finally:
             self.active = None
 
-    def admit(self, kind, rack, home_batch):
+    def balanced(self, opening, closing):
+        return self.writes.get(opening, 0) == self.writes.get(closing, 0)
+
+    def admit(self, kind, rack, home_batch, p1, p2, p3):
         if kind == "DISABLE_MOTORS":
             return True
         if not self.live():
@@ -3358,6 +3373,31 @@ class _PickupGuard:
         if self.active == "home":
             return (home_batch is not None and len(self.frames) < len(FULL_HOME_STEPS)
                     and kind == FULL_HOME_STEPS[len(self.frames)])
+        if self.active in ("camera", "park"):
+            return kind in ("ABSOLUTE_XY", "ABSOLUTE_Z", "ABSOLUTE_X", "ABSOLUTE_Y")
+        if self.active == "calibration":
+            if self.imager_move:
+                return kind in ("RELATIVE_X", "RELATIVE_Y", "RELATIVE_Z", "ABSOLUTE_XY", "ABSOLUTE_Z")
+            if p2 or p3:
+                return False
+            if kind in ("ABSOLUTE_PRESSURE_P", "ABSOLUTE_PRESSURE_R"):
+                # Use the pressure controls' 0–5 psi range in ADC counts.
+                return 1638 <= p1 <= 6007
+            if kind in ("SET_WIDTH_P", "SET_WIDTH_R"):
+                return 100 <= p1 <= 10000
+            if kind == "SET_WIDTH_F":
+                return 100 <= p1 <= 5000
+            if kind == "SET_DELAY_F":
+                return p1 >= 100
+            if kind == "SET_IMAGE_DROPLETS":
+                return p1 in (0, 1)
+            if kind == "WAIT":
+                return p1 == 3000
+            return not p1 and kind in (
+                "START_READ_CAMERA", "STOP_READ_CAMERA", "ENABLE_PRINT_PROFILE", "DISABLE_PRINT_PROFILE",
+                "REGULATE_PRESSURE_P", "REGULATE_PRESSURE_R", "DEREGULATE_PRESSURE_P",
+                "DEREGULATE_PRESSURE_R", "CLOSE_GRIPPER",
+            )
         if (self.active in ("load", "unload") and kind in RACK_STEPS and rack
                 and not rack.homing and not rack.review and not rack.sequence and rack.slot == 0
                 and rack.returning == (self.active == "unload") and self.route in (None, rack)):
@@ -3369,7 +3409,7 @@ class _PickupGuard:
         kind = CMD_NAME_BY_CODE.get(frame[2], "unknown").upper()
         if kind in ("PAUSE", "CLEAR_QUEUE", "DISABLE_MOTORS", "GOODBYE"):
             # Always permit protective stops, even after revocation.
-            if kind != "GOODBYE" or self.settled != ["load", "unload"]:
+            if kind != "GOODBYE" or self.settled != ["load", "unload"] or self.remaining:
                 self.refuse(kind)
         elif not self.live() or not (frame in self.frames or kind == "HELLO" and not self.active
                                      and set(self.writes) <= {"HELLO"}):
@@ -4989,15 +5029,63 @@ class Machine(QObject):
     def pickup_restricted(self):
         return self._pickup_guard is not None
 
-    def restrict_to_pickup(self, must_stop):
+    def restrict_to_pickup(self, must_stop, *, calibration=False):
         """Bind before Connect. Resetting the connection cannot widen the session."""
         if (self._pickup_guard is not None or self._ever_transport_ready or self.ser is not None
                 or self._transport_ready or self.command_queue.queue or must_stop()):
             raise ValueError("Pickup requires a fresh, disconnected app")
-        self._pickup_guard = _PickupGuard(must_stop)
+        self._pickup_guard = _PickupGuard(must_stop, calibration)
+        if self.droplet_camera is not None:
+            self.droplet_camera._pickup_trigger = self._pickup_trigger
+            self.droplet_camera._pickup_trigger_failed = self._pickup_guard.refuse
 
     def pickup_click(self, action, click):
         self._pickup_guard.click(action, click)
+
+    @property
+    def pickup_calibrating(self):
+        guard = self._pickup_guard
+        return bool(guard and guard.active == "calibration" and guard.live())
+
+    def begin_pickup_calibration(self):
+        guard = self._pickup_guard
+        if (not guard.live() or guard.active or not guard.remaining or guard.remaining[0] != "calibration"
+                or guard.settled != ["load"] or not guard.frames or not self.rack_idle()):
+            guard.refuse("imager position unverified")
+            raise RuntimeError(guard.failure)
+        guard.active = guard.remaining.popleft()
+        guard.frames.clear()
+
+    def _pickup_trigger(self, request_id, count, epoch):
+        guard = self._pickup_guard
+        if (not self.pickup_calibrating or request_id is None
+                or guard.capture != (request_id, count, epoch)
+                or epoch != self._transport_epoch or count != self._confirmed_imaging_droplet_count
+                or self._operator_pause or self._tx_paused or self._disconnect_in_progress
+                or not self._transport_ready or self._transport_fault_report or self.regulator_motion_fault
+                or self._flash_state.get("flash_fault_latched")
+                or guard.balanced("START_READ_CAMERA", "STOP_READ_CAMERA")
+                or guard.balanced("ENABLE_PRINT_PROFILE", "DISABLE_PRINT_PROFILE")
+                or guard.balanced("REGULATE_PRESSURE_P", "DEREGULATE_PRESSURE_P")
+                or guard.balanced("REGULATE_PRESSURE_R", "DEREGULATE_PRESSURE_R")):
+            guard.refuse("unapproved imager trigger")
+            raise RuntimeError(guard.failure)
+        guard.calibration["triggers"] += 1
+        guard.calibration["droplets"] += count
+
+    def end_pickup_calibration(self):
+        guard = self._pickup_guard
+        if (not self.pickup_calibrating or not self.rack_idle() or not guard.calibration["droplets"]
+                or not guard.balanced("START_READ_CAMERA", "STOP_READ_CAMERA")
+                or not guard.balanced("ENABLE_PRINT_PROFILE", "DISABLE_PRINT_PROFILE")
+                or not guard.balanced("REGULATE_PRESSURE_P", "DEREGULATE_PRESSURE_P")
+                or not guard.balanced("REGULATE_PRESSURE_R", "DEREGULATE_PRESSURE_R")
+                or self._flash_state.get("flash_fault_latched")):
+            guard.refuse("incomplete imager calibration")
+            raise RuntimeError(guard.failure)
+        guard.active = guard.capture = None
+        guard.frames.clear()
+        guard.calibration["finished"] = True
 
     def stop_pickup(self, reason):
         """Fence callbacks and any queued suffix before reporting the UI failure."""
@@ -5009,15 +5097,19 @@ class Machine(QObject):
             transfer.abort(reason)
             transfer.controller._stop_rack_prefix(transfer)
         elif (self._transport_ready and not self._disconnect_in_progress and not self.operator_pause_held
-              and any(cmd.command_type in FULL_HOME_STEPS for cmd in self.command_queue.queue)):
-            # Home may already be in the MCU queue. Fence later commands too,
+              and self.command_queue.queue and (self._pickup_guard.calibration is not None
+                  or any(cmd.command_type in FULL_HOME_STEPS for cmd in self.command_queue.queue))):
+            # Work may already be in the MCU queue. Fence later commands too,
             # but never treat a Pause request as proof of standstill.
             if not self.pause_commands():
-                raise RuntimeError("Could not request Pause during Home")
+                raise RuntimeError("Could not request protective Pause")
 
     def pickup_evidence(self):
         guard = self._pickup_guard
-        return dict(failure=guard.failure, writes=dict(guard.writes), settled=list(guard.settled))
+        evidence = dict(failure=guard.failure, writes=dict(guard.writes), settled=list(guard.settled))
+        if guard.calibration is not None:
+            evidence["calibration"] = dict(guard.calibration)
+        return evidence
 
     status_updated = Signal(dict)  # Signal to emit status updates
     command_sent = Signal(dict)    # Signal to emit when a command is sent
@@ -6831,6 +6923,8 @@ class Machine(QObject):
             )
         self._flash_state = next_state
         if bool(next_state.get("flash_fault_latched")) and not previous_fault:
+            if self._pickup_guard and self._pickup_guard.calibration is not None:
+                self._pickup_guard.refuse("imager flash fault")
             last_event = self._last_acknowledged_imaging_ejection
             if isinstance(last_event, ImagingEjectionEvent):
                 self.imaging_ejection_event.emit(
@@ -8538,7 +8632,7 @@ class Machine(QObject):
             elif command_type not in RACK_STEPS:
                 return False
         guard = self._pickup_guard
-        if guard and not guard.admit(command_type, rack, _home_batch):
+        if guard and not guard.admit(command_type, rack, _home_batch, param1, param2, param3):
             return guard.refuse(command_type)
         if self._rack_blocked and command_type in RACK_CONFLICTS and not (rack and rack.review):
             self.error_occurred.emit("Use Review Rack before moving, operating the gripper or dispensing.")
@@ -9775,6 +9869,9 @@ class Machine(QObject):
         Called by UI after the user has manually ensured the gripper is in the requested state.
         This clears the gate, starts the 10-minute timer, and resumes queue transmission.
         """
+        if self._pickup_guard and not self._pickup_guard.live():
+            self.stop_pickup("Gripper confirmation outside the authorized session")
+            return
         if getattr(self, "_transport_fault_report", None):
             self._record_black_box_event(
                 "transport_fault_gripper_confirmation_ignored",
@@ -10448,6 +10545,21 @@ class Machine(QObject):
         return
     
     def capture_droplet_image(self, *, throughput_mode=False, capture_request_id=None, capture_context=None):
+        guard = self._pickup_guard
+        if guard:
+            context = capture_context or {}
+            count = self._confirmed_imaging_droplet_count
+            if (not self.pickup_calibrating or throughput_mode or capture_request_id is None
+                    or context.get("kind") != "calibration_capture"
+                    or context.get("calibration_process") not in {
+                        "NozzlePositionCalibrationProcess", "NozzleFocusCalibrationProcess",
+                        "DropletEmergenceCalibrationProcess", "PressureBandCalibrationProcess",
+                        "PressureTrajectoryCalibrationProcess", "PressureSweepCharacterizationProcess"}
+                    or count not in (0, 1) or self._operator_pause or self._tx_paused
+                    or self._disconnect_in_progress or not self._transport_ready
+                    or self._transport_fault_report or self.regulator_motion_fault):
+                return guard.refuse("unapproved imager capture")
+            guard.capture = (capture_request_id, count, self._transport_epoch)
         # Throughput mode is intended for repeated live imaging; keep strict mode for calibration.
         success_reasons = ("threshold", "fallback") if throughput_mode else ("threshold",)
         attempts = 2 if throughput_mode else 5

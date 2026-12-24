@@ -2368,12 +2368,16 @@ class MainWindow(QMainWindow):
         machine = self.controller.machine
         transfer = getattr(machine, "_rack_transfer", None)
         prompt = transfer.prompt if transfer else None
-        m.setStandardButtons(QMessageBox.Ok | QMessageBox.Cancel if prompt else QMessageBox.Ok)
-        m.setDefaultButton(QMessageBox.Cancel if prompt else QMessageBox.Ok)
+        attended = getattr(machine, "pickup_restricted", False) is True
+        m.setStandardButtons(QMessageBox.Ok | QMessageBox.Cancel if prompt or attended else QMessageBox.Ok)
+        m.setDefaultButton(QMessageBox.Cancel if prompt or attended else QMessageBox.Ok)
         m.setModal(True)
         answer = m.exec()
         if prompt:
             transfer.confirm(prompt, answer == QMessageBox.Ok)
+            return
+        if attended and answer != QMessageBox.Ok:
+            machine.stop_pickup("Gripper readiness declined during calibration")
             return
 
         # Tell the Machine it can proceed
