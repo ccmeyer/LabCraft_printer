@@ -1321,7 +1321,6 @@ def test_no_hardware_application_roundtrip(qapp, tmp_path, monkeypatch, experime
         c._rack_storage().reserve(index, head, None)
         box = components.view.rack_box
         box.update_gripper()
-        assert not box.review_rack_button.isHidden()
 
         def review(label):
             def choose(dialog):
@@ -1334,7 +1333,7 @@ def test_no_hardware_application_roundtrip(qapp, tmp_path, monkeypatch, experime
                     options[action] = button
                 options[label].click()
 
-            drive_modal(qapp, box.review_rack_button.click, View.QMessageBox, choose)
+            drive_modal(qapp, lambda: driver.click(box.review_rack_button), View.QMessageBox, choose)
 
         queue = m.command_queue
         before = queue.command_number
