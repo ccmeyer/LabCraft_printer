@@ -452,6 +452,41 @@ class _StockAllocationWorkLimitReached(RuntimeError):
 EXECUTION_CALIBRATION_ALLOCATION_POLICY = "execution_volume_budget_v1"
 
 
+class _GuideCalibrationReader:
+    """Share a validated sidecar only while building one workflow guide snapshot."""
+
+    def __init__(self, model):
+        self._model = model
+        self._path = None
+        self._document = None
+        self._error = None
+
+    def _load(self, path):
+        if self._path != path:
+            self._path = path
+            self._error = None
+            try:
+                self._document = load_execution_calibrations(path)
+            except Exception as exc:
+                # Keep the same unavailable result across heads, without retaining a traceback.
+                self._document = None
+                self._error = str(exc)
+        if self._error is not None:
+            raise ValueError(self._error)
+        return self._document
+
+    def get_applied_imaging_calibration(self, **selection):
+        context = self._model._resolve_applied_imaging_context(**selection)
+        return self._model._applied_imaging_record(context, self._load)
+
+    def get_manual_refuel_check(self, **selection):
+        _, key = self._model._manual_refuel_context_and_key(**selection)
+        return self._model._manual_refuel_record(key, self._load)
+
+    def validate_manual_refuel_check_for_print(self, **kwargs):
+        return self._model._validate_manual_refuel_check(self, **kwargs)
+
+
 class ExperimentModel(QObject):
     MAX_GENERATED_REACTIONS = 10_000
     MAX_SUBSET_SOURCE_COMBINATIONS = 10_000
@@ -11153,6 +11188,9 @@ class ExperimentModel(QObject):
             self.save_experiment()
         return dict(record)
 
+    def get_guide_calibration_reader(self):
+        return _GuideCalibrationReader(self)
+
     def get_applied_imaging_calibration(
         self,
         *,
@@ -11173,6 +11211,9 @@ class ExperimentModel(QObject):
             option_name=option_name,
             is_fill=is_fill,
         )
+        return self._applied_imaging_record(context, load_execution_calibrations)
+
+    def _applied_imaging_record(self, context, load_document):
         if context is None:
             return None
         plan = self.get_execution_plan_snapshot()
@@ -11188,7 +11229,7 @@ class ExperimentModel(QObject):
             )
             if stock is None or stock.calibration_record_key is None:
                 return None
-            document = load_execution_calibrations(self.execution_calibrations_file_path)
+            document = load_document(self.execution_calibrations_file_path)
             if document.plan_id != plan.plan_id:
                 self.set_execution_plan_sync_error(
                     "execution_calibrations.json references a different plan ID."
@@ -11249,6 +11290,9 @@ class ExperimentModel(QObject):
             option_name=option_name,
             is_fill=is_fill,
         )
+        return self._manual_refuel_record(key, load_execution_calibrations)
+
+    def _manual_refuel_record(self, key, load_document):
         if key is None:
             return None
         plan = self.get_execution_plan_snapshot()
@@ -11258,7 +11302,7 @@ class ExperimentModel(QObject):
             and self.execution_calibrations_file_path
             and os.path.isfile(self.execution_calibrations_file_path)
         ):
-            document = load_execution_calibrations(self.execution_calibrations_file_path)
+            document = load_document(self.execution_calibrations_file_path)
             if document.plan_id != plan.plan_id:
                 self.set_execution_plan_sync_error(
                     "execution_calibrations.json references a different plan ID."
@@ -11479,6 +11523,21 @@ class ExperimentModel(QObject):
         machine_model=None,
         pressure_tolerance_psi: float = 0.05,
     ) -> dict:
+        return self._validate_manual_refuel_check(
+            self,
+            printer_head=printer_head,
+            machine_model=machine_model,
+            pressure_tolerance_psi=pressure_tolerance_psi,
+        )
+
+    def _validate_manual_refuel_check(
+        self,
+        reader,
+        *,
+        printer_head,
+        machine_model=None,
+        pressure_tolerance_psi: float = 0.05,
+    ) -> dict:
         if printer_head is None:
             return {
                 "ok": False,
@@ -11498,7 +11557,7 @@ class ExperimentModel(QObject):
                 "record": None,
             }
 
-        applied_record = self.get_applied_imaging_calibration(
+        applied_record = reader.get_applied_imaging_calibration(
             stock_id=context["stock_id"],
             printer_head_id=context["printer_head_id"],
             printing_mode=context["printing_mode"],
@@ -11506,7 +11565,7 @@ class ExperimentModel(QObject):
             option_name=context["option_name"],
             is_fill=context["is_fill"],
         )
-        record = self.get_manual_refuel_check(
+        record = reader.get_manual_refuel_check(
             stock_id=context["stock_id"],
             printer_head_id=context["printer_head_id"],
             printing_mode=context["printing_mode"],

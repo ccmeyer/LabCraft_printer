@@ -397,9 +397,9 @@ class ExperimentTaskListWidget(QGroupBox):
             return stock_id
         return "Printer head"
 
-    def _applied_calibration_record(self, head):
-        em = getattr(self.model, "experiment_model", None)
-        getter = getattr(em, "get_applied_imaging_calibration", None)
+    @staticmethod
+    def _applied_calibration_record(head, calibration_reader):
+        getter = getattr(calibration_reader, "get_applied_imaging_calibration", None)
         if callable(getter):
             try:
                 record = getter(printer_head=head)
@@ -407,13 +407,6 @@ class ExperimentTaskListWidget(QGroupBox):
             except Exception:
                 return None
         return None
-
-    def _head_calibrated(self, head):
-        return (
-            self._call_bool(head, "check_calibration_complete", False)
-            or self._applied_calibration_record(head) is not None
-            or self._head_has_calibration_summary_row(head)
-        )
 
     def _calibration_summary_rows(self):
         calibration_manager = getattr(self.model, "calibration_manager", None)
@@ -564,7 +557,7 @@ class ExperimentTaskListWidget(QGroupBox):
             return ""
         return str(result.get("message") or "")
 
-    def _manual_refuel_preflight_for_head(self, head, *, is_active=False):
+    def _manual_refuel_preflight_for_head(self, head, calibration_reader, *, is_active=False):
         if head is None:
             return {"ok": True, "code": "not_required", "message": ""}
 
@@ -582,8 +575,7 @@ class ExperimentTaskListWidget(QGroupBox):
                 if isinstance(result, dict):
                     return result
 
-        experiment_model = getattr(self.model, "experiment_model", None)
-        validator = getattr(experiment_model, "validate_manual_refuel_check_for_print", None)
+        validator = getattr(calibration_reader, "validate_manual_refuel_check_for_print", None)
         if callable(validator):
             try:
                 result = validator(
@@ -601,8 +593,8 @@ class ExperimentTaskListWidget(QGroupBox):
 
         return {"ok": True, "code": "not_required", "message": ""}
 
-    def _manual_refuel_task_for_head(self, head, *, is_active=False):
-        result = self._manual_refuel_preflight_for_head(head, is_active=is_active)
+    def _manual_refuel_task_for_head(self, head, calibration_reader, *, is_active=False):
+        result = self._manual_refuel_preflight_for_head(head, calibration_reader, is_active=is_active)
         if not isinstance(result, dict):
             return None
 
@@ -623,14 +615,20 @@ class ExperimentTaskListWidget(QGroupBox):
             "preflight_code": code,
         }
 
-    def _head_context(self, head):
+    def _head_context(self, head, calibration_reader=None):
         active = self._active_head()
         is_active = active is head or (
             active is not None and self._head_key(active) == self._head_key(head)
         )
         completed_view = self._completed_execution_view_active()
-        applied = completed_view or self._applied_calibration_record(head) is not None
-        calibrated = completed_view or self._head_calibrated(head)
+        if calibration_reader is None:
+            calibration_reader = getattr(self.model, "experiment_model", None)
+        applied = completed_view or self._applied_calibration_record(head, calibration_reader) is not None
+        calibrated = (
+            applied
+            or self._call_bool(head, "check_calibration_complete", False)
+            or self._head_has_calibration_summary_row(head)
+        )
         progress = self._head_print_progress(head)
         has_work = progress["total_wells"] > 0
         printed = has_work and progress["remaining_droplets"] <= 0
@@ -656,7 +654,7 @@ class ExperimentTaskListWidget(QGroupBox):
         manual_refuel_task = (
             None
             if completed_view
-            else self._manual_refuel_task_for_head(head, is_active=is_active)
+            else self._manual_refuel_task_for_head(head, calibration_reader, is_active=is_active)
         )
         print_task = {
             "key": "print",
@@ -988,7 +986,10 @@ class ExperimentTaskListWidget(QGroupBox):
 
     def _build_guide_snapshot(self, current_identity=None):
         current_identity = self._experiment_identity() if current_identity is None else current_identity
-        head_contexts = [self._head_context(head) for head in self._discover_heads()]
+        experiment = getattr(self.model, "experiment_model", None)
+        get_reader = getattr(experiment, "get_guide_calibration_reader", None)
+        reader = get_reader() if callable(get_reader) else experiment
+        head_contexts = [self._head_context(head, reader) for head in self._discover_heads()]
         next_text, blocking_text = self._choose_next(head_contexts)
         global_rows = self._global_task_rows()
         active_key = next((str(context["key"]) for context in head_contexts if context["is_active"]), "")

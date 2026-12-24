@@ -1,3 +1,4 @@
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -419,6 +420,110 @@ def test_applied_calibration_with_remaining_wells_highlights_print(qapp):
     assert widget.next_label.text() == "Next: Print array for Reagent A"
     assert context["current_task"]["key"] == "print"
     assert context["current_task"]["state"] == "current"
+
+
+@pytest.fixture
+def calibrated_guide(qapp, experiment_model_factory):
+    from test_execution_two_stock_workflow import _apply
+    from test_initial_execution_plan_integration import _configure_choice_two_stock_execution
+
+    runtime = experiment_model_factory()
+    experiment = _configure_choice_two_stock_execution(runtime)
+    experiment.ensure_execution_resume_checkpoint()
+    low, high = sorted(
+        (s for s in experiment.get_execution_plan_snapshot().stocks if s.option_name == "Signal A"),
+        key=lambda stock: stock.concentration,
+    )
+    _apply(experiment, high, 40.0)
+    _apply(experiment, low, 140.0, mode="stream")
+    widget, model, controller, heads = _make_widget(qapp, active_stock="stock-a")
+    model.experiment_model = experiment
+    model.well_plate.get_all_wells = runtime.well_plate.get_all_wells
+    for head, stock in zip(heads.values(), (high, low)):
+        head.stock_id = stock.stock_id
+        head.printer_head_id = "head-" + stock.stock_id
+    heads["stock-b"].printing_mode = "stream"
+    return widget, experiment, controller
+
+
+def test_guide_shares_one_validated_read_across_heads_and_stream_checks(calibrated_guide, monkeypatch):
+    import Model
+
+    widget, _experiment, controller = calibrated_guide
+    expected = [widget._head_context(head) for head in widget._discover_heads()]
+    controller.get_print_array_imaging_calibration_preflight.reset_mock()
+    controller.get_print_array_refuel_check_preflight.reset_mock()
+    loader = Mock(wraps=Model.load_execution_calibrations)
+    monkeypatch.setattr(Model, "load_execution_calibrations", loader)
+    snapshot = widget._build_guide_snapshot()
+    assert snapshot["head_contexts"] == expected
+    assert [row["applied"] for row in snapshot["head_contexts"]] == [True, True]
+    stream = snapshot["head_contexts"][1]
+    task = next(row for row in stream["tasks"] if row["key"] == "manual_refuel")
+    assert task["preflight_code"] == "required_refuel_check"
+    controller.get_print_array_imaging_calibration_preflight.assert_called_once()
+    controller.get_print_array_refuel_check_preflight.assert_called_once()
+    assert loader.call_count == 1
+    assert widget._build_guide_snapshot() == snapshot
+    assert loader.call_count == 2
+
+
+def test_active_head_preflight_rechecks_the_file_during_a_guide_snapshot(calibrated_guide):
+    from ExecutionCalibrationStore import ExecutionCalibrationDocument, save_execution_calibrations
+    from PrintHeadPreflight import check_imaging_calibration
+
+    widget, experiment, controller = calibrated_guide
+    observed = []
+
+    def replace_then_check():
+        save_execution_calibrations(
+            experiment.execution_calibrations_file_path,
+            ExecutionCalibrationDocument(plan_id=experiment.get_execution_plan_snapshot().plan_id),
+        )
+        result = check_imaging_calibration(widget.model)
+        observed.append(result)
+        return result
+
+    controller.get_print_array_imaging_calibration_preflight.side_effect = replace_then_check
+    snapshot = widget._build_guide_snapshot()
+    assert [row["applied"] for row in snapshot["head_contexts"]] == [True, True]
+    assert [result["code"] for result in observed] == ["missing_record"]
+    assert snapshot["blocking_text"] == observed[0]["message"]
+    widget.refresh()
+    assert widget.next_label.text() == "Next: Calibrate printer head for Reagent A"
+
+
+def test_guide_does_not_reuse_a_prior_refresh_after_file_changes(calibrated_guide, monkeypatch):
+    import Model
+    from ExecutionCalibrationStore import ExecutionCalibrationDocument, save_execution_calibrations
+
+    widget, experiment, _controller = calibrated_guide
+    path = Path(experiment.execution_calibrations_file_path)
+    valid = Model.load_execution_calibrations(path)
+    loader = Mock(wraps=Model.load_execution_calibrations)
+    monkeypatch.setattr(Model, "load_execution_calibrations", loader)
+
+    def refresh(applied, reads=1):
+        loader.reset_mock()
+        rows = widget._build_guide_snapshot()["head_contexts"]
+        assert [row["applied"] for row in rows] == [applied, applied]
+        assert loader.call_count == reads
+
+    refresh(True)
+    path.write_text("{}", encoding="utf-8")
+    refresh(False)
+    path.rename(path.with_suffix(".missing"))
+    refresh(False, reads=0)
+    save_execution_calibrations(
+        path, ExecutionCalibrationDocument(plan_id="fa0f6de3-e731-40a5-9102-b53f0fd85762")
+    )
+    refresh(False)
+    assert "different plan ID" in experiment.get_execution_plan_sync_error()
+    save_execution_calibrations(path, ExecutionCalibrationDocument(plan_id=valid.plan_id))
+    refresh(False)
+    assert "Missing execution calibration record" in experiment.get_execution_plan_sync_error()
+    save_execution_calibrations(path, valid)
+    refresh(True)
 
 
 def test_print_preflight_message_is_contextual_blocking_text(qapp):
