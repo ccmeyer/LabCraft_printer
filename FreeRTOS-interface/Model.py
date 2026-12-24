@@ -46,6 +46,12 @@ from AdditionalConditions import AdditionalConditionSpec
 import DesignSize
 import ExperimentImport
 import StockPlanningInputs
+import StockPlanScoring
+from StockPlanScoring import (
+    PlanAccuracyScore as _PlanAccuracyScore,
+    PlanResolutionScore as _PlanResolutionScore,
+    canonical_resolution_key as _canonical_resolution_key,
+)
 from DesignSize import DesignSizeEstimate, DesignSizeLimitError
 from ExperimentAuditLog import (
     ExperimentAuditLog,
@@ -429,26 +435,6 @@ class _StockAllocationDeadlineReached(RuntimeError):
 
 class _StockAllocationWorkLimitReached(RuntimeError):
     """Internal control flow used to retain deterministic bounded work."""
-
-
-@dataclass(frozen=True)
-class _PlanAccuracyScore:
-    worst_abs_error: float
-    mean_abs_error: float
-    concentration_burden: float
-    max_volume_nL: float
-
-
-@dataclass(frozen=True)
-class _PlanResolutionScore:
-    lost_levels: int
-    n_stocks: int
-    worst_abs_error: float
-    mean_abs_error: float
-    error_sum: float
-    target_count: int
-    concentration_burden: float
-    max_volume_nL: float
 
 
 # --------------------------
@@ -1378,48 +1364,7 @@ class ExperimentModel(QObject):
         return time.perf_counter()
 
     _normalize_target_key = staticmethod(StockPlanningInputs.normalize_target_key)
-
-    def _summarize_target_resolution_rows(
-        self,
-        rows: Iterable[Mapping[str, Any]],
-    ) -> Dict[str, Any]:
-        requested_rows: Dict[float, Dict[str, Any]] = {}
-        for raw_row in rows or []:
-            row = dict(raw_row or {})
-            requested = self._normalize_target_key(
-                float(row.get("requested_final", 0.0) or 0.0)
-            )
-            requested_rows.setdefault(requested, row)
-
-        achieved_groups: Dict[float, List[Tuple[float, Dict[str, Any]]]] = {}
-        for requested, row in requested_rows.items():
-            achieved = self._normalize_target_key(
-                float(row.get("achieved_final", 0.0) or 0.0)
-            )
-            achieved_groups.setdefault(achieved, []).append((requested, row))
-
-        collapsed_groups: List[Dict[str, Any]] = []
-        for achieved, entries in sorted(achieved_groups.items()):
-            if len(entries) <= 1:
-                continue
-            ordered = sorted(entries, key=lambda item: item[0])
-            collapsed_groups.append({
-                "achieved_final": float(achieved),
-                "requested_targets": [float(requested) for requested, _row in ordered],
-                "droplet_assignments": [
-                    copy.deepcopy(row.get("droplets", 0))
-                    for _requested, row in ordered
-                ],
-            })
-
-        requested_count = len(requested_rows)
-        achieved_count = len(achieved_groups)
-        return {
-            "requested_level_count": int(requested_count),
-            "achieved_level_count": int(achieved_count),
-            "lost_level_count": int(max(0, requested_count - achieved_count)),
-            "collapsed_groups": collapsed_groups,
-        }
+    _summarize_target_resolution_rows = staticmethod(StockPlanScoring.summarize_target_resolution_rows)
 
     def _evaluate_plan_resolution(
         self,
@@ -1461,17 +1406,12 @@ class ExperimentModel(QObject):
             n_stocks = 2
 
         summary = self._summarize_target_resolution_rows(rows)
-        errors = [abs(float(row.get("abs_error", 0.0) or 0.0)) for row in rows]
-        error_sum = float(sum(errors))
-        score = _PlanResolutionScore(
-            lost_levels=int(summary["lost_level_count"]),
-            n_stocks=int(n_stocks),
-            worst_abs_error=float(max(errors, default=0.0)),
-            mean_abs_error=float(error_sum / len(errors)) if errors else 0.0,
-            error_sum=error_sum,
-            target_count=len(errors),
+        score = StockPlanScoring.score_resolution_rows(
+            rows,
+            lost_levels=summary["lost_level_count"],
+            n_stocks=n_stocks,
             concentration_burden=concentration_burden,
-            max_volume_nL=float(plan.max_volume_nL),
+            max_volume_nL=plan.max_volume_nL,
         )
         return score, rows, summary
 
@@ -1630,52 +1570,8 @@ class ExperimentModel(QObject):
             "n_stocks": 2,
         }
 
-    @staticmethod
-    def _plan_accuracy_score_is_better(
-        candidate: _PlanAccuracyScore,
-        incumbent: _PlanAccuracyScore,
-        *,
-        tol: float = 1e-12,
-    ) -> bool:
-        candidate_values = (
-            float(candidate.worst_abs_error),
-            float(candidate.mean_abs_error),
-            float(candidate.concentration_burden),
-            float(candidate.max_volume_nL),
-        )
-        incumbent_values = (
-            float(incumbent.worst_abs_error),
-            float(incumbent.mean_abs_error),
-            float(incumbent.concentration_burden),
-            float(incumbent.max_volume_nL),
-        )
-        for cand_value, inc_value in zip(candidate_values, incumbent_values):
-            if cand_value < inc_value - tol:
-                return True
-            if cand_value > inc_value + tol:
-                return False
-        return False
-
-    def _summarize_plan_accuracy_rows(
-        self,
-        rows: List[Dict[str, Any]],
-        *,
-        concentration_burden: float,
-        max_volume_nL: float,
-    ) -> _PlanAccuracyScore:
-        abs_errors = [abs(float(row.get("abs_error", 0.0) or 0.0)) for row in rows]
-        if abs_errors:
-            worst_abs_error = max(abs_errors)
-            mean_abs_error = sum(abs_errors) / len(abs_errors)
-        else:
-            worst_abs_error = 0.0
-            mean_abs_error = 0.0
-        return _PlanAccuracyScore(
-            worst_abs_error=float(worst_abs_error),
-            mean_abs_error=float(mean_abs_error),
-            concentration_burden=float(concentration_burden),
-            max_volume_nL=float(max_volume_nL),
-        )
+    _plan_accuracy_score_is_better = staticmethod(StockPlanScoring.accuracy_score_is_better)
+    _summarize_plan_accuracy_rows = staticmethod(StockPlanScoring.summarize_plan_accuracy_rows)
 
     def _score_single_stock_plan(
         self,
@@ -2322,24 +2218,8 @@ class ExperimentModel(QObject):
         callback_stop = False
 
         def _candidate_rank(plan: TwoStockPlan) -> Tuple[Any, ...]:
-            common = (
-                not bool(plan.fits_nominal_volume),
-                float(plan.worst_abs_error),
-                float(plan.mean_abs_error),
-                float(plan.conc_sum),
-                float(plan.max_volume_nL),
-                tuple(float(value) for value in plan.deltas),
-            )
-            if not resolution_first:
-                return common
-            return (
-                not bool(plan.fits_nominal_volume),
-                int(plan.lost_levels),
-                float(plan.worst_abs_error),
-                float(plan.mean_abs_error),
-                float(plan.conc_sum),
-                float(plan.max_volume_nL),
-                tuple(float(value) for value in plan.deltas),
+            return StockPlanScoring.two_stock_candidate_rank(
+                plan, resolution_first=resolution_first
             )
 
         def _resolution_probe_indices(primary_index: int) -> List[int]:
@@ -2626,13 +2506,7 @@ class ExperimentModel(QObject):
         # most accurate candidate at every feasible printed-volume tier. The
         # latter is required because the final selection refines accuracy only
         # after this bounded enumeration step.
-        pairs.sort(
-            key=lambda p: (
-                not bool(p.fits_nominal_volume),
-                p.conc_sum,
-                p.max_volume_nL,
-            )
-        )
+        pairs.sort(key=StockPlanScoring.two_stock_frontier_rank)
         pruned: List[TwoStockPlan] = []
         best_vol = float("inf")
         for p in pairs:
@@ -2646,12 +2520,8 @@ class ExperimentModel(QObject):
         for p in pairs:
             self._optimization_checkpoint()
             volume_key = round(float(p.max_volume_nL), 12)
-            accuracy_score = _PlanAccuracyScore(
-                worst_abs_error=float(p.worst_abs_error),
-                mean_abs_error=float(p.mean_abs_error),
-                concentration_burden=float(p.conc_sum),
-                max_volume_nL=float(p.max_volume_nL),
-            )
+            accuracy_values = StockPlanScoring.two_stock_accuracy_values(p)
+            accuracy_score = _PlanAccuracyScore(*accuracy_values)
             accuracy_incumbent = accuracy_by_volume.get(volume_key)
             if accuracy_incumbent is None or self._plan_accuracy_score_is_better(
                 accuracy_score, accuracy_incumbent[1]
@@ -2659,13 +2529,7 @@ class ExperimentModel(QObject):
                 accuracy_by_volume[volume_key] = (p, accuracy_score)
 
             if resolution_first:
-                score = (
-                    int(p.lost_levels),
-                    float(p.worst_abs_error),
-                    float(p.mean_abs_error),
-                    float(p.conc_sum),
-                    float(p.max_volume_nL),
-                )
+                score = (int(p.lost_levels), *accuracy_values)
                 resolution_incumbent = resolution_by_volume.get(volume_key)
                 if resolution_incumbent is None or score < resolution_incumbent[1]:
                     resolution_by_volume[volume_key] = (p, score)
@@ -2679,13 +2543,7 @@ class ExperimentModel(QObject):
             if p not in pruned:
                 pruned.append(p)
 
-        pruned.sort(
-            key=lambda p: (
-                not bool(p.fits_nominal_volume),
-                p.conc_sum,
-                p.max_volume_nL,
-            )
-        )
+        pruned.sort(key=StockPlanScoring.two_stock_frontier_rank)
 
         return pruned[:max_pairs], pair_limit_hit
 
@@ -2893,9 +2751,7 @@ class ExperimentModel(QObject):
                 control.check()
             score = entry["score"]
             vector = np.asarray((
-                int(score.lost_levels), int(score.n_stocks),
-                float(score.worst_abs_error), float(score.error_sum),
-                float(score.concentration_burden), float(score.max_volume_nL),
+                *StockPlanScoring.resolution_criteria(score),
                 *entry["level_volumes"],
             ), dtype=np.float64)
             if len(vector) != criterion_count:
@@ -3188,13 +3044,6 @@ class ExperimentModel(QObject):
             units = getattr(opt, "units", "") or ""
             suffix = f" {units}".rstrip()
             return f" within max stock {float(max_stock):.6g}{suffix}"
-
-        def _canonical_resolution_key(
-            key: Tuple[str, Optional[str]],
-        ) -> Tuple[str, str, str, str]:
-            factor = str(key[0])
-            option = "" if key[1] in (None, "") else str(key[1])
-            return (factor.casefold(), factor, option.casefold(), option)
 
         def _resolution_phase_diagnostics() -> Dict[str, Any]:
             return {
@@ -4481,16 +4330,6 @@ class ExperimentModel(QObject):
                             break
             return singles_this is not None and (ch_idx[(gname, oname)] + 1 < len(singles_this))
 
-        def _accuracy_candidate_compare(
-            left: Tuple[int, _PlanAccuracyScore],
-            right: Tuple[int, _PlanAccuracyScore],
-        ) -> int:
-            if self._plan_accuracy_score_is_better(left[1], right[1]):
-                return -1
-            if self._plan_accuracy_score_is_better(right[1], left[1]):
-                return 1
-            return (left[0] > right[0]) - (left[0] < right[0])
-
         def _refine_single_candidates(
             key: Tuple[str, Optional[str]],
             opt: OptionSpec,
@@ -4524,7 +4363,7 @@ class ExperimentModel(QObject):
                     candidate_score, current_score
                 ):
                     candidates.append((idx, candidate_score))
-            candidates.sort(key=cmp_to_key(_accuracy_candidate_compare))
+            candidates.sort(key=cmp_to_key(StockPlanScoring.compare_accuracy_candidates))
             return [idx for idx, _score in candidates]
 
         def _refine_two_candidates(
@@ -4560,7 +4399,7 @@ class ExperimentModel(QObject):
                     candidate_score, current_score
                 ):
                     candidates.append((idx, candidate_score))
-            candidates.sort(key=cmp_to_key(_accuracy_candidate_compare))
+            candidates.sort(key=cmp_to_key(StockPlanScoring.compare_accuracy_candidates))
             return [idx for idx, _score in candidates]
 
         # -----------------------------
@@ -5084,41 +4923,24 @@ class ExperimentModel(QObject):
                 concentration_burden += float(plan_score.concentration_burden)
 
             worst_volume = float(worst_case_nonfill_volume())
-            mean_error = error_sum / target_count if target_count else 0.0
-            quality = (
-                int(total_lost),
-                int(max_lost),
-                int(extra_stocks),
-                float(worst_error),
-                float(mean_error),
-                float(concentration_burden),
-                float(worst_volume),
+            quality = StockPlanScoring.resolution_rank(
+                total_loss=total_lost,
+                worst_loss=max_lost,
+                extra_stocks=extra_stocks,
+                worst_error=worst_error,
+                error_sum=error_sum,
+                target_count=target_count,
+                concentration_burden=concentration_burden,
+                volume_nL=worst_volume,
             )
             return {
                 "quality": quality,
                 "rank": quality,
-                "tie_break": _selection_tie_break(evaluations),
+                "tie_break": StockPlanScoring.selection_tie_break(
+                    evaluations, _plan_semantic_signature
+                ),
                 "worst_volume_nL": worst_volume,
                 "evaluations": evaluations,
-            }
-
-        def _resolution_rank_payload(
-            details: Optional[Mapping[str, Any]],
-        ) -> Optional[Dict[str, Any]]:
-            if not details:
-                return None
-            quality = tuple(details.get("quality") or details.get("rank") or ())
-            if len(quality) != 7:
-                raise ValueError("Resolution rank must contain seven components.")
-            evaluation_count = len(details.get("evaluations", {}))
-            return {
-                "total_distinct_level_loss": int(quality[0]),
-                "worst_reagent_level_loss": int(quality[1]),
-                "stock_solution_count": int(evaluation_count + int(quality[2])),
-                "worst_abs_error": float(quality[3]),
-                "mean_abs_error": float(quality[4]),
-                "concentration_burden": float(quality[5]),
-                "printed_volume_nL": float(quality[6]),
             }
 
         def _validate_selected_resolution_allocation(details: Mapping[str, Any]):
@@ -5272,25 +5094,6 @@ class ExperimentModel(QObject):
                 2,
                 round(float(plan.droplet_nL), 12),
                 *_two_plan_signature(plan),
-            )
-
-        def _selection_tie_break(
-            evaluations: Mapping[Tuple[str, Optional[str]], Mapping[str, Any]],
-        ) -> Tuple[Any, ...]:
-            return tuple(
-                (
-                    _canonical_resolution_key(key),
-                    _plan_semantic_signature(evaluations[key]["plan"]),
-                )
-                for key in sorted(evaluations, key=_canonical_resolution_key)
-            )
-
-        def _resolution_details_order(
-            details: Mapping[str, Any],
-        ) -> Tuple[Any, ...]:
-            return (
-                tuple(details["rank"]),
-                tuple(details.get("tie_break") or ()),
             )
 
         resolution_two_keys: Set[Tuple[str, Optional[str]]] = set()
@@ -5449,8 +5252,8 @@ class ExperimentModel(QObject):
                 try:
                     candidate_details = _selection_resolution_details()
                     if (
-                        _resolution_details_order(candidate_details)
-                        >= _resolution_details_order(best_details)
+                        StockPlanScoring.resolution_details_order(candidate_details)
+                        >= StockPlanScoring.resolution_details_order(best_details)
                     ):
                         _restore_selection_snapshot(best_snapshot)
                         return False
@@ -5631,12 +5434,7 @@ class ExperimentModel(QObject):
             score = entry["score"]
             entry["semantic_signature"] = _plan_semantic_signature(plan)
             entry["local_rank"] = (
-                int(score.lost_levels),
-                int(score.n_stocks),
-                float(score.worst_abs_error),
-                float(score.error_sum),
-                float(score.concentration_burden),
-                float(score.max_volume_nL),
+                *StockPlanScoring.resolution_criteria(score),
                 entry["semantic_signature"],
             )
             return entry
@@ -5731,15 +5529,7 @@ class ExperimentModel(QObject):
                        if getattr(self, "_optimization_control", None) is not None else {}),
                 )
                 dominated_total += len(unique_entries) - len(retained)
-                retained.sort(key=lambda entry: (
-                    int(entry["score"].lost_levels),
-                    float(entry["score"].max_volume_nL),
-                    int(entry["score"].n_stocks),
-                    float(entry["score"].worst_abs_error),
-                    float(entry["score"].error_sum),
-                    float(entry["score"].concentration_burden),
-                    entry["semantic_signature"],
-                ))
+                retained.sort(key=StockPlanScoring.resolution_search_order)
                 pools[key] = retained
 
             retained_total = sum(len(value) for value in pools.values())
@@ -6033,17 +5823,15 @@ class ExperimentModel(QObject):
                     if volume_bound > V_accept + 1e-6:
                         stock_allocation_branches_pruned += 1
                         return
-                    secondary_bound = (
-                        int(target_tier[0]),
-                        int(target_tier[1]),
-                        int(extra_stocks + suffix_extra_stocks[position]),
-                        float(max(worst_error, suffix_worst_error[position])),
-                        float(
-                            (error_sum + suffix_error_sum[position])
-                            / total_target_count
-                        ) if total_target_count else 0.0,
-                        float(concentration_burden + suffix_concentration[position]),
-                        float(volume_bound),
+                    secondary_bound = StockPlanScoring.resolution_rank(
+                        total_loss=target_tier[0],
+                        worst_loss=target_tier[1],
+                        extra_stocks=extra_stocks + suffix_extra_stocks[position],
+                        worst_error=max(worst_error, suffix_worst_error[position]),
+                        error_sum=error_sum + suffix_error_sum[position],
+                        target_count=total_target_count,
+                        concentration_burden=concentration_burden + suffix_concentration[position],
+                        volume_nL=volume_bound,
                     )
                     if secondary_bound > best_rank:
                         stock_allocation_branches_pruned += 1
@@ -6056,15 +5844,15 @@ class ExperimentModel(QObject):
                         stock_allocation_states_evaluated += 1
                         self._optimization_activity("allocations evaluated", increment=1)
                         tier_feasible = True
-                        quality = (
-                            int(total_loss),
-                            int(worst_loss),
-                            int(extra_stocks),
-                            float(worst_error),
-                            float(error_sum / total_target_count)
-                            if total_target_count else 0.0,
-                            float(concentration_burden),
-                            float(volume_bound),
+                        quality = StockPlanScoring.resolution_rank(
+                            total_loss=total_loss,
+                            worst_loss=worst_loss,
+                            extra_stocks=extra_stocks,
+                            worst_error=worst_error,
+                            error_sum=error_sum,
+                            target_count=total_target_count,
+                            concentration_burden=concentration_burden,
+                            volume_nL=volume_bound,
                         )
                         candidate_evaluations = {
                             key: {
@@ -6075,8 +5863,8 @@ class ExperimentModel(QObject):
                             }
                             for key, entry in selected_entries.items()
                         }
-                        candidate_tie_break = _selection_tie_break(
-                            candidate_evaluations
+                        candidate_tie_break = StockPlanScoring.selection_tie_break(
+                            candidate_evaluations, _plan_semantic_signature
                         )
                         if (
                             quality,
@@ -6194,8 +5982,8 @@ class ExperimentModel(QObject):
             _apply_resolution_state(state)
             exact_details = _selection_resolution_details()
             if (
-                _resolution_details_order(exact_details)
-                >= _resolution_details_order(incumbent_details)
+                StockPlanScoring.resolution_details_order(exact_details)
+                >= StockPlanScoring.resolution_details_order(incumbent_details)
             ):
                 _restore_selection_snapshot(incumbent_snapshot)
                 return incumbent_snapshot, incumbent_details
@@ -6221,10 +6009,10 @@ class ExperimentModel(QObject):
         )
         optimizer_seed_distinct_level_loss = int(seed_details["quality"][0])
         optimizer_seed_worst_level_loss = int(seed_details["quality"][1])
-        optimizer_seed_rank = _resolution_rank_payload(seed_details)
+        optimizer_seed_rank = StockPlanScoring.resolution_rank_payload(seed_details)
         best_snapshot = seed_snapshot
         best_details = seed_details
-        stock_allocation_baseline_rank = _resolution_rank_payload(seed_details)
+        stock_allocation_baseline_rank = StockPlanScoring.resolution_rank_payload(seed_details)
 
         if allow_avoidable_grouping:
             stock_allocation_stop_reason = "grouping_allowed"
@@ -6247,7 +6035,7 @@ class ExperimentModel(QObject):
                 best_snapshot, best_details = _accept_resolution_state(
                     state, candidate_details, best_snapshot, best_details,
                 )
-                stock_allocation_baseline_rank = _resolution_rank_payload(best_details)
+                stock_allocation_baseline_rank = StockPlanScoring.resolution_rank_payload(best_details)
 
                 if (
                     allow_two
@@ -6357,10 +6145,10 @@ class ExperimentModel(QObject):
                     stock_allocation_stop_reason = "search_exhausted"
 
         _restore_selection_snapshot(best_snapshot)
-        optimizer_selected_rank = _resolution_rank_payload(best_details)
+        optimizer_selected_rank = StockPlanScoring.resolution_rank_payload(best_details)
         stock_allocation_improved_seed = bool(
-            _resolution_details_order(best_details)
-            < _resolution_details_order(seed_details)
+            StockPlanScoring.resolution_details_order(best_details)
+            < StockPlanScoring.resolution_details_order(seed_details)
         )
         if not stock_allocation_improved_seed:
             stock_allocation_time_to_first_improvement_ms = None
