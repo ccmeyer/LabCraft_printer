@@ -1,4 +1,4 @@
-"""Reconcile a single durable electrical result. Never issue a command here."""
+"""Decide what saved evidence permits. Never write a checkpoint or send a command here."""
 
 from dataclasses import replace
 
@@ -6,8 +6,98 @@ from DispenseResult import MAX_ARRAY_PAIRS
 from ExecutionPlan import ExecutionPlanState, canonical_sha256
 from ExecutionProgressStore import copy_execution_progress_payload, decode_execution_progress
 from ExecutionResumeStore import (
-    ReviewedDispense, deterministic_intent_id, progress_fingerprint, utc_now_text,
+    ReviewedDispense, add_pending_intent, deterministic_intent_id, progress_fingerprint, utc_now_text,
 )
+
+
+def checkpoint_blocks_dispense(bundle, *, sending=None):
+    """Only the original attached command may send before its first observation.
+
+    After a restart, an absent receipt could just as well be a lost receipt.
+    """
+    doc = bundle and bundle.resume
+    if not doc:
+        return False
+    for item in doc.intents:
+        binding = item.dispense
+        if binding and item.status == "pending":
+            if (doc.state == "uncertain" or binding.observations or binding.result
+                    or sending != (item.intent_id, binding.session, item.command_seq32)):
+                return True
+    return False
+
+
+def resume_eligibility(bundle):
+    """Present the loader's decision and any reviewable evidence to the UI."""
+    if bundle is None:
+        return None
+    eligibility = bundle.eligibility
+    candidate = review_candidate(bundle)
+    evidence = []
+    if eligibility.status == "blocked_ambiguous_intent":
+        for intent in bundle.resume.intents:
+            result = intent.dispense and intent.dispense.result
+            if intent.dispense and intent.dispense.observations:
+                detail = intent.dispense.observation_summary()
+            else:
+                detail = result.summary() if result else "No verified terminal result. Delivery is uncertain."
+            evidence.append(f"{intent.well_id} / {intent.stock_id} — {detail}")
+    return {
+        "status": eligibility.status,
+        **({"dispense_evidence": " ".join(evidence)} if evidence else {}),
+        **({"review_dispense": True} if candidate else {}),
+        "can_activate_runtime": eligibility.can_activate_runtime,
+        "can_start_hardware": eligibility.can_start_hardware,
+        "can_resume_hardware": eligibility.can_resume_hardware,
+        "reason": eligibility.reason,
+        "repairable_intent_ids": list(eligibility.repairable_intent_ids),
+        "ambiguous_intent_ids": list(eligibility.ambiguous_intent_ids),
+    }
+
+
+def require_runtime_activation(eligibility):
+    """Check before rebuilding live state and again before saving a checkpoint."""
+    if not eligibility.can_activate_runtime or eligibility.status.startswith("blocked_"):
+        raise RuntimeError(eligibility.reason)
+
+
+def validate_review_progress(saved, live):
+    """Approval must never replace a change in a different well or stock."""
+    for wid, well in saved.items():
+        for sid, row in well["reagents"].items():
+            current = live[wid]["reagents"][sid]
+            if (current["target_droplets"] != row["target_droplets"]
+                    or current["added_droplets"] != row["added_droplets"]):
+                raise RuntimeError("Live well counts differ from saved progress. Reload before review.")
+
+
+def prepare_print_intent(document, *, live_progress, saved_progress, well_id, stock_id,
+                         commanded_droplets, printer_head_id):
+    """Build a request only for work left after verified credits. The caller persists it."""
+    if any(i.dispense and i.status == "pending" for i in document.intents):
+        raise RuntimeError("Review the pending dispense before issuing another command.")
+    progress_well = live_progress.get(well_id)
+    if not isinstance(progress_well, dict):
+        raise RuntimeError(f"Unknown authoritative well {well_id!r}.")
+    details = (progress_well.get("reagents") or {}).get(stock_id)
+    if not isinstance(details, dict):
+        raise RuntimeError(f"Stock {stock_id!r} is not assigned to well {well_id!r}.")
+    baseline = int(details.get("added_droplets", 0) or 0)
+    saved = saved_progress[well_id]["reagents"][stock_id]
+    if (document.state == "uncertain" or type(commanded_droplets) is not int
+            or baseline != saved["added_droplets"]
+            or not 0 < commanded_droplets <= saved["target_droplets"] - baseline):
+        raise RuntimeError("Request exceeds or differs from the verified outstanding work.")
+    reaction_id = str(progress_well.get("reaction_id"))
+    return add_pending_intent(
+        document,
+        well_id=well_id,
+        reaction_id=reaction_id,
+        stock_id=stock_id,
+        baseline_added=baseline,
+        commanded_droplets=int(commanded_droplets),
+        printer_head_id=printer_head_id,
+    )
 
 
 def _validate_binding(document, intent, revision, index):

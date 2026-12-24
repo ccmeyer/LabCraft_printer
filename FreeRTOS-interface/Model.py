@@ -121,11 +121,19 @@ from AuthoritativeExecutionLoad import (
     inspect_authoritative_execution,
     reconcile_authoritative_execution_runtime,
 )
-from ExecutionRecovery import recovery_report, review_candidate, reconcile_review
+from ExecutionRecovery import (
+    checkpoint_blocks_dispense,
+    prepare_print_intent,
+    reconcile_review,
+    recovery_report,
+    require_runtime_activation,
+    resume_eligibility,
+    review_candidate,
+    validate_review_progress,
+)
 from ExecutionResumeStore import (
     ExecutionResumeDocument,
     progress_fingerprint,
-    add_pending_intent,
     attach_command_sequence,
     DispenseBinding,
     record_dispense_result,
@@ -13858,50 +13866,10 @@ class ExperimentModel(QObject):
         return getattr(self, "_authoritative_execution_bundle", None)
 
     def has_interrupted_dispense(self, *, sending=None) -> bool:
-        """Check the loaded plate, including after disconnect or reopening.
-
-        Only the original attached command can send before its first
-        observation. A restart cannot distinguish an unobserved dispense
-        from one whose first receipt was malformed or lost.
-        """
-        bundle = self.get_authoritative_execution_bundle()
-        doc = bundle and bundle.resume
-        if not doc:
-            return False
-        for item in doc.intents:
-            binding = item.dispense
-            if binding and item.status == "pending":
-                if (doc.state == "uncertain" or binding.observations or binding.result
-                        or sending != (item.intent_id, binding.session, item.command_seq32)):
-                    return True
-        return False
+        return checkpoint_blocks_dispense(self.get_authoritative_execution_bundle(), sending=sending)
 
     def get_execution_resume_eligibility(self) -> dict[str, Any] | None:
-        bundle = self.get_authoritative_execution_bundle()
-        if bundle is None:
-            return None
-        eligibility = bundle.eligibility
-        candidate = review_candidate(bundle)
-        evidence = []
-        if eligibility.status == "blocked_ambiguous_intent":
-            for intent in bundle.resume.intents:
-                result = intent.dispense and intent.dispense.result
-                if intent.dispense and intent.dispense.observations:
-                    detail = intent.dispense.observation_summary()
-                else:
-                    detail = result.summary() if result else "No verified terminal result. Delivery is uncertain."
-                evidence.append(f"{intent.well_id} / {intent.stock_id} — {detail}")
-        return {
-            "status": eligibility.status,
-            **({"dispense_evidence": " ".join(evidence)} if evidence else {}),
-            **({"review_dispense": True} if candidate else {}),
-            "can_activate_runtime": eligibility.can_activate_runtime,
-            "can_start_hardware": eligibility.can_start_hardware,
-            "can_resume_hardware": eligibility.can_resume_hardware,
-            "reason": eligibility.reason,
-            "repairable_intent_ids": list(eligibility.repairable_intent_ids),
-            "ambiguous_intent_ids": list(eligibility.ambiguous_intent_ids),
-        }
+        return resume_eligibility(self.get_authoritative_execution_bundle())
 
     def can_view_completed_execution(self) -> bool:
         """Return whether the loaded bundle is a valid display-only completion."""
@@ -14759,12 +14727,7 @@ class ExperimentModel(QObject):
             raise RuntimeError("The active execution changed. Reload the experiment.")
         self._validate_runtime_matches_execution_plan(bundle.plan)
         live = self._well_entries_from_progress_payload(self._build_progress_payload_from_runtime())
-        for wid, well in bundle.progress_wells.items():
-            for sid, row in well["reagents"].items():
-                current = live[wid]["reagents"][sid]
-                if (current["target_droplets"] != row["target_droplets"]
-                        or current["added_droplets"] != row["added_droplets"]):
-                    raise RuntimeError("Live well counts differ from saved progress. Reload before review.")
+        validate_review_progress(bundle.progress_wells, live)
         return self._runtime_well_plate.get_well(intent.well_id)
 
     def review_interrupted_dispense(self, confirm):
@@ -14825,10 +14788,7 @@ class ExperimentModel(QObject):
         """Create or repair a checkpoint only during explicit runtime activation."""
         bundle = self._refresh_authoritative_execution_bundle()
         eligibility = bundle.eligibility
-        if not eligibility.can_activate_runtime:
-            raise RuntimeError(eligibility.reason)
-        if eligibility.status.startswith("blocked_"):
-            raise RuntimeError(eligibility.reason)
+        require_runtime_activation(eligibility)
         document = bundle.resume
         try:
             if document is None:
@@ -14870,29 +14830,13 @@ class ExperimentModel(QObject):
         if not self.uses_durable_execution_checkpoint():
             return None
         session = self._require_authoritative_runtime_session()
-        document = session.resume
-        if any(i.dispense and i.status == "pending" for i in document.intents):
-            raise RuntimeError("Review the pending dispense before issuing another command.")
-        progress_well = self.progress_data.get(well_id)
-        if not isinstance(progress_well, dict):
-            raise RuntimeError(f"Unknown authoritative well {well_id!r}.")
-        details = (progress_well.get("reagents") or {}).get(stock_id)
-        if not isinstance(details, dict):
-            raise RuntimeError(f"Stock {stock_id!r} is not assigned to well {well_id!r}.")
-        baseline = int(details.get("added_droplets", 0) or 0)
-        saved = session.bundle.progress_wells[well_id]["reagents"][stock_id]
-        if (document.state == "uncertain" or type(commanded_droplets) is not int
-                or baseline != saved["added_droplets"]
-                or not 0 < commanded_droplets <= saved["target_droplets"] - baseline):
-            raise RuntimeError("Request exceeds or differs from the verified outstanding work.")
-        reaction_id = str(progress_well.get("reaction_id"))
-        updated, intent = add_pending_intent(
-            document,
+        updated, intent = prepare_print_intent(
+            session.resume,
+            live_progress=self.progress_data,
+            saved_progress=session.bundle.progress_wells,
             well_id=well_id,
-            reaction_id=reaction_id,
             stock_id=stock_id,
-            baseline_added=baseline,
-            commanded_droplets=int(commanded_droplets),
+            commanded_droplets=commanded_droplets,
             printer_head_id=printer_head_id,
         )
         self._save_active_execution_resume(updated)
@@ -24845,8 +24789,7 @@ class Model(QObject):
         """Explicitly activate a validated execution bundle without regenerating it."""
         bundle = self.experiment_model._refresh_authoritative_execution_bundle()
         eligibility = bundle.eligibility
-        if not eligibility.can_activate_runtime or eligibility.status.startswith("blocked_"):
-            raise RuntimeError(eligibility.reason)
+        require_runtime_activation(eligibility)
         projection = self._build_authoritative_runtime_projection(bundle)
         rack_snapshot = self._capture_same_session_rack_snapshot(
             plan_id=bundle.plan.plan_id,
