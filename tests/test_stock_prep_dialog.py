@@ -7,12 +7,13 @@ import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QDialog, QDoubleSpinBox, QPushButton
+from PySide6.QtWidgets import QDialog, QDoubleSpinBox, QMessageBox, QPushButton
 
 import View
 from ExecutionPlan import ExecutionPlanState, canonical_sha256
 from Model import CURRENT_PROFILE, ExperimentModel
 from View import StockPrepDialog, WellPlateWidget
+from tests.fakes.fake_qt import drive_modal
 
 
 class _StockRowsModel:
@@ -474,45 +475,43 @@ def test_stock_prep_dialog_prunes_filtered_rows_before_save(qapp):
     assert len(model.snapshot_calls[-1]["rows"]) == 1
 
 
-def test_stock_prep_dialog_save_failure_can_close_without_saving(qapp, monkeypatch):
+def test_stock_prep_dialog_save_failure_can_close_without_saving(qapp):
     row = _row(factor_name="BufferA", stock_concentration=400.0, total_volume_uL=100.0)
     dialog, model, main_window = _make_dialog([row], save_error=RuntimeError("disk full"))
 
     _prep_spin(dialog, 0).setValue(151.0)
     _source_spin(dialog, 0).setValue(1900.0)
-    prompts = []
-    monkeypatch.setattr(
-        dialog,
-        "_prompt_stock_prep_save_failure",
-        lambda exc: prompts.append(str(exc)) or False,
-    )
-    dialog.accept()
+
+    def discard(message):
+        assert "disk full" in message.text()
+        assert message.defaultButton().text() == "Close Without Saving"
+        message.defaultButton().click()
+
+    drive_modal(qapp, dialog.close_button.click, QMessageBox, discard)
 
     assert model.save_calls == 1
     assert dialog.result() == QDialog.Accepted
-    assert prompts == ["disk full"]
     assert model.stock_prep_state["entries"] == {}
     main_window.popup_message.assert_not_called()
 
 
-def test_stock_prep_dialog_save_failure_retry_then_succeeds(qapp, monkeypatch):
+def test_stock_prep_dialog_save_failure_retry_then_succeeds(qapp):
     row = _row(factor_name="BufferA", stock_concentration=400.0, total_volume_uL=100.0)
     dialog, model, _main_window = _make_dialog(
         [row],
         save_error=RuntimeError("temporary failure"),
     )
-    prompts = []
+    _prep_spin(dialog, 0).setValue(151.0)
 
-    def retry_once(exc):
-        prompts.append(str(exc))
+    def retry_once(message):
+        assert "temporary failure" in message.text()
         model.save_error = None
-        return True
+        next(button for button in message.buttons() if button.text() == "Retry").click()
 
-    monkeypatch.setattr(dialog, "_prompt_stock_prep_save_failure", retry_once)
-    dialog.accept()
+    drive_modal(qapp, dialog.close_button.click, QMessageBox, retry_once)
 
     assert model.save_calls == 2
-    assert prompts == ["temporary failure"]
+    assert model.get_stock_prep_entry(row)["prep_volume_uL"] == 151.0
     assert dialog.result() == QDialog.Accepted
 
 
