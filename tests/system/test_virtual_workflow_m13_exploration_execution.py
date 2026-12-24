@@ -133,6 +133,10 @@ def test_m13_illegal_sequences_reject_without_mutation_then_recover(
         assert decisions[assertion_id] == "pass"
     semantic = workflow["sequence_exploration"]["semantic_oracle"]
     assert set(semantic["rejections"]) == set(rejected)
+    if "editor.attempt_progressed_edit_via_ui" in rejected:
+        editor = semantic["rejections"]["editor.attempt_progressed_edit_via_ui"]["driver"]["ui"]
+        assert editor["editable_copy_enabled"] is False
+        assert "Return the loaded printer head" in editor["message"]
     assert workflow["action_count"] <= workflow["action_cap"] == 80
     assert set(report["artifacts"]["screenshots"]) == set(
         M13_LEGAL_REQUIRED_SCREENSHOTS

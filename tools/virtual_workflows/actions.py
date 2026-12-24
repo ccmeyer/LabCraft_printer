@@ -2071,6 +2071,7 @@ def drive_execution_preflight_safeguard(
                         message=controls["banner_text"],
                         action_label=controls["action_label"],
                         control_enabled=editor.finish_btn.isEnabled(),
+                        editable_copy_enabled=controls["editable_copy_enabled"],
                     )
                     if not controls["all_mutating_controls_locked"] or not controls["banner_visible"]:
                         raise RuntimeError("Expected the active editor to be locked with visible guidance")

@@ -3456,6 +3456,17 @@ def _m13_run_preflight_rejection(
 ) -> None:
     context = runtime.context
     case = get_execution_preflight_case(case_id)
+    if case_id == "active_execution_edit_rejected":
+        # This exploration checks the lock after the first print pass, before
+        # returning the head. The standalone editor case has an empty gripper.
+        if context.model.rack_model.get_gripper_printer_head() is None:
+            raise RuntimeError("Expected the first pass head to remain loaded")
+        case = replace(case, expected=replace(
+            case.expected,
+            message=case.expected.message + (
+                " Return the loaded printer head to its rack slot before selecting Create Editable Copy."
+            ),
+        ))
     original_runtime = bool(
         context.experiment_model.is_authoritative_execution_runtime_active()
     )
@@ -3481,6 +3492,8 @@ def _m13_run_preflight_rejection(
         )
 
     ui = dict(driven["ui"])
+    if case_id == "active_execution_edit_rejected" and ui["editable_copy_enabled"]:
+        raise RuntimeError("Create Editable Copy was enabled with a loaded head")
     observed = ExpectedSafeguardOutcome(
         outcome_kind=case.expected.outcome_kind,
         classification=case.expected.classification,
