@@ -11083,6 +11083,22 @@ class Controller(QObject):
             self.machine.pump_send_queue()
         return True
 
+    @contextmanager
+    def _array_motion(self):
+        """Expose only the controller's print approach, well route and final withdrawal."""
+        board = getattr(self, "machine", None)
+        guard = board._pickup_guard if getattr(board, "pickup_restricted", False) is True else None
+        if guard:
+            if not guard.array or guard.array.moving or not guard.live():
+                guard.refuse("unexpected Water96 motion")
+                raise RuntimeError(guard.failure)
+            guard.array.moving = True
+        try:
+            yield
+        finally:
+            if guard and guard.array:
+                guard.array.moving = False
+
     def _fill_array_lookahead(self):
         context = getattr(self, "_array_context", None) or {}
         if context.get("finalize_reason") is not None or context.get("paused_completed_seq32"):
@@ -11100,8 +11116,9 @@ class Controller(QObject):
                 if post_well_expected is not None and post_well_expected < 10:
                     break
 
-            if not self._queue_next_array_well():
-                break
+            with self._array_motion():
+                if not self._queue_next_array_well():
+                    break
             queued_wells = context.setdefault("queued_wells", [])
             added_any = True
 
@@ -11218,8 +11235,9 @@ class Controller(QObject):
             self._complete_array_finalize(reason)
 
         def _queue_finalize_park():
-            if self._queue_pause_park_sequence(on_complete=_finish_after_park) is not False:
-                return True
+            with self._array_motion():
+                if self._queue_pause_park_sequence(on_complete=_finish_after_park) is not False:
+                    return True
             dock_reason = "soft_stop_park_failed" if reason == "soft_stop" else "array_park_failed"
             self._mark_evap_plate_dock_check_required(dock_reason)
             self._complete_array_finalize(reason)
@@ -12273,7 +12291,8 @@ class Controller(QObject):
                     and not self._array_approach_interrupted(context)
                     and self.move_to_location("pause", **kwargs) is True)
 
-        positioned = position(z_offset=-5000) and position(ignore_safe_height=True)
+        with self._array_motion():
+            positioned = position(z_offset=-5000) and position(ignore_safe_height=True)
         if self._array_context is not context:
             return
         if not positioned or self._array_approach_interrupted(context):

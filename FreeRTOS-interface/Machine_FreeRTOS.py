@@ -3323,13 +3323,113 @@ RACK_CONFLICTS = RACK_STEPS | DISPENSE_COMMAND_TYPES | {
 }
 
 
+class _Water96Array:
+    """The one calibrated pass between imager shutdown and return to slot 1."""
+
+    def __init__(self, board, plan):
+        self.board = board
+        self.session = board._regulator_session
+        self.rate = board._get_dispense_rate_hz()
+        self.capture = getattr(board, "_dispense_capture", None)
+        self.plan = plan
+        self.stock, = plan.stocks
+        self.experiment = board.model.experiment_model
+        self.targets = {w.well_id: w.dispenses[0].target_dispenses for w in plan.wells}
+        self.issued = set()
+        self.setup = set()
+        self.moving = False
+        self.control = self.pause_ns = self.held_ns = None
+        if (not self.capture or self.capture.error or not board.supports_dispense_results
+                or self.experiment.get_execution_plan_snapshot() is not plan or plan.state.value != "active"
+                or not self.stock.calibration_record_key or self.stock.factor_name != "Water"
+                or self.stock.printing_mode != "droplet" or not self.stock.printer_head_id
+                or len(plan.wells) != 96 or set(self.targets) != {
+                    f"{row}{col}" for row in "ABCDEFGHIJKLMNOP" for col in range(1, 7)}
+                or any(len(w.dispenses) != 1 or w.dispenses[0].stock_id != self.stock.stock_id
+                       or not 1 <= self.targets[w.well_id] <= MAX_ARRAY_PAIRS for w in plan.wells)):
+            raise ValueError("Missing Water96 array binding or recorder")
+
+    def current(self):
+        board = self.board
+        head = board.model.rack_model.get_gripper_printer_head()
+        return (board._regulator_session == self.session and board.model.experiment_model is self.experiment
+                and board._dispense_capture is self.capture and not self.capture.error
+                and head and head.printer_head_id == self.stock.printer_head_id
+                and head.get_stock_id() == self.stock.stock_id)
+
+    def admit(self, kind, p1, p2, p3, kwargs):
+        if not self.current():
+            return False
+        if kind == "DISPENSE":
+            args = kwargs or {}
+            well = args.get("well_id")
+            if (not self.moving or "ENABLE_PRINT_PROFILE" not in self.setup or "DISABLE_PRINT_PROFILE" in self.setup
+                    or not args.get("execution_intent_id") or args.get("stock_id") != self.stock.stock_id
+                    or well in self.issued or self.targets.get(well) != p1 or args.get("target_droplets") != p1
+                    or p2 != self.rate or p3 != self.session):
+                return False
+            self.issued.add(well)
+            return True
+        if kind in ("ABSOLUTE_XY", "ABSOLUTE_Z", "ABSOLUTE_X", "ABSOLUTE_Y"):
+            return (self.moving and "CLOSE_GRIPPER" in self.setup and "DEREGULATE_PRESSURE_P" not in self.setup
+                    and "DEREGULATE_PRESSURE_R" not in self.setup)
+        # The standard array route uses the deferred-refresh profile and
+        # a single 200 ms departure wait. Never open the gripper on the plate.
+        if (kind in self.setup or p2 or p3
+                or p1 != {"ENABLE_PRINT_PROFILE": 1, "WAIT": 200}.get(kind, 0)):
+            return False
+        if kind in ("REGULATE_PRESSURE_P", "REGULATE_PRESSURE_R"):
+            allowed = not self.issued
+        elif kind == "CLOSE_GRIPPER":
+            allowed = {"REGULATE_PRESSURE_P", "REGULATE_PRESSURE_R"} <= self.setup
+        elif kind == "ENABLE_PRINT_PROFILE":
+            allowed = "CLOSE_GRIPPER" in self.setup
+        elif kind == "WAIT":
+            allowed = self.moving and "ENABLE_PRINT_PROFILE" in self.setup and not self.issued
+        elif kind == "DISABLE_PRINT_PROFILE":
+            allowed = self.issued == self.targets.keys()
+        elif kind in ("DEREGULATE_PRESSURE_P", "DEREGULATE_PRESSURE_R"):
+            allowed = "DISABLE_PRINT_PROFILE" in self.setup
+        else:
+            return False
+        if allowed:
+            self.setup.add(kind)
+        return allowed
+
+    def bound(self, cmd):
+        # At dispatch the controller has durably attached the sequence to the
+        # single live intent. Recheck it even for a retransmission.
+        bundle = self.experiment.get_authoritative_execution_bundle()
+        if not bundle or not bundle.resume or len(bundle.resume.intents) != 1 or bundle.resume.reviews:
+            return False
+        intent, = bundle.resume.intents
+        binding = intent.dispense
+        return (bundle.plan == self.plan and binding and not binding.result
+                and binding.session == self.session == cmd.param3 and cmd.param2 == self.rate
+                and binding.printer_head_id == self.stock.printer_head_id
+                and binding.calibration_record_key == self.stock.calibration_record_key
+                and binding.effective_volume_nL == self.stock.effective_volume_nL
+                and intent.command_seq32 == cmd.command_number and intent.baseline_added == 0
+                and intent.intent_id == cmd.kwargs.get("execution_intent_id")
+                and intent.stock_id == cmd.kwargs.get("stock_id") == self.stock.stock_id
+                and intent.well_id == cmd.kwargs.get("well_id") and intent.well_id in self.issued
+                and intent.commanded_droplets == self.targets[intent.well_id] == cmd.param1)
+
+
 class _PickupGuard:
     """Restrict one attended window to the selected Water96 sequence."""
 
-    def __init__(self, must_stop, calibration=False):
+    def __init__(self, must_stop, calibration=False, printing=False):
+        if printing and not calibration:
+            raise ValueError("Water96 printing requires calibration")
         self.must_stop = must_stop
         self.remaining = deque(("enable", "home", "load"))
-        self.remaining.extend(("camera", "calibration", "unload", "park") if calibration else ("unload",))
+        if calibration:
+            self.remaining.extend(("camera", "calibration"))
+        if printing:
+            self.remaining.append("array")
+        self.remaining.extend(("unload", "park") if calibration else ("unload",))
+        self.array = None
         self.calibration = dict(triggers=0, droplets=0, finished=False) if calibration else None
         self.capture = None
         self.imager_move = False
@@ -3348,7 +3448,7 @@ class _PickupGuard:
 
     def click(self, action, click):
         if (not self.live() or self.active or not self.remaining or self.remaining[0] != action
-                or action == "calibration"
+                or action in ("calibration", "array")
                 or (action in ("unload", "camera") and self.settled != ["load"])
                 or (action == "park" and self.settled != ["load", "unload"])):
             raise ValueError(self.failure or f"Unexpected pickup action: {action}")
@@ -3363,7 +3463,7 @@ class _PickupGuard:
     def balanced(self, opening, closing):
         return self.writes.get(opening, 0) == self.writes.get(closing, 0)
 
-    def admit(self, kind, rack, home_batch, p1, p2, p3):
+    def admit(self, kind, rack, home_batch, p1, p2, p3, kwargs=None, manual=False):
         if kind == "DISABLE_MOTORS":
             return True
         if not self.live():
@@ -3375,6 +3475,8 @@ class _PickupGuard:
                     and kind == FULL_HOME_STEPS[len(self.frames)])
         if self.active in ("camera", "park"):
             return kind in ("ABSOLUTE_XY", "ABSOLUTE_Z", "ABSOLUTE_X", "ABSOLUTE_Y")
+        if self.active == "array":
+            return not manual and self.array.admit(kind, p1, p2, p3, kwargs)
         if self.active == "calibration":
             if self.imager_move:
                 return kind in ("RELATIVE_X", "RELATIVE_Y", "RELATIVE_Z", "ABSOLUTE_XY", "ABSOLUTE_Z")
@@ -3407,13 +3509,20 @@ class _PickupGuard:
 
     def writing(self, frame):
         kind = CMD_NAME_BY_CODE.get(frame[2], "unknown").upper()
-        if kind in ("PAUSE", "CLEAR_QUEUE", "DISABLE_MOTORS", "GOODBYE"):
+        if (self.array and self.array.control == kind and kind in ("PAUSE", "RESUME")
+                and not self.writes.get(kind) and self.live()):
+            self.array.control = None
+        elif kind in ("PAUSE", "CLEAR_QUEUE", "DISABLE_MOTORS", "GOODBYE"):
             # Always permit protective stops, even after revocation.
             if kind != "GOODBYE" or self.settled != ["load", "unload"] or self.remaining:
                 self.refuse(kind)
         elif not self.live() or not (frame in self.frames or kind == "HELLO" and not self.active
                                      and set(self.writes) <= {"HELLO"}):
             self.refuse(kind)
+            raise ValueError(self.failure)
+        elif self.array and (not self.array.current() or (
+                kind == "DISPENSE" and not self.array.bound(self.frames[frame]))):
+            self.refuse("array evidence or command binding changed")
             raise ValueError(self.failure)
         self.writes[kind] = self.writes.get(kind, 0) + 1
 
@@ -5029,18 +5138,67 @@ class Machine(QObject):
     def pickup_restricted(self):
         return self._pickup_guard is not None
 
-    def restrict_to_pickup(self, must_stop, *, calibration=False):
+    def restrict_to_pickup(self, must_stop, *, calibration=False, printing=False):
         """Bind before Connect. Resetting the connection cannot widen the session."""
         if (self._pickup_guard is not None or self._ever_transport_ready or self.ser is not None
                 or self._transport_ready or self.command_queue.queue or must_stop()):
             raise ValueError("Pickup requires a fresh, disconnected app")
-        self._pickup_guard = _PickupGuard(must_stop, calibration)
+        self._pickup_guard = _PickupGuard(must_stop, calibration, printing)
         if self.droplet_camera is not None:
             self.droplet_camera._pickup_trigger = self._pickup_trigger
             self.droplet_camera._pickup_trigger_failed = self._pickup_guard.refuse
 
     def pickup_click(self, action, click):
-        self._pickup_guard.click(action, click)
+        guard = self._pickup_guard
+        if action not in ("pause", "resume"):
+            return guard.click(action, click)
+        array = guard.array
+        if (not guard.live() or not array or array.control or not array.current()
+                or not 0 < guard.writes.get("DISPENSE", 0) < 96
+                or guard.writes.get(action.upper())
+                or (self.operator_pause_held if action == "pause" else not self.pickup_array_paused())):
+            guard.refuse("unexpected array control")
+            raise ValueError(guard.failure)
+        try:
+            array.control = action.upper()
+            click()
+            if array.control or not guard.live():
+                guard.refuse("array control not confirmed")
+                raise ValueError(guard.failure)
+        finally:
+            array.control = None
+
+    def begin_pickup_array(self, plan):
+        guard = self._pickup_guard
+        if (not guard.live() or guard.active or not guard.remaining or guard.remaining[0] != "array"
+                or guard.settled != ["load"] or not guard.calibration["finished"] or not self.rack_idle()):
+            guard.refuse("unverified array start")
+            raise RuntimeError(guard.failure)
+        guard.array = _Water96Array(self, plan)
+        guard.active = guard.remaining.popleft()
+        guard.frames.clear()
+
+    def pickup_array_paused(self):
+        guard = self._pickup_guard
+        array = guard.array
+        return bool(array and guard.live() and self._operator_pause and array.held_ns
+                    and not self._operator_pause.resume_ns and array.current()
+                    and not self._transport_fault_report and not self.regulator_motion_fault
+                    and not self._pending_clear_request and not self._disconnect_in_progress
+                    and self._transport_ready and self._reader_dispatch_ready()
+                    and 0 <= time.monotonic_ns() - array.held_ns < self._mcu_response_timeout_ms * 1_000_000)
+
+    def end_pickup_array(self):
+        guard = self._pickup_guard
+        array = guard.array
+        if (not array or not guard.live() or not array.current() or not self.rack_idle()
+                or not {"DEREGULATE_PRESSURE_P", "DEREGULATE_PRESSURE_R"} <= array.setup
+                or guard.writes.get("PAUSE") != 1 or guard.writes.get("RESUME") != 1
+                or self.model.experiment_model.get_execution_plan_snapshot().state.value != "completed"):
+            guard.refuse("incomplete Water96 array")
+            raise RuntimeError(guard.failure)
+        guard.active = guard.array = None
+        guard.frames.clear()
 
     @property
     def pickup_calibrating(self):
@@ -8632,7 +8790,7 @@ class Machine(QObject):
             elif command_type not in RACK_STEPS:
                 return False
         guard = self._pickup_guard
-        if guard and not guard.admit(command_type, rack, _home_batch, param1, param2, param3):
+        if guard and not guard.admit(command_type, rack, _home_batch, param1, param2, param3, kwargs, manual):
             return guard.refuse(command_type)
         if self._rack_blocked and command_type in RACK_CONFLICTS and not (rack and rack.review):
             self.error_occurred.emit("Use Review Rack before moving, operating the gripper or dispensing.")
@@ -8749,7 +8907,10 @@ class Machine(QObject):
     def send_command_to_board(self, command):
         """Send a command to the board."""
         guard = self._pickup_guard
-        if (guard and command.command_type not in ("PAUSE", "DISABLE_MOTORS")
+        if guard and command.command_type == "RESUME":
+            if not (guard.array and guard.array.control == "RESUME" and self.pickup_array_paused()):
+                return guard.refuse("unapproved RESUME")
+        elif (guard and command.command_type not in ("PAUSE", "DISABLE_MOTORS")
                 and (not guard.live() or guard.frames.get(command.frame) is not command)):
             return guard.refuse(command.command_type)
         rack = self._rack_transfer
@@ -8804,6 +8965,8 @@ class Machine(QObject):
             command.rack_attempted = True  # A failed flush cannot disprove transmission.
         try:
             self._write_frame(command.frame)
+            if guard and guard.array and command.command_type == "PAUSE":
+                guard.array.pause_ns = time.monotonic_ns()
             if pause and command.command_type == "RESUME":
                 pause.resume_ns = time.monotonic_ns()
                 # A frame already split across reads will get the timestamp
@@ -9566,6 +9729,16 @@ class Machine(QObject):
         received = data.get("__host_rx_monotonic_ns")
         if received is None and not isinstance(self.reader, SerialReader):
             received = now_ns  # Direct status delivery in simulated compositions.
+        guard = self._pickup_guard
+        if guard and guard.array and guard.array.pause_ns and not pause.resume_ns:
+            array = guard.array
+            if (received and received >= array.pause_ns
+                    and data.get("__host_rx_generation") == pause.generation
+                    and self._current_pause_report(data)):
+                if data.get("Transport_paused") == 1 and data.get("Pause_watermark_reached") == 0:
+                    array.held_ns = received
+                elif array.held_ns:
+                    guard.refuse("lost array pause")
         pause.observe(
             data, received=received, now_ns=now_ns, accepted=self._session_accepted,
             pending=self._pending_dispense or self._completing_dispense,
