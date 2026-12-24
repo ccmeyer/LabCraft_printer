@@ -11613,12 +11613,34 @@ class DropletImagingDialog(QtWidgets.QDialog):
 
     def _apply_calibration_with_retry(self, callback, *, source_experiment):
         """Offer one retry for I/O failure after guarded rollback; never loop."""
+        def apply_once():
+            # Publishing the record can synchronously replace the selected
+            # result several times. Success refreshes from the final selection
+            # in _bridge_refresh_design_labels, after updating the head mode.
+            self._applying_calibration = True
+            self._apply_preview_pending = False
+            succeeded = False
+            try:
+                result = callback()
+                succeeded = True
+                return result
+            finally:
+                self._applying_calibration = False
+                pending = self._apply_preview_pending
+                self._apply_preview_pending = False
+                if pending and not succeeded:
+                    try:
+                        self._refresh_bridge_preview_for_current_state()
+                    except Exception as exc:
+                        # Only the original save error may justify a retry.
+                        print(f"[Calibration] Could not refresh preview after failed Apply: {exc}")
+
         if self.model.experiment_model is not source_experiment:
             raise RuntimeError("The experiment changed. Review its preview before applying.")
         _, selected = self._selected_summary_row()
         fingerprint = self._summary_row_fingerprint(selected) if selected else None
         try:
-            return callback()
+            return apply_once()
         except Exception as exc:
             cause = exc
             io_failure = False
@@ -11644,7 +11666,7 @@ class DropletImagingDialog(QtWidgets.QDialog):
             validation = self._validate_selected_characterization_candidate(current, require_idle=True)
             if not validation.get("ok"):
                 raise RuntimeError(validation.get("message") or "The selected result is unavailable.") from exc
-            return callback()
+            return apply_once()
 
     def _handle_calibration_apply_error(self, exc, payload):
         em = self.model.experiment_model
@@ -13190,6 +13212,11 @@ class DropletImagingDialog(QtWidgets.QDialog):
         blocked_state = self._selected_result_action_block_state()
         if blocked_state is not None:
             self._bridge_clear_preview_with_status(blocked_state["preview_message"])
+            return
+        if getattr(self, "_applying_calibration", False):
+            if not self._apply_preview_pending:
+                self._apply_preview_pending = True
+                self._bridge_clear_preview_with_status("Updating calibration results…")
             return
         self._refresh_bridge_preview_from_selection()
 

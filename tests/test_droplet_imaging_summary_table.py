@@ -2262,6 +2262,93 @@ def test_bridge_requires_explicit_selection_and_starts_empty(monkeypatch, qapp, 
     dialog.deleteLater()
 
 
+@pytest.mark.parametrize("retry", [False, True])
+def test_apply_previews_the_final_historical_candidate_once(monkeypatch, qapp, tmp_path, retry):
+    from test_sil_calibration_ui import _candidate
+
+    candidate = _candidate()
+    experiment = _build_experiment_model("Factor A")
+    experiment._resolve_applied_imaging_context = lambda **kwargs: vars(candidate)
+    experiment._calibration_retry_safe = True
+    experiment.get_execution_plan_snapshot = lambda: object()
+    experiment.get_execution_plan_sync_error = lambda: None
+    dialog, manager = _build_dialog(
+        monkeypatch, qapp, tmp_path, [], current_stock="Factor A", experiment_model=experiment
+    )
+    dialog.controller.machine = SimpleNamespace(check_if_all_completed=lambda: True)
+    monkeypatch.setattr(calibration_view.QtWidgets.QMessageBox, "information", Mock())
+    monkeypatch.setattr(calibration_view.QtWidgets.QMessageBox, "warning", Mock())
+    manager.set_historical_characterization_candidates([
+        _candidate(application_record_state="generated_unapplied")
+    ])
+    manager.set_transient_characterization_candidate(candidate)
+    _select_visible_row(dialog, 0)
+    assert dialog._selected_summary_row()[1]["_transient_candidate_id"] == candidate.candidate_id
+    assert dialog.bridge_apply_btn.isEnabled()
+    apply = experiment.apply_droplet_volume_for_option
+    preview = experiment.preview_requantized_for_option
+    preview_states = []
+    prompts = []
+    attempts = []
+
+    def retry_save(*args, **kwargs):
+        prompts.append(list(preview_states))
+        return calibration_view.QtWidgets.QMessageBox.Retry
+
+    monkeypatch.setattr(calibration_view.QtWidgets.QMessageBox, "question", retry_save)
+
+    def apply_and_publish(*args, **kwargs):
+        attempts.append(1)
+        if retry and len(attempts) == 1:
+            manager.characterizationSummaryUpdated.emit()
+            raise OSError("injected save failure")
+        result = apply(*args, **kwargs)
+        manager.clear_transient_characterization_candidate(candidate.candidate_id)
+        manager.set_historical_characterization_candidates([
+            _candidate(application_record_state="applied_history")
+        ])
+        return result
+
+    def record_preview(key, volume, *, quantum, **kwargs):
+        preview_states.append(dialog._selected_summary_row()[1]["application_record_state"])
+        return preview(key, volume, quantum=quantum)
+
+    experiment.apply_droplet_volume_for_option = apply_and_publish
+    experiment.preview_requantized_for_option = record_preview
+    dialog.bridge_apply_btn.click()
+    assert prompts == ([["pending_apply"]] if retry else [])
+    assert preview_states == (["pending_apply", "applied_history"] if retry else ["applied_history"])
+    assert dialog._selected_summary_row()[1]["_historical_candidate_id"] == candidate.candidate_id
+    assert dialog.bridge_apply_btn.text() == "Selected calibration is applied"
+    assert not dialog.bridge_apply_btn.isEnabled()
+    manager.clear_historical_characterization_candidates()
+    assert dialog._bridge_preview_payload is None
+    assert not dialog.bridge_apply_btn.isEnabled()
+    dialog.deleteLater()
+
+
+def test_failure_refresh_cannot_turn_a_rejected_apply_into_an_io_retry(monkeypatch, qapp, tmp_path):
+    dialog, manager = _build_dialog(monkeypatch, qapp, tmp_path, [])
+    experiment = dialog.model.experiment_model
+    experiment._calibration_retry_safe = True
+    experiment.get_execution_plan_snapshot = lambda: object()
+    experiment.get_execution_plan_sync_error = lambda: None
+    question = Mock(return_value=calibration_view.QtWidgets.QMessageBox.Cancel)
+    monkeypatch.setattr(calibration_view.QtWidgets.QMessageBox, "question", question)
+    refresh = Mock(side_effect=OSError("preview unavailable"))
+    dialog._refresh_bridge_preview_from_selection = refresh
+
+    def reject():
+        manager.characterizationSummaryUpdated.emit()
+        raise ValueError("changed stock")
+
+    with pytest.raises(ValueError, match="changed stock"):
+        dialog._apply_calibration_with_retry(reject, source_experiment=experiment)
+    refresh.assert_called_once_with()
+    question.assert_not_called()
+    dialog.deleteLater()
+
+
 def test_apply_marks_summary_row_and_persists_across_reopen(monkeypatch, qapp, tmp_path):
     runs = [
         _make_run(
