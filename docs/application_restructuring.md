@@ -7,6 +7,38 @@ focused tests one owner. Keep the before and after checks comparable.
 
 ## Extracted components
 
+### Reaction well selection
+
+[well_selection.py](../FreeRTOS-interface/well_selection.py) owns the grid,
+drag preview and selection dialog. `ExperimentDesignDialog._on_choose_printable_wells`
+passes the exclusions and saves the result only on acceptance. Keep imports
+through `View` working for the existing editor drivers. Start with the
+[picker tests](../tests/test_experiment_design_well_selection_ui.py).
+For changes to editor behavior, check [creation](../tests/system/test_virtual_workflow_editor_composed.py)
+and [revising a prepared design](../tests/system/test_virtual_workflow_editor_refinalize_composed.py).
+
+### Capture diagnostics
+
+[CaptureDiagnostics.py](../FreeRTOS-interface/CaptureDiagnostics.py) owns
+the bounded event buffer and snapshot calculations. `Controller` connects
+signals, records events and writes exports. Check [snapshot behavior](../tests/test_droplet_capture_performance_diagnostics.py)
+and [signal connections](../tests/test_controller_signal_scoping.py) separately.
+The [1,000-trace simulation](../tests/system/test_calibration_capture_diagnostics_nonintrusive.py)
+checks summaries and trace cleanup. Its callback, storage, image and hardware
+counts are fixture values. Measuring those effects requires observing the
+actual callbacks and devices.
+
+### Calibration settings check
+
+[CalibrationModePreflight.py](../FreeRTOS-interface/CalibrationClasses/CalibrationModePreflight.py)
+shows the available actions and returns the selected profile. The imaging
+dialog owns settings changes, confirmation and startup. Use the
+[Qt tests](../tests/test_online_stream_ui_integration.py) to check those outcomes.
+For cancellation without dispatch, select `calibration_head_mode_cancelled`
+and `calibration_pulse_profile_cancelled` from the
+[execution preflight cases](../tests/system/test_virtual_workflow_execution_preflight_safeguards.py)
+with `--run-sil-lifecycle`.
+
 ### Audit timeline
 
 [View.py](../FreeRTOS-interface/View.py) still exposes both timeline classes
@@ -125,18 +157,18 @@ the reliability release, firmware, shared printers and live data.
 
 ## Remaining responsibilities
 
-The M11 inventory counts source lines and top-level Python class declarations
+The M12 inventory counts source lines and top-level Python class declarations
 in the six large application modules. Each class appears once below. Use
 these counts to locate responsibilities. Estimate effort from dependencies
 and the checks needed to verify behavior.
 
 | Module | Lines | Classes | Next decision |
 | --- | ---: | ---: | --- |
-| [View.py](../FreeRTOS-interface/View.py) | 18,615 | 36 | Keep window lifecycle and application wiring here. |
-| [Controller.py](../FreeRTOS-interface/Controller.py) | 16,190 | 5 | Extract independent rules. Keep command and state transitions together. |
+| [View.py](../FreeRTOS-interface/View.py) | 18,314 | 34 | Keep window lifecycle and application wiring here. |
+| [Controller.py](../FreeRTOS-interface/Controller.py) | 15,469 | 4 | Extract independent rules. Keep command and state transitions together. |
 | [Model.py](../FreeRTOS-interface/Model.py) | 26,601 | 29 | Inspect solver inputs while preserving data and execution identities. |
 | [Machine_FreeRTOS.py](../FreeRTOS-interface/Machine_FreeRTOS.py) | 10,466 | 13 | Characterize transport and camera lifetimes before splitting them. |
-| [CalibrationClasses/View.py](../FreeRTOS-interface/CalibrationClasses/View.py) | 17,596 | 12 | Keep selection and application wiring together. Check [refresh behavior](#calibration-results). |
+| [CalibrationClasses/View.py](../FreeRTOS-interface/CalibrationClasses/View.py) | 17,418 | 11 | Keep selection and application wiring together. Check [refresh behavior](#calibration-results). |
 | [CalibrationClasses/Model.py](../FreeRTOS-interface/CalibrationClasses/Model.py) | 41,327 | 22 | Keep process orchestration separate from storage and analysis work. |
 
 **Move** means existing behavior can follow its dependencies into a module.
@@ -150,7 +182,7 @@ ownership needs a separate design decision and failure-path evidence.
 | Window, controls and connections | `MainWindow`, `ConnectionWidget`, `MotorPositionWidget`, `SimplePositionWidget`, `CommandQueueWidget`, `KeyboardShortcutsDialog`, `ShortcutTableWidget`, `OptionsDialog`, `RefreshingComboBox`, `CustomSpinBox` | Inspect signal wiring, connection guards and shutdown. Move self-contained controls as a group when needed. |
 | Configuration review | `ConfigurationHistoryWindow`, `ConfigurationChangePreviewDialog`, `ControlledCalibrationPromotionDialog`, `LocationVerificationDialog` | Inspect proposal identity, rejection and transaction boundaries. |
 | Calibration and motion | `BaseCalibrationDialog`, `PlateCalibrationDialog`, `RackCalibrationDialog`, `OpticsCalibrationApproachWizardDialog`, `PressurePlotBox`, `SpeedProfilesTab`, `PreprogrammedSequencesTab` | Keep session ownership and movement interlocks. Check cancellation and camera cleanup before a split. |
-| Plate and selection | `WellPlateWidget`, `WellSelectionGridWidget`, `WellSelectionDialog` | Inspect selection independently. The plate widget owns a tracked calibration write site. |
+| Plate | `WellPlateWidget` | Keep the tracked calibration write site with the plate widget. |
 | Experiment editing and optimization | `ExperimentDesignDialog`, `ExperimentTaskListWidget`, `ExperimentImportWizard`, `AdditionalConditionsDialog`, `StockPrepDialog`, `ReactionPreviewDialog`, `EditableCopyNameDialog`, `_AsyncOptimizationUi`, `_OptimizationProgress`, `_DesignEditGuard`, `_BusyUiContext`, `_NoElideTableItemDelegate` | Keep asynchronous jobs, edit locks and save/reload together until cancellation and stale results are covered. |
 
 ### Controller
@@ -168,7 +200,7 @@ the operator sees, and the smoke and two-stock workflows for integration.
 | Responsibility | Classes | Disposition |
 | --- | --- | --- |
 | Application decisions | `Controller` | Use the [USB rules](#usb-port-classification) for classification. Keep enumeration, active printer identity, permission checks, command order, pause, resume and credit ownership here. |
-| Balance and capture diagnostics | `ExperimentalBalancePort`, `DropletCapturePerformanceDiagnostics` | Inspect metadata and reporting separately from live service and capture callbacks. |
+| Balance | `ExperimentalBalancePort` | Inspect port metadata separately from live balance service. |
 | Update checks | `AppUpdateCheckWorker`, `AppRollbackCheckWorker` | Keep until launch, thread teardown, error and rollback behavior are covered together. |
 
 ### Model
@@ -192,7 +224,7 @@ the operator sees, and the smoke and two-stock workflows for integration.
 
 | Responsibility | Classes | Disposition |
 | --- | --- | --- |
-| Prompts and interventions | `PrinterHeadRecoveryDialog`, `ManualRefuelCheckDialog`, `PrinterHeadCleaningDialog`, `CalibrationModePreflightDialog`, `RackCalibrationFixDialog`, `CalibrationVerdictDialog` | Inspect refusal paths and session ownership. Preserve the rack writer inventory. |
+| Prompts and interventions | `PrinterHeadRecoveryDialog`, `ManualRefuelCheckDialog`, `PrinterHeadCleaningDialog`, `RackCalibrationFixDialog`, `CalibrationVerdictDialog` | Inspect refusal paths and session ownership. Preserve the rack writer inventory. |
 | Imaging, weighing and exports | `DropletImagingDialog`, `RefuelCameraWindow`, `NozzlePositionDatasetCaptureWindow`, `StreamCaptureMassEntryDialog`, `ExperimentalBalanceConnectionGroup`, `_CalibrationRecordExportWorker` | Keep device and worker lifetimes intact. Separate display from applying results before moving controls. |
 
 ### Calibration model

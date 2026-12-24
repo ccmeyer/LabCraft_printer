@@ -57,11 +57,17 @@ before splitting a shared file.
 
 Start with the outcome a change could break. Pick the cheapest row that can
 show that outcome. Add another check only for a different risk.
+For a control that opens one synchronous Qt dialog, reuse
+[`drive_modal`](../tests/fakes/fake_qt.py) to interact with it and report
+assertion failures back to the test.
 
 | What needs to work? | Where to start |
 | --- | --- |
 | Calculations, state and saved data | Test the rule directly, e.g. [execution plans](../tests/test_execution_plan.py). For writes, use a temporary store and check a failed write or [reopen after migration](../tests/test_legacy_execution_migration.py). |
 | Design counts and refusals | Start with the [size guard tests](../tests/test_experiment_design_size_guard.py). For editor or CSV behavior, use the [two mapped workflows](application_restructuring.md#design-size-and-limits). |
+| Reaction wells | Check [drag, exclusions and cancel](../tests/test_experiment_design_well_selection_ui.py), then [editor integration](application_restructuring.md#reaction-well-selection) if the accepted layout changes. |
+| Capture timing reports | Check [diagnostics snapshots](../tests/test_droplet_capture_performance_diagnostics.py) and [trace cleanup](application_restructuring.md#capture-diagnostics). |
+| Calibration settings | Check [profile and action choices](../tests/test_online_stream_ui_integration.py) and the [two cancellation cases](application_restructuring.md#calibration-settings-check). |
 | Audit Timeline | Run [test_simulated_main_window_audit_workflow](../tests/test_experiment_audit_window.py) directly. It exercises Qt note entry, refresh, export, cancellation, write failure and reopening in a disposable experiment. |
 | Calibration selection | Use [table and history tests](../tests/test_droplet_imaging_summary_table.py) for sorting, filtering and refresh with identical measurements. See [calibration results](application_restructuring.md#calibration-results) for rechecks and retries. |
 | Calibration candidates | [CalibrationCandidate.py](../FreeRTOS-interface/CalibrationCandidate.py) validates synthetic result data. Start with [candidate tests](../tests/test_sil_calibration_ui.py). See [application and reload](application_restructuring.md#calibration-candidates) for saved results. |
