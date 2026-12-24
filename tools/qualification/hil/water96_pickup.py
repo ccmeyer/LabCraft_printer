@@ -20,17 +20,18 @@ def _require(condition, message):
         raise RuntimeError(message)
 
 
-def install_pickup(app, components, setup, must_stop, record, *, calibration=False):
+def install_pickup(app, components, setup, must_stop, record, *, calibration=False, printing=False):
     """The Pi owner installs this only after the attended fixture and Home gate."""
+    _require(not printing or calibration, "Water96 printing requires an attended calibration")
     # The Firmware tab can launch service workers outside this app's transport.
     components.view.speed_profiles_tab.setEnabled(False)
-    session = _Pickup(app, components, setup, must_stop, record, calibration)
+    session = _Pickup(app, components, setup, must_stop, record, calibration, printing)
     session.timer.start(100)
     return session
 
 
 class _Pickup(QObject):
-    def __init__(self, app, components, setup, must_stop, record, calibration=False):
+    def __init__(self, app, components, setup, must_stop, record, calibration=False, printing=False):
         super().__init__(components.view)
         self.app, self.view, self.setup = app, components.view, setup
         self.machine, self.controller = components.machine, components.controller
@@ -41,6 +42,8 @@ class _Pickup(QObject):
         self.connect_button = self.view.connection_widget.machine_connect_button
         self.must_stop, self.record = must_stop, record
         self.calibration = calibration
+        self.printing = printing
+        self.array = None
         self.calibration_dialog = self.gripper_prompt = None
         self.calibrating = self.applying_calibration = self.advancing = False
         self.awaiting_calibration_lock = False
@@ -57,7 +60,7 @@ class _Pickup(QObject):
         self.problem = f"{title}. {text}"
 
     def eventFilter(self, widget, event):
-        if self.calibrating and self.block_input(widget, event):
+        if (self.calibrating or self.array) and self.block_input(widget, event):
             return True
         if self.custody and widget is self.view and event.type() == QEvent.Close:
             event.ignore()
@@ -71,17 +74,18 @@ class _Pickup(QObject):
                 self.volume_prompt(widget)
             elif (isinstance(widget, QMessageBox) and widget.parent() is self.view
                   and widget.windowTitle() == "Gripper confirmation required"
-                  and ((transfer and transfer.prompt) or (self.calibrating
+                  and ((transfer and transfer.prompt) or ((self.calibrating or self.array)
                        and getattr(self.machine, "_gripper_ack_required", False)
                        and getattr(self.machine, "_tx_paused", False)))):
                 self.gripper_prompt = widget
-            elif not (self.calibration_dialog and self.calibration_dialog(widget)):
+            elif not ((self.calibration_dialog and self.calibration_dialog(widget))
+                      or (self.array and self.array.dialog(widget))):
                 self.problem = f"Unexpected dialog {widget.windowTitle()}"
         return False
 
     def block_input(self, widget, event):
         # Programmatic clicks still use the real controls. Exclude unsolicited
-        # input during imaging, including app-wide movement and print shortcuts.
+        # input during imaging and printing, including app-wide movement shortcuts.
         if event.type() == QEvent.Shortcut:
             return event.key().toString() != "Esc"
         if not isinstance(widget, QWidget) or not isinstance(event, QInputEvent):
@@ -101,6 +105,9 @@ class _Pickup(QObject):
                 and window.standardButton(widget) in (QMessageBox.Cancel, QMessageBox.Abort, QMessageBox.No)):
             return False
         if widget is getattr(self.view.connection_widget, "pause_machine_button", None):
+            return False
+        if self.array and (widget is getattr(window, "keep_paused_button", None)
+                           or (widget is self.array.start and widget.text() == "Stop After Well")):
             return False
         if widget is self.view.coordinates_box.toggle_motor_button and widget.text() == "Disable Motors":
             return False
@@ -188,10 +195,13 @@ class _Pickup(QObject):
             failure = self.machine.pickup_evidence()["failure"]
             _require(not failure, failure)
         _require(not self.controller.rack_recovery_required(), "Rack review required")
-        _require(not self.model.paused and not self.model.transport_paused
-                 and self.controller.get_queue_clear_state()["state"] == "idle"
+        if self.array:
+            self.array.check()
+        else:
+            _require(not self.model.paused and not self.model.transport_paused
+                     and self.controller.get_array_run_state() == "idle", "Printer interrupted or requires recovery")
+        _require(self.controller.get_queue_clear_state()["state"] == "idle"
                  and self.controller.get_xy_motion_recovery_state() == "idle"
-                 and self.controller.get_array_run_state() == "idle"
                  and not getattr(self.machine, "regulator_motion_fault", None)
                  and not getattr(self.machine, "_transport_fault_report", None),
                  "Printer interrupted or requires recovery")
@@ -348,7 +358,8 @@ class _Pickup(QObject):
         _require(self.setup.text() == "Water96 loaded" and self.plan and len(self.plan.wells) == 96
                  and len(self.plan.stocks) == 1 and self.plan.stocks[0].factor_name == "Water",
                  "Water96 preparation failed")
-        self.setup.setToolTip("Slot 1 calibration and return. No array printing." if self.calibration else
+        self.setup.setToolTip("Slot 1 calibration, one Water96 array and return." if self.printing else
+                              "Slot 1 calibration and return. No array printing." if self.calibration else
                               "Slot 1 pickup and return only. No calibration or printing.")
         self.slot = self.rack.slots[0]
         self.head = self.slot.printer_head
@@ -410,16 +421,31 @@ class _Pickup(QObject):
             return "refused"
 
         yield from self.wait(lambda: self.withdrawn(True), "pickup withdrawal")
+        prompt = "Is the Water head securely held and clear of the empty slot 1? "
         operation = "calibration and the return" if self.calibration else "the return"
+        if self.printing:
+            from tools.qualification.hil.water96_array import Water96Array
+
+            array = Water96Array(self)
+            prompt += ("Is the shallow 384-well plate ready, the evaporation plate seated "
+                       "in the dock and the travel area clear? ")
+            operation = "calibration, one 96-well print with Pause and Resume, then return"
         yield from self.observe("Water96 · Check pickup",
-                                "Is the Water head securely held and clear of the empty slot 1? "
-                                f"OK starts {operation}. Cancel if uncertain.")
+                                f"{prompt}OK starts {operation}. Cancel if uncertain.")
         yield from self.wait(lambda: self.withdrawn(True), "return readiness")
         self.record("held", **evidence)
         yield
         yield from self.wait(lambda: self.withdrawn(True), "verified pickup before return")
         if self.calibration:
             yield from self.calibrate(evidence)
+        if self.printing:
+            self.array = array
+            try:
+                yield from array.run(evidence)
+            finally:
+                self.array = None
+            yield
+            yield from self.wait(lambda: self.withdrawn(True), "printed head return readiness")
         self.click(slot_button, "Unload", "unload")
         yield from self.wait(lambda: self.withdrawn(False), "return withdrawal")
         final_check = ("motion stopped and the route to Home Position clear? "
