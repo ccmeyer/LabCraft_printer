@@ -9,6 +9,8 @@ To vary an operator action, start in [test_hil_rack_array.py](../../../tests/tes
 The real slot callback and Print Array controller use a memory-only serial
 port and disposable progress files. For an interrupted Load and the Review
 Rack dialog use the [Qt recovery test](../../../docs/application_restructuring.md#rack-recovery).
+For disconnect during a dispense, [compare simulator cancellation with
+partial or conflicting receipts](../../../docs/application_restructuring.md#interrupted-dispense-recovery).
 For other app controls see the
 [Qt workflows](../../../docs/sil_virtual_workflow_operator_runbook.md#choosing-a-manual-lane).
 For connection, recorder or restoration failures use the

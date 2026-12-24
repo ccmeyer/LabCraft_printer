@@ -9,10 +9,12 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 import Machine_FreeRTOS as mfr
 from Controller import Controller
+from ExecutionResumeStore import load_execution_resume
 from Model import MachineModel
 from View import MainWindow, ConnectionWidget, ExperimentDesignDialog
 from test_authoritative_execution_load import _attach_test_rack
-from test_dispense_receipt_conflict import ArrayTrial, SIX
+from test_dispense_receipt_conflict import ArrayTrial, FULL, assert_held, check_reviewed_dispatch
+from test_regulator_motion_recovery import _outcome
 from test_mcu_reader_liveness import LiveSerial
 from test_recovery_reader_boundaries import (
     TRUNCATED_RECEIPTS,
@@ -36,14 +38,24 @@ def _idle_frame(session, seq):
 
 
 @pytest.fixture
-def app_plate(qtbot, experiment_model_factory, machine, test_profile, monkeypatch):
+def app_plate(qtbot, experiment_model_factory, machine, test_profile, monkeypatch, request):
     def factory():
         model = _attach_test_rack(experiment_model_factory())
         QtCore.QObject.__init__(model)
         return model
 
     trial = ArrayTrial(factory, machine)
-    # Use the real allocation and captured first TX. Replace the synthetic
+    interrupted = getattr(request, "param", "A1")
+    if interrupted == "B1":
+        trial.status(FULL)
+        assert trial.credits == [("A1", trial.sid, 10)]
+        pending, = load_execution_resume(trial.em.execution_resume_file_path).intents
+        trial.wid, trial.seq = pending.well_id, pending.command_seq32
+        assert trial.sends[-1] == mfr.build_frame(mfr.CMD_MAP["DISPENSE"], trial.seq, p1=10, p2=0, p3=123)
+        machine._on_queue_ack(trial.seq, {"ack_result": "accepted"})
+    assert trial.wid == interrupted
+    receipt = _outcome(seq=trial.seq, counts=(6,) * 4, reason=2)
+    # Use the real allocation and captured requests. Replace the synthetic
     # array runner's signal consumers with normal controller construction.
     machine.status_updated.disconnect()
     machine.transport_faulted.disconnect()
@@ -85,7 +97,7 @@ def app_plate(qtbot, experiment_model_factory, machine, test_profile, monkeypatc
         # deliberately hard-aborts the plan and is not a recovery action.
         assert ctrl.clear_command_queue(confirmed=True)
         seq = machine._pending_clear_request["seq32"]
-        ports[0].append_inbound(_ack(mfr.CLEAR_ACK, seq) + _status(SIX, 0))
+        ports[0].append_inbound(_ack(mfr.CLEAR_ACK, seq) + _status(receipt, 0))
         qtbot.waitUntil(ctrl.dispense_verification_pending, timeout=2000)
         qtbot.waitUntil(lambda: "Waiting" in window.delivery_recovery_label.text())
         yield trial, ctrl, window, widget.machine_connect_button, ports
@@ -228,8 +240,23 @@ def test_cancel_exit_and_experiment_changes_then_review_in_editor(qtbot, app_pla
 
 @pytest.mark.parametrize("kind", ["invalid_reason", *TRUNCATED_RECEIPTS])
 def test_unresolved_after_ambiguous_evidence_allows_disconnect_and_reconnect(qtbot, app_plate, kind):
-    trial, ctrl, window, button, ports = app_plate
+    _, _, _, _, ports = app_plate
     ports[0].append_inbound(_ambiguous(kind))
+    reconnect_unresolved(qtbot, app_plate)
+
+
+@pytest.mark.parametrize("app_plate", ["B1"], indirect=True)
+def test_conflicting_second_well_after_reconnect(qtbot, app_plate):
+    trial, _, _, _, ports = app_plate
+    # A later report claims seven pairs for the same command that reported six.
+    ports[0].append_inbound(_status(_outcome(seq=trial.seq, counts=(7,) * 4, reason=2), 1))
+    reopened = reconnect_unresolved(qtbot, app_plate)
+    assert_held(trial, reopened, expected=(6, 7))
+    assert reopened.progress_data["A1"]["reagents"][trial.sid]["added_droplets"] == 10
+
+
+def reconnect_unresolved(qtbot, app_plate):
+    trial, ctrl, window, button, ports = app_plate
     qtbot.waitUntil(lambda: "unresolved" in window.delivery_recovery_label.text())
     assert not ctrl.dispense_verification_pending()
     button.click()
@@ -246,8 +273,68 @@ def test_unresolved_after_ambiguous_evidence_allows_disconnect_and_reconnect(qtb
     for opcode in mfr.DISPENSE_COMMAND_TYPES:
         assert not trial.board.add_command_to_queue(opcode, 1, 0, 0)
         assert not trial.board.send_command_to_board(mfr.Command(1, opcode, 1, 0, 0))
-    _assert_unresolved(trial)
-    assert len(ports[1].writes) == 1 and len(trial.sends) == 1
+    assert len(ports[1].writes) == 1
+    assert len(trial.sends) == (2 if trial.wid == "B1" else 1)
+    return _assert_unresolved(trial)
+
+
+@pytest.mark.parametrize("app_plate", ["B1"], indirect=True)
+def test_review_second_well_after_reconnect(qapp, qtbot, app_plate, monkeypatch):
+    from tests.fakes.fake_qt import drive_modal
+    from test_execution_pass_start_cache import _preflight_and_prepare
+    from test_execution_two_stock_workflow import _reload
+    from tracked_array_helpers import wire_tracked_array
+    from tools.qualification.hil.array_observer import snapshot
+
+    trial, ctrl, window, _, ports = app_plate
+    editor = _editor(trial, window)
+    monkeypatch.setattr(QtWidgets.QMessageBox, "warning", lambda *a: pytest.fail(str(a)))
+    try:
+        _reconnect(qtbot, app_plate)
+        ports[1].append_inbound(_idle_frame(456, 0))
+        qtbot.waitUntil(lambda: "review available" in editor.lifecycle_banner.text())
+        # Readiness is modeled here. The full Qt scenario drives Enable and Home.
+        assert ctrl.dispense_review_blocker()
+        ctrl.model.machine_model.motors_enabled = ctrl.model.machine_model.motors_homed = True
+        assert not ctrl.dispense_review_blocker()
+
+        def review(button):
+            def choose(box):
+                assert box.windowTitle() == "Review interrupted dispense"
+                assert "B1" in box.text() and trial.sid in box.text()
+                assert "6 pairs" in box.text() and "4 pairs" in box.text()
+                assert box.defaultButton() == box.button(QtWidgets.QMessageBox.Cancel)
+                box.button(button).click()
+            drive_modal(qapp, editor.finish_btn.click, QtWidgets.QMessageBox, choose)
+
+        held = snapshot(trial.em)
+        before = trial.board.command_queue.command_number
+        review(QtWidgets.QMessageBox.Cancel)
+        assert snapshot(trial.em) == held and trial.board.command_queue.command_number == before
+        review(QtWidgets.QMessageBox.Yes)
+        assert editor.result() == QtWidgets.QDialog.Accepted
+        assert ctrl.get_array_run_state() == "resume_ready"
+        assert trial.board.command_queue.command_number == before
+        assert len(ports[1].writes) == 1 and len(trial.sends) == 2
+    finally:
+        editor.deleteLater()
+
+    loaded, em = _reload(trial.factory, trial.em)
+    row = _delivery(trial, em)
+    assert (row["credited"], row["outstanding"]) == (6, 4)
+    assert em.progress_data["A1"]["reagents"][trial.sid]["added_droplets"] == 10
+    head = next(h for h in loaded.printer_head_manager.get_all_printer_heads()
+                if not h.is_calibration_chip() and h.get_stock_id() == trial.sid)
+    _preflight_and_prepare(em, head)
+    credits = []
+    resumed = wire_tracked_array(loaded, trial.board, trial.stock, credits.append)
+    assert resumed._start_array_run_context()
+    assert resumed._fill_array_lookahead(), resumed.error_occurred_signal.calls
+    assert not credits
+    document = load_execution_resume(em.execution_resume_file_path)
+    dispense_codes = {mfr.CMD_MAP[k] for k in mfr.DISPENSE_COMMAND_TYPES}
+    frame, = [f for f in ports[1].writes if f[2] in dispense_codes]
+    check_reviewed_dispatch(frame, document, "B1", 4)
 
 
 def test_pending_exit_can_proceed_through_orderly_shutdown(qtbot, app_plate, monkeypatch):

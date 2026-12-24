@@ -353,14 +353,33 @@ and limit the next request to verified outstanding work. The model rechecks
 file identities and persists progress and the checkpoint. Approval alone
 cannot start printing. Preserve the [operator procedure](print_recovery.md#review-an-interrupted-plate).
 
-Choose the check that can see the failure.
+For a disconnect after A1, run the three B1 cases together. Each starts
+with ten pairs credited to A1. The evidence for B1 determines what the
+operator can do next.
+
+```powershell
+.\tools\run_worktree_tests.ps1 -PytestArgs @(
+    '-q', 'tests/test_hil_rack_array.py', 'tests/test_dispense_operator_workflow.py',
+    '-k', 'water_disconnect_in_application or second_well_after_reconnect'
+)
+```
+
+| Evidence at B1 | What the test should prove |
+| --- | --- |
+| [Qt simulator confirms cancellation](../tests/test_hil_rack_array.py) | Disconnect during B1, reconnect, enable, home and restore print settings. Decline the dock check once. Only a confirmed Resume Print may run B1, C1 and D1. Unload and reopen the saved plate. |
+| [Six completed pairs verified after reconnect](../tests/test_dispense_operator_workflow.py) | Cancel leaves the files untouched. Approval records six and starts no work. After reload, explicitly starting a pass sends four pairs for B1 in the new session. |
+| [Six pairs followed by seven for the same command](../tests/test_dispense_operator_workflow.py) | Preserve both observations and A1's credit. Block review, automatic replay and further dispensing even after reconnect and reload. |
+
+A simulated cancellation cannot establish what the printer delivered after
+a lost connection. Use the full app to exercise the buttons and the
+[memory-only serial tests](../tests/test_hil_tracked_array.py) for a missing
+receipt or an incomplete pair. The serial review cases drive the Qt dialog,
+model machine readiness and check the controller's next request on the wire.
 
 - For a clean stop, the [two-session Qt scenario](../tests/system/test_virtual_workflow_authoritative_reload_composed.py)
   with `--run-sil-lifecycle` checks saved progress on reload and completion
   without replay. Both sessions share one process.
-- For an interrupted receipt, the [Qt operator tests](../tests/test_dispense_operator_workflow.py)
-  exercise reconnect, cancel, approval and unresolved evidence on a memory-only
-  serial port. The [restart tests](../tests/test_execution_dispense_recovery.py)
+- For interrupted storage, the [restart tests](../tests/test_execution_dispense_recovery.py)
   interrupt a write between progress and checkpoint replacement.
 - For the next command, [the dispatch test](../tests/test_dispense_receipt_conflict.py)
   checks the saved intent and outgoing frame after an explicit restart. Six of

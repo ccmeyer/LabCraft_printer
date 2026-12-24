@@ -209,6 +209,11 @@ def test_first_dispatch_after_review_and_reload(
     assert not credits
     # The saved command must already identify the new session when the bytes leave.
     (frame, document), = sends
+    check_reviewed_dispatch(frame, document, next_well, count)
+
+
+def check_reviewed_dispatch(frame, document, next_well, count):
+    """Compare the first recovered request and the saved intent against the expected remainder."""
     intent, = document.intents
     assert (intent.well_id, intent.commanded_droplets) == (next_well, count)
     assert intent.intent_id != document.reviews[0].intent.intent_id

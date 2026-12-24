@@ -3596,14 +3596,15 @@ class ArrayDriver(_QTestSurfaceDriver):
             "button_enabled_after": bool(self.control.isEnabled()),
         }
 
-    def resume(self) -> dict[str, Any]:
-        """Resume a paused array through the normal control and confirmation."""
+    def resume(self, *, confirm_dock: bool = False) -> dict[str, Any]:
+        """Confirm the dock again only for a workflow that expects a new check."""
 
         self._require_control("Resume Print")
-        dialogs = self.click_with_message_boxes(
-            self.control,
-            [("Resume Print Array", QtWidgets.QMessageBox.StandardButton.Yes)],
-        )
+        yes = QtWidgets.QMessageBox.StandardButton.Yes
+        prompts = [("Resume Print Array", yes)]
+        if confirm_dock:
+            prompts.append(("Evaporation Plate Dock Check", yes))
+        dialogs = self.click_with_message_boxes(self.control, prompts)
         self.wait_until(
             lambda: self.context.controller.get_array_run_state() == "running",
             "resumed array running state",

@@ -45,16 +45,16 @@ def expected_frames(commands, seq=40):
         yield mfr.build_frame(mfr.CMD_MAP[kind], 0 if control else seq, p1=a, p2=b, p3=c)
 
 
-def check_water_progress(experiment, stock, *, paused_at=None):
+def check_water_progress(experiment, stock, *, credited_through=None):
     """Only settled wells have credit, even if the simulator has queued more."""
     saved = snapshot(experiment)
     plan, checkpoint, progress = saved.decode()
-    credited = WELLS if paused_at is None else WELLS[:WELLS.index(paused_at) + 1]
+    credited = WELLS if credited_through is None else WELLS[:WELLS.index(credited_through) + 1]
     assert not checkpoint.reviews
     assert [progress[w]["reagents"][stock]["added_droplets"] for w in WELLS] == [
         10 if w in credited else 0 for w in WELLS
     ]
-    if paused_at is None:
+    if credited_through is None:
         assert plan.state.value == "completed" and not checkpoint.intents
     else:
         assert plan.state.value == "active"
@@ -151,7 +151,7 @@ def print_water(run, profile, bounds, *, pauses=None):
         if hold:
             commands.append(("PAUSE", 0, 0, 0))
             assert run.credits[-1][0][0] == well and not run.queue
-            check_water_progress(run.experiment, plan.stock, paused_at=well)
+            check_water_progress(run.experiment, plan.stock, credited_through=well)
             assert run.wire.writes == list(expected_frames(commands))
             commands.append(("RESUME", 0, 0, 0))
             resume(run, list(expected_frames(commands)), first=remaining.pop(well),
@@ -207,11 +207,9 @@ def test_water_round_trip(rack_run, profile, bounds, experiment_model_factory, p
     check_after_return(experiment_model_factory, run.experiment, saved)
 
 
-def pause_and_resume(array, well, stock):
-    """Let only the active dispense settle while the operator keeps the array paused."""
-    machine = array.context.machine
-    model = array.context.model
-    queue = machine.command_queue.queue
+def active_dispense(array, well):
+    """Wait for this well to execute, not just enter the lookahead queue."""
+    queue = array.context.machine.command_queue.queue
 
     def dispensing():
         return bool(queue) and (
@@ -221,16 +219,57 @@ def pause_and_resume(array, well, stock):
         )
 
     array.wait_until(dispensing, f"dispensing {well}")
-    current = queue[0]
+    return queue[0]
+
+
+def pause_and_resume(array, well, stock):
+    """Let only the active dispense settle while the operator keeps the array paused."""
+    machine = array.context.machine
+    model = array.context.model
+    current = active_dispense(array, well)
     array.choose_pause_action("Keep Paused")
     assert machine.state.transport_paused and model.machine_model.paused
     array.wait_until(lambda: current.status == "Completed", f"credit for {well}")
-    check_water_progress(model.experiment_model, stock, paused_at=well)
+    check_water_progress(model.experiment_model, stock, credited_through=well)
     # Pending work can be accepted, but no move or park may begin before Resume.
     assert machine.state.print_profile_enabled
     assert not command_types_since(machine, current.command_number, "executing")
     array.choose_pause_action("Resume Entire Array")
     assert not machine.state.transport_paused and not model.machine_model.paused
+
+
+def check_completed_dispenses(machine, wells):
+    dispenses = [cmd for cmd in machine.command_queue.completed
+                 if cmd.command_type in mfr.DISPENSE_COMMAND_TYPES]
+    assert all(cmd.status == "Completed" for cmd in dispenses)
+    assert [(cmd.command_type, cmd.kwargs["well_id"], cmd.param1, cmd.param2) for cmd in dispenses] == [
+        ("DISPENSE", well, 10, 20) for well in wells
+    ]
+
+
+def configure_water(controls):
+    controls.configure_print_settings(pulse_width_us=1300, pressure_psi=0.6, frequency_hz=20,
+                                      refuel_pulse_width_us=3000, refuel_pressure_psi=0.3)
+    controls.enable_pressure_regulation(require_refuel=True)
+
+
+@pytest.fixture
+def loaded_water(rack_app, experiment_model_factory):
+    from test_array_positioning import calibrated_array
+    from test_execution_two_stock_workflow import _reload
+    from tools.virtual_workflows.page_drivers import ArrayDriver, RackDriver
+
+    context, controls, _ = rack_app
+    _, source, stock = calibrated_array(experiment_model_factory, replicates=4)
+    _reload(lambda: context.model, source)
+    rack = RackDriver(context)
+    index = rack.find_slot_for_stock(stock.stock_id)
+    head = context.model.rack_model.slots[index].printer_head
+    rack.set_slot_volume(index, 20.0)
+    rack.confirm_and_load(index)
+    assert context.model.rack_model.gripper_printer_head is head
+    configure_water(controls)
+    return ArrayDriver(context), rack, index, stock.stock_id
 
 
 @pytest.mark.parametrize("rack_app", [3.0], indirect=True, ids=["qt"])
@@ -239,26 +278,15 @@ def pause_and_resume(array, well, stock):
     pytest.param(("D1",), id="pause_before_park"),
     pytest.param(("A1", "C1"), id="pause_twice"),
 ])
-def test_water_pause_in_application(rack_app, experiment_model_factory, pauses):
+def test_water_pause_in_application(rack_app, loaded_water, experiment_model_factory, pauses):
     from MotionPositionContract import canonicalize_position
-    from test_array_positioning import calibrated_array
-    from test_execution_two_stock_workflow import _reload
-    from tools.virtual_workflows.page_drivers import ArrayDriver, RackDriver
 
-    context, controls, errors = rack_app
-    machine, controller = context.machine, context.controller
-    _, source, stock = calibrated_array(experiment_model_factory, replicates=4)
-    model, experiment = _reload(lambda: context.model, source)
-    rack = RackDriver(context)
-    index = rack.find_slot_for_stock(stock.stock_id)
+    context, _, errors = rack_app
+    machine, controller, model = context.machine, context.controller, context.model
+    array, rack, index, stock = loaded_water
+    experiment = model.experiment_model
     slot = model.rack_model.slots[index]
-    head = slot.printer_head
-    rack.set_slot_volume(index, 20.0)
-    rack.confirm_and_load(index)
-    controls.configure_print_settings(pulse_width_us=1300, pressure_psi=0.6, frequency_hz=20,
-                                      refuel_pulse_width_us=3000, refuel_pressure_psi=0.3)
-    controls.enable_pressure_regulation(require_refuel=True)
-
+    head = model.rack_model.gripper_printer_head
     dispense_positions = []
 
     def observe(event):
@@ -266,14 +294,13 @@ def test_water_pause_in_application(rack_app, experiment_model_factory, pauses):
             dispense_positions.append(model.machine_model.get_current_position_dict_capital())
 
     machine.command_lifecycle_changed.connect(observe)
-    array = ArrayDriver(context)
     before = machine.command_queue.command_number
     array.start()
     for well in pauses:
-        pause_and_resume(array, well, stock.stock_id)
+        pause_and_resume(array, well, stock)
     array.wait_until(lambda: controller.get_array_run_state() == "idle" and machine.check_if_all_completed(),
                      "finished array and park")
-    done = check_water_progress(experiment, stock.stock_id)
+    done = check_water_progress(experiment, stock)
     assert len(dispense_positions) == len(WELLS)
     assert not machine.state.print_profile_enabled
     # The saved park waypoint can lie between native steps. Approach it from D1.
@@ -287,11 +314,53 @@ def test_water_pause_in_application(rack_app, experiment_model_factory, pauses):
     assert not errors, errors
     assert machine.ser is None
     assert not command_types_since(machine, before, "canceled")
-    dispenses = [cmd for cmd in machine.command_queue.completed
-                 if cmd.command_type in mfr.DISPENSE_COMMAND_TYPES]
-    assert [(cmd.command_type, cmd.kwargs["well_id"], cmd.param1, cmd.param2) for cmd in dispenses] == [
-        ("DISPENSE", well, 10, 20) for well in WELLS
-    ]
+    check_completed_dispenses(machine, WELLS)
+    check_after_return(experiment_model_factory, experiment, done)
+
+
+@pytest.mark.parametrize("rack_app", [3.0], indirect=True, ids=["qt"])
+def test_water_disconnect_in_application(rack_app, loaded_water, experiment_model_factory):
+    from PySide6.QtWidgets import QMessageBox
+
+    context, controls, errors = rack_app
+    machine, controller, model = context.machine, context.controller, context.model
+    array, rack, index, stock = loaded_water
+    experiment = model.experiment_model
+    head = model.rack_model.gripper_printer_head
+    array.start()
+    current = active_dispense(array, "B1")
+    # Disconnect resets the simulator queue. Capture completed work first.
+    check_completed_dispenses(machine, ("A1",))
+    controls.disconnect()
+    assert current.status == "Canceled"
+    assert controller.get_array_run_state() == "resume_ready"
+    held = check_water_progress(experiment, stock, credited_through="A1")
+    assert not held.decode()[1].intents
+    assert not model.machine_model.motors_are_homed()
+    controls.connect()
+    controls.enable_motors()
+    controls.home_motors()
+    configure_water(controls)
+    assert snapshot(experiment) == held
+    check_completed_dispenses(machine, ())
+
+    array.inspect_control(expected_text="Resume Print", expected_enabled=True)
+    before = machine.command_queue.command_number
+    array.click_with_message_boxes(array.control, [
+        ("Resume Print Array", QMessageBox.Yes), ("Evaporation Plate Dock Check", QMessageBox.No)
+    ])
+    assert controller.get_array_run_state() == "resume_ready"
+    assert snapshot(experiment) == held and machine.command_queue.command_number == before
+
+    array.resume(confirm_dock=True)
+    array.wait_until(lambda: controller.get_array_run_state() == "idle" and machine.check_if_all_completed(),
+                     "resumed array and park")
+    done = check_water_progress(experiment, stock)
+    assert not machine.state.print_profile_enabled
+    rack.unload(index)
+    check_completed_dispenses(machine, WELLS[1:])
+    assert model.rack_model.slots[index].printer_head is head and model.rack_model.gripper_printer_head is None
+    assert machine.ser is None and not errors, errors
     check_after_return(experiment_model_factory, experiment, done)
 
 
