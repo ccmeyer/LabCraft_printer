@@ -365,7 +365,8 @@ def test_printed_well_progress_updates_only_loaded_head_header(qapp):
             well._remaining_by_stock["stock-a"] = 0
             break
 
-    widget.refresh()
+    model.well_plate.well_state_changed_signal.emit("A1")
+    _wait_for_debounced_refresh(qapp)
 
     assert full_rebuild_calls == []
     assert section_update_calls == []
@@ -817,14 +818,19 @@ def test_running_print_array_is_in_progress_not_blocked(qapp):
 
 
 def test_stop_requested_print_array_shows_stopping_guidance(qapp):
-    widget, _model, _controller, heads = _make_widget(
+    widget, _model, controller, heads = _make_widget(
         qapp,
         active_stock="stock-a",
         applied_stock_ids={"stock-a"},
         progress_by_stock={"stock-a": [1]},
         queue_idle=False,
-        array_state="stop_requested",
+        array_state="running",
     )
+    assert widget.next_label.text() == "Next: Printing array for Reagent A"
+
+    controller.get_array_run_state.return_value = "stop_requested"
+    controller.array_state_changed.emit("stop_requested")
+    _wait_for_debounced_refresh(qapp)
 
     context = widget._head_context(heads["stock-a"])
 
