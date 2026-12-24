@@ -621,6 +621,17 @@ def authoritative_reload_boundaries(
     )
 
 
+def has_clean_resume_checkpoint(snapshot: AuthoritativeBundleSnapshot) -> bool:
+    """A calibrated active plate needs its own checkpoint even before its first dispense."""
+    return (
+        snapshot.resume_present
+        and snapshot.resume_state == "clean"
+        and (snapshot.resume_plan_id, snapshot.resume_plan_revision)
+        == (snapshot.plan_id, snapshot.plan_revision)
+        and snapshot.resume_intent_count == 0
+    )
+
+
 def clean_authoritative_loaded_boundary(
     source: AuthoritativeBundleSnapshot,
     loaded: AuthoritativeBundleSnapshot,
@@ -655,7 +666,8 @@ def clean_authoritative_loaded_boundary(
         "eligibility_ready_to_start": loaded.eligibility_status
         == "ready_to_start",
         "runtime_inactive": not loaded.runtime_active,
-        "resume_absent": not loaded.resume_present,
+        "clean_resume_preserved": has_clean_resume_checkpoint(source)
+        and has_clean_resume_checkpoint(loaded),
         "zero_progress": loaded.total_added_droplets == 0
         and not loaded.completed_well_ids,
     }
@@ -717,14 +729,7 @@ def clean_authoritative_activation_boundary(
         == "ready_to_start",
         "runtime_active": activated.runtime_active,
         "one_activation_audit_event": len(activation_rows) == 1,
-        "one_clean_resume_checkpoint": activated.resume_present
-        and activated.resume_state == "clean"
-        and (
-            activated.resume_plan_id,
-            activated.resume_plan_revision,
-        )
-        == (source.plan_id, source.plan_revision)
-        and activated.resume_intent_count == 0,
+        "one_clean_resume_checkpoint": has_clean_resume_checkpoint(activated),
         "zero_progress": activated.total_added_droplets == 0
         and not activated.completed_well_ids,
         "calibration_count_unchanged": activated.calibration_record_count
@@ -909,6 +914,7 @@ __all__ = [
     "completed_stock_well_pairs",
     "editor_directory_snapshot",
     "experiment_design_projection",
+    "has_clean_resume_checkpoint",
     "read_audit_rows",
     "read_csv_rows",
     "read_model_audit_rows",

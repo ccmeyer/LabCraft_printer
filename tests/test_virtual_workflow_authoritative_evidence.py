@@ -73,10 +73,10 @@ def _clean_boundary_snapshot(directory, **updates):
         "calibration_record_count": 1,
         "eligibility_status": "ready_to_start",
         "runtime_active": False,
-        "resume_present": False,
-        "resume_state": None,
-        "resume_plan_id": None,
-        "resume_plan_revision": None,
+        "resume_present": True,
+        "resume_state": "clean",
+        "resume_plan_id": "plan-1",
+        "resume_plan_revision": 3,
         "resume_intent_count": 0,
         "total_added_droplets": 0,
         "completed_well_ids": (),
@@ -92,19 +92,15 @@ def test_clean_authoritative_boundaries_accept_read_only_load_and_allowlisted_ac
 ):
     (tmp_path / "execution_plan.json").write_text("plan", encoding="utf-8")
     (tmp_path / "experiment_audit.jsonl").write_text("", encoding="utf-8")
+    (tmp_path / "execution_resume.json").write_text("resume", encoding="utf-8")
     source_directory = snapshot_directory(tmp_path)
     source = _clean_boundary_snapshot(source_directory)
     loaded = _clean_boundary_snapshot(source_directory)
 
-    (tmp_path / "execution_resume.json").write_text("resume", encoding="utf-8")
     (tmp_path / "experiment_audit.jsonl").write_text("activated", encoding="utf-8")
     activated = _clean_boundary_snapshot(
         snapshot_directory(tmp_path),
         runtime_active=True,
-        resume_present=True,
-        resume_state="clean",
-        resume_plan_id="plan-1",
-        resume_plan_revision=3,
         audit_rows=[{"event_type": "authoritative_execution_activated"}],
     )
 
@@ -115,10 +111,22 @@ def test_clean_authoritative_boundaries_accept_read_only_load_and_allowlisted_ac
 
     assert loaded_evidence["failed_checks"] == []
     assert activated_evidence["failed_checks"] == []
-    assert set(activated_evidence["changed_paths"]) == {
-        "execution_resume.json",
-        "experiment_audit.jsonl",
-    }
+    assert set(activated_evidence["changed_paths"]) == {"experiment_audit.jsonl"}
+
+
+@pytest.mark.parametrize("damage", [
+    {"resume_present": False},
+    {"resume_plan_id": "another-plan"},
+    {"resume_plan_revision": 2},
+    {"resume_state": "uncertain"},
+    {"resume_intent_count": 1},
+])
+def test_zero_progress_load_requires_original_clean_checkpoint(tmp_path, damage):
+    directory = snapshot_directory(tmp_path)
+    source = _clean_boundary_snapshot(directory)
+    loaded = _clean_boundary_snapshot(directory, **damage)
+    evidence = clean_authoritative_loaded_boundary(source, loaded)
+    assert "clean_resume_preserved" in evidence["failed_checks"]
 
 
 @pytest.mark.parametrize(
@@ -134,6 +142,7 @@ def test_clean_authoritative_boundaries_accept_read_only_load_and_allowlisted_ac
 def test_clean_authoritative_boundaries_fail_closed(tmp_path, mutation, failed_check):
     (tmp_path / "execution_plan.json").write_text("plan", encoding="utf-8")
     (tmp_path / "experiment_audit.jsonl").write_text("", encoding="utf-8")
+    (tmp_path / "execution_resume.json").write_text("resume", encoding="utf-8")
     before = snapshot_directory(tmp_path)
     source = _clean_boundary_snapshot(before)
     loaded = _clean_boundary_snapshot(
@@ -146,7 +155,6 @@ def test_clean_authoritative_boundaries_fail_closed(tmp_path, mutation, failed_c
         )["failed_checks"]
         return
 
-    (tmp_path / "execution_resume.json").write_text("resume", encoding="utf-8")
     (tmp_path / "experiment_audit.jsonl").write_text("activated", encoding="utf-8")
     if mutation == "disallowed_write":
         (tmp_path / "experiment_design.json").write_text("changed", encoding="utf-8")
@@ -156,10 +164,7 @@ def test_clean_authoritative_boundaries_fail_closed(tmp_path, mutation, failed_c
     activated = _clean_boundary_snapshot(
         snapshot_directory(tmp_path),
         runtime_active=True,
-        resume_present=True,
-        resume_state="clean",
         resume_plan_id="stale" if mutation == "stale_resume" else "plan-1",
-        resume_plan_revision=3,
         total_added_droplets=1 if mutation == "nonzero_progress" else 0,
         audit_rows=audit_rows,
     )

@@ -4585,6 +4585,7 @@ def calibrated_zero_progress_assertion(
     from ExecutionCalibrationStore import load_execution_calibrations
     from tools.virtual_workflows.authoritative_evidence import (
         capture_authoritative_bundle,
+        has_clean_resume_checkpoint,
     )
     snapshot = capture_authoritative_bundle(context)
     counts = capture_count_snapshot(context)
@@ -4656,7 +4657,7 @@ def calibrated_zero_progress_assertion(
             snapshot.progress_plan_id,
             snapshot.progress_plan_revision,
         ) == (snapshot.plan_id, 3),
-        "resume_absent": not snapshot.resume_present,
+        "clean_resume_reference_exact": has_clean_resume_checkpoint(snapshot),
         "eligibility_ready_to_start": snapshot.eligibility_status == "ready_to_start",
         "runtime_inactive": not snapshot.runtime_active,
         "literal_plan_counts_exact": observed["plan_targets"] == expected,
@@ -4745,6 +4746,8 @@ def clean_joined_session_rotation_assertion(
     """Join a fresh clean-start activation to literal persisted case truth."""
 
     from ExecutionCalibrationStore import load_execution_calibrations
+    from tools.virtual_workflows.authoritative_evidence import has_clean_resume_checkpoint
+
     source = rotation["source_bundle"]
     loaded = rotation["loaded_bundle"]
     activated = rotation["activated_bundle"]
@@ -4835,16 +4838,13 @@ def clean_joined_session_rotation_assertion(
         "history_exact": [int(row.get("plan_revision", 0)) for row in activated.history]
         == list(range(1, calibrated_revision + 1)),
         "loaded_inactive_ready_to_start": not loaded.runtime_active
-        and loaded.eligibility_status == "ready_to_start"
-        and not loaded.resume_present,
+        and loaded.eligibility_status == "ready_to_start",
+        "clean_resume_preserved": has_clean_resume_checkpoint(source)
+        and has_clean_resume_checkpoint(loaded),
         "activated_runtime_ready_to_start": activated.runtime_active
         and activated.eligibility_status == "ready_to_start"
         and context.controller.get_array_run_state() == "idle",
-        "activated_clean_resume_reference_exact": activated.resume_present
-        and activated.resume_state == "clean"
-        and (activated.resume_plan_id, activated.resume_plan_revision)
-        == (activated.plan_id, calibrated_revision)
-        and activated.resume_intent_count == 0,
+        "activated_clean_resume_reference_exact": has_clean_resume_checkpoint(activated),
         "progress_reference_exact": (
             source.progress_plan_id,
             source.progress_plan_revision,
