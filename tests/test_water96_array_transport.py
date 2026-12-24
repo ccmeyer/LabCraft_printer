@@ -148,7 +148,7 @@ def test_no_unauthorized_print_or_automatic_restart(calibrated, operation):
 
 
 @pytest.mark.sil_lifecycle
-@pytest.mark.parametrize("fault", ["stale", "watermark", "revoked", "lost"])
+@pytest.mark.parametrize("fault", ["stale", "watermark", "revoked", "lost", "resuming"])
 def test_resume_requires_a_current_held_array(calibrated, fault):
     run = calibrated
     board = run.board
@@ -168,9 +168,19 @@ def test_resume_requires_a_current_held_array(calibrated, fault):
         assert board.pickup_array_paused()
         if fault == "lost":
             run.report(Transport_paused=0, Pause_watermark_reached=0)
+            assert "lost array pause" in board.pickup_evidence()["failure"]
+        elif fault == "resuming":
+            board.pickup_click("resume", run.controller.resume_commands)
+            assert board.operator_pause_held and run.sent[-1] == "RESUME"
         else:
             run.revoked = True
     assert not board.pickup_array_paused()
+    if fault in ("lost", "resuming"):
+        assert run.queue and run.queue[0].command_type == "DISPENSE"
+        before = run.sent
+        board.stop_pickup("automation stopped")
+        assert run.sent == before + ["PAUSE"]
+        assert not board.resume_commands()
     with pytest.raises(ValueError, match="Water96 pickup stopped"):
         board.pickup_click("resume", run.controller.resume_commands)
-    assert "RESUME" not in run.sent and board.operator_pause_held
+    assert run.sent.count("RESUME") == int(fault == "resuming") and board.operator_pause_held

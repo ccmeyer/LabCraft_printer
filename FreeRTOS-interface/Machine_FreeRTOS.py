@@ -5254,11 +5254,12 @@ class Machine(QObject):
             # inside the original confirmation while requesting Pause/Clear.
             transfer.abort(reason)
             transfer.controller._stop_rack_prefix(transfer)
-        elif (self._transport_ready and not self._disconnect_in_progress and not self.operator_pause_held
+        elif (self._transport_ready and not self._disconnect_in_progress
+              and (self._pickup_guard.array is not None or not self.operator_pause_held)
               and self.command_queue.queue and (self._pickup_guard.calibration is not None
                   or any(cmd.command_type in FULL_HOME_STEPS for cmd in self.command_queue.queue))):
-            # Work may already be in the MCU queue. Fence later commands too,
-            # but never treat a Pause request as proof of standstill.
+            # The array's local pause latch also spans lost Pause and pending
+            # Resume. Reassert Pause for outstanding work, without assuming standstill.
             if not self.pause_commands():
                 raise RuntimeError("Could not request protective Pause")
 
