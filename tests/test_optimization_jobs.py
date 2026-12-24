@@ -919,20 +919,60 @@ def test_shutdown_cancels_and_drains_without_blocking(qapp, manager, monkeypatch
     assert manager._thread is None
 
 
-def test_real_import_wizard_publishes_current_report(qapp, real_editor):
+def _import_wizard(real_editor):
     from View import ExperimentImportWizard
     wizard = ExperimentImportWizard(real_editor.model, parent=real_editor,
                                     printed_volume_nL=240, final_volume_nL=5000, allow_two=True)
     wizard.load_design_dataframe(pd.DataFrame({"[A] mM": [0.5, 1, 5, 20]}))
     outcomes = []
     wizard.optimization_finished.connect(lambda *args: outcomes.append(args))
-    wizard._recompute_report()
+    return wizard, outcomes
+
+
+def test_real_import_wizard_publishes_current_report(qapp, real_editor):
+    wizard, outcomes = _import_wizard(real_editor)
+    wizard.calculate_btn.click()
     assert not wizard.apply_btn.isEnabled()
     assert not wizard.printed_volume_spin.isEnabled()
     wait_for(qapp, lambda: outcomes)
     assert outcomes[0][0], outcomes
     assert wizard.report is not None and not wizard._report_dirty
     assert wizard.printed_volume_spin.isEnabled()
+    wizard.close()
+
+
+@pytest.mark.parametrize("change", ["read_only", "gripper", "volume", "cancel"])
+def test_import_wizard_retains_previous_report_when_job_invalidated(qapp, real_editor, change):
+    wizard, outcomes = _import_wizard(real_editor)
+    wizard.show()
+    wizard.calculate_btn.click()
+    wait_for(qapp, lambda: outcomes)
+    assert outcomes.pop()[0]
+    previous = wizard.report
+
+    wizard.calculate_btn.click()
+    assert optimization_job_manager().busy
+    if change == "read_only":
+        real_editor.model._execution_plan_reload_read_only = True
+    elif change == "gripper":
+        real_editor._editing_locked_by_gripper = True
+    elif change == "volume":
+        wizard.printed_volume_spin.setValue(250)
+    else:
+        wizard.cancel_btn.click()
+        assert wizard.isVisible()
+
+    wait_for(qapp, lambda: outcomes and not optimization_job_manager().busy)
+    assert len(outcomes) == 1 and not outcomes[0][0]
+    assert wizard.report is previous and wizard._report_dirty
+    assert not wizard.apply_btn.isEnabled()
+    assert wizard.printed_volume_spin.isEnabled()
+    if change in {"read_only", "gripper"}:
+        assert "no longer available" in wizard.status_lbl.text()
+    elif change == "volume":
+        assert "inputs changed" in wizard.status_lbl.text()
+    else:
+        wait_for(qapp, lambda: not wizard.isVisible())
     wizard.close()
 
 
