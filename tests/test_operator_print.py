@@ -119,6 +119,7 @@ def pickup_events(calibration=False):
             settled.append("unload")
         if stage == "parked":
             writes["ABSOLUTE_X"] += 1
+            fields.update(target_xyz=dict(X=100, Y=200, Z=300), reported_xyz=dict(X=100, Y=200, Z=300))
         if stage == "complete":
             writes["GOODBYE"] = 1
         guard = dict(failure=None, writes=writes.copy(), settled=settled.copy())
@@ -289,7 +290,7 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
         assert restored["remote_roundtrip"]["final_evidence_verified"]
 
 
-@pytest.mark.parametrize("change", ["volume", "trigger", "extra-drop", "unfinished", "image", "early-trigger",
+@pytest.mark.parametrize("change", ["volume", "trigger", "extra-drop", "unfinished", "image", "early-trigger", "wrong-park",
                                      "missing-stop", "profile", "pressure", "late-pressure", "invalid-counter",
                                      "late-camera", "park-gripper", "no-park", "rehome", "dispense", "after-park"])
 def test_calibration_rejects_changed_or_unconfirmed_evidence(change):
@@ -327,6 +328,8 @@ def test_calibration_rejects_changed_or_unconfirmed_evidence(change):
         writes["CLOSE_GRIPPER"] += 1
     elif change == "no-park":
         writes["ABSOLUTE_X"] -= 1
+    elif change == "wrong-park":
+        rows["parked"]["reported_xyz"]["Y"] += 2
     elif change == "rehome":
         writes["HOME_Z"] += 1
     elif change == "dispense":

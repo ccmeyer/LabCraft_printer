@@ -273,9 +273,11 @@ class _Pickup(QObject):
         _require(self.machine.command_queue.command_number > before, f"{label} move refused")
         yield from self.wait(lambda: self.withdrawn(loaded), f"arrival at {label}")
         after = self.model.get_position_telemetry_snapshot()["axes"]
-        _require(locations.get_location_dict(name) == saved and position() == target
+        reported = position()
+        _require(locations.get_location_dict(name) == saved and reported == target
                  and all(after[axis]["generation"] > axes[axis]["generation"] for axis in "XYZ"),
                  f"{label} unverified after movement")
+        return dict(target_xyz=target, reported_xyz=reported)
 
     def calibrate(self, evidence):
         from tools.qualification.hil.water96_calibration import calibrate_head
@@ -411,8 +413,8 @@ class _Pickup(QObject):
         self.record("returned", **evidence)
         if self.calibration:
             yield
-            yield from self.move_to("home")
-            self.record("parked", **evidence)
+            endpoint = yield from self.move_to("home")
+            self.record("parked", **evidence, **endpoint)
             yield
             yield from self.wait(lambda: self.withdrawn(False), "parked shutdown readiness")
         self.custody = False

@@ -179,7 +179,7 @@ def test_controlled_imaging_then_unload_and_park_without_rehoming(at_imager):
     assert evidence["calibration"] == dict(finished=True, droplets=1, triggers=1)
     assert set(evidence["writes"]).isdisjoint(mfr.DISPENSE_COMMAND_TYPES)
     assert all(evidence["writes"][k] == 1 for k in mfr.FULL_HOME_STEPS)
-    t.rows.append(dict(stage="parked", guard=evidence, **t.assignment))
+    t.rows.append(dict(stage="parked", guard=evidence, target_xyz=PARK, reported_xyz=t.pos, **t.assignment))
     b._start_ack_wait = mfr.Machine._start_ack_wait.__get__(b)
     b.disconnect_board()
     for code in (mfr.BYE_ACK, mfr.BYE_DONE):

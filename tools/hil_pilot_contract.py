@@ -396,8 +396,15 @@ def check_pickup(steps, *, complete=True, calibration=False):
                 raise ValueError("Unclosed camera, regulator or print profile")
             if stage == "returned" and not changed <= PICKUP_RACK:
                 raise ValueError("Unexpected calibration command during return")
-            if stage == "parked" and (not changed or not changed <= PICKUP_RACK - {"OPEN_GRIPPER", "CLOSE_GRIPPER"}):
-                raise ValueError("Expected only park movement after return")
+            if stage == "parked":
+                if not changed or not changed <= PICKUP_RACK - {"OPEN_GRIPPER", "CLOSE_GRIPPER"}:
+                    raise ValueError("Expected only park movement after return")
+                for key in ("target_xyz", "reported_xyz"):
+                    position = row.get(key)
+                    if (not isinstance(position, dict) or set(position) != set("XYZ")
+                            or any(type(v) is not int for v in position.values())
+                            or position != row["target_xyz"]):
+                        raise ValueError("Unverified Home Position endpoint")
             if stage == "complete" and changed != {"GOODBYE"}:
                 raise ValueError("Expected shutdown after park")
         previous = writes

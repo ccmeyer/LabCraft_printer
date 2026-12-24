@@ -338,7 +338,9 @@ def test_calibration_uses_supplied_volume_and_parks_after_verified_return(rack_a
         "homed", "prepared", "pickup_requested", "held", "calibrated", "returned", "parked", "complete",
     ]
     assert stages["calibrated"] == dict(stages["prepared"], measured_nl=10.0, drops_per_well=9)
-    assert stages["returned"] == stages["parked"] == stages["prepared"]
+    assert stages["returned"] == stages["prepared"]
+    target = model.location_model.get_location_dict("home")
+    assert stages["parked"] == dict(stages["prepared"], target_xyz=target, reported_xyz=target)
     assert closed == [True] and not model.machine_model.is_connected()
 
 
