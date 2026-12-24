@@ -512,11 +512,10 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
 @pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
 def test_real_git_smoke_creates_verifiable_bundle(tmp_path):
     repo = tmp_path / "repo"
-    remote = tmp_path / "remote.git"
+    remote = tmp_path / "origin.bundle"
     out = tmp_path / "out"
 
     repo.mkdir()
-    _git(tmp_path, "init", "--bare", str(remote))
     _git(repo, "init")
     _git(repo, "config", "user.email", "test@example.com")
     _git(repo, "config", "user.name", "Test User")
@@ -525,7 +524,8 @@ def test_real_git_smoke_creates_verifiable_bundle(tmp_path):
     _git(repo, "commit", "-m", "initial")
     _git(repo, "branch", "-M", "stable")
     _git(repo, "remote", "add", "origin", str(remote))
-    _git(repo, "push", "-u", "origin", "stable")
+    # A file remote exercises the real fetch without a shell or a receive-pack server.
+    _git(repo, "bundle", "create", str(remote), "stable")
 
     result = bundler.create_update_bundle(
         bundler.BundleConfig(repo_root=repo, output_dir=out),
@@ -547,13 +547,12 @@ def test_real_git_smoke_creates_verifiable_bundle(tmp_path):
 @pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
 def test_real_git_smoke_creates_incremental_bundle_with_prerequisite(tmp_path):
     support = tmp_path / "support"
-    remote = tmp_path / "remote.git"
+    remote = tmp_path / "origin.bundle"
     deployed = tmp_path / "deployed"
     missing_base = tmp_path / "missing-base"
     out = tmp_path / "out"
 
     support.mkdir()
-    _git(tmp_path, "init", "--bare", str(remote))
     _git(support, "init")
     _git(support, "config", "user.email", "test@example.com")
     _git(support, "config", "user.name", "Test User")
@@ -562,8 +561,7 @@ def test_real_git_smoke_creates_incremental_bundle_with_prerequisite(tmp_path):
     _git(support, "commit", "-m", "base")
     _git(support, "branch", "-M", "stable")
     _git(support, "remote", "add", "origin", str(remote))
-    _git(support, "push", "-u", "origin", "stable")
-    _git(remote, "symbolic-ref", "HEAD", "refs/heads/stable")
+    _git(support, "bundle", "create", str(remote), "stable")
     base_sha = _git(support, "rev-parse", "HEAD").stdout.strip()
 
     _git(tmp_path, "clone", "-b", "stable", str(remote), str(deployed))
@@ -574,7 +572,7 @@ def test_real_git_smoke_creates_incremental_bundle_with_prerequisite(tmp_path):
     (support / "README.md").write_text("base\nupdate 1\nupdate 2\n", encoding="utf-8")
     _git(support, "add", "README.md")
     _git(support, "commit", "-m", "update 2")
-    _git(support, "push", "origin", "stable")
+    _git(support, "bundle", "create", str(remote), "stable")
 
     result = bundler.create_update_bundle(
         bundler.BundleConfig(repo_root=support, output_dir=out, since=base_sha),
@@ -584,6 +582,7 @@ def test_real_git_smoke_creates_incremental_bundle_with_prerequisite(tmp_path):
     assert result.manifest["bundle_mode"] == "incremental"
     assert result.manifest["base_sha"] == base_sha
     assert result.manifest["incremental_commit_count"] == 2
+    assert result.manifest["head_sha"] == _git(support, "rev-parse", "HEAD").stdout.strip()
 
     verify = subprocess.run(
         ["git", "bundle", "verify", str(result.bundle_path)],
