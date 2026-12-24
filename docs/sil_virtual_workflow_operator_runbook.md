@@ -374,7 +374,7 @@ DISPENSE commands/completions, 46,208 droplets, revisions 1-8, three distinct
 application sessions, no dispatch in sessions 1 and 3, and zero overflow,
 discard, duplicate, or starvation evidence.
 
-### 384 × 10 stress recipe
+## 384 by 10 stress recipe
 
 Run the [fast pass check](../tests/system/test_virtual_print_array_384x10_composed.py)
 `test_compact_passes_preserve_reviewed_stress_pulse_and_volume` first.
@@ -383,6 +383,20 @@ The fixture's 1,300–1,390 µs values describe the original heads. Substituting
 them for calibration would round a 5 nL target to zero from head seven onward.
 The opt-in composed run checks all 3,840 stock/well completions. A full
 `host_stress` result also needs the other registered workloads.
+
+The M19 Windows run at `e6f92d8f` (seed 1, 1,000×, run ID
+`c09fd651-4d9a-4b03-89d0-11b9355742e8`) **failed** the responsiveness check.
+The standalone 600 s test had stopped at 3,684 completions. With the existing
+1,800 s host budget the child finished in 658 s. All 3,840 unique commands
+completed, all ten checkpoints were clean and the queue never starved.
+
+Scheduling lateness reached 418 ms at p99 (limit 250 ms). The ten event-loop
+gaps above one second each overlapped a different pass start. The longest
+was 2,014 ms. The recorded calibration commit overlapped only 158 ms of that
+gap. Inspect the surrounding UI work before attributing the delay to a write.
+The failure screenshot caused a second artifact mismatch and the resource
+assertion remained incomplete. Preserve the failed verdict when comparing
+with a smaller run at normal speed.
 
 ## Milestone 12 safeguard qualification
 

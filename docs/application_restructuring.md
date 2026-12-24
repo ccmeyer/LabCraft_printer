@@ -19,6 +19,8 @@ with the volumes actually planned. A calibrated active plate needs its original
 [checkpoint](../tests/test_saved_plate_recovery_integrity.py) even at zero progress.
 For changes to calibration settings, check the [stress recipe](../tests/system/test_virtual_print_array_384x10_composed.py)
 with the small pass-spec test before scheduling a full 384 × 10 run.
+The [M19 stress result](sil_virtual_workflow_operator_runbook.md#384-by-10-stress-recipe)
+separates verified command completion from the unresolved UI delays at pass start.
 
 Next, trace a single interrupted array from pause through recovery. Reuse the
 existing UI actions and saved-progress checks. Identify which component owns the
