@@ -340,6 +340,36 @@ def test_pressure_plot_uses_shared_channel_and_target_styling(qapp):
     assert box.chart.animationOptions() == View.QtCharts.QChart.AnimationOption.NoAnimation
 
 
+def test_print_settings_focus_and_commit(qtbot):
+    controller = _make_controller([])
+    box = PressurePlotBox(
+        _make_main_window(CURRENT_PROFILE, []),
+        _make_model(_FakeMachineModel(), []),
+        controller,
+    )
+    qtbot.addWidget(box)
+    box.show()
+    pressure = box.target_print_pressure_spinbox
+    frequency = box.print_frequency_spinbox
+    pressure.setFocus()
+    qtbot.waitUntil(pressure.hasFocus)
+    frequency.setFocus()
+    controller.set_absolute_print_pressure.assert_not_called()
+
+    # A step commits on focus loss, typed input on Enter. Neither should repeat.
+    initial = frequency.value()
+    qtbot.keyClick(frequency, Qt.Key_Up)
+    assert frequency.value() != initial
+    controller.set_dispense_frequency_hz.assert_not_called()
+    pressure.setFocus()
+    controller.set_dispense_frequency_hz.assert_called_once_with(frequency.value(), manual=True)
+    pressure.selectAll()
+    qtbot.keyClicks(pressure, "1")
+    qtbot.keyClick(pressure, Qt.Key_Return)
+    assert not pressure.hasFocus()
+    controller.set_absolute_print_pressure.assert_called_once_with(1.0, manual=True)
+
+
 def test_pressure_box_frequency_spinbox_calls_controller(qapp):
     events = []
     popups = []

@@ -3797,7 +3797,23 @@ class PressurePlotBox(QtWidgets.QGroupBox):
         """Configure a pressure control spinbox for guarded edits."""
         spinbox.setKeyboardTracking(False)
         spinbox.setFocusPolicy(QtCore.Qt.StrongFocus)
-        spinbox.editingFinished.connect(handler)
+        # Qt also emits editingFinished on passive focus loss, including after
+        # Disconnect moves focus here. Model refreshes already block signals.
+        changed = False
+
+        def mark_changed():
+            nonlocal changed
+            changed = True
+
+        def finish():
+            nonlocal changed
+            # Enter can explicitly reapply the current value while still focused.
+            if changed or spinbox.hasFocus():
+                changed = False
+                handler()
+
+        spinbox.valueChanged.connect(mark_changed)
+        spinbox.editingFinished.connect(finish)
         spinbox.installEventFilter(self)
         self._pressure_spinbox_focus_targets[spinbox] = spinbox
         self._pressure_spinboxes.append(spinbox)
