@@ -1,15 +1,19 @@
 """One calibrated array through the real queue, synthetic status and a memory-only port."""
 
+from pathlib import Path
+
 import pytest
 
 import Machine_FreeRTOS as mfr
 from hil_rack import capture_rack, machine
 from rack_transfer_helpers import PARK, rack_app
 from test_array_positioning import launch_for_stock
-from test_execution_two_stock_workflow import _reload
+from test_execution_two_stock_workflow import _apply, _reload
 from test_hil_rack_array import expected_frames, load_water, resume
-from test_import_apply_transaction import calibrate_water96, import_water96
+from test_import_apply_transaction import import_water96
+from tools import hil_pilot_contract as contract, operator_print
 from tools.qualification.hil.pass_capture import attach_capture
+from tools.qualification.hil.water96_calibration import verify_saved
 from tools.qualification.hil.water96_replay import replay_water96
 
 
@@ -17,12 +21,13 @@ from tools.qualification.hil.water96_replay import replay_water96
 def calibrated(rack_app, qtbot, tmp_path, experiment_model_factory, machine, fake_serial_main, request):
     stock = import_water96(rack_app, qtbot, tmp_path)
     source = rack_app[0].model.experiment_model
-    calibrate_water96(source, stock, pulse_width_us=1800)
+    # Use the last trial's non-integral volume as a disposable test input.
+    _apply(source, stock, 8.848831633453116, phase="sweep", pw_us=1300, pressure_psi=0.62)
     model, experiment = _reload(experiment_model_factory, source)
     plan = experiment.get_execution_plan_snapshot()
     stock, = plan.stocks
     run = capture_rack(launch_for_stock(model, machine, stock), fake_serial_main, tmp_path, request)
-    run.mm.print_pulse_width = 1800
+    run.mm.current_print_pressure = run.mm.target_print_pressure = 0.62
     run.head.target_droplet_volume = stock.effective_volume_nL
     run.head.current_volume = 200.0
     load_water(run)
@@ -35,8 +40,21 @@ def calibrated(rack_app, qtbot, tmp_path, experiment_model_factory, machine, fak
     guard = machine._pickup_guard = mfr._PickupGuard(lambda: run.revoked, calibration=True, printing=True)
     while guard.remaining[0] != "array":
         guard.remaining.popleft()
+    from test_operator_print import pickup_events
+    run.steps = []
+    run.assignment = dict(plan_id=plan.plan_id, head_id=stock.printer_head_id, slot=1, volume_ul=200)
+    for stage, counts, fields in pickup_events(calibration=True):
+        if stage == "calibrated":
+            fields.update(verify_saved(experiment.experiment_dir_path, plan.plan_id, stock.printer_head_id,
+                                       200, require_sweep=True))
+        if fields:
+            fields.update(run.assignment)
+        run.steps.append(dict(stage=stage, guard=counts, **fields))
+        if stage == "calibrated":
+            break
     guard.settled.append("load")
-    guard.calibration.update(finished=True, triggers=2, droplets=1)
+    guard.calibration.update(counts["calibration"])
+    guard.writes.update(counts["writes"])
     machine.begin_pickup_array(plan)
     assert machine.regulate_print_pressure() and machine.regulate_refuel_pressure()
     run.drain()
@@ -65,13 +83,31 @@ def test_guarded_water96_through_96_verified_wells(calibrated):
     run.drain()
     board.end_pickup_array()
     run.capture.close()
-    result = replay_water96(run.trace, run.experiment.experiment_dir_path)
-    assert result["credits"] == 96 and result["total_droplets"] == 480
+    directory = Path(run.experiment.experiment_dir_path)
+    result = replay_water96(run.trace, directory, measured=run.steps[-1])
+    assert result["credits"] == 96 and result["total_droplets"] == 960
     assert result["pauses"] == result["resumes"] == 1
+    run.steps.append(dict(stage="printed", guard=board.pickup_evidence(), **run.assignment,
+                          **{k: result[k] for k in contract.ARRAY_EVIDENCE}))
+    contract.check_pickup(run.steps, calibration=True, printing=True, complete=False)
     board.pickup_click("unload", run.click)
     run.drain()
     run.inventory(False)
     assert board.pickup_evidence()["failure"] is None
+    run.steps.append(dict(stage="returned", guard=board.pickup_evidence(), **run.assignment))
+    run.controller.model.location_model.get_location_dict.side_effect = lambda name: PARK if name == "home" else None
+    board.pickup_click("park", lambda: run.controller.move_to_location("home", manual=True))
+    run.drain()
+    assert run.position == PARK
+    run.steps.append(dict(stage="parked", guard=board.pickup_evidence(), target_xyz=PARK,
+                          reported_xyz=run.position, **run.assignment))
+    board._start_ack_wait = mfr.Machine._start_ack_wait.__get__(board)
+    board.disconnect_board()
+    for code in (mfr.BYE_ACK, mfr.BYE_DONE):
+        board._on_any_ack(dict(ack_cmd=code, seq32=board._goodbye_seq32))
+    run.steps.append(dict(stage="complete", guard=board.pickup_evidence()))
+    experiment = operator_print.completed_experiment(directory.parent, set())
+    contract.check_array_receipt(dict(status="passed", experiment=experiment, steps=run.steps, water96=result))
 
 
 @pytest.mark.sil_lifecycle
