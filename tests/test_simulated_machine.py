@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 from PySide6 import QtCore, QtTest
 
+from hardware.profile import CURRENT_PROFILE, LEGACY_PROFILE
 from simulation import (
     SIMULATED_PORT,
     SimulatedMachine,
@@ -216,14 +217,16 @@ def test_qt_event_loop_remains_live_during_wait(qapp, test_profile):
     assert completed == ["done"]
 
 
-def test_simulated_home_matches_final_axis_backoff(qapp, test_profile):
-    machine = _make_machine(qapp, test_profile)
+@pytest.mark.parametrize("profile, refuel", [(CURRENT_PROFILE, 250), (LEGACY_PROFILE, 0)])
+def test_simulated_home_matches_final_axis_backoff(qapp, profile, refuel):
+    machine = _make_machine(qapp, profile)
     assert machine.home_motors()
     _wait_until(qapp, machine.check_if_all_completed)
     state = machine.state
     assert state.homed
     assert (state.x, state.y, state.z) == (250, 250, 250)
     assert (state.target_x, state.target_y, state.target_z) == (250, 250, 250)
+    assert (state.p, state.r) == (state.target_p, state.target_r) == (250, refuel)
 
 
 def test_regulator_only_home_does_not_establish_gantry_reference(qapp, test_profile):
@@ -233,6 +236,7 @@ def test_regulator_only_home_does_not_establish_gantry_reference(qapp, test_prof
     assert machine.home_regulators(handler=lambda: callbacks.append("regulators"))
     _wait_until(qapp, machine.check_if_all_completed)
     assert callbacks == ["regulators"]
+    assert (machine.state.p, machine.state.r) == (250, 250)
     assert not machine.state.homed and not homed
 
     assert machine.home_motors()

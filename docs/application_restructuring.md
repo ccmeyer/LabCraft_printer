@@ -203,8 +203,8 @@ for related variants when iterating.
 
 ### Gantry and regulator recovery
 
-To check the gantry dialog and the commands it sends, run both outcomes
-from the repository root.
+Run all three gantry cases from the repository root to check the dialog,
+command bytes and position feedback.
 
 ```powershell
 .\tools\run_worktree_tests.ps1 -PytestArgs @('-q', 'tests/test_gantry_recovery_workflow.py')
@@ -231,6 +231,23 @@ An acknowledgment alone cannot enable Home.
 - **Unconfirmed.** Withhold confirmation and expire the deadline. The next
   paused status triggers the timeout check. Even after a late idle update,
   the app must offer Clear again and keep Home blocked.
+
+**After Home.** The app must accept all three Home commands before sending any of them.
+Homing only the regulators cannot establish an XYZ reference. For the
+standard 1000-unit backoff, the [firmware](../firmware/Core/Inc/StepperLimitPolicy.h)
+backs away a final 250 logical units on each axis. The saved `home` waypoint
+is a separate move. The [Water rehearsal](hil_10b_water_session.md)
+starts pickup from (250, 250, 250) and still verifies the saved waypoint
+at (500, 500, 500).
+
+Use the gantry test with the configuration guard to check whether the app
+can capture a calibration point. The simulator combines queue and position
+updates. On the wire they arrive separately. An empty queue, the homed
+indicator or XYZ received before the last Home completion cannot verify
+the final position. Fresh XY alone leaves capture pending. Fresh XYZ at
+the waypoint fails the position check. Matching XYZ allows capture.
+For a held rack, also check that [reviewed Home](../tests/test_rack_transfers.py)
+preserves the hold on a mismatch.
 
 **Reading the evidence.** The runner prints the directory containing
 `run.json`, `pytest.log` and `pytest/`. For the offline case look under

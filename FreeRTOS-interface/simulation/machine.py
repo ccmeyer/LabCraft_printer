@@ -656,8 +656,11 @@ class SimulatedMachine(QtCore.QObject):
             self.state.y = self.state.target_y = XYZ_HOME_POSITION
             self.state.homed = False
         elif command_type == "HOME_PR_BOTH":
-            self.state.p = self.state.target_p = 0
-            self.state.r = self.state.target_r = 0
+            # The app requests a 1000-unit backoff for explicit regulator Home.
+            position = 1000 // 4
+            self.state.p = self.state.target_p = position
+            if getattr(self.profile, "has_refuel_pressure", True):
+                self.state.r = self.state.target_r = position
         elif command_type == "REGULATE_PRESSURE_P":
             self.state.regulating_print_pressure = True
         elif command_type == "REGULATE_PRESSURE_R":
