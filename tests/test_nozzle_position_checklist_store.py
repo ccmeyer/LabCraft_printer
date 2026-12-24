@@ -3,7 +3,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
+import cv2
 import numpy as np
+import pytest
 
 from tests.calibration_test_utils import ensure_calibration_import_stubs
 
@@ -28,6 +30,58 @@ def _dummy_model_with_unknown_reagent():
     return SimpleNamespace(
         rack_model=SimpleNamespace(get_gripper_printer_head=lambda: None),
     )
+
+
+def test_store_exports_share_the_same_class():
+    import CalibrationClasses
+    from CalibrationClasses import NozzlePositionChecklist, View
+
+    assert NozzlePositionChecklistStore is NozzlePositionChecklist.NozzlePositionChecklistStore
+    assert CalibrationClasses.NozzlePositionChecklistStore is NozzlePositionChecklistStore
+    assert View.NozzlePositionChecklistStore is NozzlePositionChecklistStore
+
+
+def test_store_manifest_reload_rejects_wrong_version_and_keeps_previous_rows(tmp_path):
+    path = tmp_path / "checklist_manifest.v1.json"
+    path.write_bytes(_manifest_path().read_bytes())
+    store = NozzlePositionChecklistStore(_dummy_model_with_unknown_reagent(), base_dir=tmp_path)
+    rows = store.get_rows()
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+
+    path.write_text(json.dumps({**manifest, "schema_version": 2}), encoding="utf-8")
+    with pytest.raises(ValueError, match="schema_version must be 1"):
+        store.load_manifest()
+    assert store.get_rows() == rows
+
+    manifest["cases"][0]["steps"][0]["required"]["droplet"] = 4
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    store.load_manifest()
+    reopened = NozzlePositionChecklistStore(_dummy_model_with_unknown_reagent(), base_dir=tmp_path)
+    assert reopened.get_rows() == store.get_rows()
+    assert reopened.get_row(rows[0]["row_key"])["required_droplet"] == 4
+
+    session = Path(reopened.begin_session(session_id="session_reload"))
+    meta = json.loads((session / "session_meta.json").read_text(encoding="utf-8"))
+    assert meta["schema_version"] == meta["manifest_schema_version"] == 1
+    assert meta["manifest_path"] == "../checklist_manifest.v1.json"
+    assert meta["session_id"] == session.name == "session_reload"
+
+
+def test_store_failed_image_write_does_not_count_or_record_capture(tmp_path, monkeypatch):
+    store = NozzlePositionChecklistStore(
+        _dummy_model_with_unknown_reagent(), base_dir=tmp_path, manifest_path=_manifest_path()
+    )
+    monkeypatch.setattr(cv2, "imwrite", lambda path, image: False)
+    row_key = "NP_OK_CENTERED:default"
+
+    with pytest.raises(OSError, match="Failed to write capture image"):
+        store.capture_for_row(
+            row_key, "background", np.zeros((8, 8), dtype=np.uint8), selected_label="sel"
+        )
+
+    assert store.get_row_status(row_key)["accepted_background"] == 0
+    assert store.reject_last_capture() is None
+    assert not Path(store.records_path).exists()
 
 
 def test_store_writes_capture_records_with_selected_label_and_unknown_reagent(tmp_path):
@@ -59,6 +113,10 @@ def test_store_writes_capture_records_with_selected_label_and_unknown_reagent(tm
     assert rec["reagent_name"] == "unknown"
     img_path = Path(store.session_dir) / Path(rec["image_relpath"])
     assert img_path.exists()
+    assert img_path.parent == (
+        Path(store.session_dir) / "images" / "NP_OK_CENTERED" / "default" / "background"
+    )
+    assert cv2.imread(str(img_path)).shape == frame.shape
 
     lines = Path(store.records_path).read_text(encoding="utf-8").strip().splitlines()
     assert len(lines) == 1
@@ -99,6 +157,18 @@ def test_store_completion_counts_respect_reject_last(tmp_path):
     st2 = store.get_row_status(row_key)
     assert st2["accepted_droplet"] == 2
     assert st2["complete"] is False
+    assert store.reject_last_capture() is None
+    previous_log = Path(store.records_path)
+    saved = previous_log.read_bytes()
+    records = [json.loads(line) for line in saved.splitlines()]
+    assert len(records) == 5
+    assert records[-1] == evt
+    assert records[-1]["target_record_id"] == records[-2]["record_id"]
+
+    store.begin_session(session_id="session_next")
+    assert store.get_row_status(row_key)["accepted_droplet"] == 0
+    assert store.reject_last_capture() is None
+    assert previous_log.read_bytes() == saved
 
 
 def test_store_pair_metadata_links_droplet_to_background(tmp_path):
