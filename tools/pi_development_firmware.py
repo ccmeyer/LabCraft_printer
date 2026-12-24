@@ -751,7 +751,8 @@ def execute_firmware(request, owner):
     envelope = request["action"] == "attended-2019"
     motion = envelope or request["action"] == "attended-2002"
     water96 = request["action"] in WATER96_ACTIONS
-    pickup = request["action"] == "attended-pickup"
+    calibration = request["action"] == "attended-calibration"
+    pickup = calibration or request["action"] == "attended-pickup"
     app_pressure = request["action"] in APP_PRESSURE
     scope = monitored_scope(request)
     water_pilot = None
@@ -763,7 +764,7 @@ def execute_firmware(request, owner):
     pilot = attended or request["action"] == "safe-pilot"
     comparison_leg = request.get("comparison_leg")
     probe_key = (request["action"].replace("-", "_") if app_pressure or app_scope or "c02" in request else
-                 "operator_pickup" if pickup else "operator_print" if water96 else
+                 request["action"].replace("attended-", "operator_") if water96 else
                  "attended_regulators" if regulators else "production_service" if service else "app_mcu" if idle else "attended_2019" if envelope else "attended_2002" if motion else "attended_2104" if attended else
                  "pressure_freshness" if request.get("pressure_freshness_id") else
                  "same_image_retest" if comparison_leg == 3 else None)
@@ -834,7 +835,7 @@ def execute_firmware(request, owner):
             print_session.geometry(Path(workflow_payload["development_machine_data_root"]))
             print_session.desktop_environment()
         def check_pickup_rack():
-            if pickup or (motion_recovery and request.get("attended_confirmation") == PICKUP_RECOVERY):
+            if pickup or (motion_recovery and request.get("attended_confirmation") in (PICKUP_RECOVERY, CALIBRATION_RECOVERY)):
                 folder = Path(workflow_payload["development_machine_data_root"]) / "machines" / request["machine_uuid"] / "metadata"
                 pending = folder / "rack-transfer.pending"
                 if folder.is_dir() and folder.resolve() == folder:
@@ -1276,7 +1277,7 @@ def execute_firmware(request, owner):
                     folder.mkdir(exist_ok=False)
                     result["app_log_path"] = str(folder / "app.log")
                     fixture_offered = True
-                    fixture = "pickup-fixture" if pickup else "print-fixture"
+                    fixture = request["action"].removeprefix("attended-") + "-fixture"
                     report["print_fixture"] = service_motion.wait_for_operator(owner.conn, owner.id, prior_raw["run_id"], fixture)
                     continuity(60)
                     check_pickup_rack()
@@ -1290,7 +1291,9 @@ def execute_firmware(request, owner):
                         if pickup:
                             result["steps"] = print_session.pickup_steps(owner.conn, owner.id)
                     if pickup:
-                        check_pickup(result["steps"])
+                        check_pickup(result["steps"], calibration=calibration)
+                        if calibration and not result.get("experiment"):
+                            raise ValueError("Missing verified calibration experiment")
                     if continuity(0) != before:
                         raise ValueError("Flash permits changed during the operator app session")
                     result.update(flash_count=0, prior_run_id=prior_raw["run_id"], firmware_state_sha256=current_state.sha256)
@@ -1818,7 +1821,8 @@ def firmware_session(request, attendance_fd=None):
         raise ValueError("unknown firmware action")
     if request.get("motion_recovery") and not (
             request["action"] == "restore-released" and request.get("recovery_of") and request.get("bench_mode") is True
-            and request.get("attended_confirmation") in (RECOVER_2019, PRINT_RECOVERY, PICKUP_RECOVERY) and request.get("pilot_target_policy") == LC001_WIRED_POLICY
+            and request.get("attended_confirmation") in (RECOVER_2019, PRINT_RECOVERY, PICKUP_RECOVERY, CALIBRATION_RECOVERY)
+            and request.get("pilot_target_policy") == LC001_WIRED_POLICY
             and request.get("released_tag") == "v1.3.1" and request.get("machine_uuid") == LC001_MACHINE_UUID):
         raise ValueError("Invalid powered-session recovery grant")
     grant = session_grant(request)
@@ -1859,7 +1863,7 @@ def firmware_session(request, attendance_fd=None):
         if owner.previous_sessions:
             has_gates = owner.conn.execute("SELECT 1 FROM sqlite_master WHERE name='motion_2019_gates'").fetchone()
             powered = [sid for sid in owner.previous_sessions if has_gates and owner.conn.execute(
-                "SELECT 1 FROM motion_2019_gates WHERE session=? AND stage IN ('fixture','print-fixture','pickup-fixture')", (sid,)).fetchone()]
+                "SELECT 1 FROM motion_2019_gates WHERE session=? AND stage IN ('fixture','print-fixture','pickup-fixture','calibration-fixture')", (sid,)).fetchone()]
             if (powered or request.get("motion_recovery")) and not (
                     request.get("motion_recovery") and powered == owner.previous_sessions == [request.get("recovery_of")]):
                 owner.finish({"status": "failed", "error": "Original powered session requires attended recovery"}, verified=True)
@@ -1898,6 +1902,7 @@ def firmware_session(request, attendance_fd=None):
                         original = parent.get("report") or {}
                         stages = original.get("stages", [])
                         expected_action = {PRINT_RECOVERY: "attended-print", PICKUP_RECOVERY: "attended-pickup",
+                                           CALIBRATION_RECOVERY: "attended-calibration",
                                            RECOVER_2019: "attended-2019"}[request["attended_confirmation"]]
                         if (original.get("action") != expected_action or parent["state"] != "recovery-required"
                                 or len(stages) != 2 or stages[0].get("status") != "passed" or stages[0].get("cleanup_unverified")
@@ -2387,6 +2392,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--attended-print-id", help="Single-use Production Water96 session UUID. Dry run checks "
                         "the local app commit, fixture binding path and firmware images.")
     parser.add_argument("--attended-pickup-id", help="Single-use Water96 slot 1 pickup and return without dispensing.")
+    parser.add_argument("--attended-calibration-id", help="One Water96 slot 1 pickup with 200 uL, calibration, return and park. No array.")
     parser.add_argument("--attended-startup-id", help="Single-use app pressure startup and dry vacuum session")
     parser.add_argument("--attended-sustained-id", help="Single-use app 200-pair open-air session")
     parser.add_argument("--attended-regulators-id", help="Single-use LC-001 retained print limit recovery UUID")
@@ -2436,7 +2442,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     envelope = args.action == "attended-2019"
     motion = envelope or args.action == "attended-2002"
     water96 = args.action in pilot_contract.WATER96_ACTIONS
+    calibration = args.action == "attended-calibration"
     pickup = args.action == "attended-pickup"
+    water96_key = args.action.replace("attended-", "operator_")
     regulators = args.action == "attended-regulators"
     attended = args.action in pilot_contract.ATTENDED_FIXTURES
     pilot = attended or args.action == "safe-pilot"
@@ -2510,6 +2518,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise FirmwareWorkflowError("Fresh unloaded, vented, stationary and inhibited confirmation required")
             if recovery_parent["action"] == "attended-pickup" and args.attended_confirmation != pilot_contract.PICKUP_RECOVERY:
                 raise FirmwareWorkflowError("Fresh pickup recovery clearance required")
+            if recovery_parent["action"] == "attended-calibration" and args.attended_confirmation != pilot_contract.CALIBRATION_RECOVERY:
+                raise FirmwareWorkflowError("Fresh calibration recovery clearance required")
             if recovery_parent["action"] == "attended-2019" and args.attended_confirmation != pilot_contract.RECOVER_2019:
                 raise FirmwareWorkflowError("Fresh standstill and inhibited-power confirmation required for 2019 recovery")
             if (recovery_parent["schema_name"] != SCHEMA_NAME or recovery_parent["action"] not in ("safe-pilot", "attended-2019", *pilot_contract.WATER96_ACTIONS)
@@ -2622,7 +2632,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             if envelope:
                 sequence = ["candidate SAFE", "confirm powered empty fixture", "SAFE capability probe", "2019 with live long-Z clearance",
                             "confirm standstill and physically inhibited motor power", "release SAFE"]
-            if pickup:
+            if calibration:
+                sequence = ["candidate SAFE", "confirm 200 uL Water in slot 1, imager and automatic Home",
+                            "observe Home and verify pickup", "imager calibration only, no array",
+                            "verify return then park", "disconnect and confirm unloaded, vented and inhibited", "release SAFE"]
+            elif pickup:
                 sequence = ["candidate SAFE", "confirm ready for automatic Home", "observe Home and enter actual Water volume",
                             "slot 1 pickup and return without dispensing, verify grip and return in person",
                             "disconnect and confirm unloaded, vented and inhibited", "release SAFE"]
@@ -2924,7 +2938,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             # Observation may continue briefly after expiry. Only the Pi can grant work.
             expiry = datetime.fromisoformat(args.pilot_expires_utc.replace("Z", "+00:00"))
             observe_until = time.monotonic() + (expiry - datetime.now(timezone.utc)).total_seconds() + 60
-        if pickup:
+        if calibration:
+            print("Watch the operator terminal. Confirming 200 uL Water in slot 1 starts Home. Observe Y backoff. "
+                  "Check grip before imager calibration and return before park. No array printing.", flush=True)
+        elif pickup:
             print("Watch the operator terminal. Confirming the fixture starts automatic Home. Observe Y backoff, "
                   "enter the actual volume and verify pickup and return in person. No dispensing.", flush=True)
         elif water96:
@@ -3012,11 +3029,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     replay(remote_result, plan, attended_id if c02 or app_scope else idle_id, args.operator.strip(), post_remote["firmware_state"]["sha256"])
                 except (KeyError, TypeError, ValueError) as exc:
                     raise FirmwareWorkflowError(f"Qualification release or evidence verification failed: {exc}") from exc
-        if pickup and report["status"] == "passed":
-            trial = remote_result.get("operator_pickup") or {}
-            if trial.get("status") != "passed" or trial.get("role") != "operator-pickup":
-                raise FirmwareWorkflowError("Missing pickup-only verdict")
-            pilot_contract.check_pickup(trial.get("steps"))
+        if (pickup or calibration) and report["status"] == "passed":
+            trial = remote_result.get(water96_key) or {}
+            if (trial.get("status") != "passed" or trial.get("role") != water96_key.replace("_", "-")
+                    or (calibration and not trial.get("experiment"))):
+                raise FirmwareWorkflowError(f"Missing {water96_key} verdict")
+            pilot_contract.check_pickup(trial.get("steps"), calibration=calibration)
         if pilot and report["status"] == "passed":
             pilot_contract.campaign_startup(remote_result, args.action, report["pilot_candidates"][0]["sha256"],
                                             production_service=bool(args.production_service_id))
@@ -3025,8 +3043,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if initial_state is not None and remote_result.get("failure"):
             print(remote_result["failure"], file=sys.stderr)
         if water96:
-            trial = remote_result.get("operator_pickup" if pickup else "operator_print") or {}
-            label = "Water96 pickup" if pickup else "Water96"
+            trial = remote_result.get(water96_key) or {}
+            label = "Water96 calibration" if calibration else "Water96 pickup" if pickup else "Water96"
             print(f"{label} session: {report['status'].upper()}")
             print(f"App result: {trial.get('status', 'not started')}")
             if trial.get("error"):

@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-  [ValidateSet("Roundtrip", "Safe-Pilot", "Attended-2002", "Attended-2019", "Attended-2104", "Attended-C02", "Attended-C03", "Attended-C04", "Attended-D12", "Attended-D03", "Attended-D04", "Attended-Print", "Attended-Pickup", "Attended-Startup", "Attended-Sustained", "Attended-Regulators", "Pilot-Lock-Status", "Restore-Released", "Activate-Development")]
+  [ValidateSet("Roundtrip", "Safe-Pilot", "Attended-2002", "Attended-2019", "Attended-2104", "Attended-C02", "Attended-C03", "Attended-C04", "Attended-D12", "Attended-D03", "Attended-D04", "Attended-Print", "Attended-Pickup", "Attended-Calibration", "Attended-Startup", "Attended-Sustained", "Attended-Regulators", "Pilot-Lock-Status", "Restore-Released", "Activate-Development")]
   [string]$Action = "Roundtrip",
   [Parameter(Mandatory = $true)]
   [string]$PiHost,
@@ -40,6 +40,7 @@ param(
   [string]$Attended2019Id = "",
   [string]$AttendedPrintId = "",
   [string]$AttendedPickupId = "",
+  [string]$AttendedCalibrationId = "",
   [string]$AttendedStartupId = "",
   [string]$AttendedSustainedId = "",
   [string]$AttendedRegulatorsId = "",
@@ -56,7 +57,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-if ($Action -in @("Safe-Pilot", "Attended-2002", "Attended-2019", "Attended-2104", "Attended-C02", "Attended-C03", "Attended-C04", "Attended-D12", "Attended-D03", "Attended-D04", "Attended-Print", "Attended-Pickup", "Attended-Startup", "Attended-Sustained", "Attended-Regulators") -and -not $PSBoundParameters.ContainsKey("ReleasedTag")) {
+if ($Action -in @("Safe-Pilot", "Attended-2002", "Attended-2019", "Attended-2104", "Attended-C02", "Attended-C03", "Attended-C04", "Attended-D12", "Attended-D03", "Attended-D04", "Attended-Print", "Attended-Pickup", "Attended-Calibration", "Attended-Startup", "Attended-Sustained", "Attended-Regulators") -and -not $PSBoundParameters.ContainsKey("ReleasedTag")) {
   throw "Safe-Pilot requires the explicitly granted recovery release tag."
 }
 $wrapperClock = [Diagnostics.Stopwatch]::StartNew()
@@ -158,6 +159,7 @@ if ($Attended2019Id) {
 }
 if ($AttendedPrintId) { $arguments += @("--attended-print-id", $AttendedPrintId) }
 if ($AttendedPickupId) { $arguments += @("--attended-pickup-id", $AttendedPickupId) }
+if ($AttendedCalibrationId) { $arguments += @("--attended-calibration-id", $AttendedCalibrationId) }
 if ($AttendedStartupId) { $arguments += @("--attended-startup-id", $AttendedStartupId) }
 if ($AttendedSustainedId) { $arguments += @("--attended-sustained-id", $AttendedSustainedId) }
 if ($AttendedRegulatorsId) { $arguments += @("--attended-regulators-id", $AttendedRegulatorsId) }
