@@ -109,6 +109,20 @@ def validate_remote_paths(
         raise WorkflowError("Workflow configuration must be outside both worktrees.")
 
 
+def _ssh_failure_hint(stderr: str) -> str:
+    """Distinguish OpenSSH connection policy failures from rejected credentials."""
+    for line in stderr.splitlines():
+        line = line.strip().lower()
+        if line.startswith("ssh: connect to host ") and line.endswith((": permission denied", ": operation not permitted")):
+            return ("[ssh_connect_denied] Connection blocked before authentication. "
+                    "Check outbound SSH permissions in the environment running this command.")
+        if line == "host key verification failed.":
+            return "[ssh_host_key] Verify the printer host key independently before reconnecting."
+        if ": permission denied (" in line and "@" in line.partition(": permission denied (")[0]:
+            return "[ssh_authentication] The SSH server rejected authentication. Check the login and selected identity."
+    return ""
+
+
 def _run(
     arguments: Sequence[str],
     *,
@@ -133,6 +147,10 @@ def _run(
         ) from exc
     if completed.returncode not in allowed_exit_codes:
         detail = (completed.stderr or completed.stdout).strip()
+        if arguments[0] == "ssh" and completed.returncode == 255:
+            hint = _ssh_failure_hint(completed.stderr or "")
+            if hint:
+                detail = f"{hint}\n{detail}"
         raise WorkflowError(
             f"Command failed ({completed.returncode}): {arguments[0]}"
             + (f": {detail}" if detail else "")

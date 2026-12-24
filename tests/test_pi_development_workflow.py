@@ -643,6 +643,35 @@ def test_cli_preflight_returns_two_for_policy_block(monkeypatch, tmp_path):
     assert list(tmp_path.rglob("status.json"))
 
 
+@pytest.mark.parametrize(("message", "reason"), [
+    ("ssh: connect to host 192.168.0.51 port 22: Permission denied", "ssh_connect_denied"),
+    ("labcraft@pi-test: Permission denied (publickey,password).", "ssh_authentication"),
+    ("Host key verification failed.", "ssh_host_key"),
+    ("Permission denied while reading the remote store", None),
+])
+def test_ssh_failure_identifies_stage_before_sync(monkeypatch, tmp_path, capsys, message, reason):
+    calls = []
+
+    def denied(command, **kwargs):
+        calls.append(command)
+        assert command[0] == "ssh" and "BatchMode=yes" in command
+        assert kwargs["input"] == workflow.REMOTE_COLLECTOR
+        return subprocess.CompletedProcess(command, 255, "", message)
+
+    monkeypatch.setattr(workflow, "collect_local_state", lambda *_: _local())
+    monkeypatch.setattr(workflow.shutil, "which", lambda name: name)
+    monkeypatch.setattr(workflow.subprocess, "run", denied)
+    assert workflow.main(["--action", "sync", "--pi-host", "pi-test",
+                          "--output-root", str(tmp_path)]) == 1
+    error = capsys.readouterr().err
+    assert message in error
+    if reason:
+        assert f"[{reason}]" in error
+    else:
+        assert "[ssh_" not in error
+    assert len(calls) == 1 and not list(tmp_path.rglob("status.json"))
+
+
 def test_cli_rejects_missing_openssh_before_collection(monkeypatch, capsys):
     monkeypatch.setattr(workflow.shutil, "which", lambda _name: None)
     result = workflow.main(["--action", "status", "--pi-host", "pi-test"])

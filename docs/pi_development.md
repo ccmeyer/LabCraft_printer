@@ -40,6 +40,28 @@ Use `-DryRun` to display the intended target and paths without SSH or report
 creation. JSON evidence is written beneath the ignored
 `verification_reports/development-workflow/status/` root.
 
+### Check access from the actual operator environment
+
+Run `Status` from the agent session that would oversee the test, with the
+same verified Pi address, identity and external workflow configuration. Do
+this before staging a fixture or requesting an attended grant. A preview
+checks arguments only. An inventory collected in a separate PowerShell
+window proves connectivity for that window alone.
+
+| Observation | Next action |
+| --- | --- |
+| `ssh_connect_denied` | The connection failed before authentication. Check outbound SSH policy for this task and the specific Pi and port. Leave working credentials alone. |
+| `ssh_host_key` | Verify the printer identity independently. Keep host key checks enabled. |
+| `ssh_authentication` | Check the verified account, identity selection and key access in this environment. |
+| Current inventory received | Compare the machine UUID, selected development store, protected and development revisions, running processes, firmware role and blockers before any next operation. |
+
+If managed policy prevents direct SSH or rejects the request before the
+wrapper starts, use an approved local session with access to that printer.
+Do not change network policy, install a relay or widen access from the test
+runner. Recheck `Status` there. The check grants no permission to flash or
+move the machine. During an interrupted run, use the original receipt and
+[recovery procedure](pi_firmware.md) before any new launch.
+
 ### Sync the pushed revision
 
 After committing and pushing a development branch, create or update only the
