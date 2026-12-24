@@ -43,22 +43,28 @@ bindings and Water96 evidence capture before this run.
 | --- | --- | --- |
 | Setup and Home | [Home tests](../tests/test_machine_homing_lifecycle.py) cover refusal and cancellation. [Guided Optics](../tests/test_guided_optics_wizard.py) waits for Home to complete. | Verify the [Pi preflight](pi_development.md), attended grant, app, image readback, SAFE, isolated store and released geometry. Home with the gripper empty. Observe Y travel, switch response and backoff. Stop before pickup on an anomaly. The original procedure excluded a Home retry. |
 | Import and calibrate | [Qt import](../tests/test_import_apply_transaction.py) finalized one 1 x Water stock in droplet mode, one replicate, rows A–P in columns 1–6 of `shallow-384_well_plate`. Printed and final volumes were 90 nL, tolerance 0 nL. | Check the same layout and sole active stock. Verify grip after slot 1 pickup. Use **Calibrate Printer Head** with the imager. Apply the measurement to this head and experiment. Check recalculated counts and available fluid. |
-| Print and pause | [App simulations](sil_virtual_workflow_operator_runbook.md#choosing-a-manual-lane) exercise print, reload, recovery and head changes. [Mock serial](../tests/test_array_pause_dispatch.py) checks the hold, late receipts and next dispatch. | Pause once during the print. Observe the hold, deliberately Resume and check that no credited well repeats. Verify completion, park, deposition and return to slot 1. |
-| Reconcile | [Tracked dispatch](../tests/test_hil_tracked_array.py) compares receipts, credit and saved files. [Four-well Water](hil_10b_water_session.md) rehearses A1–D1. | Reopen the one new completed experiment. Match head, stock and calibration to the plan, all 96 saved counts to their targets and the clean checkpoint to that revision. Compare the receipt trace and app log. Keep faults, uncertain deposition and missing, conflicting or truncated evidence open for review. |
+| Print and pause | [Qt](../tests/test_import_apply_transaction.py) picks up slot 1, applies a simulated measurement, pauses during dispense 48, checks the hold and 48 saved credits, then resumes, parks, unloads and reopens. [Mock serial](../tests/test_array_pause_dispatch.py) covers late receipts. | Pause once during the print. Observe the hold, deliberately Resume and check that no credited well repeats. Verify completion, park, deposition and return to slot 1. |
+| Reconcile | A [separate memory-only run](../tests/test_hil_rack_array.py) matches 96 encoded commands and simulated receipts to pending wells, credits and reopened files. [Changed evidence](../tests/test_hil_tracked_array.py) exercises refusals. | Reopen the one new completed experiment. Match head, stock and calibration to the plan, all 96 saved counts to their targets and the clean checkpoint to that revision. Compare the receipt trace and app log. Keep faults, uncertain deposition and missing, conflicting or truncated evidence open for review. |
 | Close | [Rack tests](../tests/test_rack_transfers.py) cover interrupted handoffs. | After app exit, confirm the head is unloaded, motion has stopped, the machine is vented, Z is safe, motor power is inhibited and reset is safe. [Preserve the hold](rack_transfer_recovery.md) if uncertain. Verify restored release bytes, SAFE 30/30, bench exit and final Status with no related processes. |
 
 The original `water-events.json` format records changes only. Count identical
 receipts once per controller session and sequence. Equal totals cannot locate
-a dispense. For well-level evidence, join each command to its saved intent,
-retirement counters, receipt and credit. Record observed liquid separately.
+a dispense. For [well-level evidence](execution_plan_v1.md#checking-a-complete-pass-offline),
+join each command to its saved intent, retirement counters, receipt and
+credit. Record observed liquid separately.
 
-Repeat the Qt import in temporary storage. The 9 nL default gives ten drops
-per well. The synthetic 10 nL calibration gives nine (864 total). Use the
-actual measurement on the printer. The UI can also list a zero-drop fill row.
+**Repeat offline.** The initial 9 nL design gives ten drops per well.
+The import check supplies 10 nL directly and reads back nine (864 total).
+The two full rehearsals use the simulator’s 18 nL response at 1,800 µs and
+expect five per well (480 total). Only the Qt run uses the calibration
+dialog. Keep the default Water fill label to exercise stock identity. The
+UI may list a zero-drop fill row. On the printer use the measured result
+and its saved plan, never these simulated settings or counts.
 
 ```powershell
 .\tools\run_worktree_tests.ps1 -PytestArgs @(
-    '-q', '--run-sil-lifecycle', 'tests/test_import_apply_transaction.py', '-k', 'water96'
+    '-q', '--run-sil-lifecycle', 'tests/test_import_apply_transaction.py',
+    'tests/test_hil_rack_array.py', '-k', 'water96'
 )
 ```
 

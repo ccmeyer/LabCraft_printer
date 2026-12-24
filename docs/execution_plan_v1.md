@@ -486,6 +486,11 @@ activation may occur between stages. Partial companion printing is supported;
 its remaining plan is preserved, not recalculated using only the printed drops.
 Repeated calibration is allowed until the selected stock prints.
 
+A reagent and the fill can [share a name](../tests/test_execution_fill_workflow.py)
+such as Water. Preview and Apply use the stock assigned to the loaded head
+to distinguish the two. A measurement bound to a different stock must leave
+the plan and saved progress unchanged.
+
 Fill may be calibrated and printed first, between reagent stocks, or last.
 The per-well fill rule applies to both single-stock and two-stock reagent
 calibration: a well with no printed fill is still re-quantized using the current
@@ -826,7 +831,9 @@ undisputed result to `printing` with the intent intact. Clear retains the
 cancelled command for comparison. Neither repeated idle reports at that
 sequence nor a local disconnect request permits review.
 
-**Checking a complete pass offline.** After a dual-port HELLO negotiates
+#### Checking a complete pass offline
+
+After a dual-port HELLO negotiates
 tracked results, the Pi sends `DISPENSE` (0x22) with the command sequence, pair
 count, rate and MCU session. A successful ACK confirms that the command joined
 the queue. Production and Pressure can repeat the
@@ -835,7 +842,7 @@ in either status chunk (0x59) while the sequence remains the last accepted.
 It reports valve timer starts, completions, phase and reason. The Pi binds
 the session and sequence to a well through the pending intent and checks
 retirement before credit. Pressure adds timing and sensor diagnostics.
-Ordinary nine- or ten-pair Water wells
+Ordinary five-, nine- or ten-pair Water wells
 have [no peak window](hil_9s_tracked_resources.md#why-python-first).
 Neither image measures deposited volume.
 
@@ -843,6 +850,8 @@ Water96 needs a separate capture of each outgoing dispense, pending
 snapshot, raw result, credit callback and post-save snapshot. The Pi keeps the
 latest ordinary receipt until replacement or plan completion. Its black
 box holds 512 mixed events by default and exports at most 128 in an incident.
+In the [Water96 serial rehearsal](../tests/test_hil_rack_array.py), the
+last 512 events held only 47 of 96 results. The mix varies by run.
 Final progress cannot reconstruct missing evidence.
 
 [verify_pass_credits](../tools/qualification/hil/tracked.py) compares these
@@ -851,7 +860,9 @@ Identical repeated results count once. Missing, conflicting or truncated
 evidence fails the check. [Offline tests](../tests/test_hil_tracked_array.py)
 exercise the comparison. Check UART continuity and physical observations separately.
 
-**Operator recovery.** Keep the app and original experiment open during
+#### Operator recovery
+
+Keep the app and original experiment open during
 machine recovery. One of these transitions must finish before the app can
 offer the interrupted count for review.
 
