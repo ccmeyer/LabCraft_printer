@@ -37,7 +37,7 @@ ATTENDED_2019 = "I authorize one attended Production 2019 on inhibited LC-001"
 ATTENDED_HOME = "I authorize one attended operator Home of XYZ and both regulators on unloaded LC-001 with Pressure v5 and a read-only watchdog option check"
 HOME_RECOVERY = "I confirm the Home app is closed, axes stationary, Z safe, LC-001 unloaded, vented and motor power inhibited for release recovery"
 # A separately reviewed policy-only commit may name one exact artifact stage.
-HOME_PARENT = None
+HOME_PARENT = "861e7647cd415f6a389066c915b5e1139f401647"
 HOME_BINDING = "/home/labcraft/.config/LabCraft/development_workflow.json"
 HOME_STORE = "be5f7305-9046-4d62-8f7a-4e493859fc80"
 ATTENDED_PRINT = "I authorize one attended printer head calibration and full array on LC-001"
