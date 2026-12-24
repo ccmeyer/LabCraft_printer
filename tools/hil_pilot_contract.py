@@ -40,8 +40,13 @@ HOME_RECOVERY = "I confirm the Home app is closed, axes stationary, Z safe, LC-0
 HOME_PARENT = None
 HOME_BINDING = "/home/labcraft/.config/LabCraft/development_workflow.json"
 HOME_STORE = "be5f7305-9046-4d62-8f7a-4e493859fc80"
-ATTENDED_PRINT = "I authorize one attended printer head calibration and full array on LC-001"
-PRINT_IMAGE = "d39162bb1150ceec0331b344221c79e443055f2c987f0cfc43a7f9e88d84daa5"
+ATTENDED_PRINT = ("I authorize one attended Water96 session on LC-001 with Production firmware, "
+                  "Home, slot 1 pickup, imager calibration, printing with Pause and Resume, "
+                  "head return and released restoration")
+PRINT_APP_TREE = "f4e3239244131c616f73667e3259ed7836801f1a"
+PRINT_DESIGN = "tools/qualification/Water96.csv"
+PRINT_DESIGN_SHA256 = "0d2febdfdb0bc26418e61310d8a3c067fbcc8eb15db8b9a595092b96a112c9d3"
+PRINT_IMAGE = "1746e95783dc0524fe86809f3e5ce677471d81209fa6e2dd5c11e8f6f4795050"
 PRINT_CHECKOUT = "/home/labcraft/LabCraft_printer-dev"
 PRINT_PYTHON = "/home/labcraft/LabCraft_printer/env/bin/python"
 PRINT_BINDING = "/home/labcraft/.config/LabCraft/operator-print-fe439433.json"
@@ -527,6 +532,18 @@ def home_images(repo, commit, git_text, git_bytes, candidates, released_bytes):
             or hashlib.sha256(released_bytes).hexdigest() != INHIBITED_RELEASE):
         raise ValueError("Home requires the exact Pressure v5 and released artifacts")
     return [dict(commit=commit, sha256=EXIT_REVIEW_BUILD[0], build_stamp=EXIT_REVIEW_BUILD[1])]
+
+
+def check_print_source(repo, commit, git_text, git_bytes):
+    """Pin the RC application, Production image, recovery bytes and Water input on both hosts."""
+    artifact = "firmware/artifacts/LabCraft_firmware.bin"
+    if (not re.fullmatch("[a-f0-9]{40}", commit)
+            or git_text(repo, "rev-parse", commit + ":FreeRTOS-interface") != PRINT_APP_TREE
+            or hashlib.sha256(git_bytes(repo, commit + ":" + artifact)).hexdigest() != PRINT_IMAGE
+            or hashlib.sha256(git_bytes(repo, commit + ":" + PRINT_DESIGN)).hexdigest() != PRINT_DESIGN_SHA256
+            or git_text(repo, "rev-parse", "refs/tags/v1.3.1^{commit}") != INHIBITED_TAG_COMMIT
+            or hashlib.sha256(git_bytes(repo, "v1.3.1:" + artifact)).hexdigest() != INHIBITED_RELEASE):
+        raise ValueError("Water96 application, design, Production image or recovery release differs")
 
 
 def check_home_request(request):

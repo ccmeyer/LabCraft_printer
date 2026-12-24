@@ -216,6 +216,17 @@ def test_qt_event_loop_remains_live_during_wait(qapp, test_profile):
     assert completed == ["done"]
 
 
+def test_refused_xy_home_never_starts_or_emits_completion(qapp, test_profile):
+    machine = _make_machine(qapp, test_profile)
+    assert machine.configure_faults(SimulationFaultPlan(reject_command_types={"HOME_XY"}))
+    sent, homed = [], []
+    machine.command_sent.connect(sent.append)
+    machine.homing_completed.connect(lambda: homed.append(True))
+    assert machine.home_motors() is False
+    assert machine.check_if_all_completed()
+    assert not sent and not homed
+
+
 def test_supported_commands_update_state_and_callbacks(qapp, test_profile):
     machine = _make_machine(qapp, test_profile)
     callbacks = []

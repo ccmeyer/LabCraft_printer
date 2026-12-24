@@ -19,6 +19,10 @@ from typing import Mapping
 
 POSITION_LOGICAL_UNITS_PER_NATIVE_STEP = 2
 POSITION_AXES = ("X", "Y", "Z")
+# HOME_Z and HOME_XY request 1,000 logical units. StepperLimitPolicy::
+# finalHomeBackoffSteps applies a quarter of that after zeroing at the
+# fine switch. The saved "Home" waypoint is a separate absolute target.
+XYZ_HOME_POSITION = 1000 // 4
 INT32_MIN = -(2**31)
 INT32_MAX = (2**31) - 1
 

@@ -160,7 +160,7 @@ def test_partial_approach_requires_clear_home_and_deliberate_restart(launch, mon
     assert ctrl.get_evap_plate_dock_check_context()["required"]
     ctrl.print_array(evap_plate_dock_confirmed=True)
     assert writes(ctrl) == previous
-    ctrl.model.machine_model.update_reported_position(dict.fromkeys("XYZ", 500))
+    ctrl.model.machine_model.update_reported_position(dict.fromkeys("XYZ", 250))
     ctrl.print_array()
     assert ctrl.get_array_run_state() == "resume_ready"
     assert load_execution_resume(em.execution_resume_file_path) == saved

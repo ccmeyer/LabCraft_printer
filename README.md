@@ -5391,7 +5391,7 @@ For powered LC-001 Production selector 2019 use the timed Windows command with `
 
 For one supervised LC-001 homing comparison using the visible app and the previously reviewed Pressure v5 bytes, see [operator Home](docs/pi_development_workflow_plan.md#attended-operator-home-on-lc-001). The dedicated `Operator-Home` action stays blocked until a separate reviewed bench pin and fresh attendance grant. Keep motor power inhibited through preflight and the fixture prompt.
 
-For one familiar-head calibration and full print in the visible LC-001 app, use `tools/run_pi_development_hardware.ps1 -Action Operator-Print`. This session uses an isolated copy of the released geometry, one exclusive app handoff, an attended unload and vent check, and verified release recovery. [Operator print procedure](docs/pi_development_workflow_plan.md#attended-production-operator-print)
+For the operator-led LC-001 run, use the [Water96 procedure](docs/pi_development_workflow_plan.md#attended-production-operator-print) and [import CSV](tools/qualification/Water96.csv). The operator controls Home, slot 1 pickup, imager calibration, print, Pause, Resume and return. The Pi supervisor owns the exclusive app launch, records evidence and verifies released restoration after physical clearance. The CSV covers rows A–P of columns 1–6 on the shallow 384-well plate. Enter both volumes as 90 nL, tolerance 0 nL and one Water stock at 1 x.
 
 Run the focused shallow-angle flash/HIL workflow only on the designated,
 operator-attended LC-001 machine after confirming non-dispensing heads and a

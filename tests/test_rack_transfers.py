@@ -19,7 +19,7 @@ from test_array_positioning import launch
 SEQUENCE = 'pickup_slot_imager_return'
 SLOT = dict(X=5000, Y=5000, Z=8000)
 PARK = dict(X=6000, Y=1500, Z=5000)
-HOME = dict.fromkeys('XYZ', 500)
+HOME = dict.fromkeys('XYZ', 250)
 CAM = dict(X=12000, Y=13000, Z=6000)
 
 
@@ -105,9 +105,9 @@ class Trial:
         raw = None
         kind = cmd.command_type
         if kind == 'HOME_Z':
-            self.pos['Z'] = 500
+            self.pos['Z'] = cmd.param3 // 4
         elif kind == 'HOME_XY':
-            self.pos.update(X=500, Y=500)
+            self.pos.update(X=cmd.param3 // 4, Y=cmd.param3 // 4)
         elif kind == 'ABSOLUTE_XY':
             self.pos.update(X=cmd.param1, Y=cmd.param2)
         elif kind == 'ABSOLUTE_Z':
@@ -1329,6 +1329,7 @@ def test_no_hardware_application_roundtrip(qapp, tmp_path, monkeypatch):
         c.toggle_motors()
         c.home_machine()
         _wait_until(qapp, m.check_if_all_completed)
+        assert model.machine_model.get_current_position_dict_capital() == HOME
         rack = model.rack_model
         head = PrinterHead(StockSolution("water", "Water", 1, "x"))
         rack.update_slot_with_printer_head(0, head)

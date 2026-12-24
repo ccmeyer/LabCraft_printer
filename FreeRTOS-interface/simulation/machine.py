@@ -13,6 +13,8 @@ from typing import Any, Callable
 
 from PySide6 import QtCore
 
+from MotionPositionContract import XYZ_HOME_POSITION
+
 from .state import (
     SIMULATED_PORT,
     SimulatedMachineState,
@@ -647,11 +649,11 @@ class SimulatedMachine(QtCore.QObject):
             self.state.regulating_refuel_pressure = False
             self.state.gripper_active = False
         elif command_type == "HOME_Z":
-            self.state.z = self.state.target_z = 500
+            self.state.z = self.state.target_z = XYZ_HOME_POSITION
             self.state.homed = False
         elif command_type == "HOME_XY":
-            self.state.x = self.state.target_x = 500
-            self.state.y = self.state.target_y = 500
+            self.state.x = self.state.target_x = XYZ_HOME_POSITION
+            self.state.y = self.state.target_y = XYZ_HOME_POSITION
             self.state.homed = False
         elif command_type == "HOME_PR_BOTH":
             self.state.p = self.state.target_p = 0
@@ -930,15 +932,12 @@ class SimulatedMachine(QtCore.QObject):
         )
 
     def home_motors(self, handler=None, kwargs=None, manual=False):
-        first = self._queue("HOME_Z", manual=manual)
-        second = self._queue("HOME_XY", manual=manual)
-        third = self._queue(
-            "HOME_PR_BOTH",
-            handler=handler,
-            kwargs=kwargs,
-            manual=manual,
-        )
-        return bool(first and second and third)
+        for step in ("HOME_Z", "HOME_XY", "HOME_PR_BOTH"):
+            if step in self._faults.reject_command_types:
+                return self._emit_error(f"command {step} was rejected by the configured fault plan")
+        if not self._queue("HOME_Z", manual=manual) or not self._queue("HOME_XY", manual=manual):
+            return False
+        return bool(self._queue("HOME_PR_BOTH", handler=handler, kwargs=kwargs, manual=manual))
 
     def home_regulators(self, handler=None, kwargs=None, manual=False):
         return self._queue(

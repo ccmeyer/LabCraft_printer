@@ -850,6 +850,7 @@ def execute_firmware(request, owner):
                 home_session.fixture(Path(workflow_payload["development_machine_data_root"]))
                 probe_debug_adapter(request["shared_python"])
             else:
+                check_print_source(development, request["expected_commit"], git_text, git_bytes)
                 print_session.geometry(Path(workflow_payload["development_machine_data_root"]))
             print_session.desktop_environment()
         if not Path(request["port"]).exists():
@@ -909,7 +910,7 @@ def execute_firmware(request, owner):
         }
         request_path = session / "request.json"
         saved_request = dict(request)
-        if monitored_scope(request) or operator_home:
+        if monitored_scope(request) or operator_print:
             saved_request.pop("attended_confirmation")
             saved_request["grant_sha256"] = hil_digest(candidate_grant(request, 1))
         atomic_json(request_path, saved_request)
@@ -1074,7 +1075,7 @@ def execute_firmware(request, owner):
                     water_pilot.before_restore()
                 def check_restore_custody():
                     verify_session_target(workflow_payload, request)
-                    if (operator_home or monitored_scope(request)) and (pi_boot_id() != owner.boot or
+                    if (operator_print or monitored_scope(request)) and (pi_boot_id() != owner.boot or
                             worktree_state(production) != production_state or worktree_state(development) != development_state):
                         raise RuntimeError("Lost Pi or checkout custody before inhibited recovery")
                     if relevant_processes() or sha_file(release_artifact) != request["released_artifact_sha256"]:
@@ -1653,6 +1654,8 @@ def session_grant(request):
         raise ValueError("Regulator recovery requires the exact reviewed Pressure image")
     if request["action"] == "attended-print" and (
             request.get("development_artifact_sha256") != PRINT_IMAGE
+            or request.get("released_artifact_sha256") != INHIBITED_RELEASE
+            or request.get("released_tag_commit") != INHIBITED_TAG_COMMIT
             or request.get("workflow_config") != PRINT_BINDING
             or request.get("development_repo") != PRINT_CHECKOUT or request.get("shared_python") != PRINT_PYTHON):
         raise ValueError("The print grant requires the qualified Production image, app and fixture binding")
@@ -2035,6 +2038,25 @@ def detached_firmware_session(request):
     return receipt["report"]
 
 
+def print_preflight(commit, development_state):
+    """Host-only review under the same bench lock. Never start the application."""
+    if development_state != {"head": commit, "branch": None, "status": []} or relevant_processes():
+        raise ValueError("Expected idle LC-001 and exact detached Water96 checkout")
+    repo = Path(PRINT_CHECKOUT)
+    check_print_source(repo, commit, git_text, git_bytes)
+    config = json.loads(Path(PRINT_BINDING).read_bytes())
+    verify_session_target(config, dict(workflow_config=PRINT_BINDING, machine_uuid=LC001_MACHINE_UUID))
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(repo))
+    from tools import operator_print
+    if config["development_store_id"] != operator_print.PRINT_STORE or config["machine_id"] != "LC-001":
+        raise ValueError("Unexpected Water96 development store")
+    settings = operator_print.geometry(Path(config["development_machine_data_root"]))
+    operator_print.desktop_environment()
+    return dict(commit=commit, store=config["development_store_id"], geometry=settings,
+                design=str(repo / PRINT_DESIGN), image=PRINT_IMAGE)
+
+
 def main():
     request = json.loads(base64.urlsafe_b64decode(sys.argv[1]).decode("utf-8"))
     if sys.argv[2:] == ["owner"]:
@@ -2052,6 +2074,11 @@ def main():
                         if git["status"]:
                             raise RuntimeError("Bench view changed Git state")
                         result[str(path)] = git
+                    if "operator_print_commit" in request:
+                        try:
+                            result["operator_print"] = print_preflight(request["operator_print_commit"], result[PRINT_CHECKOUT])
+                        except Exception as exc:
+                            result["operator_print"] = dict(error=str(exc))
                     if "inhibited_observer_commit" in request:
                         commit = request["inhibited_observer_commit"]
                         try:
@@ -2443,6 +2470,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         recovery_parent = None
         comparison_key = None
+        if args.action == "attended-print" and (args.workflow_config != pilot_contract.PRINT_BINDING
+                or args.development_repo != pilot_contract.PRINT_CHECKOUT or args.shared_python != pilot_contract.PRINT_PYTHON
+                or args.port != pilot_contract.LC001_UART or initial_state is not None or not args.bench_mode):
+            raise FirmwareWorkflowError("Water96 requires the dedicated operator print binding and wired LC-001 bench")
         if operator_home and (not pilot_contract.HOME_PARENT or args.workflow_config != pilot_contract.HOME_BINDING
                 or args.development_repo != pilot_contract.PRINT_CHECKOUT or args.shared_python != pilot_contract.PRINT_PYTHON
                 or args.port != pilot_contract.LC001_UART or initial_state is not None or args.app_mcu_id
@@ -2581,6 +2612,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if pilot:
             try:
+                if args.action == "attended-print":
+                    pilot_contract.check_print_source(REPO_ROOT, _git_text(REPO_ROOT, "rev-parse", "HEAD"), _git_text, _git_bytes)
                 plan = local_pilot_images(args.candidate_commit, args.released_tag, _git_text(REPO_ROOT, "rev-parse", "HEAD"),
                                           single_candidate=bool(args.pressure_freshness_id or attended or idle_id),
                                           production_service=bool(args.production_service_id),
@@ -2619,8 +2652,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                             "visible app: connect, motor enable and one Home", "disconnect and exit",
                             "inspect and confirm safe restoration", "release SAFE"]
             elif operator_print:
-                sequence = ["candidate SAFE", "print fixture confirmation", "operator calibrates head and prints array in app",
-                            "close app and confirm unloaded, vented and inhibited", "release SAFE"]
+                sequence = ["candidate SAFE", "print fixture confirmation", "operator Home and Y travel check",
+                            "import Water96.csv, slot 1 pickup and imager calibration",
+                            "print, Pause, Resume, inspect and return", "close app and confirm unloaded, vented and inhibited",
+                            "released restoration and SAFE"]
             if args.action in pilot_contract.APP_PRESSURE:
                 from qualification.hil import attended as pressure_trials
                 sequence = pilot_contract.app_pressure_preview(args.action, plan[0]["sha256"])
@@ -2670,6 +2705,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 inventory.update(bench_mode=True, bench_sha256=_sha256_bytes(_git_bytes(REPO_ROOT, "HEAD:tools/lc001_bench.py")),
                                  windows_transaction_id=str(uuid4()))
                 image = _sha256_bytes(_git_bytes(REPO_ROOT, "HEAD:" + ARTIFACT_RELATIVE_PATH))
+                if args.workflow_config == pilot_contract.PRINT_BINDING:
+                    commit = _git_text(REPO_ROOT, "rev-parse", "HEAD")
+                    if args.released_tag != "v1.3.1" or _git_text(REPO_ROOT, "status", "--porcelain=v1", "--untracked-files=all"):
+                        raise FirmwareWorkflowError("Water96 requires a clean checkout and v1.3.1 recovery")
+                    pilot_contract.check_print_source(REPO_ROOT, commit, _git_text, _git_bytes)
+                    inventory["operator_print_commit"] = commit
                 if image in pilot_contract.monitored_images():
                     commit = _git_text(REPO_ROOT, "rev-parse", "HEAD")
                     if _git_text(REPO_ROOT, "status", "--porcelain=v1", "--untracked-files=all"):
@@ -2683,6 +2724,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                                           request=inventory, timeout_seconds=100)
             if args.bench_mode:
                 print(json.dumps(result, indent=2))
+                if ("operator_print_commit" in inventory and
+                        result.get("operator_print", {}).get("commit") != inventory["operator_print_commit"]):
+                    raise FirmwareWorkflowError("Water96 fixture or source preflight refused")
                 if "inhibited_observer_commit" in inventory:
                     debug_adapter.verify_debug_probe(result, inventory["inhibited_observer_commit"])
                     if water:
@@ -2794,6 +2838,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     and pilot_contract.reserved_pair_image(provenance["development"]["sha256"])):
                 raise FirmwareWorkflowError(pilot_contract.reserved_message(provenance["development"]["sha256"]))
             if pilot:
+                if args.action == "attended-print":
+                    pilot_contract.check_print_source(REPO_ROOT, str(local["head"]), _git_text, _git_bytes)
                 if operator_home and (pre_remote.get("workflow_config", {}).get("payload") or {}).get("development_store_id") != pilot_contract.HOME_STORE:
                     raise FirmwareWorkflowError("Unexpected Home development store")
                 if pre_remote["development_machine_data"]["selected"]["machine_uuid"] != args.pilot_machine_uuid:

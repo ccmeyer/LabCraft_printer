@@ -32,13 +32,23 @@ def digest(path):
 
 def geometry(root, released=RELEASE_STORE):
     config = Path("machines") / contract.LC001_MACHINE_UUID / "config"
+    pending = root / config.parent / "metadata/rack-transfer.pending"
+    if pending.exists() or pending.is_symlink():
+        raise ValueError("Unresolved rack transfer. Inspect the gripper and slot before proceeding.")
     result = {}
     for name in ("Locations.json", "Plates.json", "Obstacles.json", "Settings.json", "RegulatorProfiles.json"):
-        result[name] = digest(root / config / name)
+        path = root / config / name
+        if path.resolve(strict=True) != path:
+            raise ValueError(f"Unexpected fixture link: {name}")
+        result[name] = digest(path)
         if result[name] != digest(released / config / name):
             raise ValueError(f"Released and development fixture settings differ: {name}")
     if hashlib.sha256(bytes.fromhex("".join(result.values()))).hexdigest() != FIXTURE_SHA256:
         raise ValueError("Fixture settings changed since the released geometry was verified")
+    plates = json.loads((root / config / "Plates.json").read_bytes())
+    plate, = [p for p in plates if p["name"] == "shallow-384_well_plate"]
+    if (plate["rows"], plate["columns"]) != (16, 24) or not plate.get("calibrations"):
+        raise ValueError("Missing calibrated shallow 384-well plate")
     return result
 
 
@@ -112,6 +122,8 @@ def admit_app(checkout):
             return stop or hil.hil_clock() >= cutoff
         if home:
             expired.home = (session, auth.parent / "home.jsonl")
+        else:
+            expired.water = auth.parent / "water-events.json"
         return expired
     except Exception as exc:
         raise hil.HilMachineBusy(f"Operator app refused: {exc}") from exc
@@ -136,6 +148,58 @@ def group_exists(pid):
         return False
 
 
+def observe_water(app, components, path):
+    """Record changes on existing signals. No device access, polling or commands."""
+    events = []
+    previous = {}
+
+    def change(key, value):
+        if previous.get(key) != value and len(events) < 4096:
+            previous[key] = value
+            events.append((time.monotonic_ns(), key, value))
+
+    def status(row):
+        for name in ("Transport_paused", "Dispense_result"):
+            if name in row:
+                change(name, row[name])
+
+    def save():
+        with path.open("x", encoding="utf8") as stream:
+            json.dump(dict(events=events, limit_reached=len(events) >= 4096), stream)
+
+    machine = components.machine
+    rack = components.model.rack_model
+    machine.status_updated.connect(status)
+    machine.homing_completed.connect(lambda: change("home_complete", True))
+    machine.transport_faulted.connect(lambda _: change("transport_fault", True))
+    machine.xy_motion_faulted.connect(lambda _: change("xy_fault", True))
+    machine.regulator_motion_faulted.connect(lambda _: change("regulator_fault", True))
+    rack.gripper_updated.connect(lambda: change("loaded", rack.gripper_printer_head is not None))
+    components.controller.array_state_changed.connect(lambda state: change("array", state))
+    app.aboutToQuit.connect(save)
+
+
+def water_observations(path):
+    """Summarize controller reports for review without counting repeated status as new work."""
+    from DispenseResult import DispenseResult
+    data = json.loads(path.read_bytes())
+    receipts = {}
+    conflicts = False
+    transitions = []
+    for stamp, key, value in data["events"]:
+        if key != "Dispense_result":
+            transitions.append((stamp, key, value))
+        elif value is not None:
+            receipt = DispenseResult(**value)
+            identity = (receipt.session, receipt.sequence)
+            if receipts.setdefault(identity, receipt) != receipt:
+                conflicts = True
+    return dict(limit_reached=data["limit_reached"], conflicting_receipts=conflicts,
+                receipt_count=len(receipts), successful_pairs=sum(
+                    r.requested for r in receipts.values() if r.success),
+                transitions=transitions)
+
+
 def watch_app_session(app, components, must_stop):
     from PySide6.QtCore import QTimer
     if getattr(must_stop, "home", None):
@@ -144,6 +208,8 @@ def watch_app_session(app, components, must_stop):
         trial = HomeTrial(components.machine, session, path, must_stop)
         app.aboutToQuit.connect(trial.finish)
         trial.bind_window(components)
+    elif getattr(must_stop, "water", None):
+        observe_water(app, components, must_stop.water)
     timer = QTimer(app)
     def check():
         if getattr(must_stop, "home", None):
@@ -180,24 +246,59 @@ def stop_group(child):
     raise AppCleanupUnverified("Operator app process group still exists")
 
 
+def water_result(directory):
+    """Reopen the same authoritative bundle the operator will see on reload."""
+    from AuthoritativeExecutionLoad import inspect_authoritative_execution
+    from ExecutionPlan import ExecutionPlanState
+    from ExecutionResumeStore import progress_fingerprint
+
+    files = ("experiment_design.json", "execution_plan.json", "execution_calibrations.json",
+             "progress.json", "execution_resume.json")
+    if any((directory / name).is_symlink() for name in files):
+        raise ValueError("Linked experiment evidence")
+    design = json.loads((directory / files[0]).read_bytes())
+    bundle = inspect_authoritative_execution(directory, design)
+    plan, resume = bundle.plan, bundle.resume
+    if (not bundle.valid or plan.state != ExecutionPlanState.COMPLETED or not resume
+            or resume.state != "clean" or resume.intents or resume.plan_revision != plan.plan_revision
+            or resume.progress_sha256 != progress_fingerprint(bundle.progress_wells)):
+        raise ValueError("Water experiment incomplete or checkpoint unresolved")
+    wells = {f"{r}{c}" for r in "ABCDEFGHIJKLMNOP" for c in range(1, 7)}
+    imported = design.get("uploaded_design") or {}
+    rows = imported.get("reactions") or []
+    if ((plan.plate.name, plan.plate.rows, plan.plate.columns) != ("shallow-384_well_plate", 16, 24)
+            or len(plan.wells) != 96 or {w.well_id for w in plan.wells} != wells
+            or len(imported.get("well_ids") or []) != 96 or set(imported["well_ids"]) != wells
+            or len(rows) != 96 or any(len(r) != 1 or r[0]["factor"] != "Water" or r[0]["target"] != 1 for r in rows)
+            or plan.volume_basis.target_printed_volume_nL != 90 or len(plan.stocks) != 1):
+        raise ValueError("Expected the imported 96-well Water design on the shallow 384-well plate")
+    stock, = plan.stocks
+    record = bundle.calibrations and bundle.calibrations.records.get(stock.calibration_record_key)
+    if ((stock.factor_name, stock.concentration, stock.printing_mode) != ("Water", 1, "droplet")
+            or not record or not record.measured_volume_nL or record.measured_volume_nL <= 0
+            or record.printer_head_id != stock.printer_head_id or record.stock_id != stock.stock_id
+            or record.effective_volume_nL != stock.effective_volume_nL):
+        raise ValueError("No matching measured Water calibration")
+    counts = {}
+    for well in plan.wells:
+        dispense, = well.dispenses
+        added = bundle.progress_wells[well.well_id]["reagents"][stock.stock_id]["added_droplets"]
+        if dispense.stock_id != stock.stock_id or not 0 < added == dispense.target_dispenses:
+            raise ValueError(f"Unverified Water progress at {well.well_id}")
+        counts[well.well_id] = added
+    return dict(experiment=directory.name, plan_id=plan.plan_id, planned_wells=len(counts),
+                calibration_records=[record.record_id], measured_nL=record.measured_volume_nL,
+                head=record.printer_head_id, droplets=counts, total_droplets=sum(counts.values()),
+                sha256={name: digest(directory / name) for name in files})
+
+
 def completed_experiment(experiments, existing):
-    from ExecutionCalibrationStore import load_execution_calibrations
-    from ExecutionPlan import ExecutionPlanState, load_execution_plan
     completed = []
     for directory in sorted(set(experiments.iterdir()) - existing):
         plan_path = directory / "execution_plan.json"
         if directory.is_symlink() or not plan_path.is_file():
             continue
-        plan = load_execution_plan(plan_path)
-        if plan.state != ExecutionPlanState.COMPLETED:
-            continue
-        calibrations = load_execution_calibrations(directory / "execution_calibrations.json")
-        if calibrations.plan_id != plan.plan_id or not calibrations.records:
-            raise ValueError("Completed array has no matching applied head calibration")
-        files = ("experiment_design.json", "execution_plan.json", "execution_calibrations.json", "progress.json")
-        completed.append(dict(experiment=directory.name, plan_id=plan.plan_id, planned_wells=len(plan.wells),
-                              calibration_records=sorted(calibrations.records),
-                              sha256={name: digest(directory / name) for name in files}))
+        completed.append(water_result(directory))
     if len(completed) != 1:
         raise ValueError(f"Expected one newly completed calibrated array, observed {len(completed)}")
     return completed[0]
@@ -271,6 +372,11 @@ def launch(owner, request, config, state, folder):
         return dict(status="passed", controller=observed, trace_path=str(trace), trace_sha256=digest(trace),
                     pid=child.pid, log_path=str(log_path), log_sha256=digest(log_path),
                     store_id=contract.HOME_STORE, fixture_sha256=settings)
+    if geometry(root) != settings:
+        raise ValueError("Water fixture changed")
+    events = folder / "water-events.json"
     return dict(status="passed", experiment=completed_experiment(experiments, existing),
+                events_path=str(events), events_sha256=digest(events), physical_result="operator review required",
+                observations=water_observations(events),
                 pid=child.pid, log_path=str(log_path), log_sha256=digest(log_path),
                 store_id=PRINT_STORE, fixture_sha256=settings)

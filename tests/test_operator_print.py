@@ -17,13 +17,30 @@ from tools import operator_print as printing, service_motion
 from tools import run_development_app as launcher
 
 
-@pytest.mark.parametrize("fault", [None, "geometry", "fixture", "app", "recovery"])
+@pytest.mark.parametrize("fault", [None, "geometry", "wrong-design", "fixture", "app", "recovery"])
 def test_print_session_owns_candidate_app_and_release(pilot, bench, monkeypatch, fault):
     session = str(uuid4())
+    for key, value in dict(PRINT_IMAGE=hashlib.sha256(pilot.candidate).hexdigest(),
+                           PRINT_APP_TREE="e"*40, INHIBITED_TAG_COMMIT="e"*40,
+                           INHIBITED_RELEASE=hashlib.sha256(pilot.release).hexdigest()).items():
+        monkeypatch.setattr(contract, key, value)
+        monkeypatch.setitem(pilot.worker, key, value)
+    def read_source(repo, spec):
+        if spec == "v1.3.1:" + pilot.artifact:
+            return pilot.release
+        if spec.endswith(":" + contract.PRINT_DESIGN):
+            return (firmware.REPO_ROOT / contract.PRINT_DESIGN).read_bytes().replace(b"\r\n", b"\n")
+        return pilot.git_bytes(repo, spec)
+    def remote_source(repo, spec):
+        if fault == "wrong-design" and spec.endswith(":" + contract.PRINT_DESIGN):
+            return b"unreviewed"
+        return read_source(repo, spec)
+    monkeypatch.setattr(firmware, "_git_text", lambda *args: "e"*40)
+    monkeypatch.setattr(firmware, "_git_bytes", lambda repo, spec: read_source(pilot.dev, spec))
+    monkeypatch.setitem(pilot.worker, "git_bytes", remote_source)
     for key, value in {
         "PRINT_BINDING": str(pilot.config), "PRINT_CHECKOUT": str(pilot.dev),
         "PRINT_PYTHON": sys.executable, "LC001_UART": str(pilot.port),
-        "PRINT_IMAGE": hashlib.sha256(pilot.candidate).hexdigest(),
     }.items():
         monkeypatch.setitem(pilot.worker, key, value)
     monkeypatch.setattr(printing, "PRINT_STORE", pilot.payload["development_store_id"])
@@ -54,12 +71,13 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, monkeypatch,
         return {"status": "passed"}
     monkeypatch.setattr(printing, "launch", app)
     expiry = (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()
-    code, receipt, result = pilot.attempt("--action", "attended-print", "--candidate-commit", pilot.commit,
+    code, receipt, result = pilot.attempt("--action", "attended-print", "--workflow-config", contract.PRINT_BINDING,
+        "--candidate-commit", pilot.commit,
         "--attended-print-id", session, "--attended-confirmation", contract.ATTENDED_PRINT,
         "--pilot-machine-uuid", pilot.uuid, "--execute", "--bench-mode", "--pilot-expires-utc", expiry)
     remote = result["remote_roundtrip"]
     assert (code == 0) == (fault is None), remote
-    if fault == "geometry":
+    if fault in ("geometry", "wrong-design"):
         assert not pilot.dispatched and not gates
         return
     assert gates == ["print-fixture", "print-recovery"]
@@ -187,6 +205,7 @@ def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path
                         stop.home[1].write_text("stand-in for the app trace")
                     else:
                         assert not hasattr(stop, "home")
+                        stop.water.write_text('{"events": [], "limit_reached": false}')
                     observed.append("admitted")
                     raise SystemExit(0)
                 child.setattr(os, "execve", enter_app)
@@ -218,22 +237,9 @@ def test_expiry_disables_operator_input_and_uses_normal_mcu_shutdown(qapp, monke
     assert events == [False, 6000, "GOODBYE"]
 
 
-@pytest.mark.parametrize("fault", [None, "old", "active", "missing-calibration", "wrong-plan"])
-def test_new_calibrated_completed_experiment_required(tmp_path, monkeypatch, fault):
-    import ExecutionCalibrationStore as store
-    import ExecutionPlan as plans
-    directory = tmp_path / "familiar-array"
-    directory.mkdir()
-    for name in ("execution_plan.json", "execution_calibrations.json", "experiment_design.json", "progress.json"):
-        (directory / name).write_bytes(b"observed")
-    state = plans.ExecutionPlanState.ACTIVE if fault == "active" else plans.ExecutionPlanState.COMPLETED
-    monkeypatch.setattr(plans, "load_execution_plan", lambda path: SimpleNamespace(
-        plan_id="current", state=state, wells=["A1", "A2"]))
-    monkeypatch.setattr(store, "load_execution_calibrations", lambda path: SimpleNamespace(
-        plan_id="old" if fault == "wrong-plan" else "current", records={} if fault == "missing-calibration" else {"head-1": {}}))
-    if fault:
-        with pytest.raises(ValueError):
-            printing.completed_experiment(tmp_path, {directory} if fault == "old" else set())
-    else:
-        report = printing.completed_experiment(tmp_path, set())
-        assert (report["planned_wells"], report["calibration_records"]) == (2, ["head-1"])
+def test_uncertain_transfer_blocks_print_fixture(tmp_path):
+    metadata = tmp_path / "machines" / contract.LC001_MACHINE_UUID / "metadata"
+    metadata.mkdir(parents=True)
+    (metadata / "rack-transfer.pending").touch()
+    with pytest.raises(ValueError, match="Unresolved rack"):
+        printing.geometry(tmp_path)

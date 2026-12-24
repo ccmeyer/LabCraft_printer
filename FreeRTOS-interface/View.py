@@ -4162,6 +4162,7 @@ class OpticsCalibrationApproachWizardDialog(QtWidgets.QDialog):
         self._motion_active = False
         self._cleanup_recommended = False
         self._home_signal_connected = False
+        self._starting_home = False
         self._step_size_signal_connected = False
         self.step_name = "ready"
 
@@ -4309,9 +4310,10 @@ class OpticsCalibrationApproachWizardDialog(QtWidgets.QDialog):
         try:
             signal.connect(self._on_home_complete)
             self._home_signal_connected = True
+            self.controller.machine_workflow_interrupted_signal.connect(self._on_home_interrupted)
             return True
         except Exception:
-            self._home_signal_connected = False
+            self._disconnect_home_signal()
             return False
 
     def _disconnect_home_signal(self):
@@ -4320,6 +4322,7 @@ class OpticsCalibrationApproachWizardDialog(QtWidgets.QDialog):
         signal = getattr(self.machine_model, "home_status_signal", None)
         try:
             signal.disconnect(self._on_home_complete)
+            self.controller.machine_workflow_interrupted_signal.disconnect(self._on_home_interrupted)
         except Exception:
             pass
         self._home_signal_connected = False
@@ -4439,12 +4442,28 @@ class OpticsCalibrationApproachWizardDialog(QtWidgets.QDialog):
         if not self._connect_home_signal():
             self.fail_step("Home status signal is unavailable.")
             return
-        result = self.controller.home_machine()
+        self._starting_home = True
+        try:
+            result = self.controller.home_machine()
+        finally:
+            self._starting_home = False
         if result is False:
             self._disconnect_home_signal()
             self.fail_step("Failed to queue homing.")
 
+    def _on_home_interrupted(self, report):
+        if not self._home_signal_connected:
+            return
+        # Our own Home invalidates the previous workflow before queuing motion.
+        if self._starting_home and report.get("reason") == "homing_started":
+            return
+        self._disconnect_home_signal()
+        self.fail_step("Homing was interrupted. Check the machine before restarting setup.")
+
     def _on_home_complete(self, *_args):
+        # The model also announces loss of Home at start and on faults.
+        if not self._home_signal_connected or not self.machine_model.motors_are_homed():
+            return
         self._disconnect_home_signal()
         self._set_motion_active(False)
         self.queue_open_gripper()
