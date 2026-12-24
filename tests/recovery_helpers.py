@@ -1,0 +1,50 @@
+"""Real Qt recovery controls and production framing on a memory-only serial port."""
+import struct
+from functools import partial
+
+import pytest
+
+import ApplicationComposition as composition
+import Machine_FreeRTOS as mfr
+from hardware.profile import CURRENT_PROFILE
+from test_recovery_reader_boundaries import _connect_fake_reader
+from test_serial_reader import _frame, _tlv
+from tests.fakes.fake_qt import workflow_context
+from tools.virtual_workflows.page_drivers import MachineControlsDriver
+from View import MainWindow
+
+
+@pytest.fixture
+def recovery_app(qapp, tmp_path, monkeypatch):
+    # Leave operator decisions intact. Suppress informational popups only.
+    monkeypatch.setattr(MainWindow, "popup_message", lambda *args, **kwargs: None)
+    dependencies = composition.simulation_dependencies(
+        tmp_path / "run", machine_factory=partial(mfr.Machine, black_box_log_dir=tmp_path / "logs")
+    )
+    components = composition.build_application_components(CURRENT_PROFILE, dependencies)
+    board = components.machine
+    try:
+        components.view.show()
+        qapp.processEvents()
+        feed = _connect_fake_reader(board)
+        # Start with an established session. No open, HELLO or reader thread.
+        board._transport_ready = True
+        board._transport_capabilities = mfr.REQUIRED_TRANSPORT_CAPS
+        components.model.machine_model.connect_machine()
+        yield components, feed, MachineControlsDriver(workflow_context(qapp, components.view))
+    finally:
+        board._cancel_pending_acks()
+        board._regulator_timer.stop()
+        board.stop_execution_timer()
+        board._stop_mcu_response_watchdog()
+        assert components.close()
+
+
+def check_command(frame, opcode, *params):
+    """Check actual bytes independently of build_frame and return the host's sequence."""
+    seq, = struct.unpack_from("<I", frame, 6)
+    payload = bytes([opcode, seq & 0xFF]) + _tlv(0x10, struct.pack("<I", seq))
+    for tag, value in enumerate(params, 1):
+        payload += _tlv(tag, struct.pack("<I", value))
+    assert frame == _frame(payload)
+    return seq
