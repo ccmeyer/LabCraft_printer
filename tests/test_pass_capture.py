@@ -1,6 +1,7 @@
 """Exercise optional app traces without a hardware port, including failed writes."""
 
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -29,7 +30,31 @@ def test_reader_retains_exact_result_only_when_requested(qapp, fake_serial_main)
     assert event["__host_dispense_raw"] == raw.hex()
 
 
-@pytest.mark.parametrize("failure", [None, "read", "write", "backlog"])
+def test_attach_before_connect_and_retry(machine, tmp_path, monkeypatch):
+    started = []
+    monkeypatch.setattr(mfr.SerialReader, "start", lambda reader: started.append(reader.keep_dispense_raw))
+    capture = pass_capture.attach_capture(SimpleNamespace(machine=machine), tmp_path / "first.jsonl")
+    machine.begin_reader_thread()
+    machine.begin_reader_thread()
+    capture.close()
+    machine.begin_reader_thread()
+    assert started == [True, True, False]
+
+
+def test_late_writer_closes_without_end_marker(machine, tmp_path, monkeypatch):
+    path = tmp_path / "delayed.jsonl"
+    capture = pass_capture.attach_capture(SimpleNamespace(machine=machine), path)
+    queued = []
+    monkeypatch.setattr(capture._writer, "wait", lambda timeout: False)
+    monkeypatch.setattr(capture._writer, "submit", lambda job, ticket: queued.append(job))
+    capture.close()
+    assert capture.error
+    finish, = queued
+    finish()
+    assert capture._file.closed and not path.read_bytes()
+
+
+@pytest.mark.parametrize("failure", [None, "read", "write", "backlog", "limit"])
 def test_capture_does_not_change_paused_print_or_return(
         rack_run, profile, bounds, tmp_path, monkeypatch, failure):
     run = rack_run
@@ -48,6 +73,8 @@ def test_capture_does_not_change_paused_print_or_return(
         monkeypatch.setattr(capture._file, "write", fail)
     elif failure == "backlog":
         monkeypatch.setattr(capture._writer, "submit", fail)
+    elif failure == "limit":
+        monkeypatch.setattr(capture, "_budget", 1)
 
     done = print_water(run, profile, bounds, pauses={"B1": "queue"})
     return_water(run)

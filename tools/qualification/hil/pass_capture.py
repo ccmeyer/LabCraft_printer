@@ -20,7 +20,7 @@ def attach_capture(controller, path):
 
 class _Capture:
     def __init__(self, controller, path):
-        from HostBlackBoxLog import EvidenceWriter
+        from HostBlackBoxLog import EvidenceWriter, MAX_LOG_BYTES
 
         self.controller = controller
         self.error = None
@@ -29,6 +29,7 @@ class _Capture:
         self._completed = False
         # A whole reader burst may be delivered before the writer runs.
         self._writer = EvidenceWriter(max_pending=64)
+        self._budget = MAX_LOG_BYTES
         self._file = path.open("xb")
 
     def record(self, kind, *args):
@@ -83,10 +84,19 @@ class _Capture:
             if saved is not None:
                 row["snapshot"] = {key: getattr(saved, key).decode("utf-8")
                                    for key in ("plan", "resume", "progress")}
-            self._file.write((json.dumps(row, separators=(",", ":")) + "\n").encode())
+            data = (json.dumps(row, separators=(",", ":")) + "\n").encode()
+            if self._file.tell() + len(data) > self._budget:
+                raise OSError("Array trace full")
+            if self._file.write(data) != len(data):
+                raise OSError("Short array trace write")
             self._file.flush()
         except Exception as exc:
             self.error = type(exc).__name__
+
+    def _finish(self):
+        with self._file:
+            if self.error is None:
+                self._write(dict(index=self._index, kind="end"), None)
 
     def close(self):
         """Detach at app exit. Lost evidence must never receive an end marker."""
@@ -96,12 +106,14 @@ class _Capture:
         board._dispense_capture = None
         if board.reader is not None:
             board.reader.keep_dispense_raw = False
-        if not self._writer.wait(timeout=1):
-            self.error = "Evidence writer still busy at shutdown"
-            return
+        ticket = {}
         try:
-            with self._file:
-                if self.error is None:
-                    self._write(dict(index=self._index, kind="end"), None)
+            self._writer.submit(self._finish, ticket)
         except Exception as exc:
             self.error = type(exc).__name__
+        if not self._writer.wait(timeout=1):
+            self.error = "Evidence writer still busy at shutdown"
+        elif not ticket:  # The writer refused the finalization job.
+            self._file.close()
+        elif ticket["state"] == "failed":
+            self.error = ticket["error"]
