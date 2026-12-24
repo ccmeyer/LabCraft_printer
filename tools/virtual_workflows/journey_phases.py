@@ -195,6 +195,7 @@ class StockPassSpec:
     rejected_calibration_title: str | None = None
     rejected_calibration_message_fragment: str | None = None
     capture_isolation_boundary: bool = False
+    expected_guide_action_after_pass: str | None = None
 
     def __post_init__(self) -> None:
         if not self.stock_id or not self.printer_head_id:
@@ -2582,6 +2583,16 @@ def _run_stock_pass(
             expected_enabled=False,
         )
         evidence = {"array_control": array_control}
+        if spec.expected_guide_action_after_pass:
+            # The guide refreshes asynchronously after the final head return.
+            guide = context.view.experiment_task_list
+            action = spec.expected_guide_action_after_pass
+            array.wait_until(
+                lambda: action.casefold() in guide.next_label.text().casefold(),
+                f"workflow guide to show {action!r} after {spec.stock_id}",
+            )
+            evidence["guide_next"] = guide.next_label.text()
+            evidence["guide_progress"] = _guide_stock_title(guide, spec.stock_id)
         if spec.detailed_evidence:
             evidence.update(
                 {
@@ -2605,6 +2616,12 @@ def _run_stock_pass(
             )
         )
     return None
+
+
+def _guide_stock_title(guide: Any, stock_id: str) -> str:
+    section = guide._sections.get(f"head:{stock_id}", {})
+    button = section.get("button")
+    return button.text() if button is not None else ""
 
 
 def wait_for_execution_boundary(
@@ -2639,11 +2656,8 @@ def wait_for_execution_boundary(
         if pass_well_count <= 0:
             pass_well_count = len(runtime.observations.get("expected_wells", ()))
         expected_text = f"{pass_well_count}/{pass_well_count} wells"
-        return any(
-            expected_text in str(section.get("button").text())
-            for section in getattr(guide, "_sections", {}).values()
-            if section.get("button") is not None
-        )
+        # An earlier head may have the same well count as the current pass.
+        return expected_text in _guide_stock_title(guide, current_stock_id)
 
     while context.clock() < deadline:
         context.pump_events()

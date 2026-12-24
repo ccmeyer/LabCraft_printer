@@ -1531,12 +1531,14 @@ def _multi_passes(runtime: JourneyRuntime) -> tuple[StockPassSpec, ...]:
             ready_milestone="droplet_ready",
             printing_milestone="droplet_printing",
             completed_milestone="droplet_completed",
+            expected_guide_action_after_pass="Drop off printer head",
         )
         result[1] = replace(
             result[1],
             ready_milestone="stream_ready",
             printing_milestone="stream_printing",
             completed_milestone="completed",
+            expected_guide_action_after_pass="Experiment complete",
         )
     return tuple(result)
 

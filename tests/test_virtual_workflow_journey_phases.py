@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 from collections import Counter
 import inspect
+from types import SimpleNamespace
 
 import pytest
 
@@ -26,7 +27,38 @@ from tools.virtual_workflows.journey_phases import (
     normalized_disconnect_fail_closed_steps,
     normalized_calibration_only_steps,
     normalized_precalibrated_stock_pass_steps,
+    wait_for_execution_boundary,
 )
+
+
+def test_completed_earlier_stock_cannot_mask_pending_guide_update():
+    current = {"button": SimpleNamespace(text=lambda: "Current | 0/1 wells")}
+    guide = SimpleNamespace(_sections={
+        "head:first": {"button": SimpleNamespace(text=lambda: "First | 1/1 wells")},
+        "head:second": current,
+    })
+    plan = SimpleNamespace(state=SimpleNamespace(value="completed"), wells=[])
+    context = SimpleNamespace(
+        view=SimpleNamespace(experiment_task_list=guide),
+        experiment_model=SimpleNamespace(get_execution_plan_snapshot=lambda: plan),
+        machine=SimpleNamespace(check_if_all_completed=lambda: True),
+        controller=SimpleNamespace(get_array_run_state=lambda: "idle"),
+        deadline=SimpleNamespace(remaining_seconds=lambda: 1),
+        clock=lambda: 0,
+        pump_events=lambda: None,
+    )
+    runtime = SimpleNamespace(context=context, observations={
+        "completed_wells": ["A1", "A1"], "current_pass": {"stock_id": "second"},
+        "expected_wells": ["A1"],
+    })
+
+    def deliver_refresh(_seconds):
+        current["button"].text = lambda: "Current | 1/1 wells"
+        context.sleep = lambda _: pytest.fail("ignored the updated current row")
+
+    context.sleep = deliver_refresh
+    wait_for_execution_boundary(runtime, expected_count=2, expected_plan_state="completed", strict=True)
+    assert "1/1 wells" in current["button"].text()
 
 
 @pytest.mark.parametrize(

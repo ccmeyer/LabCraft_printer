@@ -105,6 +105,16 @@ def test_composed_mixed_mode_lifecycle_report(qapp, tmp_path):
         "completed",
     ]
 
+    milestones = {row["name"]: row["evidence"] for row in workflow["lifecycle_milestones"]}
+    droplet = milestones["droplet_completed"]
+    stream = milestones["completed"]
+    assert "drop off printer head" in droplet["guide_next"].casefold()
+    assert "experiment complete" in stream["guide_next"].casefold()
+    fixture = load_virtual_print_array_fixture(scenario_id=MIXED_MODE_WORKLOAD_ID)
+    for stock, milestone in zip(fixture["stocks"], (droplet, stream), strict=True):
+        assert stock["factor_name"] in milestone["guide_progress"]
+        assert "24/24 wells" in milestone["guide_progress"]
+
     persistence = report["metrics"]["persistence"]["values"]
     mixed = persistence["mixed_mode_lifecycle"]
     assert [
