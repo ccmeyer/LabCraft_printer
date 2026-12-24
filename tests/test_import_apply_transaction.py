@@ -125,15 +125,16 @@ def test_import_apply_publishes_complete_worker_state(qapp, real_editor, monkeyp
         # Keep the wizard's approved plan but change one input before applying it.
         payload["printed_volume_tolerance_nL"] += 1
     editor = new_editor(load_case("manual_groups"), True)
-    done, threads, published = [], [], []
+    done, preparations, published = [], [], []
     editor.optimization_finished.connect(lambda *args: done.append(args))
     main = QThread.currentThread()
     prepare = ExperimentModel.prepare_import_application
     def staged(self, *args):
-        threads.append(QThread.currentThread())
         assert self is not editor.model
         assert self._runtime_well_plate is None and self._calibration_manager is None
-        return prepare(self, *args)
+        decision = prepare(self, *args)
+        preparations.append((QThread.currentThread(), decision.get("reason")))
+        return decision
     monkeypatch.setattr(ExperimentModel, "prepare_import_application", staged)
     editor.model.stock_updated.connect(lambda: published.append((QThread.currentThread(),
                                                                  editor.model.has_uploaded_design(),
@@ -145,13 +146,13 @@ def test_import_apply_publishes_complete_worker_state(qapp, real_editor, monkeyp
         wait_for(qapp, lambda: done)
         assert len(done) == 1 and done[0][0], done
         assert bool(done[0][1].get("stock_allocation_reused")) == (plan == "current")
-        assert threads and all(t != main for t in threads)
+        assert preparations and all(thread != main for thread, _ in preparations)
+        if plan == "changed_input":
+            assert preparations[0][1] == "stock_input_fingerprint_mismatch"
         assert published == [(main, True, 144)]
         expected = ExperimentModel()
         expected.restore_optimization_inputs(editor.model.capture_optimization_inputs())
         reused = prepare(expected, payload, editor.model.metadata)
-        if plan == "changed_input":
-            assert reused["reason"] == "stock_input_fingerprint_mismatch"
         if not reused.get("reused"):
             expected.optimize_stock_solutions(quantum=.1, max_refine=60, two_max_refine=40, allow_two=True)
         expected.generate_experiment()
