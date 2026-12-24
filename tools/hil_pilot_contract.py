@@ -35,7 +35,8 @@ STAGED_SETTINGS = {"print": (1.0, 2500, 1300), "refuel": (0.5, 3000, 1000)}
 RECOVER_2019 = "I confirm LC-001 is stationary with Z supported and motor power inhibited for release-only recovery"
 ATTENDED_2019 = "I authorize one attended Production 2019 on inhibited LC-001"
 ATTENDED_PRINT = "I authorize one attended printer head calibration and full array on LC-001"
-PRINT_IMAGE = "d39162bb1150ceec0331b344221c79e443055f2c987f0cfc43a7f9e88d84daa5"
+# Water96 uses the tracked Production build from 2e30cb53. The grant also binds the exact app HEAD.
+PRINT_IMAGE = "ca226aafe54094f5095d28a4edf03cb4d195c02e604c0d8e9c47d669f7822da9"
 PRINT_CHECKOUT = "/home/labcraft/LabCraft_printer-dev"
 PRINT_PYTHON = "/home/labcraft/LabCraft_printer/env/bin/python"
 PRINT_BINDING = "/home/labcraft/.config/LabCraft/operator-print-fe439433.json"
@@ -283,6 +284,16 @@ def pressure_confirmation(count, reduced_home=False, staged_home=None):
     if count == 1:
         return ATTENDED_2104
     return f"I authorize {count} attended open-air 2104 trains on one image on LC-001"
+
+
+def check_print_binding(request, image, release_commit, release_image):
+    """Apply the same Water96 binding before SSH and before the Pi accepts a session."""
+    if (request.get("workflow_config") != PRINT_BINDING or request.get("development_repo") != PRINT_CHECKOUT
+            or request.get("shared_python") != PRINT_PYTHON or image != PRINT_IMAGE):
+        raise ValueError("Water96 requires the pinned Production image, app checkout and print fixture binding")
+    if (request.get("released_tag") != "v1.3.1" or release_commit != INHIBITED_TAG_COMMIT
+            or release_image != INHIBITED_RELEASE):
+        raise ValueError("Water96 requires the verified v1.3.1 restoration commit and image")
 
 
 def fixture_grant(action, request, *, preview=False):
