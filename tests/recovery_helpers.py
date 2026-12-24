@@ -14,6 +14,10 @@ from tools.virtual_workflows.page_drivers import MachineControlsDriver
 from View import MainWindow
 
 
+SESSION = 123
+IDLE_REGULATOR = struct.pack("<7B6I", 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, SESSION, 0, 0)
+
+
 @pytest.fixture
 def recovery_app(qapp, tmp_path, monkeypatch):
     # Leave operator decisions intact. Suppress informational popups only.
@@ -29,7 +33,10 @@ def recovery_app(qapp, tmp_path, monkeypatch):
         feed = _connect_fake_reader(board)
         # Start with an established session. No open, HELLO or reader thread.
         board._transport_ready = True
-        board._transport_capabilities = mfr.REQUIRED_TRANSPORT_CAPS
+        board._regulator_session = SESSION
+        board._transport_capabilities = (mfr.REQUIRED_TRANSPORT_CAPS
+                                         | mfr.TRANSPORT_CAP_REGULATOR_MOTION
+                                         | mfr.TRANSPORT_CAP_DISPENSE_RESULT)
         components.model.machine_model.connect_machine()
         yield components, feed, MachineControlsDriver(workflow_context(qapp, components.view))
     finally:
@@ -50,11 +57,11 @@ def check_command(frame, opcode, *params):
     return seq
 
 
-def queue_status(retired, completed, *, paused=False, current=None, extra=b""):
+def queue_status(retired, completed, *, paused=False, current=None, motion=IDLE_REGULATOR):
     """Status chunk 0 with empty queue, current equal to last accepted and no pause watermark."""
     current = retired if current is None else current
     counters = (0, completed, current, current, retired, 0)
     progress = b"".join(_tlv(tag, struct.pack("<I", value))
                         for tag, value in enumerate(counters, 0x50))
     return _frame(bytes([mfr.CMD_STATUS]) + progress + _tlv(0x56, b"\x00")
-                  + _tlv(0x57, bytes([paused])) + extra)
+                  + _tlv(0x57, bytes([paused])) + _tlv(0x58, motion))

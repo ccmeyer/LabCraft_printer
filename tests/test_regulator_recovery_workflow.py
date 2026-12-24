@@ -6,12 +6,11 @@ import pytest
 from PySide6.QtWidgets import QMessageBox
 
 import Machine_FreeRTOS as mfr
-from recovery_helpers import check_command, queue_status, recovery_app
+from recovery_helpers import SESSION, check_command, queue_status, recovery_app
 from test_recovery_reader_boundaries import _ack
-from test_serial_reader import _tlv
 
 
-SESSION, FAULT_ID = 123, 77
+FAULT_ID = 77
 IDLE, FAULT, CLEARED, HOMING = range(4)
 
 
@@ -20,7 +19,7 @@ def _status(current, fault, state, receipt=0, attempt=0):
     interrupted, completed, retired = (42, 41, 43) if current else (1, 0, 0)
     motion = struct.pack("<7B6I", 1, state, *fault, current, FAULT_ID, interrupted, completed,
                          SESSION, receipt, attempt)
-    return queue_status(retired, completed, paused=state != IDLE, extra=_tlv(0x58, motion))
+    return queue_status(retired, completed, paused=state != IDLE, motion=motion)
 
 
 @pytest.mark.parametrize("current, regulator, reason, fault", [
@@ -35,8 +34,6 @@ def test_operator_regulator_recovery(recovery_app, current, regulator, reason, f
     writes = board.ser.writes
     button = view.regulator_recovery_button
     status = partial(_status, current, fault)
-    board._transport_capabilities |= mfr.TRANSPORT_CAP_REGULATOR_MOTION
-    board._regulator_session = SESSION
     board._awaiting_first_status_after_hello = not current
     board.command_queue.command_number = 43 if current else 0
     if current:
