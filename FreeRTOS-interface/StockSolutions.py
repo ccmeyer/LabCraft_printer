@@ -1,22 +1,16 @@
-"""Runtime stock solutions, printing modes and concentration display."""
+"""Runtime stock solutions and concentration display."""
 
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 from PySide6.QtCore import QObject
 
+from PrintingModes import (
+    PRINTING_MODE_CHOICES,
+    PRINTING_MODE_DROPLET,
+    PRINTING_MODE_STREAM,
+    normalize_printing_mode,
+)
 from StockIdentity import stock_id_for_parts
-
-
-PRINTING_MODE_DROPLET = "droplet"
-PRINTING_MODE_STREAM = "stream"
-PRINTING_MODE_CHOICES = (PRINTING_MODE_DROPLET, PRINTING_MODE_STREAM)
-
-
-def normalize_printing_mode(value, *, fallback=PRINTING_MODE_DROPLET) -> str:
-    mode = str(value or "").strip().lower()
-    if mode in PRINTING_MODE_CHOICES:
-        return mode
-    return str(fallback or PRINTING_MODE_DROPLET)
 
 
 def _format_stock_display_sig_figs(value, sig_figs: int = 3) -> str:

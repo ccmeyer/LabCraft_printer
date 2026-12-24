@@ -75,15 +75,21 @@ from InitialExecutionPlan import (
 )
 from Reactions import ReactionCollection, ReactionComposition, Reagent
 from StockIdentity import stock_id_for_parts, stock_id_for_row
-from StockSolutions import (
+from PrintingModes import (
+    DROPLET_DEFAULT_EJECTION_VOLUME_NL,
+    EJECTION_VOLUME_HARD_MAX_NL,
+    EJECTION_VOLUME_HARD_MIN_NL,
     PRINTING_MODE_CHOICES,
     PRINTING_MODE_DROPLET,
     PRINTING_MODE_STREAM,
-    StockSolution,
-    StockSolutionManager,
-    _format_stock_display_sig_figs,
+    STREAM_DEFAULT_EJECTION_VOLUME_NL,
+    infer_printing_mode_from_volume,
     normalize_printing_mode,
+    printing_mode_allowed_range_nl,
+    printing_mode_default_ejection_volume_nl,
+    validate_ejection_volume_for_mode,
 )
+from StockSolutions import StockSolution, StockSolutionManager, _format_stock_display_sig_figs
 from FixedStock import (
     fixed_stock_concentrations, fixed_stock_matches, has_fixed_stock,
     normalize_fixed_stock_pair,
@@ -213,50 +219,6 @@ class _SameSessionRackSnapshot:
     unassigned_printer_heads: tuple[Any, ...]
     printer_head_identities: tuple[tuple[int, str | None], ...]
 
-
-DROPLET_DEFAULT_EJECTION_VOLUME_NL = 9.0
-STREAM_DEFAULT_EJECTION_VOLUME_NL = 60.0
-EJECTION_VOLUME_HARD_MIN_NL = 1.0
-EJECTION_VOLUME_HARD_MAX_NL = 250.0
-
-
-def infer_printing_mode_from_volume(volume_nl, *, fallback=PRINTING_MODE_DROPLET) -> str:
-    try:
-        volume = float(volume_nl)
-    except Exception:
-        return normalize_printing_mode(fallback)
-    if volume >= 40.0:
-        return PRINTING_MODE_STREAM
-    return PRINTING_MODE_DROPLET
-
-
-def printing_mode_default_ejection_volume_nl(mode: str) -> float:
-    mode = normalize_printing_mode(mode)
-    return (
-        STREAM_DEFAULT_EJECTION_VOLUME_NL
-        if mode == PRINTING_MODE_STREAM
-        else DROPLET_DEFAULT_EJECTION_VOLUME_NL
-    )
-
-
-def printing_mode_allowed_range_nl(mode: str) -> tuple[float, float]:
-    return (EJECTION_VOLUME_HARD_MIN_NL, EJECTION_VOLUME_HARD_MAX_NL)
-
-
-def validate_ejection_volume_for_mode(volume_nl, mode: str, *, label: str = "Ejection volume") -> float:
-    try:
-        volume = float(volume_nl)
-    except Exception:
-        raise ValueError(f"{label} must be numeric.")
-
-    mode = normalize_printing_mode(mode)
-    lo, hi = printing_mode_allowed_range_nl(mode)
-    if not math.isfinite(volume) or volume < lo or volume > hi:
-        raise ValueError(
-            f"{label} {volume:.3f} nL is outside the allowed range for {mode} mode "
-            f"({lo:.1f}-{hi:.1f} nL)."
-        )
-    return volume
 
 def find_key_points(columns, line_values):
     """
