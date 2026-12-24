@@ -1,10 +1,47 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import CaptureDiagnostics
 from Controller import Controller, DropletCapturePerformanceDiagnostics
+
+
+def test_capture_diagnostics_runs_standalone_and_controller_reexports_it(tmp_path):
+    assert (
+        DropletCapturePerformanceDiagnostics
+        is CaptureDiagnostics.DropletCapturePerformanceDiagnostics
+    )
+    source = Path(CaptureDiagnostics.__file__)
+    (tmp_path / source.name).write_bytes(source.read_bytes())
+    probe = """
+import json
+import sys
+
+sys.path.insert(0, ".")
+from CaptureDiagnostics import DropletCapturePerformanceDiagnostics
+
+diagnostics = DropletCapturePerformanceDiagnostics()
+diagnostics.set_enabled(True)
+diagnostics.record("controller_completion_received", {
+    "request_id": "r1",
+    "capture_context": "{'capture_diag_id': 'capture-1'}",
+    "status": "success",
+})
+snapshot = json.loads(json.dumps(diagnostics.build_snapshot()))
+assert snapshot["calibration_capture_summaries"][0]["capture_diag_id"] == "capture-1"
+assert snapshot["request_summaries"][0]["status"] == "success"
+"""
+    subprocess.run(
+        [sys.executable, "-I", "-S", "-B", "-c", probe],
+        cwd=tmp_path,
+        check=True,
+        timeout=30,
+    )
 
 
 def test_droplet_capture_perf_disabled_recording_is_noop():
