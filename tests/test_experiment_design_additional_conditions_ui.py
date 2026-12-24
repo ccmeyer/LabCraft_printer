@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 import View
 from Model import AdditionalConditionSpec, CURRENT_PROFILE, ExperimentModel
 from View import AdditionalConditionsDialog, ExperimentDesignDialog
+from tests.fakes.fake_qt import drive_modal
 
 
 def _column_specs():
@@ -48,17 +49,22 @@ def test_unique_conditions_dialog_collects_tuple_keys_blank_zeros_and_replicates
     assert dialog.table.horizontalHeaderItem(2).text() == "Reporter/GFP (uM)"
 
 
-@pytest.mark.parametrize("bad_text", ["bad", "-0.1", "nan", "inf"])
-def test_unique_conditions_dialog_rejects_invalid_target_cells(qapp, monkeypatch, bad_text):
+@pytest.mark.parametrize(
+    "bad_text, reason",
+    [("bad", "number"), ("-0.1", "nonnegative"), ("nan", "finite"), ("inf", "finite")],
+)
+def test_unique_conditions_dialog_rejects_invalid_target_cells(qapp, monkeypatch, bad_text, reason):
     dialog = AdditionalConditionsDialog(_column_specs(), [])
-    dialog._add_empty_row()
+    dialog.add_btn.click()
     dialog.table.item(0, 1).setText(bad_text)
     warn = Mock()
     monkeypatch.setattr(QMessageBox, "warning", warn)
 
-    dialog.accept()
+    dialog.ok_btn.click()
 
     warn.assert_called_once()
+    message = warn.call_args.args[2]
+    assert "Buffer" in message and reason in message
     assert dialog.result() != QDialog.Accepted
     assert dialog._accepted_conditions is None
 
@@ -119,31 +125,11 @@ def test_experiment_dialog_column_specs_include_additives_choices_and_missing_sa
     assert specs[-1]["missing"] is True
 
 
-def test_on_unique_conditions_applies_conditions_marks_dirty_and_updates_button(qapp, monkeypatch):
+def _make_conditions_action_dialog():
     model = ExperimentModel(prof=CURRENT_PROFILE)
     model.add_additive("Signal", [0.0, 1.0], "mM", 10.0)
-    accepted = [
-        AdditionalConditionSpec(
-            label="Control",
-            replicates=2,
-            targets={("Signal", None): 0.0},
-        )
-    ]
-    constructed = {}
-
-    class _FakeAdditionalConditionsDialog:
-        def __init__(self, column_specs, conditions, parent):
-            constructed["column_specs"] = column_specs
-            constructed["conditions"] = conditions
-            constructed["parent"] = parent
-
-        def exec(self):
-            return QDialog.Accepted
-
-        def get_conditions(self):
-            return accepted
-
     dialog = ExperimentDesignDialog.__new__(ExperimentDesignDialog)
+    QDialog.__init__(dialog)
     dialog.model = model
     dialog.unique_conditions_btn = QPushButton("Additional Conditions...")
     dialog.status_lbl = QLabel("")
@@ -159,12 +145,26 @@ def test_on_unique_conditions_applies_conditions_marks_dirty_and_updates_button(
         dialog._design_optimization_dirty = True
 
     dialog._schedule_auto_update = schedule
-    monkeypatch.setattr(View, "AdditionalConditionsDialog", _FakeAdditionalConditionsDialog)
+    return dialog
 
-    ExperimentDesignDialog._on_unique_conditions(dialog)
 
-    assert constructed["column_specs"][0]["key"] == ("Signal", None)
-    stored = model.get_additional_conditions()
+def test_on_unique_conditions_applies_conditions_marks_dirty_and_updates_button(qapp, monkeypatch):
+    dialog = _make_conditions_action_dialog()
+    constructor = Mock(wraps=AdditionalConditionsDialog)
+    monkeypatch.setattr(View, "AdditionalConditionsDialog", constructor)
+
+    def add_control(editor):
+        editor.add_btn.click()
+        editor.table.item(0, 0).setText("Control")
+        editor.table.cellWidget(0, 2).setValue(2)
+        editor.ok_btn.click()
+
+    result = drive_modal(qapp, dialog._on_unique_conditions, AdditionalConditionsDialog, add_control)
+
+    assert result == QDialog.Accepted
+    constructor.assert_called_once()
+    stored = dialog.model.get_additional_conditions()
+    assert stored[0].targets == {("Signal", None): 0.0}
     assert len(stored) == 1
     assert stored[0].label == "Control"
     assert stored[0].replicates == 2
@@ -172,6 +172,26 @@ def test_on_unique_conditions_applies_conditions_marks_dirty_and_updates_button(
     assert dialog._design_optimization_dirty is True
     assert dialog.unique_conditions_btn.text() == "Additional Conditions (1)..."
     assert "2 additional reaction" in dialog.unique_conditions_btn.toolTip()
+
+
+def test_cancel_unique_conditions_discards_edits_without_scheduling_update(qapp):
+    dialog = _make_conditions_action_dialog()
+    dialog.model.set_additional_conditions([
+        AdditionalConditionSpec(label="Control", replicates=2, targets={("Signal", None): 1.0})
+    ])
+    original = dialog.model.get_additional_conditions()
+
+    def clear_and_cancel(editor):
+        assert editor.table.item(0, 0).text() == "Control"
+        editor.clear_btn.click()
+        assert editor.table.rowCount() == 0
+        editor.cancel_btn.click()
+
+    result = drive_modal(qapp, dialog._on_unique_conditions, AdditionalConditionsDialog, clear_and_cancel)
+
+    assert result == QDialog.Rejected
+    assert dialog.model.get_additional_conditions() == original
+    assert dialog._schedule_calls == 0
 
 
 def test_unique_conditions_button_count_refreshes_after_new_experiment(qapp):

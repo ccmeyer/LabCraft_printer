@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 import View
 from Model import AdditionalConditionSpec, CURRENT_PROFILE, ExperimentModel
 from View import ExperimentDesignDialog, ReactionPreviewDialog
+from tests.fakes.fake_qt import drive_modal
 
 
 def _make_model():
@@ -232,6 +233,22 @@ def test_preview_button_runs_generation_when_dirty_and_opens_dialog(qapp, monkey
     assert opened["parent"] is dialog
     assert opened["exec"] is True
     pd.testing.assert_frame_equal(opened["df"], preview_df)
+
+
+def test_current_preview_opens_and_closes_without_regenerating(qapp):
+    dialog = _make_preview_action_dialog(_preview_df())
+    dialog._can_reuse_current_generated_design = lambda: True
+
+    def inspect_preview(preview):
+        assert preview.parent() is dialog
+        assert preview.table.item(1, 2).text() == "Control"
+        assert preview.table.item(1, 7).text() == "0.5"
+        preview.findChild(QPushButton).click()
+
+    result = drive_modal(qapp, dialog._on_preview_reactions, ReactionPreviewDialog, inspect_preview)
+
+    assert result == View.QDialog.Accepted
+    assert dialog._optimization_calls == []
 
 
 def _install_lock_widgets(dialog):
