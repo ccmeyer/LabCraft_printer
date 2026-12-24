@@ -90,6 +90,7 @@ def _expand_case(row: dict[str, Any]) -> SafeguardCase:
         setup={
             "driver": "execution_preflight_safeguard",
             "ui_kind": ui_kind,
+            **({"completed_well": row["completed_well"]} if "completed_well" in row else {}),
             "literal_preflight": {
                 "ok": safe_inactive,
                 "code": str(row["code"]),
@@ -124,6 +125,40 @@ def get_execution_preflight_case(case_id: str) -> SafeguardCase:
     return matches[0]
 
 
+def completed_stock_context(experiment, case: SafeguardCase):
+    """Use the completed pass during exploration or one isolated matrix input."""
+    from types import SimpleNamespace
+
+    from ExecutionPlan import ExecutionPlanState
+    from ExecutionResumeStore import new_resume_document
+    from Model import ExperimentModel
+
+    plan = experiment.get_execution_plan_snapshot()
+    if plan is not None:
+        # The exploration sequence has already printed exactly one stock.
+        stock, = [s for s in plan.stocks if experiment._added_droplets_for_stock(s.stock_id)]
+        return experiment, stock
+
+    keys = case.identity_keys
+    stock = SimpleNamespace(
+        stock_id=keys["stock_ids"]["compact_a"], factor_name="Compact A", option_name=None,
+        printer_head_id=keys["printer_head_ids"]["compact_a"],
+    )
+    well = dict(case.setup["completed_well"])
+    progress = {well.pop("well_id"): {"reagents": {stock.stock_id: well}}}
+    resume = new_resume_document(
+        plan_id=keys["plan_id"], plan_revision=3, progress_wells=progress
+    )
+    model = ExperimentModel(experiments_root=experiment.experiments_root)
+    model._execution_plan_snapshot = SimpleNamespace(
+        plan_id=resume.plan_id, plan_revision=resume.plan_revision,
+        state=ExecutionPlanState.ACTIVE, stocks=(stock,),
+    )
+    model.return_progress_data = lambda: progress
+    model._calibration_execution_context = lambda: {"progress": progress, "resume": resume.to_dict()}
+    return model, stock
+
+
 def build_execution_preflight_fixture(case: SafeguardCase) -> tuple[dict[str, Any], Path]:
     if case.case_id not in EXPECTED_CASE_IDS:
         raise SafeguardContractError("execution-preflight fixture received an unknown case")
@@ -152,6 +187,7 @@ __all__ = [
     "EXECUTION_PREFLIGHT_MATRIX_ID",
     "EXPECTED_CASE_IDS",
     "build_execution_preflight_fixture",
+    "completed_stock_context",
     "execution_preflight_cases",
     "execution_preflight_catalog",
     "get_execution_preflight_case",

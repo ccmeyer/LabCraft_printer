@@ -83,6 +83,12 @@ def test_execution_preflight_real_operator_surface_is_exact_and_quiescent(
     }
     values = report["metrics"]["persistence"]["values"]
     assert values["matrix_case"]["case"] == case.to_dict()
+    if case_id in {"active_execution_edit_rejected", "progressed_stock_recalibration_rejected"}:
+        ui = values["operator_ui"]
+        assert ui["code"] == case.expected.code
+        assert ui["control_enabled"] is False
+        if case_id == "progressed_stock_recalibration_rejected":
+            assert ui["stock_id"] == case.identity_keys["stock_ids"]["compact_a"]
     boundary = values["safeguard_boundary"]
     assert boundary["failed_checks"] == []
     assert all(boundary["checks"].values())

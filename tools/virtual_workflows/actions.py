@@ -1797,6 +1797,50 @@ def capture_execution_preflight_boundary(
     }
 
 
+def _drive_completed_stock_apply(context, case, ui):
+    """Exercise the production Apply slot when progress invalidates an open preview."""
+    from types import SimpleNamespace
+
+    from PySide6 import QtWidgets
+    from CalibrationClasses.View import DropletImagingDialog
+    from tools.virtual_workflows.execution_preflight_safeguards import completed_stock_context
+
+    experiment, stock = completed_stock_context(context.experiment_model, case)
+    head = SimpleNamespace(get_stock_id=lambda: stock.stock_id, printer_head_id=stock.printer_head_id)
+
+    # Isolate the Apply controls from the camera and acquisition workflow.
+    class ApplyPanel(QtWidgets.QDialog):
+        _set_bridge_apply_button_state = DropletImagingDialog._set_bridge_apply_button_state
+        _bridge_status_with_apply_eligibility = staticmethod(
+            DropletImagingDialog._bridge_status_with_apply_eligibility
+        )
+
+        def _get_loaded_printer_head(self):
+            return head
+
+        def _get_bridge_apply_eligibility(self):
+            decision = DropletImagingDialog._get_bridge_apply_eligibility(self)
+            ui.update(code=decision["code"], stock_id=decision["stock_id"])
+            return decision
+
+    panel = ApplyPanel(context.view)
+    panel.model = SimpleNamespace(experiment_model=experiment)
+    panel.color_dict = context.view.color_dict
+    panel._bridge_preview_payload = {"stock_id": stock.stock_id, "n_stocks": 1}
+    panel.bridge_apply_btn = QtWidgets.QPushButton(case.operator_action_label, panel)
+    panel.bridge_status_label = QtWidgets.QLabel(panel)
+    panel.bridge_apply_btn.clicked.connect(
+        lambda: DropletImagingDialog._apply_previewed_droplet_volume(panel)
+    )
+    try:
+        panel.bridge_apply_btn.click()
+        ui["control_enabled"] = panel.bridge_apply_btn.isEnabled()
+        if ui["control_enabled"] or ui.get("stock_id") != stock.stock_id:
+            raise RuntimeError("Apply did not block the completed stock")
+    finally:
+        panel.deleteLater()
+
+
 def drive_execution_preflight_safeguard(
     context: ScenarioContext,
     case: Any,
@@ -1965,18 +2009,18 @@ def drive_execution_preflight_safeguard(
                 raise RuntimeError("Start preflight Cancel sequence did not complete")
         elif ui_kind == "message":
             registry, entry = register_dialog(str(expected.ui_title), "QMessageBox")
-            state = {"handled": False, "error": None}
+            state = {"handled": False, "error": None, "done": False}
 
             def choose_safe() -> None:
+                if state["done"]:
+                    return
                 active = context.app.activeModalWidget()
                 try:
                     if not isinstance(active, QtWidgets.QMessageBox):
                         QtCore.QTimer.singleShot(5, choose_safe)
                         return
-                    if (
-                        active.windowTitle() != expected.ui_title
-                        or active.text() != expected.message
-                    ):
+                    ui.update(title=active.windowTitle(), message=active.text())
+                    if ui["title"] != expected.ui_title or ui["message"] != expected.message:
                         raise RuntimeError("operator message did not match exactly")
                     if capture_rejection_screenshot:
                         capture_milestone(
@@ -2000,8 +2044,12 @@ def drive_execution_preflight_safeguard(
 
             QtCore.QTimer.singleShot(0, choose_safe)
             try:
-                context.view.popup_message(str(expected.ui_title), expected.message)
+                if case.case_id == "progressed_stock_recalibration_rejected":
+                    _drive_completed_stock_apply(context, case, ui)
+                else:
+                    context.view.popup_message(str(expected.ui_title), expected.message)
             finally:
+                state["done"] = True
                 if entry in registry:
                     registry.remove(entry)
             if state["error"] is not None:
@@ -2009,7 +2057,34 @@ def drive_execution_preflight_safeguard(
             if not state["handled"]:
                 raise RuntimeError("operator message was not handled")
         elif ui_kind == "control_state":
-            if case.case_id in {"start_while_active_rejected", "resume_at_invalid_boundary_rejected"}:
+            if case.case_id == "active_execution_edit_rejected":
+                from View import ExperimentDesignDialog
+                from tools.virtual_workflows.page_drivers import inspect_editor_lock_controls
+
+                editor = ExperimentDesignDialog(context.experiment_model, context.view)
+                try:
+                    editor.show()
+                    context.app.processEvents()
+                    controls = inspect_editor_lock_controls(editor)
+                    ui.update(
+                        code=editor._classify_editor_lifecycle()["state"],
+                        message=controls["banner_text"],
+                        action_label=controls["action_label"],
+                        control_enabled=editor.finish_btn.isEnabled(),
+                    )
+                    if not controls["all_mutating_controls_locked"] or not controls["banner_visible"]:
+                        raise RuntimeError("Expected the active editor to be locked with visible guidance")
+                    if capture_rejection_screenshot:
+                        capture_milestone(
+                            context, rejection_milestone_name,
+                            evidence={"code": ui["code"], "controls": controls}, widget=editor,
+                        )
+                    QtTest.QTest.mouseClick(editor.finish_btn, QtCore.Qt.MouseButton.LeftButton)
+                    ui["selected_control"] = editor.finish_btn.text()
+                finally:
+                    editor.close()
+                    editor.deleteLater()
+            elif case.case_id in {"start_while_active_rejected", "resume_at_invalid_boundary_rejected"}:
                 button = context.view.well_plate_widget.start_print_array_button
                 context.view.well_plate_widget.update_start_print_array_button()
                 context.app.processEvents()

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from dataclasses import replace
 
 import pytest
 
@@ -9,6 +10,7 @@ from tools.virtual_workflows.execution_preflight_safeguards import (
     EXECUTION_PREFLIGHT_MATRIX_ID,
     EXPECTED_CASE_IDS,
     build_execution_preflight_fixture,
+    completed_stock_context,
     execution_preflight_catalog,
     get_execution_preflight_case,
 )
@@ -16,13 +18,13 @@ from tools.virtual_workflows.safeguards import SafeguardContractError
 
 
 EXPECTED_SOURCE_CATALOG_SHA256 = (
-    "57088e4d16fad1760b2e33c6c7a0a6058e65a06c6cc8ec5275cc962e06ba2037"
+    "6a954874220ed9b78561633722141aeabe8bbb701068fd6da3a6ae758ff9917c"
 )
 EXPECTED_MATRIX_CATALOG_SHA256 = (
-    "40402ed3ac390b4c642e2328c1ff41d5b9352ad4f602220cb6c95271b767fa75"
+    "2b86197e8530936e8b56b3d786d327443a5c9bef41ecda67a0b63193cfceb7de"
 )
 EXPECTED_CATALOG_FILE_SHA256 = (
-    "7ce5b4a217dcab14af5a198ea0cacfd6440f5ea63625424d4634bb78827fc7bc"
+    "f78232f82edd0ade6c6f0b0599c05b3217f9ea2efdcefc6131042a70cd74ab08"
 )
 
 
@@ -73,3 +75,18 @@ def test_execution_preflight_fixture_round_trip_is_case_owned(case_id):
 def test_unknown_execution_preflight_case_fails_closed():
     with pytest.raises(SafeguardContractError, match="unsupported"):
         get_execution_preflight_case("unknown")
+
+
+def test_partial_progress_gets_a_different_refusal_with_the_same_expected_message(tmp_path):
+    from Model import ExperimentModel
+
+    case = get_execution_preflight_case("progressed_stock_recalibration_rejected")
+    partial = dict(case.setup["completed_well"], added_droplets=1)
+    changed = replace(case, setup=dict(case.setup, completed_well=partial))
+    experiment, stock = completed_stock_context(ExperimentModel(experiments_root=tmp_path), changed)
+    decision = experiment.get_calibration_application_eligibility(
+        stock_id=stock.stock_id, allow_recalibration=True
+    )
+    assert not decision["ok"] and decision["code"] == "printed_progress"
+    assert "partially printed" in decision["message"]
+    assert decision["message"] != case.expected.message
