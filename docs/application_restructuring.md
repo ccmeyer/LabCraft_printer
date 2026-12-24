@@ -39,11 +39,19 @@ previous results bound to their original revisions.
 | [Tracked serial](../tests/test_array_pause_dispatch.py) and [four-well Water](hil_10b_water_session.md) | Check outgoing commands, complete receipts, interruption and credit before continuing. | Keep the Pressure diagnostics campaign distinct from a Production print. |
 | Attended candidate run | Verify the exact app and image, actual Home travel and backoff, pickup, measured calibration, Pause and Resume, deposition, park, return and restoration. | Compare the complete receipt trace to the saved calibrated plan. Flag missing, conflicting or truncated observations. Verify restored firmware, SAFE and final Status. |
 
-The CSV check used the wizard and model finalization in temporary storage.
-The app's fill summary includes a zero-drop row. Count the active stocks in
-the execution plan. Defer the separate operator-led trial while preparing
-the combined run. Retain operator checks for physical observations the app
-cannot collect.
+Repeat the import with the [original CSV](../tools/qualification/Water96.csv).
+The check uses Qt, finalizes the plan in temporary storage and applies a
+synthetic 10 nL calibration. It reads back nine drops per well (864 total).
+Count active stocks in the plan because the UI can also list a zero-drop fill row.
+
+```powershell
+.\tools\run_worktree_tests.ps1 -PytestArgs @(
+    '-q', '--run-sil-lifecycle', 'tests/test_import_apply_transaction.py::test_water96_import_and_calibration'
+)
+```
+
+Defer the separate operator-led trial while preparing the combined run.
+Retain operator checks for physical observations the app cannot collect.
 
 ### Integration rehearsal (M31 and M40)
 

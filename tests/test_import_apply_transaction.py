@@ -1,12 +1,19 @@
 import copy
+from pathlib import Path
+
+import pandas as pd
 import pytest
 from PySide6.QtCore import QThread
+from PySide6.QtWidgets import QDialog
 import View
 
+from ExecutionPlan import load_execution_plan
 from Model import ExperimentModel
 from OptimizationJobs import input_fingerprint, optimization_job_manager, OptimizationRequest
 from tests.optimizer_qualification_cases import load_case
 from tests.test_optimization_jobs import real_editor, wait_for
+from tests.rack_transfer_helpers import rack_app
+from tests.test_execution_two_stock_workflow import _apply
 from tools.optimizer_realistic_qualification import new_editor, import_payload, close_owner, assert_outputs_equal
 
 
@@ -161,3 +168,61 @@ def test_import_apply_publishes_complete_worker_state(qapp, real_editor, monkeyp
         assert not editor._stock_allocation_dirty
     finally:
         close_owner(qapp, editor)
+
+
+@pytest.mark.sil_lifecycle
+def test_water96_import_and_calibration(rack_app, qtbot, tmp_path):
+    """Exercise the operator CSV through Qt and read back both saved plans."""
+    context, _, errors = rack_app
+    model = context.model.experiment_model
+    model.set_metadata(name="Water96", replicates=1, randomize_assignments=False)
+    model.initialize_experiment(base_dir=str(tmp_path / "experiments"))
+    editor = View.ExperimentDesignDialog(model, context.view)
+    plate = "shallow-384_well_plate"
+    source = Path(__file__).resolve().parents[1] / "tools/qualification/Water96.csv"
+    try:
+        editor.show()
+        editor.auto_update_chk.setChecked(False)
+        editor.plate_format_combo.setCurrentText(plate)
+        wizard = View.ExperimentImportWizard(
+            model, editor, printed_volume_nL=90, printed_volume_tolerance_nL=0,
+            final_volume_nL=90, allow_two=False,
+        )
+        wizard.show()
+        wizard.load_design_dataframe(pd.read_csv(source), source_path=str(source))
+        with qtbot.waitSignal(wizard.optimization_finished):
+            wizard.calculate_btn.click()
+        wizard.stock_table.item(0, wizard.STOCK_COL_MAX).setText("1")
+        with qtbot.waitSignal(wizard.optimization_finished):
+            wizard.calculate_btn.click()
+        wizard.apply_btn.click()
+        assert wizard.result() == QDialog.Accepted
+        payload = wizard.get_apply_payload()
+        assert payload["max_stock_by_reagent"] == {"Water": 1.0}
+        assert editor._validate_uploaded_design_well_assignments(payload["design_df"])
+        with qtbot.waitSignal(editor.optimization_finished) as applied:
+            editor._apply_uploaded_design_payload(payload)
+        assert applied.args[0], applied.args[1]
+        model.save_experiment()
+        context.model.load_experiment_from_model(plate_name=plate, finalize_execution_plan=True)
+
+        wells = {f"{row}{col}" for row in "ABCDEFGHIJKLMNOP" for col in range(1, 7)}
+
+        def check_plan(volume, drops):
+            plan = load_execution_plan(model.execution_plan_file_path)
+            stock, = plan.stocks
+            assert (stock.factor_name, stock.concentration, stock.printing_mode) == ("Water", 1, "droplet")
+            assert stock.effective_volume_nL == volume
+            assert plan.plate.name == plate and plan.volume_basis.target_printed_volume_nL == 90
+            assert len(plan.wells) == 96 and {w.well_id for w in plan.wells} == wells
+            for well in plan.wells:
+                dispense, = well.dispenses
+                assert (dispense.stock_id, dispense.target_dispenses) == (stock.stock_id, drops)
+            return stock
+
+        initial = check_plan(9, 10)
+        _apply(model, initial, 10.0, phase="synthetic_characterization")
+        assert check_plan(10, 9).calibration_record_key
+        assert not errors
+    finally:
+        close_owner(context.app, editor)
