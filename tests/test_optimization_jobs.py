@@ -719,6 +719,32 @@ def test_real_editor_async_publication_and_paused_inputs(qapp, real_editor):
     assert not dialog.model._reactions_df.empty
 
 
+def test_real_editor_publishes_additional_condition_replicates(qapp, real_editor):
+    from View import AdditionalConditionsDialog
+    from tests.fakes.fake_qt import drive_modal
+
+    def add_condition(dialog):
+        dialog.add_btn.click()
+        dialog.table.item(0, 0).setText("Reference")
+        dialog.table.item(0, 1).setText("1.5")
+        dialog.table.cellWidget(0, 2).setValue(2)
+        dialog.ok_btn.click()
+
+    editor = real_editor
+    drive_modal(qapp, editor.unique_conditions_btn.click, AdditionalConditionsDialog, add_condition)
+    outcomes = []
+    editor.optimization_finished.connect(lambda ok, result: outcomes.append((ok, result)))
+    editor.run_btn.click()
+    wait_for(qapp, lambda: outcomes)
+    assert outcomes[0][0], outcomes
+    rows = editor.model.get_reactions_dataframe()
+    extra = rows[rows["design_source"] == "additional_condition"]
+    assert extra["additional_condition_label"].tolist() == ["Reference", "Reference"]
+    assert extra["replicate"].tolist() == [1, 2]
+    preview = editor.model.get_reaction_preview_dataframe().set_index("global_index")
+    assert preview.loc[extra["global_index"], "R (mM)"].tolist() == pytest.approx([1.5, 1.5])
+
+
 def test_real_editor_cancel_clears_pending_save(qapp, real_editor):
     dialog = real_editor
     completed = []
