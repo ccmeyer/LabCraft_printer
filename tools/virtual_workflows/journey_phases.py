@@ -1078,6 +1078,79 @@ def resume_soft_stopped_array(
     return evidence
 
 
+def _verify_two_reagent_rack(
+    runtime: JourneyRuntime, *, loaded_slot: int | None = None,
+) -> dict[str, Any]:
+    context = runtime.context
+    status = RackDriver(context).inspect_status()
+    rack = context.model.rack_model
+    held = rack.get_gripper_printer_head()
+    expected = runtime.observations["two_reagent_rack_assignments"]
+
+    def identity(head: Any) -> tuple[str, str] | None:
+        if head is None:
+            return None
+        return str(head.get_stock_id()), str(head.printer_head_id)
+
+    inventory = {index: identity(slot.printer_head) for index, slot in enumerate(rack.slots)}
+    expected_status = "empty" if loaded_slot is None else "loaded"
+    expected_slot_number = None if loaded_slot is None else loaded_slot + 1
+    watched_stocks, watched_heads = zip(*expected.values(), strict=True)
+    observed = {
+        index: pair for index, pair in inventory.items()
+        if pair is not None and (pair[0] in watched_stocks or pair[1] in watched_heads)
+    }
+    if (
+        status["state"] != expected_status or status.get("slot") != expected_slot_number
+        or identity(held) != expected.get(loaded_slot)
+        or (loaded_slot is not None and inventory[loaded_slot] is not None)
+        or observed != {index: pair for index, pair in expected.items() if index != loaded_slot}
+        or context.controller.get_array_run_state() != "idle"
+        or not context.machine.check_if_all_completed()
+    ):
+        raise RuntimeError(
+            "Unexpected two-reagent rack assignment or state "
+            f"(status={status}, held={identity(held)}, inventory={inventory}, "
+            f"expected={expected}, loaded_slot={loaded_slot})"
+        )
+    return status
+
+
+def complete_two_reagent_session(runtime: JourneyRuntime) -> None:
+    machine = MachineControlsDriver(runtime.context)
+
+    def park(_runtime: JourneyRuntime) -> dict[str, Any]:
+        before = _verify_two_reagent_rack(runtime)
+        result = machine.park_at_home_position()
+        return {**result, "rack_before": before, "rack_after": _verify_two_reagent_rack(runtime)}
+
+    runtime.run_steps((
+        SemanticStep("machine.park_home_position_via_ui", InteractionSurface.UI, park),
+        SemanticStep(
+            "machine.disconnect_via_ui", InteractionSurface.UI,
+            lambda _runtime: machine.disconnect(),
+        ),
+    ))
+
+
+def _verify_withdrawal(
+    machine: MachineControlsDriver, target: Mapping[str, int], *, location: str,
+) -> dict[str, Any]:
+    from MotionPositionContract import canonicalize_position
+
+    endpoint = dict(machine.context.controller.expected_position)
+    positions = machine.inspect_position()
+    if (
+        canonicalize_position(endpoint, target)["canonical_position"] != endpoint
+        or positions["model"] != endpoint or positions["simulator"] != endpoint
+    ):
+        raise RuntimeError(
+            f"Unverified withdrawal at {location}: requested {target}, "
+            f"planned {endpoint}, observed {positions}"
+        )
+    return {**positions, "target": endpoint, "requested_target": dict(target)}
+
+
 def _stage_stock_head(
     runtime: JourneyRuntime,
     spec: StockPassSpec | CalibrationOnlySpec | PrecalibratedStockPassSpec,
@@ -1097,6 +1170,9 @@ def _stage_stock_head(
     if slot is None:
         raise RuntimeError(f"stock {spec.stock_id!r} is unassigned and has no staging slot")
     slot = int(slot)
+    dedicated_rack = runtime.observations.get("two_reagent_rack_assignments")
+    if dedicated_rack and dedicated_rack.get(slot) != (spec.stock_id, spec.printer_head_id):
+        raise RuntimeError(f"Unexpected two-reagent rack assignment for {spec.stock_id!r}: {slot}")
 
     def configure(_runtime: JourneyRuntime) -> Mapping[str, Any]:
         machine.configure_print_settings(
@@ -1121,16 +1197,36 @@ def _stage_stock_head(
 
     def set_volume(_runtime: JourneyRuntime) -> Mapping[str, Any]:
         swap = None
-        if rack.assigned_slot_for_stock(spec.stock_id) is None:
+        if dedicated_rack:
+            _verify_two_reagent_rack(runtime)
+        elif rack.assigned_slot_for_stock(spec.stock_id) is None:
             swap = rack.swap_unassigned_head(slot, spec.stock_id)
         rack.set_slot_volume(slot, spec.initial_volume_uL)
+        if dedicated_rack:
+            _verify_two_reagent_rack(runtime)
+            head = context.model.rack_model.slots[slot].printer_head
+            return {
+                "slot": slot, "volume_uL": head.get_current_volume(), "swap": swap,
+                "printer_head_id": str(head.printer_head_id), "stock_id": str(head.get_stock_id()),
+            }
         return {"slot": slot, "volume_uL": spec.initial_volume_uL, "swap": swap}
 
     def stage(_runtime: JourneyRuntime) -> Mapping[str, Any]:
         state_before = context.controller.get_array_run_state()
         drained_before = bool(context.machine.check_if_all_completed())
+        if dedicated_rack:
+            _verify_two_reagent_rack(runtime)
         rack.confirm_and_load(slot)
         head = context.model.rack_model.get_gripper_printer_head()
+        transfer_evidence = {}
+        if dedicated_rack:
+            status = _verify_two_reagent_rack(runtime, loaded_slot=slot)
+            if not math.isclose(float(status["volume_uL"]), spec.initial_volume_uL, abs_tol=1e-6):
+                raise RuntimeError(f"Unexpected staged volume for {spec.stock_id}: {status}")
+            transfer_evidence["rack_after"] = status
+            withdrawal = dict(context.model.rack_model.get_slot_coordinates(slot))
+            withdrawal["X"] += 3000
+            transfer_evidence["withdrawal"] = _verify_withdrawal(machine, withdrawal, location="pickup")
         if persisted or not spec.detailed_evidence:
             return {
                 "slot": slot,
@@ -1155,6 +1251,7 @@ def _stage_stock_head(
                 context.model.machine_model.get_target_print_pressure()
             ),
             "queue_drained_after": bool(context.machine.check_if_all_completed()),
+            **transfer_evidence,
         }
         head_staging.append(evidence)
         return evidence
@@ -1832,6 +1929,20 @@ def run_stock_passes(
         runtime.run_steps((head_identity_step(specs),))
 
     observations = runtime.observations
+    if runtime.fixture.get("lifecycle", {}).get("two_reagent_isolation_oracle"):
+        from simulation.machine import SimulatedMachine
+
+        if not isinstance(runtime.context.machine, SimulatedMachine):
+            raise RuntimeError("Dedicated two-reagent rack verification requires the simulator")
+        rack = RackDriver(runtime.context)
+        assignments = {
+            rack.find_slot_for_stock(spec.stock_id): (spec.stock_id, spec.printer_head_id)
+            for spec in specs
+        }
+        if len(specs) != 2 or len(assignments) != 2 or len({pair[1] for pair in assignments.values()}) != 2:
+            raise RuntimeError("Two-reagent workflow requires two distinct slot/head assignments")
+        observations["two_reagent_rack_assignments"] = assignments
+        _verify_two_reagent_rack(runtime)
     completed_wells = observations.setdefault("completed_wells", [])
     pass_boundaries = observations.setdefault("pass_boundaries", [])
     head_staging = observations.setdefault("head_staging", [])
@@ -1937,6 +2048,7 @@ def _run_stock_pass(
         return {"window_title": dialog_state["dialog"].windowTitle()}
 
     returned_before_boundary = False
+    dedicated_rack = bool(runtime.observations.get("two_reagent_rack_assignments"))
 
     def return_active_head(_runtime: JourneyRuntime) -> Mapping[str, Any]:
         rack.wait_until(
@@ -1956,9 +2068,18 @@ def _run_stock_pass(
                 expected_text="Array Complete",
                 expected_enabled=False,
             )
+        transfer_evidence = {}
+        if dedicated_rack:
+            transfer_evidence["rack_before"] = _verify_two_reagent_rack(runtime, loaded_slot=slot)
         rack.unload(slot)
+        if dedicated_rack:
+            transfer_evidence["rack_after"] = _verify_two_reagent_rack(runtime)
+            withdrawal = dict(context.model.rack_model.get_slot_coordinates(slot))
+            withdrawal["X"] += 9000
+            transfer_evidence["withdrawal"] = _verify_withdrawal(machine, withdrawal, location="return")
         returned_head_ids.append(head_id)
         evidence = {
+            **transfer_evidence,
             "slot": slot, "stock_id": stock_id, "printer_head_id": head_id,
             "array_state_before": state_before,
             "queue_drained_before": drained_before, "returned": True,
@@ -2056,6 +2177,24 @@ def _run_stock_pass(
         }
         if spec.detailed_evidence:
             evidence = {"stock_id": spec.stock_id, **evidence}
+        if dedicated_rack:
+            from ExecutionCalibrationStore import load_execution_calibrations
+
+            _verify_two_reagent_rack(runtime, loaded_slot=slot)
+            model = context.experiment_model
+            plan = model.get_execution_plan_snapshot()
+            stock = next(stock for stock in plan.stocks if stock.stock_id == spec.stock_id)
+            saved = load_execution_calibrations(Path(model.experiment_dir_path) / "execution_calibrations.json")
+            record = saved.records.get(stock.calibration_record_key)
+            if (
+                saved.plan_id != plan.plan_id or record is None or record.stock_id != spec.stock_id
+                or record.printer_head_id != spec.printer_head_id
+                or stock.printer_head_id != spec.printer_head_id
+            ):
+                raise RuntimeError(f"Unexpected applied calibration for {spec.stock_id}")
+            evidence["verified_calibration"] = {
+                "stock_id": record.stock_id, "head_id": record.printer_head_id, "record_id": record.record_id,
+            }
         return evidence
 
     runtime.run_steps(
@@ -2384,7 +2523,7 @@ def _run_stock_pass(
         active_phase(runtime, spec)
     if not spec.await_terminal_boundary:
         return None
-    if spec.return_head and spec.expected_plan_state == "completed":
+    if spec.return_head and spec.expected_plan_state == "completed" and not dedicated_rack:
         from tools.virtual_workflows.execution_observer import (
             capture_execution_liveness_snapshot,
         )
@@ -2444,6 +2583,11 @@ def _run_stock_pass(
                 ),
             )
         )
+    if dedicated_rack and spec.return_head and spec.expected_plan_state == "completed":
+        runtime.run_steps((SemanticStep(
+            "head.return_via_ui", InteractionSurface.UI, return_active_head
+        ),))
+        returned_before_boundary = True
     if spec.completed_milestone:
         array_control = ArrayDriver(context).inspect_control(
             expected_text=_expected_completed_array_control_text(
@@ -2742,7 +2886,10 @@ def validate_stock_pass_boundary(
             (
                 evidence["active_stock_id"] == spec.stock_id
                 and evidence["active_printer_head_id"] == spec.printer_head_id
-            ) if spec.expected_plan_state != "completed" else active is None,
+            ) if (
+                spec.expected_plan_state != "completed"
+                or runtime.observations.get("two_reagent_rack_assignments")
+            ) else active is None,
             evidence["checkpoint_state"] == "clean",
             evidence["outstanding_intent_count"] == 0,
         )
@@ -2750,10 +2897,38 @@ def validate_stock_pass_boundary(
         raise RuntimeError(f"invalid stock pass boundary: {evidence}")
     if runtime.fixture.get("lifecycle", {}).get("two_reagent_isolation_oracle"):
         from tools.virtual_workflows.authoritative_evidence import capture_authoritative_bundle
+        from tools.virtual_workflows.dispense_counts import (
+            intent_and_simulator_counts,
+            normalize_stock_well_counts,
+        )
 
+        pass_start = runtime.observations["current_pass"]["starting_count"]
+        if sorted(completed_wells[pass_start:]) != sorted(runtime.observations["expected_wells"]):
+            raise RuntimeError(f"Unexpected wells reported complete for {spec.stock_id}")
+        pause = context.model.location_model.get_location_dict("pause")
+        withdrawal = {axis: pause[axis] for axis in ("X", "Y", "Z")}
+        withdrawal["Z"] -= 5000
+        evidence["withdrawal"] = _verify_withdrawal(
+            MachineControlsDriver(context), withdrawal, location="print array",
+        )
+        counts = capture_count_snapshot(context, include_runtime=index == 0)
+        lifecycle = context.instrumentation.lifecycle_snapshot()
+        completed_ids = lifecycle["completions"]
+        intent_counts, simulator_counts, joined = intent_and_simulator_counts(lifecycle)
+        credited = normalize_stock_well_counts(
+            (row for row in counts["progress_added"] if row["droplets"] > 0),
+            label="credited stock/well counts before rack return",
+        )
+        if (
+            intent_counts != credited or simulator_counts != credited
+            or len(completed_ids) != len(credited) or joined["unattached_dispenses"]
+            or lifecycle["discard_batches"]
+        ):
+            raise RuntimeError(f"Completed simulator commands disagree with credited wells for {spec.stock_id}")
+        evidence["verified_completed_commands"] = len(credited)
         _record_two_reagent_checkpoint(
             runtime, ("first_pass", "second_pass")[index], capture_authoritative_bundle(context),
-            capture_count_snapshot(context, include_runtime=index == 0),
+            counts,
         )
     pass_boundaries.append(dict(evidence))
     return evidence
