@@ -1868,6 +1868,19 @@ class DropletCamera(QObject):
             # or the established capture result path.
             logger.exception("Failed to emit imaging ejection lifecycle event")
 
+    def _raise_if_pickup_stopped(self):
+        # Cancellation can arrive after the ACK while this worker waits for
+        # a frame. Observe the stop without admitting or counting a trigger.
+        guard = getattr(self, "_pickup_guard", None)
+        if guard is not None and guard.failure:
+            raise RuntimeError(guard.failure)
+
+    def _restart_capture_camera(self):
+        self._raise_if_pickup_stopped()
+        self.stop_camera()
+        self._raise_if_pickup_stopped()
+        self.start_camera()
+
     def _note_pickup_result(self, request_id, generation, reason, *, pending_only=False, from_grabber=False):
         attempts = getattr(self, "_pickup_attempts", None)
         if not attempts:
@@ -1903,6 +1916,7 @@ class DropletCamera(QObject):
         Arms a single attempt. The grabber will complete it and either emit
         image_captured_signal (if emit_signal=True) or just set _cap_result/_cap_done.
         """
+        self._raise_if_pickup_stopped()
         phase_started_ns = time.monotonic_ns()
         attempt = None
         attempts = getattr(self, "_pickup_attempts", None)
@@ -1929,8 +1943,7 @@ class DropletCamera(QObject):
             and not bool(getattr(self, "_grab_running", False))
         ):
             try:
-                self.stop_camera()
-                self.start_camera()
+                self._restart_capture_camera()
             except Exception as exc:
                 self._set_capture_failure_result(
                     "camera_restart_failed",
@@ -1982,8 +1995,10 @@ class DropletCamera(QObject):
             drain_max_edges=drain_max_edges,
             drain_timeout_ms=f"{drain_timeout_s * 1000.0:.1f}",
         )
+        self._raise_if_pickup_stopped()
         while backend.event_wait(0):
             self._raise_if_worker_context_stale(backend=backend, generation=generation, action="stale_edge_drain")
+            self._raise_if_pickup_stopped()
             backend.event_consume()
             drain_count += 1
             if attempt is not None:
@@ -2472,10 +2487,10 @@ class DropletCamera(QObject):
 
             # not acceptable → try again unless we’re out of attempts
             if i < attempts - 1:
+                self._raise_if_pickup_stopped()
                 if last_reason == "dual_stream_lores_failed":
                     try:
-                        self.stop_camera()
-                        self.start_camera()
+                        self._restart_capture_camera()
                     except Exception as exc:
                         self._log_capture_phase(
                             "capture_profile_fallback_restart_failed",
@@ -5386,6 +5401,7 @@ class Machine(QObject):
         if self.droplet_camera is not None:
             if calibration:
                 self._pickup_attempts = self.droplet_camera._pickup_attempts = deque(maxlen=8)
+            self.droplet_camera._pickup_guard = self._pickup_guard
             self.droplet_camera._pickup_trigger = self._pickup_trigger
             self.droplet_camera._pickup_trigger_failed = self._pickup_guard.trigger_failed
 

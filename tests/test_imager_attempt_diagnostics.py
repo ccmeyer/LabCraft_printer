@@ -241,6 +241,48 @@ def test_late_frame_cannot_rewrite_timeout_or_complete_next_attempt(at_imager, l
     assert camera._trig_line.values == [1, 0, 1, 0]
 
 
+@pytest.mark.parametrize("phase", ["frame_timeout", "dual_stream_failure", "retry_sleep"])
+def test_cancelled_capture_never_restarts_camera_or_drains_next_edge(at_imager, phase, monkeypatch):
+    b, controller = at_imager.b, at_imager.c
+    start_capture(at_imager)
+    camera = b.droplet_camera
+    edge = camera._capture_backend.edge_line = _EdgeNoStaleThenFired()
+    controller.pending_capture_active = True
+    controller.pending_capture_request_id = 3
+    controller.pending_capture_callback = lambda frame: None
+    restarts = []
+    monkeypatch.setattr(camera, "start_camera", lambda: restarts.append("start"))
+    monkeypatch.setattr(camera, "stop_camera", lambda: restarts.append("stop"))
+
+    def frame_wait(timeout):
+        if phase == "retry_sleep":
+            return False
+        controller._on_pending_capture_timeout()
+        if phase == "dual_stream_failure":
+            camera._handle_dual_stream_runtime_failure(
+                OSError("lost stream"), request_id=3, generation=camera._capture_generation)
+            return True
+        return False
+
+    def on_phase(name, **kwargs):
+        if name == "retrying" and phase == "retry_sleep":
+            controller._on_pending_capture_timeout()
+
+    camera._cap_done.wait = frame_wait
+    camera._log_capture_phase = on_phase
+    with pytest.raises(RuntimeError, match="controller capture timeout"):
+        camera.capture_with_retry_sync(
+            attempts=2, small_sleep_between=0, request_id=3, generation=camera._capture_generation,
+            requested_droplet_count=1, transport_epoch=b._transport_epoch)
+    assert restarts == []
+    assert edge.wait_calls == [0, 1] and camera._trig_line.values == [1, 0]
+    attempt, = b.pickup_imager_diagnostic()["attempts"]
+    assert attempt["reason"] == "acknowledged"
+    assert attempt["frame_reason"] == ("dual_stream_lores_failed" if phase == "dual_stream_failure"
+                                       else "attempt_timeout")
+    assert not b.pickup_evidence().get("recovery")
+
+
 def test_ordinary_camera_has_no_pickup_history(rig):
     camera = rig.b.droplet_camera = _make_async_camera()
     camera._capture_backend.edge_line = _EdgeNeverReady()
