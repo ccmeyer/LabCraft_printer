@@ -310,6 +310,10 @@ def check_print_binding(request, image, release_commit, release_image):
 PICKUP_STEPS = ["homed", "prepared", "pickup_requested", "held", "returned", "complete"]
 CALIBRATION_STEPS = [*PICKUP_STEPS[:4], "calibrated", "returned", "parked", "complete"]
 ARRAY_STEPS = [*CALIBRATION_STEPS[:5], "printed", *CALIBRATION_STEPS[5:]]
+IMAGER_TIMEOUT = "Water96 pickup stopped: unacknowledged imager trigger"
+INTERRUPTED_PHASES = {"failed": "available", "cleanup_verified": "unload", "return_requested": "unload",
+                      "returned": "park", "parked": "done"}
+INTERRUPTED_STEPS = [*ARRAY_STEPS[:4], *INTERRUPTED_PHASES]
 PICKUP_HOME = {"HELLO", "ENABLE_MOTORS", "HOME_Z", "HOME_XY", "HOME_PR_BOTH"}
 PICKUP_RACK = {"OPEN_GRIPPER", "CLOSE_GRIPPER", "ABSOLUTE_X", "ABSOLUTE_Y", "ABSOLUTE_Z", "ABSOLUTE_XY"}
 CALIBRATION_PAIRS = (
@@ -348,6 +352,10 @@ def check_pickup(steps, *, complete=True, calibration=False, printing=False):
     if printing and not calibration:
         raise ValueError("Water96 array requires imager calibration")
     expected = ARRAY_STEPS if printing else CALIBRATION_STEPS if calibration else PICKUP_STEPS
+    # A recovery prefix can clear the rack at park. It can never complete a print.
+    interrupted = printing and not complete and stages[:5] == INTERRUPTED_STEPS[:5]
+    if interrupted:
+        expected = INTERRUPTED_STEPS
     if not complete and stages == PICKUP_STEPS[:3] + ["refused"]:
         if not steps[-1].get("reason"):
             raise ValueError("Missing pickup refusal reason")
@@ -358,7 +366,7 @@ def check_pickup(steps, *, complete=True, calibration=False, printing=False):
     capture = None
     for row in steps:
         stage = row["stage"]
-        if stage in expected[1:-1]:
+        if stage not in ("homed", "failed", "complete", "refused"):
             identity = (row.get("plan_id"), row.get("head_id"), row.get("slot"), row.get("volume_ul"))
             plan, head, slot, volume = identity
             if (not all(isinstance(v, str) and v.strip() for v in (plan, head))
@@ -368,12 +376,17 @@ def check_pickup(steps, *, complete=True, calibration=False, printing=False):
                 raise ValueError("Pickup assignment or volume changed")
             assignment = identity
         guard = row.get("guard")
-        if (not isinstance(guard, dict) or guard.get("failure", True) is not None
+        recovering = interrupted and stage in INTERRUPTED_PHASES
+        if (not isinstance(guard, dict) or guard.get("failure", True) != (IMAGER_TIMEOUT if recovering else None)
                 or ("calibration" in guard) != calibration):
             raise ValueError("Missing or failed pickup command guard")
+        if recovering and guard.get("recovery") != INTERRUPTED_PHASES[stage]:
+            # The original M48 app recorded only the failure. It cannot advance.
+            if not (stage == stages[-1] == "failed" and "recovery" not in guard):
+                raise ValueError("Missing interrupted pickup authorization")
         writes = guard.get("writes")
         settled = (["load", "unload"] if stage in ("returned", "parked", "complete")
-                   else ["load"] if stage in ("held", "calibrated", "printed") else [])
+                   else ["load"] if recovering or stage in ("held", "calibrated", "printed") else [])
         required = PICKUP_HOME | ({"OPEN_GRIPPER", "CLOSE_GRIPPER"} if settled else set())
         allowed = PICKUP_HOME | (PICKUP_RACK if settled else set())
         if calibration:
@@ -384,13 +397,20 @@ def check_pickup(steps, *, complete=True, calibration=False, printing=False):
             if stage == "calibrated":
                 _check_imager_measurement(row, counts)
                 capture = counts
+            if stage == "failed":
+                if (row.get("reason") != IMAGER_TIMEOUT or counts["finished"] or counts["triggers"] <= 0
+                        or not 0 <= counts["droplets"] <= counts["triggers"]):
+                    raise ValueError("Not an interrupted pre-print imager trigger")
+                capture = counts
             if counts != (capture or dict(triggers=0, droplets=0, finished=False)):
                 raise ValueError("Calibration capture occurred outside the confirmed grip")
             if capture:
                 allowed.update(CALIBRATION_COMMANDS)
                 required.add("SET_IMAGE_DROPLETS")
-                required.update(*CALIBRATION_PAIRS)
-            if printing and stage in ("printed", "returned", "parked", "complete"):
+                required.update(start for start, _ in CALIBRATION_PAIRS)
+                if stage != "failed":
+                    required.update(stop for _, stop in CALIBRATION_PAIRS)
+            if printing and not interrupted and stage in ("printed", "returned", "parked", "complete"):
                 allowed.update(ARRAY_COMMANDS)
         if stage == "complete":
             required.add("GOODBYE")
@@ -403,6 +423,14 @@ def check_pickup(steps, *, complete=True, calibration=False, printing=False):
             changed = {k for k, count in writes.items() if count != previous.get(k)}
             if changed & PICKUP_HOME:
                 raise ValueError("Unexpected reconnect, enable or repeated Home")
+            if stage == "failed" and ("OPEN_GRIPPER" in changed or any(
+                    writes[start] != writes.get(stop, 0) + 1 for start, stop in CALIBRATION_PAIRS)):
+                raise ValueError("Unexpected device state at imager interruption")
+            if stage == "cleanup_verified" and (changed != {stop for _, stop in CALIBRATION_PAIRS}
+                    or any(writes[start] != writes[stop] for start, stop in CALIBRATION_PAIRS)):
+                raise ValueError("Unverified camera, profile or regulator cleanup")
+            if stage == "return_requested" and changed:
+                raise ValueError("Unexpected command before confirmed return")
             if stage == "calibrated":
                 if "OPEN_GRIPPER" in changed:
                     raise ValueError("Gripper opened before the return")

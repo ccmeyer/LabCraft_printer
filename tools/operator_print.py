@@ -95,12 +95,12 @@ def record_pickup(db, session, stage, guard, *, calibration=False, printing=Fals
         row = db.execute("""SELECT s.binding FROM sessions s JOIN operator_print_apps a ON s.id=a.session
             WHERE s.id=? AND a.claimed=1 AND a.child=? AND a.owner=? AND s.boot=? AND s.state='open'
             AND (? OR (s.close_requested=0 AND s.expires>?))""",
-            (session, os.getpid(), os.getppid(), hil.hil_boot_id(), stage == "failed", now + 600)).fetchone()
+            (session, os.getpid(), os.getppid(), hil.hil_boot_id(), stage in ("failed", "cleanup_failed"), now + 600)).fetchone()
         if not row:
             raise hil.HilMachineBusy("Pickup session expired, revoked or no longer owned")
         steps = pickup_steps(db, session)
         steps.append(dict(stage=stage, boottime_s=now, guard=guard, **fields))
-        if stage != "failed":  # Expiry permits only a diagnostic. Never advance or release a hold.
+        if stage not in ("failed", "cleanup_failed"):  # Expiry permits only diagnostics.
             contract.check_pickup(steps, complete=False, **_scope(calibration, printing))
         if stage == "pickup_requested":
             hil._require_rack_clear(db)
@@ -341,17 +341,20 @@ def watch_app_session(app, components, must_stop):
             must_stop.verify_array = array.verify_array
         if pickup:
             from tools.qualification.hil.water96_pickup import install_pickup
+            interrupted = False
 
             def record(stage, **fields):
-                nonlocal last_step
+                nonlocal last_step, interrupted
                 if printing and stage == "calibrated":
                     array.calibrated(fields)
                 if printing and stage == "printed":
                     fields.update(array.receipt(fields["paused_credits"]))
-                if printing and stage == "parked":
+                if printing and stage == "parked" and not interrupted:
                     array.recheck()
                 if stage != "complete":
                     pickup(stage, components.machine.pickup_evidence(), **fields)
+                if stage == "failed":
+                    interrupted = True
                 last_step = stage
 
             install_pickup(app, components, setup, must_stop, record, **scope)
@@ -402,7 +405,9 @@ def watch_app_session(app, components, must_stop):
                     guard = components.machine.pickup_evidence()
                     if last_step == "complete" and not must_stop() and not guard.get("failure"):
                         pickup("complete", guard)
-                    elif last_step not in ("refused", "failed"):
+                    elif interrupted and last_step not in ("failed", "cleanup_failed", "parked"):
+                        pickup("cleanup_failed", guard, reason="App closed before verified recovery park")
+                    elif not interrupted and last_step != "refused":
                         pickup("failed", guard, reason=guard.get("failure") or "App closed before verified pickup completion")
                 except Exception as exc:
                     print(f"Pickup evidence incomplete: {exc}", flush=True)
@@ -542,8 +547,9 @@ def launch(owner, request, config, state, folder):
                 raise AppCleanupUnverified("Unable to verify app group exit") from exc
     if calibration or action == "attended-pickup":
         steps = pickup_steps(owner.conn, owner.id)
-        if steps and steps[-1]["stage"] in ("refused", "failed"):
-            raise ValueError(f"Pickup stopped: {steps[-1]['reason']}")
+        for row in steps:
+            if row["stage"] in ("refused", "failed", "cleanup_failed"):
+                raise ValueError(f"Pickup stopped: {row['reason']} (last step: {steps[-1]['stage']})")
         contract.check_pickup(steps, **_scope(calibration, printing))
         hil._require_rack_clear(owner.conn)
         result = dict(status="passed", pid=child.pid, log_path=str(log_path), log_sha256=digest(log_path),
