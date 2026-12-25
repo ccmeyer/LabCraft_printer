@@ -3,6 +3,8 @@
 from copy import deepcopy
 import json
 from pathlib import Path
+import shutil
+from types import SimpleNamespace
 
 import pytest
 
@@ -14,7 +16,7 @@ from test_execution_dispense_recovery import _open
 from test_execution_two_stock_workflow import _apply
 from tools.qualification.hil import pass_capture
 from tools.qualification.hil.array_observer import snapshot
-from tools.qualification.hil.tracked import Dispatch
+from tools.qualification.hil.tracked import Dispatch, expected_frame
 from tools.qualification.hil.two_pass_replay import replay_two_pass
 
 
@@ -118,10 +120,14 @@ def _check_refusals(path, directory):
     credit = next(i for i in range(boundary + 1, len(rows)) if rows[i]["kind"] == "credit")
     receipt = next(i for i in range(boundary + 1, credit) if rows[i]["kind"] == "receipt")
     changed = path.with_name("changed.jsonl")
-    for case in ("missing receipt", "duplicate credit", "wrong stock", "changed session", "changed boundary"):
+    for case in ("missing receipt", "missing last A", "duplicate credit", "wrong stock",
+                 "changed session", "changed boundary"):
         altered = deepcopy(rows)
         if case == "missing receipt":
             altered = [row for row in altered if row.get("raw") != rows[receipt]["raw"]]
+        elif case == "missing last A":
+            last = next(row["raw"] for row in reversed(rows[:boundary]) if row["kind"] == "receipt")
+            altered = [row for row in altered if row.get("raw") != last]
         elif case == "duplicate credit":
             altered.insert(credit, deepcopy(rows[credit]))
         elif case == "wrong stock":
@@ -134,7 +140,29 @@ def _check_refusals(path, directory):
                            encoding="utf-8")
         with pytest.raises(ValueError):
             replay_two_pass(changed, directory)
-    progress = directory / "progress.json"
+    changed_dir = shutil.copytree(directory, path.with_name("changed-experiment"))
+    progress = changed_dir / "progress.json"
     progress.write_bytes(progress.read_bytes() + b"\n")
     with pytest.raises(ValueError, match="Final capture differs"):
-        replay_two_pass(path, directory)
+        replay_two_pass(path, changed_dir)
+
+
+@pytest.mark.parametrize("event", ["write", "credit"])
+def test_gap_rejects_unaccounted_array_activity(machine, tmp_path, event):
+    from DispenseResult import observe_dispense
+
+    path = tmp_path / "gap.jsonl"
+    capture = pass_capture.attach_capture(SimpleNamespace(machine=machine), path, version=2)
+    try:
+        pulse = expected_frame("DISPENSE", 1, 2, 100, 0)
+        observe_dispense(machine, "write", pulse, len(pulse))
+        assert capture.error is None
+        if event == "write":
+            tracked = expected_frame("DISPENSE", 2, 1, 100, 1)
+            observe_dispense(machine, "write", tracked, len(tracked))
+        else:
+            observe_dispense(machine, "credit", "A1", "First", 1)
+        assert capture.error == "ValueError"
+    finally:
+        capture.close()
+    assert not path.read_bytes()

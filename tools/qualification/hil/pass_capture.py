@@ -62,6 +62,16 @@ class _Capture:
             self._sent = False
             fields = {}
         elif not self._index or self._between:
+            if self._version == 2:
+                if kind in ("credit", "completed"):
+                    raise ValueError("Array progress outside a captured pass")
+                if kind == "write":
+                    from Machine_FreeRTOS import CMD_MAP, Command, parse_tlvs
+
+                    frame, _ = args
+                    if (frame[2] == CMD_MAP["DISPENSE"]
+                            and parse_tlvs(frame[4:-2]).get(Command.TAG_P3) != bytes(4)):
+                        raise ValueError("Tracked dispense outside a captured pass")
             return  # Ignore setup, including untracked calibration pulses.
         elif kind == "write":
             from Machine_FreeRTOS import CMD_MAP

@@ -132,8 +132,8 @@ def _verify(first, second, boundary, reopened, bundle):
             and all(n == 0 for row in _added(initial).values() for n in row.values()),
             "Expected a fresh active two-pass experiment")
     first_calibrations, second_calibrations = _calibrations(first_header), _calibrations(second_header)
-    require(first_calibrations.records == _calibrations(boundary).records
-            and second_calibrations.records == bundle.calibrations.records,
+    require(first_calibrations == _calibrations(boundary)
+            and second_calibrations == bundle.calibrations,
             "Calibration evidence changed outside the pass boundary")
     a = _selected(first_plan, first_dispatches, first_calibrations)
     b = _selected(second_plan, second_dispatches, second_calibrations)
