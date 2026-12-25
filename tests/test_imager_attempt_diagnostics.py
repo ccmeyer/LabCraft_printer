@@ -198,6 +198,49 @@ def test_frame_timeout_preserves_ack_and_attempt_number(at_imager):
     assert camera._trig_line.values == [1, 0, 1, 0]
 
 
+@pytest.mark.parametrize("late_phase", ["retrying", "drain_start", "edge_consume_done"])
+def test_late_frame_cannot_rewrite_timeout_or_complete_next_attempt(at_imager, late_phase):
+    b = at_imager.b
+    start_capture(at_imager)
+    camera = b.droplet_camera
+    camera._cap_emit_rotate = False
+    camera._capture_backend.edge_line.event_wait = lambda timeout: bool(timeout)
+    waits, observed = [], []
+    log_phase = camera._log_capture_phase
+
+    def complete(reason):
+        with camera._cv:
+            camera._complete_capture_locked(camera.latest_frame, {}, 88.0, reason)
+
+    def deliver_late(phase, **kwargs):
+        if phase == late_phase and len(waits) == 1:
+            complete("fallback")
+            observed.append(b.pickup_imager_diagnostic()["attempts"])
+        return log_phase(phase, **kwargs)
+
+    def wait(timeout):
+        waits.append(timeout)
+        if len(waits) == 1:
+            return False
+        complete("threshold")
+        return True
+
+    camera._log_capture_phase = deliver_late
+    camera._cap_done.wait = wait
+    result = camera.capture_with_retry_sync(
+        attempts=2, small_sleep_between=0, request_id=3, generation=camera._capture_generation,
+        requested_droplet_count=1, transport_epoch=b._transport_epoch)
+    assert result["status"] == "success"
+    during_retry, = observed
+    assert during_retry[0]["frame_reason"] == "attempt_timeout"
+    if late_phase != "retrying":
+        assert during_retry[1]["frame_reason"] is None
+        assert during_retry[1]["reason"] != "fallback"
+    rows = b.pickup_imager_diagnostic()["attempts"]
+    assert [row["frame_reason"] for row in rows] == ["attempt_timeout", "threshold"]
+    assert camera._trig_line.values == [1, 0, 1, 0]
+
+
 def test_ordinary_camera_has_no_pickup_history(rig):
     camera = rig.b.droplet_camera = _make_async_camera()
     camera._capture_backend.edge_line = _EdgeNeverReady()
@@ -223,3 +266,39 @@ def test_failed_drain_has_no_trigger_or_ack(at_imager):
     assert row["reason"] == "prearm_error"
     assert row["trigger_high_ns"] is row["trigger_low_ns"] is row["ack_seen_ns"] is None
     assert camera._trig_line.values == []
+
+
+def broken_edge_wait():
+    edge = _EdgeNeverReady()
+
+    def wait(timeout):
+        edge.wait_calls.append(timeout)
+        if timeout:
+            raise OSError("edge wait failed")
+        # A late edge is available if the worker starts another drain.
+        return len(edge.wait_calls) == 3
+
+    edge.event_wait = wait
+    return edge
+
+
+@pytest.mark.parametrize("at_imager", [True], indirect=True)
+def test_guarded_wait_error_keeps_primary_failure_without_redraining(at_imager):
+    b = at_imager.b
+    edge = broken_edge_wait()
+    result = missing_edge(at_imager, edge)
+    assert result["reason"] == "edge_wait_error" and "edge_wait_error" in result["error"]
+    assert edge.wait_calls == [0, 1.0] and edge.consume_count == 0
+    assert result["capture_info"]["error"] == "edge wait failed"
+    row, = b.pickup_imager_diagnostic()["attempts"]
+    assert row["reason"] == "edge_wait_error" and row["ack_seen_ns"] is None
+    assert b.pickup_evidence()["failure"] and "recovery" not in b.pickup_evidence()
+
+
+def test_ordinary_wait_error_still_retries():
+    camera = _make_async_camera()
+    edge = camera._capture_backend.edge_line = broken_edge_wait()
+    with pytest.raises(RuntimeError, match="after 2 attempts"):
+        camera.capture_with_retry_sync(attempts=2, small_sleep_between=0)
+    assert edge.wait_calls == [0, 1, 0, 0, 1] and edge.consume_count == 1
+    assert camera._trig_line.values == [1, 0, 1, 0]
