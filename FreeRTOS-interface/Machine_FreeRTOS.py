@@ -806,15 +806,16 @@ class DropletCamera(QObject):
     @staticmethod
     def _close_camera_object(camera):
         if camera is None:
-            return
+            return False
         try:
-            camera.stop()
+            stopped = camera.stop() is not False
         except Exception:
-            pass
+            stopped = False
         try:
-            camera.close()
+            closed = camera.close() is not False
         except Exception:
-            pass
+            closed = False
+        return stopped and closed
 
     def set_capture_performance_diagnostics_enabled(self, enabled):
         self._capture_performance_diagnostics_enabled = bool(enabled)
@@ -1061,10 +1062,10 @@ class DropletCamera(QObject):
         # print("[Pi] trigger LOW")
         backend = self._get_current_capture_backend()
         if backend is not None:
-            backend.trigger_low()
-            return
+            return backend.trigger_low() is not False
         if self._trig_line is not None:
-            self._trig_line.set_value(0)
+            return self._trig_line.set_value(0) is not False
+        return False
 
     def _trigger_pulse_duration_s(self):
         try:
@@ -1283,18 +1284,26 @@ class DropletCamera(QObject):
         self._grab_thread = threading.Thread(target=self._grabber, daemon=True)
         self._grab_thread.start()
 
-    def stop_camera(self):
+    def stop_camera(self, *, verify=False):
         self._grab_running = False
+        joined = closed = False
         if self._grab_thread:
             self._grab_thread.join(timeout=1.0)
-            self._grab_thread = None
+            if not verify or not self._grab_thread.is_alive():
+                self._grab_thread = None
+                joined = True
         if self.camera:
-            self._close_camera_object(self.camera)
+            closed = self._close_camera_object(self.camera)
             self.camera = None
-        self._trigger_low()
+        lowered = self._trigger_low()
         worker_active = getattr(self, "_capture_worker_active", None)
         if worker_active is None or not bool(worker_active.is_set()):
             self._clear_capture_performance_traces()
+        if verify:
+            worker = self._capture_worker_thread
+            return (joined and closed and lowered is True and not self._cap_active
+                    and self.camera is None and not self._grab_running and self._grab_thread is None
+                    and not worker_active.is_set() and (worker is None or not worker.is_alive()))
 
     def get_last_capture_result(self) -> dict | None:
         """
@@ -2110,7 +2119,8 @@ class DropletCamera(QObject):
                         current = (edge_timed_out and backend is self._get_current_capture_backend()
                                    and generation is not None and generation == self._capture_generation)
                         self._pickup_trigger_failed(
-                            (request_id, requested_droplet_count, transport_epoch), current)
+                            (request_id, requested_droplet_count, transport_epoch), current,
+                            (self, self.camera, self._grab_thread, backend, generation))
                     self._emit_imaging_ejection_event(
                         ImagingEjectionLifecycle.UNCERTAIN,
                         transport_epoch=transport_epoch,
@@ -3462,6 +3472,7 @@ class _PickupGuard:
         self.calibration_stopped = False
         self.cleanup_frontier = None
         self.cleanup_reports = {}
+        self.camera_stopped = None
 
     def observe_cleanup(self, data, reader, frontier, now_ns):
         """Pair the depth and position reports only at the same idle retirement."""
@@ -3493,7 +3504,7 @@ class _PickupGuard:
         else:
             reports.clear()
 
-    def trigger_failed(self, capture, edge_timed_out):
+    def trigger_failed(self, capture, edge_timed_out, camera_identity):
         # This is the only recovery entry. It runs on the camera worker after
         # trigger-low, before the failure is delivered to the GUI thread.
         with self._failure_lock:
@@ -3505,6 +3516,10 @@ class _PickupGuard:
                                 for close, op in self.shutdown.items()))
             self.failure = self.failure or "Water96 pickup stopped: unacknowledged imager trigger"
             self.failed_at_ns = time.monotonic_ns()
+            if eligible:
+                self.camera_identity = camera_identity
+                # The worker clears its latch before it delivers Qt signals.
+                self.trigger_worker = threading.current_thread()
             self.recovery = "available" if eligible else None
 
     def refuse(self, reason):
@@ -5354,7 +5369,7 @@ class Machine(QObject):
 
     def end_pickup_cleanup(self):
         guard = self._pickup_guard
-        if (guard.recovery != "cleanup" or not self.pickup_cleanup_ready()
+        if (guard.recovery != "cleanup" or not guard.camera_stopped or not self.pickup_cleanup_ready()
                 or not all(guard.balanced(op, close) for close, op in guard.shutdown.items())):
             guard.refuse("incomplete imager cleanup")
             raise RuntimeError(guard.failure)
@@ -5441,6 +5456,7 @@ class Machine(QObject):
             evidence = dict(failure=guard.failure, writes=dict(guard.writes), settled=list(guard.settled))
             if guard.recovery:
                 evidence["recovery"] = guard.recovery
+                evidence["camera_stopped"] = guard.camera_stopped is True
         if guard.calibration is not None:
             evidence["calibration"] = dict(guard.calibration)
         return evidence
@@ -10893,6 +10909,8 @@ class Machine(QObject):
         return
     
     def start_droplet_camera(self):
+        if self._pickup_guard and self._pickup_guard.failure:
+            return self._pickup_guard.refuse("camera restart after pickup failure")
         self.droplet_camera.start_camera()
         return
     
@@ -10959,8 +10977,21 @@ class Machine(QObject):
         }
     
     def stop_droplet_camera(self):
-        self.droplet_camera.stop_camera()
-        return
+        guard = self._pickup_guard
+        camera = self.droplet_camera
+        if not guard or guard.recovery != "cleanup":
+            camera.stop_camera()
+            return
+        # The imager dialog deliberately continues cleanup on exceptions. Keep
+        # deregulation available but never let an unverified close release motion.
+        first = guard.camera_stopped is None
+        guard.camera_stopped = False
+        backend = camera._get_current_capture_backend()
+        identity = (camera, camera.camera, camera._grab_thread, backend, camera._capture_generation)
+        stopped = camera.stop_camera(verify=True)
+        guard.camera_stopped = (first and guard.calibration_stopped and stopped is True
+                                and backend is camera._get_current_capture_backend()
+                                and identity == guard.camera_identity and not guard.trigger_worker.is_alive())
     
     def start_read_camera(self,handler=None,kwargs=None,manual=False):
         return self.add_command_to_queue('START_READ_CAMERA',0,0,0,handler=handler,kwargs=kwargs,manual=manual)
@@ -10972,6 +11003,9 @@ class Machine(QObject):
         return self.droplet_camera.change_exposure_time(exposure_time,handler=handler)
 
     def set_droplet_capture_profile(self, profile_name: str):
+        if self._pickup_guard and self._pickup_guard.recovery:
+            # Restoring the default profile on dialog exit can restart the camera.
+            return self.get_droplet_capture_profile()
         if hasattr(self.droplet_camera, "set_capture_profile"):
             return self.droplet_camera.set_capture_profile(profile_name)
         return "default"
