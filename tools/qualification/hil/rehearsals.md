@@ -20,6 +20,26 @@ preserve the Water credits. An interrupted second pickup or return must keep
 the slot 2 hold even after a queue clear. A completed plan alone cannot
 prove physical return. The attended Water96 actions still allow only slot 1.
 
+For 24 wells, run the [two-pass capture tests](../../../tests/test_two_pass_capture.py)
+with the same memory-only peer.
+
+```powershell
+.\tools\run_worktree_tests.ps1 -PytestArgs @('-q', 'tests/test_two_pass_capture.py')
+```
+
+The test attaches `attach_capture(controller, path, version=2)` before the
+first array and calls `capture.pass_boundary()` after it settles, before
+changing heads or applying the second calibration. After close,
+`replay_two_pass(path, directory)` compares the trace with the saved experiment,
+including plan revisions, both calibrations and the receipt for each credit.
+Expect 24 credits per head and 72 droplets in total. The missing-receipt
+case must leave all first-stock credits intact and block restart.
+
+This trace covers two continuous passes. Use the separate
+[Qt matrix case](../../../docs/sil_virtual_workflow_operator_runbook.md)
+for Stop After Well and Resume. The single-pass Water96 format remains the
+default.
+
 ## Four-well rehearsal
 
 To vary an operator action, start in [test_hil_rack_array.py](../../../tests/test_hil_rack_array.py).

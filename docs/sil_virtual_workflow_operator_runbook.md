@@ -293,7 +293,10 @@ All 24 wells have zero targets and no dispense commands. The plan remains
 active and the recovery check reports `complete` because no drops remain.
 
 Case eight, `two_reagent_second_1_to_2_isolated`, prints reagent 1 in 24
-wells before changing reagent 2 from one to two droplets per well. Inspect
+wells before changing reagent 2 from one to two droplets per well. The
+offscreen Qt journey connects and homes once. It checks the assigned head,
+applies calibration, prints, verifies credits and returns that head for each
+stock. Both returns must succeed before Home Position and Disconnect. Inspect
 `metrics.persistence.values.two_reagent_handoff` alongside
 `dispense_count_evidence` and `two_reagent_isolation`.
 
@@ -303,9 +306,24 @@ wells before changing reagent 2 from one to two droplets per well. Inspect
 | `after_apply` | Reagent 1 retains its assignments, calibration, targets and credits. Each reagent 2 target is two droplets, with zero credited so far. |
 | `second_pass` | The plan is complete. Each well has one droplet credited to reagent 1 and two to reagent 2. Reconcile 48 unique commands and 72 droplets. |
 
-Check the last verified checkpoint on interruption. A correct total alone
-cannot establish which stock received credit. For interrupted rack transfers,
-use the [memory-only two-head rehearsal](../tools/qualification/hil/rehearsals.md#two-head-exchange).
+Run the continuous case with the command below. Add `--resume-second-pass`
+to exercise Stop After Well and Resume during reagent 2. This option applies
+only to this case and is included in its replay command.
+
+```powershell
+.\env\Scripts\python.exe tools\run_virtual_workflow.py --matrix calibration_requantization_v1 --case two_reagent_second_1_to_2_isolated --qt-platform offscreen --speed-multiplier 1000 --timeout-seconds 90
+.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','--run-sil-lifecycle','tests/system/test_two_reagent_interruptions.py')
+```
+
+Check `two_reagent_handoff.pause` for all 24 first-stock credits, partial
+second-stock progress and zero outstanding intents. In the resumed case the
+`execution.intent_durability_exact` assertion retains `second_pass_reissue`.
+It pairs one canceled queued command with its completed replacement after
+the confirmed stop and queue clear. Only 48 commands earn credit.
+
+On interruption, inspect the last verified checkpoint and any rack hold.
+For raw receipt and reopened progress checks, use the separate
+[memory-only two-head rehearsal](../tools/qualification/hil/rehearsals.md#two-head-exchange).
 
 The Milestone 9 closeout baseline at source commit `792a7b0` passed both
 complete matrices and exact replays, visible `10 -> 9` and `10 -> 11` cases
