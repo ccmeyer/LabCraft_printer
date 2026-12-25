@@ -2,6 +2,7 @@
 
 import re
 import time
+from dataclasses import dataclass, replace
 
 from PySide6.QtCore import QEvent, QObject, QTimer, Qt
 from PySide6.QtGui import QInputEvent
@@ -10,13 +11,24 @@ from PySide6.QtWidgets import QDialog, QLabel, QMessageBox, QPushButton, QWidget
 from ExecutionPlanRevision import build_locked_revision
 from MotionPositionContract import canonicalize_position
 from rack_box import VolumeDialog
-from tools.hil_pilot_contract import LC001_UART
+from tools.hil_pilot_contract import IMAGER_TIMEOUT, LC001_UART, NO_MEASUREMENT, PREFLIGHT_REJECTED
 
 
 _RESULT_TIMEOUT_S = 120  # Bound a missing software result. The owner sets the session deadline.
-_TRIGGER_FAILURE = "Water96 pickup stopped: unacknowledged imager trigger"
-_SWEEP_FAILURE = "Water96 pickup stopped: no eligible fresh measurement"
-_PREFLIGHT_FAILURE = "Water96 pickup stopped: array preflight rejected"
+
+
+@dataclass(frozen=True)
+class HeadAssignment:
+    """Identity across plan revisions. Only the accepted volume dialog supplies the fill."""
+    plan_id: str
+    stock_id: str
+    head_id: str
+    slot: int
+    volume_ul: float | None = None
+
+    def evidence(self):
+        # The existing receipt carries stock_id only with the calibration result.
+        return dict(plan_id=self.plan_id, head_id=self.head_id, slot=self.slot, volume_ul=self.volume_ul)
 
 
 def _require(condition, message):
@@ -68,7 +80,7 @@ class _Pickup(QObject):
         self.calibrating = self.applying_calibration = self.advancing = False
         self.awaiting_calibration_lock = False
         self.dialog = self.problem = self.plan = self.epoch = None
-        self.volume = self.session = None
+        self.assignment = self.session = None
         self.volume_requested = self.custody = False
         self.timer = QTimer(self)
         self.steps = self.run()
@@ -141,7 +153,10 @@ class _Pickup(QObject):
 
     def volume_prompt(self, dialog):
         # Keep the normal Edit Volume action and its model update. Never reuse a preset fill.
-        dialog.accepted.connect(lambda: setattr(self, "volume", dialog.get_volume()))
+        def observe_volume():
+            self.assignment = replace(self.assignment, volume_ul=dialog.get_volume())
+
+        dialog.accepted.connect(observe_volume)
         if self.calibration:
             # Only the calibration fixture explicitly specifies 200 µL.
             def submit():
@@ -226,7 +241,7 @@ class _Pickup(QObject):
             # The trigger timeout is asynchronous. The two terminal pre-print
             # failures enter explicitly at their decision point.
             if (self.printing and self.imaging and self.recovery is None
-                    and guard.get("recovery") == "available" and failure == _TRIGGER_FAILURE):
+                    and guard.get("recovery") == "available" and failure == IMAGER_TIMEOUT):
                 self.accept_recovery(failure)
             if self.recovery:
                 _require(failure == self.recovery_failure and guard.get("recovery") == self.recovery,
@@ -259,6 +274,9 @@ class _Pickup(QObject):
                      and self.model.get_motion_trust_epoch() == self.epoch, "Lost Home")
         if self.plan:
             current = self.experiment.get_execution_plan_snapshot()
+            assignment = self.assignment
+            _require(assignment.slot == 1 and self.slot.number == assignment.slot - 1
+                     and self.rack.slots[self.slot.number] is self.slot, "Water96 slot assignment changed")
             # A real result-producing sweep durably locks the design before Apply.
             if self.awaiting_calibration_lock and current is not self.plan:
                 _require(self.calibrating and self.plan is self.original_plan and current
@@ -269,17 +287,16 @@ class _Pickup(QObject):
                 self.awaiting_calibration_lock = False
             _require(self.view.model.experiment_model is self.experiment
                      and (current is self.plan or (self.calibrating and self.applying_calibration))
-                     and current and current.plan_id == self.original_plan.plan_id
+                     and current and current.plan_id == assignment.plan_id
                      and len(current.stocks) == 1
-                     and current.stocks[0].stock_id == self.original_plan.stocks[0].stock_id
-                     and current.stocks[0].printer_head_id in (None, self.head_id)
+                     and current.stocks[0].stock_id == assignment.stock_id
+                     and current.stocks[0].printer_head_id in (None, assignment.head_id)
                      and self.view.model.rack_model is self.rack
-                     and self.rack.slots[0] is self.slot
-                     and self.head.printer_head_id == self.head_id
-                     and self.head.get_stock_id() == self.plan.stocks[0].stock_id
+                     and self.head.printer_head_id == assignment.head_id
+                     and self.head.get_stock_id() == assignment.stock_id
                      and (self.slot.printer_head is self.head or self.rack.gripper_printer_head is self.head)
-                     and (self.volume is None or self.head.get_current_volume() == self.volume),
-                     "Water96 plan, head or volume changed")
+                     and (assignment.volume_ul is None or self.head.get_current_volume() == assignment.volume_ul),
+                     "Water96 plan, stock, head or volume changed")
 
     def click(self, button, text, action=None):
         self.check()
@@ -324,7 +341,7 @@ class _Pickup(QObject):
         _require(self.slot.printer_head is (None if loaded else self.head)
                  and self.slot.locked == loaded
                  and self.rack.gripper_printer_head is (self.head if loaded else None)
-                 and self.rack.gripper_slot_number == (0 if loaded else None),
+                 and self.rack.gripper_slot_number == (self.assignment.slot - 1 if loaded else None),
                  "Slot 1 and gripper disagree")
 
     def withdrawn(self, loaded):
@@ -359,7 +376,7 @@ class _Pickup(QObject):
                  f"{label} unverified after movement")
         return dict(target_xyz=target, reported_xyz=reported)
 
-    def calibrate(self, evidence):
+    def calibrate(self, assignment):
         from tools.qualification.hil.water96_calibration import calibrate_head
 
         self.calibrating = True
@@ -370,11 +387,12 @@ class _Pickup(QObject):
                 _require(self.recovery == "cleanup" and measured is None, "Imager cleanup incomplete")
                 return
             _require(not self.applying_calibration and self.plan is not self.original_plan
-                     and self.plan.stocks[0].printer_head_id == self.head_id
+                     and self.plan.stocks[0].printer_head_id == assignment.head_id
+                     and measured["stock_id"] == assignment.stock_id
                      and self.plan.stocks[0].calibration_record_key,
                      "Calibration not applied to the loaded Water head")
             yield from self.wait(lambda: self.withdrawn(True), "calibrated return readiness")
-            self.record("calibrated", **evidence, **measured)
+            self.record("calibrated", **assignment.evidence(), **measured)
             yield
             yield from self.wait(lambda: self.withdrawn(True), "verified calibrated pickup")
         finally:
@@ -395,10 +413,10 @@ class _Pickup(QObject):
                  and self.model.regulating_print_pressure and self.model.regulating_refuel_pressure,
                  "Expected a settled attended pre-print failure")
         if code == "invalid_measurement":
-            failure = _SWEEP_FAILURE
+            failure = NO_MEASUREMENT
             confirmed = self.machine.fail_pickup_sweep(self.controller, sweep_rejection)
         else:
-            failure = _PREFLIGHT_FAILURE
+            failure = PREFLIGHT_REJECTED
             confirmed = self.machine.fail_pickup_preflight(self.controller)
         _require(confirmed == code, "Pre-print failure changed")
         self.accept_recovery(failure, reason_code=code)
@@ -410,7 +428,7 @@ class _Pickup(QObject):
         _require(plan == self.plan and plan.state.value == "active"
                  and checkpoint.state == "clean" and not checkpoint.intents
                  and not checkpoint.last_dispense and not checkpoint.reviews
-                 and all(progress[w.well_id]["reagents"][plan.stocks[0].stock_id]["added_droplets"] == 0
+                 and all(progress[w.well_id]["reagents"][self.assignment.stock_id]["added_droplets"] == 0
                          for w in plan.wells), "Water96 plan or print progress changed")
 
     def begin_cleanup(self):
@@ -437,9 +455,9 @@ class _Pickup(QObject):
         yield
         yield from self.wait(lambda: self.withdrawn(True), "post-failure return readiness")
         description = {
-            _TRIGGER_FAILURE: "Imager trigger unacknowledged. Ejection is uncertain.",
-            _SWEEP_FAILURE: "The completed sweep produced no usable measurement.",
-            _PREFLIGHT_FAILURE: "Print settings did not match the applied calibration.",
+            IMAGER_TIMEOUT: "Imager trigger unacknowledged. Ejection is uncertain.",
+            NO_MEASUREMENT: "The completed sweep produced no usable measurement.",
+            PREFLIGHT_REJECTED: "Print settings did not match the applied calibration.",
         }[self.recovery_failure]
         yield from self.observe("Water96 · Pre-print failure", f"{description} No array will print. "
                                 "Is the Water head secure, slot 1 empty and the return route clear? "
@@ -492,24 +510,20 @@ class _Pickup(QObject):
         _require(self.head and not self.slot.confirmed and self.head.printer_head_id
                  and self.plan.stocks[0].printer_head_id in (None, self.head.printer_head_id),
                  "Expected Water in slot 1")
-        self.head_id = self.head.printer_head_id
+        self.assignment = HeadAssignment(plan_id=self.plan.plan_id, stock_id=self.plan.stocks[0].stock_id,
+                                         head_id=self.head.printer_head_id, slot=1)
         self.check()
         self.inventory(False)
-        _, label, slot_button, _ = self.view.rack_box.slot_widgets[0]
+        label = self.view.rack_box.slot_widgets[self.assignment.slot - 1][1]
         _require(label.isEnabled() and label.isVisible(), "Volume unavailable")
         self.volume_requested = True
         label.doubleClicked.emit()
         self.check()
-        _require(self.volume and self.volume > 0, "Home observation or volume missing")
+        volume = self.assignment.volume_ul
+        _require(volume and volume > 0, "Home observation or volume missing")
         if self.calibration:
-            _require(self.volume == 200.0, "Expected the 200 µL Water fixture")
-        evidence = dict(plan_id=self.plan.plan_id, head_id=self.head_id, slot=1, volume_ul=self.volume)
-        self.record("prepared", **evidence)
-        self.click(slot_button, "Confirm")
-        _require(self.slot.confirmed, "Slot confirmation failed")
-        yield from self.wait(self.idle, "rack readiness")
-        self.inventory(False)
-        return slot_button, evidence
+            _require(volume == 200.0, "Expected the 200 µL Water fixture")
+        return self.assignment
 
     def request_pickup(self, slot_button):
         _require(not getattr(self.controller, "last_rack_refusal", None), "Prior rack refusal")
@@ -532,9 +546,12 @@ class _Pickup(QObject):
             return False
         return True
 
-    def run(self):
-        yield from self.connect_and_home()
-        slot_button, evidence = yield from self.prepare()
+    def load_head(self, slot_button, evidence):
+        self.record("prepared", **evidence)
+        self.click(slot_button, "Confirm")
+        _require(self.slot.confirmed, "Slot confirmation failed")
+        yield from self.wait(self.idle, "rack readiness")
+        self.inventory(False)
         self.custody = True
         self.connect_button.setEnabled(False)
         # Journal writes can leave serial callbacks queued on the Qt thread.
@@ -544,9 +561,12 @@ class _Pickup(QObject):
         yield from self.wait(self.idle, "pickup readiness")
         self.inventory(False)
         if not self.request_pickup(slot_button):
-            return "refused"
-
+            return False
         yield from self.wait(lambda: self.withdrawn(True), "pickup withdrawal")
+        return True
+
+    def verify_pickup(self, evidence):
+        array = None
         prompt = "Is the Water head securely held and clear of the empty slot 1? "
         operation = "calibration and the return" if self.calibration else "the return"
         if self.printing:
@@ -562,19 +582,9 @@ class _Pickup(QObject):
         self.record("held", **evidence)
         yield
         yield from self.wait(lambda: self.withdrawn(True), "verified pickup before return")
-        if self.calibration:
-            yield from self.calibrate(evidence)
-        if self.printing and not self.recovery:
-            self.array = array
-            try:
-                yield from array.run(evidence)
-            finally:
-                self.array = None
-        if self.recovery:
-            yield from self.inspect_failed_return(evidence, array)
-        elif self.printing:
-            yield
-            yield from self.wait(lambda: self.withdrawn(True), "printed head return readiness")
+        return array
+
+    def return_head(self, slot_button, evidence):
         self.click(slot_button, "Unload", "unload")
         yield from self.wait(lambda: self.withdrawn(False), "return withdrawal")
         if self.recovery:
@@ -588,10 +598,44 @@ class _Pickup(QObject):
         self.record("returned", **evidence)
         if self.recovery:
             self.verify_unprinted()
+
+    def run_head(self, assignment):
+        """One admitted assignment, from confirmation through inspected same-slot return."""
+        _require(assignment == self.assignment and type(assignment.slot) is int and assignment.slot == 1
+                 and assignment.volume_ul is not None and not self.slot.confirmed and not self.custody,
+                 "Water96 head assignment changed or already used")
+        self.check()
+        self.inventory(False)
+        slot_button = self.view.rack_box.slot_widgets[assignment.slot - 1][2]
+        evidence = assignment.evidence()
+        if not (yield from self.load_head(slot_button, evidence)):
+            return False
+        array = yield from self.verify_pickup(evidence)
+        if self.calibration:
+            yield from self.calibrate(assignment)
+        if array and not self.recovery:
+            self.array = array
+            try:
+                yield from array.run(evidence)
+            finally:
+                self.array = None
+        if self.recovery:
+            yield from self.inspect_failed_return(evidence, array)
+        elif array:
+            yield
+            yield from self.wait(lambda: self.withdrawn(True), "printed head return readiness")
+        yield from self.return_head(slot_button, evidence)
+        return True
+
+    def run(self):
+        yield from self.connect_and_home()
+        assignment = yield from self.prepare()
+        if not (yield from self.run_head(assignment)):
+            return "refused"
         if self.calibration:
             yield
             endpoint = yield from self.move_to("home")
-            self.record("parked", **evidence, **endpoint)
+            self.record("parked", **assignment.evidence(), **endpoint)
             yield
             yield from self.wait(lambda: self.withdrawn(False), "parked shutdown readiness")
         self.custody = False

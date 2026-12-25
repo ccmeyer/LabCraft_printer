@@ -164,7 +164,8 @@ def calibrate_head(session):
 
     session.check()
     session.inventory(True)
-    _require(session.calibration and session.volume == 200 and not session.plan.stocks[0].calibration_record_key,
+    assignment = session.assignment
+    _require(session.calibration and assignment.volume_ul == 200 and not session.plan.stocks[0].calibration_record_key,
              "Expected an uncalibrated 200 µL Water96 fixture")
     yield from session.move_to("camera")
     box = session.view.pressure_box
@@ -350,7 +351,7 @@ def calibrate_head(session):
         yield from session.wait(lambda: dialog.bridge_apply_btn.isEnabled(), "Apply calibration")
         preview = dialog._bridge_preview_payload
         _require(preview and preview["source_row_fingerprint"] == dialog._summary_row_fingerprint(row)
-                 and preview["factor_name"] == "Water" and preview["stock_id"] == session.head.get_stock_id()
+                 and preview["factor_name"] == "Water" and preview["stock_id"] == assignment.stock_id
                  and preview["applied_printing_mode"] == "droplet" and preview["n_stocks"] == 1
                  and preview["new_droplet_nL"] == row["mean_nL"],
                  "Water96 calibration preview changed or needs review")
@@ -368,8 +369,8 @@ def calibrate_head(session):
                                 and session.model.get_print_pulse_width() == row["pw_us"]
                                 and session.machine.convert_to_raw_pressure(session.model.get_target_print_pressure())
                                 == session.machine.convert_to_raw_pressure(row["pressure_psi"]), "applied settings")
-        result = verify_saved(session.experiment.experiment_dir_path, session.plan.plan_id,
-                              session.head_id, session.volume, selected=row)
+        result = verify_saved(session.experiment.experiment_dir_path, assignment.plan_id,
+                              assignment.head_id, assignment.volume_ul, selected=row)
         _require(result["measured_nl"] == row["mean_nL"]
                  and result["effective_nl"] == session.plan.stocks[0].effective_volume_nL,
                  "Applied measurement differs from selection")

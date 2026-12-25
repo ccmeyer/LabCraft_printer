@@ -15,7 +15,7 @@ from tools.qualification.hil.water96_calibration import (
     _capture_sweep, _fresh_row, _save_image, calibrate_head, verify_saved,
 )
 from tools.qualification.hil.water96_design import install_water96
-from tools.qualification.hil.water96_pickup import _Pickup
+from tools.qualification.hil.water96_pickup import HeadAssignment, _Pickup
 from tools.virtual_workflows.page_drivers import RackDriver
 
 
@@ -48,11 +48,11 @@ def test_calibrate_held_head(rack_app, qtbot):
 
     owner = ImagerSession(context.app, context, setup, lambda: False, None)
     owner.calibrating = owner.calibration = True
-    owner.volume = 200
     owner.slot = owner.rack.slots[0]
     owner.head = owner.rack.gripper_printer_head
-    owner.head_id = owner.head.printer_head_id
     original = owner.plan = owner.original_plan = owner.experiment.get_execution_plan_snapshot()
+    owner.assignment = HeadAssignment(original.plan_id, original.stocks[0].stock_id,
+                                      owner.head.printer_head_id, slot=1, volume_ul=200)
     owner.epoch = owner.model.get_motion_trust_epoch()
     seen = []
     view.pressure_box.calibrate_pressure_button.pressed.connect(lambda: seen.append("open"))
@@ -75,13 +75,13 @@ def test_calibrate_held_head(rack_app, qtbot):
     assert owner.plan.plan_id == original.plan_id and owner.plan is not original
     assert not owner.model.regulating_print_pressure and not owner.model.regulating_refuel_pressure
     directory = owner.experiment.experiment_dir_path
-    measured = verify_saved(directory, original.plan_id, owner.head_id, 200)
+    measured = verify_saved(directory, original.plan_id, owner.assignment.head_id, 200)
     assert dict(measured, simulated=True, image_sha256=None) == result
     assert measured["drops_per_well"] == round(90 / measured["effective_nl"])
     with pytest.raises(ValueError, match="head"):
         verify_saved(directory, original.plan_id, "unexpected", 200)
     with pytest.raises(ValueError, match="fixture volume"):
-        verify_saved(directory, original.plan_id, owner.head_id, 1)
+        verify_saved(directory, original.plan_id, owner.assignment.head_id, 1)
 
 
 def test_characterization_evidence_is_fresh_and_matches_pressure(qapp, tmp_path, monkeypatch):

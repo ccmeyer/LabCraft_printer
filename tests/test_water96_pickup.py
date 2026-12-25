@@ -1,6 +1,7 @@
 """Drive the admitted pickup workflow in the isolated Qt app."""
 
 import sys
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -59,7 +60,7 @@ def _guarded_controls(ctx, qtbot, actions, fault):
 @pytest.mark.sil_lifecycle
 @pytest.mark.parametrize("stop", [
     None, "before load", "before return", "before disconnect", "revoked", "refused",
-    "unexpected dialog", "changed head", "evidence failure", "gripper prompt",
+    "unexpected dialog", "changed head", "changed slot", "changed stock", "evidence failure", "gripper prompt",
     "guarded", "no withdrawal", "wrong port", "stale Home", "expired",
 ])
 def test_attended_pickup_uses_app_controls(rack_app, qtbot, monkeypatch, stop):
@@ -111,6 +112,10 @@ def test_attended_pickup_uses_app_controls(rack_app, qtbot, monkeypatch, stop):
         if stage == "pickup_requested" and stop == "evidence failure":
             raise OSError("Could not reserve transfer")
         stages.append((stage, evidence))
+        if stage == "prepared" and stop == "changed slot":
+            model.rack_model.slots[0].number = 1
+        if stage == "prepared" and stop == "changed stock":
+            model.rack_model.slots[0].printer_head.stock_solution = None
         if stage == "pickup_requested" and stop == "refused":
             # A new rejection at actual admission, after the pre-click checks.
             view.rack_box.slot_widgets[0][2].pressed.connect(
@@ -208,6 +213,10 @@ def test_attended_pickup_uses_app_controls(rack_app, qtbot, monkeypatch, stop):
         assert stages[-1][0] == "failed" and not closed
         if stop == "before load":
             assert not rack.slots[0].confirmed and rack.gripper_printer_head is None
+        elif stop in ("changed slot", "changed stock"):
+            reason = "slot assignment" if stop == "changed slot" else "plan, stock, head or volume"
+            assert reason in stages[-1][1]["reason"] and len(pressed) == 4
+            assert not rack.slots[0].confirmed and rack.gripper_printer_head is None
         elif stop == "evidence failure":
             assert pressed[4:] == ["Confirm"] and rack.gripper_printer_head is None
         elif stop == "before disconnect":
@@ -235,7 +244,56 @@ def test_attended_pickup_uses_app_controls(rack_app, qtbot, monkeypatch, stop):
 
 
 @pytest.mark.sil_lifecycle
-@pytest.mark.parametrize("fault", [None, "changed head", "wrong lock", "unsafe return", "park refused", "stale park"])
+@pytest.mark.parametrize("mode, change", [
+    ("pickup", dict(head_id="other")),
+    ("calibration", dict(stock_id="other")),
+    ("print", dict(slot=2)),
+    ("print", dict(plan_id="other")),
+    ("pickup", dict(volume_ul=200.0)),
+])
+def test_head_assignment_mismatch_before_confirm(rack_app, qtbot, monkeypatch, mode, change):
+    ctx, controls, errors = rack_app
+    controls.disconnect()
+    setup = install_water96(ctx.view)
+    stages, pressed = [], []
+    slot_button = ctx.view.rack_box.slot_widgets[0][2]
+    slot_button.pressed.connect(lambda: pressed.append(slot_button.text()))
+    prepare = water96_pickup._Pickup.prepare
+
+    def mismatch(session):
+        # Hand the real per-head operation an assignment different from the observed one.
+        observed = yield from prepare(session)
+        return replace(observed, **change)
+
+    def operator():
+        dialog = ctx.app.activeModalWidget()
+        if isinstance(dialog, VolumeDialog):
+            dialog.volume_spinbox.setValue(24.25)
+            next(b for b in dialog.findChildren(QPushButton) if b.text() == "Update volume").click()
+
+    monkeypatch.setattr(water96_pickup._Pickup, "prepare", mismatch)
+    timer = QTimer()
+    if mode == "pickup":
+        timer.timeout.connect(operator)
+        timer.start(10)
+    try:
+        session = water96_pickup.install_pickup(
+            ctx.app, ctx, setup, lambda: False, lambda stage, **data: stages.append((stage, data)),
+            calibration=mode != "pickup", printing=mode == "print")
+        qtbot.waitUntil(lambda: not session.timer.isActive(), timeout=10000)
+    finally:
+        timer.stop()
+    assert not errors and not pressed
+    assert [stage for stage, _ in stages] == ["homed", "failed"]
+    assert "assignment" in stages[-1][1]["reason"]
+    rack = ctx.model.rack_model
+    assert not rack.slots[0].confirmed and rack.gripper_printer_head is None
+    assert rack.slots[0].printer_head.get_current_volume() == (24.25 if mode == "pickup" else 200.0)
+
+
+@pytest.mark.sil_lifecycle
+@pytest.mark.parametrize("fault", [None, "changed head", "wrong stock", "wrong lock", "unsafe return",
+                                   "park refused", "stale park"])
 def test_calibration_uses_supplied_volume_and_parks_after_verified_return(rack_app, qtbot, monkeypatch, fault):
     """Isolate the two saved moves and custody decisions from camera processing."""
     from tests.test_execution_two_stock_workflow import _apply
@@ -252,7 +310,7 @@ def test_calibration_uses_supplied_volume_and_parks_after_verified_return(rack_a
         button.pressed.connect(lambda b=button: pressed.append(b.text()))
 
     def calibrate_head(session):
-        assert session.calibration and session.volume == session.head.get_current_volume() == 200.0
+        assert session.calibration and session.assignment.volume_ul == session.head.get_current_volume() == 200.0
         camera = canonicalize_position(session.model.get_current_position_dict_capital(),
                                        model.location_model.get_location_dict("camera"))["canonical_position"]
         yield from session.move_to("camera")
@@ -292,7 +350,8 @@ def test_calibration_uses_supplied_volume_and_parks_after_verified_return(rack_a
         yield
         session.plan = session.experiment.get_execution_plan_snapshot()
         session.applying_calibration = False
-        return dict(measured_nl=10.0, drops_per_well=9)
+        stock_id = "other" if fault == "wrong stock" else session.head.get_stock_id()
+        return dict(stock_id=stock_id, measured_nl=10.0, drops_per_well=9)
 
     monkeypatch.setitem(sys.modules, "tools.qualification.hil.water96_calibration",
                         SimpleNamespace(calibrate_head=calibrate_head))
@@ -338,10 +397,12 @@ def test_calibration_uses_supplied_volume_and_parks_after_verified_return(rack_a
             assert actions[-1] == "park" and "Home Position unverified" in stages["failed"]["reason"]
             return
         assert "park" not in actions
-        if fault in ("changed head", "wrong lock"):
+        if fault in ("changed head", "wrong stock", "wrong lock"):
             assert "unload" not in actions and "calibrated" not in stages
             if fault == "changed head":
                 assert cleanup == ["failed", QMessageBox.Ok]
+            if fault == "wrong stock":
+                assert "Calibration not applied" in stages["failed"]["reason"]
             if fault == "wrong lock":
                 assert "Unexpected calibration lock" in stages["failed"]["reason"]
         elif fault == "unsafe return":
@@ -356,7 +417,8 @@ def test_calibration_uses_supplied_volume_and_parks_after_verified_return(rack_a
     assert [stage for stage, _ in records] == [
         "homed", "prepared", "pickup_requested", "held", "calibrated", "returned", "parked", "complete",
     ]
-    assert stages["calibrated"] == dict(stages["prepared"], measured_nl=10.0, drops_per_well=9)
+    stock_id = model.rack_model.slots[0].printer_head.get_stock_id()
+    assert stages["calibrated"] == dict(stages["prepared"], stock_id=stock_id, measured_nl=10.0, drops_per_well=9)
     assert stages["returned"] == stages["prepared"]
     target = model.location_model.get_location_dict("home")
     assert stages["parked"] == dict(stages["prepared"], target_xyz=target, reported_xyz=target)
