@@ -2378,10 +2378,10 @@ class DropletCamera(QObject):
                 last_reason = res.get("reason", "unknown")
                 if last_reason == "stale_backend":
                     raise StaleCaptureBackend(str(res.get("error") or "stale_backend"))
-                if last_reason == "edge_timeout" and getattr(self, "_pickup_trigger", None):
+                if last_reason in ("edge_timeout", "edge_wait_error") and getattr(self, "_pickup_trigger", None):
                     # The guarded trigger may have ejected. Preserve this attempt's
-                    # uncertain result instead of entering another GPIO attempt.
-                    raise RuntimeError("Unacknowledged imager trigger (edge_timeout)")
+                    # uncertain result before another drain can consume a late edge.
+                    raise RuntimeError(f"Unacknowledged imager trigger ({last_reason})")
                 self._print_capture_debug(
                     f"[Retry] attempt {i+1}/{attempts} result reason={last_reason} "
                     f"mean={res.get('mean')} thr={res.get('threshold')}"
