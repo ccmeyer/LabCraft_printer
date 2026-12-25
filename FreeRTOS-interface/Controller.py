@@ -202,7 +202,7 @@ class _PendingArrayStart:
     dock_reasons: list
     generation: int
     rejection_ns: int | None
-    idle_ns: int
+    received_through_ns: int
     started: float
     deadline: float
     blocker: str
@@ -12048,15 +12048,18 @@ class Controller(QObject):
             if not (state["buffered_bytes"] or state["read_backlog"] or state["decoding"]
                     or state["processed_count"] < state["frame_count"]):
                 return "refuse"
+            # Qt may still be delivering a depth report received *before*
+            # the fragment. Compare receive times, not callback order.
+            received_through = max(board._idle_dispense_at_ns, state["monotonic_ns"], state["last_raw_ns"] or 0)
             pending = _PendingArrayStart(
                 board, guard, guard.array, self.model.rack_model.get_gripper_printer_head(),
                 mm.get_motion_trust_epoch(), self.get_evap_plate_dock_check_context("start")["reasons"],
-                state["generation"], state["last_rejection_ns"], board._idle_dispense_at_ns,
+                state["generation"], state["last_rejection_ns"], received_through,
                 now, now + board._mcu_response_timeout_ms / 1000, self._last_array_recovery_blocker,
             )
         elif (pending.generation != state["generation"] or pending.rejection_ns != state["last_rejection_ns"]):
             return "refuse"
-        elif ready and board._idle_dispense_at_ns > pending.idle_ns:
+        elif ready and board._idle_dispense_at_ns > pending.received_through_ns:
             return "ready"
         self._pending_array_start = pending
         self._start_wait_count += 1
