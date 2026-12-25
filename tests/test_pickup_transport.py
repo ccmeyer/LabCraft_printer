@@ -9,7 +9,8 @@ import pytest
 import Machine_FreeRTOS as mfr
 from test_machine_reset_report import _benign_startup_report
 from test_rack_transfers import launch, machine, rig
-from test_regulator_motion_recovery import _terminal
+from test_regulator_motion_recovery import _outcome, _terminal
+from test_recovery_reader_boundaries import _connect_fake_reader, _status, _frame, _tlv
 from rack_transfer_helpers import PARK, CAMERA
 from test_droplet_camera_trigger_cleanup import (
     _make_async_camera, _EdgeNoStaleThenFired, _EdgeNeverReady, _EdgeRaisesOnConsume,
@@ -35,6 +36,27 @@ def home(t):
     t.drain()
 
 
+def split_status(t, request):
+    """Feed the two Comm.cpp chunks through the existing memory-only UART."""
+    deliver = _connect_fake_reader(t.b)
+    request.addfinalizer(t.b._cancel_pending_acks)
+    t.s = t.b.ser
+
+    def status(seq, raw=None, *, print_active=0, refuel_active=0, chunks=(0, 1), session=123):
+        assert raw is None
+        for chunk in chunks:
+            frame = _status(_outcome(session=session, seq=seq), chunk, completed=seq, receipt_field=b"",
+                            position=tuple(t.pos[k] for k in "XYZ"))
+            if chunk == 1:
+                tags = mfr.parse_tlvs(frame[3:-2])
+                tags[mfr.TAG_ACTIVE_P] = print_active.to_bytes(2, "little")
+                tags[mfr.TAG_ACTIVE_R] = refuel_active.to_bytes(2, "little")
+                frame = _frame(frame[2:3] + b"".join(_tlv(k, v) for k, v in tags.items()))
+            assert deliver(frame) == 0
+
+    t.status = status
+
+
 @pytest.fixture
 def at_imager(rig, monkeypatch, request):
     t = rig
@@ -45,6 +67,8 @@ def at_imager(rig, monkeypatch, request):
     b.droplet_camera.capture_with_retry_async = Mock(return_value=True)
     b.restrict_to_pickup(lambda: t.revoked, calibration=True, printing=getattr(request, "param", False))
     b.ser, b._transport_ready = t.s, True
+    if getattr(request, "param", False):
+        split_status(t, request)
     monkeypatch.setattr(mfr.secrets, "randbits", lambda bits: 123)
     b.command_queue.clear_queue(reset_counter=True)
     t.last = 0
@@ -184,10 +208,13 @@ def test_missing_edge_protective_cleanup_unload_park(at_imager):
     t.drain()
     assert [mfr.CMD_NAME_BY_CODE[f[2]].upper() for f in t.s.writes[before:]] == [
         "STOP_READ_CAMERA", "DISABLE_PRINT_PROFILE", "DEREGULATE_PRESSURE_P", "DEREGULATE_PRESSURE_R"]
-    assert not b.pickup_cleanup_ready()  # missing channel status
-    t.status(t.last, print_active=0, refuel_active=1)
+    t.status(t.last, chunks=(1,), refuel_active=1)
     assert not b.pickup_cleanup_ready()
-    t.status(t.last, print_active=0, refuel_active=0)
+    t.status(t.last, chunks=(0,))
+    assert not b.pickup_cleanup_ready()
+    t.status(t.last, chunks=(1,), session=124)
+    assert not b.pickup_cleanup_ready()
+    t.status(t.last, chunks=(1,))
     assert b.pickup_cleanup_ready()
     b.end_pickup_cleanup()
     assert b.pickup_evidence()["recovery"] == "unload"
@@ -218,6 +245,62 @@ def test_missing_edge_protective_cleanup_unload_park(at_imager):
     for code in (mfr.BYE_ACK, mfr.BYE_DONE):
         b._on_any_ack(dict(ack_cmd=code, seq32=b._goodbye_seq32))
     assert b.ser is None and b.pickup_evidence()["recovery"] == "done"
+
+
+@pytest.mark.parametrize("at_imager", [True], indirect=True)
+@pytest.mark.parametrize("change", ["retirement", "age", "reader"])
+def test_cleanup_requires_matching_fresh_split_status(at_imager, change, monkeypatch):
+    t = at_imager
+    b = t.b
+    missing_edge(t)
+    t.status(t.last)
+    b.begin_pickup_cleanup()
+    stop_sweep(t)
+    assert b.stop_read_camera() and b.disable_print_profile()
+    assert b.deregulate_print_pressure() and b.deregulate_refuel_pressure()
+    t.drain()
+    assert b.pickup_cleanup_ready()
+    if change == "reader":
+        b.reader = mfr.SerialReader(b.ser)
+        assert not b.pickup_cleanup_ready() and not b.pickup_evidence().get("recovery")
+        return
+    if change == "retirement":
+        t.status(t.last - 1, chunks=(1,))
+    else:
+        later = mfr.time.monotonic_ns() + b._mcu_response_timeout_ms * 1_000_000 + 1
+        monkeypatch.setattr(mfr.time, "monotonic_ns", lambda: later)
+    t.status(t.last, chunks=(0,))
+    assert b.rack_idle() and not b.pickup_cleanup_ready()
+    t.status(t.last, chunks=(1,))
+    assert b.pickup_cleanup_ready()
+
+
+@pytest.mark.parametrize("at_imager", [True], indirect=True)
+@pytest.mark.parametrize("fault", ["low", "backend", "generation"])
+def test_gpio_fault_or_superseded_edge_wait_cannot_recover(at_imager, fault):
+    t = at_imager
+    start_capture(t)
+    camera = t.b.droplet_camera
+    backend = camera._capture_backend
+    backend.edge_line = _EdgeNeverReady()
+    if fault == "low":
+        backend.trigger_low = Mock(side_effect=OSError("low failed"))
+    else:
+        record = camera._set_capture_failure_result
+        def supersede(*args, **kwargs):
+            record(*args, **kwargs)
+            if fault == "generation":
+                camera._capture_generation += 1
+            else:
+                camera._capture_backend = None
+        camera._set_capture_failure_result = supersede
+    kwargs = dict(camera.capture_with_retry_async.call_args.kwargs)
+    kwargs.pop("capture_context")
+    with pytest.raises((OSError, RuntimeError), match="low failed|edge_timeout"):
+        camera.capture_with_retry_sync(**kwargs, generation=camera._capture_generation)
+    assert backend.trigger_line.values.count(1) == 1
+    assert "unacknowledged" in t.b.pickup_evidence()["failure"]
+    assert not t.b.pickup_evidence().get("recovery")
 
 
 @pytest.mark.parametrize("at_imager,edge", [(False, _EdgeNeverReady), (True, _EdgeRaisesOnConsume)],
@@ -327,7 +410,7 @@ def test_cleanup_does_not_authorize_motion(at_imager, attempt):
     if attempt == "expired status":
         b._idle_dispense_at_ns = 0
     elif attempt == "re-regulated":
-        t.status(t.last, print_active=1, refuel_active=1)
+        t.status(t.last, chunks=(1,), print_active=1)
         t.status(t.last, print_active=0, refuel_active=0)
     elif attempt in ("arbitrary move", "wrong destination"):
         b.pickup_recovery_click("unload", t.click)
