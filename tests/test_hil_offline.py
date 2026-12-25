@@ -61,6 +61,71 @@ def test_application_and_replay(captures, name, stages, commands):
         assert result["observed"]["perf"]["adjacent"]["count"] == 399
 
 
+@pytest.mark.parametrize("name", cases.CASES)
+def test_interruption_cancels_remaining_recipe(qapp, tmp_path, monkeypatch, name):
+    """Every pressure recipe must handle a fault at the first powered stage."""
+    from tests.fakes import pressure_board as peer
+
+    case = cases.CASES[name]
+    stages = case.plan().stages
+    stop = next((i for i, stage in enumerate(stages) if stage.operation == "enable_regulation"), 0)
+    expected = [peer.mcu.CMD_MAP[key] for stage in stages[:stop + 1] for key, *_ in stage.expected.commands]
+    board = peer.PressureBoard()
+    status = board.status
+
+    def unexpected_pause(half):
+        if len(board.sent) == len(expected) + 1:
+            board.paused = True
+        return status(half)
+
+    monkeypatch.setattr(board, "status", unexpected_pause)
+    monkeypatch.setattr(peer, "PressureBoard", lambda: board)
+    with pytest.raises(ValueError, match="Unhealthy transport") as failure:
+        simulate(case, tmp_path)
+    assert board.sent == [peer.mcu.HELLO, *expected, peer.mcu.GOODBYE] and not board.is_open
+    path = tmp_path / "incomplete.json"
+    original = path.read_bytes()
+    result = replay(case, tmp_path)
+    assert result["status"] == "failed" and result["authority"] == "offline only"
+    assert result["diagnostic"] == dict(operation=stages[stop].expected.name, primary_failure=str(failure.value),
+                                        cleanup="shutdown_acknowledged")
+    assert result["inputs"][path.name] == hashlib.sha256(original).hexdigest()
+    assert path.read_bytes() == original and not (tmp_path / "simulation.json").exists()
+    for fault in ("missing", "mismatch", "extra"):
+        saved = json.loads(original)
+        events = saved["events"]
+        done = next(e for e in events if e["kind"] == "BYE_DONE")
+        if fault == "missing":
+            events.remove(done)
+        elif fault == "mismatch":
+            done["seq"] += 1
+        else:
+            events.append(dict(events[0]))
+        path.write_text(json.dumps(saved))
+        changed = replay(case, tmp_path)
+        assert changed["status"] == "failed" and changed["diagnostic"]["cleanup"] == "unverified"
+        assert changed["diagnostic"]["primary_failure"] == str(failure.value)
+    path.write_bytes(original)
+    (tmp_path / "simulation.json").write_bytes(original)
+    assert "Mixed incomplete" in replay(case, tmp_path)["error"]
+
+
+def test_failed_simulation_cli_keeps_primary_failure(qapp, tmp_path, monkeypatch, capsys):
+    from tests.fakes import pressure_board as peer
+    from tools.qualification.hil import __main__ as cli
+
+    board = peer.PressureBoard(fault="drift")
+    monkeypatch.setattr(peer, "PressureBoard", lambda: board)
+    monkeypatch.setattr(cli.tempfile, "mkdtemp", lambda **kw: str(tmp_path))
+    monkeypatch.setattr(sys, "argv", ["hil", "simulate", "startup"])
+    capsys.readouterr()
+    assert cli.main() == 1
+    result = json.loads(capsys.readouterr().out)
+    saved = json.loads((tmp_path / "report.json").read_bytes())
+    assert saved["diagnostic"] == result["diagnostic"] == replay(cases.CASES["startup"], tmp_path)["diagnostic"]
+    assert saved["status"] == "failed" and saved["error"] == saved["diagnostic"]["primary_failure"]
+
+
 def test_invalid_plans_never_reach_execution():
     with pytest.raises(ValueError, match="Home"):
         Builder().enable_regulation()

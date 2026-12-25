@@ -79,9 +79,13 @@ def run_peer(plan, folder, *, permit=None, stream=None):
         app.processEvents()
         if trace.error or board.is_open:
             raise ValueError(trace.error or "Simulated serial peer was not closed")
-    except Exception:
+    except Exception as exc:
         with (folder / "incomplete.json").open("xb") as stream:
-            stream.write(evidence_bytes(dict(source="synthetic", case=plan.name, events=trace.events)))
+            stream.write(evidence_bytes(dict(
+                source="synthetic", case=plan.name, events=trace.events,
+                plan_sha256=hashlib.sha256(evidence_bytes(plan.preview())).hexdigest(),
+                operation=getattr(machine, "armed_name", "initial"),
+                primary_failure=str(exc) or type(exc).__name__)))
         raise
 
     return trace.events

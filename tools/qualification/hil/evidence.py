@@ -111,6 +111,32 @@ def _archive(folder, plan, report):
     return app["events"], ids, checks, timing.get("performance"), version, build, timing.get("hil")
 
 
+def _interrupted(folder, plan, report):
+    """Describe a failed simulation. Never run acceptance checks on a partial trace."""
+    report["check"] = "interrupted-pressure-v1"
+    if (folder / "simulation.json").exists() or (folder / "timing.json").exists():
+        raise ValueError("Mixed incomplete and complete evidence")
+    saved = _load(folder / "incomplete.json", report)
+    if (saved["source"] != "synthetic" or saved["case"] != plan.name
+            or saved.get("plan_sha256") != report["plan_sha256"]
+            or saved["operation"] not in {"initial", *(s.expected.name for s in plan.stages)}
+            or not isinstance(saved["primary_failure"], str) or not saved["primary_failure"]):
+        raise ValueError("Unverified interrupted simulation")
+    diagnostic = dict(operation=saved["operation"], primary_failure=saved["primary_failure"],
+                      cleanup="unverified")
+    report.update(source="synthetic", error=saved["primary_failure"], diagnostic=diagnostic)
+    controls = [e for e in saved["events"] if e["kind"] != "status"]
+    kinds = ["tx_GOODBYE", "BYE_ACK", "BYE_DONE"]
+    tail = controls[-3:]
+    if ([e["kind"] for e in tail] == kinds
+            and not any(e["kind"] in kinds or e["case"] == "close" for e in controls[:-3])
+            and all(e["case"] == "close" and type(e["seq"]) is int and 0 <= e["seq"] == tail[0]["seq"] <= 0xffffffff
+                    for e in tail)
+            and type(tail[1]["rx"]) is int and type(tail[2]["rx"]) is int and 0 < tail[1]["rx"] < tail[2]["rx"]):
+        diagnostic["cleanup"] = "shutdown_acknowledged"
+    return report
+
+
 def replay(case, folder):
     report = dict(analyzer=ANALYZER, case=case.name, revision=case.revision,
                   check_revision=case.check_revision, status="failed",
@@ -123,6 +149,8 @@ def replay(case, folder):
         report["check"] = case.check.__name__
         plan = case.plan()
         report["plan_sha256"] = _sha(evidence_bytes(plan.preview()))
+        if (folder / "incomplete.json").exists():
+            return _interrupted(folder, plan, report)
         if (folder / "simulation.json").exists():
             report["source"] = "synthetic"
             if (folder / "timing.json").exists():

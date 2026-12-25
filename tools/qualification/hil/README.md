@@ -50,6 +50,26 @@ The [builder](plans.py) accepts a bounded subset of application operations.
 Changing either reference plan breaks its comparison with the existing command
 list. Keep new experiments separate from the approved workloads.
 
+Include an interruption in each new HIL case. In simulation, inject a fault
+at the first consequential step and check the last command, the work that
+must never run, and the evidence needed for cleanup. Also interrupt cleanup.
+Preserve the first failure and any later error separately. For a new
+dispense or transfer, exercise uncertainty after dispatch and verify that
+neither retry nor credit can occur on that evidence.
+
+The [shared pressure test](../../../tests/test_hil_offline.py) injects an
+unexpected pause in every registered recipe at the first regulator enable
+(or the first step if there is no enable). It checks the sent commands and
+one shutdown, then removes or changes shutdown evidence. Run it with
+`-k interruption_cancels_remaining_recipe`. Add a focused test for any
+additional failure boundary introduced by the case.
+
+Replay of a pressure simulation's `incomplete.json` always fails. Its
+`diagnostic` identifies the armed step, primary failure and whether the
+simulated shutdown exchange was acknowledged. Missing or conflicting
+acknowledgements leave cleanup unverified. No replay establishes physical
+clearance.
+
 For a new analysis of the same data, change just the check and increment
 `check_revision`. Replay the old folder. The check receives frozen observations
 and should use assertions and return nothing. Optimized Python is rejected.

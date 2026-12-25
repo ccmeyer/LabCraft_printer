@@ -129,6 +129,8 @@ def main():
             report = dict(case=args.case, revision=dry.preview(case)["revision"] if is_dry else case.revision,
                           source=dry.SOURCE if is_dry else "synthetic", authority="offline only",
                           status="failed", error=f"{type(exc).__name__} {exc}")
+            if not is_dry and (folder / "incomplete.json").exists():
+                report = replay_case(case, folder)
         else:
             report = replay_case(case, folder)
         with (folder / "report.json").open("x", encoding="utf-8") as stream:
