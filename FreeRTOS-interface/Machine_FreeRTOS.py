@@ -3377,6 +3377,12 @@ class _Water96Array:
                 and head and head.printer_head_id == self.stock.printer_head_id
                 and head.get_stock_id() == self.stock.stock_id)
 
+    def before_start(self):
+        return (self.current() and self.experiment.get_execution_plan_snapshot() is self.plan
+                and self.setup == {"REGULATE_PRESSURE_P", "REGULATE_PRESSURE_R"}
+                and not self.issued and not self.moving and not self.control and not self.pause_ns
+                and not self.held_ns)
+
     def admit(self, kind, p1, p2, p3, kwargs):
         if not self.current():
             return False
@@ -3473,6 +3479,7 @@ class _PickupGuard:
         self.cleanup_frontier = None
         self.cleanup_reports = {}
         self.camera_stopped = None
+        self.apply_attempted = self.start_attempted = self.starting = self.preprint_failure = False
 
     def observe_cleanup(self, data, reader, frontier, now_ns):
         """Pair the depth and position reports only at the same idle retirement."""
@@ -3505,10 +3512,10 @@ class _PickupGuard:
             reports.clear()
 
     def trigger_failed(self, capture, edge_timed_out, camera_identity):
-        # This is the only recovery entry. It runs on the camera worker after
+        # This entry runs on the camera worker after
         # trigger-low, before the failure is delivered to the GUI thread.
         with self._failure_lock:
-            eligible = (edge_timed_out and not self.failure and self.active == "calibration"
+            eligible = (edge_timed_out and not self.failure and not self.apply_attempted and self.active == "calibration"
                         and self.recovery_trusted and self.calibration["triggers"] > 0
                         and capture == self.capture and self.settled == ["load"]
                         and tuple(self.remaining) == ("array", "unload", "park")
@@ -3572,6 +3579,8 @@ class _PickupGuard:
                 return False
             return kind in ("ABSOLUTE_XY", "ABSOLUTE_Z", "ABSOLUTE_X", "ABSOLUTE_Y")
         if self.active == "array":
+            if not self.start_attempted and kind not in ("REGULATE_PRESSURE_P", "REGULATE_PRESSURE_R"):
+                return False
             return not manual and self.array.admit(kind, p1, p2, p3, kwargs)
         if self.active == "calibration":
             if self.imager_move:
@@ -5252,6 +5261,23 @@ class Machine(QObject):
         if guard.recovery:
             guard.refuse("ordinary action during recovery")
             raise ValueError(guard.failure)
+        if action in ("apply", "start"):
+            # Latch before entering a button's nested event loop, even on decline.
+            if not guard.live():
+                raise ValueError(guard.failure)
+            if action == "apply" and self.pickup_calibrating and not guard.apply_attempted:
+                guard.apply_attempted = True
+            elif (action == "start" and guard.active == "array" and guard.array.before_start()
+                  and guard.apply_attempted and not guard.start_attempted):
+                guard.start_attempted = guard.starting = True
+                try:
+                    return click()
+                finally:
+                    guard.starting = False
+            else:
+                guard.refuse("unexpected " + action)
+                raise ValueError(guard.failure)
+            return click()
         if action not in ("pause", "resume"):
             return guard.click(action, click)
         array = guard.array
@@ -5318,6 +5344,10 @@ class Machine(QObject):
         if guard.remaining[0] == "array":
             identity = self._pickup_session_identity()
             guard.recovery_trusted = lambda: self._pickup_recovery_trusted(identity)
+            guard.experiment = self.model.experiment_model
+            guard.prepared = guard.experiment.get_execution_plan_snapshot()
+            guard.head = self.model.rack_model.get_gripper_printer_head()
+            guard.head_id = guard.head.printer_head_id
 
     def _pickup_session_identity(self):
         return (self._transport_epoch, self._regulator_session, self.ser, self.reader,
@@ -5337,8 +5367,111 @@ class Machine(QObject):
                 and not self._queue_gap_repair and not self._command_queue_blocked_reason
                 and self.get_xy_motion_recovery_state() == "idle")
 
+    def fail_pickup_sweep(self, controller):
+        """The UI found only invalid rows in this completed, unapplied sweep."""
+        return self._fail_before_print(controller, preflight=False)
+
+    def fail_pickup_preflight(self, controller):
+        """The settings check rejected the held, calibrated Water head before Start."""
+        return self._fail_before_print(controller, preflight=True)
+
+    def _fail_before_print(self, controller, *, preflight):
+        from AuthoritativeExecutionLoad import inspect_authoritative_execution
+        from ExecutionPlanRevision import build_locked_revision
+        from PrintHeadPreflight import SETTINGS_MISMATCH_OVERRIDE_CODES
+
+        guard = self._pickup_guard
+        try:
+            if (not guard.live() or guard.failure or not guard.recovery_trusted or not guard.recovery_trusted()
+                    or guard.active != ("array" if preflight else "calibration")
+                    or tuple(guard.remaining) != (("unload", "park") if preflight else ("array", "unload", "park"))
+                    or guard.apply_attempted != preflight or guard.start_attempted
+                    or guard.calibration["finished"] != preflight or not guard.calibration["droplets"]
+                    or guard.settled != ["load"] or guard.imager_move or self._rack_transfer
+                    or self._completing_dispense or self._dispense_review
+                    or self._last_verified_dispense or self._last_cleared_dispense
+                    or set(guard.writes).intersection(DISPENSE_COMMAND_TYPES | {"PAUSE", "RESUME"})
+                    or controller.machine is not self or controller.model is not self.model
+                    or controller.get_array_run_state() != "idle" or controller._array_context
+                    or not controller._array_recovery_boundary() or controller._pending_capture_active()
+                    or not self.model.calibration_manager.is_idle()):
+                raise RuntimeError("Unsettled Water96 preprint boundary")
+            camera = self.droplet_camera.get_capture_state()
+            mm = self.model.machine_model
+            if (camera["cap_active"] or camera["worker_active"] or camera["worker_thread_alive"]
+                    or guard.trigger_worker.is_alive() or not camera["cap_done"]
+                    or not mm.regulating_print_pressure or not mm.regulating_refuel_pressure
+                    or any(guard.writes.get(op, 0) - guard.writes.get(close, 0)
+                           != int(not preflight or op.startswith("REGULATE_PRESSURE_"))
+                           for close, op in guard.shutdown.items())):
+                raise RuntimeError("Unverified Water96 camera or pressure state")
+            experiment = self.model.experiment_model
+            plan = experiment.get_execution_plan_snapshot()
+            stock, = plan.stocks
+            head = self.model.rack_model.get_gripper_printer_head()
+            # Inspect disk without refreshing, activating or revising the live experiment.
+            with open(experiment.experiment_file_path, encoding="utf-8") as design:
+                saved = inspect_authoritative_execution(experiment.experiment_dir_path, json.load(design))
+            resume = saved.resume
+            if (experiment is not guard.experiment or experiment.get_execution_plan_sync_error()
+                    or plan.plan_id != guard.prepared.plan_id or plan.lock_reason != "calibration_started"
+                    or stock.stock_id != guard.prepared.stocks[0].stock_id
+                    or stock.factor_name != "Water" or stock.printing_mode != "droplet" or len(plan.wells) != 96
+                    or not head or head is not guard.head or head.get_stock_id() != stock.stock_id
+                    or head.printer_head_id != guard.head_id or stock.printer_head_id not in (None, guard.head_id)
+                    or self.model.rack_model.gripper_slot_number != 0 or head.get_current_volume() != 200
+                    or not saved.valid or saved.plan != plan or saved.eligibility.status != "ready_to_start"
+                    or not resume or resume.state != "clean" or resume.intents or resume.reviews
+                    or resume.last_dispense or resume.active_stock_id or resume.printer_head_id):
+                raise RuntimeError("Changed or used Water96 plan")
+            if preflight:
+                if (not guard.array or not guard.array.before_start() or not guard.camera_stopped
+                        or camera["camera_started"] or camera["grabber_running"]):
+                    raise RuntimeError("Water96 array already in use")
+                progress = controller.get_loaded_array_control_state()
+                imaging = controller.get_print_array_imaging_calibration_preflight()
+                refuel = controller.get_print_array_refuel_check_preflight()
+                record = saved.calibrations.records.get(stock.calibration_record_key)
+                code = imaging.get("code")
+                if (progress.get("stock_id") != stock.stock_id or progress.get("target_well_count") != 96
+                        or progress.get("completed_well_count") != 0 or imaging.get("ok") is not False
+                        or code not in SETTINGS_MISMATCH_OVERRIDE_CODES or not record or record.phase != "sweep"
+                        or imaging.get("record") != record.to_dict() or refuel.get("ok") is not True
+                        or refuel.get("code") != "not_required"):
+                    raise RuntimeError("Unexpected Water96 preflight result")
+                reason = "array preflight rejected"
+            else:
+                state = self.model.calibration_manager.get_droplet_calibration_sequence_state()
+                if (guard.array or guard.camera_stopped is not None or not camera["camera_started"]
+                        or not camera["grabber_running"] or stock.calibration_record_key
+                        or state.get("status") != "idle" or state.get("error_message")
+                        or state.get("status_message") != "Droplet calibration sequence completed."
+                        or plan != build_locked_revision(guard.prepared, reason="calibration_started",
+                                                         timestamp_utc=plan.locked_at_utc)):
+                    raise RuntimeError("Unexpected Water96 sweep state")
+                reason, code = "no eligible fresh measurement", "invalid_measurement"
+            if not guard.live():
+                raise RuntimeError(guard.failure)
+        except Exception:
+            guard.refuse("unverified preprint failure")
+            raise
+        with guard._failure_lock:
+            if guard.failure:
+                guard.recovery = None
+                raise RuntimeError(guard.failure)
+            guard.array = guard.active = guard.capture = None
+            guard.frames.clear()
+            trusted = guard.recovery_trusted
+            guard.recovery_trusted = lambda: (trusted() and self.model.experiment_model is experiment
+                                               and experiment.get_execution_plan_snapshot() is plan)
+            guard.calibration_stopped = guard.preprint_failure = True
+            guard.failure = "Water96 pickup stopped: " + reason
+            guard.failed_at_ns = time.monotonic_ns()
+            guard.recovery = "available"
+        return code
+
     def pickup_cleanup_ready(self):
-        """Require new idle status after the edge timeout and after each cleanup leg."""
+        """Require new idle status after the failure and after each cleanup leg."""
         guard = self._pickup_guard
         if not guard or not guard.recovery:
             return False
@@ -5364,7 +5497,8 @@ class Machine(QObject):
             raise RuntimeError(guard.failure)
         guard.capture = None
         guard.frames.clear()
-        guard.remaining.popleft()  # Forfeit the array permanently.
+        if guard.remaining[0] == "array":
+            guard.remaining.popleft()  # Forfeit the array permanently.
         guard.active = guard.recovery = "cleanup"
 
     def end_pickup_cleanup(self):
@@ -5403,7 +5537,7 @@ class Machine(QObject):
 
     def _pickup_trigger(self, request_id, count, epoch):
         guard = self._pickup_guard
-        if (not self.pickup_calibrating or request_id is None
+        if (not self.pickup_calibrating or guard.apply_attempted or request_id is None
                 or guard.capture != (request_id, count, epoch)
                 or epoch != self._transport_epoch or count != self._confirmed_imaging_droplet_count
                 or self._operator_pause or self._tx_paused or self._disconnect_in_progress
@@ -5417,6 +5551,10 @@ class Machine(QObject):
             raise RuntimeError(guard.failure)
         guard.calibration["triggers"] += 1
         guard.calibration["droplets"] += count
+        camera = self.droplet_camera
+        guard.trigger_worker = threading.current_thread()
+        guard.camera_identity = (camera, camera.camera, camera._grab_thread,
+                                 camera._get_current_capture_backend(), camera._capture_generation)
 
     def end_pickup_calibration(self):
         guard = self._pickup_guard
@@ -5457,6 +5595,8 @@ class Machine(QObject):
             if guard.recovery:
                 evidence["recovery"] = guard.recovery
                 evidence["camera_stopped"] = guard.camera_stopped is True
+            if guard.preprint_failure:
+                evidence.update(apply_attempted=guard.apply_attempted, start_attempted=guard.start_attempted)
         if guard.calibration is not None:
             evidence["calibration"] = dict(guard.calibration)
         return evidence
@@ -10909,8 +11049,8 @@ class Machine(QObject):
         return
     
     def start_droplet_camera(self):
-        if self._pickup_guard and self._pickup_guard.failure:
-            return self._pickup_guard.refuse("camera restart after pickup failure")
+        if self._pickup_guard and (self._pickup_guard.failure or self._pickup_guard.apply_attempted):
+            return self._pickup_guard.refuse("unapproved camera restart")
         self.droplet_camera.start_camera()
         return
     
@@ -10919,7 +11059,7 @@ class Machine(QObject):
         if guard:
             context = capture_context or {}
             count = self._confirmed_imaging_droplet_count
-            if (not self.pickup_calibrating or throughput_mode or capture_request_id is None
+            if (not self.pickup_calibrating or guard.apply_attempted or throughput_mode or capture_request_id is None
                     or context.get("kind") != "calibration_capture"
                     or context.get("calibration_process") not in {
                         "NozzlePositionCalibrationProcess", "NozzleFocusCalibrationProcess",
@@ -10979,7 +11119,8 @@ class Machine(QObject):
     def stop_droplet_camera(self):
         guard = self._pickup_guard
         camera = self.droplet_camera
-        if not guard or guard.recovery != "cleanup":
+        applied = guard and guard.recovery_trusted and guard.apply_attempted and guard.active == "calibration"
+        if not applied and (not guard or guard.recovery != "cleanup"):
             camera.stop_camera()
             return
         # The imager dialog deliberately continues cleanup on exceptions. Keep
@@ -10989,7 +11130,7 @@ class Machine(QObject):
         backend = camera._get_current_capture_backend()
         identity = (camera, camera.camera, camera._grab_thread, backend, camera._capture_generation)
         stopped = camera.stop_camera(verify=True)
-        guard.camera_stopped = (first and guard.calibration_stopped and stopped is True
+        guard.camera_stopped = (first and (applied or guard.calibration_stopped) and stopped is True
                                 and backend is camera._get_current_capture_backend()
                                 and identity == guard.camera_identity and not guard.trigger_worker.is_alive())
     
@@ -11003,7 +11144,8 @@ class Machine(QObject):
         return self.droplet_camera.change_exposure_time(exposure_time,handler=handler)
 
     def set_droplet_capture_profile(self, profile_name: str):
-        if self._pickup_guard and self._pickup_guard.recovery:
+        guard = self._pickup_guard
+        if guard and (guard.recovery or (guard.recovery_trusted and guard.apply_attempted)):
             # Restoring the default profile on dialog exit can restart the camera.
             return self.get_droplet_capture_profile()
         if hasattr(self.droplet_camera, "set_capture_profile"):
