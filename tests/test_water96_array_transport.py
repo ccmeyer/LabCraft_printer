@@ -53,6 +53,7 @@ def calibrated(rack_app, qtbot, tmp_path, experiment_model_factory, machine, fak
         if stage == "calibrated":
             break
     guard.settled.append("load")
+    guard.apply_attempted = True
     guard.calibration.update(counts["calibration"])
     guard.writes.update(counts["writes"])
     machine.begin_pickup_array(plan)
@@ -65,7 +66,7 @@ def calibrated(rack_app, qtbot, tmp_path, experiment_model_factory, machine, fak
 def test_guarded_water96_through_96_verified_wells(calibrated):
     run = calibrated
     board = run.board
-    run.controller.print_array(evap_plate_dock_confirmed=True)
+    board.pickup_click("start", lambda: run.controller.print_array(evap_plate_dock_confirmed=True))
     assert run.controller.get_array_run_state() == "running", board.pickup_evidence()
     while run.queue:
         pause = len(run.credits) == 47 and run.queue[0].command_type == "DISPENSE"
@@ -112,7 +113,7 @@ def test_guarded_water96_through_96_verified_wells(calibrated):
 
 @pytest.mark.sil_lifecycle
 @pytest.mark.parametrize("operation", [
-    "rogue", "revoke", "hold", "wrong-well", "capture", "early-return", "stray-move",
+    "rogue", "revoke", "hold", "wrong-well", "capture", "early-return", "stray-move", "preflight",
 ])
 def test_no_unauthorized_print_or_automatic_restart(calibrated, operation):
     run = calibrated
@@ -123,10 +124,14 @@ def test_no_unauthorized_print_or_automatic_restart(calibrated, operation):
         with pytest.raises(RuntimeError):
             board.end_pickup_array()
     else:
-        run.controller.print_array(evap_plate_dock_confirmed=True)
+        board.pickup_click("start", lambda: run.controller.print_array(evap_plate_dock_confirmed=True))
         assert run.controller.get_array_run_state() == "running"
         if operation == "revoke":
             run.revoked = True
+        elif operation == "preflight":
+            with pytest.raises(RuntimeError, match="Unsettled"):
+                board.fail_pickup_preflight(run.controller)
+            assert not board.pickup_evidence().get("recovery")
         elif operation == "stray-move":
             assert not board.add_command_to_queue("ABSOLUTE_XY", 1000, 2000, 30000)
         elif operation == "capture":
@@ -152,7 +157,7 @@ def test_no_unauthorized_print_or_automatic_restart(calibrated, operation):
 def test_resume_requires_a_current_held_array(calibrated, fault):
     run = calibrated
     board = run.board
-    run.controller.print_array(evap_plate_dock_confirmed=True)
+    board.pickup_click("start", lambda: run.controller.print_array(evap_plate_dock_confirmed=True))
     while run.queue[0].command_type != "DISPENSE":
         run.retire()
     board.pickup_click("pause", run.controller.pause_commands)

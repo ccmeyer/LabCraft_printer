@@ -12,7 +12,7 @@ from test_machine_reset_report import _benign_startup_report
 from test_rack_transfers import launch, machine, rig
 from test_regulator_motion_recovery import _outcome, _terminal
 from test_recovery_reader_boundaries import _connect_fake_reader, _status, _frame, _tlv
-from rack_transfer_helpers import PARK, CAMERA
+from rack_transfer_helpers import PARK, CAMERA, rack_app
 from test_droplet_camera_trigger_cleanup import (
     _make_async_camera, _EdgeNoStaleThenFired, _EdgeNeverReady, _EdgeRaisesOnConsume,
 )
@@ -75,15 +75,18 @@ def run_grabber(camera, request):
 
 @pytest.fixture
 def at_imager(rig, monkeypatch, request):
-    t = rig
+    return position_imager(rig, monkeypatch, request, printing=getattr(request, "param", False))
+
+
+def position_imager(t, monkeypatch, request, *, printing):
     b = t.b
     b.ser, b._transport_ready = None, False
     t.revoked = False
     b.droplet_camera = _make_async_camera()
     b.droplet_camera.capture_with_retry_async = Mock(return_value=True)
-    b.restrict_to_pickup(lambda: t.revoked, calibration=True, printing=getattr(request, "param", False))
+    b.restrict_to_pickup(lambda: t.revoked, calibration=True, printing=printing)
     b.ser, b._transport_ready = t.s, True
-    if getattr(request, "param", False):
+    if printing:
         split_status(t, request)
         run_grabber(b.droplet_camera, request)
     monkeypatch.setattr(mfr.secrets, "randbits", lambda bits: 123)
@@ -91,7 +94,8 @@ def at_imager(rig, monkeypatch, request):
     t.last = 0
     b._send_hello()
     b.begin_log_thread = Mock(return_value=True)
-    b._on_hello_ack({"capabilities": mfr.REQUIRED_TRANSPORT_CAPS | mfr.TRANSPORT_CAP_REGULATOR_MOTION})
+    b._on_hello_ack({"capabilities": mfr.REQUIRED_TRANSPORT_CAPS | mfr.TRANSPORT_CAP_REGULATOR_MOTION
+                        | (mfr.TRANSPORT_CAP_DISPENSE_RESULT if printing else 0)})
     t.status(t.last)
     home(t)
     t.head.current_volume = 200.0
@@ -193,6 +197,175 @@ def stop_sweep(t):
     t.c.model.calibration_manager = Mock()
     t.c.stop_calibration()
     t.c.model.calibration_manager.interrupt_machine_workflow.assert_called_once_with("calibration_stop")
+
+
+@pytest.fixture
+def completed_sweep(rack_app, qtbot, tmp_path, machine, fake_serial_main, request, monkeypatch):
+    from test_array_positioning import launch_for_stock
+    from test_import_apply_transaction import import_water96
+    from test_rack_transfers import Trial
+    from tools.qualification.hil.pass_capture import attach_capture
+
+    stock = import_water96(rack_app, qtbot, tmp_path)
+    c = launch_for_stock(rack_app[0].model, machine, stock)
+    c.machine_data_paths.metadata_root = tmp_path
+    request.addfinalizer(machine._gripper_idle_timer.stop)
+    t = position_imager(Trial(c, fake_serial_main), monkeypatch, request, printing=True)
+    t.stock = stock
+    t.em = c.model.experiment_model
+    t.em.lock_execution_plan("calibration_started")
+    t.capture = attach_capture(c, tmp_path / "pass.jsonl")
+    request.addfinalizer(t.capture.close)
+    # Only the optical result and manager's terminal observation are simulated.
+    camera = t.b.droplet_camera
+    worker = Thread(target=start_capture(t))
+    worker.start()
+    worker.join(timeout=2)
+    assert not worker.is_alive() and camera._cap_active
+    camera._cap_emit_rotate = False
+    with camera._cv:
+        camera._complete_capture_locked(camera.latest_frame, {}, 88.0, "threshold")
+    c.model.calibration_manager = SimpleNamespace(
+        is_idle=lambda: True, has_open_droplet_calibration_sequence=lambda: False,
+        get_droplet_calibration_sequence_state=lambda: dict(
+            status="idle", status_message="Droplet calibration sequence completed."))
+    t.status(t.last, print_active=1, refuel_active=1)
+    return t
+
+
+def before_array(t):
+    from test_execution_two_stock_workflow import _apply
+
+    b = t.b
+    b.pickup_click("apply", lambda: _apply(t.em, t.stock, 9.0, phase="sweep", pw_us=1300, pressure_psi=0.6))
+    t.c.stop_droplet_camera()
+    assert b.stop_read_camera() and b.disable_print_profile()
+    assert b.deregulate_print_pressure() and b.deregulate_refuel_pressure()
+    t.drain()
+    b.end_pickup_calibration()
+    b.begin_pickup_array(t.em.get_execution_plan_snapshot())
+    assert b.regulate_print_pressure() and b.regulate_refuel_pressure()
+    t.drain()
+    t.status(t.last, print_active=1, refuel_active=1)
+    t.mm.print_pulse_width = 1301
+    assert t.c.get_print_array_imaging_calibration_preflight()["code"] == "pulse_width_mismatch"
+
+
+@pytest.mark.sil_lifecycle
+@pytest.mark.parametrize("reason", ["invalid_measurement", "pressure_mismatch", "pulse_width_mismatch"])
+def test_preprint_failure_only_allows_shutdown_then_unload_and_park(completed_sweep, reason):
+    t = completed_sweep
+    b = t.b
+    preflight = reason != "invalid_measurement"
+    if preflight:
+        before_array(t)
+        if reason == "pressure_mismatch":
+            t.mm.print_pulse_width = 1300
+            t.mm.current_print_pressure = 0.8
+    before = len(t.s.writes)
+    plan = t.em.get_execution_plan_snapshot()
+    authority = t.em.get_authoritative_execution_bundle()
+    assert (b.fail_pickup_preflight if preflight else b.fail_pickup_sweep)(t.c) == reason
+    fault = b.pickup_evidence()
+    assert fault["recovery"] == "available" and fault["start_attempted"] is False
+    assert fault["apply_attempted"] is preflight and fault["camera_stopped"] is preflight
+    assert not b.pickup_cleanup_ready()
+    t.status(t.last, print_active=1, refuel_active=1)
+    b.begin_pickup_cleanup()
+    if not preflight:
+        t.c.stop_droplet_camera()
+        assert b.stop_read_camera() and b.disable_print_profile()
+        t.drain()
+    assert b.deregulate_print_pressure() and b.deregulate_refuel_pressure()
+    t.drain()
+    b.end_pickup_cleanup()
+    expected = [] if preflight else ["STOP_READ_CAMERA", "DISABLE_PRINT_PROFILE"]
+    expected += ["DEREGULATE_PRESSURE_P", "DEREGULATE_PRESSURE_R"]
+    assert [mfr.CMD_NAME_BY_CODE[f[2]].upper() for f in t.s.writes[before:]] == expected
+    b.pickup_recovery_click("unload", t.click)
+    t.drain()
+    t.c.model.location_model.get_location_dict.side_effect = lambda name: PARK if name == "home" else None
+    b.pickup_recovery_click("park", lambda: t.c.move_to_location("home", manual=True))
+    t.drain()
+    final = b.pickup_evidence()
+    assert final["failure"] == fault["failure"] and final["recovery"] == "done"
+    assert t.r.slots[0].printer_head is t.head and t.pos == PARK
+    assert t.em.get_execution_plan_snapshot() is plan
+    assert t.em.get_authoritative_execution_bundle() is authority
+    assert not set(final["writes"]).intersection(mfr.DISPENSE_COMMAND_TYPES)
+    assert final["calibration"] == fault["calibration"]
+
+
+@pytest.mark.sil_lifecycle
+@pytest.mark.parametrize("fault", ["apply", "capture", "queued", "trust", "sequence", "pause",
+                                  "start", "unexpected", "missing", "pending", "camera", "direct"])
+def test_uncertain_preprint_state_forbids_cleanup(completed_sweep, fault):
+    t = completed_sweep
+    b = t.b
+    reject = b.fail_pickup_sweep
+    if fault == "apply":
+        b.pickup_click("apply", lambda: None)
+    elif fault == "capture":
+        t.c.pending_capture_active = True
+    elif fault == "queued":
+        b._tx_paused = True
+        assert b.set_imaging_droplets(0)
+    elif fault == "trust":
+        t.mm._advance_motion_trust_epoch()
+    elif fault == "sequence":
+        t.c.model.calibration_manager.is_idle = lambda: False
+    elif fault == "pause":
+        t.mm.paused = True
+    else:
+        reject = b.fail_pickup_preflight
+        if fault == "camera":
+            b.droplet_camera.camera.close.side_effect = OSError("camera close failed")
+        before_array(t)
+        if fault == "start":
+            b.pickup_click("start", lambda: None)
+        elif fault == "unexpected":
+            t.mm.print_pulse_width = 1300
+            t.mm.current_print_pressure = t.mm.target_print_pressure = 0.6
+            assert t.c.get_print_array_imaging_calibration_preflight()["ok"]
+        elif fault == "missing":
+            t.c.get_print_array_imaging_calibration_preflight = lambda: dict(ok=False, code="missing_record")
+        elif fault == "pending":
+            b._pending_dispense = mfr.Command(t.last + 1, "DISPENSE", 10, 50, b._regulator_session)
+        elif fault == "direct":
+            assert t.c.print_array(evap_plate_dock_confirmed=True) is False
+    before = len(t.s.writes)
+    with pytest.raises(RuntimeError):
+        reject(t.c)
+    assert b.pickup_evidence()["failure"] and not b.pickup_evidence().get("recovery")
+    assert b.add_command_to_queue("SET_WIDTH_P", 1300, 0, 0) is False
+    assert t.r.gripper_printer_head is t.head and len(t.s.writes) == before
+
+
+@pytest.mark.sil_lifecycle
+@pytest.mark.parametrize("preflight", [False, True])
+def test_second_fault_revokes_preprint_recovery_and_preserves_origin(completed_sweep, preflight):
+    t = completed_sweep
+    b = t.b
+    if preflight:
+        before_array(t)
+        b.fail_pickup_preflight(t.c)
+    else:
+        b.fail_pickup_sweep(t.c)
+    fault = b.pickup_evidence()
+    before = len(t.s.writes)
+    t.status(t.last, print_active=1, refuel_active=1)
+    b.begin_pickup_cleanup()
+    # No repeat profile shutdown on preflight, no new calibration on sweep.
+    assert (b.stop_read_camera() if preflight else b.set_imaging_droplets(0)) is False
+    assert not b.pickup_cleanup_ready()
+    with pytest.raises(RuntimeError):
+        (b.fail_pickup_preflight if preflight else b.fail_pickup_sweep)(t.c)
+    with pytest.raises(ValueError):
+        b.pickup_recovery_click("unload", t.click)
+    final = b.pickup_evidence()
+    assert not final.get("recovery") and final["failure"] == fault["failure"]
+    assert final["start_attempted"] is False and final["apply_attempted"] is preflight
+    assert t.r.gripper_printer_head is t.head and len(t.s.writes) == before
 
 
 @pytest.mark.parametrize("at_imager", [True], indirect=True)

@@ -11926,6 +11926,11 @@ class Controller(QObject):
         Iterates through all wells with an assigned reaction and prints the 
         required number of droplets for the currently loaded printer head.
         '''
+        if getattr(self.machine, "pickup_restricted", False) is True:
+            guard = self.machine._pickup_guard
+            if (not guard.starting or not guard.live() or guard.active != "array"
+                    or not guard.array.before_start()):
+                return guard.refuse("Start Array outside the approved click")
         if self._rack_controls_blocked():
             return
         if (getattr(self, "_array_context", None) or {}).get("positioning"):
