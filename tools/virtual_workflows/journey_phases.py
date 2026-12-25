@@ -2913,6 +2913,15 @@ def validate_stock_pass_boundary(
         )
         counts = capture_count_snapshot(context, include_runtime=index == 0)
         lifecycle = context.instrumentation.lifecycle_snapshot()
+        if index == 1 and runtime.observations.get("resume_second_pass"):
+            from tools.virtual_workflows.dispense_counts import verify_second_pass_resume
+
+            verified = verify_second_pass_resume(
+                {"lifecycle": lifecycle}, runtime.observations["expected_stock_ids"], context.action_results,
+            )
+            lifecycle = verified["lifecycle"]
+        elif lifecycle["discard_batches"]:
+            raise RuntimeError("Unexpected discarded dispense before rack return")
         completed_ids = lifecycle["completions"]
         intent_counts, simulator_counts, joined = intent_and_simulator_counts(lifecycle)
         credited = normalize_stock_well_counts(
@@ -2922,7 +2931,7 @@ def validate_stock_pass_boundary(
         if (
             intent_counts != credited or simulator_counts != credited
             or len(completed_ids) != len(credited) or joined["unattached_dispenses"]
-            or lifecycle["discard_batches"]
+            or sorted(completed_ids) != sorted(row["intent_id"] for row in joined["joined_commands"])
         ):
             raise RuntimeError(f"Completed simulator commands disagree with credited wells for {spec.stock_id}")
         evidence["verified_completed_commands"] = len(credited)

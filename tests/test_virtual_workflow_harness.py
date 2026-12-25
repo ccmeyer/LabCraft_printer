@@ -106,22 +106,27 @@ def test_action_guard_rejects_blocking_unexpected_dialog_inside_exec(qapp, tmp_p
             active.reject()
 
     def operation():
-        QtCore.QTimer.singleShot(1000, reject_fallback)
-        dialog = QtWidgets.QMessageBox(
-            QtWidgets.QMessageBox.Icon.Warning,
-            "Blocking unexpected dialog",
-            "The action guard must close this nested modal.",
-            parent=harness.context.view,
-        )
-        dialog.exec()
+        for title in ("Blocking unexpected dialog", "Head Transfer Blocked"):
+            dialog = QtWidgets.QMessageBox(
+                QtWidgets.QMessageBox.Icon.Warning,
+                title,
+                "The action guard must close this nested modal.",
+                parent=harness.context.view,
+            )
+            fallback = QtCore.QTimer(dialog)
+            fallback.timeout.connect(reject_fallback)
+            fallback.start(1000)
+            dialog.exec()
+            fallback.stop()
         return {"returned": True}
 
-    with pytest.raises(RuntimeError, match="opened during action"):
+    with pytest.raises(RuntimeError, match="opened during action.*Blocking unexpected dialog"):
         harness.run_action("machine.connect_via_ui", operation)
 
     assert fallback_fired == []
     assert harness.context.unexpected_dialogs == [
-        {"type": "QMessageBox", "title": "Blocking unexpected dialog"}
+        {"type": "QMessageBox", "title": "Blocking unexpected dialog"},
+        {"type": "QMessageBox", "title": "Head Transfer Blocked"},
     ]
     assert harness.context.action_results[-1]["status"] == "fail"
     harness.context.view.close()

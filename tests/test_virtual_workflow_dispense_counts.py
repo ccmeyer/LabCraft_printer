@@ -12,11 +12,64 @@ from tools.virtual_workflows.dispense_counts import (
     project_single_stock_preview_counts,
     reconcile_stock_well_counts,
     runtime_target_counts,
+    verify_second_pass_resume,
 )
 
 
 def _rows(*values):
     return tuple(StockWellCount(*value) for value in values)
+
+
+@pytest.mark.parametrize("fault", [
+    "uncertain", "wrong barrier", "missing acknowledgment", "duplicate completion",
+    "wrong well", "wrong count", "reused sequence", "uncanceled", "missing discard",
+])
+def test_resume_requires_proof_of_one_canceled_lookahead(fault):
+    starts = [dict(stock_id=s, starting_plan_revision=2, final_plan_revision=2) for s in ("A", "B", "B")]
+    actions = [dict(action_id=name, status="pass") for name in (
+        "array.start_via_ui", "array.start_via_ui", "array.request_soft_stop_via_ui", "array.resume_via_ui")]
+    actions[2]["evidence"] = {"pause_barrier_seq32": 10}
+    pause = dict(event="watermark_observed", barrier_seq32=10, transport_paused=True, pause_watermark_reached=True)
+    clear = dict(event="queue_clear_completed", soft_stop_uncertain=False,
+                 clear_result=dict(ack_received=True, status_confirmed=True, ack_timed_out=False, status_timed_out=False))
+    intent = dict(intent_id="y", stock_id="B", well_id="A2", commanded_droplets=2)
+    lifecycle = {
+        "pass_starts": starts, "soft_stop_events": [pause, clear],
+        "discard_batches": [dict(intent_ids=["y"], intents=[intent])],
+        "begins": [dict(intent, intent_id="x", well_id="A1"), intent, intent.copy()],
+        "attachments": [dict(intent_id=i, command_seq32=n) for i, n in (("x", 10), ("y", 12), ("y", 19))],
+        "completions": ["x", "y"],
+        "simulator_dispenses": [
+            dict(command_seq32=n, command_type="DISPENSE", commanded_droplets=2, manual=False,
+                 status="Canceled" if n == 12 else "Completed") for n in (10, 12, 19)
+        ],
+    }
+
+    def verify():
+        return verify_second_pass_resume({"lifecycle": lifecycle}, ("A", "B"), actions)
+
+    assert len(verify()["lifecycle"]["begins"]) == 2
+    assert len(lifecycle["begins"]) == 3
+    if fault == "uncertain":
+        clear["soft_stop_uncertain"] = True
+    elif fault == "wrong barrier":
+        pause["barrier_seq32"] = 9
+    elif fault == "missing acknowledgment":
+        clear["clear_result"]["ack_received"] = False
+    elif fault == "duplicate completion":
+        lifecycle["completions"].append("y")
+    elif fault == "wrong well":
+        lifecycle["begins"][-1]["well_id"] = "A3"
+    elif fault == "wrong count":
+        lifecycle["simulator_dispenses"][-1]["commanded_droplets"] = 1
+    elif fault == "reused sequence":
+        lifecycle["attachments"][-1]["command_seq32"] = 12
+    elif fault == "uncanceled":
+        lifecycle["simulator_dispenses"][1]["status"] = "Completed"
+    else:
+        lifecycle["discard_batches"].clear()
+    with pytest.raises(ValueError):
+        verify()
 
 
 def test_plan_and_runtime_counts_are_stock_well_sorted():

@@ -100,17 +100,18 @@ class _UnexpectedDialogGuard:
         self.timer = timer
 
     def _inspect(self) -> None:
-        if self.error is not None:
-            return
         visible = self.harness._visible_unexpected_dialogs(
             allowed_dialogs=self.allowed_dialogs
         )
         if not visible:
             return
         entries = self.harness._reject_unexpected_dialogs(visible)
-        self.error = RuntimeError(
-            f"unexpected dialog(s) opened during action: {entries}"
-        )
+        # A controller error can synchronously open another modal during
+        # cleanup. Reject both and preserve the first reason for stopping.
+        if self.error is None:
+            self.error = RuntimeError(
+                f"unexpected dialog(s) opened during action: {entries}"
+            )
 
     def raise_if_failed(self) -> None:
         if self.error is not None:
