@@ -21,7 +21,7 @@ PREFLIGHT = "Water96 pickup stopped: array preflight rejected"
 @pytest.mark.sil_lifecycle
 @pytest.mark.parametrize("fault", [None, "decline return", "decline park", "changed head", "lost session",
                                    "unverified pressure", "lost Home", "secondary fault", "no permit",
-                                   "calibration only", "invalid sweep", "stale frame", "missing frame",
+                                   "calibration only", "invalid sweep", "duplicate row", "stale frame", "missing frame",
                                    "pressure_mismatch", "pulse_width_mismatch", "unknown preflight",
                                    "changed position", "unexpected warning", "late intent"])
 def test_failed_imager_inspected_return(rack_app, qtbot, monkeypatch, fault):
@@ -40,7 +40,7 @@ def test_failed_imager_inspected_return(rack_app, qtbot, monkeypatch, fault):
     # The real controller and buttons use only the simulated machine. Substitute
     # the guard API when entering the imager and inject a single failed capture.
     state = dict(failure=None, settled=["load"])
-    sweep = fault in ("invalid sweep", "stale frame", "missing frame")
+    sweep = fault in ("invalid sweep", "duplicate row", "stale frame", "missing frame")
     preflight = fault in ("pressure_mismatch", "pulse_width_mismatch", "unknown preflight",
                           "changed position", "unexpected warning", "late intent")
     code = "pulse_width_mismatch" if fault == "pulse_width_mismatch" else "pressure_mismatch"
@@ -51,16 +51,26 @@ def test_failed_imager_inspected_return(rack_app, qtbot, monkeypatch, fault):
             manager_started.clear()
             manager.captureCompleted.emit()
             manager._complete_droplet_calibration_sequence_queue_success()
-            box._droplet_imager_dialog.summary_table_model.set_rows([
-                dict(phase="sweep", run_id="fixture", printing_mode="droplet", valid=False,
-                     invalid_reason="no droplet", pressure_psi=0.6, pw_us=1300)
-            ])
+            row = dict(phase="sweep", run_id="fixture", printing_mode="droplet", valid=False,
+                       invalid_reason="no droplet", pressure_psi=0.6, pw_us=1300)
+            rows = [dict(row, pressure_psi=0.8, invalid_reason="poor fit"), row]
+            if fault == "duplicate row":
+                rows.append(row)
+            box._droplet_imager_dialog.summary_table_model.set_rows(rows)
             return
         state.update(failure=FAULT, recovery=None if fault == "no permit" else "available")
 
     def frame(manager, frames):
         if fault != "missing frame":
-            frames["other" if fault == "stale frame" else "fixture", 0.6] = object()
+            for pressure in (0.6, 0.8):
+                frames["other" if fault == "stale frame" else "fixture", pressure] = object()
+
+    def fail_sweep(controller, rejection):
+        assert rejection == {"run_id": "fixture", "invalid": [
+            {"pressure_psi": 0.6, "invalid_reason": "no droplet"},
+            {"pressure_psi": 0.8, "invalid_reason": "poor fit"},
+        ]}
+        return fail(controller, SWEEP)
 
     def fail(controller, failure):
         assert controller is ctrl and manager.is_idle() and sim.check_if_all_completed()
@@ -133,7 +143,7 @@ def test_failed_imager_inspected_return(rack_app, qtbot, monkeypatch, fault):
         begin_pickup_calibration=lambda: None, pickup_cleanup_ready=ready,
         begin_pickup_cleanup=begin, end_pickup_cleanup=end, pickup_recovery_click=recover,
         begin_pickup_array=lambda plan: None,
-        fail_pickup_sweep=lambda controller: fail(controller, SWEEP),
+        fail_pickup_sweep=fail_sweep,
         fail_pickup_preflight=lambda controller: fail(controller, PREFLIGHT),
         stop_pickup=lambda reason: actions.append("stop"),
     )
@@ -202,11 +212,12 @@ def test_failed_imager_inspected_return(rack_app, qtbot, monkeypatch, fault):
     if sweep:
         assert "Stop Calibration" not in pressed and "Apply" not in pressed
         assert pressed.count("Calibrate All") == 1, pressed
-    if fault in ("missing frame", "stale frame", "unknown preflight"):
+    if fault in ("missing frame", "stale frame", "duplicate row", "unknown preflight"):
         assert actions == ["stop"] and not closed and session.custody
         assert "reason_code" not in failure and not state["failure"]
         assert "Unload" not in pressed and "Home Position" not in pressed
         assert failure["reason"] == {"missing frame": "Droplet characterization incomplete",
+                                     "duplicate row": "No fresh applicable Water96 droplet measurement",
                                      "stale frame": "No fresh applicable Water96 droplet measurement",
                                      "unknown preflight": "Water96 print preflight needs review"}[fault]
         return

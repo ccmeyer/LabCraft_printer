@@ -389,14 +389,14 @@ class _Pickup(QObject):
         self.recovery_position = self.model.get_current_position_dict_capital()
         self.record("failed", reason=failure, **details)
 
-    def fail_before_print(self, code):
+    def fail_before_print(self, code, *, sweep_rejection=None):
         self.check()
         _require(self.printing and not self.simulation and not self.recovery and self.withdrawn(True)
                  and self.model.regulating_print_pressure and self.model.regulating_refuel_pressure,
                  "Expected a settled attended pre-print failure")
         if code == "invalid_measurement":
             failure = _SWEEP_FAILURE
-            confirmed = self.machine.fail_pickup_sweep(self.controller)
+            confirmed = self.machine.fail_pickup_sweep(self.controller, sweep_rejection)
         else:
             failure = _PREFLIGHT_FAILURE
             confirmed = self.machine.fail_pickup_preflight(self.controller)

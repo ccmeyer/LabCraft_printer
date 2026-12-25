@@ -58,7 +58,7 @@ def verify_saved(directory, plan_id, head_id, volume_ul, *, selected=None, requi
 
 
 def _fresh_row(dialog, before, simulated, run_id, *, frames=None):
-    """Of this run's valid results, prefer least whole-drop error, then lowest CV."""
+    """Select the least whole-drop error and CV, or prove this whole sweep was invalid."""
     proxy = dialog.summary_table_proxy_model
     choices = []
     for index in range(proxy.rowCount()):
@@ -77,19 +77,27 @@ def _fresh_row(dialog, before, simulated, run_id, *, frames=None):
         error = abs(round(90 / volume) * volume - 90)
         cv = row.get("cv_pct")
         choices.append((error, cv if cv is not None else math.inf, index, row))
-    if not choices and frames and not simulated:
-        # A missing, stale or filtered result cannot establish a failed
-        # measurement. Require explicit invalid results for this captured sweep.
-        rows = [row for row in dialog.summary_table_model.rows_snapshot()
-                if row.get("run_id") == run_id and row.get("phase") == "sweep"]
-        if ({(run_id, row.get("pressure_psi")) for row in rows} == set(frames)
-                and all(dialog._summary_row_fingerprint(row) not in before
-                        and not row.get("synthetic") and row.get("printing_mode") == "droplet"
-                        and row.get("row_state") != "in_progress" and row.get("valid") is False
-                        and row.get("invalid_reason") for row in rows)):
-            return None
-    _require(choices, "No fresh applicable Water96 droplet measurement")
-    return min(choices)[2:]
+    if choices:
+        return min(choices)[2:]
+
+    # The unfiltered table must explain every captured pressure exactly once.
+    missing = "No fresh applicable Water96 droplet measurement"
+    _require(frames and not simulated and isinstance(run_id, str) and run_id.strip(), missing)
+    invalid = {}
+    for row in dialog.summary_table_model.rows_snapshot():
+        previous = dialog._summary_row_fingerprint(row) in before
+        if previous and row.get("run_id") != run_id:
+            continue  # Unrelated history visible before the sweep.
+        pressure, reason = row.get("pressure_psi"), row.get("invalid_reason")
+        _require(not previous and row.get("run_id") == run_id and row.get("phase") == "sweep"
+                 and not row.get("synthetic") and row.get("printing_mode") == "droplet"
+                 and row.get("row_state") != "in_progress" and row.get("valid") is False
+                 and isinstance(reason, str) and reason.strip()
+                 and type(pressure) in (int, float) and math.isfinite(pressure) and pressure > 0
+                 and pressure not in invalid and (run_id, pressure) in frames, missing)
+        invalid[pressure] = reason
+    _require(len(invalid) == len(frames), missing)
+    return dict(run_id=run_id, invalid=[dict(pressure_psi=p, invalid_reason=invalid[p]) for p in sorted(invalid)])
 
 
 def _capture_sweep(manager, frames):
@@ -312,10 +320,10 @@ def calibrate_head(session):
             yield from session.wait(session.idle, "imaging completion")
             selection = _fresh_row(dialog, before, session.simulation, run_id,
                                    frames=frames if session.printing else None)
-            if selection is None:
+            if isinstance(selection, dict):
                 _require(manager.is_idle() and not dialog._capture_pending_for_close()
                          and dialog.isVisible() and not dialog.capturing, "Unsettled droplet sweep")
-                session.fail_before_print("invalid_measurement")
+                session.fail_before_print("invalid_measurement", sweep_rejection=selection)
         if session.recovery:
             _require(not session.awaiting_calibration_lock and not session.plan.stocks[0].calibration_record_key,
                      "Expected the unapplied calibration lock")

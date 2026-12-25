@@ -134,12 +134,23 @@ def test_characterization_evidence_is_fresh_and_matches_pressure(qapp, tmp_path,
     rejected = dict(selected, valid=False, invalid_reason="no droplet")
     model.set_rows([rejected])
     one_frame = {(run_id, 0.6): image}
-    assert _fresh_row(dialog, set(), False, run_id, frames=one_frame) is None
+    assert _fresh_row(dialog, set(), False, run_id, frames=one_frame) == {
+        "run_id": run_id, "invalid": [{"pressure_psi": 0.6, "invalid_reason": "no droplet"}]}
     for change in ({"synthetic": True}, {"run_id": "other"}, {"pressure_psi": 0.7},
-                   {"row_state": "in_progress"}, {"invalid_reason": None}):
+                   {"row_state": "in_progress"}, {"invalid_reason": None}, {"invalid_reason": " "},
+                   {"invalid_reason": 2}):
         model.set_rows([dict(rejected, **change)])
         with pytest.raises(ValueError, match="No fresh"):
             _fresh_row(dialog, set(), False, run_id, frames=one_frame)
+    for extra in (rejected, dict(rejected, run_id="other"), dict(rejected, phase="recheck")):
+        model.set_rows([rejected, extra])
+        with pytest.raises(ValueError, match="No fresh"):
+            _fresh_row(dialog, set(), False, run_id, frames=one_frame)
+    for run, pressure in ((" ", 0.6), (12, 0.6), (run_id, 0), (run_id, True),
+                          (run_id, float("inf")), (run_id, "0.6")):
+        model.set_rows([dict(rejected, run_id=run, pressure_psi=pressure)])
+        with pytest.raises(ValueError, match="No fresh"):
+            _fresh_row(dialog, set(), False, run, frames={(run, pressure): image})
     model.set_rows([rejected])
     with pytest.raises(ValueError, match="No fresh"):
         _fresh_row(dialog, {_summary_row_fingerprint(rejected)}, False, run_id, frames=one_frame)
