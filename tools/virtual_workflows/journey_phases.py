@@ -2010,6 +2010,8 @@ def _run_stock_pass(
 
             authoritative_before = capture_authoritative_bundle(context)
         before = capture_count_snapshot(context)
+        if spec.capture_isolation_boundary:
+            _record_two_reagent_checkpoint(runtime, "before_apply", authoritative_before, before)
         preview = calibration.inspect_preview()
         handled = calibration.apply_selected(
             expected_title=(
@@ -2030,6 +2032,7 @@ def _run_stock_pass(
         authoritative_after = None
         if spec.capture_isolation_boundary:
             authoritative_after = capture_authoritative_bundle(context)
+            _record_two_reagent_checkpoint(runtime, "after_apply", authoritative_after, after)
         transition = {
             "stock_id": spec.stock_id,
             "preview": preview,
@@ -2596,6 +2599,111 @@ def wait_for_execution_boundary(
     )
 
 
+def _record_two_reagent_checkpoint(
+    runtime: JourneyRuntime, stage: str, bundle: Any, counts: Mapping[str, Any],
+) -> None:
+    """Stop this matrix case at the first ambiguous handoff, before the next UI action."""
+    from ExecutionCalibrationStore import load_execution_calibrations
+    from ExecutionPlan import canonical_sha256
+    from ExecutionResumeStore import load_execution_resume
+    from tools.virtual_workflows.authoritative_evidence import has_clean_resume_checkpoint
+    from tools.virtual_workflows.dispense_counts import normalize_stock_well_counts
+
+    lifecycle = runtime.fixture["lifecycle"]
+    first, second = lifecycle["two_reagent_isolation_oracle"]["stock_ids"]
+    checkpoints = runtime.observations.setdefault("two_reagent_checkpoints", [])
+    stages = ("first_pass", "before_apply", "after_apply", "second_pass")
+    if len(checkpoints) >= len(stages) or stage != stages[len(checkpoints)]:
+        raise RuntimeError(f"Unexpected two-reagent checkpoint order at {stage}")
+    calibrated = stage in ("after_apply", "second_pass")
+    final = stage == "second_pass"
+    resume = load_execution_resume(runtime.context.experiment_model.execution_resume_file_path)
+    if (
+        not bundle.bundle_valid or not bundle.history_matches_current
+        or not has_clean_resume_checkpoint(bundle) or resume.reviews
+        or bundle.plan_id != runtime.observations["prepared_count_snapshot"]["plan_id"]
+        or bundle.plan_state != ("completed" if final else "active")
+        or bundle.eligibility_status != ("analysis_only" if final else "ready_to_resume")
+        or (counts["plan_id"], counts["plan_revision"]) != (bundle.plan_id, bundle.plan_revision)
+    ):
+        raise RuntimeError(f"Unverified two-reagent checkpoint at {stage}")
+
+    def by_stock(key: str) -> dict[str, dict[str, int]]:
+        result: dict[str, dict[str, int]] = {}
+        for row in normalize_stock_well_counts(counts[key], label=key):
+            result.setdefault(row.stock_id, {})[row.well_id] = row.droplets
+        return result
+
+    targets = {}
+    for group in lifecycle["dispense_count_oracle"]["count_groups"]:
+        stock_id = group["stock_id"]
+        field = "requantized_droplets" if calibrated or stock_id == first else "prepared_droplets"
+        targets[stock_id] = dict.fromkeys(group["well_ids"], group[field])
+    credits = by_stock("progress_added")
+    if (
+        by_stock("plan_targets") != targets or by_stock("progress_targets") != targets
+        or (not final and by_stock("runtime_targets") != targets)
+        or set(credits) != {first, second}
+        or credits[first] != targets[first]
+        or credits[second] != (targets[second] if final else dict.fromkeys(targets[second], 0))
+    ):
+        raise RuntimeError(f"Unexpected two-reagent stock/well credits or targets at {stage}")
+
+    saved = load_execution_calibrations(Path(bundle.experiment_dir) / "execution_calibrations.json")
+    stocks = bundle.plan["stocks"]
+    if (
+        saved.plan_id != bundle.plan_id or set(stocks) != {first, second}
+        or runtime.observations["expected_stock_ids"] != (first, second)
+        or set(bundle.expected_assignments) != set(targets[first])
+        or (not final and bundle.assignments != bundle.expected_assignments)
+    ):
+        raise RuntimeError(f"Unexpected stock or reaction assignments at {stage}")
+    calibrations = {}
+    for stock_id, fixture in zip((first, second), runtime.fixture["stocks"], strict=True):
+        stock = stocks[stock_id]
+        expected_head = fixture["printer_head"]["printer_head_id"]
+        if stock_id == second and stage in ("before_apply", "after_apply"):
+            held = runtime.context.model.rack_model.get_gripper_printer_head()
+            if not held or held.get_stock_id() != second or held.printer_head_id != expected_head:
+                raise RuntimeError(f"Expected second head in gripper at {stage}")
+        if stock_id == second and not calibrated:
+            if stock["calibration_record_key"] or stock["printer_head_id"] is not None:
+                raise RuntimeError("Second head unexpectedly calibrated before Apply")
+            continue
+        record = saved.records[stock["calibration_record_key"]]
+        if (
+            record.stock_id != stock_id or record.printer_head_id != stock["printer_head_id"]
+            or record.printer_head_id != expected_head
+        ):
+            raise RuntimeError(f"Unexpected calibration for {stock_id} at {stage}")
+        calibrations[stock_id] = {
+            "head_id": record.printer_head_id, "record_id": record.record_id,
+            "sha256": canonical_sha256(record.to_dict()),
+        }
+    if checkpoints:
+        previous = checkpoints[-1]
+        revision_delta = 0 if stage == "before_apply" else 1
+        if (
+            bundle.plan_revision != previous["plan_revision"] + revision_delta
+            or bundle.expected_assignments != previous["assignments"]
+            or any(calibrations.get(key) != value for key, value in previous["calibrations"].items())
+        ):
+            raise RuntimeError(f"Unexpected revision, assignment or prior calibration at {stage}")
+    hashes = bundle.directory.hashes
+    checkpoints.append({
+        "stage": stage, "plan_id": bundle.plan_id, "plan_revision": bundle.plan_revision,
+        "plan_state": bundle.plan_state, "resume_state": bundle.resume_state,
+        "assignments": bundle.expected_assignments,
+        "outstanding_intents": bundle.resume_intent_count, "credits": credits, "calibrations": calibrations,
+        "sha256": {key: hashes[key] for key in (
+            "execution_plan.json", "execution_resume.json", "progress.json", "execution_calibrations.json"
+        )},
+    })
+    runtime.harness.session.recorder.record_event(
+        "two_reagent_checkpoint", source_layer="automation", payload=checkpoints[-1],
+    )
+
+
 def validate_stock_pass_boundary(
     runtime: JourneyRuntime,
     spec: StockPassSpec | PrecalibratedStockPassSpec,
@@ -2640,6 +2748,13 @@ def validate_stock_pass_boundary(
         )
     ):
         raise RuntimeError(f"invalid stock pass boundary: {evidence}")
+    if runtime.fixture.get("lifecycle", {}).get("two_reagent_isolation_oracle"):
+        from tools.virtual_workflows.authoritative_evidence import capture_authoritative_bundle
+
+        _record_two_reagent_checkpoint(
+            runtime, ("first_pass", "second_pass")[index], capture_authoritative_bundle(context),
+            capture_count_snapshot(context, include_runtime=index == 0),
+        )
     pass_boundaries.append(dict(evidence))
     return evidence
 

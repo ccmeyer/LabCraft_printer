@@ -11,6 +11,9 @@ import pytest
 from tools.virtual_workflows.matrices import (
     CALIBRATION_REQUANTIZATION_MATRIX_ID,
     MIXED_MODE_MATRIX_ID,
+    REQUANTIZATION_WELL_IDS,
+    TWO_REAGENT_ISOLATION_CASE,
+    TWO_REAGENT_STOCK_IDS,
 )
 from tools.virtual_workflows.report import validate_report_v1
 
@@ -264,9 +267,144 @@ def test_two_reagent_requantization_isolates_completed_first_stock(tmp_path):
     assert isolation["checks"]["primary_alone_retargeted"] is True
     assert isolation["checks"]["execution_exact_once"] is True
     assert isolation["total_commanded_droplets"] == 72
+    handoff = values["two_reagent_handoff"]
+    assert handoff["schema_version"] == 1
+    first, before, after, final = handoff["checkpoints"]
+    assert [row["stage"] for row in handoff["checkpoints"]] == [
+        "first_pass", "before_apply", "after_apply", "second_pass"
+    ]
+    a, b = TWO_REAGENT_STOCK_IDS
+    for row in (first, before, after, final):
+        assert row["plan_id"] == first["plan_id"]
+        assert row["assignments"] == first["assignments"]
+        assert set(row["assignments"]) == set(REQUANTIZATION_WELL_IDS)
+        assert row["plan_state"] == ("completed" if row is final else "active")
+        assert row["resume_state"] == "clean" and row["outstanding_intents"] == 0
+        assert row["calibrations"][a] == first["calibrations"][a]
+        assert row["credits"][a] == dict.fromkeys(REQUANTIZATION_WELL_IDS, 1)
+        assert row["credits"][b] == dict.fromkeys(REQUANTIZATION_WELL_IDS, 2 if row is final else 0)
+        assert set(row["sha256"]) == {
+            "execution_plan.json", "execution_resume.json", "progress.json", "execution_calibrations.json"
+        }
+    assert first["calibrations"] == before["calibrations"]
+    assert set(first["calibrations"]) == {a}
+    assert set(after["calibrations"]) == {a, b}
+    assert after["calibrations"] == final["calibrations"]
+    assert after["calibrations"][b]["head_id"] != first["calibrations"][a]["head_id"]
+    assert before["plan_revision"] == first["plan_revision"] == after["plan_revision"] - 1
+    session = Path(report["safety"]["scenario_root"])
+    events = [
+        event["payload"]
+        for path in session.glob("artifacts/state/*/events.jsonl")
+        for event in map(json.loads, path.read_text(encoding="utf-8").splitlines())
+        if event["event_kind"] == "two_reagent_checkpoint"
+    ]
+    assert events == handoff["checkpoints"]
     counts = values["dispense_count_evidence"]
     assert counts["reconciliation"]["passed"] is True
     assert len(counts["command_join"]["joined_commands"]) == 48
     assert values["matrix_case"]["outcome"][
         "observed_completion_count"
     ] == 48
+
+
+def _run_two_reagent_case(tmp_path):
+    from tools.virtual_workflows.journeys import JourneyRunConfig, MULTI_STOCK_WORKLOAD_ID, run_matrix_case
+
+    report = run_matrix_case(
+        JourneyRunConfig(
+            scenario_id=MULTI_STOCK_WORKLOAD_ID, output_root=tmp_path, speed_multiplier=1000,
+            timeout_seconds=90,
+        ),
+        matrix_id=CALIBRATION_REQUANTIZATION_MATRIX_ID,
+        case_id=TWO_REAGENT_ISOLATION_CASE.case_id,
+    )
+    validate_report_v1(report)
+    return report
+
+
+@pytest.mark.sil_lifecycle
+def test_misattributed_credit_after_second_calibration_stops_before_print(qapp, tmp_path, monkeypatch):
+    from tools.virtual_workflows import journey_phases
+
+    # Keep the total correct but inject one wrong stock into the read-only
+    # observation after B's real Apply. Never edit a saved checkpoint.
+    original = journey_phases.capture_count_snapshot
+    a, b = TWO_REAGENT_STOCK_IDS
+    injected = []
+
+    def misattribute(context, **kwargs):
+        counts = original(context, **kwargs)
+        plan = context.experiment_model.get_execution_plan_snapshot()
+        if (
+            not injected and counts["plan_state"] == "active"
+            and all(stock.calibration_record_key for stock in plan.stocks)
+        ):
+            for row in counts["progress_added"]:
+                if row["well_id"] == "A1":
+                    row["droplets"] = {a: 0, b: 1}[row["stock_id"]]
+                    injected.append(row["stock_id"])
+        return counts
+
+    monkeypatch.setattr(journey_phases, "capture_count_snapshot", misattribute)
+    report = _run_two_reagent_case(tmp_path)
+    assert set(injected) == {a, b}
+    assert report["classification"]["status"] == "fail"
+    workflow = report["metrics"]["workflow"]["values"]
+    assert workflow["completed_stock_well_count"] == 24
+    assert sum(row["action_id"] == "array.start_via_ui" for row in workflow["action_results"]) == 1
+    failed = [row for row in workflow["action_results"] if row["status"] == "fail"]
+    assert failed[-1]["action_id"] == "calibration.apply_via_ui"
+    assert "stock/well credits" in failed[-1]["failure_message"]
+    stages = report["metrics"]["persistence"]["values"]["two_reagent_handoff"]["checkpoints"]
+    assert [row["stage"] for row in stages] == ["first_pass", "before_apply"]
+
+
+@pytest.mark.sil_lifecycle
+def test_soft_stop_on_second_reagent_keeps_first_credits_and_calibration(qapp, tmp_path, monkeypatch):
+    from tools.virtual_workflows import journeys
+    from tools.virtual_workflows.actions import request_soft_stop_via_ui, wait_for_array_state
+    from tools.virtual_workflows.authoritative_evidence import capture_authoritative_bundle
+    from tools.virtual_workflows.dispense_counts import capture_count_snapshot
+
+    original = journeys.run_stock_passes
+    a, b = TWO_REAGENT_STOCK_IDS
+    paused = {}
+
+    def stop_on_b(runtime, spec):
+        if spec.stock_id != b:
+            return
+        context = runtime.context
+        request_soft_stop_via_ui(
+            context, completed_count=lambda: len(runtime.observations["completed_wells"]),
+            trigger_count=30, timeout_seconds=20,
+        )
+        wait_for_array_state(context, state="resume_ready", timeout_seconds=20, label="second pass stopped")
+        paused.update(bundle=capture_authoritative_bundle(context), counts=capture_count_snapshot(context))
+        # End this disposable SIL run at the real stop without resuming B.
+        raise RuntimeError("Interrupted during second stock pass")
+
+    def run_interrupted(*args, **kwargs):
+        return original(*args, active_phase=stop_on_b, **kwargs)
+
+    monkeypatch.setattr(journeys, "run_stock_passes", run_interrupted)
+    report = _run_two_reagent_case(tmp_path)
+    assert report["classification"]["status"] == "fail"
+    trace = Path(report["safety"]["report_dir"]) / "failure_traceback.txt"
+    assert "Interrupted during second stock pass" in trace.read_text(encoding="utf-8")
+    workflow = report["metrics"]["workflow"]["values"]
+    assert paused, (report["classification"], workflow["errors"])
+    assert workflow["array_complete_count"] == 1
+    first, before, after = report["metrics"]["persistence"]["values"]["two_reagent_handoff"]["checkpoints"]
+    bundle = paused["bundle"]
+    assert bundle.bundle_valid and bundle.eligibility_status == "ready_to_resume"
+    assert bundle.plan_id == first["plan_id"] == before["plan_id"] == after["plan_id"]
+    assert bundle.plan_state == "active" and bundle.resume_state == "paused" and not bundle.resume_intent_count
+    assert bundle.expected_assignments == first["assignments"]
+    assert first["calibrations"][a] == after["calibrations"][a]
+    assert bundle.directory.hashes["execution_calibrations.json"] == after["sha256"]["execution_calibrations.json"]
+    rows = paused["counts"]["progress_added"]
+    assert {r["well_id"]: r["droplets"] for r in rows if r["stock_id"] == a} == first["credits"][a]
+    second = [r["droplets"] for r in rows if r["stock_id"] == b]
+    assert len(second) == 24 and set(second) == {0, 2}
+    assert 24 + second.count(2) == workflow["completed_stock_well_count"]
