@@ -222,6 +222,76 @@ def test_imager_drains_duplicate_edges_before_waiting_for_delayed_ack(at_imager,
 
 
 @pytest.mark.parametrize("at_imager", [True], indirect=True)
+@pytest.mark.parametrize("interruption", ["timeout", "imager_close"])
+def test_restricted_pending_capture_cannot_recover_while_waiting_for_ack(at_imager, interruption):
+    t = at_imager
+    b, c = t.b, t.c
+    start_capture(t)
+    camera = b.droplet_camera
+    queued = camera.capture_with_retry_async.call_args.kwargs
+    waiting, release, finished = Event(), Event(), Event()
+    events, results = [], []
+
+    def wait(timeout):
+        if timeout:
+            waiting.set()
+            assert release.wait(5)
+        return False
+
+    camera._capture_backend.edge_line.event_wait = wait
+    camera.imaging_ejection_event.connect(events.append)
+    camera.capture_completed_signal.connect(results.append)
+    camera.capture_failed_signal.connect(lambda *_: finished.set())
+    c.model.droplet_camera_model = SimpleNamespace(flash_session_armed=True, flash_fault_latched=False)
+    b.on_flash_state_changed({"flash_session_armed": True})
+    b.recover_droplet_capture = Mock(return_value=dict(ok=True, ready_for_retry=True, worker_alive_after_join=True))
+    c._queue_capture_request = Mock(wraps=c._queue_capture_request)
+    c.pending_capture_active = True
+    c.pending_capture_request_id = queued["request_id"]
+    c.pending_capture_context = queued["capture_context"]
+    callback = c.pending_capture_callback = Mock()
+    assert mfr.DropletCamera.capture_with_retry_async(camera, **queued)
+    try:
+        assert waiting.wait(2) and camera._trig_line.values == [1, 0]
+        assert not b.pickup_evidence()["failure"]
+        if interruption == "timeout":
+            c._on_pending_capture_timeout()
+        else:
+            c.cancel_pending_droplet_capture("imager_close", recover=True)
+        assert camera._capture_worker_active.is_set()
+        assert not c._pending_capture_active()
+        first = b.pickup_evidence()
+    finally:
+        release.set()
+        assert finished.wait(2)
+    b.recover_droplet_capture.assert_not_called()
+    c._queue_capture_request.assert_not_called()
+    camera.capture_with_retry_async.assert_called_once()
+    assert first["failure"] and not first.get("recovery")
+    result, = results
+    assert result["reason"] == "edge_timeout"
+    c._on_capture_completed_payload(result)
+    assert not c._pending_capture_active()
+    callback.assert_called_once_with(None)
+    assert callback._capture_result_status == "cancelled"
+    assert [event.lifecycle for event in events] == [
+        mfr.ImagingEjectionLifecycle.TRIGGERED, mfr.ImagingEjectionLifecycle.UNCERTAIN]
+    assert camera._trig_line.values == [1, 0]
+    assert b.pickup_evidence() == first and not b.pickup_cleanup_ready()
+    assert_unprinted(c)
+
+
+@pytest.mark.parametrize("at_imager", [True], indirect=True)
+def test_restricted_capture_timeout_and_close_ignore_empty_request(at_imager):
+    b, c = at_imager.b, at_imager.c
+    b.recover_droplet_capture = Mock()
+    c._on_pending_capture_timeout()
+    assert not c.cancel_pending_droplet_capture("imager_close", recover=True)["cancelled"]
+    b.recover_droplet_capture.assert_not_called()
+    assert b.pickup_calibrating and not b.pickup_evidence()["failure"]
+
+
+@pytest.mark.parametrize("at_imager", [True], indirect=True)
 def test_serial_loss_cancels_pending_imager_commands_and_blocks_trigger(at_imager):
     t = at_imager
     b = t.b
@@ -610,6 +680,7 @@ def test_missing_edge_protective_cleanup_unload_park(at_imager):
     callback.assert_called_once_with(None)
     assert callback._capture_result_status == "cancelled"
     b.recover_droplet_capture.assert_not_called()
+    assert b.pickup_evidence()["recovery"] == "available"
     assert not b.pickup_cleanup_ready()
     t.status(t.last, print_active=1, refuel_active=1)
     assert b.pickup_cleanup_ready()
