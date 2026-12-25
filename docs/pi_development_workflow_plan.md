@@ -873,6 +873,62 @@ and manually operated print actions retain their original scopes.
    checkpoint and hold. Never replay an uncertain well or retry motion, reset
    or restoration with unresolved custody. Roll back only after safe recovery.
 
+#### Interrupted Water96 imager trigger
+
+An unacknowledged flash-fired edge leaves ejection uncertain. Never repeat the
+trigger or credit a well. The array result stays **failed**, even after a
+verified return or a successful release restoration.
+
+**While the original attended app is still running**, only an edge timeout
+during the active pre-print calibration sweep is eligible. The agent stops
+calibration, exits the imager without applying a result, shuts down the
+camera and profile and deregulates both channels. It checks fresh idle
+feedback and the same connection, position trust, plan and head. In
+**Calibration failed**, confirm secure grip, empty slot 1 and clear travel
+only if observed. This allows one **Unload**. In **Check return**, verify
+seating, withdrawal and the route before allowing **Home Position**.
+The agent checks the endpoint and disconnects. Check the original failure,
+`cleanup_verified`, `return_requested`, `returned` and `parked` in the
+receipt. Keep `water96.partial`. The usual physical reset clearance and
+release checks still apply. Cancellation, a second fault, an interrupted
+transfer or lost trust stops this sequence. Preserve the hold and evidence.
+
+**After app exit**, this sequence cannot resume. Keep both apps closed.
+If the head remains held or clearance is uncertain, follow
+[rack recovery](rack_transfer_recovery.md) and obtain an approved physical
+recovery procedure or support. The software provides no extraction,
+movement, Home or motor authorization. Do not edit the journal, remove
+a marker, sync the Pi, reboot or reset to get past a refusal.
+
+For the original closed-app timeout with only a verified candidate download
+and an outstanding HIL rack hold, preview the original Windows
+`roundtrip.json` as `$receipt`. This checks the receipt and pinned images
+locally without SSH, approvals or machine access.
+
+```powershell
+.\tools\run_pi_development_firmware.ps1 -Action Restore-Released -BenchMode -PiHost 192.168.0.51 -WorkflowConfig /home/labcraft/.config/LabCraft/operator-print-fe439433.json -ReleasedTag v1.3.1 -RecoveryOf $receipt -DryRun
+```
+
+Only after approved physical recovery, obtain a fresh attended release grant
+and a session-specific inspection. Verify the Water head seated in slot 1,
+gripper empty and clear, standstill, ambient pressure, safe Z, inhibited
+motor power and safe reset. Use the reviewed published Windows controller
+and the original detached Pi checkout. Keep the same Pi boot, store,
+reservation, controller and wiring. Supply the normal SSH identity, external
+evidence directory, operator, UTC expiry and execution flag. The wrapper
+requires both `-AttendedConfirmation` (the array recovery declaration in
+`tools/hil_pilot_contract.py`) and `-RackInspection` (the physical declaration
+in `tools/pi_hil_session.py` naming the original transaction). Never derive
+confirmation from a preview, prior approval or saved observation.
+
+The owner checks the original grant, failed receipt, app claim, candidate,
+firmware state, rack and bench. A pending app transfer marker blocks this
+path. The inspection is consumed only with admission of the single release
+request. Verify candidate readback, pinned v1.3.1 restoration, SAFE 30/30,
+the reconciled original session with its failed result intact, bench exit
+and independent final Status. If any check fails, stop and preserve both
+receipts for review. Never repeat an uncertain download.
+
 ### Attended Production operator print
 
 Use the [Water96 checklist](application_restructuring.md#water96-evidence-m41)
