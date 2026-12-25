@@ -107,7 +107,7 @@ class Water96Array:
 
     def progress(self):
         progress = self.s.controller.get_loaded_array_control_state()
-        _require(progress["stock_id"] == (self.active or self.s.plan).stocks[0].stock_id
+        _require(progress["stock_id"] == self.s.assignment.stock_id
                  and progress["target_well_count"] == 96, "Water96 targets unavailable")
         return progress["completed_well_count"]
 
