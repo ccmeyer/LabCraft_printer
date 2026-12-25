@@ -3215,6 +3215,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             diagnostic = trial.get("diagnostic") or {}
             if diagnostic.get("primary_failure"):
                 print(f"First failure ({diagnostic['operation']}): {diagnostic['primary_failure']}")
+                attempt = diagnostic.get("last_imager_attempt")
+                if attempt:
+                    print(f"Last imager attempt ({diagnostic['imager_source']}): "
+                          f"{attempt.get('request_id')} #{attempt.get('attempt_index')} "
+                          f"{attempt.get('calibration_phase')} {attempt.get('reason')}")
                 print(f"Last proven step: {diagnostic['last_proven_step'] or 'unknown'}, "
                       f"cleanup: {diagnostic['cleanup']}, rack hold: {diagnostic['rack_hold']}")
                 if diagnostic.get("cleanup_failure"):

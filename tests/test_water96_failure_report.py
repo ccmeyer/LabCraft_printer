@@ -91,6 +91,59 @@ def test_refusal_and_unknown_observations(journal):
     assert report(journal, steps)["rack_hold"] == "unknown"
 
 
+def test_crash_uses_only_recent_held_calibration_attempt_as_context(journal):
+    steps = rows(pickup_events(True, True))
+    attempt = dict(request_id="last", attempt_index=2, generation=36, reason="acknowledged", ack_seen_ns=70)
+    observation = dict(app=dict(pickup_step="held", last_imager_attempt=attempt))
+    result = report(journal, steps[:4], observation=observation)
+    assert result["last_imager_attempt"] == attempt and result["imager_source"] == "last_status"
+    assert result["rack_hold"] == "unresolved" and result["cleanup"] == "unverified"
+    assert "last_imager_attempt" not in report(journal, steps[:5], observation=observation)
+    observation["app"]["pickup_step"] = "prepared"
+    assert "last_imager_attempt" not in report(journal, steps[:4], observation=observation)
+
+
+def test_imager_evidence_is_detached_and_cannot_mask_a_stop():
+    source = dict(request_id="last", attempt_index=2, generation=36, reason="edge_timeout",
+                  ack_seen_ns=None, print_pressure_psi=0.62)
+    machine = SimpleNamespace(pickup_imager_diagnostic=lambda: dict(attempts=[source]))
+    stored = printing.imager_observation(machine)
+    assert stored == dict(attempts=[source])
+    source["print_pressure_psi"] = float("nan")
+    assert stored["attempts"][0]["print_pressure_psi"] == 0.62
+    assert printing.imager_observation(machine)["unavailable"]
+    machine.pickup_imager_diagnostic = lambda: 1 / 0
+    assert printing.imager_observation(machine)["unavailable"] == "ZeroDivisionError"
+    assert printing.imager_observation(object()) == {}
+
+
+def test_imager_retains_separate_status_chunks_around_trigger_and_at_failure():
+    # The missing edge may be reported a second after the trigger. Keeping
+    # only the latest raw status would lose the change in both counters.
+    history = [dict(monotonic_ns=i, Current_command=95, **(
+        dict(Flashes=81, Ext_counter=83 + int(i > 25)) if i % 2
+        else dict(Pressure_P=2170, drop_remain=0))) for i in range(100)]
+    machine = SimpleNamespace(status_history=history, _transport_epoch=8,
+        pickup_imager_diagnostic=lambda: dict(attempts=[dict(request_id="r", attempt_index=1, generation=5,
+                                                            trigger_high_ns=26, reason="edge_timeout")]))
+    snapshot = printing.imager_observation(machine)
+    samples = snapshot["status"]
+    assert snapshot["transport_epoch"] == 8
+    assert len(samples) < len(history) and samples[-2:] == history[-2:]
+    assert history[25] in samples and history[26] in samples and history[27] in samples
+    assert all(a["monotonic_ns"] < b["monotonic_ns"] for a, b in zip(samples, samples[1:]))
+    assert all(("Flashes" in sample) != ("Pressure_P" in sample) for sample in samples)
+    incomplete = snapshot["attempts"][0]
+    incomplete.update(reason="trigger_high_error", started_ns=26, trigger_high_ns=None)
+    machine._last_reset_report = dict(boot_count=17)
+    machine.pickup_imager_diagnostic = lambda: dict(attempts=[incomplete])
+    uncertain = printing.imager_observation(machine)
+    assert uncertain["status"] == samples and uncertain["last_reset_boot_count"] == 17
+    assert uncertain["attempts"][0]["trigger_high_ns"] is None
+    machine.status_history = [None]
+    assert printing.imager_observation(machine)["attempts"][0]["reason"] == "trigger_high_error"
+
+
 def test_group_cleanup_cannot_replace_initial_process_error(journal):
     trial = dict(status="failed", error="App group still active")
     journal.execute("DELETE FROM hil_rack_hold_v1")

@@ -819,6 +819,25 @@ failure. Preserve the hold through park verification. Do not resume a failed
 calibration, re-home, retry, reset or restore while custody or clearance is
 uncertain. Only revert software after recovery is resolved.
 
+For calibration and array trials, inspect `imager` on the `calibrated`
+step or the first `failed` step after `held`, when available. The last eight
+`attempts` identify requests and individual attempts in order. Compare the
+sweep setting (`pressure_psi`) with the cached reading at queue time
+(`print_pressure_psi`). Times ending in `_ns` are host monotonic observations.
+`ack_seen_ns` records a ready edge wait and `ack_consumed_ns` a successful
+read. The edge has no request ID. The app does not sample the input level
+(`ack_level` stays null). Check `reason` separately from `frame_reason`.
+If a guarded trigger write fails, the worker attempts to lower the line,
+records any cleanup failure and blocks another capture and automatic return.
+
+The optional `imager.status` samples retain separate controller packets
+around the last trigger (or attempt start if the write is uncertain) and
+at observation. Compare timestamps, command state and raw pressure fields
+only where present. `Ext_counter` counts interrupts even when the controller
+is busy. `Flashes` counts firmware flash calls. Neither counter proves an
+individual trigger was accepted or a droplet was delivered. These observations
+cannot clear a hold or authorize a retry.
+
 For offline rehearsal, add `tests/test_water96_calibration.py` to the
 pickup checks. Simulation uses the normal synthetic result path and cannot
 establish actual optical measurement or authorize physical actions.
@@ -883,6 +902,9 @@ first failure, any cleanup failure, the last proven step and the journal's
 rack hold. Check `observation_source` before interpreting a sample. A last
 status may predate the failure. Neither a model observation nor a shutdown
 acknowledgement establishes physical clearance.
+For calibration failures, `last_imager_attempt` can come from the failure
+step (`imager_source=failure`) or an earlier periodic sample while the head
+was held (`last_status`). The latter may describe a different attempt.
 
 **While the original attended array app is still running**, the agent may
 attempt a return for three pre-print failures. It never retries a trigger,

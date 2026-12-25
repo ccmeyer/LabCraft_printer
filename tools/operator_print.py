@@ -150,6 +150,15 @@ def failure_report(db, session, action, trial, *, cleanup_unverified=False, inte
                                 "Verify app exit, physical clearance and final release status before reuse."))
     if secondary or cleanup_unverified:
         report["cleanup_failure"] = secondary.get("reason") or trial["error"]
+    if operation == "calibration":
+        # Only associate the first failure with its own capture. A prior status
+        # can describe the last known attempt after a crash, never its outcome.
+        imager = primary.get("imager")
+        attempts = imager.get("attempts") if isinstance(imager, dict) else None
+        if isinstance(attempts, list) and attempts and isinstance(attempts[-1], dict):
+            report.update(last_imager_attempt=attempts[-1], imager_source="failure")
+        elif recent.get("pickup_step") == "held" and isinstance(recent.get("last_imager_attempt"), dict):
+            report.update(last_imager_attempt=recent["last_imager_attempt"], imager_source="last_status")
     if trial.get("app_log_path"):
         partial = Path(trial["app_log_path"]).with_name(WATER_TRACE).with_suffix(".partial")
         try:
@@ -380,6 +389,56 @@ class _ArrayEvidence:
             raise ValueError("Water96 evidence changed before park")
 
 
+def _imager_status(machine, trigger_ns):
+    """Keep adjacent raw packets. A gap between split reports is not a zero."""
+    keys = ("monotonic_ns", "rx_to_main_thread_ms", "Current_command", "Last_retired", "cmd_depth",
+            "Ext_counter", "Flashes", "Flash_delay", "Flash_droplets", "drop_total", "drop_remain",
+            "Pressure_P", "Pressure_R", "Tar_print", "Tar_refuel", "print_active", "refuel_active")
+    history = list(machine.status_history)
+    # Capture both alternating halves before and after the final trigger and
+    # at observation. A timeout can be many reports later than the trigger.
+    pivot = next((i for i, row in enumerate(history) if row["monotonic_ns"] >= trigger_ns), len(history))
+    return [{key: row[key] for key in keys if row.get(key) is not None}
+            for i, row in enumerate(history) if pivot - 4 <= i < pivot + 6 or i >= len(history) - 4]
+
+
+def imager_observation(machine, *, latest_only=False):
+    """Best-effort cached observations, separate from command and recovery evidence."""
+    try:
+        reader = getattr(machine, "pickup_imager_diagnostic", None)
+        if not reader:
+            return {}
+        attempts = reader().get("attempts")
+        if not attempts:
+            return {}
+        if not isinstance(attempts, list) or not all(isinstance(r, dict) for r in attempts):
+            raise ValueError("Invalid capture history")
+        raw = json.dumps(attempts[-1:] if latest_only else attempts[-8:], allow_nan=False)
+        if len(raw) > 12288:
+            raise ValueError("Oversized capture history")
+        result = dict(attempts=json.loads(raw))
+    except Exception as exc:
+        return dict(unavailable=type(exc).__name__)
+    latest = result["attempts"][-1]
+    # A write that raised might have reached the line. Anchor that case at
+    # the start of the attempt without fabricating a trigger timestamp.
+    anchor = latest.get("trigger_high_ns") or latest.get("started_ns")
+    if latest_only or type(anchor) is not int:
+        return result
+    try:
+        if hasattr(machine, "status_history"):
+            reset = getattr(machine, "_last_reset_report", None) or {}
+            status = dict(status=_imager_status(machine, anchor), transport_epoch=machine._transport_epoch,
+                          last_reset_boot_count=reset.get("boot_count"))
+            raw = json.dumps(status, allow_nan=False)
+            if len(raw) > 12288:
+                raise ValueError("Oversized status history")
+            result.update(json.loads(raw))
+    except Exception as exc:
+        result["status_unavailable"] = type(exc).__name__
+    return result
+
+
 def app_observation(components, *, compact=False):
     """Best effort on the Qt thread. Only cached model data, never an I/O or camera worker wait."""
     now = time.time()
@@ -463,6 +522,10 @@ def watch_app_session(app, components, must_stop):
                     array.recheck()
                 if stage in ("failed", "cleanup_failed", "refused"):
                     fields["observed"] = app_observation(components, compact=True)
+                if must_stop.calibration and last_step == "held" and stage in ("calibrated", "failed"):
+                    imager = imager_observation(components.machine)
+                    if imager:
+                        fields["imager"] = imager
                 if stage != "complete":
                     pickup(stage, components.machine.pickup_evidence(), **fields)
                 if stage == "failed":
@@ -485,12 +548,19 @@ def watch_app_session(app, components, must_stop):
                 row = dict(app_observation(components), setup=setup.text())
                 if pickup:
                     row.update(pickup_step=last_step, guard=components.machine.pickup_evidence())
+                    if must_stop.calibration and last_step == "held":
+                        sample = imager_observation(components.machine, latest_only=True)
+                        if sample.get("attempts"):
+                            row["last_imager_attempt"] = sample["attempts"][-1]
                 # Retain the most recent refusal even if the operator leaves the
                 # app open long enough for its original log line to age out.
                 refusal = getattr(components.controller, "last_rack_refusal", None)
                 if refusal:
                     row["last_rack_refusal"] = refusal[:512]
                 line = json.dumps(row, allow_nan=False, separators=(",", ":"))
+                if len("Water96 status " + line) > 4096 and "last_imager_attempt" in row:
+                    del row["last_imager_attempt"]
+                    line = json.dumps(row, allow_nan=False, separators=(",", ":"))
                 if len("Water96 status " + line) > 4096:
                     row.pop("rack_controls", None)
                     row.pop("pause_button", None)
@@ -527,8 +597,7 @@ def watch_app_session(app, components, must_stop):
                         pickup("cleanup_failed", guard, reason="App closed before verified recovery park",
                                observed=app_observation(components, compact=True))
                     elif not interrupted and last_step != "refused":
-                        pickup("failed", guard, reason=guard.get("failure") or "App closed before verified pickup completion",
-                               observed=app_observation(components, compact=True))
+                        record("failed", reason=guard.get("failure") or "App closed before verified pickup completion")
                 except Exception as exc:
                     print(f"Pickup evidence incomplete: {exc}", flush=True)
                 return

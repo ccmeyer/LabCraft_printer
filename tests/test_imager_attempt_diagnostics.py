@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from Machine_FreeRTOS import StaleCaptureBackend
+from tools import operator_print
 from test_droplet_camera_trigger_cleanup import (
     _EdgeAlwaysReady, _EdgeNeverReady, _EdgeNoStaleThenFired, _EdgeNoStaleThenFiredWithCallback,
     _EdgeRaisesOnConsume, _make_async_camera,
@@ -45,8 +46,15 @@ def test_timeout_snapshot_precedes_guard_failure_and_outlives_camera(at_imager):
     assert row["print_pressure_psi"] == at_imager.mm.current_print_pressure
     assert json.loads(json.dumps(diagnostic, allow_nan=False)) == diagnostic
     assert b.pickup_evidence()["recovery"] == "available" and "attempts" not in b.pickup_evidence()
+    at_imager.status(at_imager.last, print_active=1, refuel_active=1)
     camera.stop_camera()
     assert b.pickup_imager_diagnostic() == diagnostic
+    receipt = operator_print.imager_observation(b)
+    assert receipt["attempts"] == [row] and receipt["transport_epoch"] == b._transport_epoch
+    queue, optics = receipt["status"][-2:]
+    assert queue["cmd_depth"] == 0 and "Flashes" not in queue
+    assert optics["Flashes"] == optics["Ext_counter"] == 0 and optics["print_active"] == 1
+    assert "cmd_depth" not in optics
     row.clear()
     assert b.pickup_imager_diagnostic()["attempts"][-1]["reason"] == "edge_timeout"
 

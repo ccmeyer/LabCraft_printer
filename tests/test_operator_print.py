@@ -513,6 +513,10 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
                         fields["simulated"] = True
                     if stage == "printed" and fault == "array-incomplete":
                         fields["credits"] = 95
+                    if stage == "failed" and fault == "array-interrupted":
+                        fields["imager"] = dict(attempts=[dict(
+                            request_id="req-42", generation=6, attempt_index=2, reason="edge_timeout",
+                            ack_seen_ns=None, ack_consumed_ns=None, calibration_phase="pressure_sweep_characterization")])
                     printing.record_pickup(owner.conn, session, stage, guard, calibration=calibration, printing=array, **fields)
                     if stage == "calibrated" and fault == "array-uncertain":
                         reason = "Transport lost during first well"
@@ -608,6 +612,10 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
             assert diagnostic["operation"] == ("array" if fault == "array-preflight" else "calibration")
             assert diagnostic["last_proven_step"] == diagnostic["cleanup"] == "parked"
             assert diagnostic["rack_hold"] == "cleared"
+            if fault == "array-interrupted":
+                assert diagnostic["last_imager_attempt"] == trial["steps"][4]["imager"]["attempts"][-1]
+                output = capsys.readouterr().out
+                assert "req-42" in output and "edge_timeout" in output and "pressure_sweep_characterization" in output
         elif fault == "pickup-refused":
             assert trial["steps"][-1]["reason"] == "Partial frame" and trial["status"] == "failed"
         elif fault == "array-bad-replay":
@@ -921,7 +929,12 @@ def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path
             assert (plan_id, head_id, volume_ul) == ("Water96", "Water", 200.0)
             return dict(saved_calibration(), drops_per_well=11) if fault == "calibration-plan" else saved_calibration()
 
-        components.machine = SimpleNamespace(restrict_to_pickup=restrict)
+        attempts = [dict(request_id="req", generation=9, attempt_index=i, reason=reason,
+                         trigger_high_ns=100 * i, ack_seen_ns=110 if i == 1 else None,
+                         ack_consumed_ns=111 if i == 1 else None)
+                    for i, reason in enumerate(("acknowledged", "edge_timeout"), 1)]
+        components.machine = SimpleNamespace(restrict_to_pickup=restrict,
+                                             pickup_imager_diagnostic=lambda: {"attempts": attempts})
         monkeypatch.setitem(sys.modules, "tools.qualification.hil.water96_pickup", SimpleNamespace(install_pickup=start))
         monkeypatch.setitem(sys.modules, "tools.qualification.hil.water96_calibration", SimpleNamespace(verify_saved=verify))
     monkeypatch.setattr(water96_design, "install_water96", install)
@@ -1022,7 +1035,13 @@ def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path
                     req.update(action="attended-array", attended_confirmation=contract.ATTENDED_ARRAY)
                     with pytest.raises(ValueError, match="unacknowledged imager trigger"):
                         printing.launch(owner, req, config, state, folder)
-                    assert [r["stage"] for r in printing.pickup_steps(db, session)] == contract.INTERRUPTED_STEPS
+                    stopped = printing.pickup_steps(db, session)
+                    assert [r["stage"] for r in stopped] == contract.INTERRUPTED_STEPS
+                    assert stopped[4]["imager"]["attempts"] == attempts
+                    assert sum("imager" in row for row in stopped) == 1
+                    diagnostic = printing.failure_report(db, session, req["action"], dict(steps=stopped))
+                    assert diagnostic["imager_source"] == "failure" and diagnostic["last_imager_attempt"] == attempts[-1]
+                    assert diagnostic["primary_failure"] == contract.IMAGER_TIMEOUT
                     assert trace.with_suffix(".partial").is_file() and not trace.exists()
                     assert observed[-2:] == ["closed", "group exited"]
                     control._require_rack_clear(db)
@@ -1048,6 +1067,7 @@ def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path
             contract.check_pickup(result["steps"], calibration=calibration_run)
             if calibration_run:
                 assert result["experiment"] == "Calibration"
+                assert result["steps"][4]["imager"]["attempts"] == attempts
             return
         if fault:
             reasons = {"stale": "fresh session trace", "incomplete": "incomplete trace",
