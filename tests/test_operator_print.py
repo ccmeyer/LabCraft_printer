@@ -381,10 +381,36 @@ def _recover_stranded_array(pilot, bench, monkeypatch, receipt, result, expiry, 
     parent = receipt.with_name("offline-parent.json")
     parent.write_text(json.dumps(dict(result, motion_grant_sha256=stopped["request_digest"])))
     before = receipt.read_bytes()
+    original_commit = original["stages"][0]["source_commit"]
+    windows_commit = "d" * 40
+    assert original_commit == pilot.commit and original_commit != windows_commit
+
+    def windows_git(_repo, *args):
+        if args == ("rev-parse", "HEAD"):
+            return windows_commit
+        assert args == ("merge-base", original_commit, windows_commit)
+        return original_commit
+
+    local_state = firmware.workflow.collect_local_state
+
+    def windows_provenance(repo, *, head, released_tag):
+        assert head == windows_commit
+        provenance = pilot.provenance(repo, head=original_commit, released_tag=released_tag)
+        return {**provenance, "development": {**provenance["development"], "commit": windows_commit}}
+
+    monkeypatch.setattr(firmware, "_git_text", windows_git)
+    monkeypatch.setattr(firmware.workflow, "collect_local_state",
+                        lambda repo: {**local_state(repo), "head": windows_commit})
+    monkeypatch.setattr(firmware, "collect_local_artifact_provenance", windows_provenance)
 
     def blob(repo, ref):
-        name = ref.split(":", 1)[1]
-        return pilot.candidate if name == pilot.artifact else (firmware.REPO_ROOT / name).read_text(encoding="utf-8").encode()
+        commit, name = ref.split(":", 1)
+        if name == pilot.artifact:
+            assert commit == original_commit
+            return pilot.candidate
+        assert (commit, name) in ((original_commit, "tools/lc001_bench.py"),
+                                  ("HEAD", "tools/lc001_restore_dfu.py"))
+        return (firmware.REPO_ROOT / name).read_text(encoding="utf-8").encode()
     monkeypatch.setattr(firmware, "_git_bytes", blob)
     args = ["--action", "restore-released", "--bench-mode", "--recovery-of", str(parent),
             "--workflow-config", contract.PRINT_BINDING]
@@ -417,6 +443,8 @@ def _recover_stranded_array(pilot, bench, monkeypatch, receipt, result, expiry, 
     def inventory(**kwargs):
         state = pilot.inventory(**kwargs)
         state["firmware_state"]["state_revision"] = json.loads(pilot.state.read_bytes())["state_revision"]
+        if fault == "array-stranded-wrong-checkout":
+            state["development_worktree"]["head"] = windows_commit
         if fault == "array-stranded-postflight" and state["firmware_state"]["role"] == "released":
             state["firmware_state"]["sha256"] = "0" * 64
         return state
@@ -425,6 +453,19 @@ def _recover_stranded_array(pilot, bench, monkeypatch, receipt, result, expiry, 
     monkeypatch.setattr(firmware.workflow, "collect_remote_state", inventory)
     declaration = control.hil_rack_inspection(session, stopped["request_digest"], original["report_sha256"],
                                                str(uuid4()))["confirmation"]
+    if fault == "array-stranded-wrong-checkout":
+        with monkeypatch.context() as patch:
+            patch.setattr(firmware, "run_remote_roundtrip",
+                          lambda **kw: pytest.fail("Wrong Pi checkout reached release owner"))
+            code, _, refused = pilot.attempt(*args, *execute, "--rack-inspection", declaration)
+        assert code != 0 and "not clean/detached" in refused["failure"]
+        assert refused["pinned_runner_commit"] == original_commit
+        assert refused["preflight_pi"]["development_worktree"]["head"] == windows_commit
+        assert control.hil_lookup(root, session) == stopped and receipt.read_bytes() == before
+        assert pilot.dispatched == [pilot.candidate] and "leave" not in bench[0]
+        with pytest.raises(control.HilMachineBusy, match="clearance"):
+            control.hil_require_idle(root)
+        return
     if fault == "array-stranded-disk":
         # The in-process SSH fake propagates owner admission errors directly.
         with pytest.raises(RuntimeError, match="Changed interrupted array receipt"):
@@ -447,6 +488,9 @@ def _recover_stranded_array(pilot, bench, monkeypatch, receipt, result, expiry, 
             control.hil_require_idle(root)
         return
     assert code == 0, recovered.get("remote_roundtrip", {}).get("failure", recovered.get("failure", recovered))
+    assert recovered["local"]["head"] == windows_commit
+    assert recovered["pinned_runner_commit"] == pilot.last_request["expected_commit"] == original_commit
+    assert recovered["preflight_pi"]["development_worktree"]["head"] == original_commit
     restored = recovered["remote_roundtrip"]
     for field, value in (("valid", False), ("production_ready", False), ("role", "development"), ("state_revision", 0)):
         changed = dict(recovered["postflight_pi"]["firmware_state"], **{field: value})
@@ -470,7 +514,8 @@ def _recover_stranded_array(pilot, bench, monkeypatch, receipt, result, expiry, 
                                    "array", "array-recovery", "array-incomplete", "array-bad-replay",
                                    "array-interrupted", "array-no-measurement", "array-preflight", "array-uncertain",
                                    "array-secondary", "array-stranded", "array-stranded-pending",
-                                   "array-stranded-state", "array-stranded-disk", "array-stranded-postflight"])
+                                   "array-stranded-state", "array-stranded-disk", "array-stranded-postflight",
+                                   "array-stranded-wrong-checkout"])
 def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candidate, monkeypatch, capsys, fault):
     session = print_candidate[print_candidate.index("--attended-print-id") + 1]
     array = (fault or "").startswith("array")
