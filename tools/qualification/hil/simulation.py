@@ -80,12 +80,16 @@ def run_peer(plan, folder, *, permit=None, stream=None):
         if trace.error or board.is_open:
             raise ValueError(trace.error or "Simulated serial peer was not closed")
     except Exception as exc:
+        error = str(exc) or type(exc).__name__
+        primary = getattr(trace, "stage_failure", error)
+        failure = dict(primary_failure=primary)
+        if primary != error:
+            failure["cleanup_failure"] = error
         with (folder / "incomplete.json").open("xb") as stream:
             stream.write(evidence_bytes(dict(
                 source="synthetic", case=plan.name, events=trace.events,
                 plan_sha256=hashlib.sha256(evidence_bytes(plan.preview())).hexdigest(),
-                operation=getattr(machine, "armed_name", "initial"),
-                primary_failure=str(exc) or type(exc).__name__)))
+                operation=getattr(machine, "armed_name", "initial"), **failure)))
         raise
 
     return trace.events

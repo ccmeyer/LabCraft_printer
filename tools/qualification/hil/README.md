@@ -60,7 +60,8 @@ neither retry nor credit can occur on that evidence.
 The [shared pressure test](../../../tests/test_hil_offline.py) injects an
 unexpected pause in every registered recipe at the first regulator enable
 (or the first step if there is no enable). It checks the sent commands and
-one shutdown, then removes or changes shutdown evidence. Run it with
+one shutdown, then removes or changes shutdown evidence. A second run
+fails the shutdown write itself and checks both errors. Run it with
 `-k interruption_cancels_remaining_recipe`. Add a focused test for any
 additional failure boundary introduced by the case.
 

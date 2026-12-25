@@ -125,12 +125,18 @@ def _interrupted(folder, plan, report):
     diagnostic = dict(operation=saved["operation"], primary_failure=saved["primary_failure"],
                       cleanup="unverified")
     report.update(source="synthetic", error=saved["primary_failure"], diagnostic=diagnostic)
+    if "cleanup_failure" in saved:
+        if not isinstance(saved["cleanup_failure"], str) or not saved["cleanup_failure"]:
+            raise ValueError("Invalid cleanup failure")
+        diagnostic.update(cleanup="failed", cleanup_failure=saved["cleanup_failure"])
+        return report
     controls = [e for e in saved["events"] if e["kind"] != "status"]
     kinds = ["tx_GOODBYE", "BYE_ACK", "BYE_DONE"]
     tail = controls[-3:]
     if ([e["kind"] for e in tail] == kinds
             and not any(e["kind"] in kinds or e["case"] == "close" for e in controls[:-3])
-            and all(e["case"] == "close" and type(e["seq"]) is int and 0 <= e["seq"] == tail[0]["seq"] <= 0xffffffff
+            and 0 <= tail[0]["seq"] <= 0xffffffff
+            and all(e["case"] == "close" and type(e["seq"]) is int and e["seq"] == tail[0]["seq"]
                     for e in tail)
             and type(tail[1]["rx"]) is int and type(tail[2]["rx"]) is int and 0 < tail[1]["rx"] < tail[2]["rx"]):
         diagnostic["cleanup"] = "shutdown_acknowledged"

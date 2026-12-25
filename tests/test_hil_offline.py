@@ -62,7 +62,8 @@ def test_application_and_replay(captures, name, stages, commands):
 
 
 @pytest.mark.parametrize("name", cases.CASES)
-def test_interruption_cancels_remaining_recipe(qapp, tmp_path, monkeypatch, name):
+@pytest.mark.parametrize("lost_shutdown", [False, True])
+def test_interruption_cancels_remaining_recipe(qapp, tmp_path, monkeypatch, name, lost_shutdown):
     """Every pressure recipe must handle a fault at the first powered stage."""
     from tests.fakes import pressure_board as peer
 
@@ -80,6 +81,26 @@ def test_interruption_cancels_remaining_recipe(qapp, tmp_path, monkeypatch, name
 
     monkeypatch.setattr(board, "status", unexpected_pause)
     monkeypatch.setattr(peer, "PressureBoard", lambda: board)
+    if lost_shutdown:
+        write = board.write
+        attempts = []
+
+        def fail_close(frame):
+            if frame[2] == peer.mcu.GOODBYE:
+                attempts.append(frame[2])
+                raise OSError("Lost shutdown write")
+            return write(frame)
+
+        monkeypatch.setattr(board, "write", fail_close)
+        with pytest.raises(OSError, match="Lost shutdown write"):
+            simulate(case, tmp_path)
+        assert board.sent == [peer.mcu.HELLO, *expected] and attempts == [peer.mcu.GOODBYE]
+        assert not board.is_open
+        result = replay(case, tmp_path)
+        assert result["status"] == "failed" and "Unhealthy transport" in result["error"]
+        assert result["diagnostic"] == dict(operation=stages[stop].expected.name, primary_failure=result["error"],
+                                            cleanup="failed", cleanup_failure="Lost shutdown write")
+        return
     with pytest.raises(ValueError, match="Unhealthy transport") as failure:
         simulate(case, tmp_path)
     assert board.sent == [peer.mcu.HELLO, *expected, peer.mcu.GOODBYE] and not board.is_open

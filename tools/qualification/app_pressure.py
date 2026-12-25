@@ -361,6 +361,11 @@ def _run_steps(machine, controller, trace, permit, action, plan, dispatch, *, re
             if dispatch(controller, step.name) is False:
                 raise ValueError("Controller refused " + step.name)
             wait(step, start, machine.deadline)
+    except Exception as exc:
+        # A failing GOODBYE or reader shutdown can replace this exception.
+        # Preserve the cause without changing dispatch or suppressing either error.
+        trace.stage_failure = str(exc) or type(exc).__name__
+        raise
     finally:
         # A single normal GOODBYE cancels outstanding work and vents both
         # regulators. Still subject to the live permit. Never reset or retry.
