@@ -178,6 +178,8 @@ def stop_sweep(t):
 
 @pytest.mark.parametrize("at_imager", [True], indirect=True)
 def test_missing_edge_protective_cleanup_unload_park(at_imager):
+    from tools.hil_pilot_contract import check_pickup
+
     t = at_imager
     b = t.b
     result = missing_edge(t)
@@ -185,6 +187,7 @@ def test_missing_edge_protective_cleanup_unload_park(at_imager):
     assert b.droplet_camera._capture_backend.edge_line.wait_calls == [0, 1.0]
     first = b.pickup_evidence()
     assert "unacknowledged imager trigger" in first["failure"]
+    t.rows.append(dict(stage="failed", guard=first, reason=first["failure"]))
     assert first["recovery"] == "available" and not b.pickup_calibrating
     # Feed the real worker payload to the original capture callback path.
     t.c.pending_capture_active = True
@@ -218,6 +221,8 @@ def test_missing_edge_protective_cleanup_unload_park(at_imager):
     assert b.pickup_cleanup_ready()
     b.end_pickup_cleanup()
     assert b.pickup_evidence()["recovery"] == "unload"
+    for stage in ("cleanup_verified", "return_requested"):
+        t.rows.append(dict(stage=stage, guard=b.pickup_evidence(), **t.assignment))
     b._gripper_ack_required = True
     b.pickup_recovery_click("unload", t.click)
     transfer = b._rack_transfer
@@ -228,12 +233,17 @@ def test_missing_edge_protective_cleanup_unload_park(at_imager):
     t.drain()
     assert t.r.gripper_printer_head is None and t.r.slots[0].printer_head is t.head
     assert b.pickup_evidence()["recovery"] == "park"
+    t.rows.append(dict(stage="returned", guard=b.pickup_evidence(), **t.assignment))
     t.status(t.last, print_active=0, refuel_active=0)
     t.c.model.location_model.get_location_dict.side_effect = lambda name: PARK if name == "home" else None
     b.pickup_recovery_click("park", lambda: t.c.move_to_location("home", manual=True))
     t.drain()
     assert t.pos == PARK
     final = b.pickup_evidence()
+    t.rows.append(dict(stage="parked", guard=final, target_xyz=PARK, reported_xyz=t.pos, **t.assignment))
+    check_pickup(t.rows, calibration=True, printing=True, complete=False)
+    with pytest.raises(ValueError):
+        check_pickup(t.rows, calibration=True, printing=True)
     assert final["recovery"] == "done" and final["failure"] == first["failure"]
     assert final["calibration"] == first["calibration"] == dict(finished=False, droplets=1, triggers=1)
     assert final["settled"] == ["load", "unload"]
