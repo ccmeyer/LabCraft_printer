@@ -90,6 +90,25 @@ def test_attended_water96_pass(rack_app, qtbot, experiment_model_factory, monkey
     start = view.well_plate_widget.start_print_array_button
     actions = []
     if fault == "guarded":
+        def delayed(action, apply, delay_ms):
+            # Acknowledge submission now, change the simulated transport on a later Qt turn.
+            def request():
+                actions.append(action + " requested")
+
+                def deliver():
+                    assert model.machine_model.paused == (action == "pause")
+                    assert machine.state.transport_paused == (action == "resume")
+                    actions.append(action + " applied")
+                    apply()
+
+                QTimer.singleShot(delay_ms, deliver)
+                return True
+
+            return request
+
+        monkeypatch.setattr(machine, "pause_commands", delayed("pause", machine.pause_commands, 67))
+        monkeypatch.setattr(machine, "resume_commands", delayed("resume", machine.resume_commands, 132))
+
         _guard_array(monkeypatch, actions)
     elif fault == "changed credit":
         verify = water96_array.verified_pause
@@ -155,7 +174,8 @@ def test_attended_water96_pass(rack_app, qtbot, experiment_model_factory, monkey
     records = dict(stages)
     if fault == "guarded":
         assert actions == [records["prepared"]["plan_id"], "preflight delivery", "start", "dock delivery",
-                           "pause", "resume", "busy", "end", "verify", "verify"]
+                           "pause", "pause requested", "pause applied",
+                           "resume", "busy", "resume requested", "resume applied", "end", "verify", "verify"]
     elif fault:
         assert "failed" in records and "printed" not in records and not closed, stages[-1]
         assert not saved and model.rack_model.gripper_printer_head and "Unload" not in controls_pressed
