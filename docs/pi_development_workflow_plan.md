@@ -709,6 +709,12 @@ pickup window drives the existing Qt controls. The grant excludes calibration,
 pressure setup, dispensing and a second attempt. A pickup receipt gives no
 print credit. Never substitute a print grant or reuse a session ID.
 
+The pickup, calibration and array actions each use one Water96 assignment.
+Before Confirm, the application checks the imported plan, stock, head,
+slot and accepted volume. A mismatch stops the action before Load.
+The calibration result and array progress must belong to that assignment.
+Follow the interruption rules below if identity changes during a transfer.
+
 For an offline rehearsal, run the [worktree checks](windows_worktrees.md).
 The Qt tests use an isolated simulator. The transport checks use memory-only
 serial, and the owner tests use a fake bench.
@@ -913,6 +919,9 @@ was held (`last_status`). The latter may describe a different attempt.
 **While the original attended array app is still running**, the agent may
 attempt a return for three pre-print failures. It never retries a trigger,
 applies an invalid result or starts the array after the failure.
+The recorded steps must end at `held` before either sweep failure or at
+`calibrated` before a preflight rejection. A matching error message alone
+cannot establish eligibility.
 
 | First failure | Required evidence and response |
 | --- | --- |

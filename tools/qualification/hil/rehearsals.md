@@ -3,6 +3,23 @@
 Start with the [local case guide](README.md). These profiles model specific workloads and their evidence.
 Simulated grants and receipts never authorize a bench action.
 
+## Two-head exchange
+
+Run the [two-head tests](../../../tests/test_two_head_rack.py) with a
+disposable experiment and the memory-only serial peer.
+
+```powershell
+.\tools\run_worktree_tests.ps1 -PytestArgs @('-q', 'tests/test_two_head_rack.py')
+```
+
+Water and Dye have separate heads in slots 1 and 2. Both are calibrated
+before this rehearsal. Check the captured commands, receipts and saved
+credits for A1 and B1. Repeated reports must give each stock one credit per
+well. A missing receipt on the first Dye dispense must block restart and
+preserve the Water credits. An interrupted second pickup or return must keep
+the slot 2 hold even after a queue clear. A completed plan alone cannot
+prove physical return. The attended Water96 actions still allow only slot 1.
+
 ## Four-well rehearsal
 
 To vary an operator action, start in [test_hil_rack_array.py](../../../tests/test_hil_rack_array.py).

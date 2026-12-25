@@ -291,11 +291,21 @@ Accepting it must report the 9 nL shortfall, preserve the absence of fill,
 and record a deferred refuel check against the new stream calibration.
 All 24 wells have zero targets and no dispense commands. The plan remains
 active and the recovery check reports `complete` because no drops remain.
-Case eight,
-`two_reagent_second_1_to_2_isolated`, completes reagent 1 before applying the
-reagent-2 `1 -> 2` change. Inspect `dispense_count_evidence` and
-`two_reagent_isolation`; require 48 unique commands, 72 total droplets, and
-unchanged reagent-1 assignments, targets, calibration linkage, and progress.
+
+Case eight, `two_reagent_second_1_to_2_isolated`, prints reagent 1 in 24
+wells before changing reagent 2 from one to two droplets per well. Inspect
+`metrics.persistence.values.two_reagent_handoff` alongside
+`dispense_count_evidence` and `two_reagent_isolation`.
+
+| Checkpoint | Required saved progress |
+| --- | --- |
+| `first_pass` and `before_apply` | The plan is active. Each well has one droplet credited to reagent 1 and zero to reagent 2. |
+| `after_apply` | Reagent 1 retains its assignments, calibration, targets and credits. Each reagent 2 target is two droplets, with zero credited so far. |
+| `second_pass` | The plan is complete. Each well has one droplet credited to reagent 1 and two to reagent 2. Reconcile 48 unique commands and 72 droplets. |
+
+Check the last verified checkpoint on interruption. A correct total alone
+cannot establish which stock received credit. For interrupted rack transfers,
+use the [memory-only two-head rehearsal](../tools/qualification/hil/rehearsals.md#two-head-exchange).
 
 The Milestone 9 closeout baseline at source commit `792a7b0` passed both
 complete matrices and exact replays, visible `10 -> 9` and `10 -> 11` cases
