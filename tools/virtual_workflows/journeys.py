@@ -4442,7 +4442,7 @@ def _add_requantization_boundary_assertions(
 def _resume_second_pass(runtime: JourneyRuntime, spec: StockPassSpec) -> None:
     """Pause B after six wells and inspect the settled checkpoint before Resume."""
     from tools.virtual_workflows.actions import request_soft_stop_via_ui, resume_array_via_ui, wait_for_array_state
-    from tools.virtual_workflows.dispense_counts import normalize_stock_well_counts
+    from tools.virtual_workflows.dispense_counts import normalize_stock_well_counts, verify_second_pass_resume
 
     a, b = runtime.observations["expected_stock_ids"]
     if spec.stock_id != b:
@@ -4473,12 +4473,31 @@ def _resume_second_pass(runtime: JourneyRuntime, spec: StockPassSpec) -> None:
         or len(runtime.observations["completed_wells"]) != 24 + sum(credits[b].values()) // 2
     ):
         raise RuntimeError("Unverified second-pass pause, refusing Resume")
+    verify_second_pass_resume(
+        {"lifecycle": context.instrumentation.lifecycle_snapshot()}, (a, b), context.action_results,
+        paused_credits=rows,
+    )
     runtime.observations["second_pass_pause"] = {
         "plan_id": bundle.plan_id, "plan_revision": bundle.plan_revision,
         "resume_state": bundle.resume_state, "outstanding_intents": bundle.resume_intent_count,
         "credits": credits, "checkpoint_sha256": bundle.directory.hashes["execution_resume.json"],
     }
     resume_array_via_ui(context)
+
+
+def _run_observed_stock_passes(runtime: JourneyRuntime, pass_specs: tuple[StockPassSpec, ...]) -> None:
+    profile = runtime.observations.get("evidence_profile")
+    runtime.run_steps((head_identity_step(pass_specs),))
+    if profile is None:
+        _install_multi_observer(runtime)
+    else:
+        runtime.register_restorable("sustained_evidence", profile)
+        profile.install()
+    if runtime.observations.get("resume_second_pass"):
+        run_stock_passes(runtime, pass_specs, bind_identities=False, active_phase=_resume_second_pass)
+    else:
+        run_stock_passes(runtime, pass_specs, bind_identities=False)
+    runtime.restore_all()
 
 
 def _multi_body(runtime: JourneyRuntime) -> None:
@@ -4524,17 +4543,7 @@ def _multi_body(runtime: JourneyRuntime) -> None:
         for spec in pass_specs
     )
     runtime.observations["expected_volumes_nL"] = tuple(spec.expected_volume_nL for spec in pass_specs)
-    runtime.run_steps((head_identity_step(pass_specs),))
-    if profile is None:
-        _install_multi_observer(runtime)
-    else:
-        runtime.register_restorable("sustained_evidence", profile)
-        profile.install()
-    if runtime.observations.get("resume_second_pass"):
-        run_stock_passes(runtime, pass_specs, bind_identities=False, active_phase=_resume_second_pass)
-    else:
-        run_stock_passes(runtime, pass_specs, bind_identities=False)
-    runtime.restore_all()
+    _run_observed_stock_passes(runtime, pass_specs)
     if profile is None:
         snapshot = runtime.observations["execution_snapshot"]
         if runtime.observations.get("resume_second_pass"):

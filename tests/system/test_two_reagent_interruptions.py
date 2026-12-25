@@ -50,6 +50,33 @@ def test_resume_second_reagent(qapp, tmp_path):
     assert sum(cmd["simulator_droplets"] for cmd in joined) == 72
 
 
+def test_misplaced_paused_credit_blocks_resume(qapp, tmp_path, monkeypatch):
+    original = journeys.capture_count_snapshot
+    _, b = TWO_REAGENT_STOCK_IDS
+    swapped = []
+
+    def swap_credit(context, **kwargs):
+        counts = original(context, **kwargs)
+        if context.controller.get_array_run_state() == "resume_ready":
+            batch, = context.instrumentation.lifecycle_snapshot()["discard_batches"]
+            canceled, = batch["intents"]
+            rows = {r["well_id"]: r for r in counts["progress_added"] if r["stock_id"] == b}
+            source = next(r for r in rows.values() if r["droplets"] == 2)
+            target = rows[canceled["well_id"]]
+            assert target["droplets"] == 0
+            source["droplets"], target["droplets"] = 0, 2
+            swapped.append((source["well_id"], target["well_id"]))
+        return counts
+
+    monkeypatch.setattr(journeys, "capture_count_snapshot", swap_credit)
+    report = run_case(tmp_path, resume=True)
+    assert swapped and report["classification"]["status"] == "fail"
+    assert "Paused credits disagree" in str(report["classification"])
+    actions = [r["action_id"] for r in report["metrics"]["workflow"]["values"]["action_results"]]
+    assert "array.resume_via_ui" not in actions and "machine.park_home_position_via_ui" not in actions
+    assert actions.count("head.return_via_ui") == 1
+
+
 @pytest.mark.parametrize("fault", ["wrong head", "pickup", "calibration", "return"])
 def test_second_reagent_fault_preserves_credits_and_stops(qapp, tmp_path, monkeypatch, fault):
     from simulation import SimulationFaultPlan

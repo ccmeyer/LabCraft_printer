@@ -59,9 +59,8 @@ class _Capture:
             if self._version != 2 or self._passes != 1 or self._between or self._completed:
                 raise ValueError("Unexpected pass boundary")
             self._between = True
-            self._sent = False
             fields = {}
-        elif not self._index or self._between:
+        elif not self._index or (self._between and kind != "receipt"):
             if self._version == 2:
                 if kind in ("credit", "completed"):
                     raise ValueError("Array progress outside a captured pass")

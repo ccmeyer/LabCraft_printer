@@ -194,6 +194,7 @@ def project_single_stock_preview_counts(
 
 def verify_second_pass_resume(
     observer: Mapping[str, Any], stock_ids: Sequence[str], actions: Sequence[Mapping[str, Any]],
+    *, paused_credits: Sequence[StockWellCount] | None = None,
 ) -> dict[str, Any]:
     """Prove one canceled lookahead on B before joining the completed commands.
 
@@ -206,14 +207,15 @@ def verify_second_pass_resume(
     controls = [row for row in actions if row["action_id"] in (
         "array.start_via_ui", "array.request_soft_stop_via_ui", "array.resume_via_ui"
     )]
+    paused = paused_credits is not None
+    expected = ["array.start_via_ui", "array.start_via_ui", "array.request_soft_stop_via_ui"]
+    if not paused:
+        expected.append("array.resume_via_ui")
     if (
-        [row["action_id"] for row in controls] != [
-            "array.start_via_ui", "array.start_via_ui",
-            "array.request_soft_stop_via_ui", "array.resume_via_ui",
-        ]
+        [row["action_id"] for row in controls] != expected
         or any(row["status"] != "pass" for row in controls)
-        or [row["stock_id"] for row in starts] != [a, b, b]
-        or starts[1]["final_plan_revision"] != starts[2]["starting_plan_revision"]
+        or [row["stock_id"] for row in starts] != ([a, b] if paused else [a, b, b])
+        or (not paused and starts[1]["final_plan_revision"] != starts[2]["starting_plan_revision"])
     ):
         raise ValueError("Expected one Stop After Well and Resume during the second reagent")
     barrier = _count(controls[2]["evidence"]["pause_barrier_seq32"], "pause barrier")
@@ -242,18 +244,33 @@ def verify_second_pass_resume(
         raise ValueError("Unmatched second-pass command history")
     i, = [idx for idx, cmd in enumerate(commands) if cmd["status"] == "Canceled"]
     if (
-        not 0 < i < len(commands) - 1 or begins[i - 1]["stock_id"] != b
-        or sequences[i - 1] != barrier or begins[i] != intent or begins[i + 1] != intent
+        i == 0 or begins[i - 1]["stock_id"] != b
+        or sequences[i - 1] != barrier or begins[i] != intent
         or commands[i]["command_type"] != "DISPENSE" or commands[i]["manual"] is not False
         or commands[i]["commanded_droplets"] != intent["commanded_droplets"]
+    ):
+        raise ValueError("Unverified canceled lookahead after the barrier")
+    completed = dict(history)
+    for key in ("begins", "attachments", "simulator_dispenses"):
+        completed[key] = history[key][:i] + history[key][i + 1:]
+    if paused_credits is not None:
+        expected_credits = tuple(r for r in paused_credits if r.droplets)
+        intents, simulated, joined = intent_and_simulator_counts(completed)
+        if (
+            i != len(commands) - 1 or iid in history["completions"]
+            or StockWellCount(b, intent["well_id"], 0) not in paused_credits
+            or expected_credits != intents or expected_credits != simulated or joined["unattached_dispenses"]
+            or sorted(history["completions"]) != sorted(row["intent_id"] for row in joined["joined_commands"])
+        ):
+            raise ValueError("Paused credits disagree with completed commands, refusing Resume")
+        return dict(observer, lifecycle=completed)
+    if (
+        i + 1 >= len(commands) or begins[i + 1] != intent
         or commands[i + 1]["status"] != "Completed"
         or commands[i + 1]["commanded_droplets"] != intent["commanded_droplets"]
         or history["completions"].count(iid) != 1
     ):
         raise ValueError("Canceled lookahead must be reissued exactly once after the barrier")
-    completed = dict(history)
-    for key in ("begins", "attachments", "simulator_dispenses"):
-        completed[key] = history[key][:i] + history[key][i + 1:]
     proof = {
         "intent": intent, "canceled": commands[i], "reissued": commands[i + 1],
         "pause": watermark, "clear": clear,

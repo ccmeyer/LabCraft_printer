@@ -28,7 +28,8 @@ def _read_trace(raw):
     require(all(type(row["version"]) is int and row["version"] == 2
                 and _valid_pass_transport(row["session"], row["frequency_hz"]) for row in (first, second))
             and first["session"] == second["session"], "Invalid version, dispense rate or regulator session")
-    require(rows[split - 1]["kind"] == "boundary", "Incomplete pass boundary")
+    boundaries = [row for row in rows[1:split] if row["kind"] == "boundary"]
+    require(len(boundaries) == 1, "Incomplete pass boundary")
     receipts = set()
     passes = []
     for header, events, terminal in ((first, rows[1:split], "boundary"),
@@ -37,7 +38,7 @@ def _read_trace(raw):
         require(settled is not None, "Unresolved or incomplete array pass")
         require(len(dispatches) == 24 and not controls, "Expected 24 dispatches and no queue controls per pass")
         passes.append((header, dispatches, settled))
-    return passes, rows[split - 1]
+    return passes, boundaries[0]
 
 
 def _calibrations(row):
@@ -155,16 +156,16 @@ def _verify(first, second, boundary, reopened, bundle):
         wells, last, sequence = _verify_dispatches(
             start, dispatches, stock, targets, session, header["frequency_hz"], sequence=sequence)
         droplets = {w.well_id: w.added for w in wells}
-        require(len(set(droplets.values())) == 1, "Expected a uniform dispense count within each pass")
+        require(set(droplets.values()) == ({1} if stock == a else {2}),
+                "Expected one droplet per well from A and two from B")
         observed.append(dict(stock=stock.stock_id, head=stock.printer_head_id,
                              calibration_record=stock.calibration_record_key, plan_revision=revision,
                              frequency_hz=header["frequency_hz"], credits=len(wells), droplets=droplets))
         if stock == a:
             require(last == settled, "Pass A credits differ from the settled boundary")
             _check_boundary(settled, second_start, b, first_calibrations, second_calibrations)
-    require(observed[0]["droplets"].keys() == observed[1]["droplets"].keys()
-            and set(observed[0]["droplets"].values()) != set(observed[1]["droplets"].values()),
-            "Expected distinct dispense counts on the same wells")
+    require(observed[0]["droplets"].keys() == observed[1]["droplets"].keys(),
+            "Expected both stocks on the same wells")
     require(completed == reopened, "Final capture differs from the reopened experiment")
     check_completion(last, reopened)
     return observed
