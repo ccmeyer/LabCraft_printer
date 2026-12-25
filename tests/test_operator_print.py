@@ -177,6 +177,8 @@ def interrupted_events(*, legacy=False, reason=contract.IMAGER_TIMEOUT):
         writes[start] = writes.get(start, 0) + 1
     if reason != contract.IMAGER_TIMEOUT:
         guard.update(apply_attempted=preflight, start_attempted=False)
+    if reason == NO_MEASUREMENT:
+        guard["sweep_rejection"] = dict(run_id="new-run", invalid=[dict(pressure_psi=0.6, invalid_reason="no drop")])
     if not legacy:
         guard["recovery"] = "available"
         guard["camera_stopped"] = preflight
@@ -201,11 +203,17 @@ def interrupted_events(*, legacy=False, reason=contract.IMAGER_TIMEOUT):
 
 @pytest.mark.parametrize("fault", [None, "reason", "extra-trigger", "regulator", "rehome", "early-motion",
                                     "dispense", "missing-grip-check", "changed-head", "park", "wrong-phase",
-                                    "camera-running", "camera-unknown"])
+                                    "camera-running", "camera-unknown", "start", "apply", "conflicting-code", "rejected"])
 def test_interrupted_array_proves_only_cleanup_return_and_park(fault):
     steps = [dict(stage=stage, guard=guard, **fields) for stage, guard, fields in interrupted_events()]
     if fault == "reason":
         steps[4]["reason"] = "position unknown"
+    if fault in ("start", "apply"):
+        steps[4]["guard"][fault + "_attempted"] = True
+    if fault == "conflicting-code":
+        steps[4]["reason_code"] = "invalid_measurement"
+    if fault == "rejected":
+        steps[4]["guard"]["sweep_rejection"] = {}
     if fault == "extra-trigger":
         steps[-1]["guard"]["calibration"] = dict(triggers=90, droplets=86, finished=False)
     if fault == "regulator":
@@ -254,6 +262,32 @@ def test_failed_preprint_step_only_allows_its_own_shutdown(reason, code):
             row["guard"]["calibration"]["droplets"] = 0
         with pytest.raises(ValueError, match="sweep counters"):
             contract.check_pickup(steps, calibration=True, printing=True, complete=False)
+
+
+@pytest.mark.parametrize("fault", ["absent", "no run", "changed run", "empty", "duplicate", "bad pressure", "no reason", "mixed"])
+def test_invalid_sweep_requires_consistent_rejection(fault):
+    steps = [dict(stage=s, guard=g, **fields) for s, g, fields in interrupted_events(reason=NO_MEASUREMENT)]
+    guard = steps[-5]["guard"]
+    proof = guard["sweep_rejection"]
+    rows = proof["invalid"]
+    if fault == "absent":
+        del guard["sweep_rejection"]
+    elif fault == "no run":
+        del proof["run_id"]
+    elif fault == "changed run":
+        steps[-1]["guard"]["sweep_rejection"] = dict(proof, run_id="other")
+    elif fault == "empty":
+        rows.clear()
+    elif fault == "duplicate":
+        rows.append(dict(rows[0]))
+    elif fault == "bad pressure":
+        rows[0]["pressure_psi"] = True
+    elif fault == "no reason":
+        rows[0]["invalid_reason"] = ""
+    elif fault == "mixed":
+        rows[0]["valid"] = True
+    with pytest.raises(ValueError, match="sweep|rejection"):
+        contract.check_pickup(steps, calibration=True, printing=True, complete=False)
 
 
 @pytest.mark.parametrize("reason", [NO_MEASUREMENT, PREFLIGHT])

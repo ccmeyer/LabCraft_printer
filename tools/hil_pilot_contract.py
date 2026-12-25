@@ -353,25 +353,41 @@ def _interrupted_pickup(failed, preflight):
     if preflight:
         if reason == PREFLIGHT_REJECTED and code in ("pressure_mismatch", "pulse_width_mismatch"):
             return reason
-    elif reason == IMAGER_TIMEOUT or (reason == NO_MEASUREMENT and code == "invalid_measurement"):
+    elif (reason == IMAGER_TIMEOUT and "reason_code" not in failed) or (
+            reason == NO_MEASUREMENT and code == "invalid_measurement"):
         return reason
     raise ValueError("Unrecognized Water96 recovery boundary")
 
 
+def _check_sweep_rejection(proof):
+    if (not isinstance(proof, dict) or set(proof) != {"run_id", "invalid"}
+            or not isinstance(proof["run_id"], str) or not proof["run_id"].strip()
+            or not isinstance(proof["invalid"], list) or not proof["invalid"]):
+        raise ValueError("Missing rejected Water96 sweep")
+    previous = 0
+    for row in proof["invalid"]:
+        if (not isinstance(row, dict) or set(row) != {"pressure_psi", "invalid_reason"}
+                or type(row["pressure_psi"]) not in (int, float) or not math.isfinite(row["pressure_psi"])
+                or row["pressure_psi"] <= previous
+                or not isinstance(row["invalid_reason"], str) or not row["invalid_reason"].strip()):
+            raise ValueError("Invalid or repeated Water96 rejection evidence")
+        previous = row["pressure_psi"]
+
+
 def _check_recovery_guard(guard, stage, reason, terminal_failure):
+    legacy = reason == IMAGER_TIMEOUT
+    preflight = reason == PREFLIGHT_REJECTED
+    # Timeout receipts predate the attempt flags. Conflicting flags still veto return.
+    default = False if legacy else None
+    if guard.get("apply_attempted", default) is not preflight or guard.get("start_attempted", default) is not False:
+        raise ValueError("Uncertain calibration application or print start")
     # The original M48 app recorded only the timeout. It cannot advance.
-    if reason == IMAGER_TIMEOUT and terminal_failure and "recovery" not in guard:
+    if legacy and terminal_failure and "recovery" not in guard:
         return
     if guard.get("recovery") != INTERRUPTED_PHASES[stage]:
         raise ValueError("Missing interrupted pickup authorization")
-    preflight = reason == PREFLIGHT_REJECTED
-    if reason != IMAGER_TIMEOUT:
-        if guard.get("apply_attempted") is not preflight or guard.get("start_attempted") is not False:
-            raise ValueError("Uncertain calibration application or print start")
-        if guard.get("camera_stopped") is not (preflight or stage != "failed"):
-            raise ValueError("Unverified host camera state at interruption")
-    elif stage != "failed" and guard.get("camera_stopped") is not True:
-        raise ValueError("Missing host camera shutdown evidence")
+    if guard.get("camera_stopped") is not (preflight or stage != "failed"):
+        raise ValueError("Unverified host camera state at interruption")
 
 
 def check_pickup(steps, *, complete=True, calibration=False, printing=False):
@@ -398,6 +414,7 @@ def check_pickup(steps, *, complete=True, calibration=False, printing=False):
     elif stages != (expected if complete else expected[:len(stages)]):
         raise ValueError("Missing or reordered pickup decision")
     assignment = None
+    rejection = None
     previous = {}
     capture = None
     for row in steps:
@@ -418,6 +435,15 @@ def check_pickup(steps, *, complete=True, calibration=False, printing=False):
             raise ValueError("Missing or failed pickup command guard")
         if recovering:
             _check_recovery_guard(guard, stage, interruption, stage == stages[-1] == "failed")
+        if recovering and interruption == NO_MEASUREMENT:
+            proof = guard.get("sweep_rejection")
+            _check_sweep_rejection(proof)
+            if stage == "failed":
+                rejection = proof
+            elif proof != rejection:
+                raise ValueError("Rejected Water96 sweep changed during return")
+        elif "sweep_rejection" in guard:
+            raise ValueError("Unexpected rejected Water96 sweep")
         writes = guard.get("writes")
         settled = (["load", "unload"] if stage in ("returned", "parked", "complete")
                    else ["load"] if recovering or stage in ("held", "calibrated", "printed") else [])
@@ -433,7 +459,7 @@ def check_pickup(steps, *, complete=True, calibration=False, printing=False):
                 capture = counts
             if stage == "failed" and interruption != PREFLIGHT_REJECTED:
                 if (counts["finished"] or counts["triggers"] <= 0
-                        or (interruption == NO_MEASUREMENT and not counts["droplets"])
+                        or (rejection and len(rejection["invalid"]) > counts["droplets"])
                         or not 0 <= counts["droplets"] <= counts["triggers"]):
                     raise ValueError("Invalid pre-application sweep counters")
                 capture = counts

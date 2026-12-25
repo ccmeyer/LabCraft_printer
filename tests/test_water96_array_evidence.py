@@ -178,6 +178,9 @@ def test_attended_array_stops_with_partial_trace(qapp, tmp_path, monkeypatch, ma
     monkeypatch.setattr(water96_pickup, "install_pickup", start)
     printing.watch_app_session(app, components, admitted)
     app.aboutToQuit.emit()
-    assert recorded == [("failed", {"reason": "Stopped during calibration"})]
+    (stage, fields), = recorded
+    assert stage == "failed" and fields["reason"] == "Stopped during calibration"
+    # This minimal child has no model. Missing telemetry must never mask the stop.
+    assert fields["observed"]["unavailable"] and fields["observed"]["observed_at_s"] > 0
     assert machine._dispense_capture is None
     assert trace.with_suffix(".partial").is_file() and not trace.exists()

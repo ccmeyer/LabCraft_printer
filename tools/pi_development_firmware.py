@@ -2799,7 +2799,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                                   "confirm seating and clearance before Home Position",
                                   "preserve the hold on any uncertainty",
                               ], "on_preprint_failure": [
-                                  "fail if there is no eligible fresh measurement or array preflight rejected the print",
+                                  "no eligible fresh measurement requires matching invalid results for every captured sweep pressure before Apply",
+                                  "array preflight rejected the print for a pressure or pulse-width mismatch before Start",
                                   "only in the same session before array dispatch, verify camera and profile shutdown and both regulators off",
                                   "confirm grip before Unload and seating before Home Position, verify clearance at each step",
                                   "preserve the hold after dispatch, revocation, or any uncertainty",

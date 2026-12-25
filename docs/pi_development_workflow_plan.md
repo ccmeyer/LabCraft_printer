@@ -891,7 +891,7 @@ applies an invalid result or starts the array after the failure.
 | First failure | Required evidence and response |
 | --- | --- |
 | Imager trigger timed out during calibration | Ejection is uncertain. Stop the active sweep once and verify the trigger was lowered. |
-| Completed sweep produced only an invalid fresh measurement | Require an explicit invalid result for this sweep before Apply. Exit without restarting the sweep. A missing or stale result cannot authorize return. |
+| Completed sweep produced only invalid fresh measurements | Before Apply, match the UI and saved results to the captured run and pressures. Check `guard.sweep_rejection` for the run ID and each invalid reason. Exit without restarting. Missing, mixed or stale results cannot authorize return. |
 | Array preflight rejected the applied calibration | Require a pressure or pulse-width mismatch with the matching saved record, before any Start attempt. The camera and profile must already be off. Cancel the array and deregulate both channels. |
 
 For either sweep failure, exit without applying, shut down the camera and
