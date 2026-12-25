@@ -115,13 +115,17 @@ def test_partial_trace_keeps_observations_but_not_unknown_interval_timing(tmp_pa
         assert timing["count"] == 0 and timing["max"] is None and timing["unavailable_reason"]
 
 
-def test_no_pairs_across_transport_epochs(tmp_path):
+@pytest.mark.parametrize("boundary", [None, "reset_report", "serial_connection_lost", "mcu_unresponsive"])
+def test_no_pairs_across_transport_epochs_or_in_place_reset(tmp_path, boundary):
     path = tmp_path / "telemetry.jsonl"
+    next_epoch = 2 if boundary else 3
+    faults = [_row("fault", 14, event=boundary, epoch=2)] if boundary else []
     _trace(path, [_start(), _status(10, Pressure_P=2300, Tar_print=2200), _command("sent", 12),
                   _row("credit", 13, epoch=2, well="A1", stock="A", count=1),
-                  _status(20, 3, Pressure_P=2200, Tar_print=2200),
-                  _command("completed", 21, epoch=3),
-                  _row("credit", 25, epoch=3, well="A2", stock="A", count=1),
+                  *faults,
+                  _status(20, next_epoch, Pressure_P=2200, Tar_print=2200),
+                  _command("completed", 21, epoch=next_epoch),
+                  _row("credit", 25, epoch=next_epoch, well="A2", stock="A", count=1),
                   _row("end", 30, dropped=0)])
     report = summarize(path)
     assert report["coverage"] == "complete"

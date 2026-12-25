@@ -116,11 +116,14 @@ class _Replay:
     def _transport(self, epoch):
         _require(_uint(epoch))
         if epoch != self.epoch:
+            self._end_intervals()
             self.epoch = epoch
-            self.status_at = None
-            self.credit_at = self.credit_epoch = None
-            self.commands.clear()
-            self.excursions.clear()
+
+    def _end_intervals(self):
+        self.status_at = None
+        self.credit_at = self.credit_epoch = None
+        self.commands.clear()
+        self.excursions.clear()
 
     def status(self, row):
         at = row["monotonic_ns"]
@@ -272,6 +275,9 @@ class _Replay:
         _require((row.get("epoch") is None or _uint(row["epoch"])) and (event is None or _label(event, 64)))
         if event:
             self.fault_reasons[_group(self.fault_reasons, event)] += 1
+            # A recovery HELLO can restart numbering on the same serial reader.
+            if event in {"reset_report", "mcu_unresponsive", "serial_connection_lost"}:
+                self._end_intervals()
 
     def stall(self, row):
         duration = row["duration_ms"]

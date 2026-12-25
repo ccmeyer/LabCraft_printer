@@ -21,6 +21,20 @@ def _read(path):
     return rows
 
 
+def test_unexpected_serial_loss_and_watchdog_are_distinct_faults(qapp, test_profile, tmp_path):
+    board = mfr.Machine(SimpleNamespace(), profile=test_profile, black_box_log_dir=tmp_path)
+    path = tmp_path / "disconnect.jsonl"
+    recorder = capture.attach_telemetry(board, path, "memory-serial")
+    try:
+        board._on_serial_reader_stopped({"reason": "exception", "requested_stop": False})
+        board._record_black_box_event("mcu_unresponsive", {"trigger_reason": "timeout"})
+        board._record_black_box_event("serial_connection_lost", {"black_box_reason": "mcu_unresponsive"})
+    finally:
+        assert recorder.close()
+    assert [row["event"] for row in _read(path) if row["kind"] == "fault"] == [
+        "serial_connection_lost", "mcu_unresponsive"]
+
+
 def test_exclusive_file_snapshot_and_detach(tmp_path):
     machine = SimpleNamespace()
     path = tmp_path / "telemetry.jsonl"

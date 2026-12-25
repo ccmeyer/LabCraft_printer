@@ -6038,10 +6038,13 @@ class Machine(QObject):
         self._last_reset_report = None
 
     def _record_black_box_event(self, kind, payload=None):
-        if getattr(self, "_telemetry_capture", None) is not None and kind in {
+        # The watchdog records its own primary event before emitting loss.
+        reader_loss = (kind == "serial_connection_lost" and isinstance(payload, dict)
+                       and payload.get("black_box_reason") == "serial_reader_stopped")
+        if getattr(self, "_telemetry_capture", None) is not None and (reader_loss or kind in {
             "transport_fault_reported", "mcu_unresponsive", "mcu_frame_delivery_delayed",
             "reset_report", "gantry_motion_failure_reported", "regulator_motion_failure", "dispense_conflict",
-        }:
+        }):
             source = payload if isinstance(payload, dict) else {}
             fields = {"epoch": self._transport_epoch, "event": kind}
             for key in (
