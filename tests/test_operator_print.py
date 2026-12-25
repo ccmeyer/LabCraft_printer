@@ -835,7 +835,7 @@ def test_regular_login_cannot_use_print_environment_to_open_the_app(monkeypatch)
                                    "pickup-close", "pickup-owner", "pickup-boot", "pickup-state", "pickup-missing", "pickup-busy",
                                    "calibration", "calibration-image", "calibration-plan", "calibration-close",
                                    "array-interruption"])
-def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path, monkeypatch, qapp, fault):
+def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path, monkeypatch, qapp, fault, capsys):
     from PySide6.QtCore import QObject, QTimer, Signal
     from tools import firmware_state
     from tools.qualification.hil import pass_capture, water96_design, water96_replay
@@ -929,10 +929,11 @@ def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path
             assert (plan_id, head_id, volume_ul) == ("Water96", "Water", 200.0)
             return dict(saved_calibration(), drops_per_well=11) if fault == "calibration-plan" else saved_calibration()
 
-        attempts = [dict(request_id="req", generation=9, attempt_index=i, reason=reason,
-                         trigger_high_ns=100 * i, ack_seen_ns=110 if i == 1 else None,
-                         ack_consumed_ns=111 if i == 1 else None)
-                    for i, reason in enumerate(("acknowledged", "edge_timeout"), 1)]
+        attempts = [dict(request_id="req", generation=9, attempt_index=1, reason="acknowledged",
+                         trigger_high_ns=100, ack_seen_ns=110, ack_consumed_ns=111)]
+        if interruption:
+            attempts.append(dict(request_id="next", generation=10, attempt_index=1, reason="edge_timeout",
+                                 trigger_high_ns=200, ack_seen_ns=None, ack_consumed_ns=None))
         components.machine = SimpleNamespace(restrict_to_pickup=restrict,
                                              pickup_imager_diagnostic=lambda: {"attempts": attempts})
         monkeypatch.setitem(sys.modules, "tools.qualification.hil.water96_pickup", SimpleNamespace(install_pickup=start))
@@ -1053,6 +1054,12 @@ def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path
             if revoke:
                 with pytest.raises(ValueError, match="[Pp]ickup"):
                     printing.launch(owner, req, config, state, folder)
+                if fault == "calibration-close":
+                    line, = [s for s in capsys.readouterr().out.splitlines() if s.startswith("Water96 status ")]
+                    sample = json.loads(line[len("Water96 status "):])
+                    assert sample["pickup_step"] == "held" and sample["last_imager_attempt"] == attempts[-1]
+                    closed = printing.pickup_steps(db, session)[-1]
+                    assert closed["stage"] == "failed" and closed["imager"]["attempts"] == attempts
                 with pytest.raises(control.HilMachineBusy, match="clearance"):
                     control._require_rack_clear(db)
                 return
