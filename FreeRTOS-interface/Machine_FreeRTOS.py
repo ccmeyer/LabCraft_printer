@@ -2029,7 +2029,15 @@ class DropletCamera(QObject):
                 # Retries run on the capture thread and can outlive their original grant.
                 guard(request_id, requested_droplet_count, transport_epoch)
             failure = "trigger_high_error"
-            backend.trigger_high()
+            try:
+                backend.trigger_high()
+            except Exception:
+                if guard is not None:
+                    # The write may have reached GPIO before the exception.
+                    # Deassert in finally and report uncertainty, never an ACK.
+                    trigger_asserted = ejection_triggered = True
+                    ejection_failure_detail = "trigger-high write outcome unknown"
+                raise
             trigger_asserted = True
             ejection_triggered = True
             if attempt is not None:
@@ -2175,12 +2183,18 @@ class DropletCamera(QObject):
         finally:
             try:
                 if trigger_asserted:
-                    # Always deassert the Pi trigger, even if edge consumption or
-                    # GPIO waiting raises. Leaving it high can latch firmware flash
-                    # safety and block later captures until restart.
-                    backend.trigger_low()
-                    if attempt is not None:
-                        attempt["trigger_low_ns"] = time.monotonic_ns()
+                    try:
+                        backend.trigger_low()
+                    except Exception:
+                        if guard is None:
+                            raise
+                        # Keep the original failure and both pieces of evidence.
+                        ejection_failure_detail += ", trigger-low cleanup failed"
+                        if attempt is not None:
+                            attempt["cleanup_low_failed"] = True
+                    else:
+                        if attempt is not None:
+                            attempt["trigger_low_ns"] = time.monotonic_ns()
             finally:
                 if ejection_triggered and not ejection_acknowledged:
                     if guard is not None:
@@ -3616,8 +3630,8 @@ class _PickupGuard:
             reports.clear()
 
     def trigger_failed(self, capture, edge_timed_out, camera_identity):
-        # This entry runs on the camera worker after
-        # trigger-low, before the failure is delivered to the GUI thread.
+        # Trigger-low was attempted. Only an edge timeout reached the wait
+        # after successful deassertion, before failure delivery to Qt.
         with self._failure_lock:
             eligible = (edge_timed_out and not self.failure and not self.apply_attempted and self.active == "calibration"
                         and self.recovery_trusted and self.calibration["triggers"] > 0

@@ -104,7 +104,45 @@ def test_partial_gpio_observations_do_not_claim_ack(at_imager, fault):
         assert row["drained_edges"] == backend.edge_line.consume_count == 2
     if fault == "trigger_low_error":
         assert row["trigger_low_ns"] is None
+    if fault == "trigger_high_error":
+        assert backend.trigger_line.values == [1, 0] and row["trigger_low_ns"] is not None
+        assert b.pickup_evidence()["failure"] and "recovery" not in b.pickup_evidence()
     assert "detail excluded" not in json.dumps(row)
+
+
+@pytest.mark.parametrize("at_imager", [True], indirect=True)
+@pytest.mark.parametrize("primary", ["high", "low"])
+def test_failed_deassertion_keeps_primary_gpio_fault_and_hold(at_imager, primary):
+    b = at_imager.b
+    start_capture(at_imager)
+    camera = b.droplet_camera
+    backend = camera._capture_backend
+    events = []
+    camera.imaging_ejection_event.connect(events.append)
+    high = backend.trigger_high
+    lows = []
+
+    def write_high():
+        high()
+        if primary == "high":
+            raise OSError("first high")
+
+    def write_low():
+        lows.append(0)
+        if primary == "low" and len(lows) == 1:
+            raise OSError("first low")
+        raise OSError("cleanup failed")
+
+    backend.trigger_high, backend.trigger_low = write_high, write_low
+    with pytest.raises(OSError, match="first " + primary):
+        capture(camera)
+    assert backend.trigger_line.values == [1]
+    assert len(lows) == (1 if primary == "high" else 2)
+    assert events[-1].lifecycle.name == "UNCERTAIN"
+    assert b.pickup_evidence()["failure"] and not b.pickup_cleanup_ready()
+    row, = b.pickup_imager_diagnostic()["attempts"]
+    assert row["reason"] == f"trigger_{primary}_error" and row["cleanup_low_failed"] is True
+    assert row["trigger_low_ns"] is row["ack_seen_ns"] is row["ack_consumed_ns"] is None
 
 
 def test_bounded_history_has_queued_values_no_images_and_ack_then_frame(at_imager):
