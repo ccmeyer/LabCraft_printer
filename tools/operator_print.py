@@ -151,6 +151,10 @@ def failure_report(db, session, action, trial, *, cleanup_unverified=False, inte
                                 "Verify app exit, physical clearance and final release status before reuse."))
     if secondary or cleanup_unverified:
         report["cleanup_failure"] = secondary.get("reason") or trial["error"]
+    guard = primary.get("guard")
+    refusal = guard.get("start_refusal") if isinstance(guard, dict) else None
+    if operation == "array" and isinstance(refusal, dict) and isinstance(refusal.get("blocker"), str):
+        report["start_blocker"] = refusal["blocker"]
     if operation == "calibration":
         # Only associate the first failure with its own capture. A prior status
         # can describe the last known attempt after a crash, never its outcome.

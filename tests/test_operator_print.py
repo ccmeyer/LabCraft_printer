@@ -53,7 +53,8 @@ def test_pickup_preview_and_separate_grant_before_ssh(pilot, print_candidate, mo
         assert all(text in interruption for text in ("without retrying", "regulators off", "grip", "seating", "hold"))
         preprint = " ".join(plan["on_preprint_failure"])
         assert all(text in preprint for text in ("no eligible fresh measurement", "array preflight rejected",
-                                                 "same session", "Unload", "Home Position", "hold", "dispatch"))
+                                                 "same session", "Unload", "Home Position", "hold", "no dispatch",
+                                                 "refused Start", "never retry"))
     elif action == "attended-calibration":
         assert all(text in sequence for text in ("200 uL", "calibration", "park", "no array"))
     else:
@@ -159,7 +160,7 @@ PREFLIGHT = "Water96 pickup stopped: array preflight rejected"
 
 
 def interrupted_events(*, legacy=False, reason=contract.IMAGER_TIMEOUT):
-    preflight = reason == PREFLIGHT
+    preflight = reason in (PREFLIGHT, contract.START_REFUSED)
     for stage, guard, fields in pickup_events(True, True):
         yield stage, guard, fields
         if stage == "held":
@@ -189,6 +190,9 @@ def interrupted_events(*, legacy=False, reason=contract.IMAGER_TIMEOUT):
     failure = dict(reason=reason)
     if reason != contract.IMAGER_TIMEOUT:
         failure["reason_code"] = "pressure_mismatch" if preflight else "invalid_measurement"
+    if reason == contract.START_REFUSED:
+        guard.update(start_attempted=True, start_refusal=dict(blocker="machine_busy", command_number=149))
+        failure["reason_code"] = "start_refused"
     yield "failed", dict(guard, writes=writes.copy()), failure
     if legacy:
         return
@@ -538,7 +542,8 @@ def _recover_stranded_array(pilot, bench, monkeypatch, receipt, result, expiry, 
                                    "pickup-recovery", "pickup-pending", "calibration", "calibration-recovery",
                                    "calibration-no-park", "calibration-no-measurement",
                                    "array", "array-recovery", "array-incomplete", "array-bad-replay",
-                                   "array-interrupted", "array-no-measurement", "array-preflight", "array-uncertain",
+                                   "array-interrupted", "array-no-measurement", "array-preflight", "array-start-refused",
+                                   "array-uncertain",
                                    "array-secondary", "array-stranded", "array-stranded-pending",
                                    "array-stranded-state", "array-stranded-disk", "array-stranded-postflight",
                                    "array-stranded-wrong-checkout", "array-stranded-start", "array-stranded-start-trace"])
@@ -546,7 +551,7 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
     session = print_candidate[print_candidate.index("--attended-print-id") + 1]
     array = (fault or "").startswith("array")
     recoverable = {"array-interrupted": contract.IMAGER_TIMEOUT, "array-no-measurement": NO_MEASUREMENT,
-                   "array-preflight": PREFLIGHT}
+                   "array-preflight": PREFLIGHT, "array-start-refused": contract.START_REFUSED}
     stranded = (fault or "").startswith("array-stranded")
     calibration = array or (fault or "").startswith("calibration")
     pickup = calibration or (fault or "").startswith("pickup")
@@ -734,11 +739,15 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
         if fault in recoverable:
             assert trial["status"] == remote["status"] == "failed"
             assert trial["error"] == recoverable[fault] and "water96" not in trial
-            expected = contract.PREFLIGHT_STEPS if fault == "array-preflight" else contract.INTERRUPTED_STEPS
+            calibrated = fault in ("array-preflight", "array-start-refused")
+            expected = contract.PREFLIGHT_STEPS if calibrated else contract.INTERRUPTED_STEPS
             assert [row["stage"] for row in trial["steps"]] == expected
             diagnostic = trial["diagnostic"]
             assert diagnostic["primary_failure"] == recoverable[fault]
-            assert diagnostic["operation"] == ("array" if fault == "array-preflight" else "calibration")
+            assert diagnostic["operation"] == ("array" if calibrated else "calibration")
+            if fault == "array-start-refused":
+                assert diagnostic["start_blocker"] == "machine_busy"
+                assert "Start Array blocked by machine_busy" in capsys.readouterr().out
             assert diagnostic["last_proven_step"] == diagnostic["cleanup"] == "parked"
             assert diagnostic["rack_hold"] == "cleared"
             if fault == "array-interrupted":

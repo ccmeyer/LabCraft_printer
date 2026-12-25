@@ -503,9 +503,16 @@ def refuse_start(t):
     t.mm.print_pulse_width = 1300
     t.mm.current_print_pressure = t.mm.target_print_pressure = 0.6
     assert t.c.get_print_array_imaging_calibration_preflight()["ok"]
-    # The controller refused the single click before it submitted any commands.
-    t.b.pickup_click("start", lambda: t.b.pickup_start_refused(t.c, "Pending reader update"))
+    # A status received between dock confirmation and the controller's final
+    # check has not yet been delivered to the Qt thread.
+    assert t.c._array_recovery_boundary()
+    status = _terminal(seq=t.last, completed=t.last)
+    t.b.reader.stamp_frame(status, "status")
+    t.b.pickup_click("start", lambda: t.c.print_array(evap_plate_dock_confirmed=True))
     assert t.b.pickup_start_rejected()
+    assert "processing printer updates" in t.b.pickup_evidence()["start_refusal"]["blocker"]
+    assert not t.b.pickup_start_settled()
+    t.b.update_status(status)
     t.status(t.last, print_active=1, refuel_active=1)
     # The generic split-status fixture zero-fills the pressure and width fields.
     t.mm.print_pulse_width = 1300
@@ -550,7 +557,7 @@ def test_preprint_failure_only_allows_shutdown_then_unload_and_park(completed_sw
         assert len(fault["sweep_rejection"]["invalid"]) == 2
     assert fault["recovery"] == "available" and fault["start_attempted"] is attempted
     if attempted:
-        assert fault["start_refusal"] == {"blocker": "Pending reader update", "command_number": t.last}
+        assert fault["start_refusal"]["command_number"] == t.last
     assert fault["apply_attempted"] is preflight and fault["camera_stopped"] is preflight
     t.rows.append(dict(stage="failed", guard=fault, reason=fault["failure"], reason_code=reason))
     assert not b.pickup_cleanup_ready()

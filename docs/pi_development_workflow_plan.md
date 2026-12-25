@@ -884,9 +884,12 @@ and manually operated print actions retain their original scopes.
    gripper when prompted. At **Check pickup**, verify grip, empty slot, the
    evaporation plate seated in its dock and clear travel. Confirmation permits
    calibration, printing and return with this setup.
-4. The app applies a fresh measurement, checks the 96 targets and uses
-   **Start Array**. It pauses once after at least 48 credits, checks the held
-   state and saved progress, and selects **Resume Entire Array** for that pause
+4. The app applies a fresh measurement and checks the 96 targets. It lets
+   pending status updates reach the app before **Start Array** and checks
+   readiness again at the dock prompt. The controller still checks the
+   machine immediately before dispatch. The app pauses once after at least
+   48 credits, checks the held state and saved progress, and selects
+   **Resume Entire Array** for that pause
    only. An operator pause or uncertain progress stops the automation. After the
    pass the app deregulates pressure, checks the completed experiment and
    replays the recorded commands and replies before **Unload**. Confirm physical
@@ -954,10 +957,10 @@ step (`imager_source=failure`) or an earlier periodic sample while the head
 was held (`last_status`). The latter may describe a different attempt.
 
 **While the original attended array app is still running**, the agent may
-attempt a return for three pre-print failures. It never retries a trigger,
+attempt a return for four pre-print failures. It never retries a trigger,
 applies an invalid result or starts the array after the failure.
 The recorded steps must end at `held` before either sweep failure or at
-`calibrated` before a preflight rejection. A matching error message alone
+`calibrated` before a preflight or Start refusal. A matching error message alone
 cannot establish eligibility.
 
 | First failure | Required evidence and response |
@@ -965,9 +968,10 @@ cannot establish eligibility.
 | Imager trigger timed out during calibration | Ejection is uncertain. Stop the active sweep once and verify the trigger was lowered. |
 | Completed sweep produced only invalid fresh measurements | Before Apply, match the UI and saved results to the captured run and pressures. Check `guard.sweep_rejection` for the run ID and each invalid reason. Exit without restarting. Missing, mixed or stale results cannot authorize return. |
 | Array preflight rejected the applied calibration | Require a pressure or pulse-width mismatch with the matching saved record, before any Start attempt. The camera and profile must already be off. Cancel the array and deregulate both channels. |
+| Controller refused Start before dispatch | The single click is consumed and the run fails. Check `diagnostic.start_blocker` and `guard.start_refusal`. The decision must come from the controller inside that click. Require the unchanged command number, fresh idle feedback, unchanged position and calibration, no pass started, no pending intents and zero progress. Never click Start again. |
 
 For either sweep failure, exit without applying, shut down the camera and
-profile and deregulate both channels. All three paths require verified
+profile and deregulate both channels. All four paths require verified
 camera and capture shutdown, an empty queue and both regulators inactive
 at the same retired command. The agent rechecks connection and position
 trust, plan, dock, head and zero print progress. In **Pre-print failure**,
@@ -980,8 +984,8 @@ receipt. Check `guard.camera_stopped` from cleanup through park and keep
 `water96.partial`. The usual physical reset clearance and
 release checks still apply. Cancellation, a second fault, an interrupted
 transfer or lost trust stops this sequence. Preserve the hold and evidence.
-Leave unfamiliar dialogs unanswered. If either Start or a dispense might
-have occurred, preserve the partial trace and checkpoint for review.
+Leave unfamiliar dialogs unanswered. If dispatch is possible or uncertain,
+hold the machine and preserve the partial trace and checkpoint for review.
 Never infer completion from the last sent command, retry the well or
 resume an interrupted print. A new session cannot inherit these actions.
 
@@ -992,10 +996,15 @@ recovery procedure or support. The software provides no extraction,
 movement, Home or motor authorization. Do not edit the journal, remove
 a marker, sync the Pi, reboot or reset to get past a refusal.
 
-For the original closed-app timeout with only a verified candidate download
-and an outstanding HIL rack hold, preview the original Windows
-`roundtrip.json` as `$receipt`. This checks the receipt and pinned images
-locally without SSH, approvals or machine access.
+For the original closed-app trigger timeout or the archived LC-001 Start
+refusal at `dd43b9d5`, preview the original Windows `roundtrip.json` as
+`$receipt`. Both require a single verified candidate download and the
+original unresolved HIL rack hold. For the archived refusal, preserve the
+original `operator-print/water96.partial` and `operator-print/telemetry.partial`
+beside the receipt on Windows and on the Pi. Only this reviewed session's
+exact receipt, report and files qualify. These partial files cannot establish
+clearance or authorize a return. The preview checks local evidence and
+pinned images without SSH, approvals or machine access.
 
 ```powershell
 .\tools\run_pi_development_firmware.ps1 -Action Restore-Released -BenchMode -PiHost 192.168.0.51 -WorkflowConfig /home/labcraft/.config/LabCraft/operator-print-fe439433.json -ReleasedTag v1.3.1 -RecoveryOf $receipt -DryRun

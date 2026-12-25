@@ -2482,7 +2482,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--comparison-leg", type=int, choices=(1, 2, 3))
     parser.add_argument("--pilot-expires-utc")
     parser.add_argument("--pilot-machine-uuid")
-    parser.add_argument("--recovery-of", type=Path, help="Original LC-001 receipt for attended release-only recovery")
+    parser.add_argument("--recovery-of", type=Path, help="Original LC-001 receipt for attended release-only recovery. "
+                        "Keep operator-print/water96.partial and telemetry.partial beside the archived Start refusal.")
     parser.add_argument("--rack-inspection", help="Session-specific confirmation after physical Water96 recovery")
     parser.add_argument("--bench-mode", action="store_true", help="Use qualified reversible LC-001 host isolation")
     parser.add_argument("--remote-session-root", default=DEFAULT_REMOTE_ROOT)
@@ -2816,6 +2817,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                               ], "on_preprint_failure": [
                                   "no eligible fresh measurement requires matching invalid results for every captured sweep pressure before Apply",
                                   "array preflight rejected the print for a pressure or pulse-width mismatch before Start",
+                                  "a refused Start consumes the single click and fails the run. Require fresh proof of no dispatch and never retry",
                                   "only in the same session before array dispatch, verify camera and profile shutdown and both regulators off",
                                   "confirm grip before Unload and seating before Home Position, verify clearance at each step",
                                   "preserve the hold after dispatch, revocation, or any uncertainty",
@@ -2845,6 +2847,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.action == "restore-released":
             if recovery_parent and stranded:
                 print(f"Interrupted Water96 session {recovery_parent['transaction_id']}. Physical recovery and live inspection required.")
+                if recovery_parent["transaction_id"] == hil.ARCHIVED_START_SESSION:
+                    print("Archived Start refusal and both local partial files matched. Release only. No return or retry.")
                 print("Original journal, boot, bench, rack, controller and firmware state have not been checked offline.")
             print("Exact action: released restore plus SAFE")
         else:
@@ -3232,6 +3236,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             diagnostic = trial.get("diagnostic") or {}
             if diagnostic.get("primary_failure"):
                 print(f"First failure ({diagnostic['operation']}): {diagnostic['primary_failure']}")
+                if diagnostic.get("start_blocker"):
+                    print(f"Start Array blocked by {diagnostic['start_blocker']}")
                 attempt = diagnostic.get("last_imager_attempt")
                 if attempt:
                     print(f"Last imager attempt ({diagnostic['imager_source']}): "

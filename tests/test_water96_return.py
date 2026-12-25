@@ -7,7 +7,7 @@ from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QMessageBox
 
 from rack_transfer_helpers import rack_app
-from tools.hil_pilot_contract import LC001_UART
+from tools.hil_pilot_contract import LC001_UART, START_REFUSED
 from tools.qualification.hil import array_observer, water96_calibration, water96_pickup
 from tools.qualification.hil.water96_design import install_water96
 from tools.qualification.hil.water96_pickup import install_pickup
@@ -22,7 +22,7 @@ PREFLIGHT = "Water96 pickup stopped: array preflight rejected"
 @pytest.mark.parametrize("fault", [None, "decline return", "decline park", "changed head", "lost session",
                                    "unverified pressure", "lost Home", "secondary fault", "no permit",
                                    "calibration only", "invalid sweep", "duplicate row", "stale frame", "missing frame",
-                                   "pressure_mismatch", "pulse_width_mismatch", "unknown preflight",
+                                   "pressure_mismatch", "pulse_width_mismatch", "unknown preflight", "start_refused",
                                    "changed position", "unexpected warning", "warning during shutdown", "late intent"])
 def test_failed_imager_inspected_return(rack_app, qtbot, monkeypatch, fault):
     ctx, controls, errors = rack_app
@@ -41,7 +41,8 @@ def test_failed_imager_inspected_return(rack_app, qtbot, monkeypatch, fault):
     # the guard API when entering the imager and inject a single failed capture.
     state = dict(failure=None, settled=["load"])
     sweep = fault in ("invalid sweep", "duplicate row", "stale frame", "missing frame")
-    preflight = fault in ("pressure_mismatch", "pulse_width_mismatch", "unknown preflight",
+    start_refused = fault == "start_refused"
+    preflight = fault in ("pressure_mismatch", "pulse_width_mismatch", "unknown preflight", "start_refused",
                           "changed position", "unexpected warning", "late intent")
     code = "pulse_width_mismatch" if fault == "pulse_width_mismatch" else "pressure_mismatch"
     notices = []
@@ -76,8 +77,11 @@ def test_failed_imager_inspected_return(rack_app, qtbot, monkeypatch, fault):
         assert controller is ctrl and manager.is_idle() and sim.check_if_all_completed()
         assert model.machine_model.regulating_print_pressure and model.machine_model.regulating_refuel_pressure
         assert not manager.has_open_droplet_calibration_sequence()
-        assert (failure == PREFLIGHT) == preflight
+        assert (failure in (PREFLIGHT, START_REFUSED)) == preflight
         state.update(failure=failure, recovery="available")
+        if failure == START_REFUSED:
+            assert state.get("refused") and pressed.count("Start Array") == 1
+            return "start_refused"
         return code if preflight else "invalid_measurement"
 
     def start(*args, **kwargs):
@@ -153,6 +157,9 @@ def test_failed_imager_inspected_return(rack_app, qtbot, monkeypatch, fault):
         begin_pickup_calibration=lambda: None, pickup_cleanup_ready=ready,
         begin_pickup_cleanup=begin, end_pickup_cleanup=end, pickup_recovery_click=recover,
         begin_pickup_array=lambda plan: None,
+        pickup_start_rejected=lambda: state.get("refused"),
+        pickup_start_settled=sim.check_if_all_completed,
+        fail_pickup_start=lambda controller: fail(controller, START_REFUSED),
         fail_pickup_sweep=fail_sweep,
         fail_pickup_preflight=lambda controller: fail(controller, PREFLIGHT),
         stop_pickup=lambda reason: actions.append("stop"),
@@ -162,7 +169,14 @@ def test_failed_imager_inspected_return(rack_app, qtbot, monkeypatch, fault):
         records.append((stage, payload))
         if stage == ("calibrated" if preflight else "held"):
             session.machine, session.simulation = machine, False
-            if preflight:
+            if start_refused:
+                def refuse(*, evap_plate_dock_confirmed):
+                    assert evap_plate_dock_confirmed and not state.get("refused")
+                    state["refused"] = True
+
+                monkeypatch.setattr(ctrl, "_array_recovery_boundary", lambda: (123, 0))
+                monkeypatch.setattr(ctrl, "print_array", refuse)
+            elif preflight:
                 actual = ctrl.get_print_array_imaging_calibration_preflight
                 result = dict(actual(), ok=False, code="unexpected" if fault == "unknown preflight" else code)
                 assert result["record"]
@@ -210,7 +224,7 @@ def test_failed_imager_inspected_return(rack_app, qtbot, monkeypatch, fault):
     finally:
         timer.stop()
     stages = [stage for stage, _ in records]
-    assert not errors and "Start Array" not in pressed and "complete" not in stages, records
+    assert not errors and pressed.count("Start Array") == int(start_refused) and "complete" not in stages, records
     expected = ["homed", "prepared", "pickup_requested", "held"] + (["calibrated"] if preflight else [])
     assert stages[:len(expected) + 1] == expected + ["failed"], records
     failure = dict(records)["failed"]
@@ -226,7 +240,9 @@ def test_failed_imager_inspected_return(rack_app, qtbot, monkeypatch, fault):
                                      "stale frame": "No fresh applicable Water96 droplet measurement",
                                      "unknown preflight": "Water96 print preflight needs review"}[fault]
         return
-    if preflight:
+    if start_refused:
+        assert failure == dict(reason=START_REFUSED, reason_code=fault)
+    elif preflight:
         assert failure == dict(reason=PREFLIGHT, reason_code=code)
     elif sweep:
         assert failure == dict(reason=SWEEP, reason_code="invalid_measurement")
@@ -235,7 +251,7 @@ def test_failed_imager_inspected_return(rack_app, qtbot, monkeypatch, fault):
     if fault in ("calibration only", "no permit"):
         assert actions == ["stop"] and "Unload" not in pressed and not closed
         return
-    if fault not in (None, "invalid sweep", "pressure_mismatch", "pulse_width_mismatch"):
+    if fault not in (None, "invalid sweep", "pressure_mismatch", "pulse_width_mismatch", "start_refused"):
         assert stages[-1] == "cleanup_failed" and "park" not in actions and not closed, records
         assert session.custody and actions[-1] == "stop"
         assert ("Unload" in pressed) == (fault == "decline park")
