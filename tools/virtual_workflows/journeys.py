@@ -5612,6 +5612,13 @@ def _multi_payload(
                 "assertion_decisions": decisions,
                 "multi_stock_head_exchange": multi,
                 **(
+                    {"two_reagent_handoff": {
+                        "schema_version": 1,
+                        "checkpoints": observations["two_reagent_checkpoints"],
+                    }}
+                    if "two_reagent_checkpoints" in observations else {}
+                ),
+                **(
                     {
                         "dispense_count_evidence": evidence.get(
                             "execution.dispense_counts_reconciled", {}
