@@ -829,6 +829,9 @@ read. The edge has no request ID. The app does not sample the input level
 (`ack_level` stays null). Check `reason` separately from `frame_reason`.
 If a guarded trigger write fails, the worker attempts to lower the line,
 records any cleanup failure and blocks another capture and automatic return.
+An edge wait exception, controller deadline or imager close with an unresolved
+capture also stops the guarded run. None qualifies as a confirmed edge
+timeout. Keep the hold. Do not reopen the camera or requeue the request.
 
 The optional `imager.status` samples retain separate controller packets
 around the last trigger (or attempt start if the write is uncertain) and
@@ -838,9 +841,10 @@ is busy. `Flashes` counts firmware flash calls. Neither counter proves an
 individual trigger was accepted or a droplet was delivered. These observations
 cannot clear a hold or authorize a retry.
 
-For offline rehearsal, add `tests/test_water96_calibration.py` to the
-pickup checks. Simulation uses the normal synthetic result path and cannot
-establish actual optical measurement or authorize physical actions.
+For offline rehearsal, add `tests/test_water96_calibration.py` and
+`tests/test_imager_attempt_diagnostics.py` to the pickup checks. The latter
+uses simulated GPIO and a memory serial port. Simulation cannot establish
+actual optical measurement or authorize physical actions.
 
 ### Agent-operated Water96 array
 
