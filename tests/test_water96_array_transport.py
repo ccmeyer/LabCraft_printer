@@ -13,6 +13,7 @@ from test_hil_rack_array import expected_frames, load_water, resume
 from test_import_apply_transaction import import_water96
 from tools import hil_pilot_contract as contract, operator_print
 from tools.qualification.hil.pass_capture import attach_capture
+from tools.qualification.hil.telemetry_capture import attach_telemetry
 from tools.qualification.hil.water96_calibration import verify_saved
 from tools.qualification.hil.water96_replay import replay_water96
 
@@ -63,9 +64,12 @@ def calibrated(rack_app, qtbot, tmp_path, experiment_model_factory, machine, fak
 
 
 @pytest.mark.sil_lifecycle
-def test_guarded_water96_through_96_verified_wells(calibrated):
+def test_guarded_water96_through_96_verified_wells(calibrated, request):
     run = calibrated
     board = run.board
+    folder = run.trace.parent
+    telemetry = attach_telemetry(board, folder / operator_print.TELEMETRY, "memory-peer")
+    request.addfinalizer(telemetry.close)
     board.pickup_click("start", lambda: run.controller.print_array(evap_plate_dock_confirmed=True))
     assert run.controller.get_array_run_state() == "running", board.pickup_evidence()
     while run.queue:
@@ -109,6 +113,13 @@ def test_guarded_water96_through_96_verified_wells(calibrated):
     run.steps.append(dict(stage="complete", guard=board.pickup_evidence()))
     experiment = operator_print.completed_experiment(directory.parent, set())
     contract.check_array_receipt(dict(status="passed", experiment=experiment, steps=run.steps, water96=result))
+    assert telemetry.close()
+    summary = operator_print.performance_report(folder, "memory-peer")
+    assert summary["coverage"] == "complete", summary
+    assert summary["credits"]["stock_wells"] == result["credits"] == 96
+    assert summary["credits"]["droplets"] == result["total_droplets"] == 960
+    assert summary["status"]["gaps_ms"]["count"] > 0
+    assert summary["commands"]["by_type"]["DISPENSE"]["sent_to_completed_ms"]["count"] == 96
 
 
 @pytest.mark.sil_lifecycle

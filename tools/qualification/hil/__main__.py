@@ -35,6 +35,9 @@ def main():
     water = modes.add_parser("replay-water96", help="check recorded Water96 credits against the saved experiment")
     water.add_argument("trace", type=Path)
     water.add_argument("experiment", type=Path)
+    telemetry = modes.add_parser("replay-telemetry", help="summarize a saved Water96 telemetry recording")
+    telemetry.add_argument("trace", type=Path)
+    telemetry.add_argument("--session", required=True)
     modes.add_parser("preview-qualification")
     modes.add_parser("simulate-qualification")
     modes.add_parser("replay-qualification").add_argument("folder", type=Path)
@@ -44,6 +47,13 @@ def main():
     v5.add_argument("case", choices=ORDER)
     v5.add_argument("folder", type=Path)
     args = parser.parse_args()
+    if args.mode == "replay-telemetry":
+        from .telemetry_report import summarize
+        if not args.trace.is_file():
+            parser.error("Expected a saved telemetry file")
+        report = summarize(args.trace, session=args.session)
+        print(json.dumps(report, indent=2, allow_nan=False))
+        return 0 if report["coverage"] == "complete" else 1
     if args.mode == "replay-water96":
         from .water96_replay import replay_water96
         try:

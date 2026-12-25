@@ -182,8 +182,12 @@ def test_bounded_history_has_queued_values_no_images_and_ack_then_frame(at_image
     assert b.pickup_evidence()["failure"] is None
 
 
-def test_frame_timeout_preserves_ack_and_attempt_number(at_imager):
+def test_frame_timeout_preserves_ack_and_attempt_number(at_imager, tmp_path, request):
+    from tools.qualification.hil.telemetry_capture import attach_telemetry
+
     b = at_imager.b
+    recorder = attach_telemetry(b, tmp_path / operator_print.TELEMETRY, "imager")
+    request.addfinalizer(recorder.close)
     start_capture(at_imager)
     camera = b.droplet_camera
     camera._capture_backend.edge_line.event_wait = lambda timeout: bool(timeout)
@@ -196,6 +200,13 @@ def test_frame_timeout_preserves_ack_and_attempt_number(at_imager):
     assert [r["attempt_index"] for r in rows] == [1, 2]
     assert all(r["reason"] == "acknowledged" and r["frame_reason"] == "attempt_timeout" for r in rows)
     assert camera._trig_line.values == [1, 0, 1, 0]
+    assert recorder.close()
+    report = operator_print.performance_report(tmp_path, "imager")
+    assert report["coverage"] == "complete", report
+    imaging = report["imaging"]
+    assert imaging["retries"] == 1 and imaging["trigger_failures"] == 0
+    assert imaging["trigger_to_ack_ms"]["count"] == 2
+    assert imaging["frame_reasons"] == {"attempt_timeout": 2}
 
 
 @pytest.mark.parametrize("late_phase", ["retrying", "drain_start", "edge_consume_done"])

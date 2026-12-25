@@ -563,6 +563,15 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
         if fault == "app":
             (folder / "app.log").write_text("Rack Load blocked (slot 1). Partial printer update.\n")
             raise ValueError("app crashed")
+        if fault == "array":
+            rows = [
+                dict(kind="start", version=1, seq=0, t_ns=100, session=session),
+                dict(kind="stage", stage="held", seq=1, t_ns=101),
+                dict(kind="end", dropped=0, seq=2, t_ns=102),
+            ]
+            (folder / "telemetry.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+        if fault == "calibration":
+            (folder / "telemetry.jsonl").write_bytes(b'{"kind":"start"')
         if pickup:
             child = os.getpid()
             printing.register(owner.conn, session, "token", child, pilot.config, request["action"])
@@ -644,6 +653,10 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
         "--execute", "--pilot-expires-utc", expiry)
     remote = result["remote_roundtrip"]
     assert (code == 0) == (fault in (None, "pickup", "calibration", "array")), remote.get("failure", result)
+    if fault == "array":
+        assert remote["performance"]["coverage"] == "complete"
+    if fault in ("app", "calibration"):
+        assert remote["performance"]["coverage"] == "unavailable"
     if fault == "pickup-pending":
         assert "rack clearance" in remote["failure"] and not gates and not pilot.dispatched
         return
@@ -940,6 +953,24 @@ def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path
     monkeypatch.setattr(printing, "completed_experiment", lambda *args: experiment)
     monkeypatch.setattr(printing, "stop_group", lambda child: observed.append("group exited"))
     trace = folder / "water96.jsonl"
+    if fault == "pickup":
+        (folder / "telemetry.jsonl").write_bytes(b"preexisting")
+    if fault == "calibration-close":
+        from tools.qualification.hil import telemetry_capture
+        attach_recorder = telemetry_capture.attach_telemetry
+
+        def late_failure(*args):
+            recorder = attach_recorder(*args)
+            drain = recorder.close
+
+            def close():
+                drain()
+                raise OSError("late close failure")
+
+            recorder.close = close
+            return recorder
+
+        monkeypatch.setattr(telemetry_capture, "attach_telemetry", late_failure)
     if fault == "stale":
         trace.write_bytes(b"existing")
 
@@ -1094,6 +1125,13 @@ def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path
                         assert stopped() and admitted()
                     app.aboutToQuit.emit()
                     assert not timer.isActive()
+                    if interruption:
+                        rows = [json.loads(line) for line in (folder / "telemetry.jsonl").read_bytes().splitlines()]
+                        assert rows[0]["session"] == session and rows[-1]["kind"] == "end"
+                        assert [s["stage"] for s in rows if s["kind"] == "stage"] == contract.INTERRUPTED_STEPS
+                        assert sum(s["kind"] == "sample" for s in rows) == 1
+                    if fault == "pickup":
+                        assert (folder / "telemetry.jsonl").read_bytes() == b"preexisting"
                     raise SystemExit(0)
                 child.setattr(os, "execve", enter_app)
                 with pytest.raises(SystemExit) as exit:
@@ -1136,6 +1174,9 @@ def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path
                 with pytest.raises(ValueError, match="[Pp]ickup"):
                     printing.launch(owner, req, config, state, folder)
                 if fault == "calibration-close":
+                    assert not (folder / "telemetry.jsonl").exists()
+                    performance = printing.performance_report(folder, session)
+                    assert performance["coverage"] == "partial" and "unverified_close" in performance["issues"]
                     line, = [s for s in capsys.readouterr().out.splitlines() if s.startswith("Water96 status ")]
                     sample = json.loads(line[len("Water96 status "):])
                     assert sample["pickup_step"] == "held" and sample["last_imager_attempt"] == attempts[-1]

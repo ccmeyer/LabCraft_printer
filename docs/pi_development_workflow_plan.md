@@ -902,6 +902,43 @@ and manually operated print actions retain their original scopes.
    checkpoint and hold. Never replay an uncertain well or retry motion, reset
    or restoration with unresolved custody. Roll back only after safe recovery.
 
+#### Water96 performance observations
+
+For an attended Water96 app session, inspect `remote_roundtrip.performance`
+in the Windows `roundtrip.json` alongside the trial verdict. The owner adds
+this informational summary after the recovery and postflight decisions.
+It cannot establish permission, clearance, dispense credit or physical
+delivery. A complete recording can describe a failed trial.
+
+The admitted app records to `operator-print/telemetry.partial` in the
+external session folder. It writes in the background with a bounded queue
+and a 64 MiB budget. Clean close publishes `telemetry.jsonl`. Preserve
+the original name and bytes, including any partial file. To analyze an
+archived copy locally, pass the path and original transaction ID as
+`$trace` and `$session` from the repository root.
+
+```powershell
+.\env\Scripts\python.exe -B -m tools.qualification.hil replay-telemetry $trace --session $session
+```
+
+Replay exits with 0 for complete coverage and 1 for partial or unavailable
+coverage. Check issues, session, digest, dropped rows and observation
+counts before comparing runs. Keep any gaps visible. A missing channel
+cannot establish zero faults. Partial captures retain individual
+observations but omit timing comparisons across rows.
+
+| Measurement | Interpretation |
+| --- | --- |
+| Status and commands | Host monotonic times within a transport epoch. Status gaps include host scheduling. Reader-to-Qt latency helps identify a stalled app. Command durations include queueing and communication according to the endpoints shown. These timestamps cannot measure individual motor pulses. |
+| Pressure | Compare each reading with the target in the same packet. The first observed return within the reported band is descriptive. It cannot prove sustained settling. Cached PSI comparisons come from the slower app samples. |
+| Imaging and printing | Trigger to observed acknowledgement measures host timing. Inspect retries, missing edges and frame results separately. Credit intervals include pauses. Use the required Water96 replay and original experiment to verify delivery records. |
+| Faults and stalls | Check recorded events and the underlying MCU log lines. Keyword counts can include benign text. The status stack field is disabled in this Production build. Treat its zero as unavailable. |
+
+Keep SAFE measurements separate from performance during motion. For
+internal task stack, heap, pulse and control-loop timing see the
+[Pressure profile](firmware_checks.md). Water96 still requires its pinned
+Production image. A Pressure profile needs separate qualification.
+
 #### Interrupted Water96 array
 
 The array result stays **failed** after any interruption, even after a

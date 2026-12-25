@@ -1673,6 +1673,9 @@ def execute_firmware(request, owner):
         report["rack_inspection"] = owner.rack_inspection
     if getattr(owner, "attendance", None) is not None:
         report["attendance"] = dict(owner.attendance, gaps=list(owner.attendance["gaps"]))
+    if water96 and report.get(probe_key, {}).get("app_log_path"):
+        # Preserve the original verdict, including failures and custody holds.
+        report["performance"] = print_session.performance_report(session / "operator-print", session_id)
     atomic_json(report_path, report)
     report["report_path"] = str(report_path)
     report["report_sha256"] = sha_file(report_path)
@@ -3210,6 +3213,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             label = "Water96 array" if printing else "Water96 calibration" if calibration else "Water96 pickup" if pickup else "Water96"
             print(f"{label} session: {report['status'].upper()}")
             print(f"App result: {trial.get('status', 'not started')}")
+            if "performance" in remote_result:
+                print(f"Telemetry coverage: {remote_result['performance'].get('coverage', 'unknown')}")
             if trial.get("error"):
                 print(f"App detail: {trial['error']}")
             diagnostic = trial.get("diagnostic") or {}

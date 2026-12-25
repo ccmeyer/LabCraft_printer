@@ -1,6 +1,6 @@
 """Single visible app admitted by the LC-001 Pi session owner."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, suppress
 import ctypes
 import hashlib
 import json
@@ -21,6 +21,7 @@ from tools.operator_print_status import recent_observation
 SESSION_ENV = "LABCRAFT_OPERATOR_PRINT_SESSION"
 SCOPE_ENV = "LABCRAFT_WATER96_ACTION"
 WATER_TRACE = "water96.jsonl"
+TELEMETRY = "telemetry.jsonl"
 CHECKOUT = Path(contract.PRINT_CHECKOUT)
 RELEASE_STORE = Path("/home/labcraft/.local/share/LabCraft/LabCraft Printer/machine-data")
 PRINT_STORE = "8cbc071b-990c-48be-a4a4-529184385d59"
@@ -253,6 +254,7 @@ def admit_app(checkout):
 
         # The owner selected this new folder and registered the authorization above.
         must_stop.trace_path = auth.parent / WATER_TRACE
+        must_stop.telemetry_session = session
         if pickup:
             journal = db_path.stat()
             expected = (binding, hil.hil_boot_id(), cutoff + 600, parent, os.getpid(),
@@ -477,6 +479,27 @@ def app_observation(components, *, compact=False):
         return dict(unavailable=type(exc).__name__, observed_at_s=now)
 
 
+def performance_report(folder, session):
+    """Summarize only this session's optional trace, after operational checks."""
+    try:
+        from tools.qualification.hil.telemetry_report import summarize
+
+        path = folder / TELEMETRY
+        partial = path.with_suffix(".partial")
+        if partial.exists() or partial.is_symlink():
+            if path.exists() or path.is_symlink():
+                raise ValueError("Ambiguous telemetry files")
+            path = partial
+        if path.resolve(strict=True) != path or not path.is_file():
+            raise ValueError("Unexpected telemetry path")
+        summary = summarize(path, session=session)
+        if len(json.dumps(summary, allow_nan=False)) > 64 * 1024:
+            raise ValueError("Oversized telemetry summary")
+        return summary
+    except Exception as exc:
+        return dict(coverage="unavailable", issues=[type(exc).__name__], session=session)
+
+
 def watch_app_session(app, components, must_stop):
     from PySide6.QtCore import QTimer
     pickup = getattr(must_stop, "record_pickup", None)
@@ -499,6 +522,20 @@ def watch_app_session(app, components, must_stop):
     if timer.isActive():
         from tools.qualification.hil.pass_capture import attach_capture
         from tools.qualification.hil.water96_design import install_water96
+
+        # Only an admitted app owns this path. The diagnostic stream has no
+        # authority over the command guard, the required trace or recovery.
+        try:
+            from tools.qualification.hil.telemetry_capture import attach_telemetry
+            performance_path = must_stop.trace_path.with_name(TELEMETRY)
+            if performance_path.exists() or performance_path.is_symlink():
+                raise FileExistsError(TELEMETRY)
+            telemetry = attach_telemetry(components.machine, performance_path.with_suffix(".partial"),
+                                         must_stop.telemetry_session)
+        except Exception as exc:
+            telemetry = None
+            with suppress(OSError, ValueError):
+                print(f"Water96 telemetry unavailable ({type(exc).__name__})", flush=True)
 
         setup = install_water96(components.view)
         last_step = None
@@ -531,12 +568,31 @@ def watch_app_session(app, components, must_stop):
                 if stage == "failed":
                     interrupted = True
                 last_step = stage
+                if telemetry is not None:
+                    with suppress(Exception):
+                        telemetry.record("stage", {"stage": stage})
 
             install_pickup(app, components, setup, must_stop, record, **scope)
 
         # Sample only the admitted window. Observations are separate from evidence
         # of deposition, the authority timer and the lossless dispense trace.
         next_sample = 0.0
+        last_stall_ns = time.monotonic_ns()
+
+        def observe_performance(row):
+            nonlocal last_stall_ns
+            model = getattr(getattr(components, "model", None), "machine_model", None)
+            sample = {key: row.get(key) for key in (
+                "connected", "print_pressure_psi", "refuel_pressure_psi",
+                "regulating_print_pressure", "regulating_refuel_pressure")}
+            sample.update(pickup_step=last_step, epoch=getattr(components.machine, "_transport_epoch", None),
+                          target_print_pressure_psi=getattr(model, "target_print_pressure", None),
+                          target_refuel_pressure_psi=getattr(model, "target_refuel_pressure", None))
+            telemetry.record("sample", sample)
+            stall = getattr(app, "_labcraft_ui_heartbeat", {}).get("last_stall") or {}
+            if stall.get("monotonic_ns", 0) > last_stall_ns:
+                last_stall_ns = stall["monotonic_ns"]
+                telemetry.record("stall", {"duration_ms": stall["duration_ms"]})
 
         def observe():
             nonlocal next_sample
@@ -546,6 +602,9 @@ def watch_app_session(app, components, must_stop):
             next_sample = now + 1.0
             try:
                 row = dict(app_observation(components), setup=setup.text())
+                if telemetry is not None:
+                    with suppress(Exception):
+                        observe_performance(row)
                 if pickup:
                     row.update(pickup_step=last_step, guard=components.machine.pickup_evidence())
                     if must_stop.calibration and last_step == "held":
@@ -607,6 +666,14 @@ def watch_app_session(app, components, must_stop):
                 print(f"Water96 trace could not be published ({exc})", file=sys.stderr, flush=True)
 
         app.aboutToQuit.connect(finish_capture)
+        if telemetry is not None:
+            def finish_telemetry():
+                try:
+                    _publish(telemetry, performance_path)
+                except Exception as exc:
+                    with suppress(OSError, ValueError):
+                        print(f"Water96 telemetry incomplete ({type(exc).__name__})", flush=True)
+            app.aboutToQuit.connect(finish_telemetry)
 
 
 def stop_group(child):
