@@ -5558,6 +5558,11 @@ class Machine(QObject):
 
     def end_pickup_calibration(self):
         guard = self._pickup_guard
+        # The dialog can continue closing after a host camera error. Allow
+        # deregulation, but never admit array setup on device counters alone.
+        if "array" in guard.remaining and (not guard.apply_attempted or guard.camera_stopped is not True):
+            guard.refuse("unverified Apply or host camera shutdown")
+            raise RuntimeError(guard.failure)
         if (not self.pickup_calibrating or not self.rack_idle() or not guard.calibration["droplets"]
                 or not guard.balanced("START_READ_CAMERA", "STOP_READ_CAMERA")
                 or not guard.balanced("ENABLE_PRINT_PROFILE", "DISABLE_PRINT_PROFILE")

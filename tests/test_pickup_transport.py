@@ -315,8 +315,27 @@ def test_preprint_failure_only_allows_shutdown_then_unload_and_park(completed_sw
 
 
 @pytest.mark.sil_lifecycle
+@pytest.mark.parametrize("fault", ["missing", "close"])
+def test_unverified_camera_after_apply_stops_before_array_regulation(completed_sweep, monkeypatch, fault):
+    t = completed_sweep
+    if fault == "missing":
+        monkeypatch.setattr(t.c, "stop_droplet_camera", lambda: None)
+    else:
+        t.b.droplet_camera.camera.close.side_effect = OSError("camera close failed")
+    with pytest.raises(RuntimeError, match="camera shutdown"):
+        before_array(t)
+    guard = t.b.pickup_evidence()
+    assert not guard["calibration"]["finished"] and not guard.get("recovery")
+    for port in "PR":
+        assert guard["writes"]["REGULATE_PRESSURE_" + port] == guard["writes"]["DEREGULATE_PRESSURE_" + port] == 1
+    assert not t.b.regulate_print_pressure() and t.r.gripper_printer_head is t.head
+    with pytest.raises(RuntimeError):
+        t.b.fail_pickup_preflight(t.c)
+
+
+@pytest.mark.sil_lifecycle
 @pytest.mark.parametrize("fault", ["apply", "capture", "queued", "trust", "sequence", "pause",
-                                  "start", "unexpected", "missing", "pending", "camera", "direct"])
+                                  "start", "unexpected", "missing", "pending", "direct"])
 def test_uncertain_preprint_state_forbids_cleanup(completed_sweep, fault):
     t = completed_sweep
     b = t.b
@@ -336,8 +355,6 @@ def test_uncertain_preprint_state_forbids_cleanup(completed_sweep, fault):
         t.mm.paused = True
     else:
         reject = b.fail_pickup_preflight
-        if fault == "camera":
-            b.droplet_camera.camera.close.side_effect = OSError("camera close failed")
         before_array(t)
         if fault == "start":
             b.pickup_click("start", lambda: None)
