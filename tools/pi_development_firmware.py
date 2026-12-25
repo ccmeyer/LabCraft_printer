@@ -745,13 +745,16 @@ def run_stage(request, *, role, artifact, session, permit=None, device_witness=N
 def check_interrupted_parent(request, parent):
     """Reopen the prior evidence under custody without starting either app."""
     original = parent["report"]
-    check_stranded_array(original)
+    archived = hil_archived_start(original)
+    check_stranded_array(original, archived_start=archived)
     prior = Path(request["remote_session_root"]).resolve() / request["recovery_of"]
     path = prior / "roundtrip.json"
     saved = prior / "request.json"
     if (path.resolve() != path or saved.resolve() != saved or str(path) != original["report_path"]
             or sha_file(path) != request["rack_inspection"]["report_sha256"]):
         raise RuntimeError("Changed interrupted array receipt")
+    if archived:
+        hil_check_start_files(prior)
     old = json.loads(saved.read_bytes())
     if (hil_digest(session_grant(old)) != parent["request_digest"]
             or old["windows_transaction_id"] != request["recovery_of"] or old["action"] != "attended-array"
@@ -2504,11 +2507,19 @@ def _identity(path: Path | None) -> Path | None:
     return candidate
 
 
-def interrupted_array_inspection(args, parent, recovery):
+ARCHIVED_START_RECEIPT = "e2aa8c5fcfb0c2c7dacd9b358a342bc42920076f6df3e19d5711929f283edb6c"
+
+
+def interrupted_array_inspection(args, parent, recovery, receipt):
     """Validate an offline receipt. Live execution separately requires both declarations."""
     session = parent["transaction_id"]
     remote = parent["remote_roundtrip"]
-    pilot_contract.check_stranded_array(remote)
+    archived = hil.hil_archived_start(remote)
+    if archived:
+        if _sha256_bytes(receipt) != ARCHIVED_START_RECEIPT:
+            raise FirmwareWorkflowError("Changed archived Water96 Windows receipt")
+        hil.hil_check_start_files(args.recovery_of.resolve().parent)
+    pilot_contract.check_stranded_array(remote, archived_start=archived)
     prior = parent["artifact_provenance"]
     development, released = prior["development"], prior["released"]
     pilot_contract.check_print_binding(vars(args), development["sha256"], released["tag_commit"], released["sha256"])
@@ -2642,7 +2653,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise FirmwareWorkflowError("Attended LC-001 recovery requires release-only authority and the original report")
             if not args.dry_run or args.pilot_expires_utc:
                 pilot_contract.pilot_seconds_left(args.pilot_expires_utc)
-            recovery_parent = json.loads(args.recovery_of.read_bytes())
+            receipt = args.recovery_of.read_bytes()
+            recovery_parent = json.loads(receipt)
             remote = recovery_parent["remote_roundtrip"]
             stranded = recovery_parent["action"] == "attended-array" and remote["final_firmware_role"] == "development"
             if args.rack_inspection is not None and not stranded:
@@ -2664,7 +2676,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     str(UUID(recovery_parent["transaction_id"])) != remote["transaction_id"]):
                 raise FirmwareWorkflowError("Original report does not identify a stranded bench pilot on this target")
             if stranded:
-                inspection = interrupted_array_inspection(args, recovery_parent, str(uuid4()))
+                inspection = interrupted_array_inspection(args, recovery_parent, str(uuid4()), receipt)
         if args.bench_mode and ((not pilot and args.action != "pilot-lock-status" and not recovery_parent) or args.pi_user != "labcraft"
                                 or args.production_repo != workflow.DEFAULT_PRODUCTION_REPO):
             raise FirmwareWorkflowError("Bench mode requires the LC-001 pilot or lock qualification")

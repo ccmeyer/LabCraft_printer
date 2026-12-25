@@ -380,6 +380,21 @@ def _recover_stranded_array(pilot, bench, monkeypatch, receipt, result, expiry, 
     # Use the grant over those remapped paths for the simulated Windows copy.
     parent = receipt.with_name("offline-parent.json")
     parent.write_text(json.dumps(dict(result, motion_grant_sha256=stopped["request_digest"])))
+    if fault.startswith("array-stranded-start"):
+        # Pin only the temporary owner's receipts and captures in this test.
+        monkeypatch.setattr(firmware, "ARCHIVED_START_RECEIPT", firmware.file_sha256(parent))
+        remote_folder = Path(original["report_path"]).parent / "operator-print"
+        local_folder = parent.parent / "operator-print"
+        local_folder.mkdir(exist_ok=True)
+        for folder in (remote_folder, local_folder):
+            (folder / "water96.partial").write_bytes(b"")
+            (folder / "telemetry.partial").write_bytes(b"offline capture")
+        for key, value in {"ARCHIVED_START_SESSION": session, "ARCHIVED_START_REPORT": original["report_sha256"],
+                           "ARCHIVED_START_TELEMETRY": firmware.file_sha256(local_folder / "telemetry.partial")}.items():
+            monkeypatch.setattr(firmware.hil, key, value)
+            monkeypatch.setitem(pilot.worker, key, value)
+        with pytest.raises(ValueError, match="Unrecognized Water96 recovery"):
+            contract.check_pickup(original["operator_array"]["steps"], complete=False, calibration=True, printing=True)
     before = receipt.read_bytes()
     original_commit = original["stages"][0]["source_commit"]
     windows_commit = "d" * 40
@@ -426,6 +441,14 @@ def _recover_stranded_array(pilot, bench, monkeypatch, receipt, result, expiry, 
         other = parent.with_name("modified.json")
         other.write_text(json.dumps(changed))
         assert firmware.main([*local, "--dry-run", "--recovery-of", str(other)]) == 1
+        if fault.startswith("array-stranded-start"):
+            other.write_bytes(parent.read_bytes() + b" ")
+            assert firmware.main([*local, "--dry-run", "--recovery-of", str(other)]) == 1
+            (local_folder / "telemetry.partial").write_bytes(b"changed")
+            assert firmware.main([*local, "--dry-run"]) == 1
+            (local_folder / "telemetry.partial").write_bytes(b"offline capture")
+            if fault == "array-stranded-start-trace":
+                (remote_folder / "water96.partial").write_bytes(b"dispense")
     if fault == "array-stranded-pending":
         (pilot.root / "store/machines" / pilot.uuid / "metadata/rack-transfer.pending").touch()
     elif fault == "array-stranded-state":
@@ -466,7 +489,10 @@ def _recover_stranded_array(pilot, bench, monkeypatch, receipt, result, expiry, 
         with pytest.raises(control.HilMachineBusy, match="clearance"):
             control.hil_require_idle(root)
         return
-    if fault == "array-stranded-disk":
+    if fault == "array-stranded-start-trace":
+        code, _, refused = pilot.attempt(*args, *execute, "--rack-inspection", declaration)
+        assert code != 0 and "changed Water96 Start evidence" in refused["failure"]
+    elif fault == "array-stranded-disk":
         # The in-process SSH fake propagates owner admission errors directly.
         with pytest.raises(RuntimeError, match="Changed interrupted array receipt"):
             pilot.attempt(*args, *execute, "--rack-inspection", declaration)
@@ -478,8 +504,8 @@ def _recover_stranded_array(pilot, bench, monkeypatch, receipt, result, expiry, 
         assert code != 0 and recovered["status"] == "failed" and "recovery receipt" in recovered["failure"]
         assert pilot.dispatched == [pilot.candidate, pilot.release] and prior["state"] == "reconciled"
         return
-    if fault != "array-stranded":
-        if fault != "array-stranded-disk":
+    if fault not in ("array-stranded", "array-stranded-start"):
+        if fault not in ("array-stranded-disk", "array-stranded-start-trace"):
             reason = "Unverified rack clearance" if fault == "array-stranded-pending" else "candidate state or evidence changed"
             assert code != 0 and reason in recovered["remote_roundtrip"]["failure"]
         assert pilot.dispatched == [pilot.candidate] and "leave" not in bench[0]
@@ -515,7 +541,7 @@ def _recover_stranded_array(pilot, bench, monkeypatch, receipt, result, expiry, 
                                    "array-interrupted", "array-no-measurement", "array-preflight", "array-uncertain",
                                    "array-secondary", "array-stranded", "array-stranded-pending",
                                    "array-stranded-state", "array-stranded-disk", "array-stranded-postflight",
-                                   "array-stranded-wrong-checkout"])
+                                   "array-stranded-wrong-checkout", "array-stranded-start", "array-stranded-start-trace"])
 def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candidate, monkeypatch, capsys, fault):
     session = print_candidate[print_candidate.index("--attended-print-id") + 1]
     array = (fault or "").startswith("array")
@@ -587,7 +613,16 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
                         printing.claim(owner.conn, session, "token", child, child, pilot.config, "attended-calibration")
                 printing.claim(owner.conn, session, "token", child, child, pilot.config, action)
                 events = pickup_events(calibration, array)
-                if fault in recoverable or fault == "array-secondary" or stranded:
+                if (fault or "").startswith("array-stranded-start"):
+                    events = list(events)[:5]
+                    reason = ("Unexpected dialog Print Array Unavailable. Complete fault recovery and homing, "
+                              "then wait for an idle machine and a confirmed empty queue.")
+                    guard = dict(events[-1][1], failure="Water96 pickup stopped: " + reason)
+                    loaded = dict(state="not_started", completed_well_count=0, target_well_count=96,
+                                  remaining_droplets=960, target_droplets=960)
+                    observed = dict(array_state="idle", command_depth=0, watermark_uncertain=False, loaded_array=loaded)
+                    events.append(("failed", guard, dict(reason=reason, observed=observed)))
+                elif fault in recoverable or fault == "array-secondary" or stranded:
                     events = interrupted_events(legacy=stranded, reason=recoverable.get(fault, contract.IMAGER_TIMEOUT))
                 for stage, guard, fields in events:
                     if stage == "returned" and fault in ("pickup-expired", "pickup-revoked"):

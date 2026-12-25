@@ -219,6 +219,30 @@ def hil_report_sha256(report):
     return hashlib.sha256((json.dumps(body, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode()).hexdigest()
 
 
+# A single reviewed closed-app Start refusal. Do not infer this boundary from
+# a dialog or partial telemetry in another session.
+ARCHIVED_START_SESSION = "ddd7ae49-177d-471d-8035-af6f1eaa8fac"
+ARCHIVED_START_REPORT = "5c4476a35f102ae978e797c3c1d251073eff3a52b1dbd06c75c86dfe64f8a222"
+ARCHIVED_START_TELEMETRY = "3a2811cb13d1473fbef3e7282e4ca8973bbae98e152e9300a864484c867a3209"
+
+
+def hil_archived_start(report):
+    if report["transaction_id"] != ARCHIVED_START_SESSION:
+        return False
+    if report["report_sha256"] != ARCHIVED_START_REPORT or hil_report_sha256(report) != ARCHIVED_START_REPORT:
+        raise ValueError("Changed archived Water96 Start refusal")
+    return True
+
+
+def hil_check_start_files(root):
+    # Both copies must match the reviewed partial command capture and empty trace.
+    for name, expected in (("water96.partial", hashlib.sha256(b"").hexdigest()),
+                           ("telemetry.partial", ARCHIVED_START_TELEMETRY)):
+        path = root / "operator-print" / name
+        if path.resolve() != path or not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+            raise ValueError("Missing or changed Water96 Start evidence")
+
+
 def _check_array_stop(db, grant, recovery, boot, key):
     """Match the stopped owner and its only download while the exclusive machine lock is held."""
     req = grant["request"]
@@ -252,8 +276,9 @@ def _check_array_stop(db, grant, recovery, boot, key):
 
     rows = json.loads(steps)
     failure = "Water96 pickup stopped: unacknowledged imager trigger"
-    if (hil_digest(rows) != hil_digest(report["operator_array"]["steps"])
-            or [row["stage"] for row in rows] != ["homed", "prepared", "pickup_requested", "held", "failed"]
+    if hil_digest(rows) != hil_digest(report["operator_array"]["steps"]):
+        raise HilMachineBusy("Interrupted Water96 journal differs from report")
+    if not hil_archived_start(report) and ([row["stage"] for row in rows] != ["homed", "prepared", "pickup_requested", "held", "failed"]
             or rows[-1]["reason"] != failure or rows[-1]["guard"]["failure"] != failure
             or rows[-1]["guard"]["settled"] != ["load"] or rows[-1]["guard"]["calibration"]["finished"] is not False
             or any(k.startswith("DISPENSE") for row in rows for k in row["guard"]["writes"])):

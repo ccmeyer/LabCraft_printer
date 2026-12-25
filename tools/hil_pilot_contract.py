@@ -546,15 +546,36 @@ def check_pickup(steps, *, complete=True, calibration=False, printing=False):
         previous = writes
 
 
-def check_stranded_array(report):
-    """Recognize the M48 stop before release admission. This supplies no clearance."""
+def check_stranded_array(report, *, archived_start=False):
+    """Check a closed session before release admission. This supplies no clearance."""
     trial = report["operator_array"]
     steps = trial["steps"]
-    check_pickup(steps, complete=False, calibration=True, printing=True)
+    prefix = _CALIBRATED_STEPS if archived_start else _HELD_STEPS
+    if [row["stage"] for row in steps] != [*prefix, "failed"]:
+        raise ValueError("Missing failed pre-print Water96 session")
+    if archived_start:
+        # Never admit this post-click failure to the live cleanup state machine.
+        check_pickup(steps[:-1], complete=False, calibration=True, printing=True)
+        failed = steps[-1]
+        observed = failed["observed"]
+        loaded = observed["loaded_array"]
+        reason = ("Unexpected dialog Print Array Unavailable. Complete fault recovery and homing, "
+                  "then wait for an idle machine and a confirmed empty queue.")
+        if (failed["reason"] != reason or failed["guard"]["failure"] != "Water96 pickup stopped: " + reason
+                or any(k.startswith("DISPENSE") or k in ("PAUSE", "RESUME")
+                       for row in steps for k in row["guard"]["writes"])
+                or observed["array_state"] != "idle" or observed["command_depth"] != 0
+                or observed["watermark_uncertain"] is not False or loaded["state"] != "not_started"
+                or loaded["completed_well_count"] != 0 or loaded["target_well_count"] != 96
+                or loaded["remaining_droplets"] != 960 or loaded["target_droplets"] != 960):
+            raise ValueError("Unverified Water96 Start refusal")
+    else:
+        check_pickup(steps, complete=False, calibration=True, printing=True)
+        if steps[-1].get("reason") != IMAGER_TIMEOUT:
+            raise ValueError("Missing failed pre-print Water96 session")
     stages = report["stages"]
     if (report["action"] != "attended-array" or report["status"] != "failed"
             or trial["status"] != "failed" or "water96" in trial or "experiment" in trial
-            or [row["stage"] for row in steps] != [*_HELD_STEPS, "failed"] or steps[-1].get("reason") != IMAGER_TIMEOUT
             or len(stages) != 1 or stages[0]["role"] != "candidate-1" or stages[0]["status"] != "passed"
             or stages[0].get("cleanup_unverified") or stages[0]["artifact_sha256"] != PRINT_IMAGE
             or stages[0]["safe_validation"]["profile"] != "SAFE" or stages[0]["safe_validation"]["status"] != "passed"
