@@ -1963,6 +1963,7 @@ class DropletCamera(QObject):
         trigger_asserted = False
         ejection_triggered = False
         ejection_acknowledged = False
+        edge_timed_out = False
         ejection_failure_detail = "trigger was not acknowledged"
         try:
             self._raise_if_worker_context_stale(backend=backend, generation=generation, action="trigger_high")
@@ -2061,6 +2062,7 @@ class DropletCamera(QObject):
                 return
 
             if not fired:
+                edge_timed_out = True
                 ejection_failure_detail = "flash acknowledgement timed out"
                 print("Timed out waiting for flash-fired edge.")
                 self._set_capture_failure_result(
@@ -2104,7 +2106,8 @@ class DropletCamera(QObject):
             finally:
                 if ejection_triggered and not ejection_acknowledged:
                     if guard is not None:
-                        self._pickup_trigger_failed("unacknowledged imager trigger")
+                        self._pickup_trigger_failed(
+                            (request_id, requested_droplet_count, transport_epoch), edge_timed_out)
                     self._emit_imaging_ejection_event(
                         ImagingEjectionLifecycle.UNCERTAIN,
                         transport_epoch=transport_epoch,
@@ -2265,6 +2268,10 @@ class DropletCamera(QObject):
                 last_reason = res.get("reason", "unknown")
                 if last_reason == "stale_backend":
                     raise StaleCaptureBackend(str(res.get("error") or "stale_backend"))
+                if last_reason == "edge_timeout" and getattr(self, "_pickup_trigger", None):
+                    # The guarded trigger may have ejected. Preserve this attempt's
+                    # uncertain result instead of entering another GPIO attempt.
+                    raise RuntimeError("Unacknowledged imager trigger (edge_timeout)")
                 self._print_capture_debug(
                     f"[Retry] attempt {i+1}/{attempts} result reason={last_reason} "
                     f"mean={res.get('mean')} thr={res.get('threshold')}"
@@ -3419,6 +3426,13 @@ class _Water96Array:
 class _PickupGuard:
     """Restrict one attended window to the selected Water96 sequence."""
 
+    shutdown = {
+        "STOP_READ_CAMERA": "START_READ_CAMERA",
+        "DISABLE_PRINT_PROFILE": "ENABLE_PRINT_PROFILE",
+        "DEREGULATE_PRESSURE_P": "REGULATE_PRESSURE_P",
+        "DEREGULATE_PRESSURE_R": "REGULATE_PRESSURE_R",
+    }
+
     def __init__(self, must_stop, calibration=False, printing=False):
         if printing and not calibration:
             raise ValueError("Water96 printing requires calibration")
@@ -3438,13 +3452,40 @@ class _PickupGuard:
         self.writes = {}
         self.settled = []
         self.failure = None
+        self.recovery = None
+        self.recovery_trusted = None
+        self.recovery_park = None
+        self._failure_lock = threading.Lock()
+        self.calibration_stopped = False
+        self.deregulated = False
+
+    def trigger_failed(self, capture, edge_timed_out):
+        # This is the only recovery entry. It runs on the camera worker after
+        # trigger-low, before the failure is delivered to the GUI thread.
+        with self._failure_lock:
+            eligible = (edge_timed_out and not self.failure and self.active == "calibration"
+                        and self.recovery_trusted and self.calibration["triggers"] > 0
+                        and capture == self.capture and self.settled == ["load"]
+                        and tuple(self.remaining) == ("array", "unload", "park")
+                        and all(self.writes.get(op, 0) == self.writes.get(close, 0) + 1
+                                for close, op in self.shutdown.items()))
+            self.failure = self.failure or "Water96 pickup stopped: unacknowledged imager trigger"
+            self.failed_at_ns = time.monotonic_ns()
+            self.recovery = "available" if eligible else None
 
     def refuse(self, reason):
-        self.failure = self.failure or f"Water96 pickup stopped: {reason}"
+        with self._failure_lock:
+            self.failure = self.failure or f"Water96 pickup stopped: {reason}"
+            self.recovery = None
         return False
 
     def live(self):
-        return not self.failure and (not self.must_stop() or self.refuse("session closed"))
+        if self.failure:
+            if self.recovery in (None, "available"):
+                return False
+            if not self.recovery_trusted():
+                return self.refuse("recovery session changed")
+        return not self.must_stop() or self.refuse("session closed")
 
     def click(self, action, click):
         if (not self.live() or self.active or not self.remaining or self.remaining[0] != action
@@ -3468,12 +3509,18 @@ class _PickupGuard:
             return True
         if not self.live():
             return False
+        if self.active == "cleanup":
+            return (self.calibration_stopped and kind in self.shutdown and not (p1 or p2 or p3)
+                    and not self.balanced(self.shutdown[kind], kind)
+                    and all(cmd.command_type != kind for cmd in self.frames.values()))
         if self.active == "enable":
             return kind == "ENABLE_MOTORS" and not self.frames
         if self.active == "home":
             return (home_batch is not None and len(self.frames) < len(FULL_HOME_STEPS)
                     and kind == FULL_HOME_STEPS[len(self.frames)])
         if self.active in ("camera", "park"):
+            if self.recovery and self.recovery_park != "routing":
+                return False
             return kind in ("ABSOLUTE_XY", "ABSOLUTE_Z", "ABSOLUTE_X", "ABSOLUTE_Y")
         if self.active == "array":
             return not manual and self.array.admit(kind, p1, p2, p3, kwargs)
@@ -3524,6 +3571,9 @@ class _PickupGuard:
                 kind == "DISPENSE" and not self.array.bound(self.frames[frame]))):
             self.refuse("array evidence or command binding changed")
             raise ValueError(self.failure)
+        if self.recovery:
+            # An unconfirmed recovery write is never an invitation to resend.
+            self.frames.pop(frame, None)
         self.writes[kind] = self.writes.get(kind, 0) + 1
 
 
@@ -5146,10 +5196,13 @@ class Machine(QObject):
         self._pickup_guard = _PickupGuard(must_stop, calibration, printing)
         if self.droplet_camera is not None:
             self.droplet_camera._pickup_trigger = self._pickup_trigger
-            self.droplet_camera._pickup_trigger_failed = self._pickup_guard.refuse
+            self.droplet_camera._pickup_trigger_failed = self._pickup_guard.trigger_failed
 
     def pickup_click(self, action, click):
         guard = self._pickup_guard
+        if guard.recovery:
+            guard.refuse("ordinary action during recovery")
+            raise ValueError(guard.failure)
         if action not in ("pause", "resume"):
             return guard.click(action, click)
         array = guard.array
@@ -5213,6 +5266,82 @@ class Machine(QObject):
             raise RuntimeError(guard.failure)
         guard.active = guard.remaining.popleft()
         guard.frames.clear()
+        if guard.remaining[0] == "array":
+            identity = self._pickup_session_identity()
+            guard.recovery_trusted = lambda: self._pickup_recovery_trusted(identity)
+
+    def _pickup_session_identity(self):
+        return (self._transport_epoch, self._regulator_session, self.ser, self.reader,
+                getattr(self.reader, "generation", None), self._rack_interruption,
+                self.model.machine_model.get_motion_trust_epoch())
+
+    def _pickup_recovery_trusted(self, identity):
+        mm = self.model.machine_model
+        return (self._pickup_session_identity() == identity and self._transport_ready
+                and mm.is_connected() and mm.motors_are_enabled() and mm.motors_are_homed()
+                and self.ser.is_open and not mm.paused and not mm.transport_paused
+                and not self._sequence_pause and not self._pending_clear_request
+                and not self._waiting_for_post_clear_status and not self._clear_unconfirmed
+                and not self._disconnect_in_progress and not self._transport_fault_report
+                and not self._flash_state.get("flash_fault_latched") and not self.regulator_motion_fault
+                and not self._rack_blocked and not self._pending_dispense and not self._operator_pause
+                and not self._queue_gap_repair and not self._command_queue_blocked_reason
+                and self.get_xy_motion_recovery_state() == "idle")
+
+    def pickup_cleanup_ready(self):
+        """Require new idle status after the edge timeout and after each cleanup leg."""
+        guard = self._pickup_guard
+        if not guard or not guard.recovery:
+            return False
+        if guard.must_stop() or not guard.recovery_trusted():
+            return guard.refuse("recovery session changed")
+        return (self.rack_idle() and self._idle_dispense_at_ns > guard.failed_at_ns
+                and not self.droplet_camera._capture_worker_active.is_set()
+                and (guard.recovery == "available" or guard.deregulated))
+
+    def begin_pickup_cleanup(self):
+        guard = self._pickup_guard
+        if guard.recovery != "available" or not self.pickup_cleanup_ready():
+            guard.refuse("unverified imager cleanup")
+            raise RuntimeError(guard.failure)
+        guard.capture = None
+        guard.frames.clear()
+        guard.remaining.popleft()  # Forfeit the array permanently.
+        guard.active = guard.recovery = "cleanup"
+
+    def end_pickup_cleanup(self):
+        guard = self._pickup_guard
+        if (guard.recovery != "cleanup" or not self.pickup_cleanup_ready()
+                or not all(guard.balanced(op, close) for close, op in guard.shutdown.items())):
+            guard.refuse("incomplete imager cleanup")
+            raise RuntimeError(guard.failure)
+        guard.active = None
+        guard.recovery = "unload"
+
+    def stop_pickup_calibration(self):
+        guard = self._pickup_guard
+        if guard.recovery == "cleanup" and not guard.calibration_stopped and guard.live():
+            # Trigger and ordinary writes are already fenced. Permit one Stop.
+            guard.calibration_stopped = True
+        else:
+            self.stop_pickup("calibration_stop")
+
+    def pickup_recovery_click(self, action, click):
+        """The attended driver authorizes each leg separately via its existing button."""
+        guard = self._pickup_guard
+        try:
+            if (action not in ("unload", "park") or guard.recovery != action
+                    or not self.pickup_cleanup_ready()):
+                raise ValueError("Recovery leg not authorized")
+            before = self.command_queue.command_number
+            guard.click(action, click)
+            if (not guard.live() or self.command_queue.command_number == before
+                    or (action == "park" and guard.recovery_park != "queued")):
+                raise RuntimeError("Unconfirmed recovery action")
+            guard.recovery = "park" if action == "unload" else "done"
+        except Exception:
+            guard.refuse("recovery action refused")
+            raise
 
     def _pickup_trigger(self, request_id, count, epoch):
         guard = self._pickup_guard
@@ -5265,7 +5394,10 @@ class Machine(QObject):
 
     def pickup_evidence(self):
         guard = self._pickup_guard
-        evidence = dict(failure=guard.failure, writes=dict(guard.writes), settled=list(guard.settled))
+        with guard._failure_lock:
+            evidence = dict(failure=guard.failure, writes=dict(guard.writes), settled=list(guard.settled))
+            if guard.recovery:
+                evidence["recovery"] = guard.recovery
         if guard.calibration is not None:
             evidence["calibration"] = dict(guard.calibration)
         return evidence
@@ -8717,6 +8849,12 @@ class Machine(QObject):
                                and not data["Transport_paused"] and not self._awaiting_first_status_after_hello)
                     self._idle_dispense_frontier = data["Last_retired"] if settled else None
                     self._idle_dispense_at_ns = data.get("__host_rx_monotonic_ns") or observed_monotonic_ns
+                    if self._pickup_guard and self._pickup_guard.recovery:
+                        if (self._pickup_guard.recovery in ("unload", "park", "done")
+                                and (data.get("print_active") or data.get("refuel_active"))):
+                            self._pickup_guard.refuse("regulation resumed during recovery")
+                        self._pickup_guard.deregulated = (
+                            settled and data.get("print_active") == data.get("refuel_active") == 0)
                 elif (data.get("Transport_paused") or data.get("Pause_watermark_reached")
                       or any(data.get(key) != self._idle_dispense_frontier for key in (
                           "Current_command", "Last_accepted", "Last_retired"))):

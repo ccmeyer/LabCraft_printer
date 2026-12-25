@@ -9780,6 +9780,15 @@ class Controller(QObject):
         ):
             return False
 
+        machine = getattr(self, "machine", None)
+        guard = machine._pickup_guard if getattr(machine, "pickup_restricted", False) is True else None
+        recovery_park = guard and guard.recovery and guard.active == "park"
+        if recovery_park:
+            if (guard.recovery_park or name != "home" or not manual or coords is not None
+                    or x_offset or z_offset or override or ignore_safe_height or _rack_owner or on_complete):
+                return guard.refuse("unexpected recovery destination")
+            guard.recovery_park = "routing"
+
         needs_route_safe_z = (
             (current_is_camera or target_is_camera) or
             (current_is_slot and not target_is_slot) or
@@ -9895,6 +9904,8 @@ class Controller(QObject):
             return False
 
         self.expected_location = name
+        if recovery_park:
+            guard.recovery_park = "queued"
         return True
         
     @staticmethod
@@ -13793,6 +13804,11 @@ class Controller(QObject):
         pending_snapshot = self._capture_pending_snapshot()
         if not bool(pending_snapshot.get("active")):
             return
+        if (getattr(getattr(self, "machine", None), "pickup_restricted", False) is True
+                and self.machine._pickup_guard.failure):
+            self.machine.stop_pickup("controller capture timeout")
+            self.cancel_pending_droplet_capture("capture_timeout", emit_capture_failed=False, recover=False)
+            return
         request_id = pending_snapshot.get("request_id")
         recovery_attempted = bool(pending_snapshot.get("recovery_attempted", False))
         started = pending_snapshot.get("started_monotonic")
@@ -14472,6 +14488,13 @@ class Controller(QObject):
             f"[Camera] capture failed request_id={request_id} status={status} "
             f"cap_id={payload.get('cap_id')} reason={msg}"
         )
+        if (getattr(getattr(self, "machine", None), "pickup_restricted", False) is True
+                and self.machine._pickup_guard.failure):
+            # A normal capture failure is retryable by the calibration process.
+            # Cancel its pending request before the attended Stop button runs.
+            self.cancel_pending_droplet_capture(self.machine._pickup_guard.failure,
+                                                emit_capture_failed=False, recover=False)
+            return
         self._fail_pending_capture(msg)
 
     def _complete_pending_capture_success(self, frame, *, cap_info=None):
@@ -14910,7 +14933,7 @@ class Controller(QObject):
             # A graceful pressure-band finish can schedule the next process.
             # Revoke the wire and trigger first, then discard the entire queue.
             try:
-                self.machine.stop_pickup("calibration_stop")
+                self.machine.stop_pickup_calibration()
             finally:
                 self._on_droplet_calibration_workflow_interrupted({"reason": "calibration_stop"})
             return
