@@ -13650,6 +13650,12 @@ class Controller(QObject):
             result["state_after"] = self._get_droplet_capture_state()
             return result
 
+        if recover and getattr(getattr(self, "machine", None), "pickup_restricted", False) is True:
+            # Closing the imager must not reopen the backend while a guarded
+            # worker may still be waiting for the flash-fired edge.
+            self.machine.stop_pickup("pending camera capture cancelled")
+            recover = False
+
         cancel_reason = str(reason or "capture_cancelled")
         message = f"Droplet capture cancelled: {cancel_reason}"
         self._record_active_calibration_event(
@@ -13809,8 +13815,9 @@ class Controller(QObject):
         pending_snapshot = self._capture_pending_snapshot()
         if not bool(pending_snapshot.get("active")):
             return
-        if (getattr(getattr(self, "machine", None), "pickup_restricted", False) is True
-                and self.machine._pickup_guard.failure):
+        if getattr(getattr(self, "machine", None), "pickup_restricted", False) is True:
+            # The worker may not have reported its own timeout yet. Fence its
+            # trigger before cancellation and never retry an uncertain ejection.
             self.machine.stop_pickup("controller capture timeout")
             self.cancel_pending_droplet_capture("capture_timeout", emit_capture_failed=False, recover=False)
             return
