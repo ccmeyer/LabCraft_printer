@@ -350,23 +350,7 @@ def _run_steps(machine, controller, trace, permit, action, plan, dispatch, *, re
             time.sleep(0.005)
         raise TimeoutError("Pressure stage deadline exceeded: " + step.name)
 
-    try:
-        permit.check()
-        machine.connect_board(PORT)
-        wait(report.Step("initial", (), False, (report.AMBIENT, report.AMBIENT)), 0, time.monotonic() + 8)
-        for step in plan:
-            permit.check()
-            start = len(trace.events)
-            machine.arm(step)
-            if dispatch(controller, step.name) is False:
-                raise ValueError("Controller refused " + step.name)
-            wait(step, start, machine.deadline)
-    except Exception as exc:
-        # A failing GOODBYE or reader shutdown can replace this exception.
-        # Preserve the cause without changing dispatch or suppressing either error.
-        trace.stage_failure = str(exc) or type(exc).__name__
-        raise
-    finally:
+    def shutdown():
         # A single normal GOODBYE cancels outstanding work and vents both
         # regulators. Still subject to the live permit. Never reset or retry.
         try:
@@ -382,3 +366,25 @@ def _run_steps(machine, controller, trace, permit, action, plan, dispatch, *, re
             machine.stop_reader_thread()
             if machine.ser is not None:
                 machine.disconnect_handler()
+
+    try:
+        permit.check()
+        machine.connect_board(PORT)
+        wait(report.Step("initial", (), False, (report.AMBIENT, report.AMBIENT)), 0, time.monotonic() + 8)
+        for step in plan:
+            permit.check()
+            start = len(trace.events)
+            machine.arm(step)
+            if dispatch(controller, step.name) is False:
+                raise ValueError("Controller refused " + step.name)
+            wait(step, start, machine.deadline)
+    except Exception as exc:
+        trace.stage_failure = str(exc) or type(exc).__name__
+        raise
+    finally:
+        try:
+            shutdown()
+        except Exception as exc:
+            # The same lost permit can independently block the stage and GOODBYE.
+            trace.cleanup_failure = str(exc) or type(exc).__name__
+            raise

@@ -81,10 +81,9 @@ def run_peer(plan, folder, *, permit=None, stream=None):
             raise ValueError(trace.error or "Simulated serial peer was not closed")
     except Exception as exc:
         error = str(exc) or type(exc).__name__
-        primary = getattr(trace, "stage_failure", error)
-        failure = dict(primary_failure=primary)
-        if primary != error:
-            failure["cleanup_failure"] = error
+        failure = dict(primary_failure=getattr(trace, "stage_failure", error))
+        if getattr(trace, "cleanup_failure", None):
+            failure["cleanup_failure"] = trace.cleanup_failure
         with (folder / "incomplete.json").open("xb") as stream:
             stream.write(evidence_bytes(dict(
                 source="synthetic", case=plan.name, events=trace.events,

@@ -131,6 +131,37 @@ def test_interruption_cancels_remaining_recipe(qapp, tmp_path, monkeypatch, name
     assert "Mixed incomplete" in replay(case, tmp_path)["error"]
 
 
+def test_revoked_stage_and_shutdown_keep_both_failures(qapp, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from tests.fakes import pressure_board as peer
+    from tools.qualification.hil import attended
+    from tools.qualification.hil.simulation import run_peer
+
+    case = cases.CASES["startup"]
+    board = peer.PressureBoard()
+    monkeypatch.setattr(peer, "PressureBoard", lambda: board)
+    binding = dict(action=case.action, suite=reference.SUITE, hil=attended.select(case.action).identity())
+    denied = []
+
+    def check():
+        if board.sent:
+            denied.append(len(board.sent))
+            raise PermissionError("Lost permit")
+
+    def write(send):
+        check()
+        return send()
+
+    permit = SimpleNamespace(binding=binding, check=check, write=write)
+    with pytest.raises(PermissionError, match="Lost permit"):
+        run_peer(case.plan(), tmp_path, permit=permit)
+    assert board.sent == [peer.mcu.HELLO] and denied == [1, 1] and not board.is_open
+    result = replay(case, tmp_path)
+    assert result["status"] == "failed"
+    assert result["diagnostic"] == dict(operation="initial", primary_failure="Lost permit",
+                                        cleanup="failed", cleanup_failure="Lost permit")
+
+
 def test_failed_simulation_cli_keeps_primary_failure(qapp, tmp_path, monkeypatch, capsys):
     from tests.fakes import pressure_board as peer
     from tools.qualification.hil import __main__ as cli
