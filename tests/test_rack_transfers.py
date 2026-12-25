@@ -366,10 +366,13 @@ def test_interrupted_gripper_dialog(rig, interruption, qapp):
     w = View.QtWidgets.QWidget()
     w.controller = t.c
     seen = []
+    displayed = []
+    t.c.rack_transfer_changed = NS(emit=lambda: displayed.append(t.c.get_rack_status()))
 
     def inject():
         dialog = qapp.activeModalWidget()
         assert isinstance(dialog, View.QMessageBox)
+        status_at_prompt = displayed[-1] if displayed else None
         if interruption.startswith('clear'):
             assert t.c.clear_command_queue(confirmed=True)
             t.b._on_clear_ack()
@@ -389,7 +392,7 @@ def test_interrupted_gripper_dialog(rig, interruption, qapp):
                 dialog.reject()
         else:
             dialog.button(View.QMessageBox.Ok).click()
-        seen.append(dialog.result())
+        seen.append(status_at_prompt)
 
     def prompt(action):
         View.QtCore.QTimer.singleShot(0, inject)
@@ -397,7 +400,7 @@ def test_interrupted_gripper_dialog(rig, interruption, qapp):
     t.b.require_gripper_confirmation.connect(prompt)
     t.click()
     w.deleteLater()
-    assert len(seen) == 1
+    assert seen == [{"state": "loading", "slot": 1}]
 
     if interruption == 'ok':
         t.drain()
@@ -410,6 +413,23 @@ def test_interrupted_gripper_dialog(rig, interruption, qapp):
     assert_held(t)
     assert not t.r.gripper_printer_head
     assert fw.CMD_MAP["CLOSE_GRIPPER"] not in sent(t)
+
+
+def test_rack_start_notification_can_interrupt_before_dispatch(rig, monkeypatch):
+    t = rig
+    pump = Mock(wraps=t.b.send_next_command)
+    monkeypatch.setattr(t.b, "send_next_command", pump)
+
+    def interrupt():
+        if t.c.get_rack_status()["state"] == "loading":
+            t.b._rack_transfer.abort("Interrupted during rack refresh")
+
+    t.c.rack_transfer_changed = NS(emit=interrupt)
+    assert not t.c.pick_up_printer_head(0)
+    pump.assert_not_called()
+    assert not t.s.writes
+    assert t.c._rack_storage().path.is_file()
+    assert_held(t)
 
 
 @pytest.mark.parametrize('direction', ['pickup', 'return'])
