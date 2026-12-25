@@ -80,25 +80,35 @@ def _snapshot(row):
     return Snapshot(**{name: value.encode("utf-8") for name, value in data.items()})
 
 
-def _read_trace(raw):
-    from DispenseResult import DispenseResult
-
-    require(raw.endswith(b"\n"), "Truncated Water96 trace")
+def _trace_rows(raw, fields, label):
+    require(raw.endswith(b"\n"), f"Truncated {label} trace")
     rows = [json.loads(line, object_pairs_hook=_unique) for line in raw.splitlines()]
     for index, row in enumerate(rows):
         kind = row["kind"]
-        require(type(row["index"]) is int and row["index"] == index and kind in _FIELDS
-                and set(row) == _FIELDS[kind] | {"index", "kind"}, f"Invalid Water96 event {index}")
+        require(type(row["index"]) is int and row["index"] == index and kind in fields
+                and set(row) == fields[kind] | {"index", "kind"}, f"Invalid {label} event {index}")
+    return rows
+
+
+def _read_trace(raw):
+    rows = _trace_rows(raw, _FIELDS, "Water96")
     header = rows[0]
     require(header["kind"] == "initial" and type(header["version"]) is int and header["version"] == 1
             and rows[-1]["kind"] == "end", "Missing initial state, supported version or end of capture")
+
+    dispatches, completed, controls = _read_pass_events(rows[1:-1], "completed", set())
+    require(completed is not None, "Interrupted or incomplete Water96 pass")
+    return header, dispatches, completed, controls
+
+
+def _read_pass_events(rows, terminal, credited):
+    from DispenseResult import DispenseResult
 
     controls = {expected_frame(name): name for name in ("PAUSE", "RESUME")}
     observed_controls = []
     dispatches = []
     pending = completed = None
-    credited = set()
-    for row in rows[1:-1]:
+    for row in rows:
         kind = row["kind"]
         if kind == "send":
             require(pending is None and completed is None, "Unresolved or extra dispense")
@@ -129,13 +139,12 @@ def _read_trace(raw):
             dispatches.append((bytes.fromhex(pending["frame"]), dispatch))
             credited.update(receipts)
             pending = None
-        elif kind == "completed":
+        elif kind == terminal:
             require(pending is None and completed is None, "Unresolved dispense or repeated completion")
             completed = _snapshot(row)
         else:
             raise ValueError(f"Unexpected event {kind} at index {row['index']}")
-    require(completed is not None, "Interrupted or incomplete Water96 pass")
-    return header, dispatches, completed, observed_controls
+    return dispatches, completed, observed_controls
 
 
 def _experiment(directory):

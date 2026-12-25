@@ -143,10 +143,7 @@ def verify_pass_credits(initial, dispatches, reopened, *, session, frequency_hz,
     progress save. Repeated status receipts belong to that dispatch. This check
     cannot establish transport continuity, motion or physical deposition.
     """
-    from DispenseResult import MAX_ARRAY_PAIRS
-
-    require(truncated is False and type(session) is int and 0 < session < 2**32
-            and type(frequency_hz) is int and 0 <= frequency_hz <= 65535,
+    require(truncated is False and _valid_pass_transport(session, frequency_hz),
             "Missing complete trace or invalid session or rate")
     plan, prior, progress = initial.decode()
     targets = {(w.well_id, d.stock_id): d.target_dispenses for w in plan.wells
@@ -157,10 +154,23 @@ def verify_pass_credits(initial, dispatches, reopened, *, session, frequency_hz,
             and all(progress[w]["reagents"][s]["added_droplets"] == 0 for w, s in targets),
             "Expected a fresh single-stock pass")
     stock, = (s for s in plan.stocks if s.stock_id in stocks)
+    observed, last, _ = _verify_dispatches(initial, dispatches, stock, targets, session, frequency_hz)
+    check_completion(last, reopened)
+    return observed
+
+
+def _valid_pass_transport(session, frequency_hz):
+    return (type(session) is int and 0 < session < 2**32
+            and type(frequency_hz) is int and 0 <= frequency_hz <= 65535)
+
+
+def _verify_dispatches(initial, dispatches, stock, targets, session, frequency_hz, *, sequence=0):
+    from DispenseResult import MAX_ARRAY_PAIRS
+
+    plan, prior, _ = initial.decode()
     require(stock.printing_mode == "droplet" and stock.printer_head_id and stock.calibration_record_key,
             "Missing calibrated droplet head")
     observed = []
-    sequence = 0
     last = initial
     for frame, dispatch in dispatches:
         active, before, _ = dispatch.before.decode()
@@ -184,5 +194,4 @@ def verify_pass_credits(initial, dispatches, reopened, *, session, frequency_hz,
                 "Incomplete or disputed credit")
         observed.append(well)
     require(not targets, "Missing dispatch for a planned well")
-    check_completion(last, reopened)
-    return tuple(observed)
+    return tuple(observed), last, sequence

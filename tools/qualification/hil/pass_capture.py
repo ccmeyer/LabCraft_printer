@@ -1,4 +1,4 @@
-"""Passive evidence for one admitted app array, including repeated 0x59 reports."""
+"""Passive app array evidence, including repeated 0x59 reports."""
 
 import json
 from pathlib import Path
@@ -6,12 +6,14 @@ from pathlib import Path
 from .array_observer import snapshot
 
 
-def attach_capture(controller, path):
+def attach_capture(controller, path, *, version=1):
     """Attach on the app thread. The session owner supplies a new, external path."""
     board = controller.machine
     if getattr(board, "_dispense_capture", None) is not None:
         raise ValueError("Dispense capture already attached")
-    capture = _Capture(controller, Path(path))
+    if type(version) is not int or version not in (1, 2):
+        raise ValueError("Unsupported dispense capture version")
+    capture = _Capture(controller, Path(path), version)
     board._dispense_capture = capture
     if board.reader is not None:
         board.reader.keep_dispense_raw = True
@@ -19,10 +21,13 @@ def attach_capture(controller, path):
 
 
 class _Capture:
-    def __init__(self, controller, path):
+    def __init__(self, controller, path, version):
         from HostBlackBoxLog import EvidenceWriter, MAX_LOG_BYTES
 
         self.controller = controller
+        self._version = version
+        self._passes = 0
+        self._between = False
         self.error = None
         self._index = 0
         self._sent = False
@@ -32,15 +37,31 @@ class _Capture:
         self._budget = MAX_LOG_BYTES
         self._file = path.open("xb")
 
+    def pass_boundary(self):
+        """Record the settled first pass before the owner changes calibration."""
+        from DispenseResult import observe_dispense
+
+        board = self.controller.machine
+        if getattr(board, "_dispense_capture", None) is self:
+            observe_dispense(board, "boundary")
+
     def record(self, kind, *args):
         """Read the immutable checkpoint on Qt's stack, serialize it off-thread."""
         board = self.controller.machine
         if kind == "initial":
-            if self._index:
-                raise ValueError("Expected one array pass")
-            fields = dict(version=1, session=board._regulator_session,
+            if self._passes and not self._between:
+                raise ValueError("Unexpected array pass")
+            self._passes += 1
+            self._between = False
+            fields = dict(version=self._version, session=board._regulator_session,
                           frequency_hz=board._get_dispense_rate_hz())
-        elif not self._index:
+        elif kind == "boundary":
+            if self._version != 2 or self._passes != 1 or self._between or self._completed:
+                raise ValueError("Unexpected pass boundary")
+            self._between = True
+            self._sent = False
+            fields = {}
+        elif not self._index or self._between:
             return  # Ignore setup, including untracked calibration pulses.
         elif kind == "write":
             from Machine_FreeRTOS import CMD_MAP
@@ -75,15 +96,21 @@ class _Capture:
             raise ValueError("Unknown dispense event")
 
         row = dict(index=self._index, kind=kind, **fields)
-        saved = None if kind in ("control", "receipt") else snapshot(self.controller.model.experiment_model)
-        self._writer.submit(lambda: self._write(row, saved), {})
+        experiment = self.controller.model.experiment_model
+        saved = None if kind in ("control", "receipt") else snapshot(experiment)
+        calibrations = None
+        if self._version == 2 and kind in ("initial", "boundary"):
+            calibrations = Path(experiment.execution_calibrations_file_path).read_bytes()
+        self._writer.submit(lambda: self._write(row, saved, calibrations), {})
         self._index += 1
 
-    def _write(self, row, saved):
+    def _write(self, row, saved, calibrations=None):
         try:
             if saved is not None:
                 row["snapshot"] = {key: getattr(saved, key).decode("utf-8")
                                    for key in ("plan", "resume", "progress")}
+            if calibrations is not None:
+                row["calibrations"] = calibrations.decode("utf-8")
             data = (json.dumps(row, separators=(",", ":")) + "\n").encode()
             if self._file.tell() + len(data) > self._budget:
                 raise OSError("Array trace full")
