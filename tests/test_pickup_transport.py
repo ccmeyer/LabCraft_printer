@@ -1,5 +1,6 @@
 """Exercise the restricted Qt actions against the real queue and a memory-only port."""
 
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -10,7 +11,9 @@ from test_machine_reset_report import _benign_startup_report
 from test_rack_transfers import launch, machine, rig
 from test_regulator_motion_recovery import _terminal
 from rack_transfer_helpers import PARK, CAMERA
-from test_droplet_camera_trigger_cleanup import _make_async_camera, _EdgeNoStaleThenFired
+from test_droplet_camera_trigger_cleanup import (
+    _make_async_camera, _EdgeNoStaleThenFired, _EdgeNeverReady, _EdgeRaisesOnConsume,
+)
 
 
 @pytest.fixture
@@ -33,14 +36,14 @@ def home(t):
 
 
 @pytest.fixture
-def at_imager(rig, monkeypatch):
+def at_imager(rig, monkeypatch, request):
     t = rig
     b = t.b
     b.ser, b._transport_ready = None, False
     t.revoked = False
     b.droplet_camera = _make_async_camera()
     b.droplet_camera.capture_with_retry_async = Mock(return_value=True)
-    b.restrict_to_pickup(lambda: t.revoked, calibration=True)
+    b.restrict_to_pickup(lambda: t.revoked, calibration=True, printing=getattr(request, "param", False))
     b.ser, b._transport_ready = t.s, True
     monkeypatch.setattr(mfr.secrets, "randbits", lambda bits: 123)
     b.command_queue.clear_queue(reset_counter=True)
@@ -120,6 +123,244 @@ def test_revocation_between_camera_attempts_blocks_gpio(at_imager):
         trigger()
     assert at_imager.b.droplet_camera._trig_line.values == [1, 0]
     assert at_imager.b.pickup_evidence()["calibration"]["droplets"] == 1
+
+
+def missing_edge(t, edge=None):
+    start_capture(t)
+    camera = t.b.droplet_camera
+    events = []
+    camera.imaging_ejection_event.connect(events.append)
+    camera._capture_backend.edge_line = edge or _EdgeNeverReady()
+    finished, results = Event(), []
+    camera.capture_completed_signal.connect(results.append)
+    camera.capture_failed_signal.connect(lambda *_: finished.set())
+    assert mfr.DropletCamera.capture_with_retry_async(
+        camera, **camera.capture_with_retry_async.call_args.kwargs)
+    assert finished.wait(2)
+    assert camera._trig_line.values == [1, 0]
+    result, = results
+    assert result["status"] == "failed"
+    assert not camera._capture_worker_active.is_set()
+    assert [event.lifecycle for event in events] == [
+        mfr.ImagingEjectionLifecycle.TRIGGERED, mfr.ImagingEjectionLifecycle.UNCERTAIN]
+    return result
+
+
+def stop_sweep(t):
+    t.c.model.calibration_manager = Mock()
+    t.c.stop_calibration()
+    t.c.model.calibration_manager.interrupt_machine_workflow.assert_called_once_with("calibration_stop")
+
+
+@pytest.mark.parametrize("at_imager", [True], indirect=True)
+def test_missing_edge_protective_cleanup_unload_park(at_imager):
+    t = at_imager
+    b = t.b
+    result = missing_edge(t)
+    assert result["reason"] == "edge_timeout"
+    assert b.droplet_camera._capture_backend.edge_line.wait_calls == [0, 1.0]
+    first = b.pickup_evidence()
+    assert "unacknowledged imager trigger" in first["failure"]
+    assert first["recovery"] == "available" and not b.pickup_calibrating
+    # Feed the real worker payload to the original capture callback path.
+    t.c.pending_capture_active = True
+    t.c.pending_capture_request_id = result["request_id"]
+    callback = t.c.pending_capture_callback = Mock()
+    b.recover_droplet_capture = Mock()
+    t.c._on_capture_completed_payload(result)
+    assert not t.c._pending_capture_active()
+    callback.assert_called_once_with(None)
+    assert callback._capture_result_status == "cancelled"
+    b.recover_droplet_capture.assert_not_called()
+    assert not b.pickup_cleanup_ready()
+    t.status(t.last, print_active=1, refuel_active=1)
+    assert b.pickup_cleanup_ready()
+    b.begin_pickup_cleanup()
+    before = len(t.s.writes)
+    stop_sweep(t)
+    assert b.stop_read_camera() and b.disable_print_profile()
+    t.drain()
+    assert b.deregulate_print_pressure() and b.deregulate_refuel_pressure()
+    t.drain()
+    assert [mfr.CMD_NAME_BY_CODE[f[2]].upper() for f in t.s.writes[before:]] == [
+        "STOP_READ_CAMERA", "DISABLE_PRINT_PROFILE", "DEREGULATE_PRESSURE_P", "DEREGULATE_PRESSURE_R"]
+    assert not b.pickup_cleanup_ready()  # missing channel status
+    t.status(t.last, print_active=0, refuel_active=1)
+    assert not b.pickup_cleanup_ready()
+    t.status(t.last, print_active=0, refuel_active=0)
+    assert b.pickup_cleanup_ready()
+    b.end_pickup_cleanup()
+    assert b.pickup_evidence()["recovery"] == "unload"
+    b._gripper_ack_required = True
+    b.pickup_recovery_click("unload", t.click)
+    transfer = b._rack_transfer
+    while not transfer.prompt:
+        t.step()
+    assert transfer.prompt.command_type == "OPEN_GRIPPER" and b._tx_paused
+    transfer.confirm(transfer.prompt, True)
+    t.drain()
+    assert t.r.gripper_printer_head is None and t.r.slots[0].printer_head is t.head
+    assert b.pickup_evidence()["recovery"] == "park"
+    t.status(t.last, print_active=0, refuel_active=0)
+    t.c.model.location_model.get_location_dict.side_effect = lambda name: PARK if name == "home" else None
+    b.pickup_recovery_click("park", lambda: t.c.move_to_location("home", manual=True))
+    t.drain()
+    assert t.pos == PARK
+    final = b.pickup_evidence()
+    assert final["recovery"] == "done" and final["failure"] == first["failure"]
+    assert final["calibration"] == first["calibration"] == dict(finished=False, droplets=1, triggers=1)
+    assert final["settled"] == ["load", "unload"]
+    assert set(final["writes"]).isdisjoint(mfr.DISPENSE_COMMAND_TYPES)
+    assert all(final["writes"][k] == 1 for k in mfr.FULL_HOME_STEPS)
+    assert b.droplet_camera._trig_line.values == [1, 0]
+    b._start_ack_wait = mfr.Machine._start_ack_wait.__get__(b)
+    b.disconnect_board()
+    for code in (mfr.BYE_ACK, mfr.BYE_DONE):
+        b._on_any_ack(dict(ack_cmd=code, seq32=b._goodbye_seq32))
+    assert b.ser is None and b.pickup_evidence()["recovery"] == "done"
+
+
+@pytest.mark.parametrize("at_imager,edge", [(False, _EdgeNeverReady), (True, _EdgeRaisesOnConsume)],
+                         indirect=["at_imager"])
+def test_cleanup_requires_attended_array_and_actual_edge_timeout(at_imager, edge):
+    t = at_imager
+    missing_edge(t, edge())
+    assert "unacknowledged imager trigger" in t.b.pickup_evidence()["failure"]
+    assert not t.b.pickup_evidence().get("recovery")
+    t.status(t.last)
+    with pytest.raises(RuntimeError, match="unacknowledged imager trigger"):
+        t.b.begin_pickup_cleanup()
+
+
+@pytest.mark.parametrize("at_imager", [True], indirect=True)
+@pytest.mark.parametrize("action", [
+    "early shutdown", "trigger", "capture", "array", "early unload", "retry stop", "incomplete",
+    "SET_IMAGE_DROPLETS", "SET_WIDTH_P", "DISPENSE", "HOME_XY", "REGULATE_PRESSURE_P", "ABSOLUTE_Z",
+])
+def test_cleanup_never_restarts_calibration_or_proceeds_after_refusal(at_imager, action):
+    t = at_imager
+    b = t.b
+    result = missing_edge(t)
+    t.status(t.last)
+    b.begin_pickup_cleanup()
+    before = len(t.s.writes)
+    if action != "early shutdown":
+        stop_sweep(t)
+    if action == "early shutdown":
+        assert b.stop_read_camera() is False
+    elif action == "trigger":
+        with pytest.raises(RuntimeError, match="unacknowledged"):
+            b._pickup_trigger(result["request_id"], 1, b._transport_epoch)
+    elif action == "capture":
+        assert not b.capture_droplet_image(capture_request_id=4, capture_context=result["capture_context"])
+    elif action == "array":
+        with pytest.raises(RuntimeError, match="unacknowledged"):
+            b.begin_pickup_array(None)
+    elif action == "early unload":
+        with pytest.raises(ValueError, match="authorized"):
+            b.pickup_recovery_click("unload", t.click)
+    elif action == "retry stop":
+        t.c.stop_calibration()
+    elif action == "incomplete":
+        t.status(t.last, print_active=0, refuel_active=0)
+        with pytest.raises(RuntimeError, match="unacknowledged"):
+            b.end_pickup_cleanup()
+    else:
+        assert b.add_command_to_queue(action, 1, 0, 0) is False
+    assert not b.pickup_evidence().get("recovery")
+    assert b.stop_read_camera() is False
+    assert b.droplet_camera._trig_line.values == [1, 0]
+    assert len(t.s.writes) == before
+
+
+@pytest.mark.parametrize("at_imager", [True], indirect=True)
+@pytest.mark.parametrize("fault", ["revoked", "epoch", "flash", "session", "regulator", "wire retry"])
+def test_cleanup_fences_queued_suffix_after_second_fault(at_imager, fault):
+    t = at_imager
+    b = t.b
+    missing_edge(t)
+    t.status(t.last)
+    b.begin_pickup_cleanup()
+    stop_sweep(t)
+    assert b.stop_read_camera()
+    previous = t.s.writes[-1]
+    b._tx_paused = True
+    assert b.disable_print_profile()
+    before = len(t.s.writes)
+    if fault == "revoked":
+        t.revoked = True
+    elif fault == "epoch":
+        t.mm._advance_motion_trust_epoch()
+    elif fault == "flash":
+        b.on_flash_state_changed({"flash_fault_latched": True})
+    elif fault == "session":
+        b._regulator_session += 1
+    elif fault == "regulator":
+        b.regulator_motion_fault = {"reason": "test"}
+    else:
+        with pytest.raises(ValueError, match="unacknowledged"):
+            b._write_frame(previous)
+    b._tx_paused = False
+    b.pump_send_queue()
+    assert not b.pickup_cleanup_ready()
+    assert not b.pickup_evidence().get("recovery")
+    assert "unacknowledged" in b.pickup_evidence()["failure"]
+    assert len(t.s.writes) == before
+
+
+@pytest.mark.parametrize("at_imager", [True], indirect=True)
+@pytest.mark.parametrize("attempt", ["ordinary", "park", "expired status", "re-regulated",
+                                     "revoked at gripper", "arbitrary move", "wrong destination"])
+def test_cleanup_does_not_authorize_motion(at_imager, attempt):
+    t = at_imager
+    b = t.b
+    missing_edge(t)
+    t.status(t.last)
+    b.begin_pickup_cleanup()
+    stop_sweep(t)
+    assert b.stop_read_camera() and b.disable_print_profile()
+    assert b.deregulate_print_pressure() and b.deregulate_refuel_pressure()
+    t.drain()
+    t.status(t.last, print_active=0, refuel_active=0)
+    b.end_pickup_cleanup()
+    before = len(t.s.writes)
+    if attempt == "expired status":
+        b._idle_dispense_at_ns = 0
+    elif attempt == "re-regulated":
+        t.status(t.last, print_active=1, refuel_active=1)
+        t.status(t.last, print_active=0, refuel_active=0)
+    elif attempt in ("arbitrary move", "wrong destination"):
+        b.pickup_recovery_click("unload", t.click)
+        t.drain()
+        t.status(t.last, print_active=0, refuel_active=0)
+        before = len(t.s.writes)
+        move = (lambda: b.add_command_to_queue("ABSOLUTE_Z", 0, 100, 0)) if attempt == "arbitrary move" else (
+            lambda: t.c.move_to_location("camera", manual=True))
+        with pytest.raises(RuntimeError, match="Unconfirmed recovery action"):
+            b.pickup_recovery_click("park", move)
+        assert not b.pickup_evidence().get("recovery") and len(t.s.writes) == before
+        return
+    elif attempt == "revoked at gripper":
+        b._gripper_ack_required = True
+        b.pickup_recovery_click("unload", t.click)
+        transfer = b._rack_transfer
+        while not transfer.prompt:
+            t.step()
+        before = len(t.s.writes)
+        t.revoked = True
+        transfer.confirm(transfer.prompt, True)
+        b.pump_send_queue()
+        assert t.c.rack_recovery_required() and not b.pickup_evidence().get("recovery")
+        assert b.pickup_evidence()["settled"] == ["load"]
+        assert all(mfr.CMD_NAME_BY_CODE[f[2]].upper() in ("PAUSE", "CLEAR_QUEUE") for f in t.s.writes[before:])
+        return
+    with pytest.raises(ValueError):
+        if attempt == "ordinary":
+            b.pickup_click("unload", t.click)
+        else:
+            b.pickup_recovery_click("park" if attempt == "park" else "unload", t.click)
+    assert not b.pickup_evidence().get("recovery")
+    assert t.r.gripper_printer_head is t.head and len(t.s.writes) == before
 
 
 def test_stop_during_pressure_band_cancels_remaining_imaging(at_imager, tmp_path, monkeypatch):
