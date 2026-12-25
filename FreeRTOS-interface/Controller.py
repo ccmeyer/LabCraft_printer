@@ -11838,19 +11838,35 @@ class Controller(QObject):
         }
     
     def _array_recovery_boundary(self):
+        def blocked(reason):
+            self._last_array_recovery_blocker = reason
+            return None
+
+        self._last_array_recovery_blocker = None
         machine = self.model.machine_model
-        if (not machine.is_connected() or not machine.motors_are_enabled()
-                or not machine.motors_are_homed() or machine.is_busy()
-                or self.get_array_run_state() not in {"idle", "resume_ready"}
-                or self.get_queue_clear_state()["state"] != "idle"
-                or getattr(self, "_soft_stop_clear_uncertain", False)):
-            return None
-        if (getattr(self, "configuration_safety_guard", None) is not None
-                and not self._configuration_capture_readiness()["ready"]):
-            return None
+        if not machine.is_connected():
+            return blocked("not_connected")
+        if not machine.motors_are_enabled():
+            return blocked("motors_disabled")
+        if not machine.motors_are_homed():
+            return blocked("not_homed")
+        if machine.is_busy():
+            return blocked("machine_busy")
+        if self.get_array_run_state() not in {"idle", "resume_ready"}:
+            return blocked("array_runner_active")
+        if self.get_queue_clear_state()["state"] != "idle":
+            return blocked("queue_clear_active")
+        if getattr(self, "_soft_stop_clear_uncertain", False):
+            return blocked("soft_stop_clear_uncertain")
+        if getattr(self, "configuration_safety_guard", None) is not None:
+            readiness = self._configuration_capture_readiness()
+            if not readiness["ready"]:
+                return blocked("configuration: " + ", ".join(readiness.get("reason_codes", [])))
         read_boundary = getattr(self.machine, "array_recovery_boundary", None)
         boundary = read_boundary() if callable(read_boundary) else None
-        return (boundary, machine.get_motion_trust_epoch()) if boundary else None
+        if not boundary:
+            return blocked(getattr(self.machine, "_last_array_recovery_blocker", None) or "boundary_unavailable")
+        return boundary, machine.get_motion_trust_epoch()
 
     def dispense_verification_pending(self):
         pending = getattr(self.machine, "can_verify_interrupted_dispense", None)
@@ -11961,6 +11977,7 @@ class Controller(QObject):
         Iterates through all wells with an assigned reaction and prints the 
         required number of droplets for the currently loaded printer head.
         '''
+        guard = None
         if getattr(self.machine, "pickup_restricted", False) is True:
             guard = self.machine._pickup_guard
             if (not guard.starting or not guard.live() or guard.active != "array"
@@ -12008,6 +12025,9 @@ class Controller(QObject):
                 self.error_occurred_signal.emit("Print Array Unavailable", str(exc))
                 return
         if capability is True and not self._array_recovery_boundary():
+            if (guard is not None and guard.starting
+                    and self.machine.pickup_start_refused(self, self._last_array_recovery_blocker) is True):
+                return
             self.error_occurred_signal.emit(
                 "Print Array Unavailable",
                 "Complete fault recovery and homing, then wait for an idle machine and a confirmed empty queue.",

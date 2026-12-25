@@ -8388,18 +8388,48 @@ class Machine(QObject):
 
     def array_recovery_boundary(self):
         """Return a session-bound idle frontier, never a proof of delivered pulses."""
-        if (not self.supports_dispense_results or self._disconnect_in_progress
-                or self._awaiting_first_status_after_hello or self._session_recovery_in_progress
-                or self.regulator_motion_fault or self.get_xy_motion_recovery_state() != "idle"
-                or self._transport_fault_report or self._pending_clear_request
-                or self._waiting_for_post_clear_status or self._pending_dispense
-                or self._command_queue_blocked_reason or self._tx_paused or self._sequence_pause
-                or self._operator_pause
-                or self.command_queue.queue or self._idle_dispense_frontier != self.command_queue.command_number
-                or time.monotonic_ns() - self._idle_dispense_at_ns >= self._mcu_response_timeout_ms * 1_000_000
-                or not self._reader_dispatch_ready(require_empty_buffer=True)):
+        self._last_array_recovery_blocker = self._array_recovery_blocker()
+        if self._last_array_recovery_blocker:
             return None
         return self._regulator_session, self._idle_dispense_frontier
+
+    def _array_recovery_blocker(self):
+        """Capture the first refusal without resampling a changing reader."""
+        if not self.supports_dispense_results:
+            return "dispense_results_unavailable"
+        if self._disconnect_in_progress:
+            return "disconnect_in_progress"
+        if self._awaiting_first_status_after_hello:
+            return "awaiting_first_status"
+        if self._session_recovery_in_progress:
+            return "session_recovery_in_progress"
+        if self.regulator_motion_fault:
+            return "regulator_motion_fault"
+        if self.get_xy_motion_recovery_state() != "idle":
+            return "xy_motion_recovery_active"
+        if self._transport_fault_report:
+            return "transport_fault"
+        if self._pending_clear_request:
+            return "pending_clear_request"
+        if self._waiting_for_post_clear_status:
+            return "waiting_for_post_clear_status"
+        if self._pending_dispense:
+            return "pending_dispense"
+        if self._command_queue_blocked_reason:
+            return "command_queue_blocked"
+        if self._tx_paused:
+            return "tx_paused"
+        if self._sequence_pause:
+            return "sequence_pause"
+        if self._operator_pause:
+            return "operator_pause"
+        if self.command_queue.queue:
+            return "command_queue_not_empty"
+        if self._idle_dispense_frontier != self.command_queue.command_number:
+            return "idle_frontier_mismatch"
+        if time.monotonic_ns() - self._idle_dispense_at_ns >= self._mcu_response_timeout_ms * 1_000_000:
+            return "idle_frontier_stale"
+        return self._reader_dispatch_blocker(require_empty_buffer=True)
 
     def _dispense_drain_ready(self, cmd):
         """Wait for the observed burst, never for a quiet interval on the line."""

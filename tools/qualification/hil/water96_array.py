@@ -90,6 +90,11 @@ class Water96Array:
                         return
                 elif question == self.dock[:2]:
                     _require(self.dock_check() == self.dock, "Evaporation plate dock check changed")
+                    # The view repeats preflight between the two questions.
+                    _require(time.monotonic() < deadline, "Water96 dock readiness timed out")
+                    if not self.start_ready():
+                        QTimer.singleShot(20, answer)
+                        return
                 self.expected.pop(0)
                 button.click()
             except Exception as exc:
@@ -98,6 +103,14 @@ class Water96Array:
 
         QTimer.singleShot(0, answer)
         return True
+
+    def start_ready(self):
+        s = self.s
+        _require(s.model.regulating_print_pressure and s.model.regulating_refuel_pressure
+                 and self.progress() == 0 and s.controller.get_array_run_state() == "idle",
+                 "Water96 pressure or progress changed before Start")
+        # The virtual printer has no serial reader or MCU receipt frontier.
+        return s.withdrawn(True) and (s.simulation or bool(s.controller._array_recovery_boundary()))
 
     def held(self):
         s = self.s
@@ -169,10 +182,17 @@ class Water96Array:
             yield from s.begin_cleanup()
             return
         _require(imaging["ok"] is True and imaging["code"] == "ok", "Water96 print preflight needs review")
+        # Release the GUI thread after preflight so queued serial callbacks can run.
+        yield
+        yield from s.wait(self.start_ready, "Water96 Start readiness")
+        _require(self.dock_check() == self.dock, "Evaporation plate dock check changed")
         self.active = s.plan
         self.expected = [("Start Print Array", "Are you sure you want to start the print array?"), self.dock[:2]]
         s.click(self.start, "Start Array", "start")
         _require(not self.expected, "Water96 Start declined")
+        if not s.simulation and s.machine.pickup_start_rejected():
+            yield from s.recover_rejected_start()
+            return
         yield from s.wait(self.midpoint, "first 48 Water96 credits")
         count = yield from self.pause_once()
         yield from s.wait(lambda: s.controller.get_array_run_state() == "idle" and s.withdrawn(True),

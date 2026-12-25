@@ -42,12 +42,24 @@ def _guard_array(monkeypatch, actions):
             return actions.count("verify") == 2
 
         guard = SimpleNamespace(
+            pickup_start_rejected=lambda: False,
             pickup_click=click, pickup_array_paused=confirm_pause, stop_pickup=actions.append,
             begin_pickup_array=lambda plan: actions.append(plan.plan_id), end_pickup_array=lambda: actions.append("end"),
             pickup_evidence=lambda: dict(failure=None, settled=["load"]), _regulator_session=s.session,
             check_if_all_completed=machine.check_if_all_completed, rack_idle=machine.check_if_all_completed,
         )
         monkeypatch.setattr(s.controller, "get_machine_port", lambda: LC001_UART)
+
+        def boundary():
+            # Emulate outstanding delivery after each of the two preflight reads.
+            in_modal = s.app.activeModalWidget() is not None
+            event = "dock delivery" if in_modal else "preflight delivery"
+            if event not in actions:
+                actions.append(event)
+                return None
+            return (123, 0)
+
+        monkeypatch.setattr(s.controller, "_array_recovery_boundary", boundary)
         s.must_stop.verify_array = verify
         s.machine, s.simulation = guard, False
         try:
@@ -142,7 +154,8 @@ def test_attended_water96_pass(rack_app, qtbot, experiment_model_factory, monkey
     assert "evaporation plate" in observations[0] and "96" in observations[0]
     records = dict(stages)
     if fault == "guarded":
-        assert actions == [records["prepared"]["plan_id"], "start", "pause", "resume", "busy", "end", "verify", "verify"]
+        assert actions == [records["prepared"]["plan_id"], "preflight delivery", "start", "dock delivery",
+                           "pause", "resume", "busy", "end", "verify", "verify"]
     elif fault:
         assert "failed" in records and "printed" not in records and not closed, stages[-1]
         assert not saved and model.rack_model.gripper_printer_head and "Unload" not in controls_pressed
