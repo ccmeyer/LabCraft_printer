@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from Machine_FreeRTOS import SerialReader
+from Machine_FreeRTOS import SerialReader, _PickupGuard
 from test_array_positioning import launch, machine, writes
 from test_regulator_motion_recovery import _terminal
 
@@ -100,6 +100,7 @@ def test_split_status_defers_one_approved_start(split_start):
 
 @pytest.mark.parametrize("change", [
     "cancel", "timeout", "reader", "crc", "stopped", "authorization", "plan", "gripper", "fault", "dock",
+    "guard_lost", "gripper_ack", "reset", "disabled",
 ])
 def test_deferred_start_cannot_dispatch_after_change(split_start, change):
     ctrl, feed, wire = split_start
@@ -128,13 +129,21 @@ def test_deferred_start_cannot_dispatch_after_change(split_start, change):
         guard.array.before_start.return_value = False
     elif change == "gripper":
         ctrl.model.machine_model.gripper_open = True
+    elif change == "guard_lost":
+        board._pickup_guard = None
+    elif change == "gripper_ack":
+        board._on_gripper_idle_timeout()
+    elif change == "reset":
+        ctrl._interrupt_array_after_board_reset()
+    elif change == "disabled":
+        ctrl.model.machine_model.motors_enabled = False
     elif change == "fault":
         board._transport_fault_report = {"requires_disconnect": True}
     elif change == "dock":
         ctrl.get_evap_plate_dock_check_context = lambda *a, **kw: {"reasons": ["machine_disconnect"]}
     ctrl.advance_pending_array_start()
     assert not ctrl.array_start_pending()
-    if change in ("cancel", "authorization", "plan", "dock"):
+    if change in ("cancel", "authorization", "plan", "dock", "guard_lost", "reset"):
         guard.refuse.assert_called_once()
     else:
         assert board.pickup_start_rejected()
@@ -142,3 +151,15 @@ def test_deferred_start_cannot_dispatch_after_change(split_start, change):
         assert "timeout" in guard.start_refusal["blocker"]
     ctrl.advance_pending_array_start()
     assert not writes(ctrl) and not board.command_queue.queue
+
+
+def test_waiting_click_does_not_authorize_a_gripper_command(launch):
+    board = launch.machine
+    guard = board._pickup_guard = _PickupGuard(lambda: False, calibration=True, printing=True)
+    guard.active = "array"
+    guard.start_attempted = True
+    guard.array = Mock()
+    assert board.close_gripper() is False
+    assert "CLOSE_GRIPPER" in guard.failure
+    guard.array.admit.assert_not_called()
+    assert not writes(launch) and not board.command_queue.queue
