@@ -45,8 +45,11 @@ def test_pickup_preview_and_separate_grant_before_ssh(pilot, print_candidate, mo
     plan = json.loads(capsys.readouterr().out)
     assert plan["action"] == action
     sequence = " ".join(plan["sequence"])
+    assert ("on_imager_timeout" in plan) == (action == "attended-array")
     if action == "attended-array":
         assert all(text in sequence for text in ("200 uL", "calibration", "one 96-well array", "Pause", "Resume", "park"))
+        interruption = " ".join(plan["on_imager_timeout"])
+        assert all(text in interruption for text in ("without retrying", "regulators off", "grip", "seating", "hold"))
     elif action == "attended-calibration":
         assert all(text in sequence for text in ("200 uL", "calibration", "park", "no array"))
     else:

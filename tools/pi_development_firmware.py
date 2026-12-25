@@ -2778,6 +2778,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.action, plan[0]["sha256"], production_service=bool(args.production_service_id))
             print(json.dumps({"action": args.action, "sequence": sequence,
                               "candidate_waits_for_idle_status": profile["candidate_waits_for_idle_status"],
+                              **({"on_imager_timeout": [
+                                  "fail the array without retrying the trigger",
+                                  "verify camera and profile shutdown and both regulators off",
+                                  "confirm grip and clearance before Unload",
+                                  "confirm seating and clearance before Home Position",
+                                  "preserve the hold on any uncertainty",
+                              ]} if printing else {}),
                               **({"release_commit": restore["tag_commit"], "release_sha256": restore["sha256"],
                                   "workflow_config": args.workflow_config} if water96 else {}),
                               **({"hil_pressure": pressure_preview} if args.action in pilot_contract.APP_PRESSURE else {}),
