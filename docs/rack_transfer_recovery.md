@@ -1,10 +1,22 @@
 # Pickup and return after an interruption
 
-**If Review Rack is visible, review the transfer before Home or another request.**
-The application has lost confirmation of head location, safe withdrawal or
-both. The displayed slot assignment is the last inventory information.
-The controller can report completion of a gripper command without detecting
-whether a head is present.
+**If the head or clearance is unverified, stop and follow the operator
+procedure below.** The controller can report completion of a gripper
+command without detecting whether a head is present.
+
+## Reading the rack display
+
+- An empty gripper or a loaded stock describes the app's inventory. The
+  slot number identifies the original slot. A displayed volume is the
+  recorded value. None of these readings confirms physical clearance.
+- During pickup or return, wait for the transfer to finish. The slot can
+  change before the gripper has withdrawn. A transfer in progress can
+  still be paused or interrupted.
+- If inspection is required, use **Review Rack** as described below.
+  **Home required** means the inspection was accepted and a deliberate
+  Home is still needed. **Contents unverified** requires a separate
+  **Return to original slot** after Home. Check any other slots listed
+  with the same head ID.
 
 ## When Load or Unload is refused before motion
 
@@ -69,6 +81,11 @@ gripper confirmation during a transfer blocks continuation. The first
 gripper action may already have been sent when that dialog appears.
 
 ## Software contract
+
+`Controller.get_rack_status()` reports the current transfer, review step
+or inventory for the rack display. Read it again after a state change.
+It grants no permission to act. The controller still checks the machine
+and the review before and after return confirmation.
 
 Load, Unload, calibration chip dropoff and the pickup/imager/return sequence
 share the same checks. The app verifies the slot, head, motion reference,
