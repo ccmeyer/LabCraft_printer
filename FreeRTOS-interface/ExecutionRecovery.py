@@ -34,8 +34,12 @@ def resume_eligibility(bundle):
     eligibility = bundle.eligibility
     candidate = review_candidate(bundle)
     evidence = []
-    if eligibility.status == "blocked_ambiguous_intent":
+    if eligibility.status in {"blocked_ambiguous_intent", "blocked_uncertain_checkpoint"}:
         for intent in bundle.resume.intents:
+            if eligibility.status == "blocked_uncertain_checkpoint" and not (
+                intent.status == "pending" and intent.dispense
+            ):
+                continue
             result = intent.dispense and intent.dispense.result
             if intent.dispense and intent.dispense.observations:
                 detail = intent.dispense.observation_summary()
@@ -53,6 +57,30 @@ def resume_eligibility(bundle):
         "repairable_intent_ids": list(eligibility.repairable_intent_ids),
         "ambiguous_intent_ids": list(eligibility.ambiguous_intent_ids),
     }
+
+
+def saved_dispense_guidance(eligibility, *, verification_pending=False):
+    """Explain a saved delivery refusal using the loader's existing decision."""
+    evidence = eligibility.get("dispense_evidence")
+    if not evidence:
+        return ""
+    if verification_pending:
+        guidance = (
+            "Printing is blocked while delivery verification is pending. Keep this app and "
+            "experiment open. Complete normal recovery or disconnect and reconnect to the same controller."
+        )
+    elif eligibility.get("review_dispense"):
+        guidance = (
+            "Printing is blocked pending review. Complete machine recovery and homing, return the head "
+            "to the rack, then open Recovery and History in Experiment Design. The interrupted count "
+            "is credited only after approval."
+        )
+    else:
+        guidance = (
+            "Printing is blocked to prevent duplicate dispensing. Hold the plate and preserve the "
+            "original experiment folder. Open Recovery and History in Experiment Design to inspect the evidence."
+        )
+    return f"{evidence} Earlier credits remain saved. {guidance}"
 
 
 def require_runtime_activation(eligibility):

@@ -14,6 +14,7 @@ from PortClassification import classify_usb_port
 from RackTransfer import RackHold, RackTransfer, RackReview, RackHome
 from dfu_update_worker import DfuUpdateWorker
 from DispenseResult import MAX_ARRAY_PAIRS, observe_dispense
+from ExecutionRecovery import saved_dispense_guidance
 from HostBlackBoxLog import EvidenceWriter, append_reset_entry
 from ResetDebugBundle import export_reset_debug_bundle
 from AppVersion import get_app_commit, get_app_version as read_app_version
@@ -11983,9 +11984,20 @@ class Controller(QObject):
             )
             return
         if capability is True and not experiment_model.uses_durable_execution_checkpoint():
+            eligibility = getattr(experiment_model, "get_execution_resume_eligibility", lambda: None)() or {}
+            message = saved_dispense_guidance(eligibility, verification_pending=self.dispense_verification_pending())
+            if not message:
+                if eligibility.get("can_activate_runtime"):
+                    message = (
+                        "This saved experiment is open for viewing. Select Load Experiment in the Experiment "
+                        "Editor to restore its setup and saved progress before printing."
+                    )
+                elif eligibility.get("reason") and eligibility.get("status", "").startswith("blocked"):
+                    message = f"{eligibility['reason']} Printing is unavailable."
+                else:
+                    message = "This experiment has no durable execution checkpoint. Open a finalized plan before printing."
             self.error_occurred_signal.emit(
-                "Print Array Unavailable",
-                "This experiment has no durable execution checkpoint. Open a finalized plan before printing.",
+                "Print Array Unavailable", message,
             )
             return
         validate_projection = getattr(self.model, "require_array_projection", None)
@@ -12160,12 +12172,9 @@ class Controller(QObject):
                     "experiment. Printing is unavailable."
                 )
                 eligibility = getattr(experiment_model, "get_execution_resume_eligibility", lambda: None)() or {}
-                if eligibility.get("dispense_evidence"):
-                    message = eligibility["dispense_evidence"] + (
-                        " Open Experiment Design to review the interrupted dispense."
-                        if eligibility.get("review_dispense") else
-                        " Delivery is uncertain. Printing is blocked to prevent duplicate dispensing."
-                    )
+                message = saved_dispense_guidance(
+                    eligibility, verification_pending=self.dispense_verification_pending()
+                ) or message
                 self.error_occurred_signal.emit("Error", message)
                 print(f"Cannot print: {technical_message}")
                 return
