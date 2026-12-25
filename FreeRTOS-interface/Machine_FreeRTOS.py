@@ -1,4 +1,6 @@
 import threading
+import math
+from copy import deepcopy
 import time
 import struct
 import secrets
@@ -3480,6 +3482,36 @@ class _PickupGuard:
         self.cleanup_reports = {}
         self.camera_stopped = None
         self.apply_attempted = self.start_attempted = self.starting = self.preprint_failure = False
+        self.sweep_point = self.sweep_rejection = None
+        self.sweep_captures = set()
+
+    def verify_sweep_rejection(self, manager, proof):
+        """Require the same rejected pressures in the sweep, model and UI."""
+        run = proof.get("run_id") if isinstance(proof, dict) else None
+        if (not isinstance(run, str) or not run.strip() or manager._run_id not in (None, run)
+                or not self.sweep_captures or set(proof) != {"run_id", "invalid"}
+                or not isinstance(proof["invalid"], list)):
+            raise RuntimeError("Missing current sweep rejection")
+        rows = [row for row in manager.get_characterization_summary_rows()
+                if row.get("run_id") == run and row.get("phase") == "sweep"]
+        if (len(rows) != len(self.sweep_captures) or len(rows) != len(proof["invalid"])
+                or any(row.get("synthetic") or row.get("printing_mode") != "droplet"
+                       or row.get("row_state") == "in_progress" or row.get("valid") is not False
+                       for row in rows)):
+            raise RuntimeError("Incomplete or mixed sweep results")
+        previous = 0
+        for item in proof["invalid"]:
+            if not isinstance(item, dict) or set(item) != {"pressure_psi", "invalid_reason"}:
+                raise RuntimeError("Malformed sweep rejection")
+            pressure, reason = item["pressure_psi"], item["invalid_reason"]
+            if (type(pressure) not in (float, int) or not math.isfinite(pressure) or pressure <= previous
+                    or not isinstance(reason, str) or not reason.strip()
+                    or (run, pressure) not in self.sweep_captures
+                    or not any(type(row.get("pressure_psi")) in (float, int)
+                               and row["pressure_psi"] == pressure and row.get("invalid_reason") == reason
+                               for row in rows)):
+                raise RuntimeError("Unverified sweep rejection")
+            previous = pressure
 
     def observe_cleanup(self, data, reader, frontier, now_ns):
         """Pair the depth and position reports only at the same idle retirement."""
@@ -5367,15 +5399,15 @@ class Machine(QObject):
                 and not self._queue_gap_repair and not self._command_queue_blocked_reason
                 and self.get_xy_motion_recovery_state() == "idle")
 
-    def fail_pickup_sweep(self, controller):
+    def fail_pickup_sweep(self, controller, sweep_rejection=None):
         """The UI found only invalid rows in this completed, unapplied sweep."""
-        return self._fail_before_print(controller, preflight=False)
+        return self._fail_before_print(controller, preflight=False, sweep_rejection=sweep_rejection)
 
     def fail_pickup_preflight(self, controller):
         """The settings check rejected the held, calibrated Water head before Start."""
         return self._fail_before_print(controller, preflight=True)
 
-    def _fail_before_print(self, controller, *, preflight):
+    def _fail_before_print(self, controller, *, preflight, sweep_rejection=None):
         from AuthoritativeExecutionLoad import inspect_authoritative_execution
         from ExecutionPlanRevision import build_locked_revision
         from PrintHeadPreflight import SETTINGS_MISMATCH_OVERRIDE_CODES
@@ -5449,6 +5481,8 @@ class Machine(QObject):
                         or plan != build_locked_revision(guard.prepared, reason="calibration_started",
                                                          timestamp_utc=plan.locked_at_utc)):
                     raise RuntimeError("Unexpected Water96 sweep state")
+                sweep_rejection = deepcopy(sweep_rejection)
+                guard.verify_sweep_rejection(self.model.calibration_manager, sweep_rejection)
                 reason, code = "no eligible fresh measurement", "invalid_measurement"
             if not guard.live():
                 raise RuntimeError(guard.failure)
@@ -5465,6 +5499,7 @@ class Machine(QObject):
             guard.recovery_trusted = lambda: (trusted() and self.model.experiment_model is experiment
                                                and experiment.get_execution_plan_snapshot() is plan)
             guard.calibration_stopped = guard.preprint_failure = True
+            guard.sweep_rejection = sweep_rejection
             guard.failure = "Water96 pickup stopped: " + reason
             guard.failed_at_ns = time.monotonic_ns()
             guard.recovery = "available"
@@ -5551,6 +5586,8 @@ class Machine(QObject):
             raise RuntimeError(guard.failure)
         guard.calibration["triggers"] += 1
         guard.calibration["droplets"] += count
+        if guard.sweep_point is not None:
+            guard.sweep_captures.add(guard.sweep_point)
         camera = self.droplet_camera
         guard.trigger_worker = threading.current_thread()
         guard.camera_identity = (camera, camera.camera, camera._grab_thread,
@@ -5602,6 +5639,8 @@ class Machine(QObject):
                 evidence["camera_stopped"] = guard.camera_stopped is True
             if guard.preprint_failure:
                 evidence.update(apply_attempted=guard.apply_attempted, start_attempted=guard.start_attempted)
+            if guard.sweep_rejection:
+                evidence["sweep_rejection"] = deepcopy(guard.sweep_rejection)
         if guard.calibration is not None:
             evidence["calibration"] = dict(guard.calibration)
         return evidence
@@ -11075,6 +11114,22 @@ class Machine(QObject):
                     or self._transport_fault_report or self.regulator_motion_fault):
                 return guard.refuse("unapproved imager capture")
             guard.capture = (capture_request_id, count, self._transport_epoch)
+            # Read the Qt process on the GUI thread. Count the pressure only
+            # when this exact request reaches the guarded trigger worker.
+            guard.sweep_point = None
+            if count and context.get("calibration_process") == "PressureSweepCharacterizationProcess":
+                manager = getattr(self.model, "calibration_manager", None)
+                process = getattr(manager, "activeCalibration", None)
+                run = context.get("calibration_run_id")
+                pressure = getattr(process, "cur_pressure", None)
+                if (context.get("calibration_phase") == "pressure_sweep_characterization"
+                        and getattr(process, "phase_name", None) == context["calibration_phase"]
+                        and context.get("set_attr") == "droplet_image"
+                        and isinstance(run, str) and run == getattr(manager, "_run_id", None)
+                        and type(pressure) in (float, int)):
+                    guard.sweep_point = (run, pressure)
+                else:
+                    guard.sweep_point = (None, None)  # Incomplete provenance blocks sweep recovery.
         # Throughput mode is intended for repeated live imaging; keep strict mode for calibration.
         success_reasons = ("threshold", "fallback") if throughput_mode else ("threshold",)
         attempts = 2 if throughput_mode else 5
