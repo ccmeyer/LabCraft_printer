@@ -205,6 +205,40 @@ def stop_sweep(t):
     t.c.model.calibration_manager.interrupt_machine_workflow.assert_called_once_with("calibration_stop")
 
 
+@pytest.mark.parametrize("at_imager", [True], indirect=True)
+def test_imager_uncertain_high_write_is_fenced(at_imager):
+    t = at_imager
+    trigger = start_capture(t)
+    b = t.b
+    camera = b.droplet_camera
+    backend = camera._capture_backend
+    high = backend.trigger_high
+
+    def uncertain_high():
+        high()
+        raise OSError("unknown GPIO write outcome")
+
+    backend.trigger_high = uncertain_high
+    done, results, events = Event(), [], []
+    camera.imaging_ejection_event.connect(events.append)
+    camera.capture_completed_signal.connect(results.append)
+    camera.capture_failed_signal.connect(lambda *_: done.set())
+    assert mfr.DropletCamera.capture_with_retry_async(camera, **camera.capture_with_retry_async.call_args.kwargs)
+    assert done.wait(2)
+    result, = results
+    assert result["status"] == "failed" and not camera._capture_worker_active.is_set()
+    guard = b.pickup_evidence()
+    assert backend.trigger_line.values == [1, 0]
+    assert events[-1].lifecycle == mfr.ImagingEjectionLifecycle.UNCERTAIN
+    assert not any(event.lifecycle == mfr.ImagingEjectionLifecycle.ACKNOWLEDGED for event in events)
+    assert guard["failure"] and not guard.get("recovery")
+    assert not b.capture_droplet_image(capture_request_id=4, capture_context=result["capture_context"])
+    with pytest.raises(RuntimeError):
+        trigger()
+    assert backend.trigger_line.values == [1, 0]
+    assert b.pickup_evidence()["failure"] == guard["failure"] and not b.pickup_cleanup_ready()
+
+
 @pytest.fixture
 def completed_sweep(rack_app, qtbot, tmp_path, machine, fake_serial_main, request, monkeypatch):
     from test_array_positioning import launch_for_stock
