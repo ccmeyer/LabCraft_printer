@@ -161,9 +161,11 @@ def interrupted_events(*, legacy=False):
     guard = dict(guard, failure=reason, calibration=dict(triggers=89, droplets=85, finished=False))
     if not legacy:
         guard["recovery"] = "available"
+        guard["camera_stopped"] = False
     yield "failed", dict(guard, writes=writes.copy()), dict(reason=reason)
     if legacy:
         return
+    guard["camera_stopped"] = True
     writes.update({stop: 1 for _, stop in contract.CALIBRATION_PAIRS})
     for stage in ("cleanup_verified", "return_requested"):
         yield stage, dict(guard, recovery="unload", writes=writes.copy()), fields.copy()
@@ -176,7 +178,8 @@ def interrupted_events(*, legacy=False):
 
 
 @pytest.mark.parametrize("fault", [None, "reason", "extra-trigger", "regulator", "rehome", "early-motion",
-                                    "dispense", "missing-grip-check", "changed-head", "park", "wrong-phase"])
+                                    "dispense", "missing-grip-check", "changed-head", "park", "wrong-phase",
+                                    "camera-running", "camera-unknown"])
 def test_interrupted_array_proves_only_cleanup_return_and_park(fault):
     steps = [dict(stage=stage, guard=guard, **fields) for stage, guard, fields in interrupted_events()]
     if fault == "reason":
@@ -185,6 +188,10 @@ def test_interrupted_array_proves_only_cleanup_return_and_park(fault):
         steps[-1]["guard"]["calibration"] = dict(triggers=90, droplets=86, finished=False)
     if fault == "regulator":
         del steps[5]["guard"]["writes"]["DEREGULATE_PRESSURE_R"]
+    if fault == "camera-running":
+        steps[5]["guard"]["camera_stopped"] = False
+    if fault == "camera-unknown":
+        del steps[-2]["guard"]["camera_stopped"]
     if fault == "rehome":
         steps[5]["guard"]["writes"]["HOME_Z"] += 1
     if fault == "early-motion":

@@ -384,6 +384,8 @@ def check_pickup(steps, *, complete=True, calibration=False, printing=False):
             # The original M48 app recorded only the failure. It cannot advance.
             if not (stage == stages[-1] == "failed" and "recovery" not in guard):
                 raise ValueError("Missing interrupted pickup authorization")
+        if recovering and stage != "failed" and guard.get("camera_stopped") is not True:
+            raise ValueError("Missing host camera shutdown evidence")
         writes = guard.get("writes")
         settled = (["load", "unload"] if stage in ("returned", "parked", "complete")
                    else ["load"] if recovering or stage in ("held", "calibrated", "printed") else [])

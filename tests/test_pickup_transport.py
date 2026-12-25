@@ -755,3 +755,32 @@ def test_captured_round_trip_matches_supervisor_evidence(pickup, monkeypatch):
     steps[-1]["guard"]["writes"]["DISPENSE_PRINT"] = 1
     with pytest.raises(ValueError, match="Unverified pickup commands"):
         check_pickup(steps)
+
+
+@pytest.mark.parametrize("at_imager", [True], indirect=True)
+def test_dialog_exit_cannot_hide_camera_failure_during_recovery(at_imager, qapp, monkeypatch):
+    from tests.test_droplet_imaging_refuel_panel import _build_droplet_dialog
+
+    t = at_imager
+    b = t.b
+    missing_edge(t)
+    t.status(t.last)
+    b.begin_pickup_cleanup()
+    stop_sweep(t)
+    dialog, _, controller = _build_droplet_dialog(monkeypatch, qapp)
+    assert not dialog.camera_free_mode and dialog._session_camera_started
+    controller.stop_droplet_camera.side_effect = t.c.stop_droplet_camera
+    b.droplet_camera.stop_camera = mfr.DropletCamera.stop_camera.__get__(b.droplet_camera)
+    b.droplet_camera._trigger_low = Mock(side_effect=OSError("trigger unavailable on close"))
+    assert dialog.deactivate_session()
+    controller.stop_droplet_camera.assert_called_once()
+    b.droplet_camera._trigger_low.assert_called_once()
+    # Even four successful controller shutdowns cannot certify a host camera.
+    assert b.stop_read_camera() and b.disable_print_profile()
+    t.drain()
+    assert b.deregulate_print_pressure() and b.deregulate_refuel_pressure()
+    t.drain()
+    with pytest.raises(RuntimeError):
+        b.end_pickup_cleanup()
+    assert not b.pickup_evidence().get("recovery")
+    assert b.pickup_evidence()["settled"] == ["load"]
