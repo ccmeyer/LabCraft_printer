@@ -886,11 +886,16 @@ and manually operated print actions retain their original scopes.
    calibration, printing and return with this setup.
 4. The app applies a fresh measurement and checks the 96 targets. It lets
    pending status updates reach the app before **Start Array** and checks
-   readiness again at the dock prompt. The controller still checks the
-   machine immediately before dispatch. The app pauses once after at least
-   48 credits, checks the held state and saved progress, and selects
-   **Resume Entire Array** for that pause
-   only. An operator pause or uncertain progress stops the automation. After the
+   readiness again at the dock prompt. If a printer update is still arriving
+   at the controller's final check, the same supervised Start can wait for
+   up to one MCU response timeout (2.5 seconds). Nothing is dispatched
+   during that wait. The session must remain authorized and the setup
+   unchanged. The reader must finish processing the update and receive
+   a new idle report after the bytes that prompted the wait. A resolved
+   wait is informational. See `app.log` for the check count and elapsed time.
+   The app pauses once after at least 48 credits, checks the held state and
+   saved progress, and selects **Resume Entire Array** for that pause only.
+   An operator pause or uncertain progress stops the automation. After the
    pass the app deregulates pressure, checks the completed experiment and
    replays the recorded commands and replies before **Unload**. Confirm physical
    return and clearance to move to **Home Position**. After exit, confirm
@@ -968,7 +973,7 @@ cannot establish eligibility.
 | Imager trigger timed out during calibration | Ejection is uncertain. Stop the active sweep once and verify the trigger was lowered. |
 | Completed sweep produced only invalid fresh measurements | Before Apply, match the UI and saved results to the captured run and pressures. Check `guard.sweep_rejection` for the run ID and each invalid reason. Exit without restarting. Missing, mixed or stale results cannot authorize return. |
 | Array preflight rejected the applied calibration | Require a pressure or pulse-width mismatch with the matching saved record, before any Start attempt. The camera and profile must already be off. Cancel the array and deregulate both channels. |
-| Controller refused Start before dispatch | The single click is consumed and the run fails. Check `diagnostic.start_blocker` and `guard.start_refusal`. The decision must come from the controller inside that click. Require the unchanged command number, fresh idle feedback, unchanged position and calibration, no pass started, no pending intents and zero progress. Never click Start again. |
+| Controller refused Start before dispatch | The single click is consumed and the run fails. Check `diagnostic.start_blocker` and `guard.start_refusal`. The controller must record the refusal for that same Start, including if its wait expires. Require the unchanged command number, fresh idle feedback, unchanged position and calibration, no pass started, no pending intents and zero progress. Never click Start again. |
 
 For either sweep failure, exit without applying, shut down the camera and
 profile and deregulate both channels. All four paths require verified

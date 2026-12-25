@@ -2786,7 +2786,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             if calibration:
                 sequence = ["candidate SAFE", "confirm 200 uL Water in slot 1, imager and automatic Home",
                             "observe Home and verify pickup",
-                            "imager calibration and one 96-well array with one Pause and Resume" if printing else "imager calibration only, no array",
+                            ("imager calibration, one Start with a bounded wait for pending printer updates "
+                             "and fresh idle confirmation, one 96-well array with one Pause and Resume")
+                            if printing else "imager calibration only, no array",
                             "verify return then park", "disconnect and confirm unloaded, vented and inhibited", "release SAFE"]
             elif pickup:
                 sequence = ["candidate SAFE", "confirm ready for automatic Home", "observe Home and enter actual Water volume",
