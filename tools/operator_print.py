@@ -87,6 +87,79 @@ def _scope(calibration, printing):
     return dict(calibration=calibration, printing=True) if printing else dict(calibration=calibration)
 
 
+def _rack_hold(db, session, steps, clearance_steps):
+    """Read the original journal only. A later observation cannot establish clearance."""
+    try:
+        if not db.execute("SELECT 1 FROM sessions WHERE id=?", (session,)).fetchone():
+            return "unknown"
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='hil_rack_hold_v1'").fetchone():
+            if db.execute("SELECT 1 FROM hil_rack_hold_v1 WHERE session!=? AND clearance IS NULL",
+                          (session,)).fetchone():
+                return "unknown"
+            row = db.execute("""SELECT h.binding=s.binding,h.clearance FROM hil_rack_hold_v1 h
+                JOIN sessions s ON s.id=h.session WHERE h.session=?""", (session,)).fetchone()
+            if row:
+                if not row[0]:
+                    return "unknown"
+                if row[1] is None:
+                    return "unresolved"
+                return "cleared" if clearance_steps and row[1] == hil.hil_digest(clearance_steps) else "unknown"
+    except (sqlite3.Error, TypeError, ValueError):
+        return "unknown"
+    return "unknown" if any(step.get("stage") == "pickup_requested" for step in steps) else "none"
+
+
+def failure_report(db, session, action, trial, *, cleanup_unverified=False, interrupted=None):
+    """Summarize a failed trial without changing its verdict, trace or recovery authority."""
+    printing = action == "attended-array"
+    calibration = printing or action == "attended-calibration"
+    steps = trial.get("steps", [])
+    primary = next((r for r in steps if r.get("stage") in ("refused", "failed")), {})
+    secondary = next((r for r in steps if r.get("stage") == "cleanup_failed"), {})
+    proven = []
+    clearance = boundary = None
+    for index, row in enumerate(steps, 1):
+        # A protective stop can itself violate the successful sequence. Do not
+        # discard earlier evidence or count any subsequent unverified movement.
+        try:
+            contract.check_pickup(steps[:index], complete=False, **_scope(calibration, printing))
+        except (ValueError, KeyError, TypeError):
+            break
+        stage = row["stage"]
+        if stage in ("refused", "parked" if calibration else "returned"):
+            clearance = steps[:index]
+        if stage not in ("failed", "refused") and "failed" not in proven:
+            boundary = stage
+        proven.append(stage)
+    operation = {"homed": "prepare", "prepared": "pickup", "pickup_requested": "pickup",
+                 "held": "calibration" if calibration else "return", "calibrated": "array" if printing else "return",
+                 "printed": "return", "returned": "park" if calibration else "shutdown",
+                 "parked": "shutdown", "complete": "verification"}.get(boundary, "unknown")
+    hold = _rack_hold(db, session, steps, clearance)
+    cleanup = ("failed" if secondary or cleanup_unverified else "parked" if "parked" in proven
+               else "verified" if "cleanup_verified" in proven else "unverified")
+    observed = primary.get("observed") or {}
+    recent = trial.get("observation", {}).get("app") or {}
+    source = ("failure" if observed and not observed.get("unavailable")
+              else "last_status" if recent and not recent.get("unavailable") else "unknown")
+    report = dict(operation=operation, primary_failure=primary.get("reason") or interrupted or trial["error"],
+                  last_proven_step=next((s for s in reversed(proven) if s != "failed"), None),
+                  cleanup=cleanup, rack_hold=hold, observation_source=source,
+                  intervention=("Operator inspection required. Keep the hold. No retry, motion or reset pending recovery."
+                                if hold in ("unresolved", "unknown") else
+                                "Verify app exit, physical clearance and final release status before reuse."))
+    if secondary or cleanup_unverified:
+        report["cleanup_failure"] = secondary.get("reason") or trial["error"]
+    if trial.get("app_log_path"):
+        partial = Path(trial["app_log_path"]).with_name(WATER_TRACE).with_suffix(".partial")
+        try:
+            if partial.is_file() and not partial.is_symlink():
+                report["partial_trace_path"] = str(partial)
+        except OSError:
+            report["partial_trace_path"] = None
+    return report
+
+
 def record_pickup(db, session, stage, guard, *, calibration=False, printing=False, **fields):
     """Commit the shared HIL hold before clicking Load. Only a proven boundary clears it."""
     with db:
@@ -307,6 +380,44 @@ class _ArrayEvidence:
             raise ValueError("Water96 evidence changed before park")
 
 
+def app_observation(components, *, compact=False):
+    """Best effort on the Qt thread. Only cached model data, never an I/O or camera worker wait."""
+    now = time.time()
+    try:
+        from tools.virtual_workflows.array_status import snapshot
+        row = snapshot(components)
+        if compact:
+            for name in ("text", "visible", "enabled", "rack_controls", "pause_button"):
+                row.pop(name, None)
+        row["observed_at_s"] = now
+        machine = getattr(components, "machine", None)
+        model = getattr(getattr(components, "model", None), "machine_model", None)
+        camera = getattr(machine, "droplet_camera", None)
+        # get_droplet_capture_state takes the worker's condition lock.
+        row["camera_started"] = camera.camera is not None if hasattr(camera, "camera") else None
+        row["capture_active"] = getattr(camera, "_cap_active", None)
+        if row.get("connected") and model is not None:
+            for key in ("current_command_num", "last_accepted_command_num", "gripper_open", "gripper_active",
+                        "regulating_print_pressure", "regulating_refuel_pressure"):
+                row[key] = getattr(model, key, None)
+            row["print_pressure_psi"] = getattr(model, "current_print_pressure", None)
+            row["refuel_pressure_psi"] = getattr(model, "current_refuel_pressure", None)
+            command = machine.get_active_command_snapshot(row["current_command_num"])
+            row["command_type"] = (command or {}).get("command_type")
+            position = model.get_position_telemetry_snapshot()
+            row["trust_epoch"] = position["trust_epoch"]
+            axes = position["axes"]
+            row["position_age_ms"] = {key: axis["age_ms"] for key, axis in axes.items()}
+            row["reported_xyz"] = {key: axis["value"] if axis["age_ms"] is not None else None
+                                   for key, axis in axes.items()}
+        # No bad getter, NaN or oversized field can prevent the durable failure record.
+        if compact and len(json.dumps(row, allow_nan=False)) > 4096:
+            raise ValueError("Oversized observation")
+        return row
+    except Exception as exc:
+        return dict(unavailable=type(exc).__name__, observed_at_s=now)
+
+
 def watch_app_session(app, components, must_stop):
     from PySide6.QtCore import QTimer
     pickup = getattr(must_stop, "record_pickup", None)
@@ -329,7 +440,6 @@ def watch_app_session(app, components, must_stop):
     if timer.isActive():
         from tools.qualification.hil.pass_capture import attach_capture
         from tools.qualification.hil.water96_design import install_water96
-        from tools.virtual_workflows.array_status import snapshot
 
         setup = install_water96(components.view)
         last_step = None
@@ -351,6 +461,8 @@ def watch_app_session(app, components, must_stop):
                     fields.update(array.receipt(fields["paused_credits"]))
                 if printing and stage == "parked" and not interrupted:
                     array.recheck()
+                if stage in ("failed", "cleanup_failed", "refused"):
+                    fields["observed"] = app_observation(components, compact=True)
                 if stage != "complete":
                     pickup(stage, components.machine.pickup_evidence(), **fields)
                 if stage == "failed":
@@ -370,7 +482,7 @@ def watch_app_session(app, components, must_stop):
                 return
             next_sample = now + 1.0
             try:
-                row = dict(snapshot(components), setup=setup.text(), observed_at_s=time.time())
+                row = dict(app_observation(components), setup=setup.text())
                 if pickup:
                     row.update(pickup_step=last_step, guard=components.machine.pickup_evidence())
                 # Retain the most recent refusal even if the operator leaves the
@@ -378,7 +490,13 @@ def watch_app_session(app, components, must_stop):
                 refusal = getattr(components.controller, "last_rack_refusal", None)
                 if refusal:
                     row["last_rack_refusal"] = refusal[:512]
-                line = json.dumps(row, allow_nan=False)
+                line = json.dumps(row, allow_nan=False, separators=(",", ":"))
+                if len("Water96 status " + line) > 4096:
+                    row.pop("rack_controls", None)
+                    row.pop("pause_button", None)
+                    line = json.dumps(row, allow_nan=False, separators=(",", ":"))
+                    if len("Water96 status " + line) > 4096:
+                        raise ValueError("Oversized status")
             except Exception as exc:
                 line = json.dumps(dict(unavailable=type(exc).__name__, observed_at_s=time.time()))
             try:
@@ -406,9 +524,11 @@ def watch_app_session(app, components, must_stop):
                     if last_step == "complete" and not must_stop() and not guard.get("failure"):
                         pickup("complete", guard)
                     elif interrupted and last_step not in ("failed", "cleanup_failed", "parked"):
-                        pickup("cleanup_failed", guard, reason="App closed before verified recovery park")
+                        pickup("cleanup_failed", guard, reason="App closed before verified recovery park",
+                               observed=app_observation(components, compact=True))
                     elif not interrupted and last_step != "refused":
-                        pickup("failed", guard, reason=guard.get("failure") or "App closed before verified pickup completion")
+                        pickup("failed", guard, reason=guard.get("failure") or "App closed before verified pickup completion",
+                               observed=app_observation(components, compact=True))
                 except Exception as exc:
                     print(f"Pickup evidence incomplete: {exc}", flush=True)
                 return
