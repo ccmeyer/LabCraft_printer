@@ -920,10 +920,13 @@ delivery. A complete recording can describe a failed trial.
 
 The admitted app records to `operator-print/telemetry.partial` in the
 external session folder. It writes in the background with a bounded queue
-and a 64 MiB budget. Clean close publishes `telemetry.jsonl`. Preserve
-the original name and bytes, including any partial file. To analyze an
-archived copy locally, pass the path and original transaction ID as
-`$trace` and `$session` from the repository root.
+and a 64 MiB budget. On shutdown the app tries once to publish
+`telemetry.jsonl`, even if Qt signals shutdown again. If the app reports
+`Water96 telemetry incomplete`, check the summary for gaps and the session
+folder for both filenames. If both files exist, the summary marks coverage
+unavailable. Preserve the original names and bytes, including any partial
+file. To analyze an archived copy locally, pass the path and original
+transaction ID as `$trace` and `$session` from the repository root.
 
 ```powershell
 .\env\Scripts\python.exe -B -m tools.qualification.hil replay-telemetry $trace --session $session
