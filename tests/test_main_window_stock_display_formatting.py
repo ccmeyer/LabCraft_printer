@@ -2,6 +2,7 @@ from types import SimpleNamespace
 
 from PySide6.QtWidgets import QComboBox
 
+from Controller import Controller
 from Model import PrinterHead, StockSolutionManager
 from View import RackBox, WellPlateWidget
 
@@ -88,6 +89,7 @@ def test_rack_box_displays_stock_names_with_three_significant_figures(qapp, fake
     rack_model = SimpleNamespace(
         slots=[slot],
         gripper_printer_head=slot_head,
+        gripper_slot_number=0,
         get_all_slots=lambda: [slot],
         slot_updated=fake_signal,
         gripper_updated=fake_signal,
@@ -103,11 +105,15 @@ def test_rack_box_displays_stock_names_with_three_significant_figures(qapp, fake
         ),
         experiment_loaded=fake_signal,
     )
-    controller = SimpleNamespace(array_complete=fake_signal, update_slots_signal=fake_signal)
+    controller = SimpleNamespace(
+        model=model, machine=SimpleNamespace(),
+        array_complete=fake_signal, update_slots_signal=fake_signal,
+    )
+    controller.get_rack_status = Controller.get_rack_status.__get__(controller)
     box = RackBox(main_window, model, controller)
     slot_label, _, _, swap_dropdown = box.slot_widgets[0]
 
     assert slot_label.text() == "ReagentA\n3.47 mM"
-    assert box.gripper_label.text() == "ReagentA\n3.47 mM"
+    assert box.gripper_label.text() == "ReagentA\n3.47 mM\nFrom slot 1"
     assert swap_dropdown.itemText(1) == "ReagentB - 99.7 mM"
     assert box.unassigned_table.item(0, 0).text() == "ReagentB - 99.7 mM"

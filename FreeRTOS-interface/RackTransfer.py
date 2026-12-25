@@ -374,6 +374,8 @@ class RackTransfer:
             m.send_next_command()
         except Exception as exc:
             self.abort(str(exc), stop=True)
+        if m._rack_transfer is self and not self.homing:
+            c._emit_optional("rack_transfer_changed")
         return not self.failed
 
     def bind(self, cmd):
@@ -461,9 +463,9 @@ class RackTransfer:
                 guard.settled.append("unload" if self.returning else "load")
         if self.review:
             self.machine._rack_blocked = c.rack_recovery_required()
-            c._emit_optional("rack_transfer_changed")
         if self.sequence:
             c._finish_sequence()
+        c._emit_optional("rack_transfer_changed")
 
     def finish(self):
         if self.review:
@@ -511,7 +513,7 @@ class RackTransfer:
             m.set_sequence_pause(False)
         if m._rack_blocked:
             reason += " Use Review Rack before moving or printing."
-            c._emit_optional("rack_transfer_changed")
+        c._emit_optional("rack_transfer_changed")
         if self.sequence:
             c._abort_sequence(reason)
         elif not self.published and not self.homing:

@@ -115,6 +115,7 @@ class RackBox(QGroupBox):
         self.gripper_label = QLabel("Gripper Empty")
         self.gripper_label.setAlignment(Qt.AlignCenter)
         self.gripper_label.setMinimumWidth(100)
+        self.gripper_label.setTextFormat(Qt.PlainText)
 
         gripper_layout.addWidget(self.gripper_label)
 
@@ -234,7 +235,7 @@ class RackBox(QGroupBox):
 
     def return_reviewed_head(self):
         def confirm(slot, head):
-            conflicts = self.controller._rack_return_review.conflicting_slots()
+            conflicts = self.controller.get_rack_status().get("conflicting_slots", ())
             warning = ""
             if conflicts:
                 warning = (f"The same ID appears elsewhere in the rack ({', '.join(map(str, conflicts))}). "
@@ -829,30 +830,37 @@ class RackBox(QGroupBox):
 
     def update_gripper(self):
         """Update the UI when the gripper state changes."""
-        review = getattr(self.controller, "rack_recovery_required", lambda: False)() is True
+        status = self.controller.get_rack_status()
+        state = status["state"]
+        review = state in ("inspection_required", "home_required", "reviewed_return")
         self.review_rack_button.setVisible(review)
-        returning = review and getattr(self.controller, "_rack_return_review", None) is not None
-        self.return_reviewed_button.setVisible(returning)
-        self.gripper_state.setVisible(not review)
-        if review:
-            waiting = getattr(self.controller, "_rack_home_review", None) is not None
-            self.gripper_label.setText("Contents unverified" if returning else
-                                       "Home required" if waiting else "Head or clearance unverified")
-            self.gripper_volume_label.setText("---")
-            return
-        if self.rack_model.gripper_printer_head:
-            printer_head = self.rack_model.gripper_printer_head
-            self.gripper_label.setText(printer_head.get_display_stock_name(new_line=True))
-            self.gripper_label.setStyleSheet(f"background-color: {printer_head.color}; color: white;")
-            volume = printer_head.get_current_volume()
-            if volume is None:
-                self.gripper_volume_label.setText("---")
-            else:
-                self.gripper_volume_label.setText(f"{round(volume,2)} uL")
+        self.return_reviewed_button.setVisible(state == "reviewed_return")
+        self.gripper_state.setVisible(state in ("empty", "loaded"))
+        slot = status.get("slot")
+        color = status.get("color", "none")
+        volume = status.get("volume_uL")
+        if state == "loaded":
+            label = status["stock"]
+            if slot is not None:
+                label += f"\nFrom slot {slot}"
+        elif state == "reviewed_return":
+            label = f"Contents unverified\nReturn to slot {slot}"
+            if status["conflicting_slots"]:
+                conflicts = ", ".join(map(str, status["conflicting_slots"]))
+                label += f"\nSame ID in slots {conflicts}"
         else:
-            self.gripper_volume_label.setText("---")
-            self.gripper_label.setText("Gripper Empty")
-            self.gripper_label.setStyleSheet("background-color: none; color: white;")
+            label = {
+                "empty": "Gripper Empty",
+                "loading": f"Loading from slot {slot}",
+                "unloading": f"Unloading to slot {slot}",
+                "pickup_and_return": f"Pickup and return\nSlot {slot}",
+                "inspection_required": "Inspection required\nHead or clearance unverified",
+                "home_required": "Home required",
+                "homing": "Home in progress",
+            }[state]
+        self.gripper_label.setText(label)
+        self.gripper_label.setStyleSheet(f"background-color: {color}; color: white;")
+        self.gripper_volume_label.setText("---" if volume is None else f"{round(volume, 2)} uL")
 
     def update_unassigned_printer_heads(self):
         """Update the table with unassigned printer heads."""

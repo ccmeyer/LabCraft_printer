@@ -688,10 +688,13 @@ def test_reserve_before_transmission_and_release_after_withdrawal(rig):
         return write(frame)
 
     t.s.write = check
+    assert t.c.get_rack_status() == {"state": "empty"}
     t.click()
+    assert t.c.get_rack_status() == {"state": "loading", "slot": 1}
     while t.step() != "CLOSE_GRIPPER":
         pass
     assert t.r.gripper_printer_head is t.head
+    assert t.c.get_rack_status() == {"state": "loading", "slot": 1}
     assert record.exists()
     before = len(t.s.writes)
     t.c.print_array(evap_plate_dock_confirmed=True)
@@ -700,6 +703,17 @@ def test_reserve_before_transmission_and_release_after_withdrawal(rig):
     assert record.exists()
     t.status(t.last)
     assert not record.exists()
+    status = t.c.get_rack_status()
+    assert status["state"] == "loaded" and status["slot"] == 1
+    assert status["stock"] == t.head.get_display_stock_name(new_line=True)
+    assert status["volume_uL"] == t.head.get_current_volume()
+    t.click()
+    while t.step() != "OPEN_GRIPPER":
+        pass
+    assert t.r.gripper_printer_head is None
+    assert t.c.get_rack_status() == {"state": "unloading", "slot": 1}
+    t.drain()
+    assert t.c.get_rack_status() == {"state": "empty"}
 
 
 @pytest.mark.parametrize("outcome", ["wrong_position", "release_failure"])
@@ -889,6 +903,7 @@ def test_fresh_controller_loads_hold_from_machine_directory(rig):
     ctrl.machine = NS()
     ctrl.error_occurred_signal = t.c.error_occurred_signal
     assert ctrl.rack_recovery_required() and ctrl.machine._rack_blocked
+    assert ctrl.get_rack_status() == {"state": "inspection_required"}
     ctrl.print_array()
     assert ctrl.error_occurred_signal.calls[-1][0] == "Head Transfer Blocked"
     assert marker.is_file()
@@ -1019,6 +1034,10 @@ def test_cold_inventory_requires_physical_return_and_reconfirmation(rig, case, m
         t.r.update_slot_with_printer_head(1, t.head)
         t.r.confirm_slot(1)
     inspected_home(t)
+    assert t.c.get_rack_status() == {
+        "state": "reviewed_return", "slot": 1,
+        "conflicting_slots": (2,) if case in ("duplicate", "displaced") else (),
+    }
     if case in ("duplicate", "displaced"):
         from View import QMessageBox
         prompt = Mock(return_value=QMessageBox.Cancel)
@@ -1425,16 +1444,23 @@ def test_no_hardware_application_roundtrip(rack_app, experiment_model_factory, c
     model.location_model.get_obstacles = lambda: []
     box = context.view.rack_box
     queue = m.command_queue
+    displayed = []
+    c.rack_transfer_changed.connect(lambda: displayed.append(box.gripper_label.text()))
     if interrupt:
         interrupt_pickup(driver, index)
         assert rack.gripper_printer_head is None and slot.printer_head is head
+        assert "Inspection required" in box.gripper_label.text()
     else:
         before = queue.command_number
         driver.confirm_and_load(index)
         assert rack.gripper_printer_head is head, errors
+        assert f"From slot {index + 1}" in box.gripper_label.text()
         assert command_types_since(m, before, "completed") == [kind for kind, *_ in PICKUP]
         driver.unload(index)
         assert slot.printer_head is head and not c.rack_recovery_required(), errors
+        assert box.gripper_label.text() == "Gripper Empty"
+        assert f"Loading from slot {index + 1}" in displayed
+        assert f"Unloading to slot {index + 1}" in displayed
         # A restored hold has no evidence of the original contents.
         c._rack_storage().reserve(index, head, None)
         box.update_gripper()
@@ -1451,6 +1477,7 @@ def test_no_hardware_application_roundtrip(rack_app, experiment_model_factory, c
     home = ["HOME_Z", "HOME_XY", "HOME_PR_BOTH"]
     assert command_types_since(m, before, "sent") == home, errors
     assert command_types_since(m, before, "completed") == home, errors
+    assert "Home in progress" in displayed
     assert model.machine_model.get_current_position_dict_capital() == c.expected_position == HOME
     assert snapshot(experiment) == saved
 
@@ -1461,7 +1488,8 @@ def test_no_hardware_application_roundtrip(rack_app, experiment_model_factory, c
         driver.unload(index)
     elif choice == "Securely held":
         assert c.rack_recovery_required() and rack.gripper_printer_head is None, errors
-        assert box.gripper_label.text() == "Contents unverified"
+        assert "Contents unverified" in box.gripper_label.text()
+        assert f"Return to slot {index + 1}" in box.gripper_label.text()
         assert not box.return_reviewed_button.isHidden()
         title = "Return head with unverified contents"
         controls.click_with_message_boxes(box.return_reviewed_button, [(title, View.QMessageBox.Cancel)])

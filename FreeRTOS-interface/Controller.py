@@ -10137,6 +10137,36 @@ class Controller(QObject):
         return (not isinstance(getattr(self.machine, "_rack_transfer", None), RackTransfer)
                 and self._rack_storage().token is not None)
 
+    def get_rack_status(self):
+        """Describe the current rack workflow for display. Slot numbers are one-based."""
+        transfer = getattr(self.machine, "_rack_transfer", None)
+        if isinstance(transfer, RackTransfer):
+            if transfer.homing:
+                return {"state": "homing"}
+            if transfer.sequence:
+                return {"state": "pickup_and_return", "slot": transfer.slot + 1}
+            return {"state": "unloading" if transfer.returning else "loading",
+                    "slot": transfer.slot + 1}
+
+        hold = getattr(self, "_rack_hold", None)
+        if hold is not None and hold.token is not None:
+            review = getattr(self, "_rack_return_review", None)
+            if review is not None:
+                return {"state": "reviewed_return", "slot": review.slot + 1,
+                        "conflicting_slots": tuple(review.conflicting_slots())}
+            if getattr(self, "_rack_home_review", None) is not None:
+                return {"state": "home_required"}
+            return {"state": "inspection_required"}
+
+        rack = self.model.rack_model
+        head = rack.gripper_printer_head
+        if head is None:
+            return {"state": "empty"}
+        slot = rack.gripper_slot_number
+        return {"state": "loaded", "slot": None if slot is None else slot + 1,
+                "stock": head.get_display_stock_name(new_line=True),
+                "color": head.color, "volume_uL": head.get_current_volume()}
+
     def _rack_in_use(self):
         machine = getattr(self, "machine", None)
         return (isinstance(getattr(machine, "_rack_transfer", None), RackTransfer)
