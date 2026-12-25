@@ -1324,7 +1324,13 @@ def execute_firmware(request, owner):
                     finally:
                         result["observation"] = print_session.recent_observation(folder)
                         if pickup:
-                            result["steps"] = print_session.pickup_steps(owner.conn, owner.id)
+                            try:
+                                result["steps"] = print_session.pickup_steps(owner.conn, owner.id)
+                            except (ValueError, sqlite3.Error) as read_error:
+                                # Preserve a launch failure during evidence loss. An
+                                # otherwise clean exit must still fail receipt checks.
+                                result["steps"] = []
+                                result["observation"]["steps_unavailable"] = type(read_error).__name__
                     if printing:
                         check_array_receipt(result)
                     elif pickup:
@@ -1504,6 +1510,14 @@ def execute_firmware(request, owner):
                               firmware_state_sha256=current_state.sha256)
             except Exception as exc:
                 result.update(status="failed", error=str(exc))
+                if water96:
+                    try:
+                        cleanup_unverified = bool(previous.get("cleanup_unverified"))
+                        result["diagnostic"] = print_session.failure_report(
+                            owner.conn, owner.id, request["action"], result, cleanup_unverified=cleanup_unverified,
+                            interrupted=str(exc.__context__) if cleanup_unverified and exc.__context__ else None)
+                    except Exception as diagnostic_error:
+                        result["diagnostic"] = {"unavailable": type(diagnostic_error).__name__}
                 # Allow the on-MCU 1.5 s lease and bounded home cancellation to
                 # finish even if the UART or collector vanished before GOODBYE.
                 if regulators:
@@ -2784,6 +2798,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                                   "confirm grip and clearance before Unload",
                                   "confirm seating and clearance before Home Position",
                                   "preserve the hold on any uncertainty",
+                              ], "on_preprint_failure": [
+                                  "fail if there is no eligible fresh measurement or array preflight rejected the print",
+                                  "only in the same session before array dispatch, verify camera and profile shutdown and both regulators off",
+                                  "confirm grip before Unload and seating before Home Position, verify clearance at each step",
+                                  "preserve the hold after dispatch, revocation, or any uncertainty",
                               ]} if printing else {}),
                               **({"release_commit": restore["tag_commit"], "release_sha256": restore["sha256"],
                                   "workflow_config": args.workflow_config} if water96 else {}),
@@ -3192,6 +3211,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"App result: {trial.get('status', 'not started')}")
             if trial.get("error"):
                 print(f"App detail: {trial['error']}")
+            diagnostic = trial.get("diagnostic") or {}
+            if diagnostic.get("primary_failure"):
+                print(f"First failure ({diagnostic['operation']}): {diagnostic['primary_failure']}")
+                print(f"Last proven step: {diagnostic['last_proven_step'] or 'unknown'}, "
+                      f"cleanup: {diagnostic['cleanup']}, rack hold: {diagnostic['rack_hold']}")
+                if diagnostic.get("cleanup_failure"):
+                    print(f"Cleanup failure: {diagnostic['cleanup_failure']}")
+                print(diagnostic["intervention"])
             refusal = trial.get("observation", {}).get("last_rack_refusal")
             if refusal:
                 print(f"Recent rack message: {refusal}")
