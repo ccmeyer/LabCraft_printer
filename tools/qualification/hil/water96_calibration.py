@@ -157,6 +157,7 @@ def calibrate_head(session):
     dialog = None
     applied = False
     starting = False
+    cleanup_dialog = None
     frames = {}
     warning = None
 
@@ -169,7 +170,16 @@ def calibrate_head(session):
             return True
         if not dialog or not isinstance(widget, QMessageBox) or widget.parent() is not dialog:
             return False
-        if (starting and widget.icon() == QMessageBox.Warning and widget.windowTitle() == "Start volume calibration?"
+        if (cleanup_dialog == "stop" and widget.windowTitle() == "Calibration Error"
+                and widget.icon() == QMessageBox.Warning and widget.standardButtons() == QMessageBox.Ok
+                and widget.text() == "Calibration interrupted by machine workflow: calibration_stop"):
+            button = widget.button(QMessageBox.Ok)
+        elif (cleanup_dialog == "close" and widget.windowTitle() == "Exit without applied calibration?"
+              and widget.standardButtons() == (QMessageBox.Yes | QMessageBox.No)
+              and widget.text() == "No calibration result has been applied to this design for the loaded "
+                                   "stock/head. Exit the droplet imager anyway?"):
+            button = widget.button(QMessageBox.Yes)
+        elif (starting and widget.icon() == QMessageBox.Warning and widget.windowTitle() == "Start volume calibration?"
                 and widget.text() == "Starting volume calibration will lock this experiment design."):
             button = next((b for b in widget.buttons() if b.text() == "Start Calibration"), None)
         elif (session.applying_calibration and widget.windowTitle() == "Applied"
@@ -214,6 +224,9 @@ def calibrate_head(session):
                 session.check()
                 _require(session.app.activeModalWidget() is dialog and button.isVisible()
                          and button.isEnabled(), "Calibration control unavailable")
+                if cleanup_dialog == "stop":
+                    _require(manager.has_open_droplet_calibration_sequence() and button.text() == "Stop Calibration",
+                             "No active calibration to stop")
                 button.click()
             except Exception as exc:
                 session.problem = str(exc)
@@ -267,7 +280,41 @@ def calibrate_head(session):
             _require(manager.has_open_droplet_calibration_sequence(), "Droplet sequence not started")
             while manager.has_open_droplet_calibration_sequence():
                 _require(dialog.isVisible() and not dialog.capturing, "Imager interrupted")
+                session.imaging = True
                 yield
+                session.imaging = False
+                if session.recovery:
+                    break
+            if session.recovery:
+                # The guard fenced new triggers at the camera. Reuse the active
+                # dialog's Stop and normal close so the camera and profile leases
+                # are released before turning off both pressure channels.
+                _require(not session.awaiting_calibration_lock and not session.plan.stocks[0].calibration_record_key,
+                         "Expected the unapplied calibration lock")
+                yield
+                yield from session.wait(lambda: session.withdrawn(True) and session.machine.pickup_cleanup_ready(),
+                                        "failed trigger settlement")
+                session.machine.begin_pickup_cleanup()
+                session.recovery = "cleanup"
+                cleanup_dialog = "stop"
+                yield from click_in_imager(dialog.calibrate_all_button)
+                cleanup_dialog = None
+                yield from session.wait(lambda: manager.is_idle() and not dialog._capture_pending_for_close(),
+                                        "calibration cancellation")
+                cleanup_dialog = "close"
+                _require(dialog.close(), "Imager cleanup refused")
+                cleanup_dialog = None
+                yield from session.wait(lambda: box.calibration_session_is_idle() and session.withdrawn(True),
+                                        "camera and profile shutdown")
+                _require(not dialog._imager_dirty_shutdown_active(), "Unverified camera shutdown")
+                session.click(box.pressure_regulation_button, "Deregulate Pressure")
+                yield from session.wait(lambda: not session.model.regulating_print_pressure
+                                        and not session.model.regulating_refuel_pressure
+                                        and session.withdrawn(True) and session.machine.pickup_cleanup_ready(),
+                                        "verified regulator shutdown")
+                session.machine.end_pickup_cleanup()
+                session.recovery = "unload"
+                return
             state = manager.get_droplet_calibration_sequence_state()
             # The session starts after the asynchronous gripper preamble and can
             # end before the final refresh. Bind selection to the observed sweep.
@@ -314,6 +361,7 @@ def calibrate_head(session):
             session.machine.end_pickup_calibration()
         return dict(result, image_sha256=image_digest, simulated=session.simulation)
     finally:
+        session.imaging = False
         session.calibration_dialog = None
         session.applying_calibration = False
         if not session.simulation:
