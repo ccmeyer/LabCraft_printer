@@ -671,7 +671,13 @@ def watch_app_session(app, components, must_stop):
 
         app.aboutToQuit.connect(finish_capture)
         if telemetry is not None:
+            telemetry_finished = False
+
             def finish_telemetry():
+                nonlocal telemetry_finished
+                if telemetry_finished:
+                    return
+                telemetry_finished = True
                 try:
                     _publish(telemetry, performance_path)
                 except Exception as exc:

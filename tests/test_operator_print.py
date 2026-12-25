@@ -970,6 +970,56 @@ def test_regular_login_cannot_use_print_environment_to_open_the_app(monkeypatch)
     assert App.main() == App.EXIT_RECOVERY_REQUIRED
 
 
+@pytest.mark.parametrize("fault", [None, "writer", "collision"])
+def test_telemetry_quit_runs_once(tmp_path, monkeypatch, qapp, capsys, fault):
+    from PySide6.QtCore import QObject, Signal
+    from tools.qualification.hil import water96_design
+
+    class App(QObject):
+        aboutToQuit = Signal()
+
+    def stop():
+        return False
+
+    app = App()
+    machine = SimpleNamespace(reader=None)
+    components = SimpleNamespace(machine=machine, controller=SimpleNamespace(machine=machine), view=None)
+    monkeypatch.setattr(water96_design, "install_water96", lambda view: None)
+    stop.trace_path = tmp_path / "water96.jsonl"
+    stop.telemetry_session = str(uuid4())
+    printing.watch_app_session(app, components, stop)
+    final = tmp_path / "telemetry.jsonl"
+    partial = final.with_suffix(".partial")
+    recorder = machine._telemetry_capture
+    if fault == "collision":
+        final.write_bytes(b"existing evidence")
+    assert recorder.record("sample", {"value": float("nan") if fault == "writer" else 1})
+    drain = recorder.close
+    closes = 0
+
+    def close():
+        nonlocal closes
+        closes += 1
+        if closes == 1:
+            app.aboutToQuit.emit()
+        return drain()
+
+    monkeypatch.setattr(recorder, "close", close)
+    app.aboutToQuit.emit()
+    app.aboutToQuit.emit()
+    assert stop.trace_path.is_file()
+    if fault == "writer":
+        assert recorder.error and partial.is_file() and not final.exists()
+    elif fault == "collision":
+        assert final.read_bytes() == b"existing evidence" and partial.is_file()
+    else:
+        rows = [json.loads(line) for line in final.read_bytes().splitlines()]
+        assert [r["kind"] for r in rows] == ["start", "sample", "end"]
+        assert rows[-1]["dropped"] == 0 and not partial.exists()
+    assert capsys.readouterr().out.count("Water96 telemetry incomplete") == (1 if fault else 0)
+    assert closes == 1
+
+
 @pytest.mark.parametrize("fault", [None, "stale", "incomplete", "changed", "close-error", "pickup", "pickup-final-fault",
                                    "pickup-close", "pickup-owner", "pickup-boot", "pickup-state", "pickup-missing", "pickup-busy",
                                    "calibration", "calibration-image", "calibration-plan", "calibration-close",
