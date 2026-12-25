@@ -109,6 +109,10 @@ def _parser() -> argparse.ArgumentParser:
         help="Run exactly one case from the selected --matrix.",
     )
     parser.add_argument(
+        "--resume-second-pass", action="store_true",
+        help="Exercise Stop After Well and Resume on the second reagent of the isolation case.",
+    )
+    parser.add_argument(
         "--sequence",
         help="Run exactly one sequence from the selected --exploration.",
     )
@@ -562,6 +566,11 @@ def main(argv: list[str] | None = None) -> int:
     coverage_mode = bool(args.coverage_from)
     if args.case is not None and args.matrix is None:
         parser.error("--case requires --matrix")
+    if args.resume_second_pass:
+        from tools.virtual_workflows.matrices import CALIBRATION_REQUANTIZATION_MATRIX_ID, TWO_REAGENT_ISOLATION_CASE
+
+        if (args.matrix, args.case) != (CALIBRATION_REQUANTIZATION_MATRIX_ID, TWO_REAGENT_ISOLATION_CASE.case_id):
+            parser.error("--resume-second-pass requires the two-reagent isolation matrix case")
     if args.sequence is not None and args.exploration is None:
         parser.error("--sequence requires --exploration")
     if args.seed_tier is not None and args.exploration is None:
@@ -773,6 +782,8 @@ def main(argv: list[str] | None = None) -> int:
                     timeout_seconds=args.timeout_seconds,
                     execution_authorized=False,
                 )
+                if args.resume_second_pass:
+                    plan["resume_second_pass"] = True
                 print(deterministic_json(plan), end="")
                 return 0
             if args.exploration is not None:
@@ -935,6 +946,7 @@ def main(argv: list[str] | None = None) -> int:
                 ),
                 matrix_id=args.matrix,
                 case_id=args.case,
+                resume_second_pass=args.resume_second_pass,
             )
             report_path = _report_path(report)
             print(report_path.with_name("summary.txt").read_text(encoding="utf-8"), end="")

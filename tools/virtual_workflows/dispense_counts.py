@@ -192,6 +192,75 @@ def project_single_stock_preview_counts(
     return normalize_stock_well_counts(projected, label="preview projection")
 
 
+def verify_second_pass_resume(
+    observer: Mapping[str, Any], stock_ids: Sequence[str], actions: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Prove one canceled lookahead on B before joining the completed commands.
+
+    Resume can reuse the deterministic intent ID. Keep both sequence numbers
+    and the cancellation proof, leaving the raw observer untouched.
+    """
+    a, b = stock_ids
+    history = observer["lifecycle"]
+    starts = history["pass_starts"]
+    controls = [row for row in actions if row["action_id"] in (
+        "array.start_via_ui", "array.request_soft_stop_via_ui", "array.resume_via_ui"
+    )]
+    if (
+        [row["action_id"] for row in controls] != [
+            "array.start_via_ui", "array.start_via_ui",
+            "array.request_soft_stop_via_ui", "array.resume_via_ui",
+        ]
+        or any(row["status"] != "pass" for row in controls)
+        or [row["stock_id"] for row in starts] != [a, b, b]
+        or starts[1]["final_plan_revision"] != starts[2]["starting_plan_revision"]
+    ):
+        raise ValueError("Expected one Stop After Well and Resume during the second reagent")
+    barrier = _count(controls[2]["evidence"]["pause_barrier_seq32"], "pause barrier")
+    watermark, clear = history["soft_stop_events"]
+    result = clear["clear_result"]
+    if (
+        watermark["event"] != "watermark_observed" or watermark["barrier_seq32"] != barrier
+        or watermark["transport_paused"] is not True or watermark["pause_watermark_reached"] is not True
+        or clear["event"] != "queue_clear_completed" or clear["soft_stop_uncertain"] is not False
+        or result["ack_received"] is not True or result["status_confirmed"] is not True
+        or result["ack_timed_out"] is not False or result["status_timed_out"] is not False
+    ):
+        raise ValueError("Unconfirmed pause barrier or queue clear")
+
+    batch, = history["discard_batches"]
+    intent, = batch["intents"]
+    iid = _identity(intent["intent_id"], "discarded intent")
+    begins, attachments, commands = (history[k] for k in ("begins", "attachments", "simulator_dispenses"))
+    sequences = [_count(row["command_seq32"], "command sequence") for row in attachments]
+    if (
+        batch["intent_ids"] != [iid] or intent["stock_id"] != b
+        or sequences != sorted(set(sequences))
+        or [row["command_seq32"] for row in commands] != sequences
+        or [row["intent_id"] for row in attachments] != [row["intent_id"] for row in begins]
+    ):
+        raise ValueError("Unmatched second-pass command history")
+    i, = [idx for idx, cmd in enumerate(commands) if cmd["status"] == "Canceled"]
+    if (
+        not 0 < i < len(commands) - 1 or begins[i - 1]["stock_id"] != b
+        or sequences[i - 1] != barrier or begins[i] != intent or begins[i + 1] != intent
+        or commands[i]["command_type"] != "DISPENSE" or commands[i]["manual"] is not False
+        or commands[i]["commanded_droplets"] != intent["commanded_droplets"]
+        or commands[i + 1]["status"] != "Completed"
+        or commands[i + 1]["commanded_droplets"] != intent["commanded_droplets"]
+        or history["completions"].count(iid) != 1
+    ):
+        raise ValueError("Canceled lookahead must be reissued exactly once after the barrier")
+    completed = dict(history)
+    for key in ("begins", "attachments", "simulator_dispenses"):
+        completed[key] = history[key][:i] + history[key][i + 1:]
+    proof = {
+        "intent": intent, "canceled": commands[i], "reissued": commands[i + 1],
+        "pause": watermark, "clear": clear,
+    }
+    return dict(observer, lifecycle=completed, second_pass_reissue=proof)
+
+
 def intent_and_simulator_counts(
     lifecycle: Mapping[str, Any],
 ) -> tuple[tuple[StockWellCount, ...], tuple[StockWellCount, ...], dict[str, Any]]:

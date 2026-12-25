@@ -4438,6 +4438,48 @@ def _add_requantization_boundary_assertions(
         )
 
 
+def _resume_second_pass(runtime: JourneyRuntime, spec: StockPassSpec) -> None:
+    """Pause B after six wells and inspect the settled checkpoint before Resume."""
+    from tools.virtual_workflows.actions import request_soft_stop_via_ui, resume_array_via_ui, wait_for_array_state
+    from tools.virtual_workflows.dispense_counts import normalize_stock_well_counts
+
+    a, b = runtime.observations["expected_stock_ids"]
+    if spec.stock_id != b:
+        return
+    context = runtime.context
+    request_soft_stop_via_ui(
+        context, completed_count=lambda: len(runtime.observations["completed_wells"]),
+        trigger_count=30, timeout_seconds=min(20.0, context.deadline.remaining_seconds()),
+    )
+    wait_for_array_state(context, state="resume_ready", label="second pass stopped",
+                         timeout_seconds=min(20.0, context.deadline.remaining_seconds()))
+    bundle = capture_authoritative_bundle(context)
+    after = runtime.observations["two_reagent_checkpoints"][-1]
+    rows = normalize_stock_well_counts(capture_count_snapshot(context)["progress_added"], label="paused progress")
+    credits = {s: {r.well_id: r.droplets for r in rows if r.stock_id == s} for s in (a, b)}
+    head = context.model.rack_model.get_gripper_printer_head()
+    if (
+        after["stage"] != "after_apply" or not bundle.bundle_valid or not bundle.history_matches_current
+        or bundle.plan_id != after["plan_id"] or bundle.plan_revision != after["plan_revision"]
+        or bundle.assignments != after["assignments"] or bundle.plan_state != "active"
+        or bundle.eligibility_status != "ready_to_resume" or bundle.resume_state != "paused"
+        or bundle.resume_intent_count or not context.machine.check_if_all_completed()
+        or context.controller.get_rack_status()["state"] != "loaded"
+        or not head or head.get_stock_id() != b or head.printer_head_id != spec.printer_head_id
+        or bundle.directory.hashes["execution_calibrations.json"] != after["sha256"]["execution_calibrations.json"]
+        or len(rows) != 48 or credits[a] != after["credits"][a] or credits[b].keys() != credits[a].keys()
+        or set(credits[b].values()) != {0, 2}
+        or len(runtime.observations["completed_wells"]) != 24 + sum(credits[b].values()) // 2
+    ):
+        raise RuntimeError("Unverified second-pass pause, refusing Resume")
+    runtime.observations["second_pass_pause"] = {
+        "plan_id": bundle.plan_id, "plan_revision": bundle.plan_revision,
+        "resume_state": bundle.resume_state, "outstanding_intents": bundle.resume_intent_count,
+        "credits": credits, "checkpoint_sha256": bundle.directory.hashes["execution_resume.json"],
+    }
+    resume_array_via_ui(context)
+
+
 def _multi_body(runtime: JourneyRuntime) -> None:
     context, fixture = runtime.context, runtime.fixture
     expected_wells = _well_ids(fixture)
@@ -4487,10 +4529,17 @@ def _multi_body(runtime: JourneyRuntime) -> None:
     else:
         runtime.register_restorable("sustained_evidence", profile)
         profile.install()
-    run_stock_passes(runtime, pass_specs, bind_identities=False)
+    if runtime.observations.get("resume_second_pass"):
+        run_stock_passes(runtime, pass_specs, bind_identities=False, active_phase=_resume_second_pass)
+    else:
+        run_stock_passes(runtime, pass_specs, bind_identities=False)
     runtime.restore_all()
     if profile is None:
         snapshot = runtime.observations["execution_snapshot"]
+        if runtime.observations.get("resume_second_pass"):
+            from tools.virtual_workflows.dispense_counts import verify_second_pass_resume
+
+            snapshot = verify_second_pass_resume(snapshot, expected_stock_ids, context.action_results)
         starvation_events = runtime.observations["starvation_events"]
     else:
         profile_snapshot = profile.snapshot()
@@ -5615,6 +5664,7 @@ def _multi_payload(
                     {"two_reagent_handoff": {
                         "schema_version": 1,
                         "checkpoints": observations["two_reagent_checkpoints"],
+                        **({"pause": observations["second_pass_pause"]} if "second_pass_pause" in observations else {}),
                     }}
                     if "two_reagent_checkpoints" in observations else {}
                 ),
@@ -7461,6 +7511,7 @@ def _run_parameterized_calibration_matrix_case(
     matrix_id: str,
     case_id: str,
     base_definition: JourneyDefinition,
+    resume_second_pass: bool = False,
 ) -> dict[str, Any]:
     """Run one typed matrix case through the shared multi-stock journey body."""
 
@@ -7507,6 +7558,11 @@ def _run_parameterized_calibration_matrix_case(
         "head.bind_identity", "array.wait_for_completions",
         "validation.stock_pass_boundary",
     }
+    selector = ("--matrix", matrix_id, "--case", case_id)
+    if resume_second_pass:
+        required_actions |= {"array.request_soft_stop_via_ui", "array.wait_for_state", "array.resume_via_ui"}
+        non_ui.add("array.wait_for_state")
+        selector += ("--resume-second-pass",)
     required_screenshots = {"editor_opened", "generated"}
     for spec in pass_specs:
         for name in (
@@ -7561,7 +7617,8 @@ def _run_parameterized_calibration_matrix_case(
         definition,
         config,
         fixture_bundle=fixture_bundle,
-        replay_selector_args=("--matrix", matrix_id, "--case", case_id),
+        replay_selector_args=selector,
+        initial_observations={"resume_second_pass": resume_second_pass},
     )
 
 
@@ -7823,6 +7880,7 @@ def run_matrix_case(
     *,
     matrix_id: str,
     case_id: str,
+    resume_second_pass: bool = False,
 ) -> dict[str, Any]:
     """Validate and dispatch one registered matrix case by journey family."""
 
@@ -7833,6 +7891,15 @@ def run_matrix_case(
         raise ValueError(
             f"matrix {matrix_id!r} requires composed base "
             f"{definition.base_scenario_id!r}"
+        )
+    if resume_second_pass:
+        from tools.virtual_workflows.matrices import CALIBRATION_REQUANTIZATION_MATRIX_ID, TWO_REAGENT_ISOLATION_CASE
+
+        if (matrix_id, case_id) != (CALIBRATION_REQUANTIZATION_MATRIX_ID, TWO_REAGENT_ISOLATION_CASE.case_id):
+            raise ValueError("Second-pass resume requires the two-reagent isolation case")
+        return _run_parameterized_calibration_matrix_case(
+            config, matrix_id=matrix_id, case_id=case_id, base_definition=MULTI_STOCK_DEFINITION,
+            resume_second_pass=True,
         )
     try:
         runner = _MATRIX_JOURNEY_RUNNERS[definition.journey_family]

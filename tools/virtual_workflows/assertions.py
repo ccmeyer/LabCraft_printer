@@ -1091,9 +1091,13 @@ def execution_lifecycle_assertions(
     intent_pairs = {
         (str(row.get("stock_id")), str(row.get("well_id"))) for row in begins
     }
+    reissue = observer.get("second_pass_reissue")
+    canceled = int(reissue is not None)
+    # Each canceled lookahead has a begin and attachment, then a saved discard.
+    expected_resume_saves = expected_count * 3 + 2 * canceled + len(discards)
     durability_ok = (
         len(begins) == len(attachments) == len(completions) == expected_count
-        and not discards
+        and len(discards) == canceled
         and len(set(begin_ids)) == expected_count
         and Counter(attach_ids) == Counter(begin_ids)
         and Counter(completions) == Counter(begin_ids)
@@ -1103,11 +1107,11 @@ def execution_lifecycle_assertions(
         and progress.get("mode_counts")
         == {"full_rebuild": 0, "cached_update": expected_count}
         and len(durable.get("fsync", {}).get("persistence.save_resume", []))
-        == expected_count * 3
+        == expected_resume_saves
         and len(
             durable.get("atomic_replace", {}).get("persistence.save_resume", [])
         )
-        == expected_count * 3
+        == expected_resume_saves
         and len(durable.get("fsync", {}).get("persistence.write_progress", []))
         == expected_count
         and len(
@@ -1117,11 +1121,12 @@ def execution_lifecycle_assertions(
         and observer.get("restored") is True
     )
     durability = {
-        "begin_count": len(begins),
-        "attachment_count": len(attachments),
+        "begin_count": len(begins) + canceled,
+        "attachment_count": len(attachments) + canceled,
         "completion_count": len(completions),
         "discard_batch_count": len(discards),
-        "unique_command_sequence_count": len(set(sequences)),
+        "unique_command_sequence_count": len(set(sequences)) + canceled,
+        **({"second_pass_reissue": reissue} if reissue is not None else {}),
         "progress_snapshot": progress,
         "observer_restored": observer.get("restored"),
     }
