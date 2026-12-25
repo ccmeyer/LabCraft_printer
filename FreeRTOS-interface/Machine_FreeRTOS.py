@@ -362,6 +362,16 @@ class StaleCaptureBackend(RuntimeError):
     """Raised when an old capture worker touches a backend after recovery replaced it."""
 
 
+def _attempt_value(value):
+    """Keep only small JSON scalars, never a frame, object or exception."""
+    if type(value) is str:
+        return value[:80]
+    if ((type(value) is int and value.bit_length() <= 64)
+            or (type(value) is float and math.isfinite(value))):
+        return value
+    return None
+
+
 class _DropletCaptureBackend:
     def __init__(self, backend_id, trigger_line, edge_line):
         self.backend_id = str(backend_id)
@@ -1397,6 +1407,7 @@ class DropletCamera(QObject):
                 print(f"[Camera] capture phase signal failed phase={phase}: {exc}")
 
     def _set_capture_failure_result(self, reason: str, *, request_id=None, generation=None, error=None, **extra):
+        self._note_pickup_result(request_id, generation, reason)
         with self._cv:
             self._cap_active = False
             self._cap_result = {
@@ -1786,6 +1797,7 @@ class DropletCamera(QObject):
             if isinstance(selection_metadata, dict):
                 result.update(selection_metadata)
         self._cap_result = result
+        self._note_pickup_result(result["request_id"], result["generation"], reason)
         self._cap_done.set()
         # print(f"[Chosen] mean={mean:.1f} reason={reason} "
         #       f"Exp(us)={md.get('ExposureTime') if md else None} "
@@ -1854,6 +1866,17 @@ class DropletCamera(QObject):
             # or the established capture result path.
             logger.exception("Failed to emit imaging ejection lifecycle event")
 
+    def _note_pickup_result(self, request_id, generation, reason, *, pending_only=False):
+        # A stale worker must never finish a newer request's observation.
+        attempts = getattr(self, "_pickup_attempts", None)
+        if not attempts:
+            return
+        row = attempts[-1]
+        if (row["generation"] == generation and row["request_id"] == _attempt_value(request_id)
+                and (not pending_only or row["reason"] == "pending")):
+            key = "frame_reason" if row["ack_consumed_ns"] is not None else "reason"
+            row[key] = reason[:64] if type(reason) is str else "unknown"
+
     def capture_non_blocking(
         self,
         max_new_frames=6,
@@ -1873,6 +1896,23 @@ class DropletCamera(QObject):
         image_captured_signal (if emit_signal=True) or just set _cap_result/_cap_done.
         """
         phase_started_ns = time.monotonic_ns()
+        attempt = None
+        attempts = getattr(self, "_pickup_attempts", None)
+        if attempts is not None:
+            # Only guarded cameras have this history. The backend reports edge
+            # readiness, not the ACK level. Never sample the line to infer it.
+            queued = getattr(self, "_pickup_queued", {})
+            attempt = dict(
+                request_id=_attempt_value(request_id), generation=_attempt_value(generation),
+                attempt_index=_attempt_value(attempt_index),
+                requested_droplet_count=_attempt_value(requested_droplet_count), started_ns=phase_started_ns,
+                trigger_high_ns=None, trigger_low_ns=None, ack_seen_ns=None, ack_consumed_ns=None,
+                edge_wait_started_ns=None, edge_wait_ended_ns=None,
+                ack_level=None, drained_edges=0, reason="pending", frame_reason=None,
+            )
+            if queued.get("request_id") == attempt["request_id"]:
+                attempt.update(queued)
+            attempts.append(attempt)
         backend = self._resolve_capture_backend(backend)
         backend_id = backend_id if backend_id is not None else getattr(backend, "backend_id", None)
         if (
@@ -1938,6 +1978,8 @@ class DropletCamera(QObject):
             self._raise_if_worker_context_stale(backend=backend, generation=generation, action="stale_edge_drain")
             backend.event_consume()
             drain_count += 1
+            if attempt is not None:
+                attempt["drained_edges"] = drain_count
             elapsed_s = (time.monotonic_ns() - drain_start_ns) / 1_000_000_000.0
             if drain_count >= drain_max_edges or elapsed_s >= drain_timeout_s:
                 try:
@@ -1976,6 +2018,7 @@ class DropletCamera(QObject):
         ejection_acknowledged = False
         edge_timed_out = False
         ejection_failure_detail = "trigger was not acknowledged"
+        failure = "trigger_refused"
         try:
             self._raise_if_worker_context_stale(backend=backend, generation=generation, action="trigger_high")
             # Pulse the MCU trigger, then wait for the flash-fired ACK with the
@@ -1985,9 +2028,21 @@ class DropletCamera(QObject):
             if guard is not None:
                 # Retries run on the capture thread and can outlive their original grant.
                 guard(request_id, requested_droplet_count, transport_epoch)
-            backend.trigger_high()
+            failure = "trigger_high_error"
+            try:
+                backend.trigger_high()
+            except Exception:
+                if guard is not None:
+                    # The write may have reached GPIO before the exception.
+                    # Deassert in finally and report uncertainty, never an ACK.
+                    trigger_asserted = ejection_triggered = True
+                    ejection_failure_detail = "trigger-high write outcome unknown"
+                raise
             trigger_asserted = True
             ejection_triggered = True
+            if attempt is not None:
+                attempt["trigger_high_ns"] = time.monotonic_ns()
+            failure = "trigger_pulse_error"
             self._emit_imaging_ejection_event(
                 ImagingEjectionLifecycle.TRIGGERED,
                 transport_epoch=transport_epoch,
@@ -2006,8 +2061,11 @@ class DropletCamera(QObject):
                 trigger_pulse_ms=f"{trigger_pulse_s * 1000.0:.1f}",
             )
             time.sleep(trigger_pulse_s)
+            failure = "trigger_low_error"
             backend.trigger_low()
             trigger_asserted = False
+            if attempt is not None:
+                attempt["trigger_low_ns"] = time.monotonic_ns()
             self._log_capture_phase(
                 "trigger_low",
                 request_id=request_id,
@@ -2037,7 +2095,13 @@ class DropletCamera(QObject):
                     timeout_s=timeout_s,
                     drained_edges=drain_count,
                 )
+                if attempt is not None:
+                    attempt["edge_wait_started_ns"] = time.monotonic_ns()
                 fired = backend.event_wait(timeout_s)
+                if attempt is not None:
+                    attempt["edge_wait_ended_ns"] = time.monotonic_ns()
+                    if fired:
+                        attempt["ack_seen_ns"] = attempt["edge_wait_ended_ns"]
                 self._raise_if_worker_context_stale(backend=backend, generation=generation, action="edge_wait")
                 self._log_capture_phase(
                     "edge_wait_done",
@@ -2051,6 +2115,8 @@ class DropletCamera(QObject):
             except StaleCaptureBackend:
                 raise
             except Exception as e:
+                if attempt is not None:
+                    attempt["reason"] = "edge_wait_error"
                 ejection_failure_detail = f"flash acknowledgement wait failed: {type(e).__name__}"
                 print(f"Error while waiting for flash-fired edge: {e}")
                 self._log_capture_phase(
@@ -2089,8 +2155,11 @@ class DropletCamera(QObject):
                 self._cap_ack_ns = ack_ns
                 self._cap_ack_frame_index = getattr(self, "_grabber_frame_index", None)
                 self._cap_ack_frame_done_ns = getattr(self, "_last_grabber_frame_done_ns", None)
+            failure = "edge_consume_error"
             backend.event_consume()
             ejection_acknowledged = True
+            if attempt is not None:
+                attempt.update(ack_consumed_ns=time.monotonic_ns(), reason="acknowledged")
             self._emit_imaging_ejection_event(
                 ImagingEjectionLifecycle.ACKNOWLEDGED,
                 transport_epoch=transport_epoch,
@@ -2107,13 +2176,25 @@ class DropletCamera(QObject):
                 backend=backend,
                 drained_edges=drain_count,
             )
+        except Exception as exc:
+            if attempt is not None:
+                attempt["reason"] = "stale_backend" if isinstance(exc, StaleCaptureBackend) else failure
+            raise
         finally:
             try:
                 if trigger_asserted:
-                    # Always deassert the Pi trigger, even if edge consumption or
-                    # GPIO waiting raises. Leaving it high can latch firmware flash
-                    # safety and block later captures until restart.
-                    backend.trigger_low()
+                    try:
+                        backend.trigger_low()
+                    except Exception:
+                        if guard is None:
+                            raise
+                        # Keep the original failure and both pieces of evidence.
+                        ejection_failure_detail += ", trigger-low cleanup failed"
+                        if attempt is not None:
+                            attempt["cleanup_low_failed"] = True
+                    else:
+                        if attempt is not None:
+                            attempt["trigger_low_ns"] = time.monotonic_ns()
             finally:
                 if ejection_triggered and not ejection_acknowledged:
                     if guard is not None:
@@ -2254,12 +2335,17 @@ class DropletCamera(QObject):
                     backend_id=backend_id,
                 )
                 raise
+            except Exception:
+                # A drain or setup error can escape before the trigger block.
+                self._note_pickup_result(request_id, generation, "prearm_error", pending_only=True)
+                raise
 
             # Wait for the grabber to select a frame or report edge timeout.
             # Allow a tiny grace beyond attempt_timeout_s to cover scheduling jitter.
             waited = self._cap_done.wait(attempt_timeout_s + 0.2)
             if not waited:
                 last_reason = "attempt_timeout"
+                self._note_pickup_result(request_id, generation, last_reason)
                 self._log_capture_phase(
                     "retry_attempt_result",
                     request_id=request_id,
@@ -3544,8 +3630,8 @@ class _PickupGuard:
             reports.clear()
 
     def trigger_failed(self, capture, edge_timed_out, camera_identity):
-        # This entry runs on the camera worker after
-        # trigger-low, before the failure is delivered to the GUI thread.
+        # Trigger-low was attempted. Only an edge timeout reached the wait
+        # after successful deassertion, before failure delivery to Qt.
         with self._failure_lock:
             eligible = (edge_timed_out and not self.failure and not self.apply_attempted and self.active == "calibration"
                         and self.recovery_trusted and self.calibration["triggers"] > 0
@@ -5285,8 +5371,15 @@ class Machine(QObject):
             raise ValueError("Pickup requires a fresh, disconnected app")
         self._pickup_guard = _PickupGuard(must_stop, calibration, printing)
         if self.droplet_camera is not None:
+            if calibration:
+                self._pickup_attempts = self.droplet_camera._pickup_attempts = deque(maxlen=8)
             self.droplet_camera._pickup_trigger = self._pickup_trigger
             self.droplet_camera._pickup_trigger_failed = self._pickup_guard.trigger_failed
+
+    def pickup_imager_diagnostic(self):
+        """Snapshot recent GPIO attempts without taking a camera or guard lock."""
+        recent = tuple(getattr(self, "_pickup_attempts", ()))
+        return {"attempts": [row.copy() for row in recent]} if recent else {}
 
     def pickup_click(self, action, click):
         guard = self._pickup_guard
@@ -11130,6 +11223,19 @@ class Machine(QObject):
                     guard.sweep_point = (run, pressure)
                 else:
                     guard.sweep_point = (None, None)  # Incomplete provenance blocks sweep recovery.
+            # Snapshot only cached scalar values on the GUI thread. Do not
+            # retain the full capture context or touch Qt models in the worker.
+            mm = self.model.machine_model
+            command = getattr(mm, "current_command_num", None)
+            pressure = getattr(mm, "current_print_pressure", None)
+            setting = guard.sweep_point[1] if guard.sweep_point else None
+            phase = context.get("calibration_phase")
+            self.droplet_camera._pickup_queued = dict(
+                request_id=_attempt_value(capture_request_id), calibration_phase=_attempt_value(phase),
+                calibration_process=_attempt_value(context["calibration_process"]),
+                current_command_num=_attempt_value(command), print_pressure_psi=_attempt_value(pressure),
+                pressure_psi=_attempt_value(setting),
+            )
         # Throughput mode is intended for repeated live imaging; keep strict mode for calibration.
         success_reasons = ("threshold", "fallback") if throughput_mode else ("threshold",)
         attempts = 2 if throughput_mode else 5
