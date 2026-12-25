@@ -235,6 +235,7 @@ def completed_sweep(rack_app, qtbot, tmp_path, machine, fake_serial_main, reques
 
 def before_array(t):
     from test_execution_two_stock_workflow import _apply
+    from tools.qualification.hil.water96_calibration import verify_saved
 
     b = t.b
     b.pickup_click("apply", lambda: _apply(t.em, t.stock, 9.0, phase="sweep", pw_us=1300, pressure_psi=0.6))
@@ -243,6 +244,12 @@ def before_array(t):
     assert b.deregulate_print_pressure() and b.deregulate_refuel_pressure()
     t.drain()
     b.end_pickup_calibration()
+    # The frame is synthetic. Verify the actual plan on disk and UART guard
+    # at the same boundary the driver must record before re-regulation.
+    measured = verify_saved(t.em.experiment_dir_path, t.assignment["plan_id"], t.assignment["head_id"],
+                            t.assignment["volume_ul"], require_sweep=True)
+    t.rows.append(dict(stage="calibrated", guard=b.pickup_evidence(), **t.assignment, **measured,
+                       simulated=False, image_sha256="b" * 64))
     b.begin_pickup_array(t.em.get_execution_plan_snapshot())
     assert b.regulate_print_pressure() and b.regulate_refuel_pressure()
     t.drain()
@@ -254,6 +261,8 @@ def before_array(t):
 @pytest.mark.sil_lifecycle
 @pytest.mark.parametrize("reason", ["invalid_measurement", "pressure_mismatch", "pulse_width_mismatch"])
 def test_preprint_failure_only_allows_shutdown_then_unload_and_park(completed_sweep, reason):
+    from tools.hil_pilot_contract import check_pickup
+
     t = completed_sweep
     b = t.b
     preflight = reason != "invalid_measurement"
@@ -269,6 +278,7 @@ def test_preprint_failure_only_allows_shutdown_then_unload_and_park(completed_sw
     fault = b.pickup_evidence()
     assert fault["recovery"] == "available" and fault["start_attempted"] is False
     assert fault["apply_attempted"] is preflight and fault["camera_stopped"] is preflight
+    t.rows.append(dict(stage="failed", guard=fault, reason=fault["failure"], reason_code=reason))
     assert not b.pickup_cleanup_ready()
     t.status(t.last, print_active=1, refuel_active=1)
     b.begin_pickup_cleanup()
@@ -282,8 +292,11 @@ def test_preprint_failure_only_allows_shutdown_then_unload_and_park(completed_sw
     expected = [] if preflight else ["STOP_READ_CAMERA", "DISABLE_PRINT_PROFILE"]
     expected += ["DEREGULATE_PRESSURE_P", "DEREGULATE_PRESSURE_R"]
     assert [mfr.CMD_NAME_BY_CODE[f[2]].upper() for f in t.s.writes[before:]] == expected
+    for stage in ("cleanup_verified", "return_requested"):
+        t.rows.append(dict(stage=stage, guard=b.pickup_evidence(), **t.assignment))
     b.pickup_recovery_click("unload", t.click)
     t.drain()
+    t.rows.append(dict(stage="returned", guard=b.pickup_evidence(), **t.assignment))
     t.c.model.location_model.get_location_dict.side_effect = lambda name: PARK if name == "home" else None
     b.pickup_recovery_click("park", lambda: t.c.move_to_location("home", manual=True))
     t.drain()
@@ -294,6 +307,11 @@ def test_preprint_failure_only_allows_shutdown_then_unload_and_park(completed_sw
     assert t.em.get_authoritative_execution_bundle() is authority
     assert not set(final["writes"]).intersection(mfr.DISPENSE_COMMAND_TYPES)
     assert final["calibration"] == fault["calibration"]
+    t.rows.append(dict(stage="parked", guard=final, target_xyz=PARK, reported_xyz=t.pos, **t.assignment))
+    for count in range(1, len(t.rows) + 1):
+        check_pickup(t.rows[:count], calibration=True, printing=True, complete=False)
+    with pytest.raises(ValueError, match="reordered pickup"):
+        check_pickup(t.rows, calibration=True, printing=True)
 
 
 @pytest.mark.sil_lifecycle
