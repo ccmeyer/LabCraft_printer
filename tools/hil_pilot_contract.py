@@ -317,6 +317,7 @@ ARRAY_STEPS = [*_CALIBRATED_STEPS, "printed", *_RETURN_AND_PARK]
 IMAGER_TIMEOUT = "Water96 pickup stopped: unacknowledged imager trigger"
 NO_MEASUREMENT = "Water96 pickup stopped: no eligible fresh measurement"
 PREFLIGHT_REJECTED = "Water96 pickup stopped: array preflight rejected"
+START_REFUSED = "Water96 pickup stopped: Start Array refused before dispatch"
 INTERRUPTED_PHASES = {"failed": "available", "cleanup_verified": "unload", "return_requested": "unload",
                       "returned": "park", "parked": "done"}
 INTERRUPTED_STEPS = [*_HELD_STEPS, *INTERRUPTED_PHASES]
@@ -358,8 +359,9 @@ def _interrupted_pickup(prefix, failed):
         if (reason == IMAGER_TIMEOUT and "reason_code" not in failed) or (
                 reason == NO_MEASUREMENT and code == "invalid_measurement"):
             return reason, INTERRUPTED_STEPS, CALIBRATION_PAIRS
-    if (prefix == _CALIBRATED_STEPS and reason == PREFLIGHT_REJECTED
-            and code in ("pressure_mismatch", "pulse_width_mismatch")):
+    if prefix == _CALIBRATED_STEPS and (
+            (reason == PREFLIGHT_REJECTED and code in ("pressure_mismatch", "pulse_width_mismatch"))
+            or (reason == START_REFUSED and code == "start_refused")):
         # The imager and print profile were already stopped before preflight.
         return reason, PREFLIGHT_STEPS, _REGULATOR_PAIRS
     raise ValueError("Unrecognized Water96 recovery boundary")
@@ -380,10 +382,10 @@ def _check_sweep_rejection(proof):
         previous = row["pressure_psi"]
 
 
-def _check_recovery_guard(guard, stage, *, preflight, legacy, terminal_failure):
+def _check_recovery_guard(guard, stage, *, preflight, legacy, terminal_failure, attempted):
     # Timeout receipts predate the attempt flags. Conflicting flags still veto return.
     default = False if legacy else None
-    if guard.get("apply_attempted", default) is not preflight or guard.get("start_attempted", default) is not False:
+    if guard.get("apply_attempted", default) is not preflight or guard.get("start_attempted", default) is not attempted:
         raise ValueError("Uncertain calibration application or print start")
     # The original M48 app recorded only the timeout. It cannot advance.
     if legacy and terminal_failure and "recovery" not in guard:
@@ -408,7 +410,9 @@ def check_pickup(steps, *, complete=True, calibration=False, printing=False):
     if printing and not complete and "failed" in stages:
         index = stages.index("failed")
         interruption, expected, shutdown = _interrupted_pickup(stages[:index], steps[index])
-    preflight = interruption == PREFLIGHT_REJECTED
+    preflight = interruption in (PREFLIGHT_REJECTED, START_REFUSED)
+    refused_start = interruption == START_REFUSED
+    refusal = None
     if not complete and stages == [*_PICKUP_REQUEST, "refused"]:
         if not steps[-1].get("reason"):
             raise ValueError("Missing pickup refusal reason")
@@ -436,7 +440,18 @@ def check_pickup(steps, *, complete=True, calibration=False, printing=False):
             raise ValueError("Missing or failed pickup command guard")
         if recovering:
             _check_recovery_guard(guard, stage, preflight=preflight, legacy=interruption == IMAGER_TIMEOUT,
+                                  attempted=refused_start,
                                   terminal_failure=stage == stages[-1] == "failed")
+        if recovering and refused_start:
+            proof = guard.get("start_refusal")
+            if (not isinstance(proof, dict) or set(proof) != {"blocker", "command_number"}
+                    or not isinstance(proof["blocker"], str) or not proof["blocker"].strip()
+                    or type(proof["command_number"]) is not int or proof["command_number"] <= 0
+                    or (refusal is not None and proof != refusal)):
+                raise ValueError("Missing or changed Start refusal")
+            refusal = proof
+        elif "start_refusal" in guard:
+            raise ValueError("Unexpected Start refusal")
         if recovering and interruption == NO_MEASUREMENT:
             proof = guard.get("sweep_rejection")
             _check_sweep_rejection(proof)

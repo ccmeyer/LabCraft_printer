@@ -3612,6 +3612,7 @@ class _PickupGuard:
         self.cleanup_reports = {}
         self.camera_stopped = None
         self.apply_attempted = self.start_attempted = self.starting = self.preprint_failure = False
+        self.start_refusal = None
         self.sweep_point = self.sweep_rejection = None
         self.sweep_captures = set()
 
@@ -5444,6 +5445,8 @@ class Machine(QObject):
             elif (action == "start" and guard.active == "array" and guard.array.before_start()
                   and guard.apply_attempted and not guard.start_attempted):
                 guard.start_attempted = guard.starting = True
+                guard.start_number = self.command_queue.command_number
+                guard.start_position = dict(self.model.machine_model.get_current_position_dict_capital())
                 try:
                     return click()
                 finally:
@@ -5549,17 +5552,48 @@ class Machine(QObject):
         """The settings check rejected the held, calibrated Water head before Start."""
         return self._fail_before_print(controller, preflight=True)
 
-    def _fail_before_print(self, controller, *, preflight, sweep_rejection=None):
+    def pickup_start_refused(self, controller, blocker):
+        """Fence a refused Start in the controller call, before any array dispatch."""
+        guard = self._pickup_guard
+        if (not guard or not guard.starting or not guard.start_attempted or not guard.live()
+                or guard.active != "array" or guard.start_refusal or not guard.array.before_start()
+                or controller is not guard.array.capture.controller or controller.machine is not self
+                or controller._array_context or not guard.array.capture.unstarted
+                or self.command_queue.queue or self.command_queue.command_number != guard.start_number
+                or not isinstance(blocker, str) or not blocker.strip()):
+            return False
+        # Leave no active array command or replayable frame while the app waits
+        # for a new idle report. The original Start attempt stays consumed.
+        guard.active = "start_refused"
+        guard.frames.clear()
+        guard.start_refusal = dict(blocker=blocker, command_number=guard.start_number)
+        guard.refused_at_ns = time.monotonic_ns()
+        return True
+
+    def pickup_start_rejected(self):
+        guard = self._pickup_guard
+        return bool(guard and guard.start_refusal and guard.active == "start_refused")
+
+    def pickup_start_settled(self):
+        return (self.pickup_start_rejected() and self.rack_idle()
+                and self._idle_dispense_at_ns > self._pickup_guard.refused_at_ns)
+
+    def fail_pickup_start(self, controller):
+        """Recheck the refused click and unchanged execution before permitting cleanup."""
+        return self._fail_before_print(controller, preflight=True, rejected_start=True)
+
+    def _fail_before_print(self, controller, *, preflight, sweep_rejection=None, rejected_start=False):
         from AuthoritativeExecutionLoad import inspect_authoritative_execution
         from ExecutionPlanRevision import build_locked_revision
         from PrintHeadPreflight import SETTINGS_MISMATCH_OVERRIDE_CODES
 
         guard = self._pickup_guard
         try:
+            expected = "start_refused" if rejected_start else "array" if preflight else "calibration"
             if (not guard.live() or guard.failure or not guard.recovery_trusted or not guard.recovery_trusted()
-                    or guard.active != ("array" if preflight else "calibration")
+                    or guard.active != expected
                     or tuple(guard.remaining) != (("unload", "park") if preflight else ("array", "unload", "park"))
-                    or guard.apply_attempted != preflight or guard.start_attempted
+                    or guard.apply_attempted != preflight or guard.start_attempted != rejected_start
                     or guard.calibration["finished"] != preflight or not guard.calibration["droplets"]
                     or guard.settled != ["load"] or guard.imager_move or self._rack_transfer
                     or self._completing_dispense or self._dispense_review
@@ -5570,6 +5604,11 @@ class Machine(QObject):
                     or not controller._array_recovery_boundary() or controller._pending_capture_active()
                     or not self.model.calibration_manager.is_idle()):
                 raise RuntimeError("Unsettled Water96 preprint boundary")
+            if rejected_start and (guard.starting or not self.pickup_start_settled()
+                    or self.command_queue.command_number != guard.start_number
+                    or self.model.machine_model.get_current_position_dict_capital() != guard.start_position
+                    or controller is not guard.array.capture.controller or not guard.array.capture.unstarted):
+                raise RuntimeError("Unverified Water96 Start refusal")
             camera = self.droplet_camera.get_capture_state()
             mm = self.model.machine_model
             if (camera["cap_active"] or camera["worker_active"] or camera["worker_thread_alive"]
@@ -5608,12 +5647,18 @@ class Machine(QObject):
                 record = saved.calibrations.records.get(stock.calibration_record_key)
                 code = imaging.get("code")
                 if (progress.get("stock_id") != stock.stock_id or progress.get("target_well_count") != 96
-                        or progress.get("completed_well_count") != 0 or imaging.get("ok") is not False
-                        or code not in SETTINGS_MISMATCH_OVERRIDE_CODES or not record or record.phase != "sweep"
+                        or progress.get("completed_well_count") != 0 or not record or record.phase != "sweep"
                         or imaging.get("record") != record.to_dict() or refuel.get("ok") is not True
                         or refuel.get("code") != "not_required"):
                     raise RuntimeError("Unexpected Water96 preflight result")
-                reason = "array preflight rejected"
+                if rejected_start:
+                    if imaging.get("ok") is not True or code != "ok" or progress.get("state") != "not_started":
+                        raise RuntimeError("Water96 settings or progress changed after Start refusal")
+                    reason, code = "Start Array refused before dispatch", "start_refused"
+                else:
+                    if imaging.get("ok") is not False or code not in SETTINGS_MISMATCH_OVERRIDE_CODES:
+                        raise RuntimeError("Unexpected Water96 preflight result")
+                    reason = "array preflight rejected"
             else:
                 state = self.model.calibration_manager.get_droplet_calibration_sequence_state()
                 if (guard.array or guard.camera_stopped is not None or not camera["camera_started"]
@@ -5781,6 +5826,8 @@ class Machine(QObject):
                 evidence["camera_stopped"] = guard.camera_stopped is True
             if guard.preprint_failure:
                 evidence.update(apply_attempted=guard.apply_attempted, start_attempted=guard.start_attempted)
+            if guard.start_refusal:
+                evidence["start_refusal"] = dict(guard.start_refusal)
             if guard.sweep_rejection:
                 evidence["sweep_rejection"] = deepcopy(guard.sweep_rejection)
         if guard.calibration is not None:

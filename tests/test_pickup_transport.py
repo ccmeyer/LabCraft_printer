@@ -499,23 +499,43 @@ def test_rejection_requires_all_actual_sweep_results(completed_sweep, case):
     assert t.r.gripper_printer_head is t.head and len(t.s.writes) == before
 
 
+def refuse_start(t):
+    t.mm.print_pulse_width = 1300
+    t.mm.current_print_pressure = t.mm.target_print_pressure = 0.6
+    assert t.c.get_print_array_imaging_calibration_preflight()["ok"]
+    # The controller refused the single click before it submitted any commands.
+    t.b.pickup_click("start", lambda: t.b.pickup_start_refused(t.c, "Pending reader update"))
+    assert t.b.pickup_start_rejected()
+    t.status(t.last, print_active=1, refuel_active=1)
+    # The generic split-status fixture zero-fills the pressure and width fields.
+    t.mm.print_pulse_width = 1300
+    t.mm.current_print_pressure = t.mm.target_print_pressure = 0.6
+    assert t.c.get_print_array_imaging_calibration_preflight()["ok"]
+
+
 @pytest.mark.sil_lifecycle
-@pytest.mark.parametrize("reason", ["invalid_measurement", "pressure_mismatch", "pulse_width_mismatch"])
+@pytest.mark.parametrize("reason", ["invalid_measurement", "pressure_mismatch", "pulse_width_mismatch",
+                                    "start_refused"])
 def test_preprint_failure_only_allows_shutdown_then_unload_and_park(completed_sweep, reason):
     from tools.hil_pilot_contract import check_pickup
 
     t = completed_sweep
     b = t.b
     preflight = reason != "invalid_measurement"
+    attempted = reason == "start_refused"
     if preflight:
         before_array(t)
+        if attempted:
+            refuse_start(t)
         if reason == "pressure_mismatch":
             t.mm.print_pulse_width = 1300
             t.mm.current_print_pressure = 0.8
     before = len(t.s.writes)
     plan = t.em.get_execution_plan_snapshot()
     authority = t.em.get_authoritative_execution_bundle()
-    if preflight:
+    if attempted:
+        assert b.fail_pickup_start(t.c) == reason
+    elif preflight:
         assert b.fail_pickup_preflight(t.c) == reason
     else:
         assert b.fail_pickup_sweep(t.c, t.proof) == reason
@@ -528,7 +548,9 @@ def test_preprint_failure_only_allows_shutdown_then_unload_and_park(completed_sw
         b.pickup_evidence()["sweep_rejection"]["invalid"].clear()
         assert b.pickup_evidence()["sweep_rejection"] == fault["sweep_rejection"]
         assert len(fault["sweep_rejection"]["invalid"]) == 2
-    assert fault["recovery"] == "available" and fault["start_attempted"] is False
+    assert fault["recovery"] == "available" and fault["start_attempted"] is attempted
+    if attempted:
+        assert fault["start_refusal"] == {"blocker": "Pending reader update", "command_number": t.last}
     assert fault["apply_attempted"] is preflight and fault["camera_stopped"] is preflight
     t.rows.append(dict(stage="failed", guard=fault, reason=fault["failure"], reason_code=reason))
     assert not b.pickup_cleanup_ready()
@@ -563,8 +585,66 @@ def test_preprint_failure_only_allows_shutdown_then_unload_and_park(completed_sw
     t.rows.append(dict(stage="parked", guard=final, target_xyz=PARK, reported_xyz=t.pos, **t.assignment))
     for count in range(1, len(t.rows) + 1):
         check_pickup(t.rows[:count], calibration=True, printing=True, complete=False)
+    if attempted:
+        from copy import deepcopy
+
+        for change in ("missing", "changed", "start", "dispatch"):
+            changed = deepcopy(t.rows)
+            guard = changed[-2]["guard"]
+            if change == "missing":
+                del guard["start_refusal"]
+            elif change == "changed":
+                guard["start_refusal"]["command_number"] += 1
+            elif change == "start":
+                guard["start_attempted"] = False
+            else:
+                guard["writes"]["DISPENSE"] = 1
+            with pytest.raises(ValueError):
+                check_pickup(changed, calibration=True, printing=True, complete=False)
     with pytest.raises(ValueError, match="reordered pickup"):
         check_pickup(t.rows, calibration=True, printing=True)
+
+
+@pytest.mark.sil_lifecycle
+@pytest.mark.parametrize("fault", ["no_witness", "late", "new_command", "lost_trust", "dispatch", "wrong_plan",
+                                  "pass_started", "stale",
+                                  "changed_position", "new_start", "blocked", "changed_settings"])
+def test_start_refusal_requires_unchanged_proof_before_cleanup(completed_sweep, fault):
+    t = completed_sweep
+    b = t.b
+    before_array(t)
+    before = len(t.s.writes)
+    if fault in ("no_witness", "late"):
+        b.pickup_click("start", lambda: None)
+        if fault == "late":
+            assert not b.pickup_start_refused(t.c, "Pending reader update")
+    else:
+        refuse_start(t)
+        if fault == "new_command":
+            b.command_queue.command_number += 1
+        elif fault == "pass_started":
+            t.capture.record("initial")
+        elif fault == "stale":
+            b._idle_dispense_at_ns = b._pickup_guard.refused_at_ns
+        elif fault == "lost_trust":
+            t.mm._advance_motion_trust_epoch()
+        elif fault == "dispatch":
+            b._pickup_guard.array.issued.add("A1")
+        elif fault == "wrong_plan":
+            b._pickup_guard.array.plan = object()
+        elif fault == "changed_position":
+            t.mm.get_current_position_dict_capital = lambda: dict(X=10, Y=10, Z=10)
+        elif fault == "new_start":
+            with pytest.raises(ValueError):
+                b.pickup_click("start", lambda: pytest.fail("Unexpected second click"))
+        elif fault == "blocked":
+            b._tx_paused = True
+        elif fault == "changed_settings":
+            t.mm.print_pulse_width = 1301
+    with pytest.raises(RuntimeError):
+        b.fail_pickup_start(t.c)
+    assert b.pickup_evidence()["failure"] and not b.pickup_evidence().get("recovery")
+    assert t.r.gripper_printer_head is t.head and len(t.s.writes) == before
 
 
 @pytest.mark.sil_lifecycle

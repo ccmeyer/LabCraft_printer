@@ -37,6 +37,11 @@ class _Capture:
         self._budget = MAX_LOG_BYTES
         self._file = path.open("xb")
 
+    @property
+    def unstarted(self):
+        """The app has not begun a pass, even if no bytes have reached disk yet."""
+        return not self.error and not self._file.closed and self._passes == self._index == 0
+
     def pass_boundary(self):
         """Record the settled first pass before the owner changes calibration."""
         from DispenseResult import observe_dispense

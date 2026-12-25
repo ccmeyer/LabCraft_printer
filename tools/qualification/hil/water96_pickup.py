@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QDialog, QLabel, QMessageBox, QPushButton, QWidget
 from ExecutionPlanRevision import build_locked_revision
 from MotionPositionContract import canonicalize_position
 from rack_box import VolumeDialog
-from tools.hil_pilot_contract import IMAGER_TIMEOUT, LC001_UART, NO_MEASUREMENT, PREFLIGHT_REJECTED
+from tools.hil_pilot_contract import IMAGER_TIMEOUT, LC001_UART, NO_MEASUREMENT, PREFLIGHT_REJECTED, START_REFUSED
 
 
 _RESULT_TIMEOUT_S = 120  # Bound a missing software result. The owner sets the session deadline.
@@ -238,7 +238,7 @@ class _Pickup(QObject):
         if not self.simulation:
             guard = self.machine.pickup_evidence()
             failure = guard["failure"]
-            # The trigger timeout is asynchronous. The two terminal pre-print
+            # The trigger timeout is asynchronous. The other terminal pre-print
             # failures enter explicitly at their decision point.
             if (self.printing and self.imaging and self.recovery is None
                     and guard.get("recovery") == "available" and failure == IMAGER_TIMEOUT):
@@ -421,6 +421,21 @@ class _Pickup(QObject):
         _require(confirmed == code, "Pre-print failure changed")
         self.accept_recovery(failure, reason_code=code)
 
+    def recover_rejected_start(self):
+        """The one Start click failed. Require fresh idle evidence without retrying it."""
+        self.check()
+        _require(self.printing and not self.simulation and not self.recovery
+                 and self.machine.pickup_start_rejected(), "Unverified Start refusal")
+        yield
+        yield from self.wait(lambda: self.withdrawn(True) and self.machine.pickup_start_settled()
+                             and self.controller._array_recovery_boundary(), "idle after refused Start")
+        _require(self.array.dock_check() == self.array.dock and self.array.progress() == 0,
+                 "Water96 dock or progress changed after Start refusal")
+        code = self.machine.fail_pickup_start(self.controller)
+        _require(code == "start_refused", "Unexpected Water96 Start outcome")
+        self.accept_recovery(START_REFUSED, reason_code=code)
+        yield from self.begin_cleanup()
+
     def verify_unprinted(self):
         from .array_observer import snapshot
 
@@ -458,6 +473,7 @@ class _Pickup(QObject):
             IMAGER_TIMEOUT: "Imager trigger unacknowledged. Ejection is uncertain.",
             NO_MEASUREMENT: "The completed sweep produced no usable measurement.",
             PREFLIGHT_REJECTED: "Print settings did not match the applied calibration.",
+            START_REFUSED: "The controller refused Start Array before printing began.",
         }[self.recovery_failure]
         yield from self.observe("Water96 · Pre-print failure", f"{description} No array will print. "
                                 "Is the Water head secure, slot 1 empty and the return route clear? "
