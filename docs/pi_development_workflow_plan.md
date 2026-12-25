@@ -873,21 +873,33 @@ and manually operated print actions retain their original scopes.
    checkpoint and hold. Never replay an uncertain well or retry motion, reset
    or restoration with unresolved custody. Roll back only after safe recovery.
 
-#### Interrupted Water96 imager trigger
+#### Interrupted Water96 array
 
-An unacknowledged flash-fired edge leaves ejection uncertain. Never repeat the
-trigger or credit a well. The array result stays **failed**, even after a
-verified return or a successful release restoration.
+The array result stays **failed** after any interruption, even after a
+verified return or a successful release restoration. Read
+`remote_roundtrip.operator_array.diagnostic` alongside the original steps.
+It identifies the likely operation from the last verified boundary, the
+first failure, any cleanup failure, the last proven step and the journal's
+rack hold. Check `observation_source` before interpreting a sample. A last
+status may predate the failure. Neither a model observation nor a shutdown
+acknowledgement establishes physical clearance.
 
-**While the original attended app is still running**, only an edge timeout
-during the active pre-print calibration sweep is eligible. The agent stops
-calibration, exits the imager without applying a result, shuts down the
-camera and profile and deregulates both channels. Closing the window alone
-does not prove shutdown. The agent verifies the camera and capture threads
-stopped and the trigger was lowered. The controller must report an empty
-queue and both regulators inactive for the same retired command. The agent
-also checks the connection, position trust, plan and head. In
-**Calibration failed**, confirm secure grip, empty slot 1 and clear travel
+**While the original attended array app is still running**, the agent may
+attempt a return for three pre-print failures. It never retries a trigger,
+applies an invalid result or starts the array after the failure.
+
+| First failure | Required evidence and response |
+| --- | --- |
+| Imager trigger timed out during calibration | Ejection is uncertain. Stop the active sweep once and verify the trigger was lowered. |
+| Completed sweep produced only an invalid fresh measurement | Require an explicit invalid result for this sweep before Apply. Exit without restarting the sweep. A missing or stale result cannot authorize return. |
+| Array preflight rejected the applied calibration | Require a pressure or pulse-width mismatch with the matching saved record, before any Start attempt. The camera and profile must already be off. Cancel the array and deregulate both channels. |
+
+For either sweep failure, exit without applying, shut down the camera and
+profile and deregulate both channels. All three paths require verified
+camera and capture shutdown, an empty queue and both regulators inactive
+at the same retired command. The agent rechecks connection and position
+trust, plan, dock, head and zero print progress. In **Pre-print failure**,
+confirm secure grip, empty slot 1 and clear travel
 only if observed. This allows one **Unload**. In **Check return**, verify
 seating, withdrawal and the route before allowing **Home Position**.
 The agent checks the endpoint and disconnects. Check the original failure,
@@ -896,6 +908,10 @@ receipt. Check `guard.camera_stopped` from cleanup through park and keep
 `water96.partial`. The usual physical reset clearance and
 release checks still apply. Cancellation, a second fault, an interrupted
 transfer or lost trust stops this sequence. Preserve the hold and evidence.
+Leave unfamiliar dialogs unanswered. If either Start or a dispense might
+have occurred, preserve the partial trace and checkpoint for review.
+Never infer completion from the last sent command, retry the well or
+resume an interrupted print. A new session cannot inherit these actions.
 
 **After app exit**, this sequence cannot resume. Keep both apps closed.
 If the head remains held or clearance is uncertain, follow

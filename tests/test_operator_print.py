@@ -46,10 +46,14 @@ def test_pickup_preview_and_separate_grant_before_ssh(pilot, print_candidate, mo
     assert plan["action"] == action
     sequence = " ".join(plan["sequence"])
     assert ("on_imager_timeout" in plan) == (action == "attended-array")
+    assert ("on_preprint_failure" in plan) == (action == "attended-array")
     if action == "attended-array":
         assert all(text in sequence for text in ("200 uL", "calibration", "one 96-well array", "Pause", "Resume", "park"))
         interruption = " ".join(plan["on_imager_timeout"])
         assert all(text in interruption for text in ("without retrying", "regulators off", "grip", "seating", "hold"))
+        preprint = " ".join(plan["on_preprint_failure"])
+        assert all(text in preprint for text in ("no eligible fresh measurement", "array preflight rejected",
+                                                 "same session", "Unload", "Home Position", "hold", "dispatch"))
     elif action == "attended-calibration":
         assert all(text in sequence for text in ("200 uL", "calibration", "park", "no array"))
     else:
@@ -150,23 +154,41 @@ def pickup_events(calibration=False, array=False):
         yield stage, guard, fields
 
 
-def interrupted_events(*, legacy=False):
+NO_MEASUREMENT = "Water96 pickup stopped: no eligible fresh measurement"
+PREFLIGHT = "Water96 pickup stopped: array preflight rejected"
+
+
+def interrupted_events(*, legacy=False, reason=contract.IMAGER_TIMEOUT):
+    preflight = reason == PREFLIGHT
     for stage, guard, fields in pickup_events(True, True):
         yield stage, guard, fields
         if stage == "held":
+            assignment = fields
+        if stage == ("calibrated" if preflight else "held"):
             break
-    reason = "Water96 pickup stopped: unacknowledged imager trigger"
-    writes = dict(guard["writes"], SET_IMAGE_DROPLETS=26, ABSOLUTE_XY=5, CLOSE_GRIPPER=2)
-    writes.update({start: 1 for start, _ in contract.CALIBRATION_PAIRS})
-    guard = dict(guard, failure=reason, calibration=dict(triggers=89, droplets=85, finished=False))
+    fields = assignment
+    writes = guard["writes"].copy()
+    pairs = contract.CALIBRATION_PAIRS[2:] if preflight else contract.CALIBRATION_PAIRS
+    guard = dict(guard, failure=reason)
+    if not preflight:
+        writes.update(SET_IMAGE_DROPLETS=26, ABSOLUTE_XY=5, CLOSE_GRIPPER=2)
+        guard["calibration"] = dict(triggers=89, droplets=85, finished=False)
+    for start, _ in pairs:
+        writes[start] = writes.get(start, 0) + 1
+    if reason != contract.IMAGER_TIMEOUT:
+        guard.update(apply_attempted=preflight, start_attempted=False)
     if not legacy:
         guard["recovery"] = "available"
-        guard["camera_stopped"] = False
-    yield "failed", dict(guard, writes=writes.copy()), dict(reason=reason)
+        guard["camera_stopped"] = preflight
+    failure = dict(reason=reason)
+    if reason != contract.IMAGER_TIMEOUT:
+        failure["reason_code"] = "pressure_mismatch" if preflight else "invalid_measurement"
+    yield "failed", dict(guard, writes=writes.copy()), failure
     if legacy:
         return
     guard["camera_stopped"] = True
-    writes.update({stop: 1 for _, stop in contract.CALIBRATION_PAIRS})
+    for _, stop in pairs:
+        writes[stop] = writes.get(stop, 0) + 1
     for stage in ("cleanup_verified", "return_requested"):
         yield stage, dict(guard, recovery="unload", writes=writes.copy()), fields.copy()
     writes.update(OPEN_GRIPPER=2, CLOSE_GRIPPER=3, ABSOLUTE_XY=7)
@@ -216,9 +238,71 @@ def test_interrupted_array_proves_only_cleanup_return_and_park(fault):
         contract.check_array_receipt(dict(array_result(), steps=steps))
 
 
+@pytest.mark.parametrize("reason,code", [(NO_MEASUREMENT, "invalid_measurement"), (PREFLIGHT, "pressure_mismatch"),
+                                         (PREFLIGHT, "pulse_width_mismatch")])
+def test_failed_preprint_step_only_allows_its_own_shutdown(reason, code):
+    steps = [dict(stage=stage, guard=guard, **fields) for stage, guard, fields in interrupted_events(reason=reason)]
+    steps[-5]["reason_code"] = code
+    for count in range(1, len(steps) + 1):
+        contract.check_pickup(steps[:count], calibration=True, printing=True, complete=False)
+    with pytest.raises(ValueError):
+        contract.check_array_receipt(dict(array_result(), steps=steps))
+    with pytest.raises(ValueError):
+        contract.check_pickup(steps, calibration=True, complete=False)
+    if reason == NO_MEASUREMENT:
+        for row in steps[-5:]:
+            row["guard"]["calibration"]["droplets"] = 0
+        with pytest.raises(ValueError, match="sweep counters"):
+            contract.check_pickup(steps, calibration=True, printing=True, complete=False)
+
+
+@pytest.mark.parametrize("reason", [NO_MEASUREMENT, PREFLIGHT])
+@pytest.mark.parametrize("fault", ["start", "apply", "missing-proof", "swapped", "wrong-code", "camera", "changed-counts",
+                                   "dispense", "profile", "extra-enable", "no-shutdown", "no-phase"])
+def test_uncertain_preprint_history_forbids_return(reason, fault):
+    steps = [dict(stage=stage, guard=guard, **fields) for stage, guard, fields in interrupted_events(reason=reason)]
+    failed, cleanup = steps[-5:-3]
+    guard = failed["guard"]
+    if fault == "start":
+        guard["start_attempted"] = True
+    elif fault == "apply":
+        steps[-1]["guard"]["apply_attempted"] = reason != PREFLIGHT
+    elif fault == "missing-proof":
+        del guard["start_attempted"]
+    elif fault == "swapped":
+        other = PREFLIGHT if reason == NO_MEASUREMENT else NO_MEASUREMENT
+        failed["reason"] = other
+        for row in steps[-5:]:
+            row["guard"]["failure"] = other
+    elif fault == "wrong-code":
+        failed["reason_code"] = "unknown"
+    elif fault == "camera":
+        guard["camera_stopped"] = reason != PREFLIGHT
+    elif fault == "changed-counts":
+        guard["calibration"] = dict(guard["calibration"], triggers=100)
+    elif fault == "dispense":
+        guard["writes"]["DISPENSE"] = 1
+    elif fault == "profile":
+        cleanup["guard"]["writes"]["DISABLE_PRINT_PROFILE"] += 1
+    elif fault == "extra-enable":
+        guard["writes"]["REGULATE_PRESSURE_P"] += 1
+    elif fault == "no-shutdown":
+        del cleanup["guard"]["writes"]["DEREGULATE_PRESSURE_R"]
+    elif fault == "no-phase":
+        del guard["recovery"]
+    with pytest.raises(ValueError):
+        contract.check_pickup(steps, calibration=True, printing=True, complete=False)
+
+
 def _recover_stranded_array(pilot, bench, monkeypatch, receipt, result, expiry, fault):
     """Exercise the real receipt, journal, shell admission and fake wired readback together."""
     original = result["remote_roundtrip"]
+    # Other same-session recovery options never extend post-exit admission.
+    if fault == "array-stranded":
+        invalid = [dict(stage=s, guard=g, **fields) for s, g, fields in interrupted_events(reason=NO_MEASUREMENT)][:5]
+        contract.check_pickup(invalid, calibration=True, printing=True, complete=False)
+        with pytest.raises(ValueError, match="Missing failed pre-print"):
+            contract.check_stranded_array(dict(original, operator_array=dict(original["operator_array"], steps=invalid)))
     session = original["transaction_id"]
     root = pilot.root / "control"
     stopped = control.hil_lookup(root, session)
@@ -314,11 +398,14 @@ def _recover_stranded_array(pilot, bench, monkeypatch, receipt, result, expiry, 
                                    "pickup-recovery", "pickup-pending", "calibration", "calibration-recovery",
                                    "calibration-no-park", "calibration-no-measurement",
                                    "array", "array-recovery", "array-incomplete", "array-bad-replay",
-                                   "array-interrupted", "array-secondary", "array-stranded", "array-stranded-pending",
+                                   "array-interrupted", "array-no-measurement", "array-preflight", "array-uncertain",
+                                   "array-secondary", "array-stranded", "array-stranded-pending",
                                    "array-stranded-state", "array-stranded-disk", "array-stranded-postflight"])
 def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candidate, monkeypatch, capsys, fault):
     session = print_candidate[print_candidate.index("--attended-print-id") + 1]
     array = (fault or "").startswith("array")
+    recoverable = {"array-interrupted": contract.IMAGER_TIMEOUT, "array-no-measurement": NO_MEASUREMENT,
+                   "array-preflight": PREFLIGHT}
     stranded = (fault or "").startswith("array-stranded")
     calibration = array or (fault or "").startswith("calibration")
     pickup = calibration or (fault or "").startswith("pickup")
@@ -376,8 +463,8 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
                         printing.claim(owner.conn, session, "token", child, child, pilot.config, "attended-calibration")
                 printing.claim(owner.conn, session, "token", child, child, pilot.config, action)
                 events = pickup_events(calibration, array)
-                if fault in ("array-interrupted", "array-secondary") or stranded:
-                    events = interrupted_events(legacy=stranded)
+                if fault in recoverable or fault == "array-secondary" or stranded:
+                    events = interrupted_events(legacy=stranded, reason=recoverable.get(fault, contract.IMAGER_TIMEOUT))
                 for stage, guard, fields in events:
                     if stage == "returned" and fault in ("pickup-expired", "pickup-revoked"):
                         if fault == "pickup-expired":
@@ -393,15 +480,25 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
                     if stage == "printed" and fault == "array-incomplete":
                         fields["credits"] = 95
                     printing.record_pickup(owner.conn, session, stage, guard, calibration=calibration, printing=array, **fields)
+                    if stage == "calibrated" and fault == "array-uncertain":
+                        reason = "Transport lost during first well"
+                        guard.update(start_attempted=True, failure=reason)
+                        guard["writes"].update(DISPENSE=1, ABSOLUTE_XY=1, REGULATE_PRESSURE_P=2,
+                                               REGULATE_PRESSURE_R=2, ENABLE_PRINT_PROFILE=2, CLOSE_GRIPPER=2)
+                        printing.record_pickup(owner.conn, session, "failed", guard, reason=reason)
+                        with pytest.raises(ValueError, match="Unrecognized Water96 recovery"):
+                            printing.record_pickup(owner.conn, session, "cleanup_verified", guard,
+                                                   calibration=True, printing=True)
+                        raise ValueError(reason)
                     if stage == "failed" and stranded:
                         control.hil_request_close(pilot.root / "control", session)
                         raise ValueError("App session revoked or time reserved for recovery")
                     if stage == "cleanup_verified" and fault == "array-secondary":
                         printing.record_pickup(owner.conn, session, "cleanup_failed", guard, reason="Grip uncertain")
                         raise ValueError("Grip uncertain")
-                    if stage == "parked" and fault == "array-interrupted":
+                    if stage == "parked" and fault in recoverable:
                         control._require_rack_clear(owner.conn)
-                        raise ValueError(contract.IMAGER_TIMEOUT)
+                        raise ValueError(recoverable[fault])
                     if stage in ("printed", "returned") and calibration:
                         with pytest.raises(control.HilMachineBusy, match="clearance"):
                             control._require_rack_clear(owner.conn)
@@ -442,7 +539,8 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
             pilot.worker["session_grant"]({**pilot.last_request, "attended_confirmation": contract.ATTENDED_PRINT})
         with pytest.raises(ValueError, match="session grant"):
             pilot.worker["session_grant"]({**pilot.last_request, key: str(uuid4())})
-        if stranded or fault in ("pickup-crash", "pickup-expired", "pickup-revoked", "calibration-no-park", "calibration-no-measurement", "array-incomplete", "array-secondary"):
+        if stranded or fault in ("pickup-crash", "pickup-expired", "pickup-revoked", "calibration-no-park",
+                                  "calibration-no-measurement", "array-incomplete", "array-secondary", "array-uncertain"):
             assert gates == [fixture] and "leave" not in bench[0] and pilot.dispatched == [pilot.candidate]
             expected = {"pickup-crash": "held", "calibration-no-park": "returned", "array-secondary": "cleanup_failed",
                         "calibration-no-measurement": "held", "array-incomplete": "calibrated"}.get(fault, "failed")
@@ -450,13 +548,32 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
             assert control.hil_lookup(pilot.root / "control", session)["state"] == "recovery-required"
             with pytest.raises(control.HilMachineBusy, match="clearance"):
                 control.hil_require_idle(pilot.root / "control")
+            if fault == "array-uncertain":
+                assert trial["status"] == "failed" and "water96" not in trial
+                assert trial["steps"][-1]["guard"]["writes"]["DISPENSE"] == 1
+                assert "credits" not in trial["steps"][-1]
+                diagnostic = trial["diagnostic"]
+                assert diagnostic["primary_failure"] == "Transport lost during first well"
+                assert diagnostic["operation"] == "array" and diagnostic["last_proven_step"] == "calibrated"
+                assert diagnostic["rack_hold"] == "unresolved" and diagnostic["cleanup"] == "unverified"
+            if fault == "array-secondary":
+                diagnostic = trial["diagnostic"]
+                assert diagnostic["primary_failure"] == contract.IMAGER_TIMEOUT
+                assert diagnostic["rack_hold"] == "unresolved" and diagnostic["cleanup"] == "failed"
+                assert diagnostic["cleanup_failure"] == "Grip uncertain"
             if stranded:
                 _recover_stranded_array(pilot, bench, monkeypatch, receipt, result, expiry, fault)
             return
-        if fault == "array-interrupted":
+        if fault in recoverable:
             assert trial["status"] == remote["status"] == "failed"
-            assert trial["error"] == contract.IMAGER_TIMEOUT and "water96" not in trial
-            assert [row["stage"] for row in trial["steps"]] == contract.INTERRUPTED_STEPS
+            assert trial["error"] == recoverable[fault] and "water96" not in trial
+            expected = contract.PREFLIGHT_STEPS if fault == "array-preflight" else contract.INTERRUPTED_STEPS
+            assert [row["stage"] for row in trial["steps"]] == expected
+            diagnostic = trial["diagnostic"]
+            assert diagnostic["primary_failure"] == recoverable[fault]
+            assert diagnostic["operation"] == ("array" if fault == "array-preflight" else "calibration")
+            assert diagnostic["last_proven_step"] == diagnostic["cleanup"] == "parked"
+            assert diagnostic["rack_hold"] == "cleared"
         elif fault == "pickup-refused":
             assert trial["steps"][-1]["reason"] == "Partial frame" and trial["status"] == "failed"
         elif fault == "array-bad-replay":
