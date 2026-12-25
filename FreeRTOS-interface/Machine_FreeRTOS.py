@@ -2106,8 +2106,11 @@ class DropletCamera(QObject):
             finally:
                 if ejection_triggered and not ejection_acknowledged:
                     if guard is not None:
+                        # The worker may have been superseded during failure reporting.
+                        current = (edge_timed_out and backend is self._get_current_capture_backend()
+                                   and generation is not None and generation == self._capture_generation)
                         self._pickup_trigger_failed(
-                            (request_id, requested_droplet_count, transport_epoch), edge_timed_out)
+                            (request_id, requested_droplet_count, transport_epoch), current)
                     self._emit_imaging_ejection_event(
                         ImagingEjectionLifecycle.UNCERTAIN,
                         transport_epoch=transport_epoch,
@@ -3457,7 +3460,38 @@ class _PickupGuard:
         self.recovery_park = None
         self._failure_lock = threading.Lock()
         self.calibration_stopped = False
-        self.deregulated = False
+        self.cleanup_frontier = None
+        self.cleanup_reports = {}
+
+    def observe_cleanup(self, data, reader, frontier, now_ns):
+        """Pair the depth and position reports only at the same idle retirement."""
+        if self.recovery == "available":
+            return
+        if self.recovery != "cleanup" and (data.get("print_active") or data.get("refuel_active")):
+            return self.refuse("regulation resumed during recovery")
+        reports = self.cleanup_reports
+        if self.cleanup_frontier != frontier:
+            reports.clear()
+            self.cleanup_frontier = frontier
+        received = data.get("__host_rx_monotonic_ns")
+        if (not isinstance(reader, SerialReader) or data.get("__host_rx_generation") != reader.generation
+                or type(received) is not int or not self.failed_at_ns < received <= now_ns
+                or received < max(reports.values(), default=0)
+                or data.get("Transport_paused") != 0 or data.get("Pause_watermark_reached") != 0
+                or data.get("Pause_after_seq32") != 0
+                or any(type(data.get(k)) is not int or data[k] != frontier for k in
+                       ("Current_command", "Last_completed", "Last_retired", "Last_accepted"))):
+            reports.clear()
+        elif "cmd_depth" in data:
+            if regulator_queue_empty(data) and "print_active" not in data and "refuel_active" not in data:
+                reports["depth"] = received
+            else:
+                reports.clear()
+        elif (all(type(data.get(k)) is int for k in "XYZ")
+              and data.get("print_active") == data.get("refuel_active") == 0):
+            reports["off"] = received
+        else:
+            reports.clear()
 
     def trigger_failed(self, capture, edge_timed_out):
         # This is the only recovery entry. It runs on the camera worker after
@@ -5295,9 +5329,18 @@ class Machine(QObject):
             return False
         if guard.must_stop() or not guard.recovery_trusted():
             return guard.refuse("recovery session changed")
-        return (self.rack_idle() and self._idle_dispense_at_ns > guard.failed_at_ns
-                and not self.droplet_camera._capture_worker_active.is_set()
-                and (guard.recovery == "available" or guard.deregulated))
+        if (not self.rack_idle() or self._idle_dispense_at_ns <= guard.failed_at_ns
+                or self.droplet_camera._capture_worker_active.is_set()):
+            return False
+        if guard.recovery == "available":
+            return True
+        if guard.cleanup_frontier != self._idle_dispense_frontier or len(guard.cleanup_reports) != 2:
+            return False
+        state = self.reader.receive_snapshot()
+        oldest = min(guard.cleanup_reports.values())
+        return (self._reader_dispatch_ready(require_empty_buffer=True, snapshot=state)
+                and (state["last_rejection_ns"] or 0) < oldest
+                and 0 <= time.monotonic_ns() - oldest < self._mcu_response_timeout_ms * 1_000_000)
 
     def begin_pickup_cleanup(self):
         guard = self._pickup_guard
@@ -8844,17 +8887,14 @@ class Machine(QObject):
                 self._tx_paused = True
                 release_after_status = False
             if self._transport_ready and self._regulator_session:
+                if self._pickup_guard and self._pickup_guard.recovery:
+                    self._pickup_guard.observe_cleanup(
+                        data, self.reader, self.command_queue.command_number, observed_monotonic_ns)
                 if "cmd_depth" in data:
                     settled = (self._has_reconnect_gantry_status(data) and self._regulator_queue_empty(data)
                                and not data["Transport_paused"] and not self._awaiting_first_status_after_hello)
                     self._idle_dispense_frontier = data["Last_retired"] if settled else None
                     self._idle_dispense_at_ns = data.get("__host_rx_monotonic_ns") or observed_monotonic_ns
-                    if self._pickup_guard and self._pickup_guard.recovery:
-                        if (self._pickup_guard.recovery in ("unload", "park", "done")
-                                and (data.get("print_active") or data.get("refuel_active"))):
-                            self._pickup_guard.refuse("regulation resumed during recovery")
-                        self._pickup_guard.deregulated = (
-                            settled and data.get("print_active") == data.get("refuel_active") == 0)
                 elif (data.get("Transport_paused") or data.get("Pause_watermark_reached")
                       or any(data.get(key) != self._idle_dispense_frontier for key in (
                           "Current_command", "Last_accepted", "Last_retired"))):
