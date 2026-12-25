@@ -605,14 +605,23 @@ def _with_lowered_array_accels(context, restore_accels=None):
     return context
 
 
-@pytest.mark.parametrize("capable", [False, True])
-def test_physical_array_requires_receipt_support_and_durable_checkpoint(capable):
+@pytest.mark.parametrize(("capable", "eligibility", "reason"), [
+    (False, None, "Connect to matching firmware"),
+    (True, None, "Open a finalized plan"),
+    (True, {"status": "blocked_missing_checkpoint",
+            "reason": "This active plate is missing its execution checkpoint."},
+     "missing its execution checkpoint"),
+])
+def test_physical_array_requires_receipt_support_and_durable_checkpoint(capable, eligibility, reason):
     c = _make_controller(well_plate=FakeWellPlate([FakeWell("A1", 5)]),
                          printer_head=_make_printer_head())
     c.machine.supports_dispense_results = capable
     c.model.experiment_model.uses_durable_execution_checkpoint = lambda: False
+    c.model.experiment_model.get_execution_resume_eligibility = lambda: eligibility
     c.print_array()
-    assert c.error_occurred_signal.calls[-1][0] == "Print Array Unavailable"
+    (title, message), = c.error_occurred_signal.calls
+    assert title == "Print Array Unavailable"
+    assert reason in message
     assert not c.command_events and not c.print_droplets.called
 
 

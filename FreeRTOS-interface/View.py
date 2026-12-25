@@ -5,6 +5,7 @@ from OptimizationJobs import (
 )
 from FixedStock import format_fixed_stock_text, parse_fixed_stock_text
 from ExecutionRecoveryDialog import ExecutionRecoveryDialog
+from ExecutionRecovery import saved_dispense_guidance
 from regulator_recovery_bar import RegulatorRecoveryBar
 
 # Import your model & dataclasses
@@ -560,10 +561,15 @@ def _delivery_guidance(controller, experiment, eligibility):
         return ("Waiting for delivery verification. Keep this app and experiment open. "
                 "Complete normal recovery or disconnect and reconnect to the same controller. "
                 "Clear alone cannot verify the count.")
+    saved_guidance = saved_dispense_guidance(eligibility)
     if eligibility.get("review_dispense"):
+        if saved_guidance:
+            return f"Delivery review available. {saved_guidance}"
         return ("Delivery review available. Check the plate and head, then open Recovery and History "
                 "in Experiment Design. No count is credited until you approve.")
     if eligibility.get("status") in ("blocked_uncertain_checkpoint", "blocked_ambiguous_intent"):
+        if saved_guidance:
+            return f"Delivery unresolved. {saved_guidance}"
         return ("Delivery unresolved. Printing is blocked. Hold the plate and preserve the original "
                 "experiment folder. Do not repeat the dispense or guess a count.")
     return ""
@@ -11122,14 +11128,14 @@ class ExperimentDesignDialog(QDialog):
             return f"{guidance} Counts are historical. No further printing is available.", None
         if report["review_intent"]:
             blocker = self.main_window.controller.dispense_review_blocker()
-            guidance = "Delivery review available. " + eligibility["dispense_evidence"]
+            guidance = "Delivery review available. " + eligibility["dispense_evidence"] + " Earlier credits remain saved."
             if blocker:
                 return f"{guidance} {blocker} Reopen this review when ready.", None
             guidance += " Verify the plate and head before accepting counts. Cancel if delivery is suspect."
         elif not eligibility.get("can_activate_runtime"):
             delivery = _delivery_guidance(self.main_window.controller, self.model, eligibility)
             if delivery:
-                return f"{delivery} {eligibility.get('dispense_evidence', '')}".strip(), None
+                return delivery, None
             return f"{guidance} Keep the original files together for inspection.", None
         elif self._model_authoritative_runtime_is_active(self.model):
             return ("This plate is loaded. Verify the stock, head and calibration before continuing "
@@ -11197,6 +11203,10 @@ class ExperimentDesignDialog(QDialog):
             return "This experiment is ready to continue printing from its saved progress."
         if status == "repairable_checkpoint":
             return "The saved progress can be recovered when this experiment is loaded."
+        if status in {"blocked_uncertain_checkpoint", "blocked_ambiguous_intent"}:
+            guidance = saved_dispense_guidance(eligibility)
+            if guidance:
+                return guidance
         if status == "blocked_uncertain_checkpoint":
             return "The saved command boundary is uncertain. Keep the plate on hold. Printing is blocked."
         if status == "blocked_missing_checkpoint":
@@ -11210,11 +11220,6 @@ class ExperimentDesignDialog(QDialog):
                 "Printing is unavailable."
             )
         if status == "blocked_ambiguous_intent":
-            if eligibility.get("dispense_evidence"):
-                guidance = ("Complete machine recovery and homing before review."
-                            if eligibility.get("review_dispense")
-                            else "Delivery remains uncertain. Printing is blocked to prevent duplicate dispensing.")
-                return f"{eligibility['dispense_evidence']} {guidance}"
             return (
                 "The app cannot determine whether some droplets were printed. Printing "
                 "is unavailable to prevent duplicate dispensing."
@@ -11353,7 +11358,7 @@ class ExperimentDesignDialog(QDialog):
             return {
                 "state": "saved_execution", "action_text": "Review interrupted dispense",
                 "action_enabled": True, "plan_state": plan_state, "eligibility": dict(eligibility),
-                "banner_text": f"{delivery} {eligibility.get('dispense_evidence', '')}",
+                "banner_text": delivery,
             }
         can_activate = bool(eligibility.get("can_activate_runtime"))
         if can_activate:

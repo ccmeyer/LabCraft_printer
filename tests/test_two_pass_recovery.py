@@ -73,6 +73,13 @@ def test_verified_partial_second_pass_review_and_explicit_retry(
     ctrl = review_peer.controller
     held = snapshot(em)
     assert held == snapshot(run.experiment)
+    ctrl.print_array(evap_plate_dock_confirmed=True)
+    (title, reason), = ctrl.error_occurred_signal.calls
+    assert title == "Print Array Unavailable"
+    assert intent.well_id in reason and second.stock_id in reason and result.summary() in reason
+    assert "credits remain saved" in reason and "Printing is blocked" in reason
+    assert "homing" in reason and "Recovery and History" in reason
+    assert snapshot(em) == held and not review_peer.wire.writes
 
     def decide(approved):
         def confirm(candidate):
@@ -85,6 +92,10 @@ def test_verified_partial_second_pass_review_and_explicit_retry(
     assert snapshot(em) == held
     decide(True)
     saved_after_review = snapshot(em)
+    ctrl.print_array(evap_plate_dock_confirmed=True)
+    title, reason = ctrl.error_occurred_signal.calls[-1]
+    assert title == "Print Array Unavailable" and "Load Experiment" in reason
+    assert "saved progress" in reason
     with pytest.raises(RuntimeError):
         ctrl.review_interrupted_dispense(em, lambda _: pytest.fail("offered a duplicate review"))
     assert snapshot(em) == saved_after_review and not review_peer.wire.writes
@@ -169,8 +180,13 @@ def test_unverified_second_pass_stays_blocked_after_restart(
     peer.controller.print_array(evap_plate_dock_confirmed=True)
     peer.board.pump_send_queue()
     assert peer.wire.writes == writes and not peer.dispatches and not peer.credits
-    # The blocked bundle never reached the runtime projection.
     (title, reason), = errors[offset:]
-    assert title == "Print Array Unavailable" and "durable execution checkpoint" in reason
+    assert title == "Print Array Unavailable"
+    assert intent.well_id in reason and second.stock_id in reason
+    detail = "Conflicting dispense results" if mode == "conflict" else "No verified terminal result"
+    assert detail in reason
+    assert "credits remain saved" in reason and "Printing is blocked" in reason
+    assert "Hold the plate" in reason and "preserve the original experiment folder" in reason
+    assert "Recovery and History" in reason
     _, reopened = _open(experiment_model_factory, em)
     assert snapshot(reopened) == held
