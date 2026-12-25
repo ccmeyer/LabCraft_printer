@@ -273,6 +273,8 @@ def stop_sweep(t):
 
 @pytest.mark.parametrize("at_imager", [True], indirect=True)
 def test_imager_uncertain_high_write_is_fenced(at_imager):
+    from tools.hil_pilot_contract import check_pickup
+
     t = at_imager
     trigger = start_capture(t)
     b = t.b
@@ -298,6 +300,11 @@ def test_imager_uncertain_high_write_is_fenced(at_imager):
     assert events[-1].lifecycle == mfr.ImagingEjectionLifecycle.UNCERTAIN
     assert not any(event.lifecycle == mfr.ImagingEjectionLifecycle.ACKNOWLEDGED for event in events)
     assert guard["failure"] and not guard.get("recovery")
+    # The closed-session inspection path first verifies this exact prefix.
+    # A GPIO exception must never look like a legacy timeout without a recovery flag.
+    steps = t.rows + [dict(stage="failed", guard=guard, reason=guard["failure"])]
+    with pytest.raises(ValueError, match="Unrecognized Water96 recovery boundary"):
+        check_pickup(steps, calibration=True, printing=True, complete=False)
     assert not b.capture_droplet_image(capture_request_id=4, capture_context=result["capture_context"])
     with pytest.raises(RuntimeError):
         trigger()

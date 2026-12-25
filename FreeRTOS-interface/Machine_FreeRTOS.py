@@ -3639,7 +3639,11 @@ class _PickupGuard:
                         and tuple(self.remaining) == ("array", "unload", "park")
                         and all(self.writes.get(op, 0) == self.writes.get(close, 0) + 1
                                 for close, op in self.shutdown.items()))
-            self.failure = self.failure or "Water96 pickup stopped: unacknowledged imager trigger"
+            # Only an observed timeout on the current backend can match the
+            # historical timeout receipt used for closed-session inspection.
+            self.failure = self.failure or (
+                "Water96 pickup stopped: unacknowledged imager trigger" if edge_timed_out else
+                "Water96 pickup stopped: GPIO or capture fault with unacknowledged imager trigger")
             self.failed_at_ns = time.monotonic_ns()
             if eligible:
                 self.camera_identity = camera_identity
