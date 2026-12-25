@@ -558,9 +558,13 @@ def _delivery_guidance(controller, experiment, eligibility):
     """Describe the selected plate. A separate editor draft owns no live proof."""
     if (experiment is getattr(getattr(controller, "model", None), "experiment_model", None)
             and _verification_pending(controller)):
-        return ("Waiting for delivery verification. Keep this app and experiment open. "
-                "Complete normal recovery or disconnect and reconnect to the same controller. "
-                "Clear alone cannot verify the count.")
+        guidance = (
+            "Waiting for delivery verification. Keep this app and experiment open. "
+            "Complete normal recovery or disconnect and reconnect to the same controller. "
+            "Clear alone cannot verify the count."
+        )
+        evidence = eligibility.get("dispense_evidence")
+        return f"{guidance} {evidence}" if evidence else guidance
     saved_guidance = saved_dispense_guidance(eligibility)
     if eligibility.get("review_dispense"):
         if saved_guidance:

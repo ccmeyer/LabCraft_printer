@@ -191,10 +191,14 @@ def _editor(trial, window):
     editor = ExperimentDesignDialog(trial.em, window)
     editor._auto_timer.stop()
     editor.auto_update_chk.setChecked(False)
-    assert "Waiting for delivery verification" in editor.lifecycle_banner.text()
+    evidence = trial.em.get_execution_resume_eligibility()["dispense_evidence"]
+    assert f"{trial.wid} / {trial.sid}" in evidence and "6 print" in evidence
     assert not editor.finish_btn.isEnabled()
     guidance, action = editor._recovery_options(trial.em.execution_recovery_report())
-    assert "Waiting" in guidance and not action
+    assert action is None
+    for message in (editor.lifecycle_banner.text(), guidance):
+        assert message.startswith("Waiting for delivery verification.")
+        assert message.count(evidence) == 1
     return editor
 
 
