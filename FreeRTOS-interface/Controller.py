@@ -192,6 +192,22 @@ class AppRollbackCheckWorker(QtCore.QObject):
         self.finished.emit(result)
 
 
+@dataclass
+class _PendingArrayStart:
+    board: object
+    guard: object
+    array: object
+    head: object
+    epoch: int
+    dock_reasons: list
+    generation: int
+    rejection_ns: int | None
+    idle_ns: int
+    started: float
+    deadline: float
+    blocker: str
+
+
 class Controller(QObject):
     """Controller class for the application."""
     CALIBRATION_GRIPPER_SETTLE_MS = 3000
@@ -1581,6 +1597,7 @@ class Controller(QObject):
 
     def disconnect_machine(self):
         """Disconnect from the machine."""
+        self.cancel_pending_array_start()
         runtime_context = getattr(
             self,
             "runtime_context",
@@ -3672,6 +3689,7 @@ class Controller(QObject):
 
     def pause_commands(self):
         """Pause the machine."""
+        self.cancel_pending_array_start()
         sent = self.machine.pause_commands()
         if sent is False:
             return False
@@ -3726,6 +3744,7 @@ class Controller(QObject):
         intentionally fail-closed. Internal safety and recovery clears use
         separately classified Controller paths below.
         """
+        self.cancel_pending_array_start()
         if not bool(confirmed):
             return self._reject_queue_clear(
                 "unclassified_clear_request",
@@ -4450,6 +4469,7 @@ class Controller(QObject):
 
     def _interrupt_array_after_machine_disconnect(self):
         """Retire active array state, reconciling only proven simulator cancels."""
+        self.cancel_pending_array_start()
 
         previous_state = self.get_array_run_state()
         if previous_state not in {"running", "stop_requested"}:
@@ -11965,8 +11985,98 @@ class Controller(QObject):
             + (" Position is uncertain. Home the motors before printing." if moved else ""),
         )
 
+    _pending_array_start = None
+    _start_wait_count = 0
+    _start_elapsed_ms = 0.0
+
+    def array_start_pending(self):
+        return self._pending_array_start is not None
+
+    def array_start_wait_stats(self):
+        return dict(wait_count=self._start_wait_count, elapsed_ms=self._start_elapsed_ms)
+
+    def cancel_pending_array_start(self):
+        pending = self._pending_array_start
+        if pending is None:
+            return False
+        self._pending_array_start = None
+        self._start_elapsed_ms = (self._monotonic_fn() - pending.started) * 1000
+        pending.guard.refuse("Start cancelled")
+        return True
+
+    def advance_pending_array_start(self):
+        """Only the attended driver advances its one consumed click, once per Qt turn."""
+        pending = self._pending_array_start
+        if pending is None:
+            return
+        self._pending_array_start = None
+        guard = pending.guard
+        self._start_elapsed_ms = (self._monotonic_fn() - pending.started) * 1000
+        if (self.machine is not pending.board or self.machine._pickup_guard is not guard
+                or guard.starting or guard.array is not pending.array or not guard.start_attempted
+                or guard.start_refusal or self.machine.supports_dispense_results is not True
+                or self.model.rack_model.get_gripper_printer_head() is not pending.head
+                or self.model.machine_model.get_motion_trust_epoch() != pending.epoch
+                or self.get_evap_plate_dock_check_context("start")["reasons"] != pending.dock_reasons):
+            return guard.refuse("Start approval changed")
+        guard.starting = True
+        try:
+            self._print_array(pending, evap_plate_dock_confirmed=True)
+        finally:
+            guard.starting = False
+
+    def _wait_for_start_update(self, guard, pending, ready):
+        board = self.machine
+        mm = self.model.machine_model
+        state = board._start_reader_snapshot
+        now = self._monotonic_fn()
+        if pending and now >= pending.deadline:
+            self._last_array_recovery_blocker = "Start timeout: " + pending.blocker
+            return False
+        if (not state or not guard.start_attempted or guard.start_refusal or self._array_context
+                or not guard.array.capture.unstarted or guard.array.capture.controller is not self
+                or board.command_queue.command_number != guard.start_number
+                or mm.get_current_position_dict_capital() != guard.start_position or mm.gripper_open
+                or not mm.regulating_print_pressure or not mm.regulating_refuel_pressure
+                or self.get_array_run_state() != "idle"):
+            return False
+        if pending is None:
+            pending = _PendingArrayStart(
+                board, guard, guard.array, self.model.rack_model.get_gripper_printer_head(),
+                mm.get_motion_trust_epoch(), self.get_evap_plate_dock_check_context("start")["reasons"],
+                state["generation"], state["last_rejection_ns"], board._idle_dispense_at_ns,
+                now, now + board._mcu_response_timeout_ms / 1000, self._last_array_recovery_blocker,
+            )
+        elif (pending.generation != state["generation"] or pending.rejection_ns != state["last_rejection_ns"]):
+            return False
+        elif ready and board._idle_dispense_at_ns > pending.idle_ns:
+            return None  # New idle status and every reader callback accounted for.
+        self._pending_array_start = pending
+        self._start_wait_count += 1
+        return True
+
     def print_array(
         self,
+        *,
+        imaging_calibration_override=False,
+        settings_mismatch_override=False,
+        evap_plate_dock_confirmed=False,
+        manual_refuel_check_bypass=False,
+    ):
+        if self.array_start_pending():
+            return
+        self._start_wait_count = 0
+        self._start_elapsed_ms = 0.0
+        return self._print_array(
+            None, imaging_calibration_override=imaging_calibration_override,
+            settings_mismatch_override=settings_mismatch_override,
+            evap_plate_dock_confirmed=evap_plate_dock_confirmed,
+            manual_refuel_check_bypass=manual_refuel_check_bypass,
+        )
+
+    def _print_array(
+        self,
+        pending,
         *,
         imaging_calibration_override=False,
         settings_mismatch_override=False,
@@ -12024,7 +12134,18 @@ class Controller(QObject):
             except RuntimeError as exc:
                 self.error_occurred_signal.emit("Print Array Unavailable", str(exc))
                 return
-        if capability is True and not self._array_recovery_boundary():
+        if guard is not None:
+            self.machine._start_reader_snapshot = None
+        ready = capability is not True or bool(self._array_recovery_boundary())
+        if (guard is not None and (pending or not ready) and evap_plate_dock_confirmed
+                and not (imaging_calibration_override or settings_mismatch_override or manual_refuel_check_bypass)):
+            wait = self._wait_for_start_update(guard, pending, ready)
+            if wait:
+                return
+            if wait is False:
+                ready = False
+                self._last_array_recovery_blocker = self._last_array_recovery_blocker or "Start evidence changed"
+        if not ready:
             if (guard is not None and guard.starting
                     and self.machine.pickup_start_refused(self, self._last_array_recovery_blocker) is True):
                 return

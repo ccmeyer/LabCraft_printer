@@ -8388,6 +8388,7 @@ class Machine(QObject):
 
     def array_recovery_boundary(self):
         """Return a session-bound idle frontier, never a proof of delivered pulses."""
+        self._start_reader_snapshot = None
         self._last_array_recovery_blocker = self._array_recovery_blocker()
         if self._last_array_recovery_blocker:
             return None
@@ -8429,6 +8430,16 @@ class Machine(QObject):
             return "idle_frontier_mismatch"
         if time.monotonic_ns() - self._idle_dispense_at_ns >= self._mcu_response_timeout_ms * 1_000_000:
             return "idle_frontier_stale"
+        # Preserve the exact observation behind a supervised Start decision.
+        # A second sample can miss a fragment, or hide a failed delivery.
+        if self._pickup_guard and self._pickup_guard.starting and isinstance(self.reader, SerialReader):
+            state = self.reader.receive_snapshot()
+            stamp = state["monotonic_ns"]
+            if (self.reader.ser is self.ser and not state["stopped"] and not state["delivery_failed"]
+                    and stamp is not None and 0 <= time.monotonic_ns() - stamp < self._mcu_response_timeout_ms * 1_000_000
+                    and (state["last_rejection_ns"] or 0) < self._idle_dispense_at_ns):
+                self._start_reader_snapshot = state
+            return self._reader_dispatch_blocker(require_empty_buffer=True, snapshot=state)
         return self._reader_dispatch_blocker(require_empty_buffer=True)
 
     def _dispense_drain_ready(self, cmd):

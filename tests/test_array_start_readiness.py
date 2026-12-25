@@ -44,3 +44,101 @@ def test_guard_witness_only_suppresses_handled_refusal(launch, monkeypatch, bloc
     witness.assert_called_once_with(ctrl, blocker)
     assert bool(ctrl.error_occurred_signal.calls) is not accepted
     assert writes(ctrl) == before and not board.command_queue.queue
+
+
+def install_start_guard(ctrl):
+    board = ctrl.machine
+    guard = board._pickup_guard = Mock(
+        active="array", recovery=None, starting=True, start_attempted=True, start_refusal=None,
+        start_number=board.command_queue.command_number, frames={},
+        start_position=ctrl.model.machine_model.get_current_position_dict_capital(),
+    )
+    guard.array.capture.controller = ctrl
+    guard.array.moving = False
+    guard.live.return_value = guard.array.before_start.return_value = True
+    return guard
+
+
+@pytest.fixture
+def split_start(launch):
+    from hil_6f_receipts import Port, status
+
+    ctrl = launch
+    board = ctrl.machine
+    board.ser = Port()
+    reader = board.reader = SerialReader(board.ser)
+    wire = status(40)
+
+    def feed(data):
+        board.ser.append_inbound(data)
+        for _, frame in reader._read_batch():
+            board.update_status(frame)
+
+    feed(wire)
+    guard = install_start_guard(ctrl)
+    assert ctrl._array_recovery_boundary()
+    feed(wire[:2])
+    ctrl.print_array(evap_plate_dock_confirmed=True)
+    guard.starting = False
+    assert not board.pickup_start_rejected() and not board.command_queue.queue
+    assert ctrl.array_start_pending()
+    return ctrl, feed, wire
+
+
+def test_split_status_defers_one_approved_start(split_start):
+    ctrl, feed, wire = split_start
+    ctrl.print_array(evap_plate_dock_confirmed=True)
+    ctrl.advance_pending_array_start()
+    assert ctrl.array_start_pending() and not writes(ctrl)
+    feed(wire[2:])
+    ctrl.advance_pending_array_start()
+    assert not ctrl.array_start_pending()
+    ctrl.advance_pending_array_start()
+    assert [c.command_type for c in ctrl.machine.command_queue.queue].count("CLOSE_GRIPPER") == 1
+    assert ctrl.array_start_wait_stats()["wait_count"] == 2
+
+
+@pytest.mark.parametrize("change", [
+    "cancel", "timeout", "reader", "crc", "stopped", "authorization", "plan", "gripper", "fault", "dock",
+])
+def test_deferred_start_cannot_dispatch_after_change(split_start, change):
+    ctrl, feed, wire = split_start
+    board = ctrl.machine
+    guard = board._pickup_guard
+    if change == "crc":
+        feed(wire[2:-1] + bytes([wire[-1] ^ 1]))
+        feed(wire)
+    else:
+        feed(wire[2:])
+    if change == "cancel":
+        assert ctrl.cancel_pending_array_start()
+    elif change == "timeout":
+        now = ctrl._monotonic_fn()
+        ctrl._monotonic_fn = lambda: now + board._mcu_response_timeout_ms / 1000
+    elif change == "reader":
+        board.reader = SerialReader(board.ser)
+        frame = _terminal(seq=40, completed=40)
+        board.reader.stamp_frame(frame, "status")
+        board.update_status(frame)
+    elif change == "stopped":
+        board.reader._receive_state["stopped"] = True
+    elif change == "authorization":
+        guard.live.return_value = False
+    elif change == "plan":
+        guard.array.before_start.return_value = False
+    elif change == "gripper":
+        ctrl.model.machine_model.gripper_open = True
+    elif change == "fault":
+        board._transport_fault_report = {"requires_disconnect": True}
+    elif change == "dock":
+        ctrl.get_evap_plate_dock_check_context = lambda *a, **kw: {"reasons": ["machine_disconnect"]}
+    ctrl.advance_pending_array_start()
+    assert not ctrl.array_start_pending()
+    if change in ("cancel", "authorization", "plan", "dock"):
+        guard.refuse.assert_called_once()
+    else:
+        assert board.pickup_start_rejected()
+    if change == "timeout":
+        assert "timeout" in guard.start_refusal["blocker"]
+    ctrl.advance_pending_array_start()
+    assert not writes(ctrl) and not board.command_queue.queue
