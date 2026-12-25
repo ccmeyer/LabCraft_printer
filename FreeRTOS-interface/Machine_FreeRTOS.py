@@ -797,6 +797,7 @@ class DropletCamera(QObject):
                 "dual_stream_lores_failed",
                 request_id=active_request_id,
                 generation=generation,
+                from_grabber=True,
                 error=error_text,
                 fallback_reason="dual_stream_lores_failed",
             )
@@ -1406,8 +1407,9 @@ class DropletCamera(QObject):
             if str(phase) != "capture_phase_signal_error":
                 print(f"[Camera] capture phase signal failed phase={phase}: {exc}")
 
-    def _set_capture_failure_result(self, reason: str, *, request_id=None, generation=None, error=None, **extra):
-        self._note_pickup_result(request_id, generation, reason)
+    def _set_capture_failure_result(self, reason: str, *, request_id=None, generation=None, error=None,
+                                    from_grabber=False, **extra):
+        self._note_pickup_result(request_id, generation, reason, from_grabber=from_grabber)
         with self._cv:
             self._cap_active = False
             self._cap_result = {
@@ -1797,7 +1799,7 @@ class DropletCamera(QObject):
             if isinstance(selection_metadata, dict):
                 result.update(selection_metadata)
         self._cap_result = result
-        self._note_pickup_result(result["request_id"], result["generation"], reason)
+        self._note_pickup_result(result["request_id"], result["generation"], reason, from_grabber=True)
         self._cap_done.set()
         # print(f"[Chosen] mean={mean:.1f} reason={reason} "
         #       f"Exp(us)={md.get('ExposureTime') if md else None} "
@@ -1866,16 +1868,22 @@ class DropletCamera(QObject):
             # or the established capture result path.
             logger.exception("Failed to emit imaging ejection lifecycle event")
 
-    def _note_pickup_result(self, request_id, generation, reason, *, pending_only=False):
-        # A stale worker must never finish a newer request's observation.
+    def _note_pickup_result(self, request_id, generation, reason, *, pending_only=False, from_grabber=False):
         attempts = getattr(self, "_pickup_attempts", None)
         if not attempts:
             return
-        row = attempts[-1]
-        if (row["generation"] == generation and row["request_id"] == _attempt_value(request_id)
+        # Retries reuse the request and generation. The grabber owns the arm
+        # it received, even while the next trigger is already in progress.
+        row = getattr(self, "_armed_pickup_attempt", None) if from_grabber else attempts[-1]
+        if (row and row["generation"] == generation and row["request_id"] == _attempt_value(request_id)
                 and (not pending_only or row["reason"] == "pending")):
-            key = "frame_reason" if row["ack_consumed_ns"] is not None else "reason"
-            row[key] = reason[:64] if type(reason) is str else "unknown"
+            reason = reason[:64] if type(reason) is str else "unknown"
+            if from_grabber:
+                # A timeout recorded by the waiting worker always wins.
+                row.setdefault("frame_reason", reason)
+            else:
+                key = "frame_reason" if row["ack_consumed_ns"] is not None else "reason"
+                row[key] = reason
 
     def capture_non_blocking(
         self,
@@ -1908,7 +1916,7 @@ class DropletCamera(QObject):
                 requested_droplet_count=_attempt_value(requested_droplet_count), started_ns=phase_started_ns,
                 trigger_high_ns=None, trigger_low_ns=None, ack_seen_ns=None, ack_consumed_ns=None,
                 edge_wait_started_ns=None, edge_wait_ended_ns=None,
-                ack_level=None, drained_edges=0, reason="pending", frame_reason=None,
+                ack_level=None, drained_edges=0, reason="pending",
             )
             if queued.get("request_id") == attempt["request_id"]:
                 attempt.update(queued)
@@ -2230,6 +2238,7 @@ class DropletCamera(QObject):
             threshold = min(threshold, 150.0)
 
             self._cap_id         += 1
+            self._armed_pickup_attempt = attempt
             self._cap_active      = True
             self._cap_arm_ns      = arm_ns
             self._cap_deadline    = time.monotonic() + timeout_s
@@ -5379,7 +5388,7 @@ class Machine(QObject):
     def pickup_imager_diagnostic(self):
         """Snapshot recent GPIO attempts without taking a camera or guard lock."""
         recent = tuple(getattr(self, "_pickup_attempts", ()))
-        return {"attempts": [row.copy() for row in recent]} if recent else {}
+        return {"attempts": [{"frame_reason": None, **row} for row in recent]} if recent else {}
 
     def pickup_click(self, action, click):
         guard = self._pickup_guard

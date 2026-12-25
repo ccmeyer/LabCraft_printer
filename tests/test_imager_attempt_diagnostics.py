@@ -190,6 +190,49 @@ def test_frame_timeout_preserves_ack_and_attempt_number(at_imager):
     assert camera._trig_line.values == [1, 0, 1, 0]
 
 
+@pytest.mark.parametrize("late_phase", ["retrying", "drain_start", "edge_consume_done"])
+def test_late_frame_cannot_rewrite_timeout_or_complete_next_attempt(at_imager, late_phase):
+    b = at_imager.b
+    start_capture(at_imager)
+    camera = b.droplet_camera
+    camera._cap_emit_rotate = False
+    camera._capture_backend.edge_line.event_wait = lambda timeout: bool(timeout)
+    waits, observed = [], []
+    log_phase = camera._log_capture_phase
+
+    def complete(reason):
+        with camera._cv:
+            camera._complete_capture_locked(camera.latest_frame, {}, 88.0, reason)
+
+    def deliver_late(phase, **kwargs):
+        if phase == late_phase and len(waits) == 1:
+            complete("fallback")
+            observed.append(b.pickup_imager_diagnostic()["attempts"])
+        return log_phase(phase, **kwargs)
+
+    def wait(timeout):
+        waits.append(timeout)
+        if len(waits) == 1:
+            return False
+        complete("threshold")
+        return True
+
+    camera._log_capture_phase = deliver_late
+    camera._cap_done.wait = wait
+    result = camera.capture_with_retry_sync(
+        attempts=2, small_sleep_between=0, request_id=3, generation=camera._capture_generation,
+        requested_droplet_count=1, transport_epoch=b._transport_epoch)
+    assert result["status"] == "success"
+    during_retry, = observed
+    assert during_retry[0]["frame_reason"] == "attempt_timeout"
+    if late_phase != "retrying":
+        assert during_retry[1]["frame_reason"] is None
+        assert during_retry[1]["reason"] != "fallback"
+    rows = b.pickup_imager_diagnostic()["attempts"]
+    assert [row["frame_reason"] for row in rows] == ["attempt_timeout", "threshold"]
+    assert camera._trig_line.values == [1, 0, 1, 0]
+
+
 def test_ordinary_camera_has_no_pickup_history(rig):
     camera = rig.b.droplet_camera = _make_async_camera()
     camera._capture_backend.edge_line = _EdgeNeverReady()
