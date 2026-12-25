@@ -168,7 +168,11 @@ def interrupted_events(*, legacy=False, reason=contract.IMAGER_TIMEOUT):
             break
     fields = assignment
     writes = guard["writes"].copy()
-    pairs = contract.CALIBRATION_PAIRS[2:] if preflight else contract.CALIBRATION_PAIRS
+    pairs = (("REGULATE_PRESSURE_P", "DEREGULATE_PRESSURE_P"),
+             ("REGULATE_PRESSURE_R", "DEREGULATE_PRESSURE_R"))
+    if not preflight:
+        pairs = (("START_READ_CAMERA", "STOP_READ_CAMERA"),
+                 ("ENABLE_PRINT_PROFILE", "DISABLE_PRINT_PROFILE"), *pairs)
     guard = dict(guard, failure=reason)
     if not preflight:
         writes.update(SET_IMAGE_DROPLETS=26, ABSOLUTE_XY=5, CLOSE_GRIPPER=2)
@@ -262,6 +266,38 @@ def test_failed_preprint_step_only_allows_its_own_shutdown(reason, code):
             row["guard"]["calibration"]["droplets"] = 0
         with pytest.raises(ValueError, match="sweep counters"):
             contract.check_pickup(steps, calibration=True, printing=True, complete=False)
+
+
+@pytest.mark.parametrize("reason", [contract.IMAGER_TIMEOUT, NO_MEASUREMENT, PREFLIGHT])
+def test_preprint_failure_requires_its_actual_preceding_step(reason):
+    steps = [dict(stage=s, guard=g, **fields) for s, g, fields in interrupted_events(reason=reason)]
+    failed = next(i for i, row in enumerate(steps) if row["stage"] == "failed")
+    prefix = steps[:failed + 1]
+    contract.check_pickup(prefix, calibration=True, printing=True, complete=False)
+    # Same number of rows and identical failure evidence, different boundary.
+    prefix[-2]["stage"] = "held" if reason == PREFLIGHT else "calibrated"
+    with pytest.raises(ValueError, match="recovery boundary"):
+        contract.check_pickup(prefix, calibration=True, printing=True, complete=False)
+
+
+@pytest.mark.parametrize("reason", [contract.IMAGER_TIMEOUT, NO_MEASUREMENT, PREFLIGHT])
+def test_cleanup_failure_cannot_be_followed_by_a_verified_return(reason):
+    steps = [dict(stage=s, guard=g, **fields) for s, g, fields in interrupted_events(reason=reason)]
+    request = next(i for i, row in enumerate(steps) if row["stage"] == "return_requested")
+    steps.insert(request, dict(stage="cleanup_failed", reason="Lost grip", guard=steps[request]["guard"]))
+    with pytest.raises(ValueError, match="pickup decision"):
+        contract.check_pickup(steps, calibration=True, printing=True, complete=False)
+
+
+def test_original_timeout_without_return_permission_is_terminal():
+    original = [dict(stage=s, guard=g, **fields) for s, g, fields in interrupted_events(legacy=True)]
+    resumed = [dict(stage=s, guard=g, **fields) for s, g, fields in interrupted_events()]
+    contract.check_pickup(original, calibration=True, printing=True, complete=False)
+    with pytest.raises(ValueError, match="authorization"):
+        contract.check_pickup(original + resumed[len(original):], calibration=True, printing=True, complete=False)
+    original[-1]["reason_code"] = None
+    with pytest.raises(ValueError, match="recovery boundary"):
+        contract.check_pickup(original, calibration=True, printing=True, complete=False)
 
 
 @pytest.mark.parametrize("fault", ["absent", "no run", "changed run", "empty", "duplicate", "bad pressure", "no reason", "mixed"])
