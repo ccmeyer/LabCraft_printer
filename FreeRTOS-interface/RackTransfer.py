@@ -370,12 +370,15 @@ class RackTransfer:
                     m._set_xy_motion_recovery_state("home_in_progress")
                 for cmd in self.commands:
                     self.queue._emit_command_event(cmd, "queued")
+            # Pumping can open a synchronous gripper confirmation dialog.
+            if not self.homing:
+                c._emit_optional("rack_transfer_changed")
+                if self.failed or m._rack_transfer is not self:
+                    return False
             m.set_sequence_pause(False)
             m.send_next_command()
         except Exception as exc:
             self.abort(str(exc), stop=True)
-        if m._rack_transfer is self and not self.homing:
-            c._emit_optional("rack_transfer_changed")
         return not self.failed
 
     def bind(self, cmd):
