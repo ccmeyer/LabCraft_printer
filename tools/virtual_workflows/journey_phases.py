@@ -1057,11 +1057,12 @@ def resume_soft_stopped_array(
     runtime: JourneyRuntime,
     *,
     milestone_name: str = "resumed",
+    confirm_dock: bool = False,
 ) -> Mapping[str, Any]:
     """Resume an already validated paused boundary through the normal UI."""
 
     context = runtime.context
-    resume = resume_array_via_ui(context)
+    resume = resume_array_via_ui(context, confirm_dock=confirm_dock)
     evidence = dict(resume.get("evidence") or {})
     runtime.observations["resume_evidence"] = evidence
     capture_milestone(
@@ -1753,7 +1754,7 @@ def run_authoritative_reload_resume_boundary(
     runtime.run_steps(machine_startup_steps())
     resume_head = prepare_persisted_head_for_resume(runtime, stock_spec)
     resume_soft_stopped_array(
-        runtime, milestone_name=soft_stop_spec.resumed_milestone
+        runtime, milestone_name=soft_stop_spec.resumed_milestone, confirm_dock=True
     )
     evidence = {
         "session_1_bundle": paused_bundle,

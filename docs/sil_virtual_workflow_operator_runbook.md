@@ -325,6 +325,28 @@ On interruption, inspect the last verified checkpoint and any rack hold.
 For raw receipt and reopened progress checks, use the separate
 [memory-only two-head rehearsal](../tools/qualification/hil/rehearsals.md#two-head-exchange).
 
+To rehearse a disconnect during the second pass and a fresh application
+session, run the following focused checks.
+
+```powershell
+.\tools\run_worktree_tests.ps1 -PytestArgs @('-q','--run-sil-lifecycle','tests/system/test_two_reagent_restart.py','tests/test_two_pass_review.py','tests/test_two_pass_recovery.py')
+```
+
+In `two_reagent_restart.json`, compare the completed commands separately
+for each session. The simulator confirms cancellation after 24 first-stock
+and six second-stock completions. The fresh simulator starts with an empty
+gripper and the heads available in the rack. The app restores the saved
+calibration and head identity. Declining the dock check must preserve the
+checkpoint. After explicit confirmation, only the 18 remaining second-stock
+wells may print. Verify return, Home Position and Disconnect.
+
+The memory-only peer tests cover a different outcome. A verified interruption
+after one of two pulse pairs allows [explicit review](print_recovery.md#review-an-interrupted-plate).
+Accepting the count starts no printing. A new print request must send just
+the remaining pair for that well. Missing or conflicting receipts leave the
+well unresolved and prevent a retry. Simulator cancellation never establishes
+the state of a physical head, rack or plate.
+
 The Milestone 9 closeout baseline at source commit `792a7b0` passed both
 complete matrices and exact replays, visible `10 -> 9` and `10 -> 11` cases
 and replays, lifecycle and host-regression suites and replays, and the default

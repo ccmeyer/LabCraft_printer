@@ -1495,7 +1495,7 @@ def disconnect_machine_via_ui(
     )
 
 
-def resume_array_via_ui(context: ScenarioContext) -> dict[str, Any]:
+def resume_array_via_ui(context: ScenarioContext, *, confirm_dock: bool = False) -> dict[str, Any]:
     """Resume a paused array through the normal Qt control."""
 
     def precondition():
@@ -1516,7 +1516,7 @@ def resume_array_via_ui(context: ScenarioContext) -> dict[str, Any]:
     def run() -> Mapping[str, Any]:
         from tools.virtual_workflows.page_drivers import ArrayDriver
 
-        return ArrayDriver(context).resume()
+        return ArrayDriver(context).resume(confirm_dock=confirm_dock)
 
     return execute_action(
         context,

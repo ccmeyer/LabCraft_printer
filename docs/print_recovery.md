@@ -108,7 +108,14 @@ When you select **Resume Print**, check the stock and recorded progress in
 only. A partly printed well still counts as one remaining well. Only its
 outstanding droplets count toward the remaining total. Choose **No** if the
 summary looks wrong. This leaves the queue and progress unchanged. **Yes**
-continues to the usual print checks, including any required dock confirmation.
+continues to the usual print checks.
+
+Loading saved progress for continuation requires a fresh **Evaporation Plate
+Dock Check**. Saved well counts cannot establish the plate position. Verify
+that the evaporation plate is seated in the dock and its travel area is clear.
+Choosing **No** leaves progress and the queue unchanged. The check remains
+required until a confirmed print starts. An ordinary Stop After Well and
+Resume in the same session does not add this check.
 
 **Export report…** writes a separate JSON snapshot with revision history,
 counts, pending commands, accepted reviews and calibration changes. Choose

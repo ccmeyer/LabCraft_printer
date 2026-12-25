@@ -61,6 +61,8 @@ def _completed_commands(lifecycle, *, canceled_sequences=()):
 
 @pytest.mark.sil_lifecycle
 def test_two_reagent_disconnect_close_reload_resume(qapp, tmp_path):
+    from PySide6.QtWidgets import QMessageBox
+
     name = "two-reagent-disconnect-restart"
     fixture, fixture_path = build_case_fixture(
         CALIBRATION_REQUANTIZATION_MATRIX_ID, TWO_REAGENT_ISOLATION_CASE.case_id,
@@ -237,10 +239,22 @@ def test_two_reagent_disconnect_close_reload_resume(qapp, tmp_path):
         array = ArrayDriver(context)
         dock = context.controller.get_evap_plate_dock_check_context(request_kind="resume")
         evidence["reopened_dock_check"] = dock
+        assert dock["required"] and "saved_execution_reload" in dock["reasons"]
+        before_decline = snapshot_directory(directory)
+        before_command = context.machine.command_queue.command_number
+        evidence["declined_dock"] = array.click_with_message_boxes(array.control, [
+            ("Resume Print Array", QMessageBox.Yes), ("Evaporation Plate Dock Check", QMessageBox.No),
+        ])
+        assert context.controller.get_array_run_state() == "resume_ready"
+        assert context.machine.command_queue.command_number == before_command
+        evidence["decline_files"] = compare_directories(before_decline, snapshot_directory(directory)).to_dict()
+        assert evidence["decline_files"]["checks"]["files_byte_identical"]
+        assert context.controller.get_evap_plate_dock_check_context("resume")["required"]
         evidence["resume"] = harness.run_action(
-            "array.resume_via_ui", lambda: array.resume(confirm_dock=dock["required"]),
+            "array.resume_via_ui", lambda: array.resume(confirm_dock=True),
             surface=InteractionSurface.UI,
         )["evidence"]
+        assert not context.controller.get_evap_plate_dock_check_context("resume")["required"]
         preview = evidence["resume"]["dialogs"][0]["text"]
         assert context.model.stock_solutions.get_formatted_from_stock_id(b, distinguish=True) in preview
         assert "6 of 24 wells complete" in preview and "36 droplets remaining" in preview

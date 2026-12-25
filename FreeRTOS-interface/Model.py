@@ -24865,6 +24865,13 @@ class Model(QObject):
             self.experiment_model.to_dict(),
         )
         self._rack_runtime_plan_id = bundle.plan.plan_id
+        # A saved checkpoint proves the remaining work, not that the previous
+        # session finished parking. Arm the normal launch check before signaling
+        # that this experiment is ready. Offline projections have no machine.
+        activated = self.experiment_model.get_authoritative_execution_bundle()
+        machine = getattr(self, "machine_model", None)
+        if machine is not None and activated.eligibility.can_resume_hardware:
+            machine.mark_evap_plate_dock_check_required("saved_execution_reload")
         self.record_experiment_audit_event(
             "authoritative_execution_activated",
             "Experiment loaded",

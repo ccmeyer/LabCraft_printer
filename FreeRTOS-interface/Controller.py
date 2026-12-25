@@ -11812,6 +11812,10 @@ class Controller(QObject):
             message_parts.append(
                 "The machine disconnected during the previous print array before parking was confirmed."
             )
+        if "saved_execution_reload" in reasons:
+            message_parts.append(
+                "Saved progress was loaded. The previous evaporation plate position is unknown."
+            )
         if required and not message_parts:
             message_parts.append(
                 "A previous operation left the evaporation plate position uncertain."

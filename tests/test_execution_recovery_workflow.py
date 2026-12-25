@@ -157,6 +157,8 @@ def _connect(editor, model):
     ctrl = editor.main_window.controller
     fake = _fake_controller(model)
     model.machine_model = fake.model.machine_model
+    model.machine_model.dock_reasons = set()
+    model.machine_model.mark_evap_plate_dock_check_required = model.machine_model.dock_reasons.add
     ctrl.machine = fake.machine
     for name in ("dispense_review_blocker", "_array_recovery_boundary", "review_interrupted_dispense"):
         setattr(ctrl, name, MethodType(getattr(Controller, name), ctrl))

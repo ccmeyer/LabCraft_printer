@@ -3323,7 +3323,7 @@ def run_virtual_print_array_scenario(
                     context.paint_filter = paint_filter
                     install_dialog_handler(
                         context,
-                        ("Resume Print Array",),
+                        ("Resume Print Array", "Evaporation Plate Dock Check"),
                     )
                     instrumentation = _install_instrumentation(
                         phases,

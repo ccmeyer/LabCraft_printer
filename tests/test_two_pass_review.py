@@ -74,6 +74,7 @@ def test_reopened_second_stock_review(
     decide(QMessageBox.Yes)
     assert not warnings and editor._apply_requested
     model.require_array_projection()
+    assert "saved_execution_reload" in model.machine_model.dock_reasons
     report = model.experiment_model.execution_recovery_report()
     decision, = report["decisions"]
     assert decision["intent"]["intent_id"] == pending.intent_id and decision["credited_total"] == 1

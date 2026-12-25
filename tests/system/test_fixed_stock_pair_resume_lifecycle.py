@@ -120,7 +120,7 @@ def test_fixed_pair_finalize_partial_print_close_reload_resume(qapp, tmp_path):
         prepare_persisted_head_for_resume(runtime, stock_spec)
         # Restaging a calibrated head must not consume or reset stock progress.
         verify_counts(capture_count_snapshot(runtime.context), saved)
-        resume_soft_stopped_array(runtime, milestone_name="reopened_resumed")
+        resume_soft_stopped_array(runtime, milestone_name="reopened_resumed", confirm_dock=True)
 
     try:
         harness.start()
