@@ -60,6 +60,23 @@ def _guard_array(monkeypatch, actions):
             return (123, 0)
 
         monkeypatch.setattr(s.controller, "_array_recovery_boundary", boundary)
+        # The simulated controller has no reader. Hold its approved call over a
+        # normal session tick, as the real decoder does in the transport tests.
+        start = s.controller.print_array
+        pending = []
+
+        def defer(**kwargs):
+            assert not pending and kwargs == {"evap_plate_dock_confirmed": True}
+            pending.append(kwargs)
+
+        def advance():
+            assert s.controller.get_array_run_state() == "idle" and array.progress() == 0
+            actions.append("start delivery")
+            start(**pending.pop())
+
+        monkeypatch.setattr(s.controller, "print_array", defer)
+        monkeypatch.setattr(s.controller, "array_start_pending", lambda: bool(pending))
+        monkeypatch.setattr(s.controller, "advance_pending_array_start", advance)
         s.must_stop.verify_array = verify
         s.machine, s.simulation = guard, False
         try:
@@ -174,7 +191,7 @@ def test_attended_water96_pass(rack_app, qtbot, experiment_model_factory, monkey
     records = dict(stages)
     if fault == "guarded":
         assert actions == [records["prepared"]["plan_id"], "preflight delivery", "start", "dock delivery",
-                           "pause", "pause requested", "pause applied",
+                           "start delivery", "pause", "pause requested", "pause applied",
                            "resume", "busy", "resume requested", "resume applied", "end", "verify", "verify"]
     elif fault:
         assert "failed" in records and "printed" not in records and not closed, stages[-1]

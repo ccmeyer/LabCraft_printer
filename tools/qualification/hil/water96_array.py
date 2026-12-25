@@ -1,5 +1,6 @@
 """One Water96 print using the admitted window's Start and immediate Pause controls."""
 
+from contextlib import suppress
 import time
 
 from PySide6.QtCore import QTimer
@@ -104,13 +105,44 @@ class Water96Array:
         QTimer.singleShot(0, answer)
         return True
 
-    def start_ready(self):
+    def check_pre_start(self):
         s = self.s
         _require(s.model.regulating_print_pressure and s.model.regulating_refuel_pressure
                  and self.progress() == 0 and s.controller.get_array_run_state() == "idle",
                  "Water96 pressure or progress changed before Start")
+
+    def start_ready(self):
+        s = self.s
+        self.check_pre_start()
         # The virtual printer has no serial reader or MCU receipt frontier.
         return s.withdrawn(True) and (s.simulation or bool(s.controller._array_recovery_boundary()))
+
+    def start_once(self):
+        """Drive one approved decision on the normal session timer, never a second click."""
+        s = self.s
+        ctrl = s.controller
+        self.active = s.plan
+        self.expected = [("Start Print Array", "Are you sure you want to start the print array?"), self.dock[:2]]
+        try:
+            s.click(self.start, "Start Array", "start")
+            _require(not self.expected, "Water96 Start declined")
+            while not s.simulation and ctrl.array_start_pending():
+                yield  # Let the serial reader and Qt delivery run. The controller owns the deadline.
+                s.check()
+                _require(not s.app.activeModalWidget() and self.start.isEnabled() and self.start.isVisible()
+                         and self.start.text() == "Start Array" and self.dock_check() == self.dock,
+                         "Water96 approval changed while waiting for Start")
+                self.check_pre_start()
+                ctrl.advance_pending_array_start()
+        finally:
+            if not s.simulation:
+                if ctrl.array_start_pending():
+                    ctrl.cancel_pending_array_start()
+                stats = ctrl.array_start_wait_stats()
+                if stats["wait_count"]:
+                    with suppress(OSError, ValueError):
+                        print(f"Water96 Start waited for printer updates. Checks={stats['wait_count']} "
+                              f"elapsed_ms={stats['elapsed_ms']:.1f}", flush=True)
 
     def held(self):
         s = self.s
@@ -186,10 +218,7 @@ class Water96Array:
         yield
         yield from s.wait(self.start_ready, "Water96 Start readiness")
         _require(self.dock_check() == self.dock, "Evaporation plate dock check changed")
-        self.active = s.plan
-        self.expected = [("Start Print Array", "Are you sure you want to start the print array?"), self.dock[:2]]
-        s.click(self.start, "Start Array", "start")
-        _require(not self.expected, "Water96 Start declined")
+        yield from self.start_once()
         if not s.simulation and s.machine.pickup_start_rejected():
             yield from s.recover_rejected_start()
             return

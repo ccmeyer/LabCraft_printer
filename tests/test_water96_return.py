@@ -23,7 +23,8 @@ PREFLIGHT = "Water96 pickup stopped: array preflight rejected"
                                    "unverified pressure", "lost Home", "secondary fault", "no permit",
                                    "calibration only", "invalid sweep", "duplicate row", "stale frame", "missing frame",
                                    "pressure_mismatch", "pulse_width_mismatch", "unknown preflight", "start_refused",
-                                   "changed position", "unexpected warning", "warning during shutdown", "late intent"])
+                                   "changed position", "unexpected warning", "warning during shutdown", "late intent",
+                                   "dock during Start", "revoked during Start"])
 def test_failed_imager_inspected_return(rack_app, qtbot, monkeypatch, fault):
     ctx, controls, errors = rack_app
     controls.disconnect()
@@ -41,9 +42,12 @@ def test_failed_imager_inspected_return(rack_app, qtbot, monkeypatch, fault):
     # the guard API when entering the imager and inject a single failed capture.
     state = dict(failure=None, settled=["load"])
     sweep = fault in ("invalid sweep", "duplicate row", "stale frame", "missing frame")
-    start_refused = fault == "start_refused"
-    preflight = fault in ("pressure_mismatch", "pulse_width_mismatch", "unknown preflight", "start_refused",
-                          "changed position", "unexpected warning", "late intent")
+    cancelled = fault in ("dock during Start", "revoked during Start")
+    start_refused = fault == "start_refused" or cancelled
+    preflight = start_refused or fault in (
+        "pressure_mismatch", "pulse_width_mismatch", "unknown preflight",
+        "changed position", "unexpected warning", "late intent",
+    )
     code = "pulse_width_mismatch" if fault == "pulse_width_mismatch" else "pressure_mismatch"
     notices = []
 
@@ -172,10 +176,26 @@ def test_failed_imager_inspected_return(rack_app, qtbot, monkeypatch, fault):
             if start_refused:
                 def refuse(*, evap_plate_dock_confirmed):
                     assert evap_plate_dock_confirmed and not state.get("refused")
-                    state["refused"] = True
+                    if not cancelled:
+                        state["refused"] = True
+                        return
+                    state["pending"] = True
+                    if fault == "dock during Start":
+                        model.machine_model.mark_evap_plate_dock_check_required("after_board_reset")
+                    else:
+                        session.must_stop = lambda: True
+
+                def cancel():
+                    if not state.pop("pending", False):
+                        return False  # Disconnect also cancels any outstanding Start.
+                    actions.append("cancel")
+                    return True
 
                 monkeypatch.setattr(ctrl, "_array_recovery_boundary", lambda: (123, 0))
                 monkeypatch.setattr(ctrl, "print_array", refuse)
+                monkeypatch.setattr(ctrl, "array_start_pending", lambda: state.get("pending", False))
+                monkeypatch.setattr(ctrl, "cancel_pending_array_start", cancel)
+                monkeypatch.setattr(ctrl, "advance_pending_array_start", lambda: pytest.fail("Start after change"))
             elif preflight:
                 actual = ctrl.get_print_array_imaging_calibration_preflight
                 result = dict(actual(), ok=False, code="unexpected" if fault == "unknown preflight" else code)
@@ -228,6 +248,11 @@ def test_failed_imager_inspected_return(rack_app, qtbot, monkeypatch, fault):
     expected = ["homed", "prepared", "pickup_requested", "held"] + (["calibrated"] if preflight else [])
     assert stages[:len(expected) + 1] == expected + ["failed"], records
     failure = dict(records)["failed"]
+    if cancelled:
+        assert not closed and session.custody and not ctrl.array_start_pending()
+        assert sorted(actions) == ["cancel", "stop"] and "Unload" not in pressed
+        assert ("approval changed" if fault == "dock during Start" else "revoked") in failure["reason"]
+        return
     if sweep:
         assert "Stop Calibration" not in pressed and "Apply" not in pressed
         assert pressed.count("Calibrate All") == 1, pressed

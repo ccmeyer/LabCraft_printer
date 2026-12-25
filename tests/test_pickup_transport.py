@@ -3,7 +3,7 @@
 from threading import Event, Thread
 from time import sleep
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -509,7 +509,14 @@ def refuse_start(t):
     status = _terminal(seq=t.last, completed=t.last)
     t.b.reader.stamp_frame(status, "status")
     t.b.pickup_click("start", lambda: t.c.print_array(evap_plate_dock_confirmed=True))
-    assert t.b.pickup_start_rejected()
+    assert t.c.array_start_pending() and not t.b.pickup_start_rejected()
+    # Only an unresolved delay consumes the Start as a refusal. The real reader
+    # and watchdog remain on their own clock for the fresh cleanup evidence.
+    expired = t.c._monotonic_fn() + t.b._mcu_response_timeout_ms / 1000
+    with patch.object(t.c, "_monotonic_fn", return_value=expired):
+        t.c.advance_pending_array_start()
+    assert not t.c.array_start_pending() and t.b.pickup_start_rejected()
+    assert "timeout" in t.b.pickup_evidence()["start_refusal"]["blocker"]
     assert "processing printer updates" in t.b.pickup_evidence()["start_refusal"]["blocker"]
     assert not t.b.pickup_start_settled()
     t.b.update_status(status)
