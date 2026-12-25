@@ -559,6 +559,47 @@ class MachineControlsDriver(_QTestSurfaceDriver):
             "home command queue",
         )
 
+    def inspect_position(self) -> dict[str, Any]:
+        model = self.context.model.machine_model
+        state = self.context.machine.state
+        return {
+            "model": model.get_current_position_dict_capital(),
+            "simulator": {"X": state.x, "Y": state.y, "Z": state.z},
+        }
+
+    def park_at_home_position(self) -> dict[str, Any]:
+        button = self.view.coordinates_box.location_buttons["home"]
+        target = self.context.model.location_model.get_location_dict("home")
+        model = self.context.model.machine_model
+        state = self.context.machine.state
+
+        def arrived() -> bool:
+            positions = self.inspect_position()
+            return positions["model"] == target == positions["simulator"]
+
+        before = self.inspect_position()["model"]
+        if button.text() != "Home Position" or not button.isEnabled() or not target:
+            raise RuntimeError("Home Position control is unavailable")
+        target = {axis: target[axis] for axis in ("X", "Y", "Z")}
+        if before == target:
+            raise RuntimeError("Cannot verify the Home Position move from its destination")
+        self.click(button)
+        self.wait_until(
+            lambda: self.context.machine.check_if_all_completed()
+            and model.motors_are_homed()
+            and state.homed
+            and arrived(),
+            "Home Position move and command queue",
+        )
+        positions = self.inspect_position()
+        return {
+            "control": button.text(),
+            "target": target,
+            "position_before": before,
+            "position_after": positions["model"],
+            "simulator_position_after": positions["simulator"],
+        }
+
     def configure_print_settings(
         self,
         *,
@@ -3344,17 +3385,27 @@ class RackDriver(_QTestSurfaceDriver):
             )
         self.click(button)
 
+    def inspect_status(self) -> dict[str, Any]:
+        status = self.context.controller.get_rack_status()
+        if self.context.controller.rack_recovery_required() or status["state"] in {
+            "inspection_required", "home_required", "reviewed_return",
+        }:
+            raise RuntimeError(f"Rack transfer requires recovery: {status}")
+        return dict(status)
+
+    def _wait_for_transfer(self, *, loaded: bool, description: str) -> None:
+        def settled() -> bool:
+            status = self.inspect_status()
+            return (
+                status["state"] == ("loaded" if loaded else "empty")
+                and self.context.machine.check_if_all_completed()
+            )
+
+        self.wait_until(settled, description)
+
     def confirm_and_load(self, slot_index: int) -> None:
         self.request_load(slot_index)
-        self.wait_until(
-            lambda: self.context.model.rack_model.get_gripper_printer_head()
-            is not None,
-            "printer-head load",
-        )
-        self.wait_until(
-            self.context.machine.check_if_all_completed,
-            "printer-head load command queue",
-        )
+        self._wait_for_transfer(loaded=True, description="printer-head load")
 
     def find_slot_for_stock(self, stock_id: str) -> int:
         matches = [
@@ -3441,15 +3492,7 @@ class RackDriver(_QTestSurfaceDriver):
         if button.text() != "Unload":
             raise RuntimeError(f"expected Unload control; observed {button.text()!r}")
         self.click(button)
-        self.wait_until(
-            lambda: self.context.model.rack_model.get_gripper_printer_head()
-            is None,
-            "printer-head return",
-        )
-        self.wait_until(
-            self.context.machine.check_if_all_completed,
-            "printer-head return command queue",
-        )
+        self._wait_for_transfer(loaded=False, description="printer-head return")
 
 
 class ArrayDriver(_QTestSurfaceDriver):

@@ -109,6 +109,7 @@ from tools.virtual_workflows.journey_phases import (
     SoftStopResumeSpec,
     DisconnectFailClosedSpec,
     capture_completion_midpoint,
+    complete_two_reagent_session,
     head_identity_step,
     machine_startup_steps,
     run_editor_preparation,
@@ -4607,6 +4608,8 @@ def _multi_body(runtime: JourneyRuntime) -> None:
             expected_count=int(fixture["workload"]["completion_count"]),
         ):
             runtime.add_assertion(assertion)
+    if fixture.get("lifecycle", {}).get("two_reagent_isolation_oracle"):
+        complete_two_reagent_session(runtime)
 
 
 def _soft_stop_body(runtime: JourneyRuntime) -> None:
@@ -7544,6 +7547,10 @@ def _run_parameterized_calibration_matrix_case(
             "machine.home_via_ui",
         })
         | frozenset(observed_actions)
+        | (
+            frozenset({"machine.park_home_position_via_ui", "machine.disconnect_via_ui"})
+            if requires_isolation else frozenset()
+        )
         | (
             frozenset({
                 "app.close_simulated_session",

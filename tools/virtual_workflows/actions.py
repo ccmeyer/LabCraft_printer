@@ -198,6 +198,7 @@ ACTION_IDS = (
     | PERSISTENCE_SAFEGUARD_ACTION_IDS
     | LEGACY_READ_ONLY_ACTION_IDS
     | CALIBRATION_STORAGE_ACTION_IDS
+    | {"machine.park_home_position_via_ui"}
 )
 
 
@@ -224,6 +225,7 @@ ACTION_INTERACTION_SURFACES.update(
         "array.request_soft_stop_via_ui": InteractionSurface.UI,
         "array.resume_via_ui": InteractionSurface.UI,
         "machine.disconnect_via_ui": InteractionSurface.UI,
+        "machine.park_home_position_via_ui": InteractionSurface.UI,
         "experiment.load_authoritative_via_ui": InteractionSurface.UI,
         "experiment.inspect_completed_via_ui": InteractionSurface.UI,
         "experiment.activate_authoritative_via_ui": InteractionSurface.UI,

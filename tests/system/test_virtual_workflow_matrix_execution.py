@@ -306,6 +306,50 @@ def test_two_reagent_requantization_isolates_completed_first_stock(tmp_path):
     assert values["matrix_case"]["outcome"][
         "observed_completion_count"
     ] == 48
+    workflow = report["metrics"]["workflow"]["values"]
+    boundaries = {
+        "machine.connect_via_ui", "machine.home_via_ui", "head.set_volume_via_ui",
+        "head.stage_via_ui", "calibration.apply_via_ui", "array.start_via_ui",
+        "validation.stock_pass_boundary", "head.return_via_ui",
+        "machine.park_home_position_via_ui", "machine.disconnect_via_ui",
+    }
+    actions = [row for row in workflow["action_results"] if row["action_id"] in boundaries]
+    assert [row["action_id"] for row in actions] == [
+        "machine.connect_via_ui", "machine.home_via_ui",
+        "head.set_volume_via_ui", "head.stage_via_ui", "calibration.apply_via_ui",
+        "array.start_via_ui", "validation.stock_pass_boundary", "head.return_via_ui",
+        "head.set_volume_via_ui", "head.stage_via_ui", "calibration.apply_via_ui",
+        "array.start_via_ui", "validation.stock_pass_boundary", "head.return_via_ui",
+        "machine.park_home_position_via_ui", "machine.disconnect_via_ui",
+    ]
+    slots = set()
+    for stock, offset in ((a, 2), (b, 8)):
+        volume, stage, apply, _, boundary, returned = [
+            row["evidence"] for row in actions[offset:offset + 6]
+        ]
+        slot = stage["slot"]
+        slots.add(slot)
+        assert volume["stock_id"] == stage["stock_id"] == returned["stock_id"] == stock
+        assert volume["volume_uL"] == stage["rack_after"]["volume_uL"] == 1000.0
+        assert stage["rack_after"]["state"] == "loaded"
+        assert stage["rack_after"]["slot"] == slot + 1
+        expected_head = final["calibrations"][stock]["head_id"]
+        assert volume["printer_head_id"] == stage["printer_head_id"] == expected_head
+        assert apply["verified_calibration"]["head_id"] == expected_head
+        assert boundary["active_printer_head_id"] == returned["printer_head_id"] == expected_head
+        assert returned["slot"] == slot and returned["rack_after"] == {"state": "empty"}
+        assert boundary["verified_completed_commands"] == (24 if stock == a else 48)
+        for evidence in (stage, boundary, returned):
+            withdrawal = evidence["withdrawal"]
+            assert withdrawal["model"] == withdrawal["simulator"] == withdrawal["target"]
+    assert len(slots) == 2
+    park, disconnect = [row["evidence"] for row in actions[-2:]]
+    assert park["control"] == "Home Position"
+    assert park["position_after"] == park["simulator_position_after"] == park["target"]
+    assert park["position_before"] != park["target"]
+    assert disconnect["model_connected_after"] is False
+    assert disconnect["simulator_connected_after"] is False
+
 
 
 def _run_two_reagent_case(tmp_path):
