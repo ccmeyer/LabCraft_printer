@@ -8,12 +8,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from Model import Model, PrinterHead, StockSolution
-from View import RackBox
-from hil_rack import capture_rack, machine
-from test_array_positioning import launch_for_stock
+from hil_rack import machine
 from test_execution_dispense_recovery import _open
-from test_execution_two_stock_workflow import _apply
+from two_pass_helpers import finish_pass, load_second_head, prepare_two_pass, start_pass
 from tools.qualification.hil import pass_capture
 from tools.qualification.hil.array_observer import snapshot
 from tools.qualification.hil.tracked import Dispatch, expected_frame
@@ -23,68 +20,29 @@ from tools.qualification.hil.two_pass_replay import replay_two_pass
 @pytest.mark.parametrize(("precalibrated", "missing"), [(False, False), (True, False), (False, True)])
 def test_two_pass_capture(
         experiment_model_factory, machine, fake_serial_main, tmp_path, request, precalibrated, missing):
-    model = experiment_model_factory()
-    em = model.experiment_model
-    em.factors = []
-    for name, concentration, volume in (("First", 3, 9), ("Second", 1.5, 18)):
-        em.add_additive(name, [1.0], "x", volume, forced_stock_conc=concentration)
-    em.set_metadata(randomize_assignments=False, start_row=0, start_col=0, replicates=24,
-                    target_reaction_volume_nL=27.0, final_reaction_volume_nL=27.0,
-                    printed_volume_tolerance_nL=0.0, fill_reagent_name="Base", fill_droplet_volume_nL=9.0)
-    assert em.optimize_stock_solutions()["best"]
-    em.generate_experiment()
-    em.save_experiment()
-    Model.load_experiment_from_model(model, load_progress=False, finalize_execution_plan=True)
-    em.ensure_execution_resume_checkpoint()
-    stocks = {s.factor_name: s for s in em.get_execution_plan_snapshot().stocks}
-    _apply(em, stocks["First"], 9.0, pw_us=1300, pressure_psi=0.6)
-    if precalibrated:
-        _apply(em, stocks["Second"], 9.0, pw_us=1300, pressure_psi=0.6)
-    stocks = {s.factor_name: s for s in em.get_execution_plan_snapshot().stocks}
-    first, second = stocks["First"], stocks["Second"]
-    controller = launch_for_stock(model, machine, first)
-    run = capture_rack(controller, fake_serial_main, tmp_path, request)
-    head = PrinterHead(StockSolution(second.stock_id, "Second", 1.5, "x"))
-    head.printer_head_id = "head-" + second.stock_id
-    run.rack.update_slot_with_printer_head(1, head)
-    run.rack.confirm_slot(1)
-    click = RackBox.create_combined_button_callback(run.ui, 1)
-    run.click()
-    run.drain()
+    run, first, second, head, click = prepare_two_pass(
+        experiment_model_factory, machine, fake_serial_main, tmp_path, request, precalibrated=precalibrated)
+    controller, em = run.controller, run.experiment
 
     path = tmp_path / "two-pass.jsonl"
     capture = pass_capture.attach_capture(controller, path, version=2)
     request.addfinalizer(capture.close)
-    controller.print_array(evap_plate_dock_confirmed=True)
-    assert controller.get_array_run_state() == "running", controller.error_occurred_signal.calls
-    while run.queue:
-        run.retire(duplicate=run.queue[0].command_type == "DISPENSE")
-    run.drain()
+    start_pass(run)
+    finish_pass(run)
     settled = snapshot(em)
     assert len(run.credits) == 24 and settled.decode()[0].state.value == "active"
     assert settled.decode()[1].last_dispense.stock_id == first.stock_id
     capture.pass_boundary()
     run.report(run.receipts[-1])
-    run.click()
-    run.drain()
-
-    if not precalibrated:
-        _apply(em, second, 9.0, pw_us=1300, pressure_psi=0.6)
-    calibrated = snapshot(em)
-    head.current_volume = head.target_droplet_volume = 9.0
-    click()
-    run.drain()
-    controller.print_array(evap_plate_dock_confirmed=True)
-    assert controller.get_array_run_state() == "running", controller.error_occurred_signal.calls
+    calibrated = load_second_head(run, second, head, click, precalibrated=precalibrated)
+    start_pass(run)
     if missing:
         while len(run.dispatches) == len(run.credits):
             run.retire()
         run.board._block_dispatch_for_disconnect()
         run.board.pump_send_queue()
     else:
-        while run.queue:
-            run.retire(duplicate=run.queue[0].command_type == "DISPENSE")
-        run.drain()
+        finish_pass(run)
         click()
         run.drain()
     capture.close()
