@@ -31,7 +31,23 @@ def test_reopened_second_stock_review(
     assert editor._load_selected_design(original.experiment_dir_path, original.experiment_file_path)
     assert not editor.recovery_btn.isHidden()
 
+    detail = {"partial": "1 print and 1 refuel", "missing": "No verified terminal result",
+              "conflict": "Conflicting dispense results"}[mode]
+
+    def check_guidance(text):
+        assert pending.well_id in text and second.stock_id in text
+        assert text.count(detail) == 1
+        assert "credits remain saved" in text
+        if mode == "partial":
+            assert "review" in text.lower()
+        else:
+            assert "Hold the plate" in text and "Printing is blocked" in text
+
+    assert not editor.lifecycle_banner.isHidden()
+    check_guidance(editor.lifecycle_banner.text())
+
     def inspect(dialog):
+        check_guidance(dialog.guidance.text())
         table = dialog.table.model()
         assert table.rowCount() == 48
         key = "review" if mode == "partial" else "uncertain"

@@ -26,6 +26,13 @@ In **Experiment Design**, select the original experiment and open
 disconnected. Check the plan ID and revision. Filter the table by status
 or select **Flagged suspect**. Counts refer to a specific well and stock.
 
+When a saved dispense blocks printing, check the well and stock in the
+message. Earlier credits remain saved. **No verified terminal result**
+means the app cannot establish the outcome. **Conflicting dispense results**
+means the saved reports disagree. In either case, keep the plate on hold.
+Only use **Review interrupted dispense** when the app offers it for a
+verified count. Opening the review leaves the saved progress unchanged.
+
 | What you see | What to do |
 | --- | --- |
 | Complete | Leave that target alone. Earlier pulses retain the volume estimate from their original calibration. |
