@@ -131,6 +131,18 @@ def test_characterization_evidence_is_fresh_and_matches_pressure(qapp, tmp_path,
     model.set_rows(invalid)
     with pytest.raises(ValueError, match="No fresh"):
         _fresh_row(dialog, set(), False, run_id)
+    rejected = dict(selected, valid=False, invalid_reason="no droplet")
+    model.set_rows([rejected])
+    one_frame = {(run_id, 0.6): image}
+    assert _fresh_row(dialog, set(), False, run_id, frames=one_frame) is None
+    for change in ({"synthetic": True}, {"run_id": "other"}, {"pressure_psi": 0.7},
+                   {"row_state": "in_progress"}, {"invalid_reason": None}):
+        model.set_rows([dict(rejected, **change)])
+        with pytest.raises(ValueError, match="No fresh"):
+            _fresh_row(dialog, set(), False, run_id, frames=one_frame)
+    model.set_rows([rejected])
+    with pytest.raises(ValueError, match="No fresh"):
+        _fresh_row(dialog, {_summary_row_fingerprint(rejected)}, False, run_id, frames=one_frame)
     model.set_rows([selected])
     with pytest.raises(ValueError, match="No fresh"):
         _fresh_row(dialog, {_summary_row_fingerprint(selected)}, False, run_id)

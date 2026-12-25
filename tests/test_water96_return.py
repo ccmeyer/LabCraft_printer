@@ -1,4 +1,4 @@
-"""Exercise a failed imager sweep and an inspected return in the isolated Qt app."""
+"""Exercise inspected pre-print returns and refusals in the isolated Qt app."""
 
 from types import SimpleNamespace
 
@@ -8,18 +8,22 @@ from PySide6.QtWidgets import QMessageBox
 
 from rack_transfer_helpers import rack_app
 from tools.hil_pilot_contract import LC001_UART
-from tools.qualification.hil import water96_pickup
+from tools.qualification.hil import array_observer, water96_calibration, water96_pickup
 from tools.qualification.hil.water96_design import install_water96
 from tools.qualification.hil.water96_pickup import install_pickup
 
 
 FAULT = "Water96 pickup stopped: unacknowledged imager trigger"
+SWEEP = "Water96 pickup stopped: no eligible fresh measurement"
+PREFLIGHT = "Water96 pickup stopped: array preflight rejected"
 
 
 @pytest.mark.sil_lifecycle
 @pytest.mark.parametrize("fault", [None, "decline return", "decline park", "changed head", "lost session",
                                    "unverified pressure", "lost Home", "secondary fault", "no permit",
-                                   "calibration only"])
+                                   "calibration only", "invalid sweep", "stale frame", "missing frame",
+                                   "pressure_mismatch", "pulse_width_mismatch", "unknown preflight",
+                                   "changed position", "unexpected warning", "late intent"])
 def test_failed_imager_inspected_return(rack_app, qtbot, monkeypatch, fault):
     ctx, controls, errors = rack_app
     controls.disconnect()
@@ -36,9 +40,35 @@ def test_failed_imager_inspected_return(rack_app, qtbot, monkeypatch, fault):
     # The real controller and buttons use only the simulated machine. Substitute
     # the guard API when entering the imager and inject a single failed capture.
     state = dict(failure=None, settled=["load"])
+    sweep = fault in ("invalid sweep", "stale frame", "missing frame")
+    preflight = fault in ("pressure_mismatch", "pulse_width_mismatch", "unknown preflight",
+                          "changed position", "unexpected warning", "late intent")
+    code = "pulse_width_mismatch" if fault == "pulse_width_mismatch" else "pressure_mismatch"
+    notices = []
 
     def interrupted():
+        if sweep:
+            manager_started.clear()
+            manager.captureCompleted.emit()
+            manager._complete_droplet_calibration_sequence_queue_success()
+            box._droplet_imager_dialog.summary_table_model.set_rows([
+                dict(phase="sweep", run_id="fixture", printing_mode="droplet", valid=False,
+                     invalid_reason="no droplet", pressure_psi=0.6, pw_us=1300)
+            ])
+            return
         state.update(failure=FAULT, recovery=None if fault == "no permit" else "available")
+
+    def frame(manager, frames):
+        if fault != "missing frame":
+            frames["other" if fault == "stale frame" else "fixture", 0.6] = object()
+
+    def fail(controller, failure):
+        assert controller is ctrl and manager.is_idle() and sim.check_if_all_completed()
+        assert model.machine_model.regulating_print_pressure and model.machine_model.regulating_refuel_pressure
+        assert not manager.has_open_droplet_calibration_sequence()
+        assert (failure == PREFLIGHT) == preflight
+        state.update(failure=failure, recovery="available")
+        return code if preflight else "invalid_measurement"
 
     def start(*args, **kwargs):
         model.experiment_model.lock_execution_plan("calibration_started")
@@ -58,9 +88,12 @@ def test_failed_imager_inspected_return(rack_app, qtbot, monkeypatch, fault):
         manager.set_start_pressure(0.6)
         dialog._start_volume_calibration = start
         dialog.calibrate_all_button.pressed.connect(lambda: pressed.append(dialog.calibrate_all_button.text()))
+        dialog.bridge_apply_btn.pressed.connect(lambda: pressed.append("Apply"))
         return dialog
 
-    monkeypatch.setattr(box, "_launch_simulation_calibration_dialog", imager)
+    if not preflight:
+        monkeypatch.setattr(box, "_launch_simulation_calibration_dialog", imager)
+        monkeypatch.setattr(water96_calibration, "_capture_sweep", frame)
     monkeypatch.setattr(ctrl, "get_machine_port", lambda: LC001_UART)
     monkeypatch.setattr(ctrl, "stop_calibration", lambda: ctrl._on_droplet_calibration_workflow_interrupted(
         {"reason": "calibration_stop"}))
@@ -99,16 +132,40 @@ def test_failed_imager_inspected_return(rack_app, qtbot, monkeypatch, fault):
         pickup_click=lambda action, click: click(), pickup_evidence=lambda: state.copy(),
         begin_pickup_calibration=lambda: None, pickup_cleanup_ready=ready,
         begin_pickup_cleanup=begin, end_pickup_cleanup=end, pickup_recovery_click=recover,
+        begin_pickup_array=lambda plan: None,
+        fail_pickup_sweep=lambda controller: fail(controller, SWEEP),
+        fail_pickup_preflight=lambda controller: fail(controller, PREFLIGHT),
         stop_pickup=lambda reason: actions.append("stop"),
     )
 
     def record(stage, **payload):
         records.append((stage, payload))
-        if stage == "held":
+        if stage == ("calibrated" if preflight else "held"):
             session.machine, session.simulation = machine, False
+            if preflight:
+                actual = ctrl.get_print_array_imaging_calibration_preflight
+                result = dict(actual(), ok=False, code="unexpected" if fault == "unknown preflight" else code)
+                assert result["record"]
+                monkeypatch.setattr(ctrl, "get_print_array_imaging_calibration_preflight", lambda: result)
+        if stage == "failed" and fault == "changed position":
+            position = session.model.get_current_position_dict_capital()
+            monkeypatch.setattr(session.model, "get_current_position_dict_capital",
+                                lambda: dict(position, X=position["X"] + 10))
+        if stage == "cleanup_verified" and fault == "unexpected warning":
+            notice = QMessageBox(QMessageBox.Warning, "Unexpected warning", "Review\n  before moving. " + "x" * 400,
+                                 QMessageBox.Ok, view)
+            notice.setDetailedText("not part of the evidence")
+            notices.append(notice)
+            notice.open()
+            assert actions[-1] == "stop"  # Fence even inside the current Qt call.
         if stage == "failed" and fault == "secondary fault":
             state["recovery"] = None
         if stage == "return_requested":
+            if fault == "late intent":
+                plan, _, progress = array_observer.snapshot(session.experiment).decode()
+                pending = SimpleNamespace(state="clean", intents=["unresolved"])
+                observed = SimpleNamespace(decode=lambda: (plan, pending, progress))
+                monkeypatch.setattr(array_observer, "snapshot", lambda experiment: observed)
             if fault == "changed head":
                 session.head.printer_head_id = "other"
             if fault == "lost session":
@@ -122,7 +179,7 @@ def test_failed_imager_inspected_return(rack_app, qtbot, monkeypatch, fault):
             prompts.append(dialog.text())
             decline = (fault == "decline return" and len(prompts) == 2) or (fault == "decline park" and len(prompts) == 3)
             dialog.button(QMessageBox.Cancel if decline else QMessageBox.Ok).click()
-        elif isinstance(dialog, QMessageBox) and not session.timer.isActive():
+        elif isinstance(dialog, QMessageBox) and dialog not in notices and not session.timer.isActive():
             # Nonrecoverable interruption leaves its warning for human review.
             dialog.reject()
         elif manager_started and not state["failure"] and not session.awaiting_calibration_lock:
@@ -139,22 +196,52 @@ def test_failed_imager_inspected_return(rack_app, qtbot, monkeypatch, fault):
         timer.stop()
     stages = [stage for stage, _ in records]
     assert not errors and "Start Array" not in pressed and "complete" not in stages, records
-    assert stages[:5] == ["homed", "prepared", "pickup_requested", "held", "failed"], records
-    assert records[4][1]["reason"] == FAULT, records
+    expected = ["homed", "prepared", "pickup_requested", "held"] + (["calibrated"] if preflight else [])
+    assert stages[:len(expected) + 1] == expected + ["failed"], records
+    failure = dict(records)["failed"]
+    if sweep:
+        assert "Stop Calibration" not in pressed and "Apply" not in pressed
+        assert pressed.count("Calibrate All") == 1, pressed
+    if fault in ("missing frame", "stale frame", "unknown preflight"):
+        assert actions == ["stop"] and not closed and session.custody
+        assert "reason_code" not in failure and not state["failure"]
+        assert "Unload" not in pressed and "Home Position" not in pressed
+        assert failure["reason"] == {"missing frame": "Droplet characterization incomplete",
+                                     "stale frame": "No fresh applicable Water96 droplet measurement",
+                                     "unknown preflight": "Water96 print preflight needs review"}[fault]
+        return
+    if preflight:
+        assert failure == dict(reason=PREFLIGHT, reason_code=code)
+    elif sweep:
+        assert failure == dict(reason=SWEEP, reason_code="invalid_measurement")
+    else:
+        assert failure == dict(reason=FAULT)
     if fault in ("calibration only", "no permit"):
         assert actions == ["stop"] and "Unload" not in pressed and not closed
         return
-    if fault:
+    if fault not in (None, "invalid sweep", "pressure_mismatch", "pulse_width_mismatch"):
         assert stages[-1] == "cleanup_failed" and "park" not in actions and not closed, records
         assert session.custody and actions[-1] == "stop"
         assert ("Unload" in pressed) == (fault == "decline park")
         if fault == "unverified pressure":
             assert "regulator shutdown" in records[-1][1]["reason"] and "cleanup_verified" not in stages
+        if fault == "unexpected warning":
+            reason = records[-1][1]["reason"]
+            assert stages.count("cleanup_failed") == actions.count("stop") == 1
+            assert notices[0].isVisible() and notices[0].clickedButton() is None
+            notices[0].reject()
+            assert "Unexpected warning" in reason and "Review before moving." in reason
+            assert "not part" not in reason and len(reason) < 300
+        if fault == "changed position":
+            assert "position" in records[-1][1]["reason"].lower() and "return_requested" not in stages
+        if fault == "late intent":
+            assert "print progress changed" in records[-1][1]["reason"]
         return
-    assert stages[5:] == ["cleanup_verified", "return_requested", "returned", "parked"], records
+    assert stages[-4:] == ["cleanup_verified", "return_requested", "returned", "parked"], records
     assert actions == ["begin", "end", "unload", "park"]
-    assert pressed[-4:] == ["Stop Calibration", "Deregulate Pressure", "Unload", "Home Position"]
+    assert pressed[-3:] == ["Deregulate Pressure", "Unload", "Home Position"]
+    assert pressed.count("Stop Calibration") == int(not (sweep or preflight))
     assert len(prompts) == 3 and "secure" in prompts[1] and "seated" in prompts[2]
-    assert all(p == records[1][1] for _, p in records[5:8])
+    assert all(p == records[1][1] for _, p in records[-4:-1])
     assert records[-1][1]["reported_xyz"] == model.location_model.get_location_dict("home")
     assert closed == [True] and not model.machine_model.is_connected()

@@ -31,7 +31,8 @@ def _guard_array(monkeypatch, actions):
 
         def click(action, control):
             actions.append(action)
-            guard.operator_pause_held = True
+            if action == "pause":
+                guard.operator_pause_held = True
             control()
             if action == "resume":
                 QTimer.singleShot(0, lambda: setattr(guard, "operator_pause_held", False))
@@ -141,7 +142,7 @@ def test_attended_water96_pass(rack_app, qtbot, experiment_model_factory, monkey
     assert "evaporation plate" in observations[0] and "96" in observations[0]
     records = dict(stages)
     if fault == "guarded":
-        assert actions == [records["prepared"]["plan_id"], "pause", "resume", "busy", "end", "verify", "verify"]
+        assert actions == [records["prepared"]["plan_id"], "start", "pause", "resume", "busy", "end", "verify", "verify"]
     elif fault:
         assert "failed" in records and "printed" not in records and not closed, stages[-1]
         assert not saved and model.rack_model.gripper_printer_head and "Unload" not in controls_pressed
