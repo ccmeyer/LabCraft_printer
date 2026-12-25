@@ -1,5 +1,6 @@
 """One slot 1 round trip in the admitted Qt window. No driver or second connection."""
 
+import re
 import time
 
 from PySide6.QtCore import QEvent, QObject, QTimer, Qt
@@ -14,11 +15,26 @@ from tools.hil_pilot_contract import LC001_UART
 
 _RESULT_TIMEOUT_S = 120  # Bound a missing software result. The owner sets the session deadline.
 _TRIGGER_FAILURE = "Water96 pickup stopped: unacknowledged imager trigger"
+_SWEEP_FAILURE = "Water96 pickup stopped: no eligible fresh measurement"
+_PREFLIGHT_FAILURE = "Water96 pickup stopped: array preflight rejected"
 
 
 def _require(condition, message):
     if not condition:
         raise RuntimeError(message)
+
+
+def _unexpected_dialog(widget):
+    # Only a short public caption and message. Never read inputs, details or rich text.
+    def brief(text):
+        text = " ".join(text.split())
+        if re.search(r"(?i)password|credential|secret|token|authorization|private key|://|<[^>]*>", text):
+            return "[redacted]"
+        return "".join(c for c in text if c.isprintable())[:100]
+
+    title = brief(widget.windowTitle()) or type(widget).__name__
+    text = brief(widget.text()) if isinstance(widget, QMessageBox) else ""
+    return f"Unexpected dialog {title}. {text}".rstrip()
 
 
 def install_pickup(app, components, setup, must_stop, record, *, calibration=False, printing=False):
@@ -47,6 +63,7 @@ class _Pickup(QObject):
         self.array = None
         self.imaging = False
         self.recovery = None
+        self.unexpected_dialog = self.stop_reason = None
         self.calibration_dialog = self.gripper_prompt = None
         self.calibrating = self.applying_calibration = self.advancing = False
         self.awaiting_calibration_lock = False
@@ -83,7 +100,11 @@ class _Pickup(QObject):
                 self.gripper_prompt = widget
             elif not ((self.calibration_dialog and self.calibration_dialog(widget))
                       or (self.array and self.array.dialog(widget))):
-                self.problem = f"Unexpected dialog {widget.windowTitle()}"
+                self.unexpected_dialog = self.unexpected_dialog or _unexpected_dialog(widget)
+                if self.calibrating or self.array or self.recovery:
+                    # A synchronous click may be inside exec(). Fence writes
+                    # now, without re-entering the generator or answering it.
+                    self.stop_and_record(self.unexpected_dialog)
         return False
 
     def block_input(self, widget, event):
@@ -149,6 +170,21 @@ class _Pickup(QObject):
         dialog.layout().addWidget(cancel)
         dialog.volume_spinbox.setValue(0)
 
+    def stop_and_record(self, reason):
+        if self.stop_reason:
+            return self.stop_reason
+        self.stop_reason = reason
+        if not self.simulation:
+            try:
+                self.machine.stop_pickup(reason)
+            except Exception as failure:
+                self.stop_reason += f". Stop unverified. {failure}"
+        try:
+            self.record("cleanup_failed" if self.recovery else "failed", reason=self.stop_reason)
+        except Exception as failure:
+            print(f"Water96 failure could not be saved. {failure}", flush=True)
+        return self.stop_reason
+
     def tick(self):
         if self.advancing:
             return
@@ -165,20 +201,9 @@ class _Pickup(QObject):
             return
         except Exception as exc:
             self.timer.stop()
-            reason = str(exc) or type(exc).__name__
-            if not self.simulation:
-                try:
-                    self.machine.stop_pickup(reason)
-                except Exception as failure:
-                    reason += f". Stop unverified. {failure}"
+            reason = self.stop_and_record(self.unexpected_dialog or str(exc) or type(exc).__name__)
             if self.dialog:
                 self.dialog.reject()
-            # Imager cleanup can itself open a modal warning. Preserve the first
-            # failure and the outstanding hold before entering that event loop.
-            try:
-                self.record("cleanup_failed" if self.recovery else "failed", reason=reason)
-            except Exception as failure:
-                print(f"Water96 failure could not be saved. {failure}", flush=True)
             try:
                 self.steps.close()
             except Exception as failure:
@@ -193,19 +218,22 @@ class _Pickup(QObject):
 
     def check(self):
         _require(not self.must_stop() and self.view.isEnabled(), "Session expired or revoked")
+        _require(not self.unexpected_dialog, self.unexpected_dialog)
         _require(not self.problem, self.problem)
         if not self.simulation:
             guard = self.machine.pickup_evidence()
             failure = guard["failure"]
-            # Only the suspended sweep can consume this one-shot permission.
-            # Keep the original failure in both the guard and the receipt.
+            # The trigger timeout is asynchronous. The two terminal pre-print
+            # failures enter explicitly at their decision point.
             if (self.printing and self.imaging and self.recovery is None
                     and guard.get("recovery") == "available" and failure == _TRIGGER_FAILURE):
-                self.recovery = "available"
-                self.record("failed", reason=failure)
+                self.accept_recovery(failure)
             if self.recovery:
-                _require(failure == _TRIGGER_FAILURE and guard.get("recovery") == self.recovery,
-                         "Imager return permission lost")
+                _require(failure == self.recovery_failure and guard.get("recovery") == self.recovery,
+                         "Return permission lost")
+                if self.recovery_position is not None:
+                    _require(self.model.get_current_position_dict_capital() == self.recovery_position,
+                             "Position changed before recovery move")
                 if self.recovery in ("unload", "park", "done"):
                     _require(not self.model.regulating_print_pressure and not self.model.regulating_refuel_pressure,
                              "Unexpected regulation during recovery")
@@ -260,6 +288,7 @@ class _Pickup(QObject):
         if action and self.recovery:
             _require(self.recovery == action and action in ("unload", "park"), "Unexpected recovery move")
             self.machine.pickup_recovery_click(action, button.click)
+            self.recovery_position = None
             self.recovery = "park" if action == "unload" else "done"
         elif action and not self.simulation:
             self.machine.pickup_click(action, button.click)
@@ -338,8 +367,7 @@ class _Pickup(QObject):
             measured = yield from calibrate_head(self)
             self.check()
             if self.recovery:
-                _require(self.recovery == "unload" and measured is None, "Imager cleanup incomplete")
-                self.record("cleanup_verified", **evidence)
+                _require(self.recovery == "cleanup" and measured is None, "Imager cleanup incomplete")
                 return
             _require(not self.applying_calibration and self.plan is not self.original_plan
                      and self.plan.stocks[0].printer_head_id == self.head_id
@@ -351,6 +379,77 @@ class _Pickup(QObject):
             yield from self.wait(lambda: self.withdrawn(True), "verified calibrated pickup")
         finally:
             self.calibrating = False
+
+    def accept_recovery(self, failure, **details):
+        guard = self.machine.pickup_evidence()
+        _require(guard["failure"] == failure and guard.get("recovery") == "available",
+                 "Pre-print return not authorized")
+        self.recovery = "available"
+        self.recovery_failure = failure
+        self.recovery_position = self.model.get_current_position_dict_capital()
+        self.record("failed", reason=failure, **details)
+
+    def fail_before_print(self, code):
+        self.check()
+        _require(self.printing and not self.simulation and not self.recovery and self.withdrawn(True)
+                 and self.model.regulating_print_pressure and self.model.regulating_refuel_pressure,
+                 "Expected a settled attended pre-print failure")
+        if code == "invalid_measurement":
+            failure = _SWEEP_FAILURE
+            confirmed = self.machine.fail_pickup_sweep(self.controller)
+        else:
+            failure = _PREFLIGHT_FAILURE
+            confirmed = self.machine.fail_pickup_preflight(self.controller)
+        _require(confirmed == code, "Pre-print failure changed")
+        self.accept_recovery(failure, reason_code=code)
+
+    def verify_unprinted(self):
+        from .array_observer import snapshot
+
+        plan, checkpoint, progress = snapshot(self.experiment).decode()
+        _require(plan == self.plan and plan.state.value == "active"
+                 and checkpoint.state == "clean" and not checkpoint.intents
+                 and not checkpoint.last_dispense and not checkpoint.reviews
+                 and all(progress[w.well_id]["reagents"][plan.stocks[0].stock_id]["added_droplets"] == 0
+                         for w in plan.wells), "Water96 plan or print progress changed")
+
+    def begin_cleanup(self):
+        self.verify_unprinted()
+        yield
+        yield from self.wait(lambda: self.withdrawn(True) and self.machine.pickup_cleanup_ready(),
+                             "pre-print failure settlement")
+        self.machine.begin_pickup_cleanup()
+        self.recovery = "cleanup"
+
+    def inspect_failed_return(self, evidence, array):
+        box = self.view.pressure_box
+        _require(self.recovery == "cleanup" and box.calibration_session_is_idle(),
+                 "Imager cleanup incomplete")
+        self.click(box.pressure_regulation_button, "Deregulate Pressure")
+        yield from self.wait(lambda: not self.model.regulating_print_pressure
+                             and not self.model.regulating_refuel_pressure
+                             and self.withdrawn(True) and self.machine.pickup_cleanup_ready(),
+                             "verified regulator shutdown")
+        self.machine.end_pickup_cleanup()
+        self.recovery = "unload"
+        self.check()
+        self.record("cleanup_verified", **evidence)
+        yield
+        yield from self.wait(lambda: self.withdrawn(True), "post-failure return readiness")
+        description = {
+            _TRIGGER_FAILURE: "Imager trigger unacknowledged. Ejection is uncertain.",
+            _SWEEP_FAILURE: "The completed sweep produced no usable measurement.",
+            _PREFLIGHT_FAILURE: "Print settings did not match the applied calibration.",
+        }[self.recovery_failure]
+        yield from self.observe("Water96 · Pre-print failure", f"{description} No array will print. "
+                                "Is the Water head secure, slot 1 empty and the return route clear? "
+                                "OK authorizes return to slot 1 only. Cancel if uncertain.")
+        yield from self.wait(lambda: self.withdrawn(True), "inspected return readiness")
+        self.record("return_requested", **evidence)
+        _require(array.dock_check() == array.dock, "Evaporation plate dock check changed")
+        self.verify_unprinted()
+        yield
+        yield from self.wait(lambda: self.withdrawn(True), "verified return clearance")
 
     def connect_and_home(self):
         yield from self.wait(self.view.isVisible, "window")
@@ -465,29 +564,21 @@ class _Pickup(QObject):
         yield from self.wait(lambda: self.withdrawn(True), "verified pickup before return")
         if self.calibration:
             yield from self.calibrate(evidence)
-        if self.recovery:
-            yield
-            yield from self.wait(lambda: self.withdrawn(True), "post-failure return readiness")
-            position = self.model.get_current_position_dict_capital()
-            yield from self.observe("Water96 · Calibration failed",
-                                    "Imager trigger unacknowledged. Ejection is uncertain. No array will print. "
-                                    "Is the Water head secure, slot 1 empty and the return route clear? "
-                                    "OK authorizes return to slot 1 only. Cancel if uncertain.")
-            yield from self.wait(lambda: self.withdrawn(True), "inspected return readiness")
-            self.record("return_requested", **evidence)
-            yield
-            yield from self.wait(lambda: self.withdrawn(True), "verified return clearance")
-            _require(position == self.model.get_current_position_dict_capital(), "Position changed before return")
-        elif self.printing:
+        if self.printing and not self.recovery:
             self.array = array
             try:
                 yield from array.run(evidence)
             finally:
                 self.array = None
+        if self.recovery:
+            yield from self.inspect_failed_return(evidence, array)
+        elif self.printing:
             yield
             yield from self.wait(lambda: self.withdrawn(True), "printed head return readiness")
         self.click(slot_button, "Unload", "unload")
         yield from self.wait(lambda: self.withdrawn(False), "return withdrawal")
+        if self.recovery:
+            self.recovery_position = self.model.get_current_position_dict_capital()
         final_check = ("motion stopped and the route to Home Position clear? "
                        "OK moves there and disconnects the app." if self.calibration else
                        "motion stopped and shutdown safe? OK disconnects the app.")
@@ -495,6 +586,8 @@ class _Pickup(QObject):
                                 "Is the Water head seated in slot 1, the gripper empty and clear, " + final_check)
         yield from self.wait(lambda: self.withdrawn(False), "shutdown readiness")
         self.record("returned", **evidence)
+        if self.recovery:
+            self.verify_unprinted()
         if self.calibration:
             yield
             endpoint = yield from self.move_to("home")

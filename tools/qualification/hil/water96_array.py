@@ -5,6 +5,7 @@ import time
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QMessageBox
 
+from PrintHeadPreflight import SETTINGS_MISMATCH_OVERRIDE_CODES
 from recovery_dialogs import PauseActionDialog
 from .water96_pickup import _require, _RESULT_TIMEOUT_S
 from .water96_replay import verified_complete, verified_pause
@@ -35,6 +36,7 @@ class Water96Array:
         state = s.controller.get_array_run_state()
         _require(state in ("idle", "running") and not s.model.pause_watermark_reached
                  and not s.model.pause_after_seq32, "Print interrupted or stop requested")
+        _require(self.active or state == "idle", "Print started before the Start control")
         if self.pause_phase:
             _require(state == "running", "Array stopped during Pause")
             if self.pause_phase == "held":
@@ -105,7 +107,7 @@ class Water96Array:
 
     def progress(self):
         progress = self.s.controller.get_loaded_array_control_state()
-        _require(progress["stock_id"] == self.active.stocks[0].stock_id
+        _require(progress["stock_id"] == (self.active or self.s.plan).stocks[0].stock_id
                  and progress["target_well_count"] == 96, "Water96 targets unavailable")
         return progress["completed_well_count"]
 
@@ -155,12 +157,21 @@ class Water96Array:
         s.click(pressure, "Regulate Pressure")
         yield from s.wait(lambda: s.model.regulating_print_pressure and s.model.regulating_refuel_pressure
                           and s.withdrawn(True), "array pressure regulation")
+        _require(self.dock_check() == self.dock and self.progress() == 0,
+                 "Water96 dock or progress changed during preflight")
+        imaging = s.controller.get_print_array_imaging_calibration_preflight()
+        refuel = s.controller.get_print_array_refuel_check_preflight()
+        _require(refuel["ok"] is True and refuel["code"] == "not_required",
+                 "Unexpected Water96 refuel preflight")
+        if (not s.simulation and imaging["ok"] is False and imaging.get("record")
+                and imaging["code"] in SETTINGS_MISMATCH_OVERRIDE_CODES):
+            s.fail_before_print(imaging["code"])
+            yield from s.begin_cleanup()
+            return
+        _require(imaging["ok"] is True and imaging["code"] == "ok", "Water96 print preflight needs review")
         self.active = s.plan
-        _require(self.progress() == 0 and s.controller.get_print_array_imaging_calibration_preflight()["ok"]
-                 and s.controller.get_print_array_refuel_check_preflight()["ok"],
-                 "Water96 print preflight needs review")
         self.expected = [("Start Print Array", "Are you sure you want to start the print array?"), self.dock[:2]]
-        s.click(self.start, "Start Array")
+        s.click(self.start, "Start Array", "start")
         _require(not self.expected, "Water96 Start declined")
         yield from s.wait(self.midpoint, "first 48 Water96 credits")
         count = yield from self.pause_once()

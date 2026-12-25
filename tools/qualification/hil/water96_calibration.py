@@ -57,7 +57,7 @@ def verify_saved(directory, plan_id, head_id, volume_ul, *, selected=None, requi
                 drops_per_well=drops, plan_sha256=sha256((root / "execution_plan.json").read_bytes()).hexdigest())
 
 
-def _fresh_row(dialog, before, simulated, run_id):
+def _fresh_row(dialog, before, simulated, run_id, *, frames=None):
     """Of this run's valid results, prefer least whole-drop error, then lowest CV."""
     proxy = dialog.summary_table_proxy_model
     choices = []
@@ -77,6 +77,17 @@ def _fresh_row(dialog, before, simulated, run_id):
         error = abs(round(90 / volume) * volume - 90)
         cv = row.get("cv_pct")
         choices.append((error, cv if cv is not None else math.inf, index, row))
+    if not choices and frames and not simulated:
+        # A missing, stale or filtered result cannot establish a failed
+        # measurement. Require explicit invalid results for this captured sweep.
+        rows = [row for row in dialog.summary_table_model.rows_snapshot()
+                if row.get("run_id") == run_id and row.get("phase") == "sweep"]
+        if ({(run_id, row.get("pressure_psi")) for row in rows} == set(frames)
+                and all(dialog._summary_row_fingerprint(row) not in before
+                        and not row.get("synthetic") and row.get("printing_mode") == "droplet"
+                        and row.get("row_state") != "in_progress" and row.get("valid") is False
+                        and row.get("invalid_reason") for row in rows)):
+            return None
     _require(choices, "No fresh applicable Water96 droplet measurement")
     return min(choices)[2:]
 
@@ -227,7 +238,10 @@ def calibrate_head(session):
                 if cleanup_dialog == "stop":
                     _require(manager.has_open_droplet_calibration_sequence() and button.text() == "Stop Calibration",
                              "No active calibration to stop")
-                button.click()
+                if session.printing and not session.simulation and button is dialog.bridge_apply_btn:
+                    session.machine.pickup_click("apply", button.click)
+                else:
+                    button.click()
             except Exception as exc:
                 session.problem = str(exc)
             finally:
@@ -285,46 +299,45 @@ def calibrate_head(session):
                 session.imaging = False
                 if session.recovery:
                     break
-            if session.recovery:
-                # The guard fenced new triggers at the camera. Reuse the active
-                # dialog's Stop and normal close so the camera and profile leases
-                # are released before turning off both pressure channels.
-                _require(not session.awaiting_calibration_lock and not session.plan.stocks[0].calibration_record_key,
-                         "Expected the unapplied calibration lock")
-                yield
-                yield from session.wait(lambda: session.withdrawn(True) and session.machine.pickup_cleanup_ready(),
-                                        "failed trigger settlement")
-                session.machine.begin_pickup_cleanup()
-                session.recovery = "cleanup"
+            if not session.recovery:
+                state = manager.get_droplet_calibration_sequence_state()
+                # The gripper preamble precedes the run. Bind selection to the captured sweep.
+                runs = {run for run, pressure in frames}
+                _require(not session.awaiting_calibration_lock
+                         and state.get("status_message") == "Droplet calibration sequence completed."
+                         and len(runs) == 1, "Droplet characterization incomplete")
+                run_id, = runs
+        cancel = bool(session.recovery)
+        if not cancel:
+            yield from session.wait(session.idle, "imaging completion")
+            selection = _fresh_row(dialog, before, session.simulation, run_id,
+                                   frames=frames if session.printing else None)
+            if selection is None:
+                _require(manager.is_idle() and not dialog._capture_pending_for_close()
+                         and dialog.isVisible() and not dialog.capturing, "Unsettled droplet sweep")
+                session.fail_before_print("invalid_measurement")
+        if session.recovery:
+            _require(not session.awaiting_calibration_lock and not session.plan.stocks[0].calibration_record_key,
+                     "Expected the unapplied calibration lock")
+            yield from session.begin_cleanup()
+            # Stop toggles back to Calibrate All after a normal end. Only the
+            # trigger timeout leaves an active sequence to cancel.
+            if cancel:
                 cleanup_dialog = "stop"
                 yield from click_in_imager(dialog.calibrate_all_button)
                 cleanup_dialog = None
                 yield from session.wait(lambda: manager.is_idle() and not dialog._capture_pending_for_close(),
                                         "calibration cancellation")
-                cleanup_dialog = "close"
-                _require(dialog.close(), "Imager cleanup refused")
-                cleanup_dialog = None
-                yield from session.wait(lambda: box.calibration_session_is_idle() and session.withdrawn(True),
-                                        "camera and profile shutdown")
-                _require(not dialog._imager_dirty_shutdown_active(), "Unverified camera shutdown")
-                session.click(box.pressure_regulation_button, "Deregulate Pressure")
-                yield from session.wait(lambda: not session.model.regulating_print_pressure
-                                        and not session.model.regulating_refuel_pressure
-                                        and session.withdrawn(True) and session.machine.pickup_cleanup_ready(),
-                                        "verified regulator shutdown")
-                session.machine.end_pickup_cleanup()
-                session.recovery = "unload"
-                return
-            state = manager.get_droplet_calibration_sequence_state()
-            # The session starts after the asynchronous gripper preamble and can
-            # end before the final refresh. Bind selection to the observed sweep.
-            runs = {run for run, pressure in frames}
-            _require(not session.awaiting_calibration_lock
-                     and state.get("status_message") == "Droplet calibration sequence completed."
-                     and len(runs) == 1, "Droplet characterization incomplete")
-            run_id, = runs
-        yield from session.wait(session.idle, "imaging completion")
-        index, row = _fresh_row(dialog, before, session.simulation, run_id)
+            _require(manager.is_idle() and not manager.has_open_droplet_calibration_sequence()
+                     and not dialog._capture_pending_for_close(), "Unsettled imager cleanup")
+            cleanup_dialog = "close"
+            _require(dialog.close(), "Imager cleanup refused")
+            cleanup_dialog = None
+            yield from session.wait(lambda: box.calibration_session_is_idle() and session.withdrawn(True),
+                                    "camera and profile shutdown")
+            _require(not dialog._imager_dirty_shutdown_active(), "Unverified camera shutdown")
+            return
+        index, row = selection
         dialog.summary_table.selectRow(index)
         yield from session.wait(lambda: dialog.bridge_apply_btn.isEnabled(), "Apply calibration")
         preview = dialog._bridge_preview_payload
