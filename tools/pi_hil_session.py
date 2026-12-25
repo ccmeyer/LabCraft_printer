@@ -205,6 +205,90 @@ def _require_rack_clear(db):
         raise HilMachineBusy("Rack clearance unresolved. Stop for operator inspection before reset or recovery.")
 
 
+def hil_rack_inspection(session, binding, report_sha256, recovery):
+    """Expected declaration for one stopped Water96 pass, separate from release authority."""
+    return dict(session=session, binding=binding, report_sha256=report_sha256, recovery=recovery,
+                confirmation=f"I inspected LC-001 after physical recovery of session {session}. "
+                "The Water head is seated in slot 1, the gripper is empty and clear, the machine is stationary "
+                "and vented to ambient, Z is safe, motor power is inhibited and reset is safe")
+
+
+def hil_report_sha256(report):
+    """The owner adds the location, digest and bench entry after writing its report."""
+    body = {k: v for k, v in report.items() if k not in ("report_path", "report_sha256", "bench_entry")}
+    return hashlib.sha256((json.dumps(body, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode()).hexdigest()
+
+
+def _check_array_stop(db, grant, recovery, boot, key):
+    """Match the stopped owner and its only download while the exclusive machine lock is held."""
+    req = grant["request"]
+    old = req["recovery_of"]
+    if (req["action"] != "restore-released" or req["windows_transaction_id"] != key
+            or req["bench_mode"] is not True or req["motion_recovery"] is not True
+            or req["released_tag"] != "v1.3.1" or req["pilot_target_policy"] != "lc001-wired-readback-v1"
+            or not req["operator"].strip() or not req["attended_confirmation"]
+            or not grant["restore_on_close"] or grant["max_attempts"] != 1):
+        raise HilMachineBusy("Invalid release-only rack inspection scope")
+
+    original = db.execute("""SELECT s.binding,s.report,p.steps,s.expires FROM sessions s
+        JOIN operator_print_apps a ON a.session=s.id AND a.claimed=1
+        JOIN operator_pickup_v1 p ON p.session=s.id
+        WHERE s.id=? AND s.recovery=? AND s.boot=? AND s.state='recovery-required'
+        AND s.close_requested=1 AND s.can_close=1""", (old, recovery, boot)).fetchone()
+    if (not original or db.execute("SELECT session,binding FROM hil_rack_hold_v1 WHERE clearance IS NULL").fetchall() != [(old, original[0])]
+            or db.execute("SELECT 1 FROM sessions WHERE state NOT IN ('closed','reconciled') AND id NOT IN (?,?)",
+                          (old, key)).fetchone()):
+        raise HilMachineBusy("Expected the original stopped array and its sole unresolved rack hold")
+    binding, raw, steps, expires = original
+    report = json.loads(raw)
+    digest = hil_report_sha256(report)
+    if (req["rack_inspection"] != hil_rack_inspection(old, binding, digest, key)
+            or report["report_sha256"] != digest or report["action"] != "attended-array"
+            or report["transaction_id"] != old or report["windows_transaction_id"] != old
+            or report["lease"]["pi_boot_id"] != boot or report["lease"]["expires_at_boottime_s"] != expires
+            or report["status"] != "failed"
+            or report["final_firmware_role"] != "development" or report["operator_array"]["status"] != "failed"):
+        raise HilMachineBusy("Rack inspection does not match the original array receipt")
+
+    rows = json.loads(steps)
+    failure = "Water96 pickup stopped: unacknowledged imager trigger"
+    if (hil_digest(rows) != hil_digest(report["operator_array"]["steps"])
+            or [row["stage"] for row in rows] != ["homed", "prepared", "pickup_requested", "held", "failed"]
+            or rows[-1]["reason"] != failure or rows[-1]["guard"]["failure"] != failure
+            or rows[-1]["guard"]["settled"] != ["load"] or rows[-1]["guard"]["calibration"]["finished"] is not False
+            or any(k.startswith("DISPENSE") for row in rows for k in row["guard"]["writes"])):
+        raise HilMachineBusy("Expected an interrupted Water96 imager trigger before printing")
+    gate = report["print_fixture"]
+    if db.execute("""SELECT stage,run,nonce,opened,deadline,answered,answer FROM motion_2019_gates
+            WHERE session=?""", (old,)).fetchall() != [
+                ("array-fixture", gate["run_id"], gate["nonce"], gate["opened"], gate["deadline"], gate["answered"], "confirmed")]:
+        raise HilMachineBusy("Unverified original array fixture")
+
+    stage, = report["stages"]
+    image = req["development_artifact_sha256"]
+    predecessor = req["released_artifact_sha256"]
+    candidate = [req["expected_commit"], image]
+    # dispatch_candidate adds source_commit after execute has already journalled the stage.
+    saved, = db.execute("SELECT id,kind,binding,state,receipt,completed FROM requests WHERE session=?", (old,)).fetchall()
+    if (saved[:4] != ("candidate-1", "candidate", hil_digest(candidate), "complete") or saved[5] is None
+            or stage["source_commit"] != candidate[0]
+            or hil_digest(json.loads(saved[4])) != hil_digest({k: v for k, v in stage.items() if k != "source_commit"})
+            or stage["status"] != "passed" or stage.get("cleanup_unverified") or stage["pi_boot_id"] != boot
+            or stage["artifact_sha256"] != image or stage["rom_identity"]["predecessor_sha256"] != predecessor
+            or db.execute("SELECT request,sha,strict,used,serial,usb_path FROM dfu_permits WHERE session=?",
+                          (old,)).fetchall() != [("candidate-1", image, 1, 1, "STM32FxSTM32", "3-1")]
+            or db.execute("SELECT request,expected,observed,devnum,refusal FROM lc001_readbacks WHERE session=?",
+                          (old,)).fetchall() != [("candidate-1", predecessor, predecessor, stage["rom_identity"]["devnum"], None)]):
+        raise HilMachineBusy("Expected one verified original candidate download")
+
+
+def _require_array_stop(db, grant, recovery, boot, key):
+    try:
+        _check_array_stop(db, grant, recovery, boot, key)
+    except (KeyError, ValueError, TypeError, AttributeError, sqlite3.Error) as exc:
+        raise HilMachineBusy("Missing or inconsistent stopped array evidence") from exc
+
+
 def hil_require_bench_release(db, reservation, transaction):
     """Recheck the durable rack hold even during the owner's closing window."""
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
@@ -318,11 +402,13 @@ class PiHilSession:
         self.expires = expires
         self.reserve = reserve
         self.inhibited_grant = None
+        self._inspection_grant = None
+        self.rack_inspection = None
 
     @classmethod
     @contextmanager
     def open(cls, root, session_id, grant, *, boot, clock, duration, reserve,
-             recovery_binding, recovery_only=False):
+             recovery_binding, recovery_only=False, rack_inspection=None):
         session_id = str(UUID(session_id))
         if not boot or not 0 < reserve < duration <= 2700:
             raise ValueError("invalid boot witness or session time budget")
@@ -351,7 +437,12 @@ class PiHilSession:
                 if previous[0] != hil_digest(grant):
                     raise RuntimeError("session ID is already bound to another request")
                 raise RuntimeError("session already exists; reconcile its original receipt")
-            _require_rack_clear(conn)
+            request = grant.get("request", {})
+            if rack_inspection is None:
+                _require_rack_clear(conn)
+            if (rack_inspection != request.get("rack_inspection") or
+                    (rack_inspection is not None and (not recovery_only or not isinstance(rack_inspection, dict)))):
+                raise HilMachineBusy("Unexpected rack inspection outside release-only recovery")
             # A post-stop inspection is valid only for the original owner.
             # An interrupted or failed restore cannot inherit that clearance.
             if (conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
@@ -363,6 +454,11 @@ class PiHilSession:
             recovery = hil_digest(recovery_binding)
             if unsettled and (not recovery_only or any(row[1] != recovery for row in unsettled)):
                 raise RuntimeError(f"prior HIL session requires reconciliation: {unsettled[0][0]}")
+            if rack_inspection is not None:
+                if (unsettled != [(request.get("recovery_of"), recovery)]
+                        or recovery_binding["release"] != [request.get("released_tag_commit"), request.get("released_artifact_sha256")]):
+                    raise HilMachineBusy("Rack inspection requires exactly one matching prior recovery")
+                _require_array_stop(conn, grant, recovery, boot, session_id)
             expires = started + duration
             with conn:
                 if grant.get("comparison_id"):
@@ -375,6 +471,8 @@ class PiHilSession:
                 conn.execute("INSERT INTO sessions(id,binding,boot,expires,state,recovery,can_close) VALUES(?,?,?,?,?,?,?)",
                              (session_id, hil_digest(grant), boot, expires, "open", recovery, grant["restore_on_close"]))
             owner = cls(conn, session_id, boot, clock, expires, reserve)
+            if rack_inspection is not None:
+                owner._inspection_grant = grant
             owner.recovery_only = recovery_only
             owner.previous_sessions = [row[0] for row in unsettled]
             owner.inhibited_grant = (hil_digest(grant) if {"inhibited_pair", "c01", "c02", "c03", "c04", "d12", "d03", "d04"} & grant.get("request", {}).keys()
@@ -385,11 +483,49 @@ class PiHilSession:
             owner.lock_acquire_ms = (acquired - started) * 1000
             yield owner
 
+    def _inspect_for_close(self, request_id):
+        """Consume the inspection and start its sole release request in the same transaction."""
+        grant = self._inspection_grant
+        req = grant["request"]
+        key, = self.previous_sessions
+        live = self.conn.execute("""SELECT recovery FROM sessions WHERE id=? AND state='open'
+            AND binding=? AND boot=? AND expires=? AND close_requested=0""",
+            (self.id, hil_digest(grant), self.boot, self.expires)).fetchone()
+        if (request_id != "close" or not live or self.closing() or req["recovery_of"] != key
+                or self.release != [req["released_tag_commit"], req["released_artifact_sha256"]]):
+            raise HilMachineBusy("Stale or revoked rack inspection")
+        _require_array_stop(self.conn, grant, live[0], self.boot, self.id)
+        prompt = dict(req["rack_inspection"], grant=hil_digest(grant), operator=req["operator"], boot=self.boot)
+        decision = dict(prompt, confirmed=self.clock())
+        if decision["confirmed"] >= self.expires - self.reserve:
+            raise HilMachineBusy("Rack inspection expired")
+        self.conn.execute("""CREATE TABLE IF NOT EXISTS hil_rack_inspection_v1 (
+            session TEXT PRIMARY KEY, prompt TEXT NOT NULL, decision TEXT)""")
+        self.conn.execute("INSERT INTO hil_rack_inspection_v1 VALUES(?,?,?)",
+                          (self.id, json.dumps(prompt), json.dumps(decision)))
+        changed = self.conn.execute("""UPDATE hil_rack_hold_v1 SET clearance=?
+            WHERE session=? AND binding=? AND clearance IS NULL""",
+            (hil_digest(decision), key, prompt["binding"]))
+        if changed.rowcount != 1:
+            raise HilMachineBusy("Missing or spent array inspection")
+        return decision
+
     def dfu_permit(self, request_id, artifact, digest, *, strict, lc001_wired=False, motion_predecessor=None):
         token = secrets.token_hex(32)
         with self.conn:
             self.conn.execute("BEGIN IMMEDIATE")
             _require_rack_clear(self.conn)
+            if self._inspection_grant is not None:
+                proof = self.conn.execute("""SELECT i.decision,h.clearance FROM hil_rack_inspection_v1 i
+                    JOIN sessions s ON s.id=i.session JOIN hil_rack_hold_v1 h ON h.session=?
+                    WHERE s.id=? AND s.state='closing' AND s.boot=? AND s.close_requested=0 AND s.expires=?
+                    AND s.binding=?""", (self.previous_sessions[0], self.id, self.boot, self.expires,
+                                        hil_digest(self._inspection_grant))).fetchone()
+                if (not self.rack_inspection or not proof or request_id != "close" or not lc001_wired
+                        or motion_predecessor != self._inspection_grant["request"]["development_artifact_sha256"]
+                        or proof != (json.dumps(self.rack_inspection), hil_digest(self.rack_inspection))
+                        or self.clock() >= self.expires):
+                    raise HilMachineBusy("Missing or changed release inspection")
             if self.inhibited_grant and request_id != "close":
                 if not lc001_wired or not strict or request_id != "candidate-1" or digest != self.candidates[0][1]:
                     raise HilMachineBusy("Watchdog check requires the first wired candidate")
@@ -464,6 +600,8 @@ class PiHilSession:
         with self.conn:
             # Serialize the final admission check with a concurrently requested close.
             self.conn.execute("BEGIN IMMEDIATE")
+            if self._inspection_grant is not None:
+                inspection = self._inspect_for_close(request_id)
             _require_rack_clear(self.conn)
             if kind == "candidate" and self.closing():
                 raise RuntimeError("session close requested or recovery time is reserved")
@@ -471,6 +609,8 @@ class PiHilSession:
                               (self.id, request_id, kind, digest, "started", self.clock()))
             if kind == "restore":
                 self.conn.execute("UPDATE sessions SET state='closing' WHERE id=?", (self.id,))
+        if self._inspection_grant is not None:
+            self.rack_inspection = inspection
         result = action()
         with self.conn:
             self.conn.execute("UPDATE requests SET state='complete',receipt=?,completed=? WHERE session=? AND id=?",
@@ -482,7 +622,20 @@ class PiHilSession:
         with self.conn:
             if verified:
                 self.conn.execute("BEGIN IMMEDIATE")
-                _require_rack_clear(self.conn)
+                if self._inspection_grant is not None and not self.rack_inspection:
+                    # A refused preflight only closes its own unused reservation.
+                    if report.get("status") != "failed" or self.conn.execute(
+                            "SELECT 1 FROM requests WHERE session=?", (self.id,)).fetchone():
+                        raise HilMachineBusy("Unverified inspection cannot reconcile the original rack hold")
+                else:
+                    _require_rack_clear(self.conn)
+                    if self.rack_inspection is not None:
+                        completed = self.conn.execute("""SELECT receipt FROM requests WHERE session=? AND id='close'
+                            AND kind='restore' AND state='complete' AND binding=?""", (self.id, hil_digest(self.release))).fetchone()
+                        if (not completed or json.loads(completed[0]).get("status") != "passed"
+                                or report.get("status") != "passed" or report.get("final_firmware_role") != "released"
+                                or report.get("final_evidence_verified") is not True):
+                            raise HilMachineBusy("Cannot close an unverified inspected release")
             self.conn.execute("UPDATE sessions SET state=?,report=? WHERE id=?",
                               ("closed" if verified else "recovery-required", json.dumps(report), self.id))
             if verified and self.recovery_only and report.get("final_firmware_role") == "released" and report.get("status") == "passed":
