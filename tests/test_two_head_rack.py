@@ -6,12 +6,15 @@ import pytest
 
 from Model import Model, PrinterHead, StockSolution
 from View import RackBox
-from hil_rack import capture_rack, machine
+from hil_rack import SEAT, capture_rack, machine
 from test_array_positioning import launch_for_stock
 from test_execution_dispense_recovery import _open
 from test_execution_two_stock_workflow import _apply
 from tools.qualification.hil.array_observer import snapshot
 from tools.qualification.hil.tracked import Dispatch, expected_frame
+
+
+DYE_SEAT = dict(SEAT, Y=7000)  # Middle seat of the three-slot synthetic rack.
 
 
 @pytest.fixture
@@ -46,10 +49,12 @@ def first_pass(experiment_model_factory, machine, fake_serial_main, tmp_path, re
     click = RackBox.create_combined_button_callback(run.ui, 1)
     run.click()
     run.drain()
+    assert run.transfers[-1][1:] == (SEAT, run.head)
     first = print_pass(run, run.head, drops=10, terminal="active")
     run.click()
     run.drain()
     run.inventory(False)
+    assert run.transfers[-1][1:] == (SEAT, None)
     assert snapshot(em) == first
     return run, head, click, first
 
@@ -59,6 +64,8 @@ def second_loaded(first_pass):
     run, second, click, first = first_pass
     click()
     run.drain()
+    assert run.transfers[-1][1:] == (DYE_SEAT, second)
+    assert ("CLOSE_GRIPPER", DYE_SEAT) in run.grips
     assert snapshot(run.experiment) == first and run.rack.gripper_printer_head is second
     return first_pass
 
@@ -90,6 +97,7 @@ def interrupt_exchange(run, click, second, saved, handoff):
     # Clear after the gripper command was sent but before completion is known.
     while run.queue[0].command_type != handoff:
         run.retire()
+    assert run.position == DYE_SEAT
     completed = run.last
     for command in run.queue:
         assert command.status == "Sent"
@@ -156,6 +164,8 @@ def test_second_return_preserves_both_passes(second_loaded, experiment_model_fac
         interrupt_exchange(run, click, second, final, "OPEN_GRIPPER")
     else:
         run.drain()
+        assert run.transfers[-1][1:] == (DYE_SEAT, None)
+        assert ("OPEN_GRIPPER", DYE_SEAT) in run.grips
         assert run.rack.slots[0].printer_head is run.head and run.rack.slots[1].printer_head is second
         assert run.rack.gripper_printer_head is None and not run.pending.exists()
     _, reopened = _open(experiment_model_factory, run.experiment)
