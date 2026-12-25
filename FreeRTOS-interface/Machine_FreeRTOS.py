@@ -3746,6 +3746,10 @@ class _PickupGuard:
                 return False
             return kind in ("ABSOLUTE_XY", "ABSOLUTE_Z", "ABSOLUTE_X", "ABSOLUTE_Y")
         if self.active == "array":
+            # A consumed click can still be waiting for the reader. Only
+            # admit the initial close on the controller's Start stack.
+            if kind == "CLOSE_GRIPPER" and not self.starting:
+                return False
             if not self.start_attempted and kind not in ("REGULATE_PRESSURE_P", "REGULATE_PRESSURE_R"):
                 return False
             return not manual and self.array.admit(kind, p1, p2, p3, kwargs)
@@ -8435,8 +8439,9 @@ class Machine(QObject):
         if self._pickup_guard and self._pickup_guard.starting and isinstance(self.reader, SerialReader):
             state = self.reader.receive_snapshot()
             stamp = state["monotonic_ns"]
+            age_ns = time.monotonic_ns() - stamp if stamp is not None else -1
             if (self.reader.ser is self.ser and not state["stopped"] and not state["delivery_failed"]
-                    and stamp is not None and 0 <= time.monotonic_ns() - stamp < self._mcu_response_timeout_ms * 1_000_000
+                    and 0 <= age_ns < self._mcu_response_timeout_ms * 1_000_000
                     and (state["last_rejection_ns"] or 0) < self._idle_dispense_at_ns):
                 self._start_reader_snapshot = state
             return self._reader_dispatch_blocker(require_empty_buffer=True, snapshot=state)

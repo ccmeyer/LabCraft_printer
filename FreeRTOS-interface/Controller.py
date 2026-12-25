@@ -192,7 +192,7 @@ class AppRollbackCheckWorker(QtCore.QObject):
         self.finished.emit(result)
 
 
-@dataclass
+@dataclass(frozen=True)
 class _PendingArrayStart:
     board: object
     guard: object
@@ -4364,6 +4364,7 @@ class Controller(QObject):
             return None
 
     def _interrupt_array_after_board_reset(self, report=None):
+        self.cancel_pending_array_start()
         previous_state = self.get_array_run_state()
         if previous_state not in {"running", "stop_requested"}:
             return None
@@ -12013,6 +12014,7 @@ class Controller(QObject):
         guard = pending.guard
         self._start_elapsed_ms = (self._monotonic_fn() - pending.started) * 1000
         if (self.machine is not pending.board or self.machine._pickup_guard is not guard
+                or not self.machine.pickup_restricted or not guard.live()
                 or guard.starting or guard.array is not pending.array or not guard.start_attempted
                 or guard.start_refusal or self.machine.supports_dispense_results is not True
                 or self.model.rack_model.get_gripper_printer_head() is not pending.head
@@ -12025,22 +12027,27 @@ class Controller(QObject):
         finally:
             guard.starting = False
 
-    def _wait_for_start_update(self, guard, pending, ready):
+    def _supervised_start_decision(self, guard, pending, ready):
+        """A fresh idle report must follow the observed burst on the same reader."""
         board = self.machine
         mm = self.model.machine_model
         state = board._start_reader_snapshot
         now = self._monotonic_fn()
         if pending and now >= pending.deadline:
             self._last_array_recovery_blocker = "Start timeout: " + pending.blocker
-            return False
+            return "refuse"
         if (not state or not guard.start_attempted or guard.start_refusal or self._array_context
+                or board._clear_unconfirmed or board._queue_gap_repair or board._gripper_ack_required
                 or not guard.array.capture.unstarted or guard.array.capture.controller is not self
                 or board.command_queue.command_number != guard.start_number
                 or mm.get_current_position_dict_capital() != guard.start_position or mm.gripper_open
                 or not mm.regulating_print_pressure or not mm.regulating_refuel_pressure
                 or self.get_array_run_state() != "idle"):
-            return False
+            return "refuse"
         if pending is None:
+            if not (state["buffered_bytes"] or state["read_backlog"] or state["decoding"]
+                    or state["processed_count"] < state["frame_count"]):
+                return "refuse"
             pending = _PendingArrayStart(
                 board, guard, guard.array, self.model.rack_model.get_gripper_printer_head(),
                 mm.get_motion_trust_epoch(), self.get_evap_plate_dock_check_context("start")["reasons"],
@@ -12048,12 +12055,12 @@ class Controller(QObject):
                 now, now + board._mcu_response_timeout_ms / 1000, self._last_array_recovery_blocker,
             )
         elif (pending.generation != state["generation"] or pending.rejection_ns != state["last_rejection_ns"]):
-            return False
+            return "refuse"
         elif ready and board._idle_dispense_at_ns > pending.idle_ns:
-            return None  # New idle status and every reader callback accounted for.
+            return "ready"
         self._pending_array_start = pending
         self._start_wait_count += 1
-        return True
+        return "wait"
 
     def print_array(
         self,
@@ -12139,10 +12146,10 @@ class Controller(QObject):
         ready = capability is not True or bool(self._array_recovery_boundary())
         if (guard is not None and (pending or not ready) and evap_plate_dock_confirmed
                 and not (imaging_calibration_override or settings_mismatch_override or manual_refuel_check_bypass)):
-            wait = self._wait_for_start_update(guard, pending, ready)
-            if wait:
+            decision = self._supervised_start_decision(guard, pending, ready)
+            if decision == "wait":
                 return
-            if wait is False:
+            if decision == "refuse":
                 ready = False
                 self._last_array_recovery_blocker = self._last_array_recovery_blocker or "Start evidence changed"
         if not ready:
