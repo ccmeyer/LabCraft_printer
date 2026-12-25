@@ -1080,7 +1080,7 @@ def resume_soft_stopped_array(
 
 
 def _verify_two_reagent_rack(
-    runtime: JourneyRuntime, *, loaded_slot: int | None = None,
+    runtime: JourneyRuntime, *, loaded_slot: int | None = None, expected_array_state: str = "idle",
 ) -> dict[str, Any]:
     context = runtime.context
     status = RackDriver(context).inspect_status()
@@ -1106,7 +1106,7 @@ def _verify_two_reagent_rack(
         or identity(held) != expected.get(loaded_slot)
         or (loaded_slot is not None and inventory[loaded_slot] is not None)
         or observed != {index: pair for index, pair in expected.items() if index != loaded_slot}
-        or context.controller.get_array_run_state() != "idle"
+        or context.controller.get_array_run_state() != expected_array_state
         or not context.machine.check_if_all_completed()
     ):
         raise RuntimeError(
@@ -1117,7 +1117,7 @@ def _verify_two_reagent_rack(
     return status
 
 
-def complete_two_reagent_session(runtime: JourneyRuntime) -> None:
+def complete_two_reagent_session(runtime: JourneyRuntime) -> list[dict[str, Any]]:
     machine = MachineControlsDriver(runtime.context)
 
     def park(_runtime: JourneyRuntime) -> dict[str, Any]:
@@ -1125,7 +1125,7 @@ def complete_two_reagent_session(runtime: JourneyRuntime) -> None:
         result = machine.park_at_home_position()
         return {**result, "rack_before": before, "rack_after": _verify_two_reagent_rack(runtime)}
 
-    runtime.run_steps((
+    return runtime.run_steps((
         SemanticStep("machine.park_home_position_via_ui", InteractionSurface.UI, park),
         SemanticStep(
             "machine.disconnect_via_ui", InteractionSurface.UI,
@@ -1172,6 +1172,7 @@ def _stage_stock_head(
         raise RuntimeError(f"stock {spec.stock_id!r} is unassigned and has no staging slot")
     slot = int(slot)
     dedicated_rack = runtime.observations.get("two_reagent_rack_assignments")
+    expected_array_state = "resume_ready" if persisted else "idle"
     if dedicated_rack and dedicated_rack.get(slot) != (spec.stock_id, spec.printer_head_id):
         raise RuntimeError(f"Unexpected two-reagent rack assignment for {spec.stock_id!r}: {slot}")
 
@@ -1199,12 +1200,12 @@ def _stage_stock_head(
     def set_volume(_runtime: JourneyRuntime) -> Mapping[str, Any]:
         swap = None
         if dedicated_rack:
-            _verify_two_reagent_rack(runtime)
+            _verify_two_reagent_rack(runtime, expected_array_state=expected_array_state)
         elif rack.assigned_slot_for_stock(spec.stock_id) is None:
             swap = rack.swap_unassigned_head(slot, spec.stock_id)
         rack.set_slot_volume(slot, spec.initial_volume_uL)
         if dedicated_rack:
-            _verify_two_reagent_rack(runtime)
+            _verify_two_reagent_rack(runtime, expected_array_state=expected_array_state)
             head = context.model.rack_model.slots[slot].printer_head
             return {
                 "slot": slot, "volume_uL": head.get_current_volume(), "swap": swap,
@@ -1216,12 +1217,12 @@ def _stage_stock_head(
         state_before = context.controller.get_array_run_state()
         drained_before = bool(context.machine.check_if_all_completed())
         if dedicated_rack:
-            _verify_two_reagent_rack(runtime)
+            _verify_two_reagent_rack(runtime, expected_array_state=expected_array_state)
         rack.confirm_and_load(slot)
         head = context.model.rack_model.get_gripper_printer_head()
         transfer_evidence = {}
         if dedicated_rack:
-            status = _verify_two_reagent_rack(runtime, loaded_slot=slot)
+            status = _verify_two_reagent_rack(runtime, loaded_slot=slot, expected_array_state=expected_array_state)
             if not math.isclose(float(status["volume_uL"]), spec.initial_volume_uL, abs_tol=1e-6):
                 raise RuntimeError(f"Unexpected staged volume for {spec.stock_id}: {status}")
             transfer_evidence["rack_after"] = status

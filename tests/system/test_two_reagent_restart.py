@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from tools.virtual_workflows.actions import InteractionSurface, capture_milestone
+from tools.virtual_workflows.actions import InteractionSurface, capture_milestone, resume_array_via_ui
 from tools.virtual_workflows.authoritative_evidence import (
     authoritative_loaded_boundary, capture_authoritative_bundle, compare_directories,
     snapshot_directory,
@@ -16,7 +16,7 @@ from tools.virtual_workflows.dispense_counts import capture_count_snapshot, inte
 from tools.virtual_workflows.execution_observer import ExecutionObserver
 from tools.virtual_workflows.harness import AutomationHarness, AutomationHarnessConfig
 from tools.virtual_workflows.journey_phases import (
-    EditorPreparationSpec, _verify_withdrawal, machine_startup_steps,
+    EditorPreparationSpec, _verify_withdrawal, complete_two_reagent_session, machine_startup_steps,
     prepare_persisted_head_for_resume, run_editor_preparation, run_stock_passes,
 )
 from tools.virtual_workflows.journeys import (
@@ -219,7 +219,6 @@ def test_two_reagent_disconnect_close_reload_resume(qapp, tmp_path):
         evidence["restart_startup_dialogs"] = context.dialogs[startup_dialog_offset:]
         assert context.model.machine_model.is_connected() and context.machine.state.connected
         assert context.model.machine_model.motors_are_homed() and context.machine.state.homed
-        runtime.observations.pop("two_reagent_rack_assignments")
         rack = RackDriver(context)
         slot = rack.find_slot_for_stock(b)
         b_head = context.model.rack_model.slots[slot].printer_head
@@ -250,10 +249,7 @@ def test_two_reagent_disconnect_close_reload_resume(qapp, tmp_path):
         evidence["decline_files"] = compare_directories(before_decline, snapshot_directory(directory)).to_dict()
         assert evidence["decline_files"]["checks"]["files_byte_identical"]
         assert context.controller.get_evap_plate_dock_check_context("resume")["required"]
-        evidence["resume"] = harness.run_action(
-            "array.resume_via_ui", lambda: array.resume(confirm_dock=True),
-            surface=InteractionSurface.UI,
-        )["evidence"]
+        evidence["resume"] = resume_array_via_ui(context, confirm_dock=True)["evidence"]
         assert not context.controller.get_evap_plate_dock_check_context("resume")["required"]
         preview = evidence["resume"]["dialogs"][0]["text"]
         assert context.model.stock_solutions.get_formatted_from_stock_id(b, distinguish=True) in preview
@@ -285,23 +281,34 @@ def test_two_reagent_disconnect_close_reload_resume(qapp, tmp_path):
         withdrawal = dict(context.model.rack_model.get_slot_coordinates(slot))
         withdrawal["X"] += 9000
         evidence["return_withdrawal"] = _verify_withdrawal(controls, withdrawal, location="B return")
-        evidence["park"] = harness.run_action("machine.park_home_position_via_ui", controls.park_at_home_position)["evidence"]
-        evidence["final_disconnect"] = harness.run_action("machine.disconnect_via_ui", controls.disconnect)["evidence"]
+        park, disconnect = complete_two_reagent_session(runtime)
+        evidence["park"] = park["evidence"]
+        evidence["final_disconnect"] = disconnect["evidence"]
         assert not evidence["final_disconnect"]["model_connected_after"]
         assert not evidence["final_disconnect"]["simulator_connected_after"]
-        evidence.update(status="pass", terminal=terminal, total_droplets=sum(expected.values()))
+        evidence.update(terminal=terminal, total_droplets=sum(expected.values()))
     except BaseException as exc:
         harness.failure = exc
         evidence.update(status="fail", error=f"{type(exc).__name__}: {exc}")
         raise
     finally:
-        runtime.restore_all()
-        evidence["cleanup"] = harness.close()
-        harness.write_ledgers()
-        (harness.report_dir / "two_reagent_restart.json").write_text(
-            json.dumps(evidence, indent=2, default=str), encoding="utf-8",
-        )
-        harness.write_evidence_manifest()
-    assert evidence["cleanup"]["evidence"]["session_terminal_success"]
-    assert not evidence["cleanup"]["evidence"]["session_lock_present"]
-    print(f"Two-reagent restart evidence: {harness.report_dir}")
+        try:
+            try:
+                runtime.restore_all()
+            finally:
+                evidence["cleanup"] = harness.close()
+            harness.write_ledgers()
+            if evidence["status"] != "fail":
+                assert harness.failure is None
+                cleanup = evidence["cleanup"]
+                assert cleanup["status"] == "pass" and cleanup["evidence"]["session_terminal_success"]
+                assert not cleanup["evidence"]["session_lock_present"]
+                evidence["status"] = "pass"
+        except BaseException as exc:
+            evidence.update(status="fail", cleanup_error=f"{type(exc).__name__}: {exc}")
+            raise
+        finally:
+            (harness.report_dir / "two_reagent_restart.json").write_text(
+                json.dumps(evidence, indent=2, default=str), encoding="utf-8",
+            )
+            harness.write_evidence_manifest()

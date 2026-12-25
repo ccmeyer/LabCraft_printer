@@ -144,6 +144,8 @@ def test_unverified_second_pass_stays_blocked_after_restart(
     held = snapshot(em)
     assert held == snapshot(run.experiment)
     eligibility = em.get_execution_resume_eligibility()
+    assert eligibility["status"] == (
+        "blocked_uncertain_checkpoint" if mode == "conflict" else "blocked_ambiguous_intent")
     assert not any(eligibility.get(key) for key in (
         "review_dispense", "can_activate_runtime", "can_resume_hardware", "can_start_hardware"))
     report = em.execution_recovery_report()
@@ -151,18 +153,24 @@ def test_unverified_second_pass_stays_blocked_after_restart(
                  if (row["well"], row["stock"]) == (intent.well_id, second.stock_id))
     assert delivery["state"] == "uncertain" and delivery["saved"] == 0
     assert delivery["outstanding"] is None and not report["review_intent"] and not report["decisions"]
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError) as refusal:
         model.load_authoritative_execution_runtime()
+    assert str(refusal.value) == eligibility["reason"]
     peer, pick_up = _restart(model, first, second, machine.profile, tmp_path / "blocked", request, session=456)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="Reload the experiment before reviewing"):
         peer.controller.review_interrupted_dispense(em, lambda _: pytest.fail("offered review without valid receipt"))
     assert not peer.wire.writes
     pick_up()
     peer.drain()
     assert peer.rack.gripper_printer_head.get_stock_id() == second.stock_id
     writes = list(peer.wire.writes)
+    errors = peer.controller.error_occurred_signal.calls
+    offset = len(errors)
     peer.controller.print_array(evap_plate_dock_confirmed=True)
     peer.board.pump_send_queue()
     assert peer.wire.writes == writes and not peer.dispatches and not peer.credits
+    # The blocked bundle never reached the runtime projection.
+    (title, reason), = errors[offset:]
+    assert title == "Print Array Unavailable" and "durable execution checkpoint" in reason
     _, reopened = _open(experiment_model_factory, em)
     assert snapshot(reopened) == held
