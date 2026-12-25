@@ -242,6 +242,23 @@ def _recover_stranded_array(pilot, bench, monkeypatch, receipt, result, expiry, 
         Path(original["stages"][0]["log_path"]).write_bytes(b"changed")
     elif fault == "array-stranded-disk":
         Path(original["report_path"]).write_bytes(b"changed")
+    custody = pilot.worker["bench_control"]
+
+    def bench_control(request, action):
+        response = custody(request, action)
+        if action == "leave":
+            response["result"]["released_state_sha256"] = firmware.file_sha256(pilot.state)
+        return response
+
+    def inventory(**kwargs):
+        state = pilot.inventory(**kwargs)
+        state["firmware_state"]["state_revision"] = json.loads(pilot.state.read_bytes())["state_revision"]
+        if fault == "array-stranded-postflight" and state["firmware_state"]["role"] == "released":
+            state["firmware_state"]["sha256"] = "0" * 64
+        return state
+
+    monkeypatch.setitem(pilot.worker, "bench_control", bench_control)
+    monkeypatch.setattr(firmware.workflow, "collect_remote_state", inventory)
     declaration = control.hil_rack_inspection(session, stopped["request_digest"], original["report_sha256"],
                                                str(uuid4()))["confirmation"]
     if fault == "array-stranded-disk":
@@ -252,6 +269,10 @@ def _recover_stranded_array(pilot, bench, monkeypatch, receipt, result, expiry, 
         code, _, recovered = pilot.attempt(*args, *execute, "--rack-inspection", declaration)
     prior = control.hil_lookup(root, session)
     assert receipt.read_bytes() == before and prior["report"] == original
+    if fault == "array-stranded-postflight":
+        assert code != 0 and recovered["status"] == "failed" and "recovery receipt" in recovered["failure"]
+        assert pilot.dispatched == [pilot.candidate, pilot.release] and prior["state"] == "reconciled"
+        return
     if fault != "array-stranded":
         if fault != "array-stranded-disk":
             reason = "Unverified rack clearance" if fault == "array-stranded-pending" else "candidate state or evidence changed"
@@ -263,6 +284,11 @@ def _recover_stranded_array(pilot, bench, monkeypatch, receipt, result, expiry, 
         return
     assert code == 0, recovered.get("remote_roundtrip", {}).get("failure", recovered.get("failure", recovered))
     restored = recovered["remote_roundtrip"]
+    for field, value in (("valid", False), ("production_ready", False), ("role", "development"), ("state_revision", 0)):
+        changed = dict(recovered["postflight_pi"]["firmware_state"], **{field: value})
+        assert not firmware.inspected_release_verified(pilot.last_request, original, restored, {"firmware_state": changed})
+    assert not firmware.inspected_release_verified(pilot.last_request, original, dict(restored, bench_exit={}),
+                                                   recovered["postflight_pi"])
     assert restored["rack_inspection"]["session"] == session
     assert restored["stages"][0]["safe_validation"]["result_count"] == 30
     assert restored["final_firmware_role"] == "released" and restored["final_evidence_verified"]
@@ -279,7 +305,7 @@ def _recover_stranded_array(pilot, bench, monkeypatch, receipt, result, expiry, 
                                    "calibration-no-park", "calibration-no-measurement",
                                    "array", "array-recovery", "array-incomplete", "array-bad-replay",
                                    "array-interrupted", "array-secondary", "array-stranded", "array-stranded-pending",
-                                   "array-stranded-state", "array-stranded-disk"])
+                                   "array-stranded-state", "array-stranded-disk", "array-stranded-postflight"])
 def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candidate, monkeypatch, capsys, fault):
     session = print_candidate[print_candidate.index("--attended-print-id") + 1]
     array = (fault or "").startswith("array")

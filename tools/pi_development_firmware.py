@@ -2511,6 +2511,32 @@ def interrupted_array_inspection(args, parent, recovery):
     return inspection if not args.dry_run else None
 
 
+def inspected_release_verified(request, original, remote, postflight):
+    """Require one verified release and the same durable state after custody ends."""
+    decision = remote.get("rack_inspection") or {}
+    exit_proof = remote.get("bench_exit", {}).get("result", {})
+    released = remote.get("firmware_state_after") or {}
+    state = postflight.get("firmware_state") or {}
+    stages = remote.get("stages") or []
+    if (any(decision.get(k) != v for k, v in request["rack_inspection"].items())
+            or decision.get("operator") != request["operator"]
+            or decision.get("boot") != original["lease"]["pi_boot_id"]
+            or remote.get("final_evidence_verified") is not True or exit_proof.get("restored") is not True
+            or state.get("valid") is not True or state.get("production_ready") is not True
+            or state.get("role") != "released" or released.get("role") != "released"
+            or type(released.get("revision")) is not int or released["revision"] != state.get("state_revision")
+            or not re.fullmatch("[0-9a-f]{64}", released.get("sha256") or "")
+            or released["sha256"] != state.get("sha256") or released["sha256"] != exit_proof.get("released_state_sha256")
+            or len(stages) != 1):
+        return False
+    stage = stages[0]
+    safe = stage.get("safe_validation") or {}
+    return (stage.get("role") == "released-restore" and stage.get("status") == "passed"
+            and stage.get("artifact_sha256") == request["released_artifact_sha256"]
+            and stage.get("rom_identity", {}).get("predecessor_sha256") == request["development_artifact_sha256"]
+            and safe.get("profile") == "SAFE" and safe.get("status") == "passed" and safe.get("result_count") == 30)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     timing = SupervisorTiming()
     args = build_parser().parse_args(argv)
@@ -3109,17 +3135,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             and pre_invariant == post_invariant
             else "failed"
         )
-        if inspection and report["status"] == "passed":
-            decision = remote_result.get("rack_inspection") or {}
-            if (any(decision.get(k) != value for k, value in inspection.items())
-                    or decision.get("operator") != request["operator"]
-                    or decision.get("boot") != recovery_parent["remote_roundtrip"]["lease"]["pi_boot_id"]
-                    or not remote_result.get("final_evidence_verified")
-                    or not remote_result.get("bench_exit", {}).get("result", {}).get("restored")
-                    or len(stages) != 1 or stages[0].get("role") != "released-restore"
-                    or stages[0].get("status") != "passed" or stages[0].get("artifact_sha256") != request["released_artifact_sha256"]
-                    or stages[0].get("rom_identity", {}).get("predecessor_sha256") != request["development_artifact_sha256"]):
-                report.update(status="failed", failure="Missing physical inspection or verified release-only recovery receipt")
+        if inspection and report["status"] == "passed" and not inspected_release_verified(
+                request, recovery_parent["remote_roundtrip"], remote_result, post_remote):
+            report.update(status="failed", failure="Missing physical inspection or verified release-only recovery receipt")
         if app_scope == "d04" and (report["status"] == "passed"
                                    or remote_result.get("attended_d04", {}).get("service")):
             sys.path.insert(0, str(REPO_ROOT / "FreeRTOS-interface"))
