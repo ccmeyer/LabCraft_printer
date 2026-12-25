@@ -5,6 +5,7 @@ import time
 import struct
 import secrets
 import uuid
+import weakref
 from functools import wraps
 from dataclasses import dataclass
 from PySide6 import QtCore, QtWidgets, QtGui
@@ -30,7 +31,7 @@ import subprocess
 import glob
 import select
 
-from DispenseResult import DispenseResult, MAX_ARRAY_PAIRS, observe_dispense
+from DispenseResult import DispenseResult, MAX_ARRAY_PAIRS, observe_dispense, observe_telemetry
 from OperatorPause import OperatorPause as _OperatorPause, regulator_queue_empty
 from hardware.profile import CURRENT_PROFILE, HardwareProfile
 from hardware.null_devices import NullCamera
@@ -1898,6 +1899,21 @@ class DropletCamera(QObject):
                 key = "frame_reason" if row["ack_consumed_ns"] is not None else "reason"
                 row[key] = reason
 
+    def _record_pickup_telemetry(self, request_id, generation, attempt_index, transport_epoch):
+        source = getattr(self, "_pickup_telemetry_machine", None)
+        machine = source() if source is not None else None
+        attempts = getattr(self, "_pickup_attempts", None)
+        if getattr(machine, "_telemetry_capture", None) is None or not attempts:
+            return
+        try:
+            row = dict(attempts[-1])
+        except (IndexError, TypeError, ValueError):
+            return
+        if (row.get("request_id"), row.get("generation"), row.get("attempt_index")) == (
+            _attempt_value(request_id), _attempt_value(generation), attempt_index,
+        ):
+            observe_telemetry(machine, "imager", {"epoch": transport_epoch, "frame_reason": None, **row})
+
     def capture_non_blocking(
         self,
         max_new_frames=6,
@@ -2358,10 +2374,12 @@ class DropletCamera(QObject):
                     error=str(exc),
                     backend_id=backend_id,
                 )
+                self._record_pickup_telemetry(request_id, generation, attempt_index, transport_epoch)
                 raise
             except Exception:
                 # A drain or setup error can escape before the trigger block.
                 self._note_pickup_result(request_id, generation, "prearm_error", pending_only=True)
+                self._record_pickup_telemetry(request_id, generation, attempt_index, transport_epoch)
                 raise
 
             # Wait for the grabber to select a frame or report edge timeout.
@@ -2370,6 +2388,7 @@ class DropletCamera(QObject):
             if not waited:
                 last_reason = "attempt_timeout"
                 self._note_pickup_result(request_id, generation, last_reason)
+                self._record_pickup_telemetry(request_id, generation, attempt_index, transport_epoch)
                 self._log_capture_phase(
                     "retry_attempt_result",
                     request_id=request_id,
@@ -2391,6 +2410,7 @@ class DropletCamera(QObject):
             else:
                 res = self._cap_result or {}
                 last_reason = res.get("reason", "unknown")
+                self._record_pickup_telemetry(request_id, generation, attempt_index, transport_epoch)
                 if last_reason == "stale_backend":
                     raise StaleCaptureBackend(str(res.get("error") or "stale_backend"))
                 if last_reason in ("edge_timeout", "edge_wait_error") and getattr(self, "_pickup_trigger", None):
@@ -6018,6 +6038,23 @@ class Machine(QObject):
         self._last_reset_report = None
 
     def _record_black_box_event(self, kind, payload=None):
+        if getattr(self, "_telemetry_capture", None) is not None and kind in {
+            "transport_fault_reported", "mcu_unresponsive", "mcu_frame_delivery_delayed",
+            "reset_report", "gantry_motion_failure_reported", "regulator_motion_failure", "dispense_conflict",
+        }:
+            source = payload if isinstance(payload, dict) else {}
+            fields = {"epoch": self._transport_epoch, "event": kind}
+            for key in (
+                "fault_code", "reason", "trigger_reason", "failed_command_number", "command_number", "command_type",
+                "last_frame_age_ms", "main_thread_frame_age_ms", "timeout_ms", "queue_depth",
+                "reset_flags_raw", "reset_cause", "last_fault", "active_command",
+            ):
+                value = _attempt_value(source.get(key))
+                if value is not None:
+                    fields[key] = value
+            # Delayed receipt can coincide with a UI heartbeat stall. Retain
+            # this observation without counting it as a second heartbeat stall.
+            observe_telemetry(self, "status_delay" if kind == "mcu_frame_delivery_delayed" else "fault", fields)
         recorder = getattr(self, "black_box_recorder", None)
         if recorder is None:
             return None
@@ -7559,6 +7596,8 @@ class Machine(QObject):
             return False
 
     def on_log_message_received(self, message: str):
+        if getattr(self, "_telemetry_capture", None) is not None:
+            observe_telemetry(self, "log", {"text": message[:2048], "epoch": self._transport_epoch})
         self.log_message_received.emit(message)
 
     def on_flash_state_changed(self, state: dict):
@@ -8899,6 +8938,8 @@ class Machine(QObject):
         }
         self.command_event_history.append(event)
         self._record_black_box_event("command_lifecycle", event)
+        if getattr(self, "_telemetry_capture", None) is not None:
+            observe_telemetry(self, "command", {"epoch": self._transport_epoch, **event})
         command_type = str(getattr(command, "command_type", "") or "").upper()
         lifecycle = str(event_name or "").lower()
         if lifecycle == "canceled":
@@ -9143,6 +9184,14 @@ class Machine(QObject):
             observed_monotonic_ns = int(time.monotonic_ns())
             self._observe_operator_resume(data, observed_monotonic_ns)
             sample = self._status_sample_from_dict(data, observed_monotonic_ns)
+            if getattr(self, "_telemetry_capture", None) is not None:
+                # Diagnostic history historically defaults these flags to False.
+                # Preserve an omitted flag as unknown in the passive trace.
+                fields = {**sample, "epoch": self._transport_epoch}
+                for flag in ("Transport_paused", "Pause_watermark_reached"):
+                    if data.get(flag) is None:
+                        fields[flag] = None
+                observe_telemetry(self, "status", fields)
             self._status_sample_count = int(getattr(self, "_status_sample_count", 0)) + 1
             self.status_history.append(sample)
             self._latest_status_sample = dict(sample)
@@ -11235,6 +11284,11 @@ class Machine(QObject):
                     or self._disconnect_in_progress or not self._transport_ready
                     or self._transport_fault_report or self.regulator_motion_fault):
                 return guard.refuse("unapproved imager capture")
+            if getattr(self, "_telemetry_capture", None) is not None:
+                try:
+                    self.droplet_camera._pickup_telemetry_machine = weakref.ref(self)
+                except (AttributeError, TypeError):
+                    pass
             guard.capture = (capture_request_id, count, self._transport_epoch)
             # Read the Qt process on the GUI thread. Count the pressure only
             # when this exact request reaches the guarded trigger worker.

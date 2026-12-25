@@ -8,6 +8,16 @@ import struct
 MAX_ARRAY_PAIRS = 1000
 
 
+def observe_telemetry(machine, kind, fields):
+    """An optional passive observer cannot affect the command or progress path."""
+    recorder = getattr(machine, "_telemetry_capture", None)
+    if recorder is not None:
+        try:
+            recorder.record(kind, fields)
+        except Exception:
+            pass
+
+
 def observe_dispense(machine, kind, *args):
     """Optional operator evidence never controls the command or progress transaction."""
     observer = getattr(machine, "_dispense_capture", None)
@@ -16,6 +26,11 @@ def observe_dispense(machine, kind, *args):
             observer.record(kind, *args)
         except Exception as exc:
             observer.error = type(exc).__name__
+    if kind == "credit" and len(args) == 3 and getattr(machine, "_telemetry_capture", None) is not None:
+        well, stock, count = args
+        observe_telemetry(machine, "credit", {
+            "well": well, "stock": stock, "count": count, "epoch": getattr(machine, "_transport_epoch", 0),
+        })
 
 
 @dataclass(frozen=True)
