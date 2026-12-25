@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 
 import Machine_FreeRTOS as mfr
+from test_array_positioning import assert_unprinted
 from test_machine_reset_report import _benign_startup_report
 from test_rack_transfers import launch, machine, rig
 from test_regulator_motion_recovery import _outcome, _terminal
@@ -174,6 +175,71 @@ def test_revocation_between_camera_attempts_blocks_gpio(at_imager):
         trigger()
     assert at_imager.b.droplet_camera._trig_line.values == [1, 0]
     assert at_imager.b.pickup_evidence()["calibration"]["droplets"] == 1
+
+
+@pytest.mark.parametrize("at_imager", [True], indirect=True)
+def test_imager_drains_duplicate_edges_before_waiting_for_delayed_ack(at_imager, qtbot):
+    t = at_imager
+    start_capture(t)
+    camera = t.b.droplet_camera
+    edge = camera._capture_backend.edge_line = _EdgeNeverReady()
+    waiting, release, finished = Event(), Event(), Event()
+    events, results = [], []
+
+    def wait(timeout):
+        if timeout == 0:
+            return edge.consume_count < 2  # Two stale notifications before the new pulse.
+        waiting.set()
+        return release.wait(timeout)
+
+    edge.event_wait = wait
+    camera.imaging_ejection_event.connect(events.append)
+    camera.capture_completed_signal.connect(lambda payload: results.append(payload) or finished.set())
+    assert mfr.DropletCamera.capture_with_retry_async(camera, **camera.capture_with_retry_async.call_args.kwargs)
+    try:
+        assert waiting.wait(2)
+        assert edge.consume_count == 2 and camera._trig_line.values == [1, 0]
+        assert [e.lifecycle for e in events] == [mfr.ImagingEjectionLifecycle.TRIGGERED]
+        assert not camera._cap_active and not results
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: camera._cap_active)
+    # Supply the optical result only once the delayed edge has armed selection.
+    with camera._cv:
+        camera._cap_emit_rotate = False
+        camera._complete_capture_locked(camera.latest_frame, {}, 88.0, "threshold")
+    assert finished.wait(2)
+    result, = results
+    assert result["status"] == "success" and result["request_id"] == 3
+    assert edge.consume_count == 3 and camera._trig_line.values.count(1) == 1
+    assert [e.lifecycle for e in events] == [
+        mfr.ImagingEjectionLifecycle.TRIGGERED, mfr.ImagingEjectionLifecycle.ACKNOWLEDGED]
+    assert all(e.request_id == str(result["request_id"]) and e.attempt_index == 1 for e in events)
+    guard = t.b.pickup_evidence()
+    assert not guard["failure"] and guard["calibration"] == dict(triggers=1, droplets=1, finished=False)
+    assert not t.wells and set(guard["writes"]).isdisjoint(mfr.DISPENSE_COMMAND_TYPES)
+    assert_unprinted(t.c)
+
+
+@pytest.mark.parametrize("at_imager", [True], indirect=True)
+def test_serial_loss_cancels_pending_imager_commands_and_blocks_trigger(at_imager):
+    t = at_imager
+    b = t.b
+    trigger = start_capture(t)
+    assert b.set_imaging_droplets(1) and b.command_queue.queue
+    before = len(t.s.writes)
+    b._on_serial_reader_stopped(b.reader._reader_stop_info("exception", OSError("lost link")))
+    assert b.ser is None and not b._transport_ready
+    assert not b.command_queue.queue and not b._pending_acks
+    with pytest.raises(RuntimeError, match="unapproved imager trigger"):
+        trigger()
+    b.pump_send_queue()
+    guard = b.pickup_evidence()
+    assert guard["failure"] and not guard.get("recovery") and not b.pickup_cleanup_ready()
+    assert not b.droplet_camera._trig_line.values and not guard["calibration"]["triggers"]
+    assert guard["settled"] == ["load"] and t.r.gripper_printer_head is t.head
+    assert len(t.s.writes) == before and not t.wells
+    assert_unprinted(t.c)
 
 
 def missing_edge(t, edge=None, *, hold_worker=None):
@@ -524,7 +590,9 @@ def test_missing_edge_protective_cleanup_unload_park(at_imager):
     b = t.b
     result = missing_edge(t)
     assert result["reason"] == "edge_timeout"
-    assert b.droplet_camera._capture_backend.edge_line.wait_calls == [0, 1.0]
+    edge = b.droplet_camera._capture_backend.edge_line
+    assert edge.wait_calls == [0, 1.0]
+    edge.event_wait = Mock(return_value=True)  # A late edge is now pending.
     first = b.pickup_evidence()
     assert "unacknowledged imager trigger" in first["failure"]
     assert first["camera_stopped"] is False
@@ -536,6 +604,8 @@ def test_missing_edge_protective_cleanup_unload_park(at_imager):
     callback = t.c.pending_capture_callback = Mock()
     b.recover_droplet_capture = Mock()
     t.c._on_capture_completed_payload(result)
+    # A late success for the cancelled worker must not restore its request.
+    t.c._on_capture_completed_payload(dict(result, status="success", frame=b.droplet_camera.latest_frame))
     assert not t.c._pending_capture_active()
     callback.assert_called_once_with(None)
     assert callback._capture_result_status == "cancelled"
@@ -594,6 +664,8 @@ def test_missing_edge_protective_cleanup_unload_park(at_imager):
     assert final["recovery"] == "done" and final["failure"] == first["failure"]
     assert final["camera_stopped"] is True
     assert final["calibration"] == first["calibration"] == dict(finished=False, droplets=1, triggers=1)
+    edge.event_wait.assert_not_called()
+    assert not edge.consume_count
     assert final["settled"] == ["load", "unload"]
     assert set(final["writes"]).isdisjoint(mfr.DISPENSE_COMMAND_TYPES)
     assert all(final["writes"][k] == 1 for k in mfr.FULL_HOME_STEPS)
@@ -603,6 +675,50 @@ def test_missing_edge_protective_cleanup_unload_park(at_imager):
     for code in (mfr.BYE_ACK, mfr.BYE_DONE):
         b._on_any_ack(dict(ack_cmd=code, seq32=b._goodbye_seq32))
     assert b.ser is None and b.pickup_evidence()["recovery"] == "done"
+
+
+@pytest.mark.parametrize("at_imager", [True], indirect=True)
+@pytest.mark.parametrize("fault", ["print_active", "refuel_active", "write failure"])
+def test_failed_pressure_shutdown_preserves_trigger_failure_and_blocks_return(at_imager, fault):
+    t = at_imager
+    b = t.b
+    missing_edge(t)
+    primary = b.pickup_evidence()["failure"]
+    t.status(t.last, print_active=1, refuel_active=1)
+    b.begin_pickup_cleanup()
+    stop_sweep(t)
+    t.c.stop_droplet_camera()
+    assert b.stop_read_camera() and b.disable_print_profile()
+    status = t.status
+    active = dict(print_active=1, refuel_active=1)
+    t.status = lambda seq, raw=None: status(seq, raw, **active)
+    t.drain()
+    assert b.deregulate_print_pressure()
+    active["print_active"] = int(fault == "print_active")
+    t.drain()
+    if fault == "write failure":
+        t.s.write = Mock(side_effect=OSError("failed refuel shutdown"))
+        b.deregulate_refuel_pressure()
+        b.pump_send_queue()
+    else:
+        assert b.deregulate_refuel_pressure()
+        active["refuel_active"] = int(fault == "refuel_active")
+        t.drain()
+    assert not b.pickup_cleanup_ready()
+    before = len(t.s.writes)
+    with pytest.raises(RuntimeError, match="unacknowledged imager trigger"):
+        b.end_pickup_cleanup()
+    with pytest.raises(ValueError, match="authorized"):
+        b.pickup_recovery_click("unload", t.click)
+    guard = b.pickup_evidence()
+    assert guard["failure"] == primary and not guard.get("recovery")
+    assert guard["settled"] == ["load"] and t.r.gripper_printer_head is t.head
+    assert not t.wells and set(guard["writes"]).isdisjoint(mfr.DISPENSE_COMMAND_TYPES)
+    assert len(t.s.writes) == before and b.droplet_camera._trig_line.values.count(1) == 1
+    if fault == "write failure":
+        t.s.write.assert_called_once()
+        assert mfr.CMD_NAME_BY_CODE[t.s.write.call_args.args[0][2]].upper() == "DEREGULATE_PRESSURE_R"
+    assert_unprinted(t.c)
 
 
 @pytest.mark.parametrize("at_imager", [True], indirect=True)

@@ -23,7 +23,7 @@ PREFLIGHT = "Water96 pickup stopped: array preflight rejected"
                                    "unverified pressure", "lost Home", "secondary fault", "no permit",
                                    "calibration only", "invalid sweep", "duplicate row", "stale frame", "missing frame",
                                    "pressure_mismatch", "pulse_width_mismatch", "unknown preflight",
-                                   "changed position", "unexpected warning", "late intent"])
+                                   "changed position", "unexpected warning", "warning during shutdown", "late intent"])
 def test_failed_imager_inspected_return(rack_app, qtbot, monkeypatch, fault):
     ctx, controls, errors = rack_app
     controls.disconnect()
@@ -108,9 +108,19 @@ def test_failed_imager_inspected_return(rack_app, qtbot, monkeypatch, fault):
     monkeypatch.setattr(ctrl, "stop_calibration", lambda: ctrl._on_droplet_calibration_workflow_interrupted(
         {"reason": "calibration_stop"}))
 
+    def show_warning():
+        notice = QMessageBox(QMessageBox.Warning, "Unexpected warning", "Review\n  before moving. " + "x" * 400,
+                             QMessageBox.Ok, view)
+        notice.setDetailedText("not part of the evidence")
+        notices.append(notice)
+        notice.open()
+        assert actions[-1] == "stop"  # Fence even inside the current Qt call.
+
     def begin():
         actions.append("begin")
         state["recovery"] = "cleanup"
+        if fault == "warning during shutdown":
+            box.pressure_regulation_button.clicked.connect(show_warning)
 
     def end():
         assert box.calibration_session_is_idle() and manager.is_idle()
@@ -162,12 +172,7 @@ def test_failed_imager_inspected_return(rack_app, qtbot, monkeypatch, fault):
             monkeypatch.setattr(session.model, "get_current_position_dict_capital",
                                 lambda: dict(position, X=position["X"] + 10))
         if stage == "cleanup_verified" and fault == "unexpected warning":
-            notice = QMessageBox(QMessageBox.Warning, "Unexpected warning", "Review\n  before moving. " + "x" * 400,
-                                 QMessageBox.Ok, view)
-            notice.setDetailedText("not part of the evidence")
-            notices.append(notice)
-            notice.open()
-            assert actions[-1] == "stop"  # Fence even inside the current Qt call.
+            show_warning()
         if stage == "failed" and fault == "secondary fault":
             state["recovery"] = None
         if stage == "return_requested":
@@ -236,13 +241,16 @@ def test_failed_imager_inspected_return(rack_app, qtbot, monkeypatch, fault):
         assert ("Unload" in pressed) == (fault == "decline park")
         if fault == "unverified pressure":
             assert "regulator shutdown" in records[-1][1]["reason"] and "cleanup_verified" not in stages
-        if fault == "unexpected warning":
+        if fault in ("unexpected warning", "warning during shutdown"):
             reason = records[-1][1]["reason"]
             assert stages.count("cleanup_failed") == actions.count("stop") == 1
             assert notices[0].isVisible() and notices[0].clickedButton() is None
             notices[0].reject()
             assert "Unexpected warning" in reason and "Review before moving." in reason
             assert "not part" not in reason and len(reason) < 300
+            if fault == "warning during shutdown":
+                assert actions == ["begin", "stop"] and "cleanup_verified" not in stages
+                assert pressed[-2:] == ["Stop Calibration", "Deregulate Pressure"]
         if fault == "changed position":
             assert "position" in records[-1][1]["reason"].lower() and "return_requested" not in stages
         if fault == "late intent":
