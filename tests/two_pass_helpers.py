@@ -32,14 +32,19 @@ def prepare_two_pass(experiment_model_factory, machine, fake_serial_main, tmp_pa
     first, second = stocks["First"], stocks["Second"]
     controller = launch_for_stock(model, machine, first)
     run = capture_rack(controller, fake_serial_main, tmp_path, request)
+    head, click = install_second_head(run, second)
+    run.click()
+    run.drain()
+    return run, first, second, head, click
+
+
+def install_second_head(run, second):
     head = PrinterHead(StockSolution(second.stock_id, "Second", 1.5, "x"))
     head.printer_head_id = "head-" + second.stock_id
     run.rack.update_slot_with_printer_head(1, head)
     run.rack.confirm_slot(1)
     click = RackBox.create_combined_button_callback(run.ui, 1)
-    run.click()
-    run.drain()
-    return run, first, second, head, click
+    return head, click
 
 
 def start_pass(run):
@@ -86,14 +91,40 @@ def interrupted_second_stock(factory, machine, memory_serial, tmp_path, request,
     run.last = seq
     partial = _outcome(seq=seq, requested=2, counts=(1,) * 4, reason=2)
     if mode == "partial":
-        run.report(partial)
-        run.report(partial)
+        _read_canceled_dispense(run, partial, seq)
     elif mode == "conflict":
-        run.report(partial, completed=seq - 1, Last_retired=seq - 1)
-        run.report(_outcome(seq=seq, requested=2, counts=(2,) * 4))
+        _read_canceled_dispense(run, partial, seq, conflicting=_outcome(seq=seq, requested=2, counts=(2,) * 4))
     else:
         assert mode == "missing"
         for _ in range(3):
             run.report()
     assert len(run.dispatches) == 26 and len(run.credits) == 25
     return run, first, second, before, intent
+
+
+def _read_canceled_dispense(run, receipt, seq, *, conflicting=None):
+    """Read both raw status chunks through the same production parser and drain."""
+    from types import SimpleNamespace
+
+    from Machine_FreeRTOS import CLEAR_QUEUE, CMD_MAP
+    from test_recovery_reader_boundaries import _advance, _clear, _connect_fake_reader, _status
+
+    board = run.board
+    feed = _connect_fake_reader(board)
+    trial = SimpleNamespace(board=board, em=run.experiment, seq=seq)
+    try:
+        _clear(trial, feed)
+        position = tuple(run.position[axis] for axis in "XYZ")
+        assert feed(_status(receipt, 0)) == 0
+        assert not run.experiment.get_execution_resume_eligibility().get("review_dispense")
+        assert feed(_status(conflicting or receipt, 1, completed=seq if conflicting else None,
+                            position=position)) == 0
+        assert not run.experiment.get_execution_resume_eligibility().get("review_dispense")
+        allowed = [CLEAR_QUEUE]
+        if not conflicting:
+            _advance(trial, feed)
+            assert run.experiment.get_execution_resume_eligibility()["review_dispense"]
+            allowed.append(CMD_MAP["WAIT"])
+        assert [frame[2] for frame in board.ser.writes] == allowed
+    finally:
+        board._cancel_pending_acks()

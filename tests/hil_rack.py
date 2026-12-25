@@ -128,6 +128,7 @@ class RackRun:
         run_pickup_sequence(self.controller)
 
     def report(self, receipt=None, *, completed=None, **fields):
+        fields.setdefault("session", self.board._regulator_session)
         status = _terminal(receipt, seq=self.last, completed=self.last if completed is None else completed,
                            **self.position, __host_rx_monotonic_ns=time.monotonic_ns(), **fields)
         deliver_status(self.board, status)
@@ -148,7 +149,8 @@ class RackRun:
             self.grips.append((kind, self.position.copy()))
         elif kind == "DISPENSE":
             count = cmd.param1
-            receipt = _outcome(seq=self.last, requested=count, counts=(count,) * 4)
+            receipt = _outcome(session=self.board._regulator_session, seq=self.last,
+                               requested=count, counts=(count,) * 4)
             self.receipts.append(receipt)
         for _ in range(2 if duplicate else 1):
             self.report(receipt, Transport_paused=int(pause), Pause_watermark_reached=0)
