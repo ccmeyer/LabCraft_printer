@@ -882,14 +882,18 @@ verified return or a successful release restoration.
 **While the original attended app is still running**, only an edge timeout
 during the active pre-print calibration sweep is eligible. The agent stops
 calibration, exits the imager without applying a result, shuts down the
-camera and profile and deregulates both channels. It checks fresh idle
-feedback and the same connection, position trust, plan and head. In
+camera and profile and deregulates both channels. Closing the window alone
+does not prove shutdown. The agent verifies the camera and capture threads
+stopped and the trigger was lowered. The controller must report an empty
+queue and both regulators inactive for the same retired command. The agent
+also checks the connection, position trust, plan and head. In
 **Calibration failed**, confirm secure grip, empty slot 1 and clear travel
 only if observed. This allows one **Unload**. In **Check return**, verify
 seating, withdrawal and the route before allowing **Home Position**.
 The agent checks the endpoint and disconnects. Check the original failure,
 `cleanup_verified`, `return_requested`, `returned` and `parked` in the
-receipt. Keep `water96.partial`. The usual physical reset clearance and
+receipt. Check `guard.camera_stopped` from cleanup through park and keep
+`water96.partial`. The usual physical reset clearance and
 release checks still apply. Cancellation, a second fault, an interrupted
 transfer or lost trust stops this sequence. Preserve the hold and evidence.
 

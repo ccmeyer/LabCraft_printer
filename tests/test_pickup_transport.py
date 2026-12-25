@@ -770,7 +770,6 @@ def test_dialog_exit_cannot_hide_camera_failure_during_recovery(at_imager, qapp,
     dialog, _, controller = _build_droplet_dialog(monkeypatch, qapp)
     assert not dialog.camera_free_mode and dialog._session_camera_started
     controller.stop_droplet_camera.side_effect = t.c.stop_droplet_camera
-    b.droplet_camera.stop_camera = mfr.DropletCamera.stop_camera.__get__(b.droplet_camera)
     b.droplet_camera._trigger_low = Mock(side_effect=OSError("trigger unavailable on close"))
     assert dialog.deactivate_session()
     controller.stop_droplet_camera.assert_called_once()
