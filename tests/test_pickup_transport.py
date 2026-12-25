@@ -141,16 +141,22 @@ def test_ready_for_imaging_only_during_calibration(at_imager):
     assert b.pickup_evidence()["failure"]
 
 
-def start_capture(t):
+def start_capture(t, *, sweep_run=None):
     b = t.b
     for action in (b.regulate_print_pressure, b.regulate_refuel_pressure, b.enable_print_profile,
                    b.start_read_camera, lambda: b.set_imaging_droplets(1)):
         assert action()
     t.drain()
+    return request_capture(b, 3, sweep_run)
+
+
+def request_capture(b, request_id, sweep_run):
     camera = b.droplet_camera
     camera._buf, camera.k_sigma, camera.min_delta = [], 4.0, 25.0
-    assert b.capture_droplet_image(capture_request_id=3, capture_context={
-        "kind": "calibration_capture", "calibration_process": "PressureSweepCharacterizationProcess"})
+    assert b.capture_droplet_image(capture_request_id=request_id, capture_context={
+        "kind": "calibration_capture", "calibration_process": "PressureSweepCharacterizationProcess",
+        "calibration_phase": "pressure_sweep_characterization", "set_attr": "droplet_image",
+        "calibration_run_id": sweep_run})
     queued = camera.capture_with_retry_async.call_args.kwargs
     def trigger():
         camera._capture_backend.edge_line = _EdgeNoStaleThenFired()
@@ -216,19 +222,31 @@ def completed_sweep(rack_app, qtbot, tmp_path, machine, fake_serial_main, reques
     t.em.lock_execution_plan("calibration_started")
     t.capture = attach_capture(c, tmp_path / "pass.jsonl")
     request.addfinalizer(t.capture.close)
-    # Only the optical result and manager's terminal observation are simulated.
+    # Simulate the optical results and manager observations. Each pressure
+    # reaches the real trigger guard and completes before the next request.
     camera = t.b.droplet_camera
-    worker = Thread(target=start_capture(t))
-    worker.start()
-    worker.join(timeout=2)
-    assert not worker.is_alive() and camera._cap_active
-    camera._cap_emit_rotate = False
-    with camera._cv:
-        camera._complete_capture_locked(camera.latest_frame, {}, 88.0, "threshold")
-    c.model.calibration_manager = SimpleNamespace(
+    run = "current-sweep"
+    t.proof = dict(run_id=run, invalid=[dict(pressure_psi=p, invalid_reason="insufficient samples")
+                                        for p in (0.5, 0.6)])
+    t.summary = [dict(row, run_id=run, phase="sweep", valid=False, printing_mode="droplet")
+                 for row in reversed(t.proof["invalid"])]
+    manager = c.model.calibration_manager = SimpleNamespace(
+        _run_id=run, get_characterization_summary_rows=lambda: t.summary,
+        activeCalibration=SimpleNamespace(phase_name="pressure_sweep_characterization"),
         is_idle=lambda: True, has_open_droplet_calibration_sequence=lambda: False,
         get_droplet_calibration_sequence_state=lambda: dict(
             status="idle", status_message="Droplet calibration sequence completed."))
+    for index, row in enumerate(t.summary):
+        manager.activeCalibration.cur_pressure = row["pressure_psi"]
+        trigger = start_capture(t, sweep_run=run) if index == 0 else request_capture(t.b, 4, run)
+        worker = Thread(target=trigger)
+        worker.start()
+        worker.join(timeout=2)
+        assert not worker.is_alive() and camera._cap_active
+        camera._cap_emit_rotate = False
+        with camera._cv:
+            camera._complete_capture_locked(camera.latest_frame, {}, 88.0, "threshold")
+    manager._run_id = manager.activeCalibration = None
     t.status(t.last, print_active=1, refuel_active=1)
     return t
 
@@ -259,6 +277,52 @@ def before_array(t):
 
 
 @pytest.mark.sil_lifecycle
+def test_missing_sweep_proof_keeps_hold(completed_sweep):
+    t = completed_sweep
+    with pytest.raises(RuntimeError, match="sweep"):
+        t.b.fail_pickup_sweep(t.c)
+    assert not t.b.pickup_evidence().get("recovery")
+
+
+@pytest.mark.sil_lifecycle
+@pytest.mark.parametrize("case", ["stale", "mixed", "synthetic", "unfinished", "mismatch", "incomplete",
+                                  "order", "duplicate", "absent", "pressure"])
+def test_rejection_requires_all_actual_sweep_results(completed_sweep, case):
+    t = completed_sweep
+    invalid = t.proof["invalid"]
+    if case == "stale":
+        # Even a complete matching historical result lacks current triggers.
+        t.proof["run_id"] = "earlier-run"
+        for row in t.summary:
+            row["run_id"] = "earlier-run"
+    elif case == "mixed":
+        t.summary[0]["valid"] = True
+    elif case == "synthetic":
+        t.summary[0]["synthetic"] = True
+    elif case == "unfinished":
+        t.summary[0]["row_state"] = "in_progress"
+    elif case == "mismatch":
+        invalid[0]["invalid_reason"] = "different reason"
+    elif case == "incomplete":
+        invalid.pop()
+        t.summary.pop(0)
+    elif case == "order":
+        invalid.reverse()
+    elif case == "duplicate":
+        invalid[1] = invalid[0]
+    elif case == "absent":
+        t.summary.clear()
+    elif case == "pressure":
+        invalid[0]["pressure_psi"] = t.summary[1]["pressure_psi"] = float("nan")
+    before = len(t.s.writes)
+    with pytest.raises(RuntimeError, match="sweep"):
+        t.b.fail_pickup_sweep(t.c, t.proof)
+    fault = t.b.pickup_evidence()
+    assert fault["failure"] and "recovery" not in fault and "sweep_rejection" not in fault
+    assert t.r.gripper_printer_head is t.head and len(t.s.writes) == before
+
+
+@pytest.mark.sil_lifecycle
 @pytest.mark.parametrize("reason", ["invalid_measurement", "pressure_mismatch", "pulse_width_mismatch"])
 def test_preprint_failure_only_allows_shutdown_then_unload_and_park(completed_sweep, reason):
     from tools.hil_pilot_contract import check_pickup
@@ -274,8 +338,19 @@ def test_preprint_failure_only_allows_shutdown_then_unload_and_park(completed_sw
     before = len(t.s.writes)
     plan = t.em.get_execution_plan_snapshot()
     authority = t.em.get_authoritative_execution_bundle()
-    assert (b.fail_pickup_preflight if preflight else b.fail_pickup_sweep)(t.c) == reason
+    if preflight:
+        assert b.fail_pickup_preflight(t.c) == reason
+    else:
+        assert b.fail_pickup_sweep(t.c, t.proof) == reason
     fault = b.pickup_evidence()
+    if preflight:
+        assert "sweep_rejection" not in fault
+    else:
+        assert fault["sweep_rejection"] == t.proof
+        t.proof["invalid"].clear()
+        b.pickup_evidence()["sweep_rejection"]["invalid"].clear()
+        assert b.pickup_evidence()["sweep_rejection"] == fault["sweep_rejection"]
+        assert len(fault["sweep_rejection"]["invalid"]) == 2
     assert fault["recovery"] == "available" and fault["start_attempted"] is False
     assert fault["apply_attempted"] is preflight and fault["camera_stopped"] is preflight
     t.rows.append(dict(stage="failed", guard=fault, reason=fault["failure"], reason_code=reason))
@@ -307,6 +382,7 @@ def test_preprint_failure_only_allows_shutdown_then_unload_and_park(completed_sw
     assert t.em.get_authoritative_execution_bundle() is authority
     assert not set(final["writes"]).intersection(mfr.DISPENSE_COMMAND_TYPES)
     assert final["calibration"] == fault["calibration"]
+    assert final.get("sweep_rejection") == fault.get("sweep_rejection")
     t.rows.append(dict(stage="parked", guard=final, target_xyz=PARK, reported_xyz=t.pos, **t.assignment))
     for count in range(1, len(t.rows) + 1):
         check_pickup(t.rows[:count], calibration=True, printing=True, complete=False)
@@ -339,7 +415,7 @@ def test_unverified_camera_after_apply_stops_before_array_regulation(completed_s
 def test_uncertain_preprint_state_forbids_cleanup(completed_sweep, fault):
     t = completed_sweep
     b = t.b
-    reject = b.fail_pickup_sweep
+    reject = lambda: b.fail_pickup_sweep(t.c, t.proof)
     if fault == "apply":
         b.pickup_click("apply", lambda: None)
     elif fault == "capture":
@@ -354,7 +430,7 @@ def test_uncertain_preprint_state_forbids_cleanup(completed_sweep, fault):
     elif fault == "pause":
         t.mm.paused = True
     else:
-        reject = b.fail_pickup_preflight
+        reject = lambda: b.fail_pickup_preflight(t.c)
         before_array(t)
         if fault == "start":
             b.pickup_click("start", lambda: None)
@@ -370,7 +446,7 @@ def test_uncertain_preprint_state_forbids_cleanup(completed_sweep, fault):
             assert t.c.print_array(evap_plate_dock_confirmed=True) is False
     before = len(t.s.writes)
     with pytest.raises(RuntimeError):
-        reject(t.c)
+        reject()
     assert b.pickup_evidence()["failure"] and not b.pickup_evidence().get("recovery")
     assert b.add_command_to_queue("SET_WIDTH_P", 1300, 0, 0) is False
     assert t.r.gripper_printer_head is t.head and len(t.s.writes) == before
@@ -385,7 +461,7 @@ def test_second_fault_revokes_preprint_recovery_and_preserves_origin(completed_s
         before_array(t)
         b.fail_pickup_preflight(t.c)
     else:
-        b.fail_pickup_sweep(t.c)
+        b.fail_pickup_sweep(t.c, t.proof)
     fault = b.pickup_evidence()
     before = len(t.s.writes)
     t.status(t.last, print_active=1, refuel_active=1)
@@ -394,7 +470,10 @@ def test_second_fault_revokes_preprint_recovery_and_preserves_origin(completed_s
     assert (b.stop_read_camera() if preflight else b.set_imaging_droplets(0)) is False
     assert not b.pickup_cleanup_ready()
     with pytest.raises(RuntimeError):
-        (b.fail_pickup_preflight if preflight else b.fail_pickup_sweep)(t.c)
+        if preflight:
+            b.fail_pickup_preflight(t.c)
+        else:
+            b.fail_pickup_sweep(t.c, t.proof)
     with pytest.raises(ValueError):
         b.pickup_recovery_click("unload", t.click)
     final = b.pickup_evidence()
