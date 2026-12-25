@@ -466,6 +466,25 @@ def check_pickup(steps, *, complete=True, calibration=False, printing=False):
         previous = writes
 
 
+def check_stranded_array(report):
+    """Recognize the M48 stop before release admission. This supplies no clearance."""
+    trial = report["operator_array"]
+    steps = trial["steps"]
+    check_pickup(steps, complete=False, calibration=True, printing=True)
+    stages = report["stages"]
+    if (report["action"] != "attended-array" or report["status"] != "failed"
+            or trial["status"] != "failed" or "water96" in trial or "experiment" in trial
+            or [row["stage"] for row in steps] != INTERRUPTED_STEPS[:5]
+            or len(stages) != 1 or stages[0]["role"] != "candidate-1" or stages[0]["status"] != "passed"
+            or stages[0].get("cleanup_unverified") or stages[0]["artifact_sha256"] != PRINT_IMAGE
+            or stages[0]["safe_validation"]["profile"] != "SAFE" or stages[0]["safe_validation"]["status"] != "passed"
+            or stages[0]["rom_identity"]["policy"] != LC001_WIRED_POLICY
+            or stages[0]["rom_identity"]["predecessor_sha256"] != INHIBITED_RELEASE
+            or report["final_firmware_role"] != "development" or report["firmware_state_after"]["role"] != "development"
+            or report["firmware_state_transitions"][-1:] != [report["firmware_state_after"]]):
+        raise ValueError("Missing failed pre-print Water96 session or candidate evidence")
+
+
 def check_array_receipt(result):
     """Compare the admitted pass with the replay and experiment reopened after exit."""
     steps = result.get("steps")

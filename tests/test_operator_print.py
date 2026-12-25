@@ -206,15 +206,84 @@ def test_interrupted_array_proves_only_cleanup_return_and_park(fault):
         contract.check_array_receipt(dict(array_result(), steps=steps))
 
 
+def _recover_stranded_array(pilot, bench, monkeypatch, receipt, result, expiry, fault):
+    """Exercise the real receipt, journal, shell admission and fake wired readback together."""
+    original = result["remote_roundtrip"]
+    session = original["transaction_id"]
+    root = pilot.root / "control"
+    stopped = control.hil_lookup(root, session)
+    # OfflinePrinter remaps the Windows paths to the temporary Pi at the SSH boundary.
+    # Use the grant over those remapped paths for the simulated Windows copy.
+    parent = receipt.with_name("offline-parent.json")
+    parent.write_text(json.dumps(dict(result, motion_grant_sha256=stopped["request_digest"])))
+    before = receipt.read_bytes()
+
+    def blob(repo, ref):
+        name = ref.split(":", 1)[1]
+        return pilot.candidate if name == pilot.artifact else (firmware.REPO_ROOT / name).read_text(encoding="utf-8").encode()
+    monkeypatch.setattr(firmware, "_git_bytes", blob)
+    args = ["--action", "restore-released", "--bench-mode", "--recovery-of", str(parent),
+            "--workflow-config", contract.PRINT_BINDING]
+    local = ["--pi-host", "offline.invalid", "--released-tag", "v1.3.1", *args]
+    execute = ["--pilot-expires-utc", expiry, "--execute", "--attended-confirmation", contract.ARRAY_RECOVERY]
+    with monkeypatch.context() as patch:
+        patch.setattr(firmware.workflow, "collect_remote_state", lambda **kw: pytest.fail("Unexpected SSH"))
+        assert firmware.main([*local, "--dry-run"]) == 0
+        assert firmware.main([*local, *execute]) == 1
+        assert firmware.main([*local, *execute, "--rack-inspection", "inhibited"]) == 1
+        changed = json.loads(parent.read_bytes())
+        changed["remote_roundtrip"]["operator_array"]["steps"][-1]["guard"]["writes"]["DISPENSE"] = 1
+        other = parent.with_name("modified.json")
+        other.write_text(json.dumps(changed))
+        assert firmware.main([*local, "--dry-run", "--recovery-of", str(other)]) == 1
+    if fault == "array-stranded-pending":
+        (pilot.root / "store/machines" / pilot.uuid / "metadata/rack-transfer.pending").touch()
+    elif fault == "array-stranded-state":
+        Path(original["stages"][0]["log_path"]).write_bytes(b"changed")
+    elif fault == "array-stranded-disk":
+        Path(original["report_path"]).write_bytes(b"changed")
+    declaration = control.hil_rack_inspection(session, stopped["request_digest"], original["report_sha256"],
+                                               str(uuid4()))["confirmation"]
+    if fault == "array-stranded-disk":
+        # The in-process SSH fake propagates owner admission errors directly.
+        with pytest.raises(RuntimeError, match="Changed interrupted array receipt"):
+            pilot.attempt(*args, *execute, "--rack-inspection", declaration)
+    else:
+        code, _, recovered = pilot.attempt(*args, *execute, "--rack-inspection", declaration)
+    prior = control.hil_lookup(root, session)
+    assert receipt.read_bytes() == before and prior["report"] == original
+    if fault != "array-stranded":
+        if fault != "array-stranded-disk":
+            reason = "Unverified rack clearance" if fault == "array-stranded-pending" else "candidate state or evidence changed"
+            assert code != 0 and reason in recovered["remote_roundtrip"]["failure"]
+        assert pilot.dispatched == [pilot.candidate] and "leave" not in bench[0]
+        assert prior["state"] == "recovery-required"
+        with pytest.raises(control.HilMachineBusy, match="clearance"):
+            control.hil_require_idle(root)
+        return
+    assert code == 0, recovered.get("remote_roundtrip", {}).get("failure", recovered.get("failure", recovered))
+    restored = recovered["remote_roundtrip"]
+    assert restored["rack_inspection"]["session"] == session
+    assert restored["stages"][0]["safe_validation"]["result_count"] == 30
+    assert restored["final_firmware_role"] == "released" and restored["final_evidence_verified"]
+    assert prior["state"] == "reconciled" and prior["report"]["status"] == "failed"
+    assert bench[0][-1] == "leave" and pilot.dispatched == [pilot.candidate, pilot.release]
+    control.hil_require_idle(root)
+    pilot.dispatch(request=pilot.last_request)
+    assert pilot.dispatched == [pilot.candidate, pilot.release]
+
+
 @pytest.mark.parametrize("fault", [None, "store", "geometry", "fixture", "app", "recovery",
                                    "pickup", "pickup-refused", "pickup-crash", "pickup-revoked", "pickup-expired",
                                    "pickup-recovery", "pickup-pending", "calibration", "calibration-recovery",
                                    "calibration-no-park", "calibration-no-measurement",
                                    "array", "array-recovery", "array-incomplete", "array-bad-replay",
-                                   "array-interrupted", "array-secondary", "array-stranded"])
+                                   "array-interrupted", "array-secondary", "array-stranded", "array-stranded-pending",
+                                   "array-stranded-state", "array-stranded-disk"])
 def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candidate, monkeypatch, capsys, fault):
     session = print_candidate[print_candidate.index("--attended-print-id") + 1]
     array = (fault or "").startswith("array")
+    stranded = (fault or "").startswith("array-stranded")
     calibration = array or (fault or "").startswith("calibration")
     pickup = calibration or (fault or "").startswith("pickup")
     action = "attended-" + (fault.split("-")[0] if pickup else "print")
@@ -271,8 +340,8 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
                         printing.claim(owner.conn, session, "token", child, child, pilot.config, "attended-calibration")
                 printing.claim(owner.conn, session, "token", child, child, pilot.config, action)
                 events = pickup_events(calibration, array)
-                if fault in ("array-interrupted", "array-secondary", "array-stranded"):
-                    events = interrupted_events(legacy=fault == "array-stranded")
+                if fault in ("array-interrupted", "array-secondary") or stranded:
+                    events = interrupted_events(legacy=stranded)
                 for stage, guard, fields in events:
                     if stage == "returned" and fault in ("pickup-expired", "pickup-revoked"):
                         if fault == "pickup-expired":
@@ -288,7 +357,7 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
                     if stage == "printed" and fault == "array-incomplete":
                         fields["credits"] = 95
                     printing.record_pickup(owner.conn, session, stage, guard, calibration=calibration, printing=array, **fields)
-                    if stage == "failed" and fault == "array-stranded":
+                    if stage == "failed" and stranded:
                         control.hil_request_close(pilot.root / "control", session)
                         raise ValueError("App session revoked or time reserved for recovery")
                     if stage == "cleanup_verified" and fault == "array-secondary":
@@ -337,7 +406,7 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
             pilot.worker["session_grant"]({**pilot.last_request, "attended_confirmation": contract.ATTENDED_PRINT})
         with pytest.raises(ValueError, match="session grant"):
             pilot.worker["session_grant"]({**pilot.last_request, key: str(uuid4())})
-        if fault in ("pickup-crash", "pickup-expired", "pickup-revoked", "calibration-no-park", "calibration-no-measurement", "array-incomplete", "array-secondary", "array-stranded"):
+        if stranded or fault in ("pickup-crash", "pickup-expired", "pickup-revoked", "calibration-no-park", "calibration-no-measurement", "array-incomplete", "array-secondary"):
             assert gates == [fixture] and "leave" not in bench[0] and pilot.dispatched == [pilot.candidate]
             expected = {"pickup-crash": "held", "calibration-no-park": "returned", "array-secondary": "cleanup_failed",
                         "calibration-no-measurement": "held", "array-incomplete": "calibrated"}.get(fault, "failed")
@@ -345,6 +414,8 @@ def test_print_session_owns_candidate_app_and_release(pilot, bench, print_candid
             assert control.hil_lookup(pilot.root / "control", session)["state"] == "recovery-required"
             with pytest.raises(control.HilMachineBusy, match="clearance"):
                 control.hil_require_idle(pilot.root / "control")
+            if stranded:
+                _recover_stranded_array(pilot, bench, monkeypatch, receipt, result, expiry, fault)
             return
         if fault == "array-interrupted":
             assert trial["status"] == remote["status"] == "failed"
@@ -567,7 +638,8 @@ def test_regular_login_cannot_use_print_environment_to_open_the_app(monkeypatch)
 
 @pytest.mark.parametrize("fault", [None, "stale", "incomplete", "changed", "close-error", "pickup", "pickup-final-fault",
                                    "pickup-close", "pickup-owner", "pickup-boot", "pickup-state", "pickup-missing", "pickup-busy",
-                                   "calibration", "calibration-image", "calibration-plan", "calibration-close"])
+                                   "calibration", "calibration-image", "calibration-plan", "calibration-close",
+                                   "array-interruption"])
 def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path, monkeypatch, qapp, fault):
     from PySide6.QtCore import QObject, QTimer, Signal
     from tools import firmware_state
@@ -628,15 +700,17 @@ def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path
         return {"connected": True}
 
     components = SimpleNamespace(controller=object(), view=object())
-    calibration_run = (fault or "").startswith("calibration")
+    interruption = fault == "array-interruption"
+    calibration_run = interruption or (fault or "").startswith("calibration")
     pickup = calibration_run or (fault or "").startswith("pickup")
     revoke = fault == "calibration-close" or ((fault or "").startswith("pickup") and fault not in ("pickup", "pickup-final-fault"))
     if pickup:
-        def start(app, context, setup, must_stop, record, *, calibration):
+        def start(app, context, setup, must_stop, record, *, calibration, printing=False):
             assert calibration == calibration_run
-            assert observed == ["admitted", "restricted", "installed"]
+            assert printing == interruption
+            assert observed == ["admitted", "restricted", "installed"] + (["attached"] if interruption else [])
             assert context is components and setup.text() == "Load Water96" and not must_stop()
-            for stage, guard, fields in pickup_events(calibration):
+            for stage, guard, fields in (interrupted_events() if interruption else pickup_events(calibration)):
                 components.machine.pickup_evidence = lambda: guard
                 record(stage, **fields)
                 if revoke and stage == ("held" if calibration else "pickup_requested"):
@@ -650,8 +724,8 @@ def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path
                 guard["failure"] = "shutdown fault"
             observed.append("returned")
 
-        def restrict(stop, *, calibration):
-            assert calibration == calibration_run
+        def restrict(stop, *, calibration, printing=False):
+            assert calibration == calibration_run and printing == interruption
             components.machine.dispatch_stopped = stop
             observed.append("restricted")
 
@@ -757,6 +831,15 @@ def test_launch_through_development_bootstrap_consumes_registered_child(tmp_path
             req.update(action="attended-pickup", attended_confirmation=contract.ATTENDED_PICKUP)
             if calibration_run:
                 req.update(action="attended-calibration", attended_confirmation=contract.ATTENDED_CALIBRATION)
+                if interruption:
+                    req.update(action="attended-array", attended_confirmation=contract.ATTENDED_ARRAY)
+                    with pytest.raises(ValueError, match="unacknowledged imager trigger"):
+                        printing.launch(owner, req, config, state, folder)
+                    assert [r["stage"] for r in printing.pickup_steps(db, session)] == contract.INTERRUPTED_STEPS
+                    assert trace.with_suffix(".partial").is_file() and not trace.exists()
+                    assert observed[-2:] == ["closed", "group exited"]
+                    control._require_rack_clear(db)
+                    return
                 if fault in ("calibration-plan", "calibration-image"):
                     with pytest.raises(ValueError, match="calibration"):
                         printing.launch(owner, req, config, state, folder)

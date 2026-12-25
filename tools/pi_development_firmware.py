@@ -29,6 +29,7 @@ import firmware_safe_hil
 import hil_debug_adapter as debug_adapter
 import hil_pilot_contract as pilot_contract
 import pi_development_workflow as workflow
+import pi_hil_session as hil
 from pi_hil_session import hil_digest
 
 
@@ -741,6 +742,25 @@ def run_stage(request, *, role, artifact, session, permit=None, device_witness=N
     return stage
 
 
+def check_interrupted_parent(request, parent):
+    """Reopen the prior evidence under custody without starting either app."""
+    original = parent["report"]
+    check_stranded_array(original)
+    prior = Path(request["remote_session_root"]).resolve() / request["recovery_of"]
+    path = prior / "roundtrip.json"
+    saved = prior / "request.json"
+    if (path.resolve() != path or saved.resolve() != saved or str(path) != original["report_path"]
+            or sha_file(path) != request["rack_inspection"]["report_sha256"]):
+        raise RuntimeError("Changed interrupted array receipt")
+    old = json.loads(saved.read_bytes())
+    if (hil_digest(session_grant(old)) != parent["request_digest"]
+            or old["windows_transaction_id"] != request["recovery_of"] or old["action"] != "attended-array"
+            or any(old[k] != request[k] for k in (
+                "expected_commit", "expected_production_head", "expected_production_branch", "development_repo",
+                "development_artifact_sha256", "workflow_config", "shared_python", "remote_session_root"))):
+        raise RuntimeError("Interrupted array grant or checkout changed")
+
+
 def execute_firmware(request, owner):
     production = Path(request["production_repo"]).resolve()
     development = Path(request["development_repo"]).resolve()
@@ -945,10 +965,24 @@ def execute_firmware(request, owner):
 
         current_state = state_before
         if bench_recovery:
-            if (state_before is None or state_before.role != "recovery-required" or
+            inspected = request.get("rack_inspection")
+            if (state_before is None or state_before.role != ("development" if inspected else "recovery-required") or
                     state_before.payload["flash_transaction_id"] != request["recovery_of"] or
                     state_before.payload["previous_known_good_released"]["artifact_sha256"] != request["released_artifact_sha256"]):
                 raise RuntimeError("Recovery does not own the original failed firmware transition")
+            if inspected:
+                original = owner.interrupted_array
+                prior = state_before.payload
+                candidate = original["stages"][0]
+                if (report["firmware_state_before"] != original["firmware_state_after"]
+                        or prior["machine_id"] != workflow_payload["machine_id"]
+                        or prior["source_commit"] != request["expected_commit"]
+                        or prior["artifact_sha256"] != request["development_artifact_sha256"]
+                        or prior["flash_evidence_sha256"] != candidate["log_sha256"]
+                        or prior["safe_evidence_sha256"] != candidate["collector_evidence"]["sha256"]
+                        or any(sha_file(Path(prior[k + "_path"])) != prior[k + "_sha256"]
+                               for k in ("artifact", "safe_evidence", "flash_evidence"))):
+                    raise RuntimeError("Interrupted array candidate state or evidence changed")
         if pilot:
             if state_before is None or state_before.role != "released":
                 raise RuntimeError("Pilot entry requires verified released firmware")
@@ -1490,6 +1524,8 @@ def execute_firmware(request, owner):
                                                 (owner.id,)).fetchone():
                 return
             if pilot or action in {"roundtrip", "restore-released"}:
+                if request.get("rack_inspection"):
+                    check_pickup_rack()
                 released_stage = owner.execute("close", "restore", owner.release, restore, timeout_s=340)
                 report["stages"].append(released_stage)
 
@@ -1619,6 +1655,8 @@ def execute_firmware(request, owner):
             report["final_firmware_role"] = "unchanged-preflight"
         report["failure"] = str(exc)
     report["completed_at_utc"] = now()
+    if getattr(owner, "rack_inspection", None):
+        report["rack_inspection"] = owner.rack_inspection
     if getattr(owner, "attendance", None) is not None:
         report["attendance"] = dict(owner.attendance, gaps=list(owner.attendance["gaps"]))
     atomic_json(report_path, report)
@@ -1628,6 +1666,13 @@ def execute_firmware(request, owner):
 
 
 def session_grant(request):
+    if "rack_inspection" in request:
+        if (not request["rack_inspection"] or request["action"] != "restore-released"
+                or request.get("motion_recovery") is not True or request.get("attended_confirmation") != ARRAY_RECOVERY
+                or not request.get("operator", "").strip() or request.get("port") != LC001_UART):
+            raise ValueError("Rack inspection requires a release-only array recovery grant")
+        check_print_binding(request, request["development_artifact_sha256"], request["released_tag_commit"],
+                            request["released_artifact_sha256"])
     for scope in APP_SCOPES:
         if (request.get("action") == "attended-" + scope) != (scope in request):
             raise ValueError("App qualification requires its own plan and powered grant")
@@ -1861,7 +1906,8 @@ def firmware_session(request, attendance_fd=None):
         duration = min(duration, prior["expires_at_boottime_s"] - hil_clock())
     with PiHilSession.open(root, key, grant, boot=pi_boot_id(), clock=hil_clock,
                            duration=duration, reserve=PILOT_RECOVERY_RESERVE_S if pilot else 400,
-                           recovery_binding=recovery, recovery_only=request["action"] == "restore-released") as owner:
+                           recovery_binding=recovery, recovery_only=request["action"] == "restore-released",
+                           rack_inspection=request.get("rack_inspection")) as owner:
         owner.previous_comparison_state = previous_state
         if owner.previous_sessions:
             has_gates = owner.conn.execute("SELECT 1 FROM sqlite_master WHERE name='motion_2019_gates'").fetchone()
@@ -1908,10 +1954,15 @@ def firmware_session(request, attendance_fd=None):
                                            CALIBRATION_RECOVERY: "attended-calibration",
                                            ARRAY_RECOVERY: "attended-array",
                                            RECOVER_2019: "attended-2019"}[request["attended_confirmation"]]
+                        if request.get("rack_inspection"):
+                            check_interrupted_parent(request, parent)
+                            owner.interrupted_array = original
+                        elif (len(stages) != 2 or stages[-1].get("role") != "released-restore"
+                              or stages[-1].get("status") != "failed"):
+                            raise RuntimeError("Original powered-session restore attempt is missing or uncertain")
                         if (original.get("action") != expected_action or parent["state"] != "recovery-required"
-                                or len(stages) != 2 or stages[0].get("status") != "passed" or stages[0].get("cleanup_unverified")
+                                or stages[0].get("status") != "passed" or stages[0].get("cleanup_unverified")
                                 or stages[0].get("artifact_sha256") != request["development_artifact_sha256"]
-                                or stages[-1].get("role") != "released-restore" or stages[-1].get("status") != "failed"
                                 or rows != [("candidate-1", 1, stages[0]["rom_identity"]["serial"], stages[0]["rom_identity"]["usb_path"])]
                                 or stages[0]["rom_identity"].get("policy") != LC001_WIRED_POLICY):
                             raise RuntimeError("Original powered-session download or recovery outcome is uncertain")
@@ -2411,7 +2462,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--comparison-leg", type=int, choices=(1, 2, 3))
     parser.add_argument("--pilot-expires-utc")
     parser.add_argument("--pilot-machine-uuid")
-    parser.add_argument("--recovery-of", type=Path, help="Attended recovery of the original LC-001 pre-download stop")
+    parser.add_argument("--recovery-of", type=Path, help="Original LC-001 receipt for attended release-only recovery")
+    parser.add_argument("--rack-inspection", help="Session-specific confirmation after physical Water96 recovery")
     parser.add_argument("--bench-mode", action="store_true", help="Use qualified reversible LC-001 host isolation")
     parser.add_argument("--remote-session-root", default=DEFAULT_REMOTE_ROOT)
     parser.add_argument("--output-root", type=Path, default=DEFAULT_OUTPUT_ROOT)
@@ -2433,6 +2485,30 @@ def _identity(path: Path | None) -> Path | None:
     if not candidate.is_file():
         raise FirmwareWorkflowError(f"SSH identity file does not exist: {candidate}")
     return candidate
+
+
+def interrupted_array_inspection(args, parent, recovery):
+    """Validate an offline receipt. Live execution separately requires both declarations."""
+    session = parent["transaction_id"]
+    remote = parent["remote_roundtrip"]
+    pilot_contract.check_stranded_array(remote)
+    prior = parent["artifact_provenance"]
+    development, released = prior["development"], prior["released"]
+    pilot_contract.check_print_binding(vars(args), development["sha256"], released["tag_commit"], released["sha256"])
+    if (parent["action"] != "attended-array" or parent["status"] != "failed"
+            or session != parent["attended_array_id"] or session != remote["windows_transaction_id"]
+            or not re.fullmatch("[0-9a-f]{64}", parent["motion_grant_sha256"])
+            or hil.hil_report_sha256(remote) != remote["report_sha256"]
+            or remote["stages"][0]["source_commit"] != development["commit"]
+            or not re.fullmatch("[0-9a-f]{40}", development["commit"])
+            or _sha256_bytes(_git_bytes(REPO_ROOT, f'{development["commit"]}:{ARTIFACT_RELATIVE_PATH}')) != development["sha256"]
+            or collect_local_artifact_provenance(REPO_ROOT, head=_git_text(REPO_ROOT, "rev-parse", "HEAD"),
+                                                 released_tag=args.released_tag)["released"] != released):
+        raise FirmwareWorkflowError("Interrupted array receipt or pinned artifacts changed")
+    inspection = hil.hil_rack_inspection(session, parent["motion_grant_sha256"], remote["report_sha256"], recovery)
+    if args.rack_inspection != inspection["confirmation"] and (not args.dry_run or args.rack_inspection is not None):
+        raise FirmwareWorkflowError("Fresh physical rack inspection for the original interrupted session required")
+    return inspection if not args.dry_run else None
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -2462,6 +2538,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.released_tag = DEFAULT_RELEASED_TAG
     try:
         recovery_parent = None
+        inspection = None
+        if args.rack_inspection is not None and not args.recovery_of:
+            raise FirmwareWorkflowError("Rack inspection requires the original interrupted array report")
         comparison_key = None
         if args.production_service_id is not None and args.app_mcu_id is not None:
             raise FirmwareWorkflowError("Choose one idle session suite")
@@ -2514,28 +2593,35 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise FirmwareWorkflowError("Legacy comparison requires an LC-001 bench SAFE grant")
             comparison_key = pilot_contract.comparison_session(args.comparison_id, args.comparison_leg)
         if args.recovery_of:
-            if (args.action != "restore-released" or not args.bench_mode or not args.execute or args.released_tag != "v1.3.1"
+            if (args.action != "restore-released" or not args.bench_mode or not (args.execute or args.dry_run) or args.released_tag != "v1.3.1"
                     or args.candidate_commit or args.close_of or args.status_of or args.retest_of or args.pilot_machine_uuid
                     or args.port != "/dev/ttyAMA0"):
                 raise FirmwareWorkflowError("Attended LC-001 recovery requires release-only authority and the original report")
-            pilot_contract.pilot_seconds_left(args.pilot_expires_utc)
+            if not args.dry_run or args.pilot_expires_utc:
+                pilot_contract.pilot_seconds_left(args.pilot_expires_utc)
             recovery_parent = json.loads(args.recovery_of.read_bytes())
             remote = recovery_parent["remote_roundtrip"]
+            stranded = recovery_parent["action"] == "attended-array" and remote["final_firmware_role"] == "development"
+            if args.rack_inspection is not None and not stranded:
+                raise FirmwareWorkflowError("Rack inspection is restricted to an interrupted Water96 array")
             if recovery_parent["action"] == "attended-print" and args.attended_confirmation != pilot_contract.PRINT_RECOVERY:
                 raise FirmwareWorkflowError("Fresh unloaded, vented, stationary and inhibited confirmation required")
             if recovery_parent["action"] == "attended-pickup" and args.attended_confirmation != pilot_contract.PICKUP_RECOVERY:
                 raise FirmwareWorkflowError("Fresh pickup recovery clearance required")
             if recovery_parent["action"] == "attended-calibration" and args.attended_confirmation != pilot_contract.CALIBRATION_RECOVERY:
                 raise FirmwareWorkflowError("Fresh calibration recovery clearance required")
-            if recovery_parent["action"] == "attended-array" and args.attended_confirmation != pilot_contract.ARRAY_RECOVERY:
+            if (recovery_parent["action"] == "attended-array" and args.attended_confirmation != pilot_contract.ARRAY_RECOVERY
+                    and not (stranded and args.dry_run and args.attended_confirmation is None)):
                 raise FirmwareWorkflowError("Fresh array recovery clearance required")
             if recovery_parent["action"] == "attended-2019" and args.attended_confirmation != pilot_contract.RECOVER_2019:
                 raise FirmwareWorkflowError("Fresh standstill and inhibited-power confirmation required for 2019 recovery")
             if (recovery_parent["schema_name"] != SCHEMA_NAME or recovery_parent["action"] not in ("safe-pilot", "attended-2019", *pilot_contract.WATER96_ACTIONS)
                     or recovery_parent["pi_target"] != [args.pi_user, args.pi_host] or not remote.get("bench_entry")
-                    or remote["final_firmware_role"] != "recovery-required" or
+                    or (not stranded and remote["final_firmware_role"] != "recovery-required") or
                     str(UUID(recovery_parent["transaction_id"])) != remote["transaction_id"]):
                 raise FirmwareWorkflowError("Original report does not identify a stranded bench pilot on this target")
+            if stranded:
+                inspection = interrupted_array_inspection(args, recovery_parent, str(uuid4()))
         if args.bench_mode and ((not pilot and args.action != "pilot-lock-status" and not recovery_parent) or args.pi_user != "labcraft"
                                 or args.production_repo != workflow.DEFAULT_PRODUCTION_REPO):
             raise FirmwareWorkflowError("Bench mode requires the LC-001 pilot or lock qualification")
@@ -2689,6 +2775,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.action == "roundtrip":
             print("Mandatory final stage: released restore plus SAFE")
         elif args.action == "restore-released":
+            if recovery_parent and stranded:
+                print(f"Interrupted Water96 session {recovery_parent['transaction_id']}. Physical recovery and live inspection required.")
+                print("Original journal, boot, bench, rack, controller and firmware state have not been checked offline.")
             print("Exact action: released restore plus SAFE")
         else:
             print("ATTENDED action: activate development firmware plus SAFE")
@@ -2766,6 +2855,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
 
     report = build_local_report()
+    if inspection:
+        report["transaction_id"] = inspection["recovery"]
     if attended:
         report.update(transaction_id=attended_id)
         report[pilot_contract.ATTENDED_FIXTURES[args.action][0]] = attended_id
@@ -2928,6 +3019,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             workflow._atomic_json(report_path, report)
         if recovery_parent:
             prior = recovery_parent["artifact_provenance"]
+            if inspection:
+                request["rack_inspection"] = inspection
             original_sha = _sha256_bytes(_git_bytes(REPO_ROOT, f"{runner_commit}:{ARTIFACT_RELATIVE_PATH}"))
             if original_sha != prior["development"]["sha256"] or provenance["released"] != prior["released"]:
                 raise FirmwareWorkflowError("Original runner or pinned recovery release provenance changed")
@@ -3016,6 +3109,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             and pre_invariant == post_invariant
             else "failed"
         )
+        if inspection and report["status"] == "passed":
+            decision = remote_result.get("rack_inspection") or {}
+            if (any(decision.get(k) != value for k, value in inspection.items())
+                    or decision.get("operator") != request["operator"]
+                    or decision.get("boot") != recovery_parent["remote_roundtrip"]["lease"]["pi_boot_id"]
+                    or not remote_result.get("final_evidence_verified")
+                    or not remote_result.get("bench_exit", {}).get("result", {}).get("restored")
+                    or len(stages) != 1 or stages[0].get("role") != "released-restore"
+                    or stages[0].get("status") != "passed" or stages[0].get("artifact_sha256") != request["released_artifact_sha256"]
+                    or stages[0].get("rom_identity", {}).get("predecessor_sha256") != request["development_artifact_sha256"]):
+                report.update(status="failed", failure="Missing physical inspection or verified release-only recovery receipt")
         if app_scope == "d04" and (report["status"] == "passed"
                                    or remote_result.get("attended_d04", {}).get("service")):
             sys.path.insert(0, str(REPO_ROOT / "FreeRTOS-interface"))

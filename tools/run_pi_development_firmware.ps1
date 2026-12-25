@@ -21,6 +21,7 @@ param(
   [string]$StatusOf = "",
   [string]$CloseOf = "",
   [string]$RecoveryOf = "",
+  [string]$RackInspection = "",
   [string[]]$CandidateCommit = @(),
   [string]$LegacyComparisonId = "",
   [string]$TimedPilotId = "",
@@ -190,6 +191,9 @@ if (-not [string]::IsNullOrWhiteSpace($CloseOf)) {
 }
 if (-not [string]::IsNullOrWhiteSpace($RecoveryOf)) {
   $arguments += @("--recovery-of", (Resolve-Path -LiteralPath $RecoveryOf).Path)
+}
+if (-not [string]::IsNullOrWhiteSpace($RackInspection)) {
+  $arguments += @("--rack-inspection", $RackInspection)
 }
 foreach ($revision in $CandidateCommit) {
   $arguments += @("--candidate-commit", $revision)
