@@ -2834,6 +2834,10 @@ class RefuelCamera(QObject):
 START_BYTE = 0xAA
 CMD_STATUS = 0x02
 CLEAR_QUEUE = 0xF2
+GET_DIAGNOSTICS = 0x70
+RESET_DIAGNOSTICS = 0x71
+DIAGNOSTICS_ACK = 0x72
+TRANSPORT_CAP_DIAGNOSTICS = 1 << 6
 HELLO       = 0xF3
 HELLO_ACK   = 0xF4
 GOODBYE     = 0xF5
@@ -3601,6 +3605,7 @@ class _PickupGuard:
         self.active = self.route = None
         self.frames = {}
         self.writes = {}
+        self.diagnostic_frame = None
         self.settled = []
         self.failure = None
         self.recovery = None
@@ -3784,6 +3789,11 @@ class _PickupGuard:
         return False
 
     def writing(self, frame):
+        if frame[2] in (GET_DIAGNOSTICS, RESET_DIAGNOSTICS) and frame == self.diagnostic_frame:
+            self.diagnostic_frame = None
+            if self.failure or self.recovery or self.must_stop():
+                raise ValueError("Diagnostic session closed")
+            return
         kind = CMD_NAME_BY_CODE.get(frame[2], "unknown").upper()
         if (self.array and self.array.control == kind and kind in ("PAUSE", "RESUME")
                 and not self.writes.get(kind) and self.live()):
@@ -4957,7 +4967,7 @@ class LogReader(QThread):
                 # line = self.ser.readline()
                 if not line:
                     continue
-                if export is not None and b"[Perf]" in line:
+                if export is not None and (b"[Perf]" in line or b"[Diag]" in line):
                     # Preserve framing before the UI's lossy text decoding.
                     export.feed(line)
                 if export is not None and not self._running:
@@ -5943,6 +5953,7 @@ class Machine(QObject):
 
         # ack_code -> {"timer": QTimer, "ok": callable, "to": callable}
         self._pending_acks = {}
+        self._diagnostic_pending = None
         self._control_seq_base = 0x80000000
         self._next_ctl_seq32 = self._control_seq_base
         self._transport_capabilities = 0
@@ -6068,6 +6079,68 @@ class Machine(QObject):
         # except Exception as e:
         #     print(f'Error initializing droplet camera: {e}')
         #     self.droplet_camera = None
+
+    def _diagnostics_available(self):
+        capture = getattr(self, "_telemetry_capture", None)
+        export = getattr(capture, "session_export", None)
+        if export is None or not self._transport_capabilities & TRANSPORT_CAP_DIAGNOSTICS:
+            return False
+        from tools.qualification.hil.water96_diagnostics import M56_IMAGE
+
+        guard = self._pickup_guard
+        return (export.image == M56_IMAGE and not capture.diagnostics_expired()
+                and self._transport_ready and self._regulator_session and not self._disconnect_in_progress
+                and not self._transport_fault_report and not self._session_recovery_in_progress
+                and not self._pending_clear_request and not self._waiting_for_post_clear_status
+                and not self._clear_unconfirmed and not self._awaiting_first_status_after_hello
+                and not (guard and (guard.failure or guard.recovery or guard.must_stop())))
+
+    def request_diagnostics(self, stage, *, full=True, reset=False):
+        """Send once on the Qt thread. No queue entry, ACK wait or retry."""
+        try:
+            if self._diagnostic_pending is not None or not self._diagnostics_available():
+                return False
+        except Exception:
+            return False
+        mode = "reset" if reset else "full" if full else "light"
+        seq = self._alloc_ctl_seq32()
+        pending = (self._transport_epoch, seq, time.monotonic() + 0.75)
+        self._diagnostic_pending = pending
+        observe_telemetry(self, "diagnostic_request", {
+            "epoch": pending[0], "sequence": seq, "stage": stage, "mode": mode,
+        })
+        guard = self._pickup_guard
+        try:
+            if mode != "light" and not self.rack_idle():
+                self._finish_diagnostic(pending, "unavailable")
+                return False
+            frame = build_frame(RESET_DIAGNOSTICS if reset else GET_DIAGNOSTICS, seq,
+                                p1=self._regulator_session, p2=int(mode == "full"))
+            if guard:
+                guard.diagnostic_frame = frame
+            self._write_frame(frame)
+            QtCore.QTimer.singleShot(750, lambda: self._finish_diagnostic(pending, "timeout"))
+            return True
+        except Exception:
+            self._finish_diagnostic(pending, "unavailable")
+            return False
+        finally:
+            if guard:
+                guard.diagnostic_frame = None
+
+    def _finish_diagnostic(self, pending, result):
+        if pending is not self._diagnostic_pending:
+            return
+        self._diagnostic_pending = None
+        epoch, seq, deadline = pending
+        try:
+            if epoch != self._transport_epoch or not self._diagnostics_available():
+                result = "unavailable"
+            elif time.monotonic() >= deadline and result in ("accepted", "busy"):
+                result = "timeout"
+        except Exception:
+            result = "unavailable"
+        observe_telemetry(self, "diagnostic_ack", {"epoch": epoch, "sequence": seq, "result": result})
 
     def _alloc_ctl_seq32(self) -> int:
         n = self._next_ctl_seq32
@@ -6739,6 +6812,12 @@ class Machine(QObject):
         """
         ack = {"ack_cmd": int, "seq8": int, "seq32": int|None}
         """
+        if ack.get("ack_cmd") == DIAGNOSTICS_ACK:
+            pending = self._diagnostic_pending
+            if (pending and ack.get("seq32") == pending[1]
+                    and ack.get("ack_result") in ("accepted", "busy")):
+                self._finish_diagnostic(pending, ack["ack_result"])
+            return
         self._mark_mcu_rx("ack", ack.get("__host_rx_monotonic_ns"))
         ack_code = ack.get("ack_cmd")
         seq32    = ack.get("seq32")
@@ -8314,6 +8393,8 @@ class Machine(QObject):
             self.regulator_recovery_changed.emit(state)
 
     def _invalidate_regulator_session(self):
+        if self._diagnostic_pending:
+            self._finish_diagnostic(self._diagnostic_pending, "unavailable")
         if self._rack_transfer:
             self._rack_transfer.abort("Transport session ended.")
         self._operator_pause = None

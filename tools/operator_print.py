@@ -544,8 +544,10 @@ def watch_app_session(app, components, must_stop):
 
         if telemetry is not None:
             from tools.qualification.hil import water96_diagnostics
-            if getattr(must_stop, "telemetry_image", None) == water96_diagnostics.IMAGE:
-                telemetry.session_export = water96_diagnostics.SessionExport()
+            image = getattr(must_stop, "telemetry_image", None)
+            if image in (water96_diagnostics.IMAGE, water96_diagnostics.M56_IMAGE):
+                telemetry.session_export = water96_diagnostics.SessionExport(image=image, record=telemetry.record)
+                telemetry.diagnostics_expired = must_stop
 
         setup = install_water96(components.view)
         last_step = None
@@ -581,6 +583,9 @@ def watch_app_session(app, components, must_stop):
                 if telemetry is not None:
                     with suppress(Exception):
                         telemetry.record("stage", {"stage": stage})
+                        if (image == water96_diagnostics.M56_IMAGE and not interrupted
+                                and stage in ("homed", "prepared", "held", "calibrated", "printed", "returned", "parked")):
+                            components.machine.request_diagnostics(stage)
 
             install_pickup(app, components, setup, must_stop, record, **scope)
 
