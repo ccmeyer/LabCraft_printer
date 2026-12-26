@@ -226,8 +226,11 @@ def verify(path, runs, *, open_air=False, export_points=False, app_pairs=None, r
 
 
 def _decode(path, runs, *, open_air, export_points, app_pairs, recorder_version, recorder_build, exit_reader,
-            four_wells=False):
+            four_wells=False, production_generation=None):
     """Shared stream grammar. Only the v5 reader supplies EXIT expectations."""
+    production = production_generation is not None
+    if production and (recorder_version != 5 or len(runs) != 1 or open_air or export_points or app_pairs is not None):
+        raise ValueError("Expected one Production v5 session")
     if (recorder_version == 5) != (exit_reader is not None):
         raise ValueError("Missing or unexpected EXIT reader")
     if recorder_version >= 4:
@@ -253,11 +256,11 @@ def _decode(path, runs, *, open_air, export_points, app_pairs, recorder_version,
         raise ValueError("Invalid pressure app workload")
     data = path if isinstance(path, bytes) else path.read_bytes()
     lines = iter(data.decode("ascii").splitlines())
-    if (not re.fullmatch(r"CP2102 /dev/ttyUSB\d+ \d+", next(lines, "")) or next(lines, "") != "READY"
-            or not runs or len(set(runs)) != len(runs)):
+    if not production and (not re.fullmatch(r"CP2102 /dev/ttyUSB\d+ \d+", next(lines, ""))
+                           or next(lines, "") != "READY" or not runs or len(set(runs)) != len(runs)):
         raise ValueError("Missing observer identity or repeated run")
     summaries = []
-    for generation, run in enumerate(runs, 1):
+    for generation, run in enumerate(runs, production_generation if production else 1):
         number = 0
 
         def take(pattern):
@@ -276,21 +279,23 @@ def _decode(path, runs, *, open_air, export_points, app_pairs, recorder_version,
         app_work = app_pairs is not None and generation == 2
         home = (open_air and generation >= 3) or (app_pairs is not None and generation >= 2)
         expected = TASKS | HOME_TASKS if home else TASKS
-        if tasks != len(expected) or not 0 < minimum <= heap or bool(retired) != bool(words):
+        if (not production and tasks != len(expected)) or not 0 < minimum <= heap or bool(retired) != bool(words):
             raise ValueError("Invalid memory inventory")
         stack = {}
         for _ in range(tasks):
             name, spare = take(r"stack (.+) words=([1-9]\d*)")
             stack[name] = int(spare)
-        if set(stack) != expected:
+        if len(stack) != tasks or (not production and set(stack) != expected):
             raise ValueError("Unexpected live task inventory")
         attempts_a, attempts_b, sent_a, sent_b = map(int, take(
             r"status attempts=(\d+),(\d+) sent=(\d+),(\d+) pending=0"))
         if has_peaks and ((sent_a, sent_b) != (attempts_a, attempts_b) or (app_work and not (sent_a and sent_b))):
             raise ValueError("Inconsistent status traffic")
-        rejects, starts, gaps = [], [], {}
+        rejects, starts, gaps, holds = [], [], {}, []
         for port in (0, 1):
-            value, fired = take(fr"port={port} rejects=(\d+) starts=(\d+) holds=\d+(?:,\d+){{6}}")
+            value, fired, denied = take(fr"port={port} rejects=(\d+) starts=(\d+) holds=(\d+(?:,\d+){{6}})")
+            if production:
+                holds.append(list(map(int, denied.split(","))))
             rejects.append(int(value))
             starts.append(int(fired))
         first = None
@@ -304,7 +309,7 @@ def _decode(path, runs, *, open_air, export_points, app_pairs, recorder_version,
             if app_pairs is not None or has_peaks:
                 frequencies = list(map(int, bins.split(",")))
                 tails[name] = frequencies[-1]
-                if has_peaks and name in ("phase", "pulseP", "pulseR") and (
+                if has_peaks and not production and name in ("phase", "pulseP", "pulseR") and (
                         any(frequencies[:4]) or bool(tails[name]) != (int(high) > 50000)
                         or (int(count) and bool(frequencies[4]) != (int(low) <= 50000))
                         or (not int(count) and int(high))):
@@ -312,6 +317,8 @@ def _decode(path, runs, *, open_air, export_points, app_pairs, recorder_version,
                 if not int(low) <= int(mean) <= int(high):
                     raise ValueError("Invalid app pressure interval")
                 gaps[name] = dict(n=int(count), min_us=int(low), mean_us=int(mean), max_us=int(high))
+                if production:
+                    gaps[name]["bins"] = frequencies
             if name in ("freshP", "freshR"):
                 totals.append((int(count), int(high)))
         critical = {}
@@ -319,6 +326,8 @@ def _decode(path, runs, *, open_air, export_points, app_pairs, recorder_version,
             n, low, mean, high = map(int, take("critical " + name + r" n=(\d+) us=(\d+),(\d+),(\d+)"))
             if has_peaks and (not low <= mean <= high or (not n and high)):
                 raise ValueError("Invalid critical section timing")
+            if production and n and not ((n - 1) * low + high) // n <= mean <= ((n - 1) * high + low) // n:
+                raise ValueError("Impossible critical section mean")
             critical[name] = (n, high)
         points = []
         if export_points and open_air and generation >= 3 and generation % 2 == 1:
@@ -354,10 +363,13 @@ def _decode(path, runs, *, open_air, export_points, app_pairs, recorder_version,
                 # synchronous status attempt/result calls makes a probe update.
                 sent = sent_a + sent_b
                 floor = sum(n for n, _ in critical.values()) + accepted + sum(rejects) + 2 * sent
+                if production:
+                    floor += sum(starts) + sum(map(sum, holds))
+                    floor += sum(gaps[k]["n"] for k in ("loopP", "loopR", "dispatch", "ackwait"))
                 passive = not train and not app_work
                 # FULL and every v5 application home the regulators. Backoff
                 # records arm decisions. Neither SAFE generation may arm.
-                if bool(critical["arm"][0]) == passive:
+                if not production and bool(critical["arm"][0]) == passive:
                     raise ValueError("Unexpected regulator arm inventory")
                 if (not floor <= updates <= 0xffffffff or gaps["statusTx"]["n"] != sent
                         or gaps["statusGap"]["n"] > max(0, sent - 1)):
@@ -370,7 +382,7 @@ def _decode(path, runs, *, open_air, export_points, app_pairs, recorder_version,
                 raise ValueError("Rejected or missing pressure samples")
             if train and any(points[-1][key] <= points[1][key] for key in ("n0", "n1")):
                 raise ValueError("No pressure sampling progress during trace export")
-            if four_wells and app_work:
+            if production or (four_wells and app_work):
                 # Ordinary tens leave PressurePeaks disabled. Starts and
                 # intervals are still measured. Only receipts prove completion.
                 take(r"peaks pairs=0 done=0 over=0,0,0")
@@ -399,6 +411,9 @@ def _decode(path, runs, *, open_air, export_points, app_pairs, recorder_version,
                                  intervals=gaps, rejects=rejects, update_max_us=high,
                                  attempts=[attempts_a, attempts_b], sent=[sent_a, sent_b],
                                  critical_max_us={key: timing[1] for key, timing in critical.items()})
+        if production:
+            summaries[-1].update(heap_bytes=heap, retired_flash_tasks=retired, flash_words=words,
+                                 holds=holds, update_min_us=low, update_mean_us=mean + fraction / 1000)
         if app_pairs is not None:
             if four_wells:
                 if retired or words or not 0 < scan <= 0xffffffff or not 0 < int(elapsed) <= 0xffffffff:
@@ -422,7 +437,7 @@ def _decode(path, runs, *, open_air, export_points, app_pairs, recorder_version,
             summaries[-1].update(starts=starts, intervals=gaps, rejects=rejects)
         if points:
             summaries[-1]["export"] = dict(zip(("idle", "before", "after"), points, strict=True))
-    if list(lines) != ["CLOSED"]:
+    if list(lines) != ([] if production else ["CLOSED"]):
         raise ValueError("Unexpected extra sessions or incomplete debug capture")
     digest = hashlib.sha256(data).hexdigest()
     # Never promote a rejected sample. Consume through CLOSED before exposing
