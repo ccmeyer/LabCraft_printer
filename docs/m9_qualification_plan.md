@@ -73,9 +73,47 @@ is stamped `Dec 25 2026 23:44:57` with SHA-256
 It uses 356,192 bytes of flash with 37,024 left and 105,120 bytes of
 linked RAM including reservations. The integrated Debug checks passed
 724 host tests and the target resource checks. The separate Pressure build
-passed. Keep the prior live pins until the exact candidate and revised
-workload have been reconciled. The [connected checkpoint procedure](pi_development_workflow_plan.md#water96-performance-observations)
+passed. M57 preserves these exact firmware bytes. The [checkpoint procedure](pi_development_workflow_plan.md#water96-performance-observations)
 describes how to review partial snapshots and the final session separately.
+
+**M57 Production campaign.** The launcher admits that image for the
+four existing Water96 scopes and separate inhibited service and app–MCU
+sessions. Keep `v1.3.1` (`7349a549`, `ff40b46f`) as the recovery release.
+The historical `ca226aaf` image is ineligible for new Water96 sessions.
+Keep the old controller and artifacts with their existing receipts for
+recovery. No publication, deployment, flash or physical result follows
+from a successful preview.
+
+For the next attended block start with F01, then F02. Preview each
+inhibited operation locally using the intended clean Windows revision,
+a new UUID per preview and an absolute external `$evidence` path.
+
+```powershell
+$preview = @{
+    Action = 'Safe-Pilot'
+    PiHost = 'offline.invalid'
+    OutputRoot = $evidence
+    CandidateCommit = @((git rev-parse HEAD))
+    ReleasedTag = 'v1.3.1'
+    PilotMachineUuid = '29e9ecec-9fed-48e4-be7d-69d8e40bdea7'
+    BenchMode = $true
+    DryRun = $true
+}
+.\tools\run_pi_development_firmware.ps1 @preview -ProductionServiceId ([guid]::NewGuid().ToString())
+.\tools\run_pi_development_firmware.ps1 @preview -AppMcuId ([guid]::NewGuid().ToString())
+```
+
+Before each physical run verify the selected revision and fixture, obtain
+the corresponding attended grant and retain the complete evidence.
+Finish restoration, SAFE, bench exit and Status before another grant.
+Any unresolved position, load or clearance stops dependent actions.
+Preserve the hold and use [rack recovery](rack_transfer_recovery.md).
+After the inhibited checks, use a [matched Water96 pair](pi_development_workflow_plan.md#water96-performance-observations)
+for the healthy portions of F03–F04. Use the same app and firmware throughout.
+Record partial measurements as gaps. These four sessions cannot establish
+independent valve edges, all startup or watchdog causes, busy Clear,
+history lookup load, response during a stop or loss of the debug reader.
+Keep those open for their respective checks below.
 
 **M54 offline evidence.** The Debug Production artifact at `60700d45` stamped
 `Dec 25 2026 22:28:34` has SHA-256
@@ -130,13 +168,15 @@ $files = $case.'Offline checks' -split ' \| '
    pairs require eight separately restored sessions under the existing rules.
    Review E05 for a missing origin
    or changed reduced path. Restore original geometry before Production.
-3. **F01–F02 · Inhibited Production.** Rebind the existing service suite
-   to the frozen image for one grant before powered Production work.
+3. **F01–F02 · Inhibited Production.** Exercise the existing service suite
+   on the frozen image before powered Production work. Verify SAFE selectors
+   1054, 2210 and 2090, rejection of 1049 and the same-image SAFE witness.
    Retain separate [startup and watchdog evidence](m9c6_watchdog_startup.md)
    for post-DFU, pin, cold power, software start and inhibited watchdog expiry.
-   Exercise one normal
+   Under a separate grant exercise one normal
    [reconnect and Clear](../tools/qualification/app_mcu_suite.py), checking
-   fresh session, lost motion trust and synchronized idle counters. The busy
+   fresh session, lost motion trust and synchronized idle counters. These
+   two suites retain their own command sets without connected snapshots. The busy
    bounded WAIT → Pause → Clear needs its own guarded action and admission.
 4. **F03–F04 · Healthy Production run.** Rehearse a fresh Water96 plan
    with normal preflight, CP2102 capture, 200 µL in slot 1 and calibrated

@@ -864,10 +864,13 @@ and manually operated print actions retain their original scopes.
    `tests/test_water96_array_transport.py`, `tests/test_water96_array_evidence.py`
    and `tests/test_operator_print.py`. The simulator checks the controls.
    Memory-only serial checks cover command binding, interruption and replay.
-   Preview a fresh UUID from the intended revision.
+   Preview a fresh UUID from the intended revision. Use
+   `-ArrayDiagnostics checkpoints` (default) for connected measurements,
+   or `-ArrayDiagnostics passive` for the matching shutdown-only baseline.
+   Keep the same mode for the authorized run. Other actions reject this option.
 
    ```powershell
-   .\tools\run_pi_development_hardware.ps1 -Action Operator-Array -PiHost 192.168.0.51 -SshIdentityFile $key -WorkflowConfig /home/labcraft/.config/LabCraft/operator-print-fe439433.json -ArraySessionId $id -ReleasedTag v1.3.1 -OutputRoot $evidence -DryRun
+   .\tools\run_pi_development_hardware.ps1 -Action Operator-Array -PiHost 192.168.0.51 -SshIdentityFile $key -WorkflowConfig /home/labcraft/.config/LabCraft/operator-print-fe439433.json -ArraySessionId $id -ReleasedTag v1.3.1 -OutputRoot $evidence -ArrayDiagnostics checkpoints -DryRun
    ```
 
 2. Follow the [deployment and bench procedure](#attended-production-operator-print)
@@ -945,9 +948,9 @@ observations but omit timing comparisons across rows.
 | Imaging and printing | Trigger to observed acknowledgement measures host timing. Inspect retries, missing edges and frame results separately. Credit intervals include pauses. Use the required Water96 replay and original experiment to verify delivery records. |
 | Faults and stalls | Check recorded events and the underlying MCU log lines. Keyword counts can include benign text. The status stack field is disabled in this Production build. Treat its zero as unavailable. |
 
-**Production recorder replay (M55, offline).** Water96 admission still pins
-the earlier image. M54 adds a [session recorder](firmware_checks.md#session-recorder)
-to Production. For that image the app copies up to 16 KiB of numbered
+**Production recorder replay.** The admitted M56 image includes the
+[session recorder](firmware_checks.md#session-recorder) introduced in M54.
+In both array modes the app copies up to 16 KiB of numbered
 `[Perf]` lines from its existing CP2102 reader into one final `mcu_summary`
 row. A matching BYE_DONE allows up to one second for the last lines within
 the existing shutdown waits. No additional serial owner or command is needed.
@@ -976,15 +979,16 @@ These diagnostics never change a trial verdict, authorize recovery or
 establish physical delivery. Keep the original Water96 and restoration
 checks. The [Pressure profile](firmware_checks.md) retains its own evidence rules.
 
-**M56 connected checkpoints (offline).** The [snapshot controls](firmware_checks.md#connected-snapshots)
+**Connected checkpoints.** The [snapshot controls](firmware_checks.md#connected-snapshots)
 use the existing application reader. A compatible app HIL runner calls
 `attach_telemetry` with its verified `image` and live `expired` callback,
 then `checkpoint(stage)` on the Qt owner. Use `full=False` for a light
 sample or `reset=True` for an explicit interval mark. Never enable this
 on a case with an incompatible command allowlist, firmware or UART owner.
-The earlier Water96 image and historical Pressure cases retain their pins.
+Only the matching interrupted-session recovery can use the pre-recorder
+Water96 image. Historical Pressure cases retain their separate restrictions.
 
-Water96 requests full snapshots after Home, preparation, pickup,
+With checkpoints enabled Water96 requests full snapshots after Home, preparation, pickup,
 calibration, printing, return and park when those stages occur. Between
 normal steps the 100 ms timer allows up to 750 ms for both ACK and end
 line, checked on the next tick. Expiry and stop checks run first. Recovery
@@ -1000,6 +1004,40 @@ remain useful. Check `issues`, the boot witness and per-stage `review`
 separately. The replay exit code still describes host and requested final
 MCU evidence. Busy, timeout and incomplete intermediate observations do
 not override it or the original trial outcome.
+
+**M57 matched comparison.** Preview and authorize each run separately.
+Keep the same clean published revision, fixture settings and 200 µL Water
+setup. Start each run with an empty plate in the same geometry. Keep the
+CP2102 reader connected. First use `passive`. Verify the shutdown recording,
+96 saved credits, Pause and Resume, return, park, restoration and final
+Status before considering `checkpoints`. Repeat the [array procedure](#agent-operated-water96-array)
+with a new ID and fresh grant. Never use a previous clearance for a new
+pickup or restoration. Preserve both Windows session directories intact.
+
+Set `$baseline` and `$checkpoints` to their respective Windows `roundtrip.json`
+paths and run locally.
+
+```powershell
+.\env\Scripts\python.exe -B -m tools.qualification.hil compare-water96 $baseline $checkpoints
+```
+
+The comparison checks the Pi report digest, both SAFE reports, restoration,
+the completed experiment, command replay and raw telemetry. The passive
+trace must be free of diagnostic requests. The second must contain the
+seven full, acknowledged snapshots in order on the witnessed boot, with
+paired starts matching calibration and print activity. A missing stage,
+different drop count, pause credit or revision leaves the comparison
+unavailable. Preserve each original trial verdict. Investigate the gap
+offline before considering another run.
+
+`delta` gives checkpoints minus passive. Inspect calibration attempts and
+time separately from print time, credit intervals, command latency, status
+gaps and MCU maxima. `checkpoints.stages` retains each scan, copy, line and
+export duration and provisional warnings. Neither a single pair nor the
+two independent clocks can isolate a causal effect. Both use the same
+recorder, so the comparison estimates the added checkpoint cost only.
+See the [qualification plan](m9_qualification_plan.md) for outstanding
+physical measurements and separate safety exercises.
 
 #### Interrupted Water96 array
 
@@ -1094,7 +1132,7 @@ receipts for review. Never repeat an uncertain download.
 Use the [Water96 checklist](application_restructuring.md#water96-evidence-m41)
 for one attended LC-001 print. Windows and the Pi check the [same binding](../tools/hil_pilot_contract.py)
 for the app checkout, interpreter, fixture configuration, Production image
-from `2e30cb53` (`ca226aaf`) and recovery to `v1.3.1` (`7349a549`, image
+from `20d88956` (`4a43a6b3`) and recovery to `v1.3.1` (`7349a549`, image
 `ff40b46f`). These prefixes identify the full hashes checked by the launcher.
 The detached Pi owner retains the bench reservation from candidate readback
 through verified restoration. Earlier grants, images and receipts stay with
