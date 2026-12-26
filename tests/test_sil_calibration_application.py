@@ -167,13 +167,14 @@ def _record_for_result(result, *, record_id="record-1"):
 
 @pytest.mark.parametrize("fault", [
     "running", "stop_requested", "active context", "clearing", "pending", "busy",
-    "paused", "transport paused", "unsettled credits", "unstarted stock",
+    "uncertain clear", "paused", "transport paused", "unsettled credits", "unstarted stock",
 ])
 def test_stopped_calibration_requires_settled_progress_and_empty_queue(tmp_path, fault):
     adapter, manager, recorder, opened, failures = _adapter(tmp_path)
     ctrl = adapter.controller
     ctrl.get_array_run_state = lambda: fault if fault in {"running", "stop_requested"} else "resume_ready"
     ctrl._array_context = {} if fault == "active context" else None
+    ctrl._soft_stop_clear_uncertain = fault == "uncertain clear"
     ctrl.get_queue_clear_state = lambda: {"state": "pending" if fault == "clearing" else "idle"}
     adapter.machine.check_if_all_completed = lambda: fault != "pending"
     model = adapter.model.machine_model

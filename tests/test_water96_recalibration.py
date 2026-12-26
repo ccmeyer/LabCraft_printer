@@ -1,5 +1,6 @@
 """Stop a simulated Water96 pass, reload and review a new imager measurement."""
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -13,6 +14,7 @@ from rack_transfer_helpers import check_after_return, configure_water, rack_app
 from test_execution_two_stock_workflow import _files
 from tools.qualification.hil.array_observer import snapshot
 from tools.qualification.hil.water96_design import install_water96
+from tools.qualification.hil.water96_recalibration import verify_recalibration
 from tools.qualification.hil.water96_replay import verified_stop
 from tools.virtual_workflows.page_drivers import ArrayDriver, CalibrationDialogDriver, RackDriver
 
@@ -98,7 +100,10 @@ def _deregulate(ctx, controls):
                         and ctx.machine.check_if_all_completed(), "pressure shutdown")
 
 
-def run_recalibration(rack_app, qtbot, tmp_path, experiment_model_factory, *, replace_head=None):
+@pytest.mark.sil_lifecycle
+@pytest.mark.parametrize("rack_app", [10.0], indirect=True)
+@pytest.mark.parametrize("replacement", [False, True], ids=["reload", "replacement"])
+def test_water96_recalibration(rack_app, qtbot, tmp_path, experiment_model_factory, replacement):
     ctx, controls, errors = rack_app
     ctrl, machine, model = ctx.controller, ctx.machine, ctx.model
     assert ctrl.runtime_context.is_simulation
@@ -117,6 +122,7 @@ def run_recalibration(rack_app, qtbot, tmp_path, experiment_model_factory, *, re
     initial.apply_selected()
     initial.close()
     plan = experiment.get_execution_plan_snapshot()
+    assert plan.stocks[0].printer_head_id == head.printer_head_id
     assert plan.stocks[0].effective_volume_nL == 18
     commands = []
 
@@ -139,24 +145,25 @@ def run_recalibration(rack_app, qtbot, tmp_path, experiment_model_factory, *, re
     _deregulate(ctx, controls)
     rack.unload(0)
     assert model.rack_model.slots[0].printer_head is head and model.rack_model.gripper_printer_head is None
-    if replace_head:
-        head = replace_head(ctx, head)
+    if replacement:
+        head = _replace_head(ctx, head)
     rack.confirm_and_load(0)
     assert model.rack_model.gripper_printer_head is head
     assert verified_stop(experiment, plan, 24) == (stopped, count)
     new = _measure(ctx, controls, 1300)
     assert not errors, errors
     before = _files(experiment)
-    _review(new, completed, bool(replace_head))
+    _review(new, completed, replacement)
     assert not errors, errors
     assert before == _files(experiment)
     assert verified_stop(experiment, plan, 24) == (stopped, count)
     reason = "Changed pulse width after reloading Water"
-    _review(new, completed, bool(replace_head), reason)
+    _review(new, completed, replacement, reason)
     assert not errors, errors
     new.close()
     revised = experiment.get_execution_plan_snapshot()
     event, = revised.calibration_boundaries
+    assert event.printer_head_id == head.printer_head_id
     assert event.reason == reason and set(event.completed_wells) == completed
     assert revised.stocks[0].effective_volume_nL == 9
     assert len(commands) == count
@@ -177,10 +184,27 @@ def run_recalibration(rack_app, qtbot, tmp_path, experiment_model_factory, *, re
     assert not model.machine_model.is_connected()
     assert not errors, errors
     check_after_return(experiment_model_factory, experiment, done)
-    return experiment, stopped, reason
+    proof = verify_recalibration(experiment.experiment_dir_path, stopped, reason, replacement=replacement)
+    assert proof["before_count"] == count
+    assert (proof["previous_drops_per_well"], proof["drops_per_well"]) == (5, 10)
+    case = "replacement" if replacement else "reload"
+    (tmp_path / f"water96-{case}.json").write_text(json.dumps(dict(simulated=True, **proof)))
 
 
-@pytest.mark.sil_lifecycle
-@pytest.mark.parametrize("rack_app", [10.0], indirect=True)
-def test_water96_recalibration(rack_app, qtbot, tmp_path, experiment_model_factory):
-    run_recalibration(rack_app, qtbot, tmp_path, experiment_model_factory)
+def _replace_head(ctx, original):
+    # Supply a same-stock spare in the simulated fixture. All rack changes use the UI.
+    assert ctx.controller.runtime_context.is_simulation
+    manager = ctx.model.printer_head_manager
+    manager.create_printer_heads(ctx.model.stock_solutions)
+    spare, = (head for head in manager.get_unassigned_printer_heads()
+              if head.get_stock_id() == original.get_stock_id())
+    ctx.model._apply_runtime_printer_head_identity(spare)
+    assert spare.printer_head_id and spare.printer_head_id != original.printer_head_id
+    ctx.view.rack_box.update_all_slots()
+    ctx.pump_events()
+    rack = RackDriver(ctx)
+    rack.swap_unassigned_head(0, original.get_stock_id())
+    assert ctx.model.rack_model.slots[0].printer_head is spare
+    assert original in manager.get_unassigned_printer_heads()
+    rack.set_slot_volume(0, 200.0)
+    return spare

@@ -438,6 +438,7 @@ class SyntheticCalibrationApplicationAdapter:
         stopped = (
             array_state == "resume_ready"
             and self.controller._array_context is None
+            and not getattr(self.controller, "_soft_stop_clear_uncertain", False)
             and self.controller.get_queue_clear_state()["state"] == "idle"
             and not self.model.machine_model.is_busy()
             and not self.model.machine_model.paused
@@ -488,7 +489,7 @@ class SyntheticCalibrationApplicationAdapter:
         if stopped:
             eligibility = experiment.get_calibration_application_eligibility(
                 stock_id=stock.stock_id, allow_recalibration=True)
-            if not eligibility["ok"] or eligibility["code"] != "recalibration_review":
+            if eligibility["ok"] is not True or eligibility["code"] != "recalibration_review":
                 return {
                     "ok": False,
                     "code": "application_busy",
