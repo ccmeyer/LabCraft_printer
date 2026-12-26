@@ -165,6 +165,32 @@ def _record_for_result(result, *, record_id="record-1"):
     )
 
 
+@pytest.mark.parametrize("fault", [
+    "running", "stop_requested", "active context", "clearing", "pending", "busy",
+    "paused", "transport paused", "unsettled credits", "unstarted stock",
+])
+def test_stopped_calibration_requires_settled_progress_and_empty_queue(tmp_path, fault):
+    adapter, manager, recorder, opened, failures = _adapter(tmp_path)
+    ctrl = adapter.controller
+    ctrl.get_array_run_state = lambda: fault if fault in {"running", "stop_requested"} else "resume_ready"
+    ctrl._array_context = {} if fault == "active context" else None
+    ctrl.get_queue_clear_state = lambda: {"state": "pending" if fault == "clearing" else "idle"}
+    adapter.machine.check_if_all_completed = lambda: fault != "pending"
+    model = adapter.model.machine_model
+    model.is_busy = lambda: fault == "busy"
+    model.paused = fault == "paused"
+    model.transport_paused = fault == "transport paused"
+
+    def eligibility(*, stock_id, allow_recalibration):
+        assert stock_id == manager.context["stock_id"] and allow_recalibration
+        return {"ok": fault != "unsettled credits",
+                "code": "ok" if fault == "unstarted stock" else "recalibration_review"}
+
+    adapter.model.experiment_model.get_calibration_application_eligibility = eligibility
+    assert adapter.availability()["code"] == "application_busy"
+    assert not manager.candidate and not opened and not failures and not recorder.events
+
+
 def test_adapter_generates_deterministic_candidate_and_canonical_evidence(tmp_path):
     adapter, manager, recorder, opened, failures = _adapter(tmp_path)
     statuses = []
